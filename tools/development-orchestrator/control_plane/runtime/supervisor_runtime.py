@@ -15,7 +15,8 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -125,7 +126,9 @@ from control_plane.infra.queue_repo import (
 from control_plane.infra.runtime_repo import (
     clear_dispatch_pause,
     load_runtime_state,
+    persist_worker_lease,
     queue_event_record,
+    release_worker_lease,
     save_runtime_state,
     upsert_dispatch_pause,
 )
@@ -163,6 +166,13 @@ from control_plane.usecases.supervisor_tick import (
     SupervisorTickRunner,
 )
 from control_plane.usecases.task_board_commands import run_task_board_command
+from control_plane.usecases.write_scope_transfer import (
+    CLOSED_TASK_STATUSES,
+    find_write_scope_conflicts,
+    scopes_overlap,
+    validate_write_scopes_list,
+)
+from control_plane.infra.task_board_repo import task_board_transaction
 from control_plane.usecases.dispatch_runtime import (
     active_worker_agent_counts,
     active_worker_indexes,
@@ -2242,12 +2252,195 @@ def _legacy_task_wakeup(reason: str | None) -> bool:
     return (reason or "").startswith("status:") or reason in ("handoff_pending", "assignee_changed", "reviewer_changed")
 
 
+@contextmanager
+def _board_transaction(config: dict[str, Any]) -> Iterator[None]:
+    """Serialize board reads/checks/delivery with task-board transactions when backed by a real dir."""
+    if not isinstance(config, dict) or not (config.get("paths") or {}).get("status_file"):
+        yield
+        return
+    status_path = config_path(config, "status_file")
+    if not status_path.exists() and not status_path.parent.exists():
+        yield
+        return
+    with task_board_transaction(status_path):
+        yield
+
+
+def _parse_write_scope_version(task: Mapping[str, Any]) -> int | None:
+    raw = task.get("write_scope_version")
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
+
+
+def _write_scope_drifted(snapshot_task: Any, live_task: Mapping[str, Any] | None) -> bool:
+    if live_task is None:
+        return False
+    if not isinstance(snapshot_task, Mapping):
+        return bool(live_task.get("write_scopes")) or (
+            live_task.get("write_scope_version") not in (None, 0)
+        )
+    if snapshot_task.get("write_scopes") != live_task.get("write_scopes"):
+        return True
+    snap_ver = _parse_write_scope_version(snapshot_task)
+    live_ver = _parse_write_scope_version(live_task)
+    if snap_ver is None or live_ver is None or snap_ver != live_ver:
+        return True
+    return False
+
+
+def _enqueue_verified_dispatch_event(
+    config: dict[str, Any],
+    event: dict[str, Any],
+    *,
+    pending_event_keys: set[str] | None = None,
+    reassigned_fields: Mapping[str, Any] | None = None,
+) -> bool:
+    """Enqueue a task dispatch event only after re-verifying live scope/key under board lock."""
+    event_key = str(event.get("key") or "")
+    if pending_event_keys is not None and event_key and event_key in pending_event_keys:
+        return False
+    task_id = str(event.get("task_id") or "")
+    reason = str(event.get("reason") or "")
+    if not task_id or reason not in TASK_DISPATCH_REASONS:
+        return queue_delivery_event(config, event)
+    with _board_transaction(config):
+        live_status = load_status(config)
+        live_task_map = task_index_from_status(config, live_status)
+        live_task = live_task_map.get(task_id)
+        if live_task is None:
+            return False
+        if _write_scope_drifted(event.get("task"), live_task):
+            return False
+        check_map = live_task_map
+        if reassigned_fields:
+            check_map = {**live_task_map, task_id: {**live_task, **reassigned_fields}}
+        expected_key = current_dispatch_event_key(
+            config,
+            {**event, "event_key": event_key},
+            check_map,
+        )
+        if expected_key is None or (event_key and expected_key != event_key):
+            return False
+        return queue_delivery_event(config, event)
+
+
 def _legacy_wakeup_held(live: dict[str, Any], queued: Any) -> bool:
-    # A watcher event has no authority to release a blocker or take over a
-    # review. After resumption only fresh work may wake the owner.
+    # A watcher event has no authority to release a blocker, reopen a closed
+    # task, or take over a review. After resumption only fresh work may wake the owner.
     return any(isinstance(task, dict) and (
-        task.get("status") == "blocked" or is_failed_evidence_request(task.get("acceptance_review_request"))
+        task.get("status") == "blocked"
+        or str(task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES
+        or is_failed_evidence_request(task.get("acceptance_review_request"))
     ) for task in (live, queued))
+
+
+def _task_write_scope_delivery_conflict(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    task_id: str,
+    live_task: Mapping[str, Any] | None,
+    queued_task: Any,
+    task_map: Mapping[str, Mapping[str, Any]],
+    *,
+    role: str | None,
+    is_read_only: bool,
+    exclude_run_ids: frozenset[str] = frozenset(),
+) -> str | None:
+    if live_task is not None and str(live_task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES:
+        return "dispatch_acceptance_review_changed"
+    if is_read_only:
+        return None
+    if role == "reviewer":
+        return None
+    if live_task is not None and live_task.get("mutates_canonical") is False:
+        return None
+
+    eff_scopes: list[str] = []
+    for candidate in (queued_task, live_task):
+        if isinstance(candidate, Mapping) and isinstance(candidate.get("write_scopes"), list) and candidate["write_scopes"]:
+            try:
+                eff_scopes.extend(validate_write_scopes_list(candidate["write_scopes"], allow_empty=True))
+            except SystemExit:
+                return "dispatch_write_scope_changed"
+    eff_scopes = list(dict.fromkeys(eff_scopes))
+    if not eff_scopes:
+        return None
+
+    try:
+        conflicts = find_write_scope_conflicts({"tasks": list(task_map.values())}, task_id, eff_scopes)
+    except SystemExit:
+        return "dispatch_write_scope_changed"
+    if conflicts:
+        return "dispatch_write_scope_changed"
+
+    # Also check active/alive workers held in memory and on disk for any other task.
+    workers_to_check: list[tuple[str, Mapping[str, Any]]] = []
+    mem_workers = state.get("workers") if isinstance(state, Mapping) else None
+    if isinstance(mem_workers, Mapping):
+        for rid, w in mem_workers.items():
+            if isinstance(w, Mapping):
+                workers_to_check.append((str(rid), w))
+    if isinstance(config, dict) and (config.get("paths") or {}).get("state_file"):
+        state_file = config_path(config, "state_file")
+        if state_file.exists():
+            try:
+                disk = load_json(state_file, default=None)
+            except (OSError, ValueError):
+                return "dispatch_write_scope_changed"
+            if isinstance(disk, Mapping) and isinstance(disk.get("workers"), Mapping):
+                for rid, w in disk["workers"].items():
+                    if isinstance(w, Mapping):
+                        workers_to_check.append((str(rid), w))
+
+    for rid, worker in workers_to_check:
+        if rid in exclude_run_ids:
+            continue
+        wstatus = str(worker.get("status") or "").strip().lower()
+        pid_alive = False
+        raw_pid = worker.get("pid")
+        if raw_pid is not None:
+            try:
+                pid_alive = pid_is_alive(int(raw_pid))
+            except (TypeError, ValueError):
+                pid_alive = True
+        if not (is_active_worker(worker) or pid_alive or (wstatus and wstatus not in {"completed", "failed", "interrupted", "superseded", "reassigned", "rotated", "retried"})):
+            continue
+        snap = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+        snap_meta = snap.get("metadata") if isinstance(snap.get("metadata"), Mapping) else {}
+        snap_task = snap_meta.get("task") if isinstance(snap_meta.get("task"), Mapping) else {}
+        other_tid = str(worker.get("task_id") or snap.get("task_id") or snap_meta.get("dispatch_task_id") or snap_task.get("id") or "").strip()
+        if other_tid == task_id:
+            continue
+        if (
+            worker.get("role") == "chair"
+            or snap_meta.get("control_role") == "chair"
+            or str(snap_meta.get("mode") or "").strip().lower() in {"planning", "coordination"}
+            or str(snap_meta.get("dispatch_role") or "").strip().lower() == "reviewer"
+            or snap_meta.get("dispatch_access") == "evidence_only"
+            or snap.get("reason") == "review_ready_dispatch"
+            or snap_task.get("mutates_canonical") is False
+        ):
+            continue
+        other_board_task = task_map.get(other_tid) if other_tid else None
+        if isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
+            continue
+        other_scopes: list[str] = []
+        for src in (snap_task, other_board_task):
+            if isinstance(src, Mapping) and isinstance(src.get("write_scopes"), list):
+                try:
+                    other_scopes.extend(validate_write_scopes_list(src["write_scopes"], allow_empty=True))
+                except SystemExit:
+                    return "dispatch_write_scope_changed"
+        if not other_scopes:
+            continue
+        for ours in eff_scopes:
+            for theirs in other_scopes:
+                if scopes_overlap(ours, theirs):
+                    return "dispatch_write_scope_changed"
+    return None
 
 
 def start_worker_for_request(
@@ -2289,10 +2482,33 @@ def start_worker_for_request(
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
     legacy_wakeup = request.task_id and _legacy_task_wakeup(request.reason)
-    if legacy_wakeup:
-        live = task_index_from_status(config, load_status(config)).get(request.task_id) or {}
-        if _legacy_wakeup_held(live, request_metadata.get("task")):
-            return False, "dispatch_acceptance_review_changed", None
+    exclude_run_ids = frozenset({parent_run_id}) if due_retry_parent is not None and parent_run_id else frozenset()
+    if request.task_id and not role:
+        live_map = task_index_from_status(config, load_status(config))
+        live_task = live_map.get(request.task_id)
+        queued_task = request_metadata.get("task")
+        if legacy_wakeup:
+            if live_task is None and live_map:
+                return False, "dispatch_acceptance_review_changed", None
+            if _legacy_wakeup_held(live_task or {}, queued_task):
+                return False, "dispatch_acceptance_review_changed", None
+            if live_task is not None and not isinstance(queued_task, Mapping):
+                return False, "dispatch_write_scope_changed", None
+        if live_task is not None and _write_scope_drifted(queued_task, live_task):
+            return False, "dispatch_write_scope_changed", None
+        scope_conflict = _task_write_scope_delivery_conflict(
+            config,
+            state,
+            request.task_id,
+            live_task,
+            queued_task,
+            live_map,
+            role=role,
+            is_read_only=request_metadata.get("control_role") == "chair" or str(request_metadata.get("mode") or "").lower() in {"planning", "coordination"},
+            exclude_run_ids=exclude_run_ids,
+        )
+        if scope_conflict:
+            return False, scope_conflict, None
     # A retry can retain metadata from an earlier phase. Derive access anew.
     for name in ("dispatch_access", "dispatch_merge_sha", "failed_evidence_snapshot"):
         request_metadata.pop(name, None)
@@ -2313,6 +2529,8 @@ def start_worker_for_request(
             return None
         if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
             return "dispatch_role_contract_changed"
+        if _write_scope_drifted(request_metadata.get("task"), task):
+            return "dispatch_write_scope_changed"
         if development_owner_dispatch:
             # A todo can become in_progress before retry. Configuration may
             # narrow these routes, but cannot unlock a later lifecycle phase.
@@ -2480,28 +2698,6 @@ def start_worker_for_request(
             or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
             or task_branch != task_payload.get("candidate_sha")):
         return False, "reviewer_workspace_unavailable:acceptance_review_requires_pinned_workspace", None
-    if acceptance_owner_dispatch or acceptance_review_dispatch:
-        # Provisioning can fetch/create a worktree. Revalidate immediately at
-        # delivery so a request resolved/reassigned during that I/O cannot run.
-        current_map = task_index_from_status(config, load_status(config))
-        current_task = current_map.get(request.task_id) or {}
-        current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
-        if (current_task.get("acceptance_review_request") != task_payload.get("acceptance_review_request")
-                or (evidence_snapshot is None and current_task.get("mutates_canonical") is not False)
-                or review_request_snapshot(current_task, current_task.get("acceptance_review_request")) != evidence_snapshot
-                or current_decision is None or current_decision.reason.value != request.reason
-                or current_decision.target_agent != request.metadata["dispatch_agent"]
-                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, role)):
-            return False, "dispatch_acceptance_review_changed", None
-        if not _failed_review_available(config, state, current_task, provider_report):
-            return False, "resource_admission:evidence_review_held", None
-        if not original_task_available():
-            return False, "dispatch_original_task_active", None
-        # The evidence or deadline can change during worktree I/O. Compare the
-        # live board with the last completed attempt for this worker lane.
-        if acceptance_owner_dispatch and _ready_dispatch_must_wait(
-                state, request.task_id, current_task, current_map, agent["id"]):
-            return False, "acceptance_redispatch_deferred", None
     if (
         role == "reviewer"
         and workspace_source in ("unresolvable_pinned_candidate", "fallback_canonical")
@@ -2543,18 +2739,202 @@ def start_worker_for_request(
         )
         return False, reason, None
 
-    if legacy_wakeup or (development_owner_dispatch and request.task_id):
-        # Worktree I/O can outlast handoff, review and even merge. Never
-        # convert a development prompt into a collection attempt in place.
-        current_map = task_index_from_status(config, load_status(config))
-        if legacy_wakeup and _legacy_wakeup_held(current_map.get(request.task_id) or {}, task_payload):
-            return False, "dispatch_acceptance_review_changed", None
-        if development_owner_dispatch and (error := dispatch_contract_error(current_map, target)):
-            return False, error, None
+    delivery_failed_message: str | None = None
+    with (_board_transaction(config) if request.task_id else nullcontext()):
+        if request.task_id:
+            # Worktree I/O can outlast handoff, review, merge, or write_scope
+            # transfer. Re-verify the live board once under the canonical
+            # transaction lock before calling the adapter or recording a lease.
+            current_map = task_index_from_status(config, load_status(config))
+            current_live = current_map.get(request.task_id)
+            if legacy_wakeup:
+                if current_live is None and current_map:
+                    return False, "dispatch_acceptance_review_changed", None
+                if _legacy_wakeup_held(current_live or {}, task_payload):
+                    return False, "dispatch_acceptance_review_changed", None
+                if current_live is not None and not isinstance(request_metadata.get("task"), Mapping):
+                    return False, "dispatch_write_scope_changed", None
+            if not role and current_live is not None and _write_scope_drifted(request_metadata.get("task"), current_live):
+                return False, "dispatch_write_scope_changed", None
+            if role:
+                error = dispatch_contract_error(current_map, target)
+                if error:
+                    return False, error, None
+                current_task_check = current_map.get(request.task_id)
+                if (
+                    role == "reviewer"
+                    and current_task_check is not None
+                    and any(
+                        task_payload.get(key) != current_task_check.get(key)
+                        for key in ("candidate_sha", "candidate_generation")
+                    )
+                ):
+                    return False, "dispatch_candidate_changed", None
+            is_read_only_delivery = (
+                role == "reviewer"
+                or acceptance_review_dispatch
+                or request_metadata.get("dispatch_access") == "evidence_only"
+                or request_metadata.get("control_role") == "chair"
+                or str(request_metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+            )
+            scope_conflict = _task_write_scope_delivery_conflict(
+                config,
+                state,
+                request.task_id,
+                current_live,
+                request_metadata.get("task"),
+                current_map,
+                role=role,
+                is_read_only=is_read_only_delivery,
+                exclude_run_ids=exclude_run_ids,
+            )
+            if scope_conflict:
+                return False, scope_conflict, None
+            if acceptance_owner_dispatch or acceptance_review_dispatch:
+                current_task = current_map.get(request.task_id) or {}
+                current_decision = resolve_domain_dispatch_target(
+                    current_task,
+                    current_map,
+                    ReadyDispatchPolicy.from_config(config),
+                )
+                if (current_task.get("acceptance_review_request") != task_payload.get("acceptance_review_request")
+                        or (evidence_snapshot is None and current_task.get("mutates_canonical") is not False)
+                        or review_request_snapshot(current_task, current_task.get("acceptance_review_request")) != evidence_snapshot
+                        or current_decision is None or current_decision.reason.value != request.reason
+                        or current_decision.target_agent != request.metadata["dispatch_agent"]
+                        or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, role)):
+                    return False, "dispatch_acceptance_review_changed", None
+                if not _failed_review_available(config, state, current_task, provider_report):
+                    return False, "resource_admission:evidence_review_held", None
+                if not original_task_available():
+                    return False, "dispatch_original_task_active", None
+                # The evidence or deadline can change during worktree I/O. Compare the
+                # live board with the last completed attempt for this worker lane.
+                if acceptance_owner_dispatch and _ready_dispatch_must_wait(
+                        state, request.task_id, current_task, current_map, agent["id"]):
+                    return False, "acceptance_redispatch_deferred", None
 
-    adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
-    result = adapter.deliver(request)
-    if not result.ok:
+        can_persist_lease = bool(
+            request.task_id
+            and isinstance(config, dict)
+            and (config.get("paths") or {}).get("state_file")
+            and config_path(config, "state_file").parent.exists()
+        )
+        provisional_run_id: str | None = None
+        if can_persist_lease:
+            # Reserve a durable write-ahead lease BEFORE invoking adapter.deliver()
+            # so a crash or post-deliver state_file write error cannot leave a
+            # delivered worker invisible to transfers or concurrent dispatchers.
+            provisional_run_id = new_runtime_id(f"lease-{request.provider}")
+            provisional_worker = {
+                "run_id": provisional_run_id,
+                "provider": request.provider,
+                "agent_id": agent["id"],
+                "role": "chair" if request_metadata.get("control_role") == "chair" else "worker",
+                "task_id": request.task_id,
+                "status": "started",
+                "delivery_phase": "delivering",
+                "last_event_at": utc_now(),
+                "attempt_count": attempt_count,
+                "queue_event_id": queue_event_id,
+                "workspace_root": str(workspace_root),
+                "canonical_root": str(config_path(config, "status_file").parents[0].resolve()),
+                "task_branch": task_branch,
+                "workspace_source": workspace_source,
+                "request_snapshot": request_snapshot(request),
+                "parent_run_id": parent_run_id,
+                "retry_count": retry_count,
+                "track": routing.track if routing else None,
+                "base_branch": routing.base_branch if routing else None,
+                "publish_branch": routing.publish_branch if routing else None,
+            }
+            persist_worker_lease(
+                config,
+                state,
+                provisional_run_id,
+                provisional_worker,
+                save_fn=save_runtime_state,
+            )
+            state.setdefault("workers", {})[provisional_run_id] = provisional_worker
+
+        adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
+        result = adapter.deliver(request)
+        if not result.ok:
+            if provisional_run_id is not None:
+                state.setdefault("workers", {}).pop(provisional_run_id, None)
+                release_worker_lease(
+                    config,
+                    state,
+                    provisional_run_id,
+                    save_fn=save_runtime_state,
+                )
+            delivery_failed_message = result.error or result.notes or "Worker delivery failed."
+        else:
+            worker_run_id = result.run_id or new_runtime_id(request.provider)
+            provider_identity = provider_info_for_agent(config, provider_report, agent["id"]).get("identity")
+            # Branch-strategy routing: stamp the worker record with the integration
+            # track it belongs to so the dashboard, promote-nightly workflow, and
+            # any downstream PR-creation can see where this work is supposed to land.
+            # See docs/ops/branch-strategy.md §4 and orchestrator-integration-guide.md.
+            worker_record = {
+                "run_id": worker_run_id,
+                "provider": request.provider,
+                "agent_id": agent["id"],
+                "identity": provider_identity if isinstance(provider_identity, dict) else None,
+                "role": "chair" if request_metadata.get("control_role") == "chair" else "worker",
+                "task_id": request.task_id,
+                "session_id": result.session_id,
+                "mode": result.mode,
+                "status": "manual_pending" if result.manual_confirmation_required and not result.auto_delivered else "running",
+                "last_event_at": utc_now(),
+                "deferred_action": None,
+                "resume_token": result.resume_token or result.session_id,
+                "pr_url": normalize_pr_url(config, result.pr_url),
+                "session_url": result.session_url,
+                "attempt_count": attempt_count,
+                "queue_event_id": queue_event_id,
+                "command": result.command,
+                "log_path": result.log_path,
+                "payload_path": result.payload_path,
+                "result_path": (result.metadata or {}).get("result_path"),
+                "pid": result.pid,
+                "notes": result.notes,
+                "metadata": result.metadata,
+                "worker_unit": (result.metadata or {}).get("worker_unit"),
+                "workspace_root": str(workspace_root),
+                "canonical_root": str(config_path(config, "status_file").parents[0].resolve()),
+                "task_branch": task_branch,
+                "workspace_source": workspace_source,
+                "request_snapshot": request_snapshot(request),
+                "parent_run_id": parent_run_id,
+                "retry_count": retry_count,
+                "next_retry_at": None,
+                "last_error": None,
+                "last_error_kind": None,
+                "last_error_summary": None,
+                "last_evidence_ref": None,
+                "track": routing.track if routing else None,
+                "base_branch": routing.base_branch if routing else None,
+                "publish_branch": routing.publish_branch if routing else None,
+                "gate_layer": "feat" if routing else None,
+                "routing_matched_rule": routing.matched_rule_index if routing else None,
+            }
+            worker_record["identity"] = codex_quota.worker_identity(config, worker_record)
+            if provisional_run_id is not None and provisional_run_id != worker_run_id:
+                state.setdefault("workers", {}).pop(provisional_run_id, None)
+            state.setdefault("workers", {})[worker_run_id] = worker_record
+            clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
+            if can_persist_lease:
+                persist_worker_lease(
+                    config,
+                    state,
+                    worker_run_id,
+                    worker_record,
+                    replace_run_id=provisional_run_id,
+                    clear_pause_task_id=request.task_id,
+                    save_fn=save_runtime_state,
+                )
+    if delivery_failed_message is not None:
         write_activity_log(
             config,
             {
@@ -2562,65 +2942,12 @@ def start_worker_for_request(
                 "task_id": request.task_id,
                 "target_agent": display_name_for(config, agent["id"]),
                 "delivery_mode": result.mode,
-                "message": result.error or result.notes or "Worker delivery failed.",
+                "message": delivery_failed_message,
                 "queue_event_id": event_id_for_log,
                 "parent_run_id": parent_run_id,
             },
         )
-        return False, result.error or result.notes or "Worker delivery failed.", None
-
-    worker_run_id = result.run_id or new_runtime_id(request.provider)
-    provider_identity = provider_info_for_agent(config, provider_report, agent["id"]).get("identity")
-    # Branch-strategy routing: stamp the worker record with the integration
-    # track it belongs to so the dashboard, promote-nightly workflow, and
-    # any downstream PR-creation can see where this work is supposed to land.
-    # See docs/ops/branch-strategy.md §4 and orchestrator-integration-guide.md.
-    state.setdefault("workers", {})[worker_run_id] = {
-        "run_id": worker_run_id,
-        "provider": request.provider,
-        "agent_id": agent["id"],
-        "identity": provider_identity if isinstance(provider_identity, dict) else None,
-        "role": "chair" if request_metadata.get("control_role") == "chair" else "worker",
-        "task_id": request.task_id,
-        "session_id": result.session_id,
-        "mode": result.mode,
-        "status": "manual_pending" if result.manual_confirmation_required and not result.auto_delivered else "running",
-        "last_event_at": utc_now(),
-        "deferred_action": None,
-        "resume_token": result.resume_token or result.session_id,
-        "pr_url": normalize_pr_url(config, result.pr_url),
-        "session_url": result.session_url,
-        "attempt_count": attempt_count,
-        "queue_event_id": queue_event_id,
-        "command": result.command,
-        "log_path": result.log_path,
-        "payload_path": result.payload_path,
-        "result_path": (result.metadata or {}).get("result_path"),
-        "pid": result.pid,
-        "notes": result.notes,
-        "metadata": result.metadata,
-        "worker_unit": (result.metadata or {}).get("worker_unit"),
-        "workspace_root": str(workspace_root),
-        "canonical_root": str(config_path(config, "status_file").parents[0].resolve()),
-        "task_branch": task_branch,
-        "workspace_source": workspace_source,
-        "request_snapshot": request_snapshot(request),
-        "parent_run_id": parent_run_id,
-        "retry_count": retry_count,
-        "next_retry_at": None,
-        "last_error": None,
-        "last_error_kind": None,
-        "last_error_summary": None,
-        "last_evidence_ref": None,
-        "track": routing.track if routing else None,
-        "base_branch": routing.base_branch if routing else None,
-        "publish_branch": routing.publish_branch if routing else None,
-        "gate_layer": "feat" if routing else None,
-        "routing_matched_rule": routing.matched_rule_index if routing else None,
-    }
-    worker = state["workers"][worker_run_id]
-    worker["identity"] = codex_quota.worker_identity(config, worker)
-    clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
+        return False, delivery_failed_message, None
     write_activity_log(
         config,
         {
@@ -5333,7 +5660,7 @@ def retry_due_workers(
                 # A started queue record would still reserve the task for the
                 # old attempt when the dispatcher next looks for evidence work.
                 if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed",
-                               "acceptance_redispatch_deferred"):
+                               "dispatch_write_scope_changed", "acceptance_redispatch_deferred"):
                     finalize_queue_event_record(config, state, worker, "failed", outcome)
         changed = True
     return changed
@@ -6287,6 +6614,15 @@ def poll_workers(
             expected_completion_statuses=expected_completion_statuses,
             now=now,
         ) or changed
+    if (
+        changed
+        and isinstance(config, dict)
+        and (config.get("paths") or {}).get("state_file")
+    ):
+        state_path = config_path(config, "state_file")
+        if state_path.exists():
+            with _board_transaction(config):
+                save_runtime_state(config, state)
     return changed
 
 
@@ -6717,12 +7053,40 @@ def orphaned_queue_event_skip_message(
 
 def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> str | None:
     reason = str(event.get("reason") or "")
+    task_id = str(event.get("task_id") or "").strip()
+    live_task = task_map.get(task_id) if task_id else None
+    metadata = event.get("metadata")
+    queued = metadata.get("task") if isinstance(metadata, dict) else None
+    if queued is None:
+        queued = event.get("task")
+    if live_task is not None and str(live_task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES:
+        return f"Skipped stale queued wake event for {task_id}: task is closed ({live_task.get('status')})."
     if reason not in TASK_DISPATCH_REASONS:
-        task = task_map.get(event.get("task_id")) or {}
         if _legacy_task_wakeup(reason):
-            queued = (event.get("metadata") or {}).get("task") or event.get("task")
-            if _legacy_wakeup_held(task, queued):
+            if live_task is None and task_map:
+                return f"Skipped stale queued wake event for {task_id}: task no longer exists on board."
+            if live_task is not None and _legacy_wakeup_held(live_task, queued):
                 return "A blocked task or evidence review cannot dispatch via a watcher event."
+            if live_task is not None and not isinstance(queued, Mapping):
+                return f"Skipped stale queued wake event for {task_id}: missing or unrecognized task snapshot."
+        if live_task is not None and _write_scope_drifted(queued, live_task):
+            return f"Skipped stale queued wake event for {task_id}: write_scopes changed after the wake-up was queued."
+        if task_id and live_task is not None:
+            is_ro = (
+                (isinstance(metadata, Mapping) and (
+                    metadata.get("control_role") == "chair"
+                    or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+                    or str(metadata.get("dispatch_role") or "").strip().lower() == "reviewer"
+                    or metadata.get("dispatch_access") == "evidence_only"
+                ))
+                or live_task.get("mutates_canonical") is False
+            )
+            if not is_ro and isinstance(live_task.get("write_scopes"), list) and live_task["write_scopes"]:
+                try:
+                    if find_write_scope_conflicts({"tasks": list(task_map.values())}, task_id, live_task["write_scopes"]):
+                        return f"Skipped stale queued wake event for {task_id}: write_scopes conflict with another open task."
+                except SystemExit:
+                    return f"Skipped stale queued wake event for {task_id}: invalid write_scopes."
         return orphaned_queue_event_skip_message(event, task_map)
 
     expected_key = current_dispatch_event_key(config, event, task_map)
@@ -8404,7 +8768,7 @@ def create_chair_unblock_task(
             if lane_load < lane_capacity and not is_agent_dispatch_paused(config, state, target_agent, provider_report=provider_report):
                 _pending_agents, _pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
                 event = build_dispatch_event(unblock_task, target_agent, dispatch_reason, task_map)
-                if event["key"] not in pending_event_keys and queue_delivery_event(config, event):
+                if _enqueue_verified_dispatch_event(config, event, pending_event_keys=pending_event_keys):
                     state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
 
     write_activity_log(
@@ -8865,9 +9229,7 @@ def apply_chair_task_action(
         return False
 
     event = build_dispatch_event(task, target_agent, dispatch_reason, task_map)
-    if event["key"] in pending_event_keys:
-        return False
-    if not queue_delivery_event(config, event):
+    if not _enqueue_verified_dispatch_event(config, event, pending_event_keys=pending_event_keys):
         return False
 
     state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
@@ -9434,8 +9796,28 @@ def dispatch_ready_tasks(
                             to_agent=helper_claim_plan["handoff_to"],
                         )
                         claim_reason = helper_claim_plan["reason"]
+                        if (config.get("paths") or {}).get("status_file"):
+                            _status_path = config_path(config, "status_file")
+                            if _status_path.exists():
+                                _live_after = task_index_from_status(config, load_status(config)).get(task_id)
+                                if (
+                                    _live_after is not None
+                                    and _live_after.get(owner_field) == helper_claim_plan["new_owner"]
+                                    and _live_after.get(reviewer_field) == helper_claim_plan["new_reviewer"]
+                                    and _live_after.get("last_update")
+                                ):
+                                    task["last_update"] = _live_after["last_update"]
                         event = build_dispatch_event(task, target_agent, claim_reason, task_map)
-                        if event["key"] not in pending_event_keys and queue_delivery_event(config, event):
+                        if _enqueue_verified_dispatch_event(
+                            config,
+                            event,
+                            pending_event_keys=pending_event_keys,
+                            reassigned_fields={
+                                owner_field: task[owner_field],
+                                reviewer_field: task[reviewer_field],
+                                "last_update": task["last_update"],
+                            },
+                        ):
                             record_pending_dispatch(agent_id, target_agent, task_id, claim_reason, event["key"])
                             changed = True
                             round_progress = True
@@ -9480,7 +9862,7 @@ def dispatch_ready_tasks(
             _priority, _card_priority, _index, task, reason = candidates[0]
             task_id = str(task.get(task_id_field) or "")
             event = build_dispatch_event(task, target_agent, reason, task_map)
-            if queue_delivery_event(config, event):
+            if _enqueue_verified_dispatch_event(config, event, pending_event_keys=pending_event_keys):
                 record_pending_dispatch(agent_id, target_agent, task_id, reason, event["key"])
                 changed = True
                 round_progress = True
