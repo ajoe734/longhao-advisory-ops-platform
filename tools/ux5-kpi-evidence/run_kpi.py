@@ -494,8 +494,12 @@ def main():
     if mode == "--verify":
         _, complete = verify(root, binding(*args[:3]), args[3])
         rows = read(root / "receipt.json")["rows"]
-        print(record_line(dict(binding(*args[:3]), receipt=args[3],
-                               rows=[[r["id"], r["result"]] for r in rows])), flush=True)
+        line = record_line(dict(binding(*args[:3]), receipt=args[3],
+                                rows=[[r["id"], r["result"]] for r in rows]))
+        print(line, flush=True)
+        # Surface the same synthetic verdict in the PR checks UI. README-only
+        # followups still verify the original unannotated log line.
+        print("::notice::" + line, flush=True)
         return require(complete, "incomplete UC-21-H")
     if mode == "--pair":
         run, tool, chrome, first, edge, second = args
