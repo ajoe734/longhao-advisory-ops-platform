@@ -1,6 +1,6 @@
 import { useLayoutEffect } from "react";
 import { StatePanel } from "../../shell/states";
-import { useClarification, type CaseState, type Clarification } from "./ClarificationCase";
+import { sameEvaluation, useClarification, type CaseState, type Clarification } from "./ClarificationCase";
 import { timestamp } from "./ClarificationDrawer";
 import type { MatchingView } from "./MatchingScreen";
 
@@ -58,8 +58,7 @@ export function EvaluationFacts({ view, subject, historical, fetcher, endpoint, 
 }) {
   const state = useClarification({ open: true, fetcher, endpoint, subject, onDenied,
     run: historical ? view.evaluation_version : null });
-  const changed = state.kind === "ready" && (state.data.evaluation_version !== view.evaluation_version
-    || (!historical && (state.data.version !== view.version || state.data.stale !== view.stale)));
+  const changed = state.kind === "ready" && !sameEvaluation(state.data, view, historical);
   useLayoutEffect(() => {
     onVerified?.(state.kind === "ready" && !changed ? view : null);
   }, [onVerified, state, changed, view]);

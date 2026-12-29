@@ -198,13 +198,13 @@ test("重評沿用匹配版本，輸入清空期間禁止重評，評次更新�
 test("S03.2 未知結果不跨客戶或同客戶的另一評估，恢復前再次核對引用及原鍵", async t => {
   let current = original;
   let fail = true;
-  const next = { ...second, customer_id: customer };
+  const next = { ...original, id: original.id.slice(0, -1) + "c", version: 3 };
   const ui = start(t, route(original), ({ url, method }) => {
     if (method === "POST") {
       if (fail) throw new TypeError("response lost");
       return receipt({ ...record, version: 12 }, "true");
     }
-    if (url === detail(second)) return assessment(current);
+    if (url === detail(next)) return assessment(next);
     if (url === path(customer)) return Response.json({ ...noMatch, assessment_ref: current.id });
   });
   await ui.ready();
@@ -212,6 +212,7 @@ test("S03.2 未知結果不跨客戶或同客戶的另一評估，恢復前再�
   await until(() => ui.find("查詢原筆"));
   const [first] = ui.posts();
   const key = first.headers.get("Idempotency-Key");
+  assert.match(key, /^portfolio-matching:[a-f0-9-]{36}$/);
   for (const row of [second, next]) {
     current = row;
     ui.window.location.hash = route(row);
@@ -244,4 +245,44 @@ test("S03.2 未知結果不跨客戶或同客戶的另一評估，恢復前再�
     assert.equal(post.body, first.body);
   }
   assert.equal(ui.window.sessionStorage.length, 0);
+});
+
+test("S03.2 重讀中及回覆不同評次時，抽屜不可提交判斷或請求釐清", async t => {
+  let reads = 0;
+  const pending = Promise.withResolvers();
+  const ui = start(t, route(original), ({ url }) => {
+    if (url.endsWith("/clarification") && ++reads > 1) return pending.promise;
+  });
+  await ui.ready();
+  ui.find("檢視評估依據").click();
+  await until(() => reads === 2);
+  assert.ok(!button(ui.dialog(), "請求釐清") || button(ui.dialog(), "請求釐清").disabled);
+  pending.resolve(Response.json({ ...record, evaluation_version: 5 }));
+  await until(() => ui.dialog()?.textContent.includes("匹配資料已更新"));
+  assert.equal(ui.dialog().querySelector("form"), null);
+  assert.ok(!button(ui.dialog(), "請求釐清") || button(ui.dialog(), "請求釐清").disabled);
+  assert.equal(ui.posts().length, 0);
+});
+
+test("舊版未決命令從歷史評次核對來源，原案一致才能原鍵重播", async t => {
+  const old = { ...noMatch, evaluation_version: 3, version: 10 };
+  const key = "portfolio-matching:00000000-0000-0000-0000-0000000000dd";
+  const scope = JSON.stringify(["portfolio-matching:v1", "reviewer", path(customer)]);
+  const history = path(customer) + "?evaluation_version=3";
+  let source = second.id;
+  const ui = start(t, route(original), ({ url, method }) => {
+    if (url === history) return Response.json({ ...old, assessment_ref: source });
+    if (method === "POST") return receipt({ ...old, version: 11, clarification_requested: true }, "true");
+  });
+  ui.window.sessionStorage.setItem(scope, JSON.stringify({ scope, key, kind: "unknown", action: "request_clarification",
+    sent: old.evaluated_at, evaluation: old.evaluation_version, version: old.version }));
+  await until(() => ui.panel()?.querySelector('[data-state="failed"]'));
+  assert.ok(!ui.panel().textContent.includes(key) && !ui.find("以原鍵重播"));
+  source = original.id;
+  ui.find("重新載入").click();
+  await until(() => ui.find("以原鍵重播") && !ui.find("以原鍵重播").disabled);
+  ui.find("以原鍵重播").click();
+  await until(() => ui.posts().length && ui.window.sessionStorage.length === 0);
+  assert.deepEqual(ui.posts().map(r => [r.url, r.headers.get("Idempotency-Key"), r.headers.get("If-Match")]),
+    [[path(customer) + "/evaluations", key, '"10"']]);
 });

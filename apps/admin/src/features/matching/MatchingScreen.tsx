@@ -164,7 +164,9 @@ function readAttempt(scope: string): Attempt | undefined {
 // The authorization check is per reviewer and customer. The pending request is
 // narrower: a later assessment for that customer must not inherit a judgement.
 function attemptScope(scope: string, view: MatchingView) {
-  return JSON.stringify([scope, view.assessment_ref]);
+  // A first evaluation has no original assessment yet. Keep its customer key
+  // through the first successful read, when the response can acquire a reference.
+  return view.assessment_ref === null ? scope : JSON.stringify([scope, view.assessment_ref]);
 }
 
 function replaceAttempt(scope: string, before?: Attempt, after?: Attempt) {
@@ -384,8 +386,7 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
           // Before case binding, attempts were stored per actor/customer only.
           // Prove their original assessment from the immutable run before recovery.
           const legacy = readAttempt(scope);
-          if (legacy && legacy.evaluation !== data.evaluation_version) {
-            if (legacy.evaluation === null) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+          if (legacy && legacy.evaluation !== null && legacy.evaluation !== data.evaluation_version) {
             const prior = await fetcher(endpoint + `?evaluation_version=${legacy.evaluation}`, { signal, cache: "no-store" });
             if (signal.aborted) return;
             if (denied(prior)) {
@@ -447,7 +448,10 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
           setPage({ ...target, kind: "mismatch" });
           return;
         }
-        if (latest.version < minimumVersion(replay) || (latest.version === replay.version && latest.evaluation_version !== replay.evaluation)) throw new Error("MATCHING_STALE");
+        if (latest.version < minimumVersion(replay)
+          || (latest.version === replay.version && latest.evaluation_version !== replay.evaluation)) {
+          throw new Error("MATCHING_STALE");
+        }
         request = { ...replay, minimumVersion: latest.version };
       }
       const verified = await requestScope(identity, endpoint, signal);
