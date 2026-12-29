@@ -5142,4 +5142,5 @@ class ModuleFacts:
             frozenset(complete),
             close_state,
             blocked_ledger_chains=frozenset(blocked_chains),
+            statement_version=statement.version if statement else None,
         )

@@ -173,3 +173,18 @@ def test_synthetic_assignee_denied(connected):
     response = client.post(SUBMIT, json={**payload, "owner_id": str(uuid4())}, headers=AUTH)
     assert_problem(response, 403, "TARGET_DENIED")
     assert [action for action, *_ in target.calls] == ["lookup"]
+
+
+def test_lookup_only_never_creates_on_absence_or_replays_side_effects(connected):
+    client, payload, facts, target = connected
+    headers = {**AUTH, "Analytics-Lookup-Only": "true"}
+    assert client.post(SUBMIT, json=payload, headers=headers).json()["state"] == "unknown"
+    assert not target.writes
+    assert client.post(SUBMIT, json=payload, headers={**AUTH, "Analytics-Lookup-Only": "false"}).status_code == 422
+    target.timeout = True
+    assert client.post(SUBMIT, json=payload, headers=AUTH).json()["state"] == "unknown"
+    facts.dataset = replace(facts.dataset, version="changed")
+    for _ in range(2):
+        assert client.post(SUBMIT, json=payload, headers=headers).json() == {"state": "confirmed", "work_id": "work-1"}
+    assert [action for action, *_ in target.calls] == ["lookup", "lookup", "execute", "lookup", "lookup"]
+    assert len(target.writes) == 1

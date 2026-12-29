@@ -410,6 +410,7 @@ class EconomyInput:
     customer_results: CustomerResultSnapshot | None = None
     forecast: ForecastSnapshot | None = None
     blocked_ledger_chains: frozenset[tuple[str, str | None]] = frozenset()
+    statement_version: str | None = None
 
 
 class Facts(Protocol):

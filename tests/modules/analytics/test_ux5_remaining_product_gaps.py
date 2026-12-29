@@ -445,7 +445,8 @@ def test_g4_data_gap_dispatch_idempotent_unknown_recovery_and_guards(monkeypatch
     try:
         first = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers=auth("finance-operator"))
         assert first.status_code == 200 and first.json() == {"state": "unknown", "work_id": None}
-        recovered = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers=auth("finance-operator"))
+        recovered = client.post(f"{PATH}/data-gaps/dispatch", json=payload,
+                                headers={**auth("finance-operator"), "Analytics-Lookup-Only": "true"})
         assert recovered.status_code == 200 and recovered.json() == {"state": "confirmed", "work_id": "gap-work-1"}
         assert port.calls == ["lookup", "execute", "lookup"]
         assert len(port.writes) == 1
@@ -1184,6 +1185,7 @@ def test_g13a_complaint_rate_direction_tamper_guards_and_policy_version():
     assert mv != "ux4-kpi-v2"
     sel = Selection(metric="complaint_rate", group=None, start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="c-1-0")
     work = ImprovementWorkRecord(
+        population_digest=ImprovementHandoff(svc).preview(sup, sel.model_dump()).population_digest,
         work_id="w-comp", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel,
         baseline_value="0.2", baseline_numerator="1", baseline_denominator="5", unit="ratio",
         metric_version=mv, source_version="m13-service-cases-v1", rule_versions=(mv,),
@@ -1192,6 +1194,7 @@ def test_g13a_complaint_rate_direction_tamper_guards_and_policy_version():
 
     # Worse complaint_rate (0.2 -> 0.8 vs target 0.1) MUST report target_met=False!
     worse = ImprovementHandoff(svc, work_port=_FakeWorkPort(work)).compare(sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"})
+    assert worse.baseline.quality[0].value == "0.2" and worse.followup.quality[0].value == "0.8"
     assert worse.comparable is True and worse.delta == "0.6" and worse.target_met is False
 
     # Improved complaint_rate (0.2 -> 0 vs target 0.1) MUST report target_met=True!
@@ -1262,18 +1265,44 @@ def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
             raise NotImplementedError
 
     mv = UX5_EXTENDED_POLICY.metric_version()
+    ok_svc = AnalyticsService(_M10Facts(False), _M10Facts(False), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
     sel = Selection(metric="rule_conversion_rate", group=nov_key, start="2026-11-01", end="2026-12-01", as_of="2026-12-01T00:00:00Z", record_id="n1")
     work = ImprovementWorkRecord(
+        population_digest=ImprovementHandoff(ok_svc).preview(sales, sel.model_dump()).population_digest,
         work_id="w-m10", tenant_id=str(tid), module="M10", owner_id=str(aid), selection=sel,
         baseline_value="0.5", baseline_numerator="1", baseline_denominator="2", unit="ratio",
         metric_version=mv, source_version="m10-source-generation-v1", rule_versions=("S01@1.1",),
         target="0.8", observe_from="2027-01-01", observe_until="2027-02-01",
     )
-    ok_svc = AnalyticsService(_M10Facts(False), _M10Facts(False), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
     ok = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-02-01T00:00:00Z"})
     assert ok.state == "comparable" and ok.comparable is True and ok.delta == "0.5" and ok.target_met is True
     assert ok.model_dump()["baseline"]["record_ids"] == ("n1", "n2")
     assert ok.followup.record_ids == ("d1", "d2")
+    assert ok.baseline.accounting is None and ok.contribution_delta is None
+    assert ok.baseline.population_digest == work.population_digest != ok.followup.population_digest
+    for digest in (None, ok.followup.population_digest):
+        wrong = work.model_copy(update={"population_digest": digest})
+        blocked = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(wrong)).compare(sales, {"work_id": "w-m10"})
+        assert not blocked.comparable and blocked.target_met is None and blocked.baseline is None
+
+    class Drift(_M10Facts):
+        def metric(self, tenant, mid, period, principal):
+            data = super().metric(tenant, mid, period, principal)
+            if not data.samples:
+                return data
+            first, second = data.samples
+            if drift == "swap" and period.start.month == 11:
+                second = replace(second, id="other")
+            if drift == "overlap" and period.start.month == 1:
+                second = replace(second, id="n2")
+            if drift == "version" and period.start.month == 1:
+                return replace(data, version="other")
+            return replace(data, samples=(first, second))
+
+    for drift in ("swap", "overlap", "version"):
+        changed = AnalyticsService(Drift(), None, clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+        blocked = ImprovementHandoff(changed, work_port=_FakeWorkPort(work)).compare(sales, {"work_id": "w-m10"})
+        assert not blocked.comparable and blocked.target_met is None, drift
     assert ok.followup.rule_versions == work.rule_versions and ok.selection == sel
 
     # Same Taipei day between snapshot as_of (2026-12-01) and observe_from (2026-12-01) MUST be not_comparable!
@@ -1921,7 +1950,7 @@ def test_g10_g13a_submit_observe_window_366_limit_and_recovery():
         if policy is UX5_EXTENDED_POLICY:
             facts.ver = f"{ver}-mutated"
         calls.clear()
-        recovered = handoff.submit(actor, legacy_payload)
+        recovered = handoff.submit(actor, legacy_payload, lookup_only=True)
         assert recovered.state == "confirmed" and recovered.work_id == "legacy-w1"
         assert calls == ["lookup"]
 
@@ -2284,6 +2313,7 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
         start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="c-1-0",
     )
     work_comp = ImprovementWorkRecord(
+        population_digest=ImprovementHandoff(svc_bad).preview(sup, sel_comp.model_dump()).population_digest,
         work_id="w-comp", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel_comp,
         baseline_value="0.2", baseline_numerator="1", baseline_denominator="5", unit="ratio",
         metric_version=mv, source_version="m13-service-cases-v1", rule_versions=(mv,),
@@ -2318,6 +2348,7 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
         start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="m1",
     )
     work_m10 = ImprovementWorkRecord(
+        population_digest=ImprovementHandoff(svc_bad).preview(sales, sel_m10.model_dump()).population_digest,
         work_id="w-m10", tenant_id=str(tid), module="M10", owner_id=str(aid), selection=sel_m10,
         baseline_value="0.5", baseline_numerator="1", baseline_denominator="2", unit="ratio",
         metric_version=mv, source_version="m10-source-generation-v1", rule_versions=("S01@1.1",),
@@ -2339,6 +2370,7 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
         start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="standard_advisory",
     )
     work_cost = ImprovementWorkRecord(
+        population_digest=ImprovementHandoff(svc_bad).preview(fin, sel_cost.model_dump()).population_digest,
         work_id="w-cost", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel_cost,
         baseline_value="1000", baseline_numerator="1000", baseline_denominator="1", unit="TWD",
         metric_version=mv, source_version="cost-v1", rule_versions=(mv,),
@@ -2347,6 +2379,9 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
     ok_cost = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(work_cost)).compare(
         fin, {"work_id": "w-cost", "as_of": "2026-05-01T00:00:00Z"},
     )
+    assert ok_cost.baseline.accounting.recognized == "6000"
+    assert ok_cost.baseline.accounting.evidence_digest != ok_cost.followup.accounting.evidence_digest
+    assert ok_cost.contribution_delta is None and ok_cost.followup.accounting.refunded is None
     assert ok_cost.state == "comparable" and ok_cost.comparable is True and ok_cost.target_met is True
     for bad_cost_target in ("-10", "800.1234567", "8e2"):
         wc = ImprovementWorkRecord.model_validate({**work_cost.model_dump(), "target": bad_cost_target})
@@ -3163,19 +3198,6 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
         assert cross_err.value.status == 404 and cross_err.value.code == "IMPROVEMENT_WORK_NOT_FOUND"
 
     # 2. Authorized finance unknown recovery, source change rejection, and cross-tenant rejection
-    #    covering UX5_EXTENDED_POLICY (lookup only) and lookup_receipt under DEFAULT & UX5_EXTENDED policies
-    class _LookupReceiptTarget(SyntheticTarget):
-        def lookup_receipt(self, principal, request, digest):
-            self.calls.append(("lookup_receipt", principal, request))
-            if principal != self.actor or request.owner_id != self.owner:
-                raise PlatformError(403, "TARGET_DENIED")
-            if self.uncertain:
-                raise TimeoutError
-            receipt = self.writes.get(request.idempotency_key)
-            if receipt and receipt.digest != digest:
-                raise PlatformError(409, "KEY_REUSED")
-            return receipt
-
     class _TenantScopedReceiptPort:
         def __init__(self, actor, owner):
             self.actor = actor
@@ -3183,13 +3205,6 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
             self.calls = []
             self.writes = {}
             self.timeout = False
-
-        def lookup_receipt(self, principal, request, digest):
-            self.calls.append(("lookup_receipt", principal, request))
-            receipt = self.writes.get((str(principal.tenant_id), request.idempotency_key))
-            if receipt and receipt.digest != digest:
-                raise PlatformError(409, "KEY_REUSED")
-            return receipt
 
         def lookup(self, principal, command):
             self.calls.append(("lookup", principal, command))
@@ -3207,7 +3222,7 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
                 raise TimeoutError
             return self.writes[(str(principal.tenant_id), command.request.idempotency_key)]
 
-    for policy, use_lookup_receipt in (
+    for policy, lookup_only in (
         (UX5_EXTENDED_POLICY, False),
         (DEFAULT_POLICY, True),
         (UX5_EXTENDED_POLICY, True),
@@ -3215,8 +3230,8 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
         f_case = _cost_facts()
         svc_case = AnalyticsService(f_case, None, clock=lambda: NOW, policy=policy)
         snap = ImprovementHandoff(svc_case).preview(finance, selection)
-        p_case = {**payload, "fingerprint": snap.fingerprint, "idempotency_key": f"r7-rec-{policy.contract_profile}-{int(use_lookup_receipt)}"}
-        port = _LookupReceiptTarget(finance, owner_id) if use_lookup_receipt else SyntheticTarget(finance, owner_id)
+        p_case = {**payload, "fingerprint": snap.fingerprint, "idempotency_key": f"r7-rec-{policy.contract_profile}-{int(lookup_only)}"}
+        port = SyntheticTarget(finance, owner_id)
         port.timeout = True
         h_case = ImprovementHandoff(svc_case, {"M13": port})
 
@@ -3228,7 +3243,7 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
         # Step 2: source changes after initial accepted write
         f_case.dataset = replace(f_case.dataset, version="statement-v2")
 
-        # Step 3: revoked service_supervisor cannot lookup or lookup_receipt
+        # Step 3: revoked service_supervisor cannot lookup
         port.actor = revoked
         with pytest.raises(PlatformError) as rev_err:
             h_case.submit(revoked, p_case)
@@ -3237,7 +3252,7 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
 
         # Step 4: authorized finance recovers confirmed receipt with only 1 execute total
         port.actor = finance
-        res2 = h_case.submit(finance, p_case)
+        res2 = h_case.submit(finance, p_case, lookup_only=lookup_only)
         assert res2.state == "confirmed" and res2.work_id == "work-1"
         assert [c[0] for c in port.calls].count("execute") == 1
 
@@ -3249,7 +3264,7 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
 
         # Step 6a: cross-tenant finance rejected by target -> 403 TARGET_DENIED, no second write
         with pytest.raises(PlatformError) as xt_err:
-            h_case.submit(other_fin, p_case)
+            h_case.submit(other_fin, p_case, lookup_only=lookup_only)
         assert xt_err.value.status == 403 and xt_err.value.code == "TARGET_DENIED"
         assert len(port.writes) == 1
 
@@ -3259,7 +3274,7 @@ def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
         f_t = _cost_facts()
         svc_t = AnalyticsService(f_t, None, clock=lambda: NOW, policy=policy)
         snap_t = ImprovementHandoff(svc_t).preview(finance, selection)
-        p_t = {**payload, "fingerprint": snap_t.fingerprint, "idempotency_key": f"r7-ten-{policy.contract_profile}-{int(use_lookup_receipt)}"}
+        p_t = {**payload, "fingerprint": snap_t.fingerprint, "idempotency_key": f"r7-ten-{policy.contract_profile}-{int(lookup_only)}"}
         h_t = ImprovementHandoff(svc_t, {"M13": tport})
         assert h_t.submit(finance, p_t).state == "unknown"
         exec_count = [c[0] for c in tport.calls].count("execute")
@@ -3306,6 +3321,7 @@ def test_g13a_compare_rejects_inverted_baseline_as_of_and_taipei_boundaries():
         as_of="2026-02-01T00:00:00Z", record_id="c-1-0",
     )
     work = ImprovementWorkRecord(
+        population_digest=ImprovementHandoff(svc_good).preview(sup, sel.model_dump()).population_digest,
         work_id="w-comp", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel,
         baseline_value="0.2", baseline_numerator="1", baseline_denominator="5", unit="ratio",
         metric_version=mv, source_version="m13-service-cases-v1", rule_versions=(mv,),
@@ -3314,6 +3330,9 @@ def test_g13a_compare_rejects_inverted_baseline_as_of_and_taipei_boundaries():
 
     def _cmp(baseline_as_of: str, compare_as_of: str):
         w = work.model_copy(update={"selection": sel.model_copy(update={"as_of": baseline_as_of})})
+        if baseline_as_of in ("2026-02-28T23:59:59+08:00", "2026-02-28T15:59:59Z"):
+            original = ImprovementHandoff(svc_good).preview(sup, {**sel.model_dump(), "as_of": "2026-02-28T15:59:59Z"})
+            w = w.model_copy(update={"population_digest": original.population_digest})
         return ImprovementHandoff(svc_good, work_port=_FakeWorkPort(w)).compare(
             sup, {"work_id": "w-comp", "as_of": compare_as_of},
         )
