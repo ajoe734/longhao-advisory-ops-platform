@@ -288,7 +288,7 @@ class ResearchWorkbench:
                     or any(self.world.assets[key].customer_id for key in ids + [v.report_asset_id for v in versions]
                            if key in self.world.assets)):
                 raise self._not_found()
-            self._gate(operation, case, versions, request)
+            self._gate(operation, case, versions, request, context, candidate, report)
             return
 
         # A callback retains its authenticated service identity. Only the stored
@@ -311,7 +311,7 @@ class ResearchWorkbench:
         current, history, _ = self._report(scope)
         if report and (not current or current.id != report.id or {v.id for v in versions} != {v.id for v in history}):
             raise self._not_found()
-        if operation in {"create_report", "create_report_version", "record_report_review"}:
+        if operation in {"create_report", "create_report_version", "record_report_review", "replay_report_review"}:
             # Only workbench writes can pin provenance and write an owned manifest.
             if not isinstance(store, MemberAssets) or store.customer_id != scope.customer_id:
                 raise self._not_found()
@@ -330,9 +330,9 @@ class ResearchWorkbench:
         owned = MemberAssets(self.world, scope.customer_id, self._binding("M07").services["service"].assets)
         if any(not owned.exists(tenant, key) for key in ids):
             raise self._not_found()
-        self._gate(operation, scope.case, versions, request)
+        self._gate(operation, scope.case, versions, request, context, scope.candidate, report)
 
-    def _gate(self, operation: str, case, versions, request: dict) -> None:
+    def _gate(self, operation: str, case, versions, request: dict, context, candidate, report) -> None:
         """The same stops for every M07 entry, not only for the buttons on the research page."""
         if operation not in GATED or request.get("research_intake_only"):
             return
@@ -340,6 +340,11 @@ class ResearchWorkbench:
             raise ConflictError("本研究已不採用，不能再覆核、凍結或簽署。", code="research_not_adopted")
         target = next((row for row in versions if row.id == request.get("report_version_id", request.get("supersedes_version_id"))), None)
         if operation == "record_report_review":
+            if (case.stale or case.status == "closed" or candidate.status != "ready"
+                    or candidate.superseded_by_candidate_id):
+                raise ConflictError("研究來源已失效，請重新檢視。", code="source_candidate_superseded")
+            if not self._reviewer_allowed(case, context.actor_id, request["review_type"], report):
+                raise ConflictError("覆核人資格、指派或利益衝突未符合要求。", code="research_reviewer_unavailable")
             if target and self._rejected(target):
                 raise ConflictError("此版已不予確認，請由分析師建立新版或不採用。", code="research_version_rejected")
             # Intake drafts have no publication scope yet. Their provenance
@@ -351,6 +356,9 @@ class ResearchWorkbench:
             return
         if target and target.research_intake_only and operation == "freeze_report_version":
             return  # M07 refuses an unscoped draft itself.
+        if operation == "freeze_report_version" and target:
+            if self._invalid_approvals(case, target, request["required_review_ids"]):
+                raise ConflictError("覆核人已不適任，請重新覆核。", code="research_reviewer_unavailable")
         stop = self.signing_stop(case, target, signing=operation in {"request_analyst_signature", "verify_analyst_signature"})
         if stop:
             raise ConflictError(stop[1], code=stop[0])
@@ -378,6 +386,8 @@ class ResearchWorkbench:
             return "research_issues_open", f"仍有 {len(open_issues)} 項退修問題未解決，請回研究頁處理。"
         if version and not version.research_intake_only and not self._linked_recommendations(version):
             return "research_recommendation_missing", "建議版本或報告連結不完整，請回研究頁核對發布範圍。"
+        if signing and version and self._invalid_approvals(case, version, version.required_review_ids):
+            return "research_reviewer_unavailable", "覆核人已不適任，請重新覆核。"
         if version is None or case.assignee_id is None:
             return None
         if self._takeover(case, version)["required"]:
@@ -581,15 +591,26 @@ class ResearchWorkbench:
             "confirmed_at": confirmed["confirmed_at"] if confirmed else None,
         }
 
+    def _reviewer_allowed(self, case, actor, kind, report=None) -> bool:
+        if kind == "professional" and case.professional_reviewer_id not in (None, actor):
+            return False
+        return not self.eligibility.denial(case.tenant_id, actor, self._instruments(case, report), utc_now(),
+                                           writer=False, required_role=REVIEW_ROLES[kind])
+
+    def _invalid_approvals(self, case, version, ids) -> bool:
+        approvals = self._binding("M07").repository.read(lambda state: [
+            row for key in ids if (row := state.reviews.get((case.tenant_id, key)))
+            and row.report_version_id == version.id and row.decision == "approve"])
+        return any(not self._reviewer_allowed(case, row.reviewer_id, row.review_type) for row in approvals)
+
     def _review_types(self, principal: Principal, scope: Scope, version, reviews) -> list[str]:
         actor = str(principal.actor_id)
         if (not self._editable(scope) or version.created_by == actor or version.status not in REVIEWABLE
                 or self._source_changes(scope, version)
-                or any(row.decision == "reject" for row in reviews)
-                or self._denial(scope.case, actor, self._instruments(scope.case), writer=False)):
+                or any(row.decision == "reject" for row in reviews)):
             return []
         return [kind for kind, role in REVIEW_ROLES.items() if role in principal.roles
-                and (kind != "professional" or scope.case.professional_reviewer_id in (None, actor))]
+                and self._reviewer_allowed(scope.case, actor, kind)]
 
     @staticmethod
     def _etag(scope: Scope, report) -> int:
@@ -761,7 +782,7 @@ class ResearchWorkbench:
             "continued_from": self._continued_from(scope.case),
             "takeover": takeover,
             "eligibility": self._eligibility(principal, scope),
-            "review_requirement": self._requirement(current, current_reviews),
+            "review_requirement": self._requirement(scope.case, current, current_reviews),
             "signing": self._signing(principal, scope, current, current_reviews) if selected is current else None,
             "closure": self._closure(scope),
         }
@@ -870,14 +891,15 @@ class ResearchWorkbench:
             "available_analysts": available if supervisor else [],
         }
 
-    @staticmethod
-    def _requirement(version, reviews: list) -> dict[str, Any] | None:
+    def _requirement(self, case, version, reviews: list) -> dict[str, Any] | None:
         if version is None:
             return None
         needed = ["professional", *(["compliance"] if version.requires_compliance_review else [])]
-        last = {row.review_type: row.decision for row in reviews}
+        last = {row.review_type: row for row in reviews}
+        missing = [kind for kind in needed if kind not in last or last[kind].decision != "approve"
+                   or not self._reviewer_allowed(case, last[kind].reviewer_id, kind)]
         return {
-            "types": needed, "missing": [kind for kind in needed if last.get(kind) != "approve"],
+            "types": needed, "missing": missing,
             "policy_version": version.review_policy_version,
             # BIZ-RES-01 is pending. Until it is decided every report needs both reviews.
             "policy_status": "pending_approval",
@@ -890,7 +912,7 @@ class ResearchWorkbench:
         if not stop and self._source_changes(scope, current):
             stop = ("decision_version_changed", "來源已更新，請比對新版後重新覆核。")
         ready = (current.status == "in_review" and self._editable(scope) and not stop
-                 and not self._requirement(current, reviews)["missing"])
+                 and not self._requirement(scope.case, current, reviews)["missing"])
         return {
             "report_version_id": current.id, "state": current.status,
             "blocker": {"code": stop[0], "detail": stop[1]} if stop else None,
@@ -1012,7 +1034,7 @@ class ResearchWorkbench:
                 and row.bundle_manifest_sha256 == version.bundle_manifest_sha256}
         return (
             self._may_write(principal, scope) and version.status == "in_review"
-            and not self._requirement(version, reviews)["missing"] and set(last.values()) == {"approve"}
+            and not self._requirement(scope.case, version, reviews)["missing"] and set(last.values()) == {"approve"}
             and self.signing_stop(scope.case, version, signing=False) is None
             # A replaced decision needs a version written for it.
             and self._source_changes(scope, version) is None

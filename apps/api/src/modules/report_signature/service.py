@@ -149,7 +149,8 @@ class ReportSignatureService:
         self.candidates = candidates
         self._clock = clock
 
-    def _check_access(self, state: StoreState, context: ActorContext, operation: str, request: dict) -> None:
+    def _check_access(self, state: StoreState, context: ActorContext, operation: str, request: dict,
+                      *, review_key: str | None = None) -> None:
         """Resolve the target from stored lineage, including the original callback signer."""
         tenant = context.tenant_id
         signer = None
@@ -184,20 +185,31 @@ class ReportSignatureService:
             raise NotFoundError("report was not found")
         case_id = report.review_case_id if report else request["review_case_id"]
         versions = [v for v in state.versions.values() if v.tenant_id == tenant and v.report_id == report_id]
+        if operation == "record_report_review" and (tenant, context.actor_id, operation, review_key) in state.idempotency:
+            # Reauthorize lineage and ownership, but a receipt cannot grant a new approval.
+            # The transaction checks the full fingerprint before returning it.
+            operation = "replay_report_review"
         if self.report_access is None:
             # Standalone M07 has only a shared directory and no member authority.
             if (not self.review_cases.exists(tenant, case_id)
                     or (request.get("decision_scope") or {}).get("portfolio_kind") == "member"
                     or any((v.decision_scope or {}).get("portfolio_kind") == "member" for v in versions)):
                 raise NotFoundError("report authority unavailable")
-            return
-        self.report_access(context, operation, case_id, report, versions, request, signer, self.assets)
+        else:
+            self.report_access(context, operation, case_id, report, versions, request, signer, self.assets)
+        if operation == "record_report_review":
+            if report.current_version_id != version.id:
+                raise StaleVersionError("report version is no longer current", current_version=report.version)
+            if (tenant, version.source_candidate_id) in state.superseded_candidates:
+                raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
 
-    def _preflight(self, context: ActorContext, operation: str, request: dict, correlation_id: str | None) -> None:
+    def _preflight(self, context: ActorContext, operation: str, request: dict, correlation_id: str | None,
+                   *, review_key: str | None = None) -> None:
         """Check the target before object lookups or provider calls, then again at commit."""
         if self.report_access is not None:
             try:
-                self.with_recommendations(lambda: self.repository.read(lambda state: self._check_access(state, context, operation, request)))
+                self.with_recommendations(lambda: self.repository.read(lambda state: self._check_access(
+                    state, context, operation, request, review_key=review_key)))
             except DomainError as exc:
                 self._audit_failure(context, operation, correlation_id, exc.code)
                 raise
@@ -397,7 +409,8 @@ class ReportSignatureService:
             raise ValidationError("decision is not supported", field_name="decision")
         required_role = "analyst_reviewer" if body["review_type"] == "professional" else "compliance_reviewer"
         self._authorize_staff(context, {required_role})
-        self._preflight(context, "record_report_review", {"report_version_id": report_version_id}, correlation_id)
+        self._preflight(context, "record_report_review", {"report_version_id": report_version_id, **body},
+                        correlation_id, review_key=idempotency_key)
         report_content_sha256 = str(body["report_content_sha256"])
         bundle_manifest_sha256 = str(body["bundle_manifest_sha256"])
         if not _SHA_RE.fullmatch(report_content_sha256) or not _SHA_RE.fullmatch(bundle_manifest_sha256):
@@ -1278,7 +1291,7 @@ class ReportSignatureService:
         receipt_key = (context.tenant_id, context.actor_id, operation, key)
 
         def transaction(state: StoreState) -> tuple[_Outcome, bool]:
-            self._check_access(state, context, operation, request)
+            self._check_access(state, context, operation, request, review_key=key)
             receipt = state.idempotency.get(receipt_key)
             if receipt:
                 if receipt.request_sha256 != fingerprint:

@@ -21,14 +21,16 @@ class ResearchEligibility:
     def __init__(self, people: Any) -> None:
         self._people = people
 
-    def denial(self, tenant: str, actor: str, instruments: frozenset[str], now: datetime, *, writer: bool = True) -> str | None:
+    def denial(self, tenant: str, actor: str, instruments: frozenset[str], now: datetime, *, writer: bool = True,
+               required_role: str | None = None) -> str | None:
         if self._people is None:
             return None
         identity = self._people.identities.get((tenant, actor))
         if identity is None:
             return NOT_ACTIVE
         principal = self._people.access_principal(identity.principal)
-        if not principal.enabled or writer and "analyst" not in principal.roles:
+        role = "analyst" if writer else required_role
+        if not principal.enabled or (role and role not in principal.roles):
             return NOT_ACTIVE
         changes = [row for row in self._people.repository.read(tenant).changes.values()
                    if row.tenant == tenant and row.staff_id == actor]
