@@ -1177,3 +1177,42 @@ FAILED qa/test_ux_v5_research.py::test_retry_readability_rejects_changed_digest[
 6. _reading 遇 ConnectionError 回 500，已發布後未查撤回。保留證據並呈現目前阻塞。
 7. M06 改派再回原作者可跳過接手。_takeover 與 signing_stop 須核對本輪指派。
 8. M07 提交後丟回覆或讀取逾時，set_publication_scope 原鍵被 ETag 擋下。僅原人原命令得重取已提交結果。
+
+### 第七輪重現及修正證據
+
+範圍為本倉合成平台，TestClient 走正式命令、事件、工作與查詢。以合成來源、簽署、會員與通路代替外部系統。沿用第六輪差異表與本文 966 行的 `run_research_tests`（先 `export PYTHONPATH=.:apps/api/src`）。下表選例均用 `run_research_tests qa/test_ux_v5_research.py -k '選例'`。重現時僅將新增測試套到修正前的產品碼，無重設工作樹。相同測試分組重疊，不加總。
+
+| #681 退修 | 舊版重現（pytest exit 1） | 修改與正反例 |
+|---|---|---|
+| 1 UC-07-C | 68883a6b，`recovery_rejects_changed` 四案，修復後均 1/1/1 | 2d59b446，`research/service.py::matches_advice` 比對 M07 證據原件、理由的 M08 合成摘要、方向、起訖與版本。套用於 signing_stop、初登與補登 project_signed_report_to_m08、bundle_ready 及 ReplacedPackageGuard.verify。四案均 1/1/0、會員 403、零交付，含 uc07_c_e01、uc07_a 共 8 過。 |
+| 2 UC-07-C-E01 | 68883a6b，`dispatch_rechecks_basis` 的 prepare、send 舊訊號各送一次，dead 重送獲 202 | M09 plugin.py::_resolve 對主件及附屬件用同一份 M07 快照檢查簽章與 has_newer_version。建單、送前、原鍵重送皆用 guard_delivery。實質新版擋舊訊號，死信重送 409，舊發布仍有歷史。已送未知維持查原鍵。 |
+| 3 UC-07-C | 68883a6b，`dispatch_dependency_retry and (source or bundle or missing)` 八案，建單沒有 retry 或送前 cancelled | _DispatchBundles 僅包裝合成出單當次的 M08 服務副本，在 nullable 查詢內將暫時故障轉回 M09 不可用。M05 retryable 及主附屬摘要 None 同樣留待恢復。實際錯摘要、撤權、無許可仍擋。未改 M08 或正式供應商。 |
+| 4 UC-07-A/C | 68883a6b，`dispatch_rechecks_basis and future` 到期後零送出 | _signed_report 對尚未開始的出單回暫不可用。6e00f365 先耗盡 relay，生效前 403，推進合成平台及 M09 時鐘後重驗並送一次。 |
+| 5 S07.2 | 68883a6b，`receipts_during` 的 accepted 被改為 waiting_basis。2d59b446 的 Node `--test-name-pattern='while reading is blocked'` 三敗，誤示已解除限制 | SigningView._delivery 先列未知、失敗及回執，另判斷未送工作。SigningOutcome.tsx 依 reading.readable 呈現歷史。實際 accepted、sent、delivered 與死信分開驗，Node 核對三種結果、零 POST。 |
+| 6 S07.2 | 68883a6b，`repair_reading_outage` 的 ConnectionError 穿透 GET。來源撤回後仍可讀見 Codex 退修原例 | _reading 改接 OSError 並核 decision_stop，_outcome_blocker 分辨已發布。原件中斷、來源 withdrawn 時保留證據，後者會員 403、交付仍 delivered。首次探針誤取收件匣唯一一筆，改按報告綁定的 decision_case_id 查找，6e00f365 重新通過。 |
+| 7 UC-06-D | fb8439a6，`returning_author` 兩案 required=false | _assignment 用成功改派收據的版本及完成時間，_takeover 只豁免本輪撰稿人。回原作者後擋簽、回呼隔離，本輪確認後可簽。共用 signing_stop 仍含凍結、單筆、批次、回呼。 |
+| 8 UC-06 至 07 | fb8439a6，`scope_committed` 提交後失聯重試 412，讀取逾時 500 | set_publication_scope 先核案件、角色、指派與原命令指紋。未取回結果時以 M07 同租戶、操作者、命令的提交收據及 _committed_view 重建，原鍵 201 replay、異文 409、不同鍵過版 412，兩版一建議。7、8 加 retry_assignment、repair_scope_retry 在 68883a6b 共 11 過。 |
+
+第 3 項相鄰回歸另發現：6e00f365 的 M09 組 89 過 1 敗（exit 1），`test_link_breaking_after_acceptance_still_blocks_worker_send` 在供應商已拒絕五次、主管重送核准後連結消失時，收到 dead_letter 取代原有 suppressed。f8682336 在 process_job 依既有供應商拒絕代次與 report_digest_missing 保留原重送限制。未改 M09 測試，首次送出前暫缺的原鍵恢復另驗。
+
+### 第七輪可重跑檢查
+
+沿用 966 行函式。以下通過組退出碼 0，無略過。Python TestClient 有 Starlette 棄用警告，`-k` 未選取的案例不計入。舊版反例及已修正的測試設定錯誤另見上表。
+
+| 執行版 | 根目錄命令 | 實際結果 |
+|---|---|---|
+| 6e00f365 | `run_research_tests qa/test_ux_v5_research.py -k 'dispatch_definitive_denial or retry_readability or digest_mismatch or revision_reverify or uc07_c or retry_assignment or returning_author or scope_committed or repair_scope_retry or repair_reading_outage or receipts_during or recovery_rejects_changed or dispatch_rechecks_basis'` | 39 過，96 未選。含 UC-07-C 技術恢復、實質改版、已發布歷史、確定拒絕與改派回呼。 |
+| 3dad581b | `node --test --test-concurrency=2 tests/modules/{research,report_signature,decision,publication,legendflow_delivery}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs` | 453 過，取消及 TODO 各 0。後續未更動前端或 Node 測試。 |
+| 6e00f365 | `(cd apps/admin && ./node_modules/.bin/tsc -b) && python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py` | TypeScript、文件 14 模組、372 操作、723 schemas、82 事件、正例 676 反例 681，SQL 14 檔 2819 敘述。 |
+| f868233676869136b69ae18543f12c21f8e79361 | `run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py` | M07 73 過。 |
+| f8682336 | `run_research_tests tests/modules/agora_review/test_{contract_worker_http,round2_review_regressions,security_automation,uat,ui_contract}.py` | M06 53 過。 |
+| f8682336 | `run_research_tests tests/modules/research/test_ux5_dispatch_retry.py tests/modules/legendflow_delivery/test_ux5_{common_report_access,report_eligibility,redrive_preflight}.py` | 90 過，含送出前死信、主管重送、未知查原鍵、會員及共讀隔離。 |
+| f8682336 | `run_research_tests qa/test_ux_v5_research.py -k 'dispatch_rechecks_basis or (dispatch_dependency_retry and (source or missing or bundle)) or receipts_during or recovery_rejects_changed or returning_author or scope_committed or repair_reading_outage' -p tests.modules.research.lock_trace` | 八項原例與延伸共 22 過，113 未選，105 組取鎖順序零循環。 |
+| ede99ae4 | `run_research_tests tests/modules/research/test_ux5_dispatch_retry.py qa/test_ux_v5_research.py -k 'dispatch or receipts_during or revision_restore_reading' -p tests.modules.research.lock_trace` | 49 過，100 未選，105 組取鎖順序零循環。後續重送分支另以 f8682336 的 90 及 22 例覆驗。 |
+
+`git diff --check origin/dev HEAD` 過。相對 ea1cbc62 本輪無 API、事件、資料庫提案或正式 migration 變更。既有契約沿用，合成平台依賴 M07、M08 與工作頁的記憶體收據，未驗跨程序持久化。未實測正式 PG/RLS、外部供應商或公司核定的本人驗證方法。依 VM 限制未啟動預覽服務，四畫面 1440×900 繁中與完整端到端驗收待同 SHA hosted 執行。沿用本文逐步差異及畫面表，以下兩項保留未驗。
+
+| 驗收鍵 | 待辦 |
+|---|---|
+| operational_acceptance_sha | 待 Codex 獨立複核、完整 CI、合併及 merge SHA 營運驗收。 |
+| ux_v5_acceptance_report | 待同版 hosted 畫面原件與合併後流程結果，交由既有驗收流程登錄。 |
