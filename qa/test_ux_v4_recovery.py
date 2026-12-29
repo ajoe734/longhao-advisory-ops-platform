@@ -778,3 +778,71 @@ def test_recovery_rechecks_original_permission_after_transfer(platform, roles, r
     assert [row.outcome for row in store.audits(tenant) if row.resource_id == resource] == [
         "success", "denied", "denied", "denied",
     ]
+
+
+@pytest.mark.parametrize("later", ["failed", "cancelled", "rejected", "not_found"])
+def test_signature_recovery_conflict_never_authorizes_replay(platform, monkeypatch, later):
+    """Lookups must share M07 history, even across a new router and a reloaded repository."""
+    client, world = platform
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    uid = seed.callback[0]["signature_request_id"]
+    actor = "compliance-reviewer"
+    provider = world.service("M07", "signature_provider")
+    repo = world.modules["M07"].repository
+    original = get(client, "signature", uid, actor)
+    ref = original.json()["provider_ref"]
+    answers = ["verified", later]
+    calls = []
+
+    def observe(key):
+        calls.append(key)
+        return answers.pop(0)
+
+    monkeypatch.setattr(provider, "lookup", observe)
+    first = act(client, "signature", original, actor, key="first-lookup")
+    assert first.status_code == 200 and first.json()["last_lookup"]["state"] == "succeeded"
+    assert first.json()["domain_state"] == "pending"
+    repo.replace_for_test(repo.snapshot())
+    with TestClient(create_app(client.app.state.runtime)) as resumed:
+        current = get(resumed, "signature", uid, actor)
+        assert current.headers["etag"] == first.headers["etag"]
+        second = act(resumed, "signature", current, actor, key="conflicting-lookup")
+        assert second.status_code == 200
+        assert second.json()["last_lookup"]["state"] == "unknown"
+        assert second.json()["domain_state"] == "pending" and second.json()["resolution"]["plans"] == []
+        assert "propose_plan" not in second.json()["resolution"]["allowed_actions"]
+        replay = act(resumed, "signature", current, actor, key="conflicting-lookup")
+        assert replay.headers["idempotency-replayed"] == "true" and replay.json() == second.json()
+    state = repo.snapshot()
+    request = state.signature_requests[world.tenant_id, uid]
+    assert request.manual_review_flagged_at is not None
+    assert request.provider_transaction_id == ref and calls == [ref, ref]
+    assert len(provider._sessions) == 1 and not state.signatures
+    assert not world.modules["M08"].repository.snapshot().publications
+
+
+def test_signature_recovery_does_not_consult_a_different_provider(platform, monkeypatch):
+    client, world = platform
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    uid = seed.callback[0]["signature_request_id"]
+    original = get(client, "signature", uid, "analyst-signer")
+    adapter = world.service("M07", "signature_provider")
+    service = world.service("M07", "service")
+    calls = []
+
+    class OtherProvider:
+        is_fake = True
+
+        def lookup(self, key):
+            calls.append(key)
+            return "failed"
+
+    monkeypatch.setattr(adapter, "lookup", OtherProvider().lookup)
+    monkeypatch.setattr(service, "signature_provider", OtherProvider())
+    result = act(client, "signature", original, "analyst-signer")
+    assert result.status_code == 200 and not calls
+    assert result.json()["last_lookup"]["state"] == "unknown" and result.json()["last_lookup"]["unavailable"]
+    assert result.json()["resolution"]["plans"] == []
+    assert len(adapter._sessions) == 1 and not world.modules["M07"].repository.snapshot().signatures
