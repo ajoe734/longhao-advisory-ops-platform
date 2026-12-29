@@ -12,6 +12,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PRODUCT = "04403c090d633c0a865cdd1f23fa7d3928461351"
 EXTENDED = "ux5-analytics-policy-draft-v1+ux5-cost-classification-draft-v1:b889069d"
+PROFILES = {"v4_published": "ux4-kpi-v2", "ux5_extended": EXTENDED}
+DISABLED = "v4_published 擴充契約未啟用"
 CLOCKS = {"early": "2026-12-10T05:00:00Z", "mature": "2026-12-18T06:00:00Z",
           "after": "2026-12-28T06:00:00Z"}
 GROUP = "S01／online@offer-2026.11／1／2026-12／初次接觸／合成來源批次"
@@ -189,6 +191,8 @@ def sources(ctx, phase):
 
 
 def validate_sources(world):
+    profile = world["profile"]
+    require(profile in PROFILES, "unknown contract profile")
     outcomes = world["outcomes"]
     require(sorted(outcomes.values()) == sorted(["refunded", "declined", "unreachable", "application_failed",
                                                 "uncontacted", "contacted"]), "wrong assignments")
@@ -203,7 +207,12 @@ def validate_sources(world):
         for key in ("summary", "records", "economics"):
             body = data[key]
             require(body["period"] == dict(start=start, end=end, timezone="Asia/Taipei", as_of=clock)
-                    and body["metric_version"] == "ux4-kpi-v2" and body["mode"] == "module_data", key)
+                    and body["metric_version"] == PROFILES[profile] and body["mode"] == "module_data",
+                    f"{phase} {key} period/version/mode")
+        for field in ("customer_results", "forecast"):
+            money = data["economics"]
+            require(isinstance(money.get(field), dict) if profile == "ux5_extended" else field not in money,
+                    f"{phase} {profile} economics {field}")
         metric, = [m for m in data["summary"]["metrics"] if m["id"] == "rule_conversion_rate"]
         group, = metric["groups"]
         require(metric["unit"] == "ratio" and data["records"]["metric"] == METRIC, "metric")
@@ -319,6 +328,8 @@ def validate_row(root, row, trace, world):
     after = name in ("replenished", "N01-2", "N01-5")
     expected_phase = "after" if after else "early" if name == "E01" else "mature"
     require(trace["phase"] == expected_phase, "wrong step snapshot")
+    if name in ("replenished", "N01-2") and world["profile"] == "v4_published":
+        require(row["result"] == "failed" and row.get("reason") == DISABLED, name + " " + DISABLED)
     if row["result"] == "not_run":
         return
     images = {"png": name}
@@ -420,6 +431,15 @@ def validate_row(root, row, trace, world):
 
 
 def verify(root, expected, fingerprint):
+    try:
+        return verify_files(root, expected, fingerprint)
+    except KeyError as exc:
+        raise ValueError(f"missing evidence field {exc.args[0]}") from exc
+    except FileNotFoundError as exc:
+        raise ValueError(f"missing evidence file {exc.filename}") from exc
+
+
+def verify_files(root, expected, fingerprint):
     receipt = root / "receipt.json"
     require(digest(receipt) == fingerprint, "console digest")
     manifest = read(receipt)
@@ -433,7 +453,7 @@ def verify(root, expected, fingerprint):
         trace = read(root / (phase + ".json"))
         edge = expected["channel"] == "msedge"
         browser = trace["browser"]
-        require(trace["binding"] == expected and trace["clock"] == clock and trace["phase"] == phase
+        require(trace["profile"] == world["profile"] and trace["binding"] == expected and trace["clock"] == clock and trace["phase"] == phase
                 and trace["platform"] == ("win32" if edge else "linux") and trace["headed"] is edge
                 and browser["viewport"] == [1440, 900] and browser["locale"] == "zh-TW"
                 and browser["zone"] == "Asia/Taipei" and not trace["errors"]
@@ -451,6 +471,7 @@ def verify(root, expected, fingerprint):
 def pair(left, right):
     a, b = left["binding"], right["binding"]
     require(a["channel"] == "chrome" and b == dict(a, channel="msedge"), "cross-run pair")
+    require(left["profile"] == right["profile"], "different contract profiles")
     left_ids = set(left["outcomes"]).union(left["observation_ids"])
     right_ids = set(right["outcomes"]).union(right["observation_ids"])
     require(left_ids.isdisjoint(right_ids), "reused world")
@@ -480,10 +501,16 @@ def collect(root, expected, offline):
                 if phase == "after" and offline:
                     compare_control(ctx, next(iter(world["outcomes"])))
                 world[phase] = sources(ctx, phase)
+                if phase == "early":
+                    version = world[phase]["summary"]["metric_version"]
+                    profiles = [p for p, v in PROFILES.items() if v == version]
+                    require(profiles, "unknown metric version")
+                    world["profile"] = profiles[0]
+                    print("Contract profile", world["profile"], version, flush=True)
                 if offline:
                     continue
                 save(root / "world.json", world)
-                spec = dict(binding=expected, phase=phase, clock=clock, origin=origin, folder=str(root), plan=PLAN)
+                spec = dict(binding=expected, profile=world["profile"], disabled=DISABLED, phase=phase, clock=clock, origin=origin, folder=str(root), plan=PLAN)
                 result = subprocess.run(["node", HERE / "kpi.mjs"], input=json.dumps(spec).encode(), timeout=360)
                 print(phase, "browser exit", result.returncode, flush=True)
                 require(result.returncode == 0, "browser failure")

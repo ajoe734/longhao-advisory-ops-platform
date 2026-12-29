@@ -72,7 +72,7 @@ export async function recover(ui) {
 }
 
 async function main() {
-  const {origin, folder, phase, clock, binding, plan} = JSON.parse(readFileSync(0, "utf8"));
+  const {origin, folder, phase, clock, binding, profile, disabled, plan} = JSON.parse(readFileSync(0, "utf8"));
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d{4,5}$/);
   const load = createRequire(resolve("apps/admin/package.json"));
   const edge = binding.channel === "msedge";
@@ -97,7 +97,7 @@ async function main() {
   }
   const browser = await load("playwright").chromium.launch({channel:binding.channel,headless:!edge,
     args:["--no-proxy-server","--lang=zh-TW"]});
-  const trace = {binding,phase,clock,platform:process.platform,headed:edge,rows:[],http:[],errors:[]};
+  const trace = {binding,profile,phase,clock,platform:process.platform,headed:edge,rows:[],http:[],errors:[]};
   const save = () => writeFileSync(join(folder,phase+".json"), JSON.stringify(trace,null,2));
   try {
     const context = await browser.newContext({locale:"zh-TW",timezoneId:"Asia/Taipei",
@@ -310,12 +310,14 @@ async function main() {
         await open(finance);
         await snapshot();
         await focus(panel.locator(".analytics-economics"));
+        if (profile==="v4_published") throw new Error(disabled);
         assert.equal(find("service-economics",finance).response.state,"complete","缺補件後正式來源");
       });
       await step("N01-2",async ()=>{
         await open(finance);
         await snapshot();
         await focus(panel.locator(".analytics-economics"));
+        if (profile==="v4_published") throw new Error(disabled);
         const money = find("service-economics",finance).response;
         assert.equal(money.state,"complete","同期成本或來源不完整");
         assert.ok(money.entries.length && money.allocations.length);

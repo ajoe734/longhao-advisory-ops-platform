@@ -61,8 +61,8 @@ class Receipt(unittest.TestCase):
             k.originals(self.root, manifest)
 
     def test_pair(self):
-        a = dict(binding=self.binding, outcomes={"a": "declined"}, observation_ids=["c"])
-        b = dict(binding=dict(self.binding, channel="msedge"), outcomes={"b": "declined"}, observation_ids=["d"])
+        a = dict(binding=self.binding, profile="ux5_extended", outcomes={"a": "declined"}, observation_ids=["c"])
+        b = dict(binding=dict(self.binding, channel="msedge"), profile=a["profile"], outcomes={"b": "declined"}, observation_ids=["d"])
         k.pair(a, b)
         for other in (a, dict(b, outcomes=a["outcomes"]), dict(b, observation_ids=["a"]), dict(b, binding=dict(b["binding"], round="123-2"))):
             with self.assertRaises(ValueError):
@@ -213,19 +213,57 @@ class Record(unittest.TestCase):
 
 class CompleteReceipt(unittest.TestCase):
     """Only verifier fixtures. Image headers stand in for files, never browser evidence."""
+    @classmethod
+    def setUpClass(cls):
+        import os
+        import sys
+        import time_machine
+        from unittest.mock import patch
+        root = Path(os.environ.get("KPI_PRODUCT_ROOT", k.HERE.parents[1]))
+        sys.path[:0] = [str(root), str(root/"apps/api/src"), str(root/"tests/e2e/ux5_uat")]
+        from run import environment
+        with patch.dict(os.environ, environment(), clear=True):
+            from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+            from longhao_platform.types import utc_now
+            from modules.analytics.domain import DEFAULT_POLICY, UX5_EXTENDED_POLICY
+            from tests.modules.analytics import test_ux5_remaining_product_gaps as gaps
+
+            finance = PERSONAS_BY_KEY["finance-operator"].principal()
+            cls.outputs = {}
+            for start, end in ((k.BASE["start"], k.BASE["end"]),
+                               (k.OBSERVE["observe_from"], k.OBSERVE["observe_until"])):
+                with time_machine.travel(start+"T04:00:00Z") as tm:
+                    runtime, _, client, world, seeder = gaps.subflow._make_runtime_and_seeder(None)
+                    at = utc_now()
+                    services, _, _ = gaps.subflow._seed_three_chain_postings(seeder, world, at)
+                    period = dict(period_start=start, period_end=end)
+                    gaps._seed_cost_statement(world, services, period, at, "cost-"+start)
+                    port = gaps.SyntheticWorldCostStatementPort(lambda: world)
+                    tm.move_to(k.CLOCKS["after"], tick=False)
+                    for policy in (DEFAULT_POLICY, UX5_EXTENDED_POLICY):
+                        for phase, clock in k.CLOCKS.items():
+                            if start != k.BASE["start"] and phase != "after":
+                                continue
+                            service = gaps._extended_service(runtime, world, policy=policy,
+                                cost_port=port if phase == "after" else None)
+                            cls.outputs[policy.contract_profile, start, phase] = service.economics(
+                                finance, start, end, "module_data", clock)
+                    client.close()
+
     def setUp(self):
+        self.profile = "v4_published" if self._testMethodName == "test_published" else "ux5_extended"
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.binding = k.binding("chrome", "123-1", "a"*40)
         self.api = "/api/v1/analytics/"
-        self.traces = {phase: dict(phase=phase, clock=clock, binding=self.binding, platform="linux",
+        self.traces = {phase: dict(profile=self.profile, phase=phase, clock=clock, binding=self.binding, platform="linux",
             headed=False, errors=[], browser=dict(viewport=[1440, 900], locale="zh-TW", zone="Asia/Taipei",
             brands=[dict(brand="Google Chrome", version="1.2.3.4")]), http=[], rows=[])
             for phase, clock in k.CLOCKS.items()}
         outcomes = dict(zip("abcdef", ["refunded", "declined", "unreachable", "application_failed",
                                       "uncontacted", "contacted"]))
-        self.world = dict(binding=self.binding, outcomes=outcomes, observation_ids=list("ghijkl"))
+        self.world = dict(binding=self.binding, profile=self.profile, outcomes=outcomes, observation_ids=list("ghijkl"))
         for phase in k.CLOCKS:
             self.world[phase] = self.snapshot(phase, outcomes)
         self.world["after"]["observation"] = self.snapshot("after", self.world["observation_ids"], True)
@@ -234,7 +272,7 @@ class CompleteReceipt(unittest.TestCase):
             records=dict(metric_version=k.EXTENDED, records=[dict(r, outcome=outcomes[r["id"]]) for r in rows]),
             before_refund=dict(metric_version=k.EXTENDED, records=[
                 dict(r, outcome="converted" if r["id"] == "a" else outcomes[r["id"]]) for r in rows]),
-            economics=dict(metric_version=k.EXTENDED, customer_results=dict(value=None, sources=[], state="unavailable")))
+            economics=self.outputs["ux5_extended", k.BASE["start"], "mature"])
         self.posts = {}
         for name in k.PLAN:
             self.step(name)
@@ -242,8 +280,9 @@ class CompleteReceipt(unittest.TestCase):
     def snapshot(self, phase, ids, observation=False):
         early = phase == "early"
         start, end = ("2026-12-19", "2026-12-20") if observation else ("2026-12-10", "2026-12-11")
+        money = copy.deepcopy(self.outputs[self.profile, start, phase])
         env = dict(period=dict(start=start, end=end, timezone="Asia/Taipei", as_of=k.CLOCKS[phase]),
-                   metric_version="ux4-kpi-v2", mode="module_data")
+                   metric_version=money["metric_version"], mode="module_data")
         source = "m10-source-generation-v1"
         group = dict(key=k.GROUP, observations=6, pending=6 if early else 0, state="complete",
                      value=None if early else "0", numerator="0", denominator="6")
@@ -251,12 +290,6 @@ class CompleteReceipt(unittest.TestCase):
         rows = [dict(id=i, at=start+"T04:00:00Z", group=k.GROUP, numerator="0", denominator="1", sources=[
             dict(module="M10", resource="source_generation", id=start, version="S01@1.1"),
             dict(module="M10", resource="source_assignment", id=i, version="offer-2026.11")]) for i in ids]
-        money = dict(env, contribution=None, state="unavailable", gaps=["missing costs"])
-        if phase == "after":
-            money.update(state="complete", contribution="9", total_cost="1", consolidated=dict(recognized="10"),
-                         gaps=[], policy_state="TBD", currency="TWD", customer_results=dict(value=None),
-                         entries=[dict(source=dict(module="M14", at=start+"T04:00:00Z", id=start, resource="posted_revenue", version="1"))],
-                         allocations=[dict(source=dict(module="M14", at=start+"T04:00:00Z", id=start+"-cost", resource="cost", version="1"))])
         return dict(summary=dict(env, metrics=[metric]), economics=money,
                     records=dict(env, records=rows, source_version=source, metric=k.METRIC, total=6))
 
@@ -297,6 +330,9 @@ class CompleteReceipt(unittest.TestCase):
                     row["text"] += " "+ref["id"]+" "+ref["version"]
         elif name in ("E02","replenished","N01-2"):
             get(data["economics"], finance, "service-economics")
+            if phase == "after" and self.profile == "v4_published":
+                row.update(result="failed", reason=k.DISABLED, text="服務貢獻")
+                row["missing"] = k.missing(row)
         elif name == "control":
             mock = dict(source=dict(module="MOCK"))
             get(dict(total_cost="800.01", contribution="4999.99", entries=[mock], allocations=[mock]*5,
@@ -348,6 +384,23 @@ class CompleteReceipt(unittest.TestCase):
         k.save(path, dict(binding=self.binding, files=k.files(self.root),
                           rows=[row for trace in self.traces.values() for row in trace["rows"]]))
         return k.verify(self.root, self.binding, k.digest(path))[1]
+
+    def test_published(self):
+        self.assertIs(self.verify(), False)
+        for row in self.traces["after"]["rows"][:2]:
+            self.reject(row, result="passed")
+            self.reject(row, reason="unknown")
+        self.reject(self.world["early"]["economics"], customer_results={})
+
+    def test_profiles(self):
+        self.reject(self.world["mature"]["summary"], metric_version="ux4-kpi-v2")
+        self.reject(self.traces["early"], profile="v4_published")
+        for field in ("customer_results", "forecast", "snapshot", "png"):
+            obj = self.world["after"]["economics"] if field in ("customer_results", "forecast") else self.traces["after"]["rows"][1]
+            value = obj.pop(field)
+            with self.assertRaisesRegex(ValueError, field):
+                self.verify()
+            obj[field] = value
 
     def test_complete(self):
         self.assertEqual(len(k.PLAN), 16)
