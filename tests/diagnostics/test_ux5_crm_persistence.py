@@ -14,6 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -626,12 +627,26 @@ def test_fault_after_each_insert_rolls_back_whole_unit(pg, table):
 def test_interrupted_backend_recovers_once(pg):
     # Disconnect after receipt insertion, before commit. Only this synthetic session is terminated.
     pg.admin("""CREATE FUNCTION crm.disconnect_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$""")
+                BEGIN PERFORM pg_advisory_xact_lock(701,10); RETURN NEW; END $$""")
     pg.admin("""CREATE TRIGGER disconnect_fixture AFTER INSERT ON crm.command_response
                 FOR EACH ROW EXECUTE FUNCTION crm.disconnect_fixture()""")
-    with host(pg) as s:
-        path, key = "/crm/sources/S07/generations", "m10-disconnected"
-        call(s, "sales-supervisor", "POST", path, {"number": 1}, '"1"', expect=(503,), key=key)
+    path, key = "/crm/sources/S07/generations", "m10-disconnected"
+    with host(pg) as s, ThreadPoolExecutor(max_workers=1) as pool:
+        with psycopg.connect(pg.dsn("postgres"), autocommit=True) as control:
+            control.execute("SELECT pg_advisory_lock(701,10)")
+            future = pool.submit(call, s, "sales-supervisor", "POST", path, {"number": 1}, '"1"', expect=(503,), key=key)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                blocked = control.execute("""
+                    SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='fixture_m10'
+                    AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                """).fetchall()
+                if blocked:
+                    break
+                time.sleep(0.02)
+            assert len(blocked) == 1
+            assert control.execute("SELECT pg_terminate_backend(%s,3000)", (blocked[0][0],)).fetchone() == (True,)
+        future.result(timeout=10)
     state = pg.repo.for_tenant(TENANT).snapshot()
     assert not state.opportunities and not state.idempotency and not state.outbox and not state.source_generations
     # CrmService separately records the rejected attempt after rolling back the command.
@@ -744,3 +759,26 @@ def test_missing_database_access_returns_503_and_no_fallback(pg):
         call(s, "sales-supervisor", "POST", "/crm/sources/S07/generations", {"number": 1}, '"1"', expect=(503,))
         assert isinstance(s.world.modules["M10"].repository, TenantRepository)
     assert pg.admin("SELECT count(*) FROM crm.source_generation") == [(0,)]
+
+
+def test_m10_widened_column_values_and_refund_replay(pg):
+    repo = pg.repo.for_tenant(SEEDED)
+    state = repo.atomic(populated)
+    service = CrmService(repo, FakeEvidencePort())
+    consumer = M10EventConsumer(repo, service)
+    refund = uid()
+    event = upstream(pg, make_envelope(
+        event_type="finance.refund_confirmed", tenant_id=SEEDED, producer="M14", aggregate_type="refund",
+        aggregate_id=refund, payload=dict(refund_id=refund, contract_id=state.contract_service_to_contract[SEEDED, SERVICE],
+                                         original_payment_id=uid(), allocation_snapshot_id=uid(), confirmed_at=iso(NOW))))
+    assert consumer.consume(event).result_code == "conversions_reversed:1"
+    assert consumer.consume(event).status == "duplicate"
+    converted = next(iter(repo.snapshot().conversions.values()))
+    assert (converted.decision_status, converted.refund_id, converted.version) == ("reversed", refund, 2)
+    assert converted.original_decision["state"] == "approved" and converted.sales_actor_id == ACTOR
+    item = d.Opportunity(uid(), SEEDED, 1, NOW, NOW, CUSTOMER, "retention", "RESEARCH_ACCESS", NOW)
+    repo.atomic(lambda s: s.opportunities.update({(SEEDED, item.id): item}))
+    assert repo.snapshot().opportunities[SEEDED, item.id] == item
+    with pytest.raises(d.DependencyUnavailableError):
+        bad = replace(item, id=uid(), kind="unknown")
+        repo.atomic(lambda s: s.opportunities.update({(SEEDED, bad.id): bad}))

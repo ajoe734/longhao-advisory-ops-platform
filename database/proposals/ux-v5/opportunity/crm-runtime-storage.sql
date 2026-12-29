@@ -2,6 +2,24 @@
 -- No backfill or migration number. Reapplying this supplement preserves all rows.
 BEGIN;
 
+-- Finish exactly the two column widenings in M10/001. On PG16 pg_get_constraintdef
+-- prints '= ANY', so its '%IN%' lookup can leave the original checks in effect.
+-- Never remove a check unless the validated wider replacement is already installed.
+DO $column_checks$
+BEGIN
+  IF EXISTS (SELECT FROM pg_constraint WHERE conrelid='crm.opportunity'::regclass
+             AND conname='crm_opportunity_kind_ck' AND contype='c' AND convalidated
+             AND pg_get_constraintdef(oid) LIKE '%''retention''%') THEN
+    ALTER TABLE crm.opportunity DROP CONSTRAINT IF EXISTS opportunity_kind_check;
+  END IF;
+  IF EXISTS (SELECT FROM pg_constraint WHERE conrelid='crm.conversion'::regclass
+             AND conname='crm_conversion_decision_status_ck' AND contype='c' AND convalidated
+             AND pg_get_constraintdef(oid) LIKE '%''under_review''%''reversed''%') THEN
+    ALTER TABLE crm.conversion DROP CONSTRAINT IF EXISTS conversion_decision_status_check;
+  END IF;
+END
+$column_checks$;
+
 -- core.touch_version owns updated_at. Preserve the command clock used by the API too.
 ALTER TABLE crm.opportunity
   ADD COLUMN IF NOT EXISTS business_updated_at timestamptz,
