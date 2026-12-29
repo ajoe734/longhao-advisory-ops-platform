@@ -64,7 +64,7 @@ class ManifestTests(unittest.TestCase):
         for bad in (doc.replace(line, ""), doc.replace(line, line + "\n" + line)):
             with self.assertRaises(ValueError):
                 rm.parse_manifest(bad)
-        bad_empty = doc.replace("`符合資格,模型組合比較`", "``")
+        bad_empty = doc.replace(line, line.rsplit("|", 2)[0] + "|``|")
         with self.assertRaises(ValueError):
             rm.parse_manifest(bad_empty)
 
@@ -233,6 +233,18 @@ class ReceiptVerificationTests(unittest.TestCase):
                         "replayed": "true",
                     },
                 }
+            history = {"method": "GET", "url": base_url + "?evaluation_version=1", "status": 200}
+            proof = {"version": 1, "before": "d" * 64, "after": "d" * 64}
+            if phase_id == "phase_1_eligible":
+                requests.insert(2, history)
+                requests.extend([dict(requests[0]), dict(history)])
+                phase.update(unchanged_disabled=True, filtered=["model-a", "model-b"],
+                             pause=dict(proof, stale=False, filtered=["model-b"]),
+                             drawer_scroll={"start": {"scroll": 0, "gap": 0}, "end": {"scroll": 100, "gap": 0}})
+            if phase_id == "phase_5_impact":
+                requests.insert(1, dict(requests[0]))
+                requests.insert(-1, history)
+                phase.update(history=proof, before_refresh={"writes": 0, "disabled": True, "request_index": 1})
             self.phases.append(phase)
             self.world_phases[phase_id] = self._make_world_phase(phase_id)
         self.limitations = [dict(item) for item in rm.KNOWN_LIMITATIONS]
@@ -376,6 +388,21 @@ class ReceiptVerificationTests(unittest.TestCase):
         self.binding["product_sha"] = "f" * 40
         with self.assertRaises(ValueError):
             self._write_and_verify()
+
+    def test_rejects_missing_or_inconsistent_interaction_evidence(self):
+        first, risk = self.phases[0], self.phases[4]
+        for obj, key, value in [
+            (first, "unchanged_disabled", False), (first["pause"], "stale", True),
+            (first["pause"], "filtered", ["model-a", "model-b"]),
+            (first["drawer_scroll"]["end"], "scroll", 0), (first["drawer_scroll"]["start"], "gap", 20),
+            (risk["history"], "after", "a" * 64), (risk["before_refresh"], "writes", 1),
+            (risk, "requests", risk["requests"][1:]), (first, "pause", None),
+        ]:
+            old = obj[key]
+            obj[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self._write_and_verify()
+            obj[key] = old
 
     def test_positive_full_receipt(self):
         trace = self._write_and_verify()
@@ -682,20 +709,15 @@ class ReceiptVerificationTests(unittest.TestCase):
         p6["requests"] = orig_reqs6
 
     def test_rejects_f2_write_request_reconciliation(self):
-        # Replace phase_1.writes[1] with copy of writes[0], leaving requests unchanged
         p1 = self.phases[0]
-        orig_w1 = dict(p1["writes"][1])
-        p1["writes"][1] = dict(p1["writes"][0])
-        with self.subTest(case="p1_write1_dup_writes_only"), self.assertRaises(ValueError):
+        p1["writes"].append(dict(p1["writes"][0]))
+        with self.assertRaises(ValueError):
             self._write_and_verify()
-
-        # Replace BOTH phase_1.writes[1] and its matching requests entry with copy of writes[0]
-        orig_r2 = dict(p1["requests"][2])
-        p1["requests"][2] = dict(p1["writes"][0])
-        with self.subTest(case="p1_write1_dup_both"), self.assertRaises(ValueError):
+        p1["requests"].append(dict(p1["writes"][0]))
+        with self.assertRaises(ValueError):
             self._write_and_verify()
-        p1["writes"][1] = orig_w1
-        p1["requests"][2] = orig_r2
+        p1["writes"].pop()
+        p1["requests"].pop()
 
         # Append extra POST with different key and status=500 to phase_5.requests
         p5 = next(p for p in self.phases if p["id"] == "phase_5_impact")
@@ -798,7 +820,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         wp5["extra"]["contracts_after_proposal"] = orig_after_c
         wp5["contracts"] = orig_final_c
 
-        # Mutate propose_service_handling body in BOTH writes[1] and matching requests[3]
+        # Mutate propose_service_handling body in BOTH writes[1] and matching requests[4]
         p5 = next(p for p in self.phases if p["id"] == "phase_5_impact")
         orig_w1_body = p5["writes"][1]["body"]
         for label, patch in (
@@ -809,11 +831,11 @@ class ReceiptVerificationTests(unittest.TestCase):
             base_body = json.loads(orig_w1_body)
             new_body = json.dumps({**base_body, **patch}, ensure_ascii=False)
             p5["writes"][1]["body"] = new_body
-            p5["requests"][3]["body"] = new_body
+            p5["requests"][4]["body"] = new_body
             with self.subTest(case=f"p5_handling_{label}"), self.assertRaises(ValueError):
                 self._write_and_verify()
         p5["writes"][1]["body"] = orig_w1_body
-        p5["requests"][3]["body"] = orig_w1_body
+        p5["requests"][4]["body"] = orig_w1_body
 
         # Rebind model_signal_subscription entitlement contract_id -> contract-a everywhere
         rebound = [

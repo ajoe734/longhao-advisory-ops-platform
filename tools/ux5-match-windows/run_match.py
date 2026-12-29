@@ -62,7 +62,7 @@ ROWS = [
 ROW_SPECS: dict[str, dict[str, object]] = {
     "S03.1-eligible": {
         "phase": "phase_1_eligible",
-        "assertions": ("符合資格", "模型組合比較"),
+        "assertions": ("符合資格", "模型組合比較", "尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-N01": {
@@ -70,10 +70,11 @@ ROW_SPECS: dict[str, dict[str, object]] = {
         "assertions": (
             "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
             "符合資格 · 符合該次評估規則",
+            "適合度釐清與重大變動處理",
             "有可申辦的既有組合",
             "最終選擇由會員在網站決定，業務不能解除限制。",
         ),
-        "drawer_assertions": frozenset({"符合資格 · 符合該次評估規則"}),
+        "drawer_assertions": frozenset({"符合資格 · 符合該次評估規則", "適合度釐清與重大變動處理"}),
     },
     "AUTH-DENIED": {
         "phase": "phase_1_eligible",
@@ -81,14 +82,14 @@ ROW_SPECS: dict[str, dict[str, object]] = {
         "drawer_assertions": frozenset(),
     },
     "S03.1-stale": {
-        "phase": "phase_1_eligible",
+        "phase": "phase_5_impact",
         "assertions": ("結果已過期", "此結果不可供新申辦，請先核對目前評估。"),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-E01": {
         "phase": "phase_1_eligible",
-        "assertions": ("已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"),
-        "drawer_assertions": frozenset({"已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"}),
+        "assertions": ("目前不可訂閱", "平衡模型", "model-b", "符合資格 · 符合該次評估規則"),
+        "drawer_assertions": frozenset({"model-b", "符合資格 · 符合該次評估規則"}),
     },
     "S03.2-clarifiable": {
         "phase": "phase_2_missing_data",
@@ -180,7 +181,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
 }
 
 EXPECTED_PHASE_WRITES_FULL: dict[str, tuple[tuple[str, str, int | str], ...]] = {
-    "phase_1_eligible": (("/evaluations", "evaluate", 200), ("/evaluations", "evaluate", 200)),
+    "phase_1_eligible": (("/evaluations", "evaluate", 200),),
     "phase_2_missing_data": (("/evaluations", "request_clarification", 200), ("/evaluations", "evaluate", 200)),
     "phase_3_no_match": (
         ("/clarification", "explain", 200),
@@ -901,11 +902,17 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 result["non_contract_operator_handling_items"] = non_contract_operator_handling_items
 
             elif action == "pause_model_a":
-                cur = inputs.read(world.tenant_id, customer_id)
-                inputs.set_catalog(
-                    [replace(row, state="paused") if row.portfolio_ref == "model-a" else row for row in cur.listings],
-                    cur.offers,
-                )
+                # Synthetic M05 sale restriction only. Changing the evaluated listing
+                # itself would invalidate the assessment and exercise a different path.
+                original = inputs.blocked_for_sale
+
+                def block_sale(tenant, versions):
+                    blocked = original(tenant, versions)
+                    if tenant == world.tenant_id and "model-a" in versions:
+                        return blocked | frozenset({"model-a"})
+                    return blocked
+
+                inputs.blocked_for_sale = block_sale
                 result["paused"] = "model-a"
 
             elif action == "provide_horizon":
@@ -1607,6 +1614,36 @@ def verify_requests_for_phase(
 
     non_get_indices = [i for i, r in enumerate(reqs) if r.get("method") != "GET"]
     pid = str(phase["id"])
+    if pid == "phase_1_eligible":
+        require(phase.get("unchanged_disabled") is True, "unchanged evaluation must be disabled")
+    if scope == "full" and pid in {"phase_1_eligible", "phase_5_impact"}:
+        pause = pid == "phase_1_eligible"
+        proof = phase.get("pause" if pause else "history") or {}
+        version = proof.get("version")
+        require(type(version) is int and version > 0, "missing historical version")
+        require(SHA64_RE.fullmatch(str(proof.get("before"))) and proof["before"] == proof.get("after"),
+                "historical evidence changed or missing")
+        reads = [i for i, r in enumerate(reqs) if r["method"] == "GET" and r.get("status") == 200
+                 and r["url"] == f"{staff_url}?evaluation_version={version}"]
+        if pause:
+            require(len(reads) == 2 and any(r["url"] == staff_url and r.get("status") == 200
+                    and r["method"] == "GET" for r in reqs[reads[0]+1:reads[1]]), "missing pause reread")
+            require(phase.get("filtered") == ["model-a", "model-b"] and proof.get("filtered") == ["model-b"]
+                    and proof.get("stale") is False, "incorrect sale filter or stale result")
+            scroll = phase.get("drawer_scroll") or {}
+            start, end = scroll.get("start", {}), scroll.get("end", {})
+            require(_is_exact_int(start.get("scroll"), 0) and type(end.get("scroll")) in (int, float)
+                    and end["scroll"] > 0 and all(type(point.get("gap")) in (int, float)
+                    and abs(point["gap"]) <= 1 for point in (start, end)), "drawer header scroll missing or clipped")
+        else:
+            check = phase.get("before_refresh") or {}
+            index = check.get("request_index")
+            require(check.get("disabled") is True and _is_exact_int(check.get("writes"), 0)
+                    and type(index) is int and 0 < index < non_get_indices[0]
+                    and any(r["url"] == staff_url and r.get("status") == 200 for r in reqs[:index])
+                    and any(r["url"] == staff_url and r.get("status") == 200 for r in reqs[index:non_get_indices[0]]),
+                    "missing risk refresh before first write")
+            require(len(reads) == 1 and reads[0] > non_get_indices[-1], "missing post-proposal history")
     if pid == "phase_1_eligible" and scope == "full":
         require(
             any(
