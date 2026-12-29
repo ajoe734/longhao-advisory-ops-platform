@@ -1530,3 +1530,20 @@ git diff --check origin/dev...HEAD
 | 相符成功及矛盾結果 | 相符成功通過。第 2961、2978 行仍誤判 failed，第 2980 行仍誤收 accepted。 |
 
 本輪僅新增測試。核對 origin/dev `287bdc8b1a5fb90ffef316f8f27e7a5f00068a04` 的 recovery 模組與測試提交無差異。上節接入位置仍待 Supervisor 擴原卡 write_scopes。未變更產品碼、契約或 migration。operational_acceptance_sha 與 ux_v5_acceptance_report 待驗，未執行瀏覽器、PG 或外部供應商驗收。
+
+#### 退修 3 恢復頁連查與供應端隔離（UC-07-B，PR #681）
+
+共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`。在 `ca8c72f3123b8716c9962d55a3ba2c127bf20a34` 接回 cases.patch，提交 `cf0e002b3cbdc24991616c882ffdcccf3810fc3d` 只新增 qa/test_ux_v4_recovery.py 五例。使用合成身分、供應商替身、正式 TestClient 與記憶體快照。沿用上方 run_research_tests 定義。
+
+```bash
+run_research_tests qa/test_ux_v5_research.py qa/test_ux_v4_recovery.py -k 'test_review_recovery_lookup or test_signature_transfer_takes_effect_during_lookup or test_signature_recovery_conflict_never_authorizes_replay or test_signature_recovery_does_not_consult_a_different_provider'
+# root 指本機主庫，以下為交接包的臨時離線副本
+PYTHON="$root/.venv/bin/python" bash "$root/../longhao-follow-1230-32/packet/research/verify.sh" "$PWD" after
+```
+
+| 項目 | 分支實測與離線對照 | 邊界 |
+|---|---|---|
+| 恢復頁與 S07.2、回呼交錯 | cf0e002b 第一條 exit 1，195.81s，9 敗 4 過，224 未選，1 警告。原 4 敗仍在 qa/test_ux_v5_research.py:2936、2961、2978、2980。轉職兩例、直接查失敗後重試及相符成功通過。 | RecoverySources.lookup 直接查 adapter，未共用 M07 查原收據。 |
+| 重載後矛盾、供應商不一致 | 新增五例全敗。verified 後 failed 或 rejected 回 failed，cancelled 或 not_found 未標記人工覆核。供應商不同仍送出一次查詢。 | qa/test_ux_v4_recovery.py:812、819、845。必須阻止重送、錯誤簽章和發布。 |
+| 單檔提案 | 第二條 exit 0，離線樹 `c8c68a1331638362fe304ed9ab308a3a6deb468f`。腳本執行期間更新，同一組跑兩次，各 13 過、224 未選、2 警告（301.43s、182.76s）。首次用系統 Python 的隔離環境缺 pytest，exit 1，未列為產品測試。 | query.patch SHA256 `69bfb6d4873bbf947e4b0ba95fae8ad701c3f401595bf69f13c81e8e17e65804`。保留授權、版本、交易指紋、合成與供應商核對，以同鍵及 correlation_id 呼叫 SigningDesk.query_original，保留 RecoveryService 查後重讀職務及歸屬。待 Supervisor 協調 apps/api/src/modules/recovery/sources.py 寫入範圍，分支尚無產品修正。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 皆待驗。退修 1、2、4、5 見前表，本輪未重跑。 | 未改契約、migration、畫面。待正式修正後回歸、獨審、同版 CI、合併及 hosted 1440×900 繁中驗收。未驗 PG、真實供應商及正式設定。 |
