@@ -1,0 +1,113 @@
+# UX5-MATCH-DEV-23｜UC-03 與 S03.1、S03.2 收證工具
+
+原卡：`UX5-MATCH`（保留原交付、產品候選與外部驗收）。本卡僅調整本目錄五檔與 `.github/workflows/ux5-match-windows.yml`，不修改產品程式、API／事件契約、既有測試、`ci.yml` 或原卡狀態。兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）由原卡依本卡產出之同版原件自行登錄，本工具不代填。
+
+## 固定版本與設計基線
+
+- 受測產品（`PRODUCT_SHA`）：`2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85`（PR #700 合併版）
+- 停售接合產品（`CATALOG_SHA`）：`2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85`（與產品同版）
+- 設計基線：`440793a2` 之 `docs/ux-v5/text/UC_03.txt`、`S03_1.txt`、`S03_2.txt`
+- 租戶 ID：`3e624789-e990-5c6b-bf39-82de2afce2c8`
+- 瀏覽器工具版本（`TOOL_SHA`）：執行時之 PR head 完整 40 碼 SHA（與 `PRODUCT_SHA`、`CATALOG_SHA` 分開核對且不得相同）
+
+## 與既有 S03.1 覆蓋範圍的對照
+
+- `tests/e2e/ux5_uat/matching.mjs` 與 `.github/workflows/ux5-uat-edge-windows.yml`（皆不修改）涵蓋 S03.1 三寬查詢、重評條件及權限隔離。
+- 本工具沿用 `tests/e2e/ux5_uat/run.py` 的合成環境啟動方式（`MatchingWorld`、`seeded_workbench`）與 `.github/workflows/ux5-audit-browser.yml` 的雙 checkout／console SHA-256 驗證模式，擴充涵蓋三條子流程（`UC-03-A`／`B`／`C`）正常與六個例外、八個專屬狀態（`S03.1` 四種、`S03.2` 四種）、權限撤銷與未知結果原鍵重播、Linux PG16 營運回歸，以及 `固定 M` 停售接合重驗。
+- 每個 Windows 瀏覽器（`chrome`、`msedge`）各自在 `1440×900`、`zh-TW`、`Asia/Taipei`、`zh-Hant` 單輪收齊；不拼接不同輪次或不同瀏覽器之原圖。
+
+## 收證清單（19 列，機器可讀）
+
+下表為 `run_match.py:parse_manifest` 唯一讀取之清單。欄位依序為：列、階段、角色、入口與操作、終態、必要畫面斷言（以 `,` 分隔）。階段由第 1 階段起依序執行；會撤銷權限與注入回應遺失的 `phase_8_recovery_unknown` 排在最後。
+
+|列|階段|角色|入口與操作|終態|必要畫面斷言|
+|---|---|---|---|---|---|
+|S03.1-eligible|phase_1_eligible|適合度審查員|`/suitability/assessments/:id` 查詢並按「重新評估」|顯示有合資格組合與比較表|`符合資格,模型組合比較,尚無新資料、新規則或核定重評事件，暫不需重新評估。`|
+|UC-03-A-N01|phase_1_eligible|適合度審查員、業務|按「查看可申辦服務」、開抽屜核對依據、切 `sales` 至客戶 360 查可申辦服務|篩出合資格組合；抽屜列原因與版本；業務唯讀且無原因|`僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。,符合資格 · 符合該次評估規則,適合度釐清與重大變動處理,有可申辦的既有組合,最終選擇由會員在網站決定，業務不能解除限制。`|
+|AUTH-DENIED|phase_1_eligible|業務|在評估頁切至 `sales`|回 403 且清除原客戶資料與匹配操作|`此評估不存在或不在你的授權範圍。`|
+|S03.1-stale|phase_5_impact|適合度審查員|提高 model-b 風險，重讀前零寫入，重讀後啟用重評|顯示結果已過期且不可供新申辦|`結果已過期,此結果不可供新申辦，請先核對目前評估。`|
+|UC-03-A-E01|phase_1_eligible|適合度審查員|只停新售後重查、篩選、核對歷史並開抽屜核對 `model-a` 與 `model-b`，另驗證舊選配失效|`model-a` 仍合資格但不可訂閱且 stale=false，`model-b` 畫面與 API 皆保留合資格；舊選配 `handoff_id` 失效（結帳 409 `match_handoff_unavailable`、重選 409 `matching_selection_ineligible`）|`目前不可訂閱,平衡模型,model-b,符合資格 · 符合該次評估規則`|
+|S03.2-clarifiable|phase_2_missing_data|適合度審查員|評估缺投資期限／流動需求後開 S03.2 抽屜|顯示「可釐清」且並列模型要求與客戶未答|`可釐清,投資期限：要求 至少 12 個月／客戶 尚未回答`|
+|UC-03-A-E02|phase_2_missing_data|適合度審查員|開抽屜核對缺件後按「請求釐清」，補齊有效資料後按「重新評估」|先標待釐清與已登記釐清，取得資料後重評為符合資格|`需釐清 · 客戶尚未提供投資期限,已登記釐清。,符合資格`|
+|S03.1-no_match|phase_3_no_match|適合度審查員|3 個月期限不符 12 個月要求，查詢評估與統計|顯示無匹配標題與無匹配原因分布|`目前無可提供的合適組合,無匹配原因 投資期限短於模型要求 1 人`|
+|S03.2-rule_conflict|phase_3_no_match|適合度審查員|S03.2 送出 `explain` 判斷後重讀|硬性限制未解除，顯示「判斷與規則衝突」|`判斷與規則衝突`|
+|UC-03-B-E01|phase_3_no_match|適合度審查員|S03.2 送出 `propose_rule_review` 判斷|保存規則檢討需求，規則結論不變|`已保存：提出產品或規則檢討。規則結果與契約不變。`|
+|S03.2-waiting_customer|phase_3_no_match|適合度審查員|上游開啟 `answers_version` 網站更正案後重開抽屜|顯示「等待客戶」及更正項目與未回覆|`等待客戶,項目 answers_version · 客戶尚未回覆`|
+|UC-03-B-N01|phase_3_no_match|適合度審查員|客戶回覆後重開抽屜確認「已回覆待重評」，新評估仍短後送出 `confirm_no_match`|先標已回覆待重評，重評仍無匹配後確認無可提供方案|`已回覆待重評,已確認無可提供方案`|
+|UC-03-B-E02|phase_4_source_failure|適合度審查員|空型錄誤成 No Match 後 S03.2 送出 `report_source_failure`，再還原目錄重評|先移出統計分母（0／0），還原重評後計為 100%（1／1）|`暫時無法評估 · 型錄或固定方案來源暫不可用,0／0,100%（1／1）`|
+|S03.1-source_unavailable|phase_4_source_failure|適合度審查員|暫停來源（HTTP 503）後按「重新整理」|顯示「暫時無法評估」並保留過期前次結論|`暫時無法評估,此區資料無法取得,舊結果已過期，不可供新申辦`|
+|S03.2-existing_service_pending|phase_5_impact|適合度審查員|提高既有有效契約 `model-b` 風險，重讀後按「重新評估」並查受影響契約|顯示「既有服務待決」與受影響契約 1 件|`既有服務待決,受影響契約 1 件`|
+|UC-03-C-N01|phase_5_impact|適合度審查員|於契約影響表單送出 `propose_service_handling`（`continue`）、查看歷史評估，切 `contract-operator` 開「我的工作」並比對前後契約與權益|建議送至契約作業員「我的工作」（其他角色不可見）且前後契約與權益不變；舊評估唯讀保留|`已保存：既有服務處理建議。規則結果與契約不變。,歷史評估 · 唯讀,契約處理建議・續行原服務,合成續行原服務建議`|
+|UC-03-C-E02|phase_6_upgrade_denied|適合度審查員|升級申辦評估 `not_suitable` 後開抽屜核對否決服務，再按「查詢受影響契約」核對升級申辦與原有效服務另列|升級評估顯示無匹配與不合適的服務（`leveraged_fx`），契約影響標示升級申辦不符合並將原有效 `RESEARCH_ACCESS` 契約另列，權益維持 `active`|`無匹配 · 適合度未通過，停止推薦,不合適的服務,leveraged_fx,升級申辦不符合，原契約另行判斷,未使用模型的契約 1 件，依原契約條件另行判斷。,生效中 · RESEARCH_ACCESS`|
+|UC-03-C-E01|phase_7_overdue|適合度審查員|時鐘跨過有效期限後觸發背景重評與合成逾期通知（核對通知紀錄與舊選配失效），再補新評估重評並核對不恢復舊選配|顯示到期原因與逾期未重評 1；查詢端點與世界快照確認合成逾期通知（`state=sent`、`policy_status=TBD`）、舊選配失效且原服務維持 `active`；補新資料重評恢復符合資格且不恢復舊選配|`需釐清 · 投資屬性已到期或資料不足,逾期未重評 1,符合資格`|
+|RECOVERY-UNKNOWN|phase_8_recovery_unknown|適合度審查員|送出 `confirm_no_match` 回應中斷 → 按「查詢原筆」核對回應與畫面 → 撤銷權限擋重播（403）→ 恢復權限查原筆並原鍵重播|查詢原筆回 200 並顯示重播提示；撤銷期間 GET 403、0 筆 POST 且隱藏資料；恢復後以原鍵／原 `If-Match`／原內容重播回 200 `Idempotency-Replayed: true`|`結果未知,目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。,無權限或找不到評估,已保存：確認無可提供方案。規則結果與契約不變。`|
+
+## 已知限制（不得列為 passed）
+
+以下項目依 `tests/modules/matching/ux5-match-acceptance.md` 與原卡盤點照實列於 `receipt.json` 的 `known_limitations`（固定狀態為 `known_limitation_not_passed`）：
+
+1. `policy_pending_approval`：門檻、重評週期與人工覆核範圍待具名業務核定。
+2. `product_restrictions_no_source`：產品限制目前沒有資料來源（僅列出市場限制）。
+3. `clarification_no_attachments`：釐清說明僅能填寫文字，不能附證據檔。
+4. `overdue_notice_channel_unconnected`：逾期通知僅有合成紀錄與查詢端點，正式外部通知通道、對客範本與期限為 TBD 未接通。
+
+## 畫面核對
+
+- **抽屜狀態檢查說明**：`S03.2-clarifiable`、`S03.2-rule_conflict`、`S03.2-waiting_customer`（及 `UC-03-*` 內的抽屜斷言）由程式固定要求 `drawer_open=true` 與 `root_inert=true`；`S03.2-existing_service_pending` 依 `ClarificationDrawer.tsx` 指引顯示在主畫面 `ContractImpactPanel`，故為 `drawer_open=false`。
+
+## 其他卡片與外部條件
+
+- 由其他卡處理：S04.1 適合度欄與承接判斷一致（`UX5-SUBSCRIPTION`）。
+- 待外部條件：正式門檻、重評週期、通知範本與通道（缺具名業務／法遵核定與外部通道）。
+
+## 本機離線檢查（不開瀏覽器、不起伺服器）
+
+```bash
+node --check tools/ux5-match-windows/match.mjs
+node --test tools/ux5-match-windows/test_match.mjs
+python3 -X utf8 -B -m py_compile tools/ux5-match-windows/run_match.py tools/ux5-match-windows/test_receipt.py
+python3 -X utf8 -B -m unittest discover -s tools/ux5-match-windows -p 'test_receipt.py' -v
+```
+
+## 離線核對代管收據
+
+```bash
+# Windows Chrome/Edge 收據（<DIGEST> 取自 Collect 主控台 Receipt SHA256）
+python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify \
+  --output evidence --channel msedge --product-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
+  --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
+
+# Linux 營運回歸與 PG16 收據
+python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-operational \
+  --output operational-evidence --product-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
+  --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
+
+# 固定 M 停售接合收據
+python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-catalog-junction \
+  --output catalog-evidence --product-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
+  --catalog-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
+  --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
+```
+
+## DEV-23 接回 UX5-MATCH
+
+基準 `8e8ea9e98fcbc8688c3ee3cd781ce621f27fbad2`，沿用 DEV-22 `b47ee98f00f36b95aa99692839711df82f946b35`。保留 [#700 完整步驟、欄位及簽核歷史](../../tests/modules/matching/ux5-match-acceptance.md#子流程差異表)。下表描述固定 M 的產品差異，實跑結果只取本次 PR 同輪原件。表內「已符合」限原差異表所列合成範圍，未取得原件時實測均為缺。
+
+|步驟|固定 M 對照|本輪證據入口|
+|---|---|---|
+|A-1 硬條件、A-2 偏好、A-3 釐清|已符合，先判資格再排序|matching 的 short_horizon、eligible_models，A-N01、A-E02 與抽屜捲動圖|
+|A-4 會員選擇、A-5 業務唯讀|已符合，接 UC-04 申辦連結仍缺|A-N01、AUTH-DENIED、qa_matching_related|
+|A-E01 停售、A-E02 缺資料|已符合|A-E01 的 pause、兩個 409、catalog_sales 與 matching_a_e01，A-E02 釐清後重評|
+|B-1 原因、B-2 更正、B-3 確認、B-4 重評|已符合，第二次更正仍受 M01 限制|B-N01、waiting_customer、matching 更正案例|
+|B-E01 推銷衝突、B-E02 同步失敗|已符合|B-E01 規則檢討、B-E02 分母及 503 恢復|
+|C-1 受影響範圍、C-2 比較、C-3 建議|C-1、C-3 需修改，無法歸屬的否決與 UC-04 結案待接，C-2 已符合|C-N01 的 before_refresh、契約及權益快照與工作項目|
+|C-4 歷史、C-5 恢復|已符合，正式資料庫套用仍缺|C-N01 的 history、contracts_entitlements_core、matching_pg16_zero_skip|
+|C-E01 逾期、C-E02 升級否決|已符合，正式通知缺|C-E01 通知與續評、C-E02 保留原有效權益|
+|S03.1 合資格、無匹配、來源失敗、過期|四態已符合，產品限制來源與首次服務影響缺|eligible、no_match、source_unavailable、stale|
+|S03.2 可釐清、等待、衝突、待決|四態已符合，附件、對客範本及一鍵重評缺|clarifiable、waiting_customer、rule_conflict、existing_service_pending|
+|共用狀態與恢復|沿用既有授權與未知結果處理|phase_8_recovery_unknown 的 requests、writes 及重播比對，撤權期間零 POST|
+
+- 最小重現用上列 unittest 命令加 `-k self_consistent`。基準驗證器接受同步篡改產品版本的收據，新增案例退出 1。修正後退出 0。Node 的 sale pause 案例驗證錯誤篩選、誤判過期或改寫資格會被拒絕。
+- 瀏覽器合成上游只在 M05 的 blocked_for_sale 邊界加入 model-a。正式 M05 停售、建單、送簽與有效權益由同版 Linux 產品測試另驗。無產品補丁、API 或 migration 變更。
+- PR 自動執行 full。從同一 run、attempt 取 ux5-match-{chrome,msedge,operational,catalog}-{run}-{attempt}，逐包使用各自 console.txt 的 SHA256，命令的 RUN_ID 填 ci-{run}-{attempt}。兩個瀏覽器各跑一次 verify。失敗仍上傳原件，任何失敗、缺包、混輪、必要案例缺漏或 PG16 專組略過均不得判通過。pilot 只供定位。
+- 每包保留原始 console、收據與摘要。Windows 另存 match-world.json、逐階段請求與原圖，Linux 另存各組 JUnit、日誌及略過清單。PR 記錄本輪工具 SHA、結果和缺件，交 Claude 逐圖獨審。兩項正式驗收仍由母卡處理。

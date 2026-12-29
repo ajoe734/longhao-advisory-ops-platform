@@ -4,6 +4,8 @@
 
 `UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S00.2 客戶 360 註冊收件、S02.1 目錄來源、S03.1 適合度匹配、S07.1 簽署前資格、S08.1 發布與逐會員回執、S09.1 會員專屬工作區、S14.2 同案查閱、S15.1 收款對帳來源、S15.2 收入認列批次、S16.2 退款未知查原筆、S17.3 受限申報查閱、S18.3 制度版本查閱、S19.1 人員資格與權限、S20.1 母體與鎖樣、S21.2 恢復佇列原筆、S21.4 經營分析等局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
+本文的「候選 CI」指[完整檢查](../../../docs/ops/ci-quick-full-split.md)的 `ux5-uat` 等工作。PR 推送只執行 `quick-checks`，不含這些探測、收據與本目錄的測試。獨立審查核准後，才以 workflow_dispatch 對同一個 SHA 執行完整檢查。下方標有 PR 編號的驗證紀錄早於這項切換，當時的 PR 推送會直接跑完整檢查。
+
 ## 離線檢查
 
 在 repo 根目錄使用 Python 3.12、requirements-dev.txt、apps/api 的依賴、Node 22.23.5 及 apps/admin 的開發相依（含 Vite、React、jsdom）。CI 接線回歸使用 Linux、Bash 和 Git。下列測試無須瀏覽器或開埠。兩個 UAT 目錄有同名測試檔，分開執行。
@@ -87,10 +89,11 @@ python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
 
 | 操作 | 必要證據 |
 |---|---|
-| 審查員由 `/admin/?as=suitability-reviewer#/suitability/assessments/:id` 進入 | `App` 的 UI-08 掛載 [SuitabilityMatchingScreen](../../../apps/admin/src/screens/suitabilityMatching.tsx)。以評估的客戶 ID 查詢，核對評估引用、問卷與規則版本。首寬先見過期結果 |
-| 每寬按一次「重新評估」並開啟「檢視需釐清事項」 | 核對 `POST /api/v1/customers/{id}/portfolio-matching/evaluations` 的 `evaluate`、If-Match、回應版本、重播旗標、冪等鍵摘要與關聯 ID。比對第 2 次評估、匹配版本 3、Profile 和規則版本。低風險及平衡符合資格，待確認缺固定方案，跨境受市場限制，已暫停未開放。比對畫面和原件的次序、版本與原因 |
-| 整頁重載後重新查詢，再切換為業務 | 重載先見空查詢，重查結果與原回應一致。業務讀評估與另查匹配都得到 403，畫面移除資料和操作，不自動發匹配查詢。重載與拒絕均無額外寫入 |
-| 對照 `matching-world.json` 和 `matching.json` | 三個相異命令各有一筆稽核與 outbox，總評估次數只從 1 增至 2。每段轉送須有一次對應的匹配事件，僅容許另有獨立關聯的 M09 交付重試。沒有交接、釐清或外站請求。只保留合成紀錄與必要摘要 |
+| 審查員由 `/admin/?as=suitability-reviewer#/suitability/assessments/:id` 進入 | `App` 的 UI-08 掛載 [SuitabilityMatchingScreen](../../../apps/admin/src/screens/suitabilityMatching.tsx)。授權讀取原案後自動帶入客戶 ID 並查詢，測試不填欄位。核對評估引用、問卷與規則版本。首寬先見過期結果 |
+| 只在首寬按「重新評估」，三寬都開啟「檢視需釐清事項」 | 核對 `POST /api/v1/customers/{id}/portfolio-matching/evaluations` 的 `evaluate`、If-Match、回應版本、重播旗標、冪等鍵摘要與關聯 ID。比對第 2 次評估、匹配版本 3、Profile 和規則版本。每寬在有效評次及重載時都核對「重新評估」已停用及無新資料的原因。低風險及平衡符合資格，待確認缺固定方案，跨境受市場限制，已暫停未開放。比對畫面和原件的次序、版本與原因 |
+| 有效評次與重載後各操作一次「查看可申辦服務」 | 實際讀回低風險及平衡模型，按「顯示全部組合」恢復原五列與次序。分別核對頁面和釐清抽屜的「重新評估」停用狀態與按鈕關聯的說明。整份轉送紀錄只可出現一次該命令的匹配事件 |
+| 整頁重載後重新查詢，再切換為業務 | 重載後再次由評估帶入同一客戶，重查結果與原回應一致。業務讀評估與另查匹配都得到 403，畫面移除資料和操作，不自動發匹配查詢。重載與拒絕均無額外寫入 |
+| 對照 `matching-world.json` 和 `matching.json` | 1280 首次重評新增一筆收據、稽核與 outbox，總評估次數從 1 增至 2。僅該次轉送容許一筆匹配事件與獨立關聯的 M09 交付重試。1440 及 1600 只查詢，寫入和轉送皆為零。HTTP 合資格列另核對即時 sale_status，原收據保留當時結論。沒有交接、釐清或外站請求。只保留合成紀錄與必要摘要 |
 
 候選 CI 的 `ux5-uat` 在字型檢查成功後獨立執行 `matching`，run ID 為 `ci-<run_id>-<run_attempt>-matching`。下載同輪的 `matching.exit`、`matching.log`、`matching/receipt.json`、兩份原件及 `matching-{result,reasons,reload,denied}-<width>.png`。失敗時保留階段與可取得的失敗截圖。以 Actions 的 SHA、run ID 和收據摘要重驗。各 CI 探測分開選案，不能拼成一次 `--all`。
 
@@ -805,7 +808,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q \
 
 ## UX5-UAT-DEV-2 · W03 候選 CI
 
-[ci.yml](../../../.github/workflows/ci.yml) 的 `ux5-uat` 對同 repo PR 使用 `pull_request.head.sha`，對既有 main push 和手動執行使用事件 SHA。每個事件只排一次，不依修改路徑分流。外部 fork 在 checkout 前拒絕執行合成服務。原契約與資料庫工作保留既有 checkout 語義。合併後另驗時，須核對該次實際 checkout 與指定 merge SHA。
+[ci.yml](../../../.github/workflows/ci.yml) 的 `ux5-uat` 只在 push main 和 workflow_dispatch 執行，使用事件 SHA。每次完整檢查只排一次，不依修改路徑分流。PR 事件只執行 `quick-checks`，checkout 使用 `pull_request.head.sha`，並在此之前拒絕外部 fork。原契約與資料庫工作保留既有 checkout 語義，在手動執行時檢查所選分支的 head。合併後另驗時，須核對該次實際 checkout 與指定 merge SHA。
 
 1. `revision` 寫出預期值與實際 HEAD，不符即停止。Linux runner 安裝並確認繁體中文字型後，`pair` 用同一完整 SHA 呼叫上方雙例程式，run ID 為 `ci-<run_id>-<run_attempt>`。工具內的 `receipt.binding` 另核對來源檔與產品 fixture。S00.1 正例通過且負例確實因 `completed-count` 失敗後，DEV-15 另要求 S21.2 單案及其混輪拒絕檢查通過。
 2. Python 依賴安裝完成後，即使雙例失敗仍執行 `offline` 與 `dom`。兩步分別檢查 pytest JUnit 與 Node TAP 的略過數，非零退出碼會保留。原逐模組 pytest 前先安裝 admin 依賴並確認 jsdom，防止 M01 互動案例被略過。DOM 僅驗元件行為，Chrome 雙例獨立執行。
@@ -1163,7 +1166,7 @@ python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$pin"
 
 ### 取消舊檢查
 
-`concurrency` 對 PR 以編號分組並取消舊版。push main 與 workflow_dispatch 以 `run_id` 分組，每次各自一組，不會取消或排隊等候別次。
+`concurrency` 對 PR 以編號分組並取消舊版。push main 與 workflow_dispatch 以 `run_id` 分組，每次各自一組，不會取消或排隊等候別次。[先快後完整](../../../docs/ops/ci-quick-full-split.md)切換後，PR 事件只有 `quick-checks`，所以新推送只會取消同一 PR 的舊快檢，不會取消核准後以 workflow_dispatch 執行的完整檢查。
 
 ### 修正前後的 GitHub 執行紀錄
 

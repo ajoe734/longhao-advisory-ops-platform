@@ -76,6 +76,48 @@ def test_missing_profile_stays_absent_when_only_catalog_is_missing_later(scenari
     assert latest.profile_valid_until == profile.valid_until
 
 
+def test_clarification_receipt_before_profile_completion_cannot_write_to_later_run(scenario):
+    client, world, summary = scenario
+    customer = summary["customers"][1]
+    path = staff_path(customer)
+    world.service("M03", "matching").clock = lambda: NOW
+    initial = client.get(path, headers=auth(REVIEWER))
+    first = command(client, path + "/evaluations", REVIEWER, initial, {"action": "evaluate"})
+    assert first.status_code == 200 and first.headers["ETag"] == '"2"'
+    assert first.json()["evaluation_version"] == 1 and first.json()["assessment_ref"] is None
+
+    def clarify(key):
+        return command(client, path + "/evaluations", REVIEWER, first, {"action": "request_clarification"}, key=key)
+
+    before, audits, events = matching_snapshot(world, customer)
+    issued = clarify("before-profile")
+    assert issued.status_code == 200 and issued.headers["Idempotency-Replayed"] == "false"
+    assert issued.json()["clarification_requested"] and issued.json()["assessment_ref"] is None
+    after, written, emitted = matching_snapshot(world, customer)
+    assert after.runs == before.runs
+    assert len(after.clarifications) == len(before.clarifications) + 1
+    assert len(after.receipts) == len(before.receipts) + 1 and len(after.activity) == len(before.activity) + 1
+    assert len(written) == len(audits) + 1 and len(emitted) == len(events) + 1
+    assert written[-1].correlation_id == emitted[-1].correlation_id == issued.headers["X-Correlation-Id"]
+
+    approve_kyc(client, customer, NOW + timedelta(days=1))
+    profile = assess_suitable(client, world, customer, NOW + SECOND)
+    latest = client.get(path, headers=auth(REVIEWER)).json()
+    assert latest["assessment_ref"] == profile.reference and latest["evaluation_version"] > 1
+    assert not latest["clarification_requested"]
+    history = path + "?evaluation_version=1"
+    assert client.get(history, headers=auth("sales")).status_code == 403
+    prior = client.get(history, headers=auth(REVIEWER)).json()
+    assert prior["evaluation_version"] == 1 and prior["assessment_ref"] is None and prior["clarification_requested"]
+    committed = matching_snapshot(world, customer)
+    replay = clarify("before-profile")
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == issued.json()
+    assert clarify("never-delivered").status_code == 412
+    assert matching_snapshot(world, customer) == committed
+    assert client.get(path, headers=auth(REVIEWER)).json() == latest
+
+
 def test_expiry_and_new_profile_preserve_runs_and_close_old_handoff(scenario, authority, schema):
     client, world, summary = scenario
     customer = summary["customers"][1]

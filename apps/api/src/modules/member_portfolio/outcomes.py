@@ -7,9 +7,12 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from .ports import (
-    ExecutionAccess, ExecutionEvidencePort, ExecutionPurpose, ExecutionRevision, ExecutionTarget,
-    MemberFill, PeriodFacts,
+    BenchmarkReference, BenchmarkReferencePort, ExecutionAccess, ExecutionEvidencePort, ExecutionPurpose,
+    ExecutionRevision, ExecutionTarget, MemberFill, MemberPortfolioPolicy, PeriodFacts,
 )
+
+
+_SUPPORTED_RETURN_METHODS = frozenset({"period_return_dietz_v1", "simple_opening_return_v1"})
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,8 @@ class AssessedRevision:
     net_profit_minor: int | None
     change_minor: int | None
     method: str = "period_value_before_costs_v1"
+    member_return_bps: int | None = None
+    return_method_status: str = "TBD"
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,8 @@ class ExecutionOutcome:
     access: ExecutionAccess | None = None
     revisions: tuple[AssessedRevision, ...] = ()
     unavailable: str | None = None
+    model_reference: BenchmarkReference | None = None
+    pool_reference: BenchmarkReference | None = None
 
     @property
     def current(self) -> AssessedRevision | None:
@@ -61,13 +68,18 @@ def _allowed(access: ExecutionAccess | None, target: ExecutionTarget, reader_id:
     )
 
 
-def _period_result(period: PeriodFacts | None, fills: tuple[MemberFill, ...],
-                   earliest: datetime, observed_at: datetime) -> tuple[tuple[str, ...], int | None]:
+def _period_result(
+    period: PeriodFacts | None,
+    fills: tuple[MemberFill, ...],
+    earliest: datetime,
+    observed_at: datetime,
+    policy: MemberPortfolioPolicy | None = None,
+) -> tuple[tuple[str, ...], int | None, int | None, str]:
     gaps = []
     if not fills:
         gaps.append("execution")
     if period is None:
-        return (*gaps, "period", "valuation", "cash_flow", "costs"), None
+        return (*gaps, "period", "valuation", "cash_flow", "costs"), None, None, _return_status(policy)
     if (
         period.complete is not True or not _aware(period.start) or not _aware(period.end)
         or not earliest <= period.start < period.end <= observed_at
@@ -82,16 +94,45 @@ def _period_result(period: PeriodFacts | None, fills: tuple[MemberFill, ...],
     if (period.historical_costs_complete is not True or type(period.costs_minor) is not int
             or period.costs_minor < 0):
         gaps.append("costs")
+    status = _return_status(policy)
     if gaps:
-        return tuple(gaps), None
+        return tuple(gaps), None, None, status
     # The statement already reconciles all fills and cancellations. Subtract
     # period costs once, never sum statement totals once per decision or fill.
-    return (), (period.closing_before_costs_minor - period.opening_minor
-                - period.net_external_flow_minor - period.costs_minor)
+    profit = (period.closing_before_costs_minor - period.opening_minor
+              - period.net_external_flow_minor - period.costs_minor)
+    # Never compute or expose a member return rate unless a named governance owner
+    # has explicitly approved the configured return method.
+    return_bps = None
+    if policy is not None and policy.return_policy_approved is True:
+        if policy.return_method == "period_return_dietz_v1":
+            if period.opening_minor > 0:
+                denominator = period.opening_minor + max(0, period.net_external_flow_minor)
+                if denominator > 0:
+                    return_bps = round(profit * 10000 / denominator)
+        elif policy.return_method == "simple_opening_return_v1":
+            if period.opening_minor > 0:
+                return_bps = round(profit * 10000 / period.opening_minor)
+    return (), profit, return_bps, status
 
 
-def _history(access: ExecutionAccess, rows: tuple[ExecutionRevision, ...],
-             authorized_at: datetime, now: datetime) -> tuple[AssessedRevision, ...]:
+def _return_status(policy: MemberPortfolioPolicy | None) -> str:
+    if (
+        policy is not None
+        and policy.return_policy_approved is True
+        and policy.return_method in _SUPPORTED_RETURN_METHODS
+    ):
+        return "approved"
+    return "TBD"
+
+
+def _history(
+    access: ExecutionAccess,
+    rows: tuple[ExecutionRevision, ...],
+    authorized_at: datetime,
+    now: datetime,
+    policy: MemberPortfolioPolicy | None = None,
+) -> tuple[AssessedRevision, ...]:
     """Reject incomplete or conflicting chains instead of falling back to a favorable row."""
     if not rows or len(rows) != access.head_version or rows[-1].evidence_sha256 != access.head_sha256:
         return ()
@@ -130,20 +171,27 @@ def _history(access: ExecutionAccess, rows: tuple[ExecutionRevision, ...],
         if not prior_ids <= by_id.keys() or not cancellations <= cancelled <= by_id.keys():
             return ()
         active = tuple(fill for key, fill in by_id.items() if key not in cancelled)
-        gaps, profit = _period_result(row.period, active, earliest, row.observed_at)
+        gaps, profit, return_bps, return_status = _period_result(
+            row.period, active, earliest, row.observed_at, policy=policy,
+        )
         delta = None
         if previous and profit is not None and results[-1].net_profit_minor is not None:
             old = previous.period
             if (old.start, old.end) == (row.period.start, row.period.end):
                 delta = profit - results[-1].net_profit_minor
-        results.append(AssessedRevision(row, active, gaps, profit, delta))
+        results.append(AssessedRevision(
+            row, active, gaps, profit, delta,
+            member_return_bps=return_bps, return_method_status=return_status,
+        ))
         previous, prior_ids, cancellations = row, set(by_id), cancelled
     return tuple(results)
 
 
 def evaluate_execution(target: ExecutionTarget, reports: list[dict], *, reader_id: UUID,
                        purpose: ExecutionPurpose = "service", provider: ExecutionEvidencePort | None = None,
-                       authorized_at: datetime | None = None) -> ExecutionOutcome:
+                       authorized_at: datetime | None = None,
+                       benchmarks: BenchmarkReferencePort | None = None,
+                       policy: MemberPortfolioPolicy | None = None) -> ExecutionOutcome:
     """Do not consult private statements on the public self-report projection."""
     decision = target.decision
     outcome = ExecutionOutcome(purpose)
@@ -179,7 +227,16 @@ def evaluate_execution(target: ExecutionTarget, reports: list[dict], *, reader_i
     now = datetime.now(timezone.utc)
     if current != access or not _allowed(current, target, reader_id, purpose, now):
         return replace(outcome, unavailable="access_denied")
-    history = _history(access, rows, max(access.valid_from, authorized_at), now)
+    history = _history(access, rows, max(access.valid_from, authorized_at), now, policy=policy)
     if not history:
         return replace(outcome, unavailable="invalid_source" if rows else "no_source")
-    return replace(outcome, access=access, revisions=history)
+    model_ref = pool_ref = None
+    if benchmarks is not None:
+        period = history[-1].evidence.period
+        try:
+            model_ref, pool_ref = benchmarks.references_for(
+                target, period.start if period else None, period.end if period else None,
+            )
+        except OSError:
+            model_ref = pool_ref = None
+    return replace(outcome, access=access, revisions=history, model_reference=model_ref, pool_reference=pool_ref)

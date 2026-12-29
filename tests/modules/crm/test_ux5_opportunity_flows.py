@@ -1220,3 +1220,321 @@ def test_h1_payment_hold_recovers_on_the_original_signal_and_open_case(desk):
     assert (resolved["signal_id"], resolved["reason"], resolved["waiting"]) == (row["signal_id"], "already_renewed", False)
     assert desk.case(opportunity)["outreach_exclusion"] == "already_renewed"
     assert len(desk.state.opportunities) == 1 and not desk.generate("S05")
+
+
+def test_g19_live_review_and_approval_still_reserve_effective_time(desk, actors):
+    signal = desk.signal("S01")
+    desk.rule("S01", "draft", version=1, settings=SETTINGS, effective_from=wire_time(NOW + timedelta(days=10)))
+    desk.rule("S01", "simulate", version=1)
+    desk.rule("S01", "submit", version=2, note="確認", sample=[{"signal_id": signal.id, "finding": "valid"}])
+    for revision in (3, 4):
+        before = desk.state.source_rules
+        with pytest.raises(ValidationError):
+            desk.rule("S01", "draft", version=revision, number=3, settings=SETTINGS,
+                      effective_from=wire_time(NOW + timedelta(days=1)))
+        assert desk.state.source_rules == before
+        if revision == 3:
+            desk.rule("S01", "approve", version=3, actor=replace(actors.supervisor(), actor_id=new_id()))
+
+
+def _guarded(desk, actor, version, send):
+    from modules.crm.domain import DomainError
+
+    def stored():
+        snapshot = desk.state
+        return {k: v for k, v in vars(snapshot).items() if k not in {"audit_events"}}
+
+    before = stored()
+    key = new_id()
+    for who, expected, error in ((desk.actors.marketing(), version, ForbiddenError),
+                                 (actor, version + 1, StaleVersionError),
+                                 (replace(actor, tenant_id=new_id()), version, DomainError)):
+        with pytest.raises(error):
+            send(who, expected, key)
+        assert stored() == before
+    result = send(actor, version, key)
+    after = stored()
+    replay = send(actor, version, key)
+    assert replay.idempotency_replayed and replay.data == result.data
+    assert after == stored() and before != after
+    return result.data
+
+
+def test_g01_g04_preview_capacity_and_remaining_queue(desk, actors):
+    desk.service = desk.service.attribution_preview()
+    people = (actors.sales_id, actors.sales_id_2)
+    desk.feed.assignees = lambda tenant, at: people
+    for i in range(6):
+        desk.signal("S01", segment=str(i % 2))
+    page = desk.service.list_source(actors.supervisor(), "S01", correlation_id=new_id()).data
+    assert sum(row["proposed"] for row in page["workloads"]) == 6
+    assert all(row["owner_id"] in people for row in page["preview"])
+    assert not desk.state.source_decisions
+    body = {"number": 1, "capacity": {people[0]: 1, people[1]: 2}}
+    result = _guarded(desk, actors.supervisor(), 1, lambda actor, version, key:
+                      desk.service.generate_source(actor, "S01", body, expected_version=version, key=key, correlation_id=new_id()))
+    assert sorted(row["owner_id"] for row in result["decisions"]) == sorted([people[0], people[1], people[1]])
+    assert len(result["pending_signal_ids"]) == 3
+    assert {row["signal_id"] for row in desk.generate("S01")} == set(result["pending_signal_ids"])
+    assert not desk.generate("S01") and len(desk.state.source_assignments) == 6
+
+
+def _case_write(desk, identifier, actor, version, **body):
+    return _guarded(desk, actor, version, lambda who, expected, key:
+                    desk.service.change_source_case(who, identifier, body, expected_version=expected,
+                                                    key=key, correlation_id=new_id()))
+
+
+def test_g02_g05_transfer_and_correct_without_rewriting_history(desk, actors):
+    desk.service = desk.service.attribution_preview()
+    signal, case = desk.opened("S01")
+    desk.feed.assignees = lambda tenant, at: (actors.sales_id, actors.sales_id_2)
+    follow_up(desk, case)
+    desk.now += timedelta(days=8)
+
+    def batch():
+        return desk.service.source_cohorts(actors.supervisor(), "S01", correlation_id=new_id()).data["cohorts"][0]
+
+    original = batch()
+    desk.refused("validation_failed", case, "transfer", ValidationError, actor=actors.supervisor(),
+                 owner_id=actors.sales_id_2, reason=None)
+    transfer = _case_write(desk, case, actors.supervisor(), 2, action="transfer", owner_id=actors.sales_id_2, reason="交接")
+    assert transfer["original_owner_id"] == actors.sales_id
+    assert transfer["opportunity"]["owner_id"] == actors.sales_id_2
+    assert transfer["transfers"][0]["from"] == actors.sales_id
+    assert batch() == original
+    assert desk.todos(signal.customer_id)[0]["owner_id"] == actors.sales_id_2
+    with pytest.raises(ForbiddenError):
+        desk.case(case)
+    assert desk.case(case, actors.sales_2())["original_owner_id"] == actors.sales_id
+    corrected = _case_write(desk, case, actors.supervisor(), 3, action="reclassify",
+                            classification="confirmed_duplicate", reason="同一筆申請重複匯入")
+    assert corrected["reclassified"]["reason"] == "同一筆申請重複匯入"
+    assert (batch()["original_denominator"], batch()["denominator"], batch()["assigned"]) == (1, 0, 1)
+
+
+def test_g08_g09_missed_calls_and_unapproved_promise(desk, actors):
+    public = desk.service
+    desk.service = desk.service.attribution_preview()
+    _, case = desk.opened("S01")
+    for version in range(1, 4):
+        row = _case_write(desk, case, actors.sales(), version, action="record_outcome",
+                          outcome="unreachable", next_step="再聯絡")
+    assert (row["contact_attempts"], row["attempt_limit"], row["attempt_cooldown_days"]) == (3, None, None)
+    assert row["attempt_policy"] == "TBD" and row["outcome"] == "unreachable"
+    asset = new_id()
+    desk.evidence.register(actors.tenant_id, asset)
+    body = {"activity_type": "meeting", "occurred_at": wire_time(desk.now), "activity_evidence_asset_id": asset,
+            "customer_response_evidence_id": asset, "needs_summary": "超出報價的承諾", "next_action": "覆核",
+            "next_action_due_at": wire_time(desk.now), "outcome": "proposal_requested", "promise_review": "compliance"}
+    with pytest.raises(ValidationError):
+        public.record_sales_activity(actors.sales(), case, body, expected_version=4, idempotency_key=new_id())
+    result = _guarded(desk, actors.sales(), 4, lambda who, expected, key: desk.service.record_sales_activity(
+        who, case, body, expected_version=expected, idempotency_key=key))
+    assert result["review_role"] == "TBD" and result["review_state"] == "pending"
+    assert not result["qualifies_for_attribution"] and result["renewed_consent_required"]
+    desk.refused("promise_review_pending", case, "recommend")
+    activity = public.get_source_case(actors.sales(), case, correlation_id=new_id()).data["activities"][0]
+    assert {"promise_review", "review_state", "review_role", "renewed_consent_required"}.isdisjoint(activity)
+
+
+def test_g17_g20_stop_preserves_the_batch_and_trial(desk, actors):
+    public = desk.service
+    desk.service = desk.service.attribution_preview()
+    desk.signal("S01")
+    desk.generate("S01")
+    before = desk.state.source_assignments
+
+    def change(number, version, **fields):
+        return _guarded(desk, actors.supervisor(), version, lambda who, expected, key:
+                        desk.service.change_source_rule(who, "S01", {"number": number, **fields},
+                                                        expected_version=expected, key=key, correlation_id=new_id()))
+
+    assert change(1, 1, action="stop", reason="誤派")["stop"]["actor_id"] == actors.supervisor_id
+    desk.signal("S01", signals=1)
+    with pytest.raises(ConflictError, match="stopped"):
+        desk.generate("S01", version=2)
+    assert before == desk.state.source_assignments
+    draft = change(2, 2, action="draft", settings={**SETTINGS, "minimum_signals": 2},
+                   effective_from=wire_time(desk.now + timedelta(days=1)), hypothesis="減少誤派")
+    assert draft["hypothesis"] == "減少誤派"
+    trial = change(2, 1, action="simulate")
+    assert trial["simulation"]["examples"]
+    page = public.list_source(actors.supervisor(), "S01", correlation_id=new_id()).data
+    assert "workloads" not in page and not page["assignable"]
+    assert all({"hypothesis", "stop"}.isdisjoint(rule) for rule in page["rules"])
+    assert all("examples" not in (rule["simulation"] or {}) for rule in page["rules"])
+    assert before == desk.state.source_assignments
+
+
+def test_g24_open_complaint_restricts_manual_sales(desk, actors):
+    signal, _ = desk.opened("S01")
+    case = new_id()
+    desk.service.repository.atomic(lambda state: desk.service.record_support_case_opened(
+        state, actors.tenant_id, case, signal.customer_id, "complaint", "high", desk.now, new_id()))
+    before = desk.facts()
+    with pytest.raises(ConflictError, match="restricted"):
+        manual(desk, signal.customer_id, service="other")
+    assert before == desk.facts()
+    desk.complaint(signal.customer_id, solved=True, case_id=case)
+    assert manual(desk, signal.customer_id, service="other").status == 201
+
+
+def test_g24_existing_manual_case_cannot_contact_during_complaint(desk, actors):
+    customer = desk.opened("S01")[0].customer_id
+    opportunity = manual(desk, customer, service="other").data["id"]
+    case, asset, key = new_id(), new_id(), new_id()
+    desk.evidence.register(actors.tenant_id, asset)
+    desk.service.repository.atomic(lambda state: desk.service.record_support_case_opened(
+        state, actors.tenant_id, case, customer, "complaint", "high", desk.now, new_id()))
+
+    def contact():
+        return desk.service.record_sales_activity(actors.sales(), opportunity, {
+            "activity_type": "completed_call", "occurred_at": wire_time(desk.now), "activity_evidence_asset_id": asset,
+            "needs_summary": "合成需求", "next_action": "再聯絡", "next_action_due_at": wire_time(desk.now),
+            "outcome": "contacted"}, expected_version=1, idempotency_key=key)
+
+    before = desk.facts()
+    with pytest.raises(ConflictError, match="restricted"):
+        contact()
+    assert before == desk.facts() and not desk.state.activities
+    desk.complaint(customer, solved=True, case_id=case)
+    assert contact().status == 201 and contact().idempotency_replayed
+    assert len(desk.state.activities) == 1
+
+
+def test_g26_current_receipt_is_tenant_bound_and_create_replays(desk, actors):
+    desk.service = desk.service.attribution_preview()
+    customer = desk.signal("S01").customer_id
+    assignment, entry, key = new_id(), new_id(), new_id()
+    desk.service.repository.atomic(lambda state: desk.service.record_ownership_assignment_changed(
+        state, actors.tenant_id, customer, actors.sales_id, "active", desk.now,
+        assignment_id=assignment, effective_at=desk.now))
+    desk.feed.current_claim = lambda tenant, client, at: (
+        (actors.sales_id, assignment, entry) if (tenant, client) == (actors.tenant_id, customer) else None)
+
+    def create(actor):
+        return desk.service.create_opportunity(actor, {
+            "customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS",
+            "owner_id": actors.sales_id, "due_at": wire_time(desk.now), "source_pool_entry_id": entry,
+            "reason_code": "pool_redevelopment"}, idempotency_key=key)
+
+    before = desk.facts()
+    with pytest.raises(ForbiddenError):
+        create(actors.marketing())
+    with pytest.raises(ConflictError, match="current pool claim"):
+        create(replace(actors.sales(), tenant_id=new_id()))
+    assert desk.facts() == before
+    result = create(actors.sales())
+    assert result.data["claim_assignment_id"] == assignment and result.data["source_pool_entry_id"] == entry
+    after = desk.facts()
+    replay = create(actors.sales())
+    assert replay.idempotency_replayed and replay.data == result.data and desk.facts() == after
+
+
+@pytest.mark.parametrize("operation", ["list_opportunities", "list_crm_worklists", "create", "assign", "todo"])
+def test_g03_departure_blocks_lists_and_manual_assignment(desk, actors, operation):
+    customer = desk.opened("S01")[0].customer_id
+    opportunity = manual(desk, customer, service="other").data["id"]
+    effective = desk.now + timedelta(hours=1)
+    desk.feed.departed = lambda tenant, actor, at: (
+        tenant == actors.tenant_id and actor == actors.sales_id and at >= effective)
+    query = dict(state_filter=None, cursor=None, limit=10, as_of=desk.now)
+    assert desk.service.list_opportunities(actors.sales(), **query).status == 200
+    desk.now = effective
+    before = desk.facts()
+    with pytest.raises(ForbiddenError if operation in {"create", "list_opportunities", "list_crm_worklists"} else ConflictError) as rejected:
+        if operation == "create":
+            manual(desk, customer, service="third")
+        elif operation == "assign":
+            desk.service.create_opportunity(actors.sales_2(), {
+                "customer_id": customer, "type": "new_subscription", "service_code": "third",
+                "reason_code": "attended_event", "owner_id": actors.sales_id, "due_at": wire_time(desk.now),
+            }, idempotency_key=new_id())
+        elif operation == "todo":
+            desk.service.set_next_action(actors.supervisor(), opportunity, {
+                "owner_id": actors.sales_id, "action_type": "call", "due_at": wire_time(desk.now),
+                "reason_code": "follow_up"}, expected_version=1, idempotency_key=new_id())
+        else:
+            getattr(desk.service, operation)(actors.sales(), **query)
+    assert rejected.value.code == ("owner_departed" if operation in {"assign", "todo"} else "forbidden")
+    assert before == desk.facts()
+    assert desk.service.list_opportunities(actors.supervisor(), **query).status == 200
+
+
+def test_g02_g10_successor_cannot_backdate_influence_before_transfer(desk, actors):
+    desk.service = desk.service.attribution_preview()
+    _, case = desk.opened("S01")
+    desk.feed.assignees = lambda tenant, at: (actors.sales_id, actors.sales_id_2)
+    desk.contact(case)
+    desk.act(case, "recommend")
+    desk.now += timedelta(hours=1)
+    desk.act(case, "transfer", actor=actors.supervisor(), owner_id=actors.sales_id_2, reason="交接")
+    asset = new_id()
+    desk.evidence.register(actors.tenant_id, asset)
+
+    def meeting(when):
+        return desk.service.record_sales_activity(actors.sales_2(), case, {
+            "activity_type": "meeting", "occurred_at": wire_time(when), "activity_evidence_asset_id": asset,
+            "customer_response_evidence_id": asset, "needs_summary": "合成需求", "next_action": "確認",
+            "next_action_due_at": wire_time(desk.now + timedelta(days=1)), "outcome": "proposal_requested",
+        }, expected_version=desk.state.opportunities[actors.tenant_id, case].version, idempotency_key=new_id()).data["id"]
+
+    early = meeting(desk.now - timedelta(minutes=1))
+    valid = meeting(desk.now)
+    desk.now += timedelta(hours=1)
+    refs = {"contract_id": new_id(), "application_id": new_id(), "finance_transaction_ref": new_id()}
+    desk.feed.conversion_matches = lambda tenant, assignment, row, at: (
+        tenant == actors.tenant_id and row.contract_service_id == refs["contract_id"]
+        and row.application_id == refs["application_id"] and row.finance_transaction_ref == refs["finance_transaction_ref"])
+    claim = _guarded(desk, actors.sales_2(), 6, lambda actor, version, key: desk.service.claim_conversion(
+        actor, case, {**refs, "sales_activity_ids": [early, valid], "conversion_type": "new_subscription",
+                      "claimed_salesperson_id": actors.sales_id_2, "reason_code": "closed"},
+        expected_version=version, idempotency_key=key))
+
+    def decide(actor, version, key, activity=valid):
+        return desk.service.decide_conversion(actor, claim["id"], {
+            "decision": "approve", "reason_code": "review", "approved_salesperson_id": actors.sales_id_2,
+            "qualifying_activity_ids": [activity], "causality_evidence_asset_id": asset,
+        }, expected_version=version, idempotency_key=key)
+
+    before = desk.state
+    with pytest.raises(ValidationError) as error:
+        decide(actors.supervisor(), 1, new_id(), early)
+    assert error.value.code == "evidence_insufficient"
+    after = desk.state
+    assert replace(after, audit_events=before.audit_events) == before
+    assert _guarded(desk, actors.supervisor(), 1, decide)["approved_salesperson_id"] == actors.sales_id_2
+
+
+def test_published_contract_rejects_proposal_writes_and_projects_shared_receipts(desk, actors):
+    from modules.crm.http import M10Controller
+
+    _, case = desk.opened("S01")
+    public = M10Controller(desk.service)
+    preview = desk.service.attribution_preview()
+    supervisor = actors.supervisor()
+    before = desk.facts()
+    for operation, body in (
+        ("change_crm_source_rule", {"action": "stop", "number": 1, "reason": "暫停"}),
+        ("generate_crm_source", {"number": 1, "capacity": {actors.sales_id: 0}}),
+        ("change_crm_source_case", {"action": "transfer", "owner_id": actors.sales_id_2, "reason": "交接"}),
+        ("change_crm_source_case", {"action": "reclassify", "classification": "confirmed_duplicate", "reason": "重複"}),
+    ):
+        response = public.handle(operation, supervisor, body=body, path={"opportunity_id": case, "source_code": "S01"},
+                                 headers={"If-Match": '"1"', "Idempotency-Key": new_id()})
+        assert response.status == 422, response.body
+        assert desk.facts() == before
+    body = {"action": "record_outcome", "outcome": "unreachable", "next_step": "再聯絡"}
+    key = new_id()
+    def submit(service):
+        return service.change_source_case(actors.sales(), case, body, expected_version=1, key=key, correlation_id=new_id())
+    assert submit(preview).data["contact_attempts"] == 1
+    replay = submit(desk.service)
+    assert replay.idempotency_replayed and "contact_attempts" not in replay.data
+    assert submit(preview).data["contact_attempts"] == 1
+    report = desk.service.source_cohorts(supervisor, "S01", correlation_id=new_id()).data
+    assert "comparison_limits" not in report
+    cohort = report["cohorts"][0]
+    for row in (cohort, cohort["salespeople"][0]):
+        assert {"original_denominator", "refund_adjustments", "net_successes"}.isdisjoint(row)

@@ -1,0 +1,85 @@
+name: UX5 member browser
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-member-browser.yml"
+      - "tools/ux5-member-browser/**"
+  workflow_dispatch:
+    inputs:
+      product_sha:
+        description: Full product commit on dev (including the required integrations)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  member:
+    if: >-
+      github.repository == 'ajoe734/longhao-advisory-ops-platform' &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PRODUCT_SHA: ${{ inputs.product_sha }}
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Initialize evidence before checking out any product input
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python tool/tools/ux5-member-browser/run_member.py init evidence
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Verify the exact tool revision and run offline regressions
+        working-directory: tool
+        run: |
+          test "$(git rev-parse HEAD)" = "$TOOL_SHA"
+          python -m pip install -r requirements-dev.txt -e apps/api
+          npm install --prefix apps/admin --ignore-scripts --no-package-lock --no-audit --no-fund
+          node --test tools/ux5-member-browser/test_member.mjs
+          PYTHONPATH=.:apps/api/src:tests/modules/member_portfolio python -m pytest -q tools/ux5-member-browser/test_receipt.py
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind clean checkouts and build only the pinned product
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python tool/tools/ux5-member-browser/run_member.py bind evidence --product product
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          python -m venv .product-env
+          .product-env/bin/python -m pip install -r product/requirements-dev.txt -e product/apps/api
+          npm install --prefix product/apps/admin --ignore-scripts --no-package-lock --no-audit --no-fund
+          npm run build --prefix product/apps/admin 2>&1 | tee evidence/build.log
+        shell: bash
+      - name: Collect synthetic browser operations and verify against independent run inputs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          .product-env/bin/python tool/tools/ux5-member-browser/run_member.py capture evidence --product product
+          python tool/tools/ux5-member-browser/run_member.py verify evidence --product product
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && github.event_name == 'workflow_dispatch'
+        with:
+          name: member-${{ env.TOOL_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14

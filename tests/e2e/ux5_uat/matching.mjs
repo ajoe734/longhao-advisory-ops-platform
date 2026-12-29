@@ -30,6 +30,8 @@ export function assertMatching(view, assessment) {
     [3, 2, "synthetic-match-v1", "eligible", "eligible_listings", false]);
   assert.deepEqual(view.candidates.map(c => [c.portfolio_ref, c.name, c.state, c.reason]),
     expected.map(row => row.slice(0, 4)), "candidate states and reasons");
+  assert.deepEqual(view.candidates.filter(c => c.state === "eligible").map(c => c.sale_status),
+    ["available", "available"], "current sales");
 }
 
 async function read(path, actor, status = 200) {
@@ -95,7 +97,7 @@ async function matching(page, trace, check, actors, subject) {
     const [response] = await Promise.all([page.waitForResponse(async response => {
       if (response.url() !== origin + path || response.request().method() !== method) return false;
       return (await response.request().allHeaders()).authorization === actors[actor].authorization;
-    }), perform()]);
+    }), perform?.()]);
     assert.equal(await identity.inputValue(), actor);
     const status = response.status();
     assert.equal(status, actor === reviewer ? 200 : 403);
@@ -115,12 +117,16 @@ async function matching(page, trace, check, actors, subject) {
       assert.deepEqual(step.request, { action: "evaluate" });
       assert.equal(step.replayed, "false");
     }
-    steps.push(step);
+    if (perform) steps.push(step);
     return { step, body };
   }
 
   async function open(action) {
-    const { step, body } = await exchange(reviewer, assessment, action);
+    // Arm both observers before navigation. Only UI-08 may choose the customer.
+    const [{ step, body }, matching] = await Promise.all([
+      exchange(reviewer, assessment), exchange(reviewer, staff), action(),
+    ]);
+    steps.push(step, matching.step);
     assert.equal(page.url(), origin + entry);
     await exact(page.locator(".page-heading"), "UI-08・M03");
     await exact(page.locator(".m03-stack"), "適合");
@@ -130,21 +136,31 @@ async function matching(page, trace, check, actors, subject) {
     step.assessment = Object.fromEntries(Object.keys(subject).map(key => [key, body[key]]));
     assert.deepEqual(step.assessment, subject);
     step.lookup = await lookup.inputValue();
-    assert.equal(step.lookup, "");
-    assert.equal(await panel.locator("table").count(), 0);
+    assert.equal(step.lookup, body.customer_id);
+    const view = matching.body;
+    assert.equal(view.assessment_ref, body.id);
+    matching.step.view = view;
+    await panel.getByRole("heading", { name: view.stale ? "結果已過期" : "符合資格", exact: true }).waitFor();
+    await exact(panel, `Profile 版本 ${view.profile_version} · 評估 ${view.evaluation_version}`);
+    await panel.getByRole("button", { name: "重新評估", exact: true, disabled: !view.stale }).waitFor();
+    return view;
   }
 
-  async function query() {
-    await lookup.fill(subject.customer_id);
-    const { body, step } = await exchange(reviewer, staff, () => button(panel, "查詢").click());
-    step.view = body;
-    await panel.getByRole("heading", { name: body.stale ? "結果已過期" : "符合資格", exact: true }).waitFor();
-    await exact(panel, `Profile 版本 ${body.profile_version} · 評估 ${body.evaluation_version}`);
-    return body;
+  async function reevaluationState(root) {
+    const evaluate = button(root, "重新評估");
+    const reason = root.getByText("尚無新資料、新規則或核定重評事件，暫不需重新評估。", { exact: true });
+    await reason.waitFor();
+    const id = await reason.getAttribute("id");
+    assert.ok(id);
+    assert.equal(await evaluate.getAttribute("aria-describedby"), id);
+    const disabled = await evaluate.isDisabled();
+    assert.ok(disabled);
+    return { disabled, reason: await reason.innerText() };
   }
 
   async function compare(view, capture) {
     assertMatching(view, subject);
+    const reevaluation = await reevaluationState(panel);
     const profile = `Profile 版本 ${view.profile_version} · 評估 ${view.evaluation_version}`;
     await exact(panel, profile);
     await table.waitFor();
@@ -155,12 +171,24 @@ async function matching(page, trace, check, actors, subject) {
       const row = rows.nth(i);
       await exact(row, name);
       await exact(row, label);
-      visible.push([await row.locator("strong").innerText(), await row.locator("td").nth(2).innerText()]);
+      const cells = row.locator("td");
+      if (view.candidates[i].reason === "listing_unavailable") await exact(cells.last(), "目前不可訂閱");
+      visible.push([await cells.first().locator("strong").innerText(), await cells.nth(2).innerText()]);
     }
     if (capture) await screenshot(page, check, "result", table);
+    const names = rows.locator("td:first-child strong");
+    await button(panel, "查看可申辦服務").click();
+    const showAll = button(panel, "顯示全部組合");
+    await showAll.waitFor();
+    const subscribable = await names.allInnerTexts();
+    assert.deepEqual(subscribable, expected.filter(row => row[2] === "eligible").map(row => row[1]));
+    await showAll.click();
+    await button(panel, "查看可申辦服務").waitFor();
+    assert.deepEqual(await names.allInnerTexts(), visible.map(row => row[0]));
     await button(panel, "檢視需釐清事項").click();
     await exact(dialog, "原評估依據 · 唯讀");
     await exact(dialog, "符合資格 · 已有符合資格的既有模型組合");
+    const drawer_reevaluation = await reevaluationState(dialog);
     const fields = {};
     for (const [title, value] of Object.entries({ "客戶 ID": subject.customer_id, "目前匹配資料版本": view.version,
       "Profile 版本": view.profile_version, "適合度評估引用": subject.id, "評估版本": view.evaluation_version,
@@ -181,33 +209,38 @@ async function matching(page, trace, check, actors, subject) {
       await exact(row, `${label} · ${reason}`);
       reasons.push([ref, await row.locator("td").last().innerText()]);
     }
-    steps.push({ profile, visible, fields, reasons });
+    steps.push({ profile, visible, subscribable, fields, reasons, reevaluation, drawer_reevaluation });
     if (capture) await screenshot(page, check, "reasons", basis);
     await button(dialog, "關閉").click();
     await dialog.waitFor({ state: "detached" });
   }
 
   check.stage = "entry";
-  await open(() => page.goto(origin + entry));
-  check.stage = "lookup";
-  const before = await query();
+  const before = await open(() => page.goto(origin + entry));
   check.stage = "evaluate";
-  const { body, step } = await exchange(reviewer, staff + "/evaluations",
-    () => button(panel, "重新評估").click(), "POST");
-  assert.equal(step.if_match, `"${before.version}"`);
-  step.view = body;
+  const first = check.width === 1280;
+  assert.equal(before.stale, first);
+  let body = before;
+  if (first) {
+    const evaluate = button(panel, "重新評估");
+    assert.ok(await evaluate.isEnabled());
+    const result = await exchange(reviewer, staff + "/evaluations", () => evaluate.click(), "POST");
+    assert.equal(result.step.if_match, `"${before.version}"`);
+    body = result.body;
+    result.step.view = body;
+  }
   check.stage = "compare";
   await compare(body, true);
   check.stage = "commit-effects";
   check.committed = await effects(actors, subject.tenant_id);
   // The verifier maps this interval to M03 and any independently retried delivery.
-  assert.ok(check.committed.relayed_events > check.before.relayed_events);
+  if (first) assert.ok(check.committed.relayed_events > check.before.relayed_events);
+  else assert.deepEqual(check.committed, check.before);
   assert.deepEqual(check.committed, { ...check.before, relayed_events: check.committed.relayed_events });
 
   check.stage = "reload";
-  await open(() => page.reload());
+  const reloaded = await open(() => page.reload());
   await screenshot(page, check, "reload", lookup);
-  const reloaded = await query();
   assert.deepEqual(reloaded, body);
   await compare(reloaded, false);
 
@@ -304,7 +337,7 @@ async function main() {
         check.after = await effects(actors, binding.tenant_id);
         check.finished = new Date().toISOString();
         assert.deepEqual(check.after, check.committed);
-        assert.ok(!unhealthy && check.write_requests === 1 && !check.external_requests);
+        assert.ok(!unhealthy && check.write_requests === (width === 1280 ? 1 : 0) && !check.external_requests);
         check.result = "PASS";
         delete check.stage;
       } catch (error) {
