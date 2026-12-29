@@ -2,6 +2,28 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
+## 2026-12-30 W05 412 測試等待條件
+
+Codex2 驗收 [#727](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/727) 合併版 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（獨審 HEAD `82772df911be80fd516dfae651704e36f5cbcd61`）後退修 W05 的測試。本輪只改 [原案組](../../../apps/admin/tests/matching-context.test.mjs) 的等待條件與本檔，產品、API、事件及 migration 未改。
+
+`shell/runtime.ts` 以隨機 UUID 產生原鍵，`MatchingScreen.tsx` 在結果未知時顯示原鍵。舊測試在整個匹配區塊搜尋「412」，鍵內剛好含 412 時會提前成立，此時還沒有「重新整理」按鈕。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與證據 | 未驗項與限制 |
+|---|---|---|---|---|
+| W05「缺 Profile 的釐清未送達」偶發失敗 | 新增 `versionConflict`，等 `role=alert` 明示「匹配版本衝突（412）」且「重新整理」可操作。之後的比較核對、清鍵及 POST 序列斷言未動 | `287bdc8b`（該檔、產品及 host 與 `82772df9` 相同）412 前綴 1 過 1 敗，exit 1，錯在按「重新整理」時按鈕不存在。413 前綴 2 過，exit 0。修後 412、413 前綴及一般隨機鍵各 2 過，exit 0 | 下方命令。修正版 `2d2a135098cd1834721aa55affbaef97d6774f4f`，Node 22.23.5 | JSDOM 1440×900，模擬 HTTP |
+| 同檔同類等待 | 全檔以「412」作等待條件的僅兩處，另一處在「原案核對時版本倒退不發送」。兩處均改用 `versionConflict` | 另一處使用固定鍵，未曾因此失敗。修後三種鍵全檔各 21 過，exit 0 | 同上，含已送達、未送達、403 及重載雙鍵 | 無 |
+| 匹配前端整組 | 上述兩組測試檔 | 舊版以 412 前綴跑 209 過 1 敗，exit 1，僅上述一例失敗。修後一般隨機鍵、412 前綴各 210 過、0 敗、0 略過，exit 0 | 下方命令 | 本輪未重跑 Python、PG16 與建置 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 不在本輪範圍 | 均未登錄 | PG16 多連線與 Windows 雙瀏覽器原件由 UX5-MATCH-DEV-24 交付 | 待新候選獨審、同版 CI 及合併後重驗 |
+
+```bash
+# prefix 分別為 412 與 413。一般隨機鍵則省略 --import。
+node --import="data:text/javascript,import c from 'node:crypto';let n=0;c.randomUUID=()=>'${prefix}00000-0000-4000-8000-'+String(++n).padStart(12,'0')" \
+  --test --test-name-pattern='缺 Profile 的釐清' apps/admin/tests/matching-context.test.mjs
+node --test --test-concurrency=2 apps/admin/tests/matching*.test.mjs tests/modules/matching/*.test.mjs
+```
+
+全檔測試省略 `--test-name-pattern`。整組的 412 前綴版在第二行加上同一個 `--import`。分支以一般合併保留 `82772df9` 的歷史，合併結果與 `dev@287bdc8b1a5fb90ffef316f8f27e7a5f00068a04` 內容相同。新候選完整 SHA 與快檢見 PR 及交審紀錄，不沿用 #727 的簽核。
+
 ## 2026-12-29 換評估後核對原命令
 
 Codex2 獨審 [#727](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/727) 退回 `d9ffc9787451a559fb35a4e669f9266b07533dae`（基準 `dev@42f437e2a5eee1d2d60ac67533b2b80d7e1fadfd`）。前輪 #700 的兩入口改查誤寫已消除。這次處理 W01、W05 在**同一客戶**從適合度評估 A 換到 B 時的兩個缺陷。產品及測試版 `b5d8b810f00ef9739d5a22b5081d4efdc5deb950` 後只補本檔，最終候選 SHA、整組回歸及同版快檢見 #727。
