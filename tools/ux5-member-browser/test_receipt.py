@@ -365,3 +365,195 @@ def test_offline_private_sample_and_ownership(portfolio):
     for field in ("signatures", "publications", "sent"):
         assert p.footprint()[field] == before[field] == 0
     assert not p.world.failures
+
+
+def test_inventory_matches_member_ledgers():
+    ledger = ROOT / "project/reviews/2026-12-15-ux5"
+    flows = read(ledger / "flow-acceptance.json")["flows"]
+    screens = read(ledger / "screen-acceptance.json")["screens"]
+    assert set(PLAN) == {row["case_id"] for f in flows if f["owner_task_id"] == "UX5-MEMBER"
+                         for row in [f["normal_case"], *f["exception_cases"]]}
+    assert {s.screen for steps in PLAN.values() for s in steps} == {
+        entry["screen_id"] for entry in screens if entry["owner_task_id"] == "UX5-MEMBER"}
+    assert len(PLAN) == 20 and all(steps and len({s.name for s in steps}) == len(steps) for steps in PLAN.values())
+
+
+def test_checkout_rejects_wrong_sha_branch_and_tree(tmp_path):
+    def git(*args):
+        return runner.git(tmp_path, *args)
+    git("init", "-q")
+    git("config", "user.name", "Synthetic")
+    git("config", "user.email", "test@example.invalid")
+    source_file = tmp_path / "product"
+    source_file.write_text("dev")
+    git("add", "product")
+    git("commit", "-qm", "synthetic")
+    sha, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+    git("update-ref", "refs/remotes/origin/dev", sha)
+    assert runner.checkout(tmp_path, sha, True) == tree
+    for wrong in (sha[:7], "dev", "0" * 40):
+        with pytest.raises(ValueError):
+            runner.checkout(tmp_path, wrong, True)
+    source_file.write_text("modified")
+    with pytest.raises(ValueError):
+        runner.checkout(tmp_path, sha)
+    git("add", "product")
+    with pytest.raises(ValueError):
+        runner.checkout(tmp_path, sha)
+    git("commit", "-qm", "not on dev")
+    with pytest.raises(subprocess.CalledProcessError):
+        runner.checkout(tmp_path, git("rev-parse", "HEAD"), True)
+
+
+def png(width=1440):
+    # Binary format fixture for the parser only. Never sent to the hosted evidence directory.
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    header = struct.pack(">IIBBBBB", width, 900, 8, 2, 0, 0, 0)
+    pixels = (b"\0" + bytes(range(144)) * 30) * 900
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+def test_png_stream(tmp_path):
+    image = tmp_path / "fixture.png"
+    for damaged in (png()[:24], png()[:-1], png(1280), png() + b"extra", b""):
+        image.write_bytes(damaged)
+        with pytest.raises((ValueError, struct.error)):
+            runner.check_png(image, runner.digest(damaged))
+
+
+@pytest.fixture(scope="module")
+def originals(tmp_path_factory):
+    """Format-only positive control, independent of any CLI/hosted evidence path."""
+    folder = tmp_path_factory.mktemp("format")
+    b = dict(repository=runner.REPO, product_sha="a" * 40, tool_sha="b" * 40, product_tree="c" * 40,
+             tool_tree="d" * 40, run="712", attempt="3")
+    save(folder / "binding.json", b)
+    image = png()
+    xml = []
+    for case, steps in PLAN.items():
+        xml.append(f'<testcase name="test_product[{case}]" />')
+        version = 1
+        sample = dict(contract=case, customer="synthetic", version=version, decision="test-decision",
+                      snapshot="test-source", case="test-case", request="req", creates=1, lookups=int(case.endswith("E02")))
+        base = runner.WORK.format(**sample)
+        for step in steps:
+            key = case + "." + step.name
+            before = version
+            post = step.method == "POST"
+            version += (2 if step.name == "create" else 1) if post else 0
+
+            def request(path, result, method="GET", status=200):
+                return dict(method=method, path=path, status=status, result=result, correlation=key,
+                            response_sha256=runner.digest(json.dumps(result, separators=(",", ":")).encode()))
+
+            def workspace(v):
+                return request(base, dict(version=v, contract_id=case, customer_id="synthetic"), "GET")
+
+            result = dict(version=version, contract_id=case, items=[], decision_id="test-decision",
+                          member_binding={"source_snapshot_id": "test-source"}, id="test-case",
+                          event={"event_id": "test-decision"}, unavailable="access_denied",
+                          member_return_bps=None, verified_execution=None, net_profit_minor=None)
+            req = request(step.path.format(**sample), result, step.method, 403 if step.name == "researchDenied" else 200)
+            if post:
+                req.update(if_match=f'"{before}"', key_sha256=runner.digest(key.encode()),
+                           body={"adoption": "adopted", "executed_at": None} if step.name == "adopt" else {})
+            route = "#/research/candidates/decision-inbox?case=test-case" if step.screen == "S10.1" else "#/entitlements"
+            (folder / (key + ".png")).write_bytes(image)
+            save(folder / (key + ".json"), dict(
+                binding=b, case_id=case, step=step.name, screen=step.screen, role=step.role, contract=case,
+                kind="browser", status="passed", viewport=[1440, 900], locale="zh-TW", language="zh-Hant",
+                visible="格式測試", route=route, before=before, after=version, initial=workspace(before),
+                request=req, writes=int(post), readback={**workspace(version), "version": version},
+                image=key + ".png", sha256=runner.digest(image)))
+        save(folder / (case + ".json"), dict(binding=b, case_id=case, sample=sample, status="passed", failures=[],
+             effects={"signatures": 0, "publications": 0, "sent": 0}, final_version=version))
+    (folder / "product.xml").write_text("<testsuite>" + "".join(xml) + "</testsuite>")
+    save(folder / "receipt.json", runner.report(folder, b, "passed"))
+    return folder, b
+
+
+def test_complete_format_and_external_binding(originals):
+    folder, b = originals
+    result = verify(folder, b)
+    assert len(result["flows"]) == 6 and len(result["screens"]) == 4 and len(result["cases"]) == 20
+    for key in ("product_sha", "product_tree", "tool_sha", "tool_tree", "run", "attempt"):
+        with pytest.raises(ValueError):
+            verify(folder, {**b, key: "9" if key in ("run", "attempt") else "9" * 40})
+
+
+@pytest.mark.parametrize("change", [
+    "run", "attempt", "product_sha", "tool_tree", "case", "role", "api", "empty", "skip", "missing",
+    "version", "request", "image", "hash", "product", "sample", "outcome", "response", "effect", "failed_log",
+    "skip_log", "empty_log",
+])
+def test_reject_preserves_originals(originals, tmp_path, change):
+    import shutil
+    source, b = originals
+    folder = tmp_path / "e"
+    shutil.copytree(source, folder)
+    case = "UX5-UC-10-B-N01"
+    file = folder / (case + ".unknown.json")
+    item = read(file)
+    api_file = folder / (case + ".json")
+    api = read(api_file)
+    if change in b:
+        item["binding"][change] = "9" if change in ("run", "attempt") else "9" * 40
+    elif change == "case":
+        item["case_id"] = "UX5-UC-10-B-E01"
+    elif change == "role":
+        item["role"] = OTHER
+    elif change == "api":
+        item["kind"] = "api"
+    elif change == "empty":
+        item["visible"] = ""
+    elif change == "skip":
+        item["status"] = "skipped"
+    elif change == "version":
+        item["before"] += 1
+    elif change == "request":
+        item["request"]["path"] = "/wrong"
+    elif change == "image":
+        (folder / item["image"]).unlink()
+    elif change == "hash":
+        item["sha256"] = "0" * 64
+    elif change == "product":
+        api["status"] = "failed"
+    elif change == "sample":
+        api["sample"] = {}
+    elif change in ("outcome", "response"):
+        req = item["request"]
+        req["result"]["net_profit_minor"] = 777
+        if change == "outcome":
+            req["response_sha256"] = runner.digest(json.dumps(req["result"], separators=(",", ":")).encode())
+    elif change == "effect":
+        api["effects"]["signatures"] += 1
+    elif change.endswith("_log"):
+        xml = folder / "product.xml"
+        tag = "failure" if change == "failed_log" else "skipped"
+        xml.write_text("<testsuite/>" if change == "empty_log" else xml.read_text().replace(
+            " />", f"><{tag}/></testcase>", 1))
+    save(file, item)
+    save(api_file, api)
+    if change == "missing":
+        file.unlink()
+    # Even a recomputed public index must not excuse an incorrect semantic record.
+    receipt = read(folder / "receipt.json")
+    before = runner.index(folder)
+    save(folder / "receipt.json", {**receipt, "originals": before})
+    with pytest.raises(ValueError):
+        verify(folder, b)
+    assert runner.index(folder) == before
+
+
+def test_partial_report_never_promotes_an_unrun_case(tmp_path):
+    report = runner.report(tmp_path, {}, "failed")
+    assert report["result"] == "not_passed" and set(report["cases"]) == set(PLAN)
+    assert {entry["status"] for entry in report["cases"].values()} == {"not_run"}
+
+
+def test_no_listener_outside_hosted_dispatch(monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    with pytest.raises(ValueError, match="hosted dispatch"):
+        runner.capture(None, None, {}, "", {}, [])

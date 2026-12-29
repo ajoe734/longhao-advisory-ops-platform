@@ -119,7 +119,7 @@ async function original(response) {
   const result = JSON.parse(bytes);
   const record = { method: req.method(), path: req.url().slice(new URL(req.url()).origin.length),
     status: response.status(), correlation: await response.headerValue("x-correlation-id"),
-    response_sha256: hash(bytes), version: result.version, result };
+    response_sha256: hash(JSON.stringify(result)), version: result.version, result };
   if (req.method() === "POST") {
     const headers = await req.allHeaders();
     Object.assign(record, { body: req.postDataJSON(), if_match: headers["if-match"],

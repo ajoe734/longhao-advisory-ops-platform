@@ -160,7 +160,15 @@ def check_png(path, expected):
     decoder = zlib.decompressobj()
     pixels = decoder.decompress(stream, size + 1)
     require(len(pixels) == size and decoder.eof and not decoder.unused_data
-            and max(pixels[::1440 * channels + 1]) <= 4 and len(set(pixels)) > 8, "empty or invalid screenshot")
+            and max(pixels[::1440 * channels + 1]) <= 4 and len(set(pixels[::83])) > 8, "empty or invalid screenshot")
+
+
+def check_request(request):
+    require(request["correlation"] and re.fullmatch(DIGEST, request["response_sha256"]), "request metadata")
+    result = request["result"]
+    require(isinstance(result, dict) and result, "empty API sample")
+    require(digest(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) ==
+            request["response_sha256"], "result digest")
 
 
 def check_step(folder, b, case, step, sample):
@@ -174,12 +182,35 @@ def check_step(folder, b, case, step, sample):
     require(row["route"] == ("#/research/candidates/decision-inbox?case=" + sample["case"]
                              if step.screen == R else "#/entitlements"), key)
     request = row["request"]
+    check_request(request)
     require(request["method"] == step.method and request["path"] == step.path.format(**sample)
-            and request["status"] in ((403, 404) if step.name == "researchDenied" else (200,))
-            and request["correlation"] and re.fullmatch(DIGEST, request["response_sha256"]), key)
+            and request["status"] in ((403, 404) if step.name == "researchDenied" else (200,)), key)
     before, after = row["before"], row["after"]
     require(type(before) is int and before > 0 and type(after) is int, "workspace version")
+    result = request["result"]
+    if step.path.startswith(DECISION) and step.method == "GET":
+        require(result["decision_id"] == sample["decision"], key)
+    if step.name in ("unknown", "unverified", "purposeDenied"):
+        require(result["unavailable"] == "access_denied" and result["member_return_bps"] is None
+                and result["verified_execution"] is None and result["net_profit_minor"] is None, key)
+    if step.name in ("noService", "denied"):
+        require(result["items"] == [], key)
+    if step.screen != R and step.name not in ("noService", "denied"):
+        initial = row["initial"]
+        check_request(initial)
+        require(initial["method"] == "GET" and initial["path"] == WORK.format(**sample)
+                and initial["status"] == 200 and initial["result"]["version"] == before
+                and initial["result"]["contract_id"] == sample["contract"]
+                and initial["result"]["customer_id"] == sample["customer"], key)
+    if step.screen == R and step.name != "researchDenied":
+        require(result["id"] == sample["case"] and result["event"]["event_id"] == sample["decision"], key)
+        if step.name == "snapshot":
+            require(result["member_binding"]["source_snapshot_id"] == sample["snapshot"], key)
     if step.method == "POST":
+        check_request(row["readback"])
+        require(result["contract_id"] == sample["contract"] and result["version"] == after
+                and row["readback"]["result"]["contract_id"] == sample["contract"]
+                and row["readback"]["result"]["version"] == after, key)
         require(request["if_match"] == f'"{before}"' and re.fullmatch(DIGEST, request["key_sha256"])
                 and request["body"] is not None and row["writes"] == 1
                 and after == before + (2 if step.name == "create" else 1), key)
@@ -199,13 +230,21 @@ def check_case(folder, b, case):
     require(row["binding"] == b and row["case_id"] == case and row["status"] == "passed", case)
     sample = row["sample"]
     require(sample["contract"] and sample["customer"] and sample["version"] > 0, "empty sample")
+    if case.endswith(("09-A-N01", "09-A-E02")):
+        require(sample["creates"] == 1 and sample["lookups"] == int(case.endswith("E02"))
+                and sample["request"], "reference recovery")
     if "UC-10-" in case:
         require(all(sample[k] for k in ("case", "decision", "snapshot")), "empty decision")
     require(row["effects"] == {"signatures": 0, "publications": 0, "sent": 0} and not row["failures"], case)
     version = sample["version"]
+    keys = set()
     for step in PLAN[case]:
         item = check_step(folder, b, case, step, sample)
         require(item["before"] == version, "mixed workspace versions")
+        if step.method == "POST":
+            request_key = item["request"]["key_sha256"]
+            require(request_key not in keys, "reused command key")
+            keys.add(request_key)
         version = item["after"]
     require(version == row["final_version"], case)
 
@@ -254,6 +293,12 @@ def report(folder, b, product_status):
                 flows=group(flows), screens=group(screens), cases=rows, originals=index(folder))
 
 
+def check_product_log(folder):
+    results = ET.parse(folder / "product.xml").findall(".//testcase")
+    require(Counter(x.attrib["name"] for x in results) == Counter(f"test_product[{k}]" for k in PLAN)
+            and not any(list(x) for x in results), "failed, skipped, duplicate or missing product case")
+
+
 def verify(folder, expected):
     check_binding(expected)
     require(read(folder / "binding.json") == expected, "checkout binding")
@@ -261,9 +306,7 @@ def verify(folder, expected):
     require(receipt["binding"] == expected and receipt["result"] == "passed", "not a successful run")
     require(receipt["originals"] == index(folder) and all(p.is_file() and not p.is_symlink()
             for p in folder.iterdir()), "changed originals")
-    results = ET.parse(folder / "product.xml").findall(".//testcase")
-    require(Counter(x.attrib["name"] for x in results) == Counter(f"test_product[{k}]" for k in PLAN)
-            and not any(list(x) for x in results), "failed, skipped, duplicate or missing product case")
+    check_product_log(folder)
     require(receipt == report(folder, expected, "passed"), "incomplete browser or product evidence")
     return receipt
 
@@ -308,6 +351,7 @@ def run_product(args, b):
                                      "--junitxml", folder / "product.xml", str(HERE / "test_receipt.py") + "::test_product"],
                                     env=env, cwd=product, stdout=log, stderr=subprocess.STDOUT)
         result.check_returncode()
+        check_product_log(folder)
         require(binding(args) == b, "checkout changed")
         status = "passed"
     finally:
