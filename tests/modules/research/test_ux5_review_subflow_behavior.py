@@ -720,9 +720,32 @@ def test_uc06_recovered_signing_package_exposes_review_ids_for_freeze(platform):
     assert ver.status_code == 200 and ver.json()["required_review_ids"] == []
     pkg = client.get(f"{API}/report-versions/{v2['id']}/signing-package", headers=auth("analyst"))
     assert pkg.status_code == 200, pkg.text
+    assert pkg.json()["report_version_id"] == v2["id"]
+    assert pkg.json()["version"] == ver.json()["version"]
+    assert pkg.json()["missing_reviews"] == []
+    previous = client.get(f"{API}/report-versions/{v1['id']}/signing-package", headers=auth("analyst"))
+    assert previous.status_code == 200, previous.text
+    old_ids = [row["id"] for row in previous.json()["reviews"]]
+    assert len(old_ids) == 2
     latest = {row["review_type"]: row for row in pkg.json()["reviews"]}
     review_ids = [row["id"] for row in latest.values() if row["decision"] == "approve"]
     assert len(review_ids) == 2
+
+    assert set(old_ids).isdisjoint(review_ids)
+
+    for suffix, ids in (("empty", []), ("old", old_ids), ("partial", review_ids[:1]),
+                        ("overflow", review_ids * 5 + review_ids[:1])):
+        refused = client.post(
+            f"{API}/report-versions/{v2['id']}/freeze",
+            headers={**auth("analyst"), "If-Match": ver.headers["etag"], "Idempotency-Key": f"uc06-rec-{suffix}"},
+            json={
+                "report_content_sha256": ver.json()["report_content_sha256"],
+                "bundle_manifest_sha256": ver.json()["bundle_manifest_sha256"],
+                "required_review_ids": ids,
+                "canonicalization": "RFC8785",
+            },
+        )
+        assert refused.status_code == 422, (suffix, refused.text)
 
     frozen = client.post(
         f"{API}/report-versions/{v2['id']}/freeze",
