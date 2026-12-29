@@ -432,23 +432,31 @@ def test_g4_data_gap_dispatch_idempotent_unknown_recovery_and_guards(monkeypatch
     }
 
     # Unconnected default host
-    unconn = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers=auth("finance-operator"))
+    unconn = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"]})
     assert unconn.status_code == 200 and unconn.json() == {"state": "not_connected", "work_id": None}
 
     # Unauthorized role denied
-    assert client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers=auth("marketing")).status_code == 403
+    assert client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("marketing"), "Idempotency-Key": payload["idempotency_key"]}).status_code == 403
 
     # Timeout -> unknown -> same-key lookup recovers single work item
     port = _FakeDataGapPort(PERSONAS_BY_KEY["finance-operator"].principal(), owner_id, expected_version=1)
     port.timeout_once = True
     app.dependency_overrides[data_gap_ports] = lambda: {"M14": port}
     try:
-        first = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers=auth("finance-operator"))
+        first = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"]})
         assert first.status_code == 200 and first.json() == {"state": "unknown", "work_id": None}
         recovered = client.post(f"{PATH}/data-gaps/dispatch", json=payload,
-                                headers={**auth("finance-operator"), "Analytics-Lookup-Only": "true"})
+                                headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"], "Analytics-Lookup-Only": "true"})
         assert recovered.status_code == 200 and recovered.json() == {"state": "confirmed", "work_id": "gap-work-1"}
         assert port.calls == ["lookup", "execute", "lookup"]
+        miss = {**payload, "idempotency_key": "ux5-kpi-gap-missing"}
+        for request in (miss, payload):
+            lookup = client.post(f"{PATH}/data-gaps/dispatch", json=request, headers={
+                **auth("finance-operator"), "Idempotency-Key": request["idempotency_key"], "Analytics-Lookup-Only": "true",
+            })
+            assert lookup.status_code == 200
+            assert lookup.json()["state"] == ("unknown" if request is miss else "confirmed")
+        assert port.calls == ["lookup", "execute", "lookup", "lookup", "lookup"]
         assert len(port.writes) == 1
     finally:
         app.dependency_overrides.clear()
@@ -460,10 +468,10 @@ def test_g4_data_gap_dispatch_idempotent_unknown_recovery_and_guards(monkeypatch
     complete_econ = complete_svc.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
     assert complete_econ["state"] == "complete"
     recovered_after_fix = DataGapHandoff(complete_svc, {"M14": port}).dispatch(
-        finance, {**payload, "idempotency_key": "ux5-kpi-gap-001"},
+        finance, {**payload, "idempotency_key": "ux5-kpi-gap-001"}, lookup_only=True,
     )
     assert recovered_after_fix.state == "confirmed" and recovered_after_fix.work_id == "gap-work-1"
-    assert port.calls == ["lookup", "execute", "lookup", "lookup"]
+    assert port.calls == ["lookup", "execute", "lookup", "lookup", "lookup", "lookup"]
 
     # Unauthorized role denied before port lookup even for an existing key
     with pytest.raises(PlatformError) as denied_err:
@@ -1114,7 +1122,7 @@ def test_g13a_improvement_compare_immature_not_connected_and_comparable(monkeypa
     row_id = client.get(f"{PATH}/metrics/rule_conversion_rate/records", params={"period_start": "2026-11-01", "period_end": "2026-12-01", "mode": "module_data", "as_of": iso(mature_now), "group": group["key"]}, headers=auth("sales-supervisor")).json()["records"][0]["id"]
 
     # Default host has no work_port -> not_connected
-    unconn = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1"}, headers=auth("sales-supervisor"))
+    unconn = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1"}, headers={**auth("sales-supervisor"), "Idempotency-Key": "compare-work-01"})
     assert unconn.status_code == 200 and unconn.json()["state"] == "not_connected" and unconn.json()["comparable"] is False
 
     # Construct a work record targeting the same group prefix over December observation window
@@ -1133,16 +1141,16 @@ def test_g13a_improvement_compare_immature_not_connected_and_comparable(monkeypa
     )
     app.dependency_overrides[improvement_work_port] = lambda: _FakeWorkPort(work)
     try:
-        immature = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1", "as_of": "2026-12-20T00:00:00Z"}, headers=auth("sales-supervisor"))
+        immature = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1", "as_of": "2026-12-20T00:00:00Z"}, headers={**auth("sales-supervisor"), "Idempotency-Key": "compare-work-01"})
         assert immature.status_code == 403  # sales cannot compare finance metric
 
-        immature_fin = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1", "as_of": "2026-12-20T00:00:00Z"}, headers=auth("finance-operator"))
+        immature_fin = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1", "as_of": "2026-12-20T00:00:00Z"}, headers={**auth("finance-operator"), "Idempotency-Key": "compare-work-01"})
         assert immature_fin.status_code == 200 and immature_fin.json()["state"] == "immature" and immature_fin.json()["comparable"] is False
 
-        missing_src = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1", "as_of": iso(mature_now)}, headers=auth("finance-operator"))
+        missing_src = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-1", "as_of": iso(mature_now)}, headers={**auth("finance-operator"), "Idempotency-Key": "compare-work-01"})
         assert missing_src.status_code == 200 and missing_src.json()["state"] == "not_comparable" and missing_src.json()["comparable"] is False
 
-        not_found = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-missing"}, headers=auth("finance-operator"))
+        not_found = client.post(f"{PATH}/improvements/compare", json={"work_id": "w-missing"}, headers={**auth("finance-operator"), "Idempotency-Key": "compare-work-01"})
         assert not_found.status_code == 404
     finally:
         app.dependency_overrides.clear()
@@ -1278,6 +1286,7 @@ def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
     assert ok.state == "comparable" and ok.comparable is True and ok.delta == "0.5" and ok.target_met is True
     assert ok.model_dump()["baseline"]["record_ids"] == ("n1", "n2")
     assert ok.followup.record_ids == ("d1", "d2")
+    assert ok.followup.rule_versions == work.rule_versions and ok.selection == sel
     assert ok.baseline.accounting is None and ok.contribution_delta is None
     assert ok.baseline.population_digest == work.population_digest != ok.followup.population_digest
     for digest in (None, ok.followup.population_digest):
@@ -1297,13 +1306,29 @@ def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
                 second = replace(second, id="n2")
             if drift == "version" and period.start.month == 1:
                 return replace(data, version="other")
+            if period.start.month == 1:
+                if drift == "month":
+                    second = replace(second, group=nov_key)
+                    first = replace(first, group=nov_key)
+                if drift in ("generation", "rule"):
+                    second = replace(second, evidence=(replace(second.evidence[0], **(
+                        {"at": datetime(2026, 11, 11, tzinfo=UTC)} if drift == "generation" else {"version": "S01@1.2"}
+                    )),))
             return replace(data, samples=(first, second))
 
-    for drift in ("swap", "overlap", "version"):
+    for drift in ("swap", "overlap", "version", "generation", "rule", "month"):
         changed = AnalyticsService(Drift(), None, clock=lambda: now, policy=UX5_EXTENDED_POLICY)
         blocked = ImprovementHandoff(changed, work_port=_FakeWorkPort(work)).compare(sales, {"work_id": "w-m10"})
         assert not blocked.comparable and blocked.target_met is None, drift
-    assert ok.followup.rule_versions == work.rule_versions and ok.selection == sel
+    filtered = sel.model_copy(update={"source": "S01", "rule_version": "S01@1.1"})
+    for bad in (work.model_copy(update={"population_digest": None}), work.model_copy(update={"selection": filtered})):
+        blocked = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(bad)).compare(sales, {"work_id": work.work_id})
+        assert not blocked.comparable and blocked.target_met is None
+    bound = ImprovementHandoff(ok_svc).preview(sales, filtered.model_dump())
+    filtered_work = work.model_copy(update={"selection": filtered, "population_digest": bound.population_digest})
+    compared = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(filtered_work)).compare(sales, {"work_id": work.work_id})
+    assert compared.comparable and compared.selection == filtered
+    assert compared.baseline.population_digest != ok.baseline.population_digest
 
     # Same Taipei day between snapshot as_of (2026-12-01) and observe_from (2026-12-01) MUST be not_comparable!
     same_day_work = work.model_copy(update={"observe_from": "2026-12-01", "observe_until": "2027-01-01"})
@@ -1367,7 +1392,7 @@ def test_g11_submit_lookup_first_and_idempotency_key_header_alignment():
     assert first.state == "unknown"
     # Mutate source version AFTER initial timed-out write; replay MUST still recover receipt!
     facts.ver = "m13-service-cases-v2"
-    recovered = ImprovementHandoff(svc, {"M13": _Port()}).submit(sup, payload)
+    recovered = ImprovementHandoff(svc, {"M13": _Port()}).submit(sup, payload, lookup_only=True)
     assert recovered.state == "confirmed" and recovered.work_id == "m13-w1"
     assert calls == ["lookup", "execute", "lookup"]
 
@@ -2391,13 +2416,24 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
                 return replace(inputs, costs=inputs.costs[:-1])
             if period.start.month == 3 and fault == "version":
                 return replace(inputs, statement_version="other")
+            if period.start.month == 3 and fault in ("reused", "wrong_period"):
+                row, *rest = inputs.ledger
+                ref = replace(row.evidence, id=f"rev-1-{row.chain}") if fault == "reused" else replace(
+                    row.evidence, at=datetime(2026, 1, 10, tzinfo=UTC))
+                inputs = replace(inputs, ledger=(replace(row, evidence=ref), *rest))
+            if period.start.month == 3 and fault == "share":
+                cost, *rest = inputs.costs
+                inputs = replace(inputs, costs=(replace(cost, amount=Decimal("900")), *rest))
             return replace(inputs, complete_ledger_kinds=frozenset({"recognized", "refunded", "commission_paid"}))
 
-    for fault in ("none", "cost", "version"):
+    for fault in ("none", "cost", "version", "reused", "wrong_period", "share"):
         svc = AnalyticsService(StatementFacts(), None, clock=lambda: now, policy=approved_policy)
         result = ImprovementHandoff(svc, work_port=_RawWorkPort(work_cost)).compare(fin, {"work_id": "w-cost"})
         if fault == "none":
             assert result.contribution_delta == "750" and result.followup.accounting.refunded == "0"
+            assert result.baseline.accounting.direct_cost == "1200"
+            assert result.baseline.accounting.shared_cost == "1800"
+            assert result.followup.accounting.commission_paid == "0"
         else:
             assert not result.comparable and result.target_met is None and result.contribution_delta is None
     for bad_cost_target in ("-10", "800.1234567", "8e2"):

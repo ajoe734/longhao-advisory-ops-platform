@@ -26,7 +26,7 @@ def boundary(case, monkeypatch):
         "other-actor": replace(actor, actor_id=uuid4()),
     }
     runtime = PlatformRuntime.bootstrap(authenticator=issuer, discover_modules=False)
-    monkeypatch.setattr(http, "AnalyticsService", lambda live, mock: adapter.analytics)
+    monkeypatch.setattr(http, "AnalyticsService", lambda live, mock, **options: adapter.analytics)
     with TestClient(http.create_app(runtime)) as client:
         yield client, payload, facts, target
 
@@ -45,6 +45,7 @@ def test_preview_without_target(boundary):
 
 def test_submit_without_target(boundary):
     client, payload, _, _ = boundary
+    client.app.dependency_overrides[improvement_ports] = lambda: {}
     response = client.post(SUBMIT, json=payload, headers=AUTH)
     assert response.status_code == 200, response.text
     assert response.json() == {"state": "not_connected", "work_id": None}
@@ -141,7 +142,7 @@ def test_synthetic_execute_timeout_recovers_original(connected):
     response = client.post(SUBMIT, json=payload, headers=AUTH)
     assert response.status_code == 200
     assert response.json() == {"state": "unknown", "work_id": None}
-    recovered = client.post(SUBMIT, json=payload, headers=AUTH)
+    recovered = client.post(SUBMIT, json=payload, headers={**AUTH, "Analytics-Lookup-Only": "true"})
     assert recovered.json() == {"state": "confirmed", "work_id": target.writes[payload["idempotency_key"]].work_id}
     assert [action for action, *_ in target.calls] == ["lookup", "execute", "lookup"]
 

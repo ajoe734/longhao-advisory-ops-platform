@@ -13,7 +13,7 @@ from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import PlatformError, Principal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .domain import ALL_BY_ID, CHAINS, ECON_ROLES, TAIPEI, Period, decimal_wire, local_date_time, wire
+from .domain import ALL_BY_ID, CHAINS, ECON_ROLES, TAIPEI, Period, decimal_wire, is_valid_evidence_version, local_date_time, wire
 from .service import AnalyticsService, _parse_filters
 
 OWNERS = {
@@ -353,7 +353,7 @@ class ImprovementHandoff:
         args = period.start.isoformat(), period.end.isoformat(), "module_data", wire(period.as_of)
         if (overview["period"] != period.view() or overview["mode"] != "module_data"
                 or target["state"] != "complete" or target["pending"] or target["gaps"]
-                or not metric["can_drill"] or not metric["source_version"]):
+                or not metric["can_drill"] or not is_valid_evidence_version(metric["source_version"])):
             raise _stale()
         rows = {}
         offset = 0
@@ -366,6 +366,8 @@ class ImprovementHandoff:
             for row in page["records"]:
                 if (not period.contains(datetime.fromisoformat(row["at"])) or row["state"] != "observed" or row["group"] != group
                         or not row["id"].strip() or row["id"] in rows):
+                    raise _stale()
+                if not row["sources"] or any(not is_valid_evidence_version(ref["version"]) for ref in row["sources"]):
                     raise _stale()
                 rows[row["id"]] = row
             if page["next_offset"] is not None and (
@@ -392,13 +394,35 @@ class ImprovementHandoff:
             rules = {overview["metric_version"]}  # computation rule, separate from statement version
         elif metric_id in M10_COHORT_METRICS:
             rules = set()
+            renewal = metric_id == "renewal_rate"
+            if _comparable_group_signature(metric_id, group) is None:
+                raise _stale()
+            parts = group.split("／")
             for row in rows.values():
-                versions = {ref["version"] for ref in row["sources"]
-                            if ref["module"] == "M10" and ref["resource"] == "source_generation"}
-                if len(versions) != 1:
+                at = datetime.fromisoformat(row["at"])
+                if parts[1 if renewal else 3] != at.astimezone(TAIPEI).strftime("%Y-%m"):
+                    raise _stale()
+                generations = [ref for ref in row["sources"]
+                               if ref["module"] == "M10" and ref["resource"] == "source_generation"]
+                if not generations:
+                    raise _stale()
+                if renewal:
+                    # S05 decisions may precede expiry. The effective rule revision is
+                    # distinct from the generation's historical rule number.
+                    if any(f"S05@{ref['version']}" != parts[2] for ref in generations):
+                        raise _stale()
+                    versions = {ref["version"] for ref in row["sources"]
+                                if ref["module"] == "M10" and ref["resource"] == "source_rule"}
+                    prefix = parts[2]
+                else:
+                    if any(datetime.fromisoformat(ref["at"]) != at for ref in generations):
+                        raise _stale()
+                    versions = {ref["version"] for ref in generations}
+                    prefix = f"{parts[0]}@{parts[2]}"
+                if len(versions) != 1 or not next(iter(versions)).startswith(prefix + "."):
                     raise _stale()
                 rules.update(versions)
-            if len(rules) != 1:
+            if len(rules) != 1 or (selected.rule_version and selected.rule_version not in rules):
                 raise _stale()
         elif metric_id == "retention_rate":
             if not all(any(ref["module"] == "M02" and ref["resource"] == "entitlement" for ref in row["sources"])
@@ -476,7 +500,7 @@ class ImprovementHandoff:
             principal, selected, overview, metric, target, selected.group, period, selected.record_id,
         )
         data = dict(selection=selected.model_dump(), population_digest=population_digest, metric_version=overview["metric_version"],
-                    source_version=metric["source_version"], rule_versions=tuple(sorted(rules)),
+                    source_version=metric["source_version"], rule_versions=rules,
                     value=target["value"], unit=metric["unit"], numerator=target["numerator"],
                     denominator=target["denominator"], evidence=tuple(ref.model_dump() for ref in evidence))
         fingerprint = _digest(dict(data, tenant=str(principal.tenant_id), actor=str(principal.actor_id)))
@@ -491,7 +515,7 @@ class ImprovementHandoff:
             if as_of_dt.tzinfo is None:
                 raise ValueError("naive as_of")
             cutoff = as_of_dt.astimezone(TAIPEI).date()
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise _invalid() from exc
         definition = ALL_BY_ID.get(request.selection.metric)
         if (definition is None or OWNERS[request.selection.metric] != request.module
@@ -541,7 +565,7 @@ class ImprovementHandoff:
         )
         quality = []
         for item in overview["metrics"]:
-            if item["id"] not in M13_QUALITY_METRICS | {"retention_rate"} or not item["source_version"]:
+            if item["id"] not in M13_QUALITY_METRICS | {"retention_rate"} or not is_valid_evidence_version(item["source_version"]):
                 continue
             for summary in item["groups"] or [item]:
                 if summary["state"] == "complete" and not summary["pending"] and not summary["gaps"]:
@@ -550,6 +574,7 @@ class ImprovementHandoff:
                                            numerator=summary["numerator"], denominator=summary["denominator"]))
 
         accounting = None
+        documents = set()
         if principal.roles & ECON_ROLES:
             econ, statement = self.analytics.economics_snapshot(
                 principal, period.start.isoformat(), period.end.isoformat(), "module_data", wire(period.as_of),
@@ -559,19 +584,32 @@ class ImprovementHandoff:
             cost = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
             if statement and statement != cost["source_version"]:
                 raise _stale()
+            for entry in (*econ["entries"], *econ["allocations"]):
+                ref = entry["source"]
+                if not is_valid_evidence_version(ref["version"]) or not period.contains(datetime.fromisoformat(ref["at"])):
+                    raise _stale()
+                documents.add((ref["module"], ref["resource"], ref["id"]))
+            if selected.metric == "service_cost_per_customer":
+                chain = next((row for row in econ["chains"] if row["id"] == group), None)
+                if not chain or chain["total_cost"] != node["numerator"] or econ["currency"] != "TWD":
+                    raise _stale()
             flows = econ["consolidated"]
             gaps = list(econ["gaps"])
             if econ["policy_state"] != "approved":
                 gaps.append("成本分攤政策尚未核定。")
-            if not statement or not statement.strip():
+            if not is_valid_evidence_version(statement):
                 gaps.append("缺少成本清冊版本。")
             if flows["refunded"] is None:
                 gaps.append("退款來源不完整。")
+            if flows["commission_paid"] is None:
+                gaps.append("佣金成本來源不完整。")
+            classified = econ["policy_state"] == "approved" and is_valid_evidence_version(statement)
             accounting = Accounting(
                 policy_state=econ["policy_state"], currency=econ["currency"],
                 recognized=flows["recognized"], collected=flows["collected"], refunded=flows["refunded"],
-                commission_paid=flows["commission_paid"], direct_cost=econ.get("direct_cost"),
-                shared_cost=econ.get("shared_cost"), total_cost=econ["total_cost"],
+                commission_paid=flows["commission_paid"], direct_cost=econ.get("direct_cost") if classified else None,
+                shared_cost=econ.get("shared_cost") if classified else None,
+                total_cost=econ["total_cost"] if classified else None,
                 contribution=econ["contribution"] if econ["state"] == "complete" and not gaps else None,
                 statement_version=statement, gaps=tuple(gaps),
                 evidence_digest=_digest(dict(tenant=str(principal.tenant_id), period=econ["period"],
@@ -583,7 +621,7 @@ class ImprovementHandoff:
             group=group, metric_version=overview["metric_version"], source_version=metric["source_version"],
             rule_versions=rules, record_ids=ids, population_digest=digest, numerator=node["numerator"],
             denominator=node["denominator"], accounting=accounting, quality=tuple(quality),
-        )
+        ), documents
 
     def compare(self, principal: Principal, payload: dict) -> ComparisonResult:
         try:
@@ -617,7 +655,7 @@ class ImprovementHandoff:
             if work_as_of_dt.tzinfo is None:
                 raise ValueError("naive work as_of")
             work_cutoff = work_as_of_dt.astimezone(TAIPEI).date()
-        except ValueError:
+        except (ValueError, OverflowError):
             return ComparisonResult(
                 state="not_comparable", comparable=False, work_id=req.work_id,
                 metric=work.selection.metric, unit=work.unit, as_of=req.as_of,
@@ -733,14 +771,14 @@ class ImprovementHandoff:
         contribution_delta = None
         if not reasons:
             try:
-                baseline = self._period_evidence(
+                baseline, baseline_docs = self._period_evidence(
                     principal, work.selection, baseline_overview, Period(base_start, base_end, work_as_of_dt),
                     work.selection.group, base_metric, base_node, work.selection.record_id,
                 )
-                followup = self._period_evidence(
+                followup, followup_docs = self._period_evidence(
                     principal, work.selection, followup_overview, period, follow_group_key, follow_metric, follow_node,
                 )
-                if (baseline.population_digest != work.population_digest
+                if (baseline_docs & followup_docs or baseline.population_digest != work.population_digest
                         or baseline.rule_versions != work.rule_versions or followup.rule_versions != work.rule_versions):
                     raise _stale()
                 if work.selection.metric in M10_COHORT_METRICS and set(baseline.record_ids).intersection(followup.record_ids):
@@ -748,7 +786,8 @@ class ImprovementHandoff:
                 before, after = baseline.accounting, followup.accounting
                 if before and after:
                     policy_state = "approved" if before.policy_state == after.policy_state == "approved" else "TBD"
-                    if before.currency and before.currency == after.currency and before.contribution and after.contribution:
+                    if (before.currency and before.currency == after.currency and before.contribution and after.contribution
+                            and before.statement_version == after.statement_version):
                         contribution_delta = decimal_wire(Decimal(after.contribution) - Decimal(before.contribution))
                     if work.selection.metric == "service_cost_per_customer" and (
                         not before.statement_version or not after.statement_version or
