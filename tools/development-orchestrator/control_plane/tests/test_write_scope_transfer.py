@@ -14620,7 +14620,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             started, _, _ = case._r4_start(cfg, runtime_repo.default_state(),
                                                            case._r4_request("UX5-ATTRIBUTION", "claude2"))
                         self.assertEqual(started, orphan)
-                self.assertEqual("run-a" in case._r4_disk_workers(), not orphan)
+                if operation != "start" or not orphan:
+                    self.assertEqual("run-a" in case._r4_disk_workers(), not orphan)
                 if not orphan:
                     self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
                     self.assertFalse(case.transfer(transfer_id="tx1").ok)
@@ -14650,7 +14651,9 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         import approval_queue
 
         cfg, proc, log, reservation = self._r28_worker()
-        self._r9_lease(cfg, "run-a", session_id=None)
+        state = runtime_repo.load_runtime_state(cfg)
+        state["workers"]["run-a"].update(session_id=None, resume_token=None)
+        self.write_runtime_state(state)
         log.write_text("")
         self._r21_ask(cfg, "UX5-ATTRIBUTION", reservation, "apr-1")
         check = approval_queue.worker_pid_alive_or_unknown

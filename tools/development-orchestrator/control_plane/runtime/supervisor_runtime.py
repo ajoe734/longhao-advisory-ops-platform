@@ -1757,15 +1757,6 @@ def _approvals_of_run(items: list[dict[str, Any]], worker: Mapping[str, Any]) ->
     return [item for item in items if item.get("worker_run_id") in names]
 
 
-def _approvals_are_complete(config: dict[str, Any]) -> bool:
-    try:
-        _read_approvals(config, complete=True)
-    except KeyError:
-        pass  # No approval queue is configured, so there is nothing to miss.
-    except (OSError, ValueError):
-        return False
-    return True
-
 
 def safe_load_approval_state(config: dict[str, Any]) -> dict[str, Any]:
     try:
@@ -7996,7 +7987,7 @@ def poll_workers(
 
     def current_approvals() -> dict[str, list[dict[str, Any]]] | None:
         try:
-            return _read_approvals(config)
+            return _read_approvals(config, complete=True)
         except KeyError:
             # Embedded supervisors may supply the repository without a queue path.
             try:
@@ -8253,8 +8244,6 @@ def poll_workers(
                     },
                 )
             continue
-        if worker.get("status") in {"waiting_approval", "suspended_approval"} and not _approvals_are_complete(config):
-            continue  # What it waits for may be in the part that is gone; that is no decision.
         pending = _approvals_of_run(approvals["pending"], worker)
         resolved = _approvals_of_run(approvals["history"], worker)
         if (

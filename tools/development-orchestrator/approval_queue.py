@@ -65,7 +65,7 @@ def _orphaned_worker_note(item: dict[str, Any], workers: list[tuple[str, dict[st
     if not run_id:
         return None
     # A run asks under its own name or under that of its reservation, and its record is on file under one of them.
-    named = [worker for key, worker in workers if run_id in {key, *names_of_run(worker)}]
+    named = [(key, worker) for key, worker in workers if run_id in {key, *names_of_run(worker)}]
     if not named:
         card = str(item.get("task_id") or "").strip()
         if any(
@@ -74,16 +74,18 @@ def _orphaned_worker_note(item: dict[str, Any], workers: list[tuple[str, dict[st
         ):
             return None  # The launch of this one has not told its name yet.
         return "Auto-pruned orphaned approval after its worker state disappeared."
-    notes = [_exited_worker_note(worker, tasks.get(card_of_lease(worker))) for worker in named]
+    notes = [_exited_worker_note(key, worker, tasks.get(card_of_lease(worker))) for key, worker in named]
     return None if None in notes else notes[0]
 
 
-def _exited_worker_note(worker: dict[str, Any], task: dict[str, Any] | None) -> str | None:
+def _exited_worker_note(key: str, worker: dict[str, Any], task: dict[str, Any] | None) -> str | None:
     if worker.get("delivery_phase") == "delivering":
         return None  # Its process is not on file yet, so a missing PID does not say that it exited.
+    if worker_pid_alive_or_unknown(worker):
+        return None  # Its final session record may still be on the way.
     if (
         not is_terminal_worker(worker) and worker_supports_approval_resume(_with_session(worker))
-        and delivery_receipt(str(worker.get("run_id") or ""), worker, task) is None
+        and delivery_receipt(key, worker, task) is None
     ):
         # Claude and its aliases (e.g. claude2) can resume from session state
         # after approval even if the original worker process exited, so keep
@@ -91,9 +93,7 @@ def _exited_worker_note(worker: dict[str, Any], task: dict[str, Any] | None) -> 
         # the last poll; the next one finds that and suspends the run. One that
         # has reported its end is not resumed any more.
         return None
-    if not worker_pid_alive_or_unknown(worker):
-        return "Auto-pruned approval because the worker exited before approval could be applied."
-    return None
+    return "Auto-pruned approval because the worker exited before approval could be applied."
 
 
 def _with_session(worker: dict[str, Any]) -> dict[str, Any]:

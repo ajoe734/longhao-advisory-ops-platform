@@ -267,7 +267,7 @@ def orphaned_leases(config: dict[str, Any], workers: Mapping[str, Any]) -> set[s
         return set()
     queued = {str(event.get("event_id") or "") for event in load_event_queue(config)}
     try:
-        pending = read_approvals(config)["pending"] if config.get("paths", {}).get("approval_queue") else []
+        pending = read_approvals(config, complete=True)["pending"] if config.get("paths", {}).get("approval_queue") else []
     except (OSError, ValueError):
         return set()
     return {key for key, record in candidates.items() if lease_is_orphaned(record, queued, pending, run_id=key)}
@@ -1316,6 +1316,28 @@ def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -
     return worker_delivery_unverified(run_id, worker, retain_receipt=True)
 
 
+def _antigravity_has_success(path: Path) -> bool:
+    """Only a complete JSONL stream can establish that no report was delivered."""
+    limit = 1024 * 1024  # worker_reported_outcome only sees the last MiB.
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if not data or len(data) > limit:
+        raise ValueError("empty or incomplete worker log")
+    success = False
+    for line in data.decode("utf-8").splitlines():
+        event = parse_single_object(line)
+        if event.get("event") != "result":
+            continue
+        result = event.get("result")
+        if not isinstance(result, dict) or result.get("status") not in ("ERROR", "SUCCESS"):
+            raise ValueError("unknown worker result")
+        if result["status"] == "SUCCESS":
+            if success:
+                raise ValueError("multiple worker deliveries")
+            success = True
+    return success
+
+
 def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any], *, retain_receipt: bool = False) -> bool:
     """An advertised result must be readable and match this run's consumption record.
 
@@ -1342,9 +1364,12 @@ def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any], *, retain
                 return True
     if reported is None and worker.get("mode") == "antigravity" and raw_log_path:
         log_path = Path(raw_log_path)
-        if not log_path.exists():
+        try:
+            if not _antigravity_has_success(log_path):
+                return not is_terminal_worker(worker)
+            reported = worker_reported_outcome({**worker_dict, "result_path": None})
+        except (OSError, ValueError, RecursionError, AttributeError):
             return True
-        reported = worker_reported_outcome({**worker_dict, "result_path": None})
         if reported is None:
             return True
 
