@@ -135,10 +135,11 @@ from control_plane.infra.queue_repo import (
 )
 from control_plane.infra.runtime_repo import (
     RunAlreadyKnown,
-    complete_records,
     RuntimeState,
     RuntimeStateLost,
+    card_fault,
     clear_dispatch_pause,
+    complete_records,
     delivery_is_unsettled,
     delivery_receipt,
     lease_started_elsewhere,
@@ -154,7 +155,6 @@ from control_plane.infra.runtime_repo import (
     read_state_document,
     record_pruned_worker_evidence,
     refuse_incomplete_state,
-    record_fault,
     recorded_run,
     release_worker_lease,
     retain_evicted_workers,
@@ -2730,8 +2730,8 @@ def _same_task_delivery_conflict(
         return "resource_admission:runtime_state_unreadable"
     workers = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
     if any(
-        record_fault(run_id, record, tracked=records is workers)
-        for records in (workers, _pruned_worker_evidence(state)) for run_id, record in records.items()
+        card_fault(record, tracked=records is workers)
+        for records in (workers, _pruned_worker_evidence(state)) for record in records.values()
     ):
         return "resource_admission:runtime_state_unreadable"
     given_up = _orphaned_leases(config, state, raw_disk_workers)

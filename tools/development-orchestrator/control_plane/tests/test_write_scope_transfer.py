@@ -10895,18 +10895,17 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         ]
 
     def test_r19_finding3_another_runs_record_does_not_settle_a_reservation(self) -> None:
-        b = "UX5-BONUS"
-        for card, transferred in (("UX5-ATTRIBUTION", True), (b, False)):
-            for pid in (os.getpid(), None):
-                with self.subTest(card=card, pid=pid):
+        card, b = "UX5-ATTRIBUTION", "UX5-BONUS"
+        for over in (False, True):
+            for alive in (True, False):
+                with self.subTest(over=over, alive=alive):
+                    process = subprocess.Popen(["sleep", "600"]) if alive else None
+                    pid = process.pid if process else None
                     cfg = self._r13_inbox_board()
-                    if transferred:
-                        self.assertTrue(self.transfer(transfer_id=f"r19-f3-{card}-{pid}").ok)
-                    if card == b:
-                        self._r9_lease(cfg, "run-a", card, status="completed", pid=None)
-                    else:
-                        self._r9_lease(cfg, "run-a", card, last_event_at=runtime.utc_now())
-                    over = self._r4_disk_workers()["run-a"]["status"] == "completed"
+                    self.assertTrue(self.transfer(transfer_id=f"r19-f3-{over}-{alive}").ok)
+                    self._r9_lease(
+                        cfg, "run-a", card, last_event_at=runtime.utc_now(), **({"status": "completed", "pid": None} if over else {}),
+                    )
                     state = runtime_repo.load_runtime_state(cfg)
                     with self.assertRaises(runtime_repo.RunAlreadyKnown):
                         self._r19_start_as(cfg, "run-a", pid=pid, state=state)
@@ -10929,11 +10928,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self._r5_command(cfg, "blocker", [b, "Over", "Claude"], AI_NAME="Codex2", ORCH_RUN_ID=lease_id)
                     self._r5_tick(cfg)
                     self.assertEqual(self._r19_reservations(), [lease_id] if pid else [])
-                    if pid:
-                        with mock.patch.object(runtime, "pid_is_alive", return_value=False):
-                            self._r5_tick(cfg)
+                    if process:
+                        process.kill()
+                        process.wait()
+                        self._r5_tick(cfg)
                         self.assertEqual(self._r19_reservations(), [])
-                    if card != b:
+                    if not over:
                         self.assertIn(self._r4_disk_workers()["run-a"]["status"], ACTIVE_WORKER_STATUSES)
                         self._r5_command(
                             cfg, "progress", [card, "Going on"], AI_NAME="Claude2", ORCH_RUN_ID="run-a",
@@ -10961,23 +10961,17 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self.assertTrue(path.exists())
                     self.assertIn("unconsumed", self.transfer(transfer_id="r19-f3-result").error)
 
-    def test_r19_finding3_a_name_that_is_only_remembered_is_not_given_again(self) -> None:
-        cfg = self._r13_inbox_board()
-        self._r9_lease(cfg, "run-a", status="completed", pid=None)
-        self._r15_evict(cfg, range(200))
-        self.assertNotIn("run-a", json.loads(self.state_file.read_text())["maintenance"]["pruned_worker_evidence"])
-        with self.assertRaises(runtime_repo.RunAlreadyKnown):
-            self._r19_start_as(cfg, "run-a", pid=os.getpid())
-        (lease_id,) = self._r19_reservations()
-        for _ in range(2):
-            self._r5_tick(cfg)
-        self.assertEqual(self._r19_reservations(), [lease_id])
-
-    def _r19_waiting_for_the_next(self, cfg: dict) -> dict:
-        """The attempt waits for approval-1; returns what a copy from before that remembers."""
-        late = dict(runtime_repo.load_runtime_state(cfg))
-        self._r18_next_request(cfg, looked=False)
-        return late
+    def test_r19_finding3_a_run_of_the_card_with_nothing_left_makes_way(self) -> None:
+        for where in ("on file", "pruned", "evicted"):
+            with self.subTest(where=where):
+                cfg = self._r13_inbox_board()
+                self._r9_lease(cfg, "run-a", "UX5-BONUS", status="completed", pid=None)
+                self._r18_leave(cfg, where)
+                ok, run_id, _ = self._r19_start_as(cfg, "run-a", pid=os.getpid())
+                self.assertEqual((ok, run_id), (True, "run-a"))
+                lease = self._r4_disk_workers()["run-a"]
+                self.assertEqual((lease["task_id"], lease["status"]), ("UX5-BONUS", "running"))
+                self.assertEqual(self._r19_reservations(), [])
 
     def test_r19_finding4_an_older_copy_does_not_change_what_an_attempt_waits_for(self) -> None:
         a = "UX5-ATTRIBUTION"

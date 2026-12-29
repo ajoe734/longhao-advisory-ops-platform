@@ -639,11 +639,15 @@ def may_still_write(record: Mapping[str, Any], *, tracked: bool) -> bool:
     )
 
 
-def record_fault(run_id: str, record: Any, *, tracked: bool) -> str | None:
-    """Why nobody can act on the record filed under ``run_id``: it does not say whose it is, or goes by two names."""
-    history = isinstance(record, Mapping) and not may_still_write(record, tracked=tracked)
-    fault = lease_fault(record, history=history)
-    if fault or history:
+def card_fault(record: Any, *, tracked: bool) -> str | None:
+    """Why nobody can act on this record: it does not say whose it is."""
+    return lease_fault(record, history=isinstance(record, Mapping) and not may_still_write(record, tracked=tracked))
+
+
+def _record_fault(run_id: str, record: Any, *, tracked: bool) -> str | None:
+    """Why the record filed under ``run_id`` is of no use: that, or it goes by two names and either could write."""
+    fault = card_fault(record, tracked=tracked)
+    if fault or not may_still_write(record, tracked=tracked):
         return fault
     names = [name for name in (record.get("run_id"), record.get("launched_run_id")) if not _is_blank(name)]
     others = [name for name in names if name != run_id]
@@ -671,7 +675,7 @@ def _unusable_records(document: Any) -> str | None:
     workers = known.get("workers") if isinstance(known.get("workers"), Mapping) else {}
     for records, tracked in ((workers, True), (_pruned_evidence(known), False)):
         for run_id, record in records.items():
-            fault = record_fault(run_id, record, tracked=tracked)
+            fault = _record_fault(run_id, record, tracked=tracked)
             if fault:
                 return f"run {run_id} {fault}"
     return next(
@@ -2028,11 +2032,18 @@ def save_watcher_state(
 
 
 def recorded_run(state: Mapping[str, Any], run_id: str) -> Mapping[str, Any] | None:
-    """What is on file of this run; empty if only its end is remembered, None if nobody has heard of it."""
-    for records in (state.get("workers") or {}, _pruned_evidence(state)):
-        if run_id in records:
-            return records[run_id]
-    return {} if _run_mark(run_id) in _ended_runs(state) else None
+    """What is on file of this run, as a lease or as evidence; None if there is no record of it."""
+    return (state.get("workers") or {}).get(run_id) or _pruned_evidence(state).get(run_id)
+
+
+def _may_take_its_place(run_id: str, known: Mapping[str, Any], reservation_id: str, launched: Mapping[str, Any]) -> bool:
+    """Whether a launch may go on file where ``known`` is: that is itself, or a run of the same card with nothing left."""
+    if reservation_id in (run_id, known.get("reservation_id")):
+        return True
+    return (
+        card_of_lease(known) == card_of_lease(launched) and not may_still_write(known, tracked=True)
+        and not _worker_has_unresolved_deliverable(run_id, known) and _held_worktrees(known) <= _held_worktrees(launched)
+    )
 
 
 def open_worker_lease(
@@ -2051,8 +2062,9 @@ def open_worker_lease(
     ``replace_run_id`` names that reservation, and the run it became takes its
     place under the name the launch gave it. What proves that it was started now
     is the open reservation. A run that is on file, or was, is not started a
-    second time, unless it is the very one that reservation has become: what the
-    other one left behind would be gone with its record.
+    second time, unless it is the very one that reservation has become, or one
+    of the same card that is over: what any other one left behind, or is still
+    about to, would be gone with its record.
     """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)
@@ -2064,8 +2076,9 @@ def open_worker_lease(
         if disk_state.on_disk and replace_run_id and not _is_launching(workers.get(replace_run_id)):
             raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
         known = recorded_run(disk_state, run_id)
-        if disk_state.on_disk and known is not None and not (
-            replace_run_id and replace_run_id in (run_id, known.get("reservation_id"))
+        if disk_state.on_disk and (
+            known is not None and not _may_take_its_place(run_id, known, replace_run_id, worker_record) if replace_run_id
+            else known is not None or _run_mark(run_id) in _ended_runs(disk_state)
         ):
             raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
         if replace_run_id and replace_run_id != run_id:
