@@ -1263,3 +1263,40 @@ base eae02b94f4511613b7f58ab04f462a0bb86a3b3a，承接 ea1cbc626c2333f6785e9893a
 | 4 | 建單已消費、送前 cancelled | legendflow_delivery/plugin.py guard_delivery → _resolve → _scope，主件、附屬件、證據的 M07 ObjectAssetPort.sha256_of 回 None 須重驗，錯值拒絕 |
 | 5 | 決策隔離後 retain_original 仍停送 | _decision_current 與 legendflow_delivery/service.py 送前重查須等待裁定，採用新版不得恢復舊件 |
 | 6 | 會員 403 時 S07.2 仍可讀 | research/signing.py SigningView._reading 與 M09 共用原件及證據檢查，保留簽署與實際回執 |
+
+### 第九輪重現與修正
+
+退修來源為 PR #681 獨審 generation 55207ac212d84c149d6eaae6153ad98f。沿用 966 行函式，以下在對應提交根目錄執行。b949acfb94dde2141dc428e758db391e6e7e9c90 僅加測試與本表，產品為 f74fd8c1。第一行在該版退出 1，14 敗、6 過、143 未選。其餘為窄範圍重驗，各組有重疊。M05 原測例與斷言未改。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+q=qa/test_ux_v5_research.py
+run_research_tests qa/test_ux_v5_decision.py::test_a_confirmed_version_is_adopted_on_the_same_research_and_the_old_one_is_kept $q -k 'confirmed_version_is_adopted or invalidates_old_actions or recorded_interruption or (dispatch_dependency_retry and gap)'
+run_research_tests qa/test_ux_v5_decision.py $q -k 'confirmed_version_is_adopted or invalidates_old_actions'
+run_research_tests -p tests.modules.research.lock_trace $q -k '(dispatch_dependency_retry and gap) or (recorded_interruption and not (conflict or adopt))'
+run_research_tests -p tests.modules.research.lock_trace $q -k 'recorded_interruption and (conflict or adopt)'
+run_research_tests $q -k scope_recheck_gap
+```
+
+| 項 | 產品位置與測試結果 | 邊界 |
+|---|---|---|
+| 1 | research/service.py 的 set_publication_scope 在已提交收據之後，先檢查目前草稿的來源差異。412 改回 409 decision_version_changed，依新決策重審後 201。 | 保留其他舊頁 412、不同鍵及重播測試。 |
+| 2 | research/service.py 的 _gate 透過 _draft_decision 比對 M05 目前事件與草稿證據，decision/research_port.py 的 guard 納入 record_report_review。原直接 201 改為 409，原專業覆核仍只有一筆。 | M07 原授權、角色、CAS、拒絕決定保留。 |
+| 3 | commit_draft 進鎖後再核決策與 ETag。第二 TestClient 在進鎖前採用新版，原 201 改為 412，只有原稿，重讀比較後可建稿。 | 1–3 窄驗於 8702dc38 提交前啟動，6 過、209 未選，exit 0。提交時保留非決策來源差異檢查，最終覆驗見下。 |
+| 4 | research/artifacts.py signed_assets_intact 與 legendflow_delivery/plugin.py _scope 區分無摘要與不符。建單原無 retry，送前 cancelled，修後暫缺留原事件或工作，恢復一次傳送。 | 8cbcca25 與第 6 項合驗 12 過、150 未選，exit 0。測試保留錯值、逾時、附屬報告與證據對照。 |
+| 4 延伸 | research/service.py matches_advice 及 research/signing.py ReplacedPackageGuard.verify 的第二次讀取也可能暫缺。dc556b24 初探按 UUID 排序取末件誤取其他證據，未採計。def0d503 改按 publication-scope 標籤定位，建單與送前 2 敗，exit 1。ba4fc46a 改回報 PublicationUnavailable，由 M09 的 _DispatchBundles 傳遞，暫缺及錯值 4 過、168 未選，exit 0。 | 僅測試改以標籤選擇故障目標。無值可重試，錯值仍拒絕。 |
+| 5 | legendflow_delivery/plugin.py _decision_current 先比對事件與來源。衝突待裁定時 service.py 的 mark_sending 釋放租約，30 秒後重查，不耗技術失敗次數。原 cancelled，66825c5d 跨 6 次各 60 秒等待，保留原版重驗後只送一次，採用新版 403 零送，2 過、160 未選，exit 0。 | 30 秒為本次內部輪詢間隔，沿用到期、撤權及簽章撤銷檢查。一般依賴故障仍有既有重試上限與救援流程。 |
+| 6 | research/signing.py _reading 共用 signed_assets_intact。原稿來源或摘要暫失時已簽仍 verified，會員 403，S07.2 從誤示可讀改為阻塞並指出責任。 | 第 4、5 項皆驗原簽署與傳送。另驗已有真實狀態的合成供應商回執不被阻塞覆蓋。 |
+
+### 跨模組重跑命令
+
+產品最後變更 ba4fc46a8ca1c0c7297c54f79fc36bc62639897d。b4b5465fe59d53b81520596daff0e6dd0efb499c 另加同一直接覆核入口在新稿重新通過的正例。沿用上述 q 與函式。
+
+```bash
+run_research_tests -p tests.modules.research.lock_trace qa/test_ux_v5_decision.py $q tests/modules/research/test_ux5_review_subflow_behavior.py -k 'confirmed_version_is_adopted or invalidates_old_actions or adopted_decision_version or original_event or withdrawn_source or after_publication or declined_case or usable_report or excluded_report or reject_blocks_scope or superseded_source or scope_committed or member_research_is_private or receipts_during_read_outage or shared_reading_is_reviewed'
+run_research_tests -p tests.modules.research.lock_trace $q -k 'dispatch_rechecks_basis or revision_restore_reading or digest_mismatch or dispatch_definitive_denial or retry_readability or recorded_interruption or (dispatch_dependency_retry and (gap or asset))'
+run_research_tests tests/modules/agora_review/test_{contract_worker_http,round2_review_regressions,security_automation,uat,ui_contract}.py
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+run_research_tests tests/modules/legendflow_delivery/test_ux5_{common_report_access,report_eligibility,redrive_preflight}.py
+run_research_tests -p tests.modules.research.lock_trace $q -k 'invalidates_old_actions or test_uc07_b or test_uc07_c_n01 or test_uc06_a_n01 or recovery_rejects_changed_advice'
+```
