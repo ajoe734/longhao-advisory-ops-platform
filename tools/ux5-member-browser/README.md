@@ -64,7 +64,8 @@ python3 tools/ux5-member-browser/run_member.py verify "$EVIDENCE" \
 
 - **工具提供的合成資料**。每案由 `scenario` 與 `Portfolio` 建立獨立世界。回執遺失時暫停該案排程查詢以量測使用者手動查原筆。S10.1 在決策建立後用實際案件、事件摘要、會員與快照限定 M05 合成讀取，沿用產品方向及適用性判斷。共通版本與 M09 閱讀憑據中的簽署時間、識別及發布識別都是測資，未建立簽章或發布件。M02 的 `qa.decision_for` 僅註冊該決策的私人讀取資料。M09 只對該版提供合成資格，仍查當前綁定。分階回執、對帳及編修只在已接線的假來源供值。各案 `signatures/publications/sent` 增量皆須為零。這些測試無法證明正式簽署、發布、投遞或外部供應商整合。
 - **固定產品版的缺口**。基準 `contracts_entitlements/plugin.py` 未登錄會員發布消費者、成交與交付分階服務，`EntitlementsScreen` 未將契約營運導到會員模式。決策 API 的 `MemberPortfolioBinding.versions()` 與管理端缺會員快照。改 Profile 後來源顯示「來源綁定已變更」，基準 `DecisionInbox._actions` 仍提供補研／引用，工具會拒收。須由產品提供有效的快照顯示及交接限制。
-- **編修回傳的接回位置**。依 [S10.1 原稿](../../docs/ux-v5/text/S10_1.txt) 的外部編修狀態核對摘要與數字／結論差異。工具用合成身分經正式 API 補研、指派、開啟對話與請求修訂，以真實申請 ID 限定 `FakeServant.get_revision_status`，用原稿與結果摘要限定 `FakeArtifactDiff`。未送外部請求或回呼。基準沒有把這些讀取接到 S10.1。公開 `Revision` 缺差異欄位，[M06 內部投影](../../apps/api/src/modules/agora_review/README.md) 的 `WorkspaceRevision` 才有 `significant_diff` 和 `diff_summary`。待產品讀取同案合成回傳並在決策詳情呈現 [RevisionCompare](../../apps/admin/src/features/agora_review/RevisionCompare.tsx)，工具會核對 review、candidate、原稿及新版識別、完成狀態、重大差異與兩條摘要。若正式整合採其他元件，需按該版契約調整定位並重跑。只有假供應商回值或單獨元件成功，`revision` 仍不通過。
+- **編修回傳的接回位置**。10-A-E01 由合成分析師與研究主管透過正式 API 補研、指派、開對話及請求修訂。工具在該次 POST 內把同租戶、同案、同對話的 `review.revision_requested` 交給 [ServantDispatchPublisher](../../workers/tasks/agora_review/tasks.py) 與 `FakeServant`，其餘事件沿用原 consumer。確認一筆工作及 `running` 後，以 `FakeArtifactDiff` 登記原稿與新版摘要的差異。合成 `servant-adapter` 用 M06 測試金鑰對原始請求內容計算 HMAC，經行程內 TestClient 向 `/api/v1/webhooks/servant-revisions` 送一次綁定原修訂、對話與原稿的回呼。只驗回呼來源，不簽署報告、不連真實供應商。202 後仍須確認 `accepted` 並回讀 [M06 工作區投影](../../apps/api/src/modules/agora_review/service.py) 的 `completed`、新版與兩條重大差異。缺合成埠時記錄 `gap`，不補接產品服務。
+- **S10.1 尚缺比較畫面**。公開 `Revision` 未含差異欄位，`get_review_case_workspace` 回傳的 `WorkspaceRevision` 才有 `significant_diff` 和 `diff_summary`。基準決策詳情未掛載 [RevisionCompare](../../apps/admin/src/features/agora_review/RevisionCompare.tsx)。依 [S10.1 原稿](../../docs/ux-v5/text/S10_1.txt)，母卡仍須實測同一決策的審查案、候選、原稿與新版識別、完成狀態及數字／結論差異。單獨編譯元件通過不能補足此畫面，缺比較時 `revision` 仍失敗。若整合版使用其他元件，須依該版契約調整定位後重跑。
 - 正式簽署、發布、未讀提醒、其他獨立契約延續、資料保存核定、UC-14 服務案件及 S12.3／S13.2 下游成效與費用核決仍由母卡及相依驗收核對。資料來源、時效門檻、正式適用範圍及報酬方法待具名業務與治理核定。未核定時報酬率保持空值。此工具只覆蓋 1440×900、zh-TW Chrome，不取代其他尺寸或 Windows Edge。
 - `operational_acceptance_sha` 由母卡在實際合格後按既有規則登錄固定產品版。`ux_v5_acceptance_report` 由母卡附上分項報告、可查的原件與具名決議。工具不代填任一鍵，不變更母卡、候選或政策。
 
@@ -87,7 +88,7 @@ python3 -m pytest -q --tb=short tests/modules/member_portfolio/test_ux5_member_s
 | 完整性及工作流 | 工具程式 `1f9c4e5bc5fca973160a0ec5ce19c561dd5b96d4` 的 Python 34、Node 6 通過，退出 0。完整格式測資只放 pytest 臨時目錄，錯版、混輪、缺件、空樣本、略過和產品失敗均拒收 | PR 快速檢查後交 Claude 全項獨審，核准後由既有 CI 對同候選做完整檢查 |
 | 六條流程、四畫面 | 基準隔離副本 `npm run build --prefix apps/admin` 退出 0。既有 Node 145 通過，窄範圍 pytest 11 通過、60 未選，退出 0。跨 checkout `--collect-only` 列出 20 案 | 目前未執行 hosted 瀏覽器驗收。產品、政策及外部結果保留未通過或未執行 |
 
-### Claude 首輪退修與本輪核驗
+### Claude 首輪退修與第二版核驗
 
 [PR #717](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/717) 的前候選為 `9234d67450c93fd8e3b6ee8393aa3df95c836b7d`。本輪下表及上列指令對應程式與測試版 `d6de0922ea077c2077d45d0663bd3b76516d7fec`，tree `fdb5c3ac8f3d55b5a94de73031a96da9a16a5c75`。後續只補本文，最終 SHA、PR head、同版 run／attempt 由本卡 handoff 記錄。前輪核准或其他 SHA 的 CI 結果均不沿用。
 
@@ -101,7 +102,51 @@ python3 -m pytest -q --tb=short tests/modules/member_portfolio/test_ux5_member_s
 | F4 拒讀 | `DecisionInbox._require_role`、`DecisionDetails.tsx` 與 `shell/states.tsx::StatePanel`。鎖定詳情區 403、錯誤代碼、轉交提示、關聯 ID，查無敏感內容與命令 | 舊定位等不到面板。現 `updated_profile` 通過，加入快照洩漏即拒收。F2–F4 及 F5 舊探針合跑為 3 failed，退出 1 |
 | F5 不適用報告 | `DecisionActionForm` 依正式研究列表過濾選項。`research_input` 以 2330 新增事件、反向合成範圍及產品 `_support_gaps` 提供排除理由 | 原樣本空且 API 仍列引用。現 `excluded_research` 驗證 UI 無引用、可填補研、顯示同版本反向理由及 API 409，強加引用選項即拒收 |
 | F6 共通版本與私人交付 | `research_advice` 在畫面選完後經正式 `link_research` 交接，`private_research_input` 將另一私人版本綁在同一決策、同一會員與現行權益 | `supported_and_private` 舊版缺同決策版本及交付，退出 1。現可選正確連結、本人可讀，錯版、他人及 Profile 變更後拒讀。基準缺快照，整案保留失敗 |
-| F6 編修 | `revision_input` 使用原案件的 M06 修訂識別。`checkComparison` 對應 M06 比較元件 | 前版沒有回傳來源。現 `excluded_research` 核對同筆回傳、其他 ID 查無、原稿摘要不符無差異。單獨編譯的比較元件可顯示兩條差異，缺一條拒收，實際 S10.1 尚無元件。另由 `unwired_reads` 確認 M05、M06、M09 缺埠時不補接線 |
+| F6 編修 | 第二版只改寫假供應商查詢，`isolatedComparison` 手填完成狀態與差異，漏查案末事件失敗 | Claude 第二輪確認仍有工具缺陷。修訂未送件，回傳也未進平台。下節記錄正式送件、合成回呼與投影回歸。S10.1 缺比較元件另列產品缺口 |
 | 收據與副作用 | `run_member.py::check_step/check_research/check_case` 核對參照、撤回授權版、來源回讀、決策、共通與私人版本、編修及埠來源 | `mismatched_observation` 九種錯配均拒收。既有錯 SHA／tree、混 run／attempt、缺件、略過、空樣本、畫面與產品失敗檢查保持。兩個研究案例前後簽章、發布、發送皆為 0 |
 
 本輪上列四條測試命令依序為 **50 passed、6 passed、145 passed、11 passed（另 60 未選）**，退出碼皆為 0。兩次 Python 套件測試各有一則 Starlette TestClient 相依套件棄用警告。`git diff --check 59835aaa..HEAD` 退出 0。以乾淨基準副本執行 `run_member.py init` 及 `bind` 成功，使用離線測試 run 101、attempt 2，未實測的 `verify` 如預期退出 1。於產品副本以 `MEMBER_BROWSER_DIR` 及上列 PYTHONPATH 執行 `python3 -m pytest -q --collect-only "$TOOL_DIR/test_receipt.py::test_product"` 收集 20 案，產品 `git diff --exit-code HEAD` 退出 0。未執行 hosted dispatch、Chrome、真實像素或外部驗收。母卡仍需就固定整合版取得 20 案 66 步的 1440×900 繁中原件、正式政策決議和驗收報告。
+
+### Claude 第二輪退修與第三版核驗
+
+#717 的首輪候選 `9234d67450c93fd8e3b6ee8393aa3df95c836b7d` 與第二輪候選 `05145bcfca73cf6c83d508c4a00a04e2f4291dcf` 都無法讓 10-A-E01 取得已完成的修訂。Claude 第二輪已確認 F1–F5、F6 共通與私人版本修正。下表只追蹤 F6 編修回傳及相鄰回歸。程式與測試版為 `17aca724db7d65bee95f065ebbff6163f970694a`，tree `eee5e799c97c20bb7b70e155fe7a19e6a3c8aae5`。後續只更新本文，最終候選、PR head 與同版 CI 見 UX5-MEMBER-DEV-14 的 handoff。
+
+| 項目 | 呼叫路徑與修正範圍 | 前後結果與驗證 |
+|---|---|---|
+| G1 送件必敗 | `longhao_platform/http.py` 在 POST 回應前執行 `world.tick()`，`SyntheticWorld._deliver` 將送件事件交給只收候選事件的 `M06EventConsumer`。`test_receipt.py::prepare_revision` 限該次送件呼叫產品 publisher | 第二版 `unsupported` 無錯，`revision` 多一筆 `ValidationError: event type is not consumed by M06`。修正後回呼前為 `running`，一筆工作。所有離線會員案都在案末斷言 `world.failures` 為空 |
+| G2 回傳與差異 | `get_revision_status` 只供送件前查重。`post_revision_callback` 經 M06 的 `receive_servant_revision` 建立結果。`workspace_revision` 以指派分析師身分讀同案投影，`test_member.mjs::isolatedComparison` 原樣交給比較元件 | 第二版再 tick 三次仍 `queued`，零工作、零結果。修正後 202 `accepted`，GET 與投影皆 `completed`，有一筆新版，原審查案及候選不變。重大差異為配置上限 8% → 4%、新增 → 暫緩。簽章、發布、發送增量全為零 |
+| 錯綁與缺埠 | `revision_callback_rejects_wrong_scope` 分別改修訂 ID、對話或原稿的外部 ID，使用各自正確的合成 HMAC。`unwired_reads` 另移除 consumer、回呼金鑰來源或差異埠 | 三種錯綁都收到 `quarantined`，原件仍 `running`，結果與差異皆空。缺埠均保留 `gap`。含 `excluded_research` 在內的窄測共 5 通過、48 未選，退出 0（`06fb4090d29508a7a3d0edbcea25e9e526e460ff`） |
+| 收據 | `run_member.py::check_research` 同時核對投影的 `revision_state`、畫面完成狀態及重大差異提示 | 舊檢查接受 queued 或漏掉兩種畫面文字之一，新增三項負測原為 3 failed，退出 1。修正後加上完整格式正例為 4 通過、52 未選，退出 0。原有錯版、混輪、缺件、略過與副作用檢查保留 |
+
+在固定產品 `59835aaa1682fb0a9835142a5fd50ed126597fe9` 的乾淨副本，以兩版工具分別執行以下最小重現。從產品根目錄執行，`TOOL_DIR` 指向各版的 `tools/ux5-member-browser`。第二版退出 1，第三版退出 0。此探針只查送件與回傳，畫面另由上列工具 pytest 的 `test_offline_excluded_research` 檢查。
+
+```sh
+PYTHONPATH=.:apps/api/src:tests/modules/member_portfolio:"$TOOL_DIR" python3 - <<'PY'
+from contextlib import closing
+from pytest import MonkeyPatch
+import test_receipt as t
+from modules.agora_review.domain import ActorContext
+
+with MonkeyPatch.context() as patch:
+    t.decisions_in_memory.__wrapped__(patch)
+    with closing(t.scenario.__wrapped__(patch)) as setup:
+        p = t.portfolio.__wrapped__(None, next(setup), patch)
+        s = t.sample_for(p)
+        def show(through=None):
+            print(through or "revision", [(f["event_type"], f["error"]) for f in p.world.failures])
+        t.advice(p, "10-A-E01", s, show)
+        for _ in range(3):
+            p.world.tick()
+        m = p.world.modules["M06"]
+        ctx = ActorContext(p.world.tenant_id, p.seeder.actor("analyst"), t.PERSONAS_BY_KEY["analyst"].principal().roles)
+        row, = m.services["service"].get_review_case_workspace(ctx, s["review"])["revisions"]
+        http = p.get("analyst", "/revision-requests/" + s["revision"])
+        print(http["state"], m.services["servant"].submitted_job_count(s["revision"]),
+              m.repository.read(lambda state: len(state.revision_results)), row["significant_diff"], row["diff_summary"])
+        assert not p.world.failures and row["state"] == "completed" and row["diff_summary"] == s["diff_summary"]
+PY
+```
+
+第三版依上列四條測試命令執行，工具 pytest **56 通過**、工具 Node **6 通過**、既有會員 Node **145 通過**、會員 API **11 通過、60 未選**。另跑 `python3 -m pytest -q --tb=short tests/modules/agora_review/test_contract_worker_http.py tests/modules/agora_review/test_uat.py`，**20 通過**。各命令退出 0，工具與會員 API 各有一則 Starlette TestClient 棄用警告。固定產品副本不套補丁。首次副本仍指向工具 SHA，`bind` 拒絕，改以確實檢出基準的副本重測，離線 run 101、attempt 2 的 `init`、`bind` 退出 0，無原件的 `verify` 退出 1，跨目錄收集 20 案，產品 `git diff --exit-code HEAD` 及工具 `git diff --check 59835aaa..HEAD` 均退出 0。
+
+本次沒有啟動服務、瀏覽器或 hosted dispatch。六子流程、四畫面與 20 案 66 步的實測及像素核對仍由 UX5-MEMBER 在整合版完成。既有唯讀工作流、固定 actions 及失敗原件保存規則未變。獨審與完整 CI 都須對應新候選。
