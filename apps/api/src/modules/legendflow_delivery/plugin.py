@@ -164,6 +164,8 @@ class SyntheticReportEligibility:
             return None
         try:
             grant = authority.current(report.tenant_id, report.id)
+        except (LookupError, AttributeError, TypeError, ValueError):
+            raise
         except Exception as exc:
             raise DependencyUnavailableError("report authority unavailable") from exc
         if grant is None:
@@ -176,7 +178,7 @@ class SyntheticReportEligibility:
                 or grant.source_ref_sha256 != canonical_hash(report.source_artifact_ref)
                 or grant.evidence_sha256 != tuple(
                     self.world.assets[key].sha256 for key in report.evidence_snapshot_asset_ids)):
-            raise DependencyUnavailableError("report authorization mismatch")
+            raise ValueError("report authorization mismatch")
         return grant
 
     def resolve(self, context: ActorContext, report_version_id: str, now: datetime) -> ReportEligibility | None:
@@ -218,7 +220,9 @@ class SyntheticReportEligibility:
                         if not linked or store.content_sha256(tenant, linked_id) != linked.content_sha256:
                             return False
                 return True
-            except (DependencyUnavailableError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
+            except OSError as exc:
+                raise DependencyUnavailableError("report lookup unavailable") from exc
+            except (LookupError, AttributeError, TypeError, ValueError, RuntimeError):
                 return False
 
         publications.guard_report(tenant, publication_id, readable)
