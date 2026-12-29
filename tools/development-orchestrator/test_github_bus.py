@@ -6624,6 +6624,7 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.comment("MIDDLE", 82, "/approve")
         self.assertIsNone(self.round())
         self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+        self.now += timedelta(seconds=5)
         self.comment("MIDDLE", 83, "/retry")
         self.assertIsNone(self.round())
         self.assertEqual((self.card("MIDDLE")["status"], self.resumed), ("in_progress", ["MIDDLE"]))
