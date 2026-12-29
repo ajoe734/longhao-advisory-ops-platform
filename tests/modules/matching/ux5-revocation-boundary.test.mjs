@@ -65,7 +65,7 @@ function start(t, respond, hash = route) {
   return { ...ui, find, ready };
 }
 
-function hidden(ui, key) {
+function hidden(ui, ...sensitive) {
   const { document } = ui;
   assert.ok(!document.querySelector("#conditions, .m03-stack, dialog[open], #evaluation-facts-title"));
   assert.equal(ui.panel().querySelector("form, input, textarea, select, a"), null);
@@ -73,18 +73,18 @@ function hidden(ui, key) {
   const values = [...document.querySelectorAll("input, textarea, select")].map(field => field.value);
   const attrs = [...document.body.querySelectorAll("*")].flatMap(el => [...el.attributes].map(attr => attr.value));
   for (const value of [customer, other, original.id, original.questionnaire_version, original.rule_version,
-    ...original.conditions, noMatch.profile_version, noMatch.candidates[0].name, draft, key].filter(Boolean)) {
+    ...original.conditions, noMatch.profile_version, noMatch.candidates[0].name, draft, ...sensitive]) {
     assert.ok(!document.body.textContent.includes(value), "case text");
     assert.ok(!attrs.some(attr => attr.includes(value)), "case attribute");
     assert.ok(!values.some(input => input.includes(value)), "case input value");
   }
 }
 
-async function refused(ui, key) {
+async function refused(ui, ...sensitive) {
   await until(() => ui.panel()?.querySelector('[data-state="denied"]'));
   assert.match(ui.panel().textContent, /無權限或找不到評估/);
   assert.ok(ui.panel().textContent.includes("synthetic-revoked"));
-  hidden(ui, key);
+  hidden(ui, ...sensitive);
 }
 
 for (const source of ["360", "申請"]) {
@@ -255,3 +255,80 @@ for (const source of ["釐清抽屜", "統計", "歷史評次", "契約影響", 
     assert.equal(ui.posts().length, 0);
   });
 }
+
+// #733 phase 8: two lost S03.2 decisions in one tab, reconciled newest first.
+test("同客戶兩筆確認無方案遭拒後重載，依各自的評估、版本、理由與鍵倒序核對", async t => {
+  const newer = { ...original, id: other, version: 3 };
+  const writes = [];
+  let revoked = false;
+  let current = noMatch;
+  function respond(request) {
+    const { url, method, headers, body } = request;
+    if (method === "POST") {
+      writes.push([url, headers.get("Idempotency-Key"), headers.get("If-Match"), body]);
+      if (writes.length <= 2) {
+        current = { ...current, version: current.version + 1 };
+        throw new TypeError("lost response");
+      }
+      const first = writes.length === 4;
+      return receipt({ ...record, version: first ? 12 : 14, evaluation_version: first ? 4 : 5 }, "true");
+    }
+    if (url === "/api/v1/suitability-assessments/" + newer.id) return assessment(newer, '"3"');
+    if (url === matching && revoked) return denied();
+    if (url === matching + "?evaluation_version=4") return Response.json({ ...noMatch, version: 12 });
+    if (url === matching) return Response.json(current);
+    if (url === matching + "/clarification") return Response.json({ ...record, version: current.version,
+      evaluation_version: current.evaluation_version });
+  }
+  let ui = start(t, respond);
+  async function lose(reason) {
+    await ui.ready();
+    (await ui.judge("confirm_no_match", reason)).click();
+    await ui.ready("查詢原筆");
+    ui.find("查詢原筆").click();
+    await ui.ready("以原鍵重播");
+    const [url, key, match, body] = writes.at(-1);
+    assert.equal(url, matching + "/clarification");
+    assert.equal(match, writes.length === 1 ? '"11"' : '"13"');
+    assert.deepEqual(JSON.parse(body), { action: "confirm_no_match", reason });
+    assert.ok(ui.panel().textContent.includes(key));
+    return key;
+  }
+  const firstKey = await lose(draft);
+  current = { ...noMatch, version: 13, evaluation_version: 5, assessment_ref: newer.id };
+  ui.window.location.hash = "/suitability/assessments/" + newer.id;
+  const nextReason = "限新版的合成判斷";
+  const secondKey = await lose(nextReason);
+  assert.notEqual(firstKey, secondKey);
+  revoked = true;
+  ui.find("以原鍵重播").click();
+  await refused(ui, firstKey, secondKey, nextReason);
+  assert.equal(writes.length, 2);
+  const storage = Object.entries(ui.window.sessionStorage);
+  assert.equal(storage.length, 2);
+  ui.window.close();
+
+  revoked = false;
+  const resume = Promise.withResolvers();
+  let reloading = true;
+  ui = start(t, request => reloading && request.url === matching ? resume.promise : respond(request),
+    "/suitability/assessments/" + newer.id);
+  for (const [key, value] of storage) ui.window.sessionStorage.setItem(key, value);
+  await until(() => ui.requests.some(r => r.url === matching));
+  hidden(ui, firstKey, secondKey, nextReason);
+  reloading = false;
+  resume.resolve(Response.json(current));
+  await ui.ready("以原鍵重播");
+  assert.equal(writes.length, 2);
+  assert.ok(ui.panel().textContent.includes(secondKey) && !ui.panel().textContent.includes(firstKey));
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("已保存：確認無可提供方案"));
+  assert.equal(ui.window.sessionStorage.length, 1);
+  ui.window.location.hash = route;
+  await ui.ready("以原鍵重播");
+  assert.ok(ui.panel().textContent.includes(firstKey) && !ui.panel().textContent.includes(secondKey));
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("已核對原命令收據"));
+  assert.deepEqual(writes, [writes[0], writes[1], writes[1], writes[0]]);
+  assert.equal(ui.window.sessionStorage.length, 0);
+});
