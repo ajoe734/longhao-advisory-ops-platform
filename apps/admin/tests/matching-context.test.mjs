@@ -445,3 +445,82 @@ test("重評 A 回應遺失後現行為 B，查詢、重載、403 復權後只�
   assert.equal(ui.window.sessionStorage.length, 0);
   assert.ok(!ui.find("以原鍵重播") && !ui.find("請求釐清") && !ui.panel().textContent.includes("新案專用"));
 });
+
+test("原案核對時版本倒退不發送，無重播證明不解鎖，412 明確比較後仍不能對新案操作", async t => {
+  let version = 13;
+  const ui = start(t, route(original), request => {
+    if (request.url === path(customer)) return Response.json({ ...nextView, version });
+    if (request.url === path(customer) + "?evaluation_version=3") return Response.json({ ...noMatch, evaluation_version: 3 });
+    if (request.method === "POST") return ui.posts().length === 1 ? receipt(nextView, "false") : new Response(null, { status: 412 });
+  });
+  ui.window.sessionStorage.setItem(legacyScope, legacyRow);
+  await originalReplay(ui, legacyKey);
+  version = 12;
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().querySelector('[data-state="failed"]'));
+  assert.equal(ui.posts().length, 0);
+  version = 13;
+  ui.find("重新載入").click();
+  await originalReplay(ui, legacyKey);
+  ui.find("以原鍵重播").click();
+  await until(() => ui.find("查詢原筆") && !ui.find("以原鍵重播"));
+  assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "unknown");
+  ui.find("查詢原筆").click();
+  await originalReplay(ui, legacyKey);
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("412"));
+  assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "changed");
+  ui.find("重新整理").click();
+  await until(() => ui.find("比較差異"));
+  assert.ok(!ui.find("以原鍵重播") && !ui.find("已核對最新版本"));
+  ui.find("比較差異").click();
+  await until(() => ui.find("已核對最新版本"));
+  ui.find("已核對最新版本").click();
+  await until(() => ui.panel().textContent.includes("與原案評估不符"));
+  assert.ok(!ui.find("請求釐清") && !ui.find("重新評估"));
+  assert.equal(ui.window.sessionStorage.length, 0);
+  assert.deepEqual(ui.posts().map(commandParts), Array(2).fill([path(customer) + "/evaluations",
+    legacyKey, '"10"', '{"action":"request_clarification"}']));
+});
+
+test("S03.2 原案判斷核對期間改開新案，遲到的歷史讀取不得觸發 POST，回原案可核對", async t => {
+  let current = noMatch;
+  const late = Promise.withResolvers();
+  let historyReads = 0;
+  const ui = start(t, route(original), request => {
+    if (request.url === detail(newer)) return assessment(newer);
+    if (request.url === path(customer)) return Response.json(current);
+    if (request.url === path(customer) + "?evaluation_version=4") {
+      return ++historyReads === 2 ? late.promise : Response.json(noMatch);
+    }
+    if (request.method === "POST") {
+      if (ui.posts().length === 1) {
+        current = { ...nextView, version: 13, evaluation_version: 5 };
+        throw new TypeError("lost response");
+      }
+      return receipt({ ...record, version: 12 }, "true");
+    }
+    if (request.url.endsWith("/clarification")) return Response.json({ ...record,
+      evaluation_version: current.evaluation_version, version: current.version });
+  });
+  await ui.ready();
+  (await ui.judge("confirm_no_match", "原案說明")).click();
+  await until(() => ui.find("查詢原筆"));
+  const first = commandParts(ui.posts()[0]);
+  ui.find("查詢原筆").click();
+  await originalReplay(ui, first[1]);
+  ui.find("以原鍵重播").click();
+  await until(() => historyReads === 2);
+  ui.window.location.hash = route(newer);
+  await usableNewCase(ui, first[1]);
+  late.resolve(Response.json(noMatch));
+  await delay(30);
+  assert.equal(ui.posts().length, 1);
+  assert.ok(!ui.panel().textContent.includes("原案說明"));
+  ui.window.location.hash = route(original);
+  await originalReplay(ui, first[1]);
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("已核對原命令收據"));
+  assert.deepEqual(ui.posts().map(commandParts), [first, first]);
+  assert.equal(ui.window.sessionStorage.length, 0);
+});
