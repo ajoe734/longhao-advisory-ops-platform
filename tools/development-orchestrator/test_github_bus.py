@@ -5697,6 +5697,15 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.hubs["MIDDLE"].quick_run()
         self.bind(8, suffix)
 
+    def rebind_back(self):
+        """After `rebind`: the card names PR #6 again, which is `OLD` here, and everything is green on it."""
+        old = self.hubs["OLD"]
+        old.pr["state"], self.hubs["MIDDLE"].pr["state"] = "OPEN", "CLOSED"
+        old.runs[:] = [run for run in old.runs if run["pull_requests"] != [{"number": 8}]]
+        self.bind(6)
+        old.quick_run()
+        self.green("OLD")
+
     def bind(self, number, suffix="", link=None):
         before = self.card("MIDDLE")["candidate_generation"]
         self.call("MIDDLE", "reconcile-candidate", "new PR", actor="Supervisor",
@@ -6948,14 +6957,6 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
 
     def test_every_pr_the_bus_saw_a_card_name_in_a_round_counts(self):
         """The card gets PR #8 in mid-round, while its new CI is written or before it goes back to PR #6."""
-        def back():
-            self.hubs["OLD"].pr["state"], self.hubs["MIDDLE"].pr["state"] = "OPEN", "CLOSED"
-            old = self.hubs["OLD"]
-            old.runs[:] = [run for run in old.runs if run["pull_requests"] != [{"number": 8}]]
-            self.bind(6)
-            old.quick_run()
-            self.green("OLD")
-
         for (body, status), returns, valid in itertools.product(self.COMMANDS_ON_A_CANDIDATE, (True, False), (True, False)):
             with self.command_case(body, status, "LAST", "other PR", returns=returns, valid=valid) as text:
                 self.config["github_bus"]["auto_merge"]["enabled"] = False
@@ -6968,7 +6969,7 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                         self.comment("LAST", 81, text)
                     self.now += timedelta(seconds=5)
                     if returns:
-                        back()
+                        self.rebind_back()
                     self.assertEqual(self.card("MIDDLE")["pr_url"][-2:], "/6" if returns else "/8")
                     named.append(True)
 
@@ -7289,6 +7290,204 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                     self.comment("MIDDLE", 81, "/status")
                     self.assertIsNone(self.round())
                     self.assertEqual(len(self.posted), 2)
+
+    def test_a_pr_that_only_a_locked_write_saw_counts_for_the_next_command(self):
+        """The first command finds the card on PR #8, or another card's does; #6 is back before the board is read again."""
+        verbs = ("/approve", "/deny", "/retry")
+        for first, body, order in itertools.product((*verbs, "another card"), verbs, ("before", "after")):
+            with self.command_case(body, "review", "LAST", "other PR", first=first, order=order) as text:
+                self.now += timedelta(seconds=5)
+                self.comment("LAST", 80, "/retry" if first == "another card" else f"{first} middle")
+                moved = []
+
+                def move(command, name):
+                    if command in ("approve", "reopen") and not moved:
+                        moved.append(name)
+                        self.rebind()
+
+                def at_the_reply():
+                    self.now += timedelta(seconds=5)
+                    if order == "before":
+                        self.comment("LAST", 81, text)
+                        self.now += timedelta(seconds=5)
+                    self.rebind_back()
+
+                self.before_write = move
+                self.when(lambda args: args[:2] == ["issue", "comment"], at_the_reply)
+                self.assertIsNone(self.round())
+                self.offline = None
+                self.assertEqual(moved, ["LAST" if first == "another card" else "MIDDLE"])
+                self.assertEqual("was not applied" in self.posted[0][1], first != "another card")
+                if order == "after":
+                    self.now += timedelta(seconds=5)
+                    self.comment("LAST", 81, text)
+                self.assert_command_settled(body, "review", order == "before" and "other PR", "issue:81", 31)
+
+    def test_a_command_written_while_the_link_named_no_pr_is_not_applied_once_it_does(self):
+        for link, body, order in itertools.product(self.UNCLEAR_LINKS, ("/approve", "/deny", "/retry"), ("before", "after")):
+            with self.command_case(body, "review", "LAST", "other PR", link=link, order=order) as text:
+                self.now += timedelta(seconds=5)
+                self.bind(0, link=link)
+                self.assertIsNone(self.round())
+                for step in ("before", "after"):
+                    self.now += timedelta(seconds=5)
+                    if step == order:
+                        self.comment("LAST", 81, text)
+                    if step == "before":
+                        self.now += timedelta(seconds=5)
+                        self.bind(6)
+                        self.green()
+                self.assert_command_settled(body, "review", order == "before" and "other PR", "issue:81", 31)
+
+    def test_a_review_counts_for_the_handoff_of_its_commit_that_came_in_the_round_that_read_it(self):
+        """The card is handed off before, while or after its reviews are read; the same SHA may be handed off once more later."""
+        moments = {"before": "/pulls/5/reviews", "while": "/pulls/6/reviews", "after": "/pulls/7/reviews"}
+        for (moment, call), new, known, state, again in itertools.product(
+                moments.items(), (True, False), (True, False), self.REVIEW_RESULTS, (True, False)):
+            if not new and moment != "before":
+                continue  # Read for the handoff before, as far as anyone can tell.
+            with self.subTest(moment=moment, new=new, known=known, state=state, again=again):
+                self.build()
+                self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                self.hand_off_all(middle_status="review")
+                if new:
+                    self.new_head()
+                fields = {} if known else {"commit_id": None}
+                if moment == "after":
+                    self.review("MIDDLE", 70, state, **fields)
+
+                def hand_off():
+                    self.now += timedelta(seconds=5)
+                    self.handoff("MIDDLE")
+                    self.now += timedelta(seconds=5)
+                    if moment != "after":
+                        self.review("MIDDLE", 70, state, **fields)
+
+                self.when(lambda args: call in args[1], hand_off)
+                self.assertIsNone(self.round())
+                self.offline = None
+                self.now += timedelta(seconds=5)
+                if again:
+                    self.handoff("MIDDLE")
+                generation = self.card("MIDDLE").get("candidate_generation")
+                self.hubs["MIDDLE"].reviews[0]["commit_id"] = self.hubs["MIDDLE"].pr["headRefOid"]
+                self.green()
+                for _ in range(3):
+                    self.assertIsNone(self.round())
+                self.assertEqual("MIDDLE" in self.merged(), not again and state == "APPROVED")
+                self.assertEqual(len(self.events("reopen")), int(not again and state == "CHANGES_REQUESTED"))
+                self.assertEqual(sum("comment via PR #6" in row["message"] for row in self.events("note")),
+                                 int(not again and state == "COMMENTED"))
+                self.assertIn("review:70", self.bus_state()["processed_review_ids"])
+                if again:
+                    self.assertEqual((self.card("MIDDLE")["status"], self.card("MIDDLE")["candidate_generation"]),
+                                     ("review", generation))
+                    self.assertEqual(len(self.events("github_review_not_applied")), 1)
+                    self.review("MIDDLE", 72, state)
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+
+    def test_a_review_of_a_handoff_found_while_another_is_applied_waits_for_it(self):
+        """The first review finds the card handed off again with the commit of the second."""
+        for state, again in itertools.product(self.REVIEW_RESULTS, (True, False)):
+            with self.subTest(state=state, again=again):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.review("MIDDLE", 70, "COMMENTED")
+                old = self.hubs["MIDDLE"].pr["headRefOid"]
+                self.new_head()
+                self.review("MIDDLE", 71, state)
+                new, self.hubs["MIDDLE"].pr["headRefOid"] = self.hubs["MIDDLE"].pr["headRefOid"], old
+
+                def hand_off():
+                    self.now += timedelta(seconds=5)
+                    self.hubs["MIDDLE"].pr["headRefOid"] = new
+                    self.handoff("MIDDLE")
+
+                done = self.once("note", hand_off)
+                self.assertIsNone(self.round())
+                self.assertEqual((done, self.bus_state()["processed_review_ids"]), ([True], []))
+                self.now += timedelta(seconds=5)
+                if again:
+                    self.handoff("MIDDLE")
+                self.green()
+                for _ in range(3):
+                    self.assertIsNone(self.round())
+                self.assertEqual("MIDDLE" in self.merged(), not again and state == "APPROVED")
+                self.assertEqual(self.card("MIDDLE")["status"] == "in_progress", not again and state == "CHANGES_REQUESTED")
+                self.assertEqual(sum("comment via PR #6" in row["message"] for row in self.events("note")),
+                                 int(not again and state == "COMMENTED"))
+                self.assertEqual(len(self.events("github_review_not_applied")), 1 + again)
+
+    def test_a_review_that_two_pages_repeat_counts_once(self):
+        for state, second in itertools.product(self.REVIEW_RESULTS, ("same", "other id", "dismissed")):
+            with self.subTest(state=state, second=second):
+                self.build()
+                self.hand_off_all(middle_status="review" if state == "APPROVED" else "integrating")
+                for number in range(200, 299):
+                    self.review("MIDDLE", number, "DISMISSED")
+                self.review("MIDDLE", 70, state)
+                self.review("MIDDLE", 71 if second == "other id" else 70, "DISMISSED" if second == "dismissed" else state)
+                self.assertIsNone(self.round())
+                counted = {"same": 1, "other id": 2 if state == "COMMENTED" else 1, "dismissed": 0}[second]
+                checked = (state, second) in {("COMMENTED", "same"), ("COMMENTED", "other id"), ("COMMENTED", "dismissed"),
+                                              ("CHANGES_REQUESTED", "dismissed"), ("APPROVED", "same"), ("APPROVED", "other id")}
+                self.assert_other_cards_were_served(extra=["MIDDLE"] * checked)
+                applied = {"APPROVED": "github_candidate_approved", "CHANGES_REQUESTED": "github_review_changes_requested",
+                           "COMMENTED": "note"}[state]
+                self.assertEqual(len(self.events(applied)), counted)
+                used = self.bus_state()["processed_review_ids"]
+                self.assertEqual(used.count("review:70"), 1)
+
+    def test_a_comment_that_two_pages_repeat_counts_once(self):
+        for author in (True, False):
+            with self.subTest(author=author):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.assertIsNone(self.round())
+                self.now += timedelta(seconds=5)
+                for _ in range(2):
+                    self.comment("MIDDLE", 80, "/approve", **({} if author else {"user": None}))
+                self.assertIsNone(self.round())
+                for row in self.hubs["MIDDLE"].comments:
+                    row["user"] = {"login": "human"}
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                self.assertEqual((self.card("MIDDLE")["status"], len(self.posted)), ("integrating", 1))
+                self.assertEqual(self.bus_state()["waiting_commands"], [])
+
+    def test_a_command_without_a_usable_time_never_touches_a_candidate(self):
+        """Nothing tells whether it is older than the candidate, so its sender is asked to send it again."""
+        no_time = ({}, {"updated_at": "unknown"}, {"updated_at": "unknown", "created_at": "unknown"}, {"created_at": None})
+        for (body, status), change, (times, usable) in itertools.product(
+                self.COMMANDS_ON_A_CANDIDATE, ("new head", "same head", None),
+                (*((times, False) for times in no_time), ({"created_at": True}, True),
+                 ({"updated_at": "unknown", "created_at": True}, True))):
+            with self.command_case(body, status, "LAST", change, times=times) as text:
+                self.now += timedelta(seconds=5)
+                self.comment("LAST", 80, "/status middle")
+                self.comment("LAST", 81, text)
+                for row in self.hubs["LAST"].comments:
+                    row.pop("updated_at")
+                    row.update({key: self.clock() if value is True else value for key, value in times.items()})
+                self.now += timedelta(seconds=5)
+                self.change_middle(change)
+                self.green()
+                self.assert_command_settled(body, status, change or not usable and "no time", "issue:81", 31)
+                answers = {key: text for _, text in self.posted for key in (80, 81) if f"reply-to issue:{key} " in text}
+                self.assertNotIn("not applied", answers[80])
+                self.assertEqual("GitHub gave no time" in answers[81], not usable)
+
+    def test_a_command_that_gets_its_author_and_time_later_is_applied(self):
+        with self.command_case("/approve", "review", "MIDDLE", None) as text:
+            self.now += timedelta(seconds=5)
+            self.comment("MIDDLE", 81, text, user=None)
+            row, = self.hubs["MIDDLE"].comments
+            written_at = row.pop("updated_at")
+            self.assertIsNone(self.round())
+            self.assertEqual((self.card("MIDDLE")["status"], self.posted), ("review", []))
+            row.update(user={"login": "human"}, updated_at=written_at)
+            self.assert_command_settled("/approve", "review", None, "issue:81", 31)
 
 
 if __name__ == "__main__":

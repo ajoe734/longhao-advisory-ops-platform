@@ -133,6 +133,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("candidate_branch_hold"),
                 entry.get("board_refusals"),
                 entry.get("review_attempts"),
+                entry.get("reviews_awaiting_handoff"),
                 entry.get("candidate_pr_link_unclear"),
                 entry.get("candidate_pr"),
             )
@@ -872,13 +873,14 @@ def run_ai_status(
     expected: dict[str, str | frozenset[str]] | None = None,
     compose: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
     on_logged: Callable[[], None] | None = None,
+    on_board: Callable[[dict[str, Any]], Any] | None = None,
 ) -> None:
     env: dict[str, str] = {}
     if actor:
         env["AI_NAME"] = actor
     env.update({key: value for key, value in (extra_env or {}).items() if value})
     if expected is not None:
-        run_card_transaction(config, command, target, message, env, expected, compose, on_logged)
+        run_card_transaction(config, command, target, message, env, expected, compose, on_logged, on_board)
         return
     result = run_task_board_command(
         config,
@@ -899,6 +901,7 @@ def run_card_transaction(
     expected: dict[str, str | frozenset[str]],
     compose: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
     on_logged: Callable[[], None] | None = None,
+    on_board: Callable[[dict[str, Any]], Any] | None = None,
 ) -> None:
     """Run a board command only if the card still has the `expected` field values.
 
@@ -909,6 +912,8 @@ def run_card_transaction(
     the message from the locked card and returns (activity log text, `next`);
     without a log text only `next` is written. `on_logged` runs once the log
     line exists: a save that fails after it rolls back the card, not the log.
+    `on_board` gets the locked board before anything is decided: what it shows
+    may be gone again when the board is read next.
     """
     paths = config.get("paths") or {}
     environ = dict(environ)
@@ -921,6 +926,8 @@ def run_card_transaction(
         handler = runtime.mutation_commands[command]
 
         def on_expected_card(state: dict[str, Any], args: list[str]) -> Any:
+            if on_board:
+                on_board(state)
             card = next((row for row in state.get("tasks", []) if row.get("id") == task_id), None)
             moved = [
                 key for key, value in expected.items()
@@ -1048,14 +1055,16 @@ def update_card(
     board's own answer is contained here: GitHubBusOffline still ends the round.
     """
     entry = task_bus_entry(bus_state, str(task["id"]))
-    expected = expected_card(task, pr=pr_identity(infer_repo_slug(config, bus_state) or "", number))
+    repo = infer_repo_slug(config, bus_state) or ""
+    expected = expected_card(task, pr=pr_identity(repo, number))
     if status is not None:
         expected["status"] = status
     try:
-        run_ai_status(config, command, str(task["id"]), message, expected=expected, **options)
+        run_ai_status(
+            config, command, str(task["id"]), message, expected=expected,
+            on_board=lambda board: remember_candidate_prs(bus_state, board, repo, config), **options)
     except CardChanged:
         # Not a refusal: the next round decides again on the card as it is then.
-        read_board(config, bus_state, infer_repo_slug(config, bus_state) or "")
         return None
     except TaskBoardRejected as exc:
         refusal = {**candidate_identity(task), "pr": number, "command": command, "error": str(exc)}
@@ -3062,14 +3071,16 @@ def logged_reconciles(config: dict[str, Any]) -> dict[str, tuple[str, str | None
 
 
 def remember_candidate_prs(
-    bus_state: dict[str, Any], status: dict[str, Any], repo: str, config: dict[str, Any] | None = None
+    bus_state: dict[str, Any], status: dict[str, Any], repo: str, config: dict[str, Any] | None = None, *, save: bool = True
 ) -> None:
     """Keep the PR of every candidate, and the time by which the card named it: that can change without a new handoff.
 
     Naming another PR updates a card in review or integrating, so the change is no later than its last update,
     unless an assessment of failed evidence is open on it. Elsewhere the activity log has the time; without it
     only the time the bus sees the change is known. A candidate seen for the first time may have been on another
-    PR before, unless its card was not updated, or not reconciled, since the handoff.
+    PR before, unless its card was not updated, or not reconciled, since the handoff. A link that names no PR here
+    is kept as it is: the card left its PR for it, and later leaves it for a PR.
+    The reviews that wait for a handoff of their commit are bound here too, so to the first one any read shows.
     """
     reconciles: dict[str, tuple[str, str | None]] | None = None
     noted = False
@@ -3078,25 +3089,26 @@ def remember_candidate_prs(
         if not has_candidate(task) or str(task.get("status") or "").lower() == "done":
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
-        number = reviewed_pr_number(entry, task, repo)
+        noted = bind_waiting_reviews(entry, task) or noted
+        pr = card_value(task, "pr") if pr_link_unclear(task, repo) else reviewed_pr_number(entry, task, repo)
         seen = entry.get("candidate_pr")
-        if not number or (is_same_candidate(seen, task) and seen["pr"] == number):
+        if not pr or (is_same_candidate(seen, task) and seen["pr"] == pr):
             continue
-        entry["candidate_pr"] = {**candidate_identity(task), "pr": number}
-        moved, updated = is_same_candidate(seen, task), task.get("last_update")
+        entry["candidate_pr"] = {**candidate_identity(task), "pr": pr}
+        moved, updated, named = is_same_candidate(seen, task), task.get("last_update"), bool(card_value(task, "pr"))
         dated = task.get("status") in {"review", "integrating"} and not task.get("acceptance_review_request")
-        if linked_pr(task) and dated and _parse_iso(updated):
+        if named and dated and _parse_iso(updated):
             changed_at = updated if moved or (task["id"], updated) not in handoffs else None
         else:
             if reconciles is None:
                 reconciles = logged_reconciles(config or {})
             handed_off, changed_at = reconciles.get(str(task["id"]), ("", None))
-            if handed_off != str(task["candidate_sha"]) or (moved and not (linked_pr(task) and changed_at)):
+            if handed_off != str(task["candidate_sha"]) or (moved and not (named and changed_at)):
                 changed_at = _iso_now_dt().isoformat()
         if changed_at:
             entry["candidate_pr"]["changed_at"] = changed_at
         noted = True
-    if noted and config:
+    if noted and config and save:
         persist_bus_state(config, bus_state)
 
 
@@ -3124,8 +3136,13 @@ def command_overtaken(
         return None
     if target is None or command_basis(bus_state, repo, target) != item["decided_on"]:
         return CardChanged(f"{item['decided_on']['id']} changed after `{command.raw}` was read")
-    written = _parse_iso(item["written_at"])
-    if written and changes_candidate(command, target):
+    if changes_candidate(command, target):
+        written = _parse_iso(item["written_at"])
+        if not written:
+            return CandidateHeld(
+                "GitHub gave no time for it, so it may be older than the candidate. The candidate and approval of the "
+                "card are unchanged. Check the candidate, then send the command again."
+            )
         # Read late, for example after an outage, it may be older than the candidate. Times are whole seconds:
         # within the same one the order is not known, so the command does not count.
         handoffs = [
@@ -3184,6 +3201,11 @@ def apply_bus_command(
     reviewer = str((target_task or task or {}).get("reviewer") or "").strip() or None
     # The verb below is chosen from this snapshot, so the card must still match it.
     expected = expected_card(target_task or {}, "status")
+
+    def on_board(board: dict[str, Any]) -> None:
+        # Saved with the reply, before that is sent: this command already left the waiting list.
+        remember_candidate_prs(bus_state, board, repo, config, save=False)
+
     if target_task and changes_candidate(command, target_task):
         require_confirmed_pr(bus_state, repo, target_task)
 
@@ -3196,6 +3218,7 @@ def apply_bus_command(
                 f"GitHub approval bus approved via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}.",
                 actor=reviewer,
                 expected=expected,
+                on_board=on_board,
                 extra_env={"REVIEWED_SHA": str(target_task.get("candidate_sha") or "")},
             )
         else:
@@ -3206,6 +3229,7 @@ def apply_bus_command(
                 f"GitHub approval bus approved via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}; resuming work.",
                 actor=owner or reviewer,
                 expected=expected,
+                on_board=on_board,
             )
         reply = f"Applied `/approve` to `{task_id}`."
         changed = True
@@ -3218,6 +3242,7 @@ def apply_bus_command(
                 f"GitHub approval bus denied via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}; returning to implementation.",
                 actor=reviewer or owner,
                 expected=expected,
+                on_board=on_board,
             )
         else:
             run_ai_status(
@@ -3227,6 +3252,7 @@ def apply_bus_command(
                 f"GitHub approval bus denial noted via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}.",
                 actor=owner or reviewer,
                 expected=expected,
+                on_board=on_board,
             )
         reply = f"Recorded `/deny` for `{task_id}`."
         changed = True
@@ -3238,6 +3264,7 @@ def apply_bus_command(
             f"GitHub retry requested via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}.",
             actor=owner or reviewer,
             expected=expected,
+            on_board=on_board,
         )
         queue_resume_for_task(config, target_task)
         reply = f"Queued retry for `{task_id}`."
@@ -3538,7 +3565,7 @@ def read_issue_commands(
         progress, unread = False, []
         for comment in comments:
             comment_id = comment.get("id")
-            written_at = comment.get("updated_at") or comment.get("created_at")
+            written_at = next((at for at in (comment.get("updated_at"), comment.get("created_at")) if _parse_iso(at)), None)
             if type(comment_id) is not int:
                 unread.append(written_at)
                 continue
@@ -3558,6 +3585,8 @@ def read_issue_commands(
                 # Not from a reviewer, or edited meanwhile: what it says now is read for the first time.
                 waiting_commands.remove(item)
                 item, progress = None, True
+            if item and written_at and not item["written_at"]:
+                item["written_at"], progress = written_at, True
             if command and not item and not barred:
                 _, target = resolve_task(status, command.target or task["id"], fallback_task=task)
                 _, current = resolve_task(read_board(config, bus_state, repo), command.target or task["id"])
@@ -3576,6 +3605,7 @@ def read_issue_commands(
                 waiting_commands.append(item)
                 progress = True
                 if not actor:
+                    unsigned[key] = item
                     # Nobody is known to have sent it, so it is not applied until GitHub names its author.
                     write_activity_log(config, {"type": "github_command_without_author", "task_id": task["id"], "message": f"Not applied, GitHub names no author for the command `{command.raw}`.", "github_issue": int(number)})
             if command and not actor:
@@ -3638,15 +3668,16 @@ def review_is_whole(review: dict[str, Any], candidate_sha: str) -> bool:
     return bool(author) or state != "CHANGES_REQUESTED" or reviewed_commit(review) not in {"", candidate_sha}
 
 
-def bind_reviews(bus_state: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], rows: list[Any]) -> bool:
-    """Remember the handoff that submitted reviews were first read for; returns whether anything new was learned.
+def bind_reviews(
+    bus_state: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], rows: list[Any], pr: str
+) -> bool:
+    """Remember the handoff that submitted reviews of `pr` were first read for; returns whether anything new was learned.
 
     Whatever delays them, they count for that handoff only. A row that lacks its author, commit or state is bound
-    too. A review of another known commit is not: that commit can still become the next candidate. While its commit
+    too. A review of another known commit waits: that commit can still become the next candidate. While its commit
     is not known, a review may be about each candidate it is read for, so the first handoff of each is kept.
     """
     learned = False
-    sha, generation = candidate_identity(task).values()
     for review in rows:
         if not isinstance(review, dict) or type(review.get("id")) is not int:
             continue
@@ -3656,21 +3687,39 @@ def bind_reviews(bus_state: dict[str, Any], entry: dict[str, Any], task: dict[st
             or already_processed(bus_state, "processed_review_ids", key)
         ):
             continue
-        attempt = (entry.get("review_attempts") or {}).get(key)
-        if attempt is None:
-            if commit in {"", sha}:
-                entry.setdefault("review_attempts", {})[key] = candidate_identity(task)
-                learned = True
-        elif commit in {"", attempt["candidate_sha"]}:
-            if not commit and sha not in {attempt["candidate_sha"], *attempt.get("later", ())}:
-                attempt.setdefault("later", {})[sha] = generation
-                learned = True
-        else:
-            # Read without its commit before, and about another candidate than the first it was read for.
-            first = attempt.get("later", {}).get(commit, generation if commit == sha else None)
+        attempts = entry.setdefault("review_attempts", {})
+        attempt = attempts.get(key)
+        if attempt is None and not commit:
+            attempts[key] = {**candidate_identity(task), "pr": pr, "later": {}}
+            learned = True
+        elif commit and (attempt is None or commit != attempt["candidate_sha"]):
+            # An attempt was read without its commit before, and is about another candidate than the first it was read for.
+            first = attempt.get("later", {}).get(commit) if attempt else None
+            waiting = entry.setdefault("reviews_awaiting_handoff", {})
             if first is not None:
-                entry["review_attempts"][key] = {"candidate_sha": commit, "candidate_generation": first}
+                attempts[key] = {"candidate_sha": commit, "candidate_generation": first}
                 learned = True
+            elif attempt or key not in waiting:
+                attempts.pop(key, None)
+                waiting[key] = {"commit": commit, "pr": pr}
+                learned = True
+    return bind_waiting_reviews(entry, task) or learned
+
+
+def bind_waiting_reviews(entry: dict[str, Any], task: dict[str, Any]) -> bool:
+    """Bind every review read on the PR of this card that waits for a handoff of this commit, or may be about it."""
+    learned, named = False, card_value(task, "pr")
+    sha, generation = candidate_identity(task).values()
+    waiting = entry.get("reviews_awaiting_handoff") or {}
+    for key, review in list(waiting.items()):
+        if review["commit"] == sha and named in {"", review["pr"]}:
+            entry.setdefault("review_attempts", {})[key] = candidate_identity(task)
+            del waiting[key]
+            learned = True
+    for attempt in (entry.get("review_attempts") or {}).values():
+        if "later" in attempt and named in {"", attempt["pr"]} and sha not in {attempt["candidate_sha"], *attempt["later"]}:
+            attempt["later"][sha] = generation
+            learned = True
     return learned
 
 
@@ -3681,8 +3730,19 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
     processed = bus_state.setdefault("processed_review_ids", [])
     # The candidates `candidate_on_hold` lets through in the rest of this round.
     reviews_read = bus_state["reviews_read"] = {}
-    for task in status.get("tasks", []):
-        if str(task.get("status") or "").lower() not in REVIEW_POLL_STATUSES:
+
+    def polled(task: dict[str, Any]) -> bool:
+        return str(task.get("status") or "").lower() in REVIEW_POLL_STATUSES
+
+    def card_now(task: dict[str, Any]) -> dict[str, Any]:
+        if not (config.get("paths") or {}).get("status_file"):
+            return task
+        return next((row for row in read_board(config, bus_state, repo).get("tasks", []) if row.get("id") == task["id"]), {})
+
+    for listed in status.get("tasks", []):
+        # The cards before this one took their time: a review read now is about the card as it is now.
+        task = card_now(listed) if polled(listed) else {}
+        if not polled(task):
             continue
         entry = task_bus_entry(bus_state, task["id"])
         number = reviewed_pr_number(entry, task, repo)
@@ -3701,9 +3761,18 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         ):
             continue
         reviews, complete = _api_answer(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
-        if bind_reviews(bus_state, entry, task, reviews):
+        if bind_reviews(bus_state, entry, task, reviews, pr_identity(repo, number)):
             # On disk before anything can end the round: the same SHA may be handed off again meanwhile.
             persist_bus_state(config, bus_state)
+        # Reading the board binds those of its commit to a handoff that came since the round began. They count from
+        # the next round on, which reads this PR for that handoff; until then nothing of it is checked or merged.
+        latest = card_now(task)
+        if (
+            has_candidate(latest)
+            and candidate_identity(latest) != candidate_identity(listed)
+            and card_value(latest, "pr") in {"", pr_identity(repo, number)}
+        ):
+            continue
         if not complete or not all(review_is_whole(review, str(task["candidate_sha"])) for review in reviews):
             # What cannot be read may be a change request, so the card waits for a whole answer.
             incomplete = confirmed_pr_record(task, number)
@@ -3713,8 +3782,9 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             continue
         entry.pop("reviews_incomplete", None)
         # A pending review was not submitted yet: it is read again until it has its final state.
+        # Pages can overlap when GitHub's list changes between them: the last copy of a review counts, once.
         reviews = [
-            review for review in reviews
+            review for review in {review["id"]: review for review in reviews}.values()
             if str(review["state"]).upper() in SUBMITTED_REVIEW_STATES
             and not already_processed(bus_state, "processed_review_ids", comment_key("review", review["id"]))
         ]
@@ -3723,11 +3793,15 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             continue
         allowed = allowed_logins(config, task)
         attempts = entry.setdefault("review_attempts", {})
+        # Read or tried for an earlier handoff, applied or not; they say nothing about this one. A write below may
+        # find a later handoff, and what is bound to that one then is not among them.
+        earlier = {key for key, attempt in attempts.items() if not is_same_candidate(attempt, task)}
         settled = True
 
         def consume(key: str) -> None:
             processed.append(key)
             attempts.pop(key, None)
+            (entry.get("reviews_awaiting_handoff") or {}).pop(key, None)
             forget_refusal(entry, key)
 
         def log_unapplied(key: str, text: str) -> None:
@@ -3755,14 +3829,10 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 consume(key)
                 continue
             reviewed_sha = reviewed_commit(review)
-            if key in attempts and reviewed_sha and not is_same_candidate(attempts[key], task):
-                if reviewed_sha == attempts[key]["candidate_sha"]:
-                    # Read or tried for an earlier handoff, applied or not; it says nothing about this one.
-                    log_unapplied(key, said)
-                    consume(key)
-                    continue
-                # It was read without its commit, which turns out to be no candidate's so far.
-                attempts.pop(key)
+            if key in earlier and reviewed_sha:
+                log_unapplied(key, said)
+                consume(key)
+                continue
             candidate_sha = str(task.get("candidate_sha") or "")
             if state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}:
                 if reviewed_sha != candidate_sha:
@@ -3822,8 +3892,9 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     continue
                 changed = True
             consume(key)
-        if not attempts:
-            entry.pop("review_attempts")
+        for name in ("review_attempts", "reviews_awaiting_handoff"):
+            if not entry.get(name):
+                entry.pop(name, None)
         if settled:
             reviews_read[str(task["id"])] = {**candidate_identity(task), "pr": number}
     return changed
