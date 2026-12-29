@@ -501,6 +501,14 @@ class Plan:
         return any(c.action == "suspend" and release.review.decided_at <= c.decided_at
                    and (c.evidence_id, release.snapshot.digest) not in lifted for c in self.controls)
 
+    def reads(self, number: int, availability: VerifiedAvailability | None, now: datetime) -> bool:
+        """Whether this reading is current and about this exact version. Otherwise show none of its numbers."""
+        v, a, at = self.release(number).snapshot, availability, _instant(now)
+        return (type(a) is VerifiedAvailability and not v.gaps(at)
+                and (a.tenant_id, a.plan_id, a.version_digest) == (v.tenant_id, v.plan_id, v.digest)
+                and sorted(a.basis_ids) == sorted(b.evidence_id for b in v.bases)
+                and a.observed_at <= at < a.valid_until)
+
     def status(self, number: int, *, now: datetime, availability: VerifiedAvailability | None) -> str:
         self._check(self.version, now)
         release, at = self.release(number), _instant(now)
@@ -519,13 +527,9 @@ class Plan:
             return "suspended"
         if at < v.terms.effective_from:
             return "scheduled"
-        a = availability
-        if (type(a) is not VerifiedAvailability or v.gaps(at)
-                or (a.tenant_id, a.plan_id, a.version_digest) != (v.tenant_id, v.plan_id, v.digest)
-                or sorted(a.basis_ids) != sorted(b.evidence_id for b in v.bases)
-                or not a.observed_at <= at < a.valid_until):
+        if not self.reads(number, availability, now):
             return "source_unavailable"
-        if a.overloaded or a.committed >= v.terms.capacity_limit:
+        if availability.overloaded or availability.committed >= v.terms.capacity_limit:
             return "capacity_insufficient"
         return "effective"
 

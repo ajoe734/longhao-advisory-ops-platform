@@ -48,6 +48,16 @@ REVISE = command("revise_quote", 3, terms_ref="terms-2")
 
 
 HOUR = timedelta(hours=1)
+APPLICATION = str(uuid4())
+
+
+def application_service(terms):
+    """One UC-04 service selection with the same terms as the quote."""
+    return {"quantity": 1, "quoted_price": {"amount": terms.amount, "currency": terms.currency},
+            **{name: getattr(terms, name) for name in ("service_code", "offer_version", "billing_interval",
+                                                       "tax_mapping_version")}}
+
+
 PLAN = replace(PLAN_TERMS, effective_from=START, valid_until=END + timedelta(days=90), **{
     name: getattr(TERMS, name) for name in ("service_code", "service_scope", "offer_version", "package_version_id",
                                             "tax_mapping_version", "amount", "relationship")})
@@ -64,6 +74,8 @@ def plan_for(tenant):
 
 class Sources:
     """Only upstream lookups are synthetic. Never derive evidence from a requested digest."""
+    application_ended = False
+
     def __init__(self):
         self.now = START
         self.binding = QuoteScope(str(TENANT), "opportunity", "customer", "contract", SALES.actor_id)
@@ -114,8 +126,114 @@ def path(tmp_path):
     return tmp_path / "quotes.sqlite3"
 
 
+def uc04(sources):
+    """UC-04 knows no application for the quote, or says that the one it had has ended."""
+    return lambda snapshot: _command_progress(
+        snapshot, state="withdrawn", contract_id=None, contract_state=None,
+        fixed_total={"amount": snapshot.terms.amount, "currency": "TWD"}) if sources.application_ended else None
+
+
 def open_commands(path, sources):
-    return QuoteCommands(SQLiteQuoteRepository(path), sources, clock=lambda: sources.now)
+    return QuoteCommands(SQLiteQuoteRepository(path), sources, clock=lambda: sources.now,
+                         application_progress=uc04(sources))
+
+
+def check_accepted_terms_stay(service, sources):
+    """An accepted version goes back to its case. New terms wait until UC-04 has ended the original."""
+    with pytest.raises(PlatformError) as error:
+        service.execute(REVISE, SALES)
+    assert (error.value.code, error.value.detail) == ("QUOTE_CHANGE_BLOCKED", "accepted_open")
+    sources.application_ended = True
+
+
+def check_unresolved_deliveries(repository, sources, approved):
+    """The same steps for both databases. ``repository()`` opens one the way a new process does."""
+    class Provider:
+        sent, asked, lost = [], [], True
+
+        def send_once(self, key, customer, document):
+            assert key not in self.sent
+            self.sent.append(key)
+            if self.lost:
+                raise TimeoutError()
+            return "sent"
+
+        def lookup(self, key):
+            self.asked.append(key)
+            return "unknown" if self.lost or key not in self.sent else "sent"
+
+    def process():
+        return QuoteCommands(repository(), sources, clock=lambda: sources.now, application_progress=uc04(sources),
+                             delivery=provider)
+
+    def pending():
+        return [tuple(row) for row in repository().pending_sends(TENANT)]
+
+    def unknown(version):
+        name = f"unknown-{version}"
+        sources.receipts[name] = replace(sources.receipts["accept"], evidence_id=name, outcome="unknown")
+        assert process().execute(command("receive_quote_receipt", version, evidence_id=name),
+                                 ADAPTER).response["status"] == "unknown"
+
+    def held(version, reason):
+        sources.reviews["stop"] = replace(
+            sources.reviews["review"], evidence_id="stop", action="withdraw", reason="capacity", decided_at=sources.now,
+            quote_digest=process().get(CHECKER, QUOTE).snapshot.digest)
+        for cmd, actor in ((command("revise_quote", version, terms_ref="terms-2"), SALES),
+                           (command("decide_quote", version, evidence_id="stop"), CHECKER)):
+            with pytest.raises(PlatformError) as error:
+                process().execute(cmd, actor)
+            assert (error.value.code, error.value.detail) == ("QUOTE_CHANGE_BLOCKED", reason)
+
+    provider, first = Provider(), approved.snapshot.digest
+    process().execute(command("send_quote", 2, digest=first), OPS)
+    unknown(3)  # The reply is reported unknown before this document was ever handed over.
+    assert pending() == [(QUOTE, 4, OPS.actor_id)] and provider.sent == []
+    process().deliver_pending(TENANT)
+    assert provider.sent == [first] and provider.asked == []
+    unknown(4)  # The newest action is no longer the send. The hand-over stays unresolved all the same.
+    assert pending() == [(QUOTE, 4, OPS.actor_id)]
+    process().deliver_pending(TENANT)
+    assert provider.sent == [first] and provider.asked == [first]
+    held(5, "reply_unknown")
+
+    # Expiry ends consent, but cannot settle a reserved delivery. Only the original
+    # digest may be looked up until the provider confirms what happened to it.
+    sources.now = END
+    sources.terms["terms-2"] = replace(sources.terms["terms-2"], valid_until=END + 12 * HOUR)
+    held(5, "delivery_unknown")
+    process().deliver_pending(TENANT)
+    assert pending() == [(QUOTE, 4, OPS.actor_id)]
+    assert provider.sent == [first] and provider.asked == [first, first]
+    provider.lost = False
+    process().deliver_pending(TENANT)
+    assert pending() == [] and provider.sent == [first] and provider.asked == [first] * 3
+
+    # A separately approved offer can start only after that confirmation.
+    provider.lost = True
+    second = process().execute(command("revise_quote", 5, terms_ref="terms-2"), SALES).response["digest"]
+    sources.reviews["second"] = replace(sources.reviews["review"], evidence_id="second", quote_digest=second,
+                                        decided_at=END)
+    process().execute(command("decide_quote", 6, evidence_id="second"), CHECKER)
+    process().execute(command("send_quote", 7, digest=second), OPS)
+    assert pending() == [(QUOTE, 8, OPS.actor_id)]
+    process().deliver_pending(TENANT)
+    assert provider.sent == [first, second] and provider.asked == [first] * 3
+    held(8, "delivery_unknown")
+    provider.lost = False
+    process().deliver_pending(TENANT)
+    assert provider.sent == [first, second] and provider.asked == [first] * 3 + [second]
+    assert pending() == []
+    asked = len(provider.asked)
+    process().deliver_pending(TENANT)
+    assert len(provider.asked) == asked
+    assert process().execute(command("revise_quote", 8, terms_ref="terms-2"), SALES).response["number"] == 3
+    process().deliver_pending(TENANT)
+    assert provider.sent == [first, second]
+
+
+def test_a_document_handed_over_is_only_looked_up_until_its_result_is_known(path, sources, approved):
+    check_unresolved_deliveries(lambda: SQLiteQuoteRepository(path), sources, approved)
 
 
 @pytest.fixture
@@ -181,6 +299,7 @@ def test_restart_history_and_original_result(path, service, sources, draft, appr
     result = service.execute(ACCEPT, ADAPTER)
     accepted = service.get(SALES, QUOTE)
     assert service.accepted_for_application(OPS, QUOTE, expected_version=3).consent == sources.receipts["accept"]
+    check_accepted_terms_stay(service, sources)
     service.execute(REVISE, SALES)
     sources.receipts.clear()
     reopened = open_commands(path, sources)
@@ -429,6 +548,7 @@ def test_unknown_lookup_and_identical_evidence_with_new_key(path, service, sourc
 
 def test_cannot_rebind_used_evidence_to_revision(service, path, sources, approved):
     service.execute(ACCEPT, ADAPTER)
+    check_accepted_terms_stay(service, sources)
     service.execute(REVISE, SALES)
     digest = service.get(CHECKER, QUOTE).snapshot.digest
     sources.reviews["review"] = replace(approved.review, quote_digest=digest)
@@ -572,6 +692,7 @@ def test_journal_outbox_failure_rolls_back_audit_and_document(path):
 
 def _command_progress(snapshot, **overrides):
     base = {
+        "application_id": APPLICATION, "service_selections": [application_service(snapshot.terms)],
         "preceding_contract_id": snapshot.preceding_contract_id,
         "package_version_id": snapshot.terms.package_version_id,
         "fixed_total": {"amount": "1200.00", "currency": "TWD"},
@@ -602,7 +723,7 @@ def test_command_application_accepts_legal_equivalent_fixed_amounts(path, source
     holder["value"] = _command_progress(accepted.snapshot, fixed_total={"amount": amount, "currency": "TWD"})
     assert handler.application(accepted.snapshot) == {
         "application_conditions": [],
-        "contract_impact": "contract_review",
+        "contract_impact": "contract_review", "application_id": APPLICATION,
     }
     _, details = handler.details(SALES, QUOTE)
     assert details["application_conditions"] == []
@@ -622,6 +743,19 @@ def test_command_application_accepts_legal_equivalent_fixed_amounts(path, source
     lambda snap: _command_progress(snap, fixed_total={"amount": "Infinity", "currency": "TWD"}),
     lambda snap: _command_progress(snap, fixed_total={"amount": Decimal("1200.00"), "currency": "TWD"}),
     lambda snap: ["not-a-mapping"],
+    lambda snap: _command_progress(snap, application_id="application"),
+    lambda snap: _command_progress(snap, service_selections=[]),
+    lambda snap: _command_progress(snap, service_selections=None),
+    lambda snap: _command_progress(snap, service_selections=[
+        application_service(snap.terms), {**application_service(snap.terms), "service_code": "added"}]),
+    *(lambda snap, name=name: _command_progress(snap, service_selections=[
+        {**application_service(snap.terms), name: "other"}]) for name in application_service(TERMS)),
+    lambda snap: _command_progress(snap, service_selections=[application_service(snap.terms)] * 2),
+    *(lambda snap, change=change: _command_progress(snap, service_selections=[
+        {**application_service(snap.terms), **change}]) for change in (
+            {"quantity": 2, "quoted_price": {"amount": "600.00", "currency": "TWD"}}, {"quantity": True},
+            {"quoted_price": {"amount": "1300.00", "currency": "TWD"}},
+            {"quoted_price": {"amount": "1200.00", "currency": "USD"}}, {"quoted_price": {}})),
     lambda snap: _command_progress(snap, contract_id=True),
     lambda snap: _command_progress(snap, contract_id="contract-effective"),
     lambda snap: _command_progress(snap, contract_id="12345678123456781234567812345678"),
@@ -643,7 +777,10 @@ def test_command_application_accepts_legal_equivalent_fixed_amounts(path, source
 ], ids=[
     "precision_diff", "exceeds_6_decimals", "currency_mismatch", "interval_mismatch",
     "missing_fixed_total", "bool_amount", "float_amount", "nan_amount",
-    "infinity_amount", "decimal_amount", "non_mapping_progress", "bool_contract_id",
+    "infinity_amount", "decimal_amount", "non_mapping_progress", "non_uuid_application", "no_service",
+    "missing_services", "extra_service", "other_quantity", "other_unit_price", "other_service", "other_offer_version",
+    "other_service_interval", "other_tax_mapping", "repeated_line", "same_total_other_quantity", "bool_quantity",
+    "unit_price_mismatch", "unit_currency_mismatch", "missing_unit_price", "bool_contract_id",
     "non_uuid_contract_id", "compact_hex_contract_id", "braced_contract_id", "urn_contract_id",
     "newline_contract_id", "uuid_obj_contract_id", "missing_contract_id_with_state",
     "missing_contract_state_with_id", "empty_contract_state", "empty_signature_state",
@@ -696,7 +833,7 @@ def test_command_application_preserves_draft_null_contract_and_valid_non_final_e
     ]
     assert handler.application(accepted.snapshot) == {
         "application_conditions": expected_conditions,
-        "contract_impact": "application_review",
+        "contract_impact": "application_review", "application_id": APPLICATION,
     }
     _, details = handler.details(SALES, QUOTE)
     assert details["application_conditions"] == expected_conditions
