@@ -15341,6 +15341,90 @@ index 7393d06d2b16bbae7e8989517f3680b3483a9928..1c1d6c2cbdad3ff3be47447eb3715c17
      "ServiceCase",
      "ServiceCaseContext",
      "ServiceCaseCreate",
+diff --git a/apps/admin/src/features/service/CaseContext.tsx b/apps/admin/src/features/service/CaseContext.tsx
+index c120222c6e13962ec7c228fa6fc2f28e768b237d..ee8804ad9188e28b527a4ac098552fda4b4c8eda 100644
+--- a/apps/admin/src/features/service/CaseContext.tsx
++++ b/apps/admin/src/features/service/CaseContext.tsx
+@@ -208,3 +208,25 @@ function ProgressForm({ item, context, run, saved }: {
+     <p>儲存只保留事實與下一步，不會結案，也不改首次收件與回應期限。</p>
+   </form>;
+ }
++
++export function ReferralStatus({ api, caseId }: { api: import("./api").ServiceWorkspaceApi; caseId: string }) {
++  const [result, setResult] = useState<import("./api").NeutralReferrals | "denied" | "loading" | "failed">();
++  async function read() {
++    setResult("loading");
++    try { setResult(await api.referralStatus(caseId)); }
++    catch { setResult("failed"); }
++  }
++  const states = { pending_triage: "待判定", linked_finding: "已連結缺失", rejected: "不接受" };
++  return <section aria-label="案件轉介進度" className="panel ux-service-stack">
++    <h3>案件轉介進度</h3>
++    <button type="button" disabled={result === "loading"} onClick={read}>{result ? "重讀轉介進度" : "查閱轉介進度"}</button>
++    {result === "loading" && <p role="status">正在讀取轉介進度…</p>}
++    {result === "denied" && <p role="alert">無權查閱或找不到案件，請重新確認案件權限。</p>}
++    {(result === "failed" || (typeof result === "object" && result.source_status !== "available")) &&
++      <p role="alert">轉介進度待查，請稍後重讀。</p>}
++    {typeof result === "object" && (result.items.length ? <ul>{result.items.map(row =>
++      <li key={row.referral_id}>{row.visibility === "restricted_neutral" ? "受限事項" : row.action === "escalated" ? "轉交" : "重開"}
++        {" · "}{states[row.state]} · {taipeiTime(row.updated_at)}</li>)}</ul>
++      : result.source_status === "available" && <p>尚未收到本案的轉介紀錄。</p>)}
++  </section>;
++}
+diff --git a/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx b/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx
+index 5009392e651a3198665f52f86ddc38a433cbf176..dcb19171d0b280f43fadfce307e8f3b89a5e6277 100644
+--- a/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx
++++ b/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx
+@@ -1,4 +1,5 @@
+ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
++import { ReferralStatus } from "./CaseContext";
+ import { useDraft } from "../../shell/drafts";
+ import { addDays, idempotencyKey, taipeiTime } from "../../shell/runtime";
+ import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
+@@ -395,6 +396,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
+     </aside>}
+     <fieldset ref={drafts.fieldset} onChange={drafts.onChange} className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
+       <CaseContext item={item} edits={drafts.edits} run={act} />
++      <ReferralStatus key={item.id + ":" + item.version} api={api} caseId={item.id} />
+       <section className="panel ux-service-stack">
+         <h3>跨通路受理</h3>
+         {contacts.items.length > 0 ? <ul className="ux-service-channels">
+diff --git a/apps/admin/src/features/service/api.ts b/apps/admin/src/features/service/api.ts
+index ba1f8fbf08961d805e1493d2de496864c5ef08d4..a574013e054f0f1d728a8555c261d7365b4c706b 100644
+--- a/apps/admin/src/features/service/api.ts
++++ b/apps/admin/src/features/service/api.ts
+@@ -134,6 +134,17 @@ type CaseChannelEntry = Pick<CaseInteraction, "id" | "channel" | "direction" | "
+
+ export interface PagePosition { cursor?: string; asOf?: string }
+
++export interface NeutralReferrals {
++  case_id: string;
++  source_status: "available" | "pending_verification";
++  no_finding_confirmed: false;
++  items: {
++    referral_id: string; source_event_id: string; action: "escalated" | "reopened";
++    state: "pending_triage" | "linked_finding" | "rejected";
++    visibility: "standard" | "restricted_neutral"; updated_at: string; policy_status: "TBD";
++  }[];
++}
++
+ export class ServiceWorkspaceApi {
+   readonly cases: FetchM13Api;
+   constructor(private readonly fetcher: typeof fetch) {
+@@ -143,6 +154,13 @@ export class ServiceWorkspaceApi {
+   list(queue: ServiceQueue, position: PagePosition = {}) {
+     return this.query<Page<ServiceWorkspaceCase>>("/service-cases", { ...position, queue });
+   }
++  async referralStatus(id: string) {
++    const response = await this.fetcher(`/api/v1${this.path(id)}/audit-referral-status`, { cache: "no-store" });
++    if ([401, 403, 404].includes(response.status)) return "denied" as const;
++    const result = await this.read<NeutralReferrals>(response);
++    if (result.case_id !== id || !Array.isArray(result.items)) throw new Error("案件不符");
++    return result;
++  }
+   async get(id: string) {
+     const result = await this.cases.getCase(id);
+     return { ...result, value: result.value as ServiceWorkspaceCase };
 diff --git a/apps/api/src/modules/service_cases/case_context.py b/apps/api/src/modules/service_cases/case_context.py
 index 5d90e8f94f4012151410ec8f8a1648b68921f508..e4acfef86f7df563d23444003c5084e2b80d4676 100644
 --- a/apps/api/src/modules/service_cases/case_context.py

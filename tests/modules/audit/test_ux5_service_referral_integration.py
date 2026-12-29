@@ -277,3 +277,38 @@ if __name__ == "__main__":
         result = post(client, path + "/accept", body, key=key, version=1)
         assert result.headers["Idempotency-Replayed"] == "true" and result.json() == accepted
         assert len(result.json()["history"]) == 2
+
+def mounted_dom(case):
+    """Pipe actual component fetches to this fixture's ASGI transport, without a browser server."""
+    from unittest.mock import patch
+
+    if not (ROOT / "apps/admin/node_modules/jsdom").is_dir():
+        pytest.skip("admin dependencies absent")
+    client = case.client
+    normal, _ = service_event(client)
+    restricted, _ = service_event(client, restricted=True)
+    stale, _ = service_event(client)
+    script = Path(__file__).with_name("ux5-service-referral-integration.test.mjs")
+    with subprocess.Popen(["node", str(script), "--asgi"], cwd=ROOT, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as proc:
+        print(json.dumps([normal, restricted, stale, case.published["id"], case.finding]), file=proc.stdin, flush=True)
+        for line in proc.stdout:
+            request = json.loads(line)
+            headers = {**auth(request["actor"]), **request["headers"]}
+            path = request["path"]
+            assert path.startswith("/api/v1/")
+            if request["fault"] == "race":
+                # Another real, committed decision wins before the stale submit.
+                assert post(client, path.removeprefix(PREFIX), {"rejection_reason": "另一筆判定"}, version=1).status_code == 200
+            if request["fault"] == "timeout":
+                with patch.object(case.runtime.service_case_service, "get_audit_referral_events", side_effect=TimeoutError):
+                    response = client.get(path, headers=headers)
+            else:
+                response = client.request(request["method"], path, headers=headers, content=request.get("body"))
+            print(json.dumps([response.status_code, dict(response.headers), response.json()]),
+                  file=proc.stdin, flush=True)
+        assert proc.wait(timeout=30) == 0
+
+
+if PATCHED:
+    test_mounted_dom = mounted_dom
