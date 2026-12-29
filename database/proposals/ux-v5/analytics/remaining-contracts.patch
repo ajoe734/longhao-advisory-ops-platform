@@ -224,6 +224,242 @@ index 3f3c88dc794799de1f3bf10418cf2a3ab7296c65..2dac17905cc53c8ea81c0cdf53a8ee94
          assert overview["period"]["start"] == QUERY["period_start"]
          assert overview["period"]["end"] == QUERY["period_end"]
          assert overview["period"]["timezone"] == "Asia/Taipei"
+diff --git a/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py b/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
+index 2ec16895af7f674b7ce4728251d9d029092e437c..ec9d841c4657b96b4a845c6d1bec6b3267dff14d 100644
+--- a/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
++++ b/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
+@@ -72,7 +72,7 @@ def _make_runtime_and_seeder(monkeypatch, *, clock=None):
+         monkeypatch.setattr(
+             platform_http,
+             "AnalyticsService",
+-            lambda live, mock: AnalyticsService(live, mock, clock=clock),
++            lambda live, mock, **options: AnalyticsService(live, mock, clock=clock, **options),
+         )
+     app = platform_http.create_app(runtime)
+     client = TestClient(app)
+@@ -481,7 +481,7 @@ def test_e01_partial_maturity_is_observation_only_and_retains_full_cohort_until_
+             "as_of": mid_overview["period"]["as_of"],
+             "record_id": decisions_s02[0]["opportunity_id"],
+         },
+-        headers=auth("sales-supervisor"),
++        headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-preview"},
+     )
+     assert s02_preview.status_code == 409
+     assert s02_preview.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
+@@ -506,7 +506,7 @@ def test_e01_partial_maturity_is_observation_only_and_retains_full_cohort_until_
+             "as_of": mid_overview["period"]["as_of"],
+             "record_id": mid_records["records"][0]["id"],
+         },
+-        headers=auth("sales-supervisor"),
++        headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-preview"},
+     )
+     assert preview.status_code == 409
+     assert preview.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
+@@ -592,7 +592,7 @@ def _one_expired_entitlement(monkeypatch):
+     monkeypatch.setattr(
+         platform_http,
+         "AnalyticsService",
+-        lambda live, mock: AnalyticsService(live, mock, clock=lambda: after_expiry),
++        lambda live, mock, **options: AnalyticsService(live, mock, clock=lambda: after_expiry, **options),
+     )
+     day = ends.astimezone(TAIPEI).date()
+     period = {
+@@ -1524,7 +1524,7 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
+     preview_resp = client.post(
+         f"{PATH}/improvements/preview",
+         json=selection,
+-        headers=auth("sales-supervisor"),
++        headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-preview"},
+     )
+     assert preview_resp.status_code == 200, preview_resp.text
+     snap = preview_resp.json()
+@@ -1549,7 +1549,7 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
+
+     # With no target port at all the answer is not_connected. The host's own wiring is G11a.
+     app.dependency_overrides[improvement_ports] = lambda: {}
+-    unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
++    unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]})
+     assert unconnected.status_code == 200
+     assert unconnected.json() == {"state": "not_connected", "work_id": None}
+
+@@ -1557,11 +1557,11 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
+     port = _SyntheticImprovementPort(PERSONAS_BY_KEY["sales-supervisor"].principal(), owner_id, expected_version=3)
+     app.dependency_overrides[improvement_ports] = lambda: {"M10": port}
+     try:
+-        first = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
++        first = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]})
+         assert first.status_code == 200, first.text
+         assert first.json() == {"state": "confirmed", "work_id": "m10-improvement-1"}
+
+-        replay = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
++        replay = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]})
+         assert replay.status_code == 200, replay.text
+         assert replay.json() == first.json()
+         assert port.calls == ["lookup", "execute", "lookup"]
+@@ -1571,10 +1571,10 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
+         calls_before = list(port.calls)
+         for denied_actor in ("marketing", "finance-operator"):
+             assert (
+-                client.post(f"{PATH}/improvements/preview", json=selection, headers=auth(denied_actor)).status_code
++                client.post(f"{PATH}/improvements/preview", json=selection, headers={**auth(denied_actor), "Idempotency-Key": "ux5-kpi-preview"}).status_code
+                 == 403
+             )
+-            denied = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth(denied_actor))
++            denied = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth(denied_actor), "Idempotency-Key": payload["idempotency_key"]})
+             assert denied.status_code == 403 and denied.json()["code"] == "IMPROVEMENT_SOURCE_DENIED"
+         assert port.calls == calls_before
+
+@@ -1582,7 +1582,7 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
+         stale_ver = client.post(
+             f"{PATH}/improvements/submit",
+             json={**payload, "expected_version": 99, "idempotency_key": "ux5-kpi-step4-002"},
+-            headers=auth("sales-supervisor"),
++            headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-step4-002"},
+         )
+         assert stale_ver.status_code == 409 and stale_ver.json()["code"] == "VERSION_CONFLICT"
+         assert len(port.writes) == 1
+@@ -1628,7 +1628,7 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
+         stale_fp = client.post(
+             f"{PATH}/improvements/submit",
+             json={**payload, "idempotency_key": "ux5-kpi-step4-003"},
+-            headers=auth("sales-supervisor"),
++            headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-step4-003"},
+         )
+         assert stale_fp.status_code == 409 and stale_fp.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
+         assert port.calls == calls_before_stale
+@@ -1708,7 +1708,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
+         "as_of": as_of,
+         "record_id": row["id"],
+     }
+-    preview = client.post(f"{PATH}/improvements/preview", json=selection, headers=auth(actor))
++    preview = client.post(f"{PATH}/improvements/preview", json=selection, headers={**auth(actor), "Idempotency-Key": "ux5-kpi-preview"})
+     snap = preview.json()
+     required(
+         preview.status_code == 200
+@@ -1734,7 +1734,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
+         "expected_version": 1,
+         "idempotency_key": f"ux5-kpi-g10-{module}",
+     }
+-    answers = [client.post(f"{PATH}/improvements/submit", json=payload, headers=auth(actor)) for _ in range(2)]
++    answers = [client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth(actor), "Idempotency-Key": payload["idempotency_key"]}) for _ in range(2)]
+     required(
+         all(answer.status_code == 200 and answer.json()["state"] == "confirmed" for answer in answers)
+         and port.calls == ["lookup", "execute", "lookup"],
+@@ -1749,7 +1749,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
+ def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatch):
+     """UC-21-H N01 step 4: the host as shipped reaches M10, and a replay returns the same work."""
+     _runtime, _app, client, _world, s, _m10, selection, _clock = _setup_mature_s01_cohort(monkeypatch)
+-    snap = client.post(f"{PATH}/improvements/preview", json=selection, headers=auth("sales-supervisor")).json()
++    snap = client.post(f"{PATH}/improvements/preview", json=selection, headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-preview"}).json()
+     rule, = (row for row in s.call("sales-supervisor", "GET", "/crm/sources/S01").body["rules"] if row["number"] == 1)
+     payload = {
+         "selection": selection,
+@@ -1766,7 +1766,7 @@ def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatc
+         "idempotency_key": "ux5-kpi-g11-001",
+     }
+     first, replay = (
+-        client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor")) for _ in range(2)
++        client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]}) for _ in range(2)
+     )
+     answer = first.json()
+     required(
+diff --git a/tests/modules/analytics/test_ux5_ledger_source_cutoff.py b/tests/modules/analytics/test_ux5_ledger_source_cutoff.py
+index 3d45bbc7f35dbd5046f535167b945e6dbb6a1aad..00725f2af5339cfae051cdd45ff99415e3addb8b 100644
+--- a/tests/modules/analytics/test_ux5_ledger_source_cutoff.py
++++ b/tests/modules/analytics/test_ux5_ledger_source_cutoff.py
+@@ -12,7 +12,7 @@ from longhao_platform import http as platform_http
+ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from longhao_platform.synthetic_world import existing_world
+-from modules.analytics.domain import Period, wire
++from modules.analytics.domain import UX5_EXTENDED_POLICY, Period, wire
+ from modules.analytics.mock_facts import MockFacts
+ from modules.analytics.service import KINDS, AnalyticsService
+ from qa.test_ux_v4_analytics import PATH, QUERY, auth, read, response_contract
+@@ -48,7 +48,7 @@ class LocalLedger(MockFacts):
+
+ def economics(ledger, as_of=CUTOFF):
+     facts = LocalLedger(ledger)
+-    service = AnalyticsService(facts, facts, clock=lambda: LATER)
++    service = AnalyticsService(facts, facts, clock=lambda: LATER, policy=UX5_EXTENDED_POLICY)
+     return service.economics(FINANCE, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], wire(as_of))
+
+
+@@ -184,7 +184,7 @@ def test_http_cutoff_repair_snapshot_advance_authorization_and_read_only(monkeyp
+     facts = LocalLedger(with_income(late, late))
+     # Inject only the synthetic adapter and clock. Keep the module_data adapter and the real router.
+     monkeypatch.setattr(platform_http, "AnalyticsService",
+-                        lambda live, mock: AnalyticsService(live, facts, clock=lambda: LATER))
++                        lambda live, mock, **options: AnalyticsService(live, facts, clock=lambda: LATER, **options))
+     client = TestClient(platform_http.create_app(runtime))
+     repo = world.modules["M14"].repository
+     before = repo.read(deepcopy)
+diff --git a/tests/modules/analytics/test_ux5_sample_source_identity.py b/tests/modules/analytics/test_ux5_sample_source_identity.py
+index abd8494cf7812d9ddee92234e3147ab357aead08..d4eb9cc43ec9c37e219b9faca1a957a7e34fb28c 100644
+--- a/tests/modules/analytics/test_ux5_sample_source_identity.py
++++ b/tests/modules/analytics/test_ux5_sample_source_identity.py
+@@ -15,7 +15,7 @@ from longhao_platform import http as platform_http
+ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from longhao_platform.synthetic_world import existing_world
+-from modules.analytics.domain import TAIPEI, Dataset, Evidence, Period, Sample
++from modules.analytics.domain import UX5_EXTENDED_POLICY, TAIPEI, Dataset, Evidence, Period, Sample
+ from modules.analytics.mock_facts import VERSION, MockFacts
+ from modules.analytics.service import AnalyticsService
+ from qa.test_ux_v4_analytics import PATH, QUERY, auth, index, read, response_contract
+@@ -64,8 +64,8 @@ def make_http_app(monkeypatch, *, overrides=None, mutators=None, authenticator=N
+     world = existing_world(runtime)
+     facts = LocalMetricFacts(world.tenant_id, overrides=overrides, mutators=mutators)
+
+-    def build_service(live, _mock, *, clock=None):
+-        return AnalyticsService(live, facts, clock=lambda: CLOCK)
++    def build_service(live, _mock, **options):
++        return AnalyticsService(live, facts, clock=lambda: CLOCK, **options)
+
+     monkeypatch.setattr(platform_http, "AnalyticsService", build_service)
+     client = TestClient(platform_http.create_app(runtime))
+@@ -154,7 +154,7 @@ def test_minimal_counterexample_blank_signal_version_rejected_in_http_and_servic
+
+     # Direct service call shares the exact same _read path and matches HTTP output.
+     svc_facts = LocalMetricFacts(world.tenant_id, mutators=mutators)
+-    service = AnalyticsService(svc_facts, svc_facts, clock=lambda: CLOCK)
++    service = AnalyticsService(svc_facts, svc_facts, clock=lambda: CLOCK, policy=UX5_EXTENDED_POLICY)
+     principal = ANALYST
+     if str(principal.tenant_id) != world.tenant_id:
+         principal = replace(principal, tenant_id=runtime.store.tenant_id if hasattr(runtime.store, "tenant_id") else principal.tenant_id)
+diff --git a/tests/modules/analytics/test_ux5_source_cutoff.py b/tests/modules/analytics/test_ux5_source_cutoff.py
+index 6458e6dd82ffa674f0e77bc902b34fc33d1f018b..43fe643f63c6babc866d1cd6e6fe1f9e7873891d 100644
+--- a/tests/modules/analytics/test_ux5_source_cutoff.py
++++ b/tests/modules/analytics/test_ux5_source_cutoff.py
+@@ -14,7 +14,7 @@ from longhao_platform import http as platform_http
+ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from longhao_platform.synthetic_world import existing_world
+-from modules.analytics.domain import Dataset, Evidence, Period, Sample
++from modules.analytics.domain import UX5_EXTENDED_POLICY, Dataset, Evidence, Period, Sample
+ from modules.analytics.mock_facts import VERSION, MockFacts
+ from modules.analytics.service import AnalyticsService
+ from qa.test_ux_v4_analytics import PATH, QUERY, auth, index, read, response_contract
+@@ -50,8 +50,8 @@ def make_http_app(monkeypatch, overrides: dict[str, Dataset], authenticator=None
+     world = existing_world(runtime)
+     facts = LocalMetricFacts(world.tenant_id, overrides)
+
+-    def build_service(live, _mock, *, clock=None):
+-        return AnalyticsService(live, facts, clock=lambda: CUTOFF + timedelta(days=1))
++    def build_service(live, _mock, **options):
++        return AnalyticsService(live, facts, clock=lambda: CUTOFF + timedelta(days=1), **options)
+
+     monkeypatch.setattr(platform_http, "AnalyticsService", build_service)
+     client = TestClient(platform_http.create_app(runtime))
+@@ -108,7 +108,7 @@ def test_minimal_counterexample_post_cutoff_evidence_rejected_in_service_and_htt
+     overrides = {"automatic_reconciliation_rate": Dataset(VERSION, (sample,))}
+
+     facts = LocalMetricFacts(TENANT, overrides)
+-    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF + timedelta(days=1))
++    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF + timedelta(days=1), policy=UX5_EXTENDED_POLICY)
+     svc_overview = service.view(FINANCE, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], AS_OF)
+     svc_metric = index(svc_overview)["automatic_reconciliation_rate"]
+     svc_detail = service.records(
 diff --git a/tools/ux5-kpi-evidence/run_kpi.py b/tools/ux5-kpi-evidence/run_kpi.py
 index 8fed7568b8dd7561b7dbfdce8be1d10ebb5d01cc..afd65e560ebe688815e36334de5bb3cf5d17b5eb 100644
 --- a/tools/ux5-kpi-evidence/run_kpi.py

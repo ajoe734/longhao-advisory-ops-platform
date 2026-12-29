@@ -1,6 +1,6 @@
 # UX5-KPI-DEV-29 共享契約與宿主接回提案
 
-原卡為 `UX5-KPI`。本次交付 [六檔補丁](remaining-contracts.patch) 與 [模組交接契約](improvement-handoff-contract.json)。基準為 `dev@d19c46b186d32c8309926b79bd62725393971951`，含 DEV-28 合併 `cd2aae3afd514c33dc0ace52c0a6bfc90af3cece`。正式宿主、公開契約與生成物仍由原唯一寫入者接回。模組預設沿用 v4。
+原卡為 `UX5-KPI`。本次交付 [十檔補丁](remaining-contracts.patch) 與 [模組交接契約](improvement-handoff-contract.json)。基準為 `dev@d19c46b186d32c8309926b79bd62725393971951`，含 DEV-28 合併 `cd2aae3afd514c33dc0ace52c0a6bfc90af3cece`。正式宿主、公開契約與生成物仍由原唯一寫入者接回。模組預設沿用 v4。
 
 ## 1. 變更與相容性
 
@@ -12,6 +12,8 @@
 | QA steward，`qa/test_ux_v4_analytics.py` | 宿主切換後核對 ALL_DEFINITIONS 的 17 個指標，保留來源、期間、公式與授權原件的檢查。 |
 | DEV-28 工具維護者，`tools/ux5-kpi-evidence/run_kpi.py` | compare_control 用 preview 所回母體摘要與規則版本組裝原工作，保留異長期間反例。 |
 | 同一工具維護者，`tools/ux5-kpi-evidence/test_kpi.mjs` | 使用現行 HTTP port。所有 POST 一律帶 Idempotency-Key，移除舊標頭選項。 |
+| 來源測試持有者，`tests/modules/analytics/test_ux5_{ledger_source_cutoff,sample_source_identity,source_cutoff}.py` | 測試注入的時鐘與合成 adapter 接受宿主傳入的 policy。對照的直接呼叫使用同一份 UX5_EXTENDED_POLICY，保留原數值與完整物件比對。 |
+| DEV-25 行為測試持有者，`tests/modules/analytics/test_ux5_analytics_subflow_behavior.py` | 兩個時鐘替身傳遞宿主設定，改善核對、提交與重播皆使用必要標頭。保留 strict xfail，由持有者依正式接回版檢查。 |
 
 公開 v4 對物件欄位與陣列上限有限制。接回時須一起產生及核對 `api/openapi.yaml`、`api/operation-catalog.json`、`api/schema-index.json`、`mocks/fixtures.json`，再讓宿主採用擴充契約。舊版僅保存純量的工作不得推算或回填新摘要。既有歷史觀察測試仍以原政策與原斷言執行，契約切換時由持有者核對，不能將嚴格 xfail 算成通過。
 
@@ -66,4 +68,4 @@ python -m pytest -q --tb=short qa/test_ux_v4_analytics.py tests/modules/analytic
 git apply --reverse --check "$patch"
 ```
 
-驗證結果與未驗範圍見 [DEV-29 差異表 §6](../../../../tests/modules/analytics/ux5-remaining-product-gaps.md)。正式 PG、外部來源、畫面與母卡 acceptance 仍待相同驗收 SHA。
+驗證結果與未驗範圍見 [DEV-29 差異表 §6](../../../../tests/modules/analytics/ux5-remaining-product-gaps.md)。採用補丁後，歷史嚴格 xfail 可能轉為 XPASS，例如已產生的 G11b 公開契約。由持有者逐項記錄實跑與確認正式切換條件。正式 PG、外部來源、畫面與母卡 acceptance 仍待相同驗收 SHA。

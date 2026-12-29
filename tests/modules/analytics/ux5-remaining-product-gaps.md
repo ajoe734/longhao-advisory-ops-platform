@@ -534,7 +534,7 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 
 ### 6.1 基準、接續及責任
 
-- 基準 `origin/dev@d19c46b186d32c8309926b79bd62725393971951`，包含 DEV-28 `cd2aae3afd514c33dc0ace52c0a6bfc90af3cece`。產品及測試提交 `fc93416b0f1df97647d5194c859c287411e3d7e7`。候選以本紀錄提交後的 PR head 與原生 handoff 完整 SHA 為準。
+- 基準 `origin/dev@d19c46b186d32c8309926b79bd62725393971951`，包含 DEV-28 `cd2aae3afd514c33dc0ace52c0a6bfc90af3cece`。產品提交 `fc93416b0f1df97647d5194c859c287411e3d7e7`，DOM 測試同步至 `f438b3051ffb012d4c16b30366b2118528207bf6`。候選以本紀錄提交後的 PR head 與原生 handoff 完整 SHA 為準。
 - 保留 `codex2/ux5-kpi-dev-29` 的 `26c736dae243f489063cb6e1d5d3e900d1514701` → `261ffa497afe62f6ae30a4f11b62856cc2c314c2`。封存時間 20261229T145626Z，核對 manifest、空 cached patch、工作區 patch 與 files。快轉後套回 improvement_handoff.py 與 test_ux5_remaining_product_gaps.py，兩檔均與封存內容逐位元相符，錨點 `25648db54bb0a8be084fa86152945f000a644b3c`。既有兩筆 Git author 為 Claude2，LLM-Agent 為 codex2。14:49:55Z 任務活動與原執行記錄 `20261229T144935009084Z-codex-codex2-6a9d97.log` 的提交事件對應 Codex2。本次後續操作為 Codex，原作者欄與提交均保留，由原生機制核對 Claude 獨審資格。
 - 另核對未合併 #148 的快照一致性工作。現行 dev 已有該範圍的工作台、來源與快照回歸。#567、#607、#688 涉及另卡持有的歷史斷言或續約測試，均維持原狀。未改母卡、外部專案、公開生成物、共用畫面、CI 或資料庫，無新增 migration。
 - 接回位置與實際呼叫端見 [宿主提案](../../../database/proposals/ux-v5/analytics/remaining-contracts.md) 及 [交接契約](../../../database/proposals/ux-v5/analytics/improvement-handoff-contract.json)。以庫根 `git diff --name-only d19c46b186d32c8309926b79bd62725393971951 HEAD` 核對本卡 23 檔，包括 API 模組、S21.4 元件、測試、驗證紀錄與三份本機提案。
@@ -567,4 +567,4 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 | 25648db5 的 HTTP port 與重掛載 `--test-name-pattern='只用同源|結果未知後編輯'` 2 敗 | 移除額外 lookup_receipt 與可選標頭路徑，原鍵查回只呼叫 lookup。保留原斷言並核對選取、本文、版本、標頭及零重複副作用。7baaa4e1 四檔 70 過。 |
 | 7baaa4e1 的 G4/G5 與 extended_http_authorized_work_round_trip 2 敗。彙總角色仍觸發 lookup，撤權後仍回版本。只讀 DOM 錯配反例亦失敗 | 明細授權移至查回前，清單和版本依角色篩選。另修正測試將外租戶送進只接受原租戶的合成資料源之設定，分開核對跨租戶 access 403 及錯工作 404。0a2446e2 篩選組 88 過、41 未選，獨跑 G13a 1 過。 |
 | 完整 Python 回歸發現 S05 舊版相容性退化。原 test_event_rule_can_precede_generation_rule 與三個 test_m02_expiry_history 在 _population 409，最小重跑 4 敗 | S05 群組比對 source_decision 與原到期權益，容許批次在規則切換後產生。v4 維持原批次版號，擴充版另核對有效修訂。未改 SUBSCRIPTION 測試。其 88 例連同新增異版正反例 89 過，另以實際模組生成的續約來源及異版案 2 過。 |
-| DEV-26 舊補丁無法在 d19c46b1 的 build_contracts.py:1648 套用，原鎖定驗證樹與舊補丁有衝突處理差異 | 原件留存，逐檔對照四檔。其餘三檔與原提案一致，產生器依目前 PERIOD_KEY 與 UC-15-C 段重定位，未採用移位的 schema 區塊。新補丁僅含六檔差異，能一般套用及反向核對。 |
+| DEV-26 舊補丁無法在 d19c46b1 的 build_contracts.py:1648 套用，原鎖定驗證樹與舊補丁有衝突處理差異 | 原件留存，逐檔對照四檔。其餘三檔與原提案一致，產生器依目前 PERIOD_KEY 與 UC-15-C 段重定位，未採用移位的 schema 區塊。初版補丁含六檔，另補四個測試呼叫端，能一般套用及反向核對。 |
