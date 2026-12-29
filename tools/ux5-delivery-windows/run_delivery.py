@@ -917,6 +917,8 @@ def validate_linux(directory, meta, report, jobs):
     check(re.search(r"PostgreSQL\) 16\.", (directory / "pg16.log").read_text()), "PG16")
     for name, group in report["groups"].items():
         c = group["counts"]
+        # pytest writes its rows before it ends with 0 or 1.
+        require(group["exit"] is not None or jobs.get(name, {}).get("exit") not in (0, 1), name + ": results missing")
         check(group["exit"] == 0 and c["passed"] == c["ran"] == c["total"] == FIXED[name][0], f"{name}: exit {group['exit']}, {c}")
         if group["exit"] is None:
             continue
@@ -954,6 +956,26 @@ def build_report(directory, meta, jobs):
     return (linux_report if meta["lane"] == "linux" else windows_report)(directory, meta, jobs)
 
 
+def browser_red(text, code):
+    """The red rows with which delivery.mjs ended. Any other end, or anything beside that list, is a stop."""
+    try:
+        result = json.loads(text)
+    except ValueError:
+        result = None
+    require(isinstance(result, dict) and list(result) == ["red"] and isinstance(result["red"], list)
+            and type(code) is int and code == int(bool(result["red"])),
+            f"browser evidence: stopped with exit {code}: {text[:1000]}")
+    return result["red"]
+
+
+def check_groups(directory, lane, jobs):
+    """The collector starts every group, except M08 and M09 without PG16. Nothing may lie here without its job."""
+    expected = [g for g in GROUPS[lane] if g not in ("M08", "M09") or jobs.get("pg16", {}).get("exit") == 0]
+    require(set(jobs) == set(expected), f"groups: {sorted(jobs)}")
+    for group in set(GROUPS[lane]) - set(jobs):
+        require(not any((directory / (group + end)).exists() for end in (".log", ".json")), group + ": results without a job")
+
+
 def verify(directory, meta):
     """Return every red row. Raise when the originals are incomplete, altered or mixed."""
     stopped = sorted(p.name for p in directory.glob("collect-error*.json"))
@@ -965,7 +987,7 @@ def verify(directory, meta):
     require(receipt["files"] == inventory(directory), "artifact digest")
     lane = meta["lane"]
     jobs = receipt["jobs"]
-    require(set(jobs) <= set(GROUPS[lane]), "groups")
+    check_groups(directory, lane, jobs)
     problems = [group + ": not run" for group in GROUPS[lane] if group not in jobs]
     for group, job in jobs.items():
         log = (directory / (group + ".log")).read_text(encoding="utf8", errors="replace")
@@ -980,19 +1002,16 @@ def verify(directory, meta):
     problems += [f"{i['id']}: {i['result']}" for i in items if i["result"] != "passed"]
     if lane == "linux":
         problems += validate_linux(directory, meta, receipt["report"], jobs)
-    elif "browser" in jobs:
-        # 1 is a red but intact round only together with the list of its red rows.
+    else:
+        # What the collector itself ended with, and what its pictures and records show when read again.
+        body = (directory / "browser.log").read_text(encoding="utf8", errors="replace").partition("\n")[2]
+        ended = browser_red(body, jobs["browser"]["exit"])
         result = subprocess.run(["node", HERE / "delivery.mjs", "verify", directory, json.dumps(meta)],
                                 capture_output=True, text=True, encoding="utf8")
-        require(result.returncode in (0, 1), "browser evidence: " + result.stderr)
-        try:
-            red = json.loads(result.stdout)["red"]
-        except (ValueError, KeyError):
-            raise ValueError("browser evidence: reader stopped: " + result.stderr) from None
+        red = browser_red(result.stdout + result.stderr, result.returncode)
         rows = {i["id"]: i["result"] for i in items if i["id"].startswith("browser:")}
-        require(list(rows) == ["browser:" + name for name in BROWSER]
-                and ["browser:" + name for name in red] == [k for k, v in rows.items() if v != "passed"]
-                and result.returncode == bool(red) and jobs["browser"]["exit"] in (None, result.returncode),
+        require(list(rows) == ["browser:" + name for name in BROWSER] and ended == red
+                and ["browser:" + name for name in red] == [k for k, v in rows.items() if v != "passed"],
                 "browser evidence: rows disagree")
     return items, problems
 

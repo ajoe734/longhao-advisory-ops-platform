@@ -654,9 +654,23 @@ class Integrity(unittest.TestCase):
             (self.dir / name).unlink()
         del jobs["M08"]
         seal(self.dir, self.meta, jobs)
+        # With PG16 the collector always starts M08. Only without it a round can lack both modules.
         code, _, err = self.judge()
-        self.assertEqual(code, 1)
+        self.assertEqual((code, "UNTRUSTED ValueError: groups" in err), (2, True))
+        jobs["pg16"]["exit"] = None
+        jobs.pop("M09")
+        seal(self.dir, self.meta, jobs)
+        self.assertIn("M09: results without a job", self.judge()[2])
+        for name in ["M09.json", "M09.log"]:
+            (self.dir / name).unlink()
+        seal(self.dir, self.meta, jobs)
+        code, _, err = self.judge()
+        self.assertEqual(code, 1, err)
         self.assertIn("M08: not run", err)
+        # A group that ended with 0 or 1 has written its rows.
+        (self.dir / "gaps.json").unlink()
+        seal(self.dir, self.meta, jobs)
+        self.assertIn("gaps: results missing", self.judge()[2])
 
     def test_collector_failure_still_writes_a_receipt(self):
         d.write(self.dir / "preflight.json", self.meta)
@@ -730,7 +744,6 @@ class Integrity(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "browser evidence"):
                         d.verify(self.dir, meta)
 
-
     def test_pictures_are_judged_by_the_reader_itself(self):
         """Nothing replaced here: verify runs the reader on pictures the collector took of a page that repeats."""
         meta = {**self.meta, "lane": "chrome"}
@@ -753,6 +766,50 @@ class Integrity(unittest.TestCase):
         del unmarked["rows"][0]["shots"][1]["same"]
         copied["rows"][0]["shots"][2].update(digest=shots[0]["digest"], same=shots[0]["file"])
         self.assertIn("its earlier picture", judge(unmarked)[2])
+        # The collector has to have ended by itself, with the list that the reader finds again.
+        ended = json.dumps(dict(red=d.NO_ENTRY), ensure_ascii=False)
+
+        def end(body=ended, code=1, change=lambda data, jobs: None):
+            data = copy.deepcopy(record)
+            for path in self.dir.glob("*.log"):
+                path.unlink()
+            windows_round(self.dir, meta, data)
+            jobs = d.read(self.dir / "receipt.json")["jobs"]
+            jobs["browser"]["exit"] = code
+            log(self.dir, meta, "browser", body)
+            change(data, jobs)
+            d.write(self.dir / "browser.json", data)
+            d.write(self.dir / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
+                    report=d.windows_report(self.dir, meta, jobs), files=d.inventory(self.dir)))
+            block = d.record(self.dir, meta)
+            result = self.judge(["chrome"])
+            if result[0] == 2:
+                with self.assertRaisesRegex(ValueError, "not trusted"):
+                    d.read_record("chrome", block.split()[3], block)
+            return result
+
+        def lost(data, jobs):
+            del jobs["browser"]
+            data["rows"][0]["identity"]["run"] = "8"
+            data["rows"][0]["shots"][0]["digest"] = "0" * 64
+        self.assertEqual(end()[0], 1)
+        self.assertEqual(end(ended + "\n")[0], 1)
+        for body in ["", '{"red":[]}', "Error: collector stopped", ended + "\nError: collector stopped", "Error: x\n" + ended, ended * 2,
+                     ended.replace("修訂待簽", "撤回完成"), json.dumps(dict(red=d.NO_ENTRY[:2])), '["red"]', "null"]:
+            code, _, err = end(body)
+            self.assertEqual((code, "browser evidence" in err), (2, True), body)
+        for code in (0, 2, None, -9, 3221225477):
+            self.assertEqual(end(code=code)[0], 2, code)
+        for change in (lost, lambda data, jobs: jobs.pop("browser"), lambda data, jobs: jobs.pop("delivery")):
+            self.assertIn("UNTRUSTED ValueError: groups", end(change=change)[2])
+        for name in ("browser.json", "browser.log"):
+            judge(record)
+            (self.dir / name).unlink()
+            receipt = d.read(self.dir / "receipt.json")
+            d.write(self.dir / "receipt.json", dict(receipt, files=d.inventory(self.dir),
+                    report=d.windows_report(self.dir, meta, receipt["jobs"])))
+            self.assertEqual(self.judge(["chrome"])[0], 2, name)
+
         shutil.copyfile(self.dir / shots[0]["file"], self.dir / shots[2]["file"])
         code, out, err = judge(copied)
         self.assertEqual(code, 2)
@@ -768,7 +825,7 @@ def windows_round(directory, meta, record=None):
                for c in (False, True) for n in d.SAMPLES]
     d.write(directory / "browser.json", record or dict(identity=meta, rows=rows, samples=samples))
     jobs = {g: dict(exit=1, command=[g]) for g in d.GROUPS[meta["lane"]]}
-    log(directory, meta, "browser", "")
+    log(directory, meta, "browser", json.dumps(dict(red=[r["name"] for r in (record or dict(rows=rows))["rows"] if r["status"] != "passed"])))
     for group, names in TAPS.items():
         if group in jobs:
             log(directory, meta, group, tap(names, names))

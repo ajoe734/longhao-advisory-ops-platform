@@ -306,22 +306,16 @@ function checkPng(png) {
   assert.fail("truncated PNG");
 }
 
-function checkData(data, name) {
-  const { roles } = specs[name];
-  assert.deepEqual(data.actor.roles, roles);
-  assert.equal(data.actor.actor_type, "human");
-  for (const row of data.publications) for (const key of PUBLICATION)
-    assert.ok(key === "allowed_actions" || row[key] !== undefined, "publication " + key);
-  for (const row of data.deliveries) {
-    for (const key of DELIVERY) assert.ok(key === "allowed_actions" || row[key] !== undefined, "delivery " + key);
-    assert.ok(data.publications.some(p => p.id === row.publication_id && p.tenant_id === row.tenant_id), "delivery of another publication");
-    if (row.purpose === "service") continue;
-    const first = data.deliveries.find(r => r.id === row.replaces_delivery_id);
-    assert.ok(first?.purpose === "service" && first.delivered_at, "notice without its original");
-    for (const key of ["publication_id", "customer_id", "entitlement_id"]) assert.equal(row[key], first[key], "notice " + key);
-  }
-  const ids = [...data.publications, ...data.deliveries, ...data.deliveries.flatMap(r => r.receipts)].map(r => r.id);
-  assert.equal(new Set(ids).size, ids.length, "repeated record");
+/** The data with every ID and digest replaced by its place, so that only equal references stay equal. */
+function shape(value, seen = new Map()) {
+  if (Array.isArray(value)) return value.map(item => shape(item, seen));
+  if (value && typeof value === "object")
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, shape(value[key], seen)]));
+  return typeof value !== "string" ? value :
+    value.replace(/\b(?:[0-9a-f]{64}|([0-9a-f]{8})(?:(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?)\b/g, (id, short = id) => {
+      if (!seen.has(short)) seen.set(short, seen.size);
+      return `${id.length}:${seen.get(short)}`;
+    });
 }
 
 /**
@@ -331,15 +325,23 @@ function checkData(data, name) {
 export function validate(record, identity, dir) {
   assert.deepEqual(record.identity, identity);
   assert.deepEqual(record.rows.map(r => r.name), names);
-  const images = new Map(), problems = [], started = record.version !== null;
-  if (started) assert.match(String(record.version), /^\d+\.\d+\.\d+\.\d+$/);
+  const pictures = readdirSync(dir).filter(f => f.endsWith(".png")).sort();
+  if (record.version === null) {
+    // The browser never started. There is nothing to read, and nothing passed.
+    for (const r of record.rows)
+      assert.deepEqual(r, { name: r.name, identity, status: "not_run", reason: UNOPENED }, r.name + " without a browser");
+    assert.deepEqual([record.samples, pictures], [[], []], "evidence without a browser");
+    return names;
+  }
+  assert.match(String(record.version), /^\d+\.\d+\.\d+\.\d+$/);
+  const images = new Map(), problems = [];
   for (const r of record.rows) {
     try {
       checkRow(r, record, dir, images);
     } catch (error) { problems.push(r.name + ": " + error.message); }
   }
   const files = record.rows.flatMap(r => (r.shots ?? []).map(shot => shot.file));
-  if (JSON.stringify(readdirSync(dir).filter(f => f.endsWith(".png")).sort()) !== JSON.stringify([...files].sort()))
+  if (JSON.stringify(pictures) !== JSON.stringify([...files].sort()))
     problems.push("picture files differ from the recorded shots");
   try {
     checkSamples(record);
@@ -349,6 +351,43 @@ export function validate(record, identity, dir) {
 }
 
 const isRed = r => ["failed", "error"].includes(r.status);
+const UNOPENED = "Browser or capture unavailable. See browser.log", LAST = "last look: ";
+const isApi = x => x.path.startsWith("/api/v1/"), isWrite = x => x.method !== "GET";
+
+/**
+ * What the record of one phase lacks. The collector writes this list for the phase in which a row
+ * stopped, and the reader draws it up again. So evidence that is gone is told from a page that was wrong.
+ */
+export function faults(r, phase) {
+  const spec = specs[r.name], order = Object.keys(spec.phases), first = phase === order[0];
+  const { absent = [], controls = {}, api } = spec.phases[phase];
+  const found = [], text = r.texts[phase], shots = r.shots.filter(shot => shot.phase === phase);
+  const requests = r.requests.filter(x => x.phase === phase), key = r.requests.find(isWrite)?.key;
+  const phrases = phrasesOf(r.name, phase, r.data, key);
+  const same = (what, actual, expected) => {
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) found.push(`${phase}: ${what} ${JSON.stringify(actual)}`);
+  };
+  if (first) same("locale", r.locale, "zh-TW");
+  same("requests", requests.filter(isApi).map(x => [x.method, x.path, x.status].join(" ")), api?.(r.data) ?? []);
+  same("other requests", requests.filter(x => !isApi(x)).map(x => x.path).sort(),
+    first ? ["/health/ready", "/internal/platform/dev-identities"] : []);
+  for (const x of requests.filter(isWrite)) {
+    same("key format of", x.key, /^reconcile_delivery:[0-9a-f-]{36}$/.test(x.key) ? x.key : null);
+    same("body", x.body, { reason_code: reason });
+  }
+  if (typeof text !== "string") found.push(phase + ": no text");
+  else {
+    same("text lacks", [`（${spec.roles.join(", ")}）`, ...phrases].filter(phrase => !text.includes(phrase)), []);
+    same("text has", [...absent, ...first && spec.missing ? spec.missing.looked : []].filter(phrase => text.includes(phrase)), []);
+  }
+  // What proves the query must not have been on the page before it was sent.
+  if (phase === "after") same("already before the query", phrases.filter(phrase => r.texts.before?.includes(phrase)), []);
+  if (!shots.some(shot => !shot.same)) found.push(phase + ": no picture of its own");
+  for (const shot of shots) same("controls of " + shot.file, shot.controls, controls);
+  same("not in any picture", phrases.filter(phrase => !shots.some(shot => shot.visible.includes(phrase))), []);
+  return found;
+}
+const none = found => assert.ok(!found.length, found.join("\n"));
 
 /**
  * The top of the page looks the same as long as only the detail below the fold changes, so one session
@@ -377,26 +416,25 @@ function checkRow(r, record, dir, images) {
   const spec = specs[r.name], { missing } = spec;
   assert.deepEqual(r.identity, record.identity);
   assert.ok(["passed", "failed", "error", "not_run"].includes(r.status), "status " + r.status);
-  if (!r.data) {
-    // The browser never opened this state. There is nothing to read, and nothing passed.
-    assert.ok(["not_run", "error"].includes(r.status) && r.reason && !r.shots && !r.requests, "no data");
-    return;
-  }
   assert.equal(r.version, record.version);
-  checkData(r.data, r.name);
+  assert.deepEqual(shape(r.data), shape(fixture(r.name)), "data of the state");
   assert.deepEqual(r.roles, spec.roles);
   assert.equal(r.route, spec.route(r.data));
   assert.equal(r.id, (r.data.deliveries[0] ?? r.data.publications[0]).id);
 
   // The recorded answers must be the ones this service gives to these requests.
   const answer = server(r.name, r.data), order = Object.keys(spec.phases);
-  for (const x of r.requests) {
+  // A red row names the phase in which it stopped. Up to there it must be as whole as any other.
+  const reached = isRed(r) && "stopped" in r ? order.slice(0, order.indexOf(r.stopped) + 1) : order;
+  assert.ok(reached.length, "stopped in " + r.stopped);
+  for (const [n, x] of r.requests.entries()) {
+    assert.ok(reached.includes(x.phase), "request of a phase that was not reached");
+    assert.ok(n === 0 || order.indexOf(x.phase) >= order.indexOf(r.requests[n - 1].phase), "order of the requests");
     const [status, body] = answer(x);
     assert.equal(x.status, status, x.path);
     assert.deepEqual(x.response, brief(body), x.path);
   }
-  const api = r.requests.filter(x => x.path.startsWith("/api/v1/"));
-  const writes = r.requests.filter(x => x.method !== "GET");
+  const writes = r.requests.filter(isWrite);
   assert.deepEqual(r.counts, requestCounts(r.requests));
   const key = writes[0]?.key;
 
@@ -405,7 +443,8 @@ function checkRow(r, record, dir, images) {
     const png = readFileSync(join(dir, shot.file));
     assert.equal(sha(png), shot.digest, shot.file);
     checkPng(png);
-    assert.ok(order.includes(shot.phase), "phase");
+    assert.ok(reached.includes(shot.phase) && typeof r.texts[shot.phase] === "string", "phase of " + shot.file);
+    assert.ok(Object.values(shot.controls).every(on => typeof on === "boolean"), "controls of " + shot.file);
     assert.ok(n === 0 || order.indexOf(shot.phase) >= order.indexOf(r.shots[n - 1].phase), "order of the pictures");
     const phrases = phrasesOf(r.name, shot.phase, r.data, key);
     assert.ok(shot.visible.every(phrase => phrases.includes(phrase)), shot.file + " shows another text");
@@ -415,43 +454,27 @@ function checkRow(r, record, dir, images) {
     checkRepeats(r, n, images, key);
   });
 
+  assert.ok(r.errors.every(error => error && typeof error === "string"), "errors");
+  assert.ok(Object.keys(r.texts).every(phase => reached.includes(phase)), "text of a phase that was not reached");
+  for (const phase of reached) if (phase !== r.stopped) none(faults(r, phase));
   if (isRed(r)) {
-    assert.ok(r.errors.length > 0, "a red row needs its error");
+    const isClaim = error => error.startsWith("AssertionError");
+    assert.ok(r.status === "failed" ? r.errors.some(isClaim) : !r.errors.every(isClaim), "a red row needs its error");
+    assert.deepEqual(r.faults ?? [], "stopped" in r ? faults(r, r.stopped) : [], "faults of the last phase");
+    // Without a last text or picture the record says why there is none.
+    assert.ok(reached.every(phase => phase in r.texts && r.shots.some(shot => shot.phase === phase))
+      || r.errors.some(error => error.startsWith(LAST)), "unexplained gap in the last phase");
     return;
   }
+  assert.ok(!("stopped" in r) && !("faults" in r), "stopped, but not red");
   assert.equal(r.status, missing ? "not_run" : "passed");
   assert.deepEqual(r.missing, missing);
   assert.equal(r.reason, missing?.reason);
   assert.deepEqual(r.errors, []);
-  assert.equal(r.locale, "zh-TW");
-  assert.deepEqual(r.requests.filter(x => !api.includes(x)).map(x => x.path).sort(),
-    ["/health/ready", "/internal/platform/dev-identities"]);
-  assert.deepEqual(api.map(x => [x.phase, x.method, x.path, x.status].join(" ")),
-    order.flatMap(phase => (spec.phases[phase].api?.(r.data) ?? []).map(line => phase + " " + line)));
-  for (const x of writes) {
-    assert.match(x.key, /^reconcile_delivery:[0-9a-f-]{36}$/);
-    assert.deepEqual(x.body, { reason_code: reason });
-  }
-  assert.deepEqual(Object.keys(r.texts), order);
-  order.forEach((phase, n) => {
-    const { absent = [], controls = {} } = spec.phases[phase];
-    const phrases = phrasesOf(r.name, phase, r.data, key), text = r.texts[phase];
-    assert.ok(text.includes(`（${spec.roles.join(", ")}）`), "role on the page");
-    for (const phrase of phrases) assert.ok(text.includes(phrase), phrase);
-    for (const phrase of [...absent, ...n === 0 && missing ? missing.looked : []]) assert.ok(!text.includes(phrase), "unexpected " + phrase);
-    const shots = r.shots.filter(shot => shot.phase === phase);
-    assert.ok(shots.some(shot => !shot.same), "no picture of its own for " + phase);
-    for (const shot of shots) assert.deepEqual(shot.controls, controls, shot.file);
-    assert.deepEqual([...new Set(shots.flatMap(shot => shot.visible))].sort(), phrases.toSorted(), "phrases outside every picture");
-  });
-  // What proves the query must not have been on the page before it was sent.
-  if (order.includes("after")) for (const phrase of phrasesOf(r.name, "after", r.data, key))
-    assert.ok(!r.texts.before.includes(phrase), "shown before the query: " + phrase);
 }
 
 function checkSamples(record) {
   const expected = [false, true].flatMap(complete => refs.map(([name]) => [name, complete]));
-  if (!record.rows.every(r => r.data) && record.samples.length === 0) return;
   assert.deepEqual(record.samples.map(s => [s.name, s.complete]), expected);
   for (const s of record.samples) {
     assert.deepEqual(s.identity, record.identity);
@@ -460,6 +483,7 @@ function checkSamples(record) {
     assert.deepEqual(s.requests.map(x => `${x.method} ${x.path} ${x.status}`).sort(),
       [list, "GET /health/ready 200", "GET /internal/platform/dev-identities 200"]);
     for (const key of ["client", "content", "left"]) assert.ok(Number.isFinite(s[key]) && s[key] >= 0, key);
+    assert.ok(s.client <= s.content && s.left <= s.content - s.client + 1, "scrolled further than the content");
     assert.ok(typeof s.reason === "boolean" && typeof s.query === "boolean");
   }
 }
@@ -532,7 +556,7 @@ export async function capture(browser, name, identity, dist, dir) {
   const spec = specs[name], data = fixture(name), order = Object.keys(spec.phases);
   const r = { name, identity, version: browser.version(), id: (data.deliveries[0] ?? data.publications[0]).id,
     route: spec.route(data), roles: spec.roles, data, phase: order[0], requests: [], errors: [], texts: {}, shots: [], status: "error" };
-  const page = await openPage(browser, dist, server(name, data), r);
+  let page;
   const phrases = () => phrasesOf(name, r.phase, data, r.requests.find(x => x.method === "POST")?.key);
   async function shoot() {
     const controls = {}, file = shotName(name, r.shots.length, r.phase);
@@ -560,6 +584,7 @@ export async function capture(browser, name, identity, dist, dir) {
   const body = async () => (await page.locator("body").innerText()).replace(/\s+/g, " ");
   let expected = 2; // the identity and the readiness of the shell
   try {
+    page = await openPage(browser, dist, server(name, data), r);
     await page.goto(origin + "/admin/?as=synthetic#" + r.route);
     r.locale = await page.evaluate(() => navigator.language);
     for (const phase of order) {
@@ -569,16 +594,13 @@ export async function capture(browser, name, identity, dist, dir) {
         bar.textContent = text;
         bar.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:9999;padding:6px;text-align:center;background:#a00;color:#fff";
       }, BANNER);
-      const { act, absent = [], controls = {}, api } = spec.phases[phase];
+      const { act, api } = spec.phases[phase];
       await act?.(page, data);
       // The read after a command can still be under way when its text already shows.
       expected += api?.(data).length ?? 0;
       for (let i = 0; i < 80 && r.requests.length < expected; i++) await page.waitForTimeout(100);
       for (const phrase of phrases()) await page.getByText(phrase, { exact: false }).first().waitFor();
-      const text = r.texts[phase] = await body();
-      for (const phrase of phrases()) assert.ok(text.includes(phrase), phrase);
-      for (const phrase of [...absent, ...phase === order[0] && spec.missing ? spec.missing.looked : []])
-        assert.ok(!text.includes(phrase), "unexpected " + phrase);
+      r.texts[phase] = await body();
       // First the top of the page with the role and the list, then each phrase still out of view.
       await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
       const first = r.shots.length;
@@ -588,7 +610,7 @@ export async function capture(browser, name, identity, dist, dir) {
         assert.ok(await page.evaluate(phraseInView, [phrase, true]), "cannot bring into view: " + phrase);
         await shoot();
       }
-      for (const shot of r.shots.slice(first)) assert.deepEqual(shot.controls, controls, shot.file);
+      none(faults(r, phase));
     }
     assert.deepEqual(r.errors, []);
     r.status = spec.missing ? "not_run" : "passed";
@@ -599,8 +621,10 @@ export async function capture(browser, name, identity, dist, dir) {
     try {
       r.texts[r.phase] ??= await body();
       await shoot();
-    } catch (error) { r.errors.push(String(error)); }
-  } finally { await page.close(); }
+    } catch (error) { r.errors.push(LAST + error); }
+    r.stopped = r.phase;
+  } finally { await page?.close().catch(() => {}); }
+  if (r.stopped) r.faults = faults(r, r.stopped);
   delete r.phase;
   r.counts = requestCounts(r.requests);
   return r;
@@ -654,7 +678,7 @@ async function collect(file, identity, dir) {
   assert.equal(process.platform, "win32");
   const admin = resolve("apps/admin"), dist = join(admin, "dist");
   const result = { identity, version: null, samples: [], rows: names.map(name => ({
-    name, identity, status: "not_run", reason: "Browser or capture unavailable. See browser.log",
+    name, identity, status: "not_run", reason: UNOPENED,
   })) };
   const save = () => writeFileSync(file, JSON.stringify(result, null, 2));
   save();
@@ -663,11 +687,7 @@ async function collect(file, identity, dir) {
   result.version = browser.version();
   try {
     for (const [index, name] of names.entries()) {
-      try {
-        result.rows[index] = await capture(browser, name, identity, dist, dir);
-      } catch (error) {
-        Object.assign(result.rows[index], { status: "error", reason: String(error) });
-      }
+      result.rows[index] = await capture(browser, name, identity, dist, dir);
       save();
     }
     for (const complete of [false, true]) for (const [name, ref] of refs)
@@ -677,16 +697,14 @@ async function collect(file, identity, dir) {
 }
 
 // 0 all rows passed, 1 with the list of red rows on stdout, 2 when the evidence cannot be
-// trusted. A crash of node itself also ends with 1, but without that list.
+// trusted or the collector stopped, whatever it had already saved. The list is printed last,
+// so its absence tells that node itself did not finish.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [, , mode, dir, raw] = process.argv;
   try {
     const identity = JSON.parse(raw), file = join(dir, "browser.json");
-    let stopped;
-    if (mode === "collect") await collect(file, identity, dir).catch(error => { stopped = error; });
-    if (stopped) console.error(stopped);
+    if (mode === "collect") await collect(file, identity, dir);
     const red = validate(JSON.parse(readFileSync(file)), identity, dir);
-    if (stopped && !red.length) throw stopped;
     console.log(JSON.stringify({ red }));
     process.exitCode = red.length ? 1 : 0;
   } catch (error) {

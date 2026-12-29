@@ -98,9 +98,10 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
  * A page of two views for the real collector: the list on top, the detail of the opened delivery below
  * the fold. Each click opens the next phase. A picture depends on nothing but the text in view.
  */
-function browserOf(name, { blank = false, flicker = false, controls: wrong } = {}) {
+function browserOf(name, { blank = false, flicker = false, closed = false, controls: wrong } = {}) {
   const { phases, roles } = specs[name], order = Object.keys(phases), wide = "合成測試（" + roles.join(", ") + "）";
   return { version: () => version, async newPage() {
+    if (closed) throw new Error("browser has been closed");
     let handle, seen, clicks = phases[order[0]].act ? -1 : 0, lowered = false, key;
     const list = () => phases[order[0]].phrases(seen).slice(0, name === names[0] ? 3 : 1);
     const detail = () => clicks < 0 || order[clicks] === "list" ? [] :
@@ -323,7 +324,7 @@ test("a view that returns in a later phase is recorded as the same picture", asy
       rmSync(join(dir, rs[0].shots.pop().file));
       rs[0].shots[1].visible = specs[names[0]].phases.detail.phrases(rs[0].data);
       rs[0].texts.list += " " + rs[0].texts.detail;
-    }, /no picture of its own for detail/],
+    }, /detail: no picture of its own/],
     // The same moment twice, another session, a formal page as the marked one, and the count of what was sent.
     [rs => put(rs[notice], 1, rs[notice].shots[0]), /same phase/], [rs => put(rs[0], 1, rs[notice].shots[0]), /repeats/],
     [rs => put(rs[link], 2, rs[link].shots[0]), /has no 合成畫面|but not 交付/], [rs => rs[unknown].shots[2].sent = 0, /sent before/],
@@ -345,8 +346,25 @@ test("a row that broke keeps its last look and stays red, not untrusted", async 
   assert.equal(rows[0].shots.at(-1).same, rows[0].shots.at(-2).file);
   assert.equal(rows[unknown].shots[0].digest, rows[notice].shots[0].digest);
   assert.deepEqual(validate(record, identity, dir), names.filter((name, i) => [0, unknown, notice].includes(i) || specs[name].missing));
+  // The record says in which phase it stopped and what was wrong there. The phases before it are whole.
+  assert.deepEqual([0, unknown, notice].map(i => rows[i].stopped), ["detail", "before", "failed"]);
+  assert.deepEqual(rows[0].faults, rows[0].shots.filter(s => s.phase === "detail").map(s => `detail: controls of ${s.file} {}`));
+  assert.ok(rows[unknown].faults.some(fault => fault.startsWith("before: text lacks")));
+  const last = r => r.shots.filter(shot => shot.phase === r.stopped);
+  for (const i of [0, unknown, notice]) for (const change of [
+    r => delete r.texts, r => delete r.texts[r.stopped], r => delete r.stopped, r => delete r.faults, r => r.faults.pop(),
+    r => r.requests.pop(), r => last(r).forEach(shot => delete shot.controls), r => last(r).forEach(shot => { shot.controls = { x: true }; }),
+    r => delete r.shots[0].controls, r => r.stopped = "after", r => r.shots = [], r => r.locale = "en-US",
+  ]) {
+    const copy = structuredClone(record);
+    change(copy.rows[i]);
+    assert.throws(() => validate(copy, identity, dir), undefined, names[i] + change);
+  }
   for (const [change, message] of [
-    [rs => rs[0].shots.at(-1).visible.pop(), /but not/], [rs => Object.assign(rs[0], { status: "passed", errors: [] }), /same phase/],
+    [rs => rs[0].shots[0].visible = [], /list: not in any picture/], [rs => rs[0].texts.list = "", /list: text lacks|has no/],
+    [rs => rs[0].requests.splice(2, 1), /list: requests/], [rs => rs[0].shots[0].controls = { x: true }, /list: controls/],
+    [rs => rs[0].shots.slice(1).forEach(shot => { shot.visible = []; }), /faults of the last phase/],
+    [rs => rs[0].shots.at(-1).visible.pop(), /but not/], [rs => Object.assign(rs[0], { status: "passed", errors: [] }), /same phase|not red/],
     [rs => rs[notice].shots[0].visible = ["通知失敗 1 筆"], /repeats/], [rs => rs[notice].status = "passed", /repeats/],
   ]) {
     const copy = structuredClone(record);
@@ -358,14 +376,90 @@ test("a row that broke keeps its last look and stays red, not untrusted", async 
   assert.deepEqual([rows[0].status, rows[0].shots.length], ["error", 0]);
   assert.match(rows[0].errors[0], /does not settle/);
   assert.ok(validate(record, identity, dir).includes(names[0]));
+  assert.deepEqual([rows[0].stopped, rows[0].errors.at(-1).startsWith("last look: ")], ["list", true]);
+  const copy = structuredClone(record);
+  copy.rows[0].errors.pop();
+  assert.throws(() => validate(copy, identity, dir), /unexplained gap/);
+  // Neither does a page that never opens, but it still has the data it was made for.
+  await recapture(dir, record, [[0, { closed: true }]]);
+  assert.deepEqual([rows[0].status, rows[0].stopped, rows[0].shots, rows[0].texts], ["error", "list", [], {}]);
+  assert.ok(validate(record, identity, dir).includes(names[0]));
+  delete rows[0].data;
+  assert.throws(() => validate(record, identity, dir), /data of the state/);
+});
+
+test("a red row keeps the command that was sent before it broke", async t => {
+  const { dir, record } = round(t), { rows } = record;
+  await recapture(dir, record, [[unknown, { controls: { after: {} } }]]);
+  const r = rows[unknown];
+  assert.deepEqual([r.status, r.stopped, r.counts.lookups, r.requests.length], ["failed", "after", 1, 5]);
+  assert.ok(validate(record, identity, dir).includes(r.name));
+  const post = r => r.requests.find(x => x.method === "POST");
+  for (const change of [r => r.requests.pop(), r => r.requests.splice(3, 1), r => delete post(r).key, r => post(r).key = "x",
+    r => post(r).body = null, r => delete r.texts.after, r => delete r.texts.before, r => r.stopped = "before",
+    r => r.shots.slice(2).forEach(shot => { shot.visible = []; }), r => r.shots.slice(0, 2).forEach(shot => { shot.visible = []; })]) {
+    const copy = structuredClone(record);
+    change(copy.rows[unknown]);
+    assert.throws(() => validate(copy, identity, dir), undefined, String(change));
+  }
+});
+
+test("a started browser has a version, and every record keeps its fields and lineage", t => {
+  const { dir, record } = round(t);
+  const versions = [null, undefined, "", "139", "139.0.12"];
+  for (const value of versions) {
+    const copy = structuredClone(record);
+    for (const part of [copy, ...copy.rows, ...copy.samples]) part.version = value;
+    assert.throws(() => validate(copy, identity, dir), undefined, String(value));
+  }
+  const [failed, arrived, first, second] = [0, 1, 2, 3];
+  const changes = [
+    ds => ds.forEach(d => delete d.actor.actor_id), ds => ds.forEach(d => { d.actor.actor_id = null; }),
+    ds => ds[noRight].actor.actor_type = "service", ds => ds[pending].publications[0].signature_id = "",
+    ds => ds[pending].publications[0].tenant_id = null,
+    // api.ts validTarget. Without any of these the page is read-only.
+    ...["tenant_id", "id", "customer_id", "publication_id", "channel", "content_sha256", "version"].flatMap(key =>
+      [null, "", undefined].map(value => ds => ds[unknown].deliveries[0][key] = value)),
+    ds => ds[unknown].deliveries[0].version = 0, ds => ds[unknown].deliveries[0].version = "4",
+    ds => ds[unknown].deliveries[0].content_sha256 = "a".repeat(63), ds => ds[unpaid].deliveries[0].last_entitlement_decision_id = null,
+    // Both notices, the one that arrived and the one that did not, and the receipts of all three deliveries.
+    ds => ds[notice].deliveries[second].receipts = [], ds => ds[notice].deliveries[first].receipts = [],
+    ds => ds[notice].deliveries[arrived].receipts = [], ds => delete ds[notice].deliveries[arrived].receipts,
+    ds => ds[notice].deliveries[failed].receipts = ds[notice].deliveries[arrived].receipts,
+    ds => ds[notice].deliveries[second].receipts = ds[notice].deliveries[first].receipts,
+    ds => ds[notice].deliveries[arrived].replaces_delivery_id = ds[notice].deliveries[first].id,
+    ds => ds[notice].deliveries[second].provider_message_ref = ds[notice].deliveries[first].provider_message_ref,
+    ds => ds[notice].deliveries[second].receipts[0].event_id = null, ds => ds[notice].deliveries[second].receipts[0].applied = false,
+    ds => ds[notice].deliveries[second].delivered_at = null, ds => ds[notice].deliveries[second].entitlement_version = 2,
+  ];
+  for (const change of changes) {
+    const copy = structuredClone(record);
+    change(copy.rows.map(r => r.data));
+    assert.throws(() => validate(copy, identity, dir), /data of the state/, String(change));
+  }
 });
 
 test("a red row is still read in full, and hides no fault of another", t => {
   const { dir, record } = round(t);
   Object.assign(record.rows[0], { status: "failed", errors: ["AssertionError: x"] });
   Object.assign(record.rows[notice], { status: "error", errors: ["TimeoutError: x"] });
-  assert.deepEqual(validate(record, identity, dir), names.filter((_, i) => [0, notice].includes(i) || specs[names[i]].missing));
+  Object.assign(record.rows[unknown], { status: "failed", errors: ["AssertionError: x"] });
+  assert.deepEqual(validate(record, identity, dir), names.filter((_, i) => [0, unknown, notice].includes(i) || specs[names[i]].missing));
+  // A phrase has to be in one picture of its phase, not in each of them.
+  const one = structuredClone(record), [top, below] = one.rows[unknown].shots;
+  below.visible.push(...top.visible.splice(0));
+  validate(one, identity, dir);
   for (const change of [
+    // Nothing says that this row stopped early, so every phase must still have all its evidence.
+    ...[0, unknown, notice].flatMap(i => [rs => delete rs[i].texts, rs => rs[i].texts = {}, rs => rs[i].requests.pop(),
+      rs => rs[i].shots.forEach(shot => delete shot.controls), rs => rs[i].shots.forEach(shot => { shot.controls = {}; }),
+      rs => rs[i].shots.forEach(shot => { shot.visible = []; }), rs => delete rs[i].locale, rs => rs[i].errors = [""],
+      rs => rs[i].requests.splice(0, 1)]),
+    rs => rs[unknown].texts.after = rs[unknown].texts.before, rs => delete rs[unknown].texts.after,
+    rs => rs[unknown].requests.find(x => x.method === "POST").key = undefined,
+    rs => rs[unknown].requests.find(x => x.method === "POST").body = {}, rs => rs[unknown].errors = ["TimeoutError: x"],
+    rs => rs[notice].errors = ["AssertionError: x"], rs => rs[unknown].stopped = "before", rs => rs[unknown].stopped = "x",
+    rs => rs[unknown].faults = ["after: no text"], rs => rs[2].stopped = "after", rs => rs[2].faults = [],
     rs => rs[0].shots[0].digest = "0".repeat(64), rs => rs[0].shots[0].visible = ["x"], rs => rs[0].shots.pop(), rs => rs[0].errors = [],
     rs => delete rs[0].shots, rs => rs[0].roles = [], rs => rs[0].requests[2].response.items.pop(), rs => rs[0].identity.run = "8",
     rs => rs[unpaid].identity = { ...identity, run: "8" }, rs => rs[unpaid].shots[0].digest = "0".repeat(64), rs => delete rs[0].data,
@@ -391,10 +485,30 @@ test("the reader ends with 1 only beside its list of red rows", t => {
   // A browser that never started leaves an honest round in which nothing ran.
   const idle = mkdtempSync(join(tmpdir(), "offline-"));
   t.after(() => rmSync(idle, { recursive: true }));
-  const rows = names.map(name => ({ name, identity, status: "not_run", reason: "Browser unavailable" }));
-  assert.deepEqual(validate({ identity, version: null, samples: [], rows }, identity, idle), names);
-  rows[0].status = "passed";
-  assert.throws(() => validate({ identity, version: null, samples: [], rows }, identity, idle));
+  const rows = names.map(name => ({ name, identity, status: "not_run", reason: "Browser or capture unavailable. See browser.log" }));
+  const never = { identity, version: null, samples: [], rows };
+  assert.deepEqual(validate(never, identity, idle), names);
+  for (const change of [c => c.rows[0].status = "passed", c => c.rows[0].status = "error", c => c.rows[0].data = {}, c => c.rows[0].reason = "",
+    c => c.samples = record.samples, c => c.version = version, c => c.rows[0] = record.rows[0]]) {
+    const copy = structuredClone(never);
+    change(copy);
+    assert.throws(() => validate(copy, identity, idle));
+  }
+  writeFileSync(join(idle, "x.png"), png(1));
+  assert.throws(() => validate(never, identity, idle), /without a browser/);
+});
+
+test("a collector that stopped ends with 2, also beside red rows it had saved", t => {
+  const { dir, record } = round(t), empty = mkdtempSync(join(tmpdir(), "offline-"));
+  t.after(() => rmSync(empty, { recursive: true }));
+  writeFileSync(join(dir, "browser.json"), JSON.stringify(record));
+  assert.equal(validate(record, identity, dir).length, 3);
+  // Here there is no Windows or no built product, so the real collector cannot start its browser.
+  for (const at of [dir, empty]) {
+    const end = spawnSync(process.execPath, [join(here, "delivery.mjs"), "collect", at, JSON.stringify(identity)], { cwd: empty, encoding: "utf8" });
+    assert.deepEqual([end.status, end.stdout], [2, ""]);
+    assert.match(end.stderr, /Error/);
+  }
 });
 
 test("only an assertion counts as a failed state", () => {
