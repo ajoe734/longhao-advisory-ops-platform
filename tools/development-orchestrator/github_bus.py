@@ -3212,6 +3212,7 @@ def note_approval(entry: dict[str, Any], task: dict[str, Any], history: Callable
     approved, handed_off = _parse_iso(logged["approved"]), _parse_iso(kept[-1]["to"])
     exact = approved and handed_off and handed_off <= approved <= updated
     if exact and approved == handed_off:
+        # The log is in order: every handoff of this SHA in that second must be in it, and before the approval.
         together = [at == handed_off and commit == task["candidate_sha"] for at, commit, _ in logged["handoffs"]]
         known = sum(row["candidate_sha"] == task["candidate_sha"] and handed_off in map(_parse_iso, (row["from"], row["to"])) for row in kept)
         exact = sum(together[:logged["handoffs_approved"]]) >= known and not any(together[logged["handoffs_approved"]:])
