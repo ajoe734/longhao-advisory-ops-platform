@@ -1330,3 +1330,23 @@ run_research_tests -p tests.modules.research.lock_trace $q -k 'invalidates_old_a
 | 4 | 同測試已發布後取代原稿，會員 403 而 SigningView._reading 仍 readable。保留簽署與發布，指出處理人，區別同來源後續草稿。 |
 | 5 | test_private_dispatch_pause 在會員決策隔離時原工作 cancelled。M09 permits 應保留待裁定工作，retain_original 後重查。 |
 | 6 | 同測試在建單與送前注入會員查詢逾時，原事件 suppressed 或工作 cancelled。synthetic_projections.authorized 須辨識查無與查詢失敗，仍須核准本人、授權版本與權益。 |
+
+### 第十輪重現及分項驗證
+
+7547769586ea5d5801d956865d25de77eeabc256 只增加重現與本文，產品與退修版相同。第一行退出 1，10 敗、3 過、172 未選。四種失效覆核均 201，既有核可在衝突後仍可凍結。發布重試得到 1/1/1，已發布取代後仍顯示可讀。會員決策隔離、送前逾時都 cancelled，建單逾時在恢復後送出 0 次。三種無故障對照皆過。命令分組有重疊，沿用第 966 行的函式。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+q=qa/test_ux_v5_research.py
+run_research_tests $q -k 'direct_review_authority or candidate_replacement_at_publication or private_dispatch_pause'
+run_research_tests $q -k 'direct_review_authority or invalidates_old_actions' -p tests.modules.research.lock_trace
+run_research_tests $q qa/test_ux_v4_research.py -k 'late_conflict or frozen_conflict or second_review_is_asked or revising_existing_signed_version or asset_and_review_abac'
+run_research_tests -p tests.modules.research.lock_trace $q -k 'candidate_replacement_at_publication or uc07_c_n01 or uc06_a_n01 or shared_reading_is_reviewed'
+run_research_tests -p tests.modules.research.lock_trace $q tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py -k 'private_dispatch_pause or private_consent_or_profile_change_stops_private_only'
+```
+
+| 退修項 | 修正與證據 | 尚待外部驗證 |
+|---|---|---|
+| 1、2 | 756956e1b9b03169bbd68ec8fa24bf94232f5cae 第二組 11 過、174 未選，97 組鎖序無循環。report_signature/service.py 的 _check_access 預檢和交易重讀現版及來源，research/service.py 的 _gate 與 _review_types 共用 _reviewer_allowed。eligibility.py 依 People 當前職務、標的與未解除衝突判定。舊稿與衝突均未增核可，新稿仍能核可。原回執保留角色、歸屬與指紋比對。 | PG 併發與隔離。 |
+| 1 延伸 | 014c1df75b95b6fe7d88ac138b6a97acfcce7939 第三組 5 過、186 未選。_requirement、freeze、signing_stop 與 research/signing.py 的 package 重核所需覆核。核可後出現衝突，回執仍 201，直接凍結 409。凍結後出現衝突，預覽指出缺法遵，送簽 409，請求、簽署與發布均 0。 | 真實人事資料與本人簽署方式。 |
+| 3、4 | 8a9ecb8ea71155f0bf492b4ad9b501879eeda96e 第四組 7 過、179 未選，104 組鎖序無循環。research/artifacts.py 的 candidate_scope 沿用 M09 _scope 的來源與授權條件。research/signing.py 的 source_current 再核 M07 取代紀錄，供 ReplacedPackageGuard、bundle_ready、SigningView 使用。故障消除後取代案 1/1/0，已發布案 1/1/1，兩者會員皆 403，畫面保留 verified、顯示不可讀及分析師責任。對照 200。 | Pantheon、LegendFlow 端點及實機狀態。 |
