@@ -77,7 +77,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/finance_control/tes
   tests/modules/recovery/test_ux5_resolution.py::test_two_collections_on_one_invoice_block_closure_until_one_is_refunded --tb=short
 ```
 
-指定回歸使用專案的分組執行器。各目錄獨立 pytest 程序，使用未改的 qa、refund，不套下述差異。首批從 `dd8c5864` 啟動，此後服務與 recovery 相同，收款新增案例另經上述窄測。各組 exit code、實跑、通過、失敗、skip、xfail 及檢查連結列於[本卡 PR](https://github.com/ajoe734/longhao-advisory-ops-platform/pulls?q=is%3Apr+head%3Acodex%2Fux5-refund-dev-6) 的回歸表，與下方提案試跑分開記錄。
+前版指定回歸使用專案的分組執行器。首批由 `dd8c5864` 啟動但中斷，未計入通過數。前版 `eed2bf9e` 的模組快檢與分檔 QA 數字列在 [#711](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/711)。以下是指定範圍的本機重跑方式。
 
 ```bash
 PYTHONPATH=.:apps/api/src python3 - "$(mktemp -d)" <<'PY'
@@ -93,17 +93,55 @@ sys.exit(int(any(r.returncode or not counts(r.xml) for r in results)))
 PY
 ```
 
-### 一次接回的測資差異
+### #711 接回四段交接（2026-12-30）
 
-PR 附三段 unified diff，請 Supervisor 安排各檔原持有者各自單一寫入。本卡只在記憶體用 `compile` 載入建議測資，沒有覆寫工作樹的 qa、refund 或 diagnostics。基準服務由 `git show 640649903569935fa3451967f363dddb0c3f2010:apps/api/src/modules/finance_control/service.py` 於匯入時載入，修正版直接匯入工作樹的服務。兩次各用新的 Python 行程，以 `pytest.main(["-q", "-p", "no:cacheprovider", "--tb=short", "-rx", *targets])` 選取下表節點。比對 qa 與 refund 的 AST，全部 assert 和 required 呼叫相同。首次載入舊服務時發生循環匯入，未執行測試，改在正常模組匯入順序載入後重跑。
+本輪承接 [#711](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/711) 的 `eed2bf9e3e59d4cf06a74b32091f21409943877d`（下稱前版），前次 [quick-checks](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52386803825/job/162041013144) 已失敗，尚未鎖候選。同步基準為 `287bdc8b1a5fb90ffef316f8f27e7a5f00068a04`（下稱 dev）。本輪測試對應的程式版 `3012fc3f819a716f8e1844d641997407bfa4ef9b` 採用相同 M14 產品碼（service.py blob `dce07c424930d2006f42da98088869774f7bff0f`）。後續證據提交及同版 CI 結果見 PR 的本輪表。
 
-| 持有者與目標 | 基準服務 | 修正服務 | 交接內容 |
+在 dev 的 `git archive` 副本重跑上方「基準版重跑指令」退出 0。先後兩筆通知均 accepted，應收 24000、實收 48000。先付 12000 再付 24000，實收 36000。兩張帳單均 paid、差異 0。失敗事件 `retry_allowed=true`，權益未變。符合 UC-11-F 例外 1、2 要處理的缺口。
+
+| 項目 | 程式依據與交接位置 | 原版 → 修正與驗證 | 尚未完成 |
 | --- | --- | --- | --- |
-| UX5-UAT 的 `qa/test_ux_v5_opportunity.py`，`test_h2_unresolved_then_paid_outranks_failure` | 2 通過 | 2 通過 | 第一筆走 HTTP，第二筆佈置歷史未決款，保留兩種回呼次序與所有斷言 |
-| UX5-SUBSCRIPTION 的 `tests/modules/refund/test_ux5_refund_subflow_behavior.py`，六個呼叫 `desk.second(charges=2)` 的節點 | 2 通過、G9 至 G12 共 4 xfail | 3 通過、G9 至 G11 共 3 xfail | 相同歷史佈置。僅修正版再移除 G12 的 strict xfail 標記，保留檢查 duplicate 的 required，避免已修復案例被視作 XPASS(strict) |
-| UX5-SUBSCRIPTION 的 `tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py` | 反例見上 | 2 通過 | 將 F-E01、F-E02 的舊缺口預期改為正向驗證，不改其他案例 |
+| 第一段，H2 與六筆退款案例 | [QA](../../../qa/test_ux_v5_opportunity.py) 的 `test_h2_unresolved_then_paid_outranks_failure` 與 [退款](../refund/test_ux5_refund_subflow_behavior.py) 的 `Desk.second` | 前版第二次 POST 被拒。第一筆仍走 HTTP，只以 M14 的 atomic 佈置歷史未決款和供應商索引。M10 `synthetic_sources.renewal` 先依建立時間再按 ID 排序，H2 讓第二筆晚一微秒，兩種成功次序都驗未決優先及付清後保留成功原筆。退款部分已由 [#729](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/729) 的 `d19c46b186d32c8309926b79bd62725393971951` 接入，未重套 | 不改 #688 或 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735) 的 `qa/test_ux_v4_crm.py` |
+| 第二段，G12 | `_confirm_payment` 及 `test_gap_b_n01_a_second_charge_on_a_settled_invoice_is_flagged` | dev 原本因沒有 duplicate 而 xfail。換上前版 M14 服務，保留標記跑 `-k b_n01_a_second_charge` 得 XPASS(strict)，退出 1。確認原 required 成立後才移除 G12 標記。另由收款測試核對原付款、責任人、實收、差額及一次入帳 | G9 至 G11 仍為原卡待處理的 xfail |
+| 第三段，F-E01、F-E02 | [診斷](../../diagnostics/test_ux5_opportunity_subflow_exceptions.py) 的 `payment_intent`、`test_ok_f_e01_*`、`test_ok_f_e02_*` | 原先期待重複開單成功與可重試。改驗 409 指回原筆，付款、帳單、索引與 outbox 不變，另有原操作人一筆 denied 稽核。原付款成功後只收 24000。失敗事件綁原筆且 retry_allowed 為 false，未展期、未派案，未核定政策待辦保留。2 過、0 敗、0 略過，退出 0 | 重扣與寬限政策仍待核定 |
+| 第四段，S11.2 | `apps/admin/tests/opportunity_bridge.py` 的 `Controls.pay_renewal`，由 `source-opportunity.test.mjs` 兩個 `S11.2 stops offers` 呼叫 | dev 套用前版服務但保留原 bridge，兩例都在第 52 行第二次開單回 409，退出 1。只在匯出副本套 PR 第四段，dev 及修正版各 2 過、0 敗、0 略過，退出 0。全額待開通指回成功款，部分付款指回失敗款，兩者皆禁止提案 | MATCH 持有該檔，本輪未寫入分支。等待 Supervisor 安排單一寫入者接回後重驗。jsdom 與 stdio TestClient 不涵蓋正式瀏覽器 |
+| M11 | [歸屬測試](../ownership_pool/test_ux5_attribution_subflow_behavior.py) 的 C-E02、C-E03 | 2 過。未知付款先拒絕成交，原案在查明後續辦。退款後仍檢查 403、422、負額調整、原歸屬與原分母 | 整組見同版 CI |
 
-基準共 8 例，4 通過、4 xfail。修正版含 diagnostics 共 10 例，7 通過、3 xfail。兩次均退出 0，0 skip、0 fail。此數字只代表建議接回後的指定案例。既有 CI 的 `scripts/run_quick_checks.py` 會為產品路徑選取所有模組，包括 refund。完整檢查另含 qa，兩者都必須保留實際失敗。
+兩份既有檔案逐一比較 Python AST 的 `assert` 及 `required(...)` 呼叫，前版、dev、執行版內容與次數一致（QA 227、退款 175）。未改公開 API、事件、資料庫、權限、產品畫面或外部服務。整合前後的驗證分開記錄，各組有重疊，不重複加總。
+
+| 執行環境 | 選取與結果 |
+| --- | --- |
+| 前版原工作樹 | 退出 1，11 敗、2 過、0 略過。退款 6 敗、H2 2 敗、CRM 1 敗（內層 jsdom 12 過、2 敗），均因第二次開單 409。舊診斷 F-E01/F-E02 各 1 敗，另選到的 QA B-N01 及 F-E04 各 1 過 |
+| dev 原服務與歷史測資 | 第一段原提案及 #729，5 過（包括額外選到的 QA B-N01）、G9–G12 共 4 xfail、0 敗、0 略過，退出 0。最終 H2 時間排序版另跑 2 過，退出 0。僅換入本輪診斷與收款測試，以下負向選取 7 敗、0 過、0 略過，退出 1，包含應回 409 卻回 201、未指回原付款及 true 不符 false |
+| dev 加本輪程式和測試 | 兩個 H2、六個退款案例、M11 兩例合計 7 過、G9–G11 共 3 xfail、0 敗、0 略過，退出 0。另測的 2 個診斷與下列收款測試涵蓋上述 7 個負向對照，同一組原斷言皆通過 |
+| 記憶體與私有 socket PG | PG 16.2 的 9 例、記憶體對照 9 例、權益及 recovery 各 1 例，合計 20 過、0 敗、0 略過，退出 0。兩個 store 都驗同鍵重播、異鍵競爭、第三人待查與遲到實收，PG 另驗重啟 |
+
+原提案的記憶體試跑詳見 [前版證據](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/eed2bf9e3e59d4cf06a74b32091f21409943877d/tests/modules/finance_control/ux5-payment-collection.md)。本輪修正版隔離副本與上述程式版逐檔比對 apps、qa、tests、workers、api、database、events、config，僅第四段測試橋接檔與本文件相異。pytest 所用服務與測試碼一致。
+
+重跑使用 `PYTHONPATH=.:apps/api/src`、Python 3.12.3、pytest 9.2.0、Node 22.23.5。隔離以 `git archive` 匯出 dev，套用表中對應檔案。第二、三段只能配合產品修正。第四段只套在要驗證交接的副本中。每個 pytest 行程另加 `--junitxml=<暫存目錄>/<組名>.xml`。收款及 recovery 沿用上方窄測，另加 `-p no:cacheprovider`。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+checks=(python3 -m pytest -q -p no:cacheprovider --tb=short)
+refund=tests/modules/refund/test_ux5_refund_subflow_behavior.py
+qa=qa/test_ux_v5_opportunity.py
+diag=tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
+# 前版
+"${checks[@]}" "$refund" "$qa" tests/modules/crm/test_ux5_opportunity_screens.py "$diag" \
+  -k 'b_n01 or b_e02_an_open or h2_unresolved or test_opportunity_screens or gap_f_e0'
+# dev 與歷史測資，保留 G12 標記
+"${checks[@]}" "$refund" "$qa" -k 'b_n01 or b_e02_an_open or h2_unresolved' -rx
+"${checks[@]}" "$qa" -k h2_unresolved
+# dev 原服務，換入修正版的兩份測試做負向對照
+"${checks[@]}" "$diag" tests/modules/finance_control/test_ux5_payment_collection.py \
+  -k 'ok_f_e01 or ok_f_e02 or (memory and (unanswered or partial_capture or failure_does_not or late_capture))'
+# 修正版
+"${checks[@]}" "$diag" -k 'ok_f_e01 or ok_f_e02'
+"${checks[@]}" "$refund" "$qa" tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py \
+  -k 'test_b_n01_one_of_two or gap_b_n01 or b_e02_an_open or h2_unresolved or c_e02_an_unknown_payment or c_e03_refund_and_termination' -rx
+# 隔離副本
+node --test --test-name-pattern='S11.2 stops offers' apps/admin/tests/source-opportunity.test.mjs
+```
 
 ### 原卡與驗收界線
 
