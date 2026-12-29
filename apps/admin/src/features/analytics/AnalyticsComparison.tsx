@@ -1,3 +1,4 @@
+import type { ComparisonPeriod, ImprovementComparison } from "./AnalyticsImprovementHandoff";
 import { cohort, readableGroups, type CohortView } from "./AnalyticsCohortFilter";
 import type { Amount, CostCheck, Metric, Metrics, Selection, Summary } from "./AnalyticsWorkbench";
 
@@ -286,5 +287,56 @@ export function AnalyticsComparison({ analysis, baseline, view }: { analysis: Co
         </tr>;
       })}</tbody>
     </table>
+  </div>;
+}
+
+const qualityLabels: Record<string, string> = {
+  complaint_rate: "客訴率", first_contact_resolution_rate: "一次解決率",
+  obligation_completion_rate: "服務義務完成率", retention_rate: "留存率",
+};
+
+function PeriodEvidence({ label, period }: { label: string; period: ComparisonPeriod }) {
+  const ledger = period.accounting;
+  const money = (value: string | null | undefined) =>
+    isAmount(value) && ledger?.currency ? amount(value) + " " + ledger.currency : "未知";
+  return <section aria-label={label + "依據"}>
+    <h5>{label} · {period.start} 至 {period.end}（台北，迄日不含）</h5>
+    <p>快照 {period.as_of} · 群組 {period.group ?? "整體"} · 分子 / 分母 {amount(period.numerator)} / {amount(period.denominator)}</p>
+    <p>指標版本 {period.metric_version} · 來源版本 {period.source_version} · 規則 {period.rule_versions.join("、")}</p>
+    <details><summary>母體 {period.record_ids.length} 筆</summary>
+      <p>母體摘要 {period.population_digest}</p><p>{period.record_ids.join("、")}</p>
+    </details>
+    {ledger ? <>
+      <p>全期間三鏈帳務 · 清冊 {ledger.statement_version ?? "未知"} · {ledger.policy_state === "approved" ? "政策已核定" : "政策待核定"}</p>
+      <p>已認列收入 {money(ledger.recognized)} · 實收 {money(ledger.collected)} · 已退款 {money(ledger.refunded)}</p>
+      <p>直接成本 {money(ledger.direct_cost)} · 共同分攤成本 {money(ledger.shared_cost)} · 總成本 {money(ledger.total_cost)}</p>
+      <p>已付佣金 {money(ledger.commission_paid)} · 淨服務貢獻 {money(ledger.contribution)}</p>
+      <details><summary>帳務證據摘要</summary>{ledger.evidence_digest}</details>
+      <Gaps gaps={ledger.gaps} />
+    </> : <p>收入、退款、成本與淨服務貢獻未知，未提供可見帳務。</p>}
+    {Object.entries(qualityLabels).map(([metric, title]) => {
+      const values = period.quality.filter(q => q.metric === metric);
+      return <p key={metric}>{title} {values.length ? values.map(q =>
+        <span key={q.group ?? metric}>{q.group} {amount(q.value, "ratio")}（{q.numerator} / {q.denominator}，來源 {q.source_version}） </span>
+      ) : "未知"}</p>;
+    })}
+  </section>;
+}
+
+export function ComparisonSummary({ comparison }: { comparison: ImprovementComparison }) {
+  const { baseline, followup, selection, target_met, unit, contribution_delta } = comparison;
+  if (!comparison.comparable || !baseline || !followup || !selection || !unit) {
+    return <p role="status">不可比較 · {comparison.reasons.join("；")}</p>;
+  }
+  return <div aria-live="polite">
+    <p>可比較 · 基期 {amount(comparison.baseline_value, unit)} → 觀察期 {amount(comparison.followup_value, unit)} · 差額 {amount(comparison.delta, unit)}
+      {target_met === null ? "" : target_met ? " · 指標已達標" : " · 指標未達標"}</p>
+    <p>工作 {comparison.work_id} · 原紀錄 {selection.record_id} · 來源 {selection.source ?? "全部"} · 服務 {selection.service ?? "全部"} · 規則篩選 {selection.rule_version ?? "全部"}</p>
+    <p>全期間淨服務貢獻差額 {isAmount(contribution_delta) && followup.accounting?.currency
+      ? amount(contribution_delta) + " " + followup.accounting.currency : "未知"}。單項指標不能代表整體改善成效。</p>
+    <div className="analytics-periods">
+      <PeriodEvidence label="基期" period={baseline} />
+      <PeriodEvidence label="觀察期" period={followup} />
+    </div>
   </div>;
 }

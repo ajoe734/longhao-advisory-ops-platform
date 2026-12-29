@@ -534,6 +534,18 @@ test("S21.4 F5 ImprovementHandoff recovers unknown submission across version bum
   assert.equal(submitPosts[1].expected_version, 1);
 });
 
+const matured = { ...basePeriod, as_of: "2027-02-05T00:00:00Z" };
+function periods() {
+  const selection = { metric: "research_basis_completeness", group: null, record_id: "dec-1",
+    start: basePeriod.start, end: basePeriod.end, as_of: basePeriod.as_of };
+  const baseline = { start: selection.start, end: selection.end, as_of: selection.as_of, group: null,
+    metric_version: "ux4-kpi-v2", source_version: "m05/m07/m08-decision-scope-v1", rule_versions: ["ux4-kpi-v2"],
+    record_ids: ["dec-1"], population_digest: "a".repeat(64), numerator: "1", denominator: "2", accounting: null, quality: [] };
+  const followup = { ...baseline, start: "2027-01-03", end: "2027-02-03", as_of: matured.as_of,
+    record_ids: ["dec-2"], population_digest: "b".repeat(64), numerator: "9", denominator: "10" };
+  return { selection, baseline, followup, contribution_delta: null, as_of: matured.as_of };
+}
+
 test("S21.4 F6 mature-day return comparison works after closing proposal or reload, and clears stale result on 403", async t => {
   const window = setupDom(t);
   const snapshot = {
@@ -544,6 +556,7 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
     fingerprint: "a".repeat(64),
   };
   let compareCall = 0;
+  let period = basePeriod;
   const port = {
     expected_version: 2,
     async preview() { return snapshot; },
@@ -553,7 +566,7 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
       if (compareCall === 2) throw { status: 403 };
       return {
         state: "comparable", comparable: true, work_id: workId, metric: "research_basis_completeness",
-        unit: "ratio", as_of: basePeriod.as_of, baseline_value: "0.5", followup_value: "1",
+        unit: "ratio", ...periods(), baseline_value: "0.5", followup_value: "1",
         delta: "0.5", target: "0.8", target_met: true, policy_state: null, reasons: [],
       };
     },
@@ -561,14 +574,14 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
   const fetcher = async url => {
     if (String(url).includes("/records")) {
       return Response.json({
-        period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+        period, mode: "module_data", metric_version: "ux4-kpi-v2",
         metric: "research_basis_completeness", source_version: "m05/m07/m08-decision-scope-v1",
         gaps: [], total: 1, next_offset: null,
         records: [{ id: "dec-1", at: "2026-12-10T00:00:00Z", numerator: "1", denominator: "2", group: null, state: "observed", sources: snapshot.evidence.map(e => ({ ...e, link: null })) }],
       });
     }
     return Response.json({
-      period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+      period, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
       metrics: [{
         id: "research_basis_completeness", title: "研究依據完整率", source: "M05", formula: "f", denominator_label: "d",
         unit: "ratio", state: "complete", value: "0.5", numerator: "1", denominator: "2",
@@ -587,7 +600,7 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
   setValue(window, window.document.querySelector('input[name="measure"]'), "補強覆核");
   setValue(window, window.document.querySelector('input[name="target"]'), "0.8");
   setValue(window, window.document.querySelector('input[name="observe_from"]'), "2027-01-03");
-  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2027-02-01");
+  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2027-02-03");
   await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), window.document, "check");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
   await waitFor(() => window.document.body.textContent.includes("送出改善提案"), window.document, "ready");
@@ -596,10 +609,16 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
   // Close proposal -> confirmed work MUST remain selectable in 既有改善觀察期比較 without resubmitting!
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "關閉提案").click();
   await waitFor(() => !window.document.querySelector('form[aria-label="改善提案"]'), window.document, "closed");
+  period = matured;
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "套用").click();
+  await waitFor(() => window.document.body.textContent.includes("m06-return-1"), window.document, "maturity re-read");
   const compSection = () => window.document.querySelector('section[aria-label="既有改善觀察期比較"]');
   await waitFor(() => compSection()?.querySelector('select[name="improvement_work_id"]'), window.document, "existing work select");
   [...compSection().querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果").click();
   await waitFor(() => compSection().textContent.includes("已達標"), window.document, "comparable success");
+  assert.match(compSection().textContent, /母體 1 筆/);
+  assert.match(compSection().textContent, /退款、成本與淨服務貢獻未知/);
+  assert.match(compSection().textContent, /留存率 未知/);
   // Second compare throws 403 -> stale comparison result MUST be cleared!
   [...compSection().querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果").click();
   await waitFor(() => compSection().textContent.includes("權限不足，無法比較此改善工作。"), window.document, "403 alert");
@@ -609,14 +628,14 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
   const reloadWin = setupDom(t);
   const reloadPort = {
     expected_version: 3,
-    works: [{ work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" }],
+    works: [{ work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-03" }],
     async preview() { throw new Error("must not preview"); },
     async submit() { throw new Error("must not submit"); },
     async compare(workId) {
       assert.equal(workId, "m06-mature-99");
       return {
         state: "comparable", comparable: true, work_id: workId, metric: "research_basis_completeness",
-        unit: "ratio", as_of: basePeriod.as_of, baseline_value: "0.5", followup_value: "0.9",
+        unit: "ratio", ...periods(), baseline_value: "0.5", followup_value: "0.9",
         delta: "0.4", target: "0.8", target_met: true, policy_state: null, reasons: [],
       };
     },
@@ -742,17 +761,18 @@ test("S21.4 non-403 error retains server filters so user can clear invalid filte
 });
 
 test("S21.4 G13a comparison ignores stale success and error across work switch, re-click, and Proposal", async t => {
+  let period = matured;
   const fetcher = async url => {
     if (String(url).includes("/records")) {
       return Response.json({
-        period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+        period, mode: "module_data", metric_version: "ux4-kpi-v2",
         metric: "research_basis_completeness", source_version: "m05/m07/m08-decision-scope-v1",
         gaps: [], total: 1, next_offset: null,
         records: [{ id: "dec-1", at: "2026-12-10T00:00:00Z", numerator: "1", denominator: "2", group: null, state: "observed", sources: [{ module: "M05", resource: "decision_event", id: "dec-1", version: "1", at: "2026-12-10T00:00:00Z", link: null }] }],
       });
     }
     return Response.json({
-      period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+      period, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
       metrics: [{
         id: "research_basis_completeness", title: "研究依據完整率", source: "M05", formula: "f", denominator_label: "d",
         unit: "ratio", state: "complete", value: "0.5", numerator: "1", denominator: "2",
@@ -762,7 +782,7 @@ test("S21.4 G13a comparison ignores stale success and error across work switch, 
   };
   const okResult = workId => ({
     state: "comparable", comparable: true, work_id: workId, metric: "research_basis_completeness",
-    unit: "ratio", as_of: basePeriod.as_of, baseline_value: "0.5", followup_value: "0.9",
+    unit: "ratio", ...periods(), baseline_value: "0.5", followup_value: "0.9",
     delta: "0.4", target: "0.8", target_met: true, policy_state: null, reasons: [],
   });
 
@@ -772,8 +792,8 @@ test("S21.4 G13a comparison ignores stale success and error across work switch, 
   const switchPort = {
     expected_version: 3,
     works: [
-      { work_id: "other-work", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" },
-      { work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" },
+      { work_id: "other-work", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-03" },
+      { work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-03" },
     ],
     async preview() { throw new Error("must not preview"); },
     async submit() { throw new Error("must not submit"); },
@@ -810,7 +830,7 @@ test("S21.4 G13a comparison ignores stale success and error across work switch, 
   let callIdx = 0;
   const reclickPort = {
     expected_version: 3,
-    works: [{ work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" }],
+    works: [{ work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-03" }],
     async preview() { throw new Error("must not preview"); },
     async submit() { throw new Error("must not submit"); },
     async compare(workId) {
@@ -840,6 +860,7 @@ test("S21.4 G13a comparison ignores stale success and error across work switch, 
   assert.doesNotMatch(compSection(win3).textContent, /權限不足/);
 
   // 4. Proposal comparison entry point: same re-click race guard
+  period = basePeriod;
   const win4 = setupDom(t);
   let propCall = 0;
   const snapshot = {
@@ -873,7 +894,7 @@ test("S21.4 G13a comparison ignores stale success and error across work switch, 
   setValue(win4, win4.document.querySelector('input[name="measure"]'), "補強覆核");
   setValue(win4, win4.document.querySelector('input[name="target"]'), "0.8");
   setValue(win4, win4.document.querySelector('input[name="observe_from"]'), "2027-01-03");
-  setValue(win4, win4.document.querySelector('input[name="observe_until"]'), "2027-02-01");
+  setValue(win4, win4.document.querySelector('input[name="observe_until"]'), "2027-02-03");
   await waitFor(() => [...win4.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), win4.document, "prop check");
   [...win4.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
   await waitFor(() => win4.document.body.textContent.includes("送出改善提案"), win4.document, "prop ready");

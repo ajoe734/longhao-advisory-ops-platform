@@ -25,7 +25,7 @@ export class ImprovementSession {
 
   open(source: string) {
     return this.attempts.get(source) ?? new Attempt(this.attempts, source, (req, work_id) => this.rememberConfirmed({
-      work_id, metric: req.selection.metric, observe_from: req.observe_from, observe_until: req.observe_until,
+      work_id, selection: req.selection, metric: req.selection.metric, observe_from: req.observe_from, observe_until: req.observe_until,
     }));
   }
 

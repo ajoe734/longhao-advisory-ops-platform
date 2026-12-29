@@ -1,14 +1,19 @@
 import type { DataGapPort, DataGapRequest } from "./AnalyticsDataGaps";
-import type { ImprovementComparison, ImprovementPort, ImprovementWorkRef, Selection } from "./AnalyticsImprovementHandoff";
+import type { ImprovementComparison, ImprovementPort, ImprovementReader, Selection } from "./AnalyticsImprovementHandoff";
 
 function selectionBody({ metric, group, start, end, as_of, record_id, source, service, rule_version }: Selection): Selection {
   return { metric, group, start, end, as_of, record_id, source, service, rule_version };
 }
 
-export type ImprovementHttpPortOptions = {
-  works?: readonly ImprovementWorkRef[];
-  listWorks?: () => Promise<readonly ImprovementWorkRef[]>;
-};
+export function createImprovementReader(fetcher: typeof fetch, options?: Omit<ImprovementReader, "compare">): ImprovementReader {
+  return {
+    works: options?.works,
+    listWorks: options?.listWorks,
+    async compare(workId, asOf) {
+      return await post(fetcher, "improvements/compare", { work_id: workId, as_of: asOf }, crypto.randomUUID()) as ImprovementComparison;
+    },
+  };
+}
 
 type Target = Readonly<{ expected_version: number }>;
 type Endpoint = "improvements/preview" | "improvements/submit" | "improvements/compare" | "data-gaps/dispatch";
@@ -40,7 +45,7 @@ async function command(fetcher: typeof fetch, endpoint: "data-gaps/dispatch" | "
 }
 
 export function createImprovementHttpPort(
-  fetcher: typeof fetch, target: Target | undefined, options?: ImprovementHttpPortOptions,
+  fetcher: typeof fetch, target: Target | undefined, options?: Omit<ImprovementReader, "compare">,
 ): ImprovementPort | undefined {
   const version = target?.expected_version;
   if (version === undefined || !Number.isSafeInteger(version) || version < 0) return;
@@ -55,8 +60,7 @@ export function createImprovementHttpPort(
 
   return {
     expected_version: version,
-    works: options?.works,
-    listWorks: options?.listWorks,
+    ...createImprovementReader(fetcher, options),
     async preview(selection) {
       const snapshot = await post(fetcher, "improvements/preview", selectionBody(selection), crypto.randomUUID());
       if (!snapshot?.selection || !Array.isArray(snapshot.evidence) ||
@@ -67,10 +71,6 @@ export function createImprovementHttpPort(
     },
     submit: request => send(request, false),
     recover: request => send(request, true),
-    async compare(workId, asOf) {
-      const payload = { work_id: workId, as_of: asOf };
-      return await post(fetcher, "improvements/compare", payload, crypto.randomUUID()) as ImprovementComparison;
-    },
   };
 }
 
