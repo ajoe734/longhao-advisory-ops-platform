@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪見 [#654 合併後退修與 S02.1 驗證](#post654)。保留 [§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪見 [#686 同步 #684 後的複驗](#pr686-recheck)。保留 [#654 合併後退修與 S02.1 驗證](#post654)、[§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -1398,3 +1398,48 @@ git diff --check origin/dev...HEAD
 - 僅修改 `modelStatus.ts`、`apps/admin/tests/catalog-subflows.test.mjs`、`apps/admin/tests/catalog-layout.test.mjs` 及本文件。沿用 `types.ts` 的 `CatalogFacts` 與 OpenAPI，沒有變更 API、事件、權限、資料表、migration、歷史資料或後端停售判斷。目錄核定不替代分析師逐次確認。未連真實 Pantheon、LegendFlow 或 Agora／Servant，正式授權與新鮮度政策沿用前述待核事項。
 - `operational_acceptance_sha` 待 Antigravity 獨審、同一候選 CI 及實際合併後，依新合併 SHA 重跑目錄與停售整合驗收。PR 及 handoff 記錄最後候選 SHA。此版 CI 無獨立 `quick-checks`。
 - `ux_v5_acceptance_report` 待同一合併版的 [Windows 取證](#歷次退修與本輪驗收責任)。瀏覽器腳本新增 `S02.1-open-unknown`、`S02.1-open-confirmed`，核對拒權、限制、恢復及舊版仍可查。保留 1440×900 繁中 S02.1、S02.2 原圖與 TAP。此 VM 只驗腳本語法，沒有啟動瀏覽器、伺服器或 PG。
+
+<a id="pr686-recheck"></a>
+
+## §0.7 PR #686 同步 #684 後的複驗（2026-12-30）
+
+舊候選 `b74ac29b6919b7c50e6e7eb35cc96da2bf1287b0` 的 [CI 失敗紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52198049761/job/161413123718) 顯示 analytics 有 379 過、13 項預期失敗、1 敗。Antigravity 對該版的核准只適用於該 SHA。
+在原分支普通合併 `dev` 的 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2`，得到 `9f7ea0d27e89599dcff2049821186b75b0d6b347`。這是本輪本機受測版。最終候選、快檢與審查以 [PR #686](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/686) 和同版交接紀錄為準。
+
+### CRM 歷史聯絡結果
+
+| 觸發情境 | 實際路徑與修正邊界 | 結果 |
+| --- | --- | --- |
+| G6/G9 首筆記錄有意願 | `tests/modules/analytics/test_ux5_remaining_product_gaps.py` 由 `Seeder.call` 送出 `record_outcome`。M10 的 `apps/api/src/modules/crm/ux_sources.py` 在 `_case_command` 核對時間與通路，在 `_record_contact` 驗證真實聯絡、需求及下次時間 | 合併前在 `b74ac29b` 原地重跑，第一筆 POST 因缺 `contacted_at` 回 422，1 敗、退出 1，與上述 CI 相同 |
+| 多次聯絡、結案及反轉冪等紀錄順序 | [#684](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/684) 補齊有意願的聯絡時間、電話通路、需求摘要及延後聯絡的未來日期。測試檔與 #684 合併版逐位元相同，沿用原 CRM 驗證 | `9f7ea0d2` 同例與兩項 CRM 回歸共 3 過、退出 0。09:05 未聯絡、09:15 有意願、09:25 延後、09:35 婉拒。反轉後仍按原時間查得後三項結果 |
+
+在各版根目錄以 Python 3.12.3、pytest 9.2.0 執行。舊版只跑 `"$probe"`，合併後執行以下命令。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+git merge-base --is-ancestor 2a3368bcf5ddd06321de397378f39c1f663351a5 HEAD
+git diff --exit-code 2a3368bcf5ddd06321de397378f39c1f663351a5 HEAD -- tests/modules/analytics/test_ux5_remaining_product_gaps.py
+probe=tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering
+python3 -m pytest -q -p no:cacheprovider --tb=short "$probe" \
+  tests/modules/crm/test_ux5_opportunity_flows.py::test_contact_results_carry_their_own_facts \
+  tests/modules/crm/test_ux5_opportunity_flows.py::test_b_n01_the_need_comes_before_the_assessment_and_the_offer
+```
+
+### 目錄及驗收範圍
+
+相對上述 `dev`，變更限於 `apps/admin/src/features/catalog/modelStatus.ts`、`apps/admin/tests/catalog-subflows.test.mjs`、`apps/admin/tests/catalog-layout.test.mjs` 和本文件。前三檔與 `b74ac29b` 相同。沿用 [S02.1 退修與回歸命令](#post654)，檢查 `filterRows` 與 `customer_record`、`service_restriction` 的結果。未改 API、事件、RBAC、migration 或資料。目錄核准不取代逐次建議的分析師確認。
+
+| `9f7ea0d2` 檢查 | 實測結果（各命令退出 0） |
+| --- | --- |
+| A-5、B-4、C-3、C-5 及六項例外 | Node 22.23.5 建置成功，Vite 提醒主檔超過 500 kB。App／JSDOM 140 過、0 略過。可新訂閱僅 A2、D1，暫停及僅既有服務僅 B1，七版歷史都可查。排程恢復前、到期無回執、確認回執後，UI／會員依序 0/0、0/0、1/1 |
+| 目錄、QA4、QA5 | 422 過，含 14 項跨模組停售案例、未授權與撤權、重大風險變更只重評受影響對象、純文字修正不建工單、排除終止服務。排除兩份 PG 測試檔，另有 3 項 PG 未選 |
+| 共用狀態與離線收據 | Foundation 目錄 3 過，涵蓋衝突比較、撤權、不可沿用驗證。離線收據 75 過。瀏覽器腳本僅驗 `node --check` |
+| 契約與檢查工具 | 契約 358 項操作、702 個 schema、82 種事件、653 正例、664 反例。產生器一致。`python3 scripts/validate_docs.py` 通過，`python3 -m pytest -q -p no:cacheprovider --tb=short tests/test_run_quick_checks.py` 42 過。此項是快檢工具測試，正式快檢另看 PR 的 `quick-checks` 工作 |
+
+使用合成身分、合成供應者、記憶體儲存及行程內 HTTP。Starlette 對 TestClient 相依套件發出棄用警告。未在 VM 啟動瀏覽器、伺服器、容器或 PostgreSQL。真實外部整合、正式授權和新鮮度政策仍待驗。
+
+| 驗收項 | 狀態與證據要求 |
+| --- | --- |
+| `operational_acceptance_sha` | 待證。PR 快檢通過後交新候選獨審，核准後由 GitHub bus 跑同版完整 CI。待實際合併進 dev 後，以該次合併 SHA 重跑目錄、跨模組停售與恢復，不填本地同步提交 |
+| `ux_v5_acceptance_report` | 待證。依[既有 Windows 命令](#歷次退修與本輪驗收責任)取同一合併版 1440×900 繁中 S02.1、S02.2 原圖與 TAP，含拒權、查原筆、`S02.1-open-unknown` 0 筆及 `S02.1-open-confirmed` 1 筆。`.github/workflows/ux5-catalog-windows.yml` 的 `PRODUCT_SHA` 和 `tools/ux5-catalog-windows/run_catalog.py` 的 `PRODUCT` 均固定為 #654 的 `313f3a1fdd0eb69b8635773cbe96caff33ff767c`，其原件只適用舊產品 |
