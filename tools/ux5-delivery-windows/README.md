@@ -19,7 +19,7 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 通過與否只看逐項表。退出碼不是 0 的組別必有自己的紅列（`job_items`），案例與變體的名單由 FIXED 摘要固定，因此沒有第二份問題清單，stderr 只印不可信的原因。PostgreSQL 不是 16 的原件一律不可信。
 
-離線讀取用 Python 3.12、Node 22.23.5。單元測試另需本庫 git 可讀固定版物件。verify 不啟動瀏覽器、資料庫或服務。更換版本須更新固定值、探針摘要與案例基線並整輪重取。重新執行時選全部工作。摘要可發現原件變更，無法代替 Actions 來源及獨審。任何必要組別失敗、缺漏、略過、零樣本或混輪均拒絕通過。先看各組原始 log，即使安裝或啟動失敗也保留已產生檔案。
+離線讀取用 Python 3.12、Node 22.23.5。行號由 Python 3.12 編譯固定版測試得出，其他版本直接拒絕。單元測試另需本庫 git 可讀固定版物件。verify 不啟動瀏覽器、資料庫或服務。更換版本須更新固定值、探針摘要與案例基線並整輪重取。重新執行時選全部工作。摘要可發現原件變更，無法代替 Actions 來源及獨審。任何必要組別失敗、缺漏、略過、零樣本或混輪均拒絕通過。先看各組原始 log，即使安裝或啟動失敗也保留已產生檔案。
 
 ## 兩段提交
 
@@ -30,7 +30,7 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 - 事件是 pull_request，checkout 有完整歷史，HEAD 就是 PR head。
 - PR head 的本檔恰有三個平台各一個區塊，同 A、同 run、同 attempt，產品 SHA 是固定值，區塊摘要相符。
-- 區塊只有固定欄位，沒有自由文字欄。內容須自洽：必要列齊全，每組的 failed、error、skipped、not_run 各自等於組內明細，A-E02 與 G18 依 error、failed、skipped 的先後由剩下的次數得出，停止位置要符合該結果。全綠組的送查合計須等於固定測試的合計。退出碼與紅列互相吻合，collect 退出碼是 0 或 1。退出 2 的原件不可信，不得當作紀錄。
+- 區塊只有固定欄位，沒有自由文字欄。內容須自洽：必要列齊全，每組的 failed、error、skipped、not_run 各自等於組內明細，A-E02 與 G18 依 error、failed、skipped 的先後由剩下的次數得出，停止位置要符合該結果。Linux 只列必要案例與未過的 M08、M09、DOM 測試，其他列名一律拒絕。實跑數須與停止階段相符：停在 call 或 teardown 算有跑，停在 setup 不算。瀏覽器已啟動時只有三個缺入口的狀態可以是 not_run，未啟動的一輪退出 2，沒有區塊。全綠組的送查合計須等於固定測試的合計，有紅列時不得少於其餘綠列的合計。退出碼與紅列互相吻合，collect 退出碼是 0 或 1。退出 2 的原件不可信，不得當作紀錄。
 - A 是 PR head 的祖先，A 到 PR head 的差異只有本檔。
 
 **略過不算通過。** 摘要會列出 A 的退出碼、收據摘要及全部失敗與未執行項目。語法與離線測試在 B 仍會執行。區塊摘要只能發現誤改，不能證明來源。整塊重造的紀錄須由審查者以 A 的 Actions 日誌、收據 SHA-256 及 record 輸出比對才能發現。
@@ -52,7 +52,7 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 | 核對項目 | 實際入口與原件 | 判讀 |
 |---|---|---|
-| UC-08 A 3、B 3、C 4、D 3 案 | DEV-15 的 test_ux5_delivery_subflow_behavior.py。Linux receipt.report.matrix 依 node 連到 M09.json 的 phases、lines、requests 與 effects，M09.log 保留斷言失敗位置 | A-E02 兩種原因都要跑。每案的請求、身分、白名單查詢條件、原鍵、If-Match、重播標記、狀態、結果碼、回傳紀錄的 ID、版本、會員與發布，以及各鍵的送查，須與 run_delivery.py 的 STEPS 依序逐步相符，測試本文每個敘述都要有執行紀錄。行號以產品 SHA 的測試原文為準。缺步驟的綠色案例改記 error。coverage 分列對應畫面、探針及正式來源缺件 |
+| UC-08 A 3、B 3、C 4、D 3 案 | DEV-15 的 test_ux5_delivery_subflow_behavior.py。Linux receipt.report.matrix 依 node 連到 M09.json 的 phases、lines、requests 與 effects，M09.log 保留斷言失敗位置 | A-E02 兩種原因都要跑。每案的請求、身分、白名單查詢條件、原鍵、If-Match、重播標記、狀態、結果碼、回傳紀錄的 ID、版本、會員與發布，以及各鍵的送查，須與 run_delivery.py 的 STEPS 依序逐步相符，測試本文每個敘述都要依序有執行紀錄，見「成功條件與停止位置」。行號以產品 SHA 的測試原文為準。缺步驟的綠色案例改記 error。coverage 分列對應畫面、探針及正式來源缺件 |
 | B-N01、G18 | observer 以 sys.monitoring 記錄所有執行緒到達 fake 通路的送出與查詢，effects 標明執行緒。effects 為 null 表示未觀測，空陣列表示觀測到零次。測試自己認定的原件（facts）逐角色核對完整 provider key 與 ID。If-Match 只接受固定版 http.py `_if_match` 認可的強 ETag。restore.json 對照 probe_ux5_open_gaps.py 四個 reply | B-N01 已送達只送一次，未知送一次查七次，確定失敗含原重試共送六次。主管清單、主管查核與操作員重驅各 403。兩次查核的 If-Match 依序推進，原筆 ID 不變，重播同鍵且不增送。G18 同鍵送一次，原件查一次，未知、錯鍵及錯參照各查兩次 |
 | G1–G9 | 原樣擷取 DEV-15 [文件](../../tests/modules/legendflow_delivery/ux5-delivery-subflow-behavior.md) 唯一 Python 區塊成 test_gaps.py，gaps.json 共 11 項 | 對照 [DEV-17/18](../../tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md)。G1 共通分類、G2 採納授權、G3 主管、G4a 復權、G8 拒絕碼與 G9 歷史政策仍須核對。G4b/c 時效及報告、G5 通知、G6 篩選、G7 終止後通知也逐項重跑。舊規格斷言失敗照記 failed |
 | M08、M09、PG16 | 不同 pytest 程序、獨立 XDG_STATE_HOME 與 XDG_RUNTIME_DIR。沿用正式 repository、模組拋棄式 PG fixture。pg16.log、M08.json、M09.json、dom.log | 每列帶雙 SHA、run、attempt、lane。案例名單與 PG 子集各有固定數量及摘要（FIXED），改名、增減或換 PG 標誌都不可信。log 逐列結果須與 JSON 相同，TAP 計畫、列號與名單須完整。[DEV-19](../../tests/modules/publication/ux5-outbox-recovery.md) 的 M08 outbox 復原與 M09 G18 分開。每個測試的實際送查見下節「M08、M09 送查觀測」 |
@@ -83,6 +83,17 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 - 例外：`test_shared_journal_distinguishes_two_tenant_dispatches` 是兩個租戶用同一鍵各送一次，不適用同鍵再送規則，仍受逐測試紀錄限制。
 - 競跑或隨機 ID 決定對象的八個測試，表中以 `or` 列出全部可能結果，其餘只容許一種。
 - 不符時該列記 error，collect 退出 1，區塊不可用來略過收證。
+
+### 成功條件與停止位置
+
+STEPS 與 PROBES 記的是固定產品實際的回應，只用來解釋已知的紅列，不能證明綠列。綠列另有獨立依據：
+
+- 斷言重算（`replay`）：讀取器從摘要已核對的測試原文取出敘述，把測試自己發出的請求換成紀錄中的回應，重新計算每個只依賴這些回應的斷言。已走過的斷言必須成立，停下的那個必須不成立，否則原件不可信。六個探針 G1、G2、G3、G4A、G8、G9 若要算通過，回應須滿足 :43、:53 與 :54、:62、:78、:202、:212。
+- 為此 observer 多留斷言會讀的欄位：allowed_actions、各時間、錯誤碼、次數、受眾類別、回執狀態，以及名稱含 adoption 的欄位（只記名稱）。download_url 是簽章網址，不留，該斷言仍以 pytest 結果為準。G4B 的動作不在任何回應裡，由 observer 直接讀測試的 `actions`。會員 ID、稽核紀錄、Mock 次數等不在回應內的斷言不能重算，由行號、送查與 pytest 結果核對。
+- 行號（`walk`）：以 Python 編譯同一份原文得到每個敘述有程式碼的行，依變體參數決定 if 走哪一支，核對先後、迴圈次數與 with 的返回。每筆請求與送查的行號也要落在這個順序裡。同一個 assert 或三元式內部的行序不比對，因為 pytest 會改寫斷言。G18 的 wrong_key 與 wrong_reference 走同樣的行，由送查的回覆區分。
+- 紅列（`check_stop`）：停止前已完成的敘述，其請求、送查與原件角色都要在。停止後的一律不要求。已知紅列的行號與訊息相符時，整段紀錄也須與 STEPS 相符。M08、M09 一般測試沒有逐行紀錄，以 TRAFFIC 中行號在停止之前的送查核對。
+- 階段（`check_phases`、`check_log`）：每個失敗階段恰有一筆錯誤，通過的階段沒有。duration 只在 call 執行過時存在。pytest 日誌的逐列結果、FAILURES、摘要列、訊息、停止位置與最後合計都須與 JSON 相同。
+- 有檔必驗：結果檔存在就逐列核對，且須帶整數退出碼。沒有檔案的中止，日誌結尾要有收證器寫下的逾時或啟動錯誤。
 
 ### 失敗歸因與接回
 
@@ -218,6 +229,25 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 
 本機結果（Node 22.23.5、Python 3.12.3）：Node 16 項、Python 47 項全過，略過 0。delivery.mjs 與 workflow 未改。另以 run 52476443785 的 Chrome、Edge 原件副本由修正版讀取：未改動的退出 1，錯 attempt、錯 run、錯工具 SHA、互換平台，以及重算摘要後的 tenant_id 或 entitlement_id 末位改一字、缺列、重複列、空樣本、錯圖片摘要、混輪列、刪送後 GET、刪文字、not_run 改 passed，兩台各 14 種都退出 2。該輪 Linux 原件沒有 `traffic`，不能由目前工具讀取。run 52527874240 日誌內三個區塊的摘要都成立，去掉「其他問題」欄後內容自洽，但日誌不能證明原件完整。這些都不是目前工具的代管證據。
 
+### 第四輪獨審退修
+
+舊版是候選 `4687d60c75dda36f80e4540f1ab3514edc1b0a2a`，工具 A 為 `cbeeefa6ddf8af22b46d00fa5a48dcb17955d5b0`，產品版不變。退修 F4–F8 由 Codex 提出。反例都在 run 52540138858 的 Linux 原件副本上各改一處，除註明外以工具自己的 build_report 與 inventory 重算 report、files，再呼叫 judge、record 與 read_record，兩版跑同一支腳本。第 5 項改 B 的區塊並重算該區摘要，只替換 git show 的回傳，呼叫 skip_decision。原件未改。
+
+舊原件沒有新 observer 才留的欄位，修正版不能直接讀。給修正版的副本補上這些欄位，值取自本機在同一產品版重跑的 29 個受觀測測試（G1–G9 為 6 failed、5 passed，G18 四項與 UC-08 十四項全過，沒有啟動服務、瀏覽器或 PostgreSQL），並逐筆核對請求的行號、方法與狀態碼相同。這只證明讀取規則，不是目前工具的代管證據。未改動的對照組兩版都是 judge 1、六個已知紅列、紀錄可用。
+
+| 項目 | 反例 | 舊版結果 | 修正版結果 | 修正與回歸 |
+|---|---|---|---|---|
+| 1 F4／F5 綠列矛盾 | 只把 G1 的 call 與進度行改 passed。六個探針全改、G2 補 54、退出碼改 0、日誌仍以 6 failed 結尾。再清 errors 並把結尾改成 11 passed | 1（G1 passed）、0、0，紀錄都接受 | 都為 2 | `replay`、`check_phases`、`check_log`。`test_a_probe_is_green_only_where_its_assertion_holds`、`test_the_answers_bear_the_assertions_of_every_case`、`test_the_log_has_to_end_as_its_rows_do` |
+| 1 綠對照的來源 | test_receipt.py 的綠樣本由 STEPS 產生 | 六個探針帶著 403 也算綠 | 行號取自該輪原件，探針的綠樣本依斷言另寫，另有六個已知紅列的可信對照 | `LINES`、`FIXED_ANSWERS`、`test_the_red_round_of_the_pinned_product` |
+| 2 F4 分支與行序 | G18 wrong_reference 刪 67，或刪 66–72，或對調 52 與 53。A-E02 profile_changed 換成 consent_withdrawn 的行號 | 都為 1，紀錄接受 | 都為 2 | `walk`。`test_the_recorded_lines_are_those_of_one_run` 對 29 個受觀測測試逐行刪除、對調敘述，`test_the_branch_belongs_to_the_variant` 涵蓋兩個 A-E02 與四個 G18 |
+| 3 F5 有檔矛盾 | M09 兩個退出碼改 null，B-N01 的 run 改 7，或換入 run 52476443785 的同名列。M08 兩個退出碼改 null 並刪一筆 PG 列 | 都為 1 | 都為 2，沒有區塊 | `validate_linux`、`UNENDED`。`test_a_stopped_group_is_no_group_with_a_file` 含逾時與啟動失敗仍為 1 的對照 |
+| 4 已走完的前段 | G1 清空 requests、effects、traffic，或只清後兩者。B-N01 仍 passed 但多一筆 :642 錯誤。M08 的 PG 列刪 duration。receipt 改 source=real、missing=[] | 都為 1 | 都為 2 | `check_stop`、`check_asked_before`、`check_phases`、`CLAIMS`。`test_a_stopped_test_has_done_what_lies_before` 含合法早停的對照，`test_phases_errors_and_durations_belong_together`、`test_a_receipt_says_what_it_is` |
+| 5 F8 紀錄狀態 | 增列 pg16:postgres。gaps 實跑改 10 而 G1 為 call 階段的 error。Chrome 全部成功改 not_run | 重算摘要後三種都可略過 | 三種都重新收證 | `check_names`、`check_ran`、`read_record`。`test_only_rows_and_states_that_a_round_can_have` |
+
+仍為 1 的兩種情形是刻意保留：綠列的步驟或送查與固定產品不符時記 error，未觀測的 `traffic` 也是。這些列沒有停止位置，區塊不可用來略過收證。
+
+本機結果（Node 22.23.5、Python 3.12.3）：Node 16 項、Python 58 項全過，略過 0。delivery.mjs、test_delivery.mjs 與 workflow 未改。修正版讀 run 52540138858 的 Chrome、Edge 原件都是 1，重算的區塊與檔末逐字相同。
+
 ### 歷次收證
 
 下列各輪的工具都已被取代，不得當作目前工具的證據。產品版相同。Linux 每輪都是 G1、G2、G3、G4A、G8、G9 未過。瀏覽器有完整收證的 fe7ce587、91660dd5、c217952c 三輪，兩台 delivery.mjs:64、Edge layout 三項與三項 not_run 都相同。逐張看圖、F1–F8 對照、十項驗收與當時的紀錄區塊，用 `git show <保存於>:tools/ux5-delivery-windows/README.md` 讀取。
@@ -232,7 +262,7 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 
 ### cbeeefa6 收證與核對
 
-工具 A `cbeeefa6ddf8af22b46d00fa5a48dcb17955d5b0`、[run 52540138858](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52540138858) attempt 1，產品 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。這是目前工具的整輪收證。工作日誌顯示三個平台的 collect 都退出 1，沒有退出 2，工作維持紅燈並上傳全部原件。每台離線測試 Node 16 項、Python 47 項全過，略過 0。
+工具 A `cbeeefa6ddf8af22b46d00fa5a48dcb17955d5b0`、[run 52540138858](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52540138858) attempt 1，產品 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。這是該工具的整輪收證，已由第四輪獨審退修，不是目前工具的證據。工作日誌顯示三個平台的 collect 都退出 1，沒有退出 2，工作維持紅燈並上傳全部原件。每台離線測試 Node 16 項、Python 47 項全過，略過 0。
 
 負責人依任務指定的三個 artifact ID 各做一次唯讀下載並保留原始 ZIP，SHA-256 與任務列出的 GitHub 摘要相同後才解開：
 

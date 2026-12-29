@@ -1802,8 +1802,8 @@ def kept(value):
 class Asking(ast.NodeTransformer):
     """Puts a recorded answer in the place of each request that a statement makes itself."""
 
-    def __init__(self, requests):
-        self.requests, self.answers = list(requests), {}
+    def __init__(self, test, requests):
+        self.test, self.requests, self.answers = test, list(requests), {}
 
     def visit_Call(self, node):
         text = ast.unparse(node.func)
@@ -1819,11 +1819,12 @@ class Asking(ast.NodeTransformer):
             return self.generic_visit(node)
         # A helper in the same statement has requests of its own.
         found = next((r for r in self.requests if r["method"] == method and actor in (None, r["actor"])), None)
-        require(found, f"line {node.lineno}: no {method} of {actor or 'anyone'}")
+        where = f"{self.test} line {node.lineno}"
+        require(found, f"{where}: no {method} of {actor or 'anyone'}")
         self.requests.remove(found)
         status, body = found["status"], kept(found["response"])
-        require(expect is None or status in expect, f"line {node.lineno}: goes on after {status}")
-        require(status < 400 or type(body.get("code")) is str, f"line {node.lineno}: refused without a code")
+        require(expect is None or status in expect, f"{where}: goes on after {status}")
+        require(status < 400 or type(body.get("code")) is str, f"{where}: refused without a code")
         name = f"answer {len(self.answers)}"
         self.answers[name] = SimpleNamespace(status=status, status_code=status, body=body, json=lambda: body,
                                              headers=Kept({"idempotency-replayed": found["replay"]}))
@@ -1850,7 +1851,7 @@ def replay(row, done, stop):
         if last and not (isinstance(node, ast.Assert) and error and asserted(error) and error["stop"] == error["line"]
                          and error["raised"].endswith(f":{error['line']}") and error["type"] == "AssertionError"):
             continue
-        asking = Asking(r for r in row["requests"] if node.lineno <= r["line"] <= node.end_lineno)
+        asking = Asking(row["node"], (r for r in row["requests"] if node.lineno <= r["line"] <= node.end_lineno))
         copied = asking.visit(copy.deepcopy(node))
         scope = {**known, **asking.answers}
         inner = {n.id for c in ast.walk(copied) if isinstance(c, ast.comprehension) for n in ast.walk(c.target) if isinstance(n, ast.Name)}
@@ -1860,18 +1861,20 @@ def replay(row, done, stop):
             known.pop(name, None)
         if read_names <= scope.keys() | SAFE.keys() and not any(isinstance(n, ast.Lambda) for n in ast.walk(part)):
             scope["__builtins__"] = SAFE
+            holds = not last
             try:
                 if isinstance(copied, ast.Assert):
                     holds = bool(eval(compile(ast.Expression(part), "pinned", "eval"), scope))
-                    require(holds != last, f"{where}: the recorded answer {'bears' if last else 'contradicts'} the assertion")
                 else:
                     exec(compile(ast.Module([copied], []), "pinned", "exec"), scope)
                     known.update((name, scope[name]) for name in names)
             except Unkept as exc:
                 require(exc.args[0] in DROPPED, f"{where}: its answer lacks {exc}")
             except (LookupError, TypeError, ValueError) as exc:
-                require(False, f"{where}: {type(exc).__name__}: {exc}")
+                raise ValueError(f"{where}: {type(exc).__name__}: {exc}") from exc
+            require(holds != last, f"{where}: the recorded answer {'bears' if last else 'contradicts'} the assertion")
         for name in names & LOCALS:
+            require(name in row.get("locals", {}), f"{where}: {name} not observed")
             known[name] = row["locals"][name]
 
 
@@ -1926,9 +1929,10 @@ def check_run(row, source):
     for event in sorted(row["requests"] + row["effects"], key=lambda e: e["seq"]):
         require(event["line"] in row["lines"][at:], f"{row['node']}: line {event['line']} of an exchange is not in its place")
         at = row["lines"].index(event["line"], at)
-    replay(row, done, stop)
     if stop:
         check_stop(row, done, stop)
+    replay(row, done, stop)
+    if stop:
         require(not known_stop(row) or not step_problem(row), f"{row['node']}: the known stop, but {step_problem(row)}")
 
 
@@ -2355,7 +2359,9 @@ def check_log(name, text, rows, ended):
     require(+said == Counter(word for (_, word), n in expected.items() for _ in range(n)), f"{name}: log ends with {sums[0]}")
     for title, word in [("FAILURES", "FAILED"), ("ERRORS", "ERROR")]:
         require(bool(re.search(rf"^=+ {title} =+\s*$", text, re.M)) == bool(said[word]), f"{name}: log and its {title}")
-    summary = text.rpartition(" short test summary info ")[2] if said["FAILED"] + said["ERROR"] else ""
+    _, found, summary = text.rpartition(" short test summary info ")
+    require(found or not said["FAILED"] + said["ERROR"], name + ": log without its summary")
+    summary = summary if found else ""
     listed = re.findall(r"^(FAILED|ERROR) (\S*::.*?)(?: - (.*))?$", summary, re.M)
     red = [(r, e, "FAILED" if e["phase"] == "call" else "ERROR") for r in rows for e in r["errors"]]
     require(Counter(line[:2] for line in listed) == Counter((word, r["node"]) for r, _, word in red), name + ": log lists other red tests")

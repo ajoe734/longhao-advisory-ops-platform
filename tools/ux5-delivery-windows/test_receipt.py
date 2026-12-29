@@ -55,13 +55,107 @@ def full(text):
     return re.sub(r":(\d+)", lambda m: uid(int(m[1])), text)
 
 
-def exchanges(case):
-    """The requests, effects and facts that STEPS describes, as the observer records them."""
+# The lines that run 52540138858 recorded of each watched test, as it stands in its originals. A probe that was red ends
+# at its assertion.
+LINES = {
+    "A-N01": "307-309,311-319,314,321-323,325-329,332,334-339,342-350,352-357,360,363-372",
+    "A-E01": "377-379,381-382,381,383-386,385,389-394,392,395,391,396-397,399-404,407-410,409,412,415-416,415,418",
+    "A-E02[consent_withdrawn]": ("424-427,430-438,433,440-445,442,447,450-458,453,460-462,461,463,465,464-466,465-466,465,464,468,471-475,473,"
+     "481-483,482,484,487,486-488,487-488,487,486,490-491,494-497,500"),
+    "A-E02[profile_changed]": ("424-427,430-438,433,440-445,442,447,450-458,453,460-462,461,463,465,464-466,465-466,465,464,468,471,477-479,"
+     "481-483,482,484,487,486-488,487-488,487,486,490-491,494-497,500"),
+    "B-N01": ("510-514,516-517,516,518,520-526,528-530,527,533-537,539-542,540-542,540-542,540-542,540-542,540,544,548,552-558,"
+     "555,560-563,560,565,568-572,571,573,571,574,571-574,571,575,571,575,571,575,571,577-581,576,583-584,583,585,583,"
+     "586,583-586,583,587,583,587,583,587,583,590-596,590,598-600,602-609,603,611-614,617-619,618,620-621,618,623-625,"
+     "624,627-628,627,623,630-632,634-639,636,642-649,646-649,646-649,646,651,653,651,655,657,655"),
+    "B-E01": ("663-664,666-667,666,668-675,677-680,678-680,678-680,678-680,678-680,678,681-682,685-689,691-695,690,697-698,686,"
+     "700-702,704,702,708-717"),
+    "B-E02": "722-723,725-729,731-735,737-741,743-747,742,749-750,738,752-754,756,754",
+    "C-N01": ("767-769,772-773,772,774-778,780-782,784-785,787-790,786,792-793,792,795,792-795,792,796,792,796,792,796,792,"
+     "798-800,799,801-802,799,804-809,811-812,815,813,815-816,814-816,814-816,814-815,813,818-824,827-830,832-834,831,"
+     "836-837,836,839,836-839,836,840,836,840,836,840,836,841-843,845-846,848-852,851-852,851,854-859"),
+    "C-E01": ("864-865,867-870,873-877,874,879-882,884-889,883,891,879,893,895-898,900-902,899,904-905,895,907-909,911-916,"
+     "918-920,917,922,913,924-927"),
+    "C-E02": ("932-933,935-938,940-944,946-949,945,951,941,953,955,940,957-962,964-967,963,969-970,959,971,959,971,959,971,959,"
+     "973-979,981-983,980,985-986,976,987,976,987,976,987,976,989-995,994,997-998"),
+    "C-E03": ("1003-1005,1007-1009,1011-1017,1019-1021,1018,1023,1014,1025,1027-1028,1027,1029,1027,1030,1032-1033,1035,"
+     "1034-1036,1035-1036,1035-1036,1035,1034,1038-1039,1042-1043,1045,1044-1046,1045-1046,1045-1046,1045,1044,1048"),
+    "D-N01": "1058-1060,1062-1067,1069-1073,1072,1074-1076,1071,1078-1081",
+    "D-E01": "1086-1087,1089-1092,1094-1095,1097-1098,1100-1104,1106-1109",
+    "D-E02": "1114-1116,1119,1121-1129,1124,1131-1132,1135,1138-1141,1138,1143-1144,1147,1150-1155,1158-1161",
+    "g1": "31-38,36,40-43",
+    "g2": "47-51,50,53",
+    "g3": "58-62",
+    "g4a": "67-70,69,71-73,72,74,72,75-78",
+    "g4b": "82-85,84,86-91,90-91,90,93-96,94-96,94-96,94-96,94-96,94,97-99,98,101-102,101,104",
+    "g4c": "108-111,110,112-117,116-117,116,119-122,120-122,120-122,120-122,120-122,120,123-127,129-131,128,133,126,125,135",
+    "g5": "139-147,145,148,145,149-151",
+    "g6": "155-160",
+    "g7": "164-174,172,175,172,176-179",
+    "g8": "183-190,189,191-193,192,194,192,195-199,197,200,197,201-202",
+    "g9": ("206-212,214,212,214,212,214,212,214,212,214,212,214,212,214,212,214,212,214,212,214,212,214,212,214,212,214,212,"
+     "214,212,214,212,214,212,214,212,214,212,214,212,214,213,212,214,212"),
+    "g18[original]": "39-46,48-52,54,56,61-65,73-76",
+    "g18[unknown]": "39-46,48-55,61-76",
+    "g18[wrong_key]": "39-46,48-54,56-59,57,61-76",
+    "g18[wrong_reference]": "39-46,48-54,56-59,57,61-76",
+}
+RED_PROBES = ["g1", "g2", "g3", "g4a", "g8", "g9"]
+# Beyond the fields in STEPS, what the assertions of the pinned tests ask of an answer: by case and line, for the answer
+# itself or for each row of its list. Written from the assertions, not from the tool.
+KEPT = {
+    "A-N01": {325: dict(audience=dict(kind="model"), recipient_count=1), 334: dict(accepted_at="t", delivered_at=None, read_at=None),
+              352: dict(accepted_at="t", delivered_at="t", read_at="t", receipts=[dict(state="delivered"), dict(state="read")])},
+    "B-N01": {603: dict(provider_message_ref="provider-ref-b-orig")},
+    "B-E02": {732: dict(delivered_at="t", read_at=None, allowed_actions=[])},
+    "C-E01": {869: dict(published_at="t"), 924: dict(published_at="t")},
+    "C-E02": {990: dict(withdrawal_reason_code="recalled_then_reassessed", recipient_count=1)},
+    "C-E03": {1032: dict(recipient_count=1), 1042: dict(recipient_count=2)},
+    "D-E01": {1090: dict(entitlement_id="e", content_sha256="c"),
+              1100: dict(entitlement_id="e", content_sha256="c", receipts=[dict(state="delivered")]),
+              1106: dict(audience=dict(kind="service", snapshot_sha256="a" * 64), report_version_id="v")},
+    "g4a": {76: dict(allowed_actions=[])},
+}
+# Requests of the test itself that STEPS leaves out, because they only prepare the case.
+PREPARED = {"A-N01": [(313, "GET", "analyst")], "C-E01": [(874, "POST", "analyst"), (879, "POST", "analyst")], "D-E02": [(1123, "GET", "analyst")],
+            "A-E02[consent_withdrawn]": [(432, "GET", "analyst"), (452, "GET", "analyst"), (472, "GET", "member-b")],
+            "A-E02[profile_changed]": [(432, "GET", "analyst"), (452, "GET", "analyst"), (478, "GET", "cms-operator")],
+            "g1": [(35, "GET", "analyst")]}
+# What an answer must be for the assertion of a red probe to hold: 200 in lines 43, 53, 62 and 212, a field about the
+# adoption in line 54, an action in line 78, and three codes in line 202. The pinned product gives none of these.
+FIXED_ANSWERS = {
+    "g1": {42: dict(status=200, response={})},
+    "g2": {50: dict(status=200, response=dict(items=[dict(id=":15", state="accepted", version=2, customer_id=":1", publication_id=":13",
+                                                          adoption_state=True)]))},
+    "g3": {61: dict(status=200, response=dict(items=[]))},
+    "g4a": {76: dict(response=dict(items=[dict(id=":15", state="suppressed", version=2, customer_id=":1", publication_id=":16",
+                                               allowed_actions=["resume_delivery"])]))},
+    "g8": {190: dict(response=dict(code="report_not_readable", status=403)), 195: dict(response=dict(code="entitlement_suspended", status=403)),
+           201: dict(response=dict(code="publication_withdrawn", status=403))},
+    "g9": {211: dict(status=200, response={})},
+}
+
+
+def traced(case):
+    """The recorded lines of a case. Of a red probe up to its assertion."""
+    return [n for part in LINES[case].split(",") for first, _, last in [part.partition("-")] for n in range(int(first), int(last or first) + 1)]
+
+
+def exchanges(case, fixed=False):
+    """The requests, effects and facts of a case as the observer records them. A red probe has the answers of the pinned product.
+
+    With fixed it has those that its assertion asks for."""
     kind = case.partition("[")[0]
     text = re.sub(r"\n +(?=:)", " ", d.STEPS.get(case) or d.STEPS[kind])
     requests, effects, facts = [], [], {}
 
+    waiting = list(PREPARED.get(case, []))
+
     def add(target, **entry):
+        while waiting and waiting[0][0] < entry["line"]:
+            at, method, actor = waiting.pop(0)
+            requests.append(dict(actor=actor, method=method, path="/api/v1/prepared", query={}, status=200, version=None, response={}, line=at,
+                                 **(dict(key=None, replay=None) if method == "GET" else dict(key="prepared", replay="false")), seq=len(requests + effects)))
         target.append(dict(entry, seq=len(requests + effects)))
 
     def fields(**found):
@@ -69,7 +163,7 @@ def exchanges(case):
     # Seeding introduces every record first, so each keeps the number it has in STEPS.
     for n in range(1, 1 if kind == "g18" else 1 + max(map(int, re.findall(r":(\d+)", text)), default=1)):
         add(requests, actor="cms-operator", method="GET", path="/api/v1/seed/" + uid(n), query={}, status=200,
-            key=None, version=None, replay=None, response={}, line=1)
+            key=None, version=None, replay=None, response={}, line=traced(case if case in LINES else kind)[0])
     for line in text.strip().splitlines():
         at, rest = line.split(None, 1)
         if at in d.FACTS.get(kind, []):
@@ -85,6 +179,8 @@ def exchanges(case):
         path, _, query = full(target).partition("?")
         response = fields(**{"code" if int(status) >= 400 else "state": result}, id=record, version=version,
                              customer_id=customer, publication_id=publication)
+        if int(status) >= 400:
+            response["status"] = int(status)
         if items is not None:
             response["items"] = [fields(**re.fullmatch(
                 r"(?P<id>\S+)=(?P<state>\S+)@(?P<version>\S+)/(?P<customer_id>\S+)/(?P<publication_id>\S+)", i).groupdict())
@@ -92,6 +188,11 @@ def exchanges(case):
         add(requests, actor=None if actor == "-" else actor, method=method, path="/api/v1" + path,
             query=dict(q.split("=") for q in query.split("&")) if query else {}, status=int(status), key=key and full(key),
             version=match and f'"{match}"', replay=replay, response=response, line=int(at))
+        for part in (response["items"] if items is not None else [response]):
+            part.update(KEPT.get(case, {}).get(int(at), {}))
+        if fixed and int(at) in FIXED_ANSWERS[case]:
+            answer = json.loads(full(json.dumps(FIXED_ANSWERS[case][int(at)])))
+            requests[-1].update(answer)
     return dict(requests=requests, effects=effects, **({"facts": facts} if facts else {}))
 
 
@@ -143,13 +244,19 @@ def changed(good, change, renumber=True):
     return row
 
 
-def case_row(source, name, meta, variant="", prefix="::"):
-    """A finished case of the pinned tests."""
+def case_row(source, name, meta, variant="", prefix="::", fixed=False):
+    """A finished case of the pinned tests, or one of the six probes that stop at their assertion."""
     node = f"{prefix}{name}{variant}"
-    case, body = d.case_of(node), functions(source)[name]
-    row = dict(node=node, identity=meta, phases=GREEN, errors=[], pg=False, duration=0.1,
-               lines=list(range(body.lineno, body.end_lineno + 1)))
-    return follow(dict(row, **exchanges(case)))
+    case, lines = d.case_of(node), traced(d.case_of(node))
+    row = dict(node=node, identity=meta, phases=GREEN, errors=[], pg=False, duration=0.1, lines=lines)
+    if case == "g4b":
+        row["locals"] = dict(actions=["reconcile_delivery"])
+    if fixed:
+        # The lines behind the assertion that stopped the recorded run. Those of its message came only because it failed.
+        row["lines"] = lines + [54] if case == "g2" else lines[:lines.index(212) + 1] if case == "g9" else lines
+    elif case in RED_PROBES:
+        row.update(broken(*MESSAGES[case]))
+    return follow(dict(row, **exchanges(case, fixed)))
 
 
 def uc_rows(meta):
@@ -158,8 +265,10 @@ def uc_rows(meta):
             for v in (["[consent_withdrawn]", "[profile_changed]"] if "_a_e02_" in n else [""])]
 
 
-def gap_rows(meta):
-    return [case_row("test_gaps.py", n, meta) for n in functions("test_gaps.py") if n.startswith("test_g")]
+def gap_rows(meta, fixed=None):
+    """The probes as the pinned product leaves them, six of them red. Those in fixed have what their assertions ask for."""
+    fixed = [] if fixed is None else fixed
+    return [case_row("test_gaps.py", n, meta, fixed=d.case_of("::" + n) in fixed) for n in functions("test_gaps.py") if n.startswith("test_g")]
 
 
 def restore_rows(meta):
@@ -171,8 +280,17 @@ def restore_rows(meta):
 def broken(line, message, status=403, kind="AssertionError", raised=None, phase="call", own=True):
     """The recorded shape of one red probe. The exchanges stay those of the row."""
     return dict(phases=RED if phase == "call" else dict(setup="failed", teardown="passed"),
-                errors=[dict(phase=phase, type=kind, line=line, raised=raised or f"test_gaps.py:{line}",
-                             message=message, own=own)])
+                errors=[dict(phase=phase, type=kind, line=line, stop=line if phase == "call" else None,
+                             raised=raised or f"test_gaps.py:{line}", message=message, own=own)])
+
+
+# The message of each red probe in run 52540138858, up to the first line of what pytest adds.
+FORBIDDEN = ("{'type': 'https://problems.example.invalid/m09/forbidden', 'title': 'Forbidden', 'status': 403, "
+             "'detail': 'actor is not authorized for this operation', ...}\nassert 403 == 200")
+DENIED = "report_access_not_entitled"
+MESSAGES = {"g1": (43, f"(403, '{DENIED}')\nassert 403 == 200"), "g2": (53, FORBIDDEN), "g3": (62, FORBIDDEN),
+            "g4a": (78, "[]\nassert [] != []"), "g8": (202, f"('{DENIED}', '{DENIED}', '{DENIED}')\nassert 1 == 3"),
+            "g9": (212, f"(403, '{DENIED}')\nassert (403 == 200 or '{DENIED}' != '{DENIED}')")}
 
 
 def stop(file, line, message, kind="TimeoutError"):
@@ -218,12 +336,14 @@ for group, nodes in [("M08", [*OTHER["M08"]]), ("M08:pg", [n for n, pg in OTHER[
     d.FIXED[group] = (len(nodes), d.digest_of(nodes))
 
 
-def linux_round(directory, meta):
-    """A complete synthetic Linux round in which every row is green."""
+def linux_round(directory, meta, fixed=tuple(RED_PROBES)):
+    """A complete synthetic Linux round. Every row is green, as after a product that gives the probes what they ask for.
+
+    With fixed=() it has the red rows of the pinned product."""
     def plain(name):
         return [follow(dict(node=node, identity=meta, phases=GREEN, errors=[], requests=None, effects=None, lines=[],
                             pg=pg, duration=0.1)) for node, pg in OTHER[name].items()]
-    groups = dict(M08=plain("M08"), M09=uc_rows(meta) + plain("M09"), gaps=gap_rows(meta), restore=restore_rows(meta))
+    groups = dict(M08=plain("M08"), M09=uc_rows(meta) + plain("M09"), gaps=gap_rows(meta, fixed), restore=restore_rows(meta))
     d.write(directory / "preflight.json", meta)
     for name in d.SOURCES:
         (directory / name).write_bytes(pinned(name))
@@ -241,18 +361,47 @@ def log(directory, meta, group, body):
                                               encoding="utf8", newline="\n")
 
 
+def printed(rows):
+    """What pytest prints of these rows with -v -ra --tb=short."""
+    lines, red, words = [], [], []
+    for r in rows:
+        phases, node = r["phases"], r["node"]
+        word = ("ERROR" if phases.get("setup") == "failed" else "SKIPPED (x)" if "skipped" in phases.values()
+                else "FAILED" if phases.get("call") == "failed" else "PASSED")
+        lines.append(f"{node} {word} [ 50%]")
+        words.append(word.split()[0])
+        if phases.get("setup") != "failed" and phases.get("teardown") == "failed":
+            lines.append(f"{node} ERROR [ 50%]")
+            words.append("ERROR")
+        red += [(node, e) for e in r["errors"]]
+    for title, call in [("ERRORS", False), ("FAILURES", True)]:
+        mine = [(node, e) for node, e in red if (e["phase"] == "call") == call]
+        lines += [f"=== {title} ==="] * bool(mine)
+        for node, e in mine:
+            file = node.partition("::")[0] or "../evidence/test_gaps.py"
+            lines += [f"___ {node} ___", f"{file}:{e['line']}: in test", f"E   {e['type']}: {e['message']}"]
+    if red:
+        lines.append("=== short test summary info ===")
+        lines += [f"{'FAILED' if e['phase'] == 'call' else 'ERROR'} {node} - {e['type']}: {e['message']}" for node, e in red]
+    names = {"FAILED": "failed", "PASSED": "passed", "SKIPPED": "skipped", "ERROR": "error"}
+    ends = [f"{words.count(word)} {name}{'s' * (name == 'error' and words.count(word) > 1)}" for word, name in names.items() if word in words]
+    return "\n".join(lines) + f"\n=== {', '.join(ends)}, 1 warning in 1.23s (0:00:01) ===\n"
+
+
 def save(directory, meta, jobs, name, rows):
     """One pytest group with the results its log prints."""
     red = any("failed" in r["phases"].values() for r in rows)
     jobs[name]["exit"] = int(red)
+    for r in rows:
+        if "call" not in r["phases"]:
+            r.pop("duration", None)
+            r["lines"] = []
     d.write(directory / (name + ".json"), dict(identity=meta, exit=int(red), collection=[], samples=rows))
-    words = [(r["node"], "FAILED" if r["phases"].get("call") == "failed" else "ERROR" if red and "failed" in r["phases"].values()
-              else "SKIPPED (x)" if "skipped" in r["phases"].values() else "PASSED") for r in rows]
-    log(directory, meta, name, "".join(f"{n} {w} [ 50%]\n" for n, w in words))
+    log(directory, meta, name, printed(rows))
 
 
 def seal(directory, meta, jobs):
-    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
+    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=jobs,
             report=d.linux_report(directory, meta, jobs), files=d.inventory(directory)))
 
 
@@ -266,7 +415,7 @@ class Integrity(unittest.TestCase):
     def test_checkout_and_raw_files(self):
         meta = self.meta
         d.write(self.dir / "preflight.json", meta)
-        receipt = dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs={})
+        receipt = dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs={})
         for group in d.GROUPS["linux"]:
             receipt["jobs"][group] = dict(exit=0, command=[group])
             log(self.dir, meta, group, "")
@@ -285,7 +434,7 @@ class Integrity(unittest.TestCase):
             d.identity("abcd", "1", "1", "linux")
 
     def test_missing_duplicate_failure_skip_and_empty(self):
-        rows = uc_rows(self.meta) + gap_rows(self.meta) + restore_rows(self.meta)
+        rows = uc_rows(self.meta) + gap_rows(self.meta, RED_PROBES) + restore_rows(self.meta)
         self.assertEqual(len(d.matrix(rows)), 25)
         self.assertEqual({r["status"] for r in d.matrix(rows)}, {"passed"})
         for bad in [[], rows[1:], rows + rows[:1], rows[:-1], rows[:3] + rows[4:]]:
@@ -393,7 +542,7 @@ class Integrity(unittest.TestCase):
         self.assertEqual(self.watch(lambda client: None, Port)["effects"], [])
         report = d.linux_report(self.dir, self.meta, {})
         self.assertEqual(report["effects"], [])
-        rows = gap_rows(self.meta)
+        rows = gap_rows(self.meta, RED_PROBES)
         rows[0]["effects"] = None
         d.write(self.dir / "gaps.json", dict(identity=self.meta, samples=rows, exit=0, collection=[]))
         report = d.linux_report(self.dir, self.meta, {})
@@ -608,11 +757,29 @@ class Integrity(unittest.TestCase):
         self.assertEqual({k: v for k, v in request["response"].items() if k != "digest"}, {"state": "x"})
         self.assertNotIn("secret", json.dumps(request))
 
+    def test_what_the_assertions_read_is_kept(self):
+        def brief(**body):
+            return {k: v for k, v in d.brief(SimpleNamespace(content=json.dumps(body).encode())).items() if k != "digest"}
+        row = dict(id="i", state="suppressed", version=2, allowed_actions=[], accepted_at=None, last_error_code="x", rendered_body="private",
+                   receipts=[dict(state="read", raw="private")], adoption_note="private", audience=dict(kind="model", members=["private"]))
+        kept = dict(id="i", state="suppressed", version=2, allowed_actions=[], accepted_at=None, last_error_code="x",
+                    receipts=[dict(state="read")], adoption_note=True, audience=dict(kind="model"))
+        self.assertEqual((brief(**row), brief(items=[row])), (kept, dict(items=[kept])))
+        self.assertEqual(brief(download_url="signed", content_sha256="c", token="private", audience=None), dict(content_sha256="c"))
+
+        def example(client):
+            actions = ("one", "two")
+            return actions
+        port = SimpleNamespace(send=lambda idempotency_key: None, lookup=lambda idempotency_key: None)
+        self.assertEqual(self.watch(example, port)["locals"], dict(actions=["one", "two"]))
+        self.assertNotIn("locals", self.watch(lambda client: None, port))
+
     def test_every_step_of_every_case_is_needed(self):
         for good in uc_rows(self.meta) + gap_rows(self.meta) + restore_rows(self.meta):
             case = d.case_of(good["node"])
             self.assertIsNone(d.step_problem(good), case)
-            steps = [r for r in good["requests"] if "/seed/" not in r["path"]]
+            steps = [r for r in good["requests"] if not r["path"].startswith(("/api/v1/seed/", "/api/v1/prepared"))]
+            named = {"id", "version", "state", "code", "customer_id", "publication_id", "items"}
             changes = [lambda r: r.update(effects=None), lambda r: r.update(requests=None), lambda r: r.pop("node"),
                        lambda r: r["effects"].append(dict(op="send", key="z", line=1, seq=999, thread="other"))]
             if steps:
@@ -633,16 +800,16 @@ class Integrity(unittest.TestCase):
                 changes += [lambda r, at=at, f=f: r["requests"][at].update({f: None}) for f in ("key", "version", "replay") if request[f]]
                 if request["replay"]:
                     changes.append(lambda r, at=at: r["requests"][at].update(replay=dict(true="false", false="true")[r["requests"][at]["replay"]]))
-                changes += [lambda r, at=at, f=f: r["requests"][at]["response"].pop(f) for f in request["response"]]
+                changes += [lambda r, at=at, f=f: r["requests"][at]["response"].pop(f) for f in named & request["response"].keys()]
                 for n in range(len(request["response"].get("items", []))):
                     changes += [lambda r, at=at, n=n, f=f: r["requests"][at]["response"]["items"][n].update({f: "x"})
-                                for f in request["response"]["items"][n]]
+                                for f in named & request["response"]["items"][n].keys()]
             for change in changes:
                 self.assertIsNotNone(d.step_problem(changed(good, change)), case)
             # The numbers themselves: a count of its own for everything, in the order in which it was written.
             events = good["requests"] + good["effects"]
             for one, other in zip(events, events[1:]):
-                if "/seed/" in one.get("path", ""):
+                if one.get("path", "").startswith(("/api/v1/seed/", "/api/v1/prepared")) or other.get("path") == "/api/v1/prepared":
                     continue
 
                 def swap(r, a=one["seq"], b=other["seq"]):
@@ -664,22 +831,304 @@ class Integrity(unittest.TestCase):
                     self.assertIsNotNone(d.step_problem(changed(good, lambda r: [x.update({field: None}) for x in r["requests"]])),
                                          d.case_of(good["node"]) + " " + field)
 
-    def test_every_statement_of_a_passed_case_is_needed(self):
-        source = pinned("test_uc08.py")
-        good = next(r for r in uc_rows(self.meta) if "_c_n01_" in r["node"])
-        spans = d.required_lines(source, good["node"].rsplit("::")[-1])
-        self.assertGreater(len(spans), 50)
-        self.assertIsNone(d.covered(spans, good["lines"]))
-        for start, end in spans:
-            self.assertEqual(d.covered(spans, set(good["lines"]) - set(range(start, end + 1))) is None, False)
-        # Of an if one whole branch is enough, but one is needed.
-        name = next(n for n in functions("test_uc08.py") if "_a_e02_" in n)
-        spans, fork = d.required_lines(source, name), next(n for n in ast.walk(functions("test_uc08.py")[name]) if isinstance(n, ast.If))
-        lines = set(range(1, 2000))
-        first, second = (set(range(part[0].lineno, part[-1].end_lineno + 1)) for part in (fork.body, fork.orelse))
-        self.assertIsNone(d.covered(spans, lines - first))
-        self.assertIsNone(d.covered(spans, lines - second))
-        self.assertIsNotNone(d.covered(spans, lines - first - second))
+    def run_of(self, row, source):
+        """The reading of one watched row on its own. None when nothing in it contradicts the rest."""
+        try:
+            d.check_run(row, pinned(source))
+        except (ValueError, KeyError) as exc:
+            return str(exc)
+        return None
+
+    def watched(self, fixed=()):
+        return [(r, source) for source, rows in [("test_uc08.py", uc_rows(self.meta)), ("test_gaps.py", gap_rows(self.meta, fixed)),
+                                                 ("test_g18.py", restore_rows(self.meta))] for r in rows]
+
+    def test_the_recorded_lines_are_those_of_one_run(self):
+        """LINES comes from a hosted round, the reader derives the same from the source. No line can go, move or come from another branch."""
+        for good, source in self.watched() + self.watched(RED_PROBES)[14:25]:
+            case, lines = d.case_of(good["node"]), good["lines"]
+            self.assertIsNone(self.run_of(good, source), case)
+            for n in set(lines):
+                # The lines of a message are those of a failure, however few of them came.
+                if (case, n) not in [("g9", 213), ("g9", 214)]:
+                    self.assertIsNotNone(self.run_of(dict(good, lines=[k for k in lines if k != n]), source), (case, n))
+            for bad in [[], lines[:1], lines[1:], lines[::-1], lines * 2, lines + [lines[0]], lines + [5000]]:
+                self.assertIsNotNone(self.run_of(dict(good, lines=bad), source), case)
+            # Two neighbours in another order. Within one assertion, which pytest rewrites, any order may come.
+            spans = [(n.lineno, n.end_lineno) for n in ast.walk(functions(source)[good["node"].rpartition("::")[2].partition("[")[0]])
+                     if isinstance(n, ast.stmt) and not hasattr(n, "body")]
+            for i, (one, two) in enumerate(zip(lines, lines[1:])):
+                if not any(first <= one <= last and first <= two <= last for first, last in spans):
+                    self.assertIsNotNone(self.run_of(dict(good, lines=lines[:i] + [two, one] + lines[i + 2:]), source), (case, one, two))
+
+    def test_the_branch_belongs_to_the_variant(self):
+        rows = {d.case_of(r["node"]): r for r in uc_rows(self.meta) + restore_rows(self.meta)}
+        ae02 = [rows[f"A-E02[{v}]"] for v in ("consent_withdrawn", "profile_changed")]
+        for one, other in [ae02, ae02[::-1]]:
+            self.assertIn("missing steps", self.run_of(dict(one, lines=other["lines"]), "test_uc08.py"))
+        variants = {v: rows[f"g18[{v}]"] for v in ("original", "unknown", "wrong_key", "wrong_reference")}
+        for v, row in variants.items():
+            for w, other in variants.items():
+                # The two wrong answers take the same lines. What tells them apart is the answer itself, in TRAFFIC.
+                same = v == w or {v, w} == {"wrong_key", "wrong_reference"}
+                self.assertEqual(self.run_of(dict(row, lines=other["lines"]), "test_g18.py") is None, same, (v, w))
+                if v != w:
+                    self.assertIsNotNone(d.step_problem(dict(row, traffic=other["traffic"], effects=other["effects"], facts=other["facts"])))
+        wrong = variants["wrong_reference"]
+        for gone in ([67], range(66, 73), [71]):
+            self.assertIn("missing steps", self.run_of(dict(wrong, lines=[n for n in wrong["lines"] if n not in gone]), "test_g18.py"))
+        # An exchange is where its line is, and nowhere else.
+        for row, source in [(ae02[1], "test_uc08.py"), (wrong, "test_g18.py")]:
+            for change in [lambda r: r["requests" if r["requests"] else "effects"][-1].update(line=r["lines"][0]),
+                           lambda r: r["effects"][0].update(line=5000)]:
+                bad = changed(row, change)
+                with patch.object(d, "step_problem", return_value=None):
+                    self.assertIn("not in its place", self.run_of(bad, source))
+
+    def test_a_probe_is_green_only_where_its_assertion_holds(self):
+        """The fourth review: what explains a red probe is no reason for a green one."""
+        red = {d.case_of(r["node"]): r for r in gap_rows(self.meta)}
+        green = {d.case_of(r["node"]): r for r in gap_rows(self.meta, RED_PROBES)}
+        for case in RED_PROBES:
+            self.assertEqual((self.run_of(red[case], "test_gaps.py"), self.run_of(green[case], "test_gaps.py")), (None, None), case)
+            self.assertEqual(([d.outcome(rows[case]) for rows in (red, green)], d.step_problem(green[case])), (["failed", "passed"], None))
+            for lines in (red[case]["lines"], green[case]["lines"]):
+                # The answers of the pinned product, called green. And the answers that would do, called red.
+                forged = dict(red[case], phases=GREEN, errors=[], lines=lines)
+                self.assertRegex(self.run_of(forged, "test_gaps.py"), "contradicts the assertion|missing steps|end of the test|order of the lines")
+            forged = dict(green[case], phases=RED, errors=red[case]["errors"], lines=red[case]["lines"])
+            self.assertRegex(self.run_of(forged, "test_gaps.py"), "bears the assertion|the known stop")
+
+        def answer(case, line, **change):
+            row = copy.deepcopy(green[case])
+            next(r for r in row["requests"] if r["line"] == line).update(change)
+            return self.run_of(row, "test_gaps.py")
+        item = green["g2"]["requests"][-1]["response"]["items"][0]
+        plain = {k: v for k, v in item.items() if "adoption" not in k}
+        still = green["g4a"]["requests"][-1]["response"]["items"][0]
+        for case, line, change in [
+                ("g1", 42, dict(status=403, response=dict(code=DENIED))), ("g1", 42, dict(status=500, response=dict(code="x"))),
+                ("g2", 50, dict(status=403, response=dict(code="forbidden"))), ("g2", 50, dict(response=dict(items=[plain]))),
+                ("g2", 50, dict(response=dict(items=[]))), ("g2", 50, dict(response={})), ("g3", 61, dict(status=403, response=dict(code="forbidden"))),
+                ("g4a", 76, dict(response=dict(items=[dict(still, allowed_actions=[])]))),
+                ("g4a", 76, dict(response=dict(items=[{k: v for k, v in still.items() if k != "allowed_actions"}]))),
+                ("g4a", 76, dict(response=dict(items=[dict(still, state="queued")]))), ("g4a", 76, dict(response=dict(items=[still, still]))),
+                ("g8", 195, dict(response=dict(code="report_not_readable"))), ("g8", 195, dict(response={})),
+                ("g9", 211, dict(status=403, response=dict(code=DENIED))), ("g9", 211, dict(status=403, response={}))]:
+            self.assertIsNotNone(answer(case, line, **change), (case, change))
+        # Another refusal than the one without a policy is an answer that G9 takes.
+        self.assertIsNone(answer("g9", 211, status=403, response=dict(code="historical_policy")))
+        self.assertIsNotNone(self.run_of({k: v for k, v in green["g4b"].items() if k != "locals"}, "test_gaps.py"))
+        self.assertIsNotNone(self.run_of(dict(green["g4b"], locals=dict(actions=["redrive_delivery_event"])), "test_gaps.py"))
+
+    def test_the_answers_bear_the_assertions_of_every_case(self):
+        """Every field in KEPT is there because a pinned assertion asks for it."""
+        for row in uc_rows(self.meta):
+            case = d.case_of(row["node"])
+            for line, fields in KEPT.get(case, {}).items():
+                for field in fields:
+                    def lose(r, line=line, field=field):
+                        answer = next(q["response"] for q in r["requests"] if q["line"] == line)
+                        [part.pop(field) for part in answer.get("items", [answer])]
+                    # The times of the two readings of C-E01 are compared with each other, so either one is enough to notice.
+                    found = self.run_of(changed(row, lose), "test_uc08.py")
+                    asked = (case, line, field) not in [("D-E01", 1106, "report_version_id"), ("A-N01", 352, "accepted_at")]
+                    self.assertEqual(found is not None, asked or found is not None, (case, line, field))
+        row = next(r for r in uc_rows(self.meta) if "_b_e02_" in r["node"])
+        for change in (dict(read_at="t"), dict(allowed_actions=["redrive_delivery_event"]), dict(delivered_at=None)):
+            bad = changed(row, lambda r: next(q for q in r["requests"] if q["line"] == 732)["response"]["items"][0].update(change))
+            self.assertIn("contradicts the assertion", self.run_of(bad, "test_uc08.py"))
+
+    def red_row(self, part, line, message="x", inner=None):
+        """A finished UC-08 row turned into one that stopped at an assertion of its own."""
+        row = copy.deepcopy(next(r for r in uc_rows(self.meta) if part in r["node"]))
+        file = d.COPIED["test_uc08.py"].rpartition("/")[2]
+        row.update(broken(line, message, raised=f"{file}:{line}"), lines=row["lines"][:row["lines"].index(line) + 1])
+        if inner:
+            # The assertion lies in a helper of the test file, which the test called at its own line.
+            row["errors"][0].update(line=inner, raised=f"{file}:{inner}")
+        if "job" in row.get("facts", {}) and line < 570:
+            del row["facts"]["job"]
+        row["requests"] = [r for r in row["requests"] if r["line"] <= line]
+        row["effects"] = [e for e in row["effects"] if e["line"] <= line]
+        for n, event in enumerate(sorted(row["requests"] + row["effects"], key=lambda e: e["seq"])):
+            event["seq"] = n
+        row["traffic"] = row["traffic"][:len(row["effects"])]
+        return row
+
+    def test_a_stopped_test_has_done_what_lies_before(self):
+        """Not observed, observed as nothing, and not reached are three things. Only the last one is no contradiction."""
+        g1 = next(r for r in gap_rows(self.meta) if "_g1_" in r["node"])
+        early = self.red_row("_b_n01_", 555)
+        for row, source in [(g1, "test_gaps.py"), (early, "test_uc08.py")]:
+            self.assertIsNone(self.run_of(row, source))
+            self.assertIsNone(d.check_asked_before(row))
+            for change in [dict(requests=[]), dict(requests=None), dict(effects=None), dict(requests=[], effects=[], traffic=[])]:
+                self.assertIsNotNone(self.run_of({**row, **change}, source), change)
+            silent = dict(row, effects=[], requests=[dict(r, seq=n) for n, r in enumerate(row["requests"])])
+            self.assertRegex(self.run_of(silent, source), "nothing sent or looked up")
+            for change in (dict(traffic=[]), dict(traffic=None), dict(children=None)):
+                with self.assertRaises(ValueError):
+                    d.check_asked_before({**row, **change})
+        # Nothing behind the stop is asked for, and nothing may have come from there.
+        self.assertLess(max(e["line"] for e in early["requests"] + early["effects"]), 555)
+        late = copy.deepcopy(next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"]))
+        self.assertIsNotNone(self.run_of(dict(early, requests=late["requests"], effects=late["effects"]), "test_uc08.py"))
+        for role in early["facts"]:
+            self.assertIsNotNone(self.run_of(changed(early, lambda r: r["facts"].pop(role)), "test_uc08.py"))
+        # A helper that gives up stops the test at the line that called it.
+        self.assertIsNone(self.run_of(self.red_row("_a_n01_", 360, inner=225), "test_uc08.py"))
+        # M08 and M09 keep no lines, but what they ask outside has its line too.
+        node = next(n for n, t in d.expected_traffic().items() if n.endswith("test_outbox_worker_uses_lease_bounded_retry_and_no_duplicate_publish"))
+        base = follow(dict(node=node, identity=self.meta, requests=None, effects=None, lines=[], pg=False, duration=0.1, phases=GREEN, errors=[]))
+        for line, asked, known in [(200, 0, True), (223, 1, True), (223, 0, False), (230, 2, True), (230, 1, False)]:
+            row = dict(base, **broken(line, "x"), traffic=base["traffic"][:asked])
+            if known:
+                self.assertIsNone(d.check_asked_before(row))
+            else:
+                with self.assertRaisesRegex(ValueError, "nothing asked before"):
+                    d.check_asked_before(row)
+
+    def test_the_red_round_of_the_pinned_product(self):
+        """The control of the fourth review: the known red rows are trusted, and no edit of them turns green or goes unnoticed."""
+        jobs = linux_round(self.dir, self.meta, fixed=())
+        code, out, err = self.judge()
+        self.assertEqual((code, err), (1, ""))
+        for case in RED_PROBES:
+            line, _, _, category, owner, _ = d.PROBES[case.upper()]
+            self.assertRegex(out, rf"\| {case.upper()} \| failed \| test_gaps.py:{line} .*\| {category} \| {owner} \|")
+        good = {name: d.read(self.dir / (name + ".json"))["samples"] for name in ("M08", "M09", "gaps", "restore")}
+        texts = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+
+        def rows(name, *changes):
+            found = copy.deepcopy(good[name])
+            for part, change in changes:
+                [change(r) for r in found if part in r["node"]]
+            save(self.dir, self.meta, jobs, name, found)
+
+        def turned(r):
+            r.update(phases=GREEN, errors=[])
+
+        def printed_green(name="gaps", clean=False):
+            """Only the printed progress and the codes say green, as in the first example of the review."""
+            data = d.read(self.dir / "gaps.json")
+            for r in data["samples"]:
+                r["phases"]["call"] = "passed"
+                r["errors"] = [] if clean else r["errors"]
+            d.write(self.dir / "gaps.json", dict(data, exit=0))
+            jobs["gaps"]["exit"] = 0
+            text = (self.dir / "gaps.log").read_text(encoding="utf8").partition("\n")[2].replace(" FAILED [", " PASSED [")
+            log(self.dir, self.meta, "gaps", text)
+
+        def drop(name, part, *fields):
+            return lambda: rows(name, (part, lambda r: [r.pop(f) for f in fields]))
+
+        def nothing(*fields):
+            return lambda: rows("gaps", ("_g1_", lambda r: r.update({f: [] for f in fields})))
+
+        def codes(name, value, *changes):
+            def change():
+                rows(name, *changes)
+                data = d.read(self.dir / (name + ".json"))
+                d.write(self.dir / (name + ".json"), dict(data, exit=value))
+                jobs[name]["exit"] = value
+            return change
+        own = dict(phase="call", type="AssertionError", own=True, line=642, stop=642, raised="x.py:642", message="x")
+        foreign = ("_b_n01_", lambda r: r.update(identity={**self.meta, "run": "7"}))
+        for change, reason in [
+                (printed_green, "errors of other phases"), (lambda: printed_green(clean=True), "gaps: log ends with 6 failed, 5 passed"),
+                (lambda: rows("gaps", *[(f"_{c}_", turned) for c in RED_PROBES]), "contradicts the assertion"),
+                *[(lambda c=c: rows("gaps", (f"_{c}_", turned)), "contradicts the assertion|missing steps|end of the test") for c in RED_PROBES],
+                (nothing("requests", "effects", "traffic"), "requests before line 43"), (nothing("effects", "traffic"), "nothing sent"),
+                (nothing("traffic"), "traffic differs from the effects"),
+                (lambda: rows("gaps", ("_g1_", lambda r: r["requests"][-1]["response"].update(code="other"))), "bears|known stop"),
+                (lambda: rows("M09", ("_b_n01_", lambda r: r["errors"].append(own))), "errors of other phases|log has|log lists"),
+                (drop("M08", "test_a.py::test_1", "duration"), "duration"), (codes("M09", None, foreign), "stopped without a reason"),
+                (codes("M08", None), "stopped without a reason"), (codes("M09", 0, foreign), "another round"),
+                (lambda: jobs["M09"].update(exit=None), "stopped without a reason")]:
+            for name, text in texts.items():
+                (self.dir / name).write_bytes(text)
+            jobs = copy.deepcopy(d.read(self.dir / "receipt.json")["jobs"])
+            change()
+            seal(self.dir, self.meta, jobs)
+            code, _, err = self.judge()
+            self.assertEqual(code, 2, reason)
+            self.assertRegex(err, reason)
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as shown:
+                self.assertEqual(d.main("record", self.meta["tool"], self.meta["run"], self.meta["attempt"], self.dir), 2)
+            self.assertEqual(shown.getvalue(), "")
+
+    def test_a_receipt_says_what_it_is(self):
+        linux_round(self.dir, self.meta)
+        good = d.read(self.dir / "receipt.json")
+        for change in (dict(source="real"), dict(missing=[]), dict(missing=good["missing"][1:]), dict(acceptance="passed"), dict(source=None),
+                       dict(source="real", missing=[])):
+            d.write(self.dir / "receipt.json", {**good, **change})
+            self.assertIn("receipt claims", self.judge()[2])
+        d.write(self.dir / "receipt.json", {k: v for k, v in good.items() if k != "missing"})
+        self.assertIn("receipt claims", self.judge()[2])
+        d.write(self.dir / "receipt.json", good)
+        self.assertEqual(self.judge()[0], 0)
+
+    def test_a_stopped_group_is_no_group_with_a_file(self):
+        """Without a file nothing ran to its end. Its log says why, and then there is nothing to read."""
+        jobs = linux_round(self.dir, self.meta)
+        texts = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        body = (self.dir / "M09.log").read_text(encoding="utf8").partition("\n")[2]
+        whole = tap(DOM)
+        for name, text, file, trusted in [
+                ("M09", body[:900] + "Command '['python']' timed out after 3300 seconds", False, True), ("M09", "[Errno 2] No such file: 'x'", False, True),
+                ("M09", body[:900], False, False), ("M09", body + "Command '['python']' timed out after 3300 seconds", True, False),
+                ("dom", whole[:2000] + "\nCommand '['node']' timed out after 900 seconds", False, True), ("dom", whole, False, False),
+                ("dom", whole[:2000].replace("ok 3 ", "ok 4 ") + "\nCommand '['node']' timed out after 900 seconds", False, False),
+                ("dom", whole.replace("ok 3 ", "ok 4 ") + "\nCommand '['node']' timed out after 900 seconds", False, False)]:
+            for each, content in texts.items():
+                (self.dir / each).write_bytes(content)
+            jobs = copy.deepcopy(d.read(self.dir / "receipt.json")["jobs"])
+            jobs[name]["exit"] = None
+            log(self.dir, self.meta, name, text)
+            if name == "M09" and not file:
+                (self.dir / "M09.json").unlink()
+            seal(self.dir, self.meta, jobs)
+            code, out, err = self.judge()
+            self.assertEqual(code, 1 if trusted else 2, (name, text[-80:], err))
+            self.assertEqual(f"| {name} | not_run |" in out, trusted)
+
+    def test_phases_errors_and_durations_belong_together(self):
+        good = dict(node="n", phases=GREEN, errors=[], duration=0.1)
+        error = broken(1, "x")["errors"][0]
+        cut = dict(node="n", phases=dict(setup="passed"), errors=[])
+        for row, ended, fine in [
+                (good, True, True), (dict(good, **broken(1, "x")), True, True), ({k: v for k, v in good.items() if k != "duration"}, True, False),
+                (dict(good, duration=None), True, False), (dict(good, duration=-1), True, False), (dict(good, duration=True), True, False),
+                (dict(good, errors=[error]), True, False), (dict(good, phases=RED), True, False),
+                (dict(good, **broken(1, "x"), duration=None), True, False), (dict(good, phases=dict(RED, call="xfailed")), True, False),
+                (dict(good, phases=RED, errors=[error, error]), True, False), (dict(good, phases=RED, errors=[dict(error, phase="setup")]), True, False),
+                (dict(node="n", **broken(1, "x", phase="setup")), True, True), (dict(good, **broken(1, "x", phase="setup")), True, False),
+                (cut, True, False), (cut, False, True), (dict(cut, phases={}), False, True), (dict(cut, phases=dict(call="passed")), False, False),
+                (dict(good, phases=dict(call="passed", setup="passed", teardown="passed")), True, False)]:
+            if fine:
+                self.assertIsNone(d.check_phases(row, ended))
+            else:
+                with self.assertRaises(ValueError, msg=row):
+                    d.check_phases(row, ended)
+
+    def test_the_log_has_to_end_as_its_rows_do(self):
+        rows = gap_rows(self.meta)
+        rows[4].update(broken(None, "no fixture", kind="KeyError", raised="conftest.py:3", phase="setup"))
+        rows[5].update(phases=dict(setup="skipped", teardown="passed"))
+        text = printed(rows)
+        self.assertIsNone(d.check_log("gaps", text, rows, True))
+        end = text.splitlines()[-1]
+        self.assertIn("6 failed, 3 passed, 1 skipped, 1 error", end)
+        for old, new in [(end, ""), (end, end + "\n" + end), ("6 failed", "5 failed"), ("1 skipped, ", ""), ("1 error", "2 errors"), ("=== FAILURES ===", ""),
+                         ("=== ERRORS ===", ""), (f"FAILED {rows[0]['node']} - ", f"FAILED {rows[1]['node']} - "),
+                         (f"FAILED {rows[0]['node']} - AssertionError: (403, '{DENIED}')", f"FAILED {rows[0]['node']} - AssertionError: (200, None)"),
+                         ("=== short test summary info ===", ""), ("test_gaps.py:43: in", "test_gaps.py:44: in"),
+                         (f"{rows[0]['node']} FAILED [", f"{rows[0]['node']} PASSED [")]:
+            self.assertIn(old, text)
+            with self.assertRaises(ValueError, msg=old):
+                d.check_log("gaps", text.replace(old, new), rows, True)
 
     def test_recovery_order_versions_and_replay(self):
         good = next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"])
@@ -900,8 +1349,10 @@ class Integrity(unittest.TestCase):
         d.pytest_exception_interact(SimpleNamespace(nodeid="n", path=__file__), call, SimpleNamespace(when="call"))
         d.pytest_exception_interact(SimpleNamespace(nodeid="other"), call, SimpleNamespace())
         error, = d.samples["n"]["errors"]
-        self.assertEqual((error["phase"], error["type"], error["raised"], error["line"], error["own"]),
-                         ("call", "RuntimeError", "seed.py:9", frames[-2].lineno + 1, False))
+        self.assertEqual((error["phase"], error["type"], error["raised"], error["line"], error["own"], error["stop"]),
+                         ("call", "RuntimeError", "seed.py:9", frames[-2].lineno + 1, False, frames[0].lineno + 1))
+        # The last line of this file is in the helper, the first one in the test.
+        self.assertNotEqual(error["line"], error["stop"])
         # Mock.assert_called_once and pytest.raises stop in their own files for a claim of the test.
         for path, own in [("/usr/lib/python3.12/unittest/mock.py", True), ("/site-packages/_pytest/raises.py", True),
                           (__file__, True), ("/product/qa/mock.py", False)]:
@@ -987,9 +1438,10 @@ class Integrity(unittest.TestCase):
 
         # Every red row is listed, not only the first group that stops.
         rows = d.read(self.dir / "gaps.json")["samples"]
-        for i, name in [(0, "G1"), (9, "G8")]:
-            rows[i].update(broken(*d.PROBES[name][:3]))
-        rows[4].update(broken(97, "boom", kind="KeyError"))
+        for i in (0, 9):
+            rows[i] = gap_rows(self.meta)[i]
+        rows[4].update(broken(97, "boom", kind="KeyError"), lines=rows[4]["lines"][:rows[4]["lines"].index(97) + 1])
+        del rows[4]["locals"]
         save(self.dir, self.meta, jobs, "gaps", rows)
         rows = d.read(self.dir / "restore.json")["samples"]
         rows[1]["effects"].append(dict(rows[1]["effects"][0]))
@@ -1291,7 +1743,7 @@ class Integrity(unittest.TestCase):
             log(self.dir, meta, "browser", body)
             change(data, jobs)
             d.write(self.dir / "browser.json", data)
-            d.write(self.dir / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
+            d.write(self.dir / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=jobs,
                     report=d.windows_report(self.dir, meta, jobs), files=d.inventory(self.dir)))
             return self.judge(["chrome"])
 
@@ -1336,7 +1788,7 @@ def windows_round(directory, meta, record=None):
         if group in jobs:
             log(directory, meta, group, tap(names, dict(zip(names, STOPS[group]))))
     d.write(directory / "preflight.json", meta)
-    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
+    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=jobs,
             report=d.windows_report(directory, meta, jobs), files=d.inventory(directory)))
     return jobs
 
@@ -1380,8 +1832,8 @@ class ReadmeOnly(unittest.TestCase):
                 continue
             jobs = linux_round(directory, meta)
             rows = d.read(directory / "gaps.json")["samples"]
-            for index, name in [(0, "G1"), (9, "G8")]:
-                rows[index].update(broken(*d.PROBES[name][:3]))
+            for index in (0, 9):
+                rows[index] = gap_rows(meta)[index]
             save(directory, meta, jobs, "gaps", rows)
             seal(directory, meta, jobs)
             d.verify(directory, meta)
@@ -1495,7 +1947,11 @@ class ReadmeOnly(unittest.TestCase):
                 ("msedge", [(layout, layout.replace("| 1 |", "| 2 |"))], "layout exit code"),
                 ("msedge", [(layout, layout.replace("| 1 |", "| 0 |"))], "layout exited 0"),
                 *[("msedge", [(sample, sample.replace("| 1122 | 1122 | 0 |", sizes))], borne) for sizes in
-                  ("| 1391 | 1122 | 40 |", "| 1391 | 1122 | 0 |", "| - | 1122 | 0 |")],
+                  ("| 1391 | 1122 | 40 |", "| 1391 | 1122 | 0 |")],
+                # A measurement that stopped leaves everything after it open, and then no cause rests on it.
+                ("msedge", [(sample, "| `short` | 原樣 | - | - | - | - | - |\n")], borne), ("msedge", [(sample, "| `short` | 原樣 | 1122 | 1122 | - | - | - |\n")], borne),
+                *[("msedge", [(sample, f"| `short` | 原樣 | {cells} |\n")], "out of turn") for cells in
+                  ("- | 1122 | 0 | 無 | 無", "1122 | - | - | - | -", "1122 | 1122 | - | 無 | 無", "- | - | - | - | 有", "1122 | 1122 | 0 | - | 無")],
                 *[("msedge", [(sample, sample.replace("| 1122 | 1122 | 0 |", sizes))], "scrolled further") for sizes in
                   ("| 1122 | 1122 | 40 |", "| 1000 | 1122 | 0 |")],
                 ("msedge", [(still, still.replace(d.MISSING, d.PRODUCT))], borne),
@@ -1625,6 +2081,74 @@ class ReadmeOnly(unittest.TestCase):
                 ([group("restore", 0, 0, 0, 1, 0), row("G18", "skipped", stop)], "did not stop at"),
                 ([group("dom", 1, 1, 0, 0, 0), added("dom:x", "failed", stop)], "did not stop at")]:
             decision = self.decide(self.edit("linux", *changes))
+            self.assertEqual(decision["skip"], reason is None, (changes, decision["reason"]))
+            self.assertIn(reason or "", decision["reason"], changes)
+
+    def test_only_rows_and_states_that_a_round_can_have(self):
+        """The fourth review: a row of no test, an error in the call that ran nothing, and a state that a started browser leaves open."""
+        gaps, node = "| `gaps` | 1 | 11 | 11 | 9 | 2 | 0 | 0 | 0 |", "test_a.py::test_x"
+        last, stop, setup = "| `G18` | passed | - | - | - |", "x.py:7 (test line 7, call)", "conftest.py:7 (test line None, setup)"
+        g8 = re.search(r"\| `G8` \|.*", self.blocks["linux"])[0]
+        one = re.search(r"\| `G1` \|.*", self.blocks["linux"])[0]
+        silent = next(n for n, t in d.expected_traffic().items() if n.startswith(d.M08 + "/") and t.pg)
+
+        def error(at):
+            return one, f"| `G1` | error | {at} | {d.UNKNOWN} | - |"
+
+        def counts(ran, *rest):
+            return gaps, "| `gaps` | 1 | 11 | " + " | ".join(map(str, (ran, *rest))) + " |"
+
+        def restore(at, ran, *rest, result="error"):
+            return [(last, f"| `G18` | {result} | {at} | {d.UNKNOWN} | - |"),
+                    ("| `restore` | 0 | 4 | 4 | 4 | 0 | 0 | 0 | 0 |", "| `restore` | 1 | 4 | " + " | ".join(map(str, (ran, *rest))) + " |")]
+        for changes, reason in [
+                *[([(last, f"{last}\n| `{name}` | error | {at} | {d.UNKNOWN} | - |")], "item rows") for name in
+                  ("pg16:postgres", "gaps:x", "gaps:collect", "M08:collect", "M09:collect", "restore:x", "dom:collect", f"M08:{d.M09}/{node}",
+                   f"M08:{node}", f"M09:{d.M09}/{node}x::y", f"M09:pg:{UC[0]}", f"M09:{UC[0]}", f"M08:{silent}", "M08:pg", "M08:", "M09:pg:")
+                  for at in ("postgres:1 (test line None, setup)", stop)],
+                ([(last, f"{last}\n| `M08:{d.M08}/{node}` | passed | - | - | - |")], "item rows"),
+                ([(last, f"{last}\n| `dom:x` | passed | - | - | - |")], "item rows"),
+                # An error in the call or behind it was called, one in the setup was not.
+                ([error("test_gaps.py:43 (test line 43, call)"), counts(11, 9, 1, 1, 0, 0)], None),
+                ([error("test_gaps.py:43 (test line 43, call)"), counts(10, 9, 1, 1, 0, 0)], "gaps ran another number"),
+                ([error("conftest.py:9 (test line None, teardown)"), counts(10, 9, 1, 1, 0, 0)], "gaps ran another number"),
+                ([error("conftest.py:9 (test line None, teardown)"), counts(11, 9, 1, 1, 0, 0)], None),
+                ([error(setup), counts(10, 9, 1, 1, 0, 0)], None), ([error(setup), counts(11, 9, 1, 1, 0, 0)], "gaps ran another number"),
+                ([error("x.py:9 (test line None, call)"), counts(11, 9, 1, 1, 0, 0)], "did not stop at"),
+                ([(one, f"| `G1` | skipped | - | {d.UNKNOWN} | - |"), counts(11, 9, 1, 0, 1, 0)], None),
+                ([(one, f"| `G1` | skipped | - | {d.UNKNOWN} | - |"), counts(10, 9, 1, 0, 1, 0)], None),
+                ([(one, f"| `G1` | skipped | - | {d.UNKNOWN} | - |"), counts(9, 9, 1, 0, 1, 0)], "gaps ran another number"),
+                ([(one, f"| `G1` | not_run | - | {d.UNKNOWN} | - |"), counts(10, 9, 1, 0, 0, 1)], "never came up"),
+                # Of G18 the record shows one run out of four.
+                (restore(setup, 3, 3, 0, 1, 0, 0), None), (restore(setup, 4, 3, 0, 1, 0, 0), "restore ran another number"),
+                (restore(stop, 4, 3, 0, 1, 0, 0), None), (restore(stop, 3, 3, 0, 1, 0, 0), "restore ran another number"),
+                (restore(stop, 3, 2, 0, 2, 0, 0), None), (restore(stop, 1, 2, 0, 2, 0, 0), "restore ran another number"),
+                (restore(stop, 3, 3, 1, 0, 0, 0, result="failed"), "restore ran another number"),
+                ([(g8, g8.replace("test_gaps.py:202 (test line 202, call)", "test_gaps.py:202 (test line None, call)"))], "did not stop at")]:
+            decision = self.decide(self.edit("linux", *changes))
+            self.assertEqual(decision["skip"], reason is None, (changes, decision["reason"]))
+            self.assertIn(reason or "", decision["reason"], changes)
+        # delivery.mjs either takes every state to its end or ends with 2. It leaves open only the three without an entry.
+        entry = {name: re.search(rf"\| `browser:{name}` \|.*", self.blocks["chrome"])[0] for name in d.BROWSER}
+
+        def browser(waiting, red=0):
+            done = 12 - waiting
+            return "| `browser` | 1 | 12 | 9 | 9 | 0 | 0 | 0 | 3 |", f"| `browser` | 1 | 12 | {done} | {done - red} | 0 | {red} | 0 | {waiting} |"
+
+        def state(name, text):
+            return entry[name], f"| `browser:{name}` | {text} |"
+        normal = [name for name in d.BROWSER if name not in d.NO_ENTRY]
+        open_ = f"not_run | - | {d.UNKNOWN} | -"
+        for changes, reason in [
+                *[([state(name, open_), browser(4)], "did not run") for name in normal],
+                *[([state(name, f"not_run | - | {d.MISSING} | UX5-DELIVERY"), browser(4)], "did not run") for name in normal[:2]],
+                ([*[state(name, open_) for name in normal], browser(12)], "did not run"),
+                ([*[state(name, open_) for name in d.BROWSER], browser(12)], "did not run"),
+                ([state(normal[0], f"skipped | - | {d.UNKNOWN} | -"), ("| `browser` | 1 | 12 | 9 | 9 | 0 | 0 | 0 | 3 |", "| `browser` | 1 | 12 | 8 | 8 | 0 | 0 | 1 | 3 |")],
+                 "did not run"),
+                *[([state(name, open_)], "is not borne by its facts") for name in d.NO_ENTRY],
+                *[([state(name, f"error | - | {d.UNKNOWN} | -"), browser(waiting, 1)], None) for name, waiting in ((normal[0], 3), ("S08.2-修訂待簽", 2))]]:
+            decision = self.decide(self.edit("chrome", *changes))
             self.assertEqual(decision["skip"], reason is None, (changes, decision["reason"]))
             self.assertIn(reason or "", decision["reason"], changes)
 
