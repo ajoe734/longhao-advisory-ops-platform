@@ -919,7 +919,15 @@ class ServiceReferralService:
         self._require_referral_command_access(command, principal)
         _require_expected_version(command.expected_version)
         _require_idempotency_key(command.idempotency_key)
-        result = self._raw_bus_execute(command, principal)
+        try:
+            result = self._raw_bus_execute(command, principal)
+        except PlatformError as error:
+            # The bus compares versions before calling the handler, treating absence as v0.
+            if error.status == 412 and error.code == "STALE_AGGREGATE_VERSION":
+                agg = self.store.aggregate(principal.tenant_id, REFERRAL, command.aggregate_id)
+                if agg is None or agg.state.get("tenant_id") != str(principal.tenant_id):
+                    raise PlatformError(404, "AUDIT_SERVICE_REFERRAL_NOT_FOUND") from error
+            raise
         if result.replayed:
             # Never return cached finding_status or unredacted snapshots on replay;
             # always re-read live UC-20-C state through _view.

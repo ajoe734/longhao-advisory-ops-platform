@@ -162,7 +162,11 @@ def mounted_routes(case, schemas):
     assert get(client, REF, "outside-tenant").json()["items"] == []
     assert get(client, inspect_path(payload), "outside-tenant").status_code == 404
     assert post(client, REF, payload, "outside-tenant").status_code == 404
-    assert post(client, path + "/accept", command, "outside-tenant", version=1).status_code in (404, 412)
+    for target, actor in ((path, "outside-tenant"), (f"{REF}/{uuid4()}", LEAD)):
+        for action, body in (("accept", command), ("reject", {"rejection_reason": "測試"})):
+            missing = post(client, f"{target}/{action}", body, actor, version=1)
+            assert missing.status_code == 404, missing.text
+            assert missing.json()["code"] == "AUDIT_SERVICE_REFERRAL_NOT_FOUND"
 
 
 def failures_and_recovery(platform, monkeypatch):

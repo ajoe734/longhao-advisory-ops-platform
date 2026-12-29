@@ -1702,7 +1702,7 @@ def test_cross_tenant_auditor_isolated_with_zero_mutation():
             expected_version=1,
             idempotency_key="xtenant-acc-0001",
         )
-    assert (acc_err.value.status, acc_err.value.code) == (412, "STALE_AGGREGATE_VERSION")
+    assert (acc_err.value.status, acc_err.value.code) == (404, "AUDIT_SERVICE_REFERRAL_NOT_FOUND")
 
     with pytest.raises(PlatformError) as rej_err:
         plan.referrals.reject_referral(
@@ -1712,7 +1712,7 @@ def test_cross_tenant_auditor_isolated_with_zero_mutation():
             expected_version=1,
             idempotency_key="xtenant-rej-0001",
         )
-    assert (rej_err.value.status, rej_err.value.code) == (412, "STALE_AGGREGATE_VERSION")
+    assert (rej_err.value.status, rej_err.value.code) == (404, "AUDIT_SERVICE_REFERRAL_NOT_FOUND")
 
     # Tenant-mismatch guard inside M13ServiceCaseQueryAdapter if upstream returns another tenant's row.
     class _WrongTenantStub:
