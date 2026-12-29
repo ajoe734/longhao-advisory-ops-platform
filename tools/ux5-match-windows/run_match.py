@@ -176,6 +176,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
             "已核對原命令收據（確認無可提供方案），未再次執行。",
             "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。",
             "無權限或找不到評估",
+            "參考代碼：",
             "已保存：確認無可提供方案。規則結果與契約不變。",
         ),
         "drawer_assertions": frozenset(),
@@ -1757,8 +1758,18 @@ def verify_recovery(phase, world, latest, staff, posts):
     current, prior = (staff, 200), (history, 200)
     reads(a+1, entries[1]["list"], [current])
     reads(b+1, replay_b, [current, (staff, 403), current, current])
-    require(all(r["method"] == "GET" and (r.get("status") == 200 or r["url"] == staff and r.get("status") == 403)
-                and not r.get("failure") for r in reqs[b+1:replay_b]), "failed recovery lookup")
+    for r in reqs[b+1:replay_b]:
+        require(r["method"] == "GET", "write during recovery lookup")
+        if r["url"] == staff and r.get("status") == 403:
+            # Chromium can cancel the unread body after the UI has rendered the 403 headers.
+            reference = r.get("correlation_id")
+            labels = [s["actual"] for s in phase["shots"]
+                      if s["row_id"] == "RECOVERY-UNKNOWN" and s["expected"] == "參考代碼："]
+            require(r.get("failure") in (None, "net::ERR_ABORTED") and isinstance(reference, str)
+                    and reference.strip() and labels == [f"請洽授權人員接手。參考代碼：{reference}"],
+                    "unconfirmed recovery denial")
+        else:
+            require(r.get("status") == 200 and not r.get("failure"), "failed recovery lookup")
     reads(replay_b+1, entries[3]["list"], [current])
     reads(entries[3]["staff"], entries[4]["detail"], [current, prior])
     reads(entries[4]["staff"], replay_a, [current, prior, current, prior])

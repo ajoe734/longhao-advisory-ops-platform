@@ -259,7 +259,9 @@ class ReceiptVerificationTests(unittest.TestCase):
                 requests.append(dict(writes[1]))
                 latest = view("a2", 8, 5)
                 get(base_url, **latest)
-                get(base_url, 403)
+                get(base_url, 403, correlation_id="synthetic-denial")
+                refusal = next(s for s in shots if s["expected"] == "參考代碼：")
+                refusal["actual"] = "請洽授權人員接手。參考代碼：synthetic-denial"
                 enter("reload", newer, latest)
                 get(base_url, **latest)
                 requests.append(dict(writes[2]))
@@ -474,6 +476,24 @@ class ReceiptVerificationTests(unittest.TestCase):
             staff = next(r for r in first["requests"] if r["url"].endswith("/portfolio-matching"))
             staff["assessment_ref"] = "other-assessment"
             self._write_and_verify()
+
+    def test_revoked_abort_requires_http_denial_and_matching_reference(self):
+        phase = self.phases[-1]
+        denied = next(r for r in phase["requests"] if r.get("status") == 403)
+        denied["failure"] = "net::ERR_ABORTED"
+        self._write_and_verify()
+        lookup = phase["requests"][phase["requests"].index(denied) - 1]
+        for obj, key, value in (
+            (denied, "failure", "net::ERR_FAILED"), (denied, "status", None), (denied, "status", 200),
+            (denied, "correlation_id", None), (denied, "correlation_id", "wrong-reference"),
+            (lookup, "failure", "net::ERR_ABORTED"),
+        ):
+            original = dict(obj)
+            obj[key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self._write_and_verify()
+            obj.clear()
+            obj.update(original)
 
     def test_rejects_wrong_source_switch_replacement_and_recovery(self):
         first, missing, corrected, *_, overdue, recovery = self.phases
