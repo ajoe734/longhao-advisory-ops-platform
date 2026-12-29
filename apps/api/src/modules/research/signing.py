@@ -207,9 +207,10 @@ class SigningView:
         readable, linked = False, False
         if signature["state"] == "verified" and published:
             try:
-                linked = self.world.service("M08", "service").readable_publication(version, kind, ref, now) is not None
+                linked = (not decision_stop(self.world, version)
+                          and self.world.service("M08", "service").readable_publication(version, kind, ref, now) is not None)
                 stored = self.world.service("M09", "report_access").content_sha256(tenant, version.id)
-            except (LookupError, AttributeError, TimeoutError, DeliveryUnavailable, PublicationUnavailable):
+            except (LookupError, AttributeError, OSError, DeliveryUnavailable, PublicationUnavailable):
                 stored = None
             readable = linked and stored == version.report_content_sha256
         text = self._text(version) is not None
@@ -248,18 +249,21 @@ class SigningView:
             count = {name: sum(status in group for status in states) for name, group in (
                 ("delivered", {"delivered"}), ("unknown", {"unknown"}), ("failed", {"failed"}),
                 ("stopped", {"suppressed", "expired"}), ("waiting", {"queued", "accepted", "sent"}))}
-            if reading["state"] in {"withdrawn", "corrected"}:
+            # An outage can pause a queued send, but cannot undo a provider receipt.
+            if count["unknown"] or count["failed"]:
+                state = "exception"
+            elif any(status in {"accepted", "sent"} for status in states):
+                state = "in_progress"
+            elif count["delivered"] and "queued" not in states:
+                state = "delivered"
+            elif reading["state"] in {"withdrawn", "corrected"} or (states and count["stopped"] == len(states)):
                 state = "stopped"
             elif reading["state"] != "readable":
                 state = "waiting_basis"
             elif not states:
                 state = "no_recipient" if not reading["recipient_count"] else "in_progress"
-            elif count["unknown"] or count["failed"]:
-                state = "exception"
-            elif count["waiting"]:
-                state = "in_progress"
             else:
-                state = "delivered" if count["delivered"] else "stopped"
+                state = "in_progress"
             items.append({"recommendation_version_id": key, "publication_id": publication, "state": state, **count})
         return {"waiting_count": sum(row["state"] == "waiting_basis" for row in items), "items": items}
 
@@ -278,7 +282,8 @@ class SigningView:
             return None
         stop = decision_stop(self.world, version)
         if stop:
-            return {"code": stop[0], "detail": f"已簽署但未發布。{stop[1]}", "owner_role": stop[2],
+            stage = "已發布，目前不可讀。" if reading["published"] else "已簽署但未發布。"
+            return {"code": stop[0], "detail": f"{stage}{stop[1]}", "owner_role": stop[2],
                     "open": "decision", "target_id": version.decision_scope["decision_case_id"]}
         if replaced_package(self.world, version):
             return {"code": "package_replaced", "detail": "已有內容不同的新版本，本版保留紀錄，不再發布。", "owner_role": "analyst",

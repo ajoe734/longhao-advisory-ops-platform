@@ -103,7 +103,8 @@ export function SigningOutcome({ api, reportVersionId, revision, onState, onRetr
           <li>受眾授權：{reading.published ? `${reading.recipient_count} 位可收，${reading.stopped_count} 位停止` : "待發布後核對"}</li></ul>
       </section>
       <section data-fact="delivery"><h2>建議交付</h2>
-        <p><strong>{delivery.waiting_count ? `${delivery.waiting_count} 件待依據` : `${delivery.items.length} 件已解除依據限制`}</strong></p>
+        <p><strong>{delivery.waiting_count ? `${delivery.waiting_count} 件待依據`
+          : reading.readable ? `${delivery.items.length} 件已解除依據限制` : "目前不可讀，以下保留交付紀錄"}</strong></p>
         <ul>{delivery.items.map((row, index) => <li key={row.recommendation_version_id}>建議 {index + 1}：{deliveryStates[row.state]}
           {row.publication_id && ["in_progress", "delivered", "exception"].includes(row.state) &&
             `（送達 ${row.delivered}，未知 ${row.unknown}，失敗 ${row.failed}，停止 ${row.stopped}）`}</li>)}</ul>

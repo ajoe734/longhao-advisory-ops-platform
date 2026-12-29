@@ -927,3 +927,17 @@ for (const [state, delivered, label] of [["in_progress", 0, "交付中"], ["deli
     assert.equal(server.posts.length, 0);
   });
 }
+
+for (const [state, label] of [["delivered", "已交付"], ["in_progress", "交付中"], ["exception", "有未知或失敗"]]) {
+  test(`S07.2 keeps ${state} visible while reading is blocked`, async t => {
+    const signed = { ...main, version: 6, state: "signed", signature_id: id(31), allowed_actions: [] };
+    const server = await mount(t, { row: signed, outcome: () => outcome(signed, { state: "verified", can_query: false, evidence },
+      { state: "blocked", published: true, readable: false, publication_ids: [id(80)] }, {
+        delivery: { waiting_count: 0, items: [{ recommendation_version_id: id(2010), publication_id: id(80), state,
+          delivered: Number(state === "delivered"), unknown: 0, failed: Number(state === "exception"),
+          stopped: 0, waiting: Number(state === "in_progress") }] } }) });
+    assert.match(fact("delivery"), new RegExp(label));
+    assert.doesNotMatch(fact("delivery"), /未傳送|已解除依據限制/);
+    assert.equal(server.posts.length, 0);
+  });
+}
