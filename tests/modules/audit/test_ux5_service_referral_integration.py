@@ -17,6 +17,7 @@ from modules.audit.service_referral import M13ServiceCaseQueryAdapter, _normaliz
 from modules.service_cases.service import ServiceCaseService
 from qa.test_ux_v4_audit import PREFIX, auth, checked, get, platform, post, schemas  # noqa: F401
 from tests.modules.audit import test_ux5_persistence_recovery as recovery
+from tests.modules.audit.test_ux5_audit_migration import offline  # noqa: F401
 from tests.modules.audit.test_ux5_finding_extension_http import case  # noqa: F401
 
 PATCH = ROOT / "project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch"
@@ -179,6 +180,51 @@ def failures_and_recovery(platform, monkeypatch):
 if PATCHED:
     test_mounted_routes = mounted_routes
     test_failures_and_recovery = failures_and_recovery
+
+    def test_notice_consumers():
+        from modules.finance_control.domain import ValidationError as FinanceError
+        from modules.service_cases.domain import ValidationError as ServiceError, canonical_hash
+        from workers.tasks.finance_control.consumer import M14EventConsumer
+        from workers.tasks.service_cases.consumer import M13EventConsumer
+
+        for action in ("escalated", "reopened"):
+            event = json.loads((ROOT / f"events/examples/support.case_{action}.v1.json").read_text())
+            consumers = [(M14EventConsumer, FinanceError)]
+            if action == "escalated":
+                consumers.append((M13EventConsumer, ServiceError))
+            for consumer, error in consumers:
+                consumer._validate_envelope(event)
+                incomplete = dict(event["payload"])
+                del incomplete["restricted"]
+                with pytest.raises(error):
+                    consumer._validate_envelope(dict(event, payload=incomplete, payload_sha256=canonical_hash(incomplete)))
+                if action == "escalated":
+                    original = {key: incomplete[key] for key in ("case_id", "target_queue", "due_at")}
+                    consumer._validate_envelope(dict(event, payload=original, payload_sha256=canonical_hash(original)))
+
+    def test_referral_migration(offline):
+        from tests.modules.audit.test_ux5_population_schema import ASSERTIONS, reject, verify
+
+        checks = [ASSERTIONS, "SET ROLE longhao_m14;"]
+        for name in ("service_referral", "service_referral_history", "service_referral_event_alias"):
+            table = "internal_audit." + name
+            checks += [
+                f"SELECT * FROM {table};",
+                verify(name, f"SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='{table}'::regclass"),
+                reject("delete " + name, f"DELETE FROM {table}", "42501"),
+                reject("rewrite " + name, f"UPDATE {table} SET tenant_id=tenant_id", "42501"),
+                reject("truncate " + name, f"TRUNCATE {table} CASCADE", "42501"),
+            ]
+        checks += [
+            reject("runtime alias", "INSERT INTO internal_audit.service_referral_event_alias DEFAULT VALUES", "42501"),
+            reject("rewrite original", "UPDATE internal_audit.service_referral SET initial_snapshot_json='{}'", "42501"),
+            "RESET ROLE; SET ROLE longhao_m13;",
+            "SELECT case_version FROM support.sla_event;",
+            reject("service investigation", "SELECT decision_json FROM internal_audit.service_referral", "42501"),
+        ]
+        log = offline(*(path.read_text() for path in recovery.numbered_migrations()),
+                      (ROOT / "database/proposals/ux-v5/service/persistence.sql").read_text(), *checks)
+        assert log.count("rejected (42501)") == 12
 
 
 def pg_host(root):

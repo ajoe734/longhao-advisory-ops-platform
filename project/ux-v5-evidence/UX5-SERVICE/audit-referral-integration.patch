@@ -1513,6 +1513,19 @@ index bd2a1fe57ed54fb37b468d6353cff2b36f9412ca..64137885f8a59332a9d3dbb90265c308
          world.add_worker("M13.suppression_jobs", lambda: suppression_jobs.run_once("dev-world", tenant_id=world.tenant_id))
      runtime.include_router(router)
 +    runtime.service_case_service = service
+diff --git a/apps/api/src/modules/service_cases/postgres_repository.py b/apps/api/src/modules/service_cases/postgres_repository.py
+index 14ca906162968c9ecdd35bf977729be9e39804ac..16fa75b6cbf43add236e70a531e8f43892998487 100644
+--- a/apps/api/src/modules/service_cases/postgres_repository.py
++++ b/apps/api/src/modules/service_cases/postgres_repository.py
+@@ -161,7 +161,7 @@ class PostgresRepository:
+         db.execute("SELECT kind, source, digest FROM support.cost_source_head LIMIT 0")
+         db.execute("SELECT kind, payload FROM support.job LIMIT 0")
+         db.execute("SELECT delivery_id, joined_to_case_id, activity_id, research_request FROM support.case_file LIMIT 0")
+-        db.execute("SELECT next_step, restricted FROM support.sla_event LIMIT 0")
++        db.execute("SELECT next_step, restricted, case_version FROM support.sla_event LIMIT 0")
+         db.execute("SELECT work_source_id, corrects_id FROM support.fulfillment LIMIT 0")
+         db.execute("SELECT publication_id FROM support.response_draft LIMIT 0")
+         db.execute("SELECT participants FROM support.service_activity LIMIT 0")
 diff --git a/apps/api/src/modules/service_cases/service.py b/apps/api/src/modules/service_cases/service.py
 index 4a31bcbc0f38ae34653dbd1149237b00f626c281..9b4278444a308a3197da29d7d7cd02486e5dc34d 100644
 --- a/apps/api/src/modules/service_cases/service.py
@@ -2477,3 +2490,179 @@ index c8c8524897d0f0e206638227794e7280b1e9adbc..3997b8498e11d414a98c45047114b15f
 +    }
    }
  }
+diff --git a/qa/test-catalog.json b/qa/test-catalog.json
+index 5cd18989b404d66120c39cc0c53143602180e48b..18c3c989bcab3e9f8be6459cdb43526d69ebd8d6 100644
+--- a/qa/test-catalog.json
++++ b/qa/test-catalog.json
+@@ -2,9 +2,39 @@
+   "schema_version": "1.0.0",
+   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
+   "scope": "all_fourteen_modules",
+-  "module_case_count": 245,
++  "module_case_count": 246,
+   "end_to_end_case_count": 14,
+   "tests": [
++    {
++      "id": "UAT-UX5-SERVICE-REFERRAL",
++      "requirement_id": "UC-20-C",
++      "task_id": "UX5-SERVICE",
++      "module": "M14",
++      "title": "服務案件轉介至既有稽核缺失與案件端中性回讀",
++      "given": "兩租戶合成身分、服務事件、已發布計畫與缺失",
++      "when": "內稽檢視事件、接收、重送、連結或不接受，服務人員依案件權限回讀",
++      "expected": "同一事件只有一筆轉介，重啟後保留原始歷程與既有缺失進度，案件端只取得中性摘要，拒絕跨租戶、停用與過期版本",
++      "operation_ids": [
++        "inspect_audit_service_case_referrals",
++        "receive_audit_service_referral",
++        "list_audit_service_referrals",
++        "get_audit_service_referral",
++        "accept_audit_service_referral",
++        "reject_audit_service_referral",
++        "list_audit_finding_service_referrals",
++        "get_audit_referral_status"
++      ],
++      "tables": [],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "正式宿主 HTTP、畫面、來源切換、遮罩與權限隔離",
++        "PostgreSQL 雙連線及重啟後的歷程、稽核與回執"
++      ]
++    },
+     {
+       "id": "UAT-UX4-KPI-012",
+       "requirement_id": "UC-12",
+diff --git a/tests/modules/audit/test_ux5_population_schema.py b/tests/modules/audit/test_ux5_population_schema.py
+index 027872a04896f2252974725df9e0a2d87692aade..586c9e8bce5b456f2118f1a839a96c4bb7cbc87c 100644
+--- a/tests/modules/audit/test_ux5_population_schema.py
++++ b/tests/modules/audit/test_ux5_population_schema.py
+@@ -24,7 +24,8 @@ def test_numbered_audit_tables_and_tenant_keys():
+             if isinstance(stmt, ast.CreateStmt) and stmt.relation.schemaname == "internal_audit":
+                 assert stmt.relation.relname not in tables
+                 tables[stmt.relation.relname] = stmt
+-    assert set(tables) == {"plan", *HISTORY}
++    assert set(tables) == {"plan", *HISTORY, "service_referral", "service_referral_history",
++                           "service_referral_event_alias"}
+     targets = set()
+     for name, table in tables.items():
+         for fk in table.tableElts:
+@@ -32,6 +33,14 @@ def test_numbered_audit_tables_and_tenant_keys():
+                 assert fk.fk_attrs[0].sval == fk.pk_attrs[0].sval == "tenant_id"
+                 if fk.pktable.schemaname == "internal_audit":
+                     assert fk.pktable.relname in tables
++                    if fk.pktable.relname == "service_referral":
++                        assert name in {"service_referral_history", "service_referral_event_alias"}
++                        assert (fk.fk_attrs[1].sval, fk.pk_attrs[1].sval) == ("referral_id", "id")
++                        continue
++                    if name == "service_referral":
++                        assert fk.fk_attrs[1].sval == "linked_plan_id"
++                        assert fk.pk_attrs[1].sval == ("id" if fk.pktable.relname == "plan" else "plan_id")
++                        continue
+                     if name in TABLES:
+                         targets.add(fk.pktable.relname)
+                     assert fk.fk_attrs[1].sval == "plan_id"
+diff --git a/workers/tasks/finance_control/consumer.py b/workers/tasks/finance_control/consumer.py
+index 6cd2666f253c9539b8b07103fb485a9d51d0b78b..f1fd551d503f1d8fce7013b0aec01e335a9b2fb4 100644
+--- a/workers/tasks/finance_control/consumer.py
++++ b/workers/tasks/finance_control/consumer.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+
++from workers.tasks.service_referral_events import validate_notice
++
+ from dataclasses import dataclass
+ from typing import Any, Callable
+
+@@ -15,6 +17,8 @@ _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
+     "commission.run_approved": ("M12", "commission_run", {"run_id", "policy_id", "approval_id", "ledger_manifest_sha256"}),
+     "commission.adjustment_recorded": ("M12", "commission_adjustment", {"adjustment_id", "original_entry_id", "refund_id", "original_recipient_id"}),
+     "finance.accounting_export_acknowledged": ("M14", "accounting_export", {"export_id", "status", "acknowledgement_id", "export_sha256"}),
++    "support.case_escalated": ("M13", "service_case", {"case_id", "target_queue", "due_at"}),
++    "support.case_reopened": ("M13", "service_case", {"case_id", "sla_event_id", "case_version", "restricted", "occurred_at"}),
+     "audit.legal_hold_changed": ("M14", "legal_hold", {"legal_hold_id", "state", "scope"}),
+ }
+
+@@ -53,8 +57,12 @@ class M14EventConsumer:
+
+     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
+         self._validate_envelope(envelope)
+-        handler = self._dispatch[envelope["event_type"]]
+-        result = handler(envelope)
++        if envelope["event_type"] in {"support.case_escalated", "support.case_reopened"}:
++            # A read-through signal for audit, never a finance projection.
++            # Repeated delivery is harmless. Only the authenticated audit
++            # command may create an intake receipt after re-reading M13.
++            return ConsumeResult("observed", "manual_triage_required")
++        result = self._dispatch[envelope["event_type"]](envelope)
+         return ConsumeResult(result["status"], result.get("result_code"))
+
+     @staticmethod
+@@ -67,7 +75,9 @@ class M14EventConsumer:
+         producer, aggregate_type, payload_fields = contract
+         if envelope["schema_version"] != "1.0.0" or envelope["producer"] != producer or envelope["aggregate_type"] != aggregate_type:
+             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
+-        if set(envelope["payload"]) != payload_fields:
++        if envelope["event_type"] in {"support.case_escalated", "support.case_reopened"}:
++            validate_notice(envelope, ValidationError)
++        elif set(envelope["payload"]) != payload_fields:
+             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
+             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
+diff --git a/workers/tasks/service_cases/consumer.py b/workers/tasks/service_cases/consumer.py
+index 06ef2263287d44f4f1cfc2bfc864cbcdc13f9b1c..29d7dd1aba798e82f9dad9996f7587fbe6c39d85 100644
+--- a/workers/tasks/service_cases/consumer.py
++++ b/workers/tasks/service_cases/consumer.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+
++from workers.tasks.service_referral_events import validate_notice
++
+ from longhao_platform.event_ordering import is_sequence_gap
+
+ from dataclasses import dataclass
+@@ -213,7 +215,9 @@ class M13EventConsumer:
+         producer, aggregate_type, payload_fields = contract
+         if envelope["schema_version"] != "1.0.0" or envelope["producer"] != producer or envelope["aggregate_type"] != aggregate_type:
+             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
+-        if set(envelope["payload"]) != payload_fields:
++        if envelope["event_type"] == "support.case_escalated":
++            validate_notice(envelope, ValidationError)
++        elif set(envelope["payload"]) != payload_fields:
+             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
+             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
+diff --git a/workers/tasks/service_referral_events.py b/workers/tasks/service_referral_events.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2026cc0a3d8ff8e05278da9982ef30e1262ce2d
+--- /dev/null
++++ b/workers/tasks/service_referral_events.py
+@@ -0,0 +1,26 @@
++"""Validate the two support notices at both subscribed inboxes."""
++from functools import lru_cache
++
++from longhao_platform.contracts import EventCatalog, ROOT
++from longhao_platform.types import PlatformError
++
++
++@lru_cache(maxsize=1)
++def _catalog():
++    return EventCatalog.load(ROOT / "events/registry.json")
++
++
++def validate_notice(envelope, error):
++    try:
++        _catalog().validate(envelope)
++    except PlatformError as exc:
++        raise error("invalid support notice", code="event_schema_invalid") from exc
++    payload = envelope["payload"]
++    identity = {"sla_event_id", "case_version", "restricted"}
++    # Legacy escalation notices have none of the three fields. Partial upgrades
++    # cannot identify an authoritative event and must not be consumed.
++    if identity.intersection(payload) and (
++        not identity.issubset(payload) or payload["case_version"] != envelope["aggregate_version"]
++        or payload["case_id"] != envelope["aggregate_id"]
++    ):
++        raise error("support notice identity mismatch", code="event_schema_invalid")
