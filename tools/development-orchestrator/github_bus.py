@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ from common import (
 from github_command_parser import GitHubCommand, parse_command
 from control_plane.domain.handoff_context import MAX_NEXT_CHARACTERS, validate_next_text
 from control_plane.infra.queue_repo import enqueue_event
+from control_plane.infra.task_board_repo import task_board_transaction
 from control_plane.usecases.task_board_commands import (
     TASK_BOARD_SCRIPT,
     _load_task_board_module,
@@ -2135,6 +2137,16 @@ def candidate_pr_for_task(
     return number
 
 
+def load_committed_status(config: dict[str, Any]) -> dict[str, Any]:
+    """The board without a write that may still be taken back.
+
+    A board transaction saves the board before its last steps, and restores it when one of them fails. So this waits
+    for the transaction in progress; it must not be called within one, nor may anything else happen under the lock.
+    """
+    with task_board_transaction(config_path(config, "status_file")):
+        return load_status(config)
+
+
 def approved_candidate_still_current(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2160,7 +2172,7 @@ def approved_candidate_still_current(
     if not candidate_sha:
         return False, "Candidate SHA is missing; stopping."
     try:
-        fresh_status = load_status(config)
+        fresh_status = load_committed_status(config)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return False, f"Cannot re-read task board for candidate {candidate_sha[:12]}: {exc}"
     if not isinstance(fresh_status, dict):
@@ -3057,11 +3069,15 @@ def command_basis(bus_state: dict[str, Any], repo: str, task: dict[str, Any]) ->
     return {**basis, "pr": pr_identity(repo, number) if number else card_value(task, "pr")}
 
 
+NO_HISTORY: dict[str, Any] = {"handoffs": [], "reconciled": None, "approved": None}
+
+
 def logged_history(config: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], datetime | None]:
-    """For every card in the activity log: its handoffs, and when the board last reconciled it since.
+    """For every card in the activity log: its handoffs, its last approval, and when the board last reconciled it since.
 
     A handoff is its time, SHA and sender. The board's own list has no SHA, and names reassignments too. Only a
     reconcile can name another PR without a new handoff, and on a blocked card this log alone has its time.
+    `approved` is the last approval: that of the card, if it is approved, unless its line is missing.
     Also since when the log has them all: None is from the start, but its beginning may have moved to an archive.
     """
     found: dict[str, dict[str, Any]] = {}
@@ -3085,9 +3101,11 @@ def logged_history(config: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], d
                 if kind == "candidate_handoff":
                     at = _parse_iso(row.get("ts"))
                     readable = readable and at is not None
-                    history = found.setdefault(card, {"handoffs": []})
+                    history = found.setdefault(card, dict(NO_HISTORY, handoffs=[]))
                     history["handoffs"].append((at, str(row.get("candidate_sha") or ""), row.get("agent")))
                     history["reconciled"] = None
+                elif kind == "candidate_approved":
+                    found.setdefault(card, dict(NO_HISTORY, handoffs=[]))["approved"] = row.get("ts")
                 elif kind in {"candidate_reconciled", "candidate_review_required"} and card in found:
                     found[card]["reconciled"] = row.get("ts")
         if not readable:
@@ -3113,10 +3131,14 @@ def note_handoff(
     handoffs that may have been there while neither the log nor the board tells.
     """
     kept = entry.setdefault("handoffs", [])
-    if any(is_same_candidate(row, task) for row in kept):
-        if looked_at and is_same_candidate(kept[-1], task):
+    shown = next((index for index, row in enumerate(kept) if is_same_candidate(row, task)), None)
+    if shown is not None:
+        # Each handoff has a new generation, so the board shows an earlier one only when what came after was taken back.
+        taken_back = kept[shown + 1:]
+        del kept[shown + 1:]
+        if looked_at:
             kept[-1]["seen_at"] = max(looked_at, _parse_iso(kept[-1]["seen_at"])).isoformat()
-        return False
+        return bool(taken_back)
     identity = candidate_identity(task)
     sha = identity["candidate_sha"]
     seen_at = _parse_iso(task.get("last_update")) or _iso_now_dt()
@@ -3129,7 +3151,7 @@ def note_handoff(
     keep = int((config.get("supervisor") or {}).get("handoff_keep_count", 200))
     dropped = sum(row.get("status") == "done" for row in status.get("handoffs", [])) >= keep
     new: list[dict[str, Any]] = []
-    known = [(row["from"], row["candidate_sha"]) for row in kept]
+    known = [(at, row["candidate_sha"]) for row in kept for at in {row["from"], row["to"]}]
     senders = [(at, sender) for at, _, sender in logged["handoffs"]]
     for at, commit, sender in logged["handoffs"]:
         # What the log has after this look is not on the card yet, or never will be.
@@ -3149,11 +3171,13 @@ def note_handoff(
         at for at, sender in listed
         if at and at <= seen_at and not (earlier and at < earlier) and at != last_known and (at, sender) not in senders]
     if new and new[-1]["candidate_sha"] == sha:
-        current = new.pop()
-        if not current["saved"]:
-            # Then one of the others may be the handoff the card shows.
-            for row in new:
-                row["saved"] = None if row["candidate_sha"] == sha else row["saved"]
+        # The card shows the last handoff that was saved. That is the last one sure to be saved, or any one of this
+        # SHA after it: also the last of them may have failed.
+        sure = max((index for index, row in enumerate(new) if row["saved"]), default=0)
+        maybe = [row for row in new[sure:] if row["candidate_sha"] == sha]
+        current = {"from": maybe[0]["from"], "to": new.pop()["to"]}
+        for row in maybe[:-1]:
+            row["saved"] = None
         # A log that was not rotated has every handoff; what else the board lists are reassignments and reopens.
         first = _parse_iso((new or [current])[0]["from"])
         names = {sender for _, sender in senders}
@@ -3169,6 +3193,20 @@ def note_handoff(
     if not whole:
         new.insert(0, {"candidate_sha": "", "from": earlier and earlier.isoformat(), "to": (new or [current])[0]["to"], "saved": None})
     kept.extend([*new, {**current, **identity, "saved": True, "seen_at": seen_at.isoformat()}])
+    return True
+
+
+def note_approval(entry: dict[str, Any], task: dict[str, Any], history: Callable[[], tuple[dict[str, Any], datetime | None]]) -> bool:
+    """Keep the time by which this candidate was approved: the board soon drops the handoff that its approval resolved.
+
+    The activity log has that time. Without it the approval is no later than the last update of the card.
+    """
+    if task.get("reviewed_sha") != task["candidate_sha"] or is_same_candidate(entry.get("candidate_approval"), task):
+        return False
+    updated = _parse_iso(task.get("last_update")) or _iso_now_dt()
+    logged, handed_off = _parse_iso(history()[0]["approved"]), _parse_iso(entry["handoffs"][-1]["to"])
+    exact = logged and handed_off and handed_off <= logged <= updated
+    entry["candidate_approval"] = {**candidate_identity(task), "by": (logged if exact else updated).isoformat()}
     return True
 
 
@@ -3188,8 +3226,9 @@ def remember_candidate_prs(
     only the time the bus sees the change is known. A candidate seen for the first time may have been on another
     PR before, unless its card was not updated, or not reconciled, since the handoff. A link that names no PR here
     is kept as it is: the card left its PR for it, and later leaves it for a PR.
-    The handoffs of the card are kept here too: they tell for which one a review was submitted. `looked_at` is
-    when `status` was about to be read, in the whole seconds the board uses.
+    The handoffs of the card are kept here too: they tell for which one a review was submitted. So is the time of
+    the approval, for the commands written before it. `looked_at` is when `status` was about to be read, in the
+    whole seconds the board uses.
     """
     logged: tuple[dict[str, dict[str, Any]], datetime | None] | None = None
     noted = False
@@ -3198,7 +3237,7 @@ def remember_candidate_prs(
         nonlocal logged
         if logged is None:
             logged = logged_history(config or {})
-        return logged[0].get(str(task["id"])) or {"handoffs": [], "reconciled": None}, logged[1]
+        return logged[0].get(str(task["id"])) or NO_HISTORY, logged[1]
 
     handoffs = {(row.get("task_id"), row.get("created_at")) for row in status.get("handoffs", [])}
     for task in status.get("tasks", []):
@@ -3206,6 +3245,7 @@ def remember_candidate_prs(
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         noted = note_handoff(entry, task, status, config or {}, lambda: history(task), looked_at) or noted
+        noted = note_approval(entry, task, lambda: history(task)) or noted
         pr = card_value(task, "pr") if pr_link_unclear(task, repo) else reviewed_pr_number(entry, task, repo)
         seen = entry.get("candidate_pr")
         if not pr or (is_same_candidate(seen, task) and seen["pr"] == pr):
@@ -3234,7 +3274,7 @@ def read_board(config: dict[str, Any], bus_state: dict[str, Any], repo: str) -> 
     what the bus writes later in the round does not hide when it was made.
     """
     looked_at = _parse_iso(utc_now())
-    status = load_status(config)
+    status = load_committed_status(config)
     remember_candidate_prs(bus_state, status, repo, config, looked_at=looked_at)
     return status
 
@@ -3260,7 +3300,9 @@ def command_overtaken(
                 "card are unchanged. Check the candidate, then send the command again."
             )
         # Read late, for example after an outage, it may be older than the candidate. Times are whole seconds:
-        # within the same one the order is not known, so the command does not count.
+        # within the same one the order is not known, so the command does not count. The board drops handoffs that are
+        # done, so one that is not listed says nothing: what the bus kept itself decides as well.
+        entry = task_bus_entry(bus_state, str(target["id"]))
         handoffs = [
             row for row in status.get("handoffs", [])
             if row.get("task_id") == target["id"] and row.get("to") == target.get("reviewer")
@@ -3269,15 +3311,16 @@ def command_overtaken(
         def may_precede(*times: str | None) -> bool:
             return any(at and written <= at for at in map(_parse_iso, times))
 
-        if may_precede(*(row.get("created_at") for row in handoffs)):
+        if may_precede(handoffs_until(entry, target)[-1]["to"], *(row.get("created_at") for row in handoffs)):
             return CandidateHeld(
                 "its candidate was not handed off before the command was written. The candidate and approval of the "
                 "card are unchanged. Check the candidate, then send the command again."
             )
         # A handoff is resolved by its approval.
-        seen = task_bus_entry(bus_state, str(target["id"])).get("candidate_pr") or {}
-        moved = seen.get("changed_at") if is_same_candidate(seen, target) else None
-        if may_precede(moved, *(row.get("resolved_at") for row in handoffs)):
+        moved, approved = (
+            record[key] if is_same_candidate(record, target) and key in record else None
+            for record, key in ((entry.get("candidate_pr"), "changed_at"), (entry.get("candidate_approval"), "by")))
+        if may_precede(moved, approved, *(row.get("resolved_at") for row in handoffs)):
             return CardChanged(f"{target['id']} was approved or may have got another PR after `{command.raw}` was written")
     return None
 
@@ -3840,43 +3883,131 @@ def review_is_whole(review: dict[str, Any], candidate_sha: str) -> bool:
     return bool(author) or state != "CHANGES_REQUESTED" or reviewed_commit(review) not in {"", candidate_sha}
 
 
+def review_facts(review: dict[str, Any]) -> dict[str, Any]:
+    """What GitHub says about a review; empty where it says nothing that can be used."""
+    state, user = str(review.get("state") or "").upper(), review.get("user")
+    return {
+        "state": state if state in {*SUBMITTED_REVIEW_STATES, "PENDING"} else "",
+        "commit": reviewed_commit(review),
+        "submitted_at": review["submitted_at"] if _parse_iso(review.get("submitted_at")) else None,
+        "author": str(user.get("login") or "").strip() if isinstance(user, dict) else "",
+    }
+
+
+def may_be_same_review(one: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Whether nothing that is known of both differs."""
+    return not any(one[name] and other[name] and one[name] != other[name] for name in ("author", "commit", "submitted_at"))
+
+
+def is_unnamed_review(unnamed: dict[str, Any], facts: dict[str, Any], key: str, used: bool) -> bool:
+    """Whether the review kept without its id is the one GitHub now gives with id `key`.
+
+    A change request is never an approval or a comment. Its time tells it apart from the others. Without one it can
+    only be a review that was there when it was first listed, but was not listed beside it nor `used` before.
+    """
+    if key in unnamed["listed_with"] or not may_be_same_review(unnamed, facts):
+        return False
+    if unnamed["state"] == "CHANGES_REQUESTED" and facts["state"] in {"APPROVED", "COMMENTED"}:
+        return False
+    if unnamed["submitted_at"]:
+        return bool(facts["submitted_at"])
+    given = _parse_iso(facts["submitted_at"])
+    return bool(given) and given < _parse_iso(unnamed["read_at"]) and not used
+
+
 def remember_reviews(bus_state: dict[str, Any], entry: dict[str, Any], rows: list[Any], pr: str, allowed: set[str]) -> bool:
     """Keep what GitHub says about every submitted review of `pr`; returns whether anything new was learned.
 
     Only facts are kept, never for which handoff a review counts: whatever delays it, `counts_for_last` tells that
     from its times when it is needed. GitHub's next answer may leave a review out, or lack its author, commit or state.
+    One without its id is never applied, but what it may object to is kept until GitHub gives the id. A dismissal is
+    final: the review is used up at once, whatever state GitHub shows for it later.
     """
-    learned, now = False, utc_now()
-    for review in rows:
-        if not isinstance(review, dict) or type(review.get("id")) is not int:
-            continue
-        key = comment_key("review", review["id"])
-        attempts = entry.get("review_attempts") or {}
-        attempt = attempts.get(key)
-        state = str(review.get("state") or "").upper()
-        if already_processed(bus_state, "processed_review_ids", key) or (attempt is None and state in {"PENDING", "DISMISSED"}):
-            continue
-        if state == "PENDING":
-            # It was not submitted yet when its state was not known. One that was submitted cannot be pending again.
-            if not attempt["read_at"]:
-                del attempts[key]
-                learned = True
-            continue
-        before = dict(attempt or {})
-        attempt = entry.setdefault("review_attempts", {}).setdefault(key, {"state": "", "commit": "", "submitted_at": None, "read_at": None})
-        if state in SUBMITTED_REVIEW_STATES and (attempt["state"] != "CHANGES_REQUESTED" or state == "DISMISSED"):
+    now, processed = utc_now(), bus_state.setdefault("processed_review_ids", [])
+    attempts = entry.setdefault("review_attempts", {})
+    before = deepcopy(attempts), len(processed)
+    reviews = [review for review in rows if isinstance(review, dict)]
+    listed = {comment_key("review", review["id"]) for review in reviews if type(review.get("id")) is int}
+
+    def learn(attempt: dict[str, Any], facts: dict[str, Any], read_at: str | None) -> None:
+        if facts["state"] and (attempt["state"] != "CHANGES_REQUESTED" or facts["state"] == "DISMISSED"):
             # A change request stays one until it is dismissed.
-            attempt["state"] = state
-        attempt.update(pr=pr, commit=reviewed_commit(review) or attempt["commit"])
-        if not attempt["submitted_at"] and _parse_iso(review.get("submitted_at")):
-            attempt["submitted_at"] = review["submitted_at"]
+            attempt["state"] = facts["state"]
+        for name in ("commit", "author"):
+            attempt[name] = facts[name] or attempt[name]
+        attempt["submitted_at"] = attempt["submitted_at"] or facts["submitted_at"]
         if not attempt["read_at"] and (attempt["state"] or attempt["submitted_at"]):
-            attempt["read_at"] = now
-        actor = str(review["user"].get("login") or "").strip() if isinstance(review.get("user"), dict) else ""
-        attempt["stranger"] = bool(actor and allowed and actor not in allowed)
+            attempt["read_at"] = read_at or now
+        attempt["pr"], attempt["stranger"] = pr, bool(attempt["author"] and allowed and attempt["author"] not in allowed)
         if not attempt["commit"]:
             attempt["listed_at"] = now
-        learned = learned or attempt != before
+
+    def of_this_pr() -> dict[str, dict[str, Any]]:
+        return {name: kept for name, kept in attempts.items() if "listed_with" in kept and kept["pr"] == pr}
+
+    def best_known(candidates: dict[str, dict[str, Any]]) -> str | None:
+        return max(candidates, key=lambda name: (bool(candidates[name]["author"]), bool(candidates[name]["commit"])), default=None)
+
+    blank = {"state": "", "commit": "", "submitted_at": None, "read_at": None, "author": ""}
+    for review in reviews:
+        facts = review_facts(review)
+        if type(review.get("id")) is not int or facts["state"] == "PENDING":
+            continue
+        key = comment_key("review", review["id"])
+        used = already_processed(bus_state, "processed_review_ids", key)
+        name = best_known({name: kept for name, kept in of_this_pr().items() if is_unnamed_review(kept, facts, key, used)})
+        unnamed = attempts.pop(name) if name else None
+        if unnamed:
+            for kept in of_this_pr().values():
+                # One review is not two of them.
+                kept["listed_with"] = sorted({*kept["listed_with"], key})
+        if used:
+            continue
+        if "DISMISSED" in {facts["state"], (unnamed or blank)["state"]}:
+            processed.append(key)
+            attempts.pop(key, None)
+            forget_refusal(entry, key)
+            continue
+        attempt = attempts.setdefault(key, dict(blank))
+        if unnamed:
+            learn(attempt, unnamed, unnamed["read_at"])
+        learn(attempt, facts, now)
+    for review in reviews:
+        attempt = attempts.get(comment_key("review", review.get("id")))
+        if attempt and str(review.get("state") or "").upper() == "PENDING" and not attempt["read_at"]:
+            # It was not submitted yet when its state was not known. One that was submitted cannot be pending again.
+            del attempts[comment_key("review", review["id"])]
+
+    known, seen = of_this_pr(), []
+    for review in reviews:
+        facts = review_facts(review)
+        # What nothing is known of may be anything, and is not known again: the card waits for a whole answer, as it
+        # does for every row without its id.
+        if type(review.get("id")) is int or facts["state"] == "PENDING" or not any(facts.values()):
+            continue
+        if facts["submitted_at"] and review in seen:
+            # Pages can overlap when GitHub's list changes between them. Without its time it may be another review.
+            continue
+        seen.append(review)
+        name = best_known({
+            name: kept for name, kept in known.items() if may_be_same_review(kept, facts)
+            and (kept["submitted_at"] and facts["submitted_at"]
+                 or not kept["submitted_at"] and not facts["submitted_at"] and kept["state"] == facts["state"])})
+        known.pop(name, None)
+        name = name or next(
+            name for number in range(1, len(attempts) + 2) if (name := f"review without id {number}") not in attempts)
+        attempt = attempts.get(name) or dict(blank, listed_with=[])
+        learn(attempt, facts, now)
+        attempt["read_at"] = attempt["read_at"] or now
+        attempt["listed_with"] = sorted(listed.union(attempt["listed_with"]))
+        # An approval or a comment objects to nothing. A dismissal is kept if its time tells of which review it is.
+        if attempt["state"] in {"APPROVED", "COMMENTED"} or (attempt["state"] == "DISMISSED" and not attempt["submitted_at"]):
+            attempts.pop(name, None)
+        else:
+            attempts[name] = attempt
+    learned = (attempts, len(processed)) != before
+    if not attempts:
+        entry.pop("review_attempts")
     return learned
 
 
@@ -3921,6 +4052,10 @@ def counts_for_last(attempt: dict[str, Any], handoffs: list[dict[str, Any]]) -> 
         return found
 
     possible = set().union(*(answers(made) for made in range(fewest, max(fewest, most) + 1)))
+    begun = _parse_iso(handoffs[-1]["from"])
+    if latest and begun and begun <= latest:
+        # The last one may be the first of several that are listed before it: the later ones then never were saved.
+        possible.add(True)
     return possible.pop() if len(possible) == 1 else None
 
 
@@ -4318,7 +4453,7 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         save_bus_state(config, bus_state)
         return False
 
-    status = load_status(config)
+    status = load_committed_status(config)
     bus_state["repo"] = repo
 
     try:
