@@ -539,6 +539,16 @@ class ReceiptVerificationTests(unittest.TestCase):
                 self._write_and_verify()
             shots[a], shots[b] = shots[b], shots[a]
 
+        # Renumbering a swapped pair must not turn the older replay into the newer one.
+        a, b = recovery[6], recovery[8]
+        recovery[6], recovery[8] = dict(b, file=a["file"]), dict(a, file=b["file"])
+        row = rm.compute_rows(self.phases)[-1]
+        self.assertEqual(row["result"], "failed")
+        self.assertIn(a["file"], row["reason"])
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        recovery[6], recovery[8] = a, b
+
         # Keep contiguous filenames and the same number of switch images in the phase.
         switch = first[5]
         filename = switch["file"].replace("S03.1-eligible", "UC-03-A-N01")

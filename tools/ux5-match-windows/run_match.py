@@ -1382,14 +1382,21 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
             continue
         # Repeated labels are distinct observations (both entries and both pending commands).
         expected = info["assertions"]
-        mismatch = [s.get("expected") for s in matching_shots] != expected
-        if not mismatch:
-            for text, shot in zip(expected, matching_shots, strict=True):
-                drawer = text in info["drawer_assertions"]
-                if (text not in str(shot.get("actual", "")) or shot.get("drawer_open") is not drawer
-                        or shot.get("root_inert") is not drawer):
-                    mismatch = True
-                    break
+        mismatch = ""
+        for index, text in enumerate(expected):
+            drawer = text in info["drawer_assertions"]
+            if index >= len(matching_shots):
+                mismatch = f"缺少第 {index + 1} 張畫面「{text}」"
+                break
+            shot = matching_shots[index]
+            if shot.get("expected") != text or text not in str(shot.get("actual", "")):
+                mismatch = f"{shot['file']} 應顯示「{text}」"
+                break
+            if shot.get("drawer_open") is not drawer or shot.get("root_inert") is not drawer:
+                mismatch = f"{shot['file']} 的抽屜或背景操作狀態不符"
+                break
+        if not mismatch and len(matching_shots) > len(expected):
+            mismatch = f"多餘的畫面 {files[len(expected)]}"
         row_result = phase.get("row_results", {}).get(row_id)
         if row_result == "failed":
             first_step = str(phase.get("first_failed_step") or phase.get("stage") or row_id)
@@ -1407,7 +1414,7 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
                 "phase": phase_id,
                 "result": "failed",
                 "first_failed_step": str(phase.get("first_failed_step") or phase.get("stage") or f"{row_id}:missing_assertion"),
-                "reason": "必要畫面缺漏、順序或抽屜狀態不符",
+                "reason": mismatch,
                 "evidence": files,
             })
         elif phase.get("result") == "passed":

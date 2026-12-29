@@ -150,3 +150,21 @@ Claude 已核對工具 `9cda85cf4d984c42a63332b3b3b1926bc9f08480` 的 [四包原
 |清空停售 `verify.txt`|0，誤收|1，拒收|
 
 在空目錄下載 `gh run download 52588264762 --dir <ROOT>`，於副本依上表逐項重跑前述 `verify-round`，指定原件的工具完整 SHA `9cda85cf4d984c42a63332b3b3b1926bc9f08480`、輪次 `ci-52588264762-1` 和 attempt `1`。兩版均使用同一組輸入。離線 unittest 加 `-k round_reports -k OperationalAndCatalog` 共 4 過，退出 0。這些反例只驗證讀取器，舊原件不計入新候選的實機驗收。
+
+### 12/30 雙入口與兩筆原鍵重播的逐圖核對
+
+以工具 `456249f5eee037373b0569709a3060cd23e56ab8` 的 [52618189944 第 1 輪](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52618189944) Chrome 包 18185284778 離線重現。原版 `checkShots` 與 `compute_rows` 按文字找任一張圖，部分重複文字只在整個階段計數。兩個入口開同案，圖 1、4 的內容可能相同，圖 2、5 也一樣。`fcacb22929a52d0283c2d84a97f563eaf85a6148` 按 `capture` 的階段、列與連續編號取圖，再按每列的拍攝順序核對文字及抽屜狀態。允許兩張原圖有相同摘要。原件的 19 列、74 圖及收據格式均不變。
+
+|每次從原件重建副本，圖號從 0 起|456249f5 的 JS／Python|fcacb229 的 JS／Python|
+|---|---|---|
+|不變更原件|接受／接受|接受／接受|
+|階段 1 移除申請入口的圖 5|誤收／拒收|拒收／拒收|
+|階段 1 對調 360 與申請入口圖 0、3|誤收／誤收|拒收／拒收|
+|階段 1 把圖 5 改列 UC-03-A-N01|誤收／誤收|拒收／拒收|
+|階段 5 圖 2 的 drawer_open 與 root_inert 都改為 true|誤收／誤收|拒收／拒收|
+|階段 8 對調新舊命令的結果圖 6、8|誤收／誤收|拒收／拒收|
+|階段 8 對調兩組未知及查詢圖 0、1 與 2、3|誤收／誤收|拒收／拒收|
+
+用 `gh run download 52618189944 --name ux5-match-chrome-52618189944-1 --dir <ROOT>` 取回原件。JS 對副本的 `receipt.json` 各階段呼叫 `checkShots(manifest, phase, "full", read)`，其中清單來自 Python 的 `manifest()`，read 從 evidence 讀圖。Python 改列時連檔名一起更改，每例先以 `compute_rows` 重算列，再計算副本收據 SHA256 並按上方 `verify` 核對。兩版的例外分別記為拒收。舊輪四包 `verify-round` 複驗退出 0，僅用作相容性檢查。
+
+正式畫面依據為 `MatchingScreen.tsx` 的原案提示、換客戶警示及原鍵重播，以及 `ContractImpactPanel.tsx` 主畫面的「既有服務待決」。本次 Node 離線 10 過，Python unittest 加 `-k misfiled -k positive_full -k pilot -k failed_phase` 共 4 過，皆退出 0。完整離線、快檢、四包的提交與結果見 [#733](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/733)。獨審仍須核對實際圖像與請求。
