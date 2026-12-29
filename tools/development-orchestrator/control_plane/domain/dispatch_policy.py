@@ -859,7 +859,8 @@ def card_of_lease(lease: Mapping[str, Any]) -> str:
 
 def names_its_scopes(task: Mapping[str, Any]) -> bool:
     """Whether this version of a card says where its run may write; without that it could be anywhere."""
-    return isinstance(task.get("write_scopes"), list) and bool(task["write_scopes"])
+    scopes = task.get("write_scopes")
+    return isinstance(scopes, list) and bool(scopes) and all(isinstance(scope, str) and scope.strip() for scope in scopes)
 
 
 _WRITE_AUTHORITY = ("write_scopes", "write_scope_version", "mutates_canonical")

@@ -12297,6 +12297,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         case.write_runtime_state(state)
                         ok, reason, _ = case._r20_start(cfg)
                         self.assertEqual(ok, name == "known", reason)
+                        if not ok:  # It can start once that run is over.
+                            self.assertEqual(reason, {
+                                "unsettled": "resource_admission:delivery_unsettled",
+                            }.get(place, "resource_admission:unscoped_writer_active"))
 
     def test_r22_finding2_a_reader_of_a_forgotten_inbox_does_not_write_for_a_new_run(self) -> None:
         for how in ("receipt evicted", "settled long ago"):
