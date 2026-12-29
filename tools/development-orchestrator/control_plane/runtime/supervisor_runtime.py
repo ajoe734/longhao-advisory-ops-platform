@@ -8636,7 +8636,7 @@ def agent_dispatch_loads(
     for worker in state.get("workers", {}).values():
         if worker.get("status") not in active_statuses:
             continue
-        reason = str(worker.get("request_snapshot", {}).get("reason") or "")
+        reason = str((worker.get("request_snapshot") or {}).get("reason") or "")
         priority = dispatch_reason_priority(reason)
         if priority is None:
             continue
@@ -8697,7 +8697,7 @@ def higher_priority_ready_task_exists(
     state: dict[str, Any] | None = None,
     active_statuses: set[str] | None = None,
 ) -> bool:
-    current_priority = dispatch_reason_priority(worker.get("request_snapshot", {}).get("reason"))
+    current_priority = dispatch_reason_priority((worker.get("request_snapshot") or {}).get("reason"))
     if current_priority is None:
         return False
 

@@ -12843,7 +12843,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self.assertEqual(ok, scopes == ["elsewhere/"])
 
     def test_r24_finding2_who_only_reads_does_not_need_scopes(self) -> None:
-        """A review of such a card goes on, but has no branch on which anything could land."""
+        """A review goes on whatever the scopes of its card, and has no branch on which anything could land."""
         c = "UX5-THIRD"
         for scopes in ("bad", {"scope": "some"}, [7], ["elsewhere/"]):
             for how in ("read-only card", "review"):
@@ -12868,7 +12868,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     with case._r4_delivery(deliver=deliver):
                         ok, reason, _ = case._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
                     self.assertTrue(ok, reason)
-                    self.assertEqual("task_branch" in asked[0], how == "review" and scopes == ["elsewhere/"])
+                    self.assertNotIn("task_branch", asked[0])
 
     def _r24_without_pid(self, cfg: dict, run_id: str = "run-a", pid: int | None = None, **result) -> str:
         """A's run, started by an adapter that reported no process; returns its reservation."""
@@ -13357,6 +13357,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self.assertEqual(set(started), {known in (True, place)})
 
     def test_r25_finding2_who_only_reads_can_have_lost_its_card(self) -> None:
+        """Unless it may be a relay, which would land on the branch it was given; Codex never is one."""
         c = "UX5-THIRD"
         for name, request in (
             ("review", {"reason": "review_ready_dispatch", "metadata": {
@@ -13372,6 +13373,9 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     case = self._r21_case()
                     cfg = case._r24_open_board(moved, (c, ["elsewhere/"]))
                     case._r23_other_run("lease", c, {"task_id": c, **request})
+                    state = json.loads(case.state_file.read_text(encoding="utf-8"))
+                    state["workers"]["run-a"]["mode"] = "codex"
+                    case.write_runtime_state(state)
                     started.append(case._r20_start(cfg)[0] if moved else case.transfer(transfer_id="r25-reads").ok)
                 self.assertEqual(started, [True, True])
 
@@ -14383,6 +14387,48 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 case._r9_lease(cfg, "run-a", a, **{"status": "running", "pid": gone, "provider": "claude", **fields})
                 case._r21_ask(cfg, a, "run-a", "apr-1")
                 self.assertEqual(len(approval_queue.prune_stale_approvals(cfg)), int(not kept))
+
+    def test_r27_finding4_a_run_that_reported_its_end_does_not_keep_a_request(self) -> None:
+        """It is not resumed any more, so nobody has to decide about it before the card can go on."""
+        import approval_queue
+
+        a = "UX5-ATTRIBUTION"
+        for told in ("final", "blocker", "on the way"):
+            for stamped in (True, False):
+                with self.subTest(told=told, stamped=stamped):
+                    case = self._r21_case()
+                    cfg = case._r13_inbox_board()
+                    cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
+                    lease = case._r24_without_pid(cfg, session_id="session-1", pid=2**22 + 1)
+                    reader = {"AI_NAME": "Claude2", "ORCH_RUN_ID": "run-a", **({"ORCH_DISPATCH_LEASE_ID": lease} if stamped else {})}
+                    if told == "blocker":
+                        case._r5_command(cfg, "blocker", [a, "Wait", "Claude"], **reader)
+                    else:
+                        case._r5_command(
+                            cfg, "progress", [a, "Told"], **reader, **({"WORKER_DELIVERY_FINAL": "1"} if told == "final" else {}),
+                        )
+                    case._r21_ask(cfg, a, "run-a", "apr-1")
+                    self.assertEqual(len(approval_queue.prune_stale_approvals(cfg)), int(told != "on the way"))
+                    for _ in range(2):
+                        case._r5_tick(cfg)
+                    run = case._r4_disk_workers().get("run-a")
+                    self.assertEqual(run is None or runtime.is_terminal_worker(run), told != "on the way")
+
+    def test_r27_a_run_with_a_blank_request_does_not_stop_the_poll(self) -> None:
+        c = "UX5-THIRD"
+        for request in (None, {}):
+            with self.subTest(request=request):
+                case = self._r21_case()
+                cfg = case._r24_open_board(False, (c, ["elsewhere/"]))
+                event = case._r12_enqueue(cfg, c, "claude", case.read_task(c), "owned_in_progress_dispatch")
+                case.write_runtime_state({"workers": {"run-a": {
+                    **case._r19_run("run-a", c, pid=os.getpid(), agent_id="claude", provider="claude", queue_event_id=event),
+                    "request_snapshot": request,
+                }}, "pending_handoff_keys": [], "queue": {"events": {event: {
+                    "status": "started", "task_id": c, "worker_run_id": "run-a",
+                }}}})
+                case._r5_tick(cfg)
+                self.assertFalse(case.transfer(transfer_id="r27-blank").ok)
 
 
 if __name__ == "__main__":
