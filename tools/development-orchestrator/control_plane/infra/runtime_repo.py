@@ -1091,7 +1091,7 @@ def delivery_is_unsettled(worker: Mapping[str, Any]) -> bool:
     if worker.get("settled_by_run_id") or worker.get("consumed_result_id"):
         return False
     return is_inbox_delivery(worker) or (
-        str(worker.get("status") or "").strip().lower() == "manual_pending" and not _names_a_process(worker)
+        str(worker.get("status") or "").strip().lower() == "manual_pending" and not names_a_process(worker)
     )
 
 
@@ -1106,7 +1106,7 @@ def is_inbox_delivery(worker: Mapping[str, Any]) -> bool:
     )
 
 
-def _names_a_process(worker: Mapping[str, Any]) -> bool:
+def names_a_process(worker: Mapping[str, Any]) -> bool:
     try:
         return worker.get("pid") is not None and int(worker["pid"]) > 0
     except (TypeError, ValueError):
@@ -1118,10 +1118,12 @@ def end_is_unknown(worker: Mapping[str, Any]) -> bool:
 
     That goes for an unsettled delivery, and for a run that never named a process
     and was given up without having said that it was done. A report it made on
-    the way can have been taken over by then; that one says the opposite.
+    the way can have been taken over by then; that one says the opposite. A
+    process that was started to go on with it is another one and says nothing.
     """
-    return delivery_is_unsettled(worker) or not _names_a_process(worker) and (
-        not is_terminal_worker(worker) or bool(worker.get("given_up")) and not worker.get("settled_by_run_id")
+    return (
+        delivery_is_unsettled(worker) or bool(worker.get("given_up")) and not worker.get("settled_by_run_id")
+        or not names_a_process(worker) and not is_terminal_worker(worker)
     )
 
 
@@ -1132,7 +1134,7 @@ def exit_cannot_be_seen(worker: Mapping[str, Any]) -> bool:
     operation it stopped at has been seen to stop, unless nobody had seen this
     run stop when it came to that.
     """
-    if is_terminal_worker(worker) or _names_a_process(worker):
+    if is_terminal_worker(worker) or names_a_process(worker):
         return False
     return bool(worker.get("given_up")) or not (waits_for_decision(worker) and worker.get("deferred_action"))
 
@@ -1172,6 +1174,11 @@ def receipt_is_ending(receipt: Any, *, reviewer: bool) -> bool:
     return receipt.get("outcome") in {"advanced", "progress"} and receipt.get("final") is True
 
 
+def names_of_run(record: Mapping[str, Any]) -> set[str]:
+    """Every name a report or an approval can have for the run of this record."""
+    return {str(record.get(key) or "").strip() for key in ("run_id", "launched_run_id", "reservation_id")} - {""}
+
+
 def delivery_receipt(
     run_id: str,
     worker: Mapping[str, Any],
@@ -1180,7 +1187,8 @@ def delivery_receipt(
     """The committed outcome that ends exactly this delivery, as (run id, receipt).
 
     A receipt counts when it carries the run id of the delivery, the run id its
-    launch reported, or the lease id its environment was stamped with. The card
+    launch reported, the name of its reservation, under which it goes until the
+    launch is on file, or the lease id its environment was stamped with. The card
     and seat alone do not identify it: another attempt has the same ones.
     """
     receipts = task.get("worker_outcomes") if isinstance(task, Mapping) else None
@@ -1206,9 +1214,7 @@ def delivery_receipt(
             for key in ("role", "agent")
         )
 
-    # One whose name says too little reports under that of its reservation.
-    reservation_id = worker.get("reservation_id") if worker.get("name_used_before") else None
-    for key in (own_id, worker.get("launched_run_id"), reservation_id):
+    for key in (own_id, worker.get("launched_run_id"), worker.get("reservation_id")):
         if key and accepted(receipts.get(key)):
             return str(key), dict(receipts[key])
     if worker.get("delivery_phase") == "delivering":

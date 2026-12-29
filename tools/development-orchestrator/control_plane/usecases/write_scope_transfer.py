@@ -55,6 +55,7 @@ from control_plane.infra.runtime_repo import (
     late_result_state,
     launch_record_path,
     name_is_shared,
+    names_of_run,
     owner_is_unknown,
     read_state_document,
     receipt_is_ending,
@@ -1634,6 +1635,25 @@ def _run_lease(
     return standing, name, found
 
 
+def reservation_on_file(run_id: str, *, status_file: Path, environ: Mapping[str, str] | None = None) -> str:
+    """The reservation this run was started with, as the runtime state has it; empty if that does not say, or says two.
+
+    A run that only gives its own name leaves nothing else that ties the two
+    together once its record is gone.
+    """
+    state_file = _resolve_runtime_guard_paths(status_file, os.environ if environ is None else environ)[0]
+    try:
+        runtime_state = read_state_document(state_file) or {}
+    except (OSError, ValueError):
+        return ""
+    found = {
+        str(record.get("reservation_id") or (key if _is_open_reservation(runtime_state, key) else ""))
+        for key, record, _ in _runs_on_file(runtime_state)
+        if run_id in {key, *names_of_run(record), _launched_run_id(state_file, runtime_state, key, record)}
+    } - {""}
+    return found.pop() if len(found) == 1 else ""
+
+
 def _is_open_reservation(runtime_state: Mapping[str, Any], lease_id: str) -> bool:
     """Whether the launch this was taken for is not on file yet under a name of its own."""
     return any(
@@ -2241,7 +2261,7 @@ def _guard_runtime_and_approvals(
     pruned_records = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, dict) else None
     for records in (workers, pruned_records or {}):
         for key, record in records.items():
-            for name in {key, *(record.get(name) for name in ("run_id", "launched_run_id", "reservation_id"))} - {None, ""}:
+            for name in {key, *names_of_run(record)}:
                 leases.setdefault(str(name), []).append(record)
 
     if not approval_file.exists():
@@ -2294,6 +2314,11 @@ def _guard_runtime_and_approvals(
         if worker_matched:
             raise SystemExit(
                 f"Cannot transfer write_scope: {worker_matched[0]} has a pending approval via worker {worker_run_id}"
+            )
+        if worker_run_id and not worker_tids and run_was_dropped(runtime_state, worker_run_id):
+            raise SystemExit(
+                f"Cannot transfer write_scope: the pending approval {item.get('approval_id')!r} is of run {worker_run_id}, which "
+                "ended so long ago that nothing says any more which card it had; decide about it first"
             )
         if len(claimed_ids) != 1:
             raise SystemExit(

@@ -30,6 +30,7 @@ from control_plane.usecases.write_scope_transfer import (
     locked_transfer_commit_guards,
     reconcile_pending_transfer_audits,
     receipts_awaiting_settlement,
+    reservation_on_file,
     transfer_committed_on_disk,
     transfer_id_in_audit_log,
     write_pending_transfer_audit_sidecar,
@@ -86,7 +87,7 @@ class TaskBoardCommandExecutor:
         if handler is None and not builtin_transfer:
             raise SystemExit(f"Unknown command: {command}")
 
-        with task_board_transaction(self.runtime.status_file):
+        with _plain_identity(), task_board_transaction(self.runtime.status_file):
             try:
                 # The loader below takes the last of two equal keys. Which one is current cannot
                 # be told, and saving, or settling an audit by it, would make the choice final.
@@ -309,7 +310,7 @@ class TaskBoardCommandExecutor:
         outcomes = {"handoff": "advanced", "approve": "advanced", "reopen": "advanced",
                     "request-acceptance-review": "progress", "decline-acceptance-review": "advanced",
                     "progress": "progress", "blocker": "blocked", "system-block": "blocked"}
-        run_id = os.environ.get("ORCH_RUN_ID", "")
+        run_id = os.environ.get("ORCH_RUN_ID", "").strip()
         if not run_id or command not in outcomes or not args:
             return
         task = next((t for t in state.get("tasks", []) if t.get("id") == args[0]), None)
@@ -337,9 +338,11 @@ class TaskBoardCommandExecutor:
                             "summary": str(args[-1]), "at": task.get("last_update")}
         if final:
             receipts[run_id]["final"] = True
-        lease_id = os.environ.get("ORCH_DISPATCH_LEASE_ID", "")
+        lease_id = os.environ.get("ORCH_DISPATCH_LEASE_ID", "").strip() or (
+            reservation_on_file(run_id, status_file=status_file) if status_file is not None else ""
+        )
         if lease_id:
-            # Names the delivery even if the supervisor never recorded this run id.
+            # Names the delivery even if the supervisor never recorded this run id, or has dropped its record since.
             receipts[run_id]["lease_id"] = lease_id
         # A long external wait must not evict the only same-generation
         # approval needed to verify an integrated development dependency.
@@ -384,6 +387,18 @@ def _temporary_environ(values: Mapping[str, str | None]) -> Iterator[None]:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+@contextmanager
+def _plain_identity() -> Iterator[None]:
+    """Who runs this command, without blanks around it, so that a check and what is recorded are about the same run."""
+    given = {
+        key: os.environ.get(key, "") for key in (
+            "ORCH_RUN_ID", "ORCH_DISPATCH_LEASE_ID", "ORCH_DISPATCH_TASK_ID", "ORCH_DISPATCH_AGENT", "ORCH_DISPATCH_ROLE",
+        )
+    }
+    with _temporary_environ({key: value.strip() for key, value in given.items() if value.strip() not in ("", value)}):
+        yield
 
 
 def _load_task_board_module(status_root: Path, script: Path) -> ModuleType:

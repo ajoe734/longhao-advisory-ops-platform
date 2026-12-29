@@ -863,7 +863,21 @@ def names_its_scopes(task: Mapping[str, Any]) -> bool:
     return isinstance(scopes, list) and bool(scopes) and all(isinstance(scope, str) and scope.strip() for scope in scopes)
 
 
+# A watcher wakes a seat for a card as well, and what comes of that is one of the dispatches.
+_DISPATCH_REASONS = frozenset({
+    *(reason.value for reason in DispatchReason), "handoff_pending", "assignee_changed", "reviewer_changed", "github_retry",
+})
 _WRITE_AUTHORITY = ("write_scopes", "write_scope_version", "mutates_canonical")
+
+
+def _was_made_for_a_card(request: Mapping[str, Any]) -> bool:
+    """Whether this is a dispatch, or a wake-up that turns into one: it says why, for which role or on which branch."""
+    metadata = request.get("metadata") or {}
+    reason = str(request.get("reason") or "")
+    return (
+        any(metadata.get(key) for key in ("dispatch_role", "dispatch_task_id", "task_branch"))
+        or reason in _DISPATCH_REASONS or reason.startswith("status:")
+    )
 
 
 def task_given_to(request: Any) -> Mapping[str, Any] | None:
@@ -874,8 +888,9 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     versions is the one it was given. One that does not say where it ends could
     grant any path, whatever the other one says; that stands in the scopes as
     None, which no check takes for a path. One that is no record any more was
-    brought as well, and says nothing, also if it is the only one; None is for a
-    request that has no place for the card at all.
+    brought as well, and says nothing, also if it is the only one. Every dispatch
+    of a card brings it, so one that has no place for it has lost that too; None
+    is for a request that was not made for a card.
     """
     request = request if isinstance(request, Mapping) else {}
     versions = [
@@ -884,7 +899,7 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
         if not isinstance(source, Mapping) or "task" in source
     ]
     if not versions:
-        return None
+        return {} if _was_made_for_a_card(request) else None
     brought = [version if isinstance(version, Mapping) else {} for version in versions]
     if len(brought) < 2 or all(brought[0].get(key) == brought[1].get(key) for key in _WRITE_AUTHORITY):
         return brought[0]
