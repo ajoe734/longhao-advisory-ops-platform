@@ -290,6 +290,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             actor="Claude",
             expected={"candidate_sha": "abc123", "candidate_generation": "", "candidate_branch": "feature/lin-001",
                       "pr": "", "status": "review"},
+            on_board=mock.ANY,
             extra_env={"REVIEWED_SHA": "abc123"},
         )
 
@@ -350,6 +351,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             actor="Claude",
             expected={"candidate_sha": sha, "candidate_generation": "", "candidate_branch": "feature/lin-001",
                       "pr": frozenset({"", "ajoe734/pantheon#12"}), "status": github_bus.REVIEW_POLL_STATUSES},
+            on_board=mock.ANY,
             extra_env={"REVIEWED_SHA": sha},
         )
         self.assertEqual(bus_state["processed_review_ids"], ["review:999"])
