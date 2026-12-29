@@ -8,6 +8,7 @@ tests/modules/research/test_ux5_review_subflow_behavior.py.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
@@ -1633,11 +1634,11 @@ def _check_receipts(desk, version):
     from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _send_signed_receipt
 
     repository = desk.world.modules["M09"].repository
-    row, = repository.snapshot().deliveries.values()
+    row, = (m for m in repository.snapshot().deliveries.values() if m.rendered_asset_id == version["id"])
     for status in ("accepted", "sent", "delivered"):
         if status != "accepted":
             _send_signed_receipt(desk.seed, row.to_api([]), provider_status=status)
-        row, = repository.snapshot().deliveries.values()
+        row = repository.snapshot().deliveries[row.tenant_id, row.id]
         delivered = status == "delivered"
         assert row.status == status and bool(row.delivered_at) == delivered
         item, = desk.outcome(version)["delivery"]["items"]
@@ -1679,17 +1680,57 @@ def test_retry_readability_rejects_changed_digest(desk, monkeypatch, failure):
     _check_readability_fault(desk, monkeypatch, failure, timeout=True, changed_on_retry=True)
 
 
-def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_retry=False):
+@pytest.mark.parametrize("failure", [1, 2], ids=["prepare", "send"])
+@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "linked"])
+def test_dispatch_dependency_retry(desk, monkeypatch, failure, method):
+    _check_readability_fault(desk, monkeypatch, failure, timeout=True, method=method)
+
+
+def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_retry=False, method="content_sha256"):
     from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _MutableClock
 
     _, version, access, request = _subscribed_request(desk)
-    repository = desk.world.modules["M09"].repository
+    delivery = desk.world.modules["M09"]
+    repository = delivery.repository
+    service = desk.world.service("M09", "service")
+    publications = service.publications
+    linked = None
+    if method == "linked":
+        # A previously signed, independently readable report supports the new signal.
+        assert desk.answer(version, request) == "accepted"
+        assert desk.count() == (1, 1, 1)
+        linked = version["id"]
+        _, version = desk.ready(another_decision(desk), "合成後續研究與風險說明。", audience_policy={
+            "policy_id": str(uuid4()), "policy_version": "v5-audience-1",
+            "service_codes": version["audience_policy"]["service_codes"], "restriction_policy_version": "v5-restriction-1"})
+        request = desk.sign(version).json()
+        register = publications.register
+
+        def with_support(tenant, snapshot):
+            if snapshot.report_version_id == version["id"]:
+                snapshot = replace(snapshot, report_version_ids=(version["id"], linked))
+            register(tenant, snapshot)
+
+        monkeypatch.setattr(publications, "register", with_support)
+        method = "content_sha256"
+
     channel = desk.world.service("M09", "channel_send")
     send = channel.send
     sends = []
     jobs_at_fault = []
-    read = access.content_sha256
+    port = access if method == "content_sha256" else service.entitlements if method == "current" else publications
+    read = getattr(port, method)
     calls = 0
+    retries = []
+    consume = delivery.consumer.consume
+
+    def observe_consume(event):
+        result = consume(event)
+        if event["event_type"] == "publication.created" and result.status == "retry":
+            state = repository.snapshot()
+            key = (event["tenant_id"], "M09", "M08", event["event_id"])
+            retries.append((result.result_code, key in state.inbox, len(state.deliveries), len(state.jobs)))
+        return result
 
     def observe_send(channel, destination, key, digest):
         sends.append((calls, key, digest))
@@ -1697,46 +1738,62 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
 
     def intermittent(*args):
         nonlocal calls
+        if linked and args[1] != linked:
+            return read(*args)
+        state = repository.snapshot()
+        jobs = [job for job in state.jobs.values()
+                if state.deliveries[job.tenant_id, job.message_id].rendered_asset_id == version["id"]]
+        if failure == 2 and not jobs:
+            return read(*args)
         calls += 1
-        if calls == failure:
-            jobs_at_fault.extend(repository.snapshot().jobs.values())
+        if calls == 1:
+            jobs_at_fault.extend(jobs)
             if timeout:
                 raise TimeoutError()
             return "0" * 64
-        if changed_on_retry and calls > failure:
+        if changed_on_retry:
             return "0" * 64
         return read(*args)
 
     with monkeypatch.context() as patch:
         patch.setattr(channel, "send", observe_send)
-        patch.setattr(access, "content_sha256", intermittent)
+        patch.setattr(delivery.consumer, "consume", observe_consume)
+        patch.setattr(port, method, intermittent)
         assert desk.answer(version, request) == "accepted"
-        assert calls >= failure
-        # Let the first M09 retry become due without sleeping or expiring a lost lease.
+        assert calls >= 1
+        if timeout and failure == 1:
+            baseline = int(linked is not None)
+            assert retries == [("publication_dependency_unavailable", False, baseline, baseline)]
+        if timeout and failure == 2:
+            state = repository.snapshot()
+            original, = jobs_at_fault
+            job = state.jobs[original.tenant_id, original.id]
+            assert (job.status, job.attempt_count) == ("retry", 1)
+            assert not state.provider_pending and not sends
         clock = _MutableClock()
-        patch.setattr(desk.world.service("M09", "service"), "_clock", clock)
+        patch.setattr(service, "_clock", clock)
         clock.advance(3)
         for _ in range(6):
             desk.world.tick()
-    assert desk.count() == (1, 1, 1)
+    assert desk.count() == ((2, 2, 2) if linked else (1, 1, 1))
     state = repository.snapshot()
-    row, = state.deliveries.values()
+    row, = (m for m in state.deliveries.values() if m.rendered_asset_id == version["id"])
     if failure == 1:
         assert not jobs_at_fault
     else:
         original, = jobs_at_fault
-        current, = state.jobs.values()
+        current, = (job for job in state.jobs.values() if job.message_id == row.id)
         assert current.id == original.id and current.message_id == original.message_id == row.id
     if not timeout or changed_on_retry:
         assert row.status == "suppressed" and row.suppression_reason == "report_not_readable"
         assert not sends
         if changed_on_retry:
-            assert calls > failure, "timeout was treated as final without checking the changed digest"
+            assert calls > 1, "timeout was treated as final without checking the changed digest"
         return
     desk.get(f"/member/reports/{version['id']}/access", "member-a")
     _check_receipts(desk, version)
     (checks, key, digest), = sends
-    assert checks > failure
+    assert checks > 1
     assert (key, digest) == (row.provider_idempotency_key, row.rendered_sha256)
 
 
