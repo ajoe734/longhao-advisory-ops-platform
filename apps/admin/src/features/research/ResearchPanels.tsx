@@ -295,6 +295,13 @@ export function ConfirmContent({ api, snapshot, onChanged }: Panel) {
   const command = useCommand((body: Revision, key: string) => api.freeze(body, key)
     .then(() => navigate(`/report-versions/${body.id}/sign`)), onChanged);
   if (!signing || !current || value.closure) return null;
+  const missing = value.review_requirement?.missing ?? [];
+  if (current.state === "ready_to_sign" && missing.length > 0) return <section className="panel">
+    <h3>簽署暫停</h3>
+    <p role="alert">v{current.version_number} 尚缺{missing.map((kind) => reviewLabels[kind]).join("、")}。
+      請由法遵主管核對覆核人資格與利益衝突，處理後重新載入。原覆核紀錄已保留。</p>
+    <button type="button" onClick={() => onChanged("")}>重新載入覆核狀態</button>
+  </section>;
   const open = <a href={`#/report-versions/${current.id}/sign`}>{
     current.state === "ready_to_sign" ? "前往簽署" : "檢視簽署結果"}</a>;
   if (current.state === "ready_to_sign" && (signing.blocker || value.takeover?.required)) return <section className="panel">
@@ -303,7 +310,6 @@ export function ConfirmContent({ api, snapshot, onChanged }: Panel) {
   </section>;
   if (["ready_to_sign", "signature_pending", "signed"].includes(current.state)) return <section className="panel">
     <h3>簽署</h3><p>v{current.version_number} 的內容已固定。{open}</p></section>;
-  const missing = value.review_requirement?.missing ?? [];
   return <section className="panel">
     <h3>確認內容並前往簽署</h3>
     {signing.blocker && <p role="alert">{signing.blocker.detail}</p>}

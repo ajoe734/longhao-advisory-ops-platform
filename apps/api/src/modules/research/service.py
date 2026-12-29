@@ -908,7 +908,7 @@ class ResearchWorkbench:
     def _signing(self, principal: Principal, scope: Scope, current, reviews: list) -> dict[str, Any] | None:
         if current is None or current.research_intake_only:
             return None
-        stop = self.signing_stop(scope.case, current, signing=False)
+        stop = self.signing_stop(scope.case, current, signing=current.status == "ready_to_sign")
         if not stop and self._source_changes(scope, current):
             stop = ("decision_version_changed", "來源已更新，請比對新版後重新覆核。")
         ready = (current.status == "in_review" and self._editable(scope) and not stop
@@ -956,10 +956,10 @@ class ResearchWorkbench:
             return "source_insufficient"
         if current is None:
             return "original_available"
-        if current.status == "ready_to_sign":
-            return "ready_to_sign"
         if value["review_requirement"]["missing"]:
             return "review_required"
+        if current.status == "ready_to_sign":
+            return "ready_to_sign"
         return "scope_required" if current.research_intake_only else "ready_to_confirm"
 
     @staticmethod

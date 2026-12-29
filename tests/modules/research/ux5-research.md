@@ -1379,3 +1379,19 @@ git diff --check eae02b94...HEAD
 | 六項最終重跑 | 第五組 904d60ff，15 過、172 未選，120 組鎖序無循環。涵蓋最初 13 例、凍結後衝突及預檢後揭露衝突。交易前以實際人事命令新增衝突，覆核 409 且未增筆。原 M08 retry 工作在取代後 dead_letter，既有簽署保留、零傳送。未取代對照原工作 complete，僅送一次。 |
 
 本輪相對 cabfccec 修改 apps/api/src/modules/{report_signature/service,research/{service,eligibility,artifacts,signing},legendflow_delivery/{plugin,service}}.py、apps/api/src/longhao_platform/synthetic_projections.py、qa/test_ux_v5_research.py 及本文。共同基底至候選共 81 檔，差異表見本文第 21 行。後續只補本文，完整 PR head 以此次 handoff 為準。修正後所列本機命令均 exit 0，沒有略過，Python 部分組別有 Starlette TestClient 棄用警告。分組重疊，不合計。未執行完整 CI、實機瀏覽器或外部驗收。
+
+## 第十一輪 PR #681 獨審退修
+
+Codex 針對 base eae02b94f4511613b7f58ab04f462a0bb86a3b3a → 6507a54c7df15f3c65e0721fac004d3d221a18ee，generation bc42c9c33f224989a44cbe893f2e980d。沿用上方差異表、§0.7 的 run_research_tests 和合成 TestClient。五項是新觸發條件。重現提交 bf056970 僅加測試，S06.1 的 DOM 存在斷言另用 cfc32f18 的布林寫法，避免失敗時展開整個 DOM。
+
+```bash
+q=qa/test_ux_v5_research.py
+run_research_tests "$q" qa/test_ux_v5_foundation.py -k 'repair_original_callback or query_during_creation or frozen_conflict or research_rejection_does_not_stop_or_recall_publication'
+node --test --test-name-pattern='frozen compliance|source replacement requires' tests/modules/{research/ux5-research-page,report_signature/ux5-signing-outcome}.test.mjs
+```
+
+舊版 Python exit 1，6 敗、4 過。資格逾時有無先查均 failed，建立中第六分鐘有無到期 worker 均 not_found，凍結後覆核衝突仍 ready_to_sign，凍結後拒絕候選停在 signed。Node exit 1，發布前後均承諾原包自動發布。S06.1 初跑輸出 DOM 過大中止，改用布林後獨跑 frozen compliance，1 敗，仍找到簽署連結。下列提交用 git rev-parse 可取完整值，最終候選由 handoff 固定。
+
+| 情境 | 正式路徑與修正邊界 | 修後驗證 |
+|---|---|---|
+| 1 資格暫缺 | report_signature/service.py receive_analyst_signature 的 hold_success 沿用 observe 保存核驗證據與版本。資格查詢中斷不解除送簽限制，明確失效沿用 UC-21-B。 | cfc32f18 執行 run_research_tests "$q" -k 'repair_original_callback or revision_reverify'，exit 0，6 過。原筆可查、單筆及批次 409，原事件原鍵重驗兩次仍 1/1/1。 |

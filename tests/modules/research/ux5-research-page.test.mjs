@@ -200,7 +200,7 @@ test("UC-06-D a takeover is confirmed on the exact version", async t => {
 test("UC-06-D ready_to_sign hides the signing link until takeover is confirmed", async t => {
   const frozen = version(2, { state: "ready_to_sign", version: 7, publication_scope_pending: false });
   const confirmed = workspace({
-    stage: "ready_to_sign",
+    stage: "ready_to_sign", review_requirement: { types: ["professional", "compliance"], missing: [] },
     report: { id: "report", title: "合成研究", current_version_id: "v2" },
     versions: [frozen, version(1)],
     selected_version_id: "v2",
@@ -357,7 +357,7 @@ test("UC-06-C returns the same unanswered concern before adopting a source", asy
 });
 
 test("UC-06-D frozen compliance conflict stops navigation and explains recovery", async t => {
-  await mount(t, workspace({
+  const server = await mount(t, workspace({
     stage: "review_required",
     report: { id: "report", title: "合成研究", current_version_id: "v2" },
     versions: [version(2, { state: "ready_to_sign", version: 7, publication_scope_pending: false })],
@@ -367,4 +367,9 @@ test("UC-06-D frozen compliance conflict stops navigation and explains recovery"
   }));
   assert.ok(!document.querySelector('a[href="#/report-versions/v2/sign"]'));
   assert.match(page(), /尚缺法遵覆核.*利益衝突.*重新載入/);
+  server.value.review_requirement.missing = [];
+  server.value.stage = "ready_to_sign";
+  await click(button("重新載入覆核狀態"));
+  assert.ok(document.querySelector('a[href="#/report-versions/v2/sign"]'));
+  assert.equal(server.posts.length, 0);
 });

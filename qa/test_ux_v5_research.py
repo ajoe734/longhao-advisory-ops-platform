@@ -2526,6 +2526,16 @@ def test_direct_review_authority(desk, fault, monkeypatch):
         assert desk.get(f"/report-versions/{frozen['id']}/signing-package")["missing_reviews"] == ["compliance"]
         assert desk.sign(frozen).status_code == 409
         assert desk.count() == (0, 0, 0)
+        from longhao_platform.synthetic_seed import Result
+        from qa.test_ux_v4_people import approved, decide
+
+        decide(desk.seed, Result(201, disclosure.json(), disclosure.headers["etag"]), reviewer="compliance-supervisor")
+        approved(desk.seed, "clear_conflict", {"disclosure_id": disclosure.json()["id"]},
+                 subject="compliance-reviewer", maker="compliance-reviewer", reviewer="compliance-supervisor")
+        restored = workspace(client, path).json()
+        assert restored["stage"] == "ready_to_sign" and restored["signing"]["blocker"] is None
+        assert restored["versions"][0]["reviews"] == current["versions"][0]["reviews"]
+        assert desk.sign(frozen).status_code == 202
         return
     if fault == "late_conflict":
         assert direct().status_code == 201  # original receipt
