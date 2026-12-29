@@ -2915,6 +2915,36 @@ def test_review_evidence_outage(desk, monkeypatch, negative):
             assert desk.count() == (1, 1, 1)
 
 
+@pytest.mark.parametrize("entry", ["s07", "recovery"])
+def test_review_recovery_lookup_confirmed_failure_allows_retry(desk, entry):
+    from qa.test_ux_v4_recovery import get, act
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(version).json()
+    desk.provider.settle(request["provider_session_ref"], "failed")
+    if entry == "recovery":
+        actor = "analyst-signer"
+        original = get(desk.client, "signature", request["id"], actor)
+        response = act(desk.client, "signature", original, actor)
+        assert response.status_code == 200
+        assert response.json()["last_lookup"]["state"] == "failed"
+    else:
+        assert desk.ask(version).json()["result"] == "failed"
+
+    reload_signatures(desk)
+    signature = desk.outcome(version)["signature"]
+    assert signature["state"] == "failed"
+    assert signature["can_retry"] and not signature["can_query"]
+    assert desk.count() == (1, 0, 0)
+    current = desk.get(f"/report-versions/{version['id']}")
+    assert current["bundle_manifest_sha256"] == version["bundle_manifest_sha256"]
+    retry = desk.sign(current)
+    assert retry.status_code == 202, retry.text
+    assert desk.answer(current, retry.json()) == "accepted"
+    assert [row["state"] for row in desk.outcome(version)["signature"]["attempts"]] == ["failed", "verified"]
+    assert desk.count() == (2, 1, 1)
+
+
 def test_review_recovery_lookup_after_s07_success(desk):
     from qa.test_ux_v4_recovery import get, act
 
