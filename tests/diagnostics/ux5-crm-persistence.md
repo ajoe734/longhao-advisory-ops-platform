@@ -35,8 +35,32 @@ git diff --check cd2aae3afd514c33dc0ace52c0a6bfc90af3cece HEAD
 
 `2126c001e991ed616fc8c6251f9623f164ee28fc` 的 [首次完整競爭及中斷測試](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52475040319) 為 26 通過、0 略過、2 失敗。增加欄位限制測試的 `3ccdfd19a0e362c6db9daec7bcb49f4a0e4be725` 為 27 通過、0 略過、相同 2 失敗。兩次是同一輪開發診斷。最小重現為經 HTTP 產生一次 S07。longhao_platform/http.py 的 world.tick 同時交付兩個 opportunity_changed 與一個 source_generation_recorded，故一筆成功命令有四筆稽核。原斷言把三筆消費紀錄當成重複命令。改用 check_generation_audits 逐項核對命令結果、消費動作、收件結果及事件 ID 集合，不動業務或 relay。[修正後](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52476041816) `aa051456443653868af71423ce77ecfa9ec4b9c7` 為 30 通過、0 略過、0 失敗，加入亂序案例後為上列 31 案。
 
+## Codex2 第一輪退修與逐項回歸
+
+退修來源為本卡 2026-12-29 08:55:46 UTC 的 Codex2 reopen。原候選 `50e0e1aaf4ddad6344d680283442d49f1c8f72fd` 的 [31 案](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52476938152/job/162341851564) 未涵蓋下列缺陷。先提交重現，`git diff --name-only 50e0e1aa d435a636` 僅列診斷 Python 檔。重現與修正均在同庫 PR 以本文上方 pytest 命令執行，使用正式提案與補丁、合成資料。
+
+| 階段與完整 SHA | PG16.16 工作與證據 | 通過 | 失敗 | 略過 | 錯誤 | pytest 退出碼 |
+|---|---|---:|---:|---:|---:|---:|
+| 重現 `d435a636e0e8a9e96a0f6bb15e2698d81ec7fa60` | [52488522429](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52488522429/job/162380512620) [JUnit](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52488522429/artifacts/18131830432) | 30 | 11 | 0 | 0 | 1 |
+| 修正 1、2、4 `f3cfb06a5dd290d5d46e3d879a99aa6de90663cc` | [52489629861](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52489629861/job/162384220536) [JUnit](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52489629861/artifacts/18131462216) | 35 | 6 | 0 | 0 | 1 |
+| 再修正 5、6 `a6ab98bbd26bd7e4f60cff2ecec7370451f194ae` | [52489870558](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52489870558/job/162385041386) [JUnit](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52489870558/artifacts/18132241228) | 41 | 3 | 0 | 0 | 1 |
+| 再修正 3 `ff8be72072572ac77881b470ddf3f6521c0f712f` | [52490193494](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52490193494/job/162386116528) [JUnit](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52490193494/artifacts/18131578081) | 46 | 0 | 0 | 0 | 0 |
+
+每輪均解開 artifact，比對 GitHub digest、checkout.txt、server.json、postgres.txt、junit.xml 及 job 退出結果。上表最後一輪 SHA-256 為 `1a42d78eee2dd6c506ee437b8d78ceb9c99177a52fc39bb125debd944d630b39`。本輪新增的 15 案與先前 31 案一起跑。最終文件提交後的候選與同版快檢、PG16 結果另見 [PR #724](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/724) 和原卡 handoff。
+
+| Codex2 退修與重現路徑 | 舊版失敗 | 修正位置與 PG16 回歸結果 |
+|---|---|---|
+| 1　WorklistSweepWorker.run_once 及 /crm/sources/S07/generations | 同客戶兩申請重掃拋 StaleVersionError，兩個新訊號接回既有機會回 412 | postgres_repository._SweepItem、_Unit._advance 逐版 CAS。test_two_applications_resweep_and_reject_stale_versions 驗證重啟後一列 v4，拒絕 v3、v4、跳至 v6。test_multiple_signals_keep_every_opportunity_version_and_event 驗證事件 v1–4、同鍵重送和舊 If-Match 拒絕。2 通過 |
+| 2　CrmService._audit 注入 +08:00 時鐘 | 第一次重讀即因 event_hash 不同拒絕整個租戶 | storage_codec.encode 統一 UTC。test_audit_offset_and_utc_match_after_reopen 跨兩個 repository 再寫入並查實體時間與雜湊。1 通過 |
+| 3　主管核定活動子集後重送及退款 | 僅選 B、A 晚於成交、未列清單而 A 不合格三案均誤存 A | plugin.PostgresCrmService、domain.Conversion、crm.conversion.qualifying_activity_ids、_Unit.load／flush 保留核定時的活動。test_policy_selected_activity_survives_refund_and_replay 另驗缺 owner_since、多筆核定去重、重送不重查、缺核定子集回滾、沖回後不得改寫。5 通過。共用服務移交前的 v1 篩選重述與移除步驟見契約 |
+| 4　consents 巢狀 JSON 更新 | 1 改成 true 或 1.0 讀回仍為 int | postgres_repository._same／_changes 改用型別可區分的比較。test_nested_json_type_changes_survive_reopen 逐步重開並比對型別和值。2 通過 |
+| 5　領取後中斷或外部已接受而本地未回寫 | 到期後重建 worker 仍 processed=0 | workers/tasks/crm/tasks.py 的 OutboxPublisher 在補丁內新增到期領取與查詢。test_interrupted_outbox_lease_reconciles_before_resend 確認未到期不可搶、重啟雙工競爭僅一次發布及舊持有者失效。test_expired_lease_unknown_lookup_never_blindly_republishes 確認未知結果退避。3 通過，僅合成 bus |
+| 6　異租戶 FK | 舊測試先因缺少 work_item_by_dedupe 得 persistence_inconsistent | 保留 repository 的鍵值、payload、annual obligation 檢查。test_database_rejects_foreign_reference_only 以 longhao_m10 和各自合法的客戶寫入。同租戶成功，跨租戶分別得到 work_item_tenant_id_opportunity_id_fkey、fk_m10_source_contract 的 ForeignKeyViolation，失敗租戶零殘留。2 通過 |
+
+本輪補丁只在隔離副本改變正式模組。新增 Conversion.qualifying_activity_ids 為內部欄位，公開回應仍提供累積 evidence_activity_ids。未改 HTTP、事件 schema、RBAC 或 SUBSCRIPTION 的五個檔案。舊核定資料的回填、正式授權、供應者查詢與事件去重仍須接回時驗證。獨立審查、完整 CI、合併及外部驗收各自另記。
+
 ## 接回核對
 
-[SUBSCRIPTION #688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 試套 head 為 `7df6d43cddee4292f8e3760f438ca0ecea326d44`。以 git archive 匯出該版，git apply --check、git apply --whitespace=error 與 python3 -m compileall -q apps/api/src/modules/crm 均退出 0，三檔無文字衝突。該版改動 service、source_policy、synthetic_sources、ux_sources 和 consumer。新增 RenewalFacts.renewal_instruction 及 notice_blocker、SourceDecision.renewal_routes 計算屬性。RenewalFacts 由來源 port 供應，資料庫保存既有 facts 和 checks 的評估快照。repository.StoreState、domain、automation 及 plugin 沒有新增儲存欄位。需以實際接回版重跑診斷，尤其原事件及續約判定。
+[SUBSCRIPTION #688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 試套 head 為 `7df6d43cddee4292f8e3760f438ca0ecea326d44`。以 git archive 匯出該版，git apply --check、git apply --whitespace=error 與 python3 -m compileall -q apps/api/src/modules/crm 均退出 0，第一輪的三檔與本輪包含 domain.py、workers/tasks/crm/tasks.py 的五檔均無文字衝突。本輪在固定基準、ff8be720 及 #688 分別以獨立的暫存 Git 根目錄執行，五個套用後的檔案逐一比對 SHA-256 相同。該版改動 service、source_policy、synthetic_sources、ux_sources 和 consumer。新增 RenewalFacts.renewal_instruction 及 notice_blocker、SourceDecision.renewal_routes 計算屬性。RenewalFacts 由來源 port 供應，資料庫保存既有 facts 和 checks 的評估快照。#688 本身沒有新增 repository.StoreState、domain、automation 或 plugin 儲存欄位。需以實際接回版重跑診斷，尤其原事件及續約判定。
 
 正式落地順序、移除暫存步驟、SQLite 呼叫端、稽核授權、來源設定與 ATTRIBUTION 預覽限制見[契約](../../database/proposals/ux-v5/opportunity/crm-runtime-storage-contract.md)。正式供應者、Windows Edge、正式政策及外部驗收均未執行。本卡未填 operational_acceptance_sha 或 ux_v5_acceptance_report。
