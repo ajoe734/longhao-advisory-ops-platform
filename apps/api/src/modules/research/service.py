@@ -1468,7 +1468,9 @@ class ResearchWorkbench:
             )
             if prior:
                 return deepcopy(prior[1]), prior[2], True
-            report_key = f"research-publication-report:{fingerprint}"
+            # Equal payloads under different keys cannot share a commit receipt.
+            command = canonical_hash({"request_key": key, "fingerprint": fingerprint})
+            report_key = f"research-publication-report:{command}"
             if replay_key in self._pending_views:
                 # The response may have been lost after M07 committed both links.
                 receipt = self._binding("M07").repository.read(lambda state: state.idempotency.get(
@@ -1591,6 +1593,9 @@ class ResearchWorkbench:
                 raise PlatformError(503, "RESEARCH_PUBLICATION_LINK_UNCONFIRMED", "建議版本待確認，請重試原操作。", retryable=True) from exc
             except (DomainError, PublicationDomainError) as exc:
                 raise PlatformError(exc.status, exc.code, "正式發布範圍未被接受。", retryable=exc.retryable) from exc
+            # No receipt existed for this attempt. A successful retry just
+            # committed the report for the first time.
+            self._pending_views.pop(replay_key, None)
             return self._committed_view(principal, scope, replay_key, fingerprint, formal["id"])
 
     @staticmethod
