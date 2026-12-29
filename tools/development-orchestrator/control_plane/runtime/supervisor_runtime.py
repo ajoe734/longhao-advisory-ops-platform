@@ -149,6 +149,7 @@ from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
     end_is_unknown,
+    exit_cannot_be_seen,
     has_forgotten_runs,
     is_other_delivery,
     lease_is_outdated,
@@ -8029,6 +8030,7 @@ def poll_workers(
         unit_usage = worker_unit_cpu_usage(worker)
         if unit_usage is not None:
             worker_cpu_ticks[int(worker["pid"])] = unit_usage
+    unseen = [worker for worker in workers.values() if exit_cannot_be_seen(worker)]
     for run_id, worker in list(workers.items()):
         previous_last_event_at = worker.get("last_event_at")
         task = task_map.get(worker.get("task_id"), {})
@@ -8344,6 +8346,10 @@ def poll_workers(
             expected_completion_statuses=expected_completion_statuses,
             now=now,
         ) or changed
+    for worker in unseen:
+        # Whatever ended it here saw no exit. Only what the run itself reported says that it is over.
+        if is_terminal_worker(worker) and not worker.get("consumed_result_id"):
+            worker["given_up"] = True
     if (
         changed
         and isinstance(config, dict)

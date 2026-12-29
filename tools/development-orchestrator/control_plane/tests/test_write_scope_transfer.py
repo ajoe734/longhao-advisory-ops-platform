@@ -12653,6 +12653,90 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertEqual(self._r19_writers(cfg, "run-a"), ["run-a"])
         self.assertFalse(self._r20_start(cfg)[0])
 
+    # What a run can be on file as, and what that means: whether a transfer may take the scopes from its card,
+    # whether the next run of the card may start, and whether the run itself may still write to the board.
+    # At any time at most one of the last two holds.
+    R23_LIFECYCLE = {
+        "process running": ({"status": "running", "pid": os.getpid()}, (False, False, True)),
+        "process gone, nothing reported": ({"status": "running", "pid": 2**22 + 1}, (False, False, True)),
+        "never named a process": ({"status": "running", "pid": None}, (False, False, True)),
+        "being delivered": ({"status": "started", "pid": None, "delivery_phase": "delivering"}, (False, False, True)),
+        "inbox": ({"status": "manual_pending", "pid": None, "mode": "file_inbox"}, (False, False, True)),
+        "inbox with a PID": ({"status": "manual_pending", "pid": 2**22 + 1, "mode": "file_inbox"}, (False, False, True)),
+        "inbox called off": ({"status": "superseded", "pid": None, "mode": "file_inbox"}, (False, False, True)),
+        "waits for a decision": ({"status": "suspended_approval", "pid": None}, (False, False, True)),
+        "waits for its retry": (
+            {"status": "retry_backoff", "pid": None, "retry_count": 1, "next_retry_at": "2099-01-01T00:00:00Z"},
+            (False, False, True),
+        ),
+        "given up, end unknown": ({"status": "superseded", "pid": None, "given_up": True}, (False, True, False)),
+        "ended, process left": ({"status": "interrupted", "pid": None, "stopped_pid": os.getpid()}, (False, False, True)),
+        "ended, taken over": (
+            {"status": "completed", "pid": None, "consumed_result_id": "outcome:run-a:0"}, (True, True, False),
+        ),
+        "inbox settled": (
+            {"status": "completed", "pid": None, "mode": "file_inbox", "settled_by_run_id": "run-a"}, (True, True, False),
+        ),
+    }
+
+    def test_r23_the_life_of_a_run_reads_the_same_everywhere(self) -> None:
+        a, b = "UX5-ATTRIBUTION", "UX5-BONUS"
+        for name, (fields, expected) in self.R23_LIFECYCLE.items():
+            for how in ("as it is", "reload", "plain", "json", "from scratch", "forgotten"):
+                with self.subTest(name=name, how=how):
+                    found = []
+                    for asked in ("transfer", "start", "write"):
+                        case = self._r21_case()
+                        cfg = case._r13_inbox_board() if asked == "transfer" else case._r20_moved_board("r23-life")
+                        card, seat = (a, "claude2") if asked == "transfer" else (b, "codex2")
+                        case._r19_legacy(case._r19_run("run-a", card, **{"agent_id": seat, "mode": "codex", **fields}))
+                        if how in ("reload", "plain", "json"):
+                            older = case._r14_copies(runtime_repo.load_runtime_state(cfg)).get(how)
+                            case._r4_reload_and_save(cfg)
+                            if older is not None:
+                                runtime_repo.save_runtime_state(cfg, older)
+                        elif how == "from scratch":
+                            runtime_repo.save_runtime_state(cfg, runtime_repo.default_state())
+                        elif how == "forgotten":
+                            case._r15_evict(cfg, range(200))
+                        found.append(
+                            case.transfer(transfer_id="r23-life").ok if asked == "transfer" else
+                            case._r20_start(cfg)[0] if asked == "start" else bool(case._r19_writers(cfg, "run-a"))
+                        )
+                    self.assertEqual(tuple(found), expected)
+
+    def test_r23_a_run_that_never_named_a_process_owes_its_end_however_it_was_ended(self) -> None:
+        """No exit was seen, whatever the supervisor calls it afterwards."""
+        a = "UX5-ATTRIBUTION"
+        for status in ("running", "stalled"):
+            for pid in (None, 0):
+                for how in ("poll", "shutdown"):
+                    with self.subTest(status=status, pid=pid, how=how):
+                        case = self._r21_case()
+                        cfg = case._r13_inbox_board()
+                        case._r19_legacy(case._r19_run("run-a", a, status=status, pid=pid, agent_id="claude2", mode="codex"))
+                        if how == "shutdown":
+                            runtime.mark_supervisor_stopped(cfg, reason="test", terminate_workers=False)
+                        for _ in range(2):
+                            case._r5_tick(cfg)
+                            self.assertFalse(case.transfer(transfer_id="r23-end").ok)
+                        case._r15_evict(cfg, range(300))
+                        self.assertFalse(case.transfer(transfer_id="r23-end").ok)
+                        owner = case.read_task(a)["owner"]
+                        case._r5_command(
+                            cfg, "progress", [a, "Over"], AI_NAME=owner, ORCH_RUN_ID="run-a", WORKER_DELIVERY_FINAL="1",
+                        )
+                        case._r5_tick(cfg)
+                        res = case.transfer(transfer_id="r23-end")
+                        self.assertTrue(res.ok, res.error)
+
+    def test_r23_a_process_whose_exit_was_seen_owes_nothing(self) -> None:
+        cfg = self._r13_inbox_board()
+        self._r19_legacy(self._r19_run("run-a", "UX5-ATTRIBUTION", pid=2**22 + 1, agent_id="claude2", mode="codex"))
+        self._r5_tick(cfg)
+        res = self.transfer(transfer_id="r23-exit")
+        self.assertTrue(res.ok, res.error)
+
 
 if __name__ == "__main__":
     unittest.main()

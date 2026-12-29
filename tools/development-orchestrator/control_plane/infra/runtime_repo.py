@@ -1123,10 +1123,20 @@ def end_is_unknown(worker: Mapping[str, Any]) -> bool:
     )
 
 
+def exit_cannot_be_seen(worker: Mapping[str, Any]) -> bool:
+    """Whether this run goes on without having named a process, so that no poll can tell when it is over.
+
+    One that waits for a decision or for its retry has been stopped before.
+    """
+    return str(worker.get("status") or "").strip().lower() in {"running", "stalled"} and end_is_unknown(worker)
+
+
 def mark_delivery_unsettled(worker: dict[str, Any]) -> None:
     """Keep an outstanding delivery accountable after its status turns terminal."""
     if delivery_is_unsettled(worker):
         worker.setdefault("delivery_phase", "outstanding")
+    elif exit_cannot_be_seen(worker):
+        worker["given_up"] = True
 
 
 def receipt_is_ending(receipt: Any, *, reviewer: bool) -> bool:
