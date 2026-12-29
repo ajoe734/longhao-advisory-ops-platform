@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkAdoption } from "./member.mjs";
+import { checkAdoption, checkCommand, checkOutcome, privateRow } from "./member.mjs";
 
 test("the observed command must bind the original version, a key and no inferred trade", () => {
   const headers = { "if-match": '"3"', "idempotency-key": "synthetic" };
@@ -10,8 +10,6 @@ test("the observed command must bind the original version, a key and no inferred
   assert.throws(() => checkAdoption({ ...headers, "idempotency-key": "" }, body, 3));
   assert.throws(() => checkAdoption(headers, { ...body, executed_at: "2026-01-01" }, 3));
 });
-
-import { checkCommand, checkOutcome, privateRow } from "./member.mjs";
 
 const fixture = {
   contract: "contract", customer: "owner", advisor: "advisor", decision: "advice", snapshot: "source",

@@ -344,13 +344,27 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       assert.equal(data.event.event_id, s.decision);
       assert.equal(data.member_binding.customer_id, s.customer);
       assert.equal(data.member_binding.profile_version, s.profile);
+      if (name === "unsupported" || name === "changed") {
+        const statusPath = "/api/v1/decision-cases/" + s.case + "/source-status";
+        const [response] = await Promise.all([wait(statusPath),
+          page.getByRole("button", { name: "重新查詢來源現況" }).click()]);
+        current.source = await original(response);
+        assert.equal(response.status(), 200);
+        assert.equal(current.source.result.decision_case_id, s.case);
+        assert.equal(current.source.result.case_version, data.version);
+      }
       if (name === "unsupported") {
         assert.deepEqual(data.formal_research, []);
         assert.ok(data.allowed_actions.includes("supplement"));
         assert.ok(!data.allowed_actions.includes("link_research"));
-        return page.getByText(/目前沒有完整支持本次決策的正式研究/);
+        await page.getByLabel("選擇操作").selectOption("supplement");
+        await page.getByLabel("操作原因").fill("原報告方向或假設已不適用，需補足個別分析");
+        await page.getByText(/目前沒有完整支持本次決策的正式研究/).waitFor();
+        assert.ok(current.source.result.excluded_research.some(row => row.report_version_id && row.reasons.length));
+        return page.getByText(/同標的但不適用的報告/);
       }
       if (name === "changed") {
+        assert.ok(["changed", "withdrawn", "expired"].includes(current.source.result.source.state));
         assert.ok(!data.allowed_actions.includes("supplement") && !data.allowed_actions.includes("link_research"));
         return page.getByText(/客戶資料已更新|來源已更新|來源已失效|來源已撤回/).first();
       }
@@ -364,8 +378,13 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
         return page.locator("dd").filter({ hasText: s.snapshot });
       }
       assert.equal(name, "supported");
+      assert.ok(s.report && s.publication, "missing linked report or private delivery");
       assert.ok(data.formal_research.some(r => r.report_version_id === s.report)
         || data.linked_research?.report_version_id === s.report);
+      if (data.allowed_actions.includes("link_research")) {
+        await page.getByLabel("選擇操作").selectOption("link_research");
+        await page.getByLabel("正式研究版本").selectOption(s.report);
+      }
       await page.locator('a[href*="' + s.report + '"]').waitFor();
       return page.getByText(/引用不代表已簽署本次決策/);
     }
@@ -440,6 +459,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       }
       case "wrongRecipient":
         assert.deepEqual(data.decisions, []);
+        assert.ok(!(await panel.innerText()).includes(s.wrong));
         return text("目前沒有可檢視的專屬決策。");
       case "private":
         privateRow(data, s);
@@ -477,7 +497,8 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
   for (const step of steps) {
     const key = case_id + "." + step.name;
     current = { binding, case_id, step: step.name, screen: step.screen, method: step.method,
-      kind: "browser", status: "failed", contract: s.contract, before: version, after: version, writes: 0 };
+      kind: "browser", status: "failed", contract: s.contract, before: version, after: version, writes: 0,
+      expectedRole: step.role, expectedPath: step.path.replace(/\{(\w+)\}/g, (_, k) => s[k]) };
     try {
       const data = await open(step);
       current.initial = current.request;
@@ -496,6 +517,8 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       current.error = String(err.message).slice(0, 450);
       errors.push(step.name);
     } finally {
+      current.route ??= new URL(page.url()).hash;
+      current.role ??= await identity.inputValue({ timeout: 500 }).catch(() => null);
       const file = key + ".png";
       const bytes = await page.screenshot({ path: join(folder, file), mask: [page.locator(".identity")],
         animations: "disabled" }).catch(() => null);

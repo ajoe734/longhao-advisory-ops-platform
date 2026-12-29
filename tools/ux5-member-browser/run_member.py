@@ -243,6 +243,7 @@ def check_case(folder, b, case):
     require(row["binding"] == b and row["case_id"] == case and row["status"] == "passed", case)
     sample = row["sample"]
     require(sample["contract"] and sample["customer"] and sample["version"] > 0, "empty sample")
+    require(not sample.get("gap"), "unresolved product precondition")
     if case.endswith(("09-A-N01", "09-A-E02")):
         require(sample["creates"] == 1 and sample["lookups"] == int(case.endswith("E02"))
                 and sample["request"], "reference recovery")
@@ -273,12 +274,13 @@ def report(folder, b, product_status):
     rows, screens, flows = {}, {}, {}
     for case, steps in PLAN.items():
         file = folder / (case + ".json")
-        status = "not_run"
+        status, reason = "not_run", "無產品實測原件"
         if file.exists():
             try:
+                reason = read(file)["sample"].get("gap") or "檢查失敗，詳見產品記錄與逐步原件"
                 check_case(folder, b, case)
-                status = "passed"
-            except (OSError, ValueError, KeyError, TypeError, struct.error, zlib.error):
+                status, reason = "passed", None
+            except (AttributeError, OSError, ValueError, KeyError, TypeError, struct.error, zlib.error):
                 status = "failed"
         actions = []
         for step in steps:
@@ -295,7 +297,7 @@ def report(folder, b, product_status):
                                 original=raw.name if raw.exists() else None,
                                 image=key + ".png" if (folder / (key + ".png")).exists() else None))
             screens.setdefault(step.screen, {})[key] = state
-        rows[case] = dict(status=status, steps=actions, original=file.name if file.exists() else None)
+        rows[case] = dict(status=status, reason=reason, steps=actions, original=file.name if file.exists() else None)
         flows.setdefault(case.rsplit("-", 1)[0], {})[case] = status
 
     def group(items):
@@ -310,6 +312,7 @@ def report(folder, b, product_status):
         })
     passed = product_status == "passed" and all(x["status"] == "passed" for x in rows.values())
     return dict(binding=b, task="UX5-MEMBER", environment="test", provider="synthetic",
+                scope="1440×900 zh-TW Chrome 合成操作，正式政策及母卡驗收另核",
                 product_status=product_status, result="passed" if passed else "not_passed",
                 flows=group(flows), screens=screen_report, cases=rows, originals=index(folder))
 

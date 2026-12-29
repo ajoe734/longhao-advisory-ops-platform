@@ -221,6 +221,8 @@ def advice(p, case, s, show):
             s["report"] = linked.get("report_version_id")
             matching = [row for row in p.view(MEMBER)["decisions"] if row["decision_id"] == s["decision"]]
             s["publication"] = matching[0]["publication_id"] if matching else None
+            if not matching or not s["report"]:
+                s["gap"] = "無同一決策的已整合研究版本或本人交付，工具不簽署或發布"
         show()
         if case == "10-A-N01":
             assert s["publication"] and s["report"] and p.can_read(s["report"])
@@ -236,6 +238,7 @@ def advice(p, case, s, show):
     service = p.world.service("M02", "member_portfolio_service")
     if case.startswith("10-C"):
         if not service or not getattr(service.executions, "is_fake", False):
+            s["gap"] = "產品未註冊合成成交來源"
             show()
             pytest.fail("product lacks registered synthetic execution provider")
         provider = register_statement(service, binding, decision, case, s)
@@ -249,6 +252,8 @@ def advice(p, case, s, show):
         before = p.get(MEMBER, path)
     if case in ("10-B-N01", "10-B-E02"):
         s["delivered"] = wire_time(utc_now())
+        if not service or not getattr(service.delivery_stages, "is_fake", False):
+            s["gap"] = "產品未註冊合成交付分階來源"
         # Supply the fake channel's read-only input only at an already wired delivery port.
         if service and getattr(service.delivery_stages, "is_fake", False):
             stage = DeliveryStageSnapshot(str(uuid4()), "delivered", wire_time(decision.published_at),
@@ -267,7 +272,7 @@ def advice(p, case, s, show):
                 stage = delivered
             if case == "10-B-E02":
                 show("unread")
-                stage = replace(stage, state="read", read_at=wire_time(utc_now()), version=3)
+                stage = replace(stage, read_at=wire_time(utc_now()), version=3)
     if case == "10-B-E03":
         # datetime-local uses whole seconds. Never backdate a self-report before the publication.
         at = utc_now().replace(microsecond=0) + timedelta(seconds=1)
@@ -302,18 +307,17 @@ if os.getenv("MEMBER_BROWSER_DIR"):
         save(file, record)
 
         def show(through=None):
-            while pending:
-                count = next((i for i, step in enumerate(pending, 1) if step.name == through), len(pending))
-                batch = pending[:count]
-                del pending[:count]
-                sample["current"] = p.version()
-                sample.setdefault("version", sample["current"])
-                save(file, record)
-                try:
-                    runner.capture(p.client.app, folder, b, case_id, sample, batch)
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-                    record["failures"].append(dict(steps=[step.name for step in batch], error=type(exc).__name__))
-                return
+            assert pending
+            count = len(pending) if through is None else [step.name for step in pending].index(through) + 1
+            batch = pending[:count]
+            del pending[:count]
+            sample["current"] = p.version()
+            sample.setdefault("version", sample["current"])
+            save(file, record)
+            try:
+                runner.capture(p.client.app, folder, b, case_id, sample, batch)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                record["failures"].append(dict(steps=[step.name for step in batch], error=type(exc).__name__))
 
         try:
             assert ROOT.resolve() == Path.cwd() and p.runtime.config.admin_root == ROOT / "apps/admin/dist"
@@ -581,3 +585,27 @@ def test_no_listener_outside_hosted_dispatch(monkeypatch):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     with pytest.raises(ValueError, match="hosted dispatch"):
         runner.capture(None, None, {}, "", {}, [])
+
+
+def test_workflow_dispatch_and_artifact_policy():
+    import re
+    import yaml
+    workflow = yaml.load((runner.TOOL / ".github/workflows/ux5-member-browser.yml").read_text(),
+                         Loader=yaml.BaseLoader)
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["product_sha"]["required"] == "true"
+    job = workflow["jobs"]["member"]
+    assert runner.REPO in job["if"] and "head.repo.full_name == github.repository" in job["if"]
+    actions = [step for step in job["steps"] if "uses" in step]
+    assert all(re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40}", x["uses"]) for x in actions)
+    checkouts = [x["with"] for x in actions if x["uses"].startswith("actions/checkout@")]
+    assert [x["path"] for x in checkouts] == ["tool", "product"]
+    assert [x["ref"] for x in checkouts] == ["${{ env.TOOL_SHA }}", "${{ env.PRODUCT_SHA }}"]
+    assert all(x["persist-credentials"] == "false" for x in checkouts)
+    assert "always()" in actions[-1]["if"] and actions[-1]["uses"].startswith("actions/upload-artifact@")
+    assert actions[-1]["with"]["if-no-files-found"] == "error"
+    commands = "\n".join(x.get("run", "") for x in job["steps"])
+    assert "npm run build --prefix product/apps/admin" in commands
+    assert "run_member.py capture evidence --product product" in commands
+    assert "run_member.py verify evidence --product product" in commands
+    assert "git apply" not in commands
