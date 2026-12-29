@@ -1,9 +1,9 @@
 diff --git a/api/build_contracts.py b/api/build_contracts.py
-index e5ee5ec..7e4f90d 100644
+index 6d7dfabf6dcb3c70d0e2db4cd2bd3e2113655d5a..a6bdec03d25e9c1caae10c8f2d2fe950b30d7931 100644
 --- a/api/build_contracts.py
 +++ b/api/build_contracts.py
-@@ -1648,7 +1648,8 @@ for code,description in error_descriptions.items():
- # Frame 21 analytics projects already authorized module evidence.
+@@ -2075,7 +2075,8 @@ for code,description in error_descriptions.items():
+ PERIOD_KEY = S['PeriodClose']['properties']['close_key']
  METRIC_ID = enum('eligible_match_rate','recommendation_acceptance_rate','signal_processing_time','research_basis_completeness',
      'valid_delivery_rate','same_source_upgrade_rate','rule_conversion_rate','renewal_rate','automatic_reconciliation_rate',
 -    'refund_completion_time','service_cost_per_customer','audit_evidence_time','unknown_resolution_time')
@@ -12,7 +12,7 @@ index e5ee5ec..7e4f90d 100644
  ANALYTIC_MODE = enum('module_data','mock_reconciliation')
  ANALYTIC_GROUP = string(maxlen=200)
  ANALYTIC_AMOUNT = string(maxlen=120)
-@@ -1658,23 +1659,40 @@ ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','rec
+@@ -2085,23 +2086,42 @@ ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','rec
  ANALYTIC_CATEGORY = enum('shared_research','ai','data','labor','fulfilment')
  ANALYTIC_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,marketing,delivery_operator,service_agent,service_supervisor,internal_auditor,platform_admin'
  ANALYTIC_DETAIL_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,delivery_operator,service_agent,service_supervisor,internal_auditor'
@@ -41,27 +41,33 @@ index e5ee5ec..7e4f90d 100644
     ],description='每個指標分別驗證原始紀錄讀取權限，只回傳該租戶與相符時段的證據。')
  op('M14','get','/analytics/service-economics','get_analytics_service_economics',None,'AnalyticsEconomics','查詢三條服務鏈的收現、認列、成本及貢獻',
     'finance_operator,finance_checker',etag=False,extra_params=ANALYTIC_PARAMS)
++ANALYTIC_LOOKUP = [{'in':'header','name':'Analytics-Lookup-Only','required':False,'schema':enum('true'),
++    'description':'僅以原鍵與原請求摘要查回。查無收據時回報 unknown，禁止建立工作。'}]
 +op('M14','post','/analytics/improvements/preview','preview_analytics_improvement','AnalyticsImprovementSelection','AnalyticsImprovementSnapshot','預覽並鎖定改善交辦來源快照',
 +   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
 +   description='須帶合法 Idempotency-Key 標頭（依 tenant+principal+operation+key 驗證）。僅回傳授權範圍與完整成熟快照。')
 +op('M14','post','/analytics/improvements/submit','submit_analytics_improvement','AnalyticsImprovementRequest','AnalyticsHandoffResult','委派建立改善工作（防重與未知查回）',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,extra_params=ANALYTIC_LOOKUP,
 +   description='須帶合法 Idempotency-Key 標頭；若本文亦提供 idempotency_key，必須與標頭完全一致（不一致回 422）。已受理命令先以原鍵與摘要查回。')
 +op('M14','post','/analytics/improvements/compare','compare_analytics_improvement','AnalyticsImprovementCompareRequest','AnalyticsImprovementComparison','比較改善工作觀察期前後結果',
 +   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
 +   description='須帶合法 Idempotency-Key 標頭。嚴格核對工作 ID、原快照、分子分母、來源/規則/政策版本、兩期成熟度與單位，並按指標方向判斷達標。')
 +op('M14','post','/analytics/data-gaps/dispatch','dispatch_analytics_data_gap','AnalyticsDataGapRequest','AnalyticsHandoffResult','派工資料責任人補齊缺口來源',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,extra_params=ANALYTIC_LOOKUP,
 +   description='須帶合法 Idempotency-Key 標頭；若本文亦提供 idempotency_key，必須與標頭完全一致（不一致回 422）。已受理命令先以原鍵與摘要查回。')
  add('AnalyticsPeriod',{'start':D,'end':D,'timezone':enum('Asia/Taipei'),'as_of':T})
  analytic_request={'period':ref('AnalyticsPeriod'),'mode':ANALYTIC_MODE,'metric_version':string(maxlen=80)}
  analytic_summary={
-@@ -1686,11 +1704,12 @@ add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
+@@ -2113,11 +2133,16 @@ add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
  add('AnalyticsMetric',{'id':METRIC_ID,'title':string(maxlen=160),'source':string(maxlen=200),'formula':string(maxlen=250),
      'denominator_label':string(maxlen=160),'unit':enum('ratio','minutes','TWD'),**analytic_summary,
      'source_version':nullable(string(maxlen=1000)),'groups':arr(ref('AnalyticsGroup'),0,100000),'can_drill':B})
 -add('AnalyticsOverview',{**analytic_request,'metrics':arr(ref('AnalyticsMetric'),0,13),'can_view_economics':B})
-+add('AnalyticsOverview',{**analytic_request,'metrics':arr(ref('AnalyticsMetric'),0,17),'can_view_economics':B})
++add('AnalyticsWorkRef',{'work_id':string(maxlen=200),'metric':METRIC_ID,'observe_from':D,'observe_until':D})
++add('AnalyticsHandoffAccess',{'improvement_version':nullable(ANALYTIC_COUNT),'data_gap_version':nullable(ANALYTIC_COUNT),
++    'works':arr(ref('AnalyticsWorkRef'),0,100)})
++add('AnalyticsOverview',{**analytic_request,'metrics':arr(ref('AnalyticsMetric'),0,17),'can_view_economics':B,
++    'handoff':ref('AnalyticsHandoffAccess')},[*analytic_request,'metrics','can_view_economics'])
  add('AnalyticsSource',{'module':string(maxlen=80),'resource':string(maxlen=160),'id':string(maxlen=180),
      'at':T,'version':string(maxlen=160),'link':nullable(string(maxlen=250))})
  add('AnalyticsRecord',{'id':string(maxlen=200),'at':T,'numerator':ANALYTIC_AMOUNT,'denominator':ANALYTIC_AMOUNT,
@@ -70,7 +76,7 @@ index e5ee5ec..7e4f90d 100644
      'sources':arr(ref('AnalyticsSource'),0,100000)})
  add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_version':string(maxlen=1000),
      'records':arr(ref('AnalyticsRecord'),0,100),'gaps':arr(string(maxlen=400),0,100),
-@@ -1698,16 +1717,51 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
+@@ -2125,16 +2150,66 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
  analytic_flows=obj({kind:nullable(ANALYTIC_AMOUNT) for kind in ANALYTIC_KIND['enum']})
  analytic_costs=obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']})
  add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,'costs':analytic_costs,
@@ -97,20 +103,35 @@ index e5ee5ec..7e4f90d 100644
 +    'service_cost_per_customer','complaint_rate','first_contact_resolution_rate','obligation_completion_rate',
 +    'research_basis_completeness','automatic_reconciliation_rate')
 +add('AnalyticsImprovementSelection',{'metric':ANALYTIC_HANDOFF_METRIC,'group':nullable(ANALYTIC_GROUP),
-+    'start':D,'end':D,'as_of':T,'record_id':string(maxlen=200)})
++    'start':D,'end':D,'as_of':T,'record_id':string(maxlen=200),'source':nullable(string(maxlen=160)),
++    'service':nullable(ANALYTIC_CHAIN),'rule_version':nullable(string(maxlen=160))},
++    ['metric','group','record_id','start','end','as_of'])
 +add('AnalyticsImprovementRef',{'module':string(maxlen=80),'resource':string(maxlen=160),'id':string(maxlen=180),
 +    'version':string(maxlen=160),'at':T})
 +add('AnalyticsImprovementSnapshot',{'selection':ref('AnalyticsImprovementSelection'),'metric_version':string(maxlen=80),
 +    'source_version':string(maxlen=1000),'rule_versions':arr(string(maxlen=160),1,20),
 +    'value':ANALYTIC_AMOUNT,'unit':enum('ratio','minutes','TWD'),'numerator':ANALYTIC_AMOUNT,'denominator':ANALYTIC_AMOUNT,
-+    'evidence':arr(ref('AnalyticsImprovementRef'),0,1000),'fingerprint':SHA})
++    'evidence':arr(ref('AnalyticsImprovementRef'),1,100000),'fingerprint':SHA,'population_digest':SHA})
 +S['AnalyticsImprovementRequest']=obj({'selection':ref('AnalyticsImprovementSelection'),'fingerprint':SHA,
 +    'module':enum('M10','M13','M06','M14'),'owner_id':U,'problem':string(maxlen=1000),'measure':string(maxlen=1000),
 +    'target':string(maxlen=40),'observe_from':D,'observe_until':D,'expected_version':ANALYTIC_COUNT,'idempotency_key':string(maxlen=128)},
 +    ['selection','fingerprint','module','owner_id','problem','measure','target','observe_from','observe_until','expected_version'])
 +add('AnalyticsHandoffResult',{'state':enum('not_connected','unknown','confirmed'),'work_id':nullable(string(maxlen=200))})
 +S['AnalyticsImprovementCompareRequest']=obj({'work_id':string(maxlen=200),'as_of':nullable(T)},['work_id'])
++add('AnalyticsQuality',{'metric':METRIC_ID,'group':nullable(ANALYTIC_GROUP),'source_version':string(maxlen=1000),
++    'value':ANALYTIC_AMOUNT,'numerator':ANALYTIC_AMOUNT,'denominator':ANALYTIC_AMOUNT})
++add('AnalyticsAccounting',{'policy_state':enum('approved','TBD'),'currency':nullable(string(maxlen=3)),
++    **{key:nullable(ANALYTIC_AMOUNT) for key in ('recognized','collected','refunded','commission_paid',
++        'direct_cost','shared_cost','total_cost','contribution')},
++    'statement_version':nullable(string(maxlen=1000)),'evidence_digest':SHA,'gaps':arr(string(maxlen=400),0,100)})
++add('AnalyticsComparisonPeriod',{'start':D,'end':D,'as_of':T,'group':nullable(ANALYTIC_GROUP),
++    'metric_version':string(maxlen=80),'source_version':string(maxlen=1000),'rule_versions':arr(string(maxlen=160),1,20),
++    'record_ids':arr(string(maxlen=200),1,100000),'population_digest':SHA,
++    'numerator':ANALYTIC_AMOUNT,'denominator':ANALYTIC_AMOUNT,'accounting':nullable(ref('AnalyticsAccounting')),
++    'quality':arr(ref('AnalyticsQuality'),0,100000)})
 +add('AnalyticsImprovementComparison',{'state':enum('not_connected','comparable','immature','not_comparable'),'comparable':B,
++    'selection':nullable(ref('AnalyticsImprovementSelection')),'baseline':nullable(ref('AnalyticsComparisonPeriod')),
++    'followup':nullable(ref('AnalyticsComparisonPeriod')),'contribution_delta':nullable(ANALYTIC_AMOUNT),
 +    'work_id':string(maxlen=200),'metric':nullable(METRIC_ID),'unit':nullable(enum('ratio','minutes','TWD')),
 +    'as_of':nullable(T),'baseline_value':nullable(ANALYTIC_AMOUNT),'followup_value':nullable(ANALYTIC_AMOUNT),
 +    'delta':nullable(ANALYTIC_AMOUNT),'target':nullable(ANALYTIC_AMOUNT),'target_met':nullable(B),
@@ -121,21 +142,45 @@ index e5ee5ec..7e4f90d 100644
 +    'start':D,'end':D,'as_of':T,'module':enum('M02','M06','M10','M13','M14'),'owner_id':U,
 +    'gap_summary':string(maxlen=1000),'expected_version':ANALYTIC_COUNT,'idempotency_key':string(maxlen=128)},
 +    ['scope','start','end','as_of','module','owner_id','gap_summary','expected_version'])
- paths={}
- for row in OPS:
-  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
+ # UC-15-C: opt-in M14 simulation only. No payout, accounting or production authority.
+ payable_event = 'finance.payable_changed'
+ payable_root = '/finance/payables'
 diff --git a/apps/api/src/longhao_platform/http.py b/apps/api/src/longhao_platform/http.py
-index 196a210..33a73c4 100644
+index 7f2e60028fa2c656cce945075fdb469426706a93..6fd1609aba71b7dc69544d5f1635dc559eef3a22 100644
 --- a/apps/api/src/longhao_platform/http.py
 +++ b/apps/api/src/longhao_platform/http.py
-@@ -160,7 +160,12 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
+@@ -11,7 +11,8 @@ from fastapi.staticfiles import StaticFiles
+ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+ from longhao_platform.synthetic_world import existing_world
+ from longhao_platform.types import PlatformError, Principal, Request
+-from modules.analytics.http import analytics_router
++from modules.analytics.domain import UX5_EXTENDED_POLICY
++from modules.analytics.http import AnalyticsBindings, analytics_router
+ from modules.analytics.mock_facts import MockFacts
+ from modules.analytics.module_facts import ModuleFacts
+ from modules.analytics.service import AnalyticsService
+@@ -21,7 +22,7 @@ from modules.compliance.entrypoints import dependency as service_capability_depe
+ from modules.people.http import people_router
+
+
+-def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
++def create_app(runtime: PlatformRuntime | None = None, *, analytics_bindings: AnalyticsBindings | None = None) -> FastAPI:
+     # The recovery sources import the normal domain modules; defer this route
+     # wiring until the application boundary is being built to avoid a module
+     # initialization cycle with the shared work-item projection.
+@@ -170,7 +171,17 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
          }
 
      world = existing_world(runtime)
 -    analytics = AnalyticsService(ModuleFacts(lambda: existing_world(runtime), runtime.store), MockFacts(world.tenant_id if world else None))
-+    from modules.analytics.domain import UX5_EXTENDED_POLICY
++    bindings = analytics_bindings or AnalyticsBindings()
++    app.state.analytics_bindings = bindings
 +    analytics = AnalyticsService(
-+        ModuleFacts(lambda: existing_world(runtime), runtime.store, policy=UX5_EXTENDED_POLICY),
++        ModuleFacts(
++            lambda: existing_world(runtime), runtime.store, policy=UX5_EXTENDED_POLICY,
++            cost_statement_source=bindings.costs, customer_result_source=bindings.customer_results,
++            forecast_source=bindings.forecast, annual_review_receipt_source=bindings.annual_receipts,
++        ),
 +        MockFacts(world.tenant_id if world else None),
 +        policy=UX5_EXTENDED_POLICY,
 +    )
@@ -143,7 +188,7 @@ index 196a210..33a73c4 100644
 
      @app.get("/api/v1/work-items", tags=["shared-workspace"])
 diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
-index f6e880e..599bbcd 100644
+index f1eab45fc55a16af18d1b18505fb7d7305bd53e9..e231393790cf7437a95de41b129afa83a70dc1d5 100644
 --- a/config/rbac-matrix.csv
 +++ b/config/rbac-matrix.csv
 @@ -204,6 +204,10 @@ M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_check
@@ -158,7 +203,7 @@ index f6e880e..599bbcd 100644
  M02,create_subscription_application,POST,/subscriptions/applications,member,self_or_authorized_staff,tenant + linked customer + fixed plan + company authority
  M02,revise_subscription_application,POST,/subscriptions/applications/{application_id}/revision,member,self,tenant + linked customer + own application returned for a new signature + If-Match
 diff --git a/qa/test_ux_v4_analytics.py b/qa/test_ux_v4_analytics.py
-index 3f3c88d..bfca72d 100644
+index 3f3c88dc794799de1f3bf10418cf2a3ab7296c65..2dac17905cc53c8ea81c0cdf53a8ee946927f987 100644
 --- a/qa/test_ux_v4_analytics.py
 +++ b/qa/test_ux_v4_analytics.py
 @@ -21,7 +21,7 @@ from longhao_platform.http import create_app
@@ -166,7 +211,7 @@ index 3f3c88d..bfca72d 100644
  from longhao_platform.synthetic_seed import Seeder, iso, seed_app
  from longhao_platform.synthetic_world import existing_world
 -from modules.analytics.domain import DEFINITIONS, TAIPEI, utc_now
-+from modules.analytics.domain import ALL_DEFINITIONS, DEFINITIONS, TAIPEI, utc_now
++from modules.analytics.domain import ALL_DEFINITIONS, TAIPEI, utc_now
  from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
  from modules.legendflow_delivery.ports import IntegrationKey
  from qa.test_ux_v4_research import platform as research_platform
@@ -179,3 +224,37 @@ index 3f3c88d..bfca72d 100644
          assert overview["period"]["start"] == QUERY["period_start"]
          assert overview["period"]["end"] == QUERY["period_end"]
          assert overview["period"]["timezone"] == "Asia/Taipei"
+diff --git a/tools/ux5-kpi-evidence/run_kpi.py b/tools/ux5-kpi-evidence/run_kpi.py
+index 8fed7568b8dd7561b7dbfdce8be1d10ebb5d01cc..afd65e560ebe688815e36334de5bb3cf5d17b5eb 100644
+--- a/tools/ux5-kpi-evidence/run_kpi.py
++++ b/tools/ux5-kpi-evidence/run_kpi.py
+@@ -136,12 +136,14 @@ def compare_control(ctx, record_id):
+     overview = service.view(sales, BASE["start"], BASE["end"], "module_data", BASE["as_of"])
+     metric, = [m for m in overview["metrics"] if m["id"] == METRIC]
+     group, = metric["groups"]
++    selection = Selection(metric=METRIC, group=GROUP, record_id=record_id, **BASE)
++    snapshot = ImprovementHandoff(service).preview(sales, selection.model_dump())
+     work = ImprovementWorkRecord(
+         work_id="control", tenant_id=str(sales.tenant_id), module="M10", owner_id=str(sales.actor_id),
+-        selection=Selection(metric=METRIC, group=GROUP, record_id=record_id, **BASE),
++        selection=selection, population_digest=snapshot.population_digest,
+         baseline_value=group["value"], baseline_numerator=group["numerator"],
+         baseline_denominator=group["denominator"], unit=metric["unit"], metric_version=overview["metric_version"],
+-        source_version=metric["source_version"], rule_versions=("S01@1.1",), target="0.5", **OBSERVE)
++        source_version=metric["source_version"], rule_versions=snapshot.rule_versions, target="0.5", **OBSERVE)
+
+     class WorkPort:
+         def read(self, principal, work_id):
+diff --git a/tools/ux5-kpi-evidence/test_kpi.mjs b/tools/ux5-kpi-evidence/test_kpi.mjs
+index d3842eb62872cc8ab3e10c93dde892b7e0be409b..b4a76ad2c142211743b14b45c99a3abd89f1e5f2 100644
+--- a/tools/ux5-kpi-evidence/test_kpi.mjs
++++ b/tools/ux5-kpi-evidence/test_kpi.mjs
+@@ -46,7 +46,7 @@ if (process.argv.includes("--component")) {
+         import { createImprovementHttpPort, createDataGapHttpPort } from "./features/analytics/AnalyticsImprovementHttpPort";
+         window.mount = (fetcher, expected_version) => {
+           const target = {expected_version};
+-          const port = createImprovementHttpPort(fetcher, target, {sendIdempotencyHeader:true});
++          const port = createImprovementHttpPort(fetcher, target);
+           createRoot(document.querySelector("main")).render(<AnalyticsWorkbench fetcher={fetcher}
+             improvementPort={port} dataGapPort={createDataGapHttpPort(fetcher,target)} />);
+         };` : null}],
