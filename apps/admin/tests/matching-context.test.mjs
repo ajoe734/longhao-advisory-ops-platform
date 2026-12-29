@@ -717,3 +717,31 @@ test("尚無評次的首次評估在取得引用後仍須核對原鍵，不能�
   assert.equal(ui.window.sessionStorage.length, 0);
   assert.ok(!ui.requests.some(r => r.url.includes("?evaluation_version=")));
 });
+
+test("無引用評次在重播前再次變更，須重查原評次，不能用同為空的引用當成同案", async t => {
+  let live = incomplete;
+  const ui = start(t, independent, request => {
+    if (request.url === path(customer)) return Response.json(live);
+    if (request.url === historyOne) return Response.json({ ...incomplete, version: live.version });
+    if (request.method === "POST") throw new TypeError("unknown outcome");
+    if (request.url.endsWith("/clarification")) return Response.json({ ...record, version: live.version,
+      evaluation_version: live.evaluation_version });
+  });
+  await lookup(ui);
+  await ui.ready();
+  ui.find("請求釐清").click();
+  await until(() => ui.find("查詢原筆"));
+  ui.find("查詢原筆").click();
+  await until(() => ui.find("以原鍵重播"));
+  live = { ...incomplete, version: 3, evaluation_version: 2 };
+  ui.find("以原鍵重播").click();
+  await until(() => !ui.find("以原鍵重播") && !ui.panel().textContent.includes("送出中"));
+  assert.equal(ui.posts().length, 1);
+  ui.find("查詢").click();
+  await ui.ready();
+  assert.ok(ui.find(reconcileOne) && !ui.find("以原鍵重播"));
+  ui.find(reconcileOne).click();
+  await until(() => ui.find("以原鍵重播"));
+  assert.ok(ui.panel().textContent.includes(commandParts(ui.posts()[0])[1]));
+  assert.equal(ui.posts().length, 1);
+});
