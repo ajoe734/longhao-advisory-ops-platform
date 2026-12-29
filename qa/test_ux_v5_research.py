@@ -1703,8 +1703,9 @@ def test_retry_readability(desk, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("failure", [1, 2])
-def test_digest_mismatch_stays_suppressed(desk, monkeypatch, failure):
-    _check_readability_fault(desk, monkeypatch, failure, timeout=False)
+@pytest.mark.parametrize("method", ["content_sha256", "digest_gap", "linked_digest_gap", "evidence_gap", "scope_recheck_gap"])
+def test_digest_mismatch_stays_suppressed(desk, monkeypatch, failure, method):
+    _check_readability_fault(desk, monkeypatch, failure, timeout=False, method=method)
 
 
 @pytest.mark.parametrize("failure", [1, 2])
@@ -1817,7 +1818,7 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
                     if (tenant, asset_id) == (target.tenant_id, key):
                         checks += 1
                         if checks == (2 if fault == "scope_recheck_gap" else 1):
-                            return None
+                            return None if timeout else "0" * 64
                     return original_digest(tenant, asset_id)
 
                 with monkeypatch.context() as outage:

@@ -96,8 +96,8 @@ class MemberAssets:
         return manifest.asset_id, manifest.sha256
 
 
-def matches_advice(world: SyntheticWorld, report, advice) -> bool:
-    """Compare the synthetic M08 record with the scope stored for the formal version."""
+def matches_advice(world: SyntheticWorld, report, advice) -> bool | None:
+    """Compare the M08 record with the signed scope. None means its digest is unavailable."""
     if (not advice or advice.tenant_id != report.tenant_id or advice.id not in report.recommendation_version_ids
             or advice.source_candidate_id != report.source_candidate_id or report.id not in advice.supporting_report_version_ids
             or report.evidence_snapshot_asset_ids != report.bundle_manifest.get("evidence_snapshot_asset_ids")):
@@ -110,7 +110,10 @@ def matches_advice(world: SyntheticWorld, report, advice) -> bool:
         return False
     asset = scopes[0]
     assets = world.service("M07", "service").assets
-    if not assets.sha256_of(report.tenant_id, asset.asset_id) == asset.sha256 == sha256(asset.content.encode()).hexdigest():
+    digest = assets.sha256_of(report.tenant_id, asset.asset_id)
+    if digest is None:
+        return None
+    if not digest == asset.sha256 == sha256(asset.content.encode()).hexdigest():
         return False
     try:
         terms = json.loads(asset.content)

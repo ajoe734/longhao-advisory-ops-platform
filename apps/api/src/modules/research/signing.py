@@ -377,8 +377,12 @@ class ReplacedPackageGuard:
         published, advice = self._world.modules["M08"].repository.read(lambda state: (
             (tenant_id, recommendation_version_id) in state.publications_by_version,
             state.versions.get((tenant_id, recommendation_version_id))))
-        if version is not None and not matches_advice(self._world, version, advice):
-            raise PublicationNotFound("advice differs from the signed scope")
+        if version is not None:
+            matches = matches_advice(self._world, version, advice)
+            if matches is None:
+                raise PublicationUnavailable("signed scope digest unavailable")
+            if not matches:
+                raise PublicationNotFound("advice differs from the signed scope")
         if version is not None and not published and (
                 replaced_package(self._world, version) or decision_stop(self._world, version)):
             raise PublicationNotFound("the signed package is no longer eligible for publication")
