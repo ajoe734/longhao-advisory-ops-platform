@@ -919,11 +919,12 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
 
 
 def task_given_to_run(lease: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The card as the request of this lease brought it; None for a lease from before requests were kept."""
+    """The card as the request of this lease brought it; None for a lease from before requests were kept, or about no card."""
     if "request_snapshot" not in lease:
         return None
     request = lease["request_snapshot"]
-    return task_given_to(request) if isinstance(request, Mapping) else {}
+    given = task_given_to(request) if isinstance(request, Mapping) else {}
+    return {} if given is None and card_of_lease(lease) else given
 
 
 def lease_fault(lease: Any, *, history: bool) -> str | None:

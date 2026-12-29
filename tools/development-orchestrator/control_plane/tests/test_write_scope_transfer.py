@@ -13332,10 +13332,13 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             ("role", {"metadata": {"dispatch_role": "owner"}}, False), ("card id", {"metadata": {"dispatch_task_id": c}}, False),
             ("branch", {"metadata": {"task_branch": "claude/ux5-third"}}, False),
             ("wake-up", {"reason": "assignee_changed", "metadata": {}}, False),
+            ("card alone", {}, False), ("card and mode", {"metadata": {"mode": "execution"}}, False),
             ("with the card", {**reason, "metadata": {**whole, "task": {"id": c, "write_scopes": ["elsewhere/"]}}}, True),
             ("card on top", {**reason, "metadata": whole, "task": {"id": c, "write_scopes": ["elsewhere/"]}}, True),
         ):
             for place in ("lease", "pruned", "unsettled", "event"):
+                if place == "event" and name.startswith("card ") and not known and name != "card id":
+                    continue  # An event always says why, and one without its card is refused when its turn comes.
                 with self.subTest(name=name, place=place):
                     started = []
                     for moved in (False, True):
