@@ -134,3 +134,19 @@ python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-round \
 ```
 
 每包保留原始 console、收據、驗證輸出及摘要。Windows 另存 match-world.json、逐階段請求及原圖。Linux 另存各組 JUnit、日誌及略過清單。失敗仍上傳已有原件，須核對 job 結論。pilot 與允許失敗的診斷模式均不得列為通過。舊版觀察中的停售破折號、最後成功載入的 UTC 時間、同步失敗後歷史標籤由母卡判讀，收證工具不更改顯示或代簽治理。
+
+### 12/30 同輪摘要與驗證結果複核
+
+Claude 已核對工具 `9cda85cf4d984c42a63332b3b3b1926bc9f08480` 的 [四包原件](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52588264762)及 148 張原圖。該版[完整 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52601196021/job/162767261052) 的 QA 為 629 過、1 敗，`qa/test_ux_v4_crm.py:261` 的第二批分派跨臺北月份。共用測試由 [UX5-UAT-DEV-27](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735) 處理。後續工具版本須重新取得同版快檢、獨審、完整 CI 與四包原件。
+
+原 `verify_round` 只檢查摘要與 `verify.txt` 是否存在。修正 `9be81ea4a33365fa9c1a53d4b67d7c3830b99140` 的 `verify_reports` 以通過驗證的收據重建整份摘要，比對內容並要求各包對應的成功訊息，接受 Windows 換行。收據格式、產品版本及測試案例清單不變。
+
+|原件副本上每次只改一項|9cda85cf 合讀退出碼|9be81ea4 合讀退出碼|
+|---|---|---|
+|四包原件或逐項還原後|0|0|
+|Chrome 的 `evidence/summary.md` 換成 Edge 摘要|0，誤收|1，拒收|
+|Chrome 的 `verify.txt` 換成 `Diagnostic only`|0，誤收|1，拒收|
+|營運 `evidence/operational-summary.md` 的 `ci-52588264762-1` 改為 `ci-52588264762-2`|0，誤收|1，拒收|
+|清空停售 `verify.txt`|0，誤收|1，拒收|
+
+在空目錄下載 `gh run download 52588264762 --dir <ROOT>`，於副本依上表逐項重跑前述 `verify-round`，指定原件的工具完整 SHA `9cda85cf4d984c42a63332b3b3b1926bc9f08480`、輪次 `ci-52588264762-1` 和 attempt `1`。兩版均使用同一組輸入。離線 unittest 加 `-k round_reports -k OperationalAndCatalog` 共 4 過，退出 0。這些反例只驗證讀取器，舊原件不計入新候選的實機驗收。
