@@ -23,6 +23,7 @@ from longhao_platform.types import utc_now
 from modules.pantheon_intake.domain import canonical_hash, wire_time
 from modules.report_signature.ports import QualifiedCredential
 from qa.test_ux_v4_research import API, auth, decision_handoff, make_case, platform, review, upload, workspace  # noqa: F401
+from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import delivery_host  # noqa: F401
 from tests.modules.research.test_ux5_adopt_source import adoption, headers as adopt_headers
 
 SIGNER = str(PERSONAS_BY_KEY["analyst-signer"].id)
@@ -2428,3 +2429,164 @@ def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
     send.assert_called_once()
     current, = service.repository.snapshot().jobs.values()
     assert current.id == original.id and desk.count() == (1, 1, 1)
+
+
+def _original_draft(desk):
+    path, _, candidate, _ = make_case(desk.client, desk.world, instrument="2330")
+    before = workspace(desk.client, path)
+    adopted = desk.client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adoption(before))
+    assert adopted.status_code == 201, adopted.text
+    return path, adopted.json()["versions"][0], candidate
+
+
+@pytest.mark.parametrize("fault", ["conflict", "formal", "new_draft", "source", "late_conflict", "control"])
+def test_direct_review_authority(desk, fault):
+    from tests.modules.research.test_ux5_review_subflow_behavior import propose_people_conflict, supersede_candidate_via_webhook
+
+    client, world = desk.client, desk.world
+    if fault == "source":
+        path, target, _ = _original_draft(desk)
+    else:
+        decision = decision_handoff(client)
+        path = f"{API}/review-cases/{decision['review_case_id']}"
+        code = decision["event"]["instrument"]["instrument_code"]
+        target = upload(client, path, workspace(client, path), "合成研究風險分析", instrument=code).json()["versions"][0]
+        if fault in {"formal", "late_conflict", "control"}:
+            target = desk.scope(path, target, desk.approve(path, target), "合成訊號").json()["versions"][0]
+    checked = review(client, path, target, "approve")
+    target = checked.json()["versions"][0]
+    before = len(world.modules["M07"].repository.snapshot().reviews)
+    body = {
+        "review_type": "compliance", "decision": "approve", "reason_code": "checked",
+        "review_policy_version": "m07-review-policy-v1", "report_content_sha256": target["report_content_sha256"],
+        "bundle_manifest_sha256": target["bundle_manifest_sha256"],
+        "checklist_result_asset_id": world.register_asset("synthetic compliance checklist").asset_id,
+    }
+
+    def direct():
+        return desk.post(f"/report-versions/{target['id']}/reviews", body, actor="compliance-reviewer",
+                         etag=f'"{target["version"]}"', key="direct-review-authority")
+
+    if fault in {"late_conflict", "control"}:
+        assert direct().status_code == 201
+        if fault == "control":
+            frozen = desk.freeze(path)
+            assert desk.answer(frozen, desk.sign(frozen).json()) == "accepted"
+            assert desk.count() == (1, 1, 1)
+            return
+    if fault == "source":
+        supersede_candidate_via_webhook(client, world, instrument="2330")
+    elif fault == "new_draft":
+        assert upload(client, path, checked, "修訂估值與時點", base=target["id"]).status_code == 201
+    else:
+        propose_people_conflict(client, world, persona="compliance-reviewer", instrument="TWSE:" + code)
+    if fault == "late_conflict":
+        assert direct().status_code == 201  # original receipt
+        current = workspace(client, path).json()
+        assert not current["signing"]["can_freeze"] and current["review_requirement"]["missing"] == ["compliance"]
+        return
+    assert review(client, path, target, "approve", actor="compliance-reviewer", kind="compliance").status_code in (409, 412)
+    assert direct().status_code in (409, 412)
+    assert len(world.modules["M07"].repository.snapshot().reviews) == before
+
+
+@pytest.mark.parametrize("phase", ["retry", "published", "control"])
+def test_candidate_replacement_at_publication(desk, phase):
+    from time import sleep
+    from qa.test_ux_v5_decision import SERVICE_CODE, onboard_customer, seed_configuration
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _pause_m09_dispatch
+    from tests.modules.research.test_ux5_review_subflow_behavior import supersede_candidate_via_webhook
+
+    client, world = desk.client, desk.world
+    onboard_customer(desk.seed, seed_configuration(desk.seed), "member-a", "合成會員甲", "+886900008720")
+    path, draft, candidate = _original_draft(desk)
+    scoped = desk.scope(path, draft, desk.approve(path, draft), "合成原稿訊號", audience_policy={
+        "policy_id": str(uuid4()), "policy_version": "v5-audience-1", "service_codes": [SERVICE_CODE],
+        "restriction_policy_version": "v5-restriction-1"})
+    desk.approve(path, scoped.json()["versions"][0])
+    version = desk.freeze(path)
+    request = desk.sign(version).json()
+    bundles = world.service("M08", "report_bundles")
+    access = f"/member/reports/{version['id']}/access"
+    with _pause_m09_dispatch(world):
+        if phase != "published":
+            bundles.fail(world.tenant_id, version["id"], version["recommendation_version_ids"][0], "timeout")
+        assert desk.answer(version, request) == "accepted"
+        if phase == "published":
+            desk.get(access, "member-a")
+        else:
+            assert desk.count() == (1, 1, 0)
+        if phase != "control":
+            supersede_candidate_via_webhook(client, world, instrument="2330")
+            assert (world.tenant_id, candidate) in world.modules["M07"].repository.snapshot().superseded_candidates
+        bundles._failures.clear()
+    if phase != "published":
+        sleep(3)
+    for _ in range(5):
+        world.tick()
+    assert desk.count() == (1, 1, int(phase != "retry"))
+    desk.get(access, "member-a", status=200 if phase == "control" else 403)
+    outcome = desk.outcome(version)
+    assert outcome["signature"]["state"] == "verified"
+    assert outcome["reading"]["readable"] == (phase == "control")
+    if phase != "control":
+        assert outcome["blocker"]["owner_role"] == "analyst"
+
+
+@pytest.mark.parametrize("fault", ["conflict", "lookup", "creation", "control"])
+def test_private_dispatch_pause(delivery_host, monkeypatch, fault):  # noqa: F811
+    from unittest.mock import Mock, patch
+    from qa.test_ux_v5_decision import SUPERVISOR, commit, confirm, handed_off, isolate, read
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import (
+        SYNTHETIC_MEMBER_SERVICE_CODE, _MutableClock, _pause_m09_dispatch, bound_event, publish_decision,
+    )
+    from workers.tasks.legendflow_delivery.tasks import DispatchWorker
+
+    seed, runtime, _, _ = delivery_host
+    world = seed.world
+    _, _, event = bound_event(seed, monkeypatch)
+    accepted, assigned = handed_off(seed.client, world, event)
+    service = world.service("M09", "service")
+    send = Mock(wraps=service.channel_send.send)
+    monkeypatch.setattr(service.channel_send, "send", send)
+    lookup = runtime.decision_inbox.intake._member_lookup
+    permits = service.publications.permits
+    failed = []
+
+    def once(*args):
+        if not failed:
+            failed.append(True)
+            with patch.object(lookup, "lookup", side_effect=TimeoutError):
+                return permits(*args)
+        return permits(*args)
+
+    with _pause_m09_dispatch(world):
+        if fault == "creation":
+            monkeypatch.setattr(service.publications, "permits", once)
+        formal = publish_decision(seed.client, world, assigned.json(), SYNTHETIC_MEMBER_SERVICE_CODE)
+        if fault == "creation":
+            assert failed
+        else:
+            original, = service.repository.snapshot().jobs.values()
+            assert original.status == "pending"
+        clock = _MutableClock()
+        monkeypatch.setattr(service, "_clock", clock)
+        if fault == "conflict":
+            confirm(world, event)
+            isolate(seed.client, world, {**event, "event_version": 2, "rationale": "合成更正"})
+        if fault in {"conflict", "lookup"}:
+            with monkeypatch.context() as change:
+                if fault == "lookup":
+                    change.setattr(lookup, "lookup", Mock(side_effect=TimeoutError))
+                assert DispatchWorker(service).run_once("dispatch", world.tenant_id).leased == 1
+                send.assert_not_called()
+                job, = service.repository.snapshot().jobs.values()
+                assert job.status == "retry" and job.id == original.id
+        if fault == "conflict":
+            commit(seed.client, world, read(seed.client, accepted["decision_case_id"], SUPERVISOR),
+                   "retain_original", SUPERVISOR, reason="已確認原事件")
+    clock.advance(60)
+    for _ in range(6):
+        world.tick()
+    assert seed.call("member-b", "GET", f"/member/reports/{formal['id']}/access").status == 200
+    send.assert_called_once()

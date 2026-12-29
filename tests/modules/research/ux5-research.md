@@ -1317,3 +1317,16 @@ run_research_tests -p tests.modules.research.lock_trace $q -k 'invalidates_old_a
 | 文件、契約與資料 | 47d414e8 加本文結果，`python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py` 通過。14 模組 263 案，372 操作、723 schemas、82 事件、正例 676 反例 681，14 檔 2819 筆 SQL 語法。 |
 
 通過的本機檢查均退出 0，沒有略過。Python 部分組別出現 Starlette TestClient 棄用警告。各組測試有重疊，不相加。沒有呼叫正式通路或修改外部專案。
+
+## #681 第十輪 Codex 退修，cabfccec2a1925218b232228da5967c1d7c99a1e
+
+承接第九輪 f74fd8c10e6b536d2f1b50cd85e30f767e4ff297，generation 9f3e37a42ae04c8a934828b9f416cd61。共同 base eae02b94f4511613b7f58ab04f462a0bb86a3b3a。依 UC-06-D、UC-07-C 與 S07.2，先在 qa/test_ux_v5_research.py 加正式入口最小回歸。沿用本文 966 行的 run_research_tests，合成身分、記憶體 TestClient、替身簽署與通路。未改外部專案。
+
+| 退修項 | 觸發、舊行為與修正邊界 |
+|---|---|
+| 1 | test_direct_review_authority 的草稿、正式稿遇法遵衝突仍 201，既有核可仍可凍結。M07 record_report_review 的預檢與提交須用 research 的人員與標的檢查，必要覆核與原回執分開。 |
+| 2 | 同測試的來源取代或上傳新稿後舊稿仍可直接覆核。檢查 M07 current_version_id、superseded_candidates、M06 stale 與 M05 來源，不改歷史。 |
+| 3 | test_candidate_replacement_at_publication 在 M08 timeout 後取代原稿，原工作仍首次發布。ReplacedPackageGuard.verify 應與復原掃描同核來源。 |
+| 4 | 同測試已發布後取代原稿，會員 403 而 SigningView._reading 仍 readable。保留簽署與發布，指出處理人，區別同來源後續草稿。 |
+| 5 | test_private_dispatch_pause 在會員決策隔離時原工作 cancelled。M09 permits 應保留待裁定工作，retain_original 後重查。 |
+| 6 | 同測試在建單與送前注入會員查詢逾時，原事件 suppressed 或工作 cancelled。synthetic_projections.authorized 須辨識查無與查詢失敗，仍須核准本人、授權版本與權益。 |
