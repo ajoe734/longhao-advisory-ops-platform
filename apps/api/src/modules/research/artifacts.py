@@ -105,6 +105,31 @@ def shared_asset(asset: AssetRecord | None, expected_hash: str) -> AssetRecord |
     return asset
 
 
+def signed_assets_intact(world: SyntheticWorld, report, customer_id: str | None) -> bool | None:
+    """None means an original or its digest is unavailable. False is a definite mismatch."""
+    if not report.evidence_snapshot_asset_ids or report.evidence_snapshot_asset_ids != report.bundle_manifest.get("evidence_snapshot_asset_ids"):
+        return False
+    store = world.service("M07", "service").assets
+    for key in [report.report_asset_id, *report.evidence_snapshot_asset_ids]:
+        asset = world.assets.get(key)
+        if asset is None:
+            return None
+        if (asset.asset_id != key or asset.sha256 != sha256(asset.content.encode()).hexdigest()
+                or (key == report.report_asset_id and asset.sha256 != report.report_content_sha256)):
+            return False
+        if (report.decision_scope or {}).get("portfolio_kind") == "member":
+            if not customer_id or asset.customer_id != customer_id or asset.classification != "customer_confidential":
+                return False
+        elif shared_asset(asset, asset.sha256) is None:
+            return False
+        digest = store.sha256_of(report.tenant_id, key)
+        if digest is None:
+            return None
+        if digest != asset.sha256:
+            return False
+    return True
+
+
 def metadata(asset: AssetRecord, filename: str) -> dict:
     return {
         "id": asset.asset_id, "filename": filename, "sha256": asset.sha256,

@@ -20,7 +20,7 @@ from modules.publication.domain import NotFoundError as PublicationNotFound
 from modules.report_signature.domain import ActorContext, DomainError, canonical_hash
 from modules.report_signature.signing import SigningDesk, unresolved_conflict
 
-from .artifacts import metadata
+from .artifacts import metadata, signed_assets_intact
 from .service import PUBLICATION_SCOPE, ResearchWorkbench, matches_advice
 
 # M08 job results in words a person can act on, and who acts.
@@ -207,7 +207,14 @@ class SigningView:
         readable, linked = False, False
         if signature["state"] == "verified" and published:
             try:
+                owner = None
+                if kind == "member":
+                    inbox = self.world.service("M05", "delivery_decisions")
+                    origin = inbox.repository.read(lambda state: state.cases.get(scope["decision_case_id"]))
+                    if origin and origin.source.tenant_id == tenant:
+                        owner = origin.event["portfolio"]["owner_ref"]
                 linked = (not decision_stop(self.world, version)
+                          and signed_assets_intact(self.world, version, owner) is True
                           and self.world.service("M08", "service").readable_publication(version, kind, ref, now) is not None)
                 stored = self.world.service("M09", "report_access").content_sha256(tenant, version.id)
             except (LookupError, AttributeError, OSError, DeliveryUnavailable, PublicationUnavailable):

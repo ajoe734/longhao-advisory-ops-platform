@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from copy import copy
 from datetime import datetime
-from hashlib import sha256
 from typing import Any
 
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
@@ -21,7 +20,7 @@ from modules.decision.research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE, S
 from modules.publication.domain import DependencyUnavailableError as BundleUnavailable
 from modules.publication.audience import availability, resolve_signed_audience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
-from modules.research.artifacts import shared_asset
+from modules.research.artifacts import signed_assets_intact
 
 from .domain import ActorContext, DependencyUnavailableError
 from .http import create_fastapi_router
@@ -172,21 +171,10 @@ class SyntheticReportEligibility:
                     != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
                     or not self._decision_current(report, now, dispatch=dispatch)):
                 return None
-        assets = self.world.service("M07", "service").assets
-        for asset_id in [report.report_asset_id, *report.evidence_snapshot_asset_ids]:
-            asset = self.world.assets.get(asset_id)
-            if dispatch and asset is None:
-                raise DependencyUnavailableError("signed report asset unavailable")
-            if (not asset or asset.asset_id != asset_id or assets.sha256_of(tenant, asset_id) != asset.sha256
-                    or asset.sha256 != sha256(asset.content.encode()).hexdigest()
-                    or (asset_id == report.report_asset_id and asset.sha256 != report.report_content_sha256)):
-                return None
-            if kind == "member":
-                if asset.customer_id != customer or asset.classification != "customer_confidential":
-                    return None
-            elif shared_asset(asset, asset.sha256) is None:
-                return None
-        return kind
+        intact = signed_assets_intact(self.world, report, customer)
+        if dispatch and intact is None:
+            raise DependencyUnavailableError("signed report asset or digest unavailable")
+        return kind if intact else None
 
     def _common_grant(self, report: ReportVersion, now: datetime) -> CommonReportGrant | None:
         # The legacy M07 bundle only names the signal audience. A reviewed
