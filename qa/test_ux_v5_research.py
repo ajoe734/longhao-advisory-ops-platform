@@ -2439,8 +2439,10 @@ def _original_draft(desk):
     return path, adopted.json()["versions"][0], candidate
 
 
-@pytest.mark.parametrize("fault", ["conflict", "formal", "new_draft", "source", "late_conflict", "frozen_conflict", "control"])
-def test_direct_review_authority(desk, fault):
+@pytest.mark.parametrize("fault", [
+    "conflict", "formal", "new_draft", "source", "late_conflict", "frozen_conflict", "during_review", "control",
+])
+def test_direct_review_authority(desk, fault, monkeypatch):
     from tests.modules.research.test_ux5_review_subflow_behavior import propose_people_conflict, supersede_candidate_via_webhook
 
     client, world = desk.client, desk.world
@@ -2469,13 +2471,30 @@ def test_direct_review_authority(desk, fault):
 
     if fault in {"late_conflict", "frozen_conflict", "control"}:
         assert direct().status_code == 201
-        if fault == "frozen_conflict":
+        if fault != "late_conflict":
             frozen = desk.freeze(path)
         if fault == "control":
-            frozen = desk.freeze(path)
             assert desk.answer(frozen, desk.sign(frozen).json()) == "accepted"
             assert desk.count() == (1, 1, 1)
             return
+    if fault == "during_review":
+        # M07 has passed preflight when it looks up the checklist. Change
+        # People through the actual staff route before the transaction starts.
+        assets = world.service("M07", "service").assets
+        exists = assets.exists
+
+        def changed(tenant, key):
+            if key == body["checklist_result_asset_id"]:
+                monkeypatch.setattr(assets, "exists", exists)
+                with TestClient(client.app) as other:
+                    propose_people_conflict(other, world, persona="compliance-reviewer", instrument="TWSE:" + code)
+            return exists(tenant, key)
+
+        monkeypatch.setattr(assets, "exists", changed)
+        refused = direct()
+        assert refused.status_code == 409 and refused.json()["code"] == "research_reviewer_unavailable"
+        assert len(world.modules["M07"].repository.snapshot().reviews) == before
+        return
     if fault == "source":
         supersede_candidate_via_webhook(client, world, instrument="2330")
     elif fault == "new_draft":
@@ -2504,8 +2523,9 @@ def test_direct_review_authority(desk, fault):
 
 
 @pytest.mark.parametrize("phase", ["retry", "published", "control"])
-def test_candidate_replacement_at_publication(desk, phase):
+def test_candidate_replacement_at_publication(desk, phase, monkeypatch):
     from time import sleep
+    from unittest.mock import Mock
     from qa.test_ux_v5_decision import SERVICE_CODE, onboard_customer, seed_configuration
     from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _pause_m09_dispatch
     from tests.modules.research.test_ux5_review_subflow_behavior import supersede_candidate_via_webhook
@@ -2521,6 +2541,9 @@ def test_candidate_replacement_at_publication(desk, phase):
     request = desk.sign(version).json()
     bundles = world.service("M08", "report_bundles")
     access = f"/member/reports/{version['id']}/access"
+    channel = world.service("M09", "channel_send")
+    send = Mock(wraps=channel.send)
+    monkeypatch.setattr(channel, "send", send)
     with _pause_m09_dispatch(world):
         if phase != "published":
             bundles.fail(world.tenant_id, version["id"], version["recommendation_version_ids"][0], "timeout")
@@ -2529,6 +2552,8 @@ def test_candidate_replacement_at_publication(desk, phase):
             desk.get(access, "member-a")
         else:
             assert desk.count() == (1, 1, 0)
+            pending, = world.modules["M08"].repository.snapshot().jobs.values()
+            assert pending.status == "retry" and pending.attempt_count == 1
         if phase != "control":
             supersede_candidate_via_webhook(client, world, instrument="2330")
             assert (world.tenant_id, candidate) in world.modules["M07"].repository.snapshot().superseded_candidates
@@ -2538,6 +2563,10 @@ def test_candidate_replacement_at_publication(desk, phase):
     for _ in range(5):
         world.tick()
     assert desk.count() == (1, 1, int(phase != "retry"))
+    if phase != "published":
+        finished, = world.modules["M08"].repository.snapshot().jobs.values()
+        assert finished.id == pending.id and finished.status == ("dead_letter" if phase == "retry" else "complete")
+    assert send.call_count == int(phase == "control")
     desk.get(access, "member-a", status=200 if phase == "control" else 403)
     outcome = desk.outcome(version)
     assert outcome["signature"]["state"] == "verified"
