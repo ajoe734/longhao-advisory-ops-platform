@@ -202,7 +202,9 @@ for (const [label, action, wrong] of [
       assert.equal(ui.posts().length, count);
       button(ui.panel(), "以原鍵重播").click();
     }
-    await until(() => ui.panel().textContent.includes(judgement ? "已保存：確認無可提供方案" : "已登記釐清"));
+    // The GET before replay can already show the clarification. It cannot prove this command succeeded.
+    await until(() => writes === 3 && !button(ui.panel(), "以原鍵重播") &&
+      ui.panel().textContent.includes(judgement ? "已保存：確認無可提供方案" : "已登記釐清"));
     assert.equal(ui.window.sessionStorage.length, 0);
     const key = ui.posts()[0].headers.get("Idempotency-Key");
     assert.ok(key);

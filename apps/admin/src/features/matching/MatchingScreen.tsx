@@ -633,7 +633,7 @@ export function MatchingScreen({ fetcher, identity, path, assessment, renderDeta
         if (signal.aborted) return;
         const customer = decodeURIComponent(endpoint.split("/")[4] ?? "");
         if (response.status !== 200 || !validClarification(data, customer) || data.version < request.version
-          || (checked.kind === "recovery" && data.evaluation_version !== request.evaluation)
+          || data.evaluation_version !== request.evaluation
           || !["true", "false"].includes(replayed ?? "")) throw new Error("MATCHING_RECEIPT");
         replaceAttempt(storage, request);
         const kind = request.action === "propose_service_handling" ? "handling" : "judgement";
@@ -644,11 +644,13 @@ export function MatchingScreen({ fetcher, identity, path, assessment, renderDeta
       }
       if (response.ok) {
         const data = await readView(response);
+        // Clarification records the existing run. Only evaluate can produce a new one.
+        const originalRef = checked.kind === "ready" ? checked.view.assessment_ref : assessment?.id ?? null;
         if (signal.aborted) return;
         if (data.version < request.version || (replay && !["true", "false"].includes(replayed ?? ""))
-          || (checked.kind === "recovery" && request.action === "request_clarification"
+          || (request.action === "request_clarification"
             && (!data.clarification_requested || data.evaluation_version !== request.evaluation
-              || data.assessment_ref !== (assessment?.id ?? null)))) {
+              || data.assessment_ref !== originalRef))) {
           throw new Error("MATCHING_RECEIPT");
         }
         replaceAttempt(storage, request);
