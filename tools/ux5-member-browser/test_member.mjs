@@ -93,7 +93,7 @@ test("cost gaps, new versions and a reversal are checked against actual result f
 if (process.argv.includes("--dom")) {
   const { readFileSync } = await import("node:fs");
   const { matchingWindow, script, until, button } = await import("../../apps/admin/tests/matching-host.mjs");
-  const { inspectEmpty, inspectResearch, sourceLabel } = await import("./member.mjs");
+  const { inspectEmpty, inspectResearch, inspectSupported, sourceLabel } = await import("./member.mjs");
 
   // The small subset used by the shared observations. Resolve against the live React
   // tree on every access, including after a select changes the available controls.
@@ -176,7 +176,16 @@ if (process.argv.includes("--dom")) {
           : await inspectResearch(scope(doc), name, sample, current);
         await target.waitFor();
       };
-      if (name === "changed") {
+      if (name === "supported") {
+        if (!current.request.result.member_binding.source_snapshot_id) {
+          await assert.rejects(observe(), { code: "ERR_ASSERTION" });
+          await (await inspectSupported(scope(doc), sample, current.request.result)).waitFor();
+        } else await observe();
+        assert.equal(doc.querySelector(".decision-command select").value, "link_research");
+        assert.equal(doc.querySelectorAll(".decision-command select")[1].value, sample.shared_report);
+        await assert.rejects(inspectSupported(scope(doc), { ...sample, shared_report: "wrong" },
+          current.request.result), /missing applicable shared version/);
+      } else if (name === "changed") {
         const state = current.source.result.source.state;
         await sourceLabel(scope(doc), state);
         await assert.rejects(sourceLabel(scope(doc), "current"), /expected a blocked source/);

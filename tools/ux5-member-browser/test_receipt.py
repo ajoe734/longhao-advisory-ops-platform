@@ -18,16 +18,26 @@ from run_member import ADVISOR, MEMBER, OTHER, SUP, PLAN, check_case, read, save
 from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import utc_now
+from modules.agora_review.ports import FakeArtifactDiff, FakeServant, RevisionStatus
+from modules.legendflow_delivery.plugin import SyntheticReportEligibility
+from modules.legendflow_delivery.ports import (
+    EntitlementStatus, FakeReportAccessPort, FakeReportEligibilityPort, ReportEligibility,
+)
+from modules.decision.research import SyntheticResearch, _case_direction, _support_gaps, _support_view
+from modules.decision.source_authority import EventKey, SourceCondition
 from modules.decision.synthetic import SYNTHETIC_AGENT_VERSIONS
 from modules.member_portfolio.ports import BenchmarkReference, DeliveryStageSnapshot, ExecutionTarget
 from modules.member_portfolio.service import ANALYSIS, COMMERCIAL, REPORTING
-from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+from modules.member_portfolio.synthetic import (
+    SYNTHETIC_MEMBER_SERVICE_CODE, SyntheticExternalReferenceAdapter, SyntheticMemberInputs,
+)
 from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_member_portfolio import scenario  # noqa: F401
-from qa.test_ux_v4_decision import post_event
+from qa.test_ux_v4_decision import action, post_event
+from tests.modules.decision.test_ux5_shared_research_support import _support_payload
 from test_ux5_execution_outcome_http import Provider
 from test_ux5_member_subflow_behavior import (  # noqa: F401
-    decisions_in_memory, let_the_source_expire, ok, portfolio, refused, wire_time,
+    decisions_in_memory, entry_of, let_the_source_expire, ok, portfolio, refused, wire_time,
 )
 
 
@@ -171,7 +181,8 @@ def decision_sample(p, case, s):
     ok(p.consent(*scopes))
     ok(p.bind(p.source()))
     binding = p.binding()
-    record = p.receive(p.event(binding))
+    changes = entry_of("2330") if case in ("10-A-N01", "10-A-E01") else {}
+    record = p.receive(p.event(binding, **changes))
     p.act(record, "take")
     event = record.json()["event"]
     s.update(snapshot=str(binding.source_snapshot_id), profile=binding.profile_version,
@@ -180,6 +191,50 @@ def decision_sample(p, case, s):
     p.get(OTHER, p.route, status=404)
     p.get("analyst", p.route, status=403)
     return binding, event
+
+
+def research_input(p, s, event, direction):
+    """Supply the existing M05 synthetic read callbacks, never the Inbox or HTTP response."""
+    inbox = p.world.service("M05", "delivery_decisions")
+    find = getattr(inbox, "_find_research", None)
+    explain = getattr(inbox, "_explain_exclusions", None)
+    adapter = getattr(find, "__self__", None)
+    if (not isinstance(adapter, SyntheticResearch) or adapter.world is not p.world
+            or find != adapter.find_shared or explain != adapter.explain_exclusions):
+        s["gap"] = "缺少 M05 合成研究讀取或不適用理由來源"
+        return
+    now = utc_now()
+    scope = _support_payload(now, direction=direction)
+    assert scope["instrument"] == event["instrument"]
+    report = dict(report_id=str(uuid4()), report_version_id=str(uuid4()), version_number=1,
+                  title="合成共通研究・" + direction)
+    s.update(shared_report=report["report_version_id"], research_origin="synthetic_research_input")
+    shared = dict(**report, support=_support_view(scope), publication_id=str(uuid4()),
+                  report_content_sha256=runner.digest(json.dumps(scope, sort_keys=True).encode()),
+                  signed_at=wire_time(now), published_at=wire_time(now))
+
+    def scoped(case):
+        return (case.id == s["case"] and case.source.tenant_id == p.world.tenant_id
+                and case.source.kind == "member" and case.source.owner_ref == s["customer"]
+                and case.event["payload_sha256"] == event["payload_sha256"]
+                and case.event["event_id"] == s["decision"]
+                and case.source.member_binding.source_snapshot_id == s["snapshot"])
+
+    def gaps(case, at):
+        return _support_gaps(scope, _case_direction(case), case.event["decision_type"], at)
+
+    def applicable(case, at):
+        rows = find(case, at)
+        return [*rows, shared] if scoped(case) and not gaps(case, at) else rows
+
+    def excluded(case, at):
+        rows = explain(case, at)
+        if scoped(case) and (reasons := gaps(case, at)):
+            return [*rows, dict(**report, reasons=reasons)]
+        return rows
+
+    p.patch.setattr(inbox, "_find_research", applicable)
+    p.patch.setattr(inbox, "_explain_exclusions", excluded)
 
 
 def private_input(p, s, binding, event):
@@ -218,28 +273,120 @@ def revise_statement(service, provider, case):
                                 (*provider.rows, revised))
 
 
+def private_research_input(p, s, binding, event):
+    """Give M02 and M09 the same private version. No M07/M08 command or authority."""
+    inputs = p.world.service("M02", "member_portfolio_inputs")
+    publications = p.world.service("M09", "publications")
+    access = p.world.service("M09", "report_access")
+    if (not isinstance(inputs, SyntheticMemberInputs)
+            or not isinstance(getattr(publications, "report_eligibility", None), SyntheticReportEligibility)
+            or not isinstance(access, FakeReportAccessPort)):
+        s["gap"] = "缺少 M02 本人交付或 M09 合成閱讀來源"
+        return
+    row = private_input(p, s, binding, event)
+    assert s["report"] != s["shared_report"]
+    tenant, owner = str(binding.tenant_id), str(binding.customer_id)
+    digest = runner.digest(f'synthetic-private:{s["decision"]}:{s["shared_report"]}:{row.id}'.encode())
+    right = EntitlementStatus(str(binding.entitlement_id), owner, "active", s["decision"],
+                              binding.entitlement_valid_until)
+    evidence = ReportEligibility(
+        tenant_id=tenant, actor_id=p.seeder.actor(MEMBER), report_version_id=s["report"],
+        publication_id=s["publication"], signature_id=str(uuid4()), content_sha256=digest,
+        policy_sha256=s["policy_sha256"], scope="member", owner_customer_id=owner,
+        service_codes=(SYNTHETIC_MEMBER_SERVICE_CODE,), feature_code=SYNTHETIC_MEMBER_SERVICE_CODE,
+        contract_id=s["contract"], entitlement=right, entitlement_version=binding.entitlement_version,
+        valid_until=min(binding.entitlement_valid_until, binding.source_valid_until),
+    )
+    # Limit the synthetic authority answer to one tenant, version, customer and live binding.
+    reader = p.world.service("M02", "member_portfolio_binding")
+    def current():
+        live = reader.lookup_binding(binding.tenant_id, binding.member_portfolio_ref)
+        return evidence if live == binding else None
+
+    eligibility = FakeReportEligibilityPort()
+    eligibility.track(tenant, s["report"], owner, current)
+    p.patch.setattr(publications, "report_eligibility", eligibility)
+    access.register(tenant, s["report"], digest)
+    s.update(access_origin="synthetic_report_eligibility", private_sha256=digest,
+             consumer=p.world.service("M02", "member_portfolio_consumer") is not None)
+
+
+def revision_input(p, s):
+    """Use a real review assignment and revision ID. Supply only fake provider reads."""
+    servant = p.world.service("M06", "servant")
+    diff = p.world.service("M06", "diff")
+    service = p.world.service("M06", "service")
+    if (not isinstance(servant, FakeServant) or not isinstance(diff, FakeArtifactDiff)
+            or getattr(service, "servant", None) is not servant or service.diff_port is not diff):
+        s["gap"] = "缺少已接線的 M06 合成編修或差異來源"
+        return
+    record = p.act(p.decision(s["case"]), "supplement")
+    detail = p.act(record, "assign_research", "research-supervisor",
+                   analyst_id=p.seeder.actor("analyst")).json()
+    assert detail["event"]["event_id"] == s["decision"]
+    path = "/review-cases/" + detail["review_case_id"]
+    review = p.get("analyst", path)
+    assert review["candidate_id"] == detail["candidate_id"]
+    base = review["current_artifact_ref"]
+    conversation = ok(p.post("analyst", path + "/conversations", {
+        "candidate_id": review["candidate_id"], "artifact_ref": base, "existing_conversation_ref": None,
+        "allowed_evidence_refs": [base], "purpose": "revision",
+    }, version=review["version"])).json()
+    request = ok(p.post("analyst", path + "/revision-requests", {
+        "conversation_id": conversation["id"], "base_artifact_ref": base,
+        "base_content_sha256": base["checksum_sha256"], "instructions": "合成案例，重新核對配置與方向",
+        "required_evidence_refs": [base], "requested_output": "revised_report",
+    }, version=p.get("analyst", path)["version"])).json()
+    assert request["review_case_id"] == review["id"] and request["base_artifact_ref"] == base
+    changes = ("合成配置上限由 8% 改為 4%", "合成結論由新增改為暫緩")
+    digest = runner.digest(json.dumps([s["decision"], base, changes]).encode())
+    result = dict(system="agora", kind="revised_report", external_id="synthetic-" + request["id"],
+                  version="2", checksum_sha256=digest)
+    diff.register(base["checksum_sha256"], digest, changes)
+    original = servant.get_revision_status
+
+    def status(job):
+        return RevisionStatus("completed", result, digest) if job == request["id"] else original(job)
+
+    p.patch.setattr(servant, "get_revision_status", status)
+    s.update(revision_origin="synthetic_servant_input", review=review["id"], revision=request["id"],
+             revision_base=base, revision_result=result, diff_summary=list(changes))
+
+
+def research_advice(p, case, s, binding, event, show):
+    if case == "10-A-E02":
+        p.change_profile()
+        show()
+        return
+    excluded = case == "10-A-E01"
+    research_input(p, s, event, "short" if excluded else "long")
+    if s.get("gap"):
+        show()
+        return
+    if excluded:
+        refused(action(p.client, p.decision(s["case"]), "link_research",
+                       report_version_id=s["shared_report"]), 409, "DECISION_RESEARCH_UNAVAILABLE")
+        show("unsupported")
+        revision_input(p, s)
+        show()
+        return
+    show("supported")
+    linked = p.act(p.decision(s["case"]), "link_research", report_version_id=s["shared_report"]).json()
+    assert linked["linked_research"]["report_version_id"] == s["shared_report"]
+    assert linked["event"]["event_id"] == s["decision"]
+    private_research_input(p, s, binding, event)
+    show()
+    if not s.get("gap"):
+        assert p.can_read(s["report"]) and not p.can_read(s["report"], OTHER)
+        if not s["consumer"] or linked["member_binding"].get("source_snapshot_id") != s["snapshot"]:
+            s["gap"] = "產品缺 M02 發布消費者或決策會員快照"
+
+
 def advice(p, case, s, show):
     binding, event = decision_sample(p, case, s)
     path = f"{p.route}/decisions/{s['decision']}/execution-outcome"
     if case.startswith("10-A"):
-        if case == "10-A-E02":
-            p.change_profile()
-        if case == "10-A-N01":
-            # Only an actually linked research version from the product can satisfy this step.
-            detail = p.decision(s["case"]).json()
-            reports = detail["formal_research"]
-            linked = detail.get("linked_research") or (reports[0] if reports else {})
-            s["report"] = linked.get("report_version_id")
-            matching = [row for row in p.view(MEMBER)["decisions"] if row["decision_id"] == s["decision"]]
-            s["publication"] = matching[0]["publication_id"] if matching else None
-            if not matching or not s["report"]:
-                s["gap"] = "無同一決策的已整合研究版本或本人交付，工具不簽署或發布"
-        show()
-        if case == "10-A-N01":
-            assert s["publication"] and s["report"] and p.can_read(s["report"])
-            assert not p.can_read(s["report"], OTHER)
-            assert p.decision(s["case"]).json()["member_binding"]["source_snapshot_id"] == s["snapshot"]
-        return
+        return research_advice(p, case, s, binding, event, show)
     if case == "10-B-E01":
         wrong = qa.decision_for(p.seeder, binding, recipient_customer_id=uuid4())
         s["wrong"] = str(wrong.id)
@@ -664,3 +811,65 @@ def test_offline_updated_profile_and_research_denial(portfolio):
     s = sample_for(p)
     advice(p, "10-A-E02", s, lambda: compiled_admin(
         admin_input(p, "10-A-E02", "changed", s), admin_input(p, "10-A-E02", "researchDenied", s)))
+
+
+def test_offline_blocked_source_labels(portfolio):
+    p = portfolio
+    s = sample_for(p)
+    binding, event = decision_sample(p, "10-A-E02", s)
+    inbox = p.world.service("M05", "delivery_decisions")
+    inputs = []
+    for state in ("expired", "withdrawn"):
+        if inputs:
+            record = p.receive(p.event(binding))
+            p.act(record, "take")
+            event = record.json()["event"]
+            s.update(case=record.json()["id"], decision=event["event_id"])
+        key = EventKey(p.world.tenant_id, **event["portfolio"], event_id=s["decision"],
+                       event_version=event["event_version"])
+        inbox.intake.source_authority.conditions[key] = SourceCondition(key, state, 1, utc_now())
+        assert inbox.apply_source_notices() == 1
+        observed = admin_input(p, "10-A-E02", "changed", s)
+        assert observed["responses"][observed["path"] + "/source-status"]["result"]["source"]["state"] == state
+        inputs.append(observed)
+    compiled_admin(*inputs)
+
+
+def test_offline_excluded_research(portfolio):
+    p = portfolio
+    s = sample_for(p)
+    before = p.footprint()
+    def observe(through=None):
+        if through == "unsupported":
+            compiled_admin(admin_input(p, "10-A-E01", "unsupported", s))
+        else:
+            assert s["revision_origin"] == "synthetic_servant_input"
+            servant = p.world.service("M06", "servant")
+            actual = servant.get_revision_status(s["revision"])
+            assert actual.status == "completed" and actual.result_artifact_ref == s["revision_result"]
+            assert servant.get_revision_status(str(uuid4())).status == "unknown"
+            diff = p.world.service("M06", "diff")
+            assert list(diff.diff(s["revision_base"]["checksum_sha256"], actual.result_content_sha256)) == s["diff_summary"]
+            assert not diff.diff("0" * 64, actual.result_content_sha256)
+            assert p.decision(s["case"]).json()["review_case_id"] == s["review"]
+
+    advice(p, "10-A-E01", s, observe)
+    assert not s.get("gap")
+    assert all(p.footprint()[k] == before[k] == 0 for k in ("signatures", "publications", "sent"))
+
+
+def test_offline_supported_and_private_research(portfolio):
+    p = portfolio
+    s = sample_for(p)
+    before = p.footprint()
+
+    def observe(through=None):
+        assert s.get("shared_report") and not s.get("gap"), s.get("gap")
+        if through == "supported":
+            compiled_admin(admin_input(p, "10-A-N01", "supported", s))
+        else:
+            assert s["report"] != s["shared_report"]
+            assert p.can_read(s["report"]) and not p.can_read(s["report"], OTHER)
+
+    advice(p, "10-A-N01", s, observe)
+    assert all(p.footprint()[k] == before[k] == 0 for k in ("signatures", "publications", "sent"))

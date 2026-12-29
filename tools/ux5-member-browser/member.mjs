@@ -186,8 +186,16 @@ export async function inspectResearch(page, name, s, current) {
     return target;
   }
   if (name === "revision") {
-    await page.getByText(/外部編修回傳/).waitFor();
-    return page.getByText(/修改摘要|結論差異/).first();
+    assert.ok(s.revision && s.review && data.review_case_id === s.review);
+    assert.equal(data.candidate_id, s.revision_base.external_id);
+    // S10.1 must actually surface the M06 comparison for this decision.
+    const compare = page.locator('.decision-detail [aria-labelledby="revision-compare-title"]');
+    await compare.waitFor();
+    const shown = await compare.innerText();
+    for (const value of [s.revision_base.external_id, s.revision_result.external_id,
+      "修訂狀態：completed", "重大差異，待人工接受", ...s.diff_summary])
+      assert.ok(shown.includes(value), "missing original, revision or diff");
+    return compare;
   }
   assert.equal(data.member_binding.source_snapshot_id, s.snapshot);
   if (name === "snapshot") {
@@ -195,14 +203,17 @@ export async function inspectResearch(page, name, s, current) {
     return page.locator("dd").filter({ hasText: s.snapshot });
   }
   assert.equal(name, "supported");
-  assert.ok(s.report && s.publication, "missing linked report or private delivery");
-  assert.ok(data.formal_research.some(r => r.report_version_id === s.report)
-    || data.linked_research?.report_version_id === s.report);
-  if (data.allowed_actions.includes("link_research")) {
-    await page.getByLabel("選擇操作").selectOption("link_research");
-    await page.getByLabel("正式研究版本").selectOption(s.report);
-  }
-  await page.locator('a[href*="' + s.report + '"]').waitFor();
+  return inspectSupported(page, s, data);
+}
+
+export async function inspectSupported(page, s, data) {
+  const report = data.formal_research.find(r => r.report_version_id === s.shared_report);
+  assert.ok(report?.support?.direction === "long" && report.support.supported_decision_types.includes(data.event.decision_type),
+    "missing applicable shared version");
+  assert.ok(data.allowed_actions.includes("link_research"));
+  await page.getByLabel("選擇操作").selectOption("link_research");
+  await page.getByLabel("正式研究版本").selectOption(s.shared_report);
+  await page.locator('.decision-detail a[href="#/report-versions/' + s.shared_report + '/sign"]').waitFor();
   return page.getByText(/引用不代表已簽署本次決策/);
 }
 
@@ -429,6 +440,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
     if (step.screen === "S10.1") {
       if (name === "unsupported" || name === "changed") {
         const statusPath = "/api/v1/decision-cases/" + s.case + "/source-status";
+        await page.locator('.decision-detail [aria-label="來源現況與對客影響"] dd').first().waitFor();
         const [response] = await Promise.all([wait(statusPath),
           page.getByRole("button", { name: "重新查詢來源現況" }).click()]);
         current.source = await original(response);
