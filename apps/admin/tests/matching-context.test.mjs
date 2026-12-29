@@ -531,3 +531,115 @@ test("S03.2 原案判斷核對期間改開新案，遲到的歷史讀取不得�
   assert.deepEqual(ui.posts().map(commandParts), [first, first]);
   assert.equal(ui.window.sessionStorage.length, 0);
 });
+
+const independent = "/suitability/assessments/synthetic-id";
+const incomplete = { ...noMatch, version: 2, evaluation_version: 1, state: "needs_review",
+  reason: "profile_incomplete", assessment_ref: null, profile_version: null, candidates: [] };
+const supplied = { ...incomplete, version: 5, evaluation_version: 3, assessment_ref: newer.id,
+  profile_version: "新案專用", reason: "source_unavailable" };
+const historyOne = path(customer) + "?evaluation_version=1";
+const reconcileOne = "核對第 1 次評估的原命令";
+
+async function lookup(ui) {
+  await until(() => ui.input() && !ui.panel().textContent.includes("原案客戶"));
+  ui.edit(customer);
+  ui.find("查詢").click();
+}
+
+for (const received of [true, false]) {
+  test("缺 Profile 的釐清" + (received ? "已寫入" : "未送達") + "，補齊後新案獨立，原評次才可核對", async t => {
+    const posts = [];
+    let denyHistory = false;
+    function respond(request) {
+      const { url, method } = request;
+      if (method === "POST") {
+        posts.push(commandParts(request));
+        if (posts.length <= 2) throw new TypeError("unknown outcome");
+        if (posts.length === 3) return receipt({ ...supplied, version: 6, clarification_requested: true }, "true");
+        return received ? receipt({ ...incomplete, version: 3, clarification_requested: true }, "true")
+          : new Response(null, { status: 412 });
+      }
+      if (url === detail(newer)) return assessment(newer);
+      const live = posts.length === 0 ? incomplete : posts.length === 1 ? supplied
+        : { ...supplied, version: 6, clarification_requested: true };
+      if (url === path(customer)) return Response.json(live);
+      if (url === historyOne) return denyHistory ? refused() : Response.json({
+        ...incomplete, version: live.version, clarification_requested: received });
+      if (url.endsWith("/clarification")) return Response.json({ ...record, version: live.version,
+        evaluation_version: live.evaluation_version, requirements: [] });
+    }
+
+    let ui = start(t, independent, respond);
+    await lookup(ui);
+    await ui.ready();
+    ui.find("請求釐清").click();
+    await until(() => ui.find("查詢原筆"));
+    const [first] = posts;
+    const oldKey = first[1];
+    const saved = Object.entries(ui.window.sessionStorage);
+    assert.deepEqual(first, [path(customer) + "/evaluations", oldKey, '"2"', '{"action":"request_clarification"}']);
+    ui.find("查詢原筆").click();
+    await until(() => ui.find("請求釐清") || ui.panel().querySelector('[data-state="failed"]'));
+    assert.match(ui.panel().textContent, /新案專用/, ui.panel().textContent);
+    assert.ok(!ui.find("請求釐清").disabled && ui.find(reconcileOne));
+    assert.ok(!ui.find("以原鍵重播") && !ui.panel().textContent.includes(oldKey));
+    assert.equal(posts.length, 1);
+
+    ui.window.location.hash = route(newer);
+    await usableNewCase(ui, oldKey);
+    assert.ok(!ui.find(reconcileOne));
+    ui.find("請求釐清").click();
+    await until(() => ui.find("查詢原筆"));
+    assert.equal(ui.window.sessionStorage.length, 2);
+    const newKey = posts[1][1];
+    assert.notEqual(newKey, oldKey);
+    assert.deepEqual(posts[1], [first[0], newKey, '"5"', first[3]]);
+    ui = reload(t, ui, respond);
+    await until(() => ui.find("以原鍵重播") && !ui.find("以原鍵重播").disabled);
+    assert.ok(ui.panel().textContent.includes(newKey) && !ui.panel().textContent.includes(oldKey));
+    ui.find("以原鍵重播").click();
+    await until(() => ui.find("重新整理") && !ui.find("以原鍵重播"));
+    assert.deepEqual(posts, [first, posts[1], posts[1]]);
+    assert.deepEqual(Object.entries(ui.window.sessionStorage), saved);
+
+    ui.window.location.hash = independent;
+    await lookup(ui);
+    await until(() => ui.find(reconcileOne));
+    ui = reload(t, ui, respond);
+    await lookup(ui);
+    await until(() => ui.find(reconcileOne));
+    ui.find(reconcileOne).click();
+    await until(() => ui.find("以原鍵重播"));
+    assert.ok(ui.panel().textContent.includes(oldKey) && !ui.panel().textContent.includes("新案專用"));
+    assert.ok(!ui.find("請求釐清") && !ui.find("重新評估"));
+    denyHistory = true;
+    ui.find("以原鍵重播").click();
+    await until(() => ui.panel().querySelector('[data-state="denied"]'));
+    assert.ok(!ui.panel().textContent.includes(oldKey));
+    assert.equal(posts.length, 3);
+    assert.equal(ui.window.sessionStorage.length, 1);
+
+    denyHistory = false;
+    ui.find("查詢").click();
+    await until(() => ui.find(reconcileOne));
+    ui.find(reconcileOne).click();
+    await until(() => ui.find("以原鍵重播"));
+    ui.find("以原鍵重播").click();
+    if (received) {
+      await until(() => ui.panel().textContent.includes("已核對原命令收據"));
+    } else {
+      await until(() => ui.panel().textContent.includes("412"));
+      ui.find("重新整理").click();
+      await until(() => ui.find("比較差異"));
+      ui.find("比較差異").click();
+      await until(() => ui.find("已核對最新版本"));
+      assert.match(ui.panel().textContent, /原評估 1 → 評估 3/);
+      assert.equal(ui.window.sessionStorage.length, 1);
+      ui.find("已核對最新版本").click();
+    }
+    await until(() => ui.panel().textContent.includes("新案專用"));
+    assert.ok(!ui.find(reconcileOne) && !ui.find("以原鍵重播"));
+    assert.equal(ui.window.sessionStorage.length, 0);
+    assert.deepEqual(posts, [first, posts[1], posts[1], first]);
+  });
+}
