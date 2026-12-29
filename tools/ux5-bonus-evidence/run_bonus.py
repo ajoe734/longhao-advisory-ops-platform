@@ -952,6 +952,7 @@ HTTP_GAPS = {
     "test_uc15_g_n01_gap_g8_policy_approval_allows_unresolved_age_anchor_and_year3_rule": "status=200, state='approved', unresolved_parameters=['age_anchor', "
     "'year3_assisted_marketing_rule']",
 }
+# Rechecked against run 52453489689, including visible policy collisions.
 SCREEN_GAPS = {
     "original": {
         "dispute": "['attribution_disputed', '品質', '認列與保留']",
@@ -972,9 +973,11 @@ SCREEN_GAPS = {
         'is not supported"}],"current_version":null}',
     },
     "patched": {
-        "effective": "['核定附件', '核定依據']",
+        "draft": "['重疊：base_pool_rate', '重疊：未核定', '重疊：版本與期間', '重疊：衰減與品質']",
+        "returned": "['重疊：base_pool_rate', '重疊：state', '重疊：未核定', '重疊：版本與期間', '重疊：衰減與品質', '重疊：補正事項']",
+        "effective": "['核定附件', '核定依據', '重疊：base_pool_rate', '重疊：版本與期間', '重疊：衰減與品質']",
         "preview": "['實際促成者與原契約']",
-        "unknown": "['顯示原支付識別']",
+        "unknown": "['顯示原支付識別', '重疊：reconciliation_required']",
     },
 }
 

@@ -40,6 +40,10 @@ function measure(panel) {
   const layout = [];
   for (let node; (node = walker.nextNode()); ) {
     const el = node.parentElement;
+    // Chromium returns rectangles even for the hidden direct text of details.
+    const closed = el.closest("details:not([open])");
+    if (closed && !closed.querySelector(":scope > summary")?.contains(node))
+      continue;
     if (
       !node.data.trim() ||
       el.closest("select,script,style") ||

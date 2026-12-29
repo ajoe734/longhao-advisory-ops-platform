@@ -108,3 +108,8 @@ apps/admin/src/features/commissions/styles.css 第 6–8 行兩樹相同。
 PolicyResult 的 draft、returned 中 policy_sha256 蓋住「未核定」，期間壓到「衰減與品質」，returned 補正項 base_pool_rate 另壓到 state。
 effective 的費率欄名與值被摘要蓋住。PayoutPanel 的 unknown 有 reconciliation_required 與 total 重疊。
 保留上述產品缺陷及 preview 原契約與促成者、unknown 原支付識別、effective 核定附件缺漏，未變更產品或 DEV-8 補丁。
+
+量測檢查點 `cdad5acf4ce611ab1138b284d3b58cc1da8b1320` 的 [run 52453489689](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52453489689) 捕捉到上述重疊。
+另查 PreviewPanel.tsx 的共同快照，Chromium 對收合 details 的隱藏摘要也回傳座標，與「分拆差額」同在 (275,464)。
+收證時排除收合內容，保留可見 summary。兩樹 comparison 仍須通過，未列入已知缺陷。
+預期原樹 19 passed、26 failed、1 not_run，補丁樹 38 passed、10 failed。兩樹共 94 列、36 張 PNG。
