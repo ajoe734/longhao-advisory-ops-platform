@@ -16,6 +16,8 @@ const reason = "check_original";
 
 // ---- synthetic originals, with every field the pinned service returns ----
 
+let mint = randomUUID; // the reader makes the same originals again with the IDs of a record
+
 // features/publication/types.ts and features/legendflow_delivery/types.ts, required fields.
 export const PUBLICATION = ["id", "tenant_id", "version", "created_at", "updated_at", "allowed_actions", "report_version_id",
   "signature_id", "recommendation_version_ids", "bundle_manifest_sha256", "state", "created_from_signature_event_id",
@@ -25,10 +27,10 @@ export const DELIVERY = ["id", "tenant_id", "version", "created_at", "updated_at
   "delivered_at", "read_at", "read_capability", "last_entitlement_decision_id", "last_error_code"];
 
 function publication(extra) {
-  const snapshot = randomUUID();
-  return { id: randomUUID(), tenant_id: randomUUID(), version: 3, created_at: now, updated_at: now,
-    report_version_id: randomUUID(), signature_id: randomUUID(), recommendation_version_ids: [randomUUID()],
-    bundle_manifest_sha256: sha("bundle " + snapshot), state: "published", created_from_signature_event_id: randomUUID(),
+  const snapshot = mint();
+  return { id: mint(), tenant_id: mint(), version: 3, created_at: now, updated_at: now,
+    report_version_id: mint(), signature_id: mint(), recommendation_version_ids: [mint()],
+    bundle_manifest_sha256: sha("bundle " + snapshot), state: "published", created_from_signature_event_id: mint(),
     audience_snapshot_id: snapshot, audience: { kind: "research", portfolio_ref: "", rule_version: "synthetic-v1",
       snapshot_sha256: sha("audience " + snapshot), stopped: 0 },
     recipient_count: 2, published_at: now, valid_until: "2027-01-01T00:00:00Z", correction_publication_id: null,
@@ -36,21 +38,21 @@ function publication(extra) {
 }
 
 function delivery(source, extra) {
-  return { id: randomUUID(), tenant_id: source.tenant_id, version: 4, created_at: now, updated_at: now,
-    publication_id: source.id, customer_id: randomUUID(), channel: "legendflow",
+  return { id: mint(), tenant_id: source.tenant_id, version: 4, created_at: now, updated_at: now,
+    publication_id: source.id, customer_id: mint(), channel: "legendflow",
     content_sha256: sha("body " + source.report_version_id), state: "queued", provider_message_ref: null, attempt_count: 1,
     accepted_at: null, sent_at: null, delivered_at: null, read_at: null, read_capability: "unknown",
-    last_entitlement_decision_id: randomUUID(), last_error_code: null, purpose: "service",
-    entitlement_id: randomUUID(), entitlement_version: 1, replaces_delivery_id: null, receipts: [], ...extra };
+    last_entitlement_decision_id: mint(), last_error_code: null, purpose: "service",
+    entitlement_id: mint(), entitlement_version: 1, replaces_delivery_id: null, receipts: [], ...extra };
 }
 
 function delivered(source, extra, read) {
   const row = delivery(source, { state: "delivered", accepted_at: now, sent_at: now, delivered_at: now, ...extra });
   row.provider_message_ref = "synthetic-" + row.id.slice(0, 8);
   if (read) Object.assign(row, { read_at: later, read_capability: "supported" });
-  row.receipts = ["delivered", ...read ? ["read"] : []].map(state => ({ id: randomUUID(), event_id: randomUUID(), state,
+  row.receipts = ["delivered", ...read ? ["read"] : []].map(state => ({ id: mint(), event_id: mint(), state,
     occurred_at: state === "read" ? later : now, received_at: state === "read" ? later : now,
-    asset_id: randomUUID(), sha256: sha(row.id + state), applied: true }));
+    asset_id: mint(), sha256: sha(row.id + state), applied: true }));
   return row;
 }
 
@@ -199,7 +201,7 @@ export const specs = {
       phrases: ({ deliveries: [row] }) => ["停止 1", `交付 ${row.id} · v4`, "報告連結不可讀，請修復原版本後再查核"] },
   } },
   "S08.2-修訂待簽": { roles: corrector, route: () => monitor,
-    data: () => ({ publications: [publication()], deliveries: [], unsigned: randomUUID() }),
+    data: () => ({ publications: [publication()], deliveries: [], unsigned: mint() }),
     missing: { looked: ["修訂待簽", "處理中", "停止待送並建立修訂"], owner: "UX5-RESEARCH 簽署接回、UX5-DELIVERY 停止待送",
       reason: "發布件沒有修訂待簽狀態，也沒有原版處理中與未送停止的入口或資料。提示文字只表示有更正權且尚無相符替代件" },
     phases: {
@@ -273,7 +275,7 @@ export const names = Object.keys(specs);
 
 export function fixture(name) {
   const { roles, data } = specs[name];
-  return { ...data(), actor: { key: "synthetic", actor_type: "human", actor_id: randomUUID(), label: "合成測試", group: "測試",
+  return { ...data(), actor: { key: "synthetic", actor_type: "human", actor_id: mint(), label: "合成測試", group: "測試",
     roles, authorization: "synthetic-only" } };
 }
 
@@ -306,16 +308,33 @@ function checkPng(png) {
   assert.fail("truncated PNG");
 }
 
-/** The data with every ID and digest replaced by its place, so that only equal references stay equal. */
-function shape(value, seen = new Map()) {
-  if (Array.isArray(value)) return value.map(item => shape(item, seen));
-  if (value && typeof value === "object")
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, shape(value[key], seen)]));
-  return typeof value !== "string" ? value :
-    value.replace(/\b(?:[0-9a-f]{64}|([0-9a-f]{8})(?:(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?)\b/g, (id, short = id) => {
-      if (!seen.has(short)) seen.set(short, seen.size);
-      return `${id.length}:${seen.get(short)}`;
-    });
+const plainJson = value => JSON.parse(JSON.stringify(value));
+
+/** What `make` returns, in plain JSON, with every ID it made on the way taken from `next`. */
+function minted(make, next) {
+  mint = next;
+  try {
+    return plainJson(make());
+  } finally { mint = randomUUID; }
+}
+
+/**
+ * The record must be what `make` returns with the IDs of the record, each in the place for which it was made.
+ * Whatever refers to an original, names it in short or is computed from it follows from these whole IDs.
+ */
+function checkMade(recorded, make, what) {
+  const made = [], ids = new Map();
+  const fresh = minted(make, () => (made.push(randomUUID()), made.at(-1)));
+  (function meet(one, other) {
+    if (made.includes(one)) {
+      if (!ids.has(one)) ids.set(one, other);
+    } else if (one && typeof one === "object") for (const key of Object.keys(one)) meet(one[key], other?.[key]);
+  })(fresh, recorded);
+  const found = [...ids.values()];
+  assert.ok(found.every(id => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)), what + ": an ID is missing");
+  assert.equal(new Set(found).size, found.length, what + ": one ID for two originals");
+  let n = 0;
+  assert.deepEqual(recorded, minted(make, () => ids.get(made[n++]) ?? randomUUID()), what);
 }
 
 /**
@@ -417,7 +436,7 @@ function checkRow(r, record, dir, images) {
   assert.deepEqual(r.identity, record.identity);
   assert.ok(["passed", "failed", "error", "not_run"].includes(r.status), "status " + r.status);
   assert.equal(r.version, record.version);
-  assert.deepEqual(shape(r.data), shape(fixture(r.name)), "data of the state");
+  checkMade(r.data, () => fixture(r.name), "data of the state");
   assert.deepEqual(r.roles, spec.roles);
   assert.equal(r.route, spec.route(r.data));
   assert.equal(r.id, (r.data.deliveries[0] ?? r.data.publications[0]).id);
@@ -482,8 +501,10 @@ function checkSamples(record) {
     if (s.errors.length) continue;
     assert.deepEqual(s.requests.map(x => `${x.method} ${x.path} ${x.status}`).sort(),
       [list, "GET /health/ready 200", "GET /internal/platform/dev-identities 200"]);
-    const answer = sample(s.name, refs.find(([name]) => name === s.name)[1], s.complete);
-    for (const x of s.requests) assert.deepEqual(shape(x.response), shape(JSON.parse(JSON.stringify(brief(answer(x)[1])))), "answer of " + x.path);
+    checkMade(s.requests.map(x => x.response), () => {
+      const answer = sample(s.name, refs.find(([name]) => name === s.name)[1], s.complete);
+      return s.requests.map(x => brief(answer(x)[1]));
+    }, "answers of the sample");
     for (const key of ["client", "content", "left"]) assert.ok(Number.isFinite(s[key]) && s[key] >= 0, key);
     assert.ok(s.client <= s.content && s.left <= s.content - s.client + 1, "scrolled further than the content");
     assert.ok(typeof s.reason === "boolean" && typeof s.query === "boolean");
@@ -639,10 +660,10 @@ export async function capture(browser, name, identity, dist, dir) {
 export const refs = [["UAT 未提供", null], ["short", "ref-1"], ["long", "synthetic" + "x".repeat(64)], ["delivery.mjs"]];
 export function sample(name, ref, complete) {
   const jsdom = name === "delivery.mjs";
-  const row = { id: randomUUID(), publication_id: randomUUID(), customer_id: jsdom ? "aaa" : randomUUID(),
+  const row = { id: mint(), publication_id: mint(), customer_id: jsdom ? "aaa" : mint(),
     state: "unknown", channel: "legendflow", version: jsdom ? 4 : 1, allowed_actions: ["reconcile_delivery"],
     last_error_code: "provider_result_unknown", ...!jsdom && { provider_message_ref: ref, attempt_count: 1 },
-    ...complete && { tenant_id: randomUUID(), content_sha256: "a".repeat(64) } };
+    ...complete && { tenant_id: mint(), content_sha256: "a".repeat(64) } };
   // The layout sample has an actor_id, delivery.mjs passes nothing but the roles.
   const actor = { key: "synthetic", label: "delivery", roles: operator, group: "test", authorization: "synthetic-only",
     ...(!jsdom || complete) && { actor_id: "delivery" }, ...complete && { actor_type: "human" } };

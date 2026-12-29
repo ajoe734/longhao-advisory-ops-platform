@@ -446,6 +446,35 @@ test("a started browser has a version, and every record keeps its fields and lin
   }
 });
 
+test("a reference holds only with the whole ID of its original", t => {
+  const { dir, record } = round(t), { rows } = record;
+  const ends = value => value.slice(0, -1) + (value.endsWith("0") ? "1" : "0");
+  const strings = (value, path = []) => typeof value === "string" ? [[path, value]] :
+    value && typeof value === "object" ? Object.entries(value).flatMap(([key, inner]) => strings(inner, [...path, key])) : [];
+  // Service.py _valid_notice takes the original by tenant, ID and entitlement. Both notices and both originals, and
+  // every other ID, digest and provider reference of every state: the same first characters are not the same original.
+  const seen = new Set();
+  let changes = 0;
+  for (const [i, r] of rows.entries()) {
+    const places = strings(r.data).filter(([, value]) => /[0-9a-f]{8}$/.test(value));
+    for (const [path, value] of places) {
+      if (places.filter(([, one]) => one === value).length < 2 && !/sha256|provider_message_ref/.test(path.at(-1))) continue;
+      const copy = structuredClone(record);
+      path.slice(0, -1).reduce((at, key) => at[key], copy.rows[i].data)[path.at(-1)] = ends(value);
+      assert.throws(() => validate(copy, identity, dir), /data of the state/, r.name + " " + path.join("."));
+      changes++;
+      if (i === notice && path[0] === "deliveries") seen.add(path[1] + "." + path[2]);
+    }
+  }
+  assert.ok(changes > 100);
+  for (const n of [0, 1, 2, 3]) for (const key of ["tenant_id", "entitlement_id", "customer_id", "publication_id"]) assert.ok(seen.has(`${n}.${key}`), n + key);
+  // An ID that only begins like another is still its own, wherever it is used.
+  const { deliveries: [, , first] } = rows[notice].data, near = first.id.slice(0, -1) + (first.id.endsWith("0") ? "1" : "0");
+  const text = JSON.stringify(record).replaceAll(first.tenant_id, near);
+  assert.deepEqual(validate(JSON.parse(text), identity, dir), missing);
+  assert.throws(() => validate(JSON.parse(text.replaceAll(near, first.id)), identity, dir), /one ID for two originals/);
+});
+
 test("a red row is still read in full, and hides no fault of another", t => {
   const { dir, record } = round(t);
   Object.assign(record.rows[0], { status: "failed", errors: ["AssertionError: x"] });

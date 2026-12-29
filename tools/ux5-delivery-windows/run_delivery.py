@@ -1,7 +1,11 @@
 """Hosted collector and offline reader. Also loaded as a read-only pytest observer."""
 import ast
 import contextlib
+import dis
+import functools
 import hashlib
+import importlib
+import inspect
 import itertools
 import json
 import os
@@ -12,14 +16,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from collections import Counter
+from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
 HERE = Path(__file__).resolve().parent
 PIN = "b922c77ee17be4fad2eca39dbaf1cd60c9a6e480"
 M08 = "tests/modules/publication"
 M09 = "tests/modules/legendflow_delivery"
+MODULES = {"M08": M08, "M09": M09}
 PROBE_SHA = "38036c926cf005cf3c1fec0ced17d52d22d4a85dafd719dbee6a7ff7100ca5f9"
 # The pinned tests of the steps below, kept beside the results that name their lines.
 SOURCES = {"test_gaps.py": PROBE_SHA,
@@ -100,10 +107,15 @@ OWNED = {"gaps": [g.upper() for g in GAPS], "restore": ["G18"], "M09": ["UX5-UC-
 README = "tools/ux5-delivery-windows/README.md"
 RESULTS = ["passed", "failed", "error", "skipped", "not_run"]
 COUNTS = ["total", "ran"] + RESULTS
+# M08 publishes at two places: at first, and again only after the broker confirmed that the original was never sent.
+OPS = ["M08 publish", "M08 republish", "M08 lookup", "M09 send", "M09 lookup", "M09-status publish", "M09-status lookup"]
+ASKED = ["未觀測", "觀測零次", "有送查"]
 FIELDS = ["工具 SHA（A）", "產品 SHA", "run", "attempt", "收據 SHA-256", "collect 退出碼", "其他問題"]
 HEADS = [["欄位", "值"], ["組別", "退出碼", "總數", "實跑", "通過", "失敗", "錯誤", "略過", "未執行"],
          ["項目", "結果", "停止位置", "歸因", "接回"],
          ["版面樣本", "欄位", "內容寬 px", "可視寬 px", "右移後 px", "理由欄", "可查詢"]]
+# Linux has the traffic of M08 and M09 where the browsers have their measurements.
+TRAFFIC_HEAD = ["送查", *ASKED, *OPS, "子行程"]
 
 
 def require(ok, message):
@@ -151,9 +163,12 @@ RESPONSE = ("id", "version", "state", "code", "status", "publication_id", "custo
 def pytest_collection_finish(session):
     meta = json.loads(os.environ["META"])
     for item in session.items:
-        # effects stays None for a case nobody watched. [] is an observed zero.
+        # effects and traffic stay None for a case nobody watched. [] is an observed zero.
         samples[item.nodeid] = dict(identity=meta, phases={}, errors=[], requests=None, effects=None, lines=[],
+                                    traffic=None, children=None,
                                     pg="pg" in item.fixturenames or "cluster" in item.fixturenames)
+    global traffic
+    traffic = Traffic(Path(os.environ["TRAFFIC"]))
 
 
 def brief(response):
@@ -245,6 +260,149 @@ def observe(row, code, port, personas):
         monitor.free_tool_id(TOOL_ID)
 
 
+# The product asks the outside world at these places only: M08 publishes and looks up its own events, M09 sends and
+# looks up messages, and M09 publishes the status of its messages. Every test ends up here, whatever stands in for the
+# broker or the provider, in whichever thread or process. What a test does to its own fake is no traffic of the product.
+SITES = [("M08", "workers.tasks.publication.tasks", "OutboxPublisher", "_deliver",
+          {"self.publisher.publish", "lookup_fn"}, ["publish", "lookup", "republish"]),
+         ("M09-status", "workers.tasks.legendflow_delivery.tasks", "OutboxPublisher", "_deliver",
+          {"self.publisher.publish", "self.publisher.lookup"}, ["publish", "lookup"]),
+         ("M09", "modules.legendflow_delivery.service", "LegendflowDeliveryService", "process_job",
+          {"self.channel_send.send"}, ["send"]),
+         ("M09", "modules.legendflow_delivery.service", "LegendflowDeliveryService", "_lookup",
+          {"self.channel_send.lookup"}, ["lookup"])]
+TRAFFIC_ID = 3
+# Python runs this before anything else in the processes that the tests spawn.
+CHILD = "import sys\nif '--multiprocessing-fork' in sys.orig_argv:\n    import run_delivery\n    run_delivery.watch_child()\n"
+traffic = None
+
+
+def call_sites(function, calls, ops):
+    """Offsets of these calls in one function, named in the order in which its source has them."""
+    code = function.__code__
+    tree = ast.parse(Path(code.co_filename).read_text(encoding="utf8"))
+    places = {(n.lineno, n.end_lineno, n.col_offset, n.end_col_offset) for n in ast.walk(tree)
+              if isinstance(n, ast.Call) and ast.unparse(n.func) in calls and n.lineno >= code.co_firstlineno}
+    found = [i.offset for i in dis.get_instructions(code) if i.opname == "CALL" and i.positions and tuple(i.positions) in places]
+    require(len(found) == len(ops), f"calls of {function.__qualname__}")
+    return dict(zip(found, ops))
+
+
+class Traffic:
+    """Writes down each call at its start, so that a process that dies or an answer that never comes is kept too.
+
+    Every process has its own file. The test it belongs to and the phase come from pytest's own variable, which
+    a spawned process inherits. Of an answer only its kind is kept.
+    """
+
+    def __init__(self, directory):
+        self.directory, self.home, self.count = directory, threading.main_thread().ident, itertools.count()
+        self.sites, self.open, self.lock = {}, {}, threading.Lock()
+        self.file = (directory / f"{os.getpid()}.jsonl").open("a", encoding="utf8")
+        self.note(kind="process", child="--multiprocessing-fork" in sys.orig_argv)
+        monitor, events = sys.monitoring, sys.monitoring.events
+        monitor.use_tool_id(TRAFFIC_ID, "ux5-traffic")
+        for event, call in [(events.CALL, self.on_call), (events.PY_START, self.on_start), (events.PY_RETURN, self.on_return)]:
+            monitor.register_callback(TRAFFIC_ID, event, call)
+        for port, module, owner, name, calls, ops in SITES:
+            function = getattr(getattr(importlib.import_module(module), owner), name)
+            self.sites[function.__code__] = (port, call_sites(function, calls, ops))
+            monitor.set_local_events(TRAFFIC_ID, function.__code__, events.CALL)
+        self.spawn = importlib.import_module("multiprocessing.popen_spawn_posix").Popen._launch.__code__
+        monitor.set_local_events(TRAFFIC_ID, self.spawn, events.PY_START)
+
+    def note(self, **fields):
+        node, _, phase = os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" (")
+        with self.lock:
+            self.file.write(json.dumps(dict(fields, node=node, phase=phase.rstrip(")"), t=time.monotonic_ns())) + "\n")
+            self.file.flush()
+
+    def place(self, frame):
+        """The innermost function of the test file on this thread, or else where the test itself waits."""
+        file = os.environ.get("PYTEST_CURRENT_TEST", "").partition("::")[0]
+        for start in (frame, sys._current_frames().get(self.home)):
+            while start:
+                if start.f_code.co_filename.replace(os.sep, "/").endswith("/" + file):
+                    return f"{start.f_code.co_name}:{start.f_lineno}"
+                start = start.f_back
+        return None
+
+    def on_call(self, code, offset, called, first):
+        port, found = self.sites[code]
+        if offset not in found:
+            return sys.monitoring.DISABLE
+        frame, events = sys._getframe(1), sys.monitoring.events
+        # What answers may be a method, a Mock or a plain function. Of these only a method gets the port as an argument.
+        inner = getattr(called, "__func__", called)
+        mocked = not hasattr(inner, "__code__")
+        me = frame.f_locals["self"]
+        call = SimpleNamespace(n=next(self.count), port=port, op=found[offset], key=None,
+                               target=getattr(type(called).__call__, "__code__", None) if mocked else inner.__code__,
+                               bound=mocked or inner is not called or first is getattr(me, "publisher", getattr(me, "channel_send", None)))
+        self.note(kind="call", n=call.n, port=port, op=call.op, at=self.place(frame),
+                  thread="test" if threading.get_ident() == self.home else "other")
+        self.open[id(frame)] = call
+        if call.target:
+            sys.monitoring.set_local_events(TRAFFIC_ID, call.target, events.PY_START | events.PY_RETURN)
+
+    def asked(self, code, frame):
+        """The open call of the product that this frame answers. To keep the frame of the product would keep its objects alive."""
+        call = self.open.get(id(frame.f_back)) if frame.f_back and frame.f_back.f_code in self.sites else None
+        return call if call and call.target is code else None
+
+    def on_start(self, code, _):
+        if code is self.spawn:
+            return self.note(kind="spawn")
+        frame = sys._getframe(1)
+        call = self.asked(code, frame)
+        if not call:
+            return
+        given = inspect.getargvalues(frame)
+        values = [*map(given.locals.get, given.args)][call.bound:] + list(given.locals[given.varargs] if given.varargs else ())
+        named = dict(zip(given.args, map(given.locals.get, given.args)), **(given.locals[given.keywords] if given.keywords else {}))
+        # An event is published whole and looked up by its ID. A message has its key in either.
+        index = 0 if call.port != "M09" else 2 if call.op == "send" else 1
+        key = values[index] if len(values) > index else named.get("idempotency_key")
+        call.key = key.get("event_id") if isinstance(key, dict) else key
+        self.note(kind="key", n=call.n, key=call.key and str(call.key))
+
+    def on_return(self, code, _, value):
+        frame = sys._getframe(1)
+        call = self.asked(code, frame)
+        if call:
+            del self.open[id(frame.f_back)]
+            answer = str(getattr(value, "status", None) or getattr(value, "outcome", None) or value)
+            other = getattr(value, "idempotency_key", None) not in (None, call.key)
+            self.note(kind="answer", n=call.n, answer=answer + " for another key" * other)
+
+
+def watch_child():
+    global traffic
+    traffic = Traffic(Path(os.environ["TRAFFIC"]))
+
+
+def merge_traffic(directory, rows):
+    """The files of all processes as one list for each test, in the order in which the calls began."""
+    for row in rows.values():
+        row.update(traffic=[], children=dict(spawned=0, watched=0))
+    events = [(json.loads(line), path.stem) for path in directory.glob("*.jsonl") for line in path.read_text(encoding="utf8").splitlines()]
+    calls, order = {}, {}
+    for e, process in sorted(events, key=lambda e: e[0]["t"]):
+        row = rows.get(e["node"])
+        if e["kind"] in ("key", "answer"):
+            calls[process, e["n"]][e["kind"]] = e[e["kind"]]
+        elif row is None:
+            require(e["kind"] == "process" and not e["child"], "traffic outside a test")
+        elif e["kind"] == "call":
+            # 0 is pytest itself. The others count for this test, in the order of their first call.
+            seen = order.setdefault(e["node"], {str(os.getpid()): 0})
+            call = calls[process, e["n"]] = dict(port=e["port"], op=e["op"], key=None, answer=None, phase=e["phase"], at=e["at"],
+                                                 process=seen.setdefault(process, len(seen)), thread=e["thread"])
+            row["traffic"].append(call)
+        else:
+            row["children"]["spawned" if e["kind"] == "spawn" else "watched"] += 1
+
+
 def pytest_runtest_call(item):
     global watching
     if item.name.startswith(("test_uc08_", "test_g")):
@@ -280,6 +438,7 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    merge_traffic(Path(os.environ["TRAFFIC"]), samples)
     write(Path(os.environ["RESULT"]), dict(identity=json.loads(os.environ["META"]),
           exit=int(exitstatus), collection=collection, samples=[dict(node=node, **s) for node, s in samples.items()]))
 
@@ -313,11 +472,13 @@ def case_of(node):
 
 
 # What the pinned tests exchange and send, in order: line of the test, who, request, key,
-# If-Match, status, replay, result, and the record with its version that came back. Of a
-# list every row as record=state@version/customer/publication. Of the channel per line of
-# the test and key what reached it, with "~" on another thread than that of the test. Each
-# record has its own number, in the order they first appear. "-" is a signed webhook, or a
-# field that this answer does not have. A line that begins with a record continues the list.
+# If-Match, status, replay, result, and the record that came back as record@version/customer/
+# publication. Of a list every row as record=state@version/customer/publication. Of the
+# channel per line of the test and key what reached it, with "~" on another thread than that
+# of the test. B-N01 and G18 begin with the originals the test names itself: role, whole
+# provider key, record. Each record has its own number, in the order they first appear. "-"
+# is a signed webhook, or a field that this answer does not have. A line that begins with a
+# record continues the list.
 STEPS = {
     "A-N01": """
         309 member-b POST /member-portfolio-workspaces/:15/authorization key=seed::16 if=1 200 replayed=false -@2
@@ -338,7 +499,7 @@ STEPS = {
     """,
     "A-E01": """
         384 delivery-operator GET /deliveries 200 [:17=queued@1/:1/:18 :19=queued@1/:5/:18]
-        393 contract-operator POST /contracts/:4/termination key=seed::20 if=2 200 replayed=false terminated :4@3
+        393 contract-operator POST /contracts/:4/termination key=seed::20 if=2 200 replayed=false terminated :4@3/:1/-
         395 send :18::21:legendflow
         399 delivery-operator GET /deliveries 200 [:17=suppressed@2/:1/:18 :19=accepted@2/:5/:18]
         407 member-a GET /member/feed 200 []
@@ -371,6 +532,10 @@ STEPS = {
         500 member-b GET /member/reports/:24/access 200
     """,
     "B-N01": """
+        delivered :1::2:legendflow :3
+        unknown :1::4:legendflow :5
+        failed :1::6:legendflow :7
+        job :8
         541 send :1::2:legendflow
         541 send,lookup*5 :1::4:legendflow
         541 send*5 :1::6:legendflow
@@ -381,9 +546,9 @@ STEPS = {
         571 delivery-supervisor POST /deliveries/:5/reconciliation key=sup-rec-denied if=6 403 forbidden
         583 delivery-operator POST /dead-letters/:8/redrive key=op-redrive-denied if=1 403 forbidden
         590 lookup~ :1::4:legendflow
-        590 delivery-operator POST /deliveries/:5/reconciliation key=seed::30 if=6 202 replayed=false unknown :5@7
+        590 delivery-operator POST /deliveries/:5/reconciliation key=seed::30 if=6 202 replayed=false unknown :5@7/:13/:1
         603 lookup~ :1::4:legendflow
-        603 delivery-operator POST /deliveries/:5/reconciliation key=seed::31 if=7 202 replayed=false accepted :5@8
+        603 delivery-operator POST /deliveries/:5/reconciliation key=seed::31 if=7 202 replayed=false accepted :5@8/:13/:1
         624 delivery-supervisor POST /dead-letters/:8/redrive key=ux5-dev15-redrive-c if=1 202 replayed=false accepted
         627 delivery-supervisor POST /dead-letters/:8/redrive key=ux5-dev15-redrive-c if=1 202 replayed=true accepted
         634 send :1::6:legendflow
@@ -457,7 +622,7 @@ STEPS = {
     "C-E03": """
         1007 send~ :17::18:legendflow
         1007 send~ :17::19:legendflow
-        1008 contract-operator POST /contracts/:4/termination key=seed::20 if=2 200 replayed=false terminated :4@3
+        1008 contract-operator POST /contracts/:4/termination key=seed::20 if=2 200 replayed=false terminated :4@3/:1/-
         1011 send~ :27::28:legendflow
         1013 analyst GET /publications/:17 200 published :17@1
         1014 analyst-reviewer POST /publications/:17/correction-links key=seed::29 if=1 200 replayed=false corrected :17@2
@@ -482,7 +647,7 @@ STEPS = {
         1090 delivery-operator GET /deliveries 200 [:15=accepted@2/:1/:13]
         1091 - POST /webhooks/message-receipts key=seed::16 202 replayed=false accepted
         1092 member-a GET /member/reports/:8/access 200
-        1094 contract-operator POST /contracts/:4/termination key=seed::17 if=2 200 replayed=false terminated :4@3
+        1094 contract-operator POST /contracts/:4/termination key=seed::17 if=2 200 replayed=false terminated :4@3/:1/-
         1097 member-a GET /member/reports/:8/access 403 report_access_not_entitled
         1098 member-a GET /member/feed 200 []
         1100 service-agent GET /deliveries 200 [:15=delivered@3/:1/:13]
@@ -519,7 +684,7 @@ STEPS = {
     """,
     "g4a": """
         71 contract-operator GET /customers/:1/entitlements 200 [:13=active@2/:1/-]
-        72 contract-supervisor POST /entitlements/:13/suspension key=seed::14 if=2 200 replayed=false suspended :13@3
+        72 contract-supervisor POST /entitlements/:13/suspension key=seed::14 if=2 200 replayed=false suspended :13@3/:1/-
         76 delivery-operator GET /deliveries 200 [:15=suppressed@2/:1/:16]
     """,
     "g4b": """
@@ -547,7 +712,7 @@ STEPS = {
         166 send~ :13::14:legendflow
         167 delivery-operator GET /deliveries 200 [:15=accepted@2/:1/:13]
         168 - POST /webhooks/message-receipts key=seed::16 202 replayed=false accepted
-        169 contract-operator POST /contracts/:4/termination key=seed::17 if=2 200 replayed=false terminated :4@3
+        169 contract-operator POST /contracts/:4/termination key=seed::17 if=2 200 replayed=false terminated :4@3/:1/-
         171 analyst GET /publications/:13 200 published :13@1
         172 send~ withdrawn_notice::13::14
         172 compliance-supervisor POST /publications/:13/withdrawal key=seed::18 if=1 200 replayed=false withdrawn :13@2
@@ -559,7 +724,7 @@ STEPS = {
         186 send~ :17::19:legendflow
         190 member-a GET /member/reports/:12/access 403 report_access_not_entitled
         191 contract-operator GET /customers/:5/entitlements 200 [:20=active@2/:5/-]
-        192 contract-supervisor POST /entitlements/:20/suspension key=seed::21 if=2 200 replayed=false suspended :20@3
+        192 contract-supervisor POST /entitlements/:20/suspension key=seed::21 if=2 200 replayed=false suspended :20@3/:5/-
         195 member-b GET /member/reports/:12/access 403 report_access_not_entitled
         196 analyst GET /publications/:17 200 published :17@1
         197 compliance-supervisor POST /publications/:17/withdrawal key=seed::22 if=1 200 replayed=false withdrawn :17@2
@@ -567,19 +732,31 @@ STEPS = {
     """,
     "g9": """
         208 send~ :13::14:legendflow
-        209 contract-operator POST /contracts/:4/termination key=seed::15 if=2 200 replayed=false terminated :4@3
+        209 contract-operator POST /contracts/:4/termination key=seed::15 if=2 200 replayed=false terminated :4@3/:1/-
         211 member-a GET /member/reports/:8/access 403 report_access_not_entitled
     """,
     "g18[original]": """
+        original :1::2:legendflow :3
         45 send :1::2:legendflow
         62 lookup :1::2:legendflow
     """,
     "g18": """
+        original :1::2:legendflow :3
         45 send :1::2:legendflow
         62 lookup :1::2:legendflow
         71 lookup :1::2:legendflow
     """,
 }
+# What the product asks in the tests of M08 and M09, as this observer recorded it of the pinned product. A test that is
+# not listed asks nothing. One line for each original: who, the key as in STEPS, then the line of the test (or of the
+# function in its file) with the question and its answer. "-" is an answer that never came, "~" another thread, "#1"
+# a spawned process. A name has "pg" for a PostgreSQL case and "+2" for two processes that it spawns. Names in a row
+# share the lines below them, and "or" begins what a race can leave instead.
+TRAFFIC = """
+"""
+# The tests in which two workers compete without a fixed order.
+RACES = {"test_cross_process_physical_journal_race_publishes_once", "test_cross_process_stale_confirmed_not_sent_resends_once",
+         "test_outbox_two_restored_repositories_share_one_claim"}
 WATCHED = re.compile(r"/(deliveries|publications|dead-letters|member/(feed|reports)|webhooks/message-receipts)\b"
                      r"|/(termination|suspension|entitlements|authorization)$")
 
@@ -593,6 +770,12 @@ def is_step(request):
     """Seeding polls its own reports and tries the acceptance until the gates open. That is no step."""
     return bool(WATCHED.search(request["path"]) or request["method"] == "PATCH" or request["response"].get("state") == "signed"
                 or request["status"] >= 400 and not request["path"].endswith("/company-acceptance"))
+
+
+def etag(value):
+    """The version in If-Match. legendflow_delivery/http.py _if_match takes nothing but a strong integer ETag."""
+    found = re.fullmatch(r'"([1-9]\d*)"', value)
+    return found[1] if found else f"invalid:{value}"
 
 
 def trail(row):
@@ -613,12 +796,13 @@ def trail(row):
         return [names.get(i.get(k), len(names) + 1) for k in ("id", "customer_id", "publication_id")] + [
             str(i.get(k)) for k in ("state", "version")]
 
+    def owner(i):
+        return "".join("/" + short(i.get(k, "-")) for k in ("customer_id", "publication_id"))
+
     def entry(i):
-        return f"{short(i.get('id', '-'))}={i.get('state', '-')}@{i.get('version', '-')}" + "".join(
-            "/" + short(i.get(k, "-")) for k in ("customer_id", "publication_id"))
+        return f"{short(i.get('id', '-'))}={i.get('state', '-')}@{i.get('version', '-')}{owner(i)}"
     for role in FACTS.get(case_of(row["node"]).partition("[")[0], []):
-        for fact in row["facts"][role]:
-            short(fact)
+        lines.append(" ".join([role, *map(short, row["facts"][role])]))
     for e in sorted(row["requests"] + row["effects"], key=lambda e: e["seq"]):
         if "op" in e:
             if any(at != e["line"] for at, _ in effects):
@@ -631,10 +815,12 @@ def trail(row):
         flush()
         query = "&".join(f"{k}={short(v)}" for k, v in sorted(e["query"].items()))
         step = [e["line"], e["actor"] or "-", e["method"], path + ("?" + query if query else ""),
-                e["key"] and "key=" + short(e["key"]), e["version"] and "if=" + e["version"].strip('"'), e["status"],
-                e["replay"] and "replayed=" + e["replay"], body.get("code") or body.get("state") or body.get("status")]
-        if "version" in body:
-            step.append(f"{short(body.get('id', '-'))}@{body['version']}")
+                e["key"] and "key=" + short(e["key"]), e["version"] and "if=" + etag(e["version"]), e["status"],
+                e["replay"] and "replayed=" + e["replay"],
+                "/".join(str(body[k]) for k in ("code", "state", "status") if k in body and body[k] != e["status"])]
+        if {"id", "version", "customer_id", "publication_id"} & body.keys():
+            step.append(f"{short(body.get('id', '-'))}@{body.get('version', '-')}"
+                        + (owner(body) if {"customer_id", "publication_id"} & body.keys() else ""))
         if "items" in body:
             step.append("[" + " ".join(map(entry, sorted(body["items"], key=order))) + "]")
         lines.append(" ".join(str(part) for part in step if part))
@@ -702,25 +888,126 @@ def check_steps(row):
         require(a == (e and e.strip()), f"step {e and e.strip()}, recorded {a}")
 
 
+def module_of(row):
+    return next((name for name, path in MODULES.items() if row["node"].startswith(path + "/")), None)
+
+
+def stages(row):
+    """What the product asked in one test about each original, one line for each, in the order in which it asked."""
+    names, asked = {}, {}
+    test = row["node"].partition("::")[2].partition("[")[0]
+    calls = row["traffic"]
+    if test in RACES:
+        # Here two workers compete. The one that publishes counts as the first, so that only what each of them did can differ.
+        first = next((c["process"] for c in calls if c["process"] and c["op"] != "lookup"), 0)
+        calls = [dict(c, process=c["process"] and 1 + (c["process"] != first)) for c in calls]
+        calls.sort(key=lambda c: c["process"] or c["op"] == "lookup" and c["thread"] == "other")
+    for c in calls:
+        key = UUID.sub(lambda m: ":" + str(names.setdefault(m[0], len(names) + 1)), c["key"])
+        place = ("" if c["phase"] == "call" else c["phase"] + " ") + str(c["at"]).removeprefix(test + ":")
+        asked.setdefault(f"{c['port']} {key}", []).append(
+            f"{place} {c['op']}{'~' * (c['thread'] != 'test')}{'#%d' % c['process'] if c['process'] else ''}={c['answer'] or '-'}")
+    return [key + " " + ", ".join(step + (f" *{n}" if n > 1 else "") for step, n in
+                                  ((step, len(list(run))) for step, run in itertools.groupby(steps))) for key, steps in asked.items()]
+
+
+def check_traffic(row):
+    """Raise when the product did not ask outside what its pinned source asks in this test, or when nobody saw it."""
+    calls, children = row["traffic"], row["children"]
+    require(calls is not None and children is not None, "traffic not observed")
+    require(children["spawned"] == children["watched"], f"traffic of a process not observed: {children}")
+    require(all(f"{c['port']} {c['op']}" in OPS and c["key"] and type(c["key"]) is str and c["thread"] in ("test", "other")
+                and c["phase"] in ("setup", "call", "teardown") and c["process"] in range(children["watched"] + 1) for c in calls), "traffic")
+    last = {}
+    for c in calls:
+        key, op = (c["port"], c["key"]), c["op"]
+        said = last.setdefault(key, {})
+        # An original whose result is unknown is looked up. It goes out again only when that says it never arrived.
+        if op == "republish":
+            require(said.get((c["process"], c["thread"])) == "confirmed_not_sent", f"published again without a confirmation: {key[1]}")
+        said[c["process"], c["thread"]] = c["answer"]
+    case = case_of(row["node"])
+    if case:
+        # The same calls as they reached the fake channel.
+        seen = [(c["op"], c["key"], c["thread"]) for c in calls if c["port"] == "M09" and c["phase"] == "call"]
+        require(seen == [(e["op"], e["key"], e["thread"]) for e in row["effects"]], "traffic differs from the effects")
+    if module_of(row):
+        expected = expected_traffic().get(row["node"], SimpleNamespace(pg=row["pg"], children=0, either=[[]]))
+        require((row["pg"], children["watched"]) == (expected.pg, expected.children), "traffic of another test")
+        require(stages(row) in expected.either, f"traffic {stages(row)}, expected {' or '.join(map(str, expected.either))}")
+
+
+@functools.cache
+def expected_traffic():
+    """TRAFFIC by test."""
+    found, names, file = {}, [], None
+    for line in TRAFFIC.strip("\n").splitlines():
+        text, depth = line.strip(), len(line) - len(line.lstrip())
+        if depth == 0:
+            file = text
+        elif depth == 2:
+            if names and names[-1].either != [[]]:
+                names = []
+            name, pg, children = re.fullmatch(r"(.*?)( pg)?(?: \+(\d+))?", text).groups()
+            names.append(SimpleNamespace(pg=bool(pg), children=int(children or 0), either=[[]]))
+            require(f"{file}::{name}" not in found, "TRAFFIC names a test twice: " + name)
+            found[f"{file}::{name}"] = names[-1]
+        else:
+            for one in names:
+                one.either.append([]) if text == "or" else one.either[-1].append(text)
+    return found
+
+
+def expected_sums(name):
+    """The least and the most that one group of green tests shows in the record: tests that ask, each question, processes."""
+    group, _, pg = name.partition(":")
+    tests = [t for node, t in expected_traffic().items() if node.startswith(MODULES[group] + "/") and (t.pg or not pg)]
+
+    def asked(lines):
+        found = Counter()
+        for port, _, steps in (line.split(" ", 2) for line in lines):
+            for op, times in re.findall(r" (\w+)~?(?:#\d+)?=[^,*]*(?:\*(\d+))?", " " + steps):
+                found[f"{port} {op}"] += int(times or 1)
+        return found
+    counts = [list(map(asked, t.either)) for t in tests]
+    return [(sum(t.either != [[]] for t in tests),) * 2,
+            *[tuple(sum(pick(c[op] for c in either) for either in counts) for pick in (min, max)) for op in OPS],
+            (sum(t.children for t in tests),) * 2]
+
+
 def step_problem(row):
+    """What the record of one test lacks. The steps of the cases, and what the product asked outside in every test."""
     try:
-        check_steps(row)
+        if case_of(row["node"]):
+            check_steps(row)
+        check_traffic(row)
     except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         return f"{type(exc).__name__}: {exc}"
     return None
+
+
+# The cases that run more than once, and their parameters.
+VARIANTS = {"A-E02": {"consent_withdrawn", "profile_changed"}, "g18": {"original", "unknown", "wrong_key", "wrong_reference"}}
+
+
+def combined(counts, expected):
+    """One result for all runs of a case."""
+    for result in ("error", "failed"):
+        if counts[result]:
+            return result
+    if counts["total"] != expected:
+        return "not_run"
+    return "skipped" if counts["skipped"] else "passed" if counts["passed"] == expected else "not_run"
 
 
 def matrix(samples):
     rows = []
     for case in CASES + GAPS + ["g18"]:
         subset = [s for s in samples if (case_of(s["node"]) or "").partition("[")[0] == case]
-        expected = {"A-E02": 2, "g18": 4}.get(case, 1)
         counts = assess(subset)
         # A green test whose record lacks its steps is no evidence of the case.
         problem = next(filter(None, (step_problem(s) for s in subset if outcome(s) == "passed")), None)
-        status = ("error" if counts["error"] or problem else "failed" if counts["failed"]
-                  else "not_run" if counts["total"] != expected else "skipped" if counts["skipped"] else "passed" if counts["passed"] == expected
-                  and counts["ran"] == expected else "not_run")
+        status = "error" if problem else combined(counts, len(VARIANTS.get(case, "1")))
         rows.append(dict(id=case.upper() if case.startswith("g") else "UX5-UC-08-" + case,
                          status=status, counts=counts, nodes=[s["node"] for s in subset], problem=problem))
     return rows
@@ -739,7 +1026,9 @@ def probe_item(row, batch):
     if red is None:
         return item(row["id"], row["status"], reason="步驟紀錄不符" if row.get("problem") else "缺列或重複列",
                     message=row.get("problem") or "")
-    error = (red.get("errors") or [dict(phase="", type="", line=None, raised="", message="")])[0]
+    if not red.get("errors"):
+        return item(row["id"], row["status"])
+    error = red["errors"][0]
     first = (error["message"].splitlines() or [""])[0]
     last = red["requests"][-1] if red.get("requests") else None
     query = "&".join(f"{k}={v}" for k, v in (last or {}).get("query", {}).items())
@@ -921,10 +1210,12 @@ def linux_report(directory, meta, jobs):
     cases = matrix(rows)
     items += [probe_item(row, rows) for row in cases]
     listed = {node for row in cases for node in row["nodes"]}
-    for name in ["M08", "M09"]:
-        items += [dict(probe_item(dict(id=name, status=outcome(r), nodes=[r["node"]]), rows), id=f"{name}:{r['node']}")
-                  for r in rows if r["node"].startswith((M08 if name == "M08" else M09) + "/")
-                  and r["node"] not in listed and outcome(r) != "passed"]
+    for r in rows:
+        if module_of(r) and r["node"] not in listed:
+            problem = step_problem(r) if outcome(r) == "passed" else None
+            if problem or outcome(r) != "passed":
+                row = dict(id=f"{module_of(r)}:{'pg:' * r['pg']}{r['node']}", status="error" if problem else outcome(r), nodes=[r["node"]], problem=problem)
+                items.append(probe_item(row, rows))
     items += [i for i in tap_items("dom", log_body(directory, "dom")) if i["result"] != "passed"]
     return dict(groups=groups, items=job_items(directory, jobs, items), matrix=cases, coverage=coverage, effects=[
         # counts null: nobody watched. 0: watched, and nothing reached the channel.
@@ -932,7 +1223,23 @@ def linux_report(directory, meta, jobs):
              {op: sum(e["op"] == op for e in r["effects"]) for op in ("send", "lookup")},
              by_key={key: dict(Counter(e["op"] for e in r["effects"] if e["key"] == key))
                      for key in sorted({e["key"] for e in r["effects"] or []})})
-        for r in rows if case_of(r["node"])])
+        for r in rows if case_of(r["node"])], traffic=traffic_report(rows))
+
+
+def traffic_report(rows):
+    """What M08 and M09 asked outside, for each test and in sum. None: nobody watched. 0: watched, and nothing was asked."""
+    found = dict(groups={}, rows=[])
+    for name in MODULES:
+        mine = [r for r in rows if module_of(r) == name]
+        for group, part in [(name, mine), (name + ":pg", [r for r in mine if r["pg"]])]:
+            seen = [r for r in part if r["traffic"] is not None]
+            found["groups"][group] = dict(unobserved=len(part) - len(seen), silent=sum(not r["traffic"] for r in seen),
+                asked=sum(bool(r["traffic"]) for r in seen), **{op: sum(f"{c['port']} {c['op']}" == op for r in seen for c in r["traffic"]) for op in OPS},
+                children=sum(r["children"]["watched"] for r in seen))
+        found["rows"] += [dict(node=r["node"], pg=r["pg"], children=r["children"], stages=None if r["traffic"] is None else stages(r),
+                               counts=None if r["traffic"] is None else dict(Counter(f"{c['port']} {c['op']}" for c in r["traffic"])))
+                          for r in mine if r["traffic"] != []]
+    return found
 
 
 def check_log(name, text, rows):
@@ -986,10 +1293,9 @@ def validate_linux(directory, meta, report, jobs):
             failed = [e["line"] for e in r["errors"] if e["phase"] == "call" and e["line"]]
             require(stop is None or outcome(r) != "passed" and (not failed or stop > failed[0]),
                     f"missing steps: {r['node']} line {stop}")
-    for case, variants in {"UX5-UC-08-A-E02": {"consent_withdrawn", "profile_changed"},
-                           "G18": {"original", "unknown", "wrong_key", "wrong_reference"}}.items():
-        row = next(r for r in report["matrix"] if r["id"] == case)
-        check({n.rsplit("[", 1)[-1].rstrip("]") for n in row["nodes"]} == variants, case + ": variants")
+    for case, variants in VARIANTS.items():
+        row = next(r for r in report["matrix"] if r["id"].endswith(case.upper()))
+        check({n.rsplit("[", 1)[-1].rstrip("]") for n in row["nodes"]} == variants, row["id"] + ": variants")
     return problems
 
 
@@ -1108,7 +1414,9 @@ def run_groups(directory, meta, jobs):
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "LONGHAO_", "M08_", "M09_"))}
-        env.update(PYTHONPATH=os.pathsep.join(map(str, (product, product / "apps/api/src", HERE))),
+        (root / "child").mkdir()
+        (root / "child/sitecustomize.py").write_text(CHILD, encoding="utf8")
+        env.update(PYTHONPATH=os.pathsep.join(map(str, (product, product / "apps/api/src", HERE, root / "child"))),
                    META=json.dumps(meta), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
 
         def run(group, command, cwd=product):
@@ -1116,12 +1424,14 @@ def run_groups(directory, meta, jobs):
             job = jobs[group] = dict(command=command, exit=None)
             state = root / group
             state.mkdir(mode=0o700)
+            (state / "traffic").mkdir()
             with (directory / (group + ".log")).open("wb") as log:
                 log.write((json.dumps(dict(identity=meta, group=group, command=command)) + "\n").encode())
                 log.flush()
                 try:
                     result = subprocess.run(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
                         env=dict(env, RESULT=str(directory / (group + ".json")), XDG_STATE_HOME=str(state),
+                                 TRAFFIC=str(state / "traffic"),
                                  XDG_RUNTIME_DIR=str(state), TSX_TSCONFIG_PATH=str(admin / "tsconfig.app.json")),
                         timeout=3300 if group in ["M08", "M09"] else 900)
                     job["exit"] = result.returncode
@@ -1161,17 +1471,25 @@ def run_groups(directory, meta, jobs):
 
 
 def judge(root, metas):
+    """Read the originals of these lanes and print what they show."""
+    readings = []
+    for meta in metas:
+        try:
+            readings.append((meta["lane"], *verify(root(meta["lane"]), meta)))
+        except Exception as exc:
+            readings.append((meta["lane"], None, exc))
+    return announce(readings)
+
+
+def announce(readings):
     """0 only when every row passed. 1 for red rows, 2 for evidence that cannot be trusted."""
     code = 0
     print("| 平台 | 項目 | 結果 | 停止位置 | 訊息 | 最後請求 | 歸因 | 接回 | 依據 |\n" + "|---" * 9 + "|")
     problems = []
-    for meta in metas:
-        lane = meta["lane"]
-        try:
-            items, red = verify(root(lane), meta)
-        except Exception as exc:
+    for lane, items, red in readings:
+        if items is None:
             code = 2
-            problems.append(f"{lane}: UNTRUSTED {type(exc).__name__}: {exc}")
+            problems.append(f"{lane}: UNTRUSTED {type(red).__name__}: {red}")
             continue
         table(lane, items)
         code = max(code, int(bool(red)))
@@ -1198,6 +1516,10 @@ def tally(directory, group, report):
 COUNTED = ["M08", "M09", "gaps", "restore"]
 
 
+def heads(lane):
+    return HEADS[:3] + [TRAFFIC_HEAD if lane == "linux" else HEADS[3]]
+
+
 def group_rows(lane):
     return [r for g in GROUPS[lane] for r in ([g, g + ":pg"] if g in ("M08", "M09") else [g])]
 
@@ -1206,17 +1528,12 @@ def record_digest(lane, tables):
     return hashlib.sha256(json.dumps([lane, tables], ensure_ascii=False).encode()).hexdigest()
 
 
-def record(directory, meta):
-    """The README block of one lane, taken from the sealed originals."""
+def record(directory, meta, problems):
+    """The README block of one lane, taken from the sealed originals. `problems` are those of the reading that trusted them."""
     raw = (directory / "receipt.json").read_bytes()
     receipt = json.loads(raw)
-    lane, jobs, report = meta["lane"], receipt["jobs"], receipt.get("report", {})
-    items = report.get("items", [])
-    try:
-        problems = verify(directory, meta)[1]
-        code = int(bool(problems))
-    except Exception as exc:
-        code, problems = 2, [f"UNTRUSTED {type(exc).__name__}: {exc}"]
+    lane, jobs, report = meta["lane"], receipt["jobs"], receipt["report"]
+    items, code = report["items"], int(bool(problems))
     # Whatever the two tables below cannot show.
     shown = {f"{i['id']}: {i['result']}" for i in items} | {g + ": not run" for g in GROUPS[lane]}
     red = tuple(f"{g}: exit " for g in GROUPS[lane] if jobs.get(g, {}).get("exit") != 0)
@@ -1231,7 +1548,9 @@ def record(directory, meta):
     tables = [list(zip(FIELDS, [meta["tool"], meta["product"], meta["run"], meta["attempt"],
                                 hashlib.sha256(raw).hexdigest(), code, other])), groups,
               [[i["id"], i["result"], i.get("at"), i.get("category"), i.get("owner")] for i in items]]
-    if lane != "linux":
+    if lane == "linux":
+        tables.append([[name, *data.values()] for name, data in report["traffic"]["groups"].items()])
+    else:
         path = directory / "browser.json"
         yes = {True: "有", False: "無"}
         tables.append([[s["name"], "補齊" if s["complete"] else "原樣", s.get("content"), s.get("client"), s.get("left"),
@@ -1241,7 +1560,7 @@ def record(directory, meta):
     def cell(value):
         text = "" if value is None else str(value)
         return " ".join(text.replace("|", "／").replace("`", "'").split()) or "-"
-    tables = [[head] + [list(map(cell, row)) for row in rows] for head, rows in zip(HEADS, tables)]
+    tables = [[head] + [list(map(cell, row)) for row in rows] for head, rows in zip(heads(lane), tables)]
     lines = [f"<!-- evidence {lane} {record_digest(lane, tables)} -->", f"#### {lane}", ""]
     for index, (head, *rows) in enumerate(tables):
         lines += ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
@@ -1278,12 +1597,26 @@ def check_measures(lane, rows):
     return facts
 
 
+def check_asked(rows, tallies):
+    """The traffic of M08 and M09, of which every test was watched. Green tests ask what TRAFFIC says, neither more nor less."""
+    require([row[0] for row in rows] == [g for name in MODULES for g in (name, name + ":pg")], "linux: traffic groups")
+    require(all(re.fullmatch(r"\d+", c) for row in rows for c in row[1:]), "linux: traffic has no counts")
+    found = {name: list(map(int, cells)) for name, *cells in rows}
+    for name, (unobserved, silent, *asked) in found.items():
+        total = tallies[name]["total"]
+        require(unobserved == 0 and silent + asked[0] == total, f"linux: {name} has tests that nobody watched")
+        require(all(one >= part for one, part in zip(found[name.partition(":")[0]], found[name])), f"linux: traffic of {name} exceeds its module")
+        if tallies[name]["passed"] == total:
+            require(all(least <= n <= most for n, (least, most) in zip(asked, expected_sums(name))), f"linux: {name} asked something else")
+
+
 def check_causes(lane, items, facts):
     """An attribution holds only where the rule that made it still gives the same."""
     for name, result, at, category, owner in items:
         if result == "passed":
             require((at, category, owner) == ("-", "-", "-"), f"{lane}: {name} passed with a cause")
             continue
+        check_place(f"{lane}: {name}", name, result, at)
         found = None
         if name in PROBES and result == "failed":
             line, _, _, *found = PROBES[name]
@@ -1295,11 +1628,41 @@ def check_causes(lane, items, facts):
         require((category, owner) in [(UNKNOWN, "-"), tuple(found or ())[:2]], f"{lane}: {name} is not borne by its facts")
 
 
+def check_tally(where, name, n, results):
+    """Every result that a group counts must be that of one of its rows, and the other way round."""
+    # A PG case names itself, so the counts of a module and of its PG cases have rows of their own.
+    group, _, pg = name.partition(":")
+    joined = {} if pg else {i: len(VARIANTS[c]) for c, i in [("A-E02", "UX5-UC-08-A-E02"), ("g18", "G18")] if owns(name, i)}
+    rows = Counter(r for i, r in results.items() if owns(name, i) and i not in joined)
+    rest = {r: n[r] - rows[r] for r in RESULTS if r != "passed"}
+    size = sum(joined.values())
+    # What the single rows leave over are the runs of A-E02 or G18, and those must give the one result of that row.
+    require(min(rest.values()) >= 0 and sum(rest.values()) <= size, where + " counts disagree with its rows")
+    for i in joined:
+        require(combined(dict(rest, passed=size - sum(rest.values()), total=size), size) == results[i],
+                f"{where} counts do not give the result of {i}")
+
+
+# Where a row can have stopped, by its group and result. "-" is a row that ran no assertion.
+PYTEST_AT = r"\S+:\d+ \(test line (?:\d+|None), (?:setup|call|teardown)\)"
+FAILED_AT = r"\S+:\d+ \(test line \d+, call\)"
+
+
+def check_place(where, name, result, at):
+    if result not in ("failed", "error") or owns("browser", name):
+        allowed = "-"
+    elif any(owns(group, name) for group in ("dom", "delivery", "layout")):
+        allowed = r"-|[\w.-]+\.mjs:\d+"
+    else:
+        allowed = FAILED_AT if result == "failed" else PYTEST_AT
+    require(re.fullmatch(allowed, at), f"{where} is {result}, but did not stop at {at}")
+
+
 def read_record(lane, digest, body):
     """Reject a record that is incomplete, edited, or at odds with itself."""
     tables = read_tables(lane, body)
     require(record_digest(lane, tables) == digest, lane + ": record digest")
-    require([t[0] for t in tables] == HEADS[:3 if lane == "linux" else 4]
+    require([t[0] for t in tables] == heads(lane)
             and all(len(row) == len(t[0]) for t in tables for row in t), lane + ": tables")
     fields, groups, items = (t[1:] for t in tables[:3])
     require([row[0] for row in fields] == FIELDS, lane + ": fields")
@@ -1326,7 +1689,6 @@ def read_record(lane, digest, body):
         where = f"{lane}: {name}"
         # Every group ends with 0 or 1. One that never ran or was stopped has to be collected again, not carried over.
         require(exit_code in ("0", "1"), where + " exit code")
-        red = [r for i, r in results.items() if owns(name, i) and r != "passed"]
         if name == "pg16":
             require(exit_code == "0" and cells == ["-"] * len(COUNTS), where + " counts")
             continue
@@ -1344,18 +1706,14 @@ def read_record(lane, digest, body):
         if ":" in name:
             require(exit_code == groups[group_rows(lane).index(name) - 1][1], where + " exit code")
             continue
-        bad = n["total"] - n["passed"]
-        # A case that was only skipped turns no group red by itself, but it is no pass either.
-        require(exit_code != "0" or bad == n["skipped"], where + " exited 0 with a red row")
-        require(exit_code == "0" or bad > n["skipped"], where + " has no red row")
-        if name in ("browser", "delivery", "layout", "gaps"):
-            # One row for each case, so the counts must be those of the rows.
-            require({r: n[r] for r in RESULTS} == {r: Counter(v for i, v in results.items() if owns(name, i))[r]
-                                                   for r in RESULTS}, where + " counts disagree with its rows")
-            continue
-        # A-E02 and G18 join several cases in one row.
-        joined = {"M09": 1, "restore": 3}.get(name, 0)
-        require(max(min(bad, 1), bad - joined) <= len(red) <= bad, where + " counts disagree with its rows")
+        # The browser ends with 1 for whatever did not pass. pytest and node do so for what failed, not for what was left out.
+        red = n["total"] - n["passed"] if name == "browser" else n["failed"] + n["error"]
+        require(exit_code != "0" or not red and not n["not_run"], where + " exited 0 with a red row")
+        require(exit_code == "0" or red, where + " has no red row")
+    for name, n in tallies.items():
+        check_tally(f"{lane}: {name}", name, n, results)
+    if lane == "linux":
+        check_asked(tables[3][1:], tallies)
     check_causes(lane, items, {} if lane == "linux" else check_measures(lane, tables[3][1:]))
     green = set(results.values()) == {"passed"} and all(row[1] == "0" for row in groups) and other == "-"
     require((code == "0") == green, lane + ": exit code disagrees with the rows")
@@ -1427,7 +1785,12 @@ def main(mode, *args):
         metas = [identity(tool, run, attempt, lane) for lane in LANES]
         if mode == "verify":
             return judge(lambda lane: Path(root) / lane, metas)
-        print("\n\n".join(record(Path(root) / meta["lane"], meta) for meta in metas))
+        try:
+            blocks = [record(Path(root) / meta["lane"], meta, verify(Path(root) / meta["lane"], meta)[1]) for meta in metas]
+        except Exception as exc:
+            print(f"UNTRUSTED {type(exc).__name__}: {exc}\nNo record to copy.", file=sys.stderr)
+            return 2
+        print("\n\n".join(blocks))
         return 0
     if mode == "check-skip":
         decision = skip_decision(HERE.parents[1], os.environ["TOOL_SHA"], os.environ.get("GITHUB_EVENT_NAME", ""))
@@ -1451,13 +1814,17 @@ def environment():
 
 
 def collect_round(directory):
-    """Any stop of the collector itself ends with 2, whatever receipt lies in the directory."""
+    """Any stop of the collector or of its reader ends with 2, whatever receipt lies in the directory.
+
+    The originals are read once. The exit code, the printed rows and the record all come from that reading.
+    """
     meta = None
     try:
         meta = environment()
         collect(directory, meta)
-        code = judge(lambda lane: directory, [meta])
-        block = record(directory, meta)
+        items, problems = verify(directory, meta)
+        code = announce([(meta["lane"], items, problems)])
+        block = record(directory, meta, problems)
     except BaseException as exc:
         traceback.print_exc()
         print("Collector stopped, so there is no record to copy.", file=sys.stderr)
