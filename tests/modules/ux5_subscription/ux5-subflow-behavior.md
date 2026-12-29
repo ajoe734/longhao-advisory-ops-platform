@@ -3138,3 +3138,41 @@ run_cases tests/modules/contracts_entitlements tests/modules/subscriptions -rs #
 |D F-E04|兩版各退出 1，明示終止 1 過，不續約 1 敗，19 未選。L707 world.failures 指向 M14，ValidationError: event type is not consumed by M14。未到達後續收件與到期斷言。M02 無法獨立合入，不交審。待 #711 合併後普通同步，重整既有 handoff/finance.patch，接同一收件與持久化路徑，重跑 C、D。|
 |E、F 模組回歸|E 277 過，含 PG 16.2、重啟、缺序及跨租戶。F 94 過，含 A。各退出 0、一則警告，無跳過。PG 使用 §11.65 的測試組裝，未驗正式部署。|
 |operational_acceptance_sha、ux_v5_acceptance_report|均缺。保留 §11.51、11.65、11.68 其餘未解項，UC-11-F 未通過。本輪無畫面變更，未執行瀏覽器或真實外部驗證。待同版獨審、完整 CI、合併及 1440×900 繁中驗收。|
+
+### 11.73 UC-04-D 逆序與重播的收件證據
+
+草稿 #688 基底 640649903569935fa3451967f363dddb0c3f2010，前版 7df6d43cddee4292f8e3760f438ca0ecea326d44，測試提交 42a299c350be289f128afc650a42b70c784f1fa6。沿用隔離提交 d82b9425b16f1c7a18d55038c60ca58e596f3f65 §11.72。未更改產品、事件契約、畫面或 migration。
+
+原 tests/modules/contracts_entitlements/handoff/contract_relay_probe.py 的 ReverseDelivery 僅輸出先到的 4、3、2 的原因，並只核對最後一筆是否 duplicate。現在逐一檢查三個接收端先回 retry/sequence_gap、依序 applied 1–4、同事件及同接收端重送 duplicate，並從 SyntheticWorld.failures 核對這四個事件。保留 M11 截止期間與四筆稽核檢查。
+
+從測試提交根目錄重跑，使用 §11.58 run_cases 及其環境。先在分支跑 C，再於隔離目錄套用 §11.72 七檔、M11 斷言與既有財務提案的其餘三檔。下列合併樹取自 git merge-tree --write-tree 7df6d43c 69042bb3，退出 1，唯一衝突在商機測試說明。#711 為 69042bb30e40da9ec57cec2dd67495cbe9141d49，含 origin/dev 287bdc8b1a5fb90ffef316f8f27e7a5f00068a04。
+
+```bash
+p=tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
+probe=$h/contract_relay_probe.py
+check_relay() {
+  python3 -c 'import yaml,runpy,sys;yaml.SafeLoader=yaml.CSafeLoader;runpy.run_path(sys.argv[1],run_name="__main__")' "$probe"
+}
+check_relay # C 分支預期退出 1
+d=$(mktemp -d)
+git archive ab7ad1f59be5581fd31369e4a034d952d19bb11c | tar -xC "$d"
+git diff 7df6d43c d82b9425 -- . ':!tests/modules/ux5_subscription/ux5-subflow-behavior.md' > "$d/relay.patch"
+cp "$probe" "$d/$probe"
+cd "$d" || exit 1
+sed -i '6d;8,10cThe remaining gap concerns M01. For the M14 payment
+12d' "$p"
+git apply --no-index relay.patch || exit 1
+git apply --no-index --include='*/service.py' --include='*/consumer.py' --include='*/test_m14_contract_worker_http.py' "$h/finance.patch" || exit 1
+check_relay # C 隔離
+run_cases -rs tests/modules/finance_control tests/diagnostics/test_ux5_finance_control_persistence.py
+run_cases -rs tests/modules/ownership_pool
+run_cases -rs tests/modules/contracts_entitlements tests/modules/subscriptions tests/diagnostics/test_ux5_subscription_persistence.py
+run_cases -rs tests/modules/ux5_subscription "$p"
+```
+
+本輪原始輸出位於工作樹 .artifacts/ux5-1127f9c2-regression/，目錄可能隨工作樹回收。隔離樹測試使用合成外部服務。
+
+- red.log 分支 C 退出 1。來源 1 過、29 未選，M14EventConsumer 拒收 contract.renewal_instruction_recorded，錯誤為 ValidationError。before.log 是隔離版舊探針，green.log 是隔離版新探針，均退出 0，各 1 過、29 未選，三端逆序重送及 M11 稽核符合。
+- suite.log 最初一次合跑退出 2，八項收集錯誤。多個 conftest 同名導致 M02 和 M14 讀到 M11 fixture。改依上列四個程序分開執行，未修改測試環境或跳過案例。
+- finance_control.log 199 過，ownership_pool.log 277 過，contracts_entitlements.log 125 過，ux5_subscription.log 126 過。四組均退出 0，各一則警告，無略過。含 PostgreSQL 提案與重啟、F-E04 兩案。商機 test_gap_e_e03_the_member_cannot_withdraw_the_request_themselves 通過代表重現 M01 缺口。合計 727 過僅適用於上述組合。
+- 保留 §11.71 未解項。#711 尚未合併，三檔仍待 Supervisor 協調單寫及範圍，未把財務提案帶入草稿。接合後須在實際分支重新驗證。未驗正式部署、外部服務及 1440×900 繁中瀏覽器。Antigravity2 獨審、同版 CI、合併、operational_acceptance_sha 和 ux_v5_acceptance_report 均待辦。
