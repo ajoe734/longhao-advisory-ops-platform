@@ -1,6 +1,6 @@
 # CI 切換前後的同基底完整實跑對照
 
-**目前結論是 `INCOMPLETE`：切換後一側已逐案驗證，切換前一側的完整檢查已觸發，但還沒有收到結果與原件，因此不能宣稱兩側實跑相同。** 兩側的程式樹與案例清單已證明只差原切換內容。
+**正式結果為 `MISMATCH`，退出 1。72 組中有 71 組逐案相同，切換前 CRM 跨月案例失敗，母卡第 6 項仍未通過。**
 
 本頁由 `CI-FULL-CHECK-AFTER-REVIEW-20261227-DEV-4` 整理，接回母卡 `CI-FULL-CHECK-AFTER-REVIEW-20261227` 驗收第 6 項。本頁與驗證器都不登錄 `operational_acceptance_sha`。流程說明見 [ci-quick-full-split.md](ci-quick-full-split.md)。
 
@@ -24,65 +24,74 @@
 
 `ci.yml` 移除 `quick-checks` 與四個工作的事件條件後，兩側的 YAML 內容相同。
 
-## 目前的逐項結果
+## 同基底逐項結果
 
-切換後的原件是 [run 52243763454](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52243763454)，事件 `workflow_dispatch`，第 1 次執行。六項工作的 head SHA 和日誌內的實際 checkout 都是 `e923b6f1`。
+[切換前 52565725682](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52565725682) 失敗，[切換後 52243763454](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52243763454) 成功。均為 `workflow_dispatch` 第一次執行，各六項工作的 head 與實際 checkout 都符合上表。每格為收集 / 實跑 / 通過 / 略過 / xfail，另列失敗。瀏覽器共用 355 案清單，未選取的案例不算略過。
 
-每格依序是收集、實跑、通過、略過、xfail。
+|完整工作|切換前|切換後|前 / 後 job|
+|---|---|---|---|
+|contracts-and-documentation（36 組）|7601 / 7601 / 7488 / 0 / 112，失敗 1|7601 / 7601 / 7489 / 0 / 112|162644343435 / 161559010002|
+|ux5-uat，pytest|1317 / 1317 / 1317 / 0 / 0|1317 / 1317 / 1317 / 0 / 0|162644343662 / 161559010132|
+|ux5-uat，Node|3719 / 3719 / 3719 / 0 / 0|3719 / 3719 / 3719 / 0 / 0|同上|
+|ux5-uat，12 份瀏覽器收據|11 通過，1 預期反例失敗|11 通過，1 預期反例失敗|同上|
+|database-runtime-and-isolation（19 組、56 檔）|1625 / 1625 / 1625 / 0 / 0|1625 / 1625 / 1625 / 0 / 0|162644343446 / 161559009722|
+|ux5-browser-evidence (ubuntu-latest, chrome, refund)|355 / 5 / 5 / 0 / 0|355 / 5 / 5 / 0 / 0|162644343307 / 161559010195|
+|ux5-browser-evidence (windows-latest, msedge, refund)|355 / 5 / 5 / 0 / 0|355 / 5 / 5 / 0 / 0|162644342763 / 161559010186|
+|ux5-browser-evidence (ubuntu-latest, chrome, diagnostics)|355 / 6 / 6 / 0 / 0|355 / 6 / 6 / 0 / 0|162644343445 / 161559009899|
 
-|完整工作|切換前收集|切換前實跑|切換後|切換後 job|
+兩側 pytest 清單共 56 組，在原生工作樹依序收集（Python 3.12.3、pytest 9.2.0）。兩側 PG16 服務與 initdb 都是 160016，JUnit、日誌與清單逐案相符。代管 Linux 使用 Python 3.12.16，Windows 使用 3.12.10，安裝 Node 的工作使用 22.23.5。
+
+## 失敗定位與重現
+
+[前側 job 162644343435](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52565725682/job/162644343435) 的 qa 收集並執行 597 案，596 通過、1 失敗，無 skip 或 xfail。後側 597 案全過。差異是同一案例的 failed 和 passed 兩筆結果。前側模組步驟失敗後，平台自檢、admin build、公開倉庫檢查、十四工作樹派工計畫驗證、空白檢查均略過。這五步不計入 pytest skip。
+
+`qa/test_ux_v4_crm.py:211–261` 的測試用 UTC 現在時間建立六筆指派，推進兩天才處理舊規則的新指派。基底的 `apps/api/src/modules/crm/ux_sources.py:321` 傳入當次生成時間，`source_policy.cohort_key` 透過 `cohort_month` 依 Asia/Taipei 分月。`source_cohorts` 按完整分群鍵彙總。再推進十天查報表不會改寫指派月份。
+
+|隔離程序 UTC 時鐘（取 hosted qa 所在小時）|台北生成日期|規則 1 分母|規則 2 分母|第 261 行|
 |---|---|---|---|---|
-|contracts-and-documentation（36 組）|7601|缺|7601 / 7601 / 7489 / 0 / 112|161559010002|
-|ux5-uat，pytest|1317|缺|1317 / 1317 / 1317 / 0 / 0|161559010132|
-|ux5-uat，Node|—|缺|3719 / 3719 / 3719 / 0 / 0|161559010132|
-|ux5-uat，12 份瀏覽器收據|—|缺|11 份通過，1 份反例如預期失敗|161559010132|
-|database-runtime-and-isolation（19 組、56 檔）|1625|缺|1625 / 1625 / 1625 / 0 / 0|161559009722|
-|ux5-browser-evidence (ubuntu-latest, chrome, refund)|—|缺|選定 5 案，5 案通過|161559010195|
-|ux5-browser-evidence (windows-latest, msedge, refund)|—|缺|選定 5 案，5 案通過|161559010186|
-|ux5-browser-evidence (ubuntu-latest, chrome, diagnostics)|—|缺|選定 6 案，6 案通過|161559009899|
+|2026-12-28 07:00|12/28 → 12/30|12 月 7|12 月 1|1 passed，退出 0|
+|2026-12-29 17:00|12/30 → 01/01|12 月 6、1 月 1|1 月 1|1 failed，退出 1|
 
-- 兩側的 pytest 案例清單完全相同，共 56 組。清單在兩個原生工作樹依序收集，Python 3.12.3、pytest 9.2.0。
-- 切換後 72 個分組全部通過驗證。切換前缺件，所以「逐案相同」目前是 0/72。
-- PG16 的服務與 initdb 都回報 `server_version_num=160016`。JUnit 的 1625 個案例與收集清單、日誌的 56 列逐檔計數一致。
-
-工具版本與產品版本分開記錄，不列入相同與否的判定。切換後的 Linux 工作使用 Python 3.12.16，Windows 使用 3.12.10。有安裝 Node 的工作都是 22.23.5。映像版本與上傳檔摘要在 `report.json`。
-
-原件放在主工作目錄的 `.artifacts/ci-full-check-after-review-20261227-dev-4-evidence`，不進版控：`report.json` 有每個原件的 SHA-256，`table.md` 是完整的 72 列對照表。`run.json` 取自先前保存的 GitHub 執行清單，是其中該次執行的原始物件。
-
-## 還缺什麼
-
-缺的是切換前那次完整執行的結果與原件。執行已觸發，**不要重新觸發，也不要用 re-run**：
-
-|欄位|值|
-|---|---|
-|執行|[run 52565725682](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52565725682)|
-|事件與次數|`workflow_dispatch`，第 1 次執行|
-|完整 SHA|`2a3368bcf5ddd06321de397378f39c1f663351a5`|
-|分支|`claude2/ci-same-base-before-2a3368bc`|
-|建立時間|2026-12-29T16:38:10Z|
-
-觸發前在 2026-12-29T16:37:26Z 以 SHA 和分支各查一次，都沒有執行，之後只觸發這一次。觸發後讀回上表的值，當時六項工作都已建立並在排隊。完成狀態與結果尚未讀取。這次執行包含 Windows 矩陣與代管 PG16，不能用本機結果代替。切換後那次從建立到完成約 51 分鐘。
-
-如果這次執行失敗，先保留原件並定位根因。確實需要新的執行時，對同一個 SHA 重新觸發並另存，不覆蓋這次的紀錄。
-
-完成後把原件存成下列名稱。切換後一側的原件已依相同格式存好。
+在切換前完整 SHA 的乾淨原生工作樹中依序執行。只固定測試時鐘和 `plugin.register` 建立 `SyntheticSourceInputs` 時的時鐘，列印原呼叫回應，保留真實生成、分群與斷言。Supervisor 先前退出 130 的嘗試未計入。此反例交 CRM 測試負責人處理，可分開驗證月內與跨月期望。本卡不改 QA、比較版本或重觸發 run。
 
 ```bash
-run=52565725682
-api=repos/ajoe734/longhao-advisory-ops-platform/actions
-side=.artifacts/ci-full-check-after-review-20261227-dev-4-evidence/before
-mkdir -p "$side/logs" "$side/artifacts"
-gh api "$api/runs/$run" > "$side/run.json"
-gh api "$api/runs/$run/jobs?filter=all&per_page=100" > "$side/jobs.json"
-for job in $(jq -r '.jobs[] | select(.conclusion != "skipped") | .id' "$side/jobs.json"); do
-  gh api --allow-escape-sequences "$api/jobs/$job/logs" > "$side/logs/$job.log"
+for stamp in "28 07" "29 17"; do
+  PYTHONPATH=.:apps/api/src python - $stamp <<'PY'
+from datetime import datetime, timezone
+import sys, pytest
+class Fixed(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, int(sys.argv[1]), int(sys.argv[2]), tzinfo=timezone.utc).astimezone(tz)
+def pytest_runtest_setup(item):
+    import modules.crm.plugin as plugin
+    item.module.datetime = Fixed
+    plugin.utc_now = lambda: Fixed.now(timezone.utc)
+    call = item.module.call
+    def trace(*args, **kwargs):
+        response = call(*args, **kwargs)
+        if args[3].endswith("/cohorts"):
+            print([(r["month"], r["rule_number"], r["denominator"], r["success_rate"])
+                   for r in response.body["cohorts"]])
+        return response
+    item.module.call = trace
+sys.exit(pytest.main(["-s", "-q", "qa/test_ux_v4_crm.py::test_rule_simulation_independent_approval_and_historic_cohorts", "--tb=short", "-vv"], plugins=[sys.modules[__name__]]))
+PY
+  echo "$stamp rc=$?"
 done
-gh run download "$run" -D "$side/artifacts"
 ```
+
+## 收件與驗證器回歸
+
+主工作目錄下的 `.artifacts/ci-full-check-after-review-20261227-dev-4-evidence/` 保存原件、`cohorts-28.log`、`cohorts-29.log` 和 `verifier-tests.log`。保留原 inventory 及 after。before 取自 Supervisor 移交的九份檔案，逐一核對 `supervisor-handoff.json`。與同層 `ci-full-check-after-review-20261227-dev-4-incoming-52565725682-1/` 比對，run 和 jobs JSON 等值，六份日誌統一換行並去掉尾端空白後相同。五份 ZIP 按 `artifact-index.json` 的 ID 核對 GitHub SHA-256 後解壓，逐檔比對收件內容。移交清單中的缺件描述保留收件當時狀態。
+
+- 原工具 `1c2e9fcf0dbe0d619346a94e5f011922999d106a` 合入 `5d055e73277277ebc75590af510a9d9583d0ca24`。首次正式 verify 退出 1，`checkpoint.json` 僅報 run failure，0/72 可比。新增失敗與缺件並存測試在舊工具未能找出缺件。
+- `60dfb90359c194494b6923e6635cff4b941660f9` 將版本與執行身分核對和結論檢查分開。已綁定的失敗工作繼續讀日誌，保留失敗及缺件。正式 verify 退出 1，71/72 相同，無缺件。`report.json` 含工具版本、原件與各組案例摘要，SHA-256 為 `ae9f3968795d4754421e3f2290ea8ca5d6919edb9b561b3ca8ad4e7cd52bb008`。`table.md` 列出 72 組。
+- `python -m pytest -q tests/test_verify_ci_same_base.py --tb=short` 退出 0，原 157 項及新增 1 項全過。模擬原件只供驗證器回歸。未變更產品契約、資料庫、畫面、部署設定或共享工作流程。
 
 ## 重跑驗證
 
-`before/inventory.json` 與 `after/inventory.json` 已存在，補上原件後只需執行第二個指令。第一個指令用來重建清單，`--checkout` 必須是該側 SHA 的乾淨工作樹。
+`before/inventory.json` 與 `after/inventory.json` 已存在，只需執行第二個指令。第一個指令用來重建清單，`--checkout` 必須是該側 SHA 的乾淨工作樹。
 
 ```bash
 python scripts/verify_ci_same_base.py inventory --checkout <工作樹> --output <side>/inventory.json
@@ -97,25 +106,23 @@ python scripts/verify_ci_same_base.py verify --evidence <原件目錄> --report 
 
 [驗證器](../../scripts/verify_ci_same_base.py)只讀原件與 Git 提交，不觸發檢查，也不產生收據。三個 SHA 寫死在程式內，不能從命令列換成相近的基底。它核對：
 
-- **執行：** 必須是該 SHA 的 `workflow_dispatch`，且是第 1 次執行。重試過的執行不收，要對同一個 SHA 重新觸發。
+- **執行：** 必須是該 SHA 的 `workflow_dispatch`，且是第 1 次執行。本案不重跑。
 - **工作：** 名稱須與該側 `ci.yml` 和必要檢查名單一致，不得缺少、重複、略過或失敗。步驟也逐一核對。
 - **pytest：** 用進度字元把每個結果對回收集清單，再核對摘要與分組計數。兩側比較案例名稱與結果，總數相同但案例不同也會失敗。
 - **Node：** 比較每個測試名稱與結果，並核對 TAP 總數。
 - **PG16：** 比對 JUnit、日誌、`TARGETS` 與收集清單，版本須為 16。
 - **瀏覽器：** 收據須綁定該 SHA、執行編號與頻道，且收據和截圖的摘要都要相符。
 
-[測試](../../tests/test_verify_ci_same_base.py)以真實 Git 提交、模擬的 GitHub 原件與真實 pytest 執行，共 157 項通過。其中 58 種錯誤分別套用到兩側，12 種缺件分別套用到兩側，都不會得到 `MATCH`。另外拿切換後的真實原件冒充切換前，結果是 `MISMATCH`，退出 1。
-
 ## 驗收對照
 
 |驗收項|依據與位置|結果|未驗項與限制|
 |---|---|---|---|
 |同一完整基底，兩側僅有原切換內容|`compare_trees`|通過，五檔，重建的 tree 相同|無|
-|完整工作兩側實跑並逐項對照|`verify`、`table.md`|**未完成**。切換後 72 組通過，兩側清單相同|缺切換前的執行原件|
-|瀏覽器矩陣與 PG16 綁定實際版本|`Side.browser_check`、`Side.postgres_group`|**未完成**。切換後通過|同上|
-|缺項、錯版、漏跑、失敗不得通過|上述測試|157 passed，退出 0|`ci.yml` 目前沒有工作會執行這個測試檔，本卡不得改 `ci.yml`，須在本機執行|
+|完整工作兩側實跑並逐項對照|`verify`、`table.md`|MISMATCH，71/72 相同|前側 qa 失敗，後續五步略過|
+|瀏覽器矩陣與 PG16 綁定實際版本|`Side.browser_check`、`Side.postgres_group`|兩側均通過綁定檢查|僅適用於上列 run|
+|缺項、錯版、漏跑、失敗不得通過|上述測試|158 passed，退出 0|`ci.yml` 目前沒有工作會執行這個測試檔，本卡不得改 `ci.yml`，須在本機執行|
 |沿用已核實實卡與歷史反證|下節|已沿用，未重收|無|
-|獨立審查與同版必要 CI|候選流程|尚未交審|待切換前原件補齊|
+|獨立審查與同版必要 CI|候選流程|尚未交審|待同版 PR 快檢、Antigravity2 獨審及核准後完整 CI|
 
 ## 沿用的紀錄與保留的不符合項
 
