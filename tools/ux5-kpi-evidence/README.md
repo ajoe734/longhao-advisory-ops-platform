@@ -97,3 +97,18 @@ A 的兩份原件各經 verify 核對後，日誌會先輸出 KPI_RECORD，再�
 舊版重現命令為 node /tmp/kpi28-review.G88s/probe.mjs "$PWD" "$P" "$OLD_CHROME_EVIDENCE" 及 python3 -B /tmp/kpi28-review.G88s/check.py "$P"。P 使用審查 entry.tsx 改指本工作樹，兩者退出 0，輸出如上。新版本以 6c28f5f65ebf1fe749f13b28cee792ff35b21f1c 跑本頁重跑段，Python 3.12、Node 22.23.5 全數退出 0。VM 的 time-machine 位於 PYTHONPATH=/tmp/kpi28-deps。最終 SHA 另看 PR 與 receipt。
 
 取景另核 N01-3-heading.png 群組標題及 N01-3.png 末筆，replenished-snapshot.png 和 N01-5-snapshot.png 顯示 12/28 快照，逐張原圖 1440×900。瀏覽器指定 --lang=zh-TW 及 zh-TW context，原生日期欄仍可能受作業系統影響顯示 mm/dd/yyyy，請對照 controls 的 ISO 日期。紀錄模式以 Actions warning 逐端列出 failed、not_run 數量及項目。尚待新 A、雙端原件核對、獨審、必要 CI 及合併，兩個母卡驗收鍵維持未登錄。
+
+## 退修後新 A 與 README 紀錄 B
+
+[52426518735/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52426518735) 的 1736652b Windows 元件檢查失敗，排除該輪。公開 job 日誌 API 回傳 403，未確認根因。調整 test_kpi.mjs 的 Vite 入口分隔符與載入方式後，以新 A `6663c33de45c4351fc529a884c77c497f65b3a70` 重跑本頁離線命令，11、2、3 項通過，退出 0。
+
+[52426986492/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52426986492/attempts/1) 的 [Chrome 162176835175](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52426986492/job/162176835175) 與 [Windows Edge 162176835587](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52426986492/job/162176835587) 均通過離線、正式元件、收集及上傳。各自通過 verify 原件和清單核對，輸出以下 KPI_RECORD，完整性檢查因各 8 passed、5 failed、3 not_run 退出 1。僅 Verify against console digest 步驟失敗。母卡接回範圍與待驗責任見上表。B 僅附本節，取自同輪 Checks 通知，工作流程另核原日誌。
+
+- [Chrome 原件 18105377034](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52426986492/artifacts/18105377034) ZIP SHA256 `bb8067c821271034d282e848aec62f3c7fd73142f4250e9eccf6904dbb363110`
+- [Edge 原件 18106115158](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52426986492/artifacts/18106115158) ZIP SHA256 `5f7729ac23c339ae07578d7e966877c64e222add00eb40c90a9e67af3e09c180`
+
+公開 ZIP API 回傳 401，以上 ZIP 摘要取自 Actions metadata。未在 VM 下載或執行 --pair，請獨審以 52426986492-1、A 及下列 receipt 摘要核對兩包、逐張核圖及檢視各失敗列原因。不得沿用前輪或視為產品通過。
+
+```kpi-record
+{"channel":"chrome","round":"52426986492-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"6663c33de45c4351fc529a884c77c497f65b3a70","receipt":"98f2fc521427afc7705540e2802179d5d350916e3600ed2fc7c397aa908ea769","rows":[["E01","passed"],["N01-1","passed"],["N01-2","failed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-5","failed"]]}\n{"channel":"msedge","round":"52426986492-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"6663c33de45c4351fc529a884c77c497f65b3a70","receipt":"d99dc474c4a2108706ff324a762223c8789b0fbd680c6d96e615fb987316ec78","rows":[["E01","passed"],["N01-1","passed"],["N01-2","failed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-5","failed"]]}
+```
