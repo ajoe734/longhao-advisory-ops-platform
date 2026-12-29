@@ -15,7 +15,7 @@ python3 -B run_delivery.py verify "$TOOL_SHA" "$RUN_ID" "$ATTEMPT" /absolute/pat
 python3 -B run_delivery.py record "$TOOL_SHA" "$RUN_ID" "$ATTEMPT" /absolute/path/to/evidence
 ```
 
-collect 與 verify 都先印逐項表：平台、項目、結果、停止位置、訊息、最後請求與狀態碼、歸因、接回、依據。退出 0 只在每列都通過時出現，1 表示原件可信但有列未通過，2 表示原件缺漏、混輪、被改或收證中斷。歸因不影響退出碼。record 由原件重算 README 紀錄區塊，供逐字比對。
+collect 與 verify 都先印逐項表：平台、項目、結果、停止位置、訊息、最後請求與狀態碼、歸因、接回、依據。退出 0 只在每列都通過時出現，1 表示原件可信但有列未通過，2 表示原件缺漏、混輪、被改或收證中斷。固定產品有三個畫面項目沒有正式入口，記 not_run，因此本版必然退出 1。收證器任何階段中斷都退出 2，另寫 collect-error.json，不印可貼的紀錄，也不沿用目錄內既有收據。歸因不影響退出碼。record 由原件重算 README 紀錄區塊，供逐字比對。
 
 離線讀取用 Python 3.12、Node 22.23.5。單元測試另需本庫 git 可讀固定版物件。verify 不啟動瀏覽器、資料庫或服務。更換版本須更新固定值、探針摘要與案例基線並整輪重取。重新執行時選全部工作。摘要可發現原件變更，無法代替 Actions 來源及獨審。任何必要組別失敗、缺漏、略過、零樣本或混輪均拒絕通過。先看各組原始 log，即使安裝或啟動失敗也保留已產生檔案。
 
@@ -37,13 +37,13 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 | 核對項目 | 實際入口與原件 | 判讀 |
 |---|---|---|
-| UC-08 A 3、B 3、C 4、D 3 案 | DEV-15 的 test_ux5_delivery_subflow_behavior.py。Linux receipt.report.matrix 依 node 連到 M09.json 的 phases、lines、requests 與 effects，M09.log 保留斷言失敗位置 | A-E02 兩種原因都要跑。逐步行號以產品 SHA 的測試原文為準。coverage 分列對應畫面、探針及正式來源缺件 |
-| B-N01、G18 | observer 讀原測試 Mock 送查呼叫與 HTTPX 回應，保留原鍵、版本、重播及查送順序。restore.json 對照 probe_ux5_open_gaps.py 四個 reply | 已送達只送一次，未知送一次查七次，確定失敗含原重試共送六次。越權 403，原筆查詢先於安全恢復，重播不增送。G18 同鍵送一次，原件查一次，未知、錯鍵及錯參照各查兩次 |
+| UC-08 A 3、B 3、C 4、D 3 案 | DEV-15 的 test_ux5_delivery_subflow_behavior.py。Linux receipt.report.matrix 依 node 連到 M09.json 的 phases、lines、requests 與 effects，M09.log 保留斷言失敗位置 | A-E02 兩種原因都要跑。每案的請求、身分、白名單查詢條件、狀態、結果碼與送查次數須與 run_delivery.py 的 STEPS 逐步相符，測試本文每個敘述都要有執行紀錄。行號以產品 SHA 的測試原文為準。缺步驟的綠色案例改記 error。coverage 分列對應畫面、探針及正式來源缺件 |
+| B-N01、G18 | observer 以 sys.monitoring 記錄所有執行緒到達 fake 通路的送出與查詢，effects 標明執行緒。effects 為 null 表示未觀測，空陣列表示觀測到零次。restore.json 對照 probe_ux5_open_gaps.py 四個 reply | B-N01 已送達只送一次，未知送一次查七次，確定失敗含原重試共送六次。主管清單、主管查核與操作員重驅各 403。兩次查核的 If-Match 依序推進，原筆 ID 不變，重播同鍵且不增送。G18 同鍵送一次，原件查一次，未知、錯鍵及錯參照各查兩次 |
 | G1–G9 | 原樣擷取 DEV-15 [文件](../../tests/modules/legendflow_delivery/ux5-delivery-subflow-behavior.md) 唯一 Python 區塊成 test_gaps.py，gaps.json 共 11 項 | 對照 [DEV-17/18](../../tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md)。G1 共通分類、G2 採納授權、G3 主管、G4a 復權、G8 拒絕碼與 G9 歷史政策仍須核對。G4b/c 時效及報告、G5 通知、G6 篩選、G7 終止後通知也逐項重跑。舊規格斷言失敗照記 failed |
-| M08、M09、PG16 | 不同 pytest 程序、獨立 XDG_STATE_HOME 與 XDG_RUNTIME_DIR。沿用正式 repository、模組拋棄式 PG fixture。pg16.log、M08.json、M09.json、dom.log | groups 列出實跑與略過，PG 子集以 pg 或 cluster fixture 識別，不重複加總。[DEV-19](../../tests/modules/publication/ux5-outbox-recovery.md) 的 M08 outbox 復原與 M09 G18 分開 |
-| S08.1 | Chrome、Edge 各自載入固定版 App 的 #/deliveries。全部成功、部分未知、權益不符、報告連結不可讀 | browser.json 對應 1440×900 PNG、繁中文字、版本、角色、請求與摘要。每個狀態第一張是頁首，仍在畫面外的斷言文字逐一捲入再拍 `-2`、`-3`，shots.visible 記錄各張實際看得到的文字，漏拍即不通過。只允許未知原筆 reconciliation。無整批重送 |
-| S08.2 | #/publications/:id 的修訂待簽、撤回完成，及 #/deliveries 的通知部分失敗、舊連結權益不足 | 核對 CorrectionWorkspace 禁用更正、通知原件及 check_delivery_id。合成回應只測 App 呈現和請求。請 Codex 同輪逐張核對兩瀏覽器全部原圖（各八狀態，張數依 shots），一次列出全部問題 |
-| 逐項歸因 | receipt.report.items。matrix 分 failed（測試本身的斷言不成立）與 error（其他例外、fixture 失敗、逾時）。browser.json samples 量測原測試樣本 | 見下節。verify 由原件重算，刪列、改結果或改歸因都算原件不可信 |
+| M08、M09、PG16 | 不同 pytest 程序、獨立 XDG_STATE_HOME 與 XDG_RUNTIME_DIR。沿用正式 repository、模組拋棄式 PG fixture。pg16.log、M08.json、M09.json、dom.log | 每列帶雙 SHA、run、attempt、lane。案例名單與 PG 子集各有固定數量及摘要（FIXED），改名、增減或換 PG 標誌都不可信。log 逐列結果須與 JSON 相同，TAP 計畫、列號與名單須完整。[DEV-19](../../tests/modules/publication/ux5-outbox-recovery.md) 的 M08 outbox 復原與 M09 G18 分開 |
+| S08.1 | Chrome、Edge 各自載入固定版 App 的 #/deliveries。全部成功、部分未知、權益不符、報告連結不可讀，另有「部分未知-舊版重讀」與「權益不符-檢查時點」兩列 | browser.json 對應 1440×900 PNG、繁中文字、版本、角色、路由、請求順序與摘要。部分未知分送出前（按鈕可按、已送 0 次）與送出後（v5、原鍵、按鈕停用、已送 1 次）兩組圖。舊版重讀是明標的延遲情境，清單仍回 v4 時畫面須停用再次送出。檢查時點沒有欄位，記 not_run |
+| S08.2 | #/publications 的修訂待簽、撤回完成，及 #/deliveries 的通知部分失敗、舊連結權益不足，另有「修訂待簽-無更正權」與「修訂待簽-無讀取權」兩列 | 角色與動作對照固定版 rbac-matrix.csv。更正頁須顯示原發布 ID、受眾快照與簽章。通知的成功與失敗件同批，各自指到同會員的已送達原交付與回執。修訂待簽、舊連結沒有正式入口，先拍正式畫面證明缺件，再拍檔名帶「-合成」且圖上有「合成畫面，缺正式入口，不計通過」的畫面，結果一律 not_run |
+| 逐項歸因 | receipt.report.items。matrix 分 failed（測試本文的斷言不成立）與 error（seed 或 helper 的斷言、pytest.fail、其他例外、fixture 失敗、逾時）。browser.json samples 量測原測試樣本 | 見下節。verify 由原件重算，刪列、改結果或改歸因都算原件不可信 |
 | 原測試 | delivery.log 兩組 Windows 都跑原 delivery.mjs，layout.log 另跑原 Edge delivery-monitor-layout.mjs，dom.log 跑兩模組既有 Node 測試 | 保留原 TAP。delivery.mjs 舊資料欠缺 recoveryAction 所需欄位，若失敗仍阻擋。八狀態另驗 |
 | 反例 | test_receipt.py、test_delivery.mjs | 缺列、重複、錯 SHA、跨輪、刪斷言、換圖、文字不在圖內、空樣本、略過、拒絕碼、錯鍵、多送、例外冒充斷言失敗、錯行或錯訊息冒充已知缺口、紅色分組沒有失敗列及收證中斷均有離線檢查 |
 | 略過判斷反例 | test_receipt.py 的 ReadmeOnly，用真實的暫存 git 庫 | 工具檔、workflow 或其他檔有變、缺紀錄、重複或混輪、欄位遭改、把 failed 改成 passed（含重算摘要後再改計數）、A 非祖先或不存在、淺層 checkout、workflow_dispatch 與 push 均重新收證 |
@@ -62,9 +62,9 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 | G4a | :78，GET /deliveries 200 但 allowed_actions 為空 | 缺入口。M02 沒有正式復權入口，M09 依約不逕行復權 | UX5-SUBSCRIPTION |
 | G8 | :202，三種拒讀皆 403 report_access_not_entitled | 產品斷言失敗。`request_member_report_access` 只以 detail 區分。DEV-17 保留既有 code，會員錯誤契約需母卡裁定 | legendflow_delivery/service.py、api/openapi.yaml |
 | G9 | :212，終止後 403 report_access_not_entitled | 缺政策。歷史閱讀政策未核定 | docs/18-decision-register.md、legendflow_delivery/service.py |
-| delivery.mjs（兩瀏覽器） | :64 等待對帳按鈕啟用 | 缺資料。樣本少 actor_type、actor_id、tenant_id、content_sha256，api.ts `recoveryAction` 依約唯讀，後段更正流程未執行 | apps/admin/tests/delivery.mjs 樣本 |
-| layout UAT 未提供、short | :124 等待右移後 scrollLeft > 0 | samples 量到內容寬不大於可視寬時歸缺資料，樣本不足以產生溢出。量到有溢出卻捲不動則歸產品斷言失敗。其後 :161 同受下列缺欄位影響 | apps/admin/tests/delivery-monitor-layout.mjs |
-| layout long | :161 找不到含 #m09-reason 的原始回執區 | 缺資料，欄位同上 | 同上 |
+| delivery.mjs（兩台 Windows 各跑一次 jsdom，不經瀏覽器） | :64 等待 #m09-reason 與交付 ID 出現。:67 才等待按鈕啟用，未執行到 | 缺資料。樣本少 actor_type、actor_id、tenant_id、content_sha256，api.ts `recoveryAction` 依約唯讀，不顯示原因欄，後段更正流程未執行 | apps/admin/tests/delivery.mjs 樣本 |
+| layout UAT 未提供、short | :124 等待右移後 scrollLeft > 0 | samples 量到內容寬不大於可視寬時歸缺資料，樣本不足以產生溢出。量到有溢出卻捲不動則歸產品斷言失敗。其後 :161 同受 long 列的缺欄位影響 | apps/admin/tests/delivery-monitor-layout.mjs |
+| layout long | :161 找不到含 #m09-reason 的原始回執區 | 缺資料。樣本已有 actor_id，少的是 actor_type、tenant_id、content_sha256 | 同上 |
 
 單項重現：在產品 checkout 依 Linux 組別 log 首行的 command 執行，加 `-k test_g8_` 等篩選。delivery.mjs 用 `node --import tsx tests/delivery.mjs`（工作目錄 apps/admin，TSX_TSCONFIG_PATH 指向 tsconfig.app.json）。本機以 stdin 補上述四個欄位、不改任何斷言，同檔走完全部步驟並退出 0，原檔退出 1，命令見 [ux5-correction-state.md](../../tests/modules/publication/ux5-correction-state.md)。
 
@@ -87,152 +87,27 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 PR #695 初版 `9221eec4e2300a50b1cb21b66e5bbe66ce4a5958`、[run 52273915291](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52273915291) attempt 1 的 Linux 原件 18039649525 顯示 B-N01 原斷言通過，單執行緒觀測卻只記下 5 次 lookup。以 `python3 -B -m unittest test_receipt.Integrity.test_http_worker_lookups_are_counted` 重現 5 與 7 的差異。observer 改在 B-N01 各測試步驟讀原 Mock 呼叫歷史，包含兩次 HTTP 執行緒查詢。G18 會重設 Mock，維持逐次觀測。兩項離線回歸均過。初版雙瀏覽器各八張校驗通過，原 delivery.mjs 第 64 行兩組失敗，Edge layout 第 124、161 行共三敗，G1、G2、G3、G4a、G8、G9 失敗。新候選須看新 run，不能沿用初版原件。
 
+### 首輪獨審退修 F1–F8
+
+舊版是候選 `9bd6a314107a96f34de08cd1bb1947e2fffb1935`（下稱舊候選）。重現方式有兩種：以其 test_receipt.linux_round 改一處再 seal 後呼叫 judge，或改 run 52412804503 的 chrome browser.json 副本後呼叫其 delivery.mjs verify。原件未改。未改動的對照組兩者都退出 0。
+
+| 項目 | 依據（固定產品版） | 舊候選實際結果 | 修正與反例 |
+|---|---|---|---|
+| F1 修訂待簽 | publication/service.py `_publication_actions`、config/rbac-matrix.csv、CorrectionWorkspace.tsx | 只有 analyst 的身分拿到更正動作，快照與簽章空白，仍記 passed | 以 analyst 加 analyst_reviewer 讀原件，補齊 types.ts 必填欄位，加無更正權與無讀取權兩列。缺待簽入口記 not_run。`reads and actions follow the role matrix`、`the originals carry every required field` |
+| F2 舊連結與通知 | legendflow_delivery/service.py `list_deliveries`、`_delivery_actions`，api.ts、RedriveReconciliation.tsx | 清單被加上正式回應沒有的 link_check_available，通知找不到原交付且沒有回執 | server() 依正式投影回應，正式畫面與合成畫面分開。同批成功與失敗通知各指原交付。檢查時點缺欄另列。`the formal list never offers the link check` |
+| F3 部分未知 | S08_1 規格、api.ts `recoveryAction` | 刪最後一次 GET、POST 排到清單前、查核改指別的 publication_id、刪 roles、route、samples，皆退出 0 | 以 server() 重算每筆回應，核對階段順序、版本、原鍵、角色、路由及送出前後的圖。samples 帶本輪身分。`every change of a recorded row is refused` |
+| F4 案例觀測 | 固定版 UC-08 測試、[DEV-18](../../tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md) | 工作執行緒送一次只記 0 次。B-N01 的 If-Match 全改 999、C-N01 只留一行且無請求，judge 皆為 0 | 跨執行緒觀測、STEPS、`check_recovery` 與敘述覆蓋。G4b、G4c 改掛 B-E01。`test_sends_on_every_thread_are_counted`、`test_every_step_of_every_case_is_needed`、`test_recovery_order_versions_and_replay`、`test_probes_are_listed_at_the_cases_they_check` |
+| F5 逐列輪次 | 同輪原件 | 換入 run 52412804503 的 A-N01 或 B-N01、dom 零列或 59 個重複 ok 1，judge 皆為 0 | 逐列身分、FIXED 名單、`check_tap`、`check_log`。`test_each_row_belongs_to_this_round`、`test_tap_needs_every_pinned_row_once` |
+| F6 紅列完整性 | delivery.mjs validate | failed 列改 digest 並刪 assertions，仍與單純 failed 同為退出 1 | 所有列先驗原件再看結果。退出 1 必須附紅列名單，否則為 2。`a red row is still read in full`、`test_the_browser_reader_must_name_its_red_rows` |
+| F7 收證中斷 | workflow collect 步驟 | 目錄已有綠收據時退出 0。空目錄 checkout 失敗時沒有留下任何檔案 | 任何例外強制 2，原件不動並寫 collect-error.json。`test_a_stopped_collector_never_borrows_a_receipt`、`test_every_early_stop_is_kept` |
+| F8 紀錄與歸因 | 本檔紀錄區塊、固定版 UI 測試 | M09:pg 改成一筆略過、dom 改零樣本仍被接受。seed.py 的 AssertionError 與 pytest.fail 算 failed | 比對畫面 ID、父子計數、名單與樣本表。只有測試本文的斷言算 failed。更正本檔 :64、:67 與 layout 欄位說明。`test_edited_records_are_refused`、`test_only_an_assertion_in_the_test_counts_as_failed` |
+
+推送前在本機以固定產品實跑 UC-08 十四個測試（退出 0）、G 探針十一項（五過六敗，退出 1）與 G18 四項（退出 0），STEPS、敘述覆蓋及六條歸因全部相符。另以 jsdom 掛載固定版 App 走完十二個畫面項目，請求、文字與按鈕狀態全部相符。jsdom 沒有版面，也不是 Chrome 或 Edge，原圖與版面只能由代管收證證明。
+
+### 前一輪收證
+
+`0e9f5b437bee63a2b753072e51979190f2e07f1d`、[run 52412804503](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52412804503) attempt 1 三個平台均失敗。當時的紀錄區塊保留在舊候選的本檔。原件 18100341140（Linux）、18097724037（Chrome）、18098802691（Edge）。UC-08 十三案、M08 240（PG16 55）、M09 419（PG16 162）、G18 四項、DOM 59 通過。G1、G2、G3、G4A、G8、G9、兩台 delivery.mjs:64 及 Edge layout 三項未通過。當時記為 passed 的八個畫面狀態經 F1–F3 退修，不得沿用。
+
 ### 收證紀錄
 
-收證提交 A `0e9f5b437bee63a2b753072e51979190f2e07f1d`、[run 52412804503](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52412804503) attempt 1，三個平台的工作均為失敗。以下三個區塊取自同一輪 Actions 日誌，未改內容。下載原件後以 record 重算，逐字相同；verify 退出 1，列出的未通過項目與區塊一致。八個畫面狀態的原圖仍待 Codex 逐張核對，略過重複收證不算通過。
-
-| 平台 | 原件 ID | ZIP SHA-256 |
-|---|---|---|
-| Linux | 18100341140 | `844abab60049a4da53cbf064c8198cb245430eadac599ae902c6325f74c9e113` |
-| Chrome | 18097724037 | `438c4bf0c01a759ad3f721568686dc819a86a6f08a90a795cbc0542057f1f6de` |
-| Edge | 18098802691 | `1d19c73ce3c49b2e04509cb1c4244d0f63a68f045b282192d7b668dab52723af` |
-
-<!-- evidence linux 2c8ad13dcbeb0fc26f3fbd07afb3869d50e2423cb075ca65f211018a67991f3a -->
-#### linux
-
-| 欄位 | 值 |
-|---|---|
-| 工具 SHA（A） | `0e9f5b437bee63a2b753072e51979190f2e07f1d` |
-| 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
-| run | `52412804503` |
-| attempt | `1` |
-| 收據 SHA-256 | `0d6d241428ed043646ec70f4f137e9b49e6416baf618a5d83d12c8a9ccd437a8` |
-| collect 退出碼 | `1` |
-| 其他問題 | `-` |
-
-| 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
-|---|---|---|---|---|---|---|---|---|
-| `pg16` | 0 | - | - | - | - | - | - | - |
-| `M08` | 0 | 240 | 240 | 240 | 0 | 0 | 0 | 0 |
-| `M08:pg` | 0 | 55 | 55 | 55 | 0 | 0 | 0 | 0 |
-| `M09` | 0 | 419 | 419 | 419 | 0 | 0 | 0 | 0 |
-| `M09:pg` | 0 | 162 | 162 | 162 | 0 | 0 | 0 | 0 |
-| `gaps` | 1 | 11 | 11 | 5 | 6 | 0 | 0 | 0 |
-| `restore` | 0 | 4 | 4 | 4 | 0 | 0 | 0 | 0 |
-| `dom` | 0 | 59 | 59 | 59 | 0 | 0 | 0 | 0 |
-
-| 項目 | 結果 | 停止位置 | 歸因 | 接回 |
-|---|---|---|---|---|
-| `UX5-UC-08-A-N01` | passed | - | - | - |
-| `UX5-UC-08-A-E01` | passed | - | - | - |
-| `UX5-UC-08-A-E02` | passed | - | - | - |
-| `UX5-UC-08-B-N01` | passed | - | - | - |
-| `UX5-UC-08-B-E01` | passed | - | - | - |
-| `UX5-UC-08-B-E02` | passed | - | - | - |
-| `UX5-UC-08-C-N01` | passed | - | - | - |
-| `UX5-UC-08-C-E01` | passed | - | - | - |
-| `UX5-UC-08-C-E02` | passed | - | - | - |
-| `UX5-UC-08-C-E03` | passed | - | - | - |
-| `UX5-UC-08-D-N01` | passed | - | - | - |
-| `UX5-UC-08-D-E01` | passed | - | - | - |
-| `UX5-UC-08-D-E02` | passed | - | - | - |
-| `G1` | failed | test_gaps.py:43 (test line 43, call) | 缺入口或資料 | UX5-RESEARCH |
-| `G2` | failed | test_gaps.py:53 (test line 53, call) | 缺入口或資料 | UX5-DELIVERY 接 CRM 指派與採納來源 |
-| `G3` | failed | test_gaps.py:62 (test line 62, call) | 缺入口或資料 | UX5-DELIVERY 接主管授權來源 |
-| `G4A` | failed | test_gaps.py:78 (test line 78, call) | 缺入口或資料 | UX5-SUBSCRIPTION |
-| `G4B` | passed | - | - | - |
-| `G4C` | passed | - | - | - |
-| `G5` | passed | - | - | - |
-| `G6` | passed | - | - | - |
-| `G7` | passed | - | - | - |
-| `G8` | failed | test_gaps.py:202 (test line 202, call) | 產品斷言失敗 | UX5-DELIVERY 會員錯誤契約 |
-| `G9` | failed | test_gaps.py:212 (test line 212, call) | 缺入口或資料 | UX5-DELIVERY 等具名歷史閱讀政策 |
-| `G18` | passed | - | - | - |
-
-<!-- /evidence linux -->
-
-<!-- evidence chrome a81ba239ae3cb27f0eca33cb7e529cad62b407d1cd830a515c2ad0d6548fbfa1 -->
-#### chrome
-
-| 欄位 | 值 |
-|---|---|
-| 工具 SHA（A） | `0e9f5b437bee63a2b753072e51979190f2e07f1d` |
-| 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
-| run | `52412804503` |
-| attempt | `1` |
-| 收據 SHA-256 | `d43029c67ddb3b4e224e9f56d305c650ccb3b95c4541d6995f28a5bc047774b4` |
-| collect 退出碼 | `1` |
-| 其他問題 | `-` |
-
-| 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
-|---|---|---|---|---|---|---|---|---|
-| `delivery` | 1 | 1 | 1 | 0 | 1 | 0 | 0 | 0 |
-| `browser` | 0 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |
-
-| 項目 | 結果 | 停止位置 | 歸因 | 接回 |
-|---|---|---|---|---|
-| `browser:S08.1-全部成功` | passed | - | - | - |
-| `browser:S08.1-部分未知` | passed | - | - | - |
-| `browser:S08.1-權益不符` | passed | - | - | - |
-| `browser:S08.1-報告連結不可讀` | passed | - | - | - |
-| `browser:S08.2-修訂待簽` | passed | - | - | - |
-| `browser:S08.2-撤回完成` | passed | - | - | - |
-| `browser:S08.2-通知部分失敗` | passed | - | - | - |
-| `browser:S08.2-舊連結權益不足` | passed | - | - | - |
-| `delivery:tests\\delivery.mjs` | failed | delivery.mjs:64 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
-
-| 版面樣本 | 欄位 | 內容寬 px | 可視寬 px | 右移後 px | 理由欄 | 可查詢 |
-|---|---|---|---|---|---|---|
-| `UAT 未提供` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
-| `short` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
-| `long` | 原樣 | 1393 | 1122 | 40 | 無 | 無 |
-| `UAT 未提供` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
-| `short` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
-| `long` | 補齊 | 1393 | 1122 | 40 | 有 | 有 |
-
-<!-- /evidence chrome -->
-
-<!-- evidence msedge 37bea7ed315ccc1a968df8cb6104bd77f177fddc0a930463735f826038d0a129 -->
-#### msedge
-
-| 欄位 | 值 |
-|---|---|
-| 工具 SHA（A） | `0e9f5b437bee63a2b753072e51979190f2e07f1d` |
-| 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
-| run | `52412804503` |
-| attempt | `1` |
-| 收據 SHA-256 | `804a7efda6499819b343c48f1b36523ed4844d727c63db4c1b2af4eedd436dd7` |
-| collect 退出碼 | `1` |
-| 其他問題 | `-` |
-
-| 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
-|---|---|---|---|---|---|---|---|---|
-| `delivery` | 1 | 1 | 1 | 0 | 1 | 0 | 0 | 0 |
-| `layout` | 1 | 3 | 3 | 0 | 0 | 3 | 0 | 0 |
-| `browser` | 0 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |
-
-| 項目 | 結果 | 停止位置 | 歸因 | 接回 |
-|---|---|---|---|---|
-| `browser:S08.1-全部成功` | passed | - | - | - |
-| `browser:S08.1-部分未知` | passed | - | - | - |
-| `browser:S08.1-權益不符` | passed | - | - | - |
-| `browser:S08.1-報告連結不可讀` | passed | - | - | - |
-| `browser:S08.2-修訂待簽` | passed | - | - | - |
-| `browser:S08.2-撤回完成` | passed | - | - | - |
-| `browser:S08.2-通知部分失敗` | passed | - | - | - |
-| `browser:S08.2-舊連結權益不足` | passed | - | - | - |
-| `delivery:tests\\delivery.mjs` | failed | delivery.mjs:64 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
-| `layout:Edge 1440×900 UAT 未提供 keeps labels readable, scroll local and restores row focus` | error | delivery-monitor-layout.mjs:124 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
-| `layout:Edge 1440×900 short keeps labels readable, scroll local and restores row focus` | error | delivery-monitor-layout.mjs:124 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
-| `layout:Edge 1440×900 long keeps labels readable, scroll local and restores row focus` | error | delivery-monitor-layout.mjs:161 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
-
-| 版面樣本 | 欄位 | 內容寬 px | 可視寬 px | 右移後 px | 理由欄 | 可查詢 |
-|---|---|---|---|---|---|---|
-| `UAT 未提供` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
-| `short` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
-| `long` | 原樣 | 1392 | 1122 | 40 | 無 | 無 |
-| `UAT 未提供` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
-| `short` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
-| `long` | 補齊 | 1388 | 1122 | 40 | 有 | 有 |
-
-<!-- /evidence msedge -->
+本次工具變更尚無收證紀錄。提交 A 的三個平台完成後，由提交 B 貼入同一輪的三個區塊。
