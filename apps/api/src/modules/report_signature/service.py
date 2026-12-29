@@ -941,13 +941,15 @@ class ReportSignatureService:
                                    request.version, correlation_id, "rejected", reason)
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
 
-            def hold_success(reason: str) -> _Outcome:
+            def hold_success(reason: str, *, pending: DependencyUnavailableError | None = None) -> _Outcome:
                 # Keep the evidence and fence expiry until the original session is reconciled.
                 request.version += 1
                 request.updated_at = now
                 observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
                 self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
                                    request.version, correlation_id, "rejected", reason)
+                if pending:
+                    return _Outcome({}, 503, "signature_request", request.id, request.version, pending)
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
                            "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
@@ -959,8 +961,7 @@ class ReportSignatureService:
                     "the signing request has no confirmed provider session yet", code="signature_session_unconfirmed")
                 if verification_result != "verified":
                     raise pending
-                hold_success(pending.code)
-                return _Outcome({}, 503, "signature_request", request.id, request.version, pending)
+                return hold_success(pending.code, pending=pending)
 
             def quarantine(reason_code: str, *, isolate: bool = True) -> _Outcome:
                 if isolate:

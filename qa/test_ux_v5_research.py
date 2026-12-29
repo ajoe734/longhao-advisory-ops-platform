@@ -2990,5 +2990,9 @@ def test_review_batch_receipt(desk, monkeypatch, offline):
     assert replay.status_code == 202 and replay.headers["Idempotency-Replayed"] == "true"
     assert replay.json() == original
     assert send(a).status_code == 409
+    changed = desk.post("/signing-batches", review_batch(desk, a, a), key="frozen-review")
+    assert changed.status_code == 409 and changed.json()["code"] == "idempotency_conflict"
+    assert desk.post("/signing-batches", review_batch(desk, a, b), key="frozen-review",
+                     actor="analyst-reviewer").status_code == 403
     assert desk.get(f"/signing-batches/{original['id']}")["items"][0]["state"] == "verified"
     assert desk.count() == (2, 1, 1)

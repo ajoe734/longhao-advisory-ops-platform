@@ -463,16 +463,6 @@ class SigningDesk:
         service._body(body, fields, fields)
         if not _KEY_RE.fullmatch(idempotency_key):
             raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
-        if body["signing_intent_confirmed"] is not True:
-            raise ValidationError("signing_intent_confirmed must be true", field_name="signing_intent_confirmed")
-        credential_id = require_uuid(body["credential_id"], "credential_id")
-        items, exclusions = self._items(body["items"]), self._exclusions(body["exclusions"])
-        chosen = [item["report_version_id"] for item in items]
-        excluded = [item["report_version_id"] for item in exclusions]
-        if len(set(chosen + excluded)) != len(chosen + excluded):
-            raise ValidationError("an item appears more than once", code="signing_batch_duplicate_item", field_name="items")
-        if len({item["report_content_sha256"] for item in items}) != 1:
-            raise ValidationError("a batch covers decisions on one research text", code="signing_batch_mixed_research", field_name="items")
         correlation_id = service._correlation(correlation_id)
         fingerprint = canonical_hash(body)
         receipt_key = (context.tenant_id, context.actor_id, BATCH, idempotency_key)
@@ -495,8 +485,28 @@ class SigningDesk:
                     continue
             if receipt.operation == BATCH_RESERVATION:
                 raise ConflictError("query the original signing batch", code="signing_batch_pending")
-            # Legacy receipts contain only the confirmed list. Never dispatch them again.
+            if "state" not in value["items"][0]:
+                # Legacy records lack the original POST response. Only GET can show current status.
+                raise ConflictError("query the original signing batch", code="signing_batch_receipt_unavailable")
             return value
+
+        try:
+            prior = service.with_recommendations(lambda: service.repository.read(lookup))
+        except DomainError as exc:
+            service._audit_failure(context, BATCH, correlation_id, exc.code)
+            raise
+        if prior is not None:
+            return ServiceResponse(prior, 202, None, True)
+        if body["signing_intent_confirmed"] is not True:
+            raise ValidationError("signing_intent_confirmed must be true", field_name="signing_intent_confirmed")
+        credential_id = require_uuid(body["credential_id"], "credential_id")
+        items, exclusions = self._items(body["items"]), self._exclusions(body["exclusions"])
+        chosen = [item["report_version_id"] for item in items]
+        excluded = [item["report_version_id"] for item in exclusions]
+        if len(set(chosen + excluded)) != len(chosen + excluded):
+            raise ValidationError("an item appears more than once", code="signing_batch_duplicate_item", field_name="items")
+        if len({item["report_content_sha256"] for item in items}) != 1:
+            raise ValidationError("a batch covers decisions on one research text", code="signing_batch_mixed_research", field_name="items")
 
         def freeze(state: StoreState) -> dict[str, Any] | None:
             prior = lookup(state)
@@ -531,17 +541,13 @@ class SigningDesk:
             )
             return None
 
+        service._verify_qualification(context, credential_id, correlation_id)
         try:
-            prior = service.with_recommendations(lambda: service.repository.read(lookup))
-            if prior is None:
-                service._verify_qualification(context, credential_id, correlation_id)
-                prior = service.with_recommendations(lambda: service.repository.atomic(freeze))
+            prior = service.with_recommendations(lambda: service.repository.atomic(freeze))
         except DomainError as exc:
             service._audit_failure(context, BATCH, correlation_id, exc.code)
             raise
         if prior is not None:
-            if "state" not in prior["items"][0]:
-                prior = self.batch(context, batch_id)
             return ServiceResponse(prior, 202, None, True)
 
         for number, item in enumerate(items, 1):
