@@ -12,21 +12,23 @@ from .repository import PayablesRepository
 from .service import Payables
 
 if TYPE_CHECKING:
-    from .postgres_repository import PostgresConfig
+    from .postgres_repository import PostgresConfig, PostgresRepository
 
 
 def compose_payables(runtime: PlatformRuntime, *, source: PayableSource | None,
-                      persistence: PostgresConfig | None = None) -> Payables:
+                      persistence: PostgresConfig | None = None,
+                      repository: type[PostgresRepository] | None = None) -> Payables:
     bus = None
     if persistence is not None:
-        from .postgres_repository import PostgresRepository
+        if repository is None:
+            from .postgres_repository import PostgresRepository as repository
 
         # One durable bus per runtime: a second compose_payables(persistence=...)
         # call must fail the same DUPLICATE_COMMAND_HANDLER way a second in-memory
         # composition does, not silently build a second bus and mount a second router.
         bus = getattr(runtime, "_payables_persistent_bus", None)
         if bus is None:
-            store: PayablesRepository = PostgresRepository(runtime.catalog, persistence)
+            store: PayablesRepository = repository(runtime.catalog, persistence)
             bus = CommandBus(store)
             runtime._payables_persistent_bus = bus
     service = Payables(runtime, source, bus=bus)

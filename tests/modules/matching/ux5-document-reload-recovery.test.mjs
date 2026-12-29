@@ -23,6 +23,7 @@ const view = {
   rule_version: "rule-1", profile_version: "profile-1", assessment_ref: customer,
   cohort: null, declined: false, handoff_id: null, candidates: [], history: [],
 };
+const stale = { ...view, stale: true, reason: "evaluation_stale" };
 const problem = status => new Response(null, { status, headers: { "X-Correlation-Id": "request-" + status } });
 
 async function until(check) {
@@ -95,7 +96,7 @@ async function lose(reload, action = "重新評估") {
 }
 
 test("document reload keeps the original command locked even after another reviewer's newer evaluation", async t => {
-  let current = view;
+  let current = stale;
   const receipts = new Set();
   const reload = tab(t, request => {
     if (request.method === "GET") return Response.json(current);
@@ -118,6 +119,37 @@ test("document reload keeps the original command locked even after another revie
   assert.deepEqual(ui.posts()[1], original);
   assert.equal(receipts.size, 1);
   assert.ok(!ui.button("重新評估").disabled);
+});
+
+test("only the original actor and customer can open a missing-Profile receipt outside the latest 20 runs", async t => {
+  const old = { ...view, assessment_ref: null, profile_version: null };
+  const history = path(customer) + "?evaluation_version=2";
+  const open = "核對第 2 次評估的原命令";
+  let current = old;
+  const reload = tab(t, ({ url, method }) => {
+    if (method === "POST") return problem(503);
+    return Response.json(url === history ? { ...old, version: current.version } : current);
+  });
+  const original = await lose(reload, "請求釐清");
+  current = { ...view, version: 25, evaluation_version: 23,
+    history: Array.from({ length: 20 }, (_, i) => ({ evaluation_version: 23 - i,
+      evaluated_at: view.evaluated_at, state: view.state, rule_version: view.rule_version })) };
+  for (const [actor, id] of [["b", customer], ["a", customer.slice(0, -1) + "b"]]) {
+    const other = await reload(actor, "a");
+    other.lookup(id);
+    await until(() => other.button("請求釐清"));
+    assert.ok(!other.button(open) && !other.button("以原鍵重播"));
+    assert.ok(!other.text().includes(original.headers["idempotency-key"]));
+    assert.ok(!other.requests.some(r => r.url.includes("?evaluation_version=")));
+  }
+  const ui = await reload();
+  ui.lookup();
+  await until(() => ui.button(open));
+  ui.button(open).click();
+  await until(() => ui.button("以原鍵重播"));
+  assert.equal(ui.requests.at(-1).url, history);
+  assert.ok(ui.text().includes(original.headers["idempotency-key"]));
+  assert.deepEqual(ui.posts(), [original]);
 });
 
 test("same selector key with a different actor, another target and revoked reads cannot recover the command", async t => {
@@ -198,7 +230,7 @@ test("unchanged, stale and failed reads or missing receipt evidence keep clarifi
 });
 
 test("replay 412 survives a further reload and requires comparison before a new intent", async t => {
-  let current = view;
+  let current = stale;
   let writes = 0;
   const reload = tab(t, ({ method }) => {
     if (method === "GET") return Response.json(current);
@@ -207,7 +239,7 @@ test("replay 412 survives a further reload and requires comparison before a new 
   });
   const original = await lose(reload);
   const ui = await reload();
-  current = { ...view, version: 6, evaluation_version: 3 };
+  current = { ...stale, version: 6, evaluation_version: 3 };
   ui.lookup();
   await until(() => ui.button("以原鍵重播"));
   ui.button("以原鍵重播").click();
@@ -218,7 +250,7 @@ test("replay 412 survives a further reload and requires comparison before a new 
   next.lookup();
   await until(() => next.button("重新整理"));
   assert.ok(!next.button("比較差異") && next.button("重新評估").disabled);
-  current = { ...view, version: 6, evaluation_version: 3 };
+  current = { ...stale, version: 6, evaluation_version: 3 };
   next.button("重新整理").click();
   await until(() => next.button("比較差異"));
   assert.ok(!next.button("以原鍵重播") && next.button("重新評估").disabled);
@@ -235,7 +267,7 @@ test("replay 412 survives a further reload and requires comparison before a new 
 });
 
 test("storage write failure prevents sending an unrecoverable command", async t => {
-  const ui = await tab(t, () => Response.json(view))();
+  const ui = await tab(t, () => Response.json(stale))();
   ui.lookup();
   await until(() => ui.button("重新評估"));
   ui.window.Storage.prototype.setItem = () => { throw new Error("quota"); };
@@ -264,6 +296,7 @@ test("explicit replay can execute a never-delivered clarification exactly once a
   assert.deepEqual(ui.posts(), [original, original]);
   assert.deepEqual(ui.requests.map(r => r.method), ["GET", "POST", "GET", "GET", "POST", "GET"]);
   assert.ok(ui.requests.filter(r => r.method === "GET").every(r => r.url === path(customer)));
+  current = { ...current, stale: true, reason: "evaluation_stale" };
   const next = await reload();
   next.lookup();
   await until(() => next.button("重新評估"));
@@ -272,7 +305,7 @@ test("explicit replay can execute a never-delivered clarification exactly once a
 });
 
 test("R1 stale roster cannot give the mounted reviewer another actor's command", async t => {
-  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(stale));
   const original = await lose(reload);
   const ui = await reload("b", "a", "a");
   ui.lookup();
@@ -289,7 +322,7 @@ test("R1 stale roster cannot give the mounted reviewer another actor's command",
 });
 
 test("R1 another tab's preference cannot replace the mounted identity on return", async t => {
-  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(stale));
   const original = await lose(reload);
   const ui = await reload();
   const { location, document, localStorage } = ui.window;
@@ -313,7 +346,7 @@ test("R2 conflict cannot be acknowledged below the highest version seen before r
   let version = 4;
   let writes = 0;
   const reload = tab(t, ({ method }) => method === "POST" ? problem(++writes === 1 ? 503 : 412)
-    : Response.json({ ...view, version, rule_version: "current-" + version }));
+    : Response.json({ ...stale, version, rule_version: "current-" + version }));
   const original = await lose(reload);
   const ui = await reload();
   version = 6;
@@ -385,7 +418,7 @@ test("R2 unknown command remembers both lookup and preflight versions across rel
 });
 
 test("R1 stale roster on first lookup cannot file B's pending command under A", async t => {
-  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(stale));
   const b = await reload("b", "a", "a");
   b.lookup();
   await until(() => b.button("重新評估") || b.text().includes("MATCHING_IDENTITY"));
@@ -411,7 +444,7 @@ for (const [reason, changedRoster] of [
   ["reviewer role", row => [{ ...row, roles: ["sales"] }]],
 ]) {
   test(`R1 changed ${reason} after lookup blocks both first send and replay`, async t => {
-    const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+    const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(stale));
     const changedBeforePost = (row, read) => read < 3 ? [row] : changedRoster(row);
     const first = await reload("a", "a", "a", changedBeforePost);
     first.lookup();

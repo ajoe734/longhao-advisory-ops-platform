@@ -1,7 +1,8 @@
 """Source-bound UX5 coverage and offline verification. No product acceptance authority."""
 import argparse
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_DOWN, Decimal
 import hashlib
 import json
 from pathlib import Path
@@ -569,7 +570,11 @@ def matching_views(world):
         for i, (ref, name, state, reason, _, _) in enumerate(MODELS)]
     current = dict(common, **latest, version=3, stale=False, reason="eligible_listings", candidates=candidates,
                    history=[latest, prior], cohort=f"{at[:7]}/{rule}")
-    return stale, current
+    # The immutable command receipt excludes sale status. Only the live response has it.
+    live = dict(current, candidates=[
+        dict(row, sale_status="available") if row["state"] == "eligible" else row for row in candidates
+    ])
+    return stale, current, live
 
 
 def matching_evidence(folder, context, trace, code, evidence):
@@ -582,24 +587,26 @@ def matching_evidence(folder, context, trace, code, evidence):
     if failure:
         return failure
 
-    count = len(WIDTHS)
     before = dict(version=2, runs=1, receipts=0, activity=1, audits=1, outbox=1, handoffs=0, clarifications=0)
-    after = dict(before, version=3, runs=2, receipts=count, activity=count + 1, audits=count + 1, outbox=count + 1)
+    after = dict(before, version=3, runs=2, receipts=1, activity=2, audits=2, outbox=2)
     require(same(world["before"], before) and same(world["counts"], after)
-            and all(isinstance(world[key], list) and len(world[key]) == count for key in ("commands", "audits", "events")),
+            and all(isinstance(world[key], list) and len(world[key]) == 1 for key in ("commands", "audits", "events")),
             "missing or duplicate matching effects")
-    stale, view = matching_views(world)
+    stale, stored, view = matching_views(world)
     subject = world["assessment"]
     reviewer, actor_id = "suitability-reviewer", "3ba11226-c035-595a-a650-055fb80ddeda"
     assessment = f"/api/v1/suitability-assessments/{subject['id']}"
     staff = f"/api/v1/customers/{subject['customer_id']}/portfolio-matching"
     entry = trace["entry"].replace(":id", subject["id"])
     opened = dict(actor=reviewer, method="GET", path=assessment, status=200, etag='"1"', assessment=subject,
-                  entry=entry, lookup="")
+                  entry=entry, lookup=subject["customer_id"])
+    disabled = dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。")
     display = dict(profile=f"Profile 版本 {view['profile_version']} · 評估 2",
                    fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": "3",
                            "Profile 版本": view["profile_version"], "適合度評估引用": subject["id"],
                            "評估版本": "2", "規則版本": view["rule_version"]},
+                   reevaluation=disabled, drawer_reevaluation=disabled,
+                   subscribable=[name for _, name, state, *_ in MODELS if state == "eligible"],
                    visible=[[name, label] for _, name, _, _, label, _ in MODELS],
                    reasons=[[ref, f"{label} · {reason}"] for ref, _, _, _, label, reason in MODELS])
     denied = dict(actor="sales", method="GET", status=403)
@@ -608,27 +615,29 @@ def matching_evidence(folder, context, trace, code, evidence):
     previous = None
     relay_start, relay = world["relay_start"], world["relay"]
     require(type(relay_start) is int and relay_start >= 0 and isinstance(relay, list), "invalid matching relay")
-    keys, correlations = set(), set()
+    command, audit, event = (world[key][0] for key in ("commands", "audits", "events"))
+    key, correlation = command["key_sha256"], audit["correlation"]
+    require(re.fullmatch("[a-f0-9]{64}", key) and str(UUID(correlation)) == correlation, "invalid matching command")
+    require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=stored))
+            and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
+                                 version=3, reason="evaluate", result="succeeded"))
+            and same(event, dict(correlation=correlation, sequence=2, version=3,
+                                 type="portfolio_matching.action_recorded", payload=payload)),
+            "wrong matching original")
+    post = dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
+                if_match='"2"', etag='"3"', replayed="false", key_sha256=key, correlation=correlation, view=view)
+    # Other probes can keep the shared world running after our last viewport.
+    # They must never cause a second relay of the same matching command.
+    matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
+    require(relay.count(matching) == 1, "unexpected matching relay")
+    evaluated_at = datetime.fromisoformat(view["evaluated_at"])
+    previous_end = None
     for i, check in enumerate(trace["checks"]):
-        command, audit, event = (world[key][i] for key in ("commands", "audits", "events"))
-        key, correlation = command["key_sha256"], audit["correlation"]
-        require(re.fullmatch("[a-f0-9]{64}", key) and key not in keys and str(UUID(correlation)) == correlation
-                and correlation not in correlations, "duplicate matching command")
-        keys.add(key)
-        correlations.add(correlation)
-        require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=view))
-                and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
-                                     version=3, reason="evaluate", result="succeeded"))
-                and same(event, dict(correlation=correlation, sequence=i + 2, version=3,
-                                     type="portfolio_matching.action_recorded", payload=payload)),
-                "wrong matching original")
         initial = view if i else stale
         read = dict(actor=reviewer, method="GET", path=staff, status=200)
         expected = [
             opened, dict(read, etag=f'"{initial["version"]}"', view=initial),
-            dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
-                 if_match=f'"{initial["version"]}"', etag='"3"', replayed="false", key_sha256=key,
-                 correlation=correlation, view=view),
+            *([] if i else [post]),
             display, opened, dict(read, etag='"3"', view=view), display,
             dict(denied, path=assessment, code="forbidden", message="此評估不存在或不在你的授權範圍。",
                  matching_requests=0, cleared=True),
@@ -638,23 +647,28 @@ def matching_evidence(folder, context, trace, code, evidence):
         baseline = check["before"]
         committed = check["committed"]
         start, end = baseline["relayed_events"], committed["relayed_events"]
-        require(type(end) is int and relay_start <= start < end <= relay_start + len(relay)
-                and (same(previous, baseline) if i else start == relay_start)
+        require(type(end) is int and relay_start <= start <= end <= relay_start + len(relay)
+                and (same(previous, baseline) and start == end if i else start == relay_start and start < end)
                 and same(committed, dict(baseline, relayed_events=end)) and same(check["after"], committed)
-                and same([check["write_requests"], check["external_requests"]], [1, 0]),
+                and same([check["write_requests"], check["external_requests"]], [0 if i else 1, 0]),
                 "unexpected matching side effect")
         # POST advances the shared synthetic workers. Only independently correlated
         # M09 delivery retries may accompany the one matching event in this interval.
         interval = relay[start - relay_start:end - relay_start]
-        matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
-        require(interval.count(matching) == 1 and all(
+        require(interval.count(matching) == (0 if i else 1) and all(
             row == matching or (row["type"] == "delivery.status_changed" and row["aggregate"] == "delivery"
                                 and str(UUID(row["correlation"])) == row["correlation"] != correlation)
             for row in interval), "unexpected matching relay")
         previous = committed
         start, end = (datetime.fromisoformat(check[key]) for key in ("started", "finished"))
-        require(start <= end and (i or start <= datetime.fromisoformat(view["evaluated_at"]) <= end),
-                "wrong matching evaluation time")
+        require(start.tzinfo is not None and end.tzinfo is not None and start <= end,
+                "invalid matching interval")
+        if previous_end is None:
+            require(evaluated_at.tzinfo is not None and start <= evaluated_at <= end,
+                    "wrong matching evaluation time")
+        else:
+            require(previous_end <= start, "out-of-order matching observations")
+        previous_end = end
     return None
 
 
@@ -1811,36 +1825,47 @@ def refund_evidence(folder, context, trace, code, evidence):
 
 RECONCILIATION_PHASES = ("list", "source", "linked", "reload", "denied")
 RECONCILIATION_BASE = "/api/v1/finance/reconciliation-items"
-RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30"
+RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30&state=open"
 
 
 def reconciliation_view(phase, source, problems):
-    """Reconstruct UI-28, including the empty payment lookup and both denial alerts."""
+    """Reconstruct UI-28: the open queue, the three-source detail, the empty payment lookup and both denial alerts."""
     def money(value):
         return value["amount"] + " " + value["currency"]
 
     item = source["item"]
     denied = phase == "denied"
     alerts = [f'操作失敗：{p["code"]}：{p["detail"]}（{p["correlation_id"]}）' for p in problems]
-    view = dict(heading=["PSP 與銀行差異"], headers=[], rows=[], title=[], fields=[], sha256=[],
-                buttons=[["查詢", False], ["重新整理", False]], inputs=[["id", ""]], forms=1,
-                records=0, hidden=0, alerts=alerts, deniedText=None)
+    lookup = ["查詢", False]
+    view = dict(heading=["收款對帳差異"], headers=[], rows=[], title=[], fields=[], sha256=[],
+                buttons=[["重新整理", False], ["重查原交易", False], lookup],
+                inputs=[["", ""], ["", "open"], ["id", ""]], forms=1, records=0, hidden=0, alerts=alerts, deniedText=None)
     if denied:
-        view["deniedText"] = "收款與對帳退款案件收入認列月結與匯出獎金調整原付款 ID查詢PSP 與銀行差異重新整理" + "".join(alerts)
+        view["deniedText"] = (
+            "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整收款對帳差異"
+            "差異類型 全部未配對短溢收與費用第三人付款重複結算時差處理狀態 全部待處理查明中已轉其他流程已結案重新整理"
+            + "".join(alerts) + "重查原交易原付款 ID查詢")
         return view
-    view.update(headers=["差異", "應收", "實收", "狀態", "明細"], records=1,
-                rows=[[item["difference_type"], money(item["expected_amount"]), money(item["actual_amount"]),
-                       item["state"], "查看來源"]])
-    view["buttons"].append(["查看來源", False])
+    difference = money(item["difference_amount"])
+    view.update(headers=["差異", "應收", "實收", "差額", "日期", "狀態", "負責人", "明細"], records=1,
+                rows=[["結算未配對", money(item["expected_amount"]), money(item["actual_amount"]), difference,
+                       item["business_date"], "待處理", "財務作業員", "查看來源"]],
+                buttons=[["重新整理", False], ["查看來源", False], lookup])
     if phase == "list":
         return view
     line = source["statement_line"]
-    return dict(view, records=3, title=["差異 " + item["id"], f'狀態 {item["state"]} · 覆核人 尚未覆核'],
-                fields=[["PSP／批次", line["provider"] + " · " + line["batch_ref"]],
-                        ["PSP 原交易", line["provider_transaction_ref"]],
-                        ["銀行入帳", line["settlement_date"] + " · " + line["bank_line_ref"]],
-                        ["清算總額／費用／淨額", " ／ ".join(money(line[k]) for k in ("gross", "fee", "net"))],
-                        ["清算附件及 SHA-256", line["statement_asset_id"] + line["statement_sha256"]]],
+    return dict(view, records=3, heading=["收款對帳差異", "結算未配對 · 待處理"],
+                headers=[*view["headers"], "項目", "契約應收", "金流交易", "銀行結算"],
+                buttons=[*view["buttons"][:2], ["查原交易", False], lookup],
+                title=[f"差額 {difference}（系統計算） · 負責 財務作業員",
+                       f'差異 {item["id"]} · 第 {item["version"]} 版 · 覆核人 尚未覆核',
+                       "會計科目與成本中心：無核定對照表，待設定。", "須由匯入人以外的財務覆核員決定。"],
+                fields=[["識別", "尚未連到應收", "查無原付款",
+                         f'{line["provider"]} · {line["batch_ref"]}金流編號 {line["provider_transaction_ref"]}{line["bank_line_ref"]}'],
+                        ["金額", "—未稅 — ／ 稅 —", f'通知實收 {money(item["actual_amount"])}已退款 —',
+                         f'總額 {money(line["gross"])}費用 {money(line["fee"])} ／ 淨額 {money(line["net"])}'],
+                        ["時點與依據", "—", "尚未確認收款附件 —",
+                         f'{line["settlement_date"]}附件 {line["statement_asset_id"]}SHA-256 {line["statement_sha256"]}']],
                 sha256=[line["statement_sha256"]])
 
 
@@ -1862,7 +1887,9 @@ def reconciliation_original(world, selected):
     row = dict(id=item["id"], tenant_id=TENANT, version=1, created_at=item["created_at"],
                updated_at=item["created_at"], allowed_actions=[], settlement_id=item["settlement_id"],
                payment_id=None, difference_type="unmatched_settlement", expected_amount=twd(0),
-               actual_amount=twd(1200), state="open", owner_id=None, resolved_by=None)
+               actual_amount=twd(1200), state="open", owner_id=FINANCE_OPERATOR, resolved_by=None,
+               difference_amount=twd(1200), business_date=date, owner_role="finance_operator",
+               reason_code=None, case_handoff=None)
     line = dict(import_id=batch["id"], provider="synthetic_payment_provider", batch_ref=batch["ref"],
                 settlement_date=date, statement_asset_id=batch["asset"], statement_sha256=batch["sha256"],
                 provider_transaction_ref="ptx-unknown01", bank_line_ref="bank-line-0002",
@@ -1991,8 +2018,32 @@ def revenue_period(day):
     return start.isoformat(), (start + timedelta(days=31)).replace(day=1).isoformat()
 
 
+def revenue_control_cutoff(previous, context):
+    """An instant inside the control period that only this capture would choose. It enters the run key and manifest."""
+    offset = int(canonical(context)[:16], 16) % (24 * 3600 * 10**6)
+    start = datetime.fromisoformat(previous).replace(tzinfo=timezone.utc)
+    return (start + timedelta(microseconds=offset)).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def revenue_share(world, start, end):
+    """UC-15-B: the served days of this month, cumulative and cut to whole TWD, never the collected prepayment."""
+    service = world["service"]
+    first, last = date.fromisoformat(service["start"]), date.fromisoformat(service["end"])
+    low, high = max(first, date.fromisoformat(start)), min(last, date.fromisoformat(end))
+    billed = Decimal(service["untaxed"])
+    require(service["untaxed"] == "34285.71" and service["collected"] == "36000" and first < last and low < high,
+            "wrong revenue service or billed amount")
+
+    def earned(day):
+        served = (day - first).days
+        return billed if day == last else (billed * served / (last - first).days).to_integral_value(ROUND_DOWN)
+
+    amount = earned(high) - earned(low)
+    return low.isoformat(), high.isoformat(), format(amount, "f"), format(billed - amount, "f")
+
+
 def revenue_originals(world, context, seen):
-    """Recompute both manifests from the synthetic schedules, policy, cutoff and exact wire amounts."""
+    """Recompute both manifests from the synthetic service days, policy, cutoffs and exact wire amounts."""
     counts = dict(runs=2, recognitions=1, journals=1, payments=1, refunds=0, commands=6, outbox=2,
                   payables=0, adjustments=0, payout_batches=0, payout_lines=0,
                   platform_commands=0, platform_outbox=0, platform_audits=0)
@@ -2000,33 +2051,56 @@ def revenue_originals(world, context, seen):
             and world["unchanged"] is True and same(world["writes"], 0), "revenue ledger or payment changed")
     for key in ("schedule", "recognition", "journal"):
         finance_reference(seen, world[key])
-    require(world["lines"] == [["deferred_revenue_liability", "34285.71", "0"],
-                               ["service_revenue", "0", "34285.71"]], "wrong revenue journal lines")
     rows = world["rows"]
     require(isinstance(rows, list) and len(rows) == 2 and rows[0]["id"] < rows[1]["id"]
             and {row["state"] for row in rows} == {"calculated", "posted"}, "missing revenue runs")
     cutoff = datetime.fromisoformat(world["cutoff"])
     start, end = revenue_period(cutoff.date())
     previous, _ = revenue_period(cutoff.date().replace(day=1) - timedelta(days=1))
+    low, high, share, deferred = revenue_share(world, start, end)
+    require(world["lines"] == [["deferred_revenue_liability", share, "0"], ["service_revenue", "0", share]],
+            "wrong revenue journal lines")
+    policy = "service_period_straight_line_v1"
     for row in rows:
         posted = row["state"] == "posted"
-        policy = "service_period_straight_line_v1" if posted else "synthetic-" + canonical(context)
-        total = "34285.71" if posted else "0"
+        total = share if posted else "0"
         key = dict(period_start=start if posted else previous, period_end=end if posted else start,
-                   policy=policy, cutoff_at=world["cutoff"], dry_run=not posted)
-        manifest = canonical(dict(included=[world["schedule"]] if posted else [], excluded=[],
-                                  total=total, run_key=canonical(key)))
+                   policy=policy, dry_run=not posted,
+                   cutoff_at=world["cutoff"] if posted else revenue_control_cutoff(previous, context))
+        entry = f'{world["schedule"]}:{low}:{high}:{Decimal(share).normalize()}'
+        manifest = canonical(dict(entries=[entry] if posted else [], excluded=[],
+                                  total=str(Decimal(total).normalize()), run_key=canonical(key)))
         expected = dict(id=finance_reference(seen, row["id"]), tenant_id=TENANT, version=2 if posted else 1,
                         state=row["state"], created_at=row["created_at"], allowed_actions=[],
                         updated_at=row["updated_at"] if posted else row["created_at"],
                         period_start=key["period_start"], period_end=key["period_end"],
                         recognition_policy_version=policy, entry_count=int(posted), exception_count=0,
                         recognized_untaxed_total=dict(amount=total, currency="TWD"),
-                        deferred_remaining=dict(amount="1714.29" if posted else "0", currency="TWD"),
-                        calculation_manifest_sha256=manifest, journal_ids=[world["journal"]] if posted else [])
+                        deferred_remaining=dict(amount=deferred if posted else "0", currency="TWD"),
+                        calculation_manifest_sha256=manifest, journal_ids=[world["journal"]] if posted else [],
+                        dry_run=not posted, policy_status="TBD", prepared_by=FINANCE_OPERATOR,
+                        approved_by=FINANCE_CHECKER if posted else None, posted_at=row["updated_at"] if posted else None,
+                        accounting_date=(date.fromisoformat(end) - timedelta(days=1)).isoformat() if posted else None,
+                        adjusts_close_id=None)
         require(same(row, expected) and cutoff <= datetime.fromisoformat(row["created_at"])
                 <= datetime.fromisoformat(row["updated_at"]), "wrong revenue original or manifest")
     return {r["state"]: r for r in rows}
+
+
+def revenue_detail(world, row):
+    """A detail adds the service days and billed source behind each entry to its list row."""
+    entries = []
+    if row["state"] == "posted":
+        service = world["service"]
+        low, high, share, deferred = revenue_share(world, row["period_start"], row["period_end"])
+        entries.append(dict(
+            schedule_id=world["schedule"], contract_id=service["contract"], contract_service_id=service["contract_service"],
+            invoice_id=service["invoice"], service_period_start=service["start"], service_period_end=service["end"],
+            service_ended_on=None, recognized_from=low, recognized_to=high,
+            **{name: dict(amount=amount, currency="TWD") for name, amount in dict(
+                billed_untaxed=service["untaxed"], amount=share, collected=service["collected"],
+                prepayment_remaining=deferred).items()}))
+    return dict(row, entries=entries, exceptions=[], superseded=False)
 
 
 def revenue_view(rows, row, problems, lookup):
@@ -2043,7 +2117,7 @@ def revenue_view(rows, row, problems, lookup):
                 economics=["三條服務鏈的收入與成本"], deniedText=None)
     if problems:
         view.update(economics=[], deniedText=(
-            "收款與對帳退款案件收入認列月結與匯出獎金調整經營分析與單位服務經濟"
+            "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整經營分析與單位服務經濟"
             "資料模式已接通的模組資料合成對帳情境分析起始日分析結束日（不含）基準起日基準迄日（不含）套用"
             "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。查資料缺口目前身分無權查看此資料。重試"
             "期間收入認列認列批次 ID查詢重新整理" + "".join(alerts)))
@@ -2158,7 +2232,7 @@ def revenue_observations(world, context, checks):
                         id=audit_id, at=audit["at"], actor=FINANCE_OPERATOR, tenant=TENANT, action=action,
                         result="success", subject=row["id"] if row else audit_id)), "wrong revenue read audit")
                     if row:
-                        body, etag = row, f'"{row["version"]}"'
+                        body, etag = revenue_detail(world, row), f'"{row["version"]}"'
                     else:
                         stamp = http["body"]["as_of"]
                         require(start <= datetime.fromisoformat(stamp) <= at, "stale revenue list")

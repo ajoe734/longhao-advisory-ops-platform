@@ -69,6 +69,7 @@ const workspaceById: Record<string, string> = {
   "UX4-02": "portfolio",
   "UX4-15": "finance",
   "UX4-17": "aml",
+  "UX4-18": "finance",
 };
 
 export const screens = rawScreens.map(screen => ({

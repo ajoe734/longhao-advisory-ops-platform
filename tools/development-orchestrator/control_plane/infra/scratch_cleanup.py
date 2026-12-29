@@ -37,13 +37,17 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
+
+SSHD_NAMES = frozenset({"sshd", "sshd-session"})
+SSH_SERVICE_CGROUPS = frozenset({"/system.slice/ssh.service", "/system.slice/sshd.service"})
+UNIX_SOCKET_COLUMNS = ["Num", "RefCount", "Protocol", "Flags", "Type", "St", "Inode", "Path"]
 
 _PG_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 _PG_DATA_TOP_DIRS: frozenset[str] = frozenset({
@@ -841,6 +845,7 @@ class Sweep:
         report_dir: Path | None = None,
         state_file: Path | None = None,
         status_file: Path | None = None,
+        _proc_entry_provider: Callable[[Path], Iterable[Path]] | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
@@ -854,6 +859,7 @@ class Sweep:
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self._proc_entry_provider = _proc_entry_provider
         self.log_dir = log_dir
         self.report_dir = report_dir if report_dir is not None else log_dir
         self._state = state
@@ -899,8 +905,15 @@ class Sweep:
         }
         self.active_runs = self._active_runs_from_state(state)
         self._active_run_recheck_ctx: dict[str, Any] | None = None
-        self._busy: tuple[float, set[str], bool] = (float("-inf"), set(), False)
+        self._busy: tuple[float, set[str], bool, tuple[dict[str, Any], ...]] = (
+            float("-inf"),
+            set(),
+            False,
+            (),
+        )
         self._busy_unreadable = False
+        self._trusts_ssh_session = False
+        self._unreadable_procs: tuple[dict[str, Any], ...] = ()
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
@@ -1091,6 +1104,11 @@ class Sweep:
         return state.startswith(("Z", "X"))
 
     @staticmethod
+    def _proc_is_live_state(status: dict[str, str] | None) -> bool:
+        """Known to be running, sleeping or stopped. Not the negation of dead: it may be neither."""
+        return (status or {}).get("State", "")[:1] in {"R", "S", "D", "T", "t"}
+
+    @staticmethod
     def _proc_systemd_cgroup_path(process: Path) -> str | None:
         try:
             text = (process / "cgroup").read_text(encoding="utf-8", errors="replace")
@@ -1198,6 +1216,171 @@ class Sweep:
             return True
         return False
 
+    def _is_live_root_process(self, process: Path, status: dict[str, str] | None) -> bool:
+        """Alive and owned by root in every uid, which no unprivileged process can arrange."""
+        try:
+            owner = process.lstat().st_uid
+        except OSError:
+            return False
+        uids = self._proc_status_uids(status)
+        return (
+            owner == 0
+            and len(uids) == 4
+            and all(uid == 0 for uid in uids)
+            and self._proc_is_live_state(status)
+        )
+
+    def _is_ssh_session_title(self, name: str, cmdline_bytes: bytes | None) -> bool:
+        title = (cmdline_bytes or b"").decode("utf-8", "replace")
+        return (
+            title.startswith(f"{name}: ")
+            and RUN_DIR_PREFIX not in title
+            and not any(alias in title for alias in self._root_aliases)
+        )
+
+    def _is_verified_ssh_session(
+        self,
+        process: Path,
+        status: dict[str, str] | None,
+        cmdline_bytes: bytes | None,
+    ) -> bool:
+        """The unprivileged half of a login that the system SSH service forked.
+
+        One is open whenever anybody is connected, and none can be read, so
+        without this a single login stops every sweep.
+
+        Its own name and title prove nothing: any process can set those. What
+        decides is the parent. Only root's `sshd [priv]` can have this child, and
+        only root's listener in ssh.service can have forked that parent. An orphan
+        is adopted by init or `systemd --user`, never by sshd. Whatever runs in
+        the login, internal-sftp included, is a child of this process, so it does
+        not match and is still inspected or fails closed.
+
+        Read child first: a process keeps its parent until that parent exits, so
+        an ancestor seen alive afterwards is still the one the child named. One
+        seen dead vouches for nothing. The title may change while the login is
+        open, so both the scanned one in `cmdline_bytes` and the current one
+        have to pass.
+
+        A session holds sockets, pipes and /dev/null. Sockets it binds under the
+        root, such as a forwarded agent, are kept by `_bound_socket_names` and
+        `_holds_socket`.
+        """
+        if not status or not self._proc_is_live_state(status):
+            return False
+        name = status.get("Name", "")
+        if name not in SSHD_NAMES or not self._is_ssh_session_title(name, cmdline_bytes):
+            return False
+        uids = self._proc_status_uids(status)
+        if len(uids) != 4 or not all(uid == self.uid for uid in uids):
+            return False
+        session = re.fullmatch(
+            rf"/user\.slice/user-{self.uid}\.slice/session-[0-9a-z]+\.scope",
+            self._proc_systemd_cgroup_path(process) or "",
+        )
+        if session is None:
+            return False
+        parent = self.proc / status.get("PPid", "0")
+        parent_status = self._parse_proc_status(parent)
+        if (
+            not self._is_live_root_process(parent, parent_status)
+            or (parent_status or {}).get("Name") not in SSHD_NAMES
+            or self._proc_systemd_cgroup_path(parent) != session.group(0)
+        ):
+            return False
+        listener = self.proc / (parent_status or {}).get("PPid", "0")
+        listener_status = self._parse_proc_status(listener)
+        if not (
+            self._is_live_root_process(listener, listener_status)
+            and (listener_status or {}).get("Name") == "sshd"
+            and (listener_status or {}).get("PPid") == "1"
+            and self._proc_systemd_cgroup_path(listener) in SSH_SERVICE_CGROUPS
+        ):
+            return False
+        try:
+            return self._is_ssh_session_title(name, (process / "cmdline").read_bytes())
+        except OSError:
+            return False
+
+    def _bound_socket_names(self) -> set[str]:
+        """Entries and pytest runs in which the kernel lists a bound unix socket."""
+        names: set[str] = set()
+        text = (self.proc / "net" / "unix").read_text(encoding="utf-8", errors="surrogateescape")
+        header, *lines = text.split("\n")
+        if header.split() != UNIX_SOCKET_COLUMNS:
+            # Even with no socket bound the kernel prints the header.
+            raise OSError(errno.ENODATA, "no unix socket table")
+        for line in lines:
+            path = line.split(maxsplit=7)[7:]
+            if path and path[0].startswith("/"):
+                rel = self._normalize_scratch_rel_path(path[0])
+                if rel is not None:
+                    names.update(("/".join(rel.parts[:1]), "/".join(rel.parts[:2])))
+        return names
+
+    @staticmethod
+    def _holds_socket(path: Path) -> bool:
+        """Whether a socket file, live or stale, lies anywhere below `path`.
+
+        The kernel lists a socket under the path it was bound with, which may be
+        relative, lead through a symlink or predate a rename. It gives nothing to
+        match such a path to a file, so while a login is taken on trust any
+        socket file counts.
+        """
+        pending = [path] if stat.S_ISDIR(path.lstat().st_mode) else []
+        while pending:
+            try:
+                children = list(os.scandir(pending.pop()))
+            except FileNotFoundError:
+                continue
+            for child in children:
+                try:
+                    mode = child.stat(follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISSOCK(mode):
+                    return True
+                if stat.S_ISDIR(mode):
+                    pending.append(Path(child.path))
+        return False
+
+    def _may_be_own_process(self, owner: int, status: dict[str, str] | None) -> bool:
+        """False only for a process known to be another user's; without uids it may be ours."""
+        uids = self._proc_status_uids(status)
+        return owner == self.uid or not uids or self.uid in uids
+
+    def _judge_proc_entry_error(
+        self,
+        process: Path,
+        exc: OSError,
+        status: dict[str, str] | None,
+        cmdline_bytes: bytes | None,
+    ) -> str:
+        """What a refused read means: "gone", "daemon", "ssh_session" or "unknown".
+
+        `status` and `cmdline_bytes` are what the caller read first. They alone
+        never excuse a login: its current status and title have to pass as well.
+        """
+        if isinstance(exc, (FileNotFoundError, ProcessLookupError)) or getattr(
+            exc, "errno", None
+        ) in (errno.ENOENT, errno.ESRCH):
+            return "gone"
+        if not process.exists():
+            return "gone"
+        fresh_status = self._parse_proc_status(process)
+        if self._proc_is_dead_state(fresh_status):
+            return "gone"
+        if self._is_verified_non_dumpable_session_daemon(process, fresh_status, cmdline_bytes):
+            return "daemon"
+        if (
+            status
+            and fresh_status
+            and all(status.get(key) == fresh_status.get(key) for key in ("Name", "PPid", "Uid"))
+            and self._is_verified_ssh_session(process, fresh_status, cmdline_bytes)
+        ):
+            return "ssh_session"
+        return "unknown" if process.exists() else "gone"
+
     def _proc_entry_error_is_unknown(
         self,
         process: Path,
@@ -1205,26 +1388,14 @@ class Sweep:
         status: dict[str, str] | None,
         cmdline_bytes: bytes | None,
     ) -> bool:
-        if isinstance(exc, (FileNotFoundError, ProcessLookupError)) or getattr(
-            exc, "errno", None
-        ) in (errno.ENOENT, errno.ESRCH):
-            return False
-        if not process.exists():
-            return False
-        fresh_status = self._parse_proc_status(process)
-        if fresh_status is None and not process.exists():
-            return False
-        if self._proc_is_dead_state(fresh_status):
-            return False
-        if self._is_verified_non_dumpable_session_daemon(
-            process, fresh_status or status, cmdline_bytes
-        ):
-            return False
-        return process.exists()
+        return self._judge_proc_entry_error(process, exc, status, cmdline_bytes) == "unknown"
 
     def _is_busy_or_unknown(self, name: str, *, refresh: bool = False) -> bool:
         names = self.busy(refresh=refresh)
-        return self._busy_unreadable or name in names
+        if self._busy_unreadable or name in names:
+            return True
+        # Walks the tree, so only for the check that directly precedes a removal.
+        return refresh and self._trusts_ssh_session and self._holds_socket(self.root / name)
 
     @staticmethod
     def _parse_proc_maps_paths(maps_text: str) -> list[str]:
@@ -1320,39 +1491,224 @@ class Sweep:
         self._open_doc_paths_cache[text] = result
         return result
 
-    def busy(self, *, refresh: bool = False) -> set[str]:
-        """Names under the root that a live process refers to, at most 30s old."""
-        taken, names, cached_unreadable = self._busy
-        if not refresh and time.monotonic() - taken < 30.0:
-            self._busy_unreadable = cached_unreadable
-            return names
-        names = set()
-        unreadable = False
+    @property
+    def unreadable_procs(self) -> tuple[dict[str, Any], ...]:
+        """Safe diagnostic metadata for unreadable processes observed during busy()."""
+        return self._unreadable_procs
+
+    @staticmethod
+    def _format_unreadable_proc_record(
+        pid: str,
+        entry: str,
+        exc: OSError,
+        status: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "pid": pid,
+            "entry": entry,
+            "errno": exc.errno,
+            "name": (status or {}).get("Name", ""),
+        }
+
+    def _iter_proc_entries(self) -> list[Path]:
+        if self._proc_entry_provider is not None:
+            return list(self._proc_entry_provider(self.proc))
+        return list(self.proc.iterdir())
+
+    @classmethod
+    def probe_verified_session_daemon_pids(
+        cls,
+        proc: Path = Path("/proc"),
+        *,
+        uid: int | None = None,
+        root_aliases: tuple[str, ...] = (),
+    ) -> tuple[int, ...]:
+        """Return live same-user PIDs matching Sweep's verified session daemon rules."""
+        probe = cls.__new__(cls)
+        probe.proc = proc
+        probe.uid = os.getuid() if uid is None else uid
+        probe._root_aliases = root_aliases
         own = str(os.getpid())
-        root_prefix = f"{self.root}/"
+        matched: list[int] = []
         try:
-            processes = list(self.proc.iterdir())
+            processes = list(proc.iterdir())
         except OSError:
-            unreadable = True
-            processes = []
+            return ()
         for process in processes:
             if not process.name.isdigit() or process.name == own:
                 continue
             try:
                 proc_stat = process.lstat()
+            except OSError:
+                continue
+            status = probe._parse_proc_status(process)
+            if status is None or probe._proc_is_dead_state(status):
+                continue
+            same_user = (proc_stat.st_uid == probe.uid) or (
+                probe.uid in probe._proc_status_uids(status)
+            )
+            if not same_user:
+                continue
+            try:
+                cmdline_bytes = (process / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if probe._is_verified_non_dumpable_session_daemon(process, status, cmdline_bytes):
+                matched.append(int(process.name))
+        return tuple(sorted(matched))
+
+    @classmethod
+    def probe_unreadable_procs(
+        cls,
+        proc: Path = Path("/proc"),
+        *,
+        uid: int | None = None,
+        root_aliases: tuple[str, ...] = (),
+    ) -> tuple[dict[str, Any], ...]:
+        """Read-only diagnostic probe for unknown unreadable same-user processes.
+
+        Never reads any bytes from `environ` or `maps`: it only calls open(..., "rb")
+        to observe kernel EACCES/permission errors and reuses Sweep's exact
+        fail-closed classification rules.
+        """
+        probe = cls.__new__(cls)
+        probe.proc = proc
+        probe.uid = os.getuid() if uid is None else uid
+        probe._root_aliases = root_aliases
+        own = str(os.getpid())
+        records: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _record(
+            pid: str,
+            entry: str,
+            exc: OSError,
+            status: dict[str, str] | None = None,
+        ) -> None:
+            key = (pid, entry)
+            if key in seen:
+                return
+            seen.add(key)
+            records.append(cls._format_unreadable_proc_record(pid, entry, exc, status))
+
+        try:
+            processes = list(proc.iterdir())
+        except OSError as exc:
+            _record("*", "iterdir", exc)
+            return tuple(records)
+
+        for process in processes:
+            if not process.name.isdigit() or process.name == own:
+                continue
+            pid = process.name
+            try:
+                proc_stat = process.lstat()
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            except OSError:
-                unreadable = True
+            except OSError as exc:
+                _record(pid, "lstat", exc)
+                continue
+            status = probe._parse_proc_status(process)
+            if status is None and not process.exists():
+                continue
+            if probe._proc_is_dead_state(status):
+                continue
+            if not probe._may_be_own_process(proc_stat.st_uid, status):
+                continue
+            cmdline_bytes: bytes | None = None
+            try:
+                cmdline_bytes = (process / "cmdline").read_bytes()
+            except OSError as exc:
+                if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                    _record(pid, "cmdline", exc, status)
+            for entry_name in ("environ", "maps"):
+                try:
+                    with open(process / entry_name, "rb"):
+                        pass
+                except OSError as exc:
+                    if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                        _record(pid, entry_name, exc, status)
+            links: list[tuple[str, Path]] = [("cwd", process / "cwd"), ("exe", process / "exe")]
+            fd_dir = process / "fd"
+            try:
+                for fd_entry in fd_dir.iterdir():
+                    links.append((f"fd/{fd_entry.name}", fd_entry))
+            except OSError as exc:
+                if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                    _record(pid, "fd", exc, status)
+            for link_label, link_path in links:
+                try:
+                    os.readlink(link_path)
+                except OSError as exc:
+                    if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                        _record(pid, link_label, exc, status)
+        return tuple(records)
+
+    def busy(self, *, refresh: bool = False) -> set[str]:
+        """Names under the root that a live process refers to, at most 30s old."""
+        taken, names, cached_unreadable, cached_unreadable_procs = self._busy
+        if not refresh and time.monotonic() - taken < 30.0:
+            self._busy_unreadable = cached_unreadable
+            self._unreadable_procs = cached_unreadable_procs
+            return names
+        names = set()
+        unreadable = False
+        unreadable_records: list[dict[str, Any]] = []
+        seen_unreadable: set[tuple[str, str]] = set()
+        # Logins excused from inspection, each with the first refusal it was excused for.
+        ssh_sessions: dict[str, tuple[Path, str, OSError, dict[str, str] | None, bytes | None]] = {}
+
+        def _record_unreadable(
+            pid: str,
+            entry: str,
+            exc: OSError,
+            status: dict[str, str] | None = None,
+        ) -> None:
+            nonlocal unreadable
+            unreadable = True
+            key = (pid, entry)
+            if key in seen_unreadable:
+                return
+            seen_unreadable.add(key)
+            unreadable_records.append(self._format_unreadable_proc_record(pid, entry, exc, status))
+
+        def _judge(
+            process: Path,
+            entry: str,
+            exc: OSError,
+            status: dict[str, str] | None,
+            cmdline_bytes: bytes | None,
+        ) -> None:
+            verdict = self._judge_proc_entry_error(process, exc, status, cmdline_bytes)
+            if verdict == "unknown":
+                _record_unreadable(process.name, entry, exc, status)
+            elif verdict == "ssh_session":
+                ssh_sessions.setdefault(process.name, (process, entry, exc, status, cmdline_bytes))
+
+        own = str(os.getpid())
+        root_prefix = f"{self.root}/"
+        try:
+            processes = self._iter_proc_entries()
+        except OSError as exc:
+            _record_unreadable("*", "iterdir", exc)
+            processes = []
+        for process in processes:
+            if not process.name.isdigit() or process.name == own:
+                continue
+            pid = process.name
+            try:
+                proc_stat = process.lstat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                _record_unreadable(pid, "lstat", exc)
                 continue
             status = self._parse_proc_status(process)
             if status is None and not process.exists():
                 continue
             if self._proc_is_dead_state(status):
                 continue
-            same_user = (proc_stat.st_uid == self.uid) or (
-                self.uid in self._proc_status_uids(status)
-            )
+            same_user = self._may_be_own_process(proc_stat.st_uid, status)
             texts: list[str] = []
             cmdline_bytes: bytes | None = None
             cmdline_target = process / "cmdline"
@@ -1360,35 +1716,31 @@ class Sweep:
                 cmdline_bytes = cmdline_target.read_bytes()
                 texts.append(cmdline_bytes.decode("utf-8", "replace"))
             except OSError as exc:
-                if same_user and self._proc_entry_error_is_unknown(
-                    process, exc, status, cmdline_bytes
-                ):
-                    unreadable = True
+                if same_user:
+                    _judge(process, "cmdline", exc, status, cmdline_bytes)
             env_target = process / "environ"
             try:
                 texts.append(env_target.read_bytes().decode("utf-8", "replace"))
             except OSError as exc:
-                if same_user and self._proc_entry_error_is_unknown(
-                    process, exc, status, cmdline_bytes
-                ):
-                    unreadable = True
+                if same_user:
+                    _judge(process, "environ", exc, status, cmdline_bytes)
             links = [process / "cwd", process / "exe"]
             fd_dir = process / "fd"
             try:
                 links.extend(fd_dir.iterdir())
             except OSError as exc:
-                if same_user and self._proc_entry_error_is_unknown(
-                    process, exc, status, cmdline_bytes
-                ):
-                    unreadable = True
+                if same_user:
+                    _judge(process, "fd", exc, status, cmdline_bytes)
             for link in links:
                 try:
                     target_path = os.readlink(link)
                 except OSError as exc:
-                    if same_user and self._proc_entry_error_is_unknown(
-                        process, exc, status, cmdline_bytes
-                    ):
-                        unreadable = True
+                    if same_user:
+                        try:
+                            rel_entry = link.relative_to(process).as_posix()
+                        except ValueError:
+                            rel_entry = link.name
+                        _judge(process, rel_entry, exc, status, cmdline_bytes)
                     continue
                 cleaned_target = target_path.removesuffix(" (deleted)")
                 texts.append(cleaned_target)
@@ -1399,10 +1751,8 @@ class Sweep:
             try:
                 maps_text = maps_file.read_bytes().decode("utf-8", "replace")
             except OSError as exc:
-                if same_user and self._proc_entry_error_is_unknown(
-                    process, exc, status, cmdline_bytes
-                ):
-                    unreadable = True
+                if same_user:
+                    _judge(process, "maps", exc, status, cmdline_bytes)
             else:
                 for mapped_path in self._parse_proc_maps_paths(maps_text):
                     texts.append(mapped_path)
@@ -1411,10 +1761,21 @@ class Sweep:
             for text in texts:
                 names.update(self._extract_names(text))
                 names.update(self._run_name.findall(text))
+        if ssh_sessions:
+            # Their descriptors cannot be read, but the kernel lists what they bind.
+            try:
+                names |= self._bound_socket_names()
+            except OSError as exc:
+                _record_unreadable("*", "net/unix", exc)
+        for excused in list(ssh_sessions.values()):
+            # The excuse has to hold until the end, or everything it covered is unknown.
+            _judge(*excused)
         names |= self._registered_worktrees()
         self._mounts = self._read_mounts()
         self._busy_unreadable = unreadable
-        self._busy = (time.monotonic(), names, unreadable)
+        self._trusts_ssh_session = bool(ssh_sessions)
+        self._unreadable_procs = tuple(unreadable_records)
+        self._busy = (time.monotonic(), names, unreadable, self._unreadable_procs)
         return names
 
     def _registered_worktrees(self) -> set[str]:

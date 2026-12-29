@@ -76,3 +76,13 @@ python3 scripts/check_public_repository.py
 - 同版託管 CI、獨審與 merge 由原流程收錄。
 - 資格、來源、決策、身分與稽核鏈都是合成替身。沒有連正式資料庫，也沒有測容量、備份還原或正式 migration。
 - 正式組裝、事件派送、S09／S10 畫面與母卡驗收不在本卡範圍。前置條件列在儲存契約。
+
+---
+
+## UX5-MEMBER-DEV-13 擴充驗證
+
+- 基準：`origin/dev@5be3f5a444ff74f5df0a9fc0d9a275f8443db629`，分支 `antigravity2/ux5-member-dev-13`。
+- 提案 [`portfolio-persistence.sql`](../../../database/proposals/ux-v5/member/portfolio-persistence.sql) 新增：`internal_business_analysis` scope CHECK（G16）、`source_conflict jsonb` 欄（G8）、`contract.member_portfolio_agent_claim` 跨會員並行唯一鎖表（G2），以及三張強制 RLS append-only 歷史表：`member_portfolio_reference_request`（G21）、`member_portfolio_data_request`（G6）、`member_portfolio_discrepancy`（G18）。強制 RLS 檢查表數由 8 增至 12。
+- 新增案例 `test_dev13_agent_claim_enforces_concurrent_cross_member_uniqueness_and_new_tables`，驗證跨會員並行搶占同一專屬 `agent_ref`（恰一成功、一筆 `409 MEMBER_AGENT_REF_CONFLICT`）、來源衝突與資料更新請求重啟保留，以及 G21 `pending_unknown` 重啟後僅查詢原請求收斂為 `reference_confirmed`（並抓出且修復 `service.py` `_latest_reference_requests` 需依 `request_id` 收斂最新狀態的缺陷）。
+- 實跑：`test_ux5_member_postgres_store.py`（`pgserver` PostgreSQL 16.2）**27 passed, 0 failed**（49.95s）。
+- 仍未套用至主 `database/migrations/`，正式接線與保存政策待 steward 與母卡核定。

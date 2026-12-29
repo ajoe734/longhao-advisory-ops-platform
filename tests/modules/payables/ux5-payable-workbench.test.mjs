@@ -23,19 +23,21 @@ const [bundle] = await require("vite").build({
 const compiled = {};
 Function("require", "exports", bundle.output.find(item => item.type === "chunk").code)(require, compiled);
 
-// No socket. DEV-3 Case installs compose_payables and the isolated event proposal.
+// No socket. DEV-3 Case installs compose_payables with the generated event catalog.
 // Check the real store around EVERY request, including fixture setup and competing writes.
 const bridge = String.raw`
 import json, sys
 from dataclasses import replace
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4, UUID
 from fastapi.testclient import TestClient
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from modules.payables.domain import CREATE, VERIFY, SUBMIT, APPROVE, payable_id
-from test_commands import Case, Source, proposal, MAKER, CHECKER, TENANT
+from test_commands import Case, Source, MAKER, CHECKER, TENANT
 from test_http import ROOT, OPERATOR, REVIEWER, write
+
+# What other records say about the payable. It is answered on every read and never stored with it.
+DERIVED = ("cost_status", "payment_batch_id", "similar_payable_ids")
 
 def identity(actor):
     return dict(tenant_id=str(actor.tenant_id), actor_id=str(actor.actor_id), actor_type=actor.actor_type,
@@ -50,14 +52,14 @@ def checked(request, actor, key, operation, uid):
     if response.is_success:
         assert response.headers["etag"] == '"%s"' % data["version"]
         assert data["payment_status"] == "not_initiated" and data["simulation_only"] is True
-        assert row.state == {k:v for k,v in data.items() if k not in ("version", "payable_id")}
+        assert row.state == {k:v for k,v in data.items() if k not in ("version", "payable_id", *DERIVED)}
         assert str(uid) == data["payable_id"] and row.version == data["version"]
     if operation and response.is_success:
         assert response.headers["idempotency-replayed"] == "false"
         assert case.counts() == (len(before[0])+int(operation==CREATE), len(before[1])+1, len(before[2])+1, len(before[3])+1)
         receipt = after[1][TENANT, actor.actor_id, operation, key].result
         audit, event = after[2][-1], after[3][-1]
-        assert receipt.response == data and receipt.event_ids == (event.event_id,)
+        assert receipt.response == {k:v for k,v in data.items() if k not in DERIVED} and receipt.event_ids == (event.event_id,)
         assert receipt.version == event.aggregate_version == event.sequence_no == row.version
         assert audit.action == operation and audit.outcome == "success" and audit.classification == "financial"
         assert audit.actor_id == actor.actor_id and audit.resource_id == event.aggregate_id == uid
@@ -134,14 +136,13 @@ def handle(msg):
                    headers={**headers,"Authorization":token}), principals[token], headers.get("idempotency-key"), operation,
                    UUID(msg["path"].removeprefix(ROOT + "/").split("/")[0]))
 
-with TemporaryDirectory() as tmp:
-    config = proposal(Path(tmp))
-    client = None
-    try:
-        for line in sys.stdin:
-            print(json.dumps(handle(json.loads(line))), flush=True)
-    finally:
-        if client: client.__exit__(None, None, None)
+config = PlatformConfig(environment="test")
+client = None
+try:
+    for line in sys.stdin:
+        print(json.dumps(handle(json.loads(line))), flush=True)
+finally:
+    if client: client.__exit__(None, None, None)
 `;
 const env = { ...process.env, LONGHAO_DECISION_SQLITE_PATH: ":memory:",
   PYTHONPATH: ["tests/modules/payables", "apps/api/src", "."].join(delimiter) };

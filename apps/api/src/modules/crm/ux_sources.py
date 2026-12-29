@@ -8,7 +8,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from .domain import (
-    ActorContext, ConflictError, DependencyUnavailableError, ForbiddenError,
+    WORK_ITEM_OPEN_DB_STATUSES, ActorContext, ConflictError, DependencyUnavailableError, ForbiddenError,
     NotFoundError, OPPORTUNITY_OPEN_STATES, OPPORTUNITY_STATE_FROM_DB, Opportunity, ValidationError, new_id, require_uuid, wire_time,
 )
 from .repository import StoreState
@@ -25,15 +25,43 @@ CASE_ROLES = {"sales", "sales_supervisor"}
 FAILURES = {"declined", "unsuitable", "application_failed", "no_new_service_need", "withdrawn"}
 CONTACT_OUTCOMES = {"contacted", "unreachable", "interested", "deferred", "applying", "waitlisted"}
 CONTACT_CHANNELS = {"phone", "message", "email", "meeting"}
-CLASSIFICATIONS = {"service_request", "source_corrected"}
+CLASSIFICATIONS = {"service_request", "source_corrected", "confirmed_duplicate"}
 SAMPLE_FINDINGS = {"valid", "misjudged", "data_missing"}
 UPGRADE_FROM = {"S03": "online", "S04": "standard"}
-RULE_ACTIONS = {"draft", "revise", "simulate", "submit", "approve", "return"}
+RULE_ACTIONS = {"stop", "draft", "revise", "simulate", "submit", "approve", "return"}
 #: The latest rule may be followed by a new number only once its review has ended.
 RULE_CLOSED = {"approved", "returned"}
 
 
 class SourceCrmService(CrmService):
+    def _rule_data(self, data):
+        rule = self._published(data, "hypothesis", "stop")
+        if rule.get("simulation") and not self._attribution_preview:
+            rule["simulation"] = self._published(rule["simulation"], "examples")
+        return rule
+
+    def _case_data(self, data):
+        if self._attribution_preview:
+            return data
+        case = self._published(data, "original_owner_id", "transfers", "contact_attempts", "attempt_limit",
+                               "attempt_cooldown_days", "attempt_policy", "refund_adjustment")
+        case["opportunity"] = self._opportunity_data(case["opportunity"])
+        case["allowed_actions"] = [action for action in case["allowed_actions"] if action != "transfer"]
+        case["activities"] = [self._command_data("record_sales_activity", row) for row in case["activities"]]
+        if case["reclassified"] and case["reclassified"]["classification"] == "confirmed_duplicate":
+            # The published enum cannot express the proposed correction.
+            case["reclassified"] = None
+        return case
+
+    def _command_data(self, operation, data):
+        if operation == "change_crm_source_rule":
+            return self._rule_data(data)
+        if operation == "change_crm_source_case":
+            return self._case_data(data)
+        if operation == "generate_crm_source":
+            return self._published(data, "pending_signal_ids")
+        return super()._command_data(operation, data)
+
     def list_source(self, context: ActorContext, source: str, *, correlation_id: str) -> ServiceResponse:
         operation = "get_crm_source"
         self._authorize(context, CASE_ROLES, operation=operation, correlation_id=correlation_id)
@@ -47,13 +75,27 @@ class SourceCrmService(CrmService):
             active = self._active_rule(state, tenant, source, now)
             rules = self._source_rules(state, tenant, source)
             decisions = self._source_rows(state, tenant, source)
-            preview, feed_state = [], "ready"
+            preview, loads, feed_state = [], [], "ready"
             if supervisor and active:
                 try:
-                    preview = [self._decision_wire(state, tenant, row) for row in self._preview(state, tenant, source, now)]
+                    people, counts = self._allocation(state, tenant, source, now)
+                    proposed = defaultdict(Counter)
+                    for row in self._preview(state, tenant, source, now):
+                        item = self._decision_wire(state, tenant, row)
+                        if row.reason == "eligible" and people:
+                            actor = self._choose(people, counts, row, now)
+                            item["owner_id"] = actor
+                            proposed[actor][row.signal.segment] += 1
+                        preview.append(item)
+                    for actor in people:
+                        current = Counter(a.signal.segment for (t, key), a in state.source_assignments.items()
+                                          if t == tenant and a.source == source and state.opportunities[t, key].owner_actor_id == actor
+                                          and state.opportunities[t, key].status in OPPORTUNITY_OPEN_STATES)
+                        loads.append({"owner_id": actor, "open": sum(current.values()), "segments": dict(current),
+                                      "proposed": sum(proposed[actor].values()), "proposed_segments": dict(proposed[actor])})
                 except (DependencyUnavailableError, TimeoutError, ConnectionError):
                     # Rules and earlier results stay readable. The candidate count is unknown, not zero.
-                    feed_state = "unavailable"
+                    preview, loads, feed_state = [], [], "unavailable"
             visible = [self._decision_wire(state, tenant, row) for row in decisions
                        if supervisor or self._owned(state, tenant, row, context.actor_id)]
             return {
@@ -62,9 +104,9 @@ class SourceCrmService(CrmService):
                 "active_rule": active.number if active else None, "feed_state": feed_state,
                 "assignable": bool(active) and not self._rule_blockers(tenant, active, now),
                 "blockers": self._rule_blockers(tenant, active, now) if active else ["rule_not_approved"],
-                "rules": [{**rule.wire(), "first_batch_at": self._first_batch_at(state, tenant, rule)} for rule in rules],
+                "rules": [{**self._rule_data(rule.wire()), "first_batch_at": self._first_batch_at(state, tenant, rule)} for rule in rules],
                 "data_uses": [row.wire() for row in provider.data_uses(tenant, source, now)] if supervisor else [],
-                "preview": preview, "decisions": visible,
+                "preview": preview, **({"workloads": loads} if self._attribution_preview else {}), "decisions": visible,
                 "allowed_actions": (["draft", "revise", "simulate", "submit", "approve", "return", "generate"] if supervisor else []),
             }
 
@@ -73,11 +115,13 @@ class SourceCrmService(CrmService):
     @staticmethod
     def _owned(state, tenant, row, actor_id):
         identifier = row.opportunity_id or row.linked_opportunity_id
-        assignment = state.source_assignments.get((tenant, identifier)) if identifier else None
-        return assignment is not None and assignment.owner_id == actor_id
+        case = state.opportunities.get((tenant, identifier))
+        return case is not None and case.owner_actor_id == actor_id
 
     def _rule_blockers(self, tenant, rule, now) -> list[str]:
         """Why this version may only be tried out. Undecided parameters never dispatch work."""
+        if rule.stop:
+            return ["dispatch_stopped"]
         blockers = ["policy_parameters_pending"] if rule.settings.undecided else []
         uses = {row.field: row for row in self._source_provider().data_uses(tenant, rule.source, now)}
         if any(name not in uses or not uses[name].approved for name in rule.fields):
@@ -105,13 +149,21 @@ class SourceCrmService(CrmService):
         self._authorize(context, SUPERVISOR, operation=operation, correlation_id=correlation_id)
         source = self._source(source)
         action = body.get("action") if isinstance(body, dict) else None
-        if not isinstance(action, str) or action not in RULE_ACTIONS:
+        if not isinstance(action, str) or action not in RULE_ACTIONS or (action == "stop" and not self._attribution_preview):
             raise ValidationError("unknown rule action", field_name="action")
         writes = action in {"draft", "revise"}
         required = {"action", "number"} | (
             {"settings", "effective_from"} if writes else {"note", "sample"} if action == "submit"
             else {"reason"} if action == "return" else set())
-        self._body(body, required | ({"data_fields"} if writes else set()), required)
+        optional = {"data_fields"} if writes else {"reason"} if action == "stop" else set()
+        if writes and self._attribution_preview:
+            optional.add("hypothesis")
+        self._body(body, required | optional, required)
+        hypothesis = None
+        if writes and "hypothesis" in body:
+            hypothesis = self._text(body["hypothesis"], "hypothesis", 500).strip()
+            if not hypothesis:
+                raise ValidationError("describe the rule hypothesis")
         number = self._integer(body["number"], "number", 1, 2147483647)
         if writes:
             settings = self._settings(body["settings"], source)
@@ -138,18 +190,28 @@ class SourceCrmService(CrmService):
                 self._cas(latest.revision if latest else 1, expected_version)
                 if number != (latest.number + 1 if latest else 1):
                     raise ConflictError("draft requires the next rule number", code="rule_number_conflict")
-                if effective <= now or any(r.effective_from >= effective for r in rules):
+                if effective <= now or any(r.effective_from >= effective for r in rules if r.status != "returned"):
                     raise ValidationError("effective_from must follow the latest version and current time")
                 if latest and latest.status not in RULE_CLOSED:
                     raise ConflictError("the current draft must complete review", code="draft_pending")
                 rule = SourceRule(source, number, settings, effective, maker_id=context.actor_id, status="draft",
-                                  data_fields=data_fields)
+                                  data_fields=data_fields, hypothesis=hypothesis)
                 state.source_rules[storage_key] = rule
             else:
                 rule = state.source_rules.get(storage_key)
                 if rule is None:
                     raise NotFoundError("source rule draft was not found")
                 self._cas(rule.revision, expected_version)
+                if action == "stop":
+                    if rule != self._active_rule(state, tenant, source, now) or rule.stop:
+                        raise ConflictError("choose the active rule", code="active_rule_changed")
+                    reason = self._text(body.get("reason", "dispatch_stopped"), "reason", 500).strip()
+                    if not reason:
+                        raise ValidationError("a stop reason is required")
+                    rule.stop = {"reason": reason, "actor_id": context.actor_id, "at": wire_time(now)}
+                    rule.revision += 1
+                    self._emit_source_rule_changed(state, tenant, rule, correlation_id)
+                    return _Outcome(rule.wire(), 200, "crm_source_rule", source, rule.revision)
                 if rule.status in RULE_CLOSED:
                     raise ConflictError("approved rules are immutable", code="rule_frozen")
                 if action in {"revise", "simulate", "submit"}:
@@ -160,9 +222,10 @@ class SourceCrmService(CrmService):
                 elif rule.maker_id == context.actor_id:
                     raise ForbiddenError("a different supervisor must approve", code="maker_checker_violation")
                 if action == "revise":
-                    if effective <= now or any(r.effective_from >= effective for r in rules if r.number != number):
+                    if effective <= now or any(r.effective_from >= effective for r in rules if r.status != "returned" and r.number != number):
                         raise ValidationError("effective_from must follow the latest version and current time")
                     rule.settings, rule.effective_from, rule.data_fields = settings, effective, data_fields
+                    rule.hypothesis = hypothesis
                     # Neither the trial nor its sample describes the edited conditions.
                     rule.status, rule.simulation, rule.sample_review = "draft", None, None
                 elif action == "simulate":
@@ -265,11 +328,28 @@ class SourceCrmService(CrmService):
             return [{"reason": reason, "count": count} for reason, count in sorted(Counter(row.reason for row in decisions).items())]
 
         draft = evaluate(rule)
+        prior = evaluate(baseline) if baseline else []
         return {
             "at": wire_time(now), "sample": len(rows), "baseline_number": baseline.number if baseline else None,
-            "baseline": counts(evaluate(baseline)) if baseline else [], "draft": counts(draft),
+            "baseline": counts(prior), "draft": counts(draft),
+            "examples": [{"signal_id": after.signal.id, "before": before.reason, "after": after.reason}
+                         for before, after in zip(prior, draft) if before.reason != after.reason],
             "candidates": [{"signal_id": row.signal.id, "customer_id": row.signal.customer_id, "reason": row.reason} for row in draft],
         }
+
+    def _allocation(self, state, tenant, source, now):
+        people = () if source == "S06" else sorted(set(self._source_provider().assignees(tenant, now)))
+        counts = Counter((a.cohort, a.owner_id) for (t, _), a in state.source_assignments.items()
+                         if source != "S06" and t == tenant and a.source == source)
+        return people, counts
+
+    @staticmethod
+    def _choose(people, counts, decision, now):
+        signal = decision.signal
+        group = cohort_key(signal.source, decision.offer, decision.rule_number, now, signal)
+        actor = min(people, key=lambda person: (counts[group, person], person))
+        counts[group, actor] += 1
+        return actor
 
     def generate_source(
         self, context: ActorContext, source: str, body: dict[str, Any], *,
@@ -278,7 +358,12 @@ class SourceCrmService(CrmService):
         operation = "generate_crm_source"
         self._authorize(context, SUPERVISOR, operation=operation, correlation_id=correlation_id)
         source = self._source(source)
-        self._body(body, {"number"}, {"number"})
+        self._body(body, {"number", "capacity"} if self._attribution_preview else {"number"}, {"number"})
+        limits = body.get("capacity")
+        if "capacity" in body:
+            if not isinstance(limits, dict) or source == "S06":
+                raise ValidationError("provide per-person capacity for sales batches")
+            limits = {require_uuid(k, "owner_id"): self._integer(v, "capacity", 0, 2147483647) for k, v in limits.items()}
         number = self._integer(body["number"], "number", 1, 2147483647)
         provider = self._source_provider()
         tenant = context.tenant_id
@@ -289,6 +374,8 @@ class SourceCrmService(CrmService):
             rule = self._active_rule(state, tenant, source, now)
             if not rule or rule.number != number:
                 raise ConflictError("reload the effective rule before generating", code="active_rule_changed")
+            if rule.stop:
+                raise ConflictError("new assignments stopped", code="dispatch_stopped")
             self._cas(rule.revision, expected_version)
             if blockers := self._rule_blockers(tenant, rule, now):
                 raise ConflictError("this version may only be tried out", code=blockers[0])
@@ -296,9 +383,10 @@ class SourceCrmService(CrmService):
             decisions = []
             source_event_ids = []
             assigned_count = 0
-            assignees = () if source == "S06" else sorted(set(provider.assignees(tenant, now)))
-            counts = Counter((a.cohort, a.owner_id) for (t, _), a in state.source_assignments.items()
-                             if source != "S06" and t == tenant and a.source == source)
+            assignees, counts = self._allocation(state, tenant, source, now)
+            if limits is not None and limits.keys() - set(assignees):
+                raise ValidationError("capacity must name eligible salespeople")
+            pending = []
             for signal in self._pending(state, tenant, source, now):
                 applicable = self._active_rule(state, tenant, source, signal.occurred_at)
                 if applicable is None:
@@ -318,9 +406,13 @@ class SourceCrmService(CrmService):
                     if not assignees:
                         raise ConflictError("no eligible salesperson is available", code="no_assignee")
                     offer = decision.offer
-                    group = cohort_key(source, offer, applicable.number, now, signal)
-                    actor = min(assignees, key=lambda person: (counts[(group, person)], person))
-                    counts[(group, actor)] += 1
+                    available = [person for person in assignees if limits is None or limits.get(person, 0)]
+                    if not available:
+                        pending.append(signal.id)
+                        continue
+                    actor = self._choose(available, counts, decision, now)
+                    if limits is not None:
+                        limits[actor] -= 1
                     opportunity = self._assign(state, tenant, signal, applicable, offer, actor, now, correlation_id)
                     decision = replace(decision, reason="assigned", opportunity_id=opportunity.id, generation_id=generation_id)
                     assigned_count += 1
@@ -342,7 +434,7 @@ class SourceCrmService(CrmService):
             )
             state.source_generations[(tenant, generation.id)] = generation
             self._emit_source_generation_recorded(state, generation, correlation_id)
-            return _Outcome({"decisions": decisions}, 201, "crm_source", source, rule.revision)
+            return _Outcome({"decisions": decisions, **({"pending_signal_ids": pending} if limits is not None else {})}, 201, "crm_source", source, rule.revision)
 
         return self._run_command(context, operation, key, {"source": source, **body}, correlation_id, mutate)
 
@@ -355,7 +447,7 @@ class SourceCrmService(CrmService):
             return self._source_case(state, context, opportunity, assignment, self._clock())
 
         result = self.repository.read(read)
-        return ServiceResponse(result, etag=self._etag(result["opportunity"]["version"]))
+        return ServiceResponse(self._case_data(result), etag=self._etag(result["opportunity"]["version"]))
 
     def change_source_case(
         self, context: ActorContext, opportunity_id: str, body: dict[str, Any], *,
@@ -364,7 +456,7 @@ class SourceCrmService(CrmService):
         operation = "change_crm_source_case"
         action = body.get("action") if isinstance(body, dict) else None
         # The assignee cannot take their own case out of the denominator.
-        self._authorize(context, SUPERVISOR if action == "reclassify" else {"sales"}, operation=operation, correlation_id=correlation_id)
+        self._authorize(context, SUPERVISOR if action in ("reclassify", "transfer") else {"sales"}, operation=operation, correlation_id=correlation_id)
         opportunity_id = require_uuid(opportunity_id, "opportunity_id")
         now = self._clock()
         command = self._case_command(body, now)
@@ -378,7 +470,22 @@ class SourceCrmService(CrmService):
                 raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if opportunity.status not in OPPORTUNITY_OPEN_STATES:
                 raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
-            if action in {"close_failed", "reclassify"}:
+            if action == "transfer":
+                target = require_uuid(command["owner_id"], "owner_id")
+                if target not in self._source_provider().assignees(context.tenant_id, now) or target == opportunity.owner_actor_id:
+                    raise ConflictError("choose a different eligible salesperson", code="invalid_transferee")
+                if context.actor_id in {target, opportunity.owner_actor_id}:
+                    raise ForbiddenError("a separate supervisor must authorize the transfer")
+                assignment.transfers += ({"from": opportunity.owner_actor_id, "to": target, "reason": command["reason"],
+                                          "actor_id": context.actor_id, "at": wire_time(now)},)
+                opportunity.owner_actor_id = target
+                opportunity.owner_since = now
+                for item in state.work_items.values():
+                    if item.tenant_id == context.tenant_id and item.opportunity_id == opportunity.id and item.status in WORK_ITEM_OPEN_DB_STATUSES:
+                        item.owner_actor_id = target
+                        item.version += 1
+                        item.updated_at = now
+            elif action in {"close_failed", "reclassify"}:
                 self._close_case(state, context, opportunity, assignment, command, now, correlation_id)
             elif action == "record_outcome":
                 self._record_contact(state, context, opportunity, assignment, command, now)
@@ -411,16 +518,21 @@ class SourceCrmService(CrmService):
             "request_assessment": (set(), set()),
             "record_outcome": ({"outcome", "next_step"}, {"contacted_at", "channel", "need_summary", "next_step_due_at"}),
             "close_failed": ({"outcome"}, {"withdrawn_at"}),
+            "transfer": ({"owner_id", "reason"}, set()),
             "reclassify": ({"classification", "reason"}, set()),
         }
         action = body.get("action") if isinstance(body, dict) else None
+        if not self._attribution_preview:
+            shapes.pop("transfer")
+            if isinstance(body, dict) and body.get("classification") == "confirmed_duplicate":
+                raise ValidationError("unknown classification", field_name="classification")
         if not isinstance(action, str) or action not in shapes:
             raise ValidationError("unknown case action", field_name="action")
         required, optional = shapes[action]
         self._body(body, {"action"} | required | optional, {"action"} | required)
         command = {name: body.get(name) for name in required | optional}
         for name, limit in (("next_step", 500), ("need_summary", 500), ("reason", 500)):
-            if command.get(name) is not None:
+            if name in required or command.get(name) is not None:
                 command[name] = self._text(command[name], name, limit).strip()
                 if not command[name]:
                     raise ValidationError(f"{name} is required", field_name=name)
@@ -452,6 +564,8 @@ class SourceCrmService(CrmService):
 
     def _record_contact(self, state, context, opportunity, assignment, command, now):
         outcome = command["outcome"]
+        if self._promise_pending(state, opportunity):
+            raise ConflictError("review pending", code="promise_review_pending")
         excluded = self._outreach_exclusion(state, context.tenant_id, assignment.signal, now, assignment)
         # Asking whether the need remains is the only way out of this pause.
         if excluded and excluded != "need_reconfirmation_required":
@@ -522,6 +636,8 @@ class SourceCrmService(CrmService):
         """What still stands between this case and an assessment request or the fixed offer."""
         tenant, signal, offer = opportunity.tenant_id, assignment.signal, assignment.offer
         provider = self._source_provider()
+        if self._promise_pending(state, opportunity):
+            return ["promise_review_pending"]
         blockers = [self._outreach_exclusion(state, tenant, signal, now, assignment)]
         # A service the customer already has is delivered, not assessed or quoted again. Only a renewal is about that service.
         if signal.source != "S05":
@@ -612,10 +728,30 @@ class SourceCrmService(CrmService):
             return {
                 "source": source, "as_of": wire_time(now), "cohorts": cohorts, "screening": summaries,
                 "comparisons": comparisons,
+                **({"comparison_limits": self._comparison_limits(cohorts) if supervisor else []} if self._attribution_preview else {}),
                 "data_state": "synthetic" if getattr(self._source_provider(), "is_fake", False) else "configured",
             }
 
         return ServiceResponse(self.repository.read(read))
+
+    @staticmethod
+    def _comparison_limits(cohorts):
+        by_version = defaultdict(list)
+        for row in cohorts:
+            by_version[row["rule_number"]].append(row)
+        versions = sorted(by_version)
+        limits = []
+        for old, new in zip(versions, versions[1:]):
+            for before in by_version[old]:
+                for after in by_version[new]:
+                    if before["month"] != after["month"]:
+                        continue
+                    changes = [key for key in ("offer", "segment", "campaign", "maturity_days") if before[key] != after[key]]
+                    if changes:
+                        limits.append({"baseline_number": old, "current_number": new, "month": before["month"],
+                                       "reason": "multiple_changes", "direct_attribution": False, "changed": changes,
+                                       "before": {k: before[k] for k in changes}, "after": {k: after[k] for k in changes}})
+        return limits
 
     @staticmethod
     def _compare_versions(cohorts):
@@ -638,17 +774,17 @@ class SourceCrmService(CrmService):
                 })
         return comparisons
 
-    @staticmethod
-    def _kpi(state, tenant, rows, now, floor):
+    def _kpi(self, state, tenant, rows, now, floor):
         misfiled = sum(a.reclassified is not None for _, a in rows)
         mature = [(identifier, a) for identifier, a in rows if a.mature_at <= now and a.reclassified is None]
         mature_ids = {identifier for identifier, _ in mature}
         deadline = {identifier: assignment.mature_at for identifier, assignment in mature}
-        wins = sum(
-            row.tenant_id == tenant and row.decision_status == "approved"
+        results = Counter(
+            row.decision_status for row in state.conversions.values()
+            if row.tenant_id == tenant and row.decision_status in {"approved", "reversed"}
             and row.opportunity_id in mature_ids and row.decision_at <= deadline[row.opportunity_id]
-            for row in state.conversions.values()
         )
+        wins = sum(results.values())
         demand = {a.opportunity_id for a in state.activities.values()
                   if a.tenant_id == tenant and a.opportunity_id in mature_ids and a.two_way
                   and a.created_at <= deadline[a.opportunity_id]
@@ -656,6 +792,9 @@ class SourceCrmService(CrmService):
         count = len(mature)
         assigned = [a.assigned_at for _, a in rows]
         return {
+            **({"original_denominator": sum(a.mature_at <= now for _, a in rows),
+                "refund_adjustments": results["reversed"], "net_successes": results["approved"]}
+               if self._attribution_preview else {}),
             "assigned": len(rows), "sample": count, "denominator": count, "immature": len(rows) - misfiled - count,
             "misclassified": misfiled,
             "successes": wins, "valid_demand": len(demand), "minimum_sample": floor,
@@ -670,7 +809,8 @@ class SourceCrmService(CrmService):
         tenant = context.tenant_id
         provider = self._source_provider()
         is_open = opportunity.status in OPPORTUNITY_OPEN_STATES and assignment.source != "S06"
-        blocked = self._outreach_exclusion(state, tenant, signal, now, assignment)
+        blocked = ("promise_review_pending" if self._promise_pending(state, opportunity)
+                   else self._outreach_exclusion(state, tenant, signal, now, assignment))
         blockers = {step: self._step_blockers(state, opportunity, assignment, step, now) if is_open else []
                     for step in ("request_assessment", "recommend")}
         actions = []
@@ -684,10 +824,12 @@ class SourceCrmService(CrmService):
                 actions.append("recommend")
         if is_open and "sales_supervisor" in context.roles and context.actor_id not in {assignment.owner_id, opportunity.owner_actor_id}:
             actions.append("reclassify")
+            if set(provider.assignees(tenant, now)) - {opportunity.owner_actor_id, context.actor_id}:
+                actions.append("transfer")
         related = [row for row in state.conversions.values()
                    if row.tenant_id == tenant and row.opportunity_id == opportunity.id]
-        conversion = max(related, key=lambda row: (row.decision_status == "approved", row.created_at), default=None)
-        approved = conversion if conversion and conversion.decision_status == "approved" else None
+        conversion = max(related, key=lambda row: (row.decision_status in {"approved", "reversed"}, row.created_at), default=None)
+        approved = conversion if conversion and conversion.decision_status in {"approved", "reversed"} else None
         activities = sorted(
             (row for row in state.activities.values()
              if row.tenant_id == tenant and row.opportunity_id == opportunity.id),
@@ -715,7 +857,10 @@ class SourceCrmService(CrmService):
             "current_maintenance_owner_id": ownership.salesperson_id if ownership else None,
             "facilitator_id": approved.sales_actor_id if approved else None,
             "commission_recipient_id": self._source_provider().commission_recipient(tenant, approved.id) if approved else None,
-            "conversion": self._conversion_outcome(conversion, context, 200).value if conversion else None,
+            "conversion": (conversion.original_decision or self._conversion_outcome(conversion, context, 200).value) if conversion else None,
+            "refund_adjustment": ({"refund_id": conversion.refund_id, "conversion_id": conversion.id,
+                                   "at": wire_time(conversion.updated_at), "state": "reversed"}
+                                  if conversion and conversion.decision_status == "reversed" else None),
             "activities": [row.to_api([]) for row in activities],
             "sources": self._case_sources(state, tenant, opportunity.id, assignment),
             "prior_opportunity": self._prior_wire(state, tenant, opened_by.prior_opportunity_id if opened_by else None),
@@ -723,6 +868,9 @@ class SourceCrmService(CrmService):
             "need_summary": assignment.need_summary,
             "need_confirmed": self._need_confirmed(state, opportunity, assignment),
             "need_confirmed_at": wire_time(assignment.need_confirmed_at) if assignment.need_confirmed_at else None,
+            "original_owner_id": assignment.owner_id, "transfers": list(assignment.transfers),
+            "contact_attempts": sum(row.outcome == "unreachable" for row in assignment.contacts),
+            "attempt_limit": None, "attempt_cooldown_days": None, "attempt_policy": "TBD",
             "contacts": [row.wire() for row in reversed(assignment.contacts)],
             "next_step_due_at": wire_time(assignment.next_step_due_at) if assignment.next_step_due_at else None,
             "assessment_requested_at": wire_time(assignment.assessment_requested_at) if assignment.assessment_requested_at else None,
