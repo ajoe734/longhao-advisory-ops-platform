@@ -622,7 +622,6 @@ def test_gap_b_n01_a_duplicate_can_go_back_after_the_revenue_is_posted(desk):
     required(trial.status == 200, (trial.status, trial.body.get("code")))
 
 
-@product_gap("G12", "a second charge on a settled invoice is not reported")
 def test_gap_b_n01_a_second_charge_on_a_settled_invoice_is_flagged(desk):
     deal = desk.second(charges=2)
     items, trace = desk.call(MAKER, "GET", ITEMS).body["items"], desk.trace(deal["payments"][1])

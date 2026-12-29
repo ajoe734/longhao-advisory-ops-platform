@@ -3,8 +3,8 @@
 ``test_ok_*`` asserts behaviour that meets the work packet. ``test_gap_*`` pins
 a defect that exists today: a pass there means the gap is REPRODUCED, never that
 the design is met. UX5-OPPORTUNITY fixed the CRM gaps and turned their tests into
-``test_ok_*``. The remaining gaps belong to M01, M02 and M14. The companion
-report lists every old and new assertion.
+``test_ok_*``. The remaining gaps belong to M01 and M02. For the M14 payment
+checks see tests/modules/finance_control/ux5-payment-collection.md.
 
 Only the upstream signal feed, the clock and the external providers are
 synthetic. Cases already covered elsewhere are cited in the report, not copied.
@@ -558,11 +558,11 @@ def renewal_invoice(s, member, contract):
     }).body
 
 
-def payment_intent(s, member, invoice, amount="24000.00"):
+def payment_intent(s, member, invoice, amount="24000.00", *, expect=(201,)):
     return call(s, "finance-operator", "POST", "/finance/payment-intents", {
         "application_id": member["application_id"], "invoice_id": invoice["id"],
         "amount": {"amount": amount, "currency": "TWD"}, "method": "card", "return_route": "application_progress",
-    }).body
+    }, expect=expect).body
 
 
 def payment_result(s, intent, status, amount="24000.00"):
@@ -574,7 +574,7 @@ def payment_result(s, intent, status, amount="24000.00"):
     }, headers=s.webhook_headers("payment-provider-01")).body
 
 
-def test_gap_f_e01_an_unknown_payment_can_be_charged_again(s, monkeypatch):
+def test_ok_f_e01_an_unknown_payment_blocks_another_checkout(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     invoice = renewal_invoice(s, member, before[0])
@@ -582,20 +582,23 @@ def test_gap_f_e01_an_unknown_payment_can_be_charged_again(s, monkeypatch):
     s.world.tick()
     # Met: CRM neither calls an unanswered payment a failure nor opens a sales case for it.
     assert not opportunities(s, customer) and not [w for w in work_items(s, customer) if w["worklist"] == "unpaid"]
-    # GAP: a second checkout opens for the same invoice while the first has no answer. Expected 409 naming the first.
-    second = payment_intent(s, member, invoice)
     finance = s.world.modules["M14"].repository
-    held = finance.snapshot().payments
-    assert second["id"] != first["id"]
-    assert {held[s.world.tenant_id, row["id"]].status for row in (first, second)} == {"pending"}
-    # GAP: when both answers arrive, both are accepted and the customer has paid twice.
-    assert [payment_result(s, row, "paid")["status"] for row in (first, second)] == ["accepted", "accepted"]
+    before_attempt = finance.snapshot()
+    assert before_attempt.payments[s.world.tenant_id, first["id"]].status == "pending"
+    denied = payment_intent(s, member, invoice, expect=(409,))
+    assert denied["code"] == "invoice_payment_unresolved" and first["id"] in denied["detail"]
+    after = finance.snapshot()
+    assert after.payments == before_attempt.payments and after.invoices == before_attempt.invoices
+    assert after.payment_provider_index == before_attempt.payment_provider_index and after.outbox == before_attempt.outbox
+    audit, = after.audit_events[len(before_attempt.audit_events):]
+    assert (audit.action, audit.outcome, audit.actor_id) == ("m14.create_payment_intent", "denied", s.actor("finance-operator"))
+    assert payment_result(s, first, "paid")["status"] == "accepted"
     billed = finance.snapshot().invoices[s.world.tenant_id, invoice["id"]]
-    assert (billed.total_amount, billed.paid_amount) == (24000, 48000)
+    assert (billed.total_amount, billed.paid_amount) == (24000, 24000)
     assert not finance.snapshot().reconciliation_items
 
 
-def test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved(s, monkeypatch):
+def test_ok_f_e02_no_retry_until_policy_approval(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     intent = payment_intent(s, member, renewal_invoice(s, member, before[0]))
@@ -603,9 +606,9 @@ def test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved(s, mon
     s.world.tick()
     # Met: nothing assumes a grace period. The entitlement is neither extended nor cut, and no sales case opens.
     assert originals(s, member) == before and not opportunities(s, customer)
-    # GAP: the M14 event still declares retry allowed with no approved policy behind it.
     event, = [e for e in s.world.events if e["event_type"] == "finance.payment_failed"]
-    assert event["payload"]["retry_allowed"] is True
+    assert event["payload"]["payment_id"] == intent["id"]
+    assert event["payload"]["retry_allowed"] is False
     # Met in CRM: staff look into the original payment, and the to-do says the policy is undecided.
     todo, = [w for w in work_items(s, customer) if w["worklist"] == "unpaid"]
     assert (todo["action_type"], todo["reason_codes"]) == ("resolve_issue", ["payment_not_authorized", "payment_policy_pending"])
