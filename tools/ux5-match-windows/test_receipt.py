@@ -183,7 +183,9 @@ class ReceiptVerificationTests(unittest.TestCase):
             def enter(source, target, current, switch=False):
                 info = {"id": target["id"], "source": source, "input": "c1",
                         "route": "#/suitability/assessments/" + target["id"], "etag": f'"{target["version"]}"'}
-                if source != "reload":
+                if source == "reload":
+                    info["navigation"] = "reload"
+                else:
                     path = "/customers/c1/360"
                     if source == "application":
                         path = "/applications/app1/suitability-assessments"
@@ -486,7 +488,7 @@ class ReceiptVerificationTests(unittest.TestCase):
             (missing["blocked"], "old_actions", 1), (corrected["blocked"], "assessment_ref", "a1"),
             (overdue["entries"][1], "id", "a1"),
             (self.world_phases[missing["id"]]["transitions"][0]["replacement"], "customer_id", "c2"),
-            (recovery["entries"][-1], "source", "360"), (history, "assessment_ref", "a2"),
+            (recovery["entries"][-1], "source", "360"), (recovery["entries"][2], "navigation", "navigate"), (history, "assessment_ref", "a2"),
             (recovery, "pending_keys", [[], [], []]),
             (recovery["original_replay"]["replay"], "evaluation_version", 5),
             (world["commands"][0], "key_sha256", world["commands"][1]["key_sha256"]),
@@ -845,7 +847,7 @@ class ReceiptVerificationTests(unittest.TestCase):
 
         # Insert PATCH request before phase_8 restored GET (inside revoked window)
         p8 = self.phases[-1]
-        p8["requests"].insert(4, {
+        p8["requests"].insert(10, {
             "method": "PATCH",
             "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching",
             "body": json.dumps({"action": "noop"}, ensure_ascii=False),
@@ -855,7 +857,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         })
         with self.subTest(case="p8_patch_in_revoked_window"), self.assertRaises(ValueError):
             self._write_and_verify()
-        p8["requests"].pop(11)
+        p8["requests"].pop(10)
 
     def test_rejects_f1c_overdue_and_phase1_handoff_terminal_fields(self):
         wp7 = self.world_phases["phase_7_overdue"]

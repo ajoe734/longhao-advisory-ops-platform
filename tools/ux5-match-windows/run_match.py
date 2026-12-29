@@ -1662,7 +1662,9 @@ def verify_entries(phase, world, origin, scope):
         require(entry.get("source") == source and entry.get("id") == aid
                 and entry.get("route") == "#/suitability/assessments/" + aid
                 and entry.get("input") == customer, f"{pid} automatic customer/route mismatch")
-        if source != "reload":
+        if source == "reload":
+            require(entry.get("navigation") == "reload", "full document reload required")
+        else:
             path = (f"applications/{target['application_id']}/suitability-assessments" if source == "application"
                     else f"customers/{customer}/360")
             row = read(entry.get("list"), origin + "/api/v1/" + path, end)
@@ -1763,7 +1765,7 @@ def verify_recovery(phase, world, latest, staff, posts):
     require(first["assessment_ref"] == old and second["assessment_ref"] == latest["id"], "wrong recovery source")
 
     transitions = world.get("transitions", [])
-    require([r["action"] for r in transitions] == [
+    require([r.get("action") for r in transitions] == [
         "checkpoint", "checkpoint", "second_no_match", "checkpoint", "checkpoint",
         "set_revoke_reviewer", "set_revoke_reviewer", "checkpoint",
     ] and transitions[5].get("revoked") is True and transitions[6].get("revoked") is False,
@@ -1784,6 +1786,7 @@ def verify_recovery(phase, world, latest, staff, posts):
                 and before["receipts"] == before["judgements"] == i and before["version"] == view["version"]
                 and before["runs"] == view["evaluation_version"], "wrong committed side effects")
         post = reqs[idx]
+        require(post["url"] == staff + "/clarification", "replay endpoint mismatch")
         require(post["match"] == f'"{view["version"]}"' and json.loads(post["body"]) == {
             "action": "confirm_no_match", "reason": reason}, "wrong original judgement")
         for item in ("lost", "replay"):
@@ -1858,7 +1861,6 @@ def verify_requests_for_phase(
     staff_path = f"/api/v1/customers/{customer_id}/portfolio-matching"
     staff_url = f"{origin}{staff_path}"
     clarification_path = f"{staff_path}/clarification"
-    clarification_url = f"{origin}{clarification_path}"
     contract_impact_path = f"{staff_path}/contract-impact"
     available_services_path = f"/api/v1/customers/{customer_id}/available-services"
     assessment_path = f"/api/v1/suitability-assessments/{assessment_id}"
@@ -2223,7 +2225,7 @@ def verify_receipt(
     expected_phases = ["phase_1_eligible"] if scope == "pilot" else PHASES
     require([p.get("id") for p in phases] == expected_phases, "phase list mismatch")
     world_phases = world.get("phases")
-    require(isinstance(world_phases, dict), "match-world.json phases missing")
+    require(isinstance(world_phases, dict) and set(world_phases) == set(expected_phases), "match-world.json phase mismatch")
     rows = trace.get("rows")
     require(isinstance(rows, list), "rows must be list")
     expected_rows = ["S03.1-eligible"] if scope == "pilot" else ROWS
@@ -2844,7 +2846,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             allow_item_failures=args.allow_item_failures,
         )
-        print("Receipt verified OK")
+        print("Diagnostic only" if args.allow_item_failures or args.scope == "pilot" else "Receipt verified OK")
         return 0
     if args.cmd == "operational":
         return operational_cmd(args)
@@ -2858,7 +2860,7 @@ def main(argv: list[str] | None = None) -> int:
             digest=args.sha256,
             allow_failures=args.allow_failures,
         )
-        print("Operational receipt verified OK")
+        print("Diagnostic only" if args.allow_failures else "Operational receipt verified OK")
         return 0
     if args.cmd == "catalog-junction":
         return catalog_junction_cmd(args)
@@ -2873,7 +2875,7 @@ def main(argv: list[str] | None = None) -> int:
             digest=args.sha256,
             allow_failures=args.allow_failures,
         )
-        print("Catalog junction receipt verified OK")
+        print("Diagnostic only" if args.allow_failures else "Catalog junction receipt verified OK")
         return 0
     return 2
 

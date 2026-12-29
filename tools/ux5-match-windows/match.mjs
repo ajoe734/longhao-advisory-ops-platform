@@ -70,8 +70,12 @@ export function inspectTarget(el) {
   };
 }
 
+const requestRows = new WeakMap();
+const recorded = response => requestRows.get(response.request());
+const projection = ({ version, evaluation_version, assessment_ref, state, stale }) =>
+  ({ version, evaluation_version, assessment_ref, state, stale });
+
 export function recordWrites(page, writes, requests = null) {
-  const pending = new Map();
   const inFlight = new Set();
   const waiters = new Set();
   const notify = () => {
@@ -95,14 +99,13 @@ export function recordWrites(page, writes, requests = null) {
       }),
     };
     requestRows.set(req, row);
-    pending.set(req, row);
     inFlight.add(req);
     if (requests) requests.push(row);
     if (method !== "GET") writes.push(row);
   });
   page.on("response", async res => {
     const req = res.request();
-    const row = pending.get(req);
+    const row = requestRows.get(req);
     if (!row) return;
     row.status = res.status();
     row.replayed = res.headers()["idempotency-replayed"] ?? null;
@@ -117,7 +120,7 @@ export function recordWrites(page, writes, requests = null) {
     notify();
   });
   page.on("requestfailed", req => {
-    const row = pending.get(req);
+    const row = requestRows.get(req);
     if (row) {
       row.failure = req.failure()?.errorText ?? "failed";
       inFlight.delete(req);
@@ -155,7 +158,7 @@ export function verifyReplayContract(replayCheck, writes = null) {
     assert.equal(replay[field], lost[field], `replay.${field} must match lost.${field}`);
   }
   if (writes !== null) {
-    assert.equal(writes.length, 2, `replay phase must have exactly 2 POST writes, got ${writes.length}`);
+    assert.equal(writes.length, 2, `each command requires one original POST and one replay, got ${writes.length}`);
     const [wLost, wReplay] = writes;
     assert.equal(wLost.status, undefined, "writes[0] lost request must not have HTTP status");
     for (const field of ["url", "match", "key", "body", "failure"]) {
@@ -230,11 +233,6 @@ const wrongCustomer = "客戶 ID 與原案不符。";
 const panelOf = page => page.getByRole("region", { name: "投資屬性與模型組合匹配" });
 const staffPath = (origin, subject) => origin + "/api/v1/customers/" + subject.customer_id + "/portfolio-matching";
 const getOK = (page, url) => page.waitForResponse(r => r.url() === url && r.request().method() === "GET" && r.status() === 200);
-const requestRows = new WeakMap();
-const recorded = response => requestRows.get(response.request());
-const projection = ({ version, evaluation_version, assessment_ref, state, stale }) =>
-  ({ version, evaluation_version, assessment_ref, state, stale });
-
 export function checkEntry(subject, detail, view, entry) {
   for (const field of ["id", "customer_id", "application_id", "tenant_id", "version", "rule_version", "questionnaire_version"]) {
     assert.ok(subject[field]);
@@ -305,6 +303,10 @@ async function enter(page, origin, phase, subject, output, { source = "360", row
     detail: index(detail), staff: index(staff), etag: detail.headers().etag });
   Object.assign(recorded(detail), Object.fromEntries(Object.keys(subject).map(k => [k, data[k]])));
   checkEntry(subject, data, previous ?? body, entry);
+  if (source === "reload") {
+    entry.navigation = await page.evaluate(() => performance.getEntriesByType("navigation")[0]?.type);
+    assert.equal(entry.navigation, "reload");
+  }
   if (previous) {
     assert.notEqual(body.assessment_ref, subject.id);
     assert.ok(body.evaluation_version > previous.evaluation_version);
@@ -905,7 +907,8 @@ async function recoverBoth(page, origin, token, output, phase) {
   const transition = (action, extra = {}) => harnessCall(origin, token, "transition", { action, ...extra });
   const shot = (locator, text) => capture(page, output, phase, "RECOVERY-UNKNOWN", locator, text);
   const replayButton = button(panel, "以原鍵重播");
-  const stored = () => page.evaluate(() => Object.values(sessionStorage).map(v => JSON.parse(v).key).sort());
+  const stored = () => page.evaluate(() => Object.keys(sessionStorage)
+    .filter(k => k.includes("portfolio-matching:v1")).map(k => JSON.parse(sessionStorage.getItem(k)).key).sort());
   const pending = async (key, other) => {
     await replayButton.waitFor();
     const content = await panel.innerText();
@@ -951,7 +954,7 @@ async function recoverBoth(page, origin, token, output, phase) {
     assert.equal(current.version, lost.version);
     await pending(lost.key, writes.length > 1 ? writes[0].key : null);
     await shot(panel.getByText(replayHint, { exact: false }), replayHint);
-    return { lost, current };
+    return { lost, current, originalPost: writes.at(-1) };
   }
 
   async function replay(item, count, notice) {
@@ -966,7 +969,7 @@ async function recoverBoth(page, origin, token, output, phase) {
     assert.equal(body.customer_id, subject.customer_id);
     assert.equal(body.evaluation_version, item.lost.evaluation_version);
     assert.equal(body.version, item.lost.version);
-    verifyReplayContract(check, [writes[notice === savedJudgement ? 1 : 0], writes.at(-1)]);
+    verifyReplayContract(check, [item.originalPost, writes.at(-1)]);
     await shot(panel.getByRole("status").filter({ hasText: notice }), notice);
     return check;
   }
@@ -1007,6 +1010,7 @@ async function recoverBoth(page, origin, token, output, phase) {
   phase.original_replay = await replay(original, count, confirmedReceipt);
   phase.pending_keys.push(await stored());
   assert.deepEqual(phase.pending_keys, [keys, [original.lost.key], []]);
+  assert.equal(await page.evaluate(() => sessionStorage.length), 0);
   assert.equal(writes.length, 4);
   await transition("checkpoint");
 }
@@ -1041,7 +1045,6 @@ async function main() {
   const [origin, output] = process.argv.slice(2);
   const { binding, token, manifest } = JSON.parse(readFileSync(0, "utf8"));
   checkBinding(binding);
-  assert.ok(BRANDS[binding.channel], `unsupported channel ${binding.channel}`);
   const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
   const browser = await chromium.launch({
     channel: binding.channel,
