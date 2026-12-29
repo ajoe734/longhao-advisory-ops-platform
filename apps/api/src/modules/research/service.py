@@ -517,10 +517,22 @@ class ResearchWorkbench:
         return [record for asset in tuple(self.world.assets.values()) if asset.label == label
                 for record in [json.loads(asset.content)] if record["case_id"] == case.id]
 
+    def _assignment_version(self, case) -> int:
+        # Only successful assignments start a new handover. Answers and other case
+        # changes advance the case version without invalidating this confirmation.
+        return self._binding("M06").repository.read(lambda state: max((
+            row.aggregate_version for row in state.idempotency.values()
+            if row.tenant_id == case.tenant_id and row.operation == "assign_review_case"
+            and not row.error and row.response_value["id"] == case.id
+            and row.aggregate_version is not None and row.aggregate_version <= case.version
+        ), default=0))
+
     def _takeover(self, case, version) -> dict[str, Any]:
         """A new analyst answers for the version in use only after confirming it. Earlier reviews stay as reference."""
         mine = version is None or case.assignee_id in (None, version.created_by)
+        assignment = self._assignment_version(case)
         confirmed = next((row for row in reversed(self._records(TAKEOVER, case)) if version is not None
+                          and row.get("assignment_version") == assignment
                           and row["actor_id"] == case.assignee_id and row["version_id"] == version.id
                           and row["bundle_manifest_sha256"] == version.bundle_manifest_sha256), None)
         return {
@@ -1214,8 +1226,6 @@ class ResearchWorkbench:
     def step(self, principal: Principal, case_id: str, name: str, body: dict, expected: int, key: str, correlation: str):
         """One return, answer, resolution, takeover or end, with the same receipt rules as every other command."""
         run = partial(self._step, principal, case_id, name, body, expected, key, correlation)
-        if name not in {"not_adopt", "return_to_source", "respond_issues", "resolve_issues"}:
-            return run()
         # Hold the signing reservation and verification locks through both the case CAS and issue filing.
         with self._lock:
             return hold_research(self.world, run)
@@ -1254,7 +1264,8 @@ class ResearchWorkbench:
             elif name == "confirm_takeover":
                 if body["report_version_id"] != current.id:
                     raise PlatformError(412, "RESEARCH_VERSION_STALE", "目前版本已更新，請重新檢視後確認。")
-                label, record = TAKEOVER, {"version_id": current.id, "bundle_manifest_sha256": current.bundle_manifest_sha256,
+                label, record = TAKEOVER, {"assignment_version": self._assignment_version(scope.case),
+                                           "version_id": current.id, "bundle_manifest_sha256": current.bundle_manifest_sha256,
                                            "note": body["note"], "confirmed_at": now}
             else:
                 label, record = CLOSURE, {"reason": body["reason"], "closed_at": now,
@@ -1266,13 +1277,11 @@ class ResearchWorkbench:
             if name == "not_adopt":
                 self._stop_decision(principal, scope, body["reason"], command, correlation)
             # The relay and all readers of this case are held by hold_research.
-            # Stage issue and closure evidence before committing M06. Discard it on a failed CAS or asset write.
-            staged = label in {issue_log.LABEL, CLOSURE}
+            # Stage all step evidence before committing M06. Discard it on a failed CAS or asset write.
             context = self._review_context(principal)
             step_key = f"research-step:{command}"
             try:
-                if staged:
-                    self._file(scope, principal, label, record, asset_id, correlation)
+                self._file(scope, principal, label, record, asset_id, correlation)
                 self._review_service().record_research_step(
                     context, case_id, M06_STEPS[name], asset_id, expected_version=scope.case.version,
                     idempotency_key=step_key, correlation_id=correlation)
@@ -1282,16 +1291,13 @@ class ResearchWorkbench:
                 receipt = self._binding("M06").repository.read(lambda state: state.idempotency.get(receipt_key))
                 committed = receipt and not receipt.error and receipt.aggregate_version == scope.case.version + 1
                 if not committed:
-                    if staged:
-                        self.world.assets.pop(asset_id, None)
-                        self._member_assets.pop((case_id, asset_id), None)
+                    self.world.assets.pop(asset_id, None)
+                    self._member_assets.pop((case_id, asset_id), None)
                     if isinstance(exc, ReviewDomainError):
                         raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
                     if isinstance(exc, TimeoutError):
                         raise PlatformError(503, "RESEARCH_STEP_UNAVAILABLE", "暫時無法儲存，請重試原操作。", retryable=True) from exc
                     raise
-            if not staged:
-                self._file(scope, principal, label, record, asset_id, correlation)
             case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, case_id])
             value, etag = self._view(principal, replace(scope, case=case, origin=self._origin(case)))
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
