@@ -200,7 +200,7 @@ FIELDS = {
         "id tenant_id version created_at updated_at customer_id opportunity_id contract_service_id "
         "application_id conversion_kind finance_transaction_ref claimed_salesperson_id claim_history "
         "evidence_activity_ids decision_status sales_actor_id decided_by decision_at attribution_id "
-        "policy_version original_decision refund_id"
+        "policy_version original_decision refund_id qualifying_activity_ids"
     ),
     d.CrmWorkItem: (
         "id tenant_id version created_at updated_at customer_id worklist dedupe_key next_action due_at "
@@ -346,6 +346,7 @@ def host(pg, injected=False):
     plugin.register(runtime)
     world = existing_world(runtime)
     assert isinstance(world.modules["M10"].repository, TenantRepository)
+    assert isinstance(world.service("M10", "service"), plugin.PostgresCrmService)
     with TestClient(create_app(runtime)) as client:
         yield Seeder(client, world)
 
@@ -402,7 +403,7 @@ def populated(state):
     claim = d.ClaimRecord(ACTOR, (activity.id,), later, "evidence")
     conversion = d.Conversion(uid(), t, 1, at, at, CUSTOMER, opp.id, SERVICE, app, "renewal", uid(), ACTOR,
                               (claim,), (activity.id,), "approved", ACTOR, CHECKER, later, attribution.id,
-                              "test-policy", {"decision": "approved"}, uid())
+                              "test-policy", {"decision": "approved"}, uid(), (activity.id,))
     state.conversions[t, conversion.id] = conversion
     state.conversion_by_contract_service[t, SERVICE] = conversion.id
     item = d.CrmWorkItem(uid(), t, 1, at, at, CUSTOMER, "renewal", uid(), "call", later, ("one", "two"),
@@ -935,7 +936,7 @@ def test_audit_offset_and_utc_match_after_reopen(pg):
     assert len(restored) == 2
 
 
-@pytest.mark.parametrize("selection", ["only_b", "late_a", "implicit"])
+@pytest.mark.parametrize("selection", ["only_b", "late_a", "implicit", "owner_since", "both"])
 def test_policy_selected_activity_survives_refund_and_replay(pg, selection):
     repo = pg.repo.for_tenant(SEEDED)
     evidence = FakeEvidencePort()
@@ -951,20 +952,24 @@ def test_policy_selected_activity_survives_refund_and_replay(pg, selection):
         state.opportunities[SEEDED, oid] = d.Opportunity(
             oid, SEEDED, 1, start, start, CUSTOMER, "renewal", "RESEARCH_ACCESS", NOW, owner_actor_id=ACTOR)
         for identifier in (a_id, b_id):
-            late = identifier == a_id and selection != "only_b"
+            late = identifier == a_id and selection in {"late_a", "implicit"}
             at = closed + timedelta(hours=1) if late else closed - timedelta(hours=1)
             state.activities[SEEDED, identifier] = d.SalesActivity(
                 identifier, SEEDED, 1, at, at, CUSTOMER, oid, ACTOR, "meeting", at, ASSET, True,
-                "contacted", True, customer_response_evidence_id=ASSET, owner_since=start)
+                "contacted", True, customer_response_evidence_id=ASSET,
+                owner_since=None if selection == "owner_since" and identifier == a_id else start)
+
+    lookups = []
 
     def transaction_at(tenant, row, code, now):
+        lookups.append(row.id)
         assert (tenant, row.application_id, row.contract_service_id, row.finance_transaction_ref,
                 code, now) == (SEEDED, app, SERVICE, payment, "RESEARCH_ACCESS", NOW)
         return closed
 
     repo.atomic(prepare)
     inputs = SimpleNamespace(departed=lambda *_: False, transaction_at=transaction_at)
-    service = CrmService(repo, evidence, clock=lambda: NOW, source_inputs=inputs)
+    service = plugin.PostgresCrmService(repo, evidence, clock=lambda: NOW, source_inputs=inputs)
     claim = service.claim_conversion(seller, oid, {
         "application_id": app, "contract_id": SERVICE, "finance_transaction_ref": payment,
         "sales_activity_ids": [a_id, b_id], "conversion_type": "renewal",
@@ -975,13 +980,24 @@ def test_policy_selected_activity_survives_refund_and_replay(pg, selection):
                 causality_evidence_asset_id=ASSET)
     if selection != "implicit":
         body["qualifying_activity_ids"] = [b_id] if selection == "only_b" else [a_id, b_id]
+    if selection == "both":
+        body["qualifying_activity_ids"] = [b_id, a_id, b_id]
+    expected = (b_id, a_id) if selection == "both" else (b_id,)
+    # An unbound base service lacks the approved subset. Never infer it during flush.
+    raw = CrmService(repo, evidence, clock=lambda: NOW, source_inputs=inputs)
+    with pytest.raises(d.DependencyUnavailableError):
+        raw.decide_conversion(checker, cid, body, expected_version=1, idempotency_key="no-selection")
+    assert repo.snapshot().conversions[SEEDED, cid].decision_status == "proposed"
+    lookups.clear()
     decision = service.decide_conversion(checker, cid, body, expected_version=1, idempotency_key="approve-b")
     assert decision.data["evidence_activity_ids"] == [a_id, b_id]
     query = "SELECT qualifying_activity_id::text,decision_status,version FROM crm.conversion WHERE id=%s"
     assert pg.admin(query, (cid,)) == [(b_id, "approved", 2)]
     reopened = PostgresRepository(pg.dsn()).for_tenant(SEEDED)
-    service = CrmService(reopened, evidence, clock=lambda: NOW, source_inputs=inputs)
+    service = plugin.PostgresCrmService(reopened, evidence, clock=lambda: NOW, source_inputs=inputs)
+    assert reopened.snapshot().conversions[SEEDED, cid].qualifying_activity_ids == expected
     assert service.decide_conversion(checker, cid, body, expected_version=1, idempotency_key="approve-b").idempotency_replayed
+    assert lookups == [cid]
     refund = uid()
     event = upstream(pg, make_envelope(
         event_type="finance.refund_confirmed", tenant_id=SEEDED, producer="M14", aggregate_type="refund",
@@ -991,6 +1007,13 @@ def test_policy_selected_activity_survives_refund_and_replay(pg, selection):
     assert consumer.consume(event).result_code == "conversions_reversed:1"
     assert consumer.consume(event).status == "duplicate"
     assert pg.admin(query, (cid,)) == [(b_id, "reversed", 3)]
+    assert reopened.snapshot().conversions[SEEDED, cid].qualifying_activity_ids == expected
+    with pytest.raises(d.DependencyUnavailableError):
+        def rewrite(state):
+            record = state.conversions[SEEDED, cid]
+            record.qualifying_activity_ids = (a_id,)
+            record.version += 1
+        reopened.atomic(rewrite)
     assert OutboxPublisher(reopened, LocalEventBus()).run_once("resend").processed == 3
     assert pg.admin(query, (cid,)) == [(b_id, "reversed", 3)]
 

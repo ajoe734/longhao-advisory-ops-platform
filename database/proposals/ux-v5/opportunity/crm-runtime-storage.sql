@@ -42,6 +42,9 @@ ALTER TABLE crm.activity
 ALTER TABLE crm.conversion
   ADD COLUMN IF NOT EXISTS business_updated_at timestamptz,
   ADD COLUMN IF NOT EXISTS original_decision jsonb,
+  -- The original singular FK points to the first activity in the approved subset.
+  -- Do not backfill historical decisions by guessing from cumulative claim evidence.
+  ADD COLUMN IF NOT EXISTS qualifying_activity_ids uuid[] NOT NULL DEFAULT '{}',
   ADD COLUMN IF NOT EXISTS refund_id uuid;
 ALTER TABLE crm.work_item ADD COLUMN IF NOT EXISTS business_updated_at timestamptz;
 ALTER TABLE crm.suppression ADD COLUMN IF NOT EXISTS business_updated_at timestamptz;

@@ -1,5 +1,18 @@
+diff --git a/apps/api/src/modules/crm/domain.py b/apps/api/src/modules/crm/domain.py
+index 9fe3db25eb359955b31051923aa66e7b3c306e43..28b62396f64b227f8dece479bba7acd0a5030c2b 100644
+--- a/apps/api/src/modules/crm/domain.py
++++ b/apps/api/src/modules/crm/domain.py
+@@ -389,6 +389,8 @@ class Conversion:
+     policy_version: str = "m10-conversion-policy-v1"
+     original_decision: dict | None = None
+     refund_id: str | None = None
++    # Approved subset, distinct from all activities ever cited by claimants.
++    qualifying_activity_ids: tuple[str, ...] = ()
+
+     def api_state(self) -> str:
+         if self.decision_status == "proposed" and len(self.claim_history) > 1:
 diff --git a/apps/api/src/modules/crm/plugin.py b/apps/api/src/modules/crm/plugin.py
-index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..fd05683f6ffacf365ba7fa29c96199053a5ee77c 100644
+index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..eb760f6840d1afcde83523b49ccae41380363a04 100644
 --- a/apps/api/src/modules/crm/plugin.py
 +++ b/apps/api/src/modules/crm/plugin.py
 @@ -1,6 +1,6 @@
@@ -10,7 +23,24 @@ index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..fd05683f6ffacf365ba7fa29c9619905
  (the same composition used by tests/modules/crm). The service's own
  environment guard rejects fake ports outside local/development/test, so in
  production module discovery reports M10 as broken instead of silently
-@@ -31,7 +31,7 @@ from .ux_sources import SourceCrmService
+@@ -13,6 +13,7 @@ exposed to the world's cross-module projections.
+ """
+ from __future__ import annotations
+
++from copy import copy
+ from dataclasses import fields
+ import os
+ from pathlib import Path
+@@ -21,7 +22,7 @@ from typing import Any
+ from longhao_platform.synthetic_world import world_for
+ from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
+
+-from .domain import ActorContext, utc_now
++from .domain import ActorContext, DependencyUnavailableError, require_uuid, utc_now
+ from .http import create_fastapi_router
+ from .ports import FakeEvidencePort
+ from .repository import InMemoryRepository, SqliteRepository
+@@ -31,7 +32,7 @@ from .ux_sources import SourceCrmService
  MODULE_ID = "M10"
 
 
@@ -19,7 +49,7 @@ index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..fd05683f6ffacf365ba7fa29c9619905
      names = {f.name for f in fields(ActorContext)}
      world = world_for(runtime)
 
-@@ -39,6 +39,8 @@ def _context_resolver(runtime: Any):
+@@ -39,6 +40,8 @@ def _context_resolver(runtime: Any):
          principal: Principal = runtime.authenticator.authenticate(
              PlatformRequest(request.method, request.url.path, dict(request.headers))
          )
@@ -28,7 +58,7 @@ index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..fd05683f6ffacf365ba7fa29c9619905
          if principal.actor_type == "service":
              principal_type = "service"
          elif principal.actor_type == "customer":
-@@ -65,20 +67,41 @@ def _context_resolver(runtime: Any):
+@@ -65,20 +68,102 @@ def _context_resolver(runtime: Any):
      return resolve
 
 
@@ -66,24 +96,86 @@ index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..fd05683f6ffacf365ba7fa29c9619905
 +    return InMemoryRepository()
 +
 +
++class _DecisionInputs:
++    """Record the authoritative close returned to this command, without a second provider read."""
++
++    def __init__(self, inputs):
++        self.inputs = inputs
++        self.closed_at = None
++
++    def __getattr__(self, name):
++        return getattr(self.inputs, name)
++
++    def transaction_at(self, *args):
++        self.closed_at = self.inputs.transaction_at(*args)
++        return self.closed_at
++
++
++class PostgresCrmService(SourceCrmService):
++    """Retain v1 decision evidence until the shared service exposes qualifying_ids directly."""
++
++    def decide_conversion(self, context, conversion_id, body, **kwargs):
++        command = copy(self)
++        if self.source_inputs:
++            command.source_inputs = _DecisionInputs(self.source_inputs)
++        return super(PostgresCrmService, command).decide_conversion(context, conversion_id, body, **kwargs)
++
++    def _run_command(self, context, operation, key, request, correlation_id, mutate):
++        if operation != "decide_conversion" or request["decision"] != "approve":
++            return super()._run_command(context, operation, key, request, correlation_id, mutate)
++
++        def retain_selection(state):
++            tenant = context.tenant_id
++            conversion = self._stored_conversion(state, tenant, request["conversion_id"])
++            requested = request.get("qualifying_activity_ids") or conversion.evidence_activity_ids
++            outcome = mutate(state)  # authorization, CAS and approval remain with CrmService
++            if not conversion.sales_actor_id:
++                return outcome
++            opportunity = state.opportunities[tenant, conversion.opportunity_id]
++            closed = self._earliest_confirmed_transaction_at(
++                state, tenant, opportunity.customer_id, opportunity.created_at)
++            if (tenant, opportunity.id) not in state.source_assignments:
++                confirmed = self.source_inputs.closed_at
++                closed = min(confirmed, closed) if closed else confirmed
++            boundary = min(conversion.created_at, closed) if closed else conversion.created_at
++            # Mirror only the v1 evidence filter on the original candidate list.
++            # The public response contains the union with all historical claims.
++            candidates = dict.fromkeys(require_uuid(i, "qualifying_activity_ids") for i in requested)
++            selected = tuple(i for i in candidates
++                             if (a := state.activities.get((tenant, i))) is not None
++                             and a.opportunity_id == opportunity.id and a.qualifies_for_claim
++                             and a.actor_id == conversion.sales_actor_id and a.owner_since is not None
++                             and opportunity.created_at <= a.owner_since <= a.occurred_at <= a.created_at
++                             and a.occurred_at < boundary
++                             and (closed is None or a.created_at <= closed or a.late_entry_approved_at is not None))
++            if not selected or conversion.policy_version != "m10-conversion-policy-v1":
++                raise DependencyUnavailableError("Missing M10 approval evidence", code="persistence_inconsistent")
++            conversion.qualifying_activity_ids = selected
++            return outcome
++
++        return super()._run_command(context, operation, key, request, correlation_id, retain_selection)
++
++
 +def register(runtime: Any) -> None:
 +    env = runtime.config.environment
      world = world_for(runtime)
 +    repository = _resolve_repository(runtime, world)
 +    evidence = FakeEvidencePort()
      inputs = SyntheticSourceInputs(world, utc_now()) if world is not None else None
-     service = SourceCrmService(repository, evidence, environment=env, source_inputs=inputs)
+-    service = SourceCrmService(repository, evidence, environment=env, source_inputs=inputs)
 -    router = create_fastapi_router(service, _context_resolver(runtime))
++    service_type = SourceCrmService if repository.is_fake else PostgresCrmService
++    service = service_type(repository, evidence, environment=env, source_inputs=inputs)
 +    router = create_fastapi_router(service, _context_resolver(runtime, getattr(repository, "tenant", None)))
 
      if world is not None:
          from workers.tasks.crm.consumer import M10EventConsumer
 diff --git a/apps/api/src/modules/crm/postgres_repository.py b/apps/api/src/modules/crm/postgres_repository.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9dbbe3ba02968ae2a621ef26396ef6d5f27f0801
+index 0000000000000000000000000000000000000000..b92d87f283d9c8f281ea772eb8c7f586b24befeb
 --- /dev/null
 +++ b/apps/api/src/modules/crm/postgres_repository.py
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,545 @@
 +"""M10 relational unit of work. The host binds each service and worker to one tenant."""
 +from __future__ import annotations
 +
@@ -149,9 +241,9 @@ index 0000000000000000000000000000000000000000..9dbbe3ba02968ae2a621ef26396ef6d5
 +        try:
 +            with self.connection(write=False) as db:
 +                db.execute("""
-+                    SELECT o.business_updated_at, r.hypothesis, a.transfers, c.contact_no,
++                    SELECT o.business_updated_at, r.hypothesis, a.transfers, c.contact_no, v.qualifying_activity_ids,
 +                           g.source_event_ids, d.annual_receipt, s.finalized, p.codec_version
-+                    FROM crm.opportunity o, crm.source_rule_version r, crm.source_assignment a,
++                    FROM crm.opportunity o, crm.conversion v, crm.source_rule_version r, crm.source_assignment a,
 +                         crm.source_contact c, crm.source_generation g, crm.source_decision d,
 +                         crm.source_signal_receipt s, crm.runtime_projection p LIMIT 0
 +                """)
@@ -286,6 +378,15 @@ index 0000000000000000000000000000000000000000..9dbbe3ba02968ae2a621ef26396ef6d5
 +    for name, (cls, attr) in _PROJECTIONS.items():
 +        for (_, identifier), obj in getattr(state, name).items():
 +            require(isinstance(obj, cls) and (attr is None or getattr(obj, attr) == identifier))
++    for row in state.conversions.values():
++        selected = row.qualifying_activity_ids
++        require(bool(row.sales_actor_id) == bool(selected))
++        require(len(selected) == len(set(selected)))
++        for identifier in selected:
++            activity = state.activities.get((tenant, identifier))
++            require(row.decision_status in {"approved", "reversed"} and identifier in row.evidence_activity_ids
++                    and activity and activity.opportunity_id == row.opportunity_id
++                    and activity.actor_id == row.sales_actor_id and activity.qualifies_for_claim)
 +    require(state.conversion_by_contract_service == {
 +        (tenant, row.contract_service_id): row.id for row in state.conversions.values()})
 +    require(state.work_item_by_dedupe == {(tenant, row.dedupe_key): row.id for row in state.work_items.values()})
@@ -361,6 +462,8 @@ index 0000000000000000000000000000000000000000..9dbbe3ba02968ae2a621ef26396ef6d5
 +                    row["claim_history"] = tuple(decode(row["claim_history"]))
 +                    row["original_decision"] = decode(row["original_decision"])
 +                    row["evidence_activity_ids"] = tuple(row["evidence_activity_ids"])
++                    selected = row["qualifying_activity_ids"] = tuple(row["qualifying_activity_ids"])
++                    require(row["qualifying_activity_id"] == (selected[0] if selected else None))
 +                    state.conversion_by_contract_service[self.tenant, row["contract_service_id"]] = row["id"]
 +                if cls is d.CrmWorkItem:
 +                    row["reason_codes"] = tuple(row["reason_codes"])
@@ -507,13 +610,11 @@ index 0000000000000000000000000000000000000000..9dbbe3ba02968ae2a621ef26396ef6d5
 +                                evidence_activity_ids=list(obj.evidence_activity_ids),
 +                                conversion_type="sales_assisted" if obj.sales_actor_id else "self_service",
 +                                converted_at=obj.decision_at or obj.created_at)
-+                    if obj.sales_actor_id:
-+                        activity = next((a for a in obj.evidence_activity_ids if
-+                                         (candidate := state.activities.get((self.tenant, a)))
-+                                         and candidate.opportunity_id == obj.opportunity_id
-+                                         and candidate.actor_id == obj.sales_actor_id and candidate.qualifies_for_claim), None)
-+                        require(activity is not None)
-+                        data["qualifying_activity_id"] = activity
++                    selected = obj.qualifying_activity_ids
++                    if old and old.decision_status in {"approved", "reversed"}:
++                        require(selected == old.qualifying_activity_ids and obj.sales_actor_id == old.sales_actor_id)
++                    data.update(qualifying_activity_ids=list(selected),
++                                qualifying_activity_id=selected[0] if selected else None)
 +                self.save(table, _identity(obj), data, update=old is not None, cas=obj.version - 1 if old else None)
 +        for name in _PROJECTIONS:
 +            prior = getattr(before, name)
