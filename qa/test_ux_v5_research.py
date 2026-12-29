@@ -2767,3 +2767,49 @@ def test_late_signer_conflict(desk, monkeypatch, route):
     assert desk.count() == (2 if route == "batch" else 1, 0, 0)
     assert any(row.aggregate_id == request["id"] and row.reason_code == "PEOPLE_INSTRUMENT_CONFLICT"
                for row in world.modules["M07"].repository.snapshot().audit_events)
+
+
+@pytest.mark.parametrize("phase", ["creating", "lost", "normal"])
+def test_signature_key_reservation(desk, monkeypatch, phase):
+    first, second = same_text_pair(desk)
+    key = "signature-shared-key"
+    competing = []
+
+    def send(version):
+        return TestClient(desk.client.app).post(
+            f"{API}/report-versions/{version['id']}/signature", json=desk.body(version),
+            headers={**auth("analyst-signer"), "Idempotency-Key": key, "If-Match": f'"{version["version"]}"'})
+
+    def overlap():
+        competing.extend([send(second), send(first)])
+
+    if phase == "creating":
+        between_sends(desk, monkeypatch, overlap)
+    if phase == "lost":
+        desk.provider.failure_mode = "lost_response"
+    original = desk.sign(first, key=key)
+    desk.provider.failure_mode = None
+    assert original.status_code == (503 if phase == "lost" else 202)
+    repo = desk.world.modules["M07"].repository
+    repo.replace_for_test(repo.snapshot())
+    if not competing:
+        overlap()
+    different, same = competing
+    assert different.status_code == 409 and different.json()["code"] == "idempotency_conflict"
+    assert same.status_code == (409 if phase == "creating" else original.status_code)
+    replay = desk.sign(first, key=key)
+    assert replay.status_code == original.status_code
+    if phase == "lost":
+        assert replay.json()["code"] == original.json()["code"]
+    else:
+        assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == original.json()
+    assert desk.count() == (1, 0, 0)
+    ref, = desk.provider._sessions
+    request, = repo.snapshot().signature_requests.values()
+    desk.provider.settle(ref, "verified")
+    assert desk.ask(first).json()["result"] == "established"
+    assert desk.answer(first, {"id": request.id, "provider_session_ref": ref}) == "accepted"
+    assert desk.count() == (1, 1, 1)
+    assert desk.sign(second, key=key).status_code == 409
+    assert desk.sign(second, key="signature-independent-key").status_code == 202
+    assert desk.count() == (2, 1, 1) and len(desk.provider._sessions) == 2

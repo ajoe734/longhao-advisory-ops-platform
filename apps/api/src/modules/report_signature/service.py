@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import inspect
 import re
@@ -48,6 +48,7 @@ from .repository import InMemoryRepository, StoreState
 
 # How long a reserved request may wait for its provider session before the expiry
 # worker treats the outcome as unknown.
+SIGNATURE_RESERVATION = "reserve_analyst_signature"
 _PROVIDER_CALL_WINDOW = timedelta(minutes=5)
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -684,13 +685,30 @@ class ReportSignatureService:
         correlation_id = self._correlation(correlation_id)
         request_payload = {"report_version_id": report_version_id, **body}
 
-        # Idempotent replay must win over every later precondition: a retried
-        # request_analyst_signature call with the same key+body has to return the
-        # original 202 even after the first call already moved the version on to
-        # signature_pending (otherwise the replay sees "not ready to sign" instead
-        # of the receipt). Checked before any CAS/provider/qualification side effect.
+        operation = "request_analyst_signature"
+        fingerprint = canonical_hash(request_payload)
+        receipt_key = (context.tenant_id, context.actor_id, operation, idempotency_key)
+        reservation_key = (context.tenant_id, context.actor_id, SIGNATURE_RESERVATION, idempotency_key)
+
+        def lookup(state: StoreState) -> ServiceResponse | None:
+            self._check_access(state, context, operation, request_payload)
+            # Receipts are append-only. Older completed commands have only the public receipt.
+            receipt = state.idempotency.get(receipt_key) or state.idempotency.get(reservation_key)
+            if receipt is None:
+                return None
+            if receipt.request_sha256 != fingerprint:
+                raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+            if receipt.operation == SIGNATURE_RESERVATION:
+                raise ConflictError("query the original signature request", code="signature_session_unconfirmed")
+            if receipt.error:
+                raise receipt.error
+            etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
+            return ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
+
         try:
-            replay = self._idempotency_lookup(context, "request_analyst_signature", idempotency_key, request_payload)
+            if not _KEY_RE.fullmatch(idempotency_key):
+                raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
+            replay = self.with_recommendations(lambda: self.repository.read(lookup))
         except DomainError as exc:
             self._audit_failure(context, "request_analyst_signature", correlation_id, exc.code, report_version_id)
             raise
@@ -710,19 +728,11 @@ class ReportSignatureService:
             raise
         credential = self._verify_qualification(context, credential_id, correlation_id)
         self._preflight(context, "request_analyst_signature", request_payload, correlation_id)
-        fingerprint = canonical_hash(request_payload)
-        receipt_key = (context.tenant_id, context.actor_id, "request_analyst_signature", idempotency_key)
 
         def reserve(state: StoreState) -> tuple[str | None, ServiceResponse | None]:
-            self._check_access(state, context, "request_analyst_signature", request_payload)
-            receipt = state.idempotency.get(receipt_key)
-            if receipt:
-                if receipt.request_sha256 != fingerprint:
-                    raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-                if receipt.error:
-                    raise receipt.error
-                etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
-                return None, ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
+            replay = lookup(state)
+            if replay is not None:
+                return None, replay
             version = check_signable(state)
             now = self._clock()
             if version.valid_until <= now:
@@ -734,6 +744,12 @@ class ReportSignatureService:
                 requested_at=now, expires_at=now + _PROVIDER_CALL_WINDOW, created_at=now, updated_at=now,
             )
             state.signature_requests[(context.tenant_id, request.id)] = request
+            state.idempotency[reservation_key] = _CommandReceipt(
+                aggregate_id=request.id, tenant_id=context.tenant_id, actor_id=context.actor_id,
+                operation=SIGNATURE_RESERVATION, key=idempotency_key, request_sha256=fingerprint,
+                response_status=202, response_value={"signature_request_id": request.id},
+                error=None, completed_at=now, aggregate_version=request.version,
+            )
             version.status = "signature_pending"
             version.version += 1
             version.updated_at = now
@@ -764,12 +780,18 @@ class ReportSignatureService:
             handle = self.signature_provider.create_session(**create_kwargs)
         except Exception as exc:
             reason = exc.code if isinstance(exc, DomainError) else "signature_provider_unknown"
-            self._flag_unknown_signature_request(context, reserved_id, correlation_id, reason)
+            self._flag_unknown_signature_request(
+                context, reserved_id, correlation_id, reason, reservation_key=reservation_key,
+            )
             raise
 
         def finalize(state: StoreState) -> ServiceResponse:
             request = state.signature_requests[(context.tenant_id, reserved_id)]
-            if request.status != "pending" or request.provider_transaction_id not in {None, handle.provider_transaction_id}:
+            binding = state.idempotency.get(reservation_key)
+            if (not isinstance(binding, _CommandReceipt) or binding.aggregate_id != reserved_id
+                    or binding.request_sha256 != fingerprint or receipt_key in state.idempotency
+                    or request.signer_id != context.actor_id or request.report_version_id != report_version_id
+                    or request.status != "pending" or request.provider_transaction_id not in {None, handle.provider_transaction_id}):
                 raise ConflictError("the reserved session changed during creation", code="signature_session_changed")
             request.provider = handle.provider
             request.provider_transaction_id = handle.provider_transaction_id
@@ -794,6 +816,7 @@ class ReportSignatureService:
 
     def _flag_unknown_signature_request(
         self, context: ActorContext, request_id: str, correlation_id: str, reason_code: str,
+        *, reservation_key: tuple[str, str, str, str] | None = None,
     ) -> None:
         now = self._clock()
 
@@ -808,6 +831,16 @@ class ReportSignatureService:
             request.manual_review_flagged_at = request.manual_review_flagged_at or now
             request.version += 1
             request.updated_at = now
+            if reservation_key is not None:
+                binding = state.idempotency.get(reservation_key)
+                operation = "request_analyst_signature"
+                key = (context.tenant_id, context.actor_id, operation, reservation_key[-1])
+                if isinstance(binding, _CommandReceipt) and binding.aggregate_id == request.id and key not in state.idempotency:
+                    state.idempotency[key] = replace(
+                        binding, operation=operation, aggregate_version=request.version, completed_at=now,
+                        response_status=503, response_value={},
+                        error=DependencyUnavailableError("query the original signature request", code=reason_code),
+                    )
             observe(state, request, context.actor_id, "create", "create_inconclusive", now)
             self._record_audit(
                 state, context, "request_analyst_signature", "signature_request", request.id, request.version,
@@ -1365,36 +1398,6 @@ class ReportSignatureService:
             raise outcome.error
         etag = self._etag(outcome.aggregate_version) if outcome.aggregate_version else None
         return ServiceResponse(outcome.value, outcome.status, etag, replayed)
-
-    def _idempotency_lookup(
-        self, context: ActorContext, operation: str, key: str, request: dict[str, Any],
-    ) -> ServiceResponse | None:
-        """Fast-path idempotent replay, checked before any CAS/provider side effect.
-
-        Mirrors the receipt lookup ``_run_command`` performs inside its atomic
-        transaction so a replay of an already-completed command still succeeds
-        even once the aggregate has since moved on to a state the command's
-        own preconditions would otherwise reject (e.g. ``ready_to_sign`` ->
-        ``signature_pending``). ``_run_command`` still re-checks the receipt
-        itself for race safety; this only short-circuits the external calls.
-        """
-        if not _KEY_RE.fullmatch(key):
-            raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
-        fingerprint = canonical_hash(request)
-        receipt_key = (context.tenant_id, context.actor_id, operation, key)
-        def lookup(state: StoreState):
-            self._check_access(state, context, operation, request)
-            return state.idempotency.get(receipt_key)
-
-        receipt = self.with_recommendations(lambda: self.repository.read(lookup))
-        if not receipt:
-            return None
-        if receipt.request_sha256 != fingerprint:
-            raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-        if receipt.error:
-            raise receipt.error
-        etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
-        return ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
 
     def _emit(
         self,
