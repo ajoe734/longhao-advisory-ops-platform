@@ -3,6 +3,7 @@ import { type AccessRequestList, type Assignment, type AuditApi, type FindingExt
 import { Action, Choice, CommandView, Input, Note, UnknownCommands, field } from "./forms";
 import { FindingExtension } from "./FindingExtension";
 import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
+import { ServiceReferralPanel } from "./ServiceReferralPanel";
 import "./audit.css";
 
 function EvidenceReply({ api, row, onResponse }: {
@@ -125,7 +126,18 @@ function AuditSession({ api }: { api: AuditApi }) {
     return () => abort.abort();
   }, [api, selected, detailTick]);
 
-  const select = (id: string) => {
+  const [focusFinding, setFocusFinding] = useState("");
+  useEffect(() => {
+    if (!focusFinding || !plan || !plan.findings.some(row => row.id === focusFinding)) return;
+    const element = document.getElementById(`audit-finding-${focusFinding}`);
+    if (element) {
+      element.setAttribute("open", "");
+      element.focus();
+      setFocusFinding("");
+    }
+  }, [plan, focusFinding]);
+  const select = (id: string, finding = "") => {
+    setFocusFinding(finding);
     setSelected(id);
     setPlan(undefined);
     setDetailError("");
@@ -177,6 +189,8 @@ function AuditSession({ api }: { api: AuditApi }) {
       {notice && <p role="status">{notice}</p>}
       {workspaceError ? <p role="alert">{workspaceError} <button type="button" onClick={() => changePage(cursor)}>重新載入工作區</button></p> :
         !workspace ? <p role="status">載入稽核工作區中…</p> : <>
+        {workspace.service_referral_tenant_id && <ServiceReferralPanel api={api} tenant={workspace.service_referral_tenant_id}
+          plans={workspace.plans} select={select} />}
         {workspace.reviewers.length > 0 && <UnknownCommands api={api} path="/plans" />}
         {workspace.reviewers.length > 0 &&
           <button type="button" onClick={() => setCreating((show) => !show)}>{creating ? "關閉新增計畫" : "新增稽核計畫"}</button>}
@@ -214,7 +228,7 @@ function AuditSession({ api }: { api: AuditApi }) {
       </>}
     </section>
     {detailError ? <p role="alert">{detailError} <button type="button" onClick={() => select(selected)}>重新載入計畫</button></p> :
-      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} reviewers={workspace.reviewers} onSave={savedPlan} onCreated={createdPlan}
+      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} showReferrals={plan.tenant_id === workspace.service_referral_tenant_id && !!plan.tenant_id} owners={workspace.owners} reviewers={workspace.reviewers} onSave={savedPlan} onCreated={createdPlan}
         onExtensionSaved={(saved, historical) => savedExtension(saved, historical, true)} /> :
       selected && workspace && <p role="status">載入計畫中…</p>}
   </div>;

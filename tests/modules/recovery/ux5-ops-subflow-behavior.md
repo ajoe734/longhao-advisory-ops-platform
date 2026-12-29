@@ -81,7 +81,7 @@ hosted 結果來自 [run 51498082327](https://github.com/ajoe734/longhao-advisor
 | UX5-UC-21-F-E02 | `f_e02_exit_stays_open_while_any_deletion_or_revocation_is_unproven` | 缺任一證明都不完成退出，停止付款不算刪除證明 | G1 | G13 |
 | UX5-UC-21-G-N01 | `g_n01_restored_copies_match_and_keep_permissions_without_publishing_again` | M10 與 People 還原後逐項相符，撤銷的權限不恢復，不重複發布 | 無 | G14、G15、G17 |
 | UX5-UC-21-G-E01 | `g_e01_a_damaged_batch_is_named_and_another_recovery_point_is_verified` | 指出損毀或缺少的檔案，改用另一份備份可驗證，原損毀批次不變 | 無 | G14、G16 |
-| UX5-UC-21-G-E02 | `g_e02_a_restored_delivery_is_checked_with_the_provider_and_never_sent_again`，已接受與逾時各一 | 交付資料經 `pg_dump` 還原到新庫，已送出者不重送，未知者先查原筆 | G18 | G17，**出款部分未驗** |
+| UX5-UC-21-G-E02 | `g_e02_a_restored_delivery_is_checked_with_the_provider_and_never_sent_again`，已接受與逾時各一 | 交付資料經 `pg_dump` 還原到新庫，已送出者不重送，未知者先查原筆 | G18 | G17，核准後還原並換鍵會重複退款 |
 
 直接相關的既有測試：C 為 [test_ux5_command_recovery.py](test_ux5_command_recovery.py) 與 v4 案例，含簽署與交付。D、E、F 為各自的 `*_http.py` 與 [test_ux5_governance_composition.py](test_ux5_governance_composition.py)。G 為三個 `*restore_drill.py`。C-E02 的草稿保留與新舊差異由 [ux5-command-recovery.test.mjs](ux5-command-recovery.test.mjs) 的 `412 preserves the handoff draft until comparison and explicit confirmation` 驗證，本卡未重跑該檔。
 
@@ -120,7 +120,7 @@ G1 至 G18 都以末段程式在實跑版重現。每例斷言規格預期，因
 | G14（G-N01、E01） | 缺 | 尋找演練的申請與核准入口 | 沒有任何路由。演練只能由命令列執行，不記名、無核准，也不能選復原點 | 維運選範圍與復原點，核決人核定，獨立驗證 | `scripts/recovery_drill.py` `main`、`run_drill`，另需 `recovery/` 新增服務與路由 |
 | G15（G-N01） | 缺 | 讀取成功報告的 RTO、RPO 目標 | 只有實測毫秒，沒有目標或「目標未核定」 | 實測與核定目標比較，未核定時明示 | `recovery_drill.py` `run_drill`。數值依 OPS-01 核定，不可自訂 |
 | G16（G-E01） | 缺 | 讀取損毀備份的失敗報告 | 只有檔名原因，沒有復原點、批次雜湊或損失窗口，也不保存 | 原失敗、批次與損失窗口可查 | `recovery_drill.py` `main` 的 `DrillError` 分支 |
-| G17（G-N01、E02） | 缺 | 演練財務資料 `--source finance` | 退出碼 2，只支援 M10、People 與治理資料 | 還原後核對退款與出款不重複 | `recovery_drill.py` `SOURCES`。根因是 M14 `finance_control` 只有記憶體儲存，須先有持久化 |
+| G17（G-N01、E02） | 部分通過 | 演練財務資料 `--source finance` | PostgreSQL 真實備份還原後，供應商付款與同鍵退款各送一次。核准後送出前的備份換鍵會退款兩次 | 還原後任何重試都不得重複出款 | [UX5-OPS-DEV-29 演練](ux5-finance-restore-drill.md)。`execute_refund` 從未保存原鍵的版本接受新鍵，交 Supervisor 接 UX5-REFUND |
 | G18（G-E02） | 需修改 | 交付排入佇列後備份，之後才送出，再由備份還原並執行 worker | 查詢 0 次，**再送出 1 次** | 先向通路核對原結果 | `apps/api/src/modules/legendflow_delivery/service.py` `process_job` 只在狀態為未知時先查。還原後需先封鎖送出並全數核對。沿用同一冪等鍵，通路若會去重可減輕影響 |
 
 ## 未執行與保留給原卡
