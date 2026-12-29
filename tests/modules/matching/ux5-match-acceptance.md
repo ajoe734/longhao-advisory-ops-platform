@@ -2,6 +2,26 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
+## 2026-12-29 換評估後核對原命令
+
+Codex2 獨審 [#727](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/727) 退回 `d9ffc9787451a559fb35a4e669f9266b07533dae`（基準 `dev@42f437e2a5eee1d2d60ac67533b2b80d7e1fadfd`）。前輪 #700 的兩入口改查誤寫已消除。這次處理 W01、W05 在**同一客戶**從適合度評估 A 換到 B 時的兩個缺陷。產品及測試版 `b5d8b810f00ef9739d5a22b5081d4efdc5deb950` 後只補本檔，最終候選 SHA、整組回歸及同版快檢見 #727。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與證據 | 未驗項與限制 |
+|---|---|---|---|---|
+| W01 舊格式未決釐清使 B 一直讀取失敗 | [MatchingScreen](../../../apps/admin/src/features/matching/MatchingScreen.tsx) 的 `load/readOriginal/attemptScope` 依原操作者、客戶路徑與固定歷史評次核對評估引用。B 只取自己的紀錄 | A 評次 3、版本 10 未決，B 評次 4、版本 11 原得 MATCHING_READ。修後 B 重載及來回切換均可用，無 A 鍵或判斷。兩鍵並存時 B 僅核對自己，A 的儲存字串不變 | 下方 Node 原案組。`fe6813ea` 反例 12 失敗，`e505c605` 隔離及同案舊鍵 2 過，exit 0。當時 A 仍無核對入口，續修下一列 | 歷史評次錯誤、不可讀或權限撤銷時保留未決命令，不猜測歸屬 |
+| W01／W05 A 重評已落帳，回應遺失後只看得到 B | `synthetic.py::_read_profile` 取最新評估，`service.py::_update/_view` 追加評次並保留原引用。`MatchingScreen.load/command` 在 A 僅保留核對所需的版本與評次。重播前重查目前及原評次、權限與輸入路由 | A 評次 4、版本 11 重評後變 B 評次 5、版本 12。舊版查原筆只顯示不符。修後整頁重載、原案切換及 403 復權後，僅 A 可明確按原鍵重播，原 URL、If-Match、內容均不變 | `fe6813ea` 反例 13 失敗，`881194dc` 兩反例在內共 14 過，exit 0。見[原案回歸](../../../apps/admin/tests/matching-context.test.mjs) | 同分頁 sessionStorage，未跨裝置。VM 未開服務或真瀏覽器 |
+| 版本倒退、延遲、錯誤收據、未送達 | `superseded` 要求新評次及匹配版本均前進且達到已見最高版本。`matching/http.py` 先驗角色，`MatchingService._command` 先核對原收據再比對版本 | 403、倒退、預查途中切 B 不送出。舊案只接受確認重播的有效收據，釐清或判斷必須符合原評次。無收據時舊 If-Match 得 412，明確比較後仍無 B 的操作 | `b5d8b810` 原案組 16 過，exit 0。[行程內命令](test_ux5_matching_subflow_behavior.py) `test_original_receipt_after_assessment_change_never_writes_to_new_case` 在 `9447cbb6` 重評、請求釐清、確認無方案 3 過，exit 0 | 合成來源與記憶體 repository。各命令僅增一次，跨案重播、銷售 403 及未送達 412 均未另寫入 |
+| `operational_acceptance_sha` | 下方差異表、原案組與 M03 寫入證據 | 尚未登錄 | 需同候選獨審、完整 CI 及合併後重驗 | 新 merge SHA、正式 PG schema 與恢復 |
+| `ux_v5_acceptance_report` | [UAT](../../e2e/ux5_uat/README.md) 與本節案例 | 尚未登錄 | 待新合併版繁中 Windows Chrome／Edge 1440×900 重收 S03.1／S03.2，含兩入口、換案、重載、拒絕與恢復 | 不沿用 #700 的 Windows 證據 |
+
+### 重現與驗證
+
+- Node 22.23.5、Python 3.12.3。使用下一節的命令。反例提交 `fe6813ea60dadee7bfafc5110c270c5dc7c3654b` 的產品與退修版相同。執行 `node --test apps/admin/tests/matching-context.test.mjs` 得 11 過 2 敗，exit 1。JSDOM 1440×900 載入正式 App，僅模擬 HTTP。重載時銷毀文件並只轉移 sessionStorage。歷史 A 不改成 B。可在獨立匯出目錄安裝 admin 相依後重跑。
+- M03 窄測使用下方函式執行 `run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_matching_subflow_behavior.py -k original_receipt_after`。用正式 M03 建立新評估，重評情境延後執行合成 worker，讓舊結果先過期。比較前後評次、收據、活動、稽核、outbox、釐清與專業判斷，核對歷史 A 及現行 B。
+- 另於 `b5d8b810` 用本機暫存 `roundtrip.py` 串接上述兩端（`python3 -B`，exit 0）。`matchingWindow` 與正式 App 透過 stdin/stdout 將 fetch 送到同一個 TestClient，禁止 socket bind。A 第 2 次評估重評，遮蔽已提交的 200，查原筆、整頁載入 B 再載入 A，撤銷合成展示權限得 403，復權再核對。匹配版本 3 → 4，原請求及重播均 200，重播標記 false → true，評次、收據、活動、稽核及 outbox 各 +1，釐清與判斷各 +0。可重跑的 UI 和 API 案例分別在上述兩檔。
+- `b5d8b810` Node 204 過、0 略過，腳本語法、型別與建置 exit 0，Vite 主檔 1,674.96 kB 有大小提示。離線收據首次 63 過 3 敗，exit 1，執行中提交使 `receipt.binding` 的工具 SHA 檢查失敗。固定 `b5d8b810` 後原命令重跑 66 過，exit 0。KYC 與 QA 於 `9447cbb6` 分開啟動，各 38、39 過，exit 0。TestClient 提示 httpx 棄用。
+- `python3 -B scripts/validate_contracts.py` 通過 358 個操作、702 個 schema、82 項事件契約，exit 0。本輪僅改 `MatchingScreen.tsx`、上述兩份測試與本檔，未調整 API、RBAC、事件、SQL 或 migration。正式門檻、重評週期、人工覆核範圍仍待核定。
+
 ## 2026-12-29 原案改查後寫入另一客戶
 
 Codex2 退回 [#700](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/700) 的 P1（`d1bde174fa7347d5847ef42aff4e46c0`）。兩案皆在該審查員的權限內。路由、評估詳情和輸入都顯示甲，按「請求釐清」卻寫到乙。S00.2 第 60–64 行、UC-03 第 12–13 行（設計 `440793a2`）及工作包第 36、55、242 行要求由原案帶入客戶及評估版本。前輪停售、重評與服務範圍的紀錄保留在下方。
@@ -46,7 +66,8 @@ run_matching_suite() {
 }
 run_matching_suite tests/e2e/ux5_uat/test_matching.py
 run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching
-run_matching_suite --import-mode=importlib --rootdir=. tests/modules/kyc_suitability qa/test_ux_v{4,5}_matching.py qa/test_ux_v4_shell.py qa/test_ux_v5_workbench_assignment.py
+run_matching_suite tests/modules/kyc_suitability
+run_matching_suite --import-mode=importlib --rootdir=. qa/test_ux_v{4,5}_matching.py qa/test_ux_v4_shell.py qa/test_ux_v5_workbench_assignment.py
 ```
 
 - `a8eb6d25` Node 合計 199 過、0 跳過，腳本語法及建置均 exit 0。Vite 提示主檔 1,673.08 kB 超過 500 kB。抽屜測試改用實際評次和 stale，改字後重查再測焦點、捲動與取消。離線收據要求已提交的工具版本，提交前的版本核對失敗未列為產品結果。
