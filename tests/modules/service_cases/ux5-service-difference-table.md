@@ -136,3 +136,25 @@
 
 - `operational_acceptance_sha` 未登錄。新候選需重新獨審及完整 CI，合併後固定實際產品 SHA，收集 Chrome 與 Windows Edge 繁中 1440×900 全流程、拒絕、未知及恢復原件。
 - `ux_v5_acceptance_report` 未登錄。依 [驗收探針](ux5-service-uat-evidence.md) 逐件核對原件、實跑數及未滿足條件後交獨審。舊核准與離線測試均不抵用。
+
+### Claude2 獨審 f59b1d9b 後的 F1–F3
+
+退修來源為 UX5-SERVICE 代次 `f8456b29ccf848078d69f8ba015e1b27`，原候選 `f59b1d9bbb0d41fc1d1f0a7dea8de3dd17972e03`。PR #673 的共同基點為 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2`。本輪程式及測試版為 `5e0a4924beadf3d66fbf2427ea390a48ff768c20`。交審 SHA 另含本表，以原卡 handoff 為準。
+
+| 觸發與定位 | 舊版重現與修改邊界 | 本輪證據 |
+| --- | --- | --- |
+| F1　E-5 會員出席且同意後無法受理 | U 的 follow-up 測試找不到按鈕。活動列只有客戶末六碼，受理表單要求三個 ID。由 `ServiceActivities.tsx::ActivityDetail` 在客服有受理權、活動未取消、出席、同意且有同意 ID 時開啟 `CaseIntake.tsx::IntakeForm`。現有未決請求優先，仍須人工送出 | U 核對三個 ID、未出席、缺同意、取消、主管無入口及失聯原鍵重送。離線 `service.mjs::serviceFlow` 分兩場測不同意及同意，後者 POST 201。由 `run.py::ServiceFlow.evidence` 與 `receipt.py::service_flow` 核對活動、客戶、同意、案件來源、畫面路由與銷售資料未變。原後端權益和有效同意檢核不變 |
+| F2　S14.2 確定拒絕誤導重送 | U 的 16 項英文 detail 拒絕案例未顯示原因。`ServiceFulfillmentWorkbench.tsx::readable` 沿用 `useCommand.ts::refusal`，補十個原因，保留 412 與未決處理 | U 逐項核對拒絕與未列代碼。排程已核准回覆送出原研究 ID，收到 publication_not_usable 後重讀，撤回警示顯示問題版本。元件測試替代 HTTP 回應 |
+| F3　S14.3 暫估及實際成本漏出分攤代碼 | U 的 CODE 檢查捕捉原代碼。`ServiceCostEvidence.tsx::CostSummary` 顯示加權最大餘數法，仍驗證原版本 | U 與 `ux5-cost-workbench.test.mjs` 分別核對暫估、實際明細。首輪整批 155 過 1 敗，舊測試要求顯示原代碼，已改查中文並排除原代碼 |
+
+重現命令為 `node --test apps/admin/tests/service-workspace.test.mjs`。在原候選只加入 `11148b51` 的測試，28 過、18 敗，退出 1。修正後分別以 `--test-name-pattern` 選取 UC-14-E、S14.2 refusal、unsettled activity，2、16、1 項通過，退出 0。後續補實際回覆表單送出及 403、422 情境。離線收據須先提交工具檔，首次在未提交時拒絕 modified receipt.py，提交後單跑 `test_service_originals_and_browser_assertions` 通過。
+
+| 回歸命令 | 結果與範圍 |
+| --- | --- |
+| `node --test --test-concurrency=2 apps/admin/tests/service-workspace.test.mjs tests/modules/service_cases/*.test.mjs` | 5e0a4924，156 過，0 略過，退出 0 |
+| `cd apps/admin && node_modules/.bin/tsc -b` | 本輪產品碼 b287a147，退出 0 |
+| `PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/e2e/ux5_uat/{test_service,test_receipt,test_ci_integration}.py --tb=short` | 5e0a4924，307 過，退出 0，含上輪環境未能驗證的 checkout_and_pair。Starlette TestClient 棄用警告 1。合成來源、jsdom、記憶體儲存、空白圖片，不計正式瀏覽器驗收 |
+| `PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/service_cases qa/test_ux_v{4,5}_service.py` | b287a147 起跑，390 過，退出 0，Starlette TestClient 棄用警告 1。本輪未改產品後端及 Python 模組測試 |
+| `git diff --check f59b1d9b` | 退出 0 |
+
+產品 API、事件、權限、資料表與 migration 無變更。僅離線驗收收據新增兩張流程圖、兩筆寫入與結果，舊收據不能代替本版。B2、B3 仍依上表協調。hosted PG 多連線、同版完整 CI、合併及兩項正式驗收仍待執行，未登錄 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
