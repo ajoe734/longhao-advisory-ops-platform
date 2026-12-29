@@ -30,6 +30,16 @@ const REFUSED: Record<string, string> = {
   service_contact_consent_required: "缺少這位會員目前有效的聯絡同意。",
   contract_reference_mismatch: "這份契約不屬於本案客戶，或本案已連結其他契約。",
   payment_reference_mismatch: "這筆付款不屬於本案客戶，或本案已連結其他付款。",
+  original_case_ended: "原案已結案，請先重開原案再合併。",
+  original_case_mismatch: "原案與本案必須是同一位客戶的同一問題，請核對原案。",
+  maker_checker_violation: "請由草擬人以外的合資格人員獨立覆核。",
+  approval_expired: "核准已過期，請重新送審。",
+  approval_mismatch: "核准內容與回覆或研究依據不符，請核對版本並重新送審。",
+  channel_binding_not_verified: "聯絡通路尚未驗證，請核對客戶與通路綁定。",
+  new_investment_judgment_blocked: "回覆包含新的投資判斷，請先提出研究需求。",
+  research_already_requested: "本案已提出研究需求，請查閱原需求進度。",
+  work_time_already_recorded: "這筆工時已登錄，請查閱原紀錄並視需要校正。",
+  refund_outcome_pending: "退款結果尚未確認，請待財會核實後再結案。",
   evidence_not_found: "找不到這份證據，請核對證據 ID。",
 };
 
