@@ -44,7 +44,8 @@ jq -r '.rows[] | [.variant,.group,.case,.status,.detail] | @tsv' "$OUT/diagnosti
 
 - receipt.json 逐列列出工具、基準、樹、補丁、輪次、瀏覽器、原件相對路徑與 SHA-256。先重建兩棵樹與完整清單，再核對原件和每個 JSON 的身分，最後重算 diagnostic.json。缺列、混輪、重複、錯 SHA、損毀與不符的報告均失敗。
 - 每個 variant/group 有 raw.log、exit.json、逐案 JSON。HTTP 依請求先後保存 M12 路徑、方法、body、原鍵、If-Match、狀態、回應、ETag、重播及可用的庫存筆數。fixture 初始化期間尚無 snapshot。模組與 DOM 以套件記錄，細項見原始日誌。瀏覽器保存 setup、requests、實際 innerText、版本和同名 PNG。原始樹缺入口時保存當下畫面與錯誤，不補造提示。
-- 退出 0 要求全列 passed。1 代表存在 failed、not_run 或核驗拒絕（見錯誤），2 代表發現 collector_error。無樣本、全跳過、收證程序失敗均不可當成通過。已知原樹缺陷會讓總結果非零，工作流仍上傳原件。判讀以逐列內容為準。
+- 一般執行時，0 表示逐列 passed，1 表示產品 failed 或 not_run，2 表示有 collector_error，3 表示核驗拒絕、參數錯誤或程序例外（含摘要不符、混輪、缺件）。子程序的原始退出碼另見各組 exit.json。
+- 工作流使用 `--check-known-defects`。也可在上述 verify 指令後加此旗標。此模式先做同樣的完整性核驗，要求 94 個不同案例、無 collector_error，且所有非 passed 列的 variant、group、case、status、detail 與 run_bonus.py 的 known_defects 完全一致才退出 0。新增、消失、原因或狀態改變退出 4。2、3 仍失敗。HTTP 比完整 SpecGap，422 比完整問題內容，僅略過堆疊位置與隨機 correlation UUID，逾時比完整訊息與定位器。工作流摘要列出產品未通過及各類筆數，逐案以 diagnostic.json 為準。
 
 ## 母卡逐項對照
 
@@ -91,3 +92,19 @@ patched/chrome/unknown.json 顯示「查詢」同時命中退款與發放。修�
 `71484ee397e675321ac62b50c8df89c97fee16c5`，收據重驗 94 列一致，36 張 PNG。PG 16.16 補丁版五列通過，未知查詢已可操作。
 patched/chrome/refund.json 與 msedge 同列只有 GET，-15、-35 仍是建議值，未建立前要求「已追調」是收證流程錯誤。
 後續用畫面逐筆帶入原分錄、填證據及理由、建立、回查，保留「已追調」要求，核對五個請求、不同原鍵、原受領人、歷史批次與不自動扣薪。
+
+### PR #720 Claude2 首輪 F1–F3
+
+[舊候選 06a701e04de01a7dad084dc6a34df2ab0c57e660](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52440767526) 的原件以 verify 重驗，原樹 19 passed、26 failed、1 not_run，補丁樹 42 passed、6 failed。新候選完整 SHA、run、receipt digest 與重驗結果隨同一張卡的 handoff 記錄。
+
+| 觸發 | 舊版重現與修正 | 驗證 |
+|---|---|---|
+| F1 已知產品失敗阻塞完整 CI | 舊收據 verify 退出 1，工作流也失敗。改由 verdict 嚴格核對版本控管的完整清單 | test_gate 覆蓋符合、增減、狀態及原因改變、缺列與收證器錯誤 |
+| F2 摘要拒絕與產品失敗混碼 | 舊 verify 加 `--digest bad` 也退出 1。CLI main 將核驗例外分流 | test_cli_rejection 對錯摘要及缺件均要求 3，test_gate 對收證器錯誤要求 2 |
+| F3 結果被蓋住仍通過 | 舊 bonus.mjs verify 對 patched/chrome/{draft,returned}.json 均回空陣列。capture 在截圖前用 Range.getClientRects 保存各文字節點的 layout，check 重算視窗邊界與文字相交，政策限結果欄 | test_bonus.mjs 含相鄰、重疊、超窗、缺量測及表單提示冒充結果。量測針對文字範圍，未檢查非文字圖層遮擋 |
+
+交 DEV-FIX-2B0E7D8C6C906E9E 核對兩瀏覽器的 patched 原圖與 JSON。
+apps/admin/src/features/commissions/styles.css 第 6–8 行兩樹相同。
+PolicyResult 的 draft、returned 中 policy_sha256 蓋住「未核定」，期間壓到「衰減與品質」，returned 補正項 base_pool_rate 另壓到 state。
+effective 的費率欄名與值被摘要蓋住。PayoutPanel 的 unknown 有 reconciliation_required 與 total 重疊。
+保留上述產品缺陷及 preview 原契約與促成者、unknown 原支付識別、effective 核定附件缺漏，未變更產品或 DEV-8 補丁。

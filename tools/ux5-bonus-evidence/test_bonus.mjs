@@ -236,3 +236,38 @@ test("a refund trace requires both original entries to be adjusted then read bac
   requests[3].headers = requests[1].headers;
   assert.ok(check(row).length);
 });
+
+test("a visible form hint cannot stand in for the obscured draft rate", () => {
+  const row = {
+    case: "draft",
+    identity: "commission-operator",
+    seed: { policy: "p1" },
+    requests: [
+      {
+        method: "GET",
+        path: "/api/v1/commissions/policies/p1",
+        status: 200,
+        result: JSON.stringify({ id: "p1", state: "draft", policy_version: 1 }),
+      },
+    ],
+    layout: [
+      ["", "留空＝未核定"],
+      ["id", "p1"],
+      ["版本與期間", "版本與期間 v1"],
+      ["衰減與品質", "衰減與品質"],
+      ["state", "draft"],
+      ["base_pool_rate", "base_pool_rate"],
+      ["base_pool_rate", "未核定"],
+      ["policy_sha256", "0123456789abcdef"],
+    ].map(([field, value], i) => ({
+      field,
+      value,
+      target: true,
+      boxes: [[0, i * 30, 150, i * 30 + 20]],
+    })),
+  };
+  row.text = row.layout.map((n) => n.value).join("\n");
+  assert.deepEqual(verify(row), []);
+  row.layout.at(-1).boxes = [[45, 180, 460, 200]];
+  assert.ok(verify(row).includes("重疊：未核定"));
+});
