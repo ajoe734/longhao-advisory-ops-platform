@@ -18,6 +18,7 @@ from run_member import ADVISOR, MEMBER, OTHER, SUP, PLAN, check_case, read, save
 from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import utc_now
+from modules.decision.synthetic import SYNTHETIC_AGENT_VERSIONS
 from modules.member_portfolio.ports import BenchmarkReference, DeliveryStageSnapshot, ExecutionTarget
 from modules.member_portfolio.service import ANALYSIS, COMMERCIAL, REPORTING
 from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
@@ -82,7 +83,16 @@ def activation(p, case, s, show):
     assert str(binding.customer_id) == s["customer"] and str(binding.contract_id) == s["contract"]
     assert binding.agent_ref == last["agent_ref"] and str(binding.source_snapshot_id) == s["source"]
     p.get(qa.OTHER_ADVISOR, p.route, status=404)
-    assert p.receive(p.event(binding)).json()["state"] == "received"
+    # M02's synthetic provider allocates a per-customer reference. Pin the
+    # catalogue revision independently of the incoming event, for this case only.
+    assert binding.agent_ref.startswith("synthetic-member-agent-")
+    assert SYNTHETIC_AGENT_VERSIONS.get(binding.agent_ref, "1") == "1"
+    with p.patch.context() as patch:
+        patch.setitem(SYNTHETIC_AGENT_VERSIONS, binding.agent_ref, "1")
+        assert p.receive(p.event(binding)).json()["state"] == "received"
+        wrong = p.event(binding)
+        wrong["portfolio"]["agent_ref_version"] = "2"
+        refused(post_event(p.client, wrong), 409, "DECISION_MEMBER_BINDING_MISMATCH")
 
 
 def recovery(p, case, s, show):
@@ -342,20 +352,26 @@ if os.getenv("MEMBER_BROWSER_DIR"):
             save(file, record)
 
 
-def test_offline_original_reference_and_recovery(portfolio):
+@pytest.mark.parametrize("case", ["09-A-N01", "09-A-E02"])
+def test_offline_original_reference_and_recovery(portfolio, case):
     p = portfolio
     s = sample_for(p)
-    provider = reference_provider(p)
-    provider.lose_next_receipt = True
-    ok(p.consent(ANALYSIS, REPORTING))
     root = p.route + "/reference-requests"
-    created = ok(p.post(SUP, root, {"advisor_id": s["advisor"]}, version=p.version())).json()
-    assert p.view()["status"] == "mapping_pending"
-    ok(p.post(SUP, root + "/" + created["adoption_report_id"] + "/reconcile", {}, version=p.version()))
-    assert (provider.create_calls, provider.query_calls) == (1, 1)
-    agent = p.view()["reference_requests"][-1]["agent_ref"]
-    ok(p.bind(source(p, s, agent_ref=agent)))
-    assert str(p.binding().source_snapshot_id) == s["source"]
+
+    def operate(through=None):
+        if through in ("create", "lost"):
+            ok(p.post(SUP, root, {"advisor_id": s["advisor"]}, version=p.version()))
+        elif through == "reconcile":
+            ok(p.post(SUP, root + "/" + s["request"] + "/reconcile", {}, version=p.version()))
+        else:
+            ok(p.post(SUP, p.route + "/portfolio", {"source_snapshot_id": s["source"],
+                      "advisor_id": s["advisor"]}, version=p.version()))
+
+    activation(p, case, s, operate)
+    binding = p.binding()
+    assert binding.agent_ref == p.view()["reference_requests"][-1]["agent_ref"]
+    assert binding.agent_ref != "synthetic-member-agent-01"
+    assert binding.agent_ref not in SYNTHETIC_AGENT_VERSIONS
     assert not p.world.failures
 
 
