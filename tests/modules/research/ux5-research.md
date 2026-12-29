@@ -1000,3 +1000,29 @@ git diff --check 6041d2cb
 | 4 UC06-D 接手存證中斷 | retry_assignment[takeover]，_step 在 M06 提交後才寫入 | hold_research 下同成敗 |
 | 5 UC06-A/B/C 建版中斷 | retry_evidence[provenance,adopt,revise]，upload 在 M07 提交後補問題 | 原稿及回覆與建版一致 |
 | 6 UC06-C 回應讀取中斷 | retry_evidence[return,close]，_review、_step 於 _view 後才留下收據 | 原鍵續取，保留授權與版本檢查 |
+
+#### 本輪實測
+
+測試提交 d9cc43756e363b953a290ad63e369a304d29f31f 只增案例及證據，產品碼同 e78edf5d。下列命令沿用本文件 962 行的 PYTHONPATH 與 run_research_tests，目錄為本工作樹根。HTTP 用記憶體 TestClient，僅對指定的讀取或寫入注入逾時。回執由 M09 合成 webhook 驗章，未接觸會員或真實傳送端。
+
+| 項目 | 版本、結果與限制 |
+|---|---|
+| 1 建單及送前 | d9cc4375 的第 1 組 3 敗（pytest exit 1），含兩筆 suppressed 和下列第 2 項。尚未修改 M09。workers/tasks/legendflow_delivery/consumer.py 的 consume 對 prepare_dispatch 的 DependencyUnavailableError 已有 retry 分支。送前則需 service.py 重試同 job，維持當下資格及內容重驗。不能在 synthetic_projections.py 用已終止的訊息猜測逾時。已請 Supervisor 協調 plugin.py 與 service.py。 |
+| 2 送達 | c663fa5a 的 research/signing.py 以 waiting 計 queued、accepted、sent，僅 delivered 算送達。第 3 組 4 過，第 4 組 SignScreen 兩態 2 過，均 exit 0。_check_receipts 核對同一 publication 的唯一訊息、delivered_at 及 sent、delivered 回執。 |
+| 3、4 改派 | d9cc4375 第 2 組 8 敗（pytest exit 1，含下列 5、6）。M06 3→4 未留證、改派往返可簽 202、待查回呼 accepted。49c47850 第 5 組 6 過，97 組鎖序零循環。research/service.py 以 M06 成功 assign_review_case 收據的 aggregate_version 識別交接，在 hold_research 下先存證再做 CAS。第 8 組再測凍結、單筆、批次及回呼拒絕。 |
+| 5 建版 | d9cc4375 採用時來源存證、解題存證及修訂上傳回覆存證三次 500→412。6bd8ce4e 於 M07 InMemoryRepository.draft_transaction 以既有 copy-on-write 狀態回滾未完成的建版與收據，研究端清理新增的工作區資產。第 6 組 3 過，48 組鎖序零循環。第 8 組核對前後版本與原稿、問題狀態及原鍵 503→201。 |
+| 6 回應中斷 | d9cc4375 退回及結案各 500→412。8f5baa17 在 _committed_view 組裝前保留指紋，原鍵重驗授權後重建，無第二次寫入。第 7 組 8 過，48 組鎖序零循環。d81519d0 第 8 組 9 過，95 組鎖序零循環，含換內容 409、過版新鍵 412、原鍵重取 201。第 5–8 組皆 exit 0。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 兩者均待同版驗收。此輪無契約、事件或 migration 變更。沿用 M06 review.command_response；記憶體復原不涵蓋重啟、外部物件存放區清理、PG 或 RLS。VM 禁止啟動服務，未跑 1440×900 瀏覽器或真實供應商。正式簽署方法與覆核政策仍待核定。 |
+
+```bash
+run_research_tests qa/test_ux_v5_research.py -k 'retry_readability or (revision_restore and None)'
+run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence or retry_assignment'
+run_research_tests qa/test_ux_v5_research.py -k 'revision_restore or publication'
+node --test --test-name-pattern '依回執' tests/modules/report_signature/ux5-signing-outcome.test.mjs
+run_research_tests qa/test_ux_v5_research.py -k 'retry_assignment or reassignment_after or revision_reverify' -p tests.modules.research.lock_trace
+run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence and (adopt or provenance or revise)' -p tests.modules.research.lock_trace
+run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence or revision_evidence' -p tests.modules.research.lock_trace
+run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence or retry_assignment' -p tests.modules.research.lock_trace
+```
+
+8f5baa17 依上節分跑 M07 73 過、M06 53 過、People 12 過、M09 69 過、Node 391 過（含 SignScreen 兩態），均 exit 0。另在 apps/admin 執行 ./node_modules/.bin/tsc -p tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null 及 tsconfig.node.json 同參數，均 exit 0。d81519d0f2e2fe9a5493a2647f2e0116c5425c89 僅再加強 QA。validate_contracts.py、validate_docs.py、validate_sql.py 及 git diff --check 64064990 HEAD 均 exit 0，372 操作、723 schemas、82 事件、14 SQL 檔 2819 敘述。以 python3 -B、runpy.run_path('api/build_contracts.py') 攔截 Path.write_text 比對現有 169 份產物全部相同，exit 0。
