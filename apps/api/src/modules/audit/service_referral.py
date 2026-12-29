@@ -1523,7 +1523,12 @@ class ServiceReferralService:
         ]
         try:
             pairs = self._load_validated_case_events(actor, case_uuid, correlation_id=corr)
-            candidates = [candidate for candidate, _ in pairs]
+            # Do not offer a second intake for an already mapped historical record.
+            # Keep the original ID on the immutable receipt and history.
+            mapped = self.store.mapped_sources(actor.tenant_id) if hasattr(self.store, "mapped_sources") else {}
+            existing_ids = {row["id"] for row in existing}
+            candidates = [candidate for candidate, _ in pairs
+                          if mapped.get(candidate["source_event_id"]) not in existing_ids]
         except Exception as error:
             if not _is_source_unavailable(error):
                 raise

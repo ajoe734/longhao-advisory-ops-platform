@@ -383,35 +383,35 @@ def register(runtime) -> None:
         principal = actor(request)
         if referrals is None:
             raise PlatformError(503, "AUDIT_SERVICE_SOURCE_UNAVAILABLE", retryable=True)
-        return principal
+        return principal, referrals
 
     @router.get("/service-cases/{case_id}/referrals", operation_id="inspect_audit_service_case_referrals")
     def inspect_case(request: Request, case_id: UUID):
-        return referrals_call(request, "inspect_case_referrals", case_id, correlation_id=UUID(request.state.correlation_id))
-
-    def referrals_call(request, method, *args, **kwargs):
-        principal = auditor(request)
-        return getattr(referrals, method)(principal, *args, **kwargs)
+        principal, service = auditor(request)
+        return service.inspect_case_referrals(principal, case_id, correlation_id=UUID(request.state.correlation_id))
 
     @router.get("/service-referrals", operation_id="list_audit_service_referrals")
     def referral_list(request: Request, state: str | None = None, case_id: UUID | None = None):
-        return referrals_call(request, "list_referrals", state=state, case_id=case_id)
+        principal, service = auditor(request)
+        return service.list_referrals(principal, state=state, case_id=case_id)
 
     @router.get("/service-referrals/{referral_id}", operation_id="get_audit_service_referral")
     def referral_detail(request: Request, referral_id: UUID):
-        return response(referrals_call(request, "read_referral", referral_id))
+        principal, service = auditor(request)
+        return response(service.read_referral(principal, referral_id))
 
     @router.get("/plans/{plan_id}/findings/{finding_id}/service-referrals",
                 operation_id="list_audit_finding_service_referrals")
     def finding_referrals(request: Request, plan_id: UUID, finding_id: UUID):
-        return referrals_call(request, "list_referrals_for_finding", plan_id, finding_id)
+        principal, service = auditor(request)
+        return service.list_referrals_for_finding(principal, plan_id, finding_id)
 
     async def decide(request, name, referral_id=None):
-        principal = auditor(request)
+        principal, service = auditor(request)
         method, schema = {
-            RECEIVE: (referrals.receive_referral, "AuditServiceReferralReceiveRequest"),
-            ACCEPT: (referrals.accept_referral, "AuditServiceReferralAcceptRequest"),
-            REJECT: (referrals.reject_referral, "AuditServiceReferralRejectRequest"),
+            RECEIVE: (service.receive_referral, "AuditServiceReferralReceiveRequest"),
+            ACCEPT: (service.accept_referral, "AuditServiceReferralAcceptRequest"),
+            REJECT: (service.reject_referral, "AuditServiceReferralRejectRequest"),
         }[name]
         args = {} if name == RECEIVE else {"referral_id": referral_id, "expected_version": _expected_version(request)}
         body = await _request_body(request, schema)

@@ -28,6 +28,8 @@ cluster = recovery.cluster
 
 if not PATCHED:
     def test_isolated_host(tmp_path):
+        from xml.etree import ElementTree
+        assert not os.environ.get("REFERRAL_PATCH_APPLIED"), "missing M13 registration in patched host"
         # Copy tracked files only. Never modify another owner's checkout.
         checkout = tmp_path / "host"
         checkout.mkdir()
@@ -41,11 +43,19 @@ if not PATCHED:
         dependencies = ROOT / "apps/admin/node_modules"
         if dependencies.is_dir():
             (checkout / "apps/admin/node_modules").symlink_to(dependencies.resolve(), target_is_directory=True)
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(checkout), str(checkout / "apps/api/src")]))
-        subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "--tb=short",
+        env = dict(os.environ, REFERRAL_PATCH_APPLIED="1", PYTHONPATH=os.pathsep.join([str(checkout), str(checkout / "apps/api/src")]))
+        subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "--tb=short", "--junitxml=referrals.xml",
                         "tests/modules/audit/test_ux5_service_referral.py",
                         "tests/modules/audit/test_ux5_service_referral_integration.py"],
                        env=env, cwd=checkout, check=True)
+        cases = {row.attrib["name"]: row for row in ElementTree.parse(checkout / "referrals.xml").iter("testcase")}
+        required = ["test_mounted_routes", "test_failures_and_recovery"]
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            required.append("test_postgres_restart")
+        if dependencies.is_dir():
+            required.append("test_mounted_dom")
+        for name in required:
+            assert cases[name].find("skipped") is None, name
 
 
 def service_event(client, *, restricted=False, asset=None):
@@ -175,10 +185,20 @@ def pg_host(root):
     from modules.service_cases.postgres_repository import PostgresRepository as M13Repository
     from tests.modules.audit.test_ux5_population_lock import Source
 
-    client = recovery.platform(root, Source())
-    client.app.state.runtime.service_case_service.repository = M13Repository(
-        f"host={root} dbname=postgres user=referral_m13")
-    return client
+    from modules.service_cases.automation import LocalDraftingAssistant
+    from modules.service_cases.ports import (
+        FakeChannelBindings, FakeIntegrationKeys, FakeKnowledgeBase, FakeObjectAssetStore, FakeSuppressionRequests,
+    )
+
+    providers = recovery.AuditProviders(f"host={root} dbname=postgres user=audit_test", recovery.TestArchive(root),
+                                         recovery.TestChain(), recovery.directory, Source(), recovery.POLICY)
+    config = recovery.AuditConfig(environment="test", audit_providers=providers, service_case_adapters=dict(
+        repository=M13Repository(f"host={root} dbname=postgres user=referral_m13"),
+        object_assets=FakeObjectAssetStore(), knowledge_base=FakeKnowledgeBase(), channel_bindings=FakeChannelBindings(),
+        suppression=FakeSuppressionRequests(), assistant=LocalDraftingAssistant(), integration_keys=FakeIntegrationKeys(),
+    ))
+    runtime = recovery.PlatformRuntime.bootstrap(config, authenticator=recovery.ExtendedSyntheticAuth())
+    return recovery.TestClient(recovery.create_app(runtime))
 
 
 def postgres_restart(cluster):
@@ -251,11 +271,13 @@ def check_cutover(client, admin, payload):
         tx.save_referral(rid, dict(initial, initial_snapshot=initial))
         proof = tx.asset(binding)
     assert post(client, REF, payload).json()["code"] == "AUDIT_REFERRAL_CUTOVER_INCOMPLETE"
+    assert get(client, inspect_path(payload)).json()["source_status"] == "pending_verification"
     admin.execute("""INSERT INTO internal_audit.service_referral_event_alias
                      (tenant_id,referral_id,legacy_id,legacy_fingerprint,alias_source_event_id,official_fingerprint,proof_asset_id)
                      VALUES (%s,%s,%s,%s,%s,%s,%s)""", (tenant, rid, legacy, old_hash, official, current, proof))
-    for event_id in (official, legacy):
-        result = post(client, REF, {**payload, "source_event_id": str(event_id)})
+    assert get(client, inspect_path(payload)).json()["candidates"] == []
+    for event_id in (legacy, official):
+        result = post(client, REF, {**payload, "source_event_id": str(event_id)}, key="cross-cutover")
         assert result.status_code == 200 and result.headers["Idempotency-Replayed"] == "true"
         assert result.json()["id"] == str(rid) and result.json()["history"] == initial["history"]
         assert result.json()["source"]["case_version"] is None

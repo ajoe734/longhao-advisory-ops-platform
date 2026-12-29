@@ -122,6 +122,10 @@ class PostgresRepository:
             """, (tenant,)).fetchall()
             return [(pid, tx.version(pid, version)["state"]) for pid, version in rows]
 
+    def mapped_sources(self, tenant):
+        with self.transaction(tenant) as tx:
+            return {str(official): str(rid) for rid, official, _, _ in tx.verified_aliases().values()}
+
     def referral_states(self, tenant):
         with self.transaction(tenant) as tx:
             return tx.referrals()
@@ -157,8 +161,6 @@ class PostgresRepository:
                 WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s
             """, key).fetchone()
             if command.aggregate_type == REFERRAL:
-                if prior and prior[0] != fingerprint:
-                    raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
                 return tx.execute_referral(self.catalog, command, principal, producer, handler, prior, fingerprint)
             pid = command.aggregate_id
             version = command.expected_version + 1
@@ -250,7 +252,7 @@ class Transaction:
                            alias_source_event_id=str(official), official_fingerprint=current)
             if not official or collision or digest(binding) != proof:
                 raise PlatformError(503, "AUDIT_REFERRAL_CUTOVER_INCOMPLETE")
-            aliases[official] = aliases[legacy] = (rid, official, current)
+            aliases[official] = aliases[legacy] = (rid, official, current, legacy)
         return aliases
 
     def execute_referral(self, catalog, cmd, principal, producer, handler, prior, fingerprint):
@@ -258,13 +260,23 @@ class Transaction:
         receive = cmd.name == f"m14.{RECEIVE}"
         rid = cmd.aggregate_id
         alias = None
+        fingerprints = {fingerprint}
         if receive:
             source = UUID(cmd.payload["source_event_id"])
             alias = self.verified_aliases().get(source)
             if alias:
-                rid, official, expected_digest = alias
+                rid, official, expected_digest, legacy = alias
+                # The same K1 may cross cutover in either direction. Only substitute
+                # a proven alias, keeping every other byte of the request bound.
+                alternate = legacy if source == official else official
+                fingerprints.add(command_fingerprint(replace(
+                    cmd, aggregate_id=referral_id_for(self.tenant, alternate),
+                    payload={**cmd.payload, "source_event_id": str(alternate)},
+                )))
                 cmd = replace(cmd, aggregate_id=referral_id_for(self.tenant, official),
                               payload={**cmd.payload, "source_event_id": str(official)})
+        if prior and prior[0] not in fingerprints:
+            raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
         self.lock("referral", self.tenant, rid)
         rows = self.referrals(rid)
         current = rows[0] if rows else None
