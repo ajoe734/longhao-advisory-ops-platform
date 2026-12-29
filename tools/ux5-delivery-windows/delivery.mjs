@@ -482,6 +482,8 @@ function checkSamples(record) {
     if (s.errors.length) continue;
     assert.deepEqual(s.requests.map(x => `${x.method} ${x.path} ${x.status}`).sort(),
       [list, "GET /health/ready 200", "GET /internal/platform/dev-identities 200"]);
+    const answer = sample(s.name, refs.find(([name]) => name === s.name)[1], s.complete);
+    for (const x of s.requests) assert.deepEqual(shape(x.response), shape(JSON.parse(JSON.stringify(brief(answer(x)[1])))), "answer of " + x.path);
     for (const key of ["client", "content", "left"]) assert.ok(Number.isFinite(s[key]) && s[key] >= 0, key);
     assert.ok(s.client <= s.content && s.left <= s.content - s.client + 1, "scrolled further than the content");
     assert.ok(typeof s.reason === "boolean" && typeof s.query === "boolean");

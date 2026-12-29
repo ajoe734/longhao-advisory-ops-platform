@@ -518,7 +518,9 @@ class Integrity(unittest.TestCase):
             for change in [lambda r: r["effects"].reverse(), swap("seq"), swap("op"), swap("line"), lambda r: r["effects"].pop(),
                            lambda r: r["effects"][1].update(key="b"), lambda r: [e.update(key="b") for e in r["effects"]],
                            lambda r: r["effects"][1].update(seq=0), lambda r: r["effects"].append(dict(r["effects"][0], seq=9)),
-                           lambda r: r["requests"].append(dict(seq=9)), lambda r: r.pop("facts")]:
+                           lambda r: r["requests"].append(dict(seq=9)), lambda r: r.pop("facts"),
+                           *[lambda r, n=n, value=value: r["facts"]["original"].__setitem__(n, value) for n in (0, 1) for value in (None, "", "x")],
+                           lambda r: r["effects"][1].update(thread=None)]:
                 self.assertIsNotNone(d.step_problem(changed(good, change, renumber=False)))
 
     def test_swapped_originals_keep_the_round_from_passing(self):
@@ -562,9 +564,9 @@ class Integrity(unittest.TestCase):
         self.assertTrue(states <= {name.partition("-")[2] for name in d.BROWSER})
 
     def test_browser_rows_are_those_of_the_collector(self):
-        code = "import(process.argv[1]).then(m => console.log(JSON.stringify(m.names.map(n => [n, !!m.specs[n].missing]))))"
+        code = "import(process.argv[1]).then(m => console.log(JSON.stringify(m.names.map(n => [n, m.specs[n].missing?.owner ?? null]))))"
         out = subprocess.check_output(["node", "-e", code, (d.HERE / "delivery.mjs").as_uri()], text=True, encoding="utf8")
-        self.assertEqual(json.loads(out), [[name, name in d.NO_ENTRY] for name in d.BROWSER])
+        self.assertEqual(json.loads(out), [[name, d.NO_ENTRY.get(name)] for name in d.BROWSER])
 
     def test_pinned_sources(self):
         for name, digest in d.SOURCES.items():
@@ -895,7 +897,7 @@ class Integrity(unittest.TestCase):
             return self.judge(["chrome"])
         code, out, err = judge(record)
         self.assertEqual((code, "UNTRUSTED" in err), (1, False), err)
-        self.assertEqual(re.findall("browser:(.*): not_run", err), d.NO_ENTRY)
+        self.assertEqual(re.findall("browser:(.*): not_run", err), list(d.NO_ENTRY))
         shots = record["rows"][0]["shots"]
         self.assertEqual([s.get("same") for s in shots], [None, shots[0]["file"], None])
         unmarked, copied = copy.deepcopy(record), copy.deepcopy(record)
@@ -903,7 +905,7 @@ class Integrity(unittest.TestCase):
         copied["rows"][0]["shots"][2].update(digest=shots[0]["digest"], same=shots[0]["file"])
         self.assertIn("its earlier picture", judge(unmarked)[2])
         # The collector has to have ended by itself, with the list that the reader finds again.
-        ended = json.dumps(dict(red=d.NO_ENTRY), ensure_ascii=False)
+        ended = json.dumps(dict(red=list(d.NO_ENTRY)), ensure_ascii=False)
 
         def end(body=ended, code=1, change=lambda data, jobs: None):
             data = copy.deepcopy(record)
@@ -931,7 +933,7 @@ class Integrity(unittest.TestCase):
         self.assertEqual(end()[0], 1)
         self.assertEqual(end(ended + "\n")[0], 1)
         for body in ["", '{"red":[]}', "Error: collector stopped", ended + "\nError: collector stopped", "Error: x\n" + ended, ended * 2,
-                     ended.replace("修訂待簽", "撤回完成"), json.dumps(dict(red=d.NO_ENTRY[:2])), '["red"]', "null"]:
+                     ended.replace("修訂待簽", "撤回完成"), json.dumps(dict(red=list(d.NO_ENTRY)[:2])), '["red"]', "null"]:
             code, _, err = end(body)
             self.assertEqual((code, "browser evidence" in err), (2, True), body)
         for code in (0, 2, None, -9, 3221225477):
@@ -955,8 +957,7 @@ class Integrity(unittest.TestCase):
 
 def windows_round(directory, meta, record=None):
     """The recorded shape of a red browser lane. Without a record its pictures are left to test_delivery.mjs."""
-    gap = dict(looked=["檢查時點"], owner="UX5-DELIVERY", reason="沒有入口")
-    rows = [dict(name=n, status="not_run", missing=gap) if n in d.NO_ENTRY else dict(name=n, status="passed") for n in d.BROWSER]
+    rows = [dict(name=n, status="not_run", missing=dict(looked=["檢查時點"], owner=d.NO_ENTRY[n], reason="沒有入口")) if n in d.NO_ENTRY else dict(name=n, status="passed") for n in d.BROWSER]
     samples = [dict(name=n, complete=c, errors=[], client=1122, content=1391 if n == "long" else 1122,
                     left=40 if n == "long" else 0, reason=c, query=c) for c in (False, True) for n in d.SAMPLES]
     d.write(directory / "browser.json", record or dict(identity=meta, rows=rows, samples=samples))
@@ -1128,6 +1129,9 @@ class ReadmeOnly(unittest.TestCase):
                 ("chrome", [(script, script.replace(d.MISSING, d.TOOL))], borne),
                 ("chrome", [("| `browser:S08.1-全部成功` | passed | - | - |", f"| `browser:S08.1-全部成功` | passed | - | {d.MISSING} |")],
                  "passed with a cause"),
+                *[("chrome", [("| `browser:S08.2-舊連結權益不足` | not_run | - | " + d.MISSING + " | UX5-DELIVERY |",
+                               "| `browser:S08.2-舊連結權益不足` | not_run | " + rest)], borne) for rest in
+                  (f"x | {d.MISSING} | UX5-DELIVERY |", f"- | {d.MISSING} | x |", f"- | {d.PRODUCT} | UX5-DELIVERY |")],
                 ("linux", [("test_gaps.py:202 (test line 202, call)", "test_gaps.py:203 (test line 203, call)")], borne),
                 ("linux", [(d.PRODUCT, d.MISSING)], borne), ("linux", [("| UX5-RESEARCH |", "| UX5-DELIVERY |")], borne),
                 ("linux", [(gaps, gaps.replace("| 9 | 2 |", "| 11 | 0 |"))], "no red row"),

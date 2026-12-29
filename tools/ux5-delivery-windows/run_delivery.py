@@ -88,7 +88,8 @@ BROWSER = ["S08.1-全部成功", "S08.1-部分未知", "S08.1-部分未知-舊�
            "S08.1-報告連結不可讀", "S08.2-修訂待簽", "S08.2-修訂待簽-無更正權", "S08.2-修訂待簽-無讀取權",
            "S08.2-撤回完成", "S08.2-通知部分失敗", "S08.2-舊連結權益不足"]
 # Without a formal entry in the pinned product a picture is no pass, whatever it shows.
-NO_ENTRY = ["S08.1-權益不符-檢查時點", "S08.2-修訂待簽", "S08.2-舊連結權益不足"]
+NO_ENTRY = {"S08.1-權益不符-檢查時點": "UX5-DELIVERY", "S08.2-修訂待簽": "UX5-RESEARCH 簽署接回、UX5-DELIVERY 停止待送",
+            "S08.2-舊連結權益不足": "UX5-DELIVERY"}
 GROUPS = {"linux": ["pg16", "M08", "M09", "gaps", "restore", "dom"],
           "chrome": ["delivery", "browser"], "msedge": ["delivery", "layout", "browser"]}
 # Matrix rows that belong to a group without carrying its name.
@@ -682,7 +683,10 @@ def check_steps(row):
     order = [[e["seq"] for e in part] for part in (requests, effects)]
     require(all(part == sorted(part) for part in order) and sorted(sum(order, [])) == list(range(len(requests + effects))),
             "order of the record")
-    require(list(row.get("facts", {})) == FACTS.get(case.partition("[")[0], []), "originals of the test")
+    require(all(e["thread"] in ("test", "other") for e in effects), "thread of an effect")
+    facts = row.get("facts", {})
+    require(list(facts) == FACTS.get(case.partition("[")[0], []) and all(
+        UUID.fullmatch(found[-1]) and all(map(UUID.search, found)) for found in facts.values()), "originals of the test")
     commands = {}
     for r in requests:
         if r["method"] == "GET":
@@ -701,7 +705,7 @@ def check_steps(row):
 def step_problem(row):
     try:
         check_steps(row)
-    except (ValueError, KeyError, TypeError, IndexError) as exc:
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         return f"{type(exc).__name__}: {exc}"
     return None
 
@@ -1285,8 +1289,7 @@ def check_causes(lane, items, facts):
             line, _, _, *found = PROBES[name]
             found = found if at == f"test_gaps.py:{line} (test line {line}, call)" else None
         elif owns("browser", name) and result == "not_run":
-            # Its owner stands beside the entry that is missing, in delivery.mjs.
-            found = (MISSING, owner) if name.partition(":")[2] in NO_ENTRY and owner != "-" else None
+            found = (MISSING, NO_ENTRY.get(name.partition(":")[2])) if at == "-" else None
         elif facts and (owns("delivery", name) or owns("layout", name)):
             found = cause(name, at, facts)
         require((category, owner) in [(UNKNOWN, "-"), tuple(found or ())[:2]], f"{lane}: {name} is not borne by its facts")

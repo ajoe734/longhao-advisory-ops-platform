@@ -197,9 +197,14 @@ function round(t, kept) {
   if (!kept) t.after(() => rmSync(dir, { recursive: true }));
   let index = 0;
   const rows = names.map(name => session(name, dir, () => index++));
-  const samples = [false, true].flatMap(complete => refs.map(([name]) => ({ name, complete, identity, version, errors: [],
-    client: 1122, content: 1122, left: 0, reason: complete, query: complete, requests: ["/internal/platform/dev-identities",
-      "/health/ready", "/api/v1/deliveries?limit=50"].map(path => ({ method: "GET", path, status: 200 })) })));
+  const samples = [false, true].flatMap(complete => refs.map(([name, ref]) => {
+    const answer = sample(name, ref, complete);
+    return { name, complete, identity, version, errors: [], client: 1122, content: 1122, left: 0, reason: complete, query: complete,
+      requests: ["/internal/platform/dev-identities", "/health/ready", "/api/v1/deliveries?limit=50"].map(path => {
+        const [status, body] = answer({ method: "GET", path });
+        return { method: "GET", path, status, response: JSON.parse(JSON.stringify(brief(body))) };
+      }) };
+  }));
   return { dir, record: { identity, version, rows, samples } };
 }
 
@@ -260,6 +265,8 @@ test("every change of a recorded row is refused", t => {
   for (const change of [
     s => s.length = 0, s => s.pop(), s => s.push(s[0]), s => s[0].identity = { ...identity, run: "8" }, s => delete s[0].identity,
     s => s[0].version = "1.2.3.4", s => s[0].left = null, s => s[0].requests.pop(), s => s[0].query = undefined,
+    s => delete s[0].requests[2].response, s => s[0].requests[2].response.items = [], s => s[3].requests[2].response = s[0].requests[2].response,
+    s => s[0].requests[2].response.items[0].state = "delivered", s => s[0].requests[2].response.items[0].allowed_actions = [],
   ]) {
     const copy = structuredClone(record);
     change(copy.samples);

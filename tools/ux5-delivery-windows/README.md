@@ -50,7 +50,7 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 | 核對項目 | 實際入口與原件 | 判讀 |
 |---|---|---|
-| UC-08 A 3、B 3、C 4、D 3 案 | DEV-15 的 test_ux5_delivery_subflow_behavior.py。Linux receipt.report.matrix 依 node 連到 M09.json 的 phases、lines、requests 與 effects，M09.log 保留斷言失敗位置 | A-E02 兩種原因都要跑。每案的請求、身分、白名單查詢條件、狀態、結果碼與送查次數須與 run_delivery.py 的 STEPS 逐步相符，測試本文每個敘述都要有執行紀錄。行號以產品 SHA 的測試原文為準。缺步驟的綠色案例改記 error。coverage 分列對應畫面、探針及正式來源缺件 |
+| UC-08 A 3、B 3、C 4、D 3 案 | DEV-15 的 test_ux5_delivery_subflow_behavior.py。Linux receipt.report.matrix 依 node 連到 M09.json 的 phases、lines、requests 與 effects，M09.log 保留斷言失敗位置 | A-E02 兩種原因都要跑。每案的請求、身分、白名單查詢條件、原鍵、If-Match、重播標記、狀態、結果碼、回傳紀錄的 ID 與版本，以及各鍵的送查，須與 run_delivery.py 的 STEPS 依序逐步相符，測試本文每個敘述都要有執行紀錄。行號以產品 SHA 的測試原文為準。缺步驟的綠色案例改記 error。coverage 分列對應畫面、探針及正式來源缺件 |
 | B-N01、G18 | observer 以 sys.monitoring 記錄所有執行緒到達 fake 通路的送出與查詢，effects 標明執行緒。effects 為 null 表示未觀測，空陣列表示觀測到零次。restore.json 對照 probe_ux5_open_gaps.py 四個 reply | B-N01 已送達只送一次，未知送一次查七次，確定失敗含原重試共送六次。主管清單、主管查核與操作員重驅各 403。兩次查核的 If-Match 依序推進，原筆 ID 不變，重播同鍵且不增送。G18 同鍵送一次，原件查一次，未知、錯鍵及錯參照各查兩次 |
 | G1–G9 | 原樣擷取 DEV-15 [文件](../../tests/modules/legendflow_delivery/ux5-delivery-subflow-behavior.md) 唯一 Python 區塊成 test_gaps.py，gaps.json 共 11 項 | 對照 [DEV-17/18](../../tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md)。G1 共通分類、G2 採納授權、G3 主管、G4a 復權、G8 拒絕碼與 G9 歷史政策仍須核對。G4b/c 時效及報告、G5 通知、G6 篩選、G7 終止後通知也逐項重跑。舊規格斷言失敗照記 failed |
 | M08、M09、PG16 | 不同 pytest 程序、獨立 XDG_STATE_HOME 與 XDG_RUNTIME_DIR。沿用正式 repository、模組拋棄式 PG fixture。pg16.log、M08.json、M09.json、dom.log | 每列帶雙 SHA、run、attempt、lane。案例名單與 PG 子集各有固定數量及摘要（FIXED），改名、增減或換 PG 標誌都不可信。log 逐列結果須與 JSON 相同，TAP 計畫、列號與名單須完整。[DEV-19](../../tests/modules/publication/ux5-outbox-recovery.md) 的 M08 outbox 復原與 M09 G18 分開 |
@@ -109,7 +109,7 @@ PR #695 初版 `9221eec4e2300a50b1cb21b66e5bbe66ce4a5958`、[run 52273915291](ht
 | F1 修訂待簽 | publication/service.py `_publication_actions`、config/rbac-matrix.csv、CorrectionWorkspace.tsx | 只有 analyst 的身分拿到更正動作，快照與簽章空白，仍記 passed | 以 analyst 加 analyst_reviewer 讀原件，補齊 types.ts 必填欄位，加無更正權與無讀取權兩列。缺待簽入口記 not_run。`reads and actions follow the role matrix`、`the originals carry every required field` |
 | F2 舊連結與通知 | legendflow_delivery/service.py `list_deliveries`、`_delivery_actions`，api.ts、RedriveReconciliation.tsx | 清單被加上正式回應沒有的 link_check_available，通知找不到原交付且沒有回執 | server() 依正式投影回應，正式畫面與合成畫面分開。同批成功與失敗通知各指原交付。檢查時點缺欄另列。`the formal list never offers the link check` |
 | F3 部分未知 | S08_1 規格、api.ts `recoveryAction` | 刪最後一次 GET、POST 排到清單前、查核改指別的 publication_id、刪 roles、route、samples，皆退出 0 | 以 server() 重算每筆回應，核對階段順序、版本、原鍵、角色、路由及送出前後的圖。samples 帶本輪身分。`every change of a recorded row is refused` |
-| F4 案例觀測 | 固定版 UC-08 測試、[DEV-18](../../tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md) | 工作執行緒送一次只記 0 次。B-N01 的 If-Match 全改 999、C-N01 只留一行且無請求，judge 皆為 0 | 跨執行緒觀測、STEPS、`check_recovery` 與敘述覆蓋。G4b、G4c 改掛 B-E01。`test_sends_on_every_thread_are_counted`、`test_every_step_of_every_case_is_needed`、`test_recovery_order_versions_and_replay`、`test_probes_are_listed_at_the_cases_they_check` |
+| F4 案例觀測 | 固定版 UC-08 測試、[DEV-18](../../tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md) | 工作執行緒送一次只記 0 次。B-N01 的 If-Match 全改 999、C-N01 只留一行且無請求，judge 皆為 0 | 跨執行緒觀測、STEPS、敘述覆蓋。G4b、G4c 改掛 B-E01。`test_sends_on_every_thread_are_counted`、`test_every_step_of_every_case_is_needed`、`test_recovery_order_versions_and_replay`、`test_probes_are_listed_at_the_cases_they_check` |
 | F5 逐列輪次 | 同輪原件 | 換入 run 52412804503 的 A-N01 或 B-N01、dom 零列或 59 個重複 ok 1，judge 皆為 0 | 逐列身分、FIXED 名單、`check_tap`、`check_log`。`test_each_row_belongs_to_this_round`、`test_tap_needs_every_pinned_row_once` |
 | F6 紅列完整性 | delivery.mjs validate | failed 列改 digest 並刪 assertions，仍與單純 failed 同為退出 1 | 所有列先驗原件再看結果。退出 1 必須附紅列名單，否則為 2。`a red row is still read in full`、`test_the_browser_reader_must_name_its_red_rows` |
 | F7 收證中斷 | workflow collect 步驟 | 目錄已有綠收據時退出 0。空目錄 checkout 失敗時沒有留下任何檔案 | 任何例外強制 2，原件不動並寫 collect-error.json。`test_a_stopped_collector_never_borrows_a_receipt`、`test_every_early_stop_is_kept` |
@@ -124,7 +124,7 @@ PR #695 初版 `9221eec4e2300a50b1cb21b66e5bbe66ce4a5958`、[run 52273915291](ht
 | 項目 | 內容 |
 |---|---|
 | 日誌 | Chrome：S08.2-通知部分失敗-6.png repeats -4.png。Edge 另有 S08.1-全部成功-2.png repeats 首圖 |
-| 判斷 | 收集規則每階段必拍頁頂，讀取規則卻要求整輪摘要唯一，兩者矛盾。依據是 delivery.mjs `capture` 與產品版面（明細在表格下方），以及 run 52412804503 原件中「全部成功」清單三句都在頁頂一張內。這是當時的推定，新一輪原件的核對見「本輪收證與 F1–F8 對照」 |
+| 判斷 | 收集規則每階段必拍頁頂，讀取規則卻要求整輪摘要唯一，兩者矛盾。依據是 delivery.mjs `capture` 與產品版面（明細在表格下方），以及 run 52412804503 原件中「全部成功」清單三句都在頁頂一張內。這是當時的推定，新一輪原件的核對見「fe7ce587 收證與首輪 F1–F8 對照」 |
 | 最小重現 | test_delivery.mjs 的 `browserOf` 模擬一個上清單、下明細的頁面，由正式 `capture` 收集、正式 `validate` 讀取。模擬的只有瀏覽器。以 474d7603 的 delivery.mjs 執行，得到同一句 `S08.1-全部成功-2.png repeats S08.1-全部成功.png`。通知部分失敗、部分未知及一個 failed 列也同樣被拒。修正版四例都可讀 |
 | 同類檢查 | 紅列的收尾補拍、兩列都停在空白頁，原本會把退出 1 誤成 2，一併修正。其餘唯一性檢查（紀錄 ID、測試 node、三個平台的收據摘要）沒有合法重複，不變 |
 | 反例 | `a view that returns in a later phase is recorded as the same picture` 含十七種換圖與改標記，檔案、摘要及 `same` 都配合改好仍須拒絕。`a row that broke keeps its last look and stays red, not untrusted`。`test_pictures_are_judged_by_the_reader_itself` 不替換任何部分，由 run_delivery.py judge 讀真正的圖，合法輪退出 1，漏標與換圖退出 2 |
@@ -139,13 +139,13 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 | F6 | 紅列仍先驗原件。收尾補拍與空白頁不再誤成退出 2 | 同上 |
 | F7、F8 | 未改 | 同上 |
 
-「尚未證明」是該次修改當時的狀態，後續核對見「本輪收證與 F1–F8 對照」。產品仍固定在 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。產品失敗、三個缺入口的 not_run 及母卡驗收都保留。474d7603 的紀錄不得當作修正後的證據。
+「尚未證明」是該次修改當時的狀態，後續核對見「fe7ce587 收證與首輪 F1–F8 對照」。產品仍固定在 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。產品失敗、三個缺入口的 not_run 及母卡驗收都保留。474d7603 的紀錄不得當作修正後的證據。
 
-### 前一輪收證
+### 0e9f5b43 收證
 
 `0e9f5b437bee63a2b753072e51979190f2e07f1d`、[run 52412804503](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52412804503) attempt 1 三個平台均失敗。當時的紀錄區塊保留在舊候選的本檔。原件 18100341140（Linux）、18097724037（Chrome）、18098802691（Edge）。UC-08 十三案、M08 240（PG16 55）、M09 419（PG16 162）、G18 四項、DOM 59 通過。G1、G2、G3、G4A、G8、G9、兩台 delivery.mjs:64 及 Edge layout 三項未通過。當時記為 passed 的八個畫面狀態經 F1–F3 退修，不得沿用。
 
-### 本輪收證與 F1–F8 對照
+### fe7ce587 收證與首輪 F1–F8 對照
 
 工具 A `fe7ce58706b03f3d710996500fb73fc6d680c662`、[run 52445763568](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52445763568) attempt 1，產品仍為固定值。三個平台的 collect 都退出 1，工作維持紅燈，沒有退出 2。每台 check-skip 為 false，離線測試 Node 12 項、Python 33 項全過，略過 0。A 的快檢 run 52445763576 結果未知，不算通過。A 是收證版，不是送審候選。
 
@@ -231,9 +231,30 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 
 本版沒有整體通過結論。receipt.acceptance 與母卡驗收仍為 not_run。正式驗收留在 UX5-DELIVERY、UX5-RESEARCH、UX5-SUBSCRIPTION。
 
+### 第二輪獨審退修
+
+舊版是候選 `29aeab36bffabaaccb092d6e94eb9eff77a7d6a1`，產品版不變。每個反例都對舊版與修正版各跑一次，各組未改動的對照結果都相同（瀏覽器原件退出 1，Linux 綠樣本 0，紀錄接受）。瀏覽器與 dom.log 反例改 run 52445763568 原件的副本，並重算 receipt.files。F4 把固定產品的實跑列放入 test_receipt.linux_round 後重新 seal，舊版用該 run 的 Linux 原件，修正版用本機實跑，因為新觀測多記了原件身分。F8 改舊候選本檔的一處再重算區塊摘要。原件未改。
+
+| 項目 | 反例 | 舊版結果 | 修正版結果 | 修正與回歸 |
+|---|---|---|---|---|
+| F6 紅列斷言 | Chrome 部分未知改 failed，再刪 texts、刪 controls、清空 visible 或刪送後 GET | 四種都退出 1 | 四種都退出 2，單純紅列仍為 1 | 紅列記下中斷的階段（stopped）與該階段缺什麼（faults）。之前完成的階段照綠列標準逐項驗，中斷階段由讀取器重算 faults 比對。沒有 stopped 的紅列視為全部階段完成。`a red row is still read in full`、`a row that broke keeps its last look`、`a red row keeps the command that was sent before it broke` |
+| F6 收證中斷 | browser.log 只留首行、改 `{"red":[]}`、改 Error，或移除 jobs.browser 並改壞一列 | judge 都為 1，前三種紀錄可貼 | judge 都為 2，紀錄都被拒 | `browser_red` 要求收證當時的終值只有紅列名單，且與退出碼、重讀結果及報告一致。`check_groups` 不容缺組。delivery.mjs 收證拋錯一律退出 2，已存紅列也不例外。`a collector that stopped ends with 2`、`test_pictures_are_judged_by_the_reader_itself` |
+| F5 略過仍綠 | 無診斷段的 ok 2 或 ok 59 加 # SKIP。真 dom.log 第 2 列略過並移除第 1 列診斷 | judge 0。解析只得 58 列、零略過 | judge 1，略過 1。解析 59 列、略過 1 | `tap_rows` 是唯一的列解析，計數、逐項與計畫核對共用。`test_a_row_that_did_not_run_is_never_green` 涵蓋 DOM、delivery、layout 的首中尾、SKIP 與 TODO、三種診斷形式，`test_a_skipped_row_keeps_the_round_from_passing` |
+| F4 對象與時序 | B-N01 已送達與重驅件的鍵互換、最後 GET 兩筆 state 互換。B-E01、C-N01 刪全部 version、key、replay。G18 送查的 seq 互換 | judge 都為 0 | judge 都為 1，該案記 error | STEPS 改為依唯一 seq 逐步列出鍵、If-Match、重播、紀錄 ID 與版本。observer 另記 B-N01 三個原件、失敗工作與 G18 原件的鍵及 ID（facts），編號由此固定。`test_recovery_order_versions_and_replay`、`test_swapped_originals_keep_the_round_from_passing`、`test_restore_looks_up_before_it_sends`、`test_no_case_can_lose_all_its_keys_versions_or_replays` |
+| F1–F3 資料 | 全部 version 設 null、刪全部 actor_id、content_sha256 設 null、清空第二筆原交付的 receipts | 都退出 1 | 都退出 2 | 已啟動的瀏覽器須有版本，未啟動時不得有圖或資料。每列資料須與該狀態的合成原件同形，ID 只比對引用關係。故意缺欄的 samples 分開核對，並重算其清單回應。`a started browser has a version` |
+| F8 紀錄矛盾 | Edge layout 實跑 0、Chrome delivery 實跑 0、gaps 實跑 5、Chrome browser 退出 2、Edge short 改 1391／1122／40 | 都接受 | 都拒絕 | 實跑須與各組結果數相符，退出碼須與紅列相符。`check_causes` 以收證時同一套規則（`cause`）由寬度、捲動與按鈕量測重算歸因。`test_edited_records_are_refused` |
+
+同階段另有圖列出同句時只清一張的 visible，依獨審裁定不退，維持退出 1。刪除唯一證明仍退出 2。
+
+同類問題另做兩次逐欄檢查。Chrome 原件三列與兩個樣本、固定產品實跑列的每個欄位各自設 null 或刪除，仍被接受的只剩不承載判斷的欄位：GET 的空 body、上述同句 visible、回應摘要（重播除外），以及單筆命令回應中的 status、customer_id、publication_id。檢查時發現樣本回應、送查執行緒、G18 原件 ID 與 not_run 接回位置也未核對，已一併補上。舊候選本檔的紀錄表逐格更改並重算摘要，仍被接受的只有自由文字、三個區塊之間才比對的 run 與 attempt，以及不影響任何歸因的量測值。單看本檔無法判斷這些數值的真偽，須以原件重算 record 比對。
+
+本機結果（Node 22.23.5、Python 3.12.3）：Node 15 項、Python 38 項全過，略過 0。以固定產品實跑 UC-08 十四個測試（退出 0）、G 探針十一項（五過六敗）與 G18 四項（退出 0）共三輪，二十九列步驟全部相符，六條歸因不變。run 52445763568 的 Linux 原件補上 facts 後，同樣二十九列也相符。jsdom 掛載固定版 App 走完十二個畫面項目，九項通過、三項 not_run。jsdom 不是瀏覽器證據。M08、M09 整組、PG16、Chrome、Edge 與版面只能由代管收證證明，本次修正後的代管原件尚未產生。
+
+產品失敗、三項 not_run 與母卡驗收均未改變。fe7ce587 的原件只能說明舊工具當輪結果，不得當作本次修正後的證據。
+
 ### 收證紀錄
 
-以下三個區塊原樣取自 A 的工作日誌，並與原件重算結果逐字相同。
+以下三個區塊屬於 fe7ce587，原樣取自該次工作日誌。工具已再修改，因此不會略過重新收證，新一輪原件核對後整批替換。
 
 <!-- evidence chrome 3eaa747ff0bddcbfba1b6f01757357a47009cbe618b2fd5082231543ed58a59d -->
 #### chrome
