@@ -99,6 +99,50 @@ G2 未修：終止後財務仍沒有可追的未結項目。
 
 合併後由 [UX5-SUBSCRIPTION](../../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 以普通 merge 接回這兩檔，原卡 [#688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 的 `7df6d43cddee4292f8e3760f438ca0ecea326d44` 保持凍結。UX5-REFUND-DEV-6 同步 dev 後，隨收款修正移除 G12 標記並重跑快檢。本卡未變更產品、API、事件、資料表或畫面，也未登錄母卡驗收。
 
+### 測資與驗證範圍
+
+以 Python 3.12.3、pytest 9.2.0 執行。下列 `BASE` 是本次 `origin/dev`，`TEST` 是實跑測資，`FIX` 是 #711 的指定候選。隔離版只替換 [M14 服務](../../../apps/api/src/modules/finance_control/service.py)。整檔和模組回歸有重疊，分別計數。
+
+| 核對項目 | 實際結果 |
+| --- | --- |
+| 唯一寫入例外 | 將 #711 第一段 refund 差異套入原檔後比對 Python AST，除說明文字外與本次實作一致。檔首與本節均限定為回呼前的未決付款及索引。 |
+| 六例與缺口判定 | 與 `BASE` 比對，34 個測試函式、全檔 155 個 `assert`、20 個 `required` 呼叫及 20 個 `product_gap` 標記均未變，無 `skip`。 |
+| 付款及證據 | 兩版各以 TestClient 觀測 `Desk.second(charges=2)`，均退出 0。開付款一次（201），第一個回呼前兩筆均為 `pending`、索引分立、無入帳證據、實收 0。兩次回呼均為 202 `accepted`，實收 2,400 元。兩筆 `Desk.trace` 的 `provider_transaction_ref` 和 `payment_evidence_asset_id` 各有兩個不同值，逐筆對應回呼。 |
+| G9–G12 原斷言 | 另以 `--runxfail -k gap_b_n01` 檢查，各選 4 例、未選 32 例、略過及 xfail 均為 0。dev 4 敗，#711 為 3 敗 1 過，均退出 1。G9–G11 兩版都得到下方缺口表的 `SpecGap`。G11 的 409 發生在退款試算，錯誤為 `refund_allocation_exceeds_source`。G12 在 dev 得到 `([], 'paid')`，#711 列出一筆 `duplicate`，原斷言通過。 |
+
+<details><summary>重跑整檔與模組</summary>
+
+```bash
+set -o pipefail
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+BASE=d30d1504fb1dc787b39dd29b310b938be71aae35
+TEST=0d8c6961b54584b904966fafe8d8db079bada0c8
+FIX=eed2bf9e3e59d4cf06a74b32091f21409943877d
+F=tests/modules/refund/test_ux5_refund_subflow_behavior.py
+S=apps/api/src/modules/finance_control/service.py
+OUT=$(mktemp -d)
+for rev in "$BASE" "$TEST"; do
+  for service in "$BASE" "$FIX"; do
+    dir="$OUT/$rev-$service"
+    mkdir "$dir" || exit 1
+    git archive "$rev" | tar -x -C "$dir" || exit 1
+    git show "$service:$S" > "$dir/$S" || exit 1
+    (cd "$dir" && python3 -m pytest -p no:cacheprovider -vv -ra --tb=short --junitxml="$dir/full.xml" "$F")
+    echo "$rev $service exit=$?"
+    if [ "$rev" = "$TEST" ]; then
+      (cd "$dir" && python3 -m pytest -p no:cacheprovider -q --runxfail --tb=short -k gap_b_n01 "$F")
+    fi
+  done
+done
+# 本卡工作樹，保留 git 歷史供 refund_candidate.py 重建舊基準
+for suite in refund ux5_subscription; do
+  python3 -m pytest -p no:cacheprovider -vv -ra --tb=short --junitxml="$OUT/$suite.xml" "tests/modules/$suite"
+done
+git diff --check "$BASE"...HEAD
+```
+
+</details>
+
 ## 十案對照
 
 - **已符合**：通過的測試已證明。
