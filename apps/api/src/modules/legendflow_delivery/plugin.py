@@ -9,6 +9,7 @@ fallback between the two modes.
 """
 from __future__ import annotations
 
+from copy import copy
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
@@ -17,6 +18,7 @@ from longhao_platform.synthetic_world import SyntheticWorld, world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 from modules.compliance.gate import CUSTOMER_DISPLAY, SERVICE_ACTIVATION, capability_for_service_code
 from modules.decision.research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
+from modules.publication.domain import DependencyUnavailableError as BundleUnavailable
 from modules.publication.audience import availability, resolve_signed_audience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
 from modules.research.artifacts import shared_asset
@@ -46,6 +48,19 @@ MODULE_ID = "M09"
 #: public placeholder for the synthetic runtime only; a configured host that
 #: supplies it is refused.
 _SYNTHETIC_HMAC_KEY = b"m09-synthetic-platform-hmac-key-32-bytes-min!!"
+
+
+class _DispatchBundles:
+    """Preserve temporary verification errors across M08's nullable member-read API."""
+
+    def __init__(self, bundles):
+        self.bundles = bundles
+
+    def verify(self, *args):
+        try:
+            return self.bundles.verify(*args)
+        except BundleUnavailable as exc:
+            raise DependencyUnavailableError("signed bundle temporarily unavailable") from exc
 
 
 class SyntheticReportEligibility:
@@ -112,7 +127,9 @@ class SyntheticReportEligibility:
             inbox.intake.verify_payload_hash(case.event)
             inbox.intake.verify_evidence(case.source, case.event)
             return inbox.intake.check_current_source(case.source, case.event, now) is None
-        except PlatformError:
+        except PlatformError as exc:
+            if exc.retryable:
+                raise DependencyUnavailableError("decision authority unavailable") from exc
             return False
 
     def _scope(self, report: ReportVersion, customer: str, now: datetime) -> str | None:
@@ -207,12 +224,19 @@ class SyntheticReportEligibility:
                 if not proof or proof.entitlement.entitlement_id != entitlement_id:
                     return False
                 store = world.service("M09", "report_access")
-                if store.content_sha256(tenant, snapshot.report_version_id) != proof.content_sha256:
+
+                def matches(report_id, digest):
+                    actual = store.content_sha256(tenant, report_id)
+                    if actual is None:
+                        raise DependencyUnavailableError("report digest unavailable")
+                    return actual == digest
+
+                if not matches(snapshot.report_version_id, proof.content_sha256):
                     return False
                 for linked_id in snapshot.report_version_ids:
                     if linked_id != snapshot.report_version_id:
-                        linked = self._resolve(tenant, customer, actor, linked_id, now)
-                        if not linked or store.content_sha256(tenant, linked_id) != linked.content_sha256:
+                        linked = self._resolve(tenant, customer, actor, linked_id, now, supporting=True)
+                        if not linked or not matches(linked_id, linked.content_sha256):
                             return False
                 return True
             except OSError as exc:
@@ -224,12 +248,26 @@ class SyntheticReportEligibility:
 
     def _resolve(
         self, tenant: str, customer: str, actor: str, report_version_id: str, now: datetime, *,
-        signal: PublicationSnapshot | None = None, entitlement_id: str | None = None,
+        signal: PublicationSnapshot | None = None, entitlement_id: str | None = None, supporting: bool = False,
     ) -> ReportEligibility | None:
         modules = self.world.modules
         member = modules["M01"].repository.read(lambda state: state.customers.get((tenant, customer)))
         if not member or (member.tenant_id, member.id, member.status) != (tenant, customer, "active"):
             return None
+        publishing = self.world.service("M08", "service")
+        if signal or supporting:
+            from modules.research.signing import replaced_package
+
+            # New sends (including supervised redrive) need current supporting
+            # evidence. Existing member history keeps its original read rules.
+            basis = modules["M07"].repository.read(lambda state: state.versions.get((tenant, report_version_id)))
+            if not basis or replaced_package(self.world, basis):
+                return None
+            if basis.status == "signed" and now < basis.valid_from:
+                raise DependencyUnavailableError("report validity period has not started")
+            # A local facade keeps concurrent member queries and workers unchanged.
+            publishing = copy(publishing)
+            publishing.report_bundles = _DispatchBundles(publishing.report_bundles)
         report = modules["M07"].repository.read(
             lambda state: self._signed_report(state, tenant, report_version_id, now))
         if report is None:
@@ -238,7 +276,7 @@ class SyntheticReportEligibility:
         if kind is None:
             return None
         ref = report.decision_scope["portfolio_ref"] if report.decision_scope else ""
-        publication = self.world.service("M08", "service").readable_publication(
+        publication = publishing.readable_publication(
             report, kind, ref, now, for_publication=signal.publication_id if signal else None,
             recipient=(customer, entitlement_id) if signal else None,
         )
@@ -259,7 +297,9 @@ class SyntheticReportEligibility:
         if report.decision_scope and (grant is None or signal):
             try:
                 audience = resolve_signed_audience(self.world, report)
-            except PlatformError:
+            except PlatformError as exc:
+                if exc.retryable:
+                    raise DependencyUnavailableError("audience authority unavailable") from exc
                 return None
             if not audience or (audience.kind, audience.portfolio_ref) != (kind, ref):
                 return None

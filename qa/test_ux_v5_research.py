@@ -2081,8 +2081,6 @@ def test_returning_author_must_confirm_current_assignment(desk, pending):
 
 @pytest.mark.parametrize("fault", ["reply", "read"])
 def test_scope_committed_retry(desk, monkeypatch, fault):
-    import json
-
     path, *_ = make_case(desk.client, desk.world)
     before = workspace(desk.client, path)
     draft = desk.client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before),
@@ -2166,7 +2164,8 @@ def test_receipts_during_read_outage(desk, monkeypatch):
             item, = outcome["delivery"]["items"]
             assert item["state"] == ("delivered" if status == "delivered" else "in_progress")
     inbox = desk.world.service("M05", "delivery_decisions")
-    event, = inbox.repository.read(lambda store: [case.event for case in store.cases.values()])
+    report = desk.world.modules["M07"].repository.snapshot().versions[desk.world.tenant_id, version["id"]]
+    event = inbox.repository.read(lambda store: store.cases[report.decision_scope["decision_case_id"]].event)
     notify(desk.world, event, "withdrawn")
     assert inbox.apply_source_notices() == 1
     outcome = desk.outcome(version)
@@ -2213,6 +2212,12 @@ def test_dispatch_rechecks_basis(desk, monkeypatch, phase):
             assert job.status == "dead_letter"
             assert _redrive(desk.seed, job, "replaced-package").status_code == 409
     send.assert_not_called()
+    if phase == "future":
+        for _ in range(5):
+            world.tick()
+        send.assert_not_called()
+        desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403)
+        monkeypatch.setattr("longhao_platform.types.utc_now", clock)
     clock.advance(310)
     monkeypatch.setattr(service, "_clock", clock)
     for _ in range(6):
