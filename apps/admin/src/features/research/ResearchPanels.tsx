@@ -269,7 +269,8 @@ export function CaseChoices({ api, snapshot, onChanged }: Panel) {
     }}>
       <fieldset className="research-form" disabled={busy}>
         <legend>依據不足時退回補充</legend>
-        <IssueFields rows={rows} setRows={setRows} />
+        <IssueFields rows={rows} setRows={setRows}
+          open={value.open_issues.filter((issue) => issue.raised_as === "analyst")} />
         <button type="submit" disabled={rows.some((row) => !row.description.trim())}>要求補充</button>
       </fieldset>
     </form>}

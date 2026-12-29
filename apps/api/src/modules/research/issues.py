@@ -24,6 +24,8 @@ def fold(entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "version_id": entry["version_id"], "version_number": entry["version_number"], "rounds": [],
             }
         issue = issues[key]
+        if kind == "returned":
+            issue["responsible_role"] = entry["responsible_role"]
         issue["state"] = {"raised": "open", "returned": "open", "answered": "answered", "resolved": "resolved"}[kind]
         issue["rounds"].append({name: entry[name] for name in ("kind", "text", "version_number", "actor_id", "at")})
     return list(issues.values())
