@@ -1472,3 +1472,97 @@ def test_repair_concurrent_return(desk, monkeypatch, first):
         assert returned.status_code == 201 and signed.status_code == 409
         assert desk.count() == (0, 0, 0)
     assert watch.inverted() == []
+
+
+@pytest.mark.parametrize("mode", ["return", "rounds", "close"])
+def test_revision_evidence(desk, monkeypatch, mode):
+    from tests.modules.research.test_ux5_review_subflow_behavior import judge, step
+
+    client = TestClient(desk.client.app, raise_server_exceptions=False)
+    path, *_ = make_case(client, desk.world)
+    before = upload(client, path, workspace(client, path), "合成現金流分析正文")
+    version = before.json()["versions"][0]
+    issue = {"category": "source", "description": "請補足現金流依據",
+             "responsible_role": "analyst" if mode == "rounds" else "research_ops"}
+    closing = mode == "close"
+    label = "ux5-research-closure" if closing else "ux5-research-issues"
+
+    def send():
+        if closing:
+            return step(client, path, "not-adopt", {"reason": "資料無法驗證"}, snapshot=before, key="close-evidence")
+        return judge(client, path, version, "return", key="return-evidence", issues=[issue])
+
+    if mode != "rounds":
+        register = desk.world.register_asset
+
+        def outage(name, **kwargs):
+            result = register(name, **kwargs)
+            if name == label:
+                raise TimeoutError()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(desk.world, "register_asset", outage)
+            assert send().status_code == 503
+        unchanged = workspace(client, path).json()
+        assert not unchanged["open_issues"] and not unchanged["closure"]
+        assert unchanged["versions"][0]["version"] == version["version"]
+        service = desk.world.service("M06" if closing else "M07", "service")
+        method = "record_research_step" if closing else "record_report_review"
+        record = getattr(service, method)
+
+        def lost(*args, **kwargs):
+            record(*args, **kwargs)
+            raise TimeoutError()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, method, lost)
+            assert send().status_code == 201
+        replay = send()
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        assert sum(a.label == label for a in desk.world.assets.values()) == 1
+        if closing:
+            closure = replay.json()["closure"]
+            assert closure["reason"] == "資料無法驗證" and closure["effective_at"]
+            assert closure["stopped_version_ids"] == [version["id"]]
+            return
+        assert len(replay.json()["open_issues"]) == 1
+        revised = upload(client, path, workspace(client, path), "修訂標題\n合成現金流分析正文", base=version["id"])
+        draft = revised.json()["versions"][0]
+        assert desk.scope(path, draft, desk.approve(path, draft), "合成對客訊號").status_code == 409
+        assert desk.count() == (0, 0, 0)
+        return
+
+    issue_id = send().json()["open_issues"][0]["id"]
+    for index in range(2):
+        answered = step(client, path, "issue-responses", {"responses": [{"issue_id": issue_id, "response": f"補件第 {index} 筆"}]})
+        current = answered.json()["versions"][0]
+        for replay in ("false", "true"):
+            returned = judge(client, path, current, "return", key=f"repeat-review-{index}", issues=[
+                {**issue, "issue_id": issue_id, "description": "補回內容與現金流依據無關"}])
+            assert returned.status_code == 201, returned.text
+            assert returned.headers["Idempotency-Replayed"] == replay
+            assert returned.json()["open_issues"][0]["state"] == "open"
+
+
+def test_revision_people_signing_order(desk):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from tests.modules.research.test_ux5_lock_order import Watch
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    watch = Watch(desk.world)
+    other = TestClient(desk.client.app)
+    start = Barrier(2)
+
+    def qualification():
+        start.wait(5)
+        return other.get(f"{API}/people/work-items?report_version_id={version['id']}", headers=auth("analyst-signer"))
+
+    with ThreadPoolExecutor(2) as pool:
+        check = pool.submit(qualification)
+        start.wait(5)
+        assert desk.sign(version).status_code == 202
+        assert check.result().status_code == 200
+    assert ("M08", "M07") in watch.edges
+    assert not watch.inverted()
