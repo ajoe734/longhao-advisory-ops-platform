@@ -14047,5 +14047,343 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 self.assertEqual(pruned, [[]])
 
 
+    # Round 27: a run holds what it can land, whatever its card or its role says.
+
+    def _r27_cloud(self, cfg: dict, *roles: str) -> None:
+        """Claude's seat works in the cloud."""
+        cfg["agents"]["claude"]["adapter"] = "claude_cli"
+        cfg["providers"] = {**cfg.get("providers", {}), cfg["agents"]["claude"]["provider"]: {
+            "delivery_mode": "claude_cli",
+            "runtime": {"cli": "claude", "execution": "cloud", "cloud": {
+                "environment_id": "env", "repo_url": "https://example.invalid/r", **({"roles": list(roles)} if roles else {}),
+            }},
+        }}
+
+    def _r27_launch(self, cfg: dict, task_id: str, reason: str, before=None) -> tuple[str, str, dict]:
+        """Start Claude on a card by the real adapter; returns the run, its prompt and its environment.
+
+        ``before`` changes the metadata right before it is delivered, as an older release did.
+        """
+        from adapters import claude_cli
+
+        real, started = claude_cli.ClaudeCLIAdapter.deliver, []
+
+        def deliver(adapter, request):
+            if before is not None:
+                before(request.metadata)
+            return real(adapter, request)
+
+        def spawn(command, **kwargs):
+            started.append((command, kwargs["env"]))
+            return mock.Mock(pid=os.getpid()), None
+
+        request = self._r4_request(task_id, "claude")
+        request.reason, request.delivery_mode = reason, "claude_cli"
+        with (
+            mock.patch.object(claude_cli.ClaudeCLIAdapter, "deliver", deliver),
+            mock.patch.object(claude_cli, "_claude_cli_path", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_cli, "_claude_auth_ready", return_value=True),
+            mock.patch.object(claude_cli, "spawn_background_process", side_effect=spawn),
+            mock.patch.object(claude_cli, "background_process_pid", return_value=os.getpid()),
+        ):
+            ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+        self.assertTrue(ok, run_id)
+        ((command, env),) = started
+        return run_id, command[command.index("-p") + 1], env
+
+    def _r27_prune(self, cfg: dict, run_id: str, **changes) -> None:
+        state = runtime_repo.load_runtime_state(cfg)
+        worker = state["workers"].pop(run_id)
+        runtime_repo.record_pruned_worker_evidence(state, run_id, {**worker, "status": "superseded", **changes})
+        runtime_repo.save_runtime_state(cfg, state)
+        self.assertIn(run_id, self._r20_evidence())
+
+    def _r27_scopes_moved(self) -> None:
+        """A copy of the board where the scopes have moved to B already."""
+        board = self.read_board()
+        source, target = board["tasks"][:2]
+        source["write_scopes"], target["write_scopes"] = ATTRIBUTION_OWN_SCOPES, BONUS_OWN_SCOPES + COMMISSIONS_SCOPES
+        self.write_board(board)
+
+    def test_r27_finding1_a_report_an_older_release_sent_as_a_relay_holds_what_it_can_land(self) -> None:
+        c = "UX5-THIRD"
+
+        def as_before(metadata: dict) -> None:
+            metadata["task_branch"] = "claude/ux5-third"
+
+        for place in ("lease", "pruned", "unsettled"):
+            for scopes, free in (([], False), (COMMISSIONS_SCOPES, False), (["elsewhere/"], True)):
+                with self.subTest(place=place, scopes=scopes):
+                    case = self._r21_case()
+                    cfg = case._r13_inbox_board()
+                    case._r27_cloud(cfg)
+                    case._r4_third_card(c, "in_progress", scopes, task_class="report", mutates_canonical=False)
+                    run_id, prompt, env = case._r27_launch(cfg, c, "owned_in_progress_dispatch", as_before)
+                    self.assertIn("land --branch", prompt)
+                    self.assertEqual("--scope" in prompt, bool(scopes))
+                    self.assertEqual(env["ORCH_EXECUTION"], "cloud_relay")
+                    self.assertEqual(case._r26_lands(scopes), not free)
+                    if place == "pruned":
+                        case._r27_prune(cfg, run_id)
+                    elif place == "unsettled":
+                        case._r27_prune(cfg, run_id, pid=None, delivery_phase="outstanding")
+                    self.assertEqual(case.transfer(transfer_id="r27-report").ok, free)
+                    case._r27_scopes_moved()
+                    self.assertEqual(case._r20_start(cfg)[0], free)
+
+    def test_r27_finding1_a_report_that_lands_nothing_holds_nothing(self) -> None:
+        """Sent now it has no branch; an older release named it one, but that run was a local one."""
+        c = "UX5-THIRD"
+
+        def as_before(metadata: dict) -> None:
+            metadata["task_branch"] = "claude/ux5-third"
+
+        for name, cloud, before in (("sent now", True, None), ("local", False, as_before)):
+            for place in ("lease", "pruned"):
+                with self.subTest(name=name, place=place):
+                    case = self._r21_case()
+                    cfg = case._r13_inbox_board()
+                    case._r27_cloud(cfg)
+                    if not cloud:
+                        cfg["providers"][cfg["agents"]["claude"]["provider"]]["runtime"]["execution"] = "local"
+                    case._r4_third_card(c, "in_progress", [], task_class="report", mutates_canonical=False)
+                    run_id, prompt, env = case._r27_launch(cfg, c, "owned_in_progress_dispatch", before)
+                    self.assertNotIn("land --branch", prompt)
+                    self.assertNotIn("ORCH_EXECUTION", env)
+                    if place == "pruned":
+                        case._r27_prune(cfg, run_id)
+                    res = case.transfer(transfer_id="r27-local")
+                    self.assertTrue(res.ok, res.error)
+                    ok, reason, _ = case._r20_start(cfg)
+                    self.assertTrue(ok, reason)
+                    case._r5_command(cfg, "progress", [c, "Reading"], AI_NAME="Claude", ORCH_RUN_ID=run_id)
+
+    def test_r27_finding1_what_a_launch_says_of_itself_tells_whether_it_lands(self) -> None:
+        c = "UX5-THIRD"
+        for name, fields, free in (
+            ("relay", {"mode": "claude_cli", "metadata": {"execution": "cloud_relay"}}, False),
+            ("local", {"mode": "claude_cli", "metadata": {"execution": "local"}}, True),
+            ("does not say", {"mode": "claude_cli", "metadata": {}}, False),
+            ("not even how", {}, False),
+            ("codex", {"mode": "codex"}, True),
+            ("an inbox", {"mode": "file_inbox"}, True),
+        ):
+            for role, reason in (("owner", "owned_in_progress_dispatch"), ("reviewer", "review_ready_dispatch")):
+                with self.subTest(name=name, role=role):
+                    started = []
+                    for moved in (False, True):
+                        case = self._r21_case()
+                        cfg = case._r24_open_board(moved)
+                        report = {"task_class": "report", "mutates_canonical": False} if role == "owner" else {}
+                        case._r4_third_card(c, "in_progress", COMMISSIONS_SCOPES, **report)
+                        given = case.read_task(c)
+                        board = case.read_board()
+                        board["tasks"][-1]["write_scopes"] = ["elsewhere/"]
+                        case.write_board(board)
+                        case.write_runtime_state({"workers": {"run-a": {
+                            **case._r19_run("run-a", c, pid=os.getpid(), agent_id="claude", provider="claude"), **fields,
+                            "request_snapshot": {"task_id": c, "reason": reason, "metadata": {
+                                "dispatch_role": role, "dispatch_task_id": c, "mode": "execution",
+                                "task_branch": "claude/ux5-third", "task": given,
+                            }},
+                        }}, "pending_handoff_keys": []})
+                        started.append(case._r20_start(cfg)[0] if moved else case.transfer(transfer_id="r27-says").ok)
+                    # A report still declares its scopes, and a transfer goes by that as well.
+                    self.assertEqual(started, [free and role == "reviewer", free])
+
+    def test_r27_finding1_an_old_relay_is_only_resumed_beside_what_it_cannot_land(self) -> None:
+        a, b, c = "UX5-ATTRIBUTION", "UX5-BONUS", "UX5-THIRD"
+        for execution in ("cloud_relay", "local"):
+            for scopes in ([], COMMISSIONS_SCOPES, ["elsewhere/"]):
+                with self.subTest(execution=execution, scopes=scopes):
+                    case = self._r21_case()
+                    cfg = case._r24_open_board(True)
+                    cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
+                    case._r4_third_card(c, "in_progress", scopes, task_class="report", mutates_canonical=False)
+                    request = case._r4_request(
+                        c, "claude", dispatch_role="owner", dispatch_agent="Claude", dispatch_task_id=c,
+                    )
+                    request.reason, request.provider = "owned_in_progress_dispatch", "claude"
+                    request.metadata.update(task_branch="claude/ux5-third", workspace_root=str(case.root))
+                    case.write_runtime_state({"workers": {"run-a": {
+                        "run_id": "run-a", "task_id": c, "provider": "claude", "agent_id": "claude", "session_id": "session-1",
+                        "status": "suspended_approval", "pid": None, "mode": "claude_cli", "deferred_action": "approval-1",
+                        "last_event_at": "2026-12-28T01:00:00Z", "metadata": {"execution": execution},
+                        "request_snapshot": runtime.request_snapshot(request),
+                    }}, "pending_handoff_keys": [], "queue": {"events": {}}})
+                    case.write_approval_queue({"version": 1, "pending": [], "history": [{
+                        "approval_id": "approval-1", "worker_run_id": "run-a", "task_id": c, "decision": "allow",
+                        "status": "approved",
+                    }]})
+                    with case._r5_resume() as spawned:
+                        case._r5_tick(cfg)
+                    self.assertEqual(len(spawned), int(execution == "local" or scopes == ["elsewhere/"]))
+                    self.assertEqual((case.read_task(a)["write_scopes"], case.read_task(b)["write_scopes"]), (
+                        ATTRIBUTION_OWN_SCOPES, BONUS_OWN_SCOPES + COMMISSIONS_SCOPES,
+                    ))
+
+    def test_r27_finding2_a_run_without_its_request_does_not_say_where_it_ends(self) -> None:
+        c = "UX5-THIRD"
+        for lost in ("the key", "empty", "null", "nothing", "never overlapped"):
+            for place in ("stopped", "lease", "pruned", "unsettled"):
+                with self.subTest(lost=lost, place=place):
+                    started = []
+                    for moved in (False, True):
+                        case = self._r21_case()
+                        cfg = case._r24_open_board(moved, (c, ["elsewhere/"]))
+                        card = case.read_task(c)
+                        given = card if lost == "never overlapped" else {**card, "write_scopes": COMMISSIONS_SCOPES}
+                        event = case._r12_enqueue(
+                            cfg, c, "claude", given, "owned_in_progress_dispatch", dispatch_role="owner", dispatch_task_id=c,
+                            dispatch_agent="Claude", task_branch="claude/ux5-third",
+                        )
+                        worker = case._r19_run(
+                            "run-a", c, pid=os.getpid(), agent_id="claude", provider="claude", queue_event_id=event,
+                            metadata={"execution": "cloud_relay"}, task_branch="claude/ux5-third",
+                        )
+                        worker["request_snapshot"] = {"task_id": c, "metadata": {
+                            "task": given, "dispatch_role": "owner", "task_branch": "claude/ux5-third",
+                        }}
+                        if lost in ("empty", "null"):
+                            worker["request_snapshot"] = {} if lost == "empty" else None
+                        elif lost == "the key":
+                            worker.pop("request_snapshot")
+                        state = {
+                            "workers": {"run-a": worker}, "pending_handoff_keys": [],
+                            "queue": {"events": {event: {"status": "started", "task_id": c, "worker_run_id": "run-a"}}},
+                        }
+                        if place in ("pruned", "unsettled"):
+                            state["workers"], state["queue"]["events"][event]["status"] = {}, "failed"
+                            if place == "unsettled":
+                                worker.update(pid=None, mode="file_inbox")
+                            runtime_repo.record_pruned_worker_evidence(state, "run-a", {**worker, "status": "superseded"})
+                        case.write_runtime_state(state)
+                        if place == "stopped":
+                            runtime.mark_supervisor_stopped(cfg, reason="test", terminate_workers=False)
+                            self.assertEqual(case._r4_disk_workers()["run-a"]["stopped_pid"], os.getpid())
+                        elif place == "lease":
+                            state["queue"]["events"][event]["status"] = "failed"
+                            case.write_runtime_state(state)
+                        started.append(case._r20_start(cfg)[0] if moved else case.transfer(transfer_id="r27-lost").ok)
+                    self.assertEqual(started, [lost == "never overlapped"] * 2)
+
+    def test_r27_finding2_a_run_without_its_request_that_is_over_is_no_obstacle(self) -> None:
+        c = "UX5-THIRD"
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                case = self._r21_case()
+                cfg = case._r24_open_board(moved, (c, ["elsewhere/"]))
+                worker = case._r19_run("run-a", c, status="completed", pid=2**22 + 1, agent_id="claude", provider="claude")
+                worker.pop("request_snapshot")
+                case.write_runtime_state({"workers": {"run-a": worker}, "pending_handoff_keys": []})
+                self.assertTrue(case._r20_start(cfg)[0] if moved else case.transfer(transfer_id="r27-over").ok)
+
+    def test_r27_finding3_a_review_lands_nothing(self) -> None:
+        b = "UX5-BONUS"
+        for roles in ((), ("owner", "reviewer")):
+            with self.subTest(roles=roles):
+                case = self._r21_case()
+                cfg, board = case._r14_review_board("r27-review")
+                case._r27_cloud(cfg, *roles)
+                run_id, prompt, env = case._r27_launch(cfg, b, "review_ready_dispatch")
+                self.assertNotIn("land --branch", prompt)
+                self.assertNotIn("ORCH_EXECUTION", env)
+                lease = case._r4_disk_workers()[run_id]
+                self.assertEqual(lease["metadata"]["execution"], "local")
+                candidate = board["tasks"][1]["candidate_sha"]
+                self.assertEqual(lease["task_branch"], candidate)
+                self.assertNotEqual(Path(lease["workspace_root"]), case.root)
+                self.assertEqual(subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=lease["workspace_root"], capture_output=True, text=True,
+                    check=True,
+                ).stdout.strip(), "HEAD")
+                case._r5_command(
+                    cfg, "reopen", [b, "Not yet", "Codex2"], AI_NAME="Claude", ORCH_RUN_ID=run_id, REVIEWED_SHA=candidate,
+                )
+                ok, reason, _ = case._r20_start(cfg)
+                self.assertTrue(ok, reason)
+
+    def test_r27_finding3_a_review_an_older_release_sent_as_a_relay_writes(self) -> None:
+        b = "UX5-BONUS"
+        case = self._r21_case()
+        cfg, board = case._r14_review_board("r27-relay")
+        case._r27_cloud(cfg, "owner", "reviewer")
+        candidate = board["tasks"][1]["candidate_sha"]
+        run_id, prompt, env = case._r27_launch(
+            cfg, b, "review_ready_dispatch", lambda metadata: metadata.update(task_branch=candidate),
+        )
+        self.assertIn(f"land --branch {candidate}", prompt)
+        self.assertIn(COMMISSIONS_SCOPES[0], prompt)
+        self.assertEqual(env["ORCH_EXECUTION"], "cloud_relay")
+        case._r5_command(
+            cfg, "reopen", [b, "Not yet", "Codex2"], AI_NAME="Claude", ORCH_RUN_ID=run_id, REVIEWED_SHA=candidate,
+        )
+        self.assertEqual(case._r20_start(cfg)[:2], (False, "resource_admission:task_writer_active"))
+        # Its process has ended.
+        state = json.loads(case.state_file.read_text(encoding="utf-8"))
+        state["workers"][run_id].update(status="completed", pid=2**22 + 1)
+        case.write_runtime_state(state)
+        ok, reason, _ = case._r20_start(cfg)
+        self.assertTrue(ok, reason)
+
+    def test_r27_finding4_cleaning_up_leaves_the_next_request_of_a_run_that_can_be_resumed(self) -> None:
+        import approval_queue
+
+        a, gone = "UX5-ATTRIBUTION", 2**22 + 1
+        for name in ("resumed", "first session", "session only in its log"):
+            for named in ("run", "reservation"):
+                for answer in ("allow", "deny"):
+                    for pruned_first in (True, False):
+                        with self.subTest(name=name, named=named, answer=answer, pruned_first=pruned_first):
+                            case = self._r21_case()
+                            if name == "resumed":
+                                cfg, lease = case._r25_suspended(gone)
+                                asks = {"run": "run-a", "reservation": lease}[named]
+                                with case._r5_resume(pid=gone, during=lambda: case._r21_ask(cfg, a, asks, "apr-2")) as spawned:
+                                    case._r5_tick(cfg)
+                                self.assertEqual(len(spawned), 1)
+                            else:
+                                cfg = case._r13_inbox_board()
+                                cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
+                                session = {"session_id": "session-1"}
+                                if name != "first session":
+                                    log = case.root / "run-a.log"
+                                    log.write_text(json.dumps({"type": "system", **session}) + "\n", encoding="utf-8")
+                                    session = {"log_path": str(log)}
+                                lease = case._r24_without_pid(cfg, pid=gone, **session)
+                                case._r21_ask(cfg, a, {"run": "run-a", "reservation": lease}[named], "apr-2")
+                            self.assertEqual(case._r4_disk_workers()["run-a"]["status"], "running")
+                            with case._r5_resume() as spawned:
+                                if pruned_first:
+                                    self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+                                case._r5_tick(cfg)
+                                self.assertEqual(case._r4_disk_workers()["run-a"]["status"], "suspended_approval")
+                                self.assertFalse(case.transfer(transfer_id="r27-asked").ok)
+                                approval_queue.resolve_approval(cfg, "apr-2", decision=answer)
+                                for _ in range(2):
+                                    self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+                                    case._r5_tick(cfg)
+                                self.assertEqual(len(spawned), int(answer == "allow"))
+
+    def test_r27_finding4_cleaning_up_still_takes_what_no_run_goes_on_from(self) -> None:
+        import approval_queue
+
+        a, gone = "UX5-ATTRIBUTION", 2**22 + 1
+        session = {"session_id": "session-1", "resume_token": "session-1"}
+        for name, fields, kept in (
+            ("can be resumed", {**session}, True), ("stalled", {**session, "status": "stalled"}, True),
+            ("still runs", {"session_id": None, "resume_token": None, "pid": os.getpid()}, True),
+            ("no session", {"session_id": None, "resume_token": None}, False),
+            ("over", {**session, "status": "completed"}, False), ("failed", {**session, "status": "failed"}, False),
+            ("no such seat", {**session, "provider": "codex"}, False),
+        ):
+            with self.subTest(name=name):
+                case = self._r21_case()
+                cfg = case._r13_inbox_board()
+                case._r9_lease(cfg, "run-a", a, **{"status": "running", "pid": gone, "provider": "claude", **fields})
+                case._r21_ask(cfg, a, "run-a", "apr-1")
+                self.assertEqual(len(approval_queue.prune_stale_approvals(cfg)), int(not kept))
+
+
 if __name__ == "__main__":
     unittest.main()
