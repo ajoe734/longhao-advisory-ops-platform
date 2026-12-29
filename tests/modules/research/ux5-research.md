@@ -1375,3 +1375,7 @@ git diff --check eae02b94...HEAD
 | 契約與資料 | 文件、契約、SQL 語法通過。14 模組、263 案，372 操作、723 schemas、82 事件，正例 676 反例 681，14 檔 2819 筆 SQL。本輪未變更 API、事件、migration 或資料庫提案。 |
 | operational_acceptance_sha | 待同一候選獨審、完整 CI、合併及營運驗收。未測正式 PG/RLS、遠端供應商或真實本人驗證。必要第二覆核與簽署方法仍依既有待核政策。 |
 | ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 與完整流程驗收。VM 禁止啟動產品、預覽、瀏覽器測試伺服器或 Compose。 |
+| 前輪與跨模組 | 第四組於 83708cb3 啟動，40 過、235 未選，121 組鎖序無循環。含 M05 新版、會員歸屬與歷史、原版保留及新版採用、後續草稿不影響已發布閱讀、批次與改派。 |
+| 六項最終重跑 | 第五組 904d60ff，15 過、172 未選，120 組鎖序無循環。涵蓋最初 13 例、凍結後衝突及預檢後揭露衝突。交易前以實際人事命令新增衝突，覆核 409 且未增筆。原 M08 retry 工作在取代後 dead_letter，既有簽署保留、零傳送。未取代對照原工作 complete，僅送一次。 |
+
+本輪相對 cabfccec 修改 apps/api/src/modules/{report_signature/service,research/{service,eligibility,artifacts,signing},legendflow_delivery/{plugin,service}}.py、apps/api/src/longhao_platform/synthetic_projections.py、qa/test_ux_v5_research.py 及本文。共同基底至候選共 81 檔，差異表見本文第 21 行。後續只補本文，完整 PR head 以此次 handoff 為準。修正後所列本機命令均 exit 0，沒有略過，Python 部分組別有 Starlette TestClient 棄用警告。分組重疊，不合計。未執行完整 CI、實機瀏覽器或外部驗收。
