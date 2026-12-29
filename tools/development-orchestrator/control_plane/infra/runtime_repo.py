@@ -233,7 +233,10 @@ def read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[st
                 if not isinstance(item.get(key), (str, type(None))):
                     raise ValueError(f"approval queue: {key} {item.get(key)!r} is not text")
         approvals[section] = [
-            {**item, "recorded_approval_id": item.get("approval_id"), **{key: (item.get(key) or "").strip() for key in _APPROVAL_IDENTIFIERS}} for item in items
+            {
+                **item, "recorded_approval_id": item.get("approval_id"),
+                **{key: (item.get(key) or "").strip() for key in _APPROVAL_IDENTIFIERS},
+            } for item in items
         ]
     return approvals
 
@@ -255,14 +258,14 @@ def lease_is_orphaned(
 
 
 def orphaned_leases(config: dict[str, Any], workers: Mapping[str, Any]) -> set[str]:
-    queued = {str(event.get("event_id") or "") for event in load_event_queue(config)} if any(
-        isinstance(record, Mapping) and record.get("queue_event_id") for record in workers.values()
-    ) else None
-    if queued is None:
-        return set()
     # Check exit first. The worker can ask right up to its last instruction.
-    candidates = {key: record for key, record in workers.items()
-                  if isinstance(record, Mapping) and not worker_pid_alive_or_unknown(record)}
+    candidates = {
+        key: record for key, record in workers.items()
+        if isinstance(record, Mapping) and record.get("queue_event_id") and not worker_pid_alive_or_unknown(record)
+    }
+    if not candidates:
+        return set()
+    queued = {str(event.get("event_id") or "") for event in load_event_queue(config)}
     try:
         pending = read_approvals(config)["pending"] if config.get("paths", {}).get("approval_queue") else []
     except (OSError, ValueError):
@@ -1105,7 +1108,9 @@ _PRUNED_EVIDENCE_FIELDS = (
 )
 
 
-def worker_pid_alive_or_unknown(worker: Mapping[str, Any]) -> bool:
+def worker_pid_alive_or_unknown(
+    worker: Mapping[str, Any], *, alive: Callable[[int], bool] | None = None,
+) -> bool:
     # A stopped supervisor moves the PID aside; the process may still outlive it.
     for raw_pid in (worker.get("pid"), worker.get("stopped_pid")):
         if raw_pid is None:
@@ -1114,7 +1119,7 @@ def worker_pid_alive_or_unknown(worker: Mapping[str, Any]) -> bool:
             pid = int(raw_pid)
         except (TypeError, ValueError):
             return True
-        if _pid_is_alive(pid):
+        if (alive or _pid_is_alive)(pid):
             return True
     return False
 
@@ -1308,13 +1313,17 @@ def late_result_state(worker: Mapping[str, Any]) -> str | None:
 
 
 def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -> bool:
-    # Retain the receipt even while waiting for a late CLI file.
-    return late_result_state(worker) == "awaited" or worker_delivery_unverified(run_id, worker)
+    return worker_delivery_unverified(run_id, worker, retain_receipt=True)
 
 
-def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any]) -> bool:
-    """An advertised result must be readable and match this run's consumption record."""
-    if late_result_state(worker) == "conflicting":
+def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any], *, retain_receipt: bool = False) -> bool:
+    """An advertised result must be readable and match this run's consumption record.
+
+    A committed receipt settles the delivery before a late CLI file exists.
+    Retain that receipt to check the file when it appears.
+    """
+    late = late_result_state(worker)
+    if late == "conflicting" or (retain_receipt and late == "awaited"):
         return True
     effective_run_id = str(worker.get("run_id") or run_id).strip()
     raw_result_path = str(worker.get("result_path") or "").strip()

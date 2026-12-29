@@ -14205,7 +14205,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     case = self._r21_case()
                     cfg = case._r24_open_board(True)
                     cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
-                    case._r4_third_card(c, "in_progress", ["elsewhere/"] if scopes == "top only" else scopes, task_class="report", mutates_canonical=False)
+                    board_scopes = ["elsewhere/"] if scopes == "top only" else scopes
+                    case._r4_third_card(c, "in_progress", board_scopes, task_class="report", mutates_canonical=False)
                     request = case._r4_request(
                         c, "claude", dispatch_role="owner", dispatch_agent="Claude", dispatch_task_id=c,
                     )
@@ -14506,6 +14507,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
                         case._r5_tick(cfg)
                         self.assertEqual(case._r4_disk_workers()["run-a"]["status"], "suspended_approval")
+                        if when == "pid_is_alive":
+                            self.assertEqual(case._r4_disk_workers()["run-a"]["deferred_tool_use"], {"id": "tool-1"})
                         self.assertFalse(case.transfer(transfer_id="tx1").ok)
                         approval_queue.resolve_approval(cfg, "apr-1", decision="allow")
                         for _ in range(2):

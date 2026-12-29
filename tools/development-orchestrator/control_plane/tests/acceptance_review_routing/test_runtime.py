@@ -747,7 +747,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 runtime_repo.save_runtime_state(config, state)
             deliver = adapter.return_value.deliver
             deliver.side_effect = lambda request: DeliveryResult(
-                True, "codex", "codex", "codex2", True, False,
+                True, "codex", "codex", "codex2", True, False, pid=2**22 + 1,
                 run_id=f"codex2-{Clock.now():%Y%m%dT%H%M%SZ}-{request.task_id}")
             self.assertTrue(runner.run(config, options).saved)
             self.assertEqual([call.args[0].task_id for call in deliver.call_args_list], [d["id"] for d in dev])

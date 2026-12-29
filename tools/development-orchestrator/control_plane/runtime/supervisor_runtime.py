@@ -171,6 +171,7 @@ from control_plane.infra.runtime_repo import (
     orphaned_leases,
     lease_is_orphaned,
     read_approvals as _read_approvals,
+    worker_pid_alive_or_unknown,
     read_state_document,
     record_pruned_worker_evidence,
     refuse_incomplete_state,
@@ -2570,13 +2571,7 @@ def _task_given_to(worker: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _worker_process_alive(worker: Mapping[str, Any]) -> bool:
-    for raw_pid in (worker.get("pid"), worker.get("stopped_pid")):
-        try:
-            if raw_pid is not None and pid_is_alive(int(raw_pid)):
-                return True
-        except (TypeError, ValueError):
-            return True  # An unreadable PID proves nothing.
-    return False
+    return worker_pid_alive_or_unknown(worker, alive=pid_is_alive)
 
 
 def _worker_may_still_run(worker: Mapping[str, Any]) -> bool:
@@ -6868,12 +6863,14 @@ def finalize_exited_worker(
     task_status: str,
     expected_completion_statuses: set[str],
     now: datetime,
+    fresh_tasks: dict[str, Any] | None = None,
 ) -> bool:
     """Consume the outcome of a dead worker that has no provider failure."""
     if is_terminal_worker(worker) or worker.get("status") == "manual_pending":
         return False
 
-    fresh_tasks = task_index_from_status(config, load_status(config))
+    if fresh_tasks is None:
+        fresh_tasks = task_index_from_status(config, load_status(config))
     fresh_task = fresh_tasks.get(worker.get("task_id")) or {}
     metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
     failed_review = is_failed_evidence_request((metadata.get("task") or {}).get("acceptance_review_request"))
@@ -7996,11 +7993,16 @@ def poll_workers(
     changed = False
     if runtime_state_lost(config, state):
         return False  # What this copy remembers may be over; the save says why nothing moves.
-    def current_approvals():
-        if not config.get("paths", {}).get("approval_queue"):
-            return {"pending": [], "history": []}
+
+    def current_approvals() -> dict[str, list[dict[str, Any]]] | None:
         try:
             return _read_approvals(config)
+        except KeyError:
+            # Embedded supervisors may supply the repository without a queue path.
+            try:
+                return load_approval_state(config)
+            except KeyError:
+                return {"pending": [], "history": []}
         except (OSError, ValueError) as exc:
             console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
             return None
@@ -8050,6 +8052,7 @@ def poll_workers(
         if worker.get("delivery_phase") == "delivering":
             changed = _resolve_unknown_delivery(config, state, run_id, worker, task) or changed
             continue
+        cached_status = str(task.get("status") or "").lower()
         update_from_log(config, worker)
         alive = _worker_process_alive(worker)
         if not alive:
@@ -8359,9 +8362,10 @@ def poll_workers(
             state,
             worker,
             current_mode=current_mode,
-            task_status=task_status,
+            task_status=cached_status if task_status in expected_completion_statuses else task_status,
             expected_completion_statuses=expected_completion_statuses,
             now=now,
+            fresh_tasks=task_map,
         ) or changed
     for run_id, worker in unseen.items():
         # Whatever ended or suspended it here saw no exit, and what the run reported on the way is no end either.
