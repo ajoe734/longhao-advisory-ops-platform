@@ -224,6 +224,33 @@ test("queue remount restores consent evidence only for the original API without 
   assert.equal(ui.field("subject").disabled, false);
 });
 
+test("attendance refusal keeps the activity editable and requests a fresh decision", async t => {
+  const http = provider(() => Response.json({
+    status: 409, code: "activity_attendance_unconfirmed", detail: "confirmed attendance is required",
+    correlation_id: "trace", retryable: false,
+  }, { status: 409 }), () => success());
+  const ui = await mount(t, http);
+  const origin = ui.host.querySelector("select");
+  await act(async () => {
+    origin.value = "consented_event_followup";
+    origin.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  ui.field("customer").value = "00000000-0000-4000-8000-000000000002";
+  ui.field("consent").value = "00000000-0000-4000-8000-000000000003";
+  ui.field("source").value = "00000000-0000-4000-8000-000000000004";
+  await ui.submit();
+  assert.equal(http.posts.length, 0);
+  ui.field("activity").value = "00000000-0000-4000-8000-000000000005";
+  await ui.submit();
+  assert.match(ui.host.textContent, /確認出席後/);
+  assert.equal(ui.field("activity").disabled, false);
+  ui.field("activity").value = "00000000-0000-4000-8000-000000000006";
+  await ui.submit();
+  assert.notEqual(http.posts[0].key, http.posts[1].key);
+  assert.equal(JSON.parse(http.posts[1].body).activity_id, ui.field("activity").value);
+  assert.equal(window.location.hash, "#/support/" + id);
+});
+
 test("initial rate limit is an explicit refusal, with no automatic retry", async t => {
   const http = provider(() => problem(429), () => success());
   const ui = await mount(t, http);

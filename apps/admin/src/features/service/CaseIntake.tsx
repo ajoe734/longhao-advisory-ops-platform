@@ -3,6 +3,7 @@ import { idempotencyKey, navigate } from "../../shell/runtime";
 import { M13ApiError } from "../service_cases/api";
 import { CATEGORY, CHANNELS, PRIORITY } from "../service_cases/labels";
 import type { CaseCategory } from "../service_cases/types";
+import { refusal } from "./useCommand";
 import type { ServiceOrigin, ServiceWorkspaceApi } from "./api";
 
 const SUPPORT_CATEGORIES: CaseCategory[] = ["billing", "access", "technical", "application", "refund", "complaint", "other"];
@@ -109,7 +110,9 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
         const refused = status && [400, 401, 403, 404, 409, 412, 422, 428, 429].includes(status);
         if (!original && refused) {
           update(undefined);
-          if (active.current) setError(status === 429 ? "已達速率限制（429），請稍後再送出。" : `受理遭拒（${status}），請核對資料與權限後再送出。`);
+          if (active.current && failure instanceof M13ApiError) {
+            setError(status === 429 ? "已達速率限制（429），請稍後再送出。" : `受理遭拒（${status}）。${refusal(failure)}`);
+          }
         } else {
           update({ phase: "unknown", command });
           if (active.current && refused) setError(`重送遭拒（${status}），原受理結果仍未確認。請洽主管核對原案，勿另建同案。`);

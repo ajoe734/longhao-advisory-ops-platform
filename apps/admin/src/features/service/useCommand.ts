@@ -22,6 +22,7 @@ const REFUSED: Record<string, string> = {
   dependency_unavailable: "來源暫時無法連線，尚未記錄。",
   activity_participant_not_entitled: "名單中有人當日沒有有效契約服務，請補正名單。",
   activity_participant_unknown: "這位會員不在活動名單。",
+  activity_attendance_unconfirmed: "請核對會員活動，確認出席後再建立聯絡案。",
   activity_not_started: "活動尚未開始，不能登錄出席或缺席。",
   activity_already_attended: "已有會員出席，不能取消活動。",
   activity_cancelled: "活動已取消。",
