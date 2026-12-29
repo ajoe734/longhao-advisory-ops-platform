@@ -18,7 +18,9 @@ from run_member import ADVISOR, MEMBER, OTHER, SUP, PLAN, check_case, read, save
 from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import utc_now
-from modules.agora_review.ports import FakeArtifactDiff, FakeServant, RevisionStatus
+from modules.agora_review import plugin as m06_plugin
+from modules.agora_review.domain import ActorContext
+from modules.agora_review.ports import FakeArtifactDiff, FakeServant, StaticWebhookSecretStore, servant_webhook_signature
 from modules.legendflow_delivery.plugin import SyntheticReportEligibility
 from modules.legendflow_delivery.ports import (
     EntitlementStatus, FakeReportAccessPort, FakeReportEligibilityPort, ReportEligibility,
@@ -39,6 +41,7 @@ from test_ux5_execution_outcome_http import Provider
 from test_ux5_member_subflow_behavior import (  # noqa: F401
     decisions_in_memory, entry_of, let_the_source_expire, ok, portfolio, refused, wire_time,
 )
+from workers.tasks.agora_review.tasks import LocalEventBus, ServantDispatchPublisher
 
 
 def sample_for(p):
@@ -320,13 +323,20 @@ def private_research_input(p, s, binding, event):
              consumer=p.world.service("M02", "member_portfolio_consumer") is not None)
 
 
-def revision_input(p, s):
-    """Use a real review assignment and revision ID. Supply only fake provider reads."""
+REVISION_CHANGES = ("合成配置上限由 8% 改為 4%", "合成結論由新增改為暫緩")
+
+
+def prepare_revision(p, s):
+    """Dispatch the assigned case and build the synthetic reply for that job."""
     servant = p.world.service("M06", "servant")
     diff = p.world.service("M06", "diff")
     service = p.world.service("M06", "service")
-    if (not isinstance(servant, FakeServant) or not isinstance(diff, FakeArtifactDiff)
-            or getattr(service, "servant", None) is not servant or service.diff_port is not diff):
+    module = p.world.modules.get("M06")
+    if (module is None or module.consumer is None
+            or not isinstance(servant, FakeServant) or not isinstance(diff, FakeArtifactDiff)
+            or getattr(service, "servant", None) is not servant or service.diff_port is not diff
+            or service.repository is not module.repository
+            or not isinstance(getattr(service, "webhook_secrets", None), StaticWebhookSecretStore)):
         s["gap"] = "缺少已接線的 M06 合成編修或差異來源"
         return
     record = p.act(p.decision(s["case"]), "supplement")
@@ -341,25 +351,84 @@ def revision_input(p, s):
         "candidate_id": review["candidate_id"], "artifact_ref": base, "existing_conversation_ref": None,
         "allowed_evidence_refs": [base], "purpose": "revision",
     }, version=review["version"])).json()
-    request = ok(p.post("analyst", path + "/revision-requests", {
-        "conversation_id": conversation["id"], "base_artifact_ref": base,
-        "base_content_sha256": base["checksum_sha256"], "instructions": "合成案例，重新核對配置與方向",
-        "required_evidence_refs": [base], "requested_output": "revised_report",
-    }, version=p.get("analyst", path)["version"])).json()
+    # HTTP middleware relays the outbox before POST returns. Route just this
+    # self-dispatch to the publisher and preserve all other deliveries.
+    publisher = ServantDispatchPublisher(module.repository, servant, LocalEventBus())
+    consume = module.consumer.consume
+
+    def dispatch(envelope):
+        if (envelope["event_type"] == "review.revision_requested"
+                and envelope["tenant_id"] == p.world.tenant_id and envelope["aggregate_id"] == review["id"]
+                and envelope["payload"]["conversation_id"] == conversation["id"]):
+            return {"status": publisher.publish(envelope)}
+        return consume(envelope)
+
+    with p.patch.context() as patch:
+        patch.setattr(module.consumer, "consume", dispatch)
+        request = ok(p.post("analyst", path + "/revision-requests", {
+            "conversation_id": conversation["id"], "base_artifact_ref": base,
+            "base_content_sha256": base["checksum_sha256"], "instructions": "合成案例，重新核對配置與方向",
+            "required_evidence_refs": [base], "requested_output": "revised_report",
+        }, version=p.get("analyst", path)["version"])).json()
     assert request["review_case_id"] == review["id"] and request["base_artifact_ref"] == base
-    changes = ("合成配置上限由 8% 改為 4%", "合成結論由新增改為暫緩")
-    digest = runner.digest(json.dumps([s["decision"], base, changes]).encode())
+    assert p.get("analyst", "/revision-requests/" + request["id"])["state"] == "running"
+    assert servant.submitted_job_count(request["id"]) == 1
+    job = servant.received_revision_payloads[request["id"]]
+    assert job["revision_id"] == request["id"] and job["conversation_id"] == conversation["id"]
+    assert job["external_conversation_id"] == conversation["external_conversation_ref"]["external_id"]
+    assert job["base_artifact_ref"] == base and job["base_content_sha256"] == base["checksum_sha256"]
+    s.update(review=review["id"], revision=request["id"])
+    digest = runner.digest(json.dumps([s["decision"], base, REVISION_CHANGES]).encode())
     result = dict(system="agora", kind="revised_report", external_id="synthetic-" + request["id"],
                   version="2", checksum_sha256=digest)
-    diff.register(base["checksum_sha256"], digest, changes)
-    original = servant.get_revision_status
+    diff.register(base["checksum_sha256"], digest, REVISION_CHANGES)
+    transcript = p.seeder.asset("合成編修對話 " + request["id"], classification="research_confidential")
+    return dict(event_id=str(uuid4()), revision_id=job["revision_id"],
+                conversation_ref=conversation["external_conversation_ref"], base_artifact_ref=job["base_artifact_ref"],
+                result_artifact_ref=result, result_content_sha256=digest, status="completed",
+                completed_at=wire_time(utc_now()), transcript_snapshot_asset_id=transcript.asset_id)
 
-    def status(job):
-        return RevisionStatus("completed", result, digest) if job == request["id"] else original(job)
 
-    p.patch.setattr(servant, "get_revision_status", status)
-    s.update(revision_origin="synthetic_servant_input", review=review["id"], revision=request["id"],
-             revision_base=base, revision_result=result, diff_summary=list(changes))
+def post_revision_callback(p, body):
+    """Authenticate the exact bytes sent to the in-process M06 webhook."""
+    path = "/api/v1/webhooks/servant-revisions"
+    raw = json.dumps(body).encode()
+    headers = p.seeder.webhook_headers(m06_plugin._SYNTHETIC_WEBHOOK_KEY_ID, epoch=True)
+    headers["X-Webhook-Signature"] = servant_webhook_signature(
+        m06_plugin._SYNTHETIC_WEBHOOK_SECRET, timestamp=headers["X-Webhook-Timestamp"],
+        nonce=headers["X-Webhook-Nonce"], method="POST", path=path, raw_body=raw)
+    response = p.client.post(path, content=raw, headers={
+        **qa.auth("servant-adapter"), **headers, "Idempotency-Key": body["event_id"], "Content-Type": "application/json",
+    })
+    assert response.status_code == 202, response.text
+    receipt = response.json()
+    assert receipt["event_id"] == body["event_id"]
+    return receipt["status"]
+
+
+def workspace_revision(p, s):
+    analyst = PERSONAS_BY_KEY["analyst"].principal()
+    context = ActorContext(str(analyst.tenant_id), str(analyst.actor_id), analyst.roles)
+    workspace = p.world.service("M06", "service").get_review_case_workspace(context, s["review"])
+    revision, = (row for row in workspace["revisions"] if row["id"] == s["revision"])
+    assert revision["review_case_id"] == workspace["case"]["id"] == s["review"]
+    assert revision["base_artifact_ref"] == workspace["case"]["current_artifact_ref"]
+    return revision
+
+
+def revision_input(p, s):
+    callback = prepare_revision(p, s)
+    if callback is None:
+        return
+    assert post_revision_callback(p, callback) == "accepted"
+    revision = workspace_revision(p, s)
+    assert revision["state"] == "completed" and revision["significant_diff"] is True
+    assert revision["result_artifact_ref"] == callback["result_artifact_ref"]
+    assert revision["result_content_sha256"] == callback["result_content_sha256"]
+    assert revision["diff_summary"] == list(REVISION_CHANGES)
+    s.update(revision_origin="synthetic_servant_input", revision_state=revision["state"],
+             revision_base=revision["base_artifact_ref"], revision_result=revision["result_artifact_ref"],
+             diff_summary=revision["diff_summary"])
 
 
 def research_advice(p, case, s, binding, event, show):
@@ -864,6 +933,7 @@ def test_offline_terminated_list_and_other_member(portfolio):
     s = sample_for(p)
     withdrawal(p, "09-C-E02", s, lambda: compiled_admin(
         admin_input(p, "09-C-E02", "noService", s), admin_input(p, "10-B-E01", "denied", s)))
+    assert not p.world.failures
 
 
 def test_offline_updated_profile_and_research_denial(portfolio):
@@ -871,6 +941,7 @@ def test_offline_updated_profile_and_research_denial(portfolio):
     s = sample_for(p)
     advice(p, "10-A-E02", s, lambda: compiled_admin(
         admin_input(p, "10-A-E02", "changed", s), admin_input(p, "10-A-E02", "researchDenied", s)))
+    assert not p.world.failures
 
 
 def test_offline_blocked_source_labels(portfolio):
@@ -893,6 +964,26 @@ def test_offline_blocked_source_labels(portfolio):
         assert observed["responses"][observed["path"] + "/source-status"]["result"]["source"]["state"] == state
         inputs.append(observed)
     compiled_admin(*inputs)
+    assert not p.world.failures
+
+
+@pytest.mark.parametrize("field", ["revision_id", "conversation_ref", "base_artifact_ref"])
+def test_offline_revision_callback_rejects_wrong_scope(portfolio, field):
+    p = portfolio
+    s = sample_for(p)
+    before = p.footprint()
+    decision_sample(p, "10-A-E01", s)
+    callback = prepare_revision(p, s)
+    assert callback and not s.get("gap")
+    wrong = str(uuid4())
+    callback[field] = wrong if field == "revision_id" else {**callback[field], "external_id": wrong}
+    assert post_revision_callback(p, callback) == "quarantined"
+    revision = workspace_revision(p, s)
+    assert revision["state"] == "running" and revision["result_artifact_ref"] is None
+    assert not revision["significant_diff"] and not revision["diff_summary"]
+    assert not p.world.modules["M06"].repository.read(lambda state: state.revision_results)
+    assert all(p.footprint()[k] == before[k] == 0 for k in ("signatures", "publications", "sent"))
+    assert not p.world.failures
 
 
 def test_offline_excluded_research(portfolio):
@@ -906,20 +997,27 @@ def test_offline_excluded_research(portfolio):
         else:
             assert s["revision_origin"] == "synthetic_servant_input"
             servant = p.world.service("M06", "servant")
-            actual = servant.get_revision_status(s["revision"])
-            assert actual.status == "completed" and actual.result_artifact_ref == s["revision_result"]
+            assert servant.submitted_job_count(s["revision"]) == 1
             assert servant.get_revision_status(str(uuid4())).status == "unknown"
+            revision = workspace_revision(p, s)
+            actual = p.get("analyst", "/revision-requests/" + s["revision"])
+            assert actual["state"] == revision["state"] == s["revision_state"] == "completed"
+            assert actual["result_artifact_ref"] == revision["result_artifact_ref"] == s["revision_result"]
+            assert revision["significant_diff"] is True and revision["diff_summary"] == list(REVISION_CHANGES)
+            assert p.world.modules["M06"].repository.read(lambda state: len(state.revision_results)) == 1
             diff = p.world.service("M06", "diff")
-            assert list(diff.diff(s["revision_base"]["checksum_sha256"], actual.result_content_sha256)) == s["diff_summary"]
-            assert not diff.diff("0" * 64, actual.result_content_sha256)
-            assert p.decision(s["case"]).json()["review_case_id"] == s["review"]
+            assert diff.diff(s["revision_base"]["checksum_sha256"], actual["result_content_sha256"]) == REVISION_CHANGES
+            assert not diff.diff("0" * 64, actual["result_content_sha256"])
+            decision = p.decision(s["case"]).json()
+            assert decision["review_case_id"] == s["review"] and decision["candidate_id"] == s["revision_base"]["external_id"]
             observed = admin_input(p, "10-A-E01", "revision", s)
-            observed["request"] = p.get("analyst", "/revision-requests/" + s["revision"])
+            observed["revision"] = revision
             compiled_admin(observed)
 
     advice(p, "10-A-E01", s, observe)
     assert not s.get("gap")
     assert all(p.footprint()[k] == before[k] == 0 for k in ("signatures", "publications", "sent"))
+    assert not p.world.failures
 
 
 def test_offline_supported_and_private_research(portfolio):
@@ -942,6 +1040,7 @@ def test_offline_supported_and_private_research(portfolio):
     p.change_profile()
     assert not p.can_read(s["report"])
     assert all(p.footprint()[k] == before[k] == 0 for k in ("signatures", "publications", "sent"))
+    assert not p.world.failures
 
 
 def test_offline_unwired_reads_stay_unwired(portfolio):
@@ -958,7 +1057,13 @@ def test_offline_unwired_reads_stay_unwired(portfolio):
     private_research_input(p, s, binding, event)
     assert "M09" in s.pop("gap") and publications.report_eligibility is None
     assert not p.view(MEMBER)["decisions"]
+    for target, name in [(p.world.modules["M06"], "consumer"), (p.world.service("M06", "service"), "webhook_secrets")]:
+        with p.patch.context() as patch:
+            patch.setattr(target, name, None)
+            revision_input(p, s)
+            assert "M06" in s.pop("gap") and getattr(target, name) is None
     p.patch.delitem(p.world.modules["M06"].services, "diff")
     revision_input(p, s)
     assert "M06" in s["gap"] and p.world.service("M06", "diff") is None
     assert not p.decision(s["case"]).json()["review_case_id"]
+    assert not p.world.failures

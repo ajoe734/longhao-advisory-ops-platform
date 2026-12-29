@@ -97,7 +97,7 @@ if (process.argv.includes("--dom")) {
 
   // The M06 component has a projection contract, but the base S10.1 route does
   // not mount it. Render it in isolation. Never insert this into the tested app.
-  async function isolatedComparison(win, request, sample) {
+  async function isolatedComparison(win, revision, sample) {
     const { createRequire } = await import("node:module");
     const { fileURLToPath } = await import("node:url");
     const admin = new URL("../../apps/admin/", import.meta.url);
@@ -110,10 +110,8 @@ if (process.argv.includes("--dom")) {
       } },
     });
     const { RevisionCompare } = win.eval(bundle.output.find(item => item.type === "chunk").code + "\nComparison");
-    const value = { ...request, state: "completed", significant_diff: true, diff_summary: sample.diff_summary,
-      result_artifact_ref: sample.revision_result, result_content_sha256: sample.revision_result.checksum_sha256 };
     const markup = load("react-dom/server").renderToStaticMarkup(
-      load("react").createElement(RevisionCompare, { state: { kind: "ready", value } }));
+      load("react").createElement(RevisionCompare, { state: { kind: "ready", value: revision } }));
     const root = win.document.createElement("div");
     root.innerHTML = markup;
     const shown = root.querySelector('[aria-labelledby="revision-compare-title"]').textContent;
@@ -161,7 +159,7 @@ if (process.argv.includes("--dom")) {
     };
   }
 
-  for (const { name, role, sample, responses, path, request } of JSON.parse(readFileSync(0, "utf8"))) {
+  for (const { name, role, sample, responses, path, revision } of JSON.parse(readFileSync(0, "utf8"))) {
     test("compiled admin with FastAPI " + name, async t => {
       const empty = name === "noService" || name === "denied";
       const hash = empty ? "/entitlements" : "/research/candidates/decision-inbox?case=" + sample.case;
@@ -206,11 +204,11 @@ if (process.argv.includes("--dom")) {
         await target.waitFor();
       };
       if (name === "revision") {
-        assert.equal(request.id, sample.revision);
-        assert.equal(request.review_case_id, sample.review);
+        assert.equal(revision.id, sample.revision);
+        assert.equal(revision.review_case_id, sample.review);
         if (doc.querySelector('.decision-detail [aria-labelledby="revision-compare-title"]')) await observe();
         else await assert.rejects(observe(), /missing .*revision-compare-title/);
-        await isolatedComparison(win, request, sample);
+        await isolatedComparison(win, revision, sample);
       } else if (name === "supported") {
         if (!current.request.result.member_binding.source_snapshot_id) {
           await assert.rejects(observe(), { code: "ERR_ASSERTION" });
