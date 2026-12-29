@@ -355,3 +355,16 @@ test("UC-06-C returns the same unanswered concern before adopting a source", asy
   assert.deepEqual(server.posts[0].body.issues, [{ issue_id: "營收", category: "source",
     description: "補件與營收無關", responsible_role: "research_ops" }]);
 });
+
+test("UC-06-D frozen compliance conflict stops navigation and explains recovery", async t => {
+  await mount(t, workspace({
+    stage: "review_required",
+    report: { id: "report", title: "合成研究", current_version_id: "v2" },
+    versions: [version(2, { state: "ready_to_sign", version: 7, publication_scope_pending: false })],
+    selected_version_id: "v2",
+    review_requirement: { types: ["professional", "compliance"], missing: ["compliance"] },
+    signing: { report_version_id: "v2", state: "ready_to_sign", blocker: null, can_freeze: false },
+  }));
+  assert.equal(document.querySelector('a[href="#/report-versions/v2/sign"]'), null);
+  assert.match(page(), /尚缺法遵覆核.*利益衝突.*重新載入/);
+});

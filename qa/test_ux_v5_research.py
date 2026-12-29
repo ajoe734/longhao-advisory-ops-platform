@@ -1388,11 +1388,15 @@ def test_repair_missing_link(desk):
     assert desk.count() == (0, 0, 0)
 
 
-@pytest.mark.parametrize("mismatch", [False, True])
-def test_repair_original_callback(desk, monkeypatch, mismatch):
+@pytest.mark.parametrize("fault", ["lost", "mismatch", "qualification", "qualification_after_query"])
+def test_repair_original_callback(desk, monkeypatch, fault):
+    from modules.report_signature.domain import DependencyUnavailableError
+
+    mismatch = fault == "mismatch"
+    outage = fault.startswith("qualification")
     _, version = desk.ready(decision_handoff(desk.client))
-    desk.provider.failure_mode = "lost_response"
-    assert desk.sign(version).status_code == 503
+    desk.provider.failure_mode = None if outage else "lost_response"
+    assert desk.sign(version).status_code == (202 if outage else 503)
     desk.provider.failure_mode = None
     request, = desk.world.modules["M07"].repository.snapshot().signature_requests.values()
     ref, = desk.provider._sessions
@@ -1406,8 +1410,21 @@ def test_repair_original_callback(desk, monkeypatch, mismatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(desk.client, "post", capture)
+        if outage:
+            if fault == "qualification_after_query":
+                assert desk.ask(version).json()["result"] == "established"
+                sent.clear()
+
+            def unavailable(*args):
+                raise DependencyUnavailableError("synthetic timeout")
+
+            patch.setattr(desk.world.service("M07", "qualifications"), "verify", unavailable)
         changes = {"bundle_manifest_sha256": "f" * 64} if mismatch else {}
         assert desk.answer(version, {"id": request.id, "provider_session_ref": ref}, **changes) == "quarantined"
+    if outage:
+        signature = desk.outcome(version)["signature"]
+        assert signature["state"] == "established" and signature["can_query"] and not signature["can_retry"]
+        assert_no_resign(desk, version)
     assert desk.ask(version).json()["result"] == ("unknown" if mismatch else "established")
     assert desk.count() == (1, 0, 0)
     (url, body, key), = sent
@@ -2500,8 +2517,12 @@ def test_direct_review_authority(desk, fault, monkeypatch):
     elif fault == "new_draft":
         assert upload(client, path, checked, "修訂估值與時點", base=target["id"]).status_code == 201
     else:
-        propose_people_conflict(client, world, persona="compliance-reviewer", instrument="TWSE:" + code)
+        disclosure = propose_people_conflict(client, world, persona="compliance-reviewer", instrument="TWSE:" + code)
     if fault == "frozen_conflict":
+        current = workspace(client, path).json()
+        assert current["review_requirement"]["missing"] == ["compliance"]
+        assert current["stage"] == "review_required"
+        assert current["signing"]["blocker"]["code"] == "research_reviewer_unavailable"
         assert desk.get(f"/report-versions/{frozen['id']}/signing-package")["missing_reviews"] == ["compliance"]
         assert desk.sign(frozen).status_code == 409
         assert desk.count() == (0, 0, 0)
@@ -2632,3 +2653,43 @@ def test_private_dispatch_pause(delivery_host, monkeypatch, fault):  # noqa: F81
         world.tick()
     assert seed.call("member-b", "GET", f"/member/reports/{formal['id']}/access").status == 200
     send.assert_called_once()
+
+
+def assert_no_resign(desk, version):
+    current = desk.get(f"/report-versions/{version['id']}")
+    assert current["state"] == "signature_pending"
+    assert desk.sign(current).status_code == 409
+    assert desk.post("/signing-batches", {"items": [item(current)], "credential_id": desk.credential,
+                     "signing_intent_confirmed": True, "exclusions": []}).status_code == 409
+    assert desk.count() == (1, 0, 0) and len(desk.provider._sessions) == 1
+
+
+@pytest.mark.parametrize("minutes,worker", [(1, False), (6, False), (6, True)])
+def test_query_during_creation(desk, monkeypatch, minutes, worker):
+    from workers.tasks.report_signature import tasks
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    service = desk.world.service("M07", "service")
+    results = []
+
+    def query():
+        request, = service.repository.snapshot().signature_requests.values()
+        assert request.provider_transaction_id is None
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_clock", lambda: utc_now() + timedelta(minutes=minutes))
+            if worker:
+                patch.setattr(tasks, "utc_now", service._clock)
+                assert tasks.SignatureExpiryReconciler(service.repository, desk.provider).run_once("expiry").expired == 0
+            response = TestClient(desk.client.app).post(f"{API}/report-versions/{version['id']}/signature-query",
+                json={"signature_request_id": request.id}, headers={**auth("analyst-signer"), "Idempotency-Key": "during-create"})
+            results.append(response.json()["result"])
+
+    between_sends(desk, monkeypatch, query)
+    sent = desk.sign(version)
+    assert sent.status_code == 202
+    assert results == ["unknown"]
+    assert_no_resign(desk, version)
+    desk.provider.settle(sent.json()["provider_session_ref"], "verified")
+    assert desk.ask(version).json()["result"] == "established"
+    assert desk.answer(version, sent.json()) == "accepted"
+    assert desk.count() == (1, 1, 1)

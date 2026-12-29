@@ -941,3 +941,13 @@ for (const [state, label] of [["delivered", "已交付"], ["in_progress", "交�
     assert.equal(server.posts.length, 0);
   });
 }
+
+for (const published of [false, true]) test("S07.2 source replacement requires review, published=" + published, async t => {
+  const signed = { ...main, version: 6, state: "signed", signature_id: id(31), allowed_actions: [] };
+  await mount(t, { row: signed, outcome: () => outcome(signed, { state: "verified", can_query: false, evidence },
+    { state: "blocked", published, readable: false }, {
+      blocker: { code: "source_changed", detail: "原稿已更新或授權失效，請回研究頁重新檢視。", owner_role: "analyst", open: "publication", target_id: null } }) });
+  assert.doesNotMatch(page(), /原簽署包自動發布/);
+  assert.match(page(), /重新覆核新版/);
+  assert.ok(link("回原研究"));
+});
