@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -3069,7 +3070,7 @@ def command_basis(bus_state: dict[str, Any], repo: str, task: dict[str, Any]) ->
     return {**basis, "pr": pr_identity(repo, number) if number else card_value(task, "pr")}
 
 
-NO_HISTORY: dict[str, Any] = {"handoffs": [], "reconciled": None, "approved": None}
+NO_HISTORY: dict[str, Any] = {"handoffs": [], "reconciled": None, "approved": None, "handoffs_approved": 0}
 
 
 def logged_history(config: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], datetime | None]:
@@ -3077,7 +3078,8 @@ def logged_history(config: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], d
 
     A handoff is its time, SHA and sender. The board's own list has no SHA, and names reassignments too. Only a
     reconcile can name another PR without a new handoff, and on a blocked card this log alone has its time.
-    `approved` is the last approval: that of the card, if it is approved, unless its line is missing.
+    `approved` is the last approval, and `handoffs_approved` how many of the handoffs came before it. It is that of
+    the card, if it is approved, unless its line is missing.
     Also since when the log has them all: None is from the start, but its beginning may have moved to an archive.
     """
     found: dict[str, dict[str, Any]] = {}
@@ -3105,7 +3107,8 @@ def logged_history(config: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], d
                     history["handoffs"].append((at, str(row.get("candidate_sha") or ""), row.get("agent")))
                     history["reconciled"] = None
                 elif kind == "candidate_approved":
-                    found.setdefault(card, dict(NO_HISTORY, handoffs=[]))["approved"] = row.get("ts")
+                    history = found.setdefault(card, dict(NO_HISTORY, handoffs=[]))
+                    history.update(approved=row.get("ts"), handoffs_approved=len(history["handoffs"]))
                 elif kind in {"candidate_reconciled", "candidate_review_required"} and card in found:
                     found[card]["reconciled"] = row.get("ts")
         if not readable:
@@ -3199,14 +3202,21 @@ def note_handoff(
 def note_approval(entry: dict[str, Any], task: dict[str, Any], history: Callable[[], tuple[dict[str, Any], datetime | None]]) -> bool:
     """Keep the time by which this candidate was approved: the board soon drops the handoff that its approval resolved.
 
-    The activity log has that time. Without it the approval is no later than the last update of the card.
+    The activity log has that time. Without it the approval is no later than the last update of the card. An approval
+    in the very second of the handoff may be of the one before: the log then has to show that it came after this one.
     """
     if task.get("reviewed_sha") != task["candidate_sha"] or is_same_candidate(entry.get("candidate_approval"), task):
         return False
     updated = _parse_iso(task.get("last_update")) or _iso_now_dt()
-    logged, handed_off = _parse_iso(history()[0]["approved"]), _parse_iso(entry["handoffs"][-1]["to"])
-    exact = logged and handed_off and handed_off <= logged <= updated
-    entry["candidate_approval"] = {**candidate_identity(task), "by": (logged if exact else updated).isoformat()}
+    logged, kept = history()[0], entry["handoffs"]
+    approved, handed_off = _parse_iso(logged["approved"]), _parse_iso(kept[-1]["to"])
+    exact = approved and handed_off and handed_off <= approved <= updated
+    if exact and approved == handed_off:
+        together = [at == handed_off and commit == task["candidate_sha"] for at, commit, _ in logged["handoffs"]]
+        known = sum(row["candidate_sha"] == task["candidate_sha"] and handed_off in map(_parse_iso, (row["from"], row["to"])) for row in kept)
+        exact = sum(together[:logged["handoffs_approved"]]) >= known and not any(together[logged["handoffs_approved"]:])
+    updated = approved if exact else updated
+    entry["candidate_approval"] = {**candidate_identity(task), "by": updated.isoformat()}
     return True
 
 
@@ -3680,6 +3690,7 @@ def queue_resume_for_agent(config: dict[str, Any], status: dict[str, Any], agent
 # loop showed every poll interval, with nothing to act on at the end of it.
 REVIEW_POLL_STATUSES = frozenset({"review", "integrating", "acceptance"})
 SUBMITTED_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
+UNCLEAR_REVIEW = "GitHub showed a review of candidate {} as dismissed without all that tells which one it is, and it may be this one"
 UNCLEAR_HANDOFF = "candidate {} was or may have been handed off more than once, and its time does not tell for which handoff it was submitted"
 
 
@@ -3891,28 +3902,26 @@ def review_facts(review: dict[str, Any]) -> dict[str, Any]:
         "commit": reviewed_commit(review),
         "submitted_at": review["submitted_at"] if _parse_iso(review.get("submitted_at")) else None,
         "author": str(user.get("login") or "").strip() if isinstance(user, dict) else "",
+        "text": hashlib.sha256(str(review.get("body") or "").encode("utf-8", "replace")).hexdigest(),
     }
 
 
-def may_be_same_review(one: dict[str, Any], other: dict[str, Any]) -> bool:
-    """Whether nothing that is known of both differs."""
-    return not any(one[name] and other[name] and one[name] != other[name] for name in ("author", "commit", "submitted_at"))
+REVIEW_IDENTITY = ("author", "commit", "submitted_at", "text")
 
 
-def is_unnamed_review(unnamed: dict[str, Any], facts: dict[str, Any], key: str, used: bool) -> bool:
-    """Whether the review kept without its id is the one GitHub now gives with id `key`.
+def same_review(unnamed: dict[str, Any], facts: dict[str, Any]) -> bool:
+    """Whether all that tells reviews apart is known of both, and the same. What is missing may be the difference."""
+    return all(unnamed[name] and unnamed[name] == facts[name] for name in REVIEW_IDENTITY)
 
-    A change request is never an approval or a comment. Its time tells it apart from the others. Without one it can
-    only be a review that was there when it was first listed, but was not listed beside it nor `used` before.
-    """
-    if key in unnamed["listed_with"] or not may_be_same_review(unnamed, facts):
+
+def may_be_same_review(unnamed: dict[str, Any], facts: dict[str, Any], key: str) -> bool:
+    """Whether the review kept without its id may be the one GitHub gives with id `key`. Its text may have been edited."""
+    if key in unnamed["listed_with"] or unnamed.get("id", key) != key:
         return False
-    if unnamed["state"] == "CHANGES_REQUESTED" and facts["state"] in {"APPROVED", "COMMENTED"}:
+    if any(unnamed[name] and facts[name] and unnamed[name] != facts[name] for name in ("author", "commit", "submitted_at")):
         return False
-    if unnamed["submitted_at"]:
-        return bool(facts["submitted_at"])
     given = _parse_iso(facts["submitted_at"])
-    return bool(given) and given < _parse_iso(unnamed["read_at"]) and not used
+    return bool(unnamed["submitted_at"]) or not given or given <= _parse_iso(unnamed["read_at"])
 
 
 def remember_reviews(bus_state: dict[str, Any], entry: dict[str, Any], rows: list[Any], pr: str, allowed: set[str]) -> bool:
@@ -3920,8 +3929,10 @@ def remember_reviews(bus_state: dict[str, Any], entry: dict[str, Any], rows: lis
 
     Only facts are kept, never for which handoff a review counts: whatever delays it, `counts_for_last` tells that
     from its times when it is needed. GitHub's next answer may leave a review out, or lack its author, commit or state.
-    One without its id is never applied, but what it may object to is kept until GitHub gives the id. A dismissal is
-    final: the review is used up at once, whatever state GitHub shows for it later.
+    A dismissal is final: the review is used up at once, whatever state GitHub shows for it later.
+    One without its id is never applied, but kept if it may object or was dismissed. It is settled only by the review
+    that is surely the same: one GitHub never gave with an id before, and of which everything known is equal. A review
+    that may be the dismissed one is marked `unclear`. Nobody can tell which review it is, so it is not applied.
     """
     now, processed = utc_now(), bus_state.setdefault("processed_review_ids", [])
     attempts = entry.setdefault("review_attempts", {})
@@ -3930,10 +3941,11 @@ def remember_reviews(bus_state: dict[str, Any], entry: dict[str, Any], rows: lis
     listed = {comment_key("review", review["id"]) for review in reviews if type(review.get("id")) is int}
 
     def learn(attempt: dict[str, Any], facts: dict[str, Any], read_at: str | None) -> None:
-        if facts["state"] and (attempt["state"] != "CHANGES_REQUESTED" or facts["state"] == "DISMISSED"):
-            # A change request stays one until it is dismissed.
+        final = {"CHANGES_REQUESTED": ("DISMISSED",), "DISMISSED": ()}.get(attempt["state"])
+        if facts["state"] and (final is None or facts["state"] in final):
+            # A change request stays one until it is dismissed, and a dismissal stays for good.
             attempt["state"] = facts["state"]
-        for name in ("commit", "author"):
+        for name in ("commit", "author", "text"):
             attempt[name] = facts[name] or attempt[name]
         attempt["submitted_at"] = attempt["submitted_at"] or facts["submitted_at"]
         if not attempt["read_at"] and (attempt["state"] or attempt["submitted_at"]):
@@ -3945,63 +3957,73 @@ def remember_reviews(bus_state: dict[str, Any], entry: dict[str, Any], rows: lis
     def of_this_pr() -> dict[str, dict[str, Any]]:
         return {name: kept for name, kept in attempts.items() if "listed_with" in kept and kept["pr"] == pr}
 
-    def best_known(candidates: dict[str, dict[str, Any]]) -> str | None:
-        return max(candidates, key=lambda name: (bool(candidates[name]["author"]), bool(candidates[name]["commit"])), default=None)
-
-    blank = {"state": "", "commit": "", "submitted_at": None, "read_at": None, "author": ""}
+    blank = {"state": "", "commit": "", "submitted_at": None, "read_at": None, "author": "", "text": ""}
     for review in reviews:
         facts = review_facts(review)
         if type(review.get("id")) is not int or facts["state"] == "PENDING":
             continue
         key = comment_key("review", review["id"])
         used = already_processed(bus_state, "processed_review_ids", key)
-        name = best_known({name: kept for name, kept in of_this_pr().items() if is_unnamed_review(kept, facts, key, used)})
-        unnamed = attempts.pop(name) if name else None
-        if unnamed:
-            for kept in of_this_pr().values():
-                # One review is not two of them.
-                kept["listed_with"] = sorted({*kept["listed_with"], key})
+        known = {**facts, **{name: facts[name] or attempts[key][name] for name in REVIEW_IDENTITY}} if key in attempts else facts
+        unnamed = {name: kept for name, kept in of_this_pr().items() if may_be_same_review(kept, known, key)}
+        for kept in unnamed.values():
+            if not used and key not in attempts and key not in kept["named_since"]:
+                kept["named_since"].append(key)
+        # A change request is never an approval or a comment.
+        same = [name for name, kept in unnamed.items() if key in kept["named_since"] and same_review(kept, known) and not (
+            kept["state"] == "CHANGES_REQUESTED" and facts["state"] in {"APPROVED", "COMMENTED"})]
+        # Two that are equal in everything are still two reviews, and nothing tells which one this is.
+        settled = unnamed[same[0]] if len(same) == 1 else blank
+        dismissed = "DISMISSED" in {facts["state"], settled["state"]}
+        if settled is not blank:
+            if dismissed:
+                # Kept, so that the same review is still known as dismissed when its id is missing again.
+                settled.update(state="DISMISSED", id=key)
+            else:
+                del attempts[same[0]]
         if used:
             continue
-        if "DISMISSED" in {facts["state"], (unnamed or blank)["state"]}:
+        if dismissed:
             processed.append(key)
             attempts.pop(key, None)
             forget_refusal(entry, key)
             continue
         attempt = attempts.setdefault(key, dict(blank))
-        if unnamed:
-            learn(attempt, unnamed, unnamed["read_at"])
+        if settled is not blank:
+            learn(attempt, settled, settled["read_at"])
         learn(attempt, facts, now)
+        attempt["unclear"] = any(kept["state"] == "DISMISSED" for kept in unnamed.values())
     for review in reviews:
         attempt = attempts.get(comment_key("review", review.get("id")))
         if attempt and str(review.get("state") or "").upper() == "PENDING" and not attempt["read_at"]:
             # It was not submitted yet when its state was not known. One that was submitted cannot be pending again.
             del attempts[comment_key("review", review["id"])]
 
-    known, seen = of_this_pr(), []
+    known, seen = {name: kept for name, kept in of_this_pr().items() if kept.get("id") not in listed}, []
     for review in reviews:
         facts = review_facts(review)
         # What nothing is known of may be anything, and is not known again: the card waits for a whole answer, as it
         # does for every row without its id.
-        if type(review.get("id")) is int or facts["state"] == "PENDING" or not any(facts.values()):
+        if type(review.get("id")) is int or facts["state"] == "PENDING" or not any({**facts, "text": ""}.values()):
             continue
         if facts["submitted_at"] and review in seen:
             # Pages can overlap when GitHub's list changes between them. Without its time it may be another review.
             continue
         seen.append(review)
-        name = best_known({
-            name: kept for name, kept in known.items() if may_be_same_review(kept, facts)
-            and (kept["submitted_at"] and facts["submitted_at"]
-                 or not kept["submitted_at"] and not facts["submitted_at"] and kept["state"] == facts["state"])})
+        # What is not surely the same is kept beside the other, unless GitHub says no more and no less of it than before.
+        unchanged = [name for name, kept in known.items() if all(kept[fact] == value for fact, value in facts.items())]
+        name = next(iter([*unchanged, *(name for name, kept in known.items() if same_review(kept, facts))]), None)
         known.pop(name, None)
         name = name or next(
             name for number in range(1, len(attempts) + 2) if (name := f"review without id {number}") not in attempts)
-        attempt = attempts.get(name) or dict(blank, listed_with=[])
+        attempt = attempts.get(name) or dict(blank, listed_with=[], named_since=[])
         learn(attempt, facts, now)
-        attempt["read_at"] = attempt["read_at"] or now
+        if not attempt["submitted_at"]:
+            # It may be another one that says the same, submitted since the last look.
+            attempt["read_at"] = now
         attempt["listed_with"] = sorted(listed.union(attempt["listed_with"]))
-        # An approval or a comment objects to nothing. A dismissal is kept if its time tells of which review it is.
-        if attempt["state"] in {"APPROVED", "COMMENTED"} or (attempt["state"] == "DISMISSED" and not attempt["submitted_at"]):
+        # An approval or a comment objects to nothing.
+        if attempt["state"] in {"APPROVED", "COMMENTED"}:
             attempts.pop(name, None)
         else:
             attempts[name] = attempt
@@ -4205,13 +4227,15 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 # GitHub showed it as a change request before, so this answer is out of date.
                 continue
             if key in attempts and reviewed_sha == candidate_sha:
-                counts = counts_for_last(attempts[key], handoffs)
+                counts, why = counts_for_last(attempts[key], handoffs), UNCLEAR_HANDOFF
+                if counts and attempts[key]["unclear"]:
+                    counts, why = None, UNCLEAR_REVIEW
                 if counts is None and state_value == "CHANGES_REQUESTED":
                     # It may object to this very handoff: no full check or merge until it is dismissed or the next handoff.
-                    log_unapplied(key, f"{said} No full check or merge starts until it is dismissed or the candidate is handed off again.", UNCLEAR_HANDOFF)
+                    log_unapplied(key, f"{said} No full check or merge starts until it is dismissed or the candidate is handed off again.", why)
                     continue
                 if not counts:
-                    log_unapplied(key, said, UNCLEAR_HANDOFF if counts is None else "it was submitted for an earlier handoff of candidate {}")
+                    log_unapplied(key, said, why if counts is None else "it was submitted for an earlier handoff of candidate {}")
                     consume(key)
                     continue
             elif key in attempts and reviewed_sha and was_for_past_handoff(attempts[key], reviewed_sha, handoffs):
@@ -4278,7 +4302,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         for key in objections:
             if listed_now.get(key) in {None, "PENDING", "APPROVED", "COMMENTED"} and not attempts[key].get("missing"):
                 attempts[key]["missing"] = True
-                write_activity_log(config, {"type": "github_change_request_missing", "task_id": task["id"], "candidate_sha": str(task["candidate_sha"]), "message": f"GitHub no longer lists {key} of PR #{number}, or shows it in an earlier state. It may be a change request for this candidate and was not settled. No full check or merge starts until it is listed again, shown as dismissed, or the candidate is handed off again.", "github_pr": number})
+                write_activity_log(config, {"type": "github_change_request_missing", "task_id": task["id"], "candidate_sha": str(task["candidate_sha"]), "message": f"GitHub no longer lists {key} of PR #{number}, or shows it in an earlier state. It may be a change request for this candidate and was not settled. No full check or merge starts until GitHub gives it again with all that tells it from other reviews, or the candidate is handed off again.", "github_pr": number})
         if not attempts:
             entry.pop("review_attempts", None)
         if not objections:

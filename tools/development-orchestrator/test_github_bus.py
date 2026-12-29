@@ -8487,6 +8487,12 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                         self.green()
                 else:
                     rows[:] = [whole if end == "back" else {**whole, "state": "DISMISSED"}]
+                    if end == "dismissed" and {"user", "commit_id", "submitted_at"} & set(fields):
+                        # What was missing may have told it from the one that is dismissed.
+                        self.assertIsNone(self.round())
+                        self.assertEqual((self.card("MIDDLE")["status"], self.merged()), ("integrating", ["FIRST"]))
+                        self.handoff("MIDDLE")
+                        self.approve("MIDDLE")
                 for _ in range(3):
                     self.assertIsNone(self.round())
                 self.assertEqual(self.card("MIDDLE")["status"] == "in_progress", end == "back")
@@ -8555,14 +8561,130 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                     self.assertIsNone(self.round())
                     self.assertEqual((self.card("MIDDLE")["status"], self.merged()), ("integrating", ["FIRST"]))
                 rows[:] = [settled, {**first, "state": "DISMISSED"}, {**second, "state": "DISMISSED"}]
+                if not timed:
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.merged(), ["FIRST"])
+                    self.handoff("MIDDLE")
+                    self.approve("MIDDLE")
                 for _ in range(2):
                     self.assertIsNone(self.round())
                 self.assertEqual(self.merged(), ["FIRST", "MIDDLE"])
 
+    def test_a_review_that_may_be_another_one_never_settles_a_change_request_without_its_id(self):
+        """Nothing GitHub says of the other one contradicts it, or it says the very same of both; still it may be another."""
+        others = {
+            "of the handoff before": {}, "another author": {"user": {"login": "another"}}, "another commit": {"commit_id": "e" * 40},
+            "never seen whole": {"user": {"login": "another"}}, "used before": {}, "another text": {"body": "other"}}
+        for index, (case, fields) in enumerate(others.items()):
+            with self.subTest(case=case):
+                self.build()
+                self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                self.hand_off_all(middle_status="review")
+                rows = self.hubs["MIDDLE"].reviews
+                self.tick()
+                self.review("MIDDLE", 69, "DISMISSED", **fields)
+                other = rows.pop()
+                if case == "of the handoff before":
+                    self.tick()
+                    self.handoff("MIDDLE")
+                    self.tick()
+                whole = self.lose_id(70)
+                if case == "of the handoff before":
+                    rows[0]["submitted_at"] = None
+                unnamed = rows.pop()
+                if case in ("another author", "another commit", "used before"):
+                    rows[:] = [other]
+                    self.assertIsNone(self.round())
+                self.tick()
+                self.approve("MIDDLE")
+                if index % 2:
+                    self.green()
+                partly = {"another author": {"user": None}, "never seen whole": {"user": None}, "another commit": {"commit_id": None}}
+                for answer in ([unnamed], [{**other, **partly.get(case, {})}], [other], []):
+                    rows[:] = answer
+                    self.assertIsNone(self.round())
+                    self.assertEqual((self.card("MIDDLE")["status"], self.merged(), self.dispatched()),
+                                     ("integrating", ["FIRST"], ["LAST"]))
+                if case == "of the handoff before":
+                    # Nothing can tell any more when it was submitted.
+                    self.handoff("MIDDLE")
+                    self.approve("MIDDLE")
+                else:
+                    rows[:] = [{**whole, "state": "DISMISSED"}]
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                self.assertEqual("MIDDLE" in self.merged(), bool(index % 2))
+                self.assertEqual(self.dispatched().count("MIDDLE"), int(not index % 2))
+
+    def test_change_requests_without_their_ids_in_different_answers_are_not_taken_for_one(self):
+        """The first lacks its author, or its time and came before this handoff. The second is dismissed, or left out."""
+        for lacks in ("user", "submitted_at"):
+            with self.subTest(lacks=lacks):
+                self.build()
+                self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                self.hand_off_all(middle_status="review")
+                rows = self.hubs["MIDDLE"].reviews
+                self.tick()
+                self.lose_id(70, **{lacks: None})
+                if lacks == "submitted_at":
+                    self.assertIsNone(self.round())
+                    self.tick()
+                    self.handoff("MIDDLE")
+                    self.tick()
+                    rows.clear()
+                    self.lose_id(71, submitted_at=None)
+                    answers = [], []
+                else:
+                    self.assertIsNone(self.round())
+                    whole = {**rows[0], "id": 71, "user": {"login": "human"}}
+                    rows[:] = [{**whole, "id": None}]
+                    answers = [{**whole, "state": "DISMISSED"}], []
+                self.approve("MIDDLE")
+                self.green()
+                self.assertIsNone(self.round())
+                for answer in answers:
+                    rows[:] = answer
+                    self.assertIsNone(self.round())
+                    self.assertEqual((self.card("MIDDLE")["status"], self.merged()), ("integrating", ["FIRST"]))
+                self.handoff("MIDDLE")
+                self.approve("MIDDLE")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.merged(), ["FIRST", "MIDDLE"])
+
+    def test_a_review_that_may_have_been_dismissed_is_not_applied_and_a_change_request_holds(self):
+        """The dismissal came without its id and without its author or time, so it may be of this review or of another."""
+        for state, lacks in itertools.product(self.REVIEW_RESULTS, ("user", "submitted_at")):
+            with self.subTest(state=state, lacks=lacks):
+                self.build()
+                self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                self.config["github_bus"]["auto_merge"]["enabled"] = False
+                self.hand_off_all(middle_status="review")
+                rows = self.hubs["MIDDLE"].reviews
+                self.tick()
+                whole = self.lose_id(70, "DISMISSED", **{lacks: None})
+                self.assertIsNone(self.round())
+                rows[:] = [{**whole, "state": state, "user": {"login": "human"}, "submitted_at": whole["submitted_at"] or "2026-12-27T01:00:05Z"}]
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], "review")
+                    self.assertNotIn(" via PR #6", self.card("MIDDLE")["next"])
+                self.assertEqual(len(self.events("github_review_not_applied")), 1)
+                self.approve("MIDDLE")
+                self.assertIsNone(self.round())
+                self.assertEqual("MIDDLE" in self.dispatched(), state != "CHANGES_REQUESTED")
+                # One that was submitted since counts.
+                self.handoff("MIDDLE")
+                self.tick()
+                self.review("MIDDLE", 71, state)
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+                self.assertIn("review:71", self.bus_state()["processed_review_ids"])
+
     def test_a_dismissed_review_never_counts_again_in_an_earlier_state(self):
         """GitHub showed the dismissal in an answer that could not be used, for the next handoff or beside a broken row."""
-        for state, seen, back in itertools.product(self.REVIEW_RESULTS, ("mid round", "beside a broken row", "without its id"), (1, 2)):
-            with self.subTest(state=state, seen=seen, back=back):
+        ways = (("mid round", 1, 0), ("beside a broken row", 2, 0), ("without its id", 1, 0), ("without its id", 1, 1), ("without its id", 1, 2))
+        for state, (seen, back, unnamed) in itertools.product(self.REVIEW_RESULTS, ways):
+            with self.subTest(state=state, seen=seen, back=back, unnamed=unnamed):
                 self.build()
                 self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
                 self.config["github_bus"]["auto_merge"]["enabled"] = False
@@ -8588,6 +8710,9 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                 self.green()
                 self.assertIsNone(self.round())
                 self.offline, before = None, self.card("MIDDLE")
+                for _ in range(unnamed):
+                    rows[:] = [{**rows[0], "state": state}]
+                    self.assertIsNone(self.round())
                 rows[:] = [{**rows[0], "id": 70, "state": state}] * back
                 for _ in range(2):
                     self.assertIsNone(self.round())
@@ -8642,20 +8767,28 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                 self.assert_command_settled(body, "integrating", None, "issue:82")
 
     def test_the_time_of_an_approval_is_that_of_the_card_even_when_it_was_updated_since(self):
-        """The approval is first seen after another update of the card, and with an approval of an earlier handoff still in the log."""
-        for logged, written in ((True, "before"), (True, "after"), (False, "before")):
-            with self.subTest(logged=logged, written=written):
+        """The approval is first seen after another update of the card, and with an approval of an earlier handoff still in the log.
+
+        That one may be of the very second of this handoff, and so may the approval of this handoff itself.
+        """
+        for logged, written, together in (
+                (True, "before", None), (True, "after", None), (False, "before", None),
+                (True, "before", "earlier approval"), (False, "before", "earlier approval"), (True, "after", "approval")):
+            with self.subTest(logged=logged, written=written, together=together):
                 self.build()
                 self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
                 self.config["github_bus"]["auto_merge"]["enabled"] = False
                 self.drop_done_handoffs(1)
                 self.hand_off_all()
-                self.tick()
+                if together != "earlier approval":
+                    self.tick()
                 self.handoff("MIDDLE")
-                self.assertIsNone(self.round())
-                self.tick()
+                self.assertIsNone(self.round(0 if together == "approval" else 31))
+                if together != "approval":
+                    self.tick()
                 before = self.clock()
-                self.tick()
+                if together != "approval":
+                    self.tick()
                 self.approve("MIDDLE")
                 self.tick()
                 after = self.clock()
