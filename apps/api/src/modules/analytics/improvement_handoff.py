@@ -276,6 +276,20 @@ def _improvement_source_roles(metric_id: str) -> frozenset[str]:
     return definition.detail_roles
 
 
+def read_authorized_work(port: ImprovementWorkPort, principal: Principal, work_id: str) -> ImprovementWorkRecord:
+    if not principal.enabled or principal.actor_type != "human" or not any(
+        principal.roles & _improvement_source_roles(metric) for metric in OWNERS
+    ):
+        raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
+    work = port.read(principal, work_id)
+    if (not isinstance(work, ImprovementWorkRecord) or work.tenant_id != str(principal.tenant_id)
+            or work.work_id != work_id):
+        raise PlatformError(404, "IMPROVEMENT_WORK_NOT_FOUND", "找不到指定的改善工作。")
+    if not principal.roles & _improvement_source_roles(work.selection.metric):
+        raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED", "目前身分無權比較此改善工作。")
+    return work
+
+
 _MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
 
 
@@ -635,16 +649,8 @@ class ImprovementHandoff:
                 state="not_connected", comparable=False, work_id=req.work_id,
                 reasons=("改善工作讀取介面尚未接通。",),
             )
-        work = self.work_port.read(principal, req.work_id)
-        if (
-            not isinstance(work, ImprovementWorkRecord)
-            or work.tenant_id != str(principal.tenant_id)
-            or work.work_id != req.work_id
-        ):
-            raise PlatformError(404, "IMPROVEMENT_WORK_NOT_FOUND", "找不到指定的改善工作。")
-        definition = ALL_BY_ID.get(work.selection.metric)
-        if definition is None or not (principal.roles & _improvement_source_roles(work.selection.metric)):
-            raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED", "目前身分無權比較此改善工作。")
+        work = read_authorized_work(self.work_port, principal, req.work_id)
+        definition = ALL_BY_ID[work.selection.metric]
 
         try:
             base_start = date.fromisoformat(work.selection.start)

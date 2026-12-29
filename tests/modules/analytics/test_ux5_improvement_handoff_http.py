@@ -189,3 +189,98 @@ def test_lookup_only_never_creates_on_absence_or_replays_side_effects(connected)
         assert client.post(SUBMIT, json=payload, headers=headers).json() == {"state": "confirmed", "work_id": "work-1"}
     assert [action for action, *_ in target.calls] == ["lookup", "lookup", "execute", "lookup", "lookup"]
     assert len(target.writes) == 1
+
+
+def test_extended_http_authorized_work_round_trip(case):
+    """Only facts and owner persistence are synthetic. Use the actual analytics router."""
+    from datetime import UTC, datetime
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from longhao_platform.types import PlatformError
+    from modules.analytics.domain import UX5_EXTENDED_POLICY
+    from modules.analytics.http import AnalyticsBindings, HandoffAccess, analytics_router
+    from modules.analytics.improvement_handoff import ImprovementWorkRecord
+    from modules.analytics.service import AnalyticsService
+
+    _, actor, payload, facts, target = case
+    current = actor
+    now = datetime(2026, 4, 2, tzinfo=UTC)
+    first = facts.dataset
+    second = replace(first, samples=tuple(
+        replace(row, id="after-" + row.id, at=row.at.replace(month=3), group=row.group.replace("2026-01", "2026-03"),
+                evidence=tuple(replace(ref, at=ref.at.replace(month=3), id="after-" + ref.id) for ref in row.evidence))
+        for row in first.samples
+    ))
+
+    class PeriodFacts:
+        def metric(self, tenant, metric, period, principal):
+            assert tenant == str(actor.tenant_id)
+            if metric == facts.metric_id:
+                return first if period.start.month == 1 else second
+            return facts.metric(tenant, metric, period, principal)
+
+    class Reader:
+        def read(self, principal, work_id):
+            return work
+
+    app = FastAPI()
+
+    @app.exception_handler(PlatformError)
+    async def problem(_request, exc):
+        return JSONResponse({"code": exc.code}, status_code=exc.status)
+
+    service = AnalyticsService(PeriodFacts(), PeriodFacts(), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    app.include_router(analytics_router(service, lambda: current), prefix="/api/v1")
+    access = HandoffAccess(tenant_id=str(actor.tenant_id), actor_id=str(actor.actor_id), improvement_version=3)
+    app.state.analytics_bindings = AnalyticsBindings(
+        improvements={"M10": target}, work=Reader(), access=lambda principal: access,
+    )
+    headers = {"Idempotency-Key": payload["idempotency_key"]}
+    selection = {**payload["selection"], "source": "S03", "rule_version": "S03@2.1"}
+    compare = "/api/v1/analytics/improvements/compare"
+    metrics = "/api/v1/analytics/metrics"
+    with TestClient(app) as client:
+        context = client.get(metrics).json()["handoff"]
+        assert context == {"improvement_version": 3, "data_gap_version": None, "works": []}
+        assert "handoff" not in client.get(metrics, params={"mode": "mock_reconciliation"}).json()
+        preview = client.post(PREVIEW, json=selection, headers=headers).json()
+        assert preview["selection"] == selection and len(preview["population_digest"]) == 64
+        body = {**payload, "selection": selection, "fingerprint": preview["fingerprint"],
+                "observe_from": "2026-03-01", "observe_until": "2026-04-01"}
+        invalid = {**body, "selection": payload["selection"], "idempotency_key": "unfiltered"}
+        assert client.post(SUBMIT, json=invalid, headers={"Idempotency-Key": "unfiltered"}).status_code == 409
+        assert not target.writes
+        target.timeout = True
+        assert client.post(SUBMIT, json=body, headers=headers).json()["state"] == "unknown"
+        lookup = {**headers, "Analytics-Lookup-Only": "true"}
+        receipt = client.post(SUBMIT, json=body, headers=lookup).json()
+        assert receipt == {"state": "confirmed", "work_id": "work-1"}
+        command, = [cmd for op, _, cmd in target.calls if op == "execute"]
+        source = command.source
+        work = ImprovementWorkRecord(
+            work_id=receipt["work_id"], tenant_id=str(actor.tenant_id), module=command.request.module,
+            owner_id=command.request.owner_id, selection=source.selection, population_digest=source.population_digest,
+            baseline_value=source.value, baseline_numerator=source.numerator, baseline_denominator=source.denominator,
+            unit=source.unit, metric_version=source.metric_version, source_version=source.source_version,
+            rule_versions=source.rule_versions, target=command.request.target, observe_from=command.request.observe_from,
+            observe_until=command.request.observe_until,
+        )
+        access = access.model_copy(update={"work_ids": (work.work_id, "wrong-id")})
+        refs = client.get(metrics).json()["handoff"]["works"]
+        assert refs == [{"work_id": "work-1", "metric": facts.metric_id, "observe_from": "2026-03-01", "observe_until": "2026-04-01"}]
+        request = {"work_id": "work-1", "as_of": "2026-04-02T00:00:00Z"}
+        assert client.post(compare, json={**request, "selection": selection}, headers=headers).status_code == 422
+        assert client.post(compare, json={**request, "work_id": "wrong-id"}, headers=headers).status_code == 404
+        result = client.post(compare, json=request, headers=headers).json()
+        assert result["comparable"] and result["selection"] == selection
+        assert result["baseline"]["population_digest"] == source.population_digest
+        assert len(result["baseline"]["record_ids"]) == len(result["followup"]["record_ids"]) == 101
+        assert set(result["baseline"]["record_ids"]).isdisjoint(result["followup"]["record_ids"])
+        assert result["baseline"]["accounting"] is None and result["followup"]["accounting"] is None
+        current = replace(actor, roles=frozenset({"marketing"}))
+        assert not client.get(metrics).json()["handoff"]["works"]
+        assert client.post(compare, json=request, headers=headers).status_code == 403
+        assert client.post(SUBMIT, json=body, headers=lookup).status_code == 403
+        current = replace(actor, tenant_id=uuid4())
+        assert client.post(compare, json=request, headers=headers).status_code == 404
+        assert len(target.writes) == 1

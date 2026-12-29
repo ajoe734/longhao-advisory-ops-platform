@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from pydantic import Field
 
 from fastapi import APIRouter, Depends, Query, Request
 
@@ -10,24 +13,74 @@ from longhao_platform.types import PlatformError, Principal
 
 from .improvement_handoff import (
     CommandPort, ComparisonResult, DataGapCommandPort, DataGapHandoff,
-    ImprovementHandoff, ImprovementWorkPort, Result, Snapshot,
+    ImprovementHandoff, ImprovementWorkPort, Model, Result, Snapshot, read_authorized_work,
 )
 from .service import AnalyticsService
+from .cost_statement_port import CostStatementPort
+from .domain import AnnualReviewReceiptPort, CustomerResultPort, ForecastPort
 
 
-def improvement_ports() -> dict[str, CommandPort]:
-    """Only server wiring may supply authorized target adapters."""
-    return {}
+class HandoffAccess(Model):
+    """Owner-authorized versions and candidate work IDs for this identity only."""
+
+    tenant_id: str
+    actor_id: str
+    improvement_version: int | None = Field(default=None, ge=0)
+    data_gap_version: int | None = Field(default=None, ge=0)
+    work_ids: tuple[str, ...] = Field(default=(), max_length=100)
 
 
-def data_gap_ports() -> dict[str, DataGapCommandPort]:
-    """Only server wiring may supply authorized data-gap remediation adapters."""
-    return {}
+@dataclass(frozen=True)
+class AnalyticsBindings:
+    """Host injection only. Missing providers grant no actions or synthetic data."""
+
+    improvements: dict[str, CommandPort] = field(default_factory=dict)
+    data_gaps: dict[str, DataGapCommandPort] = field(default_factory=dict)
+    work: ImprovementWorkPort | None = None
+    access: Callable[[Principal], HandoffAccess | None] | None = None
+    costs: CostStatementPort | None = None
+    customer_results: CustomerResultPort | None = None
+    forecast: ForecastPort | None = None
+    annual_receipts: AnnualReviewReceiptPort | None = None
+
+    def context(self, principal: Principal) -> dict | None:
+        if not self.access:
+            return None
+        access = self.access(principal)
+        if access is None:
+            return None
+        if (not isinstance(access, HandoffAccess) or access.tenant_id != str(principal.tenant_id)
+                or access.actor_id != str(principal.actor_id)):
+            raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
+        works = []
+        if self.work:
+            for work_id in dict.fromkeys(access.work_ids):
+                try:
+                    record = read_authorized_work(self.work, principal, work_id)
+                except PlatformError as exc:
+                    if exc.status not in (403, 404):
+                        raise
+                    continue
+                works.append(dict(work_id=record.work_id, metric=record.selection.metric,
+                                  observe_from=record.observe_from, observe_until=record.observe_until))
+        return dict(improvement_version=access.improvement_version if self.improvements else None,
+                    data_gap_version=access.data_gap_version if self.data_gaps else None, works=works)
 
 
-def improvement_work_port() -> ImprovementWorkPort | None:
-    """Only server wiring may supply an authorized improvement work reader."""
-    return None
+def _bindings(request: Request) -> AnalyticsBindings:
+    return getattr(request.app.state, "analytics_bindings", None) or AnalyticsBindings()
+
+
+def improvement_ports(request: Request) -> dict[str, CommandPort]:
+    return _bindings(request).improvements
+
+
+def data_gap_ports(request: Request) -> dict[str, DataGapCommandPort]:
+    return _bindings(request).data_gaps
+
+
+def improvement_work_port(request: Request) -> ImprovementWorkPort | None:
+    return _bindings(request).work
 
 
 def analytics_router(service: AnalyticsService, authenticate: Callable[..., Principal]) -> APIRouter:
@@ -35,6 +88,7 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
 
     @router.get("/metrics", operation_id="list_analytics_metrics")
     def metrics(
+        request: Request,
         period_start: str | None = None,
         period_end: str | None = None,
         mode: str = "module_data",
@@ -44,10 +98,19 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         rule_version: str | None = Query(None, max_length=160),
         principal: Principal = Depends(authenticate),
     ):
-        return service.view(
+        overview = service.view(
             principal, period_start, period_end, mode, as_of,
             source=source, service=service_filter, rule_version=rule_version,
         )
+
+        if mode == "module_data" and service.policy.contract_profile == "ux5_extended":
+            try:
+                context = _bindings(request).context(principal)
+            except (ConnectionError, TimeoutError):
+                context = None
+            if context is not None:
+                overview["handoff"] = context
+        return overview
 
     @router.get("/metrics/{metric_id}/records", operation_id="list_analytics_metric_records")
     def records(
@@ -104,10 +167,10 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
             return payload
         return {**payload, "idempotency_key": key}
 
-    def lookup_only(request: Request) -> bool:
+    def lookup_only(request: Request, code: str) -> bool:
         values = request.headers.getlist("Analytics-Lookup-Only")
         if values and values != ["true"]:
-            raise PlatformError(422, "IMPROVEMENT_INVALID", "查回標頭只接受單一 true。")
+            raise PlatformError(422, code, "查回標頭只接受單一 true。")
         return bool(values)
 
     strict_headers = service.policy.contract_profile == "ux5_extended"
@@ -129,7 +192,7 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         ports: dict[str, CommandPort] = Depends(improvement_ports),
     ) -> Result:
         merged = merge_idempotency_key(request, payload, required=strict_headers, error_code="IMPROVEMENT_INVALID")
-        return ImprovementHandoff(service, ports).submit(principal, merged, lookup_only=lookup_only(request))
+        return ImprovementHandoff(service, ports).submit(principal, merged, lookup_only=lookup_only(request, "IMPROVEMENT_INVALID"))
 
     @router.post("/improvements/compare", operation_id="compare_analytics_improvement")
     def compare(
@@ -149,6 +212,6 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         ports: dict[str, DataGapCommandPort] = Depends(data_gap_ports),
     ) -> Result:
         merged = merge_idempotency_key(request, payload, required=strict_headers, error_code="DATA_GAP_INVALID")
-        return DataGapHandoff(service, ports).dispatch(principal, merged, lookup_only=lookup_only(request))
+        return DataGapHandoff(service, ports).dispatch(principal, merged, lookup_only=lookup_only(request, "DATA_GAP_INVALID"))
 
     return router
