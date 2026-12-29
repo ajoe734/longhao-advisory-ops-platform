@@ -527,3 +527,44 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版（`d3e25da5`）重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | **P1 互動／回覆派送 `created_at` 與正式收據矛盾時，開案仍取截止後版本** | `apps/api/src/modules/analytics/module_facts.py`：新增單次租戶範圍索引 `_m13_store_evidence_index`、`_verify_m13_case_interactions`（核對 `add_case_interaction` 201 收據、`id`/`tenant_id`/`case_id`/`version==1`/`created_at==updated_at`、允許晚到 `completed_at`/`audit.recorded_at` 及 `external_message_id` 重送多收據去重）與 `_verify_m13_case_dispatches`（核對 `send_service_response` 202 收據、`v1 queued` `support.response_status_changed` outbox 與 `audit`，不要求 `dispatch.updated_at >= dispatch.created_at` 因 worker 以 wall clock 蓋 `updated_at`，允許晚到完成與 `prior_dispatch` 重送）；於 `_reconstruct_m13_case_at_cutoff` Step 9 取代原 `_split_store`，矛盾時標 `valid=False` 使 `proven_version=None`（排除開案列報 `CASE_VERSION_GAP`、不洩漏未來版 `comp_ver`），且僅在收據／outbox／audit 本身一致並確認屬該列時才計入 `confirmed_invalid`（Step 11 `has_known_at_updated_at` 與 `accounted_all`）以保留已可證分類、權威證據受損或缺失則連分類亦 fail-closed 報 `CASE_CATEGORY_GAP`；`_complaints`、`_service_cost`、`_first_contact_resolution`、`_annual_review_completion` 改單次建 `store_index` 傳入。`tests/modules/analytics/test_ux5_remaining_product_gaps.py`：`_reverse_m13_state` 補反序 `interactions`/`response_dispatches`，新增 `test_ux5_kpi_dev27_p1_interaction_and_dispatch_receipt_cross_check`。 | 舊版 `d3e25da5` 記憶體 probe（exit 0，正反序一致）：`at = 2026-11-23T01:02:33+00:00`；`intact` → `cost_vers=['1'], cost_gap=False, comp_ver='1', comp_cat='billing', comp_state='new', comp_row_state='observed', comp_gaps=[]`；**僅將 `interactions[TENANT, iid].created_at` 改為 `at`（保留收據、`updated_at` 與 audit）查 `at`** → 誤回 **`cost_vers=['2'], cost_gap=False, comp_ver='2', comp_cat='billing', comp_state='new', comp_row_state='observed', comp_gaps=[]`**。修正版 probe（exit 0，正反序一致）：`int_intact`／`disp_intact` 維持 `['1'] / False / '1' / 'billing' / 'new' / []`；**`int_tampered` 與 `disp_tampered` 均回 `cost_vers=[], cost_gap=True, comp_ver='1', comp_cat='billing', comp_state='new', comp_row_state='observed', comp_gaps=[]`**。新測試另涵蓋：互動雙改時間、收據／`completed_at`／`audit` 矛盾、孤兒收據、缺收據、缺 v2 `save_case_progress` 搭 v3 篡改互動（必須雙報 `CASE_VERSION_GAP` 與 `CASE_CATEGORY_GAP`）、`v1 queued` outbox 竄改／刪除、202 收據竄改／刪除、合法晚到完成與重送去重（`external_message_id`／`prior_dispatch`）、截止相等正例、UTC/`Asia/Taipei`、正反序及 `OTHER_TENANT` 隔離。 | Python `3.12.3`：舊／新記憶體 probe **exit 0**；窄範圍初跑 `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py -k "dev27 or historical_crm_contact or m13 or g12"` → **exit 1**（`23 passed, 1 failed`；新測試誤用 `analytics.overview` 取代 `index(analytics.view(...))`），修正 helper 後同命令 → **exit 1**（新測試對權威證據受損案例誤期 `complete`，經區分「僅改 store 列→保留可證 `billing`」與「收據/outbox/audit 矛盾或缺列→雙報 `CASE_CATEGORY_GAP`」後重跑），最終同命令 → **exit 0（`24 passed, 29 deselected, 1 warning in 37.78s`）**；完整回歸 `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q --tb=short tests/modules/analytics qa/test_ux_v4_analytics.py` → **exit 0（`410 passed, 13 xfailed, 1 warning in 786.63s (0:13:06)`）**，零失敗、零略過、零新增 xfail；靜態檢查 `git diff --check b922c77ee17be4fad2eca39dbaf1cd60c9a6e480 && python3 scripts/validate_docs.py && python3 scripts/validate_contracts.py && python3 scripts/check_contract_generator_parity.py` → **exit 0**（321 ops / 634 schemas / 76 event contracts / 584 positive / 597 negative；parity PASS） | 記憶體儲存與合成 M13；PR #684 新候選 SHA 之 hosted CI 待 push 後執行；PG 持久化、Windows Edge 1440×900 與母卡 `UX5-KPI` 外部驗收未驗 |
+
+## 6. UX5-KPI-DEV-29｜UC-21-H 來源綁定、改善與觀察期回讀
+
+本節更新前述歷史表的現況，保留原退修與失敗紀錄。母卡 [UX5-KPI](../../../project/ux-v5-workpackets/UX5-KPI.md) 仍持有正式宿主、上游整合、PG 與畫面驗收。
+
+### 6.1 基準、接續及責任
+
+- 基準 `origin/dev@d19c46b186d32c8309926b79bd62725393971951`，包含 DEV-28 `cd2aae3afd514c33dc0ace52c0a6bfc90af3cece`。產品及測試提交 `fc93416b0f1df97647d5194c859c287411e3d7e7`。候選以本紀錄提交後的 PR head 與原生 handoff 完整 SHA 為準。
+- 保留 `codex2/ux5-kpi-dev-29` 的 `26c736dae243f489063cb6e1d5d3e900d1514701` → `261ffa497afe62f6ae30a4f11b62856cc2c314c2`。封存時間 20261229T145626Z，核對 manifest、空 cached patch、工作區 patch 與 files。快轉後套回 improvement_handoff.py 與 test_ux5_remaining_product_gaps.py，兩檔均與封存內容逐位元相符，錨點 `25648db54bb0a8be084fa86152945f000a644b3c`。既有兩筆 Git author 為 Claude2，LLM-Agent 為 codex2。14:49:55Z 任務活動與原執行記錄 `20261229T144935009084Z-codex-codex2-6a9d97.log` 的提交事件對應 Codex2。本次後續操作為 Codex，原作者欄與提交均保留，由原生機制核對 Claude 獨審資格。
+- 另核對未合併 #148 的快照一致性工作。現行 dev 已有該範圍的工作台、來源與快照回歸。#567、#607、#688 涉及另卡持有的歷史斷言或續約測試，均維持原狀。未改母卡、外部專案、公開生成物、共用畫面、CI 或資料庫，無新增 migration。
+- 接回位置與實際呼叫端見 [宿主提案](../../../database/proposals/ux-v5/analytics/remaining-contracts.md) 及 [交接契約](../../../database/proposals/ux-v5/analytics/improvement-handoff-contract.json)。以庫根 `git diff --name-only d19c46b186d32c8309926b79bd62725393971951 HEAD` 核對本卡 23 檔，包括 API 模組、S21.4 元件、測試、驗證紀錄與三份本機提案。
+
+### 6.2 歷次退修與現況
+
+| 交付 | 這一輪保留及接回的範圍 |
+| --- | --- |
+| DEV-24 清冊與 [DEV-25 #548](ux5-analytics-subflow-behavior.md) | 沿用正式成本清冊 port。F1–F5 要求行為斷言可獨立失敗、核對實值與來源、區分未接通與已接通，保留原嚴格 xfail 與未接線對照。 |
+| DEV-26 #632，本檔 §§2–4 | 逐項核對 G1–G14 與歷輪資料缺口、篩選、成本、續約、歷史更正、時間與回條反例。保留 13／17 指標的契約邊界、既有授權與守恆。修正原比較只帶純量、未知結果重送與提案補丁失效。 |
+| DEV-27 #684，本檔 §5 | 保留 CRM 既有呼叫方式與 M13 歷史版本、工時、改類、義務、更正鏈、互動與派送回條的四輪退修。G12 只讀同截止點已完成的品質資料。 |
+| [DEV-28 #701](../../../tools/ux5-kpi-evidence/README.md) | 沿用來源與元件檢查。aa0c9fc9 的派補、衝突、未知、標頭及比較，312d2f40 的錯期、錯母體及成本情境，d783ac7c 的來源口徑與實值對照均納入核對。原工具候選 496f7648 的證據仍限原版本。僅以共享補丁同步兩個工具呼叫端。 |
+
+| UC-21-H，S21.4 | 工作包與原缺口 | 產品行為、正式依據與反例 |
+| --- | --- | --- |
+| N01-1 選來源、服務、規則、期間 | W01/W02，G1、G5a–c、G6a–c、G7 | AnalyticsService、ModuleFacts 與工作台的篩選沿用至 preview、submit、兩期 records。全名單保留成功、拒絕、未接觸、流失、原價續約與退款。G13a 跨月只配對一個同維度群組，拒絕混月、同值換人及舊規則。 |
+| N01-2 分列帳務 | W03/W04，G2、G3、G8、G13b、G14 | economics_snapshot 同次取得清冊版本，分列已認列、實收、退款、佣金、直接與共用成本。認列沖回不重扣。實績須具合法用途，預測獨立，缺來源不回填。測試核對直接 1200、共用 1800、兩期貢獻差 750 及退款未知的反例。 |
+| N01-3 差異下鑽 | W01/W04，G5、G9a–c | _population 按 100 筆分頁，逐筆核對期間、分層、證據版本、總筆數與分子分母。101 + 101 筆 HTTP 案例驗證跨頁、原工作、原紀錄、角色及租戶隔離。財務按整期三鏈呈現，拒絕兩期重用帳務證據。 |
+| N01-4 建立改善與回讀 | W05，G4、G10a–b、G11a–b | 依既有 M10/M13/M06/M14 來源交接。AnalyticsBindings、ImprovementHandoff、DataGapHandoff 與授權 fetcher 使用同一組 ports。命令核對原鍵、摘要與預期版本。無權拒絕，409 重新核對，未知只查同鍵，查無收據不執行。重掛載保留原案，確認後回讀工作編號。沒有建立新的業務資料表。 |
+| N01-5 觀察期成熟 | W05/W06，G12a–d、G13a–b | compare 只接 work_id 與選填 as_of。由原工作回讀兩期、版本、選取、群組與名單。只有完整同口徑結果才回差額。客訴、一次解決、義務及留存分列，閱讀權限及證據不足顯示未知。單指標目標與整體成效分開，無同口徑基期不宣稱研究節省量。 |
+| E01 未成熟或樣本不足 | W01/W02/W06，G1、G6、G13 | 保留原群組，不做能力排名。未成熟回 immature，取消、異長、異版、分層歧義或舊工作缺摘要不得比較。成熟後以原工作查回，不重送提案。 |
+| E02 成本或合法實績不足 | W03/W04/W05，G2–G4、G8、G13、G14 | 缺類、無權、沒有已核定成本或未確認佣金、退款時維持未知。派補沿用來源與責任範圍，恢復後可讀回原收據。成本不足案例與核定清冊正例分開。 |
+
+### 6.3 §0.7 定位、重現與修正
+
+| 觸發及舊版結果 | 修正邊界與驗證 |
+| --- | --- |
+| d19c46b1 的既有 test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard，於 `assert ok.state` 前檢查 `ok.model_dump()["baseline"]["record_ids"] == ("n1", "n2")`，原正式 compare 拋 KeyError: baseline，退出 1 | 同一 ImprovementHandoff._population 供核對與回讀，綁定租戶、原工作選取與全母體。test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard 同時覆蓋異值、改版、混期、錯紀錄與名單衝突。 |
+| 原交接 86 過、1 敗、41 未選，僅重跑 test_g13a_compare_target_cancelled_and_wrong_work_id_guards 1 過 | 恢復封存的清冊版本與測試資料後，25648db5 先重跑原組 87 過、41 未選，再獨跑該案 1 過。efc5dc2a 新增混期與文件重用反例時 2 敗，0e977952 修正後原組 87 過。 |
+| 25648db5 的 HTTP port 與重掛載 `--test-name-pattern='只用同源|結果未知後編輯'` 2 敗 | 移除額外 lookup_receipt 與可選標頭路徑，原鍵查回只呼叫 lookup。保留原斷言並核對選取、本文、版本、標頭及零重複副作用。7baaa4e1 四檔 70 過。 |
+| 7baaa4e1 的 G4/G5 與 extended_http_authorized_work_round_trip 2 敗。彙總角色仍觸發 lookup，撤權後仍回版本。只讀 DOM 錯配反例亦失敗 | 明細授權移至查回前，清單和版本依角色篩選。另修正測試將外租戶送進只接受原租戶的合成資料源之設定，分開核對跨租戶 access 403 及錯工作 404。0a2446e2 篩選組 88 過、41 未選，獨跑 G13a 1 過。 |
+| 完整 Python 回歸發現 S05 舊版相容性退化。原 test_event_rule_can_precede_generation_rule 與三個 test_m02_expiry_history 在 _population 409，最小重跑 4 敗 | S05 群組比對 source_decision 與原到期權益，容許批次在規則切換後產生。v4 維持原批次版號，擴充版另核對有效修訂。未改 SUBSCRIPTION 測試。其 88 例連同新增異版正反例 89 過，另以實際模組生成的續約來源及異版案 2 過。 |
+| DEV-26 舊補丁無法在 d19c46b1 的 build_contracts.py:1648 套用，原鎖定驗證樹與舊補丁有衝突處理差異 | 原件留存，逐檔對照四檔。其餘三檔與原提案一致，產生器依目前 PERIOD_KEY 與 UC-15-C 段重定位，未採用移位的 schema 區塊。新補丁僅含六檔差異，能一般套用及反向核對。 |
