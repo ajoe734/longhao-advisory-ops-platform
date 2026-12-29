@@ -145,6 +145,192 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 
 `0e9f5b437bee63a2b753072e51979190f2e07f1d`、[run 52412804503](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52412804503) attempt 1 三個平台均失敗。當時的紀錄區塊保留在舊候選的本檔。原件 18100341140（Linux）、18097724037（Chrome）、18098802691（Edge）。UC-08 十三案、M08 240（PG16 55）、M09 419（PG16 162）、G18 四項、DOM 59 通過。G1、G2、G3、G4A、G8、G9、兩台 delivery.mjs:64 及 Edge layout 三項未通過。當時記為 passed 的八個畫面狀態經 F1–F3 退修，不得沿用。
 
+### 本輪收證與 F1–F8 對照
+
+工具 A `fe7ce58706b03f3d710996500fb73fc6d680c662`、[run 52445763568](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52445763568) attempt 1，產品仍為固定值。三個平台的 collect 都退出 1，工作維持紅燈，沒有退出 2。每台 check-skip 為 false，離線測試 Node 12 項、Python 33 項全過，略過 0。原件均已上傳：
+
+| 平台 | 工作 | artifact | 上傳時的 ZIP SHA-256 |
+|---|---|---|---|
+| Chrome | 162239489591 | 18113441121 | `bd40f21b0b53cbc895a91ec4cefd515a401e9fb138a03d8d92fc7f4b57ecbd7f` |
+| Edge | 162239489338 | 18113152247 | `49d4be97f5e21056e098fc3184fbd25f5deb42616b1a3dd2f7a4790edb20d1df` |
+| Linux | 162239489696 | 18113951278 | `15ac2a0e84169f644014a1f72a190ed2a8b5b70f287e28bcfa56d42d8fff751a` |
+
+**本節與檔末區塊只依三份工作日誌整理。逐張看圖及離線原件驗證（verify、record 重算）尚未完成。** ZIP 編號與摘要只是取件參照，不代表已驗證。下表的「日誌結果」是代管工作內收證器自己的判讀，不能代替獨審。
+
+| 項目 | 本輪日誌結果 | 仍待原件證明 |
+|---|---|---|
+| F1 修訂待簽 | 兩瀏覽器的無更正權、無讀取權兩列 passed。修訂待簽 not_run，畫面沒有「修訂待簽、處理中、停止待送並建立修訂」 | 原發布 ID、快照、簽章與合成標示的原圖 |
+| F2 舊連結與通知 | 通知部分失敗、權益不符 passed。舊連結權益不足 not_run，正式清單沒有查核入口。檢查時點 not_run，畫面沒有該欄 | 同批成功與失敗通知各指原交付及回執的原圖 |
+| F3 部分未知 | 部分未知與舊版重讀兩列 passed | 請求順序、版本、原鍵與送出次數的 browser.json，以及送出前後的原圖 |
+| F4 案例觀測 | UC-08 十三案 passed，G18 四項通過。collect 未報缺步驟或缺觀測 | M09.json 的 requests、effects 與 restore.json |
+| F5 逐列輪次 | M08 240（PG16 55）、M09 419（PG16 162）、DOM 59 全部實跑通過，略過 0。collect 未報名單、輪次或 TAP 問題 | 逐列身分、案例名單與 log 的離線比對 |
+| F6 紅列完整性 | 兩瀏覽器各 9 passed、3 not_run，紅列名單完整，退出 1 而非 2 | 紅列所附圖檔與摘要 |
+| F7 收證中斷 | 本輪沒有中斷，三台都寫出收據並上傳。中斷路徑只由離線反例證明 | 無本輪原件可證 |
+| F8 紀錄與歸因 | 三個區塊與日誌逐字相同，check-skip 可解析。紅列都有歸因，沒有未分類 | record 由原件重算後的逐字比對 |
+
+同畫面重複收集的修正：A 的兩個瀏覽器都讀完十二列，沒有再出現 repeats 錯誤。這與前述推定相符，但日誌不印 `same` 標記，仍須看 browser.json 與原圖才能確認。
+
+以下紅列與未執行項目全部保留，接回位置見「失敗歸因與接回」：
+
+- 產品斷言失敗：G8。
+- 缺入口或資料：G1、G2、G3、G4A、G9。探針共 11 項，5 過 6 敗。
+- 既有測試樣本不足：兩台 delivery.mjs:64 failed。Edge layout 三項 error，UAT 未提供與 short 停在 :124，long 停在 :161。Edge 原樣樣本的前兩者內容寬與可視寬同為 1122 px，沒有可右移的溢出。
+- not_run：S08.1-權益不符-檢查時點、S08.2-修訂待簽、S08.2-舊連結權益不足，兩瀏覽器相同。
+
+本版沒有整體通過結論。receipt.acceptance 與母卡驗收仍為 not_run，完整 CI 尚未執行。
+
 ### 收證紀錄
 
-本次工具變更尚無收證紀錄。提交 A 的三個平台完成後，由提交 B 貼入同一輪的三個區塊。
+以下三個區塊原樣取自 A 的工作日誌。
+
+<!-- evidence chrome 3eaa747ff0bddcbfba1b6f01757357a47009cbe618b2fd5082231543ed58a59d -->
+#### chrome
+
+| 欄位 | 值 |
+|---|---|
+| 工具 SHA（A） | `fe7ce58706b03f3d710996500fb73fc6d680c662` |
+| 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
+| run | `52445763568` |
+| attempt | `1` |
+| 收據 SHA-256 | `412e5d6fde8e9b2a10db7c965394bd998da98bb66664d34775c733adb5cfca0f` |
+| collect 退出碼 | `1` |
+| 其他問題 | `-` |
+
+| 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
+|---|---|---|---|---|---|---|---|---|
+| `delivery` | 1 | 1 | 1 | 0 | 1 | 0 | 0 | 0 |
+| `browser` | 1 | 12 | 9 | 9 | 0 | 0 | 0 | 3 |
+
+| 項目 | 結果 | 停止位置 | 歸因 | 接回 |
+|---|---|---|---|---|
+| `browser:S08.1-全部成功` | passed | - | - | - |
+| `browser:S08.1-部分未知` | passed | - | - | - |
+| `browser:S08.1-部分未知-舊版重讀` | passed | - | - | - |
+| `browser:S08.1-權益不符` | passed | - | - | - |
+| `browser:S08.1-權益不符-檢查時點` | not_run | - | 缺入口或資料 | UX5-DELIVERY |
+| `browser:S08.1-報告連結不可讀` | passed | - | - | - |
+| `browser:S08.2-修訂待簽` | not_run | - | 缺入口或資料 | UX5-RESEARCH 簽署接回、UX5-DELIVERY 停止待送 |
+| `browser:S08.2-修訂待簽-無更正權` | passed | - | - | - |
+| `browser:S08.2-修訂待簽-無讀取權` | passed | - | - | - |
+| `browser:S08.2-撤回完成` | passed | - | - | - |
+| `browser:S08.2-通知部分失敗` | passed | - | - | - |
+| `browser:S08.2-舊連結權益不足` | not_run | - | 缺入口或資料 | UX5-DELIVERY |
+| `delivery:tests\\delivery.mjs` | failed | delivery.mjs:64 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
+
+| 版面樣本 | 欄位 | 內容寬 px | 可視寬 px | 右移後 px | 理由欄 | 可查詢 |
+|---|---|---|---|---|---|---|
+| `UAT 未提供` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
+| `short` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
+| `long` | 原樣 | 1388 | 1122 | 40 | 無 | 無 |
+| `delivery.mjs` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
+| `UAT 未提供` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
+| `short` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
+| `long` | 補齊 | 1388 | 1122 | 40 | 有 | 有 |
+| `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
+
+<!-- /evidence chrome -->
+
+<!-- evidence msedge cbce116f6fb783c6ceec6e56b8878bce74eb409158436a0e626c025dee6271f1 -->
+#### msedge
+
+| 欄位 | 值 |
+|---|---|
+| 工具 SHA（A） | `fe7ce58706b03f3d710996500fb73fc6d680c662` |
+| 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
+| run | `52445763568` |
+| attempt | `1` |
+| 收據 SHA-256 | `8bece3c33471d2f705712bcd60d261efd574348a1cafa2a83f7c56c4517c5098` |
+| collect 退出碼 | `1` |
+| 其他問題 | `-` |
+
+| 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
+|---|---|---|---|---|---|---|---|---|
+| `delivery` | 1 | 1 | 1 | 0 | 1 | 0 | 0 | 0 |
+| `layout` | 1 | 3 | 3 | 0 | 0 | 3 | 0 | 0 |
+| `browser` | 1 | 12 | 9 | 9 | 0 | 0 | 0 | 3 |
+
+| 項目 | 結果 | 停止位置 | 歸因 | 接回 |
+|---|---|---|---|---|
+| `browser:S08.1-全部成功` | passed | - | - | - |
+| `browser:S08.1-部分未知` | passed | - | - | - |
+| `browser:S08.1-部分未知-舊版重讀` | passed | - | - | - |
+| `browser:S08.1-權益不符` | passed | - | - | - |
+| `browser:S08.1-權益不符-檢查時點` | not_run | - | 缺入口或資料 | UX5-DELIVERY |
+| `browser:S08.1-報告連結不可讀` | passed | - | - | - |
+| `browser:S08.2-修訂待簽` | not_run | - | 缺入口或資料 | UX5-RESEARCH 簽署接回、UX5-DELIVERY 停止待送 |
+| `browser:S08.2-修訂待簽-無更正權` | passed | - | - | - |
+| `browser:S08.2-修訂待簽-無讀取權` | passed | - | - | - |
+| `browser:S08.2-撤回完成` | passed | - | - | - |
+| `browser:S08.2-通知部分失敗` | passed | - | - | - |
+| `browser:S08.2-舊連結權益不足` | not_run | - | 缺入口或資料 | UX5-DELIVERY |
+| `delivery:tests\\delivery.mjs` | failed | delivery.mjs:64 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
+| `layout:Edge 1440×900 UAT 未提供 keeps labels readable, scroll local and restores row focus` | error | delivery-monitor-layout.mjs:124 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
+| `layout:Edge 1440×900 short keeps labels readable, scroll local and restores row focus` | error | delivery-monitor-layout.mjs:124 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
+| `layout:Edge 1440×900 long keeps labels readable, scroll local and restores row focus` | error | delivery-monitor-layout.mjs:161 | 缺入口或資料 | UX5-DELIVERY 更新既有測試樣本 |
+
+| 版面樣本 | 欄位 | 內容寬 px | 可視寬 px | 右移後 px | 理由欄 | 可查詢 |
+|---|---|---|---|---|---|---|
+| `UAT 未提供` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
+| `short` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
+| `long` | 原樣 | 1391 | 1122 | 40 | 無 | 無 |
+| `delivery.mjs` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
+| `UAT 未提供` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
+| `short` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
+| `long` | 補齊 | 1383 | 1122 | 40 | 有 | 有 |
+| `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
+
+<!-- /evidence msedge -->
+
+<!-- evidence linux 6bb6c4bd7a04a699589b6a7ec1c30e16b49cca6e9a2e8b56548a0bcf020b7e49 -->
+#### linux
+
+| 欄位 | 值 |
+|---|---|
+| 工具 SHA（A） | `fe7ce58706b03f3d710996500fb73fc6d680c662` |
+| 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
+| run | `52445763568` |
+| attempt | `1` |
+| 收據 SHA-256 | `a340e9a5abc52fad84b834b90f9dabe13a18c9b8c0f74a9c5bcfd16c5c03451b` |
+| collect 退出碼 | `1` |
+| 其他問題 | `-` |
+
+| 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
+|---|---|---|---|---|---|---|---|---|
+| `pg16` | 0 | - | - | - | - | - | - | - |
+| `M08` | 0 | 240 | 240 | 240 | 0 | 0 | 0 | 0 |
+| `M08:pg` | 0 | 55 | 55 | 55 | 0 | 0 | 0 | 0 |
+| `M09` | 0 | 419 | 419 | 419 | 0 | 0 | 0 | 0 |
+| `M09:pg` | 0 | 162 | 162 | 162 | 0 | 0 | 0 | 0 |
+| `gaps` | 1 | 11 | 11 | 5 | 6 | 0 | 0 | 0 |
+| `restore` | 0 | 4 | 4 | 4 | 0 | 0 | 0 | 0 |
+| `dom` | 0 | 59 | 59 | 59 | 0 | 0 | 0 | 0 |
+
+| 項目 | 結果 | 停止位置 | 歸因 | 接回 |
+|---|---|---|---|---|
+| `UX5-UC-08-A-N01` | passed | - | - | - |
+| `UX5-UC-08-A-E01` | passed | - | - | - |
+| `UX5-UC-08-A-E02` | passed | - | - | - |
+| `UX5-UC-08-B-N01` | passed | - | - | - |
+| `UX5-UC-08-B-E01` | passed | - | - | - |
+| `UX5-UC-08-B-E02` | passed | - | - | - |
+| `UX5-UC-08-C-N01` | passed | - | - | - |
+| `UX5-UC-08-C-E01` | passed | - | - | - |
+| `UX5-UC-08-C-E02` | passed | - | - | - |
+| `UX5-UC-08-C-E03` | passed | - | - | - |
+| `UX5-UC-08-D-N01` | passed | - | - | - |
+| `UX5-UC-08-D-E01` | passed | - | - | - |
+| `UX5-UC-08-D-E02` | passed | - | - | - |
+| `G1` | failed | test_gaps.py:43 (test line 43, call) | 缺入口或資料 | UX5-RESEARCH |
+| `G2` | failed | test_gaps.py:53 (test line 53, call) | 缺入口或資料 | UX5-DELIVERY 接 CRM 指派與採納來源 |
+| `G3` | failed | test_gaps.py:62 (test line 62, call) | 缺入口或資料 | UX5-DELIVERY 接主管授權來源 |
+| `G4A` | failed | test_gaps.py:78 (test line 78, call) | 缺入口或資料 | UX5-SUBSCRIPTION |
+| `G4B` | passed | - | - | - |
+| `G4C` | passed | - | - | - |
+| `G5` | passed | - | - | - |
+| `G6` | passed | - | - | - |
+| `G7` | passed | - | - | - |
+| `G8` | failed | test_gaps.py:202 (test line 202, call) | 產品斷言失敗 | UX5-DELIVERY 會員錯誤契約 |
+| `G9` | failed | test_gaps.py:212 (test line 212, call) | 缺入口或資料 | UX5-DELIVERY 等具名歷史閱讀政策 |
+| `G18` | passed | - | - | - |
+
+<!-- /evidence linux -->
