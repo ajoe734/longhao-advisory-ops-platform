@@ -858,6 +858,23 @@ def on_another_branch(entry: dict[str, Any], task: dict[str, Any]) -> bool:
     )
 
 
+def current_card(config: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    """The card as the board has it now: a new handoff may have replaced the loaded row."""
+    if not (config.get("paths") or {}).get("status_file"):
+        return task
+    return next((row for row in load_status(config).get("tasks", []) if row.get("id") == task.get("id")), task)
+
+
+def branch_unchecked(config: dict[str, Any], entry: dict[str, Any], task: dict[str, Any]) -> bool:
+    """Whether reconcile_candidate_lifecycle has yet to look at the PR branch of this handoff."""
+    return (
+        (config.get("github_bus", {}) or {}).get("candidate_reconcile_enabled", True)
+        and task.get("status") in {"review", "integrating"}
+        and str(task.get("candidate_sha") or "") not in {"", "not_applicable"}
+        and entry.get("branch_checked") != candidate_identity(task)
+    )
+
+
 def update_card(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -903,17 +920,21 @@ def note_candidate_branch_mismatch(
     number: int,
     observation: dict[str, Any],
 ) -> bool:
-    """Say once per candidate why a same-SHA PR on another branch gets no CI evidence or merge.
+    """Say once per candidate and branch why a same-SHA PR on another branch gets no CI evidence or merge.
 
     The frozen handoff branch is never replaced by the observed one: only a new
     handoff changes it. `reconcile-candidate` without CI fields changes nothing
-    but `next`, and the board drops it when the generation has moved on.
+    but `next`, and the board drops it when the generation has moved on. The
+    marker is saved at once: the reason must not be repeated after a crash.
     """
     branch, pr_branch = str(task.get("candidate_branch") or ""), str(observation.get("headRefName") or "")
     entry = task_bus_entry(bus_state, str(task["id"]))
-    mismatch = {**candidate_identity(task), "candidate_branch": branch, "pr_branch": pr_branch, "pr": number}
-    if entry.get("candidate_branch_mismatch") == mismatch:
+    seen = {"candidate_branch": branch, "pr_branch": pr_branch, "pr": number}
+    known, identity = entry.get("candidate_branch_mismatch") or {}, candidate_identity(task)
+    said = known.get("said", []) if {key: known.get(key) for key in identity} == identity else []
+    if seen in said:
         return False
+    mismatch = {**identity, "said": [*said, seen]}
     if not branch or not pr_branch:
         # Nothing to correct on the card: a name is missing, not wrong.
         if on_another_branch(entry, task):
@@ -929,24 +950,31 @@ def note_candidate_branch_mismatch(
             ),
             "github_pr": number,
         })
+        persist_bus_state(config, bus_state)
         return True
-    message = (
+    reason = (
         f"PR #{number} is on branch {pr_branch}, but the handoff of candidate {task['candidate_sha'][:12]} "
         f"names {branch}. The SHA is the same, so the candidate itself needs no repair. No CI result, full check "
         "or merge is recorded for this card until the branch is corrected; its candidate, generation and approval "
         f"are unchanged. {task.get('owner') or 'The owner'} must hand off the same SHA again with the branch of its PR."
-        f"\n\n{task.get('next') or ''}"
-    ).strip()
-    if len(message) > MAX_NEXT_CHARACTERS:
-        cut = f" [...] Full text: activity log of {task['id']}, {task.get('last_update')}."
-        message = message[: MAX_NEXT_CHARACTERS - len(cut)] + cut
-    env = {"CANDIDATE_HEAD_SHA": str(task["candidate_sha"])}
-    if task.get("candidate_generation"):
-        env["EXPECTED_CANDIDATE_GENERATION"] = str(task["candidate_generation"])
-    if not update_card(config, bus_state, task, "reconcile-candidate", message,
-                       operation="note-branch-mismatch", actor="Supervisor", extra_env=env):
-        return False
+    )
+    text = str(task.get("next") or "")
+    # Already on the card when a crash came between the board write and the marker.
+    if reason not in text:
+        message = f"{reason}\n\n{text}".strip()
+        if len(message) > MAX_NEXT_CHARACTERS:
+            # A text that was cut before still names the place of the full one.
+            before = re.search(r" \[\.\.\.\] Full text: activity log of \S+, \S+\.$", text)
+            cut = before.group() if before else f" [...] Full text: activity log of {task['id']}, {task.get('last_update')}."
+            message = message[: MAX_NEXT_CHARACTERS - len(cut)] + cut
+        env = {"CANDIDATE_HEAD_SHA": str(task["candidate_sha"])}
+        if task.get("candidate_generation"):
+            env["EXPECTED_CANDIDATE_GENERATION"] = str(task["candidate_generation"])
+        if not update_card(config, bus_state, task, "reconcile-candidate", message,
+                           operation="note-branch-mismatch", actor="Supervisor", extra_env=env):
+            return False
     entry["candidate_branch_mismatch"] = mismatch
+    persist_bus_state(config, bus_state)
     return True
 
 
@@ -1971,6 +1999,7 @@ def reconcile_candidate_lifecycle(
                 changed = True
             continue
         observation = candidate_pr_observation(repo, number)
+        task_bus_entry(bus_state, str(task["id"]))["branch_checked"] = candidate_identity(task)
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
             entry = task_bus_entry(bus_state, str(task["id"]))
@@ -2010,7 +2039,7 @@ def reconcile_candidate_lifecycle(
         # The head matches the handoff again: the drift marker, if any, is stale.
         entry = task_bus_entry(bus_state, str(task["id"]))
         entry.pop("candidate_head_mismatch", None)
-        if "headRefName" in observation and observation["headRefName"] != task.get("candidate_branch"):
+        if observation.get("headRefName") != task.get("candidate_branch"):
             # The board rightly refuses another branch than the frozen one. A
             # name missing on either side confirms nothing: wait, do not guess.
             changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
@@ -2333,6 +2362,9 @@ def request_full_checks(
         if head_sha != candidate_sha:
             if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
                 changed = True
+            continue
+        if branch and observation.get("headRefName") and observation["headRefName"] != branch:
+            changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
             continue
         if (
             str(observation.get("state") or "").upper() != "OPEN"
@@ -2688,6 +2720,17 @@ def apply_bus_command(
     owner = str((target_task or task or {}).get("owner") or "").strip() or None
     reviewer = str((target_task or task or {}).get("reviewer") or "").strip() or None
 
+    if command.verb in {"approve", "deny", "retry"} and target_task:
+        entry, card = task_bus_entry(bus_state, task_id), current_card(config, target_task)
+        if branch_unchecked(config, entry, card):
+            # Handed off since this round last looked at its PR: look now.
+            reconcile_candidate_lifecycle(config, bus_state, {"tasks": [card]}, repo)
+        if on_another_branch(entry, card):
+            return False, (
+                f"Not applied to `{task_id}`: its PR is not confirmed to be on the branch that its handoff names, "
+                "so the card stays as it is. Hand off again with the branch of the PR, then send the command again."
+            )
+
     if command.verb == "approve" and target_task:
         if target_task.get("status") == "review":
             run_ai_status(
@@ -2739,7 +2782,12 @@ def apply_bus_command(
         reply = f"Queued retry for `{task_id}`."
         changed = True
     elif command.verb == "resume" and command.target:
-        changed = queue_resume_for_agent(config, status, command.target)
+        # A card held by its branch needs a new handoff, not a resumed worker.
+        tasks = [
+            row for row in status.get("tasks", [])
+            if not on_another_branch((bus_state.get("tasks") or {}).get(row.get("id")) or {}, row)
+        ]
+        changed = queue_resume_for_agent(config, {**status, "tasks": tasks}, command.target)
         reply = f"Queued resume for `{command.target}`." if changed else f"No resumable task found for `{command.target}`."
     elif command.verb == "recheck" and target_task:
         entry = task_bus_entry(bus_state, task_id)
@@ -2938,6 +2986,8 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
                 continue
             process_issue_command(config, bus_state, status, repo, int(number), task, command, actor)
             seen.add(key)
+            # Kept when a later command finds GitHub offline, so none is applied twice.
+            bus_state["processed_comment_ids"] = list(seen)
             changed = True
     bus_state["processed_comment_ids"] = list(seen)
     return changed
@@ -2962,6 +3012,12 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
         if not isinstance(reviews, list):
             continue
+        if any(comment_key("review", review.get("id")) not in seen for review in reviews):
+            card = current_card(config, task)
+            if "branch_checked" in entry and branch_unchecked(config, entry, card):
+                # Handed off again since the branch was looked at: that comes first.
+                entry["reviews_unread"] = candidate_identity(card)
+                continue
         entry.pop("reviews_unread", None)
         allowed = allowed_logins(config, task)
         for review in reviews:
