@@ -1713,7 +1713,7 @@ def test_retry_readability_rejects_changed_digest(desk, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("failure", [1, 2], ids=["prepare", "send"])
-@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked", "bundle", "source", "missing", "linked_missing"])
+@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked", "bundle", "source", "missing", "linked_missing", "asset", "linked_asset"])
 def test_dispatch_dependency_retry(desk, monkeypatch, failure, method):
     _check_readability_fault(desk, monkeypatch, failure, timeout=True, method=method)
 
@@ -1728,7 +1728,7 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     publications = service.publications
     linked = None
     fault = method
-    if method in {"linked", "linked_missing"}:
+    if method in {"linked", "linked_missing", "linked_asset"}:
         from qa.test_ux_v5_decision import SERVICE_CODE
 
         # A previously signed, independently readable report supports the new signal.
@@ -1753,7 +1753,10 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     send = channel.send
     sends = []
     jobs_at_fault = []
-    if method == "bundle":
+    if fault in {"asset", "linked_asset"}:
+        port, method = publications, "report_readable"
+        target = desk.world.modules["M07"].repository.snapshot().versions[desk.world.tenant_id, linked or version["id"]]
+    elif method == "bundle":
         port = desk.world.service("M08", "service").report_bundles
         method = "verify"
     elif method == "source":
@@ -1789,7 +1792,7 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
         nonlocal calls
         if fault in {"source", "bundle"} and not checking:
             return read(*args)
-        if linked and args[1] != linked:
+        if linked and fault != "linked_asset" and args[1] != linked:
             return read(*args)
         state = repository.snapshot()
         jobs = [job for job in state.jobs.values()
@@ -1799,6 +1802,10 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
         calls += 1
         if calls == 1:
             jobs_at_fault.extend(jobs)
+            if fault in {"asset", "linked_asset"}:
+                with monkeypatch.context() as outage:
+                    outage.delitem(desk.world.assets, target.report_asset_id)
+                    return read(*args)
             if fault in {"missing", "linked_missing"}:
                 return None
             if fault == "bundle":

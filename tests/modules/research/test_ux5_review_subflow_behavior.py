@@ -994,6 +994,18 @@ def test_uc06_a_e01_gap_g1_analyst_returns_an_unadopted_source_and_confirms_agai
     # Ticking every box does not replace the missing basis.
     ticked = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(returned), json=adopt_body(returned))
     assert ticked.status_code == 422 and ticked.json()["code"] == "RESEARCH_ISSUES_OPEN"
+    reply = step(client, path, "issue-responses", {"responses": [{"issue_id": issue["id"], "response": "僅調整標題"}]})
+    assert reply.status_code == 201
+    source = workspace(client, path)
+    assert source.json()["report"] is None and "return_to_source" in source.json()["allowed_actions"]
+    again = step(client, path, "return-to-source", {"issues": [
+        {**body["issues"][0], "issue_id": issue["id"], "description": "補件與營收無關"}]}, snapshot=source)
+    assert again.status_code == 201
+    same, = again.json()["open_issues"]
+    assert same["id"] == issue["id"] and [row["kind"] for row in same["rounds"]] == ["raised", "answered", "returned"]
+    blocked = client.post(f"{path}/research-versions/adopt-source",
+                          headers={**adopt_headers(again), "Idempotency-Key": "unanswered-return"}, json=adopt_body(again))
+    assert blocked.status_code == 422 and blocked.json()["code"] == "RESEARCH_ISSUES_OPEN"
     answered = step(client, path, "issue-responses", {"responses": [{"issue_id": issue["id"], "response": "已補回營收公告"}]})
     assert answered.status_code == 201, answered.text
     old = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
