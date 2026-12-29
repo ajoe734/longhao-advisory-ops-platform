@@ -1,6 +1,7 @@
 """Hosted collector and offline reader. Also loaded as a read-only pytest observer."""
 import ast
 import contextlib
+import copy
 import dis
 import functools
 import hashlib
@@ -89,6 +90,9 @@ PROBES = {
     "G9": (212, f"(403, '{DENIED}')", 403, MISSING, "UX5-DELIVERY 等具名歷史閱讀政策",
            "政策未核定，legendflow_delivery/service.py request_member_report_access 維持拒讀"),
 }
+# What every receipt says of itself. This tool has only synthetic data, and accepts nothing.
+CLAIMS = dict(source="synthetic", acceptance="not_run", missing=["UX5-RESEARCH", "UX5-SUBSCRIPTION",
+              "LegendFlow pinned contract and channel receipts", "approved historical reading policy"])
 SAMPLES = ["UAT 未提供", "short", "long", "delivery.mjs"]
 # The rows of delivery.mjs: the eight states of the specification, and with a further
 # suffix what a state needs beside its own picture.
@@ -159,6 +163,15 @@ watching = None
 TOOL_ID = 4
 QUERY = {"customer_id", "publication_id", "check_delivery_id", "state", "limit", "cursor", "as_of"}
 RESPONSE = ("id", "version", "state", "code", "status", "publication_id", "customer_id")
+# What the assertions of the pinned tests read besides. Kept when it is empty too, because some of them ask for just that.
+ASSERTED = {"accepted_at", "delivered_at", "read_at", "published_at", "last_error_code", "withdrawal_reason_code", "attempt_count",
+            "recipient_count", "allowed_actions", "provider_message_ref", "content_sha256", "entitlement_id", "replaces_delivery_id",
+            "correction_publication_id", "report_version_id", "report_version_ids", "audit_access_id"}
+INNER = {"audience": ("kind", "snapshot_sha256"), "receipts": ("state",)}
+# A signed address is never kept, so an assertion on it stays with pytest.
+DROPPED = {"download_url"}
+# What no answer shows: G4B asks the service itself.
+LOCALS = {"actions"}
 
 
 def pytest_collection_finish(session):
@@ -179,7 +192,15 @@ def brief(response):
         return {}
 
     def fields(data):
-        return {k: data[k] for k in RESPONSE if isinstance(data.get(k), (str, int))}
+        found = {k: data[k] for k in RESPONSE if isinstance(data.get(k), (str, int))}
+        found.update((k, data[k]) for k in ASSERTED & data.keys())
+        for name, keys in INNER.items():
+            inner = data.get(name)
+            if isinstance(inner, (dict, list)):
+                parts = [{k: part[k] for k in keys if k in part} for part in (inner if isinstance(inner, list) else [inner])]
+                found[name] = parts if isinstance(inner, list) else parts[0]
+        # G2 asks for nothing but the name of such a field.
+        return dict(found, **{k: True for k in data if "adoption" in k})
     if not isinstance(body, dict):
         return {}
     items = body.get("items")
@@ -218,9 +239,12 @@ def observe(row, code, port, personas):
         nonlocal line
         line = number
         row["lines"].append(number)
-        found = originals(sys._getframe(1).f_locals)
+        names = sys._getframe(1).f_locals
+        found = originals(names)
         if found:
             row["facts"] = found
+        if LOCALS & names.keys():
+            row["locals"] = {name: list(map(str, names[name])) for name in LOCALS & names.keys()}
 
     def on_start(called, _):
         frame = sys._getframe(1)
@@ -421,8 +445,10 @@ def pytest_exception_interact(node, call, report):
     # Mock.assert_* and pytest.raises stop one frame below the assertion of the test itself.
     own = last is not None and all(Path(str(entry.path)).parts[-2:] == ("unittest", "mock.py")
                                    or "_pytest" in Path(str(entry.path)).parts for entry in trace[last + 1:])
-    error = dict(phase=getattr(report, "when", None) or "collect", type=call.excinfo.typename, own=own,
-                 line=None if last is None else trace[last].lineno + 1,
+    phase = getattr(report, "when", None) or "collect"
+    # line may lie in a helper of the test file. stop is where the test itself was.
+    error = dict(phase=phase, type=call.excinfo.typename, own=own, line=None if last is None else trace[last].lineno + 1,
+                 stop=trace[mine.index(True)].lineno + 1 if phase == "call" and last is not None else None,
                  raised=f"{Path(str(trace[-1].path)).name}:{trace[-1].lineno + 1}",
                  message=str(call.excinfo.value)[:600])
     (samples[node.nodeid]["errors"] if node.nodeid in samples else collection).append(error)
@@ -749,6 +775,9 @@ STEPS = {
         71 lookup :1::2:legendflow
     """,
 }
+# The answers that a probe judges. The lines above say what the pinned product answers, which explains a red probe. They
+# say nothing about a green one: there only the assertion itself counts, see replay.
+JUDGED = {"g1": [42], "g2": [50], "g3": [61], "g4a": [76], "g8": [190, 195, 201], "g9": [211]}
 # What the product asks outside in M08, M09, G18 and the probes, as this observer recorded it of the pinned product. A
 # test that is not listed asks nothing. One line for each original: who, the key as in STEPS, then the line of the test
 # (or of the function in its file) with the question and its answer. "-" is an answer that never came, "~" another
@@ -1614,36 +1643,9 @@ def trail(row):
     return lines
 
 
-def required_lines(source, function):
-    """Line spans of the statements a finished test must have passed. Of an if either branch."""
-    def spans(body):
-        found = []
-        for node in body:
-            inner = list(getattr(node, "body", [])) if isinstance(node, (ast.With, ast.For)) else []
-            head = inner[0].lineno - 1 if inner else node.end_lineno
-            if isinstance(node, ast.If):
-                found.append([[(node.lineno, node.test.end_lineno)] + spans(part) for part in (node.body, node.orelse)])
-                continue
-            if isinstance(node, ast.FunctionDef):
-                head = node.body[0].lineno - 1
-            if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
-                found.append((node.lineno, max(head, node.lineno)))
-            found += spans(inner)
-        return found
-    tree = ast.parse(source)
-    return spans(next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function).body)
-
-
-def covered(spans, lines):
-    """The first statement without a recorded line, or None."""
-    for span in spans:
-        if isinstance(span, list):
-            missed = [covered(branch, lines) for branch in span]
-            if all(missed):
-                return min(missed)
-        elif not any(span[0] <= n <= span[1] for n in lines):
-            return span[0]
-    return None
+def steps_of(case):
+    text = STEPS.get(case) or STEPS[case.partition("[")[0]]
+    return [line.strip() for line in re.sub(r"\n +(?=[:\]])", " ", text.strip()).splitlines()]
 
 
 def check_steps(row):
@@ -1668,9 +1670,296 @@ def check_steps(row):
         first = commands.setdefault(r["key"], r)
         same = all(r[k] == first[k] for k in ("actor", "method", "path", "version", "status", "response"))
         require(first is not r and same if r["replay"] == "true" else first is r, f"line {r['line']}: replay")
-    expected = STEPS.get(case) or STEPS[case.partition("[")[0]]
-    for a, e in itertools.zip_longest(trail(row), re.sub(r"\n +(?=[:\]])", " ", expected.strip()).splitlines()):
-        require(a == (e and e.strip()), f"step {e and e.strip()}, recorded {a}")
+    judged = JUDGED.get(case, ()) if outcome(row) == "passed" else ()
+
+    def asked(step):
+        return re.sub(r" \d{3}( .*)?$", "", step) if step and int(step.split()[0]) in judged else step
+    for a, e in itertools.zip_longest(trail(row), steps_of(case)):
+        require((asked(a) == asked(e)) if judged else a == e, f"step {e}, recorded {a}")
+
+
+@functools.cache
+def pinned_test(source, name):
+    """A pinned test, the lines on which Python has code of it, and for its plain statements the order of their lines.
+
+    What only a failing assertion prints is none of these lines. A statement is plain when nothing in it branches or repeats,
+    and pytest does not rewrite it.
+    """
+    function = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == name)
+    code = next(c for c in compile(source, name, "exec").co_consts if getattr(c, "co_name", None) == name)
+    order = [line for *_, line in code.co_lines() if line]
+    lines, plain = set(order), {}
+    branching = ast.comprehension, ast.BoolOp, ast.IfExp, ast.Assert, ast.With, ast.For, ast.If, ast.FunctionDef
+    for node in ast.walk(function):
+        if isinstance(node, ast.stmt) and not any(isinstance(n, branching) for n in ast.walk(node)):
+            plain[node.lineno, node.end_lineno] = [n for n, _ in itertools.groupby(n for n in order if node.lineno <= n <= node.end_lineno)]
+        if isinstance(node, ast.Assert) and node.msg:
+            lines -= set(range(node.test.end_lineno + 1, node.msg.end_lineno + 1))
+    return function, lines, plain
+
+
+class Stopped(Exception):
+    """The statement in which a test stopped, with its first and last line."""
+
+
+# How often a loop runs whose source does not say so itself: B-N01 has three members.
+LOOPS = {"messages.items()": 3}
+
+
+def turns(loop):
+    if isinstance(loop.iter, ast.Tuple):
+        return len(loop.iter.elts)
+    text = ast.unparse(loop.iter)
+    return LOOPS[text] if text in LOOPS else int(re.fullmatch(r"range\((\d+)\)", text)[1])
+
+
+def stored(node):
+    """The names that this statement sets, those of its comprehensions left out."""
+    inner = {n for c in ast.walk(node) if isinstance(c, ast.comprehension) for n in ast.walk(c.target)}
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n not in inner}
+
+
+def walk(row, source):
+    """Follow the recorded lines through the pinned test: the statements it finished, in order, and the one in which it stopped.
+
+    Raises when no run of this variant leaves these lines. The branch of an if follows from the parameter, a statement leaves
+    every line on which it has code, and a with comes back to its first line. After a stop only the enclosing withs do so.
+    """
+    name, _, variant = row["node"].rsplit("::", 1)[-1].partition("[")
+    function, needed, plain = pinned_test(source, name)
+    lines, at, done = row["lines"], 0, []
+    require(all(one != other for one, other in itertools.pairwise(lines)), f"{row['node']}: a line twice in a row")
+    if "call" not in row["phases"]:
+        # Only an interrupted session leaves a call without a result.
+        require(not lines or list(row["phases"]) == ["setup"], f"{row['node']}: lines of a test that was not called")
+        return [], None
+    stopped = row["phases"]["call"] != "passed"
+    stop = next((e["stop"] for e in row["errors"] if e["phase"] == "call"), None)
+    given = {ast.literal_eval(c.args[0]): variant.removesuffix("]") for c in function.decorator_list}
+
+    def take(node, first, last, heads, whole=True):
+        nonlocal at
+        start = at
+        while at < len(lines) and first <= lines[at] <= last:
+            at += 1
+        seen = set(lines[start:at])
+        require(seen, f"missing steps: {row['node']} line {first}, recorded {lines[at:at + 1]}")
+        if stopped and (stop is None or stop in seen) and heads.issuperset(lines[at:]):
+            raise Stopped(node, first, last)
+        missing = needed.intersection(range(first, last + 1)) - seen if whole else ()
+        require(not missing, f"missing steps: {row['node']} line {min(missing, default=0)}")
+        require(lines[start:at] == plain.get((first, last), lines[start:at]), f"{row['node']}: order of the lines {lines[start:at]}")
+
+    def run(body, heads):
+        for node in body:
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                continue
+            if isinstance(node, ast.If):
+                take(node, node.lineno, node.test.end_lineno, heads)
+                run(node.body if eval(compile(ast.Expression(node.test), name, "eval"), {}, given) else node.orelse, heads)
+                continue
+            if not isinstance(node, (ast.With, ast.For)):
+                take(node, node.lineno, node.end_lineno, heads)
+                done.append(node)
+                continue
+            head = node.lineno, node.body[0].lineno - 1
+            take(node, *head, heads)
+            if isinstance(node, ast.With):
+                run(node.body, heads.union(range(head[0], head[1] + 1)))
+                take(node, *head, heads, whole=False)
+                continue
+            count = len(done)
+            for _ in range(turns(node)):
+                run(node.body, heads)
+                take(node, *head, heads, whole=False)
+            # What a loop sets is not followed any further, see replay.
+            done[count:] = [node]
+    try:
+        run(function.body, frozenset())
+    except Stopped as exc:
+        return done, exc.args
+    require(not stopped and at == len(lines), f"{row['node']}: steps after the end of the test, or a stop at no line")
+    return done, None
+
+
+class Kept(dict):
+    """An answer as the observer keeps it. A field that it does not have is an error of its own."""
+
+    def __missing__(self, key):
+        raise Unkept(key)
+
+
+class Unkept(Exception):
+    pass
+
+
+def kept(value):
+    if isinstance(value, dict):
+        return Kept({k: kept(v) for k, v in value.items()})
+    return list(map(kept, value)) if isinstance(value, list) else value
+
+
+class Asking(ast.NodeTransformer):
+    """Puts a recorded answer in the place of each request that a statement makes itself."""
+
+    def __init__(self, requests):
+        self.requests, self.answers = list(requests), {}
+
+    def visit_Call(self, node):
+        text = ast.unparse(node.func)
+        if text == "seed.call":
+            actor, method = (ast.literal_eval(a) for a in node.args[:2])
+            expect = next((ast.literal_eval(k.value) for k in node.keywords if k.arg == "expect"), (200, 201, 202))
+        elif text in ("seed.client.get", "seed.client.post"):
+            # The headers can come from a variable. Then only the method tells.
+            names = [ast.literal_eval(c.args[0]) for k in node.keywords if k.arg == "headers" for c in ast.walk(k.value)
+                     if isinstance(c, ast.Call) and ast.unparse(c.func) == "_auth"]
+            actor, method, expect = names[0] if names else None, text.rpartition(".")[2].upper(), None
+        else:
+            return self.generic_visit(node)
+        # A helper in the same statement has requests of its own.
+        found = next((r for r in self.requests if r["method"] == method and actor in (None, r["actor"])), None)
+        require(found, f"line {node.lineno}: no {method} of {actor or 'anyone'}")
+        self.requests.remove(found)
+        status, body = found["status"], kept(found["response"])
+        require(expect is None or status in expect, f"line {node.lineno}: goes on after {status}")
+        require(status < 400 or type(body.get("code")) is str, f"line {node.lineno}: refused without a code")
+        name = f"answer {len(self.answers)}"
+        self.answers[name] = SimpleNamespace(status=status, status_code=status, body=body, json=lambda: body,
+                                             headers=Kept({"idempotency-replayed": found["replay"]}))
+        return ast.copy_location(ast.Name(name, ast.Load()), node)
+
+
+SAFE = {f.__name__: f for f in (all, any, bool, dict, int, len, list, max, min, range, set, sorted, str, sum, tuple, zip)}
+
+
+def replay(row, done, stop):
+    """Run once more, on the recorded answers, the statements of the pinned test that rest on nothing else.
+
+    So what a green test claims is read from its own assertions, and not from what the pinned product is known to answer.
+    Raises when an assertion that was passed does not hold, or when the one at which the test stopped does.
+    """
+    known = {}
+    for node in done + ([stop[0]] if stop else []):
+        last = bool(stop) and node is stop[0]
+        names = stored(node)
+        if isinstance(node, (ast.For, ast.With, ast.If, ast.FunctionDef)):
+            known = {k: v for k, v in known.items() if k not in names}
+            continue
+        where, error = f"{row['node']} line {node.lineno}", next((e for e in row["errors"] if e["phase"] == "call"), None)
+        if last and not (isinstance(node, ast.Assert) and error and asserted(error) and error["stop"] == error["line"]
+                         and error["raised"].endswith(f":{error['line']}") and error["type"] == "AssertionError"):
+            continue
+        asking = Asking(r for r in row["requests"] if node.lineno <= r["line"] <= node.end_lineno)
+        copied = asking.visit(copy.deepcopy(node))
+        scope = {**known, **asking.answers}
+        inner = {n.id for c in ast.walk(copied) if isinstance(c, ast.comprehension) for n in ast.walk(c.target) if isinstance(n, ast.Name)}
+        part = copied.test if isinstance(copied, ast.Assert) else copied
+        read_names = {n.id for n in ast.walk(part) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} - inner
+        for name in names:
+            known.pop(name, None)
+        if read_names <= scope.keys() | SAFE.keys() and not any(isinstance(n, ast.Lambda) for n in ast.walk(part)):
+            scope["__builtins__"] = SAFE
+            try:
+                if isinstance(copied, ast.Assert):
+                    holds = bool(eval(compile(ast.Expression(part), "pinned", "eval"), scope))
+                    require(holds != last, f"{where}: the recorded answer {'bears' if last else 'contradicts'} the assertion")
+                else:
+                    exec(compile(ast.Module([copied], []), "pinned", "exec"), scope)
+                    known.update((name, scope[name]) for name in names)
+            except Unkept as exc:
+                require(exc.args[0] in DROPPED, f"{where}: its answer lacks {exc}")
+            except (LookupError, TypeError, ValueError) as exc:
+                require(False, f"{where}: {type(exc).__name__}: {exc}")
+        for name in names & LOCALS:
+            known[name] = row["locals"][name]
+
+
+# The names of a test that give its originals, in the order of FACTS.
+NAMED = {"key_c": ["delivered", "unknown", "failed"], "failed_job": ["job"], "ref": ["original"]}
+
+
+def exchange(step):
+    """Of a step in the form of STEPS its line, who and what, without the answer. None for a send, a lookup or an original."""
+    found = re.match(r"(\d+) (\S+ (?:GET|POST|PATCH) \S+)", step)
+    return found and (int(found[1]), re.sub(r":\d+", ":", found[2]))
+
+
+def check_stop(row, done, stop):
+    """A red test has made the requests and sends of every statement that it finished. What came after its stop is not asked."""
+    case, first = case_of(row["node"]), stop[1]
+    expected, recorded = [], []
+    for step in filter(None, map(exchange, steps_of(case))):
+        if step[0] < first:
+            expected.append(step)
+    for r in filter(is_step, row["requests"]):
+        query = "&".join(f"{k}={v}" for k, v in sorted(r["query"].items()))
+        path = r["path"].removeprefix("/api/v1") + ("?" + query if query else "")
+        if r["line"] < first:
+            recorded.append((r["line"], f"{r['actor'] or '-'} {r['method']} {UUID.sub(':', path)}"))
+    require(recorded == expected, f"{row['node']}: requests before line {first}: {recorded}, expected {expected}")
+    sent = {int(step.split()[0]) for step in steps_of(case) if re.match(r"\d+ (send|lookup)", step)}
+    silent = {n for n in sent if n < first} - {e["line"] for e in row["effects"]}
+    require(not silent, f"{row['node']}: nothing sent or looked up at the lines {sorted(silent)}")
+    assigned = set().union(*map(stored, done)) if done else set()
+    roles = [role for name, found in NAMED.items() if name in assigned for role in found]
+    require(case.partition("[")[0] not in FACTS or list(row.get("facts", {})) == roles, f"{row['node']}: originals of the test")
+
+
+def known_stop(row):
+    """The probe whose known red this is: the same assertion, message and last answer."""
+    rule, error = PROBES.get((case_of(row["node"]) or "").upper()), next(iter(row.get("errors") or []), None)
+    return bool(rule and error and outcome(row) == "failed" and error["raised"] == f"test_gaps.py:{rule[0]}" and error["line"] == rule[0]
+                and rule[1] in (error["message"].splitlines() or [""])[0])
+
+
+def check_run(row, source):
+    """Raise when the record of a watched test contradicts itself, whatever its result."""
+    done, stop = walk(row, source)
+    red = outcome(row) != "passed"
+    if not red and step_problem(row):
+        return  # matrix reports this one as an error
+    if "call" not in row["phases"]:
+        return
+    require(row["requests"] is not None and row["effects"] is not None, f"{row['node']}: not observed")
+    at = 0
+    for event in sorted(row["requests"] + row["effects"], key=lambda e: e["seq"]):
+        require(event["line"] in row["lines"][at:], f"{row['node']}: line {event['line']} of an exchange is not in its place")
+        at = row["lines"].index(event["line"], at)
+    replay(row, done, stop)
+    if stop:
+        check_stop(row, done, stop)
+        require(not known_stop(row) or not step_problem(row), f"{row['node']}: the known stop, but {step_problem(row)}")
+
+
+def check_phases(row, ended):
+    """The phases of a test follow one another, each failed one has its error, and only a test that was called has a duration."""
+    phases, node = row["phases"], row["node"]
+    whole = ["setup", "call", "teardown"] if phases.get("setup") == "passed" else ["setup", "teardown"]
+    require(list(phases) == whole or not ended and list(phases) == whole[:len(phases)], f"{node}: phases {phases}")
+    require(set(phases.values()) <= {"passed", "failed", "skipped"}, f"{node}: phases {phases}")
+    require([e["phase"] for e in row["errors"]] == [p for p in phases if phases[p] == "failed"], f"{node}: errors of other phases")
+    require(("duration" in row) == ("call" in phases) and type(row.get("duration", 0.0)) in (int, float) and row.get("duration", 0) >= 0,
+            f"{node}: duration")
+
+
+def check_asked_before(row):
+    """A red test has asked outside what it asks before its stop, in whichever of the possible ways."""
+    require(row["traffic"] is not None and row["children"] is not None, f"{row['node']}: traffic not observed")
+    if "call" not in row["phases"]:
+        return
+    test = row["node"].partition("::")[2].partition("[")[0]
+    stop = next((e["stop"] for e in row["errors"] if e["phase"] == "call"), None) or (float("inf") if row["phases"]["call"] == "passed" else 0)
+    seen = {(c["port"], c["phase"], str(c["at"]).removeprefix(test + ":"), c["op"]) for c in row["traffic"]}
+    ways = []
+    for lines in expected_traffic().get(row["node"], SimpleNamespace(either=[[]])).either:
+        steps = [(line.split()[0], *found) for line in lines for found in re.findall(r"(setup |teardown )?(\S+) (\w+)~?(?:#\d+)?=", line)]
+        ways.append({(port, phase.strip() or "call", place, op) for port, phase, place, op in steps
+                     if phase == "setup " or not phase and place.isdigit() and int(place) < stop})
+    require(any(way <= seen for way in ways), f"{row['node']}: nothing asked before line {stop}, expected {' or '.join(map(str, map(sorted, ways)))}")
+    if case_of(row["node"]):
+        require([(c["op"], c["key"], c["thread"]) for c in row["traffic"] if c["port"] == "M09" and c["phase"] == "call"]
+                == [(e["op"], e["key"], e["thread"]) for e in row["effects"] or []], f"{row['node']}: traffic differs from the effects")
 
 
 def module_of(row):
@@ -1749,10 +2038,12 @@ def expected_traffic():
     return found
 
 
-def expected_sums(name):
-    """The least and the most that one group of green tests shows in the record: tests that ask, each question, processes."""
+def expected_sums(name, red=()):
+    """The least and the most that one group of green tests shows in the record: tests that ask, each question, processes.
+
+    Without the red ones, which may have asked less or more."""
     group, _, pg = name.partition(":")
-    tests = [t for node, t in expected_traffic().items() if node.startswith(MODULES[group] + "/") and (t.pg or not pg)]
+    tests = [t for node, t in expected_traffic().items() if node.startswith(MODULES[group] + "/") and (t.pg or not pg) and node not in red]
 
     def asked(lines):
         found = Counter()
@@ -1829,9 +2120,8 @@ def probe_item(row, batch):
                   request=request)
     rule = PROBES.get(row["id"])
     if rule and row["status"] == "failed":
-        line, text, status, category, owner, reason = rule
-        if (error["raised"] == f"test_gaps.py:{line}" and error["line"] == line
-                and text in first and request and request["status"] == status and not step_problem(red)):
+        _, _, status, category, owner, reason = rule
+        if known_stop(red) and request and request["status"] == status and not step_problem(red):
             return item(row["id"], "failed", category, owner, reason, **detail)
     return item(row["id"], row["status"], **detail)
 
@@ -1878,9 +2168,17 @@ def digest_of(names):
     return hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
 
 
+# How run_groups ends the log of a command that did not start or took too long.
+UNENDED = r"(\[(?:Errno|WinError) \d+\] .*|timed out after [\d.]+ seconds)\s*\Z"
+
+
 def check_tap(group, text, code):
-    """Raise unless the log is one whole, flat TAP stream of exactly the pinned tests."""
+    """Raise unless the log is one whole, flat TAP stream of exactly the pinned tests. A stopped group has its beginning."""
     rows = tap_rows(text)
+    if code is None and not re.search(r"^1\.\.\d", text, re.M):
+        require([r["number"] for r in rows] == list(range(1, len(rows) + 1)) and len({r["name"] for r in rows}) == len(rows) <= FIXED[group][0]
+                and not re.search(r"^# (tests|pass|fail) \d", text, re.M), group + ": TAP rows of a stopped group")
+        return
     require(re.findall(r"^1\.\.(\d+)\s*$", text, re.M) == [str(len(rows))], group + ": TAP plan")
     require([r["number"] for r in rows] == list(range(1, len(rows) + 1)), group + ": TAP rows")
     require((len(rows), digest_of(r["name"] for r in rows)) == FIXED[group], group + ": other tests")
@@ -1893,7 +2191,7 @@ def check_tap(group, text, code):
     red = sum(r["red"] and not r["aside"] for r in rows)
     require((counts["tests"], counts["skipped"] + counts["todo"], counts["fail"] + counts["cancelled"], counts["pass"])
             == (len(rows), aside, red, len(rows) - aside - red), group + ": TAP counts")
-    require((code == 0) == (red == 0), group + ": exit code disagrees with TAP")
+    require(code is None or (code == 0) == (red == 0), group + ": exit code disagrees with TAP")
 
 
 def cause(name, at, facts):
@@ -2033,7 +2331,7 @@ def traffic_report(rows):
     return found
 
 
-def check_log(name, text, rows):
+def check_log(name, text, rows, ended):
     """The printed result of every case must be the recorded one."""
     words = Counter()
     for node, word in re.findall(r"^(\S*::.*?) (PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?: \(.*\))? +\[ *\d+%\]\s*$", text, re.M):
@@ -2046,36 +2344,61 @@ def check_log(name, text, rows):
             elif result == "skipped" or phase == "call":
                 expected[r["node"], "SKIPPED" if result == "skipped" else "PASSED"] += 1
     require(words == expected, name + ": log disagrees with the rows")
+    if not ended:
+        return
+    # What pytest itself says at its end: the sums, one line for each red phase with its message, and where that was.
+    sums = re.findall(r"^=+ (\d+ .*) in [\d.]+s(?: \(.*\))? =+\s*$", text, re.M)
+    require(len(sums) == 1, name + ": log has no end, or several")
+    said = Counter()
+    for count, word in re.findall(r"(\d+) (failed|passed|skipped|xfailed|xpassed|errors?)\b", sums[0]):
+        said[{"xfailed": "SKIPPED", "xpassed": "SKIPPED"}.get(word, word.upper().removesuffix("S"))] += int(count)
+    require(+said == Counter(word for (_, word), n in expected.items() for _ in range(n)), f"{name}: log ends with {sums[0]}")
+    for title, word in [("FAILURES", "FAILED"), ("ERRORS", "ERROR")]:
+        require(bool(re.search(rf"^=+ {title} =+\s*$", text, re.M)) == bool(said[word]), f"{name}: log and its {title}")
+    summary = text.rpartition(" short test summary info ")[2] if said["FAILED"] + said["ERROR"] else ""
+    listed = re.findall(r"^(FAILED|ERROR) (\S*::.*?)(?: - (.*))?$", summary, re.M)
+    red = [(r, e, "FAILED" if e["phase"] == "call" else "ERROR") for r in rows for e in r["errors"]]
+    require(Counter(line[:2] for line in listed) == Counter((word, r["node"]) for r, _, word in red), name + ": log lists other red tests")
+    for r, e, word in red:
+        first = (e["message"].splitlines() or [""])[0].strip()
+        require(any(first in message for w, node, message in listed if (w, node) == (word, r["node"])), f"{name}: log has another message of {r['node']}")
+        file = r["node"].partition("::")[0].rpartition("/")[2] or "test_gaps.py"
+        require(e["line"] is None or f"{file}:{e['line']}: " in text, f"{name}: log has another stop of {r['node']}")
 
 
 def validate_linux(directory, meta, report, jobs):
     """Raise when the originals cannot be trusted."""
+    require(sys.version_info[:2] == (3, 12), "the lines of the pinned tests are those of Python 3.12")
     sources = {name: (directory / name).read_bytes() for name in SOURCES}
     require({k: hashlib.sha256(v).hexdigest() for k, v in sources.items()} == SOURCES, "probe changed")
     require(jobs["pg16"]["exit"] != 0 or log_body(directory, "pg16").startswith("postgres (PostgreSQL) 16."), "pg16: another version")
     for name, group in report["groups"].items():
-        # pytest writes its rows before it ends with 0 or 1.
-        require(group["exit"] is not None or jobs.get(name, {}).get("exit") not in (0, 1), name + ": results missing")
-        if group["exit"] is None:
+        path = directory / (name + ".json")
+        # pytest writes its rows, with the code it ends with, just before it ends with 0 or 1. Without a file the group was
+        # stopped. A file is read in full, whatever the exit codes say.
+        if not path.exists():
+            require(jobs.get(name, {}).get("exit") not in (0, 1), name + ": results missing")
             continue
-        rows = read(directory / (name + ".json"))["samples"]
+        require(type(group["exit"]) is int, name + ": results without an exit code")
+        rows = read(path)["samples"]
         require(all(r.get("identity") == meta for r in rows), name + ": row of another round")
         require(group["exit"] == jobs[name]["exit"], name + ": exit code disagrees with the rows")
         require((group["exit"] == 0) == (len(rows) > 0 and not group["collection"]
                                          and all("failed" not in r["phases"].values() for r in rows)), name + ": exit code")
-        check_log(name, (directory / (name + ".log")).read_text(encoding="utf8", errors="replace"), rows)
+        ended = group["exit"] in (0, 1)
+        for r in rows:
+            check_phases(r, ended)
+        check_log(name, (directory / (name + ".log")).read_text(encoding="utf8", errors="replace"), rows, ended)
         # Without a collection error every pinned case has its row, whatever became of it.
         if not group["collection"]:
             for key, nodes in [(name, [r["node"] for r in rows]), (name + ":pg", [r["node"] for r in rows if r["pg"]])]:
                 require(key not in FIXED or (len(nodes), digest_of(nodes)) == FIXED[key], key + ": other cases")
         source = {"M09": "test_uc08.py", "gaps": "test_gaps.py", "restore": "test_g18.py"}.get(name)
         for r in rows:
-            if not case_of(r["node"]) or r["phases"].get("setup") != "passed":
-                continue
-            stop = covered(required_lines(sources[source], r["node"].rsplit("::", 1)[-1].partition("[")[0]), r["lines"])
-            failed = [e["line"] for e in r["errors"] if e["phase"] == "call" and e["line"]]
-            require(stop is None or outcome(r) != "passed" and (not failed or stop > failed[0]),
-                    f"missing steps: {r['node']} line {stop}")
+            if source and case_of(r["node"]):
+                check_run(r, sources[source])
+            if outcome(r) != "passed" and ended:
+                check_asked_before(r)
 
 
 def inventory(directory):
@@ -2117,7 +2440,8 @@ def verify(directory, meta):
     receipt = read(directory / "receipt.json")
     require("error" not in receipt, "collector stopped: " + str(receipt.get("error")))
     require(receipt["identity"] == receipt["before"] == receipt["after"] == meta, "checkout/run mismatch")
-    require(read(directory / "preflight.json") == meta and receipt["acceptance"] == "not_run", "preflight")
+    require(read(directory / "preflight.json") == meta, "preflight")
+    require({k: receipt.get(k) for k in CLAIMS} == CLAIMS, "receipt claims another source, acceptance or missing part")
     require(receipt["files"] == inventory(directory), "artifact digest")
     lane = meta["lane"]
     jobs = receipt["jobs"]
@@ -2126,7 +2450,9 @@ def verify(directory, meta):
         log = (directory / (group + ".log")).read_text(encoding="utf8", errors="replace")
         header, _, body = log.partition("\n")
         require(json.loads(header) == dict(identity=meta, group=group, command=job["command"]), "log binding")
-        if group in ["layout", "delivery", "dom"] and job["exit"] is not None:
+        # The collector writes at the end of the log why a group has no exit code. pg16 can lack one for another server too.
+        require(job["exit"] is not None or group == "pg16" or re.search(UNENDED, body), group + ": stopped without a reason")
+        if group in ["layout", "delivery", "dom"]:
             check_tap(group, body, job["exit"])
     require(receipt["report"] == build_report(directory, meta, jobs), "report mismatch")
     if lane == "linux":
@@ -2162,8 +2488,7 @@ def collect(directory, meta):
     # Only what the workflow leaves before this step. Anything else is another round.
     known = {"preflight.json", "build.log"} | ({"linux-install.log"} if lane == "linux" else set())
     require({p.name for p in directory.iterdir()} <= known, "reused output")
-    receipt = dict(identity=meta, source="synthetic", jobs=jobs, acceptance="not_run", missing=["UX5-RESEARCH",
-                   "UX5-SUBSCRIPTION", "LegendFlow pinned contract and channel receipts", "approved historical reading policy"])
+    receipt = dict(CLAIMS, identity=meta, jobs=jobs)
     try:
         receipt["before"] = checkout(meta)
         require(read(directory / "preflight.json") == meta, "preflight missing or changed")
@@ -2359,6 +2684,9 @@ def check_measures(lane, rows):
     require([row[:2] for row in rows] == [[name, kind] for kind in ("原樣", "補齊") for name in SAMPLES], lane + ": samples")
     require(all(re.fullmatch(r"\d+(\.\d+)?|-", c) for row in rows for c in row[2:5])
             and all(c in ("有", "無", "-") for row in rows for c in row[5:]), lane + ": sample values")
+    # A measurement takes these in turn, so where it stopped everything after it is open too.
+    require(all("-" not in row[:n] or set(row[n:]) == {"-"} for row in rows for n in range(3, 7)) and all((row[2] == "-") == (row[3] == "-") for row in rows),
+            lane + ": samples measured out of turn")
     if any("-" in row for row in rows):
         return {}
     facts = {}
@@ -2369,8 +2697,10 @@ def check_measures(lane, rows):
     return facts
 
 
-def check_asked(rows, tallies):
+def check_asked(rows, tallies, results):
     """The traffic of M08 and M09, of which every test was watched. Green tests ask what TRAFFIC says, neither more nor less."""
+    red = {i.partition(":")[2].removeprefix("pg:") for i, r in results.items() if r != "passed"}
+    red |= {node for node in expected_traffic() if "UX5-UC-08-" + (case_of(node) or "").partition("[")[0] in {i for i, r in results.items() if r != "passed"}}
     require([row[0] for row in rows] == [g for name in MODULES for g in (name, name + ":pg")], "linux: traffic groups")
     require(all(re.fullmatch(r"\d+", c) for row in rows for c in row[1:]), "linux: traffic has no counts")
     found = {name: list(map(int, cells)) for name, *cells in rows}
@@ -2378,8 +2708,10 @@ def check_asked(rows, tallies):
         total = tallies[name]["total"]
         require(unobserved == 0 and silent + asked[0] == total, f"linux: {name} has tests that nobody watched")
         require(all(one >= part for one, part in zip(found[name.partition(":")[0]], found[name])), f"linux: traffic of {name} exceeds its module")
-        if tallies[name]["passed"] == total:
-            require(all(least <= n <= most for n, (least, most) in zip(asked, expected_sums(name))), f"linux: {name} asked something else")
+        # What the green tests ask is known, also when others are red.
+        green = tallies[name]["passed"] == total
+        require(all(least <= n and (n <= most or not green) for n, (least, most) in zip(asked, expected_sums(name, red))),
+                f"linux: {name} asked something else")
 
 
 def check_causes(lane, items, facts):
@@ -2394,10 +2726,44 @@ def check_causes(lane, items, facts):
             line, _, _, *found = PROBES[name]
             found = found if at == f"test_gaps.py:{line} (test line {line}, call)" else None
         elif owns("browser", name) and result == "not_run":
-            found = (MISSING, NO_ENTRY.get(name.partition(":")[2])) if at == "-" else None
+            # A browser that never started ends with 2, so what did not run here lacks its entry, and says so.
+            require((category, owner) == (MISSING, NO_ENTRY[name.partition(":")[2]]), f"{lane}: {name} is not borne by its facts")
+            continue
         elif facts and (owns("delivery", name) or owns("layout", name)):
             found = cause(name, at, facts)
         require((category, owner) in [(UNKNOWN, "-"), tuple(found or ())[:2]], f"{lane}: {name} is not borne by its facts")
+
+
+def check_names(items):
+    """Beside the listed cases Linux names only red rows, each of a test that its group can have."""
+    for name, result, *_ in items:
+        if any(name in ids for ids in OWNED.values()):
+            continue
+        group, _, test = name.partition(":")
+        node = test.removeprefix("pg:")
+        known = expected_traffic().get(node)
+        require(result != "passed" and (group == "dom" and test != "collect" or group in MODULES and not case_of(node)
+                and re.fullmatch(re.escape(MODULES[group]) + r"/test_\w+\.py::test_\w+(\[.*\])?", node)
+                and (known is None or known.pg == (node != test))), f"linux: item rows: {name}")
+
+
+def check_ran(where, name, n, items):
+    """How many tests of a pytest group were called. A failure, and an error in the call or after it, says that its test was."""
+    group, _, pg = name.partition(":")
+    joined = () if pg else [i for i in ("UX5-UC-08-A-E02", "G18") if owns(name, i)]
+    mine = [i for i in items if owns(name, i[0]) and i[1] != "passed"]
+    single = [i for i in mine if i[0] not in joined]
+    called = sum(i[1] == "failed" or i[1] == "error" and not i[2].endswith(" setup)") for i in single)
+    # Of a skipped test the record does not say when it was skipped, and of A-E02 and G18 it shows one run only.
+    least = n["passed"] + n["failed"] + called - sum(i[1] == "failed" for i in single)
+    most = least + sum(i[1] == "skipped" for i in single)
+    rest = {r: n[r] - sum(i[1] == r for i in single) for r in ("failed", "error", "skipped")}
+    shown = [i for i in mine if i[0] in joined]
+    if rest["error"] and sum(rest.values()) == 1:
+        least, most = (k + (not shown[0][2].endswith(" setup)")) for k in (least, most))
+    else:
+        most += rest["error"] + rest["skipped"]
+    require(least <= n["ran"] <= most, where + " ran another number")
 
 
 def check_tally(where, name, n, results):
@@ -2416,7 +2782,7 @@ def check_tally(where, name, n, results):
 
 
 # Where a row can have stopped, by its group and result. "-" is a row that ran no assertion.
-PYTEST_AT = r"\S+:\d+ \(test line (?:\d+|None), (?:setup|call|teardown)\)"
+PYTEST_AT = r"\S+:\d+ \(test line (?:(?:\d+|None), (?:setup|teardown)|\d+, call)\)"
 FAILED_AT = r"\S+:\d+ \(test line \d+, call\)"
 
 
@@ -2449,9 +2815,13 @@ def read_record(lane, digest, body):
             and all(any(owns(g, i) for g in GROUPS[lane]) for i in results), lane + ": item rows")
     if lane == "linux":
         require({i for ids in OWNED.values() for i in ids} <= set(results), "linux: missing items")
+        check_names(items)
     else:
         require([i for i in results if owns("browser", i)] == ["browser:" + name for name in BROWSER], lane + ": other states")
         require(all(results["browser:" + name] != "passed" for name in NO_ENTRY), lane + ": passed without an entry")
+        # delivery.mjs checkRow: once the browser runs, only a state without its entry ends as not_run, and none is skipped.
+        require(all(r in ("passed", "failed", "error") or r == "not_run" and i.partition(":")[2] in NO_ENTRY
+                    for i, r in results.items() if owns("browser", i)), lane + ": a state that did not run")
         for group in set(GROUPS[lane]) - {"browser"}:
             names = [i.removeprefix(group + ":") for i in results if owns(group, i)]
             require((len(names), digest_of(names)) == FIXED[group], f"{lane}: {group} has other rows")
@@ -2484,8 +2854,12 @@ def read_record(lane, digest, body):
         require(exit_code == "0" or red, where + " has no red row")
     for name, n in tallies.items():
         check_tally(f"{lane}: {name}", name, n, results)
+        # Whatever ends with 0 or 1 has reached every pinned test.
+        require(name == "browser" or not n["not_run"], f"{lane}: {name} has tests that never came up")
+        if name.partition(":")[0] in COUNTED:
+            check_ran(f"{lane}: {name}", name, n, items)
     if lane == "linux":
-        check_asked(tables[3][1:], tallies)
+        check_asked(tables[3][1:], tallies, results)
     check_causes(lane, items, {} if lane == "linux" else check_measures(lane, tables[3][1:]))
     require((code == "0") == (set(results.values()) == {"passed"}), lane + ": exit code disagrees with the rows")
     return dict(tool=tool, run=run, attempt=attempt, receipt=receipt, exit=code,
