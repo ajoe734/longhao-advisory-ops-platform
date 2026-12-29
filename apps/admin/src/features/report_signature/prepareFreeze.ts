@@ -3,7 +3,7 @@ import type { AdvisoryReport, ReportVersion, SigningPackage } from "./types";
 
 const changed = "報告版本、內容或權限已變更，請重新載入並核對後再凍結。";
 const incomplete = "尚未取得核准的必要覆核紀錄，請回研究頁核對此版本。";
-const reviewId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
 function approvalIds(pkg: SigningPackage): string[] {
   if (!Array.isArray(pkg.missing_reviews) || !Array.isArray(pkg.blockers) || !Array.isArray(pkg.reviews)) {
@@ -25,7 +25,7 @@ function approvalIds(pkg: SigningPackage): string[] {
   const ids = new Set<string>();
   for (const { review_type, decision, id } of latest.values()) {
     if ((review_type !== "professional" && review_type !== "compliance") ||
-        decision !== "approve" || typeof id !== "string" || !reviewId.test(id) || ids.has(id)) throw new Error(incomplete);
+        decision !== "approve" || typeof id !== "string" || !uuid.test(id) || ids.has(id)) throw new Error(incomplete);
     ids.add(id);
   }
   return [...ids];
@@ -34,6 +34,11 @@ function approvalIds(pkg: SigningPackage): string[] {
 /** Keep the version the analyst saw, even when a newer read succeeds. */
 export async function prepareFreeze(api: Pick<M07Api, "getReportVersion" | "getSigningPackage">,
   report: AdvisoryReport, viewed: ReportVersion) {
+  if (![report.id, report.tenant_id, report.review_case_id, viewed.id].every(id => typeof id === "string" && uuid.test(id)) ||
+      ![viewed.report_content_sha256, viewed.bundle_manifest_sha256].every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash)) ||
+      !Number.isSafeInteger(viewed.version) || !Number.isSafeInteger(viewed.version_number)) {
+    throw new Error(changed);
+  }
   const { value: current, etag } = await api.getReportVersion(viewed.id);
   if (report.current_version_id !== viewed.id || report.id !== viewed.report_id || report.tenant_id !== viewed.tenant_id ||
       current.id !== viewed.id || current.report_id !== viewed.report_id || current.tenant_id !== viewed.tenant_id ||

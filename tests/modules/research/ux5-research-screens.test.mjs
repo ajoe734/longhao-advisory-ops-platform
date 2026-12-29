@@ -95,7 +95,7 @@ test("UC-06.recovered ReportVersionsScreen.freeze loads latest approved review I
     const path = String(url);
     calls.push({ method, path, body: init.body ? JSON.parse(init.body) : null });
     if (method === "GET" && path === `/api/v1/reports/${reportId}`) {
-      return Response.json({ id: reportId, tenant_id: id(2), version: 1, created_at: at, updated_at: at, allowed_actions: [], title: "合成報告", state: "in_review", current_version_id: versionId }, { headers: { ETag: '"1"' } });
+      return Response.json({ id: reportId, review_case_id: id(50), tenant_id: id(2), version: 1, created_at: at, updated_at: at, allowed_actions: [], title: "合成報告", state: "in_review", current_version_id: versionId }, { headers: { ETag: '"1"' } });
     }
     if (method === "GET" && path.startsWith(`/api/v1/reports/${reportId}/versions`)) {
       return Response.json({ items: [version], next_cursor: null, as_of: at, total_estimate: 1 });
