@@ -1497,3 +1497,7 @@ git diff --check origin/dev...HEAD
 |---|---|
 | B | ae5244b6 早到和證據 8 過，82551823 逾時 2 過，9d333295 批次 8 過，各 exit 0。 |
 | C 持久化 | cd0d95a7f08d4370606783508cd980773844a548 M07 選測 73 過，PG 只收集 69 案，各 exit 0。補 test_pending_success_survives_restart、既有程序中斷及批次跨重啟測試。PG/RLS 與跨程序執行待 hosted。Python 有 Starlette TestClient 棄用警告。 |
+| C 回歸 | cd0d95a7 23 過、190 未選，exit 0。97 組鎖序無環，未覆蓋上輪全組 136 組中的 9 組成環，無法排除風險。 |
+| D | e09fe5a6cd9b51c10b53929cdf9549c3c2773fb5，15 過、2 敗、196 未選，exit 1。僅 test_review_recovery_lookup 的 verified-failed、failed-verified 仍失敗，結果同 A。早到、批次原收據、資格中斷、異文、越權及相符成功均過。文件、契約與 SQL 語法 exit 0（372 操作、723 schemas、82 事件、676 正例、681 反例，14 檔 2819 筆 SQL）。git diff --check origin/dev...HEAD 於 95593d11 通過。 |
+| operational_acceptance_sha | 未交審。待第 3 項修復、完整回歸、同候選獨審、CI、合併及營運驗收。真供應商、正式設定、簽署方式及覆核政策待驗。 |
+| ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 及完整流程。此 VM 未啟動開發、預覽、瀏覽器測試伺服器或 Compose。 |
