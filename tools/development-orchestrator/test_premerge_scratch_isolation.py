@@ -187,7 +187,8 @@ class PremergeScratchIsolationTests(unittest.TestCase):
             (entry / "cmdline").write_bytes(row["cmd"].encode() + b"\0")
             uids = "\t".join(str(value) for value in row.get("uids", [row["uid"]] * 4))
             (entry / "status").write_text(
-                f"Name:\t{row['name']}\nState:\tS (sleeping)\nPPid:\t{row['ppid']}\nUid:\t{uids}\n",
+                f"Name:\t{row['name']}\nState:\t{row.get('state', 'S (sleeping)')}\n"
+                f"PPid:\t{row['ppid']}\nUid:\t{uids}\n",
                 encoding="utf-8",
             )
             (entry / "cgroup").write_text(f"0::{row['cgroup']}\n", encoding="utf-8")
@@ -249,6 +250,11 @@ class PremergeScratchIsolationTests(unittest.TestCase):
             "listener is another root program": dict(listener={"name": "cron"}),
             "parent is another root program": dict(parent={"name": "sudo", "cmd": "sudo -u alice x"}),
             "parent is init": dict(session={"ppid": 1}),
+            "parent has exited": dict(parent={"state": "Z (zombie)"}),
+            "parent may have exited": dict(parent={"state": ""}),
+            "listener has exited": dict(listener={"state": "X (dead)"}),
+            "listener may have exited": dict(listener={"state": ""}),
+            "session may have exited": dict(session={"state": ""}),
             "parent in another session": dict(parent={"cgroup": other}),
             "listener belongs to the user": dict(owner_override={"776": uid}),
             "listener outside the ssh service": dict(listener={"cgroup": "/user.slice/x.scope"}),
@@ -418,6 +424,128 @@ class PremergeScratchIsolationTests(unittest.TestCase):
                     self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
                     self.assertTrue(sw._busy_unreadable)
                     self.assertEqual({row["pid"] for row in sw.unreadable_procs}, {"900"})
+
+    def test_an_ancestor_seen_exiting_keeps_everything(self) -> None:
+        """The ancestor turns zombie as it is read; only then is its child adopted by init."""
+        real_read = Path.read_text
+        for ancestor, child in (("800", "900"), ("776", "800")):
+            for exit_at in (0, 1, 2, 3):
+                with self.subTest(ancestor=ancestor, read=exit_at):
+                    self._reset_proc()
+                    owners = {**self._ssh_login(), "900": 0}
+                    litter = self._entry("litter")
+                    exiting, adopted = self.proc / ancestor / "status", self.proc / child / "status"
+                    reads = 0
+
+                    def read_text(path, *args, **kwargs):
+                        nonlocal reads
+                        if path == exiting:
+                            if reads == exit_at:
+                                text = real_read(path).replace("S (sleeping)", "Z (zombie)")
+                                path.write_text(text, encoding="utf-8")
+                                text = real_read(adopted).replace(f"PPid:\t{ancestor}", "PPid:\t1")
+                                adopted.write_text(text, encoding="utf-8")
+                            reads += 1
+                        return real_read(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "read_text", read_text):
+                        report, sw = self._sweep_with_login(owners, provider=lambda proc: [proc / "900"])
+                    self.assertGreater(reads, exit_at)
+                    self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+                    self.assertTrue(sw._busy_unreadable)
+                    scratch.Sweep._remove(litter)
+
+    def test_a_login_is_judged_by_the_title_it_has_now(self) -> None:
+        """The title changes after a scan has read it but before that scan is refused."""
+        self._short_root()
+        real_read = Path.read_bytes
+        refused = PermissionError(errno.EACCES, "Permission denied")
+        titles = {
+            "names the root": (f"sshd: {self.root}/active/file\0".encode(), False),
+            "empty": (b"", False),
+            "refused": (refused, False),
+            "another login title": (b"sshd: alice@pts/3\0", True),
+        }
+        for label, (title, removable) in titles.items():
+            for change_at in (0, 1):
+                with self.subTest(label, scan=change_at):
+                    self._reset_proc()
+                    owners = {**self._ssh_login(), "900": 0}
+                    active = self._entry("active")
+                    scans = 0
+
+                    def read_bytes(path):
+                        nonlocal scans
+                        if path == self.proc / "900" / "environ":
+                            scans += 1
+                        if path == self.proc / "900" / "cmdline" and scans > change_at:
+                            if title is refused:
+                                raise refused
+                            return title
+                        return real_read(path)
+
+                    with mock.patch.object(Path, "read_bytes", read_bytes):
+                        report, sw = self._sweep_with_login(owners)
+                    self.assertGreater(scans, change_at)
+                    self.assertEqual(
+                        (report["removed"], report["kept"]), (1, {}) if removable else (0, {"in_use": 1})
+                    )
+                    self.assertEqual(sw._busy_unreadable, not removable)
+                    self.assertEqual(active.exists(), not removable)
+                    if active.exists():
+                        scratch.Sweep._remove(active)
+
+    def test_a_title_that_was_unusable_when_scanned_is_not_excused_later(self) -> None:
+        self._short_root()
+        real_read = Path.read_bytes
+        refused = PermissionError(errno.EACCES, "Permission denied")
+        for first in (f"sshd: {self.root}/gone/file\0".encode(), b"", refused):
+            with self.subTest(first=first):
+                self._reset_proc()
+                owners = self._ssh_login()
+                litter = self._entry("litter")
+                scanned = False
+
+                def read_bytes(path):
+                    nonlocal scanned
+                    if path == self.proc / "900" / "environ":
+                        scanned = True
+                    if path != self.proc / "900" / "cmdline" or scanned:
+                        return real_read(path)
+                    if first is refused:
+                        raise refused
+                    return first
+
+                with mock.patch.object(Path, "read_bytes", read_bytes):
+                    report, sw = self._sweep_with_login(owners)
+                self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+                self.assertTrue(sw._busy_unreadable)
+                scratch.Sweep._remove(litter)
+
+    def test_a_socket_list_without_its_header_keeps_everything(self) -> None:
+        real_read = Path.read_text
+        line = "0000000000000000: 00000002 00000000 00010000 0001 01 4242 /run/x.sock\n"
+        for table in ("", "\n", line):
+            for lost_at in (0, 1):
+                with self.subTest(table=table, read=lost_at):
+                    self._reset_proc()
+                    owners = self._ssh_login()
+                    litter = self._entry("litter")
+                    reads = 0
+
+                    def read_text(path, *args, **kwargs):
+                        nonlocal reads
+                        if path != self.proc / "net" / "unix":
+                            return real_read(path, *args, **kwargs)
+                        reads += 1
+                        return table if reads > lost_at else real_read(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "read_text", read_text):
+                        report, sw = self._sweep_with_login(owners)
+                    self.assertGreater(reads, lost_at)
+                    self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+                    self.assertEqual([row["entry"] for row in sw.unreadable_procs], ["net/unix"])
+                    scratch.Sweep._remove(litter)
 
     def test_a_login_that_ends_mid_sweep_stops_it_only_while_its_process_lives(self) -> None:
         real_read = Path.read_text

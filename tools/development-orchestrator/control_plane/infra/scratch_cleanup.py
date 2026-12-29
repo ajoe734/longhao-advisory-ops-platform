@@ -47,6 +47,7 @@ RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
 
 SSHD_NAMES = frozenset({"sshd", "sshd-session"})
 SSH_SERVICE_CGROUPS = frozenset({"/system.slice/ssh.service", "/system.slice/sshd.service"})
+UNIX_SOCKET_COLUMNS = ["Num", "RefCount", "Protocol", "Flags", "Type", "St", "Inode", "Path"]
 
 _PG_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 _PG_DATA_TOP_DIRS: frozenset[str] = frozenset({
@@ -1103,6 +1104,11 @@ class Sweep:
         return state.startswith(("Z", "X"))
 
     @staticmethod
+    def _proc_is_live_state(status: dict[str, str] | None) -> bool:
+        """Known to be running, sleeping or stopped. Not the negation of dead: it may be neither."""
+        return (status or {}).get("State", "")[:1] in {"R", "S", "D", "T", "t"}
+
+    @staticmethod
     def _proc_systemd_cgroup_path(process: Path) -> str | None:
         try:
             text = (process / "cgroup").read_text(encoding="utf-8", errors="replace")
@@ -1210,14 +1216,27 @@ class Sweep:
             return True
         return False
 
-    def _is_root_process(self, process: Path, status: dict[str, str] | None) -> bool:
-        """Owned by root in every uid, which no unprivileged process can arrange."""
+    def _is_live_root_process(self, process: Path, status: dict[str, str] | None) -> bool:
+        """Alive and owned by root in every uid, which no unprivileged process can arrange."""
         try:
             owner = process.lstat().st_uid
         except OSError:
             return False
         uids = self._proc_status_uids(status)
-        return owner == 0 and len(uids) == 4 and all(uid == 0 for uid in uids)
+        return (
+            owner == 0
+            and len(uids) == 4
+            and all(uid == 0 for uid in uids)
+            and self._proc_is_live_state(status)
+        )
+
+    def _is_ssh_session_title(self, name: str, cmdline_bytes: bytes | None) -> bool:
+        title = (cmdline_bytes or b"").decode("utf-8", "replace")
+        return (
+            title.startswith(f"{name}: ")
+            and RUN_DIR_PREFIX not in title
+            and not any(alias in title for alias in self._root_aliases)
+        )
 
     def _is_verified_ssh_session(
         self,
@@ -1237,19 +1256,20 @@ class Sweep:
         the login, internal-sftp included, is a child of this process, so it does
         not match and is still inspected or fails closed.
 
+        Read child first: a process keeps its parent until that parent exits, so
+        an ancestor seen alive afterwards is still the one the child named. One
+        seen dead vouches for nothing. The title may change while the login is
+        open, so both the scanned one in `cmdline_bytes` and the current one
+        have to pass.
+
         A session holds sockets, pipes and /dev/null. Sockets it binds under the
         root, such as a forwarded agent, are kept by `_bound_socket_names` and
         `_holds_socket`.
         """
-        if not status or not cmdline_bytes:
+        if not status or not self._proc_is_live_state(status):
             return False
         name = status.get("Name", "")
-        if name not in SSHD_NAMES:
-            return False
-        title = cmdline_bytes.decode("utf-8", "replace")
-        if not title.startswith(f"{name}: ") or RUN_DIR_PREFIX in title or any(
-            alias in title for alias in self._root_aliases
-        ):
+        if name not in SSHD_NAMES or not self._is_ssh_session_title(name, cmdline_bytes):
             return False
         uids = self._proc_status_uids(status)
         if len(uids) != 4 or not all(uid == self.uid for uid in uids):
@@ -1263,25 +1283,34 @@ class Sweep:
         parent = self.proc / status.get("PPid", "0")
         parent_status = self._parse_proc_status(parent)
         if (
-            not self._is_root_process(parent, parent_status)
+            not self._is_live_root_process(parent, parent_status)
             or (parent_status or {}).get("Name") not in SSHD_NAMES
             or self._proc_systemd_cgroup_path(parent) != session.group(0)
         ):
             return False
         listener = self.proc / (parent_status or {}).get("PPid", "0")
         listener_status = self._parse_proc_status(listener)
-        return (
-            self._is_root_process(listener, listener_status)
+        if not (
+            self._is_live_root_process(listener, listener_status)
             and (listener_status or {}).get("Name") == "sshd"
             and (listener_status or {}).get("PPid") == "1"
             and self._proc_systemd_cgroup_path(listener) in SSH_SERVICE_CGROUPS
-        )
+        ):
+            return False
+        try:
+            return self._is_ssh_session_title(name, (process / "cmdline").read_bytes())
+        except OSError:
+            return False
 
     def _bound_socket_names(self) -> set[str]:
         """Entries and pytest runs in which the kernel lists a bound unix socket."""
         names: set[str] = set()
         text = (self.proc / "net" / "unix").read_text(encoding="utf-8", errors="surrogateescape")
-        for line in text.split("\n")[1:]:
+        header, *lines = text.split("\n")
+        if header.split() != UNIX_SOCKET_COLUMNS:
+            # Even with no socket bound the kernel prints the header.
+            raise OSError(errno.ENODATA, "no unix socket table")
+        for line in lines:
             path = line.split(maxsplit=7)[7:]
             if path and path[0].startswith("/"):
                 rel = self._normalize_scratch_rel_path(path[0])
@@ -1329,8 +1358,8 @@ class Sweep:
     ) -> str:
         """What a refused read means: "gone", "daemon", "ssh_session" or "unknown".
 
-        `status` is what the caller read first. Only the current status can excuse
-        a live process, never that earlier copy.
+        `status` and `cmdline_bytes` are what the caller read first. They alone
+        never excuse a login: its current status and title have to pass as well.
         """
         if isinstance(exc, (FileNotFoundError, ProcessLookupError)) or getattr(
             exc, "errno", None
