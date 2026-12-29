@@ -21,6 +21,15 @@ const trial = "試算這個版本", edit = "修改草稿", offer = "提出固定
 const other = "另一視窗已記錄", mine = "明天再撥", later = "客戶約定下週再談";
 const need = "客戶希望每月說明研究", mistake = "客戶只索取簡章";
 const shot = (name, scope, text, controls = {}) => ({ name, scope, text, controls });
+// Number of submitted commands visible at each capture (including direct negative probes).
+// A valid response or screenshot from another stage cannot stand in for this step.
+const stage = {
+  normal: 0, opened: 1, empty: 0, outage: 0, restored: 0, policy: 0, stop: 0, suppressed: 0,
+  denied: 1, pending: 2, waiting: 2, assessment: 4, quote: 5, complaint: 1, resolved: 1, declined: 2,
+  conflict: 3, reapplied: 3, unknown: 4, recovered: 5,
+  draft: 1, trial: 2, purpose: 1, removed: 3, sample: 3, revised: 5,
+  submitted: 3, scheduled: 5, approved: 6, history: 6,
+};
 const spec = (screen, state, code, shots, writes = []) => ({ screen, state, code, shots, writes });
 const draft = shot("draft", rule, ["v2・草稿", "尚未生效，名單不會派給業務"], { [trial]: true, [edit]: true });
 const recorded = "record_outcome";
@@ -234,6 +243,21 @@ async function capture(page, trace, out, name) {
   trace.shots.push({ name, scope: target.scope, through: trace.calls.length, ...dom, visible, file, sha256: hash(png) });
 }
 
+// A substring like "已處理" also matches a permanently visible rule
+// explanation. Wait for both the exact HTTP exchange and its React receipt.
+export async function submitGeneration(page, area, path) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === origin + path + "/generations" && r.request().method() === "POST"),
+    click(area, generate),
+  ]);
+  const rows = parse(await response.text())?.decisions;
+  if (response.status() !== 201 || !Array.isArray(rows)) throw new ProductFailure("分派回應缺少結果或狀態錯誤");
+  const count = rows.filter(r => r.opportunity_id).length;
+  await page.getByText("已處理 " + rows.length + " 筆，分派 " + count + " 筆。", { exact: true }).waitFor();
+  await see(area, "已分派 " + count + " 筆");
+  return rows;
+}
+
 async function execute(page, api, trace, out, newPage) {
   const { id } = trace, spec = plan[id], code = spec.code, path = source(code);
   const open = (role, route = board, tab = page) => tab.goto(origin + "/admin/?as=" + role + "#" + route);
@@ -243,11 +267,7 @@ async function execute(page, api, trace, out, newPage) {
   const lastPost = () => parse(trace.calls.findLast(row => row.method === "POST")?.raw);
   async function dispatch() {
     await click(area, preview);
-    await click(area, generate);
-    await see(page, "已處理 ");
-    const rows = lastPost()?.decisions;
-    if (!rows) throw new ProductFailure("未取得分派結果");
-    return rows;
+    return submitGeneration(page, area, path);
   }
   if (spec.screen === "S11.2") trace.customer = await api.control("member", "online");
   if (id === "outage") {
@@ -290,8 +310,7 @@ async function execute(page, api, trace, out, newPage) {
     }
     await click(area, preview);
     await take(id === "stop" ? "suppressed" : id);
-    await click(area, generate);
-    await see(page, "已處理 ");
+    await submitGeneration(page, area, path);
     if (id === "stop") return view();
     await click(area, "全部 6");
     const link = area.locator('a[href^="#/crm/opportunities/"]').first();
@@ -471,8 +490,11 @@ function target(trace, spec, expected, shot, calls) {
   const path = object ? endpoint(trace.object) : source(spec.code) + (history ? "/cohorts" : "");
   const role = spec.screen === "S11.2" ? seller(shot.role) :
     shot.role === (["scheduled", "approved", "history"].includes(expected.name) ? checker : manager);
-  if (!role || shot.route !== route || !Number.isInteger(shot.through) || shot.through > calls.length ||
-      !calls.slice(0, shot.through).some(row => row.via === "ui" && row.method === "GET" && row.role === shot.role && row.path === path)) return false;
+  const observed = calls.slice(0, shot.through);
+  const read = observed.findLast(row => row.via === "ui" && row.method === "GET" && row.path === path);
+  if (!role || shot.route !== route || !Number.isInteger(shot.through) || shot.through < 1 || shot.through > calls.length ||
+      observed.filter(row => row.method === "POST").length !== stage[expected.name] || read?.role !== shot.role ||
+      read.status !== (expected.name === "denied" ? 403 : 200)) return false;
   return shot.language === "zh-TW" && shot.lang === "zh-Hant" && shot.zone === "Asia/Taipei" &&
     same(shot.viewport, [1440, 900, 1]) && shot.sizes.length === 2 && shot.sizes.every(([w, client]) => client > 0 && w <= client + 1) &&
     exposed === true && width > 0 && height > 0 && x >= 0 && y >= 0 && x + width <= 1441 && y + height <= 901 &&
@@ -501,6 +523,7 @@ export function evaluate(trace) {
   const shown = caseReads.filter(r => r.via === "ui" && r.status === 200).map(r => r.res);
   check("正式來源與角色", () => first.source === spec.code && first.configuration === "synthetic" &&
     calls.every(row => ["ui", "probe"].includes(row.via) && uuid(row.actor) && row.roles.includes(seller(row.role) ? "sales" : "sales_supervisor")
+      && (row.path.startsWith("/api/v1/crm/") || (id === "approved" && row.path.startsWith("/api/v1/analytics/metrics?"))) && (!row.path.endsWith("/source-case") || row.path === endpoint(trace.object))
       && [manager, checker, "sales", "sales-2"].includes(row.role) && ["GET", "POST"].includes(row.method)
       && !!row.res && typeof row.raw === "string" && row.headers["content-type"].includes("json")
       && (row.method === "POST" || row.status === 200 || (id === "pending" && row.status === 403 && row.path === endpoint(trace.object)))
@@ -521,7 +544,7 @@ export function evaluate(trace) {
         shown.length > 0 && [...shown, final].every(r => r.opportunity.id === trace.object &&
           r.opportunity.owner_id === row.owner_id && r.opportunity.customer_id === row.customer_id &&
           r.current_contract_id === row.current_contract_id && uuid(r.current_contract_id) && r.original_service_active) &&
-        caseReads.at(-1).via === "probe" &&
+        calls.at(-1) === caseReads.at(-1) && caseReads.at(-1).via === "probe" &&
         caseReads.every(r => r.status !== 200 || r.actor === row.owner_id && r.headers.etag === '"' + r.res.opportunity.version + '"');
     });
   }

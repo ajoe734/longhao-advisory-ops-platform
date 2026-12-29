@@ -141,6 +141,7 @@ class Receipt(unittest.TestCase):
         self.assertEqual(self.verify(self.seal()), 2)
         self.image.unlink()
         self.assertEqual(self.verify(self.seal()), 2)
+        self.assertEqual(self.receipt()["rows"][1]["status"], "tool_error")
 
     def test_duplicate_key_and_duplicate_state(self):
         (self.root / "empty.json").write_text('{"id":"empty","id":"empty"}')

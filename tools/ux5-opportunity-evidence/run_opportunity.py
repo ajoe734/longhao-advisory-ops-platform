@@ -196,12 +196,15 @@ def summarize(root, meta):
                 png(root / filename)
                 seen.add(files[filename])
             except (ValueError, struct.error, zlib.error, OSError) as exc:
-                errors.append(f"{filename} {exc}")
+                fault = f"{filename} {exc}"
+                errors.append(fault)
+                row.update(status="tool_error", reason=" / ".join(filter(None, (row["reason"], fault))))
         failure = name + "-failure.png"
         if failure in files:
             row["images"].append(failure)
             if row["status"] == "passed":
                 errors.append("unexpected failure screenshot " + name)
+                row.update(status="tool_error", reason=errors[-1])
     if {f for f in files if f.endswith(".png")} != {f for row in rows for f in row["images"]}:
         errors.append("未綁定截圖")
     counts = {s: sum(row["status"] == s for row in rows) for s in ("passed", "failed", "not_run", "tool_error")}

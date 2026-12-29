@@ -2,7 +2,35 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { evaluate, plan } from "./opportunity.mjs";
+import { evaluate, plan, submitGeneration } from "./opportunity.mjs";
+
+test("a matching rule explanation cannot settle a pending generation", async () => {
+  const path = "/api/v1/crm/sources/S03", seen = [];
+  const { promise, resolve } = Promise.withResolvers();
+  const rows = [{ opportunity_id: randomUUID() }];
+  const response = {
+    request: () => ({ method: () => "POST" }), status: () => 201,
+    url: () => "https://opportunity.invalid" + path + "/generations",
+    text: async () => JSON.stringify({ decisions: rows }),
+  };
+  const page = {
+    waitForResponse: match => {
+      assert.ok(!match({ ...response, url: () => response.url().replace("S03", "S01") }));
+      assert.ok(match(response));
+      return promise;
+    },
+    getByRole: () => ({ click: async () => seen.push("clicked") }),
+    getByText: (text, options) => ({
+      first() { return this; }, waitFor: async () => seen.push([text, options.exact]),
+    }),
+  };
+  const result = submitGeneration(page, page, path);
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(seen, ["clicked"]);
+  resolve(response);
+  assert.deepEqual(await result, rows);
+  assert.deepEqual(seen.slice(1), [["已處理 1 筆，分派 1 筆。", true], ["已分派 1 筆", false]]);
+});
 
 test("inventory is the exact screen ledger, with distinct screenshot targets", () => {
   const ledger = JSON.parse(readFileSync(new URL("../../project/reviews/2026-12-15-ux5/screen-acceptance.json", import.meta.url)));
@@ -75,6 +103,9 @@ test("two real versions, one unresolved write, original-key replay, one effect",
 
 for (const [name, change] of Object.entries({
   "wrong target": t => { t.shots[0].scope = ".other"; },
+  "recovered image before replay": t => { t.shots[3].through = 8; },
+  "draft image after write": t => { t.shots[1].through = 8; },
+  "wrong GET target": t => { t.calls[3].path = t.calls[3].path.replace(t.object, randomUUID()); },
   "different object": t => { t.calls[3].path += "-other"; t.calls[7].path += "-other"; },
   "different role": t => { t.calls[8].role = "sales-supervisor"; },
   "changed version": t => { t.calls[8].match = '"3"'; },
