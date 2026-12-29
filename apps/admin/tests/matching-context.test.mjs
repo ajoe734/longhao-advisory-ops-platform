@@ -643,3 +643,77 @@ for (const received of [true, false]) {
     assert.deepEqual(posts, [first, posts[1], posts[1], first]);
   });
 }
+
+test("舊客戶鍵的歷史引用可為 null，錯評次、讀取失敗及非原筆收據均不解鎖", async t => {
+  const saved = JSON.stringify({ ...JSON.parse(legacyRow), evaluation: 1, version: 2 });
+  let history = refused;
+  const confirmed = { ...incomplete, version: 3, clarification_requested: true };
+  const ui = start(t, route(newer), request => {
+    if (request.url === detail(newer)) return assessment(newer);
+    if (request.url === path(customer)) return Response.json(supplied);
+    if (request.url === historyOne) return history();
+    if (request.method === "POST") return receipt(ui.posts().length === 1
+      ? { ...confirmed, assessment_ref: newer.id } : confirmed, "true");
+    if (request.url.endsWith("/clarification")) return Response.json({ ...record, version: 5, evaluation_version: 3 });
+  });
+  ui.window.sessionStorage.setItem(legacyScope, saved);
+  await until(() => ui.panel()?.querySelector('[data-state="denied"]'));
+  assert.ok(!ui.panel().textContent.includes(legacyKey) && !ui.find("請求釐清"));
+  for (const read of [() => new Response(null, { status: 503 }), () => Response.json(supplied)]) {
+    history = read;
+    const startAt = ui.requests.length;
+    ui.find("查詢").click();
+    await until(() => ui.requests.slice(startAt).some(r => r.url === historyOne)
+      && ui.panel().textContent.includes("MATCHING_READ"));
+    assert.ok(!ui.find("以原鍵重播") && !ui.find("請求釐清"));
+  }
+  history = () => Response.json({ ...confirmed, version: 5 });
+  ui.find("重新載入").click();
+  await ui.ready();
+  await usableNewCase(ui, legacyKey);
+  assert.equal(ui.window.sessionStorage.getItem(legacyScope), saved);
+  assert.equal(ui.posts().length, 0);
+  ui.window.location.hash = independent;
+  await lookup(ui);
+  await until(() => ui.find(reconcileOne));
+  ui.find(reconcileOne).click();
+  await until(() => ui.find("以原鍵重播"));
+  ui.find("以原鍵重播").click();
+  await until(() => ui.find("查詢原筆") && !ui.find("以原鍵重播"));
+  assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "unknown");
+  ui.find("查詢原筆").click();
+  await until(() => ui.find("以原鍵重播"));
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("已核對原命令收據"));
+  assert.equal(ui.window.sessionStorage.length, 0);
+  assert.deepEqual(ui.posts().map(commandParts), Array(2).fill([path(customer) + "/evaluations",
+    legacyKey, '"2"', '{"action":"request_clarification"}']));
+});
+
+test("尚無評次的首次評估在取得引用後仍須核對原鍵，不能查虛構歷史", async t => {
+  const empty = { ...incomplete, version: 1, evaluation_version: null, evaluated_at: null, rule_version: null,
+    reason: "evaluation_pending" };
+  const first = { ...supplied, version: 2, evaluation_version: 1 };
+  const ui = start(t, independent, request => {
+    if (request.url === path(customer)) return Response.json(ui.posts().length ? first : empty);
+    if (request.method === "POST") {
+      if (ui.posts().length === 1) throw new TypeError("lost response");
+      return receipt(first, "true");
+    }
+    if (request.url.endsWith("/clarification")) return Response.json({ ...record, version: 2, evaluation_version: 1 });
+  });
+  await lookup(ui);
+  await until(() => ui.find("重新評估"));
+  ui.find("重新評估").click();
+  await until(() => ui.find("查詢原筆"));
+  ui.find("查詢原筆").click();
+  await until(() => ui.find("以原鍵重播"));
+  assert.ok(!ui.find(reconcileOne) && ui.find("請求釐清").disabled);
+  ui.find("以原鍵重播").click();
+  await ui.ready();
+  const sent = commandParts(ui.posts()[0]);
+  assert.deepEqual(sent, [path(customer) + "/evaluations", sent[1], '"1"', '{"action":"evaluate"}']);
+  assert.deepEqual(ui.posts().map(commandParts), [sent, sent]);
+  assert.equal(ui.window.sessionStorage.length, 0);
+  assert.ok(!ui.requests.some(r => r.url.includes("?evaluation_version=")));
+});
