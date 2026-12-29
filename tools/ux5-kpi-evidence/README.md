@@ -143,7 +143,20 @@ A `5372fca8bc66e0adc6d8996082ef5cb9b8787dd1` 的 [52437933923/1](https://github.
 
 兩端各 8 passed、5 failed、3 not_run。N01-4 缺核對改善來源、dispatch 缺派補、N01-5 缺回讀入口。12/28 補件後基期及觀察期帳務仍 unavailable，replenished、N01-2 失敗。conflict、unknown、recover 缺合法前置工作或原請求未執行。UX5-KPI 接回上節契約與來源缺件，未登錄正式驗收。
 
-```kpi-record
+```json
 {"channel":"chrome","round":"52437933923-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5372fca8bc66e0adc6d8996082ef5cb9b8787dd1","receipt":"561581944ec9b4e5d0eeae7d8889bb72e38bec6cdeebf73bd74d1cad2469ae57","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 {"channel":"msedge","round":"52437933923-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5372fca8bc66e0adc6d8996082ef5cb9b8787dd1","receipt":"1fd88a3647608b47e5d7c3b134d24fd9e7840ff7e08d0c5783d915aeee6f90bf","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 ```
+
+## Claude 退修 d783ac7c365529fd0d2208a339c69a7f9414b5fa
+
+分支與 dev 共同基線 640649903569935fa3451967f363dddb0c3f2010。舊 52437933923 原件只供歷史查核。舊版重現用 PYTHONPATH=/tmp/kpi28-deps python3 -B 執行審查暫存 /tmp/kpi28-D.TaGluJ/profile_probe.py 的第 1–2 段與 more.py 的 synthetic full receipt mutations 段，均退出 0。可持續重跑案例在 test_receipt.CompleteReceipt。修正 d0e07edf、901e1304391191bbd1c6ea2a32d776359f08980c，重跑本頁開頭三條命令（本機另設 PYTHONPATH=/tmp/kpi28-deps），Python 18、Node 2、S01 正反控制及元件 3 通過，均退出 0，無跳過。workflow 先安裝固定產品依賴，以 KPI_PRODUCT_ROOT 指向產品，供兩端及紀錄輪執行同一套離線測試。
+
+|觸發與舊結果|修正、正式依據與驗證|
+|---|---|
+|1 舊合成收據混用版本與欄位才通過。正式發布版 KeyError，擴充版拒於 summary|domain.AnalyticsPolicy.metric_version、service.AnalyticsService.economics 決定配對。collect 依第一次正式 summary 固定 world.profile 和每份 trace.profile，validate_sources 核對三時點及觀察期的摘要、明細和財務。兩端 pair 須同設定。獨立 extended_service_only 控制不充當宿主。test_complete、test_published、test_profiles 用 DEV-25 三鏈入帳、DEV-26 _extended_service、合成成本清冊實際產生兩種版本與財務輸出。ux5_extended 配 EXTENDED、customer_results 及 forecast，合成完整收據可通過。v4_published 配 ux4-kpi-v2，兩欄均無，replenished、N01-2 一律 failed「v4_published 擴充契約未啟用」，交 UX5-KPI 接回，不能以已補成本取代。|
+|2 只有欄名或畫面 99% → 5% 與兩期零值矛盾仍通過|kpi.mjs 擷取 ServiceEconomics 首表，finance_screen 逐列核全體欄實收、認列、退款、直接與共同成本、總成本及貢獻。validate_row 依 AnalyticsComparison.amount 比對 AnalyticsImprovementHandoff 的基期、觀察期及差額，零值為 0%。test_visible_values 拒絕缺值、錯金額及三個錯百分比。|
+|a 重用基期分錄仍通過|accounting 按 domain.Period.contains 的臺北半開日期與截止時間檢查 M14，兩期 entry ID 必須互斥。test_entry_periods 拒整批複製、改單一 ID 及兩端越界。成本分攤可共用文件識別碼，_seed_cost_statement 用類別作 ID，清冊按期間供應。仍核來源、版本、截止及貢獻，無法由文件 ID 證實外部清冊核定。|
+|b 缺欄拋 KeyError|verify 以 ValueError 指出欄位或缺檔，test_profiles 逐一刪 customer_results、forecast、snapshot、png。|
+
+合成完整收據只驗離線判決，含模擬 DOM、HTTP 與圖檔標頭。固定產品仍缺改善、派補及回讀 port、正式來源和擴充契約。原卡 W01–W06、治理與兩項驗收維持前述分工，無契約或 migration 變動。新 A 必須另取雙端原件及逐張獨審。
