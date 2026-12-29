@@ -119,3 +119,62 @@ def test_interrupted_read_respects_current_job(queued, race):
     assert not state.provider_pending
     env["channel_send"].send.assert_not_called()
     env["channel_send"].lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("port,method", [
+    ("publications", "get"), ("publications", "permits"),
+    ("publications", "report_readable"), ("entitlements", "current"),
+])
+def test_dependency_error_does_not_commit_or_send(m09, monkeypatch, port, method):
+    set_entitlement(m09)
+    snapshot = seed_publication(m09)
+    service, repo = m09["service"], m09["repository"]
+    event = json.loads((ROOT / "events/examples/publication.created.v1.json").read_text())
+    event.update(tenant_id=TENANT, aggregate_id=PUBLICATION_X)
+    event["payload"].update(publication_id=PUBLICATION_X, report_version_id=snapshot.report_version_id,
+                            signature_id=snapshot.signature_id, valid_until=wire_time(snapshot.valid_until))
+    event["payload_sha256"] = canonical_hash(event["payload"])
+    consumer = M09EventConsumer(repo, service)
+
+    def offline(*args):
+        raise DependencyUnavailableError("synthetic outage")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(m09[port], method, offline)
+        result = consumer.consume(event)
+        assert (result.status, result.result_code) == ("retry", "publication_dependency_unavailable")
+        state = repo.snapshot()
+        assert not state.inbox and not state.publications and not state.jobs and not state.deliveries
+    assert consumer.consume(event).status == "applied"
+    assert consumer.consume(event).status == "duplicate"
+    row, = repo.snapshot().deliveries.values()
+    worker = DispatchWorker(service)
+    with monkeypatch.context() as patch:
+        patch.setattr(m09[port], method, offline)
+        patch.setattr(m09["channel_send"], "send", Mock(side_effect=AssertionError("premature send")))
+        assert service._check_original_link(row) == "unavailable"
+        assert worker.run_once("dispatch", TENANT).unknown == 1
+        state = repo.snapshot()
+        job, = state.jobs.values()
+        assert (job.message_id, job.status, job.attempt_count) == (row.id, "retry", 1)
+        assert not state.provider_pending and not state.attempts
+    m09["clock"].advance(2)
+    assert worker.run_once("dispatch", TENANT).accepted == 1
+    assert worker.run_once("dispatch", TENANT).leased == 0
+    assert service._check_original_link(row) == "readable"
+
+
+def test_already_excluded_recipient_has_no_live_right_and_cannot_block_others(m09):
+    set_entitlement(m09)
+    seed_publication(m09)
+    recipients = m09["recipients"]
+    active, = recipients.recipients(TENANT, PUBLICATION_X)
+    excluded = replace(active, recipient_id=str(uuid4()), customer_id=str(uuid4()), entitlement_id=str(uuid4()),
+                       eligible=False, eligibility_reason="contract_terminated")
+    recipients.set(TENANT, PUBLICATION_X, [active, excluded])
+    summary = dispatch(m09)
+    assert (summary.created, summary.suppressed) == (1, 1)
+    assert DispatchWorker(m09["service"]).run_once("dispatch", TENANT).accepted == 1
+    rows = {m.recipient_id: m for m in m09["repository"].snapshot().deliveries.values()}
+    assert rows[active.recipient_id].status == "accepted"
+    assert rows[excluded.recipient_id].suppression_reason == "contract_terminated"
