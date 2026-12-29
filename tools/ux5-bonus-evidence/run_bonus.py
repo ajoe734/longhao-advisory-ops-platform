@@ -392,3 +392,184 @@ if __name__=="__main__" and sys.argv[1:2]==["postgres"]:
     def save(name,data):
         write(folder/(name+".json"),dict(**meta,case=name,observed=data))
     postgres(Path.cwd(),meta["variant"],save)
+
+
+def load(path):
+    def unique(items):
+        require(len(dict(items))==len(items),"duplicate JSON key")
+        return dict(items)
+    return json.loads(path.read_text(),object_pairs_hook=unique)
+
+
+def indexed(out,ctx):
+    rows=[]
+    for variant in TREES:
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp)/variant
+            export(work,variant)
+            for group,names in inventory(work).items():
+                folder=out/variant/group
+                meta=binding(ctx,variant,group)
+                log=folder/"raw.log"
+                status=folder/"exit.json"
+                end=load(status)
+                require(all(end[k]==v for k,v in meta.items()) and log.stat().st_size,"group binding")
+                for name in names:
+                    file=folder/(name+".json")
+                    raw=load(file)
+                    identity=dict(**meta,case=name)
+                    require(all(raw[k]==v for k,v in identity.items()),"mixed evidence "+name)
+                    files=[file,log,status]
+                    if group in BROWSERS and "absent" not in raw:
+                        from PIL import Image
+                        png=folder/(name+".png")
+                        with Image.open(png) as im:
+                            require(im.size==(1440,900) and im.format=="PNG","viewport")
+                            im.load()
+                        files.append(png)
+                    if group=="postgres" and name=="migration" and "observed" in raw:
+                        expected={str(f.relative_to(work)):sha(f) for f in migrations(work,variant)}
+                        observed=raw["observed"]
+                        if "error" not in observed:
+                            require(observed["files"]==expected,"migration chain")
+                    require(all(p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(out.resolve())
+                                for p in files),"artifact path")
+                    rows.append(dict(**identity,files={str(p.relative_to(out)):sha(p) for p in files}))
+    return rows
+
+
+def validate(receipt,expected):
+    require(receipt==expected and expected,"missing, duplicate, mixed or damaged rows")
+
+
+def http_status(raw):
+    stages=raw["stages"]
+    calls=raw["requests"]
+    if any(x["outcome"]=="skipped" for x in stages):
+        return "not_run","pytest skip"
+    if [x["stage"] for x in stages]!=["setup","call","teardown"] or any(
+            x["outcome"]!="passed" for x in stages[::2]):
+        return "collector_error","fixture or teardown"
+    if stages[1]["outcome"]=="failed":
+        log=stages[1]["log"]
+        return ("failed" if "AssertionError" in log or "SpecGap" in log or "assert " in log
+                else "collector_error"),log[-500:]
+    require(stages[1]["outcome"]=="passed","invalid pytest result")
+    require(calls and any(c.get("after") for c in calls),"no HTTP sample")
+    for call in calls:
+        require(call["path"].startswith("/api/v1/commissions/") and call["result"] and
+                isinstance(call["status"],int),"invalid HTTP trace")
+        if call["method"]=="POST":
+            require(call["headers"].get("idempotency-key"),"missing original key")
+    return "passed",f"{len(calls)} HTTP"
+
+
+def classify(folder,raw):
+    import re
+    group=raw["group"]
+    name=raw["case"]
+    end=load(folder/"exit.json")
+    code=end["exit"]
+    if "absent" in raw:
+        return ("not_run" if code is None or (group=="postgres" and code==0) else "collector_error"),raw["absent"]
+    if code!=0 and not (group in TARGETS and code==1):
+        return "collector_error",f"exit {code}"
+    log=(folder/"raw.log").read_text()
+    if group=="http":
+        outcome=http_status(raw)
+        if outcome[0]=="passed":
+            require(f"PASSED {HTTP}::{name}" in log,"missing pytest log")
+        return outcome
+    if group in TARGETS:
+        samples=re.findall(r"^(PASSED|FAILED|SKIPPED|ERROR) ",log,re.M)
+        require(samples and code==raw["exit"],"empty suite")
+        if "ERROR" in samples:
+            return "collector_error","suite error"
+        if "FAILED" in samples:
+            return "failed",log[-400:]
+        if "SKIPPED" in samples:
+            return "not_run","skipped cases"
+        require(code==0 and samples.count("PASSED")>0,"suite exit")
+        if group=="commissions" and raw["applied"]:
+            for probe in ("test_finance_clearance_bound_to_exact_policy","test_partial_refunds_never_overrecover",
+                          "test_only_the_run_with_an_unapproved_remainder","test_readback_preserves_comparison"):
+                require(probe in log,"missing "+probe)
+        return "passed",f"{len(samples)} tests"
+    if group in BROWSERS:
+        require(raw["version"],"missing browser version")
+        if raw.get("error"):
+            return ("failed" if raw.get("product") and raw.get("requests") else "collector_error"),raw["error"]
+        require(raw["text"] and raw["requests"],"empty browser sample")
+        missing=json.loads(subprocess.check_output(["node",HERE/"bonus.mjs","verify",folder/(name+".json")]))
+        return ("failed",str(missing)) if missing else ("passed",raw["version"])
+    actual=raw["observed"]
+    if name=="migration":
+        if actual.get("error"):
+            return "failed",actual["error"]
+        require(actual["version"]>=160000,"PostgreSQL 16 required")
+        return "passed",str(actual["version"])
+    if actual.get("missing"):
+        return "not_run","original schema lacks recognition_claim"
+    target={"concurrent":dict(blocked=True,loser="23505",winner=True,count=1),
+            "isolation":dict(own=1,foreign=0,write="42501"),
+            "constraint":dict(live="23514",duplicate="23505"),
+            "authorization":dict(read=1,insert="42501")}
+    return ("passed" if actual==target[name] else "failed"),str(actual)
+
+
+def verify(out,ctx,digest):
+    receipt=out/"receipt.json"
+    require(sha(receipt)==digest,"receipt digest")
+    rows=load(receipt)
+    validate(rows,indexed(out,ctx))
+    answers=[]
+    for row in rows:
+        folder=out/row["variant"]/row["group"]
+        try:
+            status,detail=classify(folder,load(folder/(row["case"]+".json")))
+        except Exception:
+            status,detail="collector_error",traceback.format_exc()
+        answers.append(dict(**row,status=status,detail=detail))
+    return answers
+
+
+def main():
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument("mode",choices=["offline","hosted","verify"])
+    parser.add_argument("out",type=Path)
+    for flag in ("tool","run","attempt"):
+        parser.add_argument("--"+flag,required=True)
+    parser.add_argument("--digest")
+    args=parser.parse_args()
+    out=args.out.resolve()
+    ctx=context(args.tool,args.run,args.attempt)
+    digest=args.digest
+    if args.mode!="verify":
+        hosted=args.mode=="hosted"
+        if hosted:
+            require(os.getenv("GITHUB_ACTIONS")=="true" and os.getenv("RUNNER_ENVIRONMENT")=="github-hosted"
+                    and os.environ["GITHUB_RUN_ID"]==args.run and os.environ["GITHUB_RUN_ATTEMPT"]==args.attempt
+                    and os.environ["HEAD_SHA"]==args.tool,"hosted only")
+        collect(out,ctx,hosted)
+        write(out/"receipt.json",indexed(out,ctx))
+        digest=sha(out/"receipt.json")
+        print("receipt sha256",digest)
+    results=verify(out,ctx,digest)
+    from collections import Counter
+    for variant in TREES:
+        totals=Counter(r["status"] for r in results if r["variant"]==variant)
+        print(variant,dict(totals))
+    report=dict(receipt=digest,rows=results,operational_acceptance_sha=None,ux_v5_acceptance_report=None,
+                pending=["DEV-FIX-2B0E7D8C6C906E9E","PG repository","BIZ-COM-01","財務具名確認與正式啟用參數"])
+    if args.mode!="verify":
+        write(out/"diagnostic.json",report)
+    else:
+        require(load(out/"diagnostic.json")==report,"report mismatch")
+    if any(r["status"]=="collector_error" for r in results):
+        return 2
+    return int(any(r["status"]!="passed" for r in results))
+
+
+if __name__=="__main__" and sys.argv[1:2] not in (["bridge"],["postgres"]):
+    sys.exit(main())

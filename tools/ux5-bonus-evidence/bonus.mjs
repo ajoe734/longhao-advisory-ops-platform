@@ -92,8 +92,8 @@ async function capture(browser,meta,folder,python,script){
       const req=route.request(),url=new URL(req.url())
       try{
         if(url.origin!==origin)return await route.abort()
-        if(url.pathname==='/' || /^\/assets\/[\w.-]+$/.test(url.pathname)){
-          return await route.fulfill({path:resolve('apps/admin/dist',url.pathname==='/'?'index.html':url.pathname.slice(1))})
+        if(url.pathname==='/admin/' || /^\/admin\/assets\/[\w.-]+$/.test(url.pathname)){
+          return await route.fulfill({path:resolve('apps/admin/dist',url.pathname==='/admin/'?'index.html':url.pathname.slice(7))})
         }
         const headers=req.headers()
         child.stdin.write(JSON.stringify({method:req.method(),url:url.pathname+url.search,
@@ -104,7 +104,7 @@ async function capture(browser,meta,folder,python,script){
       }catch(err){row.transport=String(err);await route.abort().catch(()=>{})}
     })
     if(setup.error)return
-    await page.goto(origin+'/#/commissions')
+    await page.goto(origin+'/admin/#/commissions')
     const identity=page.locator('.identity select')
     await identity.selectOption(roles(s))
     row.identity=await identity.inputValue()
