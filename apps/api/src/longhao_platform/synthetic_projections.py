@@ -631,7 +631,7 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
                  and version.id in row["recommendation_version_ids"]), None)
     if not text or report.signature_id != publication.signature_id:
         return
-    publications.register(world.tenant_id, PublicationSnapshot(
+    projected = PublicationSnapshot(
         publication_id=publication.id,
         report_version_id=publication.report_version_id,
         signature_id=publication.signature_id,
@@ -643,7 +643,7 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
         report_version_ids=tuple(version.supporting_report_version_ids),
         published_at=publication.published_at or publication.created_at,
         valid_until=publication.valid_until,
-    ))
+    )
     if report.decision_scope and report.decision_scope["portfolio_kind"] == "member":
         from modules.publication.audience import resolve_signed_audience
 
@@ -674,6 +674,52 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
     if report is not None:
         world.service("M09", "report_access").register(
             world.tenant_id, publication.report_version_id, report.bundle_manifest.get("report_content_sha256", ""))
+    # Expose the snapshot last. Until the report store acknowledges the exact digest,
+    # prepare_dispatch must return retry instead of permanently suppressing recipients.
+    publications.register(world.tenant_id, projected)
+
+
+def recover_publication_reading(world: SyntheticWorld) -> None:
+    """Resume a missing projection even after the relay has exhausted its short retry window."""
+    from longhao_platform.types import utc_now
+    from modules.legendflow_delivery.plugin import SyntheticReportEligibility
+    from modules.legendflow_delivery.domain import DependencyUnavailableError
+    from modules.research.signing import decision_stop, replaced_package
+
+    delivery = world.modules.get("M09")
+    publishing = world.service("M08", "service")
+    if not delivery or not delivery.consumer or not publishing:
+        return
+    tenant, now = world.tenant_id, utc_now()
+    events = [event for event in world.events if event["event_type"] == "publication.created"
+              and event["producer"] == "M08" and event["tenant_id"] == tenant]
+    if not events:
+        return
+    pending = delivery.repository.read(lambda state: [
+        event for event in events if (tenant, "M09", "M08", event["event_id"]) not in state.inbox
+    ])
+    for event in pending:
+        payload = event["payload"]
+        report = _read(world, "M07", lambda state: SyntheticReportEligibility._signed_report(
+            state, tenant, payload["report_version_id"], now))
+        if (not report or report.signature_id != payload["signature_id"]
+                or report.bundle_manifest_sha256 != payload["bundle_manifest_sha256"]
+                or replaced_package(world, report) or decision_stop(world, report)):
+            continue
+        scope = report.decision_scope
+        kind, ref = (scope["portfolio_kind"], scope["portfolio_ref"]) if scope else ("research", "")
+        publication = publishing.readable_publication(report, kind, ref, now, for_publication=payload["publication_id"])
+        asset = world.assets.get(report.report_asset_id)
+        if (not publication or publication.audience_snapshot_id != payload["audience_snapshot_id"]
+                or not asset or asset.sha256 != report.report_content_sha256):
+            continue
+        try:
+            project_publication_to_m09(world, event)
+        except (TimeoutError, DependencyUnavailableError):
+            continue
+        # The original event and inbox key keep dispatch idempotent. M09 still checks
+        # the original recipients, live entitlements and report access before sending.
+        delivery.consumer.consume(event)
 
 
 def project_entitlement_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -782,6 +828,7 @@ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], .
 
 
 def install(world: SyntheticWorld) -> None:
+    world.add_worker("M09.publication_reading_recovery", lambda: recover_publication_reading(world))
     world.add_worker("M08.signed_publication_recovery", lambda: recover_signed_publications(world))
     for event_type, projections in EARLY_PROJECTIONS.items():
         for projection in projections:
