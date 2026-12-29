@@ -229,6 +229,23 @@ def _versioned(value: dict, version: int, replay: bool | None = None, status: in
     return JSONResponse(value, status_code=status, headers=headers)
 
 
+class OrderedResearchQueue:
+    """Keep the People signing check under the same M08 → M07 guard as the command."""
+
+    def __init__(self, queue, guard):
+        self.queue = queue
+        self.guard = guard
+
+    def signing_work(self, principal, resource):
+        return self.guard(lambda: self.queue.signing_work(principal, resource))
+
+    def list_for_tenant(self, tenant):
+        return self.queue.list_for_tenant(tenant)
+
+    def credential_expiry(self, tenant, actor, credential_id):
+        return self.queue.credential_expiry(tenant, actor, credential_id)
+
+
 def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     router = APIRouter(prefix="/review-cases/{review_case_id}", tags=["M07"])
     # The M05 Decision Inbox is attached during synthetic M05 composition.  A
@@ -248,6 +265,8 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
             m08_repo = world.modules["M08"].repository
             # M08 can read M07 on publication. Always take these locks in that order.
             m07_service.with_recommendations = lambda command: m08_repo.read(lambda _: command())
+            if runtime.people is not None:
+                runtime.people.research = OrderedResearchQueue(runtime.people.research, m07_service.with_recommendations)
             m07_service.recommendation_actions = lambda tenant, ids: m08_repo.read(
                 lambda state: [state.versions[tenant, key].action for key in ids if (tenant, key) in state.versions]
             )

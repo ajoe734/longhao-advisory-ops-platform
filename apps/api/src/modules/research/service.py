@@ -1132,50 +1132,69 @@ class ResearchWorkbench:
 
     def review(self, principal: Principal, case_id: str, version_id: str, body: dict, expected: int, key: str, correlation: str):
         with self._lock:
-            scope = self._scope(principal, case_id)
-            kind = body["review_type"]
-            if REVIEW_ROLES[kind] not in principal.roles:
-                raise PlatformError(403, "RESEARCH_REVIEW_ROLE_REQUIRED", "請切換到該覆核職務。")
-            report, versions, reviews = self._report(scope)
-            version = next((row for row in versions if row.id == version_id), None)
-            if version is None:
-                raise self._not_found()
-            if version.created_by == str(principal.actor_id):
-                raise PlatformError(403, "RESEARCH_MAKER_CHECKER", "作者不可覆核自己的版本。")
-            replay_key, fingerprint, prior = self._replay(
-                principal, "review", key, {"case_id": case_id, "report_version_id": version_id, **body},
-            )
-            if prior:
-                return deepcopy(prior[1]), prior[2], True
-            if version.version != expected or report.current_version_id != version.id:
-                raise PlatformError(412, "RESEARCH_VERSION_STALE", "報告或覆核版本已更新，請重新載入。")
-            if kind not in self._review_types(principal, scope, version, reviews[version.id]):
-                raise PlatformError(409, "RESEARCH_REVIEW_UNAVAILABLE", "目前來源、報告狀態或覆核人資格不可覆核。")
-            if body["disposition"] == "approve" and not all(body["checklist"].values()):
-                raise PlatformError(422, "RESEARCH_CHECKLIST_REQUIRED", "核可前須確認來源、數值和風險。")
-            entries = self._review_entries(self._issues(scope.case), body, kind, version)
-            checklist = evidence(self.world, CHECKLIST, {
-                "case_id": case_id, "version_id": version.id, "manifest_sha256": version.bundle_manifest_sha256,
-                "checklist": body["checklist"], "disposition": body["disposition"], "note": body["note"],
-                "reviewer_id": str(principal.actor_id), "correlation_id": correlation,
-            }, scope.customer_id)
-            self._remember(scope, checklist)
-            decision = {"approve": "approve", "reject": "reject", "return": "request_changes",
-                        "request_evidence": "request_changes"}[body["disposition"]]
-            try:
-                self._report_service(scope).record_report_review(self._context(principal), version.id, {
-                    "review_type": kind, "decision": decision, "reason_code": f"research_{body['disposition']}",
-                    "report_content_sha256": version.report_content_sha256,
-                    "bundle_manifest_sha256": version.bundle_manifest_sha256,
-                    "review_policy_version": version.review_policy_version,
-                    "checklist_result_asset_id": checklist.asset_id,
-                }, expected_version=version.version, idempotency_key=f"research-review:{fingerprint}", correlation_id=correlation)
-            except DomainError as exc:
-                raise PlatformError(exc.status, exc.code, "M07 未接受此覆核。") from exc
-            self._record_issues(scope, principal, entries, correlation)
-            value, etag = self._view(principal, scope, version.id)
-            self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
-            return value, etag, False
+            return hold_research(self.world, partial(
+                self._review, principal, case_id, version_id, body, expected, key, correlation))
+
+    def _review(self, principal, case_id, version_id, body, expected, key, correlation):
+        scope = self._scope(principal, case_id)
+        kind = body["review_type"]
+        if REVIEW_ROLES[kind] not in principal.roles:
+            raise PlatformError(403, "RESEARCH_REVIEW_ROLE_REQUIRED", "請切換到該覆核職務。")
+        report, versions, reviews = self._report(scope)
+        version = next((row for row in versions if row.id == version_id), None)
+        if version is None:
+            raise self._not_found()
+        if version.created_by == str(principal.actor_id):
+            raise PlatformError(403, "RESEARCH_MAKER_CHECKER", "作者不可覆核自己的版本。")
+        replay_key, fingerprint, prior = self._replay(
+            principal, "review", key, {"case_id": case_id, "report_version_id": version_id, **body},
+        )
+        if prior:
+            return deepcopy(prior[1]), prior[2], True
+        if version.version != expected or report.current_version_id != version.id:
+            raise PlatformError(412, "RESEARCH_VERSION_STALE", "報告或覆核版本已更新，請重新載入。")
+        if kind not in self._review_types(principal, scope, version, reviews[version.id]):
+            raise PlatformError(409, "RESEARCH_REVIEW_UNAVAILABLE", "目前來源、報告狀態或覆核人資格不可覆核。")
+        if body["disposition"] == "approve" and not all(body["checklist"].values()):
+            raise PlatformError(422, "RESEARCH_CHECKLIST_REQUIRED", "核可前須確認來源、數值和風險。")
+        entries = self._review_entries(self._issues(scope.case), body, kind, version)
+        checklist = evidence(self.world, CHECKLIST, {
+            "case_id": case_id, "version_id": version.id, "manifest_sha256": version.bundle_manifest_sha256,
+            "checklist": body["checklist"], "disposition": body["disposition"], "note": body["note"],
+            "reviewer_id": str(principal.actor_id), "correlation_id": correlation,
+        }, scope.customer_id)
+        self._remember(scope, checklist)
+        decision = {"approve": "approve", "reject": "reject", "return": "request_changes",
+                    "request_evidence": "request_changes"}[body["disposition"]]
+        context = self._context(principal)
+        review_key = "research-review:" + canonical_hash([case_id, version_id, key])
+        issue_asset = str(uuid4())
+        try:
+            if entries:
+                self._file(scope, principal, issue_log.LABEL, self._signed_entries(principal, entries),
+                           issue_asset, correlation)
+            self._report_service(scope).record_report_review(context, version.id, {
+                "review_type": kind, "decision": decision, "reason_code": f"research_{body['disposition']}",
+                "report_content_sha256": version.report_content_sha256,
+                "bundle_manifest_sha256": version.bundle_manifest_sha256,
+                "review_policy_version": version.review_policy_version,
+                "checklist_result_asset_id": checklist.asset_id,
+            }, expected_version=version.version, idempotency_key=review_key, correlation_id=correlation)
+        except Exception as exc:
+            receipt_key = (context.tenant_id, context.actor_id, "record_report_review", review_key)
+            receipt = self._binding("M07").repository.read(lambda state: state.idempotency.get(receipt_key))
+            if not receipt or receipt.error or receipt.response_value.get("checklist_result_asset_id") != checklist.asset_id:
+                for asset_id in (issue_asset, checklist.asset_id):
+                    self.world.assets.pop(asset_id, None)
+                    self._member_assets.pop((case_id, asset_id), None)
+                if isinstance(exc, DomainError):
+                    raise PlatformError(exc.status, exc.code, "M07 未接受此覆核。") from exc
+                if isinstance(exc, TimeoutError):
+                    raise PlatformError(503, "RESEARCH_REVIEW_UNAVAILABLE", "暫時無法儲存，請重試原覆核。", retryable=True) from exc
+                raise
+        value, etag = self._view(principal, scope, version.id)
+        self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
+        return value, etag, False
 
     @staticmethod
     def _review_entries(issues: list[dict[str, Any]], body: dict, kind: str, version) -> list[dict[str, Any]]:
@@ -1247,8 +1266,8 @@ class ResearchWorkbench:
             if name == "not_adopt":
                 self._stop_decision(principal, scope, body["reason"], command, correlation)
             # The relay and all readers of this case are held by hold_research.
-            # Stage issue evidence before committing M06. Discard it on a failed CAS or asset write.
-            staged = label == issue_log.LABEL
+            # Stage issue and closure evidence before committing M06. Discard it on a failed CAS or asset write.
+            staged = label in {issue_log.LABEL, CLOSURE}
             context = self._review_context(principal)
             step_key = f"research-step:{command}"
             try:
