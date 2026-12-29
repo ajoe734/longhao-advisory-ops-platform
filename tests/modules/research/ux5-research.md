@@ -986,3 +986,4 @@ git diff --check 6041d2cb
 - 第 2 組在 0d482236 三敗、一個撤銷對照通過，exit 1。第 3 組 29b9a71e 四過，第 4 組 dd20d73d 二過、105 組鎖序零循環，exit 0。第 5 組 e9152d01 取代通過、損毀失敗，exit 1。第 6 組 1f21019d 新舊退修合跑 25 過、56 未選、105 組鎖序零循環，exit 0。
 - dd20d73d 分跑 M07 73 過、M06 53 過、People 12 過、M09 69 過、Node 389 過，均 exit 0。TypeScript、契約（372 操作、723 schemas、82 事件）與 SQL 語法（14 檔、2819 敘述）均 exit 0。無 API、事件、DB 欄位與 migration 變更，重驗沿用 core.idempotency_record 及 report.command_response，未驗 PG/RLS 或跨程序故障。
 - `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 待同版流程。未啟動 VM 瀏覽器服務，1440×900 四屏、真實供應商及外部交付待驗。回復僅涵蓋本機合成事件、記憶體儲存及同一程序。正式簽署方法、覆核政策仍待核定。完整 CI、獨審與合併由候選流程登錄。
+- 第 7 組完整回歸在 dd20d73d 為 193 過，在 1f21019d 含取代與損毀為 195 過。兩次都記錄 120 組鎖序、零循環，exit 0。各有一則 Starlette TestClient 的 httpx 棄用警告，未略過案例。文件與 diff --check 通過。PR #681 的交審頭只再補本節驗證紀錄。
