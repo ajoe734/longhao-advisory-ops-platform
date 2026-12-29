@@ -1,4 +1,5 @@
 """UC-21-C. Synthetic original reads never call the send capability."""
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -6,6 +7,8 @@ import pytest
 
 from modules.customer_identity_application.domain import Job, RegistrationCorrectionRequest
 from modules.publication.domain import OutboxEvent, utc_now
+from longhao_platform.types import PlatformError
+from modules.publication.repository import InMemoryRepository
 from modules.recovery.sources import RecoverySources
 from qa.test_ux_v4_recovery import QUEUE, act, auth, get, platform  # noqa: F401
 
@@ -186,4 +189,42 @@ def test_publication_source_changed_before_provider_read(platform, monkeypatch, 
     assert result.status_code == 412, result.text
     assert result.json()["code"] == "RECOVERY_SOURCE_CHANGED"
     lookup.assert_not_called()
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("before", [True, False], ids=["before", "during"])
+@pytest.mark.parametrize("change", ["dead_letter", "new_lease"])
+def test_publication_worker_transition_with_unchanged_attempt_count(before, change):
+    repository = InMemoryRepository()
+    world = SimpleNamespace(tenant_id=str(uuid4()), modules={"M08": SimpleNamespace(repository=repository)})
+    uid, _, adapter, lookup, send, _ = seed_unknown(world, "publication")
+    tenant = world.tenant_id
+    sources = RecoverySources(world)
+
+    def transition(state):
+        event = state.outbox[tenant, uid]
+        if change == "dead_letter":
+            event.status = "dead_letter"
+        else:
+            event.lease_owner = "replacement"
+
+    if change == "new_lease":
+        def lease(state):
+            event = state.outbox[tenant, uid]
+            event.status, event.lease_owner, event.lease_until = "leased", "first", utc_now()
+        repository.atomic(lease)
+    original = repository.read(lambda state: next(sources._integration_rows(state, tenant, "publication", uid)))
+    if before:
+        repository.atomic(transition)
+    else:
+        def concurrent_lookup(event_id):
+            assert event_id == uid
+            repository.atomic(transition)
+            return "accepted"
+        lookup.side_effect = concurrent_lookup
+
+    with pytest.raises(PlatformError) as caught:
+        sources._publication_lookup(tenant, original, adapter)
+    assert (caught.value.status, caught.value.code) == (412, "RECOVERY_SOURCE_CHANGED")
+    assert lookup.call_count == int(not before)
     send.assert_not_called()

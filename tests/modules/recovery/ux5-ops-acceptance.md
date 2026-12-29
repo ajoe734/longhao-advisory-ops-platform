@@ -378,7 +378,8 @@ assert src.count(old)==1
 ns=vars(m).copy()
 exec(src.replace(old,old+', "contacted_at": iso(t_int), "channel": "phone", "need_summary": "合成研究訂閱需求"').replace('"next_step": "next week"', '"next_step": "next week", "next_step_due_at": iso(t_def + timedelta(days=7))'),ns)
 with pytest.MonkeyPatch.context() as mp:
-    ns[f.__name__](mp)
+    probe = ns[f.__name__]
+    probe(mp)
 print("probe passed")
 PY
 ```
