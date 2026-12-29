@@ -414,6 +414,7 @@ class ImprovementHandoff:
         elif metric_id in M10_COHORT_METRICS:
             rules = set()
             renewal = metric_id == "renewal_rate"
+            published_renewal = renewal and self.analytics.policy.contract_profile == "v4_published"
             if _comparable_group_signature(metric_id, group) is None:
                 raise _stale()
             parts = group.split("／")
@@ -428,11 +429,24 @@ class ImprovementHandoff:
                 if renewal:
                     # S05 decisions may precede expiry. The effective rule revision is
                     # distinct from the generation's historical rule number.
-                    if any(f"S05@{ref['version']}" != parts[2] for ref in generations):
-                        raise _stale()
-                    versions = {ref["version"] for ref in row["sources"]
-                                if ref["module"] == "M10" and ref["resource"] == "source_rule"}
                     prefix = parts[2]
+                    decisions = {f"S05@{ref['version']}" for ref in row["sources"]
+                                 if ref["module"] == "M10" and ref["resource"] == "source_decision"}
+                    if prefix not in decisions or not any(
+                        ref["module"] == "M02" and ref["resource"] == "expiring_entitlement"
+                        and ref["id"] == row["id"] and datetime.fromisoformat(ref["at"]) == at
+                        for ref in row["sources"]
+                    ):
+                        raise _stale()
+                    if published_renewal:
+                        # Published records expose the run number, not the revision.
+                        rules.update(ref["version"] for ref in generations)
+                        continue
+                    revisions = [ref for ref in row["sources"]
+                                 if ref["module"] == "M10" and ref["resource"] == "source_rule"]
+                    if len(revisions) != 1 or revisions[0]["id"] != prefix or datetime.fromisoformat(revisions[0]["at"]) > at:
+                        raise _stale()
+                    versions = {revisions[0]["version"]}
                 else:
                     if any(datetime.fromisoformat(ref["at"]) != at for ref in generations):
                         raise _stale()
@@ -441,7 +455,7 @@ class ImprovementHandoff:
                 if len(versions) != 1 or not next(iter(versions)).startswith(prefix + "."):
                     raise _stale()
                 rules.update(versions)
-            if len(rules) != 1 or (selected.rule_version and selected.rule_version not in rules):
+            if len(rules) != 1 or (not published_renewal and selected.rule_version and selected.rule_version not in rules):
                 raise _stale()
         elif metric_id == "retention_rate":
             if not all(any(ref["module"] == "M02" and ref["resource"] == "entitlement" for ref in row["sources"])

@@ -123,7 +123,8 @@ function bind(view: PeriodResult) {
         s.resource === "active_contract_service" && s.version === metric.source_version)) return;
       rules.add(metric_version);
     } else if (groupedCohort) {
-      const resource = metric.id === "renewal_rate" ? "source_rule" : "source_generation";
+      // Only the extended record contract carries the S05 decision rule revision.
+      const resource = metric.id === "renewal_rate" && "outcome" in row ? "source_rule" : "source_generation";
       const refs = row.sources.filter(s => s.module === "M10" && s.resource === resource);
       if (!refs.length) return;
       refs.forEach(s => rules.add(s.version));
@@ -190,6 +191,16 @@ function compareErrorMessage(failure: unknown): string {
   return "無法讀取改善觀察期比較，請稍後再試。";
 }
 
+function validAccounting(ledger: ComparisonPeriod["accounting"], canView: boolean) {
+  if (!ledger) return true;
+  if (!canView || !/^[a-f0-9]{64}$/.test(ledger.evidence_digest)) return false;
+  if (ledger.policy_state !== "approved" || !hasVersion(ledger.statement_version)) {
+    return [ledger.direct_cost, ledger.shared_cost, ledger.total_cost, ledger.contribution].every(v => v === null);
+  }
+  return ledger.contribution === null || (isAmount(ledger.contribution) && !ledger.gaps.length && !!ledger.currency &&
+    isAmount(ledger.refunded) && isAmount(ledger.commission_paid) && isAmount(ledger.total_cost) && isAmount(ledger.recognized));
+}
+
 function matchesWork(result: ImprovementComparison, work: ImprovementWorkRef, canViewEconomics: boolean, asOf?: string) {
   if (result.work_id !== work.work_id || (result.metric && work.metric && result.metric !== work.metric)) return false;
   if (!result.comparable) return result.state !== "comparable" && Array.isArray(result.reasons);
@@ -219,11 +230,7 @@ function matchesWork(result: ImprovementComparison, work: ImprovementWorkRef, ca
     period.record_ids.length > 0 && period.record_ids.every(id => id.trim()) &&
     new Set(period.record_ids).size === period.record_ids.length && /^[a-f0-9]{64}$/.test(period.population_digest) &&
     Array.isArray(period.quality) && period.quality.every(q => hasVersion(q.source_version) && isAmount(q.value)) &&
-    (!period.accounting || (canViewEconomics && /^[a-f0-9]{64}$/.test(period.accounting.evidence_digest) &&
-      (period.accounting.contribution === null || (period.accounting.policy_state === "approved" &&
-        hasVersion(period.accounting.statement_version) && !period.accounting.gaps.length &&
-        !!period.accounting.currency && isAmount(period.accounting.refunded) && isAmount(period.accounting.commission_paid) &&
-        isAmount(period.accounting.total_cost) && isAmount(period.accounting.recognized))))));
+    validAccounting(period.accounting, canViewEconomics));
 }
 
 function useGuardedComparison(

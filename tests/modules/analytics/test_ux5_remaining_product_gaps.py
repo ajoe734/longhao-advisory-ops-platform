@@ -593,6 +593,12 @@ def test_g6b_g6c_renewal_lost_and_list_price_context(monkeypatch):
     assert row["outcome"] == "lost"
     assert row["denominator"] == "1"
     assert "price_basis" in row["context"] and "offer_version" in row["context"]
+    rule, = [ref for ref in row["sources"] if ref["resource"] == "source_rule"]
+    preview = ImprovementHandoff(svc).preview(sales, dict(
+        metric="renewal_rate", group=row["group"], record_id=ent_id, source="S05", rule_version=rule["version"],
+        start=period["period_start"], end=period["period_end"], as_of=iso(after_expiry),
+    ))
+    assert preview.rule_versions == (rule["version"],)
 
     # Attach a synthetic approved renewal conversion and verify list-price / discounted / missing actual price
     from modules.contracts_entitlements.domain import ContractService
@@ -1230,6 +1236,44 @@ def test_g13a_complaint_rate_direction_tamper_guards_and_policy_version():
     svc_alt = AnalyticsService(_ComplaintFacts(0), _ComplaintFacts(0), clock=lambda: now, policy=alt_policy)
     res_alt = ImprovementHandoff(svc_alt, work_port=_FakeWorkPort(work)).compare(sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"})
     assert res_alt.state == "not_comparable" and res_alt.comparable is False
+
+
+def test_g13a_s05_decision_revision_is_distinct_from_later_generation():
+    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
+    expiry = datetime(2026, 12, 15, tzinfo=UTC)
+    decision = expiry - timedelta(days=7)
+    group = "standard／2026-12／S05@1"
+    selection = dict(metric="renewal_rate", group=group, start="2026-12-01", end="2027-01-01",
+                     as_of="2027-01-02T00:00:00Z", record_id="ent", rule_version="S05@1.3")
+    refs = (
+        Evidence("M02", "expiring_entitlement", "ent", expiry, "1"),
+        Evidence("M10", "source_generation", "run", decision + timedelta(days=1), "2"),
+        Evidence("M10", "source_decision", "event", decision, "1"),
+        Evidence("M10", "source_rule", "S05@1", decision, "S05@1.3"),
+    )
+
+    class Facts:
+        evidence = refs
+
+        def metric(self, tenant, mid, period, principal):
+            if mid != "renewal_rate":
+                return Dataset("empty")
+            return Dataset("m10-s05", (Sample("ent", expiry, Decimal(0), Decimal(1), self.evidence,
+                                              group, rule_version="S05@1.3"),))
+
+    facts = Facts()
+    handoff = ImprovementHandoff(AnalyticsService(
+        facts, None, clock=lambda: datetime(2027, 1, 3, tzinfo=UTC), policy=UX5_EXTENDED_POLICY,
+    ))
+    snapshot = handoff.preview(sales, selection)
+    assert snapshot.rule_versions == ("S05@1.3",)
+    assert snapshot.evidence[1].version == "2"
+    for index, change in [(0, {"id": "other"}), (2, {"version": "2"}), (3, {"id": "S05@2"}),
+                          (3, {"version": "S05@1.4"}), (3, {"at": expiry + timedelta(seconds=1)})]:
+        facts.evidence = (*refs[:index], replace(refs[index], **change), *refs[index + 1:])
+        with pytest.raises(PlatformError) as denied:
+            handoff.preview(sales, selection)
+        assert denied.value.status == 409
 
 
 def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():

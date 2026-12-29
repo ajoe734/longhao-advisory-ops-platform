@@ -59,7 +59,7 @@
   "destinations": {
     "M10": {
       "metrics": ["rule_conversion_rate", "same_source_upgrade_rate", "renewal_rate", "retention_rate"],
-      "rule": "One source_generation revision for conversions and upgrades. S05 uses approved source_rule revision plus matching generation number. Retention uses metric_version.",
+      "rule": "One source_generation revision for conversions and upgrades. Extended S05 binds the approved source_rule revision to the decision. A later generation may have a different number. Published v4 exposes that run number. Retention uses metric_version.",
       "command": null,
       "gap": "Opportunity next actions and source rule changes cannot record cohort improvement evidence and observation."
     },
