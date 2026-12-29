@@ -451,7 +451,11 @@ test("原案核對時版本倒退不發送，無重播證明不解鎖，412 明�
   const ui = start(t, route(original), request => {
     if (request.url === path(customer)) return Response.json({ ...nextView, version });
     if (request.url === path(customer) + "?evaluation_version=3") return Response.json({ ...noMatch, evaluation_version: 3 });
-    if (request.method === "POST") return ui.posts().length === 1 ? receipt(nextView, "false") : new Response(null, { status: 412 });
+    if (request.method === "POST") {
+      if (ui.posts().length === 1) return receipt({ ...noMatch, evaluation_version: 3 }, "false");
+      if (ui.posts().length === 2) return receipt(nextView, "true"); // wrong assessment and run
+      return new Response(null, { status: 412 });
+    }
   });
   ui.window.sessionStorage.setItem(legacyScope, legacyRow);
   await originalReplay(ui, legacyKey);
@@ -462,11 +466,14 @@ test("原案核對時版本倒退不發送，無重播證明不解鎖，412 明�
   version = 13;
   ui.find("重新載入").click();
   await originalReplay(ui, legacyKey);
-  ui.find("以原鍵重播").click();
-  await until(() => ui.find("查詢原筆") && !ui.find("以原鍵重播"));
-  assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "unknown");
-  ui.find("查詢原筆").click();
-  await originalReplay(ui, legacyKey);
+  for (const count of [1, 2]) {
+    ui.find("以原鍵重播").click();
+    await until(() => ui.find("查詢原筆") && !ui.find("以原鍵重播"));
+    assert.equal(ui.posts().length, count);
+    assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "unknown");
+    ui.find("查詢原筆").click();
+    await originalReplay(ui, legacyKey);
+  }
   ui.find("以原鍵重播").click();
   await until(() => ui.panel().textContent.includes("412"));
   assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "changed");
@@ -479,7 +486,7 @@ test("原案核對時版本倒退不發送，無重播證明不解鎖，412 明�
   await until(() => ui.panel().textContent.includes("與原案評估不符"));
   assert.ok(!ui.find("請求釐清") && !ui.find("重新評估"));
   assert.equal(ui.window.sessionStorage.length, 0);
-  assert.deepEqual(ui.posts().map(commandParts), Array(2).fill([path(customer) + "/evaluations",
+  assert.deepEqual(ui.posts().map(commandParts), Array(3).fill([path(customer) + "/evaluations",
     legacyKey, '"10"', '{"action":"request_clarification"}']));
 });
 
