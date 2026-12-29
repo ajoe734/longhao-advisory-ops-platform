@@ -24,7 +24,7 @@ from psycopg import errors, sql
 from psycopg.types.json import Jsonb
 import pytest
 
-# Remove this copy/apply block when the steward lands the three CRM files.
+# Remove this copy/apply block when the steward lands the CRM host and worker files.
 CHECKOUT = Path(__file__).resolve().parents[2]
 HEAD = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=CHECKOUT, text=True).strip()
 assert HEAD == os.environ.get("CANDIDATE_SHA", HEAD)
@@ -61,7 +61,7 @@ from workers.tasks.crm.consumer import M10EventConsumer
 from workers.tasks.crm import tasks as worker_tasks
 from workers.tasks.crm.tasks import LocalEventBus, OutboxPublisher, WorklistSweepWorker
 
-assert Path(plugin.__file__).is_relative_to(ROOT) and Path(codec.__file__).is_relative_to(ROOT)
+assert all(Path(module.__file__).is_relative_to(ROOT) for module in (plugin, codec, worker_tasks))
 DB = ROOT / "database"
 SUPPLEMENT = DB / "proposals/ux-v5/opportunity/crm-runtime-storage.sql"
 TENANT = str(SYNTHETIC_TENANT_ID)
@@ -716,17 +716,43 @@ def test_foreign_keys_payloads_and_annual_obligation_cannot_cross_tenants(pg):
             repo.atomic(lambda state: state.contracts.update({key: value}))
     with pytest.raises(d.DependencyUnavailableError):
         repo.atomic(lambda state: state.consents.update({(SEEDED, uid()): {"tenant_id": OTHER}}))
-    with pytest.raises(d.DependencyUnavailableError) as denied:
-        pg.repo.for_tenant(OTHER).atomic(lambda state: state.work_items.update({
-            (OTHER, item.id): replace(item, tenant_id=OTHER)
-            for item in repo.snapshot().work_items.values()}))
-    assert denied.value.code == "persistence_unavailable"  # must actually reach the database
     assert not repo.snapshot().contracts and not repo.snapshot().consents
     repo.atomic(populated)
     pg.admin("""UPDATE crm.source_signal_receipt SET signal_snapshot=jsonb_set(
         signal_snapshot,'{data,obligation,data,tenant_id}',to_jsonb(%s::text))""", (OTHER,))
     with pytest.raises(d.DependencyUnavailableError):
         repo.snapshot()
+
+
+@pytest.mark.parametrize("table, column, target, constraint", [
+    ("work_item", "opportunity_id", "d138dace-2034-5309-87be-8283fb1684e8",
+     "work_item_tenant_id_opportunity_id_fkey"),
+    ("opportunity", "source_contract_id", "cbec69c7-a0a2-5523-8e6f-7f5b5bf9d471",
+     "fk_m10_source_contract"),
+])
+def test_database_rejects_foreign_reference_only(pg, table, column, target, constraint):
+    # Both tenants and their respective customers exist. Only the parent reference differs in scope.
+    statement = {
+        "work_item": """INSERT INTO crm.work_item
+            (tenant_id,id,customer_id,opportunity_id,reason_code,next_action,due_at,dedupe_key,explanation,worklist)
+            VALUES (%s,%s,%s,%s,'renewal','call',%s,'fk-probe','{}','renewal')""",
+        "opportunity": """INSERT INTO crm.opportunity
+            (tenant_id,id,customer_id,source_contract_id,due_at,kind,target_service_code)
+            VALUES (%s,%s,%s,%s,%s,'renewal','RESEARCH_ACCESS')""",
+    }[table]
+    row_id = uid()
+    with psycopg.connect(pg.dsn()) as db:
+        db.execute("SET LOCAL ROLE longhao_m10")
+        db.execute("SELECT set_config('app.tenant_id',%s,true)", (SEEDED,))
+        assert db.execute(statement, (SEEDED, row_id, CUSTOMER, target, NOW)).rowcount == 1
+        db.execute("SELECT set_config('app.tenant_id',%s,true)", (TENANT,))
+        with pytest.raises(errors.ForeignKeyViolation) as denied, db.transaction():
+            db.execute(statement, (TENANT, row_id, synthetic_id("customers/S07-0"), target, NOW))
+        assert denied.value.diag.constraint_name == constraint
+    query = sql.SQL("SELECT tenant_id::text,{}::text FROM crm.{} WHERE id=%s").format(
+        sql.Identifier(column), sql.Identifier(table))
+    assert pg.admin(query, (row_id,)) == [(SEEDED, target)]
+    assert pg.repo.for_tenant(TENANT).snapshot() == StoreState()
 
 
 def test_wrong_database_role_and_lost_rls_reject_every_access(pg):
@@ -1009,8 +1035,31 @@ def test_interrupted_outbox_lease_reconciles_before_resend(pg, monkeypatch, acce
     assert restarted.run_once("early").processed == 0
     assert fresh.snapshot().outbox[key] == leased
     clock = leased.lease_until
-    assert restarted.run_once("recovered").processed == 1
+    results = race(lambda _: OutboxPublisher(fresh, bus).run_once("recovered"))
+    assert sorted(r.processed for r in results) == [0, 1]
+    with pytest.raises(d.ConflictError, match="lease was lost"):
+        first._complete(*key, "interrupted")
     assert restarted.run_once("retry").processed == 0
     assert bus.attempts == 1 and bus.envelopes == {leased.event_id: leased.envelope()}
     published = fresh.snapshot().outbox[key]
     assert published.status == "published" and published.lease_owner is published.lease_until is None
+
+
+def test_expired_lease_unknown_lookup_never_blindly_republishes(pg, monkeypatch):
+    repo = pg.repo.for_tenant(SEEDED)
+    state = repo.atomic(populated)
+    (key, event), = state.outbox.items()
+    clock = event.lease_until
+    monkeypatch.setattr(worker_tasks, "utc_now", lambda: clock)
+    bus = LocalEventBus()
+    worker = OutboxPublisher(repo, bus)
+    with monkeypatch.context() as settings:
+        settings.setattr(bus, "lookup", lambda _: "unknown")
+        assert worker.run_once("worker").retried == 1
+    assert not bus.envelopes
+    retry = repo.snapshot().outbox[key]
+    assert retry.status == "retry" and retry.last_error_code == "publisher_unknown"
+    assert worker.run_once("worker").processed == 0
+    clock = retry.next_attempt_at
+    assert worker.run_once("worker").processed == 1
+    assert bus.envelopes == {key[1]: event.envelope()}

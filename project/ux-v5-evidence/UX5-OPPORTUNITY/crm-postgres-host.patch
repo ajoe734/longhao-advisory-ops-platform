@@ -781,3 +781,121 @@ index 0000000000000000000000000000000000000000..5965e176b249c76ea32e4a96173ec08a
 +    values = decode(data)
 +    require(all(_matches(values[k], hint) for k, hint in schema.items()))
 +    return _RECORDS[tag](**values)
+diff --git a/workers/tasks/crm/tasks.py b/workers/tasks/crm/tasks.py
+index d9e49671e9b1afd38c4fa647f085ac5abdbf5f15..524b5fc6b65fa4f90c0d11515fa661ac88f73cd1 100644
+--- a/workers/tasks/crm/tasks.py
++++ b/workers/tasks/crm/tasks.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from datetime import timedelta
+ from typing import Any, Protocol
++from uuid import uuid4
+
+ from modules.crm.domain import ConflictError, utc_now
+ from modules.crm.repository import InMemoryRepository, StoreState
+@@ -74,49 +75,68 @@ class OutboxPublisher:
+         self.max_attempts = max_attempts
+
+     def run_once(self, worker_id: str, limit: int = 50) -> OutboxWorkerResult:
+-        leased = self._lease(worker_id, limit)
++        # A restarted process may have the same worker_id. Fence each acquisition
++        # separately so the previous holder cannot complete or fail its replacement.
++        owner = f"{worker_id}:{uuid4()}"
++        leased = self._lease(owner, limit)
+         processed = retried = dead = 0
+-        for tenant_id, event_id in leased:
++        for (tenant_id, event_id), reconcile in leased:
+             event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
++            if not self._owns(event, owner):
++                continue
+             try:
+-                result = self.publisher.publish(event.envelope())
++                if reconcile:
++                    known = self.publisher.lookup(event_id)
++                    if known == "accepted":
++                        self._complete(tenant_id, event_id, owner)
++                        processed += 1
++                        continue
++                    if known != "not_found":
++                        raise RetryableTaskError("publisher_unknown")
++                if not self._owns(event, owner):
++                    continue
++                try:
++                    result = self.publisher.publish(event.envelope())
++                except UnknownExternalResult:
++                    result = self.publisher.lookup(event_id)
++                    if result != "accepted":
++                        raise RetryableTaskError("publisher_unknown")
+                 if result != "accepted":
+                     raise RetryableTaskError("publisher_not_accepted")
+-                self._complete(tenant_id, event_id, worker_id)
++                self._complete(tenant_id, event_id, owner)
+                 processed += 1
+-            except UnknownExternalResult:
+-                if self.publisher.lookup(event.event_id) == "accepted":
+-                    self._complete(tenant_id, event_id, worker_id)
+-                    processed += 1
+-                else:
+-                    is_dead = self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
+-                    dead += int(is_dead)
+-                    retried += int(not is_dead)
+-            except RetryableTaskError as exc:
+-                is_dead = self._fail(tenant_id, event_id, worker_id, exc.code)
++            except (RetryableTaskError, UnknownExternalResult) as exc:
++                code = exc.code if isinstance(exc, RetryableTaskError) else "publisher_unknown"
++                is_dead = self._fail(tenant_id, event_id, owner, code)
+                 dead += int(is_dead)
+                 retried += int(not is_dead)
+         return OutboxWorkerResult(processed, retried, dead)
+
+-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
++    @staticmethod
++    def _owns(event, owner: str) -> bool:
++        return (event.status == "leased" and event.lease_owner == owner
++                and event.lease_until is not None and event.lease_until > utc_now())
++
++    def _lease(self, worker_id: str, limit: int) -> list[tuple[tuple[str, str], bool]]:
+         now = utc_now()
+
+-        def lease(state: StoreState) -> list[tuple[str, str]]:
++        def lease(state: StoreState) -> list[tuple[tuple[str, str], bool]]:
+             candidates = sorted(
+                 (
+                     (key, event) for key, event in state.outbox.items()
+-                    if event.status in {"pending", "retry"}
++                    if (event.status in {"pending", "retry"}
++                        or (event.status == "leased" and event.lease_until is not None))
+                     and (event.next_attempt_at is None or event.next_attempt_at <= now)
+                     and (event.lease_until is None or event.lease_until <= now)
+                 ),
+                 key=lambda item: (item[1].emitted_at, item[1].sequence_no),
+             )[:limit]
+-            keys: list[tuple[str, str]] = []
++            keys = []
+             for key, event in candidates:
++                keys.append((key, event.status != "pending"))
+                 event.status = "leased"
+                 event.lease_owner = worker_id
+                 event.lease_until = now + timedelta(seconds=30)
+-                keys.append(key)
+             return keys
+
+         return self.repository.atomic(lease)
+@@ -124,7 +144,7 @@ class OutboxPublisher:
+     def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
+         def complete(state: StoreState) -> None:
+             event = state.outbox[(tenant_id, event_id)]
+-            if event.lease_owner != worker_id or event.status != "leased":
++            if not self._owns(event, worker_id):
+                 raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+             event.status = "published"
+             event.lease_owner = None
+@@ -138,7 +158,7 @@ class OutboxPublisher:
+
+         def fail(state: StoreState) -> bool:
+             event = state.outbox[(tenant_id, event_id)]
+-            if event.lease_owner != worker_id or event.status != "leased":
++            if not self._owns(event, worker_id):
+                 raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+             event.attempt_count += 1
+             event.last_error_code = code
