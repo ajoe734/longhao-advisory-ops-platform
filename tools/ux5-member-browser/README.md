@@ -1,22 +1,86 @@
-# UX5-MEMBER-DEV-13 四畫面驗證
+# UX5-MEMBER 固定產品版收證
 
-PR #668 的 GitHub 託管工作 `UX5 member assembled browser` 檢出 PR head，在一次性副本套用 `database/proposals/ux-v5/member/complete-flow.patch` 並編譯管理端。僅允許同庫任務分支往 dev 的 PR。測試使用合成授權及資料，瀏覽器僅連到該 runner 的 loopback，禁止連到外部服務。VM 不開伺服器或執行瀏覽器。
+本工具接回 [UX5-MEMBER 工作包第 4 節](../../project/ux-v5-workpackets/UX5-MEMBER.md) 與 [流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)、[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json) 清單。DEV-14 只改本目錄五個檔案及 [workflow](../../.github/workflows/ux5-member-browser.yml)。產品、資料庫、共用測試、API、事件與權限契約均無變更，無 migration。
 
-在乾淨組裝副本且已安裝 API 與測試依賴時，離線檢查使用下列命令。保持 MEMBER_CAPTURE 未設定。
+## 唯一正式入口
+
+只有同庫的 `workflow_dispatch` 會收集畫面。往 dev 的同庫工具 PR 在 PR head 上執行離線回歸。工作流只有 `contents: read` 權限，actions 固定完整 SHA，兩次 checkout 都不留認證。須先由既有發版流程讓預設分支可 dispatch 此工作流。2026-12-29 核讀時 main 尚未包含此檔。不得為收證直接改 main。
+
+母卡在研究整合後選定同庫 dev 歷史上的完整產品 commit。以已審工具 ref 派送，從 Actions run 詳情另取實際工具 SHA、run ID 及 attempt，勿從待驗收據反推預期值。
 
 ```sh
-PYTHONPATH=.:apps/api/src:tests/modules/member_portfolio python -m pytest -q tools/ux5-member-browser/test_receipt.py
-node --test tools/ux5-member-browser/test_member.mjs
+gh workflow run ux5-member-browser.yml --ref "$TOOL_REF" -f product_sha="$PRODUCT_SHA"
+gh run download "$RUN_ID" -n "member-$TOOL_SHA-$RUN_ID-$ATTEMPT" -D "$EVIDENCE"
 ```
 
-離線驗證核對 M02 會員本人、M05 分析師的來源快照、私人交付、未取得成交證據與其他會員拒絕。只有 hosted 工作能提供畫面原件。成功後下載對應 run 的 `member-<完整 head>-<attempt>`，核對 receipt.json 中的 head、套用後 git write-tree、run、attempt、決策與版本，以及每張 PNG 的 SHA-256。原件保留 14 天，需由驗收方依母卡流程保存。
+在對應工具 checkout 核驗下載原件。另備乾淨的同庫產品 checkout，HEAD 必須等於指定產品 SHA，且要有包含此版的 origin/dev 歷史。核驗不啟動服務。
 
-| 1440×900 zh-TW 原件 | 操作與核對 |
-|---|---|
-| S09.1 | 會員開啟親帶契約，核對可使用與版本 |
-| S09.2 | 展開啟用條件抽屜 |
-| S10.2 | 檢視交付回執，提交一次本人採納，核對執行狀態未知、未獲成交查閱授權且報酬為空 |
-| denied、recovered | 換至另一會員確認無該案，再切回原會員重新讀取採納結果 |
-| S10.1 | 分析師進入該決策案，核對同一來源快照 |
+```sh
+python3 tools/ux5-member-browser/run_member.py verify "$EVIDENCE" \
+  --product "$PRODUCT_DIR" --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+  --run "$RUN_ID" --attempt "$ATTEMPT"
+```
 
-瀏覽器僅准一筆採納 POST，核對 If-Match、冪等鍵及 executed_at 為 null。回讀版本須只增一版。缺圖、錯版或測試失敗均不可作通過證據。這組畫面只涵蓋上述操作，無法替代正式環境、供應商或母卡驗收。
+- `init` 先列出全部未跑項。驗證輸入格式後在獨立目錄檢出產品，`bind` 比對兩個 HEAD、提交 tree、索引與受版控內容，檢查產品是 origin/dev 的祖先。只在產品目錄安裝獨立依賴與編譯管理端。執行前後重驗，無組裝或改寫產品步驟。
+- `capture` 在 GitHub 託管 Ubuntu 以產品自己的 FastAPI、身分、會員模組、fixture 及 admin/dist 執行。每案重新建立 test 世界。Chrome 只連 loopback，停用 service worker、阻擋 WebSocket，逐筆放行預定會員命令。身分選單遮罩，原件保留合成角色、契約、路由、請求、關聯 ID、回應摘要、命令前後版本、冪等鍵摘要與回讀。禁止報告簽署、啟用發布權限與實際發送。
+- `receipt.json` 為分項報告，列出六條流程、20 案、四畫面各五個專屬狀態，以及 66 項操作與原件索引。`binding.json` 獨立記錄 `product_sha/product_tree/tool_sha/tool_tree/run/attempt`。逐案 `UX5-UC-*.json` 含樣本、版本、副作用及失敗資訊。每步 `<案例>.<操作>.json` 對應同名 PNG。另保留 `build.log`、`product.log`、`product.xml`。失敗也上傳已取得的原件，保留 14 天。若 checkout 或建置中止，先查工作流失敗步驟與未跑清單。
+- `verify` 逐案重建報告。產品測試須逐 ID 各通過一次，缺案例、skip、空樣本、錯版、混輪、失敗、異常副作用、原件增減、錯圖摘要或損壞 PNG 均不通過。驗證器檢查格式、關聯及完整性，原件來源須另核對同次 Actions run、job 結論及 artifact。不得把格式測試、HTTP 回讀或未經檢視的圖片當成畫面通過。
+
+## 差異與收證對照
+
+基準 `59835aaa1682fb0a9835142a5fd50ed126597fe9`，產品 tree `0e22ad17cf9d05cb0133d383ff3c41f21b913e60`，已含 DEV-13 合併 `64e71ab37992415c4fefa7ef52a0a13a6b97f50a`。重用 #163、#179、#215、#253、#265、#278、#409、#418 的授權恢復、實績投影與 UI，#468 的儲存邊界，#534、#559、#591 的逐案及來源限制，以及 #668 的會員旅程。沿用 [原產品差異表](../../tests/modules/member_portfolio/ux5-member-subflow-behavior.md) 和 [DEV-13 歷次驗證](../../database/proposals/ux-v5/member/complete-flow-verification.md)。下列「已有／部分／缺」描述原收證涵蓋程度，全部案例仍需固定產品版實測。案例前綴為 `UX5-UC-`。
+
+| 案例 | 原收證 | 實際操作與阻擋、恢復、終態 |
+|---|---|---|
+| 09-A-N01 | 部分 | 契約營運檢視遮罩 → 主管開未申請抽屜、申請參照 → 核對顧問及映射、綁定 → 本人讀運作版本。核對唯一建立與新決策只收件 |
+| 09-A-E01 | 缺 | 無授權拒絕綁定與主管代授權 → 抽屜無申請動作 → 本人只同意分析與回報 → 同案可申請 |
+| 09-A-E02 | 缺 | 假供應商已建立但遺失回執 → 映射待查、拒絕重建 → 抽屜查原 ID → 確認一次建立一次查詢、恢復綁定 |
+| 09-B-N01 | 缺 | 持倉逾期 → 顧問讀舊時點、請求更新 → 主管確認限制並換新快照 → 舊案不可補研，接收新事件 |
+| 09-B-E01 | 缺 | 同時點雙來源矛盾 → 顯示兩 ID、拒新事件 → 退回釐清 → 新快照及核定理由解除限制 |
+| 09-B-E02 | 缺 | Profile 改變且新資料無使用權 → 拒綁、顯示權限不足 → 重授權後仍待來源 → 綁定恢復 |
+| 09-C-N01 | 缺 | 本人撤回 → 立即阻擋顧問與事件 → 主管檢視保留規則、契約營運讀剩餘服務 → 重授權拒中斷期資料，僅新來源恢復 |
+| 09-C-E01 | 缺 | 本人提出刪除 → 展開授權履歷、比對原紀錄 → 另案由資料權責收件，查隱私案件 ID |
+| 09-C-E02 | 缺 | 終止後禁止重授權與綁定 → 主管見無專屬服務，本人清單無舊契約 |
+| 10-A-N01 | 部分 | 分析師開原決策 → 核對會員、快照、Profile、適用研究版本和連結 → 查本人私人建議與他人拒讀。缺正式版本或交付即失敗 |
+| 10-A-E01 | 缺 | 重新查來源現況及不適用報告理由 → 不能引用、選補研並填原因 → 核對外部編修摘要與差異。無排除樣本或回傳即未通過 |
+| 10-A-E02 | 缺 | 收件後改 Profile → 查來源狀態、原案不得繼續 → 無權身分不能看個別資料 |
+| 10-B-N01 | 部分 | 顧問見交付未知與勿重送 → 本人讀分階回執、只送一筆無執行時間的採納 → 查無成交權限與未知值 → 換戶拒讀、切回原戶核對只增一版 |
+| 10-B-E01 | 部分 | 錯收件人決策不顯示且明細拒讀 → 另一會員無案 → 正確私人補充僅本人可見 |
+| 10-B-E02 | 缺 | 顧問見送達未讀 → 原筆閱讀回執更新、原送達時間不變，發送數維持零 |
+| 10-B-E03 | 缺 | 本人送出自述執行時間 → 查實績仍無驗證成交、損益或報酬 |
+| 10-C-N01 | 缺 | 顧問查本人對帳來源、期間與淨損益，模型與 pool 分欄 → 以原證據版提出差異 → 有獨立目的才查商業分析 |
+| 10-C-E01 | 缺 | 缺成本與入出金時隱藏總額 → 假來源提供第 2 版 → 重讀補齊後淨損益 700 分 |
+| 10-C-E02 | 缺 | 服務用途可讀 → 另查商業目的無權且不含自述及損益 |
+| 10-C-E03 | 缺 | 原版 700 分 → 第 2 版 −600 分 → 原件並列、差額 −1300 分與更正原因 |
+
+| 畫面 | 入口與原差異 | 必核狀態 |
+|---|---|---|
+| S09.1 | `#/entitlements` 原有本人開案。新增契約營運、主管、顧問、失效與恢復 | 運作中、沒有專屬服務、來源不完整、資料撤回或過期、映射待查 |
+| S09.2 | 同案抽屜。原有開關，新增授權、申請和原請求核對 | 尚未申請、可啟用、授權不足、建立結果未知、撤回待處理 |
+| S10.1 | `#/research/candidates/decision-inbox?case=…` 原有快照。新增來源查詢、適用性與拒讀 | 可覆核、研究支持不足、客戶資料已更新、外部編修回傳、權限或資格不足 |
+| S10.2 | `#/entitlements` 決策卡。原有採納和換戶，新增分階、實績、用途與版本 | 送達未讀、未提供執行資料、自述已採納、來源異常、私人權限不符 |
+
+## 界線與既有缺口
+
+- `test_receipt.py` 重用 `scenario` 合成契約與 `Portfolio`，只讀取會員服務的權威工作區。外部參照假供應商可遺失一次回執，暫停該案排程查詢以量測使用者手動查原筆。S10.2 由 `qa.decision_for` 提供同決策的唯讀合成輸入，分階回執只替換已接上的假通路讀取，對帳資料只註冊在產品已提供的假來源。這些操作不證明 M07、M08、M09 或外部研究整合成功。
+- 基準的 `contracts_entitlements/plugin.py` 未登錄會員 consumer、成交與交付接線。`EntitlementsScreen` 未將契約營運導到會員模式，決策畫面亦缺會員快照。工具不補產品接線。S10.1 要求能讀取該案的實際適用報告、來源差異和研究交付，缺件一律不通過。須由 UX5-RESEARCH 與母卡準備含對應研究和編修資料的固定版再測。
+- 正式簽署、發布、未讀提醒、其他獨立契約延續、資料保存核定、UC-14 服務案件及 S12.3／S13.2 下游成效與費用核決仍由母卡及相依驗收核對。資料來源、時效門檻、正式適用範圍及報酬方法待具名業務與治理核定。未核定時報酬率保持空值。此工具只覆蓋 1440×900、zh-TW Chrome，不取代其他尺寸或 Windows Edge。
+- `operational_acceptance_sha` 由母卡在實際合格後按既有規則登錄固定產品版。`ux_v5_acceptance_report` 由母卡附上分項報告、可查的原件與具名決議。工具不代填任一鍵，不變更母卡、候選或政策。
+
+## 離線回歸及交審依據
+
+在工具 checkout 使用 Python 3.12、Node 22 和專案測試依賴。VM 禁止啟動瀏覽器或服務。
+
+```sh
+export PYTHONPATH=.:apps/api/src:tests/modules/member_portfolio
+python3 -m pytest -q --tb=short tools/ux5-member-browser/test_receipt.py
+node --test tools/ux5-member-browser/test_member.mjs
+node --test tests/modules/member_portfolio/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs
+python3 -m pytest -q --tb=short tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py tests/modules/member_portfolio/test_ux5_authorization_recovery.py tests/modules/member_portfolio/test_ux5_execution_outcome_http.py -k 'uc09_a_n01_one or uc09_a_e02_a_lost or uc09_b_e01_gap or uc09_b_e02_fresh or uc09_b_n01_gap_the_advisor or uc09_c_e02_consent or withdrawal_restricts or correction_surfaces or incomplete_period_withholds or verified_execution_is_distinct'
+```
+
+| 驗收項 | 重現與本輪結果 | 尚待核對 |
+|---|---|---|
+| 合併後入口、版本 | 基準舊工具 `python3 -m pytest -q tools/ux5-member-browser/test_receipt.py -k test_journey` 退出 1，缺 M02 consumer。原工作流只接受舊任務分支，原組裝檢查亦退出 1。新 `init`、`bind` 對同一產品成功，無實測 `verify` 退出 1 | 產品與工具完整 SHA、CI run 和 attempt 由本次 PR、handoff 及實測原件分別記錄 |
+| 完整性及工作流 | 工具程式 `1f9c4e5bc5fca973160a0ec5ce19c561dd5b96d4` 的 Python 34、Node 6 通過，退出 0。完整格式測資只放 pytest 臨時目錄，錯版、混輪、缺件、空樣本、略過和產品失敗均拒收 | PR 快速檢查後交 Claude 全項獨審，核准後由既有 CI 對同候選做完整檢查 |
+| 六條流程、四畫面 | 基準隔離副本 `npm run build --prefix apps/admin` 退出 0。既有 Node 145 通過，窄範圍 pytest 11 通過、60 未選，退出 0。跨 checkout `--collect-only` 列出 20 案 | 目前未執行 hosted 瀏覽器驗收。產品、政策及外部結果保留未通過或未執行 |
