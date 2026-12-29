@@ -20,7 +20,7 @@ from modules.publication.domain import NotFoundError as PublicationNotFound
 from modules.report_signature.domain import ActorContext, DomainError, canonical_hash
 from modules.report_signature.signing import SigningDesk, unresolved_conflict
 
-from .artifacts import metadata, signed_assets_intact
+from .artifacts import candidate_scope, metadata, signed_assets_intact
 from .service import PUBLICATION_SCOPE, ResearchWorkbench, matches_advice
 
 # M08 job results in words a person can act on, and who acts.
@@ -208,7 +208,8 @@ class SigningView:
         kind, ref = (scope["portfolio_kind"], scope["portfolio_ref"]) if scope else ("research", "")
         published = {row.recommendation_version_id for row in publications if row.state == "published"}
         readable, linked = False, False
-        if signature["state"] == "verified" and published:
+        stale_source = signature["state"] == "verified" and not source_current(self.world, version)
+        if signature["state"] == "verified" and published and not stale_source:
             try:
                 owner = None
                 if kind == "member":
@@ -232,7 +233,7 @@ class SigningView:
             state = "not_ready"
         elif readable and text and published == set(version.recommendation_version_ids):
             state = "readable"
-        elif not published and (replaced_package(self.world, version) or decision_stop(self.world, version)):
+        elif stale_source or (not published and (replaced_package(self.world, version) or decision_stop(self.world, version))):
             state = "blocked"
         else:
             state = "publishing" if working else "blocked"
@@ -295,6 +296,10 @@ class SigningView:
             stage = "已發布，目前不可讀。" if reading["published"] else "已簽署但未發布。"
             return {"code": stop[0], "detail": f"{stage}{stop[1]}", "owner_role": stop[2],
                     "open": "decision", "target_id": version.decision_scope["decision_case_id"]}
+        if not source_current(self.world, version):
+            stage = "已發布，目前不可讀。" if reading["published"] else "已簽署但未發布。"
+            return {"code": "source_changed", "detail": f"{stage}原稿已更新或授權失效，請回研究頁重新檢視。",
+                    "owner_role": "analyst", "open": "publication", "target_id": None}
         if replaced_package(self.world, version):
             return {"code": "package_replaced", "detail": "已有內容不同的新版本，本版保留紀錄，不再發布。", "owner_role": "analyst",
                     "open": "publication", "target_id": None}
@@ -351,6 +356,13 @@ def decision_stop(world: SyntheticWorld, version) -> tuple[str, str, str] | None
     return None
 
 
+def source_current(world: SyntheticWorld, version) -> bool:
+    """A replacement source invalidates reading too. A later draft alone does not."""
+    key = (version.tenant_id, version.source_candidate_id)
+    return (world.modules["M07"].repository.read(lambda state: key not in state.superseded_candidates)
+            and candidate_scope(world, version) is not None)
+
+
 def replaced_package(world: SyntheticWorld, version) -> bool:
     """A later revision answers for this research now. Repairing the old one must not release it."""
     return world.modules["M07"].repository.read(lambda state: has_newer_version(state, version))
@@ -387,14 +399,15 @@ class ReplacedPackageGuard:
             if not matches:
                 raise PublicationNotFound("advice differs from the signed scope")
         if version is not None and not published and (
-                replaced_package(self._world, version) or decision_stop(self._world, version)):
+                not source_current(self._world, version) or replaced_package(self._world, version)
+                or decision_stop(self._world, version)):
             raise PublicationNotFound("the signed package is no longer eligible for publication")
         return self._bundles.verify(tenant_id, report_version_id, recommendation_version_id, expected_content_sha256)
 
 
 def bundle_ready(world: SyntheticWorld, version) -> bool:
     """The signed package may still go out and is registered for every advice in it, with the digests that were signed."""
-    if replaced_package(world, version) or decision_stop(world, version):
+    if not source_current(world, version) or replaced_package(world, version) or decision_stop(world, version):
         return False
     bundles, tenant = world.service("M08", "report_bundles"), version.tenant_id
     content = world.modules["M08"].repository.read(lambda state: {

@@ -16,11 +16,10 @@ from typing import Any
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 from modules.compliance.gate import CUSTOMER_DISPLAY, SERVICE_ACTIVATION, capability_for_service_code
-from modules.decision.research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
 from modules.publication.domain import DependencyUnavailableError as BundleUnavailable
 from modules.publication.audience import availability, resolve_signed_audience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
-from modules.research.artifacts import signed_assets_intact
+from modules.research.artifacts import candidate_scope, signed_assets_intact
 
 from .domain import ActorContext, DependencyUnavailableError
 from .http import create_fastapi_router
@@ -150,31 +149,9 @@ class SyntheticReportEligibility:
 
     def _scope(self, report: ReportVersion, customer: str, now: datetime, *, dispatch: bool) -> str | None:
         """Only unowned research can be shared. A scoped Decision retains its own authority."""
-        tenant = report.tenant_id
-        source = self.world.modules["M05"].repository.read(
-            lambda state: state.candidates.get((tenant, report.source_candidate_id)))
-        if (not source or (source.tenant_id, source.id) != (tenant, report.source_candidate_id)
-                or source.status != "ready" or source.superseded_by_candidate_id is not None):
+        kind = candidate_scope(self.world, report)
+        if not kind or (report.decision_scope and not self._decision_current(report, now, dispatch=dispatch)):
             return None
-        scope = report.decision_scope
-        origin = report.source_artifact_ref
-        if scope is None:
-            if (origin["kind"] not in {"research_candidate", "report"}
-                    or origin["system"] != source.artifact_ref["system"]
-                    or origin["external_id"] != source.artifact_ref["external_id"]
-                    or source.customer_distribution_allowed is not True
-                    or source.license_scope_ref != SHARED_DISTRIBUTION_SCOPE):
-                return None
-            kind = "research"
-        else:
-            kind = scope["portfolio_kind"]
-            licenses = {"model": MODEL_REVIEW_SCOPE, "member": MEMBER_REVIEW_SCOPE}
-            if (kind not in licenses or source.license_scope_ref != licenses[kind]
-                    or source.external_event_id != scope["decision_case_id"]
-                    or (origin["system"], origin["kind"], origin["external_id"], origin["checksum_sha256"])
-                    != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
-                    or not self._decision_current(report, now, dispatch=dispatch)):
-                return None
         intact = signed_assets_intact(self.world, report, customer)
         if dispatch and intact is None:
             raise DependencyUnavailableError("signed report asset or digest unavailable")

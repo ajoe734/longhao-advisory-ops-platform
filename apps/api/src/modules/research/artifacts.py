@@ -105,6 +105,38 @@ def shared_asset(asset: AssetRecord | None, expected_hash: str) -> AssetRecord |
     return asset
 
 
+def candidate_scope(world: SyntheticWorld, report) -> str | None:
+    """Check the signed source reference and live distribution licence in M05."""
+    from modules.decision.research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
+
+    tenant = report.tenant_id
+    source = world.modules["M05"].repository.read(
+        lambda state: state.candidates.get((tenant, report.source_candidate_id)))
+    if (not source or (source.tenant_id, source.id) != (tenant, report.source_candidate_id)
+            or source.status != "ready" or source.superseded_by_candidate_id is not None):
+        return None
+    scope = report.decision_scope
+    origin = report.source_artifact_ref
+    if scope is None:
+        if (origin["kind"] not in {"research_candidate", "report"}
+                or origin["system"] != source.artifact_ref["system"]
+                or origin["external_id"] != source.artifact_ref["external_id"]
+                or source.customer_distribution_allowed is not True
+                or source.license_scope_ref != SHARED_DISTRIBUTION_SCOPE):
+            return None
+        kind = "research"
+    else:
+        kind = scope["portfolio_kind"]
+        licenses = {"model": MODEL_REVIEW_SCOPE, "member": MEMBER_REVIEW_SCOPE}
+        if (kind not in licenses or source.license_scope_ref != licenses[kind]
+                or source.external_event_id != scope["decision_case_id"]
+                or (origin["system"], origin["kind"], origin["external_id"], origin["checksum_sha256"])
+                != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
+               ):
+            return None
+    return kind
+
+
 def signed_assets_intact(world: SyntheticWorld, report, customer_id: str | None) -> bool | None:
     """None means an original or its digest is unavailable. False is a definite mismatch."""
     if not report.evidence_snapshot_asset_ids or report.evidence_snapshot_asset_ids != report.bundle_manifest.get("evidence_snapshot_asset_ids"):
