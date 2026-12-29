@@ -2318,16 +2318,25 @@ def test_decision_revision_invalidates_old_actions(desk, mode, monkeypatch):
     after = workspace(client, path)
     assert after.json()["stage"] == "source_changed"
     if mode == "direct":
-        direct = client.post(f"{API}/report-versions/{draft['id']}/reviews", headers={
-            **auth("compliance-reviewer"), "If-Match": f'"{draft["version"]}"', "Idempotency-Key": "changed-direct-review",
-        }, json={
-            "review_type": "compliance", "decision": "approve", "reason_code": "checked",
-            "review_policy_version": "m07-review-policy-v1", "report_content_sha256": draft["report_content_sha256"],
-            "bundle_manifest_sha256": draft["bundle_manifest_sha256"],
-            "checklist_result_asset_id": world.register_asset("synthetic compliance checklist").asset_id,
-        })
+        def compliance(target):
+            return client.post(f"{API}/report-versions/{target['id']}/reviews", headers={
+                **auth("compliance-reviewer"), "If-Match": f'"{target["version"]}"', "Idempotency-Key": f"direct-review-{target['id']}",
+            }, json={
+                "review_type": "compliance", "decision": "approve", "reason_code": "checked",
+                "review_policy_version": "m07-review-policy-v1", "report_content_sha256": target["report_content_sha256"],
+                "bundle_manifest_sha256": target["bundle_manifest_sha256"],
+                "checklist_result_asset_id": world.register_asset("synthetic compliance checklist").asset_id,
+            })
+
+        direct = compliance(draft)
         assert direct.status_code == 409 and direct.json()["code"] == "decision_version_changed", direct.text[:150]
         assert len(world.modules["M07"].repository.snapshot().reviews) == 1
+        revised = upload(client, path, after, "已按更正理由改寫。", base=draft["id"])
+        assert revised.status_code == 201, revised.text
+        reviewed = review(client, path, revised.json()["versions"][0], "approve")
+        assert reviewed.status_code == 201, reviewed.text
+        approved = compliance(reviewed.json()["versions"][0])
+        assert approved.status_code == 201, approved.text
     elif mode in {"upload", "during_upload"}:
         assert len(after.json()["versions"]) == 1
         assert upload(client, path, before, "依舊版撰寫。", base=draft["id"]).status_code == 412
