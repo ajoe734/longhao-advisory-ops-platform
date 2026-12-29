@@ -23,6 +23,7 @@ from .service import (
     APPROVE, CREATE, DELIVERY, FINDING, PLAN, PLAN_DETAILS, RECORD_GAP, REMEDIATE, REPORT, REVIEW, REVISE, SAMPLE, SEAL, WORKPAPER,
     AuditService,
 )
+from .service_referral import ACCEPT, CHANGED, RECEIVE, REJECT
 from .workpaper_response import RESPOND_WORKPAPER
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
@@ -138,6 +139,11 @@ def register(runtime) -> None:
                 repository=SyntheticPlans(runtime), staff_directory=directory,
             )
 
+    cases = getattr(runtime, "service_case_service", None)
+    referrals = None
+    if audit is not None and cases is not None and runtime.catalog.get(CHANGED) is not None:
+        referrals = audit.connect_service_cases(cases)
+
     def authenticate(request: Request):
         # Preserve first-value auth semantics without collapsing command keys or
         # looking up mixed-case ASGI names through Starlette's lowercase index.
@@ -223,7 +229,10 @@ def register(runtime) -> None:
     @router.get("/workspace", operation_id="get_audit_workspace")
     def workspace(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
         principal = actor(request, AUDITOR | OWNER | APPROVER)
-        return audit.workspace(principal, cursor, limit)
+        result = audit.workspace(principal, cursor, limit)
+        if referrals is not None and AUDITOR <= principal.roles:
+            result["service_referral_tenant_id"] = str(principal.tenant_id)
+        return result
 
     @router.post("/plans", status_code=201, operation_id=CREATE)
     async def create(request: Request):
@@ -369,5 +378,65 @@ def register(runtime) -> None:
     @router.post("/plans/{plan_id}/report-deliveries", status_code=201, operation_id=DELIVERY)
     async def delivery(request: Request, plan_id: UUID):
         return await mutate(request, DELIVERY, "AuditReportDeliveryRequest", plan_id=plan_id, status=201)
+
+    # Keep discovery aligned with the steward's contracts during staged deployment.
+    if runtime.catalog.get(CHANGED) is None:
+        runtime.include_router(router)
+        return
+
+    def auditor(request):
+        principal = actor(request)
+        if referrals is None:
+            raise PlatformError(503, "AUDIT_SERVICE_SOURCE_UNAVAILABLE", retryable=True)
+        return principal, referrals
+
+    @router.get("/service-cases/{case_id}/referrals", operation_id="inspect_audit_service_case_referrals")
+    def inspect_case(request: Request, case_id: UUID):
+        principal, service = auditor(request)
+        return service.inspect_case_referrals(principal, case_id, correlation_id=UUID(request.state.correlation_id))
+
+    @router.get("/service-referrals", operation_id="list_audit_service_referrals")
+    def referral_list(request: Request, state: str | None = None, case_id: UUID | None = None):
+        principal, service = auditor(request)
+        return service.list_referrals(principal, state=state, case_id=case_id)
+
+    @router.get("/service-referrals/{referral_id}", operation_id="get_audit_service_referral")
+    def referral_detail(request: Request, referral_id: UUID):
+        principal, service = auditor(request)
+        return response(service.read_referral(principal, referral_id))
+
+    @router.get("/plans/{plan_id}/findings/{finding_id}/service-referrals",
+                operation_id="list_audit_finding_service_referrals")
+    def finding_referrals(request: Request, plan_id: UUID, finding_id: UUID):
+        principal, service = auditor(request)
+        return service.list_referrals_for_finding(principal, plan_id, finding_id)
+
+    async def decide(request, name, referral_id=None):
+        principal, service = auditor(request)
+        method, schema = {
+            RECEIVE: (service.receive_referral, "AuditServiceReferralReceiveRequest"),
+            ACCEPT: (service.accept_referral, "AuditServiceReferralAcceptRequest"),
+            REJECT: (service.reject_referral, "AuditServiceReferralRejectRequest"),
+        }[name]
+        args = {} if name == RECEIVE else {"referral_id": referral_id, "expected_version": _expected_version(request)}
+        body = await _request_body(request, schema)
+        result = await run_in_threadpool(
+            method, principal, **args, **body, idempotency_key=_idempotency_key(request),
+            correlation_id=UUID(request.state.correlation_id),
+        )
+        status = 201 if name == RECEIVE and not result.replayed else 200
+        return response(result.response["referral"], status, result.replayed)
+
+    @router.post("/service-referrals", operation_id=RECEIVE, status_code=201)
+    async def receive(request: Request):
+        return await decide(request, RECEIVE)
+
+    @router.post("/service-referrals/{referral_id}/accept", operation_id=ACCEPT)
+    async def accept(request: Request, referral_id: UUID):
+        return await decide(request, ACCEPT, referral_id)
+
+    @router.post("/service-referrals/{referral_id}/reject", operation_id=REJECT)
+    async def reject(request: Request, referral_id: UUID):
+        return await decide(request, REJECT, referral_id)
 
     runtime.include_router(router)

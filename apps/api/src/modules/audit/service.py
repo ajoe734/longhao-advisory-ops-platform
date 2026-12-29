@@ -164,6 +164,13 @@ class AuditService:
                 f"m14.{name}", PLAN, "M14", _required_roles(name), handler,
             ))
 
+    def connect_service_cases(self, cases):
+        from .service_referral import M13ServiceCaseQueryAdapter, ServiceReferralService
+
+        referrals = ServiceReferralService(self, M13ServiceCaseQueryAdapter(cases))
+        cases.audit_referral_status = referrals.neutral_status
+        return referrals
+
     def _record(self, actor: Principal, plan_id: UUID) -> dict:
         row = self.repository.load(actor.tenant_id, plan_id)
         if row is None:
