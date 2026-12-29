@@ -339,6 +339,12 @@ class ResearchWorkbench:
         if operation == "record_report_review":
             if target and self._rejected(target):
                 raise ConflictError("此版已不予確認，請由分析師建立新版或不採用。", code="research_version_rejected")
+            # Intake drafts have no publication scope yet. Their provenance
+            # pins the decision that the reviewer actually saw.
+            if target and target.research_intake_only:
+                origin = self._origin(case)
+                if origin and self._draft_decision(target).get("event_sha256") != origin.event["payload_sha256"]:
+                    raise ConflictError("決策來源已採用新版，請以新版重新覆核。", code="decision_version_changed")
             return
         if target and target.research_intake_only and operation == "freeze_report_version":
             return  # M07 refuses an unscoped draft itself.
@@ -794,6 +800,11 @@ class ResearchWorkbench:
             rows.append(row("common_research", "引用的正式研究", None, "請由正式研究版次開啟"))
         return rows
 
+    def _draft_decision(self, version) -> dict:
+        note = next((row for key in version.evidence_snapshot_asset_ids
+                     if (row := self._note(key, PROVENANCE)) is not None), None)
+        return (note or {}).get("decision") or {}
+
     def _source_changes(self, scope: Scope, current) -> dict[str, Any] | None:
         """What changed under the review, so the analyst compares it instead of only being stopped."""
         if scope.case.stale:
@@ -819,9 +830,7 @@ class ResearchWorkbench:
                 "continue_case_id": successor.id if successor and successor.assignee_id == scope.case.assignee_id else None,
                 "ready": bool(successor and new.status == "ready" and successor.assignee_id in (None, scope.case.assignee_id)),
             }
-        noted = next((note for key in (current.evidence_snapshot_asset_ids if current else [])
-                      if (note := self._note(key, PROVENANCE)) is not None), None)
-        before, after = (noted or {}).get("decision"), scope.decision
+        before, after = self._draft_decision(current) if current else None, scope.decision
         if not before or not after or before["event_sha256"] == after["event_sha256"]:
             return None
         return {
@@ -1136,6 +1145,7 @@ class ResearchWorkbench:
                 current_scope = self._scope(principal, case_id)
                 current_report, _, _ = self._report(current_scope)
                 if (current_scope.case != case or current_report != report
+                        or current_scope.decision != scope.decision or expected != self._etag(current_scope, current_report)
                         or current_scope.source != scope.source or not self._editable(current_scope)):
                     raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
                 original_assets = set(self.world.assets)
@@ -1477,12 +1487,13 @@ class ResearchWorkbench:
                     (*replay_key[:2], "create_report_version", report_key)))
                 if receipt and not receipt.error and receipt.response_value["report_id"] == report.id:
                     return self._committed_view(principal, scope, replay_key, fingerprint, receipt.response_value["id"])
+            current_draft = report.current_version_id == version.id and version.research_intake_only
+            if current_draft and self._source_changes(scope, version):
+                raise PlatformError(409, "decision_version_changed", "決策來源已採用新版，請以新版重新覆核。")
             if expected != self._etag(scope, report):
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
-            if report.current_version_id != version.id or not version.research_intake_only:
+            if not current_draft:
                 raise PlatformError(409, "RESEARCH_SCOPE_VERSION_INVALID", "僅能確認目前的研究草稿發布範圍。")
-            if self._source_changes(scope, version):
-                raise PlatformError(409, "decision_version_changed", "決策來源已採用新版，請以新版重新覆核。")
             if not self._scope_ready_for_publication(principal, scope, version, reviews[version.id]):
                 raise PlatformError(409, "RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED", "需完成來源、數值與風險的獨立實質覆核。")
             decision, source = scope.decision, scope.candidate

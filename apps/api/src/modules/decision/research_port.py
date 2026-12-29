@@ -18,7 +18,7 @@ from .intake import SourceAuthorityUnknown
 from .research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE
 from .service import DecisionCase, DecisionInbox, ResearchState
 
-GUARDED_OPERATIONS = frozenset({"create_report_version", "freeze_report_version", "request_analyst_signature"})
+GUARDED_OPERATIONS = frozenset({"create_report_version", "record_report_review", "freeze_report_version", "request_analyst_signature"})
 
 
 def hold_research(world: Any, command: Callable[[], Any]) -> Any:
