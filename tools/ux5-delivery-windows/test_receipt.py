@@ -520,7 +520,7 @@ class Integrity(unittest.TestCase):
             ("M09", "send", "child", "accepted for another key", "test", 1), ("M09", "lookup", "child", "unknown", "test", 1)])
         self.assertEqual({c["at"].partition(":")[0] for c in seen["traffic"]}, {"test_x", "in_a_child"})
         self.assertEqual({c["phase"] for c in seen["traffic"]}, {"call"})
-        self.assertEqual((seen["children"]["spawned"], seen["children"]["watched"]), (1 if os.name == "posix" else 0, 1))
+        self.assertEqual(seen["children"], dict(spawned=1, watched=1))
 
     def test_recovery_traffic_of_every_test_is_needed(self):
         """Missing, additional, misdirected and blind sends in the PostgreSQL and recovery tests, not only in B-N01 and G18."""

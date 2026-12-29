@@ -290,6 +290,10 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 
 本機結果（Node 22.23.5、Python 3.12.3）：Node 16 項、Python 45 項全過，略過 0。以固定產品原始碼副本跑 M08 240 項、M09 419 項、G18 4 項全過，探針 11 項為五過六敗，歸因不變。帶送查觀測的 M09 整組跑兩輪，M08 整組一輪，競跑與多筆原件的測試另重複二至二十餘輪，除表列的八個測試外每輪送查相同。本機的 PG 由測試 fixture 以 pgserver 套件臨時建立，不是代管的 PostgreSQL 16 證據。
 
+#### 8a08601b 首次收證中斷
+
+`8a08601be431f7fe0435d24fb4c742ef704bdd12`、[run 52525464866](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52525464866) attempt 1。Chrome 與 Edge 的 collect 退出 2，沒有印區塊，不得沿用。起因是工具錯誤：觀測器自己的測試在 Windows 匯入 multiprocessing.popen_spawn_posix，該模組需要 os.WNOHANG。離線測試因此失敗，後面的建置步驟被跳過，收證時找不到 playwright。修正為觀測兩個平台都有的 SpawnProcess._Popen，測試在兩個平台要求同一結果。同輪 Linux 退出 1，M08、M09 659 列與 G18、探針 15 列的送查都與 TRAFFIC 相符。原件 18147860302（Linux）、18146856969（Chrome）、18146034103（Edge）的 ZIP SHA-256 與 GitHub 摘要相同。
+
 ### 91660dd5 收證與核對
 
 本節是第三輪退修前的歷史紀錄。

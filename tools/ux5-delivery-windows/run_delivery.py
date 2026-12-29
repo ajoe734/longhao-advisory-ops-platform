@@ -8,6 +8,7 @@ import importlib
 import inspect
 import itertools
 import json
+from multiprocessing.context import SpawnProcess
 import os
 from pathlib import Path
 import re
@@ -308,7 +309,7 @@ class Traffic:
             function = getattr(getattr(importlib.import_module(module), owner), name)
             self.sites[function.__code__] = (port, call_sites(function, calls, ops))
             monitor.set_local_events(TRAFFIC_ID, function.__code__, events.CALL)
-        self.spawn = importlib.import_module("multiprocessing.popen_spawn_posix").Popen._launch.__code__
+        self.spawn = SpawnProcess._Popen.__code__
         monitor.set_local_events(TRAFFIC_ID, self.spawn, events.PY_START)
 
     def note(self, **fields):
