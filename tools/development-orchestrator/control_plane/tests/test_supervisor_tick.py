@@ -60,6 +60,7 @@ def recording_ports(calls: list[str], *, focus_mode: str) -> SupervisorTickPorts
         prune_stale_approvals=record("prune_approvals", []),
         run_scan=record("scan", False),
         poll_workers=record("poll_workers", False),
+        relaunch_due_workers=record("relaunch_workers", False),
         cleanup_inactive_worker_worktrees=record("cleanup_worktrees", False),
         reconcile_queue_records=record("reconcile_queue", False),
         prune_event_queue=record("prune_queue", False),
@@ -87,6 +88,7 @@ class SupervisorTickPlanTests(unittest.TestCase):
             plan.phases,
             (
                 TickPhase.RECONCILE,
+                TickPhase.RELAUNCH,
                 TickPhase.PLANNING,
                 TickPhase.DELIVERY,
                 TickPhase.FINALIZE,
@@ -108,7 +110,7 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         # One read of the cached report for polling, one that may refresh it for dispatch.
         self.assertEqual(calls.count("load_provider_report"), 2)
         self.assertEqual(calls.count("poll_workers"), 2)
-        self.assertEqual(calls.count("save_runtime_state"), 2)
+        self.assertEqual(calls.count("save_runtime_state"), 3)
         self.assertEqual(calls.count("reconcile_queue"), 2)
         self.assertEqual(calls.count("expire_pauses"), 1)
         self.assertLess(calls.index("scan"), calls.index("expire_pauses"))
@@ -147,6 +149,7 @@ class SupervisorTickRunnerTests(unittest.TestCase):
             "cleanup_worktrees",
             "github_sync",
             "disk_guard",
+            "relaunch_workers",
             "queue_chair",
             "dispatch_ready",
             "process_queue",
@@ -193,7 +196,7 @@ class ReleaseIntakeTests(unittest.TestCase):
             snapshot = deepcopy(self.state)
             calls, result = self.run_tick(mode)
             self.assertEqual(result.phases, (TickPhase.RECONCILE, TickPhase.FINALIZE))
-            for action in ("scan", "planning_baton", "queue_chair",
+            for action in ("scan", "relaunch_workers", "planning_baton", "queue_chair",
                            "break_deadlock", "dispatch_ready", "process_queue"):
                 self.assertNotIn(action, calls)
             for action in ("poll_workers", "prune_approvals", "expire_pauses", "refresh_chair",
@@ -210,7 +213,7 @@ class ReleaseIntakeTests(unittest.TestCase):
             self.state["provider_pauses"].pop("pool:example", None)
             return ["pool:example"]
 
-        def resume(*_args):
+        def resume(*_args, **_kwargs):
             self.state["workers"]["two"]["status"] = "running"
             return True
 
@@ -229,7 +232,7 @@ class ReleaseIntakeTests(unittest.TestCase):
     def test_expiry_is_automatic_even_without_a_controller(self) -> None:
         self.assertNotIn("dispatch_ready", self.run_tick(at=29)[0])
         calls, _ = self.run_tick(at=30)
-        for action in ("scan", "dispatch_ready", "process_queue"):
+        for action in ("scan", "relaunch_workers", "dispatch_ready", "process_queue"):
             self.assertIn(action, calls)
         self.assertIn("planning_baton", self.run_tick("planning", at=31)[0])
 
@@ -424,8 +427,8 @@ class SlowHousekeepingTests(unittest.TestCase):
         self.tick()
         self.saves = 0
         self.tick()
-        # The scan writes once more through watch_events.
-        self.assertEqual(self.saves, 2)
+        # The scan writes a fourth time through watch_events.
+        self.assertEqual(self.saves, 3)
 
     def test_second_boundary_inside_a_quick_tick_is_not_a_second_heartbeat(self) -> None:
         for seconds, beats in ((1, 1), (2, 2)):

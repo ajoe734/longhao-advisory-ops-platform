@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 from common import config_path, load_json, parse_iso_utc
+from control_plane.infra.runtime_repo import runtime_state_lock
 
 
 class TickPhase(str, Enum):
     RECONCILE = "reconcile"
+    RELAUNCH = "relaunch"
     PLANNING = "planning"
     EXECUTION = "execution"
     DELIVERY = "delivery"
@@ -64,6 +67,7 @@ class SupervisorTickPorts:
     prune_stale_approvals: Callable[[dict[str, Any]], int]
     run_scan: Callable[..., bool]
     poll_workers: Callable[..., bool]
+    relaunch_due_workers: Callable[..., bool]
     cleanup_inactive_worker_worktrees: Callable[[dict[str, Any], dict[str, Any]], bool]
     reconcile_queue_records: Callable[[dict[str, Any], dict[str, Any]], bool]
     prune_event_queue: Callable[[dict[str, Any], dict[str, Any]], bool]
@@ -122,6 +126,7 @@ def build_tick_plan(focus_mode: str, *, draining: bool = False) -> TickPlan:
         focus_mode=mode,
         phases=(
             TickPhase.RECONCILE,
+            TickPhase.RELAUNCH,
             mode_phase,
             TickPhase.DELIVERY,
             TickPhase.FINALIZE,
@@ -136,6 +141,18 @@ def _persisted_version(config: dict[str, Any]) -> tuple[int, int, int] | None:
     except (KeyError, OSError):
         return None
     return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _state_lock(config: dict[str, Any]) -> ContextManager[None]:
+    """Keep other writers out from reading the state back until it is saved.
+
+    A lost directory is not made again just to lock it; the save reports it.
+    """
+    try:
+        state_file = config_path(config, "state_file")
+    except KeyError:
+        return nullcontext()
+    return runtime_state_lock(state_file) if state_file.parent.exists() else nullcontext()
 
 
 def _persisted_state(config: dict[str, Any]) -> dict[str, Any]:
@@ -211,24 +228,26 @@ class SupervisorTickRunner:
 
         draining = self._intake_paused(config, state)
         if options.watch and not draining:
-            # The scan persists the state it is given, so this heartbeat is on
-            # disk before any worker is polled.
-            self._stamp(state, focus_mode)
+            # The scan persists only what the watcher owns.
             changed = self.ports.run_scan(
                 config,
                 state,
                 replay=options.replay,
             ) or changed
             state = self._load(config)
-            self._stamp(state, focus_mode)
-        else:
+        self._commit(config, state, focus_mode)
+
+        def save() -> None:
             self._commit(config, state, focus_mode)
+
+        def intake_paused() -> bool:
+            return self._intake_paused(config, state)
 
         # Apply expiry once to the state that will actually be dispatched.
         changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
 
         status = self.ports.load_status(config)
-        changed = self.ports.poll_workers(config, state, provider_report) or changed
+        changed = self.ports.poll_workers(config, state, provider_report, save=save) or changed
         changed = self._reconcile_queue(config, state, status, provider_report, changed)
         # The chair reads the worker and event settled just above, and a reload
         # prunes both, so all three belong to one commit.
@@ -236,8 +255,9 @@ class SupervisorTickRunner:
             config, state, provider_report
         ) or changed
         self._complete()
-        # Exits and launches are published here, before anything that can block. If
-        # that fails the tick stops, rather than start workers it cannot record.
+        # Exits are published here, before anything that can block, and nothing has
+        # been started for them yet. If that fails the tick stops, rather than start
+        # workers it cannot record.
         self._commit(config, state, focus_mode)
         provider_report, changed = self._housekeep(config, state, focus_mode, changed)
 
@@ -248,11 +268,19 @@ class SupervisorTickRunner:
         for phase in plan.phases[1:]:
             # A lease or pause can arrive during any step before this one.
             if phase != TickPhase.FINALIZE:
-                draining = self._intake_paused(config, state) or draining
+                draining = intake_paused() or draining
                 if draining:
                     continue
             self._phase = phase.value
-            if phase == TickPhase.PLANNING:
+            if phase == TickPhase.RELAUNCH:
+                # After the slow steps, with the resources and pauses they left.
+                if self.ports.relaunch_due_workers(
+                    config, state, provider_report, intake_paused=intake_paused
+                ):
+                    changed = True
+                    self._complete()
+                    save()
+            elif phase == TickPhase.PLANNING:
                 changed = self.ports.ensure_planning_baton_dispatch(
                     config, state, status
                 ) or changed
@@ -261,7 +289,12 @@ class SupervisorTickRunner:
                     config, state, status, provider_report, changed
                 )
             elif phase == TickPhase.DELIVERY:
-                changed = self._deliver(config, state, provider_report, changed)
+                changed = self.ports.process_queue(
+                    config, state, provider_report, intake_paused=intake_paused
+                ) or changed
+                changed = self.ports.poll_workers(
+                    config, state, provider_report, save=save
+                ) or changed
             elif phase == TickPhase.FINALIZE:
                 status = self.ports.load_status(config)
                 changed = self._reconcile_queue(config, state, status, provider_report, changed)
@@ -370,12 +403,13 @@ class SupervisorTickRunner:
         complete: bool = False,
     ) -> None:
         """Persist the state with a heartbeat taken now, not when the tick began."""
-        self._adopt_external_updates(config, state)
-        now = self.ports.utc_now()
-        if complete:
-            self._tick["completed_at"] = now
-        self._stamp(state, focus_mode, now)
-        self.ports.save_runtime_state(config, state)
+        with _state_lock(config):
+            self._adopt_external_updates(config, state)
+            now = self.ports.utc_now()
+            if complete:
+                self._tick["completed_at"] = now
+            self._stamp(state, focus_mode, now)
+            self.ports.save_runtime_state(config, state)
         # What is on disk by now may already be another writer's, so do not take its
         # version for ours: the next look compares its contents with what we saved.
         self._version = None
@@ -435,20 +469,21 @@ class SupervisorTickRunner:
     def _record_failure(self, config: dict[str, Any], exc: Exception) -> None:
         """Note where the tick stopped, on the last persisted state and nothing else."""
         try:
-            disk = _persisted_state(config)
-            if not disk:
-                return
-            supervisor_state = disk.setdefault("supervisor", {})
-            supervisor_state["tick"] = {
-                **(supervisor_state.get("tick") or {}),
-                **self._tick,
-                "last_failure": {
-                    "at": self.ports.utc_now(),
-                    "phase": self._phase,
-                    "error": f"{type(exc).__name__}: {exc}"[:500],
-                },
-            }
-            self.ports.save_runtime_state(config, disk)
+            with _state_lock(config):
+                disk = _persisted_state(config)
+                if not disk:
+                    return
+                supervisor_state = disk.setdefault("supervisor", {})
+                supervisor_state["tick"] = {
+                    **(supervisor_state.get("tick") or {}),
+                    **self._tick,
+                    "last_failure": {
+                        "at": self.ports.utc_now(),
+                        "phase": self._phase,
+                        "error": f"{type(exc).__name__}: {exc}"[:500],
+                    },
+                }
+                self.ports.save_runtime_state(config, disk)
         except Exception as record_exc:
             self.ports.console_log(
                 f"unable to record tick failure: {record_exc}", quiet=False
@@ -497,16 +532,6 @@ class SupervisorTickRunner:
             config, state, provider_report
         ) or changed
         return changed
-
-    def _deliver(
-        self,
-        config: dict[str, Any],
-        state: dict[str, Any],
-        provider_report: dict[str, Any],
-        changed: bool,
-    ) -> bool:
-        changed = self.ports.process_queue(config, state, provider_report) or changed
-        return self.ports.poll_workers(config, state, provider_report) or changed
 
     def _reconcile_queue(
         self,
