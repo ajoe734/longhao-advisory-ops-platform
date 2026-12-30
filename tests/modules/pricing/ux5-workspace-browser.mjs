@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -628,7 +628,9 @@ async function bridge(cwd, listen) {
     },
     async close() {
       child.stdin.end();
+      const late = setTimeout(() => child.kill(), 10_000);
       if (child.exitCode === null) await new Promise(resolve => child.once("close", resolve));
+      clearTimeout(late);
       assert.equal(child.exitCode, 0);
     } };
 }
@@ -794,13 +796,16 @@ async function domDriver(copy, platform, record) {
     async hides(secret) { assert.ok(!text().includes(secret), "exposed " + secret); },
     at: pattern => until(() => pattern.test(window.location.href), () => "still at " + window.location.href),
     async shot() {},
+    async trace() { return { url: window.location.href, text: text().slice(0, 1500) }; },
     async close() { root?.unmount(); window.close(); },
   };
 }
 
-async function chromeDriver(platform, record, folder, images) {
-  const require = createRequire(join(repo, "apps/admin/package.json"));
-  const browser = await require("playwright").chromium.launch({ channel: "chrome", args: ["--no-proxy-server"] });
+const launch = () => createRequire(join(repo, "apps/admin/package.json"))("playwright")
+  .chromium.launch({ channel: "chrome", args: ["--no-proxy-server"] });
+
+export async function chromeDriver(platform, record, folder, images, start = launch) {
+  const browser = await start();
   const page = await browser.newPage({ locale: "zh-TW", timezoneId: "Asia/Taipei", serviceWorkers: "block",
     viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(15000);
@@ -808,14 +813,27 @@ async function chromeDriver(platform, record, folder, images) {
   page.on("pageerror", error => problems.push(error.name));
   const asked = [];
   page.on("dialog", dialog => { asked.push(dialog.message()); return dialog.accept(); });
-  const reading = new Set();
+  const unfinished = new Map();
+  page.on("request", request => unfinished.set(request, request.method() + " " + request.url()));
+  page.on("requestfailed", request => unfinished.delete(request));
   page.on("response", response => {
     const request = response.request(), url = new URL(response.url());
-    const task = response.json().catch(() => null).then(body => record({ method: request.method(),
+    response.json().catch(() => null).then(body => record({ method: request.method(),
       path: url.pathname + url.search, headers: request.headers(), body: request.postData(), status: response.status(),
-      reply: response.headers(), response: body })).finally(() => reading.delete(task));
-    reading.add(task);
+      reply: response.headers(), response: body })).finally(() => unfinished.delete(request));
   });
+  // Playwright may never settle a body whose page was left while it was arriving. Finish every request before
+  // leaving a page, and name the one that does not finish. It fails this case and is not carried into the next.
+  async function finished() {
+    for (let i = 0; unfinished.size; i++) {
+      if (i >= 400) {
+        const late = [...unfinished.values()].join(", ");
+        unfinished.clear();
+        assert.fail("no complete answer from " + late);
+      }
+      await delay(25);
+    }
+  }
   await page.route("**/*", route => {
     if (new URL(route.request().url()).origin === platform.origin) return route.continue();
     problems.push("external request");
@@ -829,6 +847,7 @@ async function chromeDriver(platform, record, folder, images) {
   let last;
   return { asked, problems,
     async open(persona, id) {
+      await finished();
       // A hash change alone keeps the previous identity. Load the entry again for each person.
       await page.goto("about:blank");
       await page.goto(`${platform.origin}/admin/?as=${persona}#/crm/opportunities/${id}`);
@@ -839,7 +858,7 @@ async function chromeDriver(platform, record, folder, images) {
       .locator("input").first().check(),
     async see(...patterns) {
       for (let i = 0; ; i++) {
-        await Promise.all(reading);  // a page can show an answer before its body was recorded
+        await finished();  // a page can show an answer before its body was recorded
         const missing = check(patterns, (await (await area()).innerText()).replace(/\s*\n\s*/g, " "));
         if (!missing.length) break;
         assert.ok(i < 60, "missing " + missing.join(" "));
@@ -861,6 +880,13 @@ async function chromeDriver(platform, record, folder, images) {
       const bytes = await page.screenshot({ path: join(folder, `work-${id}.png`) });
       assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [1440, 900]);
       images[id] = sha256(bytes);
+    },
+    /** What the page showed when a case failed. The picture is not evidence and verify() rejects the folder. */
+    async trace(id) {
+      const waiting = [...unfinished.values()];
+      const shown = await page.screenshot({ path: join(folder, `work-failed-${id}.png`) }).then(() => area())
+        .then(whole => whole.innerText()).catch(error => "unreadable: " + error.message);
+      return { url: page.url(), waiting, text: shown.slice(0, 1500) };
     },
     async close() { await browser.close(); },
   };
@@ -910,6 +936,18 @@ function verify(folder, mode) {
   console.log("verified", mode, receipt.head, "cases", cases.length, "HTTP", count, "PNG", expected.length);
 }
 
+/** Nothing on the page or the platform may hold the run longer than this. A run that cannot go on says where it stopped. */
+class Stuck extends Error {}
+async function within(ms, what, work) {
+  const timer = new AbortController();
+  try {
+    return await Promise.race([work, delay(ms, undefined, { signal: timer.signal })
+      .then(() => { throw new Stuck(what + " did not finish in " + ms / 1000 + " seconds"); })]);
+  } finally {
+    timer.abort();
+  }
+}
+
 async function main(mode, folder) {
   if (mode === "verify") return verify(folder, "chrome");
   assert.ok(["dom", "chrome"].includes(mode) && (mode === "dom" || folder), "usage: dom [directory] | chrome <directory>");
@@ -920,7 +958,7 @@ async function main(mode, folder) {
   if (folder) mkdirSync(folder, { recursive: true });
   const copy = mkdtempSync(join(tmpdir(), "pricing-host-"));
   const exchanges = [], images = {}, passed = [], failed = [], at = {}, record = recorder(exchanges, at);
-  let platform, driver;
+  let platform, driver, stopped = false;
   try {
     execFileSync("python3", ["-B", host, "assemble", copy], { cwd: repo, env, stdio: "inherit" });
     if (folder) {
@@ -936,7 +974,7 @@ async function main(mode, folder) {
       const from = exchanges.length;
       at.case = item.id;
       try {
-        await item.run(ui);
+        await within(90_000, item.id, item.run(ui));
         if (!item.shots) await ui.shot(item.id);
         const seen = exchanges.slice(from), delivered = await ui.total();
         assert.ok(seen.length, "no pricing request was observed");
@@ -945,16 +983,31 @@ async function main(mode, folder) {
         passed.push({ id: item.id, state: item.state ?? null, requests: seen.length,
           commands: seen.filter(row => row.method === "POST").length, deliveries: delivered, images: item.shots ?? [item.id] });
       } catch (error) {
-        await ui.total();
-        failed.push({ id: item.id, state: item.state ?? null, error: String(error?.message ?? error).slice(0, 1500) });
-        await platform.ask({ do: "outage", on: false });
-        await platform.ask({ do: "provider", lost: false });
-        await platform.ask({ do: "contract", moved: false });
+        const row = { id: item.id, state: item.state ?? null, error: String(error?.message ?? error).slice(0, 1500),
+          persona: at.persona, action: at.action,
+          recent: exchanges.slice(from).slice(-4).map(seen => [seen.method, seen.path, seen.status].join(" ")) };
+        failed.push(row);
+        try {
+          Object.assign(row, await within(20_000, "the page", driver.trace(item.id)));
+          console.error("case failed", JSON.stringify(row));  // kept in the log even if the run is stopped later
+          if (error instanceof Stuck) throw error;
+          await within(20_000, "the platform", (async () => {
+            await ui.total();
+            await platform.ask({ do: "outage", on: false });
+            await platform.ask({ do: "provider", lost: false });
+            await platform.ask({ do: "contract", moved: false });
+          })());
+        } catch (cause) {
+          if (!(cause instanceof Stuck)) throw cause;
+          console.error("stopped after", item.id, cause.message);
+          stopped = true;
+          break;
+        }
       }
     }
-    const effects = await platform.ask({ do: "effects" });
+    const effects = stopped ? null : await platform.ask({ do: "effects" });
     const summary = { mode, total: cases.length, states: 15, passed: passed.length, failed: failed.length, skipped: 0,
-      not_run: 0, requests: exchanges.length, effects, problems: driver.problems ?? [] };
+      not_run: cases.length - passed.length - failed.length, requests: exchanges.length, effects, problems: driver.problems ?? [] };
     if (folder) {
       const http = JSON.stringify(exchanges, null, 2);
       writeFileSync(join(folder, "browser.json"), http);
@@ -965,6 +1018,7 @@ async function main(mode, folder) {
     }
     console.log(JSON.stringify({ ...summary, failures: failed }, null, 2));
     assert.deepEqual(failed, []);
+    assert.equal(summary.not_run, 0);
     assert.deepEqual(summary.problems, []);
     assert.deepEqual([effects.unchanged, effects.failures], [true, 0]);
     if (folder) verify(folder, mode);
@@ -975,4 +1029,4 @@ async function main(mode, folder) {
   }
 }
 
-await main(...process.argv.slice(2));
+if (realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await main(...process.argv.slice(2));

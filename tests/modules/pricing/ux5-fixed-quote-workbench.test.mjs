@@ -6,6 +6,7 @@ import { delimiter } from "node:path";
 import { createRequire } from "node:module";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { chromeDriver } from "./ux5-workspace-browser.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const require = createRequire(new URL("package.json", admin));
@@ -1205,20 +1206,57 @@ for (const bad of ["replay", "digest", "status"]) {
 }
 
 // The same cases from the formal admin entry, with the steward patch applied to a copy.
-const journey = mode => new Promise((resolve, reject) => {
+// A test that runs out of time stops its journey too, otherwise the runner waits for it until the job is cancelled.
+const journey = (mode, signal) => new Promise((resolve, reject) => {
   const child = spawn(process.execPath, [fileURLToPath(new URL("ux5-workspace-browser.mjs", import.meta.url)), ...mode],
-    { stdio: ["ignore", "inherit", "inherit"] });
+    { stdio: ["ignore", "inherit", "inherit"], signal });
   child.once("error", reject);
   child.once("close", resolve);
 });
 
-test("the assembled admin app walks every S13 state and command", { timeout: 300_000 }, async () => {
-  assert.equal(await journey(["dom"]), 0);
+test("the assembled admin app walks every S13 state and command", { timeout: 300_000 }, async t => {
+  assert.equal(await journey(["dom"], t.signal), 0);
 });
 
 const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
 test("Chrome shows and captures every S13 state at 1440 by 900",
-  { timeout: 600_000, skip: hosted ? false : "needs a hosted runner with Chrome" }, async () => {
+  { timeout: 600_000, skip: hosted ? false : "needs a hosted runner with Chrome" }, async t => {
     // ci.yml keeps work-*.png, browser.json and receipt.json from each directory under ux5/pair.
-    assert.equal(await journey(["chrome", process.env.RUNNER_TEMP + "/ux5/pair/pricing"]), 0);
+    assert.equal(await journey(["chrome", process.env.RUNNER_TEMP + "/ux5/pair/pricing"], t.signal), 0);
   });
+
+// The browser is replaced here. Its waits are the subject: Playwright need not settle a body after navigation.
+async function pageStandIn() {
+  const listeners = {}, visited = [];
+  const area = { count: async () => 1, innerText: async () => "定價工作區" };
+  const page = { on: (name, run) => { listeners[name] = run; }, setDefaultTimeout() {}, route: async () => {},
+    goto: async url => { visited.push(url); }, locator: () => area, getByText: () => ({ first: () => ({ waitFor: async () => {} }) }) };
+  const rows = [];
+  const driver = await chromeDriver({ origin: "http://127.0.0.1" }, row => rows.push(row), "", {},
+    async () => ({ newPage: async () => page }));
+  const send = (path, json) => {
+    const request = { method: () => "GET", url: () => "http://127.0.0.1" + path, headers: () => ({}), postData: () => null };
+    listeners.request?.(request);
+    return () => listeners.response({ request: () => request, url: request.url, status: () => 200, headers: () => ({}), json });
+  };
+  return { driver, rows, visited, send };
+}
+
+test("a body that never arrives fails its own case by name and not the next one", { timeout: 30_000 }, async () => {
+  const { driver, send } = await pageStandIn();
+  send("/api/v1/pricing/lost", () => new Promise(() => {}))();
+  await assert.rejects(driver.see(/定價工作區/), /no complete answer from GET http:\/\/127\.0\.0\.1\/api\/v1\/pricing\/lost/);
+  await driver.see(/定價工作區/);
+});
+
+test("the page is left only after its requests have been answered and recorded", { timeout: 30_000 }, async () => {
+  const { driver, rows, visited, send } = await pageStandIn();
+  const answer = send("/api/v1/pricing/slow", async () => ({ ok: true }));
+  const leaving = driver.open("sales", "case");
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.deepEqual([visited, rows], [[], []]);
+  answer();
+  await leaving;
+  assert.deepEqual(rows.map(row => row.response), [{ ok: true }]);
+  assert.equal(visited.length, 2);
+});
