@@ -1156,10 +1156,10 @@ class Integrity(unittest.TestCase):
         for case, row in rows.items():
             for name in row.get("locals", {}):
                 refused(case, lambda r: r["locals"].pop(name), name + " not observed|not of this test")
-        # Where this answer is what stopped the test, it is the reason for the stop and not a contradiction.
+        # An assertion failure cannot excuse returning protected data in a refusal.
         denied = self.red_row("_d_e02_", 1135, inner=227)
         denied["requests"][-1]["response"].update(report_version_id=uid(17))
-        self.assertIsNone(self.run_of(denied, "test_uc08.py"))
+        self.assertIn("refused, but with", self.run_of(denied, "test_uc08.py"))
 
     def test_a_stopped_case_keeps_what_it_sent_before(self):
         """The fifth review: whole keys and originals, how often and in which order each was asked, the refusals and the replays."""
@@ -1212,9 +1212,12 @@ class Integrity(unittest.TestCase):
             count[e["key"], e["op"]] += 1
             if e["line"] == 541 and count[e["key"], e["op"]] <= 3:
                 turns.append(e)
+        prefix = [call for event, call in zip(row["effects"], row["traffic"]) if event in turns]
         row.update(requests=[r for r in row["requests"] if r["line"] < 540], effects=turns)
         self.assertEqual(Counter(e["op"] for e in turns), dict(send=5, lookup=3))
         row = changed(row, lambda r: None)
+        self.assertIsNotNone(reading(row))
+        row["traffic"] = prefix
         self.assertIsNone(reading(row))
         for n in range(len(turns)):
             self.assertRegex(reading(changed(row, lambda r: r["effects"].pop(n))) or "", "after 3 turns")
@@ -1607,8 +1610,12 @@ class Integrity(unittest.TestCase):
             save(self.dir, self.meta, jobs, name, rows)
             seal(self.dir, self.meta, jobs)
             code, out, err = self.judge()
-            self.assertEqual(code, 1, err)
-            self.assertRegex(out, rf"\| (UX5-UC-08-)?{case} \| error \|")
+            if case in ("B-N01", "G18"):
+                self.assertEqual(code, 2, err)
+                self.assertNotIn("<!-- evidence", out)
+            else:
+                self.assertEqual(code, 1, err)
+                self.assertRegex(out, rf"\| (UX5-UC-08-)?{case} \| error \|")
             save(self.dir, self.meta, jobs, name, good_rows)
 
     def test_the_originals_of_a_test_are_read_from_it(self):
@@ -1622,6 +1629,63 @@ class Integrity(unittest.TestCase):
         self.assertEqual(d.originals(dict(original=member("a"), key="key-a", ref="r")), dict(original=["key-a", "id-a"]))
         self.assertIsNone(d.originals(dict(key="key-a")))
         self.assertIsNone(d.originals(dict(original=member("a"))))
+
+    def test_member_identity_and_attempts_at_every_reading(self):
+        full = next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"])
+        for row in (full, self.red_row("_b_n01_", 555), self.red_row("_b_n01_", 643)):
+            self.assertIsNone(self.run_of(row, "test_uc08.py"))
+            for member, other in (("member_a", "member_c"), ("member_b", "member_a"), ("member_c", "member_b")):
+                def exchange(r):
+                    local = r["locals"]
+                    one, two = (local["messages"][local[m]["customer_id"]] for m in (member, other))
+                    one["provider_idempotency_key"], two["provider_idempotency_key"] = two["provider_idempotency_key"], one["provider_idempotency_key"]
+                self.assertIsNotNone(self.run_of(changed(row, exchange), "test_uc08.py"))
+            for request in row["requests"]:
+                if request["line"] not in (552, 554, 590, 603, 642):
+                    continue
+                body = request["response"]
+                for item in body.get("items", [body]):
+                    for field, wrong in (("attempt_count", 999), ("allowed_actions", ["redrive_delivery_event"])):
+                        value = item.pop(field)
+                        self.assertIsNotNone(self.run_of(row, "test_uc08.py"))
+                        item[field] = wrong
+                        self.assertIsNotNone(self.run_of(row, "test_uc08.py"))
+                        item[field] = value
+
+    def test_receipts_and_refusals_even_at_a_failed_assertion(self):
+        for row, source in self.watched():
+            for request in row["requests"]:
+                body = request["response"]
+                if request["status"] == 403:
+                    for key in ("download_url", "report_version_id", "audit_access_id", "content_sha256"):
+                        body[key] = uid(99)
+                        self.assertIsNotNone(self.run_of(row, source))
+                        del body[key]
+                if request["path"].endswith("/webhooks/message-receipts"):
+                    for obj, key in ((body, "receipt_id"), (body, "event_id"), (request["receipt"], "delivery_id")):
+                        value = obj.pop(key)
+                        self.assertIsNotNone(self.run_of(row, source))
+                        obj[key] = value
+                for item in body.get("items", []):
+                    for receipt in item.get("receipts", []):
+                        value = receipt["id"]
+                        receipt["id"] = uid(999)
+                        self.assertIsNotNone(self.run_of(row, source))
+                        receipt["id"] = value
+        for extra in (dict(download_url="private"), dict(detail=uid(99)), dict(nested=dict(content_sha256="private"))):
+            response = SimpleNamespace(status_code=403, content=json.dumps(dict(extra, status=403, code="denied")).encode(),
+                                       request=SimpleNamespace(url=SimpleNamespace(path=f"/api/v1/member/reports/{uid(99)}/access")))
+            self.assertTrue(d.brief(response)["protected"])
+            self.assertNotIn("private", json.dumps(d.brief(response)))
+
+    def test_restore_identity_and_actual_reply(self):
+        for row in restore_rows(self.meta):
+            self.assertIsNone(self.run_of(row, "test_g18.py"))
+            for name in ("original", "restored"):
+                for index in range(3):
+                    self.assertIsNotNone(self.run_of(changed(row, lambda r: r["recovery"][name].__setitem__(index, uid(88))), "test_g18.py"))
+            for n in range(len(row["traffic"])):
+                self.assertIsNotNone(self.run_of(changed(row, lambda r: r["traffic"][n].update(reply=[None, None] if n == 0 else ["x", "y"])), "test_g18.py"))
 
     def test_restore_looks_up_before_it_sends(self):
         rows = restore_rows(self.meta)
@@ -1671,8 +1735,12 @@ class Integrity(unittest.TestCase):
             save(self.dir, self.meta, jobs, name, rows)
             seal(self.dir, self.meta, jobs)
             code, out, err = self.judge()
-            self.assertEqual(code, 1, err)
-            self.assertRegex(out, rf"\| (UX5-UC-08-)?{case} \| error \|")
+            if case in ("B-N01", "G18"):
+                self.assertEqual(code, 2, err)
+                self.assertNotIn("<!-- evidence", out)
+            else:
+                self.assertEqual(code, 1, err)
+                self.assertRegex(out, rf"\| (UX5-UC-08-)?{case} \| error \|")
             save(self.dir, self.meta, jobs, name, good[name])
 
     def test_probes_are_listed_at_the_cases_they_check(self):
@@ -1824,13 +1892,18 @@ class Integrity(unittest.TestCase):
         del rows[4]["locals"]["actions"]
         save(self.dir, self.meta, jobs, "gaps", rows)
         rows = d.read(self.dir / "restore.json")["samples"]
+        good = copy.deepcopy(rows)
         rows[1]["effects"].append(dict(rows[1]["effects"][0]))
+        save(self.dir, self.meta, jobs, "restore", rows)
+        seal(self.dir, self.meta, jobs)
+        self.assertEqual(self.judge()[0], 2)
+        rows = good
         save(self.dir, self.meta, jobs, "restore", rows)
         seal(self.dir, self.meta, jobs)
         code, out, err = self.judge()
         self.assertEqual(code, 1, err)
         for text in ["| G1 | failed | test_gaps.py:43 (test line 43, call) |", d.PRODUCT, d.MISSING,
-                     "| G4B | error |", d.UNKNOWN, "| G18 | error |  | ValueError: order of the record |"]:
+                     "| G4B | error |", d.UNKNOWN, "| G18 | passed |"]:
             self.assertIn(text, out)
         self.assertIn("| G8 | failed |", out)
         self.assertEqual(err, "")

@@ -282,6 +282,14 @@ def brief(response):
         return dict(found, **{k: True for k in data if "adoption" in k})
     if not isinstance(body, dict):
         return {}
+    if getattr(response, "status_code", None) == 403:
+        allowed = {"type", "title", "status", "code", "detail", "correlation_id", "retryable"}
+        asked = ACCESS.fullmatch(response.request.url.path)
+        refused = {k: body[k] for k in ("code", "status") if k in body}
+        if set(body) - allowed or (asked and asked[1] in json.dumps(body)):
+            # Preserve the violation without storing a leaked URL, private content or signature.
+            refused["protected"] = True
+        return dict(refused, digest=hashlib.sha256(response.content).hexdigest())
     items = body.get("items")
     return dict(fields(body), digest=hashlib.sha256(response.content).hexdigest(),
                 **({"items": [fields(i) for i in items if isinstance(i, dict)]} if isinstance(items, list) else {}))
@@ -350,7 +358,7 @@ def observe(row, code, port, personas):
             key=req.headers.get("idempotency-key"), version=req.headers.get("if-match"),
             replay=response.headers.get("idempotency-replayed"), response=brief(response), line=line, seq=next(order)))
 
-        if req.url.path == WEBHOOK:
+        if req.url.path == WEBHOOK and response.status_code == 202:
             payload = json.loads(req.content)
             exchange = row["requests"][-1]
             exchange["receipt"] = {k: payload[k] for k in ("delivery_id", "event_id", "provider_status")}
@@ -578,7 +586,9 @@ def observation(rows):
         if case.startswith("g18["):
             data = [row.get(k) for k in ("facts", "recovery", "effects", "traffic")]
         elif case == "B-N01":
-            data = [row.get("locals"), hooks]
+            # The common prefix through the first receipt also exists at the legitimate 555 stop.
+            initial = [x for x in row["effects"] or [] if x["line"] == 541]
+            data = [row.get("locals"), hooks, initial, row["traffic"][:len(initial)]]
         elif hooks:
             data = hooks
         else:
@@ -2178,7 +2188,9 @@ def check_members(row, stop):
     """test_uc08.py:523–649. The recipient UUID in the key is not the customer or delivery UUID."""
     if stop <= 526 and not row.get("facts"):
         return
-    held, facts = row["locals"], row["facts"]
+    held, facts = row.get("locals", {}), row["facts"]
+    for name in ("member_a", "member_b", "member_c", "messages", "research"):
+        require(name in held, f"{name} not observed")
     publication = held["research"]["publication_id"]
     owners, keys = {}, {}
     for role, member in zip(("delivered", "unknown", "failed"), ("member_a", "member_b", "member_c")):
@@ -2203,13 +2215,13 @@ def check_members(row, stop):
         for item in items:
             customer, role, digest = owners[item["id"]]
             require((item["customer_id"], item["publication_id"], item["content_sha256"]) == (customer, publication, digest),
-                    f"line {line}: delivery owner")
+                    f"line {line}: delivery owner or content contradicts the assertion")
             count = {"delivered": 1, "failed": 6 if line == 642 else 5,
                      "unknown": 5 if line < 590 else 6 if line == 590 else 7}[role]
             actions = [] if role == "delivered" and line != 552 else ["reconcile_delivery"]
             require(type(item.get("attempt_count")) is int and item["attempt_count"] == count
                     and item.get("allowed_actions") == actions, f"line {line}: attempts or actions for {role}")
-    turns = row["lines"].count(541)
+    turns = min(5, row["lines"].count(541))
     expected = {
         "delivered": [(541, "send", "accepted")],
         "unknown": [(541, "send", "timeout")] + [(541, "lookup", "unknown")] * turns
@@ -2217,17 +2229,19 @@ def check_members(row, stop):
         "failed": [(541, "send", "rejected")] * turns + [(634, "send", "accepted")],
     }
     actual = {role: [] for role in expected}
+    require(len(row["effects"]) == len(row["traffic"]), "traffic differs from the effects")
     for event, call in zip(row["effects"], row["traffic"]):
         role = keys[event["key"]]
-        require(call["key"] == event["key"] and call["op"] == event["op"], "traffic of another original")
+        require(call["key"] == event["key"] and call["op"] == event["op"] and call["port"] == "M09"
+                and call["thread"] == event["thread"] and call["phase"] == "call"
+                and call["at"] == row["node"].split("::")[-1] + ":" + str(event["line"]), "traffic of another original")
         actual[role].append((event["line"], event["op"], call["answer"]))
     for role, steps in expected.items():
         # The count assertion itself may expose an extra send. Other roles and preceding turns still count.
         found = actual[role]
-        if stop == 560:
-            found = [x for n, x in enumerate(found) if not (n and x[1] == "send" and x == found[n-1])]
-            if role == "failed":
-                found = actual[role][:turns]
+        if stop == 560 and len(found) > 1 and found[0][1] == "send" and found[0] == found[1]:
+            if len(found) == 1 + sum(n < stop for n, _, _ in steps):
+                found = found[1:]
         require(found == steps[:len(found)] and len(found) >= sum(n < stop for n, _, _ in steps),
                 f"before line {stop}: {role} send/lookup order")
 
@@ -2267,7 +2281,7 @@ def check_answers(row):
     for r in row["requests"]:
         where, body, path = f"{row['node']} line {r['line']}", r["response"], r["path"]
         if r["status"] >= 400:
-            require(body.get("status", 0) == r["status"] * ("code" in body), f"{where}: {r['status']}, but its answer says {body.get('status')}")
+            require(body.get("status") == r["status"] and isinstance(body.get("code"), str) and body["code"], f"{where}: {r['status']}, but its answer says {body.get('status')}")
             require(set(body) <= {"code", "status", "digest"}, f"{where}: refused, but with {sorted(set(body) - {'code', 'status', 'digest'})}")
             continue
         asked = ACCESS.fullmatch(path)
@@ -2310,8 +2324,9 @@ def check_run(row, source):
     """Raise when the record of a watched test contradicts itself, whatever its result."""
     done, stop = walk(row, source)
     red = outcome(row) != "passed"
-    if not red and step_problem(row):
-        check_links(row)
+    if not red and (problem := step_problem(row)):
+        require(case_of(row["node"]).partition("[")[0] not in FACTS, f"{row['node']}: {problem}")
+        check_receipts(row)
         check_answers(row)
         return  # matrix reports this one as an error
     if "call" not in row["phases"]:
