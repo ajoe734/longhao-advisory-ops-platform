@@ -1,14 +1,18 @@
 import { confirmImpact, StatePanel } from "../shell/states";
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
-import type { RefundTimeline, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
+import { canRecord, matchesManualRenewal, matchesPeriod, renewalBillingLabel, renewalPeriod } from "../features/contracts_entitlements/renewalInstruction";
+import type { RenewalInstruction, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
+import { canReadRefund } from "../features/subscriptions/refund";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
-import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
+import { instantMicros } from "../features/analytics/AnalyticsTime";
+import type { AcceptanceReview, ChangeLookup, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
+import { changeDigest, reconcileChange, reserveChange, useChangeHold, type ChangeOperation } from "../features/contracts_entitlements/contractCommand";
 import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, failedState as m03Failed } from "../features/kyc_suitability";
 import { AvailableServices } from "../features/matching/AvailableServices";
@@ -352,10 +356,11 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
         setState({ kind: "denied" });
         return reservation.finish();
       }
-      if (value.version !== application.version || value.package_version_id !== application.package_version_id
+      const applicationChanged = value.version !== application.version || value.package_version_id !== application.package_version_id
           || value.state !== application.state || value.company_accepted_at || value.contract_id
-          || JSON.stringify(gatesFrom(value)) !== JSON.stringify(gatesFrom(application))) {
-        reservation.save({ ...original, kind: "changed" });
+          || value.customer_signature_id !== application.customer_signature_id;
+      if (applicationChanged || JSON.stringify(gatesFrom(value)) !== JSON.stringify(gatesFrom(application))) {
+        reservation.save({ ...original, kind: "changed", gatesOnly: !applicationChanged });
         return reservation.finish();
       }
       if (!value.customer_signature_id) throw new Error("申請尚無客戶簽署紀錄，無法送出公司決策。");
@@ -448,9 +453,17 @@ function SuitabilityHistory({ state, onReload }: { state: M03View<SuitabilityAss
 }
 
 const changeErrors: Record<string, string> = {
+  renewal_specialist_required: "暫停代登，請先交專責人員處理。既有服務仍依原約履行。",
+  renewal_period_mismatch: "服務期間或項目有變，請重新載入契約並核對本期全部服務。",
+  renewal_notice_mismatch: "未儲存，請核對本人原件、意願及時間。",
+  renewal_authorization_unavailable: "本期已付款或無法授權，未變更續訂意願。",
+  renewal_instruction_unchanged: "此意願已登記，請重新載入契約查核。",
   service_period_overlap: "新期間與目前期間重疊，會重複收費，未儲存。請修正起始日。",
   service_period_gap: "新期間與目前期間之間有空窗，未儲存。請修正起始日。",
   customer_consent_required: "條件已變更，需先取得客戶同意，未儲存。",
+  company_capability_not_approved: "此服務尚未獲准啟用，未儲存。請核對公司核准狀態。",
+  subscription_terms_unavailable: "請重新核對核定方案與固定費用，未儲存。",
+  contract_not_amendable: "契約目前不可變更，未儲存。",
   termination_already_registered: "此契約已登記終止，請重新載入。",
   contract_termination_registered: "此契約已登記終止，不能再續約。",
   stale_version: "契約已修改，請重新載入並比較後再決定。",
@@ -458,37 +471,118 @@ const changeErrors: Record<string, string> = {
 
 function changeFailure(failure: unknown) {
   const known = failure instanceof M02ApiError ? changeErrors[failure.problem.code] : undefined;
+  if (failure instanceof M02ApiError && known && failure.problem.code.startsWith("renewal_")) {
+    return known + (failure.problem.correlation_id ? `（參考識別 ${failure.problem.correlation_id}）` : "");
+  }
   if (known) return `${known}（${describe(failure)}）`;
-  return failure instanceof M02ApiError && failure.problem.status < 500
-    ? describe(failure) : `結果尚未確認，請重新載入契約核對後再決定，勿直接重送。（${describe(failure)}）`;
+  return describe(failure);
 }
 
-export function ContractScreen({ path, template, fetcher }: ScreenProps) {
-  const id = routeParam(path, template);
+function sameInstant(actual: string | null | undefined, expected: string | null) {
+  if (typeof actual !== "string" || typeof expected !== "string") return false;
+  const instant = instantMicros(actual);
+  return instant !== null && instant === instantMicros(expected);
+}
+
+function readableEntitlement(row: Entitlement, contract: Contract) {
+  const start = instantMicros(row.valid_from);
+  const end = instantMicros(row.valid_until);
+  return typeof row.id === "string" && !!row.id && typeof row.contract_id === "string" && !!row.contract_id
+    && typeof row.service_code === "string" && !!row.service_code && Number.isSafeInteger(row.version) && row.version > 0
+    && start !== null && end !== null && start < end
+    && Array.isArray(row.allowed_actions) && Array.isArray(row.restriction_codes)
+    && ["locked", "eligible", "active", "suspended", "expired", "revoked"].includes(row.state)
+    && (row.contract_id !== contract.id || contract.state !== "terminated" || ["revoked", "expired"].includes(row.state));
+}
+
+export function ContractScreen(props: ScreenProps) {
+  const id = routeParam(props.path, props.template);
+  if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
+  const operator = props.identity?.actor_type === "human" && props.identity.roles.includes("contract_operator");
+  return <ContractCase key={JSON.stringify([id, props.identity?.key, props.identity?.actor_id, operator])} operator={operator}
+    linkRefund={props.identity?.actor_type === "human" && canReadRefund(props.identity.roles)}
+    id={id} fetcher={props.fetcher} actor={props.identity?.actor_id ?? ""} />;
+}
+
+function ContractCase({ id, fetcher, actor, operator, linkRefund }: { id: string; fetcher: typeof fetch; actor: string; operator: boolean; linkRefund: boolean }) {
   const api = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const session = useMemo<{ live: boolean; lookup?: ChangeLookup }>(() => ({ live: false }), [api, id, actor]);
+  const [recovered, setRecovered] = useState<ChangeOperation>();
+  const recoveryStatus = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    session.live = true;
+    return () => { session.live = false; };
+  }, [session]);
   const [contract, reload] = useViewState<M02View<Contract>>(
-    () => id ? api.getContract(id).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m02Failed<Contract>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [api, id],
+    async () => {
+      const lookup = session.lookup;
+      session.lookup = undefined;
+      try {
+        const { value, etag } = await api.getContract(id, lookup);
+        if (value.id !== id || !value.tenant_id || !value.customer_id || !Number.isSafeInteger(value.version)
+          || value.version < 1 || etag !== '"' + value.version + '"') throw new Error("無法核對契約版本。");
+        if (session.live) setRecovered(reconcileChange(value, actor, lookup));
+        return { kind: "ready", value };
+      } catch (failure) { return m02Failed<Contract>(failure); }
+    },
+    { kind: "loading" }, [session],
   );
-  const customerId = contract.kind === "ready" ? (contract.value as unknown as { customer_id: string }).customer_id : null;
+  const currentContract = contract.kind === "ready" ? contract.value : null;
+  useLayoutEffect(() => {
+    // The original query button disappears after verification.
+    if (recovered && currentContract) recoveryStatus.current?.focus();
+  }, [recovered, currentContract]);
   const [entitlements, reloadEntitlements] = useViewState<M02View<Entitlement[]>>(
-    () => customerId ? api.listCustomerEntitlements(customerId).then((page) => page.items.length
-      ? { kind: "ready" as const, value: page.items }
-      : { kind: "empty" as const, message: "此契約尚無服務權限。" }).catch((failure) => m02Failed<Entitlement[]>(failure))
-      : Promise.resolve({ kind: "loading" }),
-    { kind: "loading" }, [api, customerId],
+    async () => {
+      if (!currentContract) return { kind: "loading" };
+      try {
+        const rows = new Map<string, Entitlement>();
+        const { customer_id, tenant_id } = currentContract;
+        let page = await api.listCustomerEntitlements(customer_id);
+        const asOf = page.as_of;
+        const cursors = new Set<string>();
+        for (;;) {
+          if (!sameInstant(page.as_of, asOf) || !Array.isArray(page.items)) throw new Error("無法核對權益資料時點。");
+          if (page.items.some(row => row.customer_id !== customer_id || row.tenant_id !== tenant_id)) return { kind: "denied" };
+          for (const row of page.items) {
+            if (rows.has(row.id) || !readableEntitlement(row, currentContract)) throw new Error("無法核對權益明細。");
+            rows.set(row.id, row);
+          }
+          if (page.next_cursor === null) break;
+          if (typeof page.next_cursor !== "string" || !page.next_cursor || cursors.has(page.next_cursor)) {
+            throw new Error("無法確認完整權益。");
+          }
+          cursors.add(page.next_cursor);
+          page = await api.listCustomerEntitlements(customer_id, { cursor: page.next_cursor, asOf });
+        }
+        return rows.size ? { kind: "ready", value: [...rows.values()] } : { kind: "empty", message: "此契約尚無服務權限。" };
+      } catch (failure) { return m02Failed<Entitlement[]>(failure); }
+    }, { kind: "loading" }, [api, currentContract],
   );
-  const applicationId = contract.kind === "ready" ? contract.value.application_id : null;
-  const [refund] = useViewState<RefundTimeline | null | undefined>(
-    () => applicationId ? subscriptionRequest<Progress>(fetcher, `/subscriptions/applications/${encodeURIComponent(applicationId)}`)
-      .then((result) => result.value.refund ?? null).catch(() => undefined) : Promise.resolve(undefined),
-    undefined, [fetcher, applicationId],
+  // Each successful contract read starts a fresh lookup, even for the same
+  // application. Never show the previous snapshot's refund during that lookup.
+  const [refund, reloadRefund] = useViewState<{ source: Contract; value?: Progress["refund"] } | null>(
+    async () => {
+      if (!currentContract?.application_id) return null;
+      const source = currentContract;
+      try {
+        const { value } = await subscriptionRequest<Progress>(fetcher, `/subscriptions/applications/${encodeURIComponent(source.application_id)}`);
+        if (value.application_id !== source.application_id || value.contract_id !== source.id) return { source };
+        // A lagging projection of the same application can still say refund=null
+        // until it has observed this particular termination.
+        if (source.state === "terminated" && (value.contract_state !== "terminated"
+          || !sameInstant(value.termination_effective_at, source.terminated_at))) return { source };
+        return { source, value: value.refund };
+      } catch { /* The contract may already be terminated while finance is unavailable. */ }
+      return { source };
+    }, null, [fetcher, currentContract],
   );
-  const [changing, setChanging] = useState(false);
+  const freshRefund = refund?.source === currentContract ? refund : null;
+  const hold = useChangeHold(currentContract, actor);
+  const changing = hold?.kind === "busy";
   const [changeError, setChangeError] = useState<string | null>(null);
-  if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
+  const [specialistHold, setSpecialistHold] = useState<Contract>();
   const suspend = async (entitlementId: string, etag: string, reasonCode: string, evidenceRef: string) => {
     try {
       if (!confirmImpact({ subject: `契約 ${id} 的服務權限 ${entitlementId}`, version: etag,
@@ -499,51 +593,142 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
       reloadEntitlements();
     } catch (failure) { setError(describe(failure)); }
   };
-  // One contract command at a time, always against the version the operator is looking at.
-  const change = async (run: (current: Awaited<ReturnType<FetchM02Api["getContract"]>>) => Promise<boolean>) => {
-    if (changing) return;
-    setChanging(true);
+  const change = async (request: TerminationRequest | RenewalRequest | RenewalInstruction) => {
+    const instruction = "decision" in request;
+    const termination = "evidenceId" in request;
+    const operation: ChangeOperation = instruction ? "record_renewal_instruction" : termination ? "terminate_contract" : "create_contract_amendment";
+    if (!session.live || !currentContract || !actor || hold || (instruction && !operator)) return;
+    const reservation = reserveChange(currentContract, operation);
+    if (!reservation) return;
+    const original = { actor, operation, version: currentContract.version, key: reservation.key, sent: new Date().toISOString(), digest: "" };
     setChangeError(null);
+    setRecovered(undefined);
+    let sent = false;
     try {
-      const current = await api.getContract(id);
-      if (contract.kind !== "ready" || contract.value.version !== current.value.version) {
-        setChangeError("契約已修改，請重新載入並比較後再決定。");
-      } else if (await run(current)) {
-        reload();
-        reloadEntitlements();
+      const { value, etag } = await api.getContract(id);
+      if (!session.live) return;
+      if (value.id !== id || value.tenant_id !== currentContract.tenant_id || value.customer_id !== currentContract.customer_id
+        || value.application_id !== currentContract.application_id || !value.allowed_actions.includes(operation)) {
+        setChangeError("無法核對本契約或操作權限，未送出。請重新載入。");
+        return;
       }
-    } catch (failure) { setChangeError(changeFailure(failure)); } finally { setChanging(false); }
+      if (original.version !== value.version || etag !== '"' + original.version + '"') {
+        reservation.save({ ...original, kind: "changed" });
+        return;
+      }
+      const [terms] = value.service_selections;
+      if (!terms) throw new Error("契約條件尚未確認。");
+      const period = renewalPeriod(value);
+      if (!instruction && !termination && !matchesManualRenewal(currentContract, value)) {
+        setChangeError("續約條件已變更，未送出。請重新載入並核對方案、服務期間、費用與客戶意願。");
+        return;
+      }
+      if (instruction) {
+        const shown = renewalPeriod(currentContract);
+        if (!period || !shown || !matchesPeriod(shown, period)
+          || shown.decision !== period.decision || shown.autoRenew !== period.autoRenew
+          || !canRecord(value, period, request.decision)) {
+          setChangeError("續訂條件已變更，未送出。請重新載入並核對本期服務及授權資格。");
+          return;
+        }
+        if (!confirmImpact({ subject: `契約 ${id}，本期全部服務 ${period.codes.join("、")}`, version: value.version,
+          effective: `原件 ${request.requested_at}，本期至 ${period.end}`, amount: "不扣款、不退款",
+          consequence: (request.decision === "declined" ? "登記不續約並取消自動續訂" : "依本人原件授權自動續訂")
+            + "，保留已付期間權益，不終止契約" })) return;
+      } else if (!confirmImpact({ subject: `契約 ${id}`, version: value.version, effective: request.effectiveAt,
+        amount: termination ? (request.refundEvaluationRequired ? "待財會評估" : "依原通知不新增退款評估")
+          : `${renewalBillingLabel(value)} ${request.amount} ${terms.quoted_price.currency}`,
+        consequence: termination ? "於生效時間終止此契約的服務，其他契約不受影響" : "新增接續期間；目前期間與其他契約不變" })) return;
+
+      const body = instruction ? request : termination ? {
+        requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode,
+        customer_request_evidence_id: request.evidenceId, refund_evaluation_required: request.refundEvaluationRequired,
+      } : {
+        amendment_type: "renewal", new_package_version_id: value.package_version_id, effective_at: request.effectiveAt,
+        service_selections: [{ ...terms, quoted_price: { ...terms.quoted_price, amount: request.amount } }],
+        ...(request.consentId ? { customer_consent_evidence_id: request.consentId } : {}),
+      };
+      original.digest = await changeDigest(id, body);
+      if (!session.live) return;
+      original.sent = new Date().toISOString();
+      reservation.save({ ...original, kind: "unknown" });
+      sent = true;
+      if (instruction) {
+        const result = await api.recordRenewalInstruction(id, etag, request, original.key);
+        const receipt = result.value;
+        const recorded = receipt && renewalPeriod(receipt);
+        if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
+          || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
+          || result.etag !== '"' + receipt.version + '"' || !period || !recorded || !matchesPeriod(period, recorded)
+          || recorded.decision !== request.decision || recorded.autoRenew !== (request.decision === "authorized")) {
+          if (session.live) reload();
+          return;
+        }
+      } else if (termination) {
+        const result = await api.terminateContract(id, etag, body, original.key);
+        const receipt = result.value;
+        if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
+          || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
+          || result.etag !== '"' + receipt.version + '"'
+          || !sameInstant(receipt.termination_requested_at, request.requestedAt)
+          || !sameInstant(receipt.termination_effective_at, request.effectiveAt)) {
+          // Refresh the two timelines even if the response cannot identify the
+          // original write. A GET does not release the unknown marker.
+          if (session.live) reload();
+          return;
+        }
+      } else {
+        const result = await api.createContractAmendment(id, etag, body, original.key);
+        const receipt = result.value;
+        if (!receipt?.id || receipt.contract_id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
+          || receipt.package_version_id !== value.package_version_id || result.etag !== '"' + (value.version + 1) + '"') return;
+      }
+      reservation.save({ ...original, kind: "confirmed" });
+      if (session.live) reload();
+    } catch (failure) {
+      const problem = failure instanceof M02ApiError ? failure.problem : null;
+      if (sent && problem?.status === 412) {
+        reservation.save({ ...original, kind: "changed" });
+      } else if (!sent || (problem && ([400, 401, 403, 404, 422, 428].includes(problem.status)
+          || (problem.status === 409 && Object.hasOwn(changeErrors, problem.code))))) {
+        if (sent) reservation.save(null);
+        if (session.live && instruction && problem?.code === "renewal_specialist_required") setSpecialistHold(currentContract);
+        if (session.live) setChangeError(sent ? changeFailure(failure) : "未送出，請核對原契約與操作儲存狀態。");
+      } else if (problem?.correlation_id) {
+        reservation.save({ ...original, kind: "unknown", reference: problem.correlation_id });
+      }
+    } finally {
+      reservation.finish();
+    }
   };
-  const terminate = (request: TerminationRequest) => change(async (current) => {
-    if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version, amount: "待財會評估",
-      effective: request.effectiveAt, consequence: "於生效時間終止此契約的服務並啟動退費評估，其他契約不受影響" })) return false;
-    await api.terminateContract(id, current.etag, { requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode, customer_request_evidence_id: request.evidenceId, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
-    return true;
-  });
-  const renew = (request: RenewalRequest) => change(async (current) => {
-    const [terms] = current.value.service_selections;
-    if (!terms) return false;
-    if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version, amount: `${request.amount} ${terms.quoted_price.currency}`,
-      effective: request.effectiveAt, consequence: "新增接續期間；目前期間與其他契約不變" })) return false;
-    await api.createContractAmendment(id, current.etag, {
-      amendment_type: "renewal", new_package_version_id: current.value.package_version_id, effective_at: request.effectiveAt,
-      service_selections: [{ ...terms, quoted_price: { ...terms.quoted_price, amount: request.amount } }],
-      ...(request.consentId ? { customer_consent_evidence_id: request.consentId } : {}),
-    }, idempotencyKey("create_contract_amendment"));
-    return true;
-  });
   return <><ActionError error={error} />
     {contract.kind === "ready" && contract.value.state === "terminated" &&
       <StatePanel kind="terminal" status="已終止" effective={contract.value.terminated_at ?? "未提供"}
         impact={`契約 ${id} 的對應服務`} />}
-    {contract.kind === "ready" && <CaseDrawer open="契約變更、續期與終止" title="契約變更、續期與終止影響">
-      {/* A new version starts from its own terms and dates. */}
-      <ContractChangePanel key={contract.value.version} contract={contract.value} entitlements={entitlements.kind === "ready" ? entitlements.value : []}
-        refund={refund} busy={changing} error={changeError} onRenew={renew} onTerminate={terminate} />
-    </CaseDrawer>}
+    {contract.kind === "error" && <button type="button" onClick={reload}>重試讀取契約</button>}
+    <CaseDrawer available={contract.kind === "ready"} open="契約變更、續期與終止" title="契約變更、續期與終止影響">
+      {hold?.kind === "unknown" && <StatePanel kind="unknown" request={hold.key} sent={hold.sent}
+        owner="契約營運" last="尚無命令回執" query={() => {
+          session.lookup = { operation: hold.operation, key: hold.key };
+          reload();
+        }}
+        guidance={`結果尚未確認，請以原操作鍵核對回執。原版本 ${hold.version}，重新載入契約不會解除鎖定。${hold.reference ? "參考識別 " + hold.reference : ""}`} />}
+      {hold?.kind === "blocked" && <p role="alert">無法核對原操作，請由原操作人查明，勿重送。</p>}
+      {hold?.kind === "changed" && <p role="alert">契約已修改，請重新載入並比較後再決定。</p>}
+      {hold?.kind === "confirmed" && <p role="status">已收到操作回執，請重新載入新版契約。</p>}
+      {recovered && !hold && currentContract && <p ref={recoveryStatus} tabIndex={-1} role="status">已核對原操作回執，{recovered === "record_renewal_instruction"
+        ? "續訂意願已登記，請核對最新一期的狀態。" : recovered === "terminate_contract"
+        ? "終止通知已登記，請核對生效時間與退款狀態。" : "續約已登記，請核對新期間。"}</p>}
+      {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
+        entitlements={entitlements} onReloadEntitlements={reloadEntitlements}
+        linkRefund={linkRefund} refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}
+        busy={!actor || !!hold} error={changeError} onRenew={change} onTerminate={change} onInstruction={operator && specialistHold !== currentContract ? change : undefined} />
+        : <p role="status">{contract.kind === "loading" ? "契約載入中…" : "契約目前無法確認。"}</p>}
+      <button type="button" disabled={changing || contract.kind === "loading"} onClick={() => { setChangeError(null); reload(); }}>重新載入契約</button>
+    </CaseDrawer>
     <ContractEntitlementDetail contractState={contract} entitlementsState={entitlements.kind === "ready"
       ? { ...entitlements, value: entitlements.value.filter((row) => row.contract_id === id) } : entitlements}
-      onSuspend={suspend} onReload={() => { reload(); reloadEntitlements(); }} /></>;
+      onSuspend={suspend} onReload={reload} /></>;
 }
 
 export function EntitlementsScreen(props: ScreenProps) {

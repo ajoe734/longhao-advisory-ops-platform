@@ -235,6 +235,18 @@ class SyntheticSourceInputs:
                 and period.predecessor_service_id == previous.contract_service_id
                 and period.service_code == previous.feature_code and period.starts_at == previous.valid_until)
 
+    @staticmethod
+    def _renewal_setting(periods):
+        """All services in one M02 term renew together. Preserve legacy automatic flags."""
+        settings = {(period.auto_renew, getattr(period, "renewal_instruction", None)) for period in periods}
+        if len(settings) != 1:
+            return False, "inconsistent"
+        automatic, instruction = settings.pop()
+        if (not isinstance(automatic, bool) or instruction not in (None, "authorized", "declined")
+                or (instruction is not None and automatic != (instruction == "authorized"))):
+            return False, "inconsistent"
+        return automatic, instruction
+
     def renewal(self, tenant_id, contract_id, entitlement_id, at):
         if tenant_id != self.world.tenant_id:
             return None
@@ -253,33 +265,53 @@ class SyntheticSourceInputs:
                 if not rows:
                     return None
             row = max(rows, key=lambda item: item.valid_until)
+            # Scheduled termination clips access, not the agreed billing period.
+            contract = state.contracts.get((tenant_id, contract_id))
             service = state.contract_services.get((tenant_id, row.contract_service_id))
+            term_end = row.valid_until
+            if (contract and contract.termination_effective_at == term_end and service
+                    and service.contract_id == contract_id and service.service_code == row.feature_code
+                    and service.starts_at == row.valid_from and service.starts_at < term_end < service.ends_at):
+                term_end = service.ends_at
+            periods = [period for (tenant, _), period in state.contract_services.items()
+                       if tenant == tenant_id and period.contract_id == contract_id]
+            current = [period for period in periods
+                       if period.starts_at == row.valid_from and period.ends_at == term_end]
+            automatic, instruction = self._renewal_setting(current)
+            services = {row.contract_service_id: row.feature_code}
+            if instruction is not None:
+                # A peer's unresolved payment must not be recorded as a refusal.
+                services = {period.id: period.service_code for period in current}
+                initial = [(period.service_chain_id, period.service_code) for period in periods
+                           if period.predecessor_service_id is None]
+                if (services.get(row.contract_service_id) != row.feature_code
+                        or sorted(initial) != sorted((period.service_chain_id, period.service_code) for period in current)):
+                    instruction = "inconsistent"
             # An upgrade also names the contract before it. Only the same service continues this one.
             successor = next((key for (tenant, key), later in sorted(state.contracts.items())
                               if tenant == tenant_id and later.preceding_contract_id == contract_id
                               and later.customer_id == row.customer_id
                               and later.status in {"accepted", "effective", "terminated", "expired"}
-                              # A cancellation at the boundary leaves no part of the next term covered.
-                              and (later.termination_effective_at is None or later.termination_effective_at > row.valid_until)
-                              and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
-            extensions = [period.id for (tenant, _), period in state.contract_services.items()
-                          if tenant == tenant_id and self._continues(period, row)]
-            contract = state.contracts.get((tenant_id, contract_id))
-            # A notice belongs to the ending term even after the worker revokes its rights.
-            stopping = bool(contract and contract.termination_effective_at
-                            and contract.termination_effective_at <= row.valid_until)
-            # M02 sets payment_condition_ref only on activation and retains it on
-            # revocation. A revoked right alone may never have been activated.
-            activated = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
-                         if tenant == tenant_id and item.contract_service_id in extensions
-                         and item.feature_code == row.feature_code
-                         and (item.status == "active" or item.payment_condition_ref)}
-            return row, bool(service and service.auto_renew), successor, extensions, stopping, activated
+                              and (later.termination_effective_at is None or later.termination_effective_at > term_end)
+                              and any(item["service_code"] in services.values() for item in later.service_selections)), None)
+            extensions = {period.id: period for period in periods
+                          if services.get(period.predecessor_service_id) == period.service_code
+                          and period.starts_at == term_end}
+            stopping = bool(contract and contract.termination_effective_at and contract.termination_effective_at <= term_end)
+            facts = RenewalFacts(term_end, "automatic" if automatic else "manual",
+                                 successor_contract_id=successor, termination_registered=stopping,
+                                 renewal_instruction=instruction)
+            active = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
+                      if tenant == tenant_id and item.contract_id == contract_id and item.customer_id == row.customer_id
+                      and item.contract_service_id in extensions
+                      and (item.status == "active" or item.payment_condition_ref)}
+            invoiceable = services | {key: period.service_code for key, period in extensions.items()}
+            return row.customer_id, facts, invoiceable, set(extensions), active
 
         found = self._read("M02", read)
         if not found:
             return None
-        entitlement, automatic, successor, extensions, stopping, activated = found
+        customer_id, facts, invoiceable, extensions, active = found
 
         def payments(state):
             rows = []
@@ -288,45 +320,45 @@ class SyntheticSourceInputs:
                 # Before amendment, finance can bill the next term on the current
                 # service ID. After amendment it uses the direct successor ID.
                 if (tenant == tenant_id and invoice and invoice.contract_id == contract_id
-                        and invoice.customer_id == entitlement.customer_id
-                        and any(line.service_code == entitlement.feature_code
-                                and line.contract_service_id in (entitlement.contract_service_id, *extensions)
-                                and line.service_period_start == entitlement.valid_until.date()
+                        and invoice.customer_id == customer_id
+                        and any(invoiceable.get(line.contract_service_id) == line.service_code
+                                and line.service_period_start == facts.ends_at.date()
                                 for line in invoice.lines)):
                     # M14 may accept multiple payments on one invoice. Never
                     # pool amounts across invoices or equate an instalment with settlement.
                     status = payment.status
                     if status == "paid" and invoice.paid_amount < invoice.total_amount:
                         status = "partial"
-                    rows.append((payment.created_at, payment.id, status, invoice.id))
+                    rows.append((payment.created_at, payment.id, status, payment.invoice_id))
             return sorted(rows)
 
         rows = self._read("M14", payments) or []
         # One unanswered payment outranks any other result: nobody may assume it failed.
         open_rows = [row for row in rows if row[2] in {"pending", "authorized", "unknown"}]
-        # A confirmed period receipt resolves the extension, but cannot resolve
-        # another outstanding payment attempt on that term.
-        mode = "automatic" if automatic else "manual"
         if open_rows:
-            return RenewalFacts(entitlement.valid_until, mode, "unknown", open_rows[-1][1], successor, stopping)
-        # A paid sibling invoice does not clear another invoice's balance.
-        partial = {invoice for _, _, status, invoice in rows if status == "partial"}
+            return replace(facts, payment="unknown", payment_id=open_rows[-1][1])
+        # The term may span several invoices. A full payment or an activation
+        # receipt on one service cannot clear the balance on a different bill.
+        partial = [row for row in rows if row[2] == "partial"]
         if partial:
-            outstanding = [row for row in rows if row[3] in partial and row[2] in {"partial", "failed"}]
-            failed = [row for row in outstanding if row[2] == "failed"]
-            return RenewalFacts(entitlement.valid_until, mode, "failed", (failed or outstanding)[-1][1], successor, stopping)
-        for period_id in sorted(extensions, key=lambda key: (key in activated, key)):
+            outstanding = {row[3] for row in partial}
+            failed = [row for row in rows if row[2] == "failed" and row[3] in outstanding]
+            return replace(facts, payment="failed", payment_id=(failed or partial)[-1][1])
+        # Only M02 can confirm an extension on this contract, including its period identity.
+        # A paid but inactive service must not be masked by an active sibling on the same term.
+        missing = extensions - active if facts.ends_at <= at else set()
+        for period_id in sorted(extensions, key=lambda key: (key not in missing, key)):
             receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
             if receipt:
-                return RenewalFacts(entitlement.valid_until, mode, "settled", receipt, contract_id, stopping,
-                                    activation_missing=(entitlement.valid_until <= at
-                                                        and period_id not in activated))
+                return replace(facts, payment="settled", payment_id=receipt, successor_contract_id=contract_id,
+                               activation_missing=period_id in missing)
+        if not rows:
+            return facts
         paid_rows = [row for row in rows if row[2] == "paid"]
         failed_rows = [row for row in rows if row[2] == "failed"]
         # For an outstanding balance, finance needs the failed attempt if one exists.
-        latest = (paid_rows or failed_rows or rows)[-1] if rows else None
-        status = "settled" if paid_rows else "failed" if rows else "none"
-        return RenewalFacts(entitlement.valid_until, mode, status, latest[1] if latest else None, successor, stopping)
+        latest = (paid_rows or failed_rows or rows)[-1]
+        return replace(facts, payment="settled" if paid_rows else "failed", payment_id=latest[1])
 
     def held_entitlement(self, tenant_id, customer_id, service_code, at):
         if tenant_id != self.world.tenant_id:

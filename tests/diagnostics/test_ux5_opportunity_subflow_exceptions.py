@@ -3,8 +3,9 @@
 ``test_ok_*`` asserts behaviour that meets the work packet. ``test_gap_*`` pins
 a defect that exists today: a pass there means the gap is REPRODUCED, never that
 the design is met. UX5-OPPORTUNITY fixed the CRM gaps and turned their tests into
-``test_ok_*``. The remaining gaps belong to M01 and M02. For the M14 payment
-checks see tests/modules/finance_control/ux5-payment-collection.md.
+``test_ok_*``. Both test_f_e04_* cases check composed behaviour.
+The remaining gap concerns M01. For M14 payment checks see
+tests/modules/finance_control/ux5-payment-collection.md.
 
 Only the upstream signal feed, the clock and the external providers are
 synthetic. Cases already covered elsewhere are cited in the report, not copied.
@@ -219,7 +220,13 @@ def test_ok_b_e02_a_solved_complaint_still_needs_a_confirmed_need(s, monkeypatch
     resumed = confirm_need(s, seller, path, waiting.etag)
     assert resumed.body["outreach_exclusion"] is None and "recommend" in resumed.body["allowed_actions"]
     assert call(s, seller, "POST", path, {"action": "recommend"}, resumed.etag).body["recommended_at"]
-    assert originals(s, member) == before and len(opportunities(s, member["customer_id"])) == 1
+    # M13 has resolved the complaint but has not closed it. Only the
+    # operator's renewal action is withheld. All contract data and rights remain identical.
+    contract, rights = before
+    actions = contract["allowed_actions"].copy()
+    actions.remove("record_renewal_instruction")
+    assert originals(s, member) == ({**contract, "allowed_actions": actions}, rights)
+    assert len(opportunities(s, member["customer_id"])) == 1
 
 
 def test_ok_b_e03_declined_upgrade_keeps_service_and_denominator(s, monkeypatch):
@@ -678,19 +685,127 @@ def test_ok_f_e02_no_retry_until_policy_approval(s, monkeypatch):
     assert (todo["action_type"], todo["reason_codes"]) == ("resolve_issue", ["payment_not_authorized", "payment_policy_pending"])
 
 
-def test_gap_f_e04_no_auto_renewal_control_and_cutoff_requires_tick(s, monkeypatch):
+def renewal_notice(s, member, contract, *, wrong_field=None):
+    """Create the original customer document in the synthetic asset store."""
+    import json
+    from modules.contracts_entitlements.domain import wire_time
+
+    m02 = s.service("M02", "service")
+    tenant, cid = s.world.tenant_id, member["contract_id"]
+    services = m02.repository.read(lambda state: sorted(
+        (r for (owner, _), r in state.contract_services.items() if owner == tenant and r.contract_id == cid),
+        key=lambda r: r.id))
+    requested = wire_time(datetime.now(timezone.utc))
+    document = {
+        "purpose": "renewal_instruction", "tenant_id": tenant, "contract_id": cid,
+        "customer_id": member["customer_id"], "contract_version": contract["version"],
+        "package_version_id": contract["package_version_id"], "decision": "declined",
+        "requested_at": requested, "currency": "TWD",
+        "services": [{"contract_service_id": r.id, "service_chain_id": r.service_chain_id,
+                      "starts_at": wire_time(r.starts_at), "ends_at": wire_time(r.ends_at),
+                      "service_code": r.service_code, "amount": r.untaxed_contract_amount,
+                      "terms": r.features_snapshot} for r in services],
+    }
+    if wrong_field:
+        document[wrong_field] = str(uuid4())
+    asset = s.asset(f"synthetic renewal {uuid4()}", customer_id=member["customer_id"],
+                    content=json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    classification="customer_confidential")
+    return {"decision": "declined", "contract_service_ids": [r.id for r in services],
+            "requested_at": requested, "customer_request_evidence_id": asset.asset_id}
+
+
+def test_f_e04_decline_is_not_a_termination_and_service_expires_normally(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    customer, cid = member["customer_id"], member["contract_id"]
+    path = "/contracts/" + cid
+    rights = f"/customers/{customer}/entitlements"
+    contract, items = originals(s, member)
+    assert "record_renewal_instruction" in published(s)
+    assert "record_renewal_instruction" in contract["allowed_actions"]
+    assert contract["services"][0]["renewal_instruction"] is None
+    assert contract["services"][0]["can_authorize_renewal"] is False
+    end = ends_at(items)
+    at(s, end - timedelta(days=40))
+    offer = next(row for row in generate(s, "S05").body["decisions"] if row["customer_id"] == customer)
+    opened(s, offer)
+    command = path + "/renewal-instructions"
+    request = renewal_notice(s, member, contract)
+    tag = call(s, "contract-operator", "GET", path).etag
+    key = "customer-request:" + str(uuid4())
+    repository = s.service("M02", "service").repository
+
+    def rejected_only(previous, code):
+        # Rejections must be audited. No business data, receipt or outbox write is allowed.
+        after = repository.snapshot()
+        audit, = after.audit_events[len(previous.audit_events):]
+        assert (audit.action, audit.result, audit.reason_code) == ("m02.record_renewal_instruction", "rejected", code)
+        assert after == replace(previous, audit_events=[*previous.audit_events, audit])
+
+    for field in ("customer_id", "contract_id"):
+        original = repository.snapshot()
+        invalid = renewal_notice(s, member, contract, wrong_field=field)
+        rejected = call(s, "contract-operator", "POST", command, invalid, tag, expect=(422,))
+        assert rejected.body["code"] == "renewal_notice_mismatch"
+        rejected_only(original, rejected.body["code"])
+
+    finance = s.world.modules["M14"].repository
+    before = finance.snapshot()
+    called = call(s, "contract-operator", "POST", command, request, tag, key=key)
+    row, = called.body["services"]
+    assert (row["auto_renew"], row["renewal_instruction"]) == (False, "declined")
+    assert called.body["termination_effective_at"] is None
+    assert called.body["service_ends_at"] == contract["service_ends_at"]
+    assert called.body["version"] == contract["version"] + 1
+    committed = repository.snapshot()
+    assert call(s, "contract-operator", "POST", command, request, tag, key=key) == called
+    assert repository.snapshot() == committed
+    stale = call(s, "contract-operator", "POST", command, request, tag, expect=(412,))
+    assert stale.body["code"] == "stale_version"
+    rejected_only(committed, stale.body["code"])
+    looked_up = s.call("contract-operator", "GET", path, headers={
+        "X-Contract-Change-Operation": "record_renewal_instruction", "X-Contract-Change-Key": key})
+    assert looked_up.body["change_receipt"]["contract_version"] == called.body["version"]
+    assert originals(s, member)[1] == items
+    s.world.tick()
+    recorded = [e for e in s.world.events if e["event_type"] == "contract.renewal_instruction_recorded"]
+    assert len(recorded) == 1 and recorded[0]["payload"]["decision"] == "declined"
+    event_id = recorded[0]["event_id"]
+    failures = [f for f in s.world.failures if f.get("event_id") == event_id]
+    assert not failures, failures
+    deliveries = [(d.target, d.status) for d in s.world.deliveries if d.event_id == event_id]
+    assert sorted(deliveries) == [("M10", "applied"), ("M11", "applied"), ("M14", "applied")]
+    after = finance.snapshot()
+    notice = after.renewal_notices[s.world.tenant_id, event_id]
+    assert (notice.contract_id, notice.customer_id, notice.decision) == (cid, customer, "declined")
+    assert before.invoices == after.invoices and before.payments == after.payments
+    assert not [w for w in work_items(s, customer) if w["worklist"] == "renewal" and w["state"] == "open"]
+    assert [o.status for o in opportunities(s, customer)] == ["lost"]
+    for days in (29, 1):
+        at(s, end - timedelta(days=days))
+        s.world.tick()
+        assert not [w for w in work_items(s, customer) if w["worklist"] == "renewal" and w["state"] == "open"]
+        assert not [r for r in generate(s, "S05").body["decisions"] if r["reason"] == "assigned"]
+    now = end - timedelta(microseconds=1)
+    monkeypatch.setattr(s.service("M02", "service"), "_clock", lambda: now)
+    assert originals(s, member)[1] == items
+    now = end
+    assert [r["state"] for r in call(s, "contract-operator", "GET", rights).body["items"]] == ["expired"]
+    s.world.tick()
+    assert call(s, "contract-operator", "GET", path).body["terminated_at"] is None
+    assert [r["state"] for r in call(s, "contract-operator", "GET", rights).body["items"]] == ["expired"]
+
+
+def test_f_e04_explicit_termination_revokes_at_cutoff_even_before_tick(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     contract, items = originals(s, member)
-    # GAP: neither the contract nor any published route knows about automatic renewal.
-    assert "auto_renew" not in str(contract)
-    assert not [name for name in published(s) if "renew" in name]
     end = ends_at(items)
     assert end > datetime.now(timezone.utc) + timedelta(days=300)
     path = f"/contracts/{member['contract_id']}"
     rights = f"/customers/{member['customer_id']}/entitlements"
     notice = termination_request(
         s, member["customer_id"], member["contract_id"], requested_at=iso(s.now),
-        effective_at=contract["service_ends_at"], reason_code="customer_no_renewal",
+        effective_at=contract["service_ends_at"], reason_code="customer_requested_termination",
         refund_evaluation_required=False,
     )
     etag = call(s, "contract-operator", "GET", path).etag
@@ -702,8 +817,8 @@ def test_gap_f_e04_no_auto_renewal_control_and_cutoff_requires_tick(s, monkeypat
     s.world.tick()
     assert originals(s, member)[1] == items
     now = end
-    # GAP on dev: the read still shows active until the due termination worker runs.
-    assert [row["state"] for row in call(s, "contract-operator", "GET", rights).body["items"]] == ["active"]
+    # A separate, verified termination notice takes effect at its stated time.
+    assert [row["state"] for row in call(s, "contract-operator", "GET", rights).body["items"]] == ["revoked"]
     s.world.tick()
     ended = call(s, "contract-operator", "GET", path).body
     assert ended["state"] == "terminated" and ended["terminated_at"] == contract["service_ends_at"]

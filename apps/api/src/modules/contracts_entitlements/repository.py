@@ -20,6 +20,7 @@ from .domain import (
     Job,
     OutboxEvent,
     PackageVersion,
+    RenewalInstruction,
     SignatureSession,
 )
 
@@ -37,6 +38,7 @@ class StoreState:
     company_acceptances: dict[tuple[str, str], CompanyAcceptance] = field(default_factory=dict)
     contracts: dict[tuple[str, str], Contract] = field(default_factory=dict)
     contract_by_application: dict[tuple[str, str], str] = field(default_factory=dict)
+    renewal_instructions: dict[tuple[str, str], RenewalInstruction] = field(default_factory=dict)
     contract_services: dict[tuple[str, str], ContractService] = field(default_factory=dict)
     entitlements: dict[tuple[str, str], Entitlement] = field(default_factory=dict)
     entitlement_by_service_feature: dict[tuple[str, str, str], str] = field(default_factory=dict)

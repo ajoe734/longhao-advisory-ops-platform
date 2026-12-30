@@ -156,6 +156,20 @@ class RenewalFacts:
     termination_registered: bool = False
     # A receipt exists but the new M02 entitlement is not active at term start.
     activation_missing: bool = False
+    # M02's instruction concerns only this period. It never changes paid rights.
+    renewal_instruction: str | None = None
+
+    @property
+    def notice_blocker(self) -> str | None:
+        if self.termination_registered:
+            return "non_renewal_registered"
+        if self.renewal_instruction == "declined":
+            if self.successor_contract_id or self.payment == "settled":
+                return "already_renewed"
+            return "non_renewal_registered"
+        if self.renewal_instruction not in (None, "authorized"):
+            return "source_condition_missing"
+        return None
 
     @property
     def payment_blocker(self) -> str | None:
@@ -177,10 +191,10 @@ class RenewalFacts:
     def offer_blocker(self, now: datetime, *, retention: bool = False) -> str | None:
         if self.payment_blocker:
             return self.payment_blocker
-        if self.termination_registered:
-            return "non_renewal_registered"
-        if route := self.settled_route(now, retention=retention):
+        if not self.termination_registered and (route := self.settled_route(now, retention=retention)):
             return route
+        if notice := self.notice_blocker:
+            return notice
         if self.successor_contract_id:
             return "already_renewed"
         if self.mode == "automatic" and not retention:
@@ -318,6 +332,11 @@ class SourceDecision:
     @property
     def renewal_snapshot(self) -> dict | None:
         return (self.facts or {}).get("renewal")
+
+    @property
+    def renewal_routes(self) -> tuple[str | None, str | None]:
+        checks = dict(self.checks)
+        return checks.get("renewal_payment"), checks.get("renewal_notice")
 
     @property
     def waiting(self) -> bool:

@@ -394,7 +394,8 @@ class SourceCrmService(CrmService):
                 decision = self._evaluate(state, tenant, signal, applicable, now, hold=self._rule_hold(tenant, applicable, now))
                 existing = state.source_decisions.get((tenant, signal.id))
                 if (existing and source != "S06" and decision.reason == existing.reason
-                        and decision.renewal_snapshot == existing.renewal_snapshot):
+                        and decision.renewal_snapshot == existing.renewal_snapshot
+                        and decision.renewal_routes == existing.renewal_routes):
                     continue  # Still waiting for the same fact. Keep the first result and its time.
                 if source == "S06":
                     # After a lost response, recover the original M13 receipt even
@@ -614,16 +615,7 @@ class SourceCrmService(CrmService):
             assignment.reclassified = Reclassification(command["classification"], command["reason"], context.actor_id, now, case_id)
         elif reason == "withdrawn":
             assignment.withdrawn_at = command["withdrawn_at"]
-        opportunity.status = "lost"
-        opportunity.loss_reason_code = reason
-        assignment.failed_at = now
-        assignment.failure_reason = reason
-        assignment.outcome = reason
-        assignment.next_step = None
-        assignment.next_step_due_at = None
-        for item in state.work_items.values():
-            if item.tenant_id == tenant and item.opportunity_id == opportunity.id:
-                self._complete_work_item(item, now)
+        self._record_loss(state, opportunity, assignment, reason, now)
 
     def _need_confirmed(self, state, opportunity, assignment):
         demand = assignment.signal.demand
@@ -1078,11 +1070,14 @@ class SourceCrmService(CrmService):
             check("annual_reference", not self._annual_reference(state, tenant, signal), "annual_reference_mismatch")
         offer = provider.offer(tenant, signal.offer_code, now)
         facts, renewal = self._live_facts(tenant, signal, offer, now)
+        limits = self._contact_limit_reason(state, tenant, signal, now)
         if source == "S05":
             # Contract operations and finance act on these whether or not sales may contact the customer.
             checks.extend(self._renewal_fact_checks(signal, renewal, now))
+            if renewal and renewal.renewal_instruction == "declined" and limits in {"outreach_suppressed", "service_restricted"}:
+                checks.insert(-1, ("renewal_service_hold", limits))
         checks.append(("contact_basis", self._contact_basis_reason(state, tenant, signal)))
-        checks.append(("contact_limits", self._contact_limit_reason(state, tenant, signal, now)))
+        checks.append(("contact_limits", limits))
         check("suitability", not signal.eligible or (source in UPGRADE_SOURCES and not self._upgrade_suitability(
             state, tenant, signal.customer_id, "upgrade")[0]), "not_suitable")
         if source in UPGRADE_FROM:
@@ -1163,7 +1158,7 @@ class SourceCrmService(CrmService):
         return (
             ("contract_dates", "contract_dates_conflict" if conflict else None),
             ("renewal_payment", payment),
-            ("renewal_notice", "non_renewal_registered" if stopping else None),
+            ("renewal_notice", facts.notice_blocker if facts else None),
         )
 
     @staticmethod

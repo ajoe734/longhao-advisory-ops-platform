@@ -519,6 +519,26 @@ CREATE TABLE finance.control_job (
   CHECK ((status = 'leased') = (lease_owner IS NOT NULL AND lease_until IS NOT NULL))
 );
 
+-- A decision may precede the contract snapshot. Keep each applied instruction with its receipt.
+CREATE TABLE finance.renewal_notice (
+  tenant_id uuid NOT NULL,
+  consumer text NOT NULL DEFAULT 'M14' CHECK (consumer = 'M14'),
+  producer text NOT NULL DEFAULT 'M02' CHECK (producer = 'M02'),
+  event_id uuid NOT NULL,
+  contract_id uuid NOT NULL,
+  customer_id uuid NOT NULL,
+  contract_service_ids jsonb NOT NULL CHECK (
+    jsonb_typeof(contract_service_ids) = 'array' AND jsonb_array_length(contract_service_ids) > 0),
+  decision text NOT NULL CHECK (decision IN ('authorized', 'declined')),
+  service_ends_at timestamptz NOT NULL,
+  recorded_at timestamptz NOT NULL CHECK (recorded_at < service_ends_at),
+  aggregate_version integer NOT NULL CHECK (aggregate_version > 0),
+  PRIMARY KEY (tenant_id, event_id),
+  UNIQUE (tenant_id, contract_id, aggregate_version),
+  FOREIGN KEY (tenant_id, consumer, producer, event_id)
+    REFERENCES core.inbox (tenant_id, consumer, producer, event_id)
+);
+
 -- ---- isolation and grants ---------------------------------------------------
 DO $$
 DECLARE table_name text;
@@ -526,14 +546,14 @@ BEGIN
   FOREACH table_name IN ARRAY ARRAY[
     'refund_intent', 'provider_callback_receipt', 'settlement_import', 'contract_snapshot', 'commission_notice',
     'accounting_export_journal', 'evidence_export', 'legal_hold_case', 'legal_hold_subject', 'command_response',
-    'control_job', 'period_close', 'period_correction'
+    'control_job', 'period_close', 'period_correction', 'renewal_notice'
   ] LOOP
     EXECUTE format('ALTER TABLE finance.%I ENABLE ROW LEVEL SECURITY', table_name);
     EXECUTE format('ALTER TABLE finance.%I FORCE ROW LEVEL SECURITY', table_name);
     EXECUTE format('CREATE POLICY tenant_isolation ON finance.%I USING (tenant_id = core.current_tenant_id()) '
       'WITH CHECK (tenant_id = core.current_tenant_id())', table_name);
     EXECUTE format('GRANT SELECT, INSERT ON finance.%I TO longhao_m14', table_name);
-    IF table_name IN ('provider_callback_receipt', 'legal_hold_subject', 'command_response', 'period_close') THEN
+    IF table_name IN ('provider_callback_receipt', 'legal_hold_subject', 'command_response', 'period_close', 'renewal_notice') THEN
       EXECUTE format('CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON finance.%I '
         'FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation()', table_name);
     ELSE

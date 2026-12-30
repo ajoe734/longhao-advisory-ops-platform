@@ -14,7 +14,7 @@ from modules.analytics.domain import TAIPEI
 from modules.analytics.improvement_handoff import ImprovementHandoff
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
-from modules.contracts_entitlements.domain import Contract, Entitlement
+from modules.contracts_entitlements.domain import Contract, ContractService, Entitlement
 from modules.contracts_entitlements.repository import InMemoryRepository as Entitlements
 from modules.crm.domain import ActorContext, Conversion, new_id
 from modules.crm.ports import FakeEvidencePort
@@ -187,6 +187,12 @@ def generated_batch(*, switch_rule=False, replay=True, split_at=None, before_sec
     def populate(state):
         state.entitlements[TENANT, item.id] = item
         state.contracts[TENANT, contract.id] = contract
+        # The renewal source needs the actual service period behind this entitlement.
+        state.contract_services[TENANT, item.contract_service_id] = ContractService(
+            item.contract_service_id, TENANT, contract.id, item.feature_code, "chain",
+            item.valid_from, item.valid_until, "12000.00", "synthetic-tax", {},
+            created_at=AT, updated_at=AT,
+        )
 
     contracts.atomic(populate)
     world = SimpleNamespace(tenant_id=TENANT, modules={"M02": SimpleNamespace(repository=contracts)})
@@ -613,12 +619,16 @@ def expiry_history(monkeypatch):
         assert read(expiry) == before
         expired = read(clock())
         clock.advance(microseconds=1)
+        now = z.wire_time(clock())
+        terms = dict(requested_at=now, effective_at=now, reason_code="customer_withdrawal",
+                     refund_evaluation_required=True)
         evidence = new_id()
-        m["evidence"].add(tenant, evidence)
+        m["evidence"].add(
+            tenant, evidence, customer_id=z.CUSTOMER_ACTOR,
+            document_sha256=z.canonical_hash({"purpose": "contract_termination", "contract_id": contract, **terms}),
+        )
         m["service"].terminate_contract(
-            z.operator_ctx(), contract,
-            dict(requested_at=z.wire_time(clock()), effective_at=z.wire_time(clock()), reason_code="customer_withdrawal",
-                 customer_request_evidence_id=evidence, refund_evaluation_required=True),
+            z.operator_ctx(), contract, {**terms, "customer_request_evidence_id": evidence},
             expected_version=2, idempotency_key="terminate-contract")
         clock.advance(microseconds=1)
         return before, expired

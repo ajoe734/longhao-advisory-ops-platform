@@ -1,0 +1,477 @@
+diff --git a/apps/api/src/modules/crm/service.py b/apps/api/src/modules/crm/service.py
+index 4d98f26f..cebb6de0 100644
+--- a/apps/api/src/modules/crm/service.py
++++ b/apps/api/src/modules/crm/service.py
+@@ -456,7 +456,7 @@ class CrmService:
+             if assignment and owner_id != opportunity.owner_actor_id:
+                 raise ConflictError("source assignment must preserve its original assignee", code="source_assignment_fixed")
+             self._require_available_owner(context.tenant_id, owner_id, now)
+-            if assignment and opportunity.status not in OPPORTUNITY_OPEN_STATES:
++            if (assignment or opportunity.loss_reason_code == "declined") and opportunity.status not in OPPORTUNITY_OPEN_STATES:
+                 raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
+             if body["action_type"] != "resolve_issue":
+                 self._require_outreach(state, opportunity, now)
+@@ -919,6 +919,7 @@ class CrmService:
+
+         def transaction(state: StoreState) -> tuple[int, int, int]:
+             nonlocal created, updated, skipped
++            updated += self._retire_declined_renewals(state, tenant_id, now, correlation_id)
+             for (tenant, _), contract in list(state.contracts.items()):
+                 if tenant != tenant_id or contract.service_ends_at is None:
+                     continue
+@@ -965,6 +966,77 @@ class CrmService:
+         self.repository.atomic(transaction)
+         return SweepSummary(created, updated, skipped)
+
++    def _confirmed_refusal(self, state, opportunity, assignment, now):
++        """Match the precise period. A separate payment, claim or complaint stays with its handler."""
++        tenant = opportunity.tenant_id
++        if assignment:
++            signal = assignment.signal
++            if assignment.source != "S05" or assignment.reclassified or not signal.current_entitlement_id:
++                return False
++            contract_id, right_id, end = signal.current_contract_id, signal.current_entitlement_id, assignment.service_ends_at
++        else:
++            # A legacy manual offer without a specific contract cannot be auto-closed.
++            contract_id, right_id = opportunity.contract_service_id, None
++            contract = state.contracts.get((tenant, contract_id))
++            if (not contract or contract.customer_id != opportunity.customer_id or contract.terminated_at
++                    or not contract.effective_at or contract.effective_at > opportunity.created_at):
++                return False
++            end = contract.service_ends_at
++        if not contract_id or not end or end <= now:
++            return False
++        facts = self.source_inputs.renewal(tenant, contract_id, right_id, now)
++        if (not facts or facts.renewal_instruction != "declined" or facts.mode != "manual"
++                or facts.ends_at != end or facts.termination_registered
++                or facts.payment != "none" or facts.successor_contract_id):
++            return False
++        if assignment:
++            if not self.source_inputs.current_service_active(tenant, signal, now):
++                return False
++            if self._contact_limit_reason(state, tenant, signal, now, assignment) in {"outreach_suppressed", "service_restricted"}:
++                return False
++        elif (self._sales_push_blocked(state, tenant, opportunity.customer_id, now)[0]
++              or any(case.tenant_id == tenant and case.customer_id == opportunity.customer_id
++                     and case.open and case.category == "complaint" for case in state.support_cases.values())):
++            return False
++        return not any(row.tenant_id == tenant and row.opportunity_id == opportunity.id
++                       and row.decision_status in {"proposed", "under_review", "disputed", "approved"}
++                       for row in state.conversions.values())
++
++    def _retire_declined_renewals(self, state, tenant, now, correlation_id):
++        """Retire sales proposals once, under the worklist worker's own identity."""
++        if self.source_inputs is None:
++            return 0
++        updated = 0
++        for (owner, key), opportunity in state.opportunities.items():
++            if owner != tenant or opportunity.kind != "renewal" or opportunity.status not in OPPORTUNITY_OPEN_STATES:
++                continue
++            assignment = state.source_assignments.get((tenant, key))
++            if not self._confirmed_refusal(state, opportunity, assignment, now):
++                continue
++            self._record_loss(state, opportunity, assignment, "declined", now)
++            opportunity.version += 1
++            opportunity.updated_at = now
++            self._emit_opportunity_changed(state, opportunity, correlation_id)
++            worker = ActorContext(tenant, "00000000-0000-0000-0000-000000000001", frozenset(),
++                                  principal_type="service", purpose="worklist_sweep")
++            self._audit(state, worker, "close_declined_renewal", "opportunity", key, opportunity.version,
++                        correlation_id, "succeeded", "non_renewal_registered")
++            updated += 1
++        return updated
++
++    def _record_loss(self, state, opportunity, assignment, reason, now):
++        opportunity.status = "lost"
++        opportunity.loss_reason_code = reason
++        if assignment:
++            assignment.failed_at = now
++            assignment.failure_reason = reason
++            assignment.outcome = reason
++            assignment.next_step = None
++            assignment.next_step_due_at = None
++        for item in state.work_items.values():
++            if item.tenant_id == opportunity.tenant_id and item.opportunity_id == opportunity.id:
++                self._complete_work_item(item, now)
++
+     @staticmethod
+     def _renewal_cycle(contract_id: str, ends_at: datetime) -> str:
+         return f"{contract_id}:{wire_time(ends_at)}"
+@@ -1438,8 +1510,12 @@ class CrmService:
+         assignment = state.source_assignments.get((opportunity.tenant_id, opportunity.id))
+         if not assignment:
+             self._check_complaint(state, opportunity.tenant_id, opportunity.customer_id, now)
+-            if opportunity.kind == "renewal" and opportunity.status in OPPORTUNITY_OPEN_STATES:
+-                self._require_manual_renewal(state, opportunity.tenant_id, opportunity.customer_id, opportunity.contract_service_id, now)
++            if opportunity.kind == "renewal":
++                if opportunity.status == "lost" and opportunity.loss_reason_code == "declined":
++                    raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
++                if opportunity.status in OPPORTUNITY_OPEN_STATES:
++                    self._require_manual_renewal(state, opportunity.tenant_id, opportunity.customer_id,
++                                                 opportunity.contract_service_id, now)
+             if opportunity.claim_assignment_id:
+                 claim = self.source_inputs.current_claim(opportunity.tenant_id, opportunity.customer_id, now) if self.source_inputs else None
+                 if claim != (opportunity.owner_actor_id, opportunity.claim_assignment_id, opportunity.source_pool_entry_id):
+diff --git a/apps/api/src/modules/crm/source_policy.py b/apps/api/src/modules/crm/source_policy.py
+index f7b07583..76793eae 100644
+--- a/apps/api/src/modules/crm/source_policy.py
++++ b/apps/api/src/modules/crm/source_policy.py
+@@ -154,9 +154,23 @@ class RenewalFacts:
+     # Internal M02 fact. A registered future termination stops sales immediately,
+     # without changing the effective end of the paid service.
+     termination_registered: bool = False
++    # M02's instruction concerns only this period. It never changes paid rights.
++    renewal_instruction: str | None = None
+     # A receipt exists but the new M02 entitlement is not active at term start.
+     activation_missing: bool = False
+
++    @property
++    def notice_blocker(self) -> str | None:
++        if self.termination_registered:
++            return "non_renewal_registered"
++        if self.renewal_instruction == "declined":
++            if self.successor_contract_id or self.payment == "settled":
++                return "already_renewed"
++            return "non_renewal_registered"
++        if self.renewal_instruction not in (None, "authorized"):
++            return "source_condition_missing"
++        return None
++
+     @property
+     def payment_blocker(self) -> str | None:
+         return {"unknown": "payment_result_unknown", "failed": "payment_obstacle"}.get(self.payment)
+@@ -181,6 +195,8 @@ class RenewalFacts:
+             return "non_renewal_registered"
+         if route := self.settled_route(now, retention=retention):
+             return route
++        if self.notice_blocker:
++            return self.notice_blocker
+         if self.successor_contract_id:
+             return "already_renewed"
+         if self.mode == "automatic" and not retention:
+@@ -319,6 +335,11 @@ class SourceDecision:
+     def renewal_snapshot(self) -> dict | None:
+         return (self.facts or {}).get("renewal")
+
++    @property
++    def renewal_routes(self) -> tuple[str | None, str | None]:
++        checks = dict(self.checks)
++        return checks.get("renewal_payment"), checks.get("renewal_notice")
++
+     @property
+     def waiting(self) -> bool:
+         return self.retry_annual or self.reason in WAITING_REASONS
+diff --git a/apps/api/src/modules/crm/synthetic_sources.py b/apps/api/src/modules/crm/synthetic_sources.py
+index ec9574c6..e6dfad5a 100644
+--- a/apps/api/src/modules/crm/synthetic_sources.py
++++ b/apps/api/src/modules/crm/synthetic_sources.py
+@@ -235,6 +235,18 @@ class SyntheticSourceInputs:
+                 and period.predecessor_service_id == previous.contract_service_id
+                 and period.service_code == previous.feature_code and period.starts_at == previous.valid_until)
+
++    @staticmethod
++    def _renewal_setting(periods):
++        """All services in one M02 term renew together. Preserve legacy automatic flags."""
++        settings = {(period.auto_renew, getattr(period, "renewal_instruction", None)) for period in periods}
++        if len(settings) != 1:
++            return False, "inconsistent"
++        automatic, instruction = settings.pop()
++        if (not isinstance(automatic, bool) or instruction not in (None, "authorized", "declined")
++                or (instruction is not None and automatic != (instruction == "authorized"))):
++            return False, "inconsistent"
++        return automatic, instruction
++
+     def renewal(self, tenant_id, contract_id, entitlement_id, at):
+         if tenant_id != self.world.tenant_id:
+             return None
+@@ -253,33 +265,53 @@ class SyntheticSourceInputs:
+                 if not rows:
+                     return None
+             row = max(rows, key=lambda item: item.valid_until)
++            # Scheduled termination clips access, not the agreed billing period.
++            contract = state.contracts.get((tenant_id, contract_id))
+             service = state.contract_services.get((tenant_id, row.contract_service_id))
++            term_end = row.valid_until
++            if (contract and contract.termination_effective_at == term_end and service
++                    and service.contract_id == contract_id and service.service_code == row.feature_code
++                    and service.starts_at == row.valid_from and service.starts_at < term_end < service.ends_at):
++                term_end = service.ends_at
++            periods = [period for (tenant, _), period in state.contract_services.items()
++                       if tenant == tenant_id and period.contract_id == contract_id]
++            current = [period for period in periods
++                       if period.starts_at == row.valid_from and period.ends_at == term_end]
++            automatic, instruction = self._renewal_setting(current)
++            services = {row.contract_service_id: row.feature_code}
++            if instruction is not None:
++                # A peer's unresolved payment must not be recorded as a refusal.
++                services = {period.id: period.service_code for period in current}
++                initial = [(period.service_chain_id, period.service_code) for period in periods
++                           if period.predecessor_service_id is None]
++                if (services.get(row.contract_service_id) != row.feature_code
++                        or sorted(initial) != sorted((period.service_chain_id, period.service_code) for period in current)):
++                    instruction = "inconsistent"
+             # An upgrade also names the contract before it. Only the same service continues this one.
+             successor = next((key for (tenant, key), later in sorted(state.contracts.items())
+                               if tenant == tenant_id and later.preceding_contract_id == contract_id
+                               and later.customer_id == row.customer_id
+                               and later.status in {"accepted", "effective", "terminated", "expired"}
+-                              # A cancellation at the boundary leaves no part of the next term covered.
+-                              and (later.termination_effective_at is None or later.termination_effective_at > row.valid_until)
+-                              and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
+-            extensions = [period.id for (tenant, _), period in state.contract_services.items()
+-                          if tenant == tenant_id and self._continues(period, row)]
+-            contract = state.contracts.get((tenant_id, contract_id))
+-            # A notice belongs to the ending term even after the worker revokes its rights.
+-            stopping = bool(contract and contract.termination_effective_at
+-                            and contract.termination_effective_at <= row.valid_until)
+-            # M02 sets payment_condition_ref only on activation and retains it on
+-            # revocation. A revoked right alone may never have been activated.
+-            activated = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
+-                         if tenant == tenant_id and item.contract_service_id in extensions
+-                         and item.feature_code == row.feature_code
+-                         and (item.status == "active" or item.payment_condition_ref)}
+-            return row, bool(service and service.auto_renew), successor, extensions, stopping, activated
++                              and (later.termination_effective_at is None or later.termination_effective_at > term_end)
++                              and any(item["service_code"] in services.values() for item in later.service_selections)), None)
++            extensions = {period.id: period for period in periods
++                          if services.get(period.predecessor_service_id) == period.service_code
++                          and period.starts_at == term_end}
++            stopping = bool(contract and contract.termination_effective_at and contract.termination_effective_at <= term_end)
++            facts = RenewalFacts(term_end, "automatic" if automatic else "manual",
++                                 successor_contract_id=successor, termination_registered=stopping,
++                                 renewal_instruction=instruction)
++            active = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
++                      if tenant == tenant_id and item.contract_id == contract_id and item.customer_id == row.customer_id
++                      and item.contract_service_id in extensions
++                      and (item.status == "active" or item.payment_condition_ref)}
++            invoiceable = services | {key: period.service_code for key, period in extensions.items()}
++            return row, facts, invoiceable, {key: period.ends_at for key, period in extensions.items()}, active
+
+         found = self._read("M02", read)
+         if not found:
+             return None
+-        entitlement, automatic, successor, extensions, stopping, activated = found
++        entitlement, facts, invoiceable, extensions, active = found
+
+         def payments(state):
+             rows = []
+@@ -289,44 +321,44 @@ class SyntheticSourceInputs:
+                 # service ID. After amendment it uses the direct successor ID.
+                 if (tenant == tenant_id and invoice and invoice.contract_id == contract_id
+                         and invoice.customer_id == entitlement.customer_id
+-                        and any(line.service_code == entitlement.feature_code
+-                                and line.contract_service_id in (entitlement.contract_service_id, *extensions)
+-                                and line.service_period_start == entitlement.valid_until.date()
++                        and any(invoiceable.get(line.contract_service_id) == line.service_code
++                                and line.service_period_start == facts.ends_at.date()
+                                 for line in invoice.lines)):
+                     # M14 may accept multiple payments on one invoice. Never
+                     # pool amounts across invoices or equate an instalment with settlement.
+                     status = payment.status
+                     if status == "paid" and invoice.paid_amount < invoice.total_amount:
+                         status = "partial"
+-                    rows.append((payment.created_at, payment.id, status, invoice.id))
++                    rows.append((payment.created_at, payment.id, status, payment.invoice_id))
+             return sorted(rows)
+
+         rows = self._read("M14", payments) or []
+         # One unanswered payment outranks any other result: nobody may assume it failed.
+         open_rows = [row for row in rows if row[2] in {"pending", "authorized", "unknown"}]
+-        # A confirmed period receipt resolves the extension, but cannot resolve
+-        # another outstanding payment attempt on that term.
+-        mode = "automatic" if automatic else "manual"
+         if open_rows:
+-            return RenewalFacts(entitlement.valid_until, mode, "unknown", open_rows[-1][1], successor, stopping)
+-        # A paid sibling invoice does not clear another invoice's balance.
+-        partial = {invoice for _, _, status, invoice in rows if status == "partial"}
++            return replace(facts, payment="unknown", payment_id=open_rows[-1][1])
++        # The term may span several invoices. A full payment or an activation
++        # receipt on one service cannot clear the balance on a different bill.
++        partial = [row for row in rows if row[2] == "partial"]
+         if partial:
+-            outstanding = [row for row in rows if row[3] in partial and row[2] in {"partial", "failed"}]
+-            failed = [row for row in outstanding if row[2] == "failed"]
+-            return RenewalFacts(entitlement.valid_until, mode, "failed", (failed or outstanding)[-1][1], successor, stopping)
+-        for period_id in sorted(extensions, key=lambda key: (key in activated, key)):
++            outstanding = {row[3] for row in partial}
++            failed = [row for row in rows if row[2] == "failed" and row[3] in outstanding]
++            return replace(facts, payment="failed", payment_id=(failed or partial)[-1][1])
++        # Only M02 can confirm an extension on this contract, including its period identity.
++        # A paid but inactive service must not be masked by an active sibling on the same term.
++        missing = {key for key, end in extensions.items() if facts.ends_at <= at and key not in active}
++        for period_id in sorted(extensions, key=lambda key: (key not in missing, key)):
+             receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
+             if receipt:
+-                return RenewalFacts(entitlement.valid_until, mode, "settled", receipt, contract_id, stopping,
+-                                    activation_missing=(entitlement.valid_until <= at
+-                                                        and period_id not in activated))
++                return replace(facts, payment="settled", payment_id=receipt, successor_contract_id=contract_id,
++                               activation_missing=period_id in missing)
++        if not rows:
++            return facts
+         paid_rows = [row for row in rows if row[2] == "paid"]
+         failed_rows = [row for row in rows if row[2] == "failed"]
+         # For an outstanding balance, finance needs the failed attempt if one exists.
+-        latest = (paid_rows or failed_rows or rows)[-1] if rows else None
+-        status = "settled" if paid_rows else "failed" if rows else "none"
+-        return RenewalFacts(entitlement.valid_until, mode, status, latest[1] if latest else None, successor, stopping)
++        latest = (paid_rows or failed_rows or rows)[-1]
++        return replace(facts, payment="settled" if paid_rows else "failed", payment_id=latest[1])
+
+     def held_entitlement(self, tenant_id, customer_id, service_code, at):
+         if tenant_id != self.world.tenant_id:
+diff --git a/apps/api/src/modules/crm/ux_sources.py b/apps/api/src/modules/crm/ux_sources.py
+index 190d8071..71eb5382 100644
+--- a/apps/api/src/modules/crm/ux_sources.py
++++ b/apps/api/src/modules/crm/ux_sources.py
+@@ -394,7 +394,8 @@ class SourceCrmService(CrmService):
+                 decision = self._evaluate(state, tenant, signal, applicable, now, hold=self._rule_hold(tenant, applicable, now))
+                 existing = state.source_decisions.get((tenant, signal.id))
+                 if (existing and source != "S06" and decision.reason == existing.reason
+-                        and decision.renewal_snapshot == existing.renewal_snapshot):
++                        and decision.renewal_snapshot == existing.renewal_snapshot
++                        and decision.renewal_routes == existing.renewal_routes):
+                     continue  # Still waiting for the same fact. Keep the first result and its time.
+                 if source == "S06":
+                     # After a lost response, recover the original M13 receipt even
+@@ -614,16 +615,7 @@ class SourceCrmService(CrmService):
+             assignment.reclassified = Reclassification(command["classification"], command["reason"], context.actor_id, now, case_id)
+         elif reason == "withdrawn":
+             assignment.withdrawn_at = command["withdrawn_at"]
+-        opportunity.status = "lost"
+-        opportunity.loss_reason_code = reason
+-        assignment.failed_at = now
+-        assignment.failure_reason = reason
+-        assignment.outcome = reason
+-        assignment.next_step = None
+-        assignment.next_step_due_at = None
+-        for item in state.work_items.values():
+-            if item.tenant_id == tenant and item.opportunity_id == opportunity.id:
+-                self._complete_work_item(item, now)
++        self._record_loss(state, opportunity, assignment, reason, now)
+
+     def _need_confirmed(self, state, opportunity, assignment):
+         demand = assignment.signal.demand
+@@ -1078,11 +1070,14 @@ class SourceCrmService(CrmService):
+             check("annual_reference", not self._annual_reference(state, tenant, signal), "annual_reference_mismatch")
+         offer = provider.offer(tenant, signal.offer_code, now)
+         facts, renewal = self._live_facts(tenant, signal, offer, now)
++        limits = self._contact_limit_reason(state, tenant, signal, now)
+         if source == "S05":
+             # Contract operations and finance act on these whether or not sales may contact the customer.
+             checks.extend(self._renewal_fact_checks(signal, renewal, now))
++            if renewal and renewal.renewal_instruction == "declined" and limits in {"outreach_suppressed", "service_restricted"}:
++                checks.insert(-1, ("renewal_service_hold", limits))
+         checks.append(("contact_basis", self._contact_basis_reason(state, tenant, signal)))
+-        checks.append(("contact_limits", self._contact_limit_reason(state, tenant, signal, now)))
++        checks.append(("contact_limits", limits))
+         check("suitability", not signal.eligible or (source in UPGRADE_SOURCES and not self._upgrade_suitability(
+             state, tenant, signal.customer_id, "upgrade")[0]), "not_suitable")
+         if source in UPGRADE_FROM:
+@@ -1163,7 +1158,7 @@ class SourceCrmService(CrmService):
+         return (
+             ("contract_dates", "contract_dates_conflict" if conflict else None),
+             ("renewal_payment", payment),
+-            ("renewal_notice", "non_renewal_registered" if stopping else None),
++            ("renewal_notice", facts.notice_blocker if facts else None),
+         )
+
+     @staticmethod
+diff --git a/tests/modules/crm/test_crm_contract_worker_http.py b/tests/modules/crm/test_crm_contract_worker_http.py
+index b558ef30..f01484e6 100644
+--- a/tests/modules/crm/test_crm_contract_worker_http.py
++++ b/tests/modules/crm/test_crm_contract_worker_http.py
+@@ -240,25 +240,28 @@ def test_consumer_rejects_unsupported_event_type(consumer, actors):
+     assert excinfo.value.code == "unsupported_event_type"
+
+
+-def test_consumer_applies_every_officially_registered_m10_subscribed_event(consumer):
+-    """``events/registry.json`` lists M10 as a consumer of 22 event
+-    types; every one of them must be handled by ``M10EventConsumer._apply``
+-    using the real published example from ``events/examples``, not just the
+-    prior 18/20 this once silently fell short of (missing
+-    ``crm.opportunity_changed``/``crm.suppression_changed``, M10's own
+-    self-consumed events)."""
++def test_consumer_applies_every_officially_registered_m10_subscribed_event(evidence):
++    """Exercise every published example, including ones that reuse a sequence."""
+     import json
+     from pathlib import Path
+
++    from crm.consumer import M10EventConsumer
++    from modules.crm.repository import InMemoryRepository
++    from modules.crm.service import CrmService
++
+     root = Path(__file__).resolve().parents[3]
+     registry = json.loads((root / "events" / "registry.json").read_text(encoding="utf-8"))
+-    consumed_types = [row["event_type"] for row in registry if "M10" in (row.get("consumers") or [])]
+-    assert len(consumed_types) == 22, "this test's own premise (22 M10-subscribed event types) drifted from the registry"
+-
+-    for event_type in consumed_types:
+-        example = json.loads((root / "events" / "examples" / f"{event_type}.v1.json").read_text(encoding="utf-8"))
++    subscriptions = [row for row in registry if "M10" in (row.get("consumers") or [])]
++    assert len(subscriptions) == len({row["event_type"] for row in subscriptions}) == 23
++
++    for row in subscriptions:
++        repository = InMemoryRepository()
++        consumer = M10EventConsumer(repository, CrmService(repository, evidence, environment="test"))
++        example = json.loads((root / "events" / row["example"]).read_text(encoding="utf-8"))
++        assert example["event_type"] == row["event_type"]
+         result = consumer.consume(example)
+-        assert result.status == "applied", f"{event_type}: {result.result_code}"
++        assert result.status == "applied" and result.result_code != "stale_sequence_ignored", row["event_type"]
++        assert consumer.consume(example).status == "duplicate", row["event_type"]
+
+
+ def test_outbox_publisher_resolves_unknown_result_via_lookup(repository, service, actors):
+diff --git a/workers/tasks/crm/consumer.py b/workers/tasks/crm/consumer.py
+index ef1bf71f..0649bafd 100644
+--- a/workers/tasks/crm/consumer.py
++++ b/workers/tasks/crm/consumer.py
+@@ -30,6 +30,9 @@ _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
+     "application.customer_signed": ("M02", "application", {"application_id", "customer_signature_id", "package_version_id", "document_sha256", "customer_signed_at"}),
+     "application.company_decided": ("M02", "application", {"application_id", "acceptance_id", "decision", "contract_id"}),
+     "contract.effective": ("M02", "contract", {"contract_id", "customer_id", "effective_at", "service_starts_at", "service_ends_at"}),
++    "contract.renewal_instruction_recorded": ("M02", "contract", {
++        "contract_id", "customer_id", "contract_service_ids", "decision", "service_ends_at", "recorded_at",
++    }),
+     "contract.terminated": ("M02", "contract", {"contract_id", "customer_id", "terminated_at", "refund_evaluation_required"}),
+     "contract.service_ended": ("M02", "contract_service", {"contract_service_id", "contract_id", "customer_id", "ended_at"}),
+     "entitlement.changed": ("M02", "entitlement", {"entitlement_id", "customer_id", "contract_id", "state", "decision_id", "valid_until"}),
+@@ -199,6 +202,14 @@ class M10EventConsumer:
+             )
+             return "contract_projection_updated"
+
++        if event_type == "contract.renewal_instruction_recorded":
++            contract = state.contracts.get((tenant_id, payload["contract_id"]))
++            if contract is not None and contract.customer_id != payload["customer_id"]:
++                raise ValidationError("renewal customer differs from contract", code="event_schema_invalid")
++            # This signal can precede contract.effective. Only the normal worklist
++            # sweep may act after rechecking the current M02 term and payment facts.
++            return "renewal_recheck_requested"
++
+         if event_type == "contract.terminated":
+             self.service.record_contract_terminated(state, tenant_id, payload["contract_id"], payload["customer_id"], self._time(payload["terminated_at"]))
+             return "contract_termination_recorded"
+@@ -286,7 +297,7 @@ class M10EventConsumer:
+             "aggregate_id", "aggregate_version", "sequence_no", "occurred_at", "emitted_at", "correlation_id",
+             "causation_id", "idempotency_key", "classification", "payload_sha256", "payload",
+         }
+-        if not isinstance(envelope, dict) or set(envelope) != required:
++        if not isinstance(envelope, dict) or set(envelope) != required or not isinstance(envelope["event_type"], str):
+             raise ValidationError("event envelope fields do not match schema", code="event_schema_invalid")
+         contract = _CONTRACTS.get(envelope["event_type"])
+         if not contract:
+@@ -303,6 +314,13 @@ class M10EventConsumer:
+             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
+             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
++        if envelope["event_type"] == "contract.renewal_instruction_recorded":
++            payload = envelope["payload"]
++            service_ids = payload["contract_service_ids"]
++            if (payload["contract_id"] != envelope["aggregate_id"]
++                    or len(set(value.lower() for value in service_ids)) != len(service_ids)
++                    or self._time(payload["recorded_at"]) >= self._time(payload["service_ends_at"])):
++                raise ValidationError("renewal instruction is inconsistent", code="event_schema_invalid")
+
+     @staticmethod
+     def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> InboxReceipt:

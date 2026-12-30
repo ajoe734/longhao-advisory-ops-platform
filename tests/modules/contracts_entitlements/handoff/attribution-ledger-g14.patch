@@ -1,0 +1,21 @@
+--- a/tests/modules/crm/test_ux5_attribution_crm_flows.py
++++ b/tests/modules/crm/test_ux5_attribution_crm_flows.py
+@@ -7,7 +7,7 @@
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from modules.crm.domain import ActorContext, ConflictError
+ from longhao_platform.synthetic_seed import iso, onboard_customer, seed_business_configuration, seed_configuration
+-from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
++from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, earned_refund_window, refund_body, send_callback
+ from tests.modules.ownership_pool.test_ux5_attribution_subflow_behavior import (
+     WINDOWS, CHECKER, S01, SUPERVISOR, clock, claimed, desk, enact, rule, rule_step, source_deal,
+ )
+@@ -53,7 +53,8 @@
+     deal = source_deal(desk)
+     ruling, path = claimed(desk, deal)
+     desk.call(SUPERVISOR, "POST", path, desk.ruling("approve", deal["seller"]), etag=ruling.etag)
+-    _closed, entries = desk.month_close(deal["business"])
++    with earned_refund_window():
++        _closed, entries = desk.month_close(deal["business"])
+     desk.terminate(deal)
+     request = refund_body(desk, deal, 500, recognition=entries[0]["calculation"]["recognition_id"], earned=500)
+     _path, refund, _key = approve_and_send(desk, request)

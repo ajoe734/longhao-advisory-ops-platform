@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -53,7 +53,7 @@ SEED = DB / "seeds/001_synthetic.sql"
 NEW_TABLES = [
     "refund_intent", "provider_callback_receipt", "settlement_import", "contract_snapshot", "commission_notice",
     "accounting_export_journal", "evidence_export", "legal_hold_case", "legal_hold_subject", "command_response",
-    "control_job",
+    "control_job", "renewal_notice", "period_close", "period_correction",
 ]
 
 # Rows of database/seeds/001_synthetic.sql.
@@ -198,7 +198,13 @@ class Scenario:
             "aggregate_version": sequence, "sequence_no": sequence, "correlation_id": str(uuid4()),
             "idempotency_key": f"source-{len(self.envelopes)}", "classification": "internal", "payload": payload,
         }
-        self.envelopes.append(envelope)
+        if event_type == "contract.renewal_instruction_recorded":
+            envelope.update(classification="customer_confidential", causation_id=None)
+            self.envelopes.append(envelope.copy())
+            envelope.update(payload_sha256=canonical_hash(payload), occurred_at=domain.wire_time(NOW),
+                            emitted_at=domain.wire_time(NOW))
+        else:
+            self.envelopes.append(envelope)
         return getattr(self.service, handler)(envelope)
 
     def paid(self, lines, currency, ref):
@@ -266,7 +272,7 @@ def scenario():
         "service_starts_at": "2025-12-31T16:00:00Z", "service_ends_at": "2026-12-31T16:00:00Z"}, aggregate=CONTRACT_ID)
     s.event("apply_contract_service_ended", "contract.service_ended", "M02", "contract_service", {
         "contract_service_id": SERVICE, "contract_id": CONTRACT_ID, "customer_id": CUSTOMER,
-        "ended_at": "2026-12-31T16:00:00Z"})
+        "ended_at": "2026-12-31T16:00:00Z"}, aggregate=SERVICE)
     run, adjustment = str(uuid4()), str(uuid4())
     s.event("apply_commission_run_approved", "commission.run_approved", "M12", "commission_run", {
         "run_id": run, "policy_id": str(uuid4()), "approval_id": str(uuid4()), "ledger_manifest_sha256": "a" * 64}, aggregate=run)
@@ -277,6 +283,11 @@ def scenario():
         "contract_id": CONTRACT_ID, "customer_id": CUSTOMER, "terminated_at": "2026-12-31T16:00:00Z",
         "refund_evaluation_required": True}, aggregate=CONTRACT_ID, sequence=3)
     assert gap["status"] == "retry"
+    other_contract = str(uuid4())
+    s.event("apply_renewal_instruction_recorded", "contract.renewal_instruction_recorded", "M02", "contract", {
+        "contract_id": other_contract, "customer_id": CUSTOMER, "contract_service_ids": [str(uuid4())],
+        "decision": "declined", "recorded_at": domain.wire_time(NOW),
+        "service_ends_at": domain.wire_time(NOW + timedelta(days=30))}, aggregate=other_contract)
 
     twd, twd_payment = s.paid([(1, "1000.123456", "50.000001"), (2, "2000.5", "100.25")], "TWD", "psp-twd")
     usd, usd_payment = s.paid([(5, "300.000001", "0")], "USD", "psp-usd")
@@ -320,12 +331,32 @@ def scenario():
     s.reserve(s.draft(usd, usd_payment, [(0, None, "12.34", "0", "0")]))
 
     journals = [journal.id for journal in s.state.journals.values()]
-    export = s.call("create_accounting_export", OPERATOR, {
+    batch = {
         "period_start": "2026-01-01", "period_end": "2026-04-01", "journal_ids": journals,
-        "account_mapping_version": "synthetic-accounts", "tax_mapping_version": "tax-v1", "export_format": "json_v1"})
+        "account_mapping_version": "synthetic-accounts", "tax_mapping_version": "tax-v1", "export_format": "json_v1"}
+    with pytest.raises(ConflictError) as blocked:
+        s.call("create_accounting_export", OPERATOR, batch)
+    assert blocked.value.code == "period_close_blocked"
+    s.call("resolve_reconciliation_item", REVIEWER, item.id, {
+        "decision": "accept_timing", "reason_code": "bank_copy_received", "evidence_asset_id": ASSET}, expected_version=2)
+    export = s.call("create_accounting_export", OPERATOR, batch)
     s.call("acknowledge_accounting_export", actor(WORKER, "accounting_adapter", kind="service"), export["id"], {
         "event_id": str(uuid4()), "external_batch_ref": "erp-1", "export_sha256": export["export_sha256"], "status": "partial",
         "accepted_journal_ids": journals[:1], "rejected_journal_ids": journals[1:], "rejection_evidence_asset_id": ASSET})
+
+    # The first journal recognizes January revenue. March still has a rejected export.
+    period = "2026-01-01:2026-02-01"
+    view = s.service.get_period_close(REVIEWER, period).data
+    assert view["state"] == "approval_pending", view
+    disclosures = [{"ledger": row["ledger"], "treatment": "disclosed_open", "reason_code": "under_review"}
+                   for row in view["ledgers"] if row["status"] != "clear"]
+    closed = s.call("approve_period_close", REVIEWER, period, {
+        "control_sha256": view["control_sha256"], "disclosures": disclosures,
+        "reason_code": "reviewed", "review_evidence_id": ASSET})
+    assert closed["state"] == "closed"
+    correction = s.call("request_period_correction", OPERATOR, {
+        "recognition_id": recognition.id, "amount": money("1"), "reason_code": "late_evidence", "evidence_asset_id": ASSET})
+    assert correction["state"] == "review_pending"
 
     auditor, owner = actor(COMPLIANCE, "internal_auditor"), actor(OWNER, "control_remediation_owner")
     control = s.call("record_control_exception", auditor, {
@@ -389,6 +420,7 @@ def _payment_extra(row, state):
     return {"provider_intent_ref": next((ref for ref in refs if ref != row.provider_transaction_id), None)}
 
 
+CALCULATION = ("included_schedule_ids", "exception_schedule_ids", "entries", "exceptions")
 TABLES = {
     "invoices": Table("finance.invoice", domain.Invoice,
         elsewhere={"lines": "finance.invoice_line", "paid_amount": "sum of captured finance.payment"},
@@ -402,11 +434,11 @@ TABLES = {
                             "difference_amount": r.actual_amount - r.expected_amount}),
     "service_schedules": Table("finance.service_schedule", domain.ServiceSchedule,
         elsewhere={"invoice_id": "invoice_line", "currency": "invoice"}, convert={"period_start": day, "period_end": day}),
+    "period_closes": Table("finance.period_close", domain.PeriodClose),
+    "period_corrections": Table("finance.period_correction", domain.PeriodCorrection),
     "revenue_runs": Table("finance.revenue_run", domain.RevenueRun,
-        elsewhere={"journal_ids": "finance.journal source", "included_schedule_ids": "calculation_detail",
-                   "exception_schedule_ids": "calculation_detail"},
-        extra=lambda r, s: {"calculation_detail": {"included_schedule_ids": r.included_schedule_ids,
-                                                   "exception_schedule_ids": r.exception_schedule_ids}}),
+        elsewhere={"journal_ids": "finance.journal source", **dict.fromkeys(CALCULATION, "calculation_detail")},
+        extra=lambda r, s: {"calculation_detail": {name: getattr(r, name) for name in CALCULATION}}),
     "journals": Table("finance.journal", domain.Journal,
         elsewhere={"lines": "finance.journal_line", "version": "trigger", "updated_at": "trigger"}),
     "revenue_recognitions": Table("finance.revenue_recognition", domain.RevenueRecognition),
@@ -436,7 +468,7 @@ TABLES = {
 SEPARATE = {
     # StoreState collections without their own dataclass table, or shared core tables.
     "webhook_receipts", "approved_commission_runs", "commission_adjustment_receipts", "audit_events", "outbox", "inbox",
-    "idempotency",
+    "idempotency", "renewal_notices",
 }
 INDEXES = {
     "invoice_number_index": "SELECT tenant_id, invoice_number, id FROM finance.invoice",
@@ -597,7 +629,7 @@ def store(db, s: Scenario):
         assert consume(db, row) == 1 if row.status != "prepared" else True
     for (_, key), row in state.webhook_receipts.items():
         put_callback(db, key, row)
-    for name in ("accounting_exports", "control_exceptions", "evidence_exports", "jobs", "automation_runs", "automation_reviews"):
+    for name in ("period_closes", "period_corrections", "accounting_exports", "control_exceptions", "evidence_exports", "jobs", "automation_runs", "automation_reviews"):
         for row in getattr(state, name).values():
             put(db, name, row, state)
     for (_, journal), export in state.exported_journal_index.items():
@@ -616,14 +648,17 @@ def store(db, s: Scenario):
     for kind, rows in (("run_approved", state.approved_commission_runs), ("adjustment_recorded", state.commission_adjustment_receipts)):
         for (_, reference), payload in rows.items():
             insert(db, "finance.commission_notice", tenant_id=TENANT, notice_type=kind, reference_id=reference, payload=payload)
-    # Producers write their own events. The receipt has no schema or aggregate version, so those come from here.
+    # Producers write their own events. The receipt has no schema version or aggregate type, so those come from here.
     sources = {envelope["event_id"]: envelope for envelope in s.envelopes}
     for envelope in s.envelopes:
         insert(db, "core.outbox", **envelope, payload_sha256=canonical_hash(envelope["payload"]), occurred_at=NOW, emitted_at=NOW)
     for row in state.inbox.values():
         origin = sources[row.event_id]
+        assert row.aggregate_version == origin["aggregate_version"]
         insert(db, "core.inbox", **vars(row), received_at=NOW,
-               **{key: origin[key] for key in ("schema_version", "aggregate_type", "aggregate_version")})
+               **{key: origin[key] for key in ("schema_version", "aggregate_type")})
+    for (tenant, event), notice in state.renewal_notices.items():
+        insert(db, "finance.renewal_notice", tenant_id=tenant, event_id=event, **vars(notice))
     for row in state.audit_events:
         put_audit(db, row)
     for row in state.outbox.values():
@@ -746,6 +781,10 @@ def test_every_collection_survives_a_server_crash(stored, scenario):
         for tenant, kind, reference, payload in rows(db, "SELECT tenant_id, notice_type, reference_id, payload FROM finance.commission_notice"):
             notices[kind][tenant, reference] = payload
         assert notices == {"run_approved": state.approved_commission_runs, "adjustment_recorded": state.commission_adjustment_receipts}
+        assert {(tenant, event): values for tenant, event, *values in rows(db, """
+            SELECT tenant_id, event_id, contract_id, customer_id, contract_service_ids, decision, service_ends_at,
+                   recorded_at, aggregate_version FROM finance.renewal_notice
+        """)} == {key: [plain(v) for v in vars(row).values()] for key, row in state.renewal_notices.items()}
         for collection, table, renamed in ((state.outbox, "core.outbox", OUTBOX), (state.inbox, "core.inbox", {})):
             for row in collection.values():
                 names = [renamed.get(name, name) for name in vars(row)]
@@ -1052,7 +1091,8 @@ def test_rejected_settlement_file_can_be_sent_again(pg, scenario):
 def test_journal_belongs_to_one_live_export(stored, scenario):
     state = scenario.state
     [export] = state.accounting_exports.values()
-    journal = export.journal_ids[0]
+    journal, = export.accepted_journal_ids
+    rejected, = export.rejected_journal_ids
     other = str(uuid4())
     with stored.session() as db:
         put(db, "accounting_exports", export, state, id=other, export_sha256="c" * 64)
@@ -1063,7 +1103,10 @@ def test_journal_belongs_to_one_live_export(stored, scenario):
         db.execute(claim, (other, journal))
     with stored.session() as db:
         db.execute("UPDATE finance.accounting_export SET status='failed' WHERE id=%s", (export.id,))
-        assert db.execute(claim, (other, journal)).rowcount == 1
+    with pytest.raises(errors.CheckViolation, match="live export"), stored.session() as db:
+        db.execute(claim, (other, journal))
+    with stored.session() as db:
+        assert db.execute(claim, (other, rejected)).rowcount == 1
 
 
 # ---- amounts -----------------------------------------------------------------------------
@@ -1156,8 +1199,8 @@ def test_failure_midway_leaves_nothing(pg, scenario, intent, fail_after):
 # ---- where the database is stricter than the current service ------------------------------------
 
 
-def test_service_results_the_existing_tables_refuse(pg, scenario):
-    """Each result is valid for the in-memory repository. The contract lists them for UX5-LEDGER."""
+def test_service_versions_and_outbox_keys_and_missing_references(pg, scenario):
+    """Exercise the current service keys, then explicitly collide them in the database."""
     s = Scenario()
     line = (6, "100", "5")
     twice, _ = s.paid([line, line], "TWD", "psp-same-period")
@@ -1166,9 +1209,12 @@ def test_service_results_the_existing_tables_refuse(pg, scenario):
     unlinked = next(row for row in s.state.payments.values() if row.invoice_id is None)
     with pg.session() as db:
         put_invoice(db, s.state.invoices[TENANT, twice["id"]], s.state)
-    with pytest.raises(errors.UniqueViolation) as same_period, pg.session() as db:
-        for row in s.state.service_schedules.values():
+        first, second = s.state.service_schedules.values()
+        assert (first.schedule_version, second.schedule_version) == (1, 2)
+        for row in (first, second):
             put(db, "service_schedules", row, s.state)
+    with pytest.raises(errors.UniqueViolation) as same_period, pg.session() as db:
+        put(db, "service_schedules", second, s.state, id=str(uuid4()), schedule_version=first.schedule_version)
     assert same_period.value.diag.table_name == "service_schedule"
     with pytest.raises(errors.ForeignKeyViolation) as customer, pg.session() as db:
         put(db, "payments", unlinked, s.state)
@@ -1180,9 +1226,13 @@ def test_service_results_the_existing_tables_refuse(pg, scenario):
             "authority_evidence_asset_id": ASSET, "review_due_at": "2026-06-01T00:00:00Z"}, key="shared-key")
     events = [event for event in s.state.outbox.values() if event.event_type == "audit.legal_hold_changed"]
     assert len(events) == 2
-    with pytest.raises(errors.UniqueViolation) as outbox, pg.session() as db:
+    assert events[0].idempotency_key != events[1].idempotency_key
+    with pg.session() as db:
         for event in events:
             put_outbox(db, event)
+    with pytest.raises(errors.UniqueViolation) as outbox, pg.session() as db:
+        put_outbox(db, replace(events[1], event_id=str(uuid4()), aggregate_id=str(uuid4()),
+                               idempotency_key=events[0].idempotency_key))
     assert outbox.value.diag.constraint_name == "outbox_tenant_id_producer_idempotency_key_key"
 
     export = next(iter(scenario.state.accounting_exports.values()))
@@ -1191,18 +1241,19 @@ def test_service_results_the_existing_tables_refuse(pg, scenario):
     assert asset_id.value.diag.constraint_name == "accounting_export_tenant_id_asset_id_fkey"
 
 
-def test_the_service_imports_one_file_twice_but_the_database_does_not(pg):
+def test_the_service_and_database_deduplicate_a_resent_file(pg):
     s = Scenario()
     s.statements.register(TENANT, ASSET, "b" * 64, [])
     body = {"provider": "psp", "batch_ref": "batch-1", "settlement_date": "2026-01-03", "statement_asset_id": ASSET,
             "statement_sha256": "b" * 64, "format_version": "v1", "declared_count": 0, "declared_gross": money("0"),
             "declared_fee": money("0"), "declared_net": money("0")}
-    for _ in range(2):
-        s.call("import_settlement", OPERATOR, body)
+    first = s.call("import_settlement", OPERATOR, body)
+    assert s.call("import_settlement", OPERATOR, body) == first
+    row, = s.state.settlement_imports.values()
+    with pg.session() as db:
+        put(db, "settlement_imports", row, s.state)
     with pytest.raises(errors.UniqueViolation) as same_file, pg.session() as db:
-        assert len(s.state.settlement_imports) == 2
-        for row in s.state.settlement_imports.values():
-            put(db, "settlement_imports", row, s.state)
+        put(db, "settlement_imports", row, s.state, id=str(uuid4()))
     assert same_file.value.diag.constraint_name == "ux_m14_settlement_import_statement"
 
 

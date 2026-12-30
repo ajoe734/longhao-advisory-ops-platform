@@ -959,3 +959,64 @@ def test_pg16_mixed_batch_evaluation_preview_and_live_agree_with_no_partial_writ
     )
     assert live.status == 202 and live.data["eligible_count"] == 2
     assert sum(1 for e in open_repository(pg).snapshot().pool_entries.values() if e.entry_reason == "paid_service_lapse") == 2
+
+
+def test_contract_gap_filled_by_renewal_survives_worker_restart(pg):
+    from conftest import _envelope
+
+    customer, contract = new_customer(pg), str(uuid4())
+    end = NOW + timedelta(days=365)
+    effective = contract_effective_envelope(customer, contract, starts_at=NOW, ends_at=end)
+    renewal = _envelope(
+        event_type="contract.renewal_instruction_recorded", producer="M02", aggregate_type="contract",
+        aggregate_id=contract, aggregate_version=2, sequence_no=2,
+        payload={"contract_id": contract, "customer_id": customer, "decision": "authorized",
+                 "contract_service_ids": [str(uuid4())], "service_ends_at": wire_time(end),
+                 "recorded_at": wire_time(NOW)},
+    )
+    terminated = contract_terminated_envelope(customer, contract, terminated_at=end, sequence_no=3)
+    for event in (terminated, renewal):
+        assert start(pg).consumer.consume(event).status == "retry"
+    assert start(pg).consumer.consume(effective).status == "applied"
+    assert start(pg).consumer.consume(renewal).result_code == "renewal_instruction_observed"
+    assert start(pg).consumer.consume(terminated).status == "applied"
+    state = start(pg).repository.snapshot()
+    assert state.contracts[TENANT, contract].terminated_at == end
+    for event in (effective, renewal, terminated):
+        assert start(pg).consumer.consume(event).status == "duplicate"
+    assert start(pg).repository.snapshot() == state
+
+
+def test_host_verifies_unseen_termination_only_for_its_tenant(pg):
+    from modules.ownership_pool.plugin import M11Host
+    from test_ux5_postgres_composition import HostPorts, bare_runtime
+
+    ports = HostPorts()
+    runtime = bare_runtime(ports)
+    host = M11Host((open_repository(pg, protection=ports),), ports, ports)
+    event = contract_terminated_envelope(new_customer(pg), str(uuid4()), terminated_at=NOW, sequence_no=1)
+    checked = []
+
+    def verify(row):
+        checked.append(row)
+        return row == event
+
+    source = SimpleNamespace(is_fake=False, tenant_id=TENANT, verify_termination=verify)
+    with pytest.raises(RuntimeError, match="tenant mismatch"):
+        host.consumer_for(runtime, OTHER_TENANT, source)
+    with pytest.raises(RuntimeError, match="trusted adapters"):
+        host.consumer_for(runtime, TENANT, SimpleNamespace(is_fake=True, verify_termination=verify))
+    consumer = host.consumer_for(runtime, TENANT, source)
+    with pytest.raises(ValidationError):
+        consumer.consume(dict(event, tenant_id=OTHER_TENANT))
+    assert not checked
+    with pytest.raises(NotFoundError):
+        consumer.consume(dict(event, event_id=str(uuid4())))
+    assert not consumer.repository.snapshot().inbox
+    assert consumer.consume(event).result_code == "termination_before_effect"
+    restarted = M11Host((open_repository(pg, protection=ports),), ports, ports)
+    assert restarted.consumer_for(runtime, TENANT, source).consume(event).status == "duplicate"
+    assert len(checked) == 2
+    state = consumer.repository.snapshot()
+    assert not state.contracts and not state.current_assignment
+    assert len(state.inbox) == 1

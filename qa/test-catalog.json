@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 245,
+  "module_case_count": 246,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -935,6 +935,35 @@
         "已發布決策與讀取權限",
         "採納／未採納及未知執行狀態",
         "冪等與 CAS 證據"
+      ]
+    },
+    {
+      "id": "UAT-M02-015",
+      "requirement_id": "UC-11-F-E04",
+      "module": "M02",
+      "title": "客戶明示不續約後保留已付期間",
+      "given": "同一契約有同一期的多項服務。契約營運取得本人授權原件及後續不續約原件。",
+      "when": "付款前依原件登記授權。付款後依後續原件登記不續約，重送原請求並以原鍵查回。",
+      "expected": "本期各服務皆停止自動續訂，原約和已付權益維持至期末。重送不重複寫入，缺少服務、錯誤原件及未授權角色均遭拒。",
+      "operation_ids": [
+        "record_renewal_instruction",
+        "get_contract",
+        "list_customer_entitlements"
+      ],
+      "tables": [
+        "contract.contract",
+        "contract.contract_service",
+        "contract.entitlement"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "原件摘要與期別、操作者及版本核對",
+        "同鍵收據、稽核及 contract.renewal_instruction_recorded 事件",
+        "期末前後權益與續約提案狀態"
       ]
     },
     {
