@@ -3412,3 +3412,25 @@ run_renewal_cases qa/test_ux_v5_opportunity.py -k 'test_f_ or renewal'
 #### 11.81.1 自動續約提案全檔回歸
 
 從 #688 的 `a7899b2730a3db57dc98683d0967f4134bffca82` 匯出隔離副本。此版與核對時的 dev `8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 仍共用原 QA blob `7b8ac33c65a39b3d66cace21b51570c1be95001d`。沿用 §11.81 命令，將 git archive 版本換成上述 #688 版本，套用同一提案後執行 `run_renewal_cases qa/test_ux_v5_opportunity.py`。103 過、0 失敗、0 跳過，退出 0，408.31 秒，僅 Starlette TestClient 使用 httpx 的棄用警告。此結果涵蓋整份商機 QA，未變更正式工作樹的 QA。UX5-OPPORTUNITY 仍列此檔，待 Supervisor 核對寫入範圍。§11.81 兩項驗收仍待驗。
+
+### 11.82 PR #688 自動續約基準與服務隔離
+
+沿用 §11.51、§11.80 的 UX4 差異及 UC-04-A–D 步驟表。共同基底 42933338a2adff7d7d14cc52aeb3ff2252daabf8，前次完整檢查見 §11.81。原生租約核對時 UX5-OPPORTUNITY 為 blocked，執行中的任務僅本卡涵蓋該 QA。c31849b3f6fb7801f76f9682f696b1ad3330f558 與 §11.81.1 的原檔 blob 一致，補丁雜湊及 git apply --check 相符。已移除內部補丁，§11.81 改從歷史提交讀取。
+
+|驗收／觸發情境|修改與依據|重現、結果及限制|
+|---|---|---|
+|2、5 一般自動續約|qa/test_ux_v5_opportunity.py 的 seed_automatic_renewal 在 originals 前以租戶與既有服務 ID 設定旗標。M02 的 _contract_detail 讀回 ID 與旗標，保留未知付款、入帳、取消轉客服、無商機、無轉換及契約與權益斷言。|c31849b3 按 §11.81 單例第 366 行失敗，退出 1。69488710e81b28946d369c0c7c65f72f55e8fd10 單例與隔離共 2 過，退出 0。對照組包含同租戶不同服務、不同租戶同服務 ID，檢查整份服務表只變更目標旗標。僅測合成佈置，未授予正式自動扣款權限。|
+|2、5 同類搜尋及事件|以 git grep 搜尋 c31849b3 的 originals、atomic、auto_renew。另六處（523、569、685、769、845、942 行）皆已限定服務，未以設定前整份契約比對設定後結果，保留原意。|69488710 的 M02 89 過，§11.73 逆序探針 1 過、30 未選，M10、M11、M14 經缺序後依序套用與去重。ledger 探針通過，均退出 0。PG 重啟與全檔另列 PR 同版結果。|
+|1、3、4、6 狀態及畫面|六欄與契約條件維持 §11.80，未改 API、正式行為、資料提案或 migration。subscription-layout.test.mjs 沿用完整 CI 的 ux5-uat checkout 核對與圖片收集規則，另設 pair/subscription-layout/work-S04*.png，與工作台收據分開。|69488710 的 §11.80 JSDOM 148 過、0 略，退出 0。新圖片路徑 node --check 退出 0。完整 CI 後須以 revisions.txt 核對候選並檢視 1440×900、1280×800 繁中原圖。VM 禁跑瀏覽器，合成畫面不證明外部開通。|
+|operational_acceptance_sha|待同版獨審、完整 CI、合併後操作及持久化證據|未登錄。合併後交 UX5-OPPORTUNITY 核對 F-E01、F-E02、F-E04。|
+|ux_v5_acceptance_report|沿用本表與 §11.80，候選完整 SHA、命令結果及檢查連結以 #688 同版記錄為準|待畫面原件及獨立驗收。正式政策、供應商契約、外部開通與稽核轉介限制仍依 §11.80。|
+
+在候選根目錄沿用 §11.81 的環境與 run_renewal_cases，執行下列命令及 §11.80 的訂閱、M02、CRM、M14、逆序、ledger、JSDOM 各組。手動保留原圖的命令沿用 §11.80，僅限授權環境。
+
+```bash
+run_renewal_cases "$one"
+run_renewal_cases qa/test_ux_v5_opportunity.py::test_automatic_renewal_seed_is_scoped_to_tenant_and_service
+run_renewal_cases -rs qa/test_ux_v5_opportunity.py
+run_renewal_cases -rs tests/modules/ownership_pool/test_{consumer,ux5_postgres_recovery}.py
+node --check apps/admin/tests/subscription-layout.test.mjs
+```

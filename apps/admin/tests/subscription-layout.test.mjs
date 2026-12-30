@@ -101,11 +101,20 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
       await page.goto(`https://synthetic.invalid/admin/?as=${as}#${route}`);
       return { page, posts };
     };
+    // ci.yml verifies UX5_SHA against the checkout and retains pair/*/work-*.png.
+    // Keep these synthetic layout images separate from the workbench receipts.
+    const hosted = process.env.GITHUB_ACTIONS && process.env.UX5_SHA && !process.env.SUBSCRIPTION_SCREENSHOTS;
+    const screenshots = hosted
+      ? join(process.env.RUNNER_TEMP, "ux5", "pair", "subscription-layout")
+      : process.env.SUBSCRIPTION_SCREENSHOTS;
     const check = async (page, name) => {
       const size = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
       t.diagnostic(`${name} ${width}x${height} page ${size.join("/")}`);
       assert.ok(size[0] <= size[1], `${name} must not scroll the page sideways: ${size}`);
-      if (process.env.SUBSCRIPTION_SCREENSHOTS) await page.screenshot({ path: join(process.env.SUBSCRIPTION_SCREENSHOTS, `${name}-${width}.png`) });
+      if (screenshots) {
+        const file = `${hosted ? "work-" : ""}${name}-${width}.png`;
+        await page.screenshot({ path: join(screenshots, file) });
+      }
     };
     const drawerFits = async (dialog) => {
       const box = await dialog.boundingBox();
