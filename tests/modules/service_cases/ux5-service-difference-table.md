@@ -181,3 +181,5 @@ node --import="data:text/javascript,import c from 'node:crypto';let n=0;c.random
 node --test --test-concurrency=2 apps/admin/tests/{matching-context,service-workspace}.test.mjs tests/modules/service_cases/*.test.mjs
 PYTHONPATH=apps/api/src:. python3 -m pytest -q qa/test_ux_v4_crm.py::test_rule_simulation_independent_approval_and_historic_cohorts --tb=short
 ```
+
+正式同步後，`c54437d3867a7609b7c056c585e1520f1bc3d776` 已合入 dev `b989815019f4606d9bb993c9b1b41913a5886f5d`（#735）。上列 pytest 直接執行兩個分組案例，2 過、0 略過、1 個相同棄用警告，exit 0。`git diff --check origin/dev...HEAD` 與 `git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch` 均 exit 0。最終 SHA 見 #673 同版快檢與交接。
