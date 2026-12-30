@@ -155,6 +155,22 @@ ${stage === "synced" ? `h.accept(${update})` : update}` });
   });
 }
 
+test("S02.2 stale emergency pause reloads the new approval without retrying the command", async t => {
+  const ui = await mount(t, { prepare: "h.accept(approved())" });
+  // Another reviewer approves v2 after the list loads. The v1 ETag has not changed.
+  await ui.server.run('approved("model-a", 2, display_name="更名")');
+  await ui.choose("model-a", "評估暫停影響", 1);
+  await until(() => text(ui.review()).includes("來源或服務影響已變更"));
+  await ui.set(ui.review, { new_subscriptions: "stop", existing_services: "keep_active", emergency: "yes" });
+  await ui.click("確認限制範圍", ui.review);
+  await until(() => ui.screen().includes("本次限制未生效") && text(ui.details()).includes("最新核定版 v2"));
+  assert.ok(ui.button("評估暫停影響", ui.details()).disabled);
+  assert.ok(ui.button("評估暫停影響", ui.row("model-a", 2)));
+  assert.deepEqual(ui.server.posts("/reviews").map(call => body(call).action), ["pause"]);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_paused")'), []);
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 1, "description-v1"]]);
+});
+
 test("UC-02-A-E01 a return without its fee basis or trade evidence cannot be submitted or claimed", async t => {
   const ui = await mount(t, { prepare: 'source("model-a", evidence=False)' });
   await ui.open("model-a");
