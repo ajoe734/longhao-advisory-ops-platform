@@ -277,18 +277,23 @@ for (const [label, operation, status] of [
   ["角色欄位格式錯誤", "請求釐清", 200],
 ]) {
   test(label + "，無法核實審查員身分時撤下原案並阻止送出", async t => {
-    const prior = { ...noMatch, evaluation_version: 3, rule_version: "prior" };
-    let current = { ...noMatch, history: [prior] };
+    const { evaluation_version, evaluated_at, state, rule_version, reason, assessment_ref, profile_version } = noMatch;
+    const latest = { evaluation_version, evaluated_at, state, rule_version };
+    const prior = { ...latest, evaluation_version: 3, rule_version: "prior" };
+    const basis = run => ({ ...run, reason, assessment_ref, profile_version });
+    let current = { ...noMatch, history: [latest, prior] };
     const ui = start(t, ({ url, method }) => {
       if (method === "POST") {
-        if (ui.posts().length === 1) throw new TypeError("lost response");
-        current = { ...current, version: 12, clarification_requested: true };
+        if (ui.posts().length === 1) {
+          current = { ...current, version: 12, clarification_requested: true };
+          throw new TypeError("lost response");
+        }
         return receipt(current, "true");
       }
       if (url === matching) return Response.json(current);
       if (url === matching + "/clarification") return Response.json({ ...record, version: current.version });
       if (url.includes("/contract-impact?")) return Response.json({
-        customer_id: customer, previous: prior, current, is_latest: true, stale: false, portfolios: [],
+        customer_id: customer, previous: basis(prior), current: basis(latest), is_latest: true, stale: false, portfolios: [],
         status: "unknown", reason: "unavailable", association_snapshot: null, affected_contracts: null,
         unaffected_contracts: null, other_contracts: null, ended_contracts: null, upgrade_requests: null,
       });
@@ -326,8 +331,11 @@ for (const [label, operation, status] of [
     assert.deepEqual(ui.requests.slice(before, before + 2).map(r => r.url), [detail, matching]);
     assert.equal(ui.posts().length, keys.length);
     if (replay) {
+      // The read already shows the clarification. Only the replay receipt releases the key.
+      assert.ok(ui.panel().textContent.includes("已登記釐清"));
+      assert.equal(ui.window.sessionStorage.length, 1);
       ui.find(operation).click();
-      await until(() => ui.panel().textContent.includes("已登記釐清"));
+      await until(() => ui.posts().length === 2 && !ui.find(operation) && ui.panel().textContent.includes("已登記釐清"));
       assert.equal(ui.posts().length, 2);
       const [first, second] = ui.posts();
       for (const name of ["Idempotency-Key", "If-Match"]) assert.equal(second.headers.get(name), first.headers.get(name));
