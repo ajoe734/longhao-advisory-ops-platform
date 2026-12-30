@@ -88,7 +88,8 @@ approve a candidate or grant acceptance credit. Scope is merged canonical
    consumes the request and clears candidate/acceptance evidence under the
    existing contract. A dispatched worker must have the actual reviewer role
    and `AI_NAME` matching its dispatched agent to consume a pending request
-   through reopen; owner dispatch cannot claim the reviewer identity. Genuine
+   through reopen, and for every other reopen of a merged delivery, also while it
+   is `blocked` or `done`; owner dispatch cannot claim the reviewer identity. Genuine
    unfenced reviewer decisions and nonacceptance reopen permissions retain
    their existing behavior. If no repair is needed, use
    `decline-acceptance-review <task-id> <request-id> <reason>`; it resolves only
@@ -166,7 +167,9 @@ and activity log unchanged, when:
   detached worktrees, review worktrees, the worktrees of earlier owners, and every worktree
   that a recorded run of this task had, wherever it was moved;
 - a registered worktree of this task is missing, or something else is in its place;
-- a run of other work that may still act uses the same branch or one of these worktrees;
+- a run of other work that may still act uses the same branch or one of these worktrees.
+  Its workspace, branch and Git registration count wherever the dispatcher looks for them:
+  in the run's record, its request or the metadata its adapter reported;
 - the branch name cannot be used by the dispatcher;
 - the branch is checked out where the dispatcher would not continue: outside its worktree
   root, in the reviewers' directory, or in more than one worktree. It would otherwise add a
@@ -181,8 +184,15 @@ branch field before and after the command and rejects any change, so
 owner of a transferred collection to its `execution_branch`, or to its `candidate_branch`
 when none is set. The activity log entry is written after the board is saved. If saving,
 writing or closing the log fails, the board is restored and the log keeps no entry and no
-part of one, so the same command can be repeated. Records of other writers are never cut.
-If one of them is already behind a complete entry, the entry stays and the transfer counts.
+part of one, so the same command can be repeated. Restoring only renames a second name of
+the old board and needs no space on a full disk. `current-work.md` may name the new owner
+until the next command writes it again. Records of other writers are never cut. If one of
+them is already behind a complete line, the entry stays and the transfer counts. Behind an
+incomplete one, spaces replace what was written of the entry, and the transfer fails.
+
+If the process dies between the board and the log, or the old board cannot be put back, the
+transfer counts. Its entry is kept in `.ai-status.json.owner-transfer`, and the next command
+that changes the board writes it once before anything else, or refuses if it cannot.
 
 The new owner collects evidence only. Until the reviewer reopens it, a transferred delivery
 keeps its candidate, merge and evidence on every route:
@@ -193,7 +203,11 @@ keeps its candidate, merge and evidence on every route:
   A helper that records `resolved_parent_status: blocked` still updates what it waits for;
 - later pull request observations through `reconcile-candidate` are ignored;
 - while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer,
-  and it cannot change the status, candidate, merge, evidence or required acceptance.
+  and it cannot change the status, candidate, merge, evidence, required acceptance or the
+  acceptance text, whether they come from `TASK_ACCEPTANCE` or from the metadata.
+
+A long collection keeps the approval of the reviewer it was submitted to, and of the one in
+that seat now, when older worker receipts are dropped, also while it is blocked.
 
 The reviewer's `reopen` starts development again. It records the same branch as
 `execution_branch`, because it clears the candidate, and ends the transfer, so the next
