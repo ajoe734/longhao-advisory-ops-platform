@@ -8,7 +8,7 @@ import { SignatureConfirmation, type SigningCredential } from "./SignatureConfir
 import { signatureStates, SigningOutcome } from "./SigningOutcome";
 import { batchLimit, batchScope, BatchList, SigningPackage, exclusionLabels, type Selection } from "./SigningPackage";
 import { querySigningQualification, type SigningQualification } from "./signingQualification";
-import type { ReportVersion, SignatureOutcomeState, SigningBatch, SigningCandidate, SigningPackage as Package, ViewState } from "./types";
+import type { ReportVersion, SignatureOutcomeState, SigningBatch, SigningCandidate, SigningItem, SigningPackage as Package, ViewState } from "./types";
 import { failedState } from "./viewState";
 
 type SignPage = { view: ViewState<ReportVersion>; reviewed?: Versioned<ReportVersion>; outcomeOnly?: boolean };
@@ -20,15 +20,21 @@ type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" 
 const SENT = ["signature_pending", "signed", "superseded", "withdrawn"];
 
 // Compare the ordered list and exclusion reasons without retaining report text or credentials.
-function scopeOf(batch: { items: { report_version_id: string }[]; exclusions: SigningBatch["exclusions"] }) {
-  return JSON.stringify([batch.items.map(item => item.report_version_id),
+function scopeOf(batch: { items: SigningItem[]; exclusions: SigningBatch["exclusions"] }, legacy = false) {
+  // Older tabs recorded only version IDs. New confirmations also bind the frozen package.
+  // SigningDesk._items sorts the review IDs before storing the receipt.
+  const items = batch.items.map(item => legacy ? item.report_version_id : [
+    item.report_version_id, item.version, item.report_content_sha256, item.bundle_manifest_sha256,
+    Array.isArray(item.required_review_ids) ? [...item.required_review_ids].sort() : null,
+  ]);
+  return (legacy ? "" : "exact:") + JSON.stringify([items,
     batch.exclusions.map(item => [item?.report_version_id, item?.reason_code])]);
 }
 
 function matchesBatch(batch: SigningBatch, actor: string | undefined, id: string, scope?: string) {
   return !!actor && !!batch?.id && batch.signer_id === actor && batch.items?.[0]?.report_version_id === id &&
     Array.isArray(batch.exclusions) && Array.isArray(batch.items) && batch.items.every(item => item && (item.state === "not_sent" || Object.hasOwn(signatureStates, item.state))) &&
-    (scope === undefined || scope === scopeOf(batch));
+    (scope === undefined || scope === scopeOf(batch, !scope.startsWith("exact:")));
 }
 
 type PendingBatch = { key: string; tenant: string | null; scope?: string };

@@ -111,9 +111,11 @@ export type ExclusionReason = "not_reviewed" | "content_changed" | "review_incom
   | "not_applicable" | "insufficient_data" | "signature_pending" | "not_eligible" | "research_blocked";
 /** One decision already formed on the same research text. */
 export type SigningCandidate = ReportVersion & { title: string; blocked_reason: ExclusionReason | null; recommendation_actions?: string[] };
+export type SigningItem = Pick<ReportVersion, "version" | "report_content_sha256" | "bundle_manifest_sha256" | "required_review_ids"> &
+  { report_version_id: string };
 export interface SigningBatch {
   id: string; signer_id: string; confirmed_at: string;
-  items: Array<{ report_version_id: string; title: string; state: SignatureOutcomeState | "not_sent"; decision_scope: ReportVersion["decision_scope"] }>;
+  items: Array<SigningItem & { title: string; state: SignatureOutcomeState | "not_sent"; decision_scope: ReportVersion["decision_scope"] }>;
   exclusions: Array<{ report_version_id: string; reason_code: ExclusionReason }>;
 }
 
