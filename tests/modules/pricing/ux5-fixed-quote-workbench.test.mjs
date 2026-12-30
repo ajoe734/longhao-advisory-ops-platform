@@ -1243,10 +1243,14 @@ async function pageStandIn() {
 }
 
 test("a body that never arrives fails its own case by name and not the next one", { timeout: 30_000 }, async () => {
-  const { driver, send } = await pageStandIn();
-  send("/api/v1/pricing/lost", () => new Promise(() => {}))();
+  const { driver, rows, send } = await pageStandIn();
+  let release;
+  send("/api/v1/pricing/lost", () => new Promise((_, reject) => { release = reject; }))();
   await assert.rejects(driver.see(/定價工作區/), /no complete answer from GET http:\/\/127\.0\.0\.1\/api\/v1\/pricing\/lost/);
+  // Leaving the page settles the body at last. The case it belonged to is already over.
+  release(new Error("page left"));
   await driver.see(/定價工作區/);
+  assert.deepEqual(rows, []);
 });
 
 test("the page is left only after its requests have been answered and recorded", { timeout: 30_000 }, async () => {

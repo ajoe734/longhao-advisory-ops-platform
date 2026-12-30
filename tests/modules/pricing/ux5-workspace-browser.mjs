@@ -516,8 +516,12 @@ const cases = [
   { id: "S13.2-stale-page", async run(ui) {
     // The need changes after this page was opened. The server stops the version, not only the page.
     await ui.open("sales", await ui.scenario("assessed"));
+    await ui.press(ASSESS);
+    await ui.see(/已保存版本 1/);
     await ui.act("assess", { state: "better", revision: "read-2" });
-    await ui.press("建立固定報價");
+    await ui.press("重查評估原件");
+    await ui.see(/需要授權/);
+    await ui.press(QUOTE, "建立固定報價");
     await ui.see(/客戶需求或評估來源已變，請由承辦業務重新評估並送新版本/);
     await ui.lacks("建立固定報價");
     await ui.shot("S13.2-stale-page");
@@ -813,21 +817,23 @@ export async function chromeDriver(platform, record, folder, images, start = lau
   page.on("pageerror", error => problems.push(error.name));
   const asked = [];
   page.on("dialog", dialog => { asked.push(dialog.message()); return dialog.accept(); });
-  const unfinished = new Map();
+  const unfinished = new Map(), abandoned = new WeakSet();
   page.on("request", request => unfinished.set(request, request.method() + " " + request.url()));
   page.on("requestfailed", request => unfinished.delete(request));
   page.on("response", response => {
     const request = response.request(), url = new URL(response.url());
-    response.json().catch(() => null).then(body => record({ method: request.method(),
+    response.json().catch(() => null).then(body => abandoned.has(request) || record({ method: request.method(),
       path: url.pathname + url.search, headers: request.headers(), body: request.postData(), status: response.status(),
       reply: response.headers(), response: body })).finally(() => unfinished.delete(request));
   });
-  // Playwright may never settle a body whose page was left while it was arriving. Finish every request before
-  // leaving a page, and name the one that does not finish. It fails this case and is not carried into the next.
+  // Chrome does not finish a request whose body the page never reads, and leaving the page only then settles it.
+  // Finish every request before leaving a page, and name the one that does not finish. It fails this case, and
+  // an answer that comes later is not recorded under the next.
   async function finished() {
     for (let i = 0; unfinished.size; i++) {
       if (i >= 400) {
         const late = [...unfinished.values()].join(", ");
+        for (const request of unfinished.keys()) abandoned.add(request);
         unfinished.clear();
         assert.fail("no complete answer from " + late);
       }
