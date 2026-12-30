@@ -48,6 +48,17 @@ def paused_holder(rows: Rows) -> PortfolioCatalogRecord | None:
     return max((row for row in rows if row.state == "paused"), key=source_order, default=None)
 
 
+def can_restrict(rows: Rows, record: PortfolioCatalogRecord) -> bool:
+    """Only the newest approval can withdraw the model, even before its start or receipt."""
+    approval = latest_approval(rows)
+    if approval is not None:
+        return record.id == approval.id
+    # Before first approval a pause holds the review only. It must still be
+    # the case that paused_holder will select for the subsequent checks.
+    holder = paused_holder(rows)
+    return holder is None or source_order(record) >= source_order(holder)
+
+
 def is_scheduled(record: PortfolioCatalogRecord, now: datetime) -> bool:
     effective_at = record.effective_at()
     return record.state in PUBLIC_CATALOG_STATES and effective_at is not None and effective_at > now

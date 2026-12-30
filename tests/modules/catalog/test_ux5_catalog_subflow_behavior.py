@@ -1989,6 +1989,30 @@ def _scheduled_material_listing(h):
     return second, start
 
 
+def test_scheduled_pause_target_remains_assessable_with_a_newer_draft(synced):
+    h = synced
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    scheduled, start = _scheduled_material_listing(h)
+    draft = h.ingest(_snapshot(source_version=3, risk_level="very_high")).json()
+    rows = h.list_staff().json()["items"]
+    live, = (row for row in rows if row.get("customer_visible"))
+    assert [row["id"] for row in rows if "pause" in row["allowed_actions"]] == [scheduled["id"]]
+    before = h.repository.snapshot()
+    refused = h.review(live["id"], live["version"], PRODUCT, "pause")
+    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_newer_revision_scheduled")
+    assert h.repository.snapshot() == before
+    assert h.preview_impact(draft).status_code == 200
+    preview = h.preview_impact(scheduled, actor=PRODUCT)
+    assert preview.status_code == 200
+    stopped = h.review(scheduled["id"], scheduled["version"], PRODUCT, "pause",
+                       extra={"service_impact_sha256": preview.json()["preview_sha256"]})
+    assert stopped.status_code == 200
+    assert h.resume_readiness(stopped.json()).status_code == 200
+    assert not h.list_public().json()["items"]
+    h.clock.now = start
+    assert not h.list_public().json()["items"]
+
+
 @pytest.mark.parametrize("offset_us", [-1, 0])
 def test_scheduled_direct_resume_requires_source_valid_at_effective_time(harness, offset_us):
     h = harness
