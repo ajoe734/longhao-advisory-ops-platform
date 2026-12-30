@@ -1683,3 +1683,29 @@ git init -q
 git apply tests/modules/research/uc06-freeze.patch "$pack/research/query.patch"
 PYTHON="$root/.venv/bin/python" bash "$pack/offline.sh" -p tests.modules.research.lock_trace qa/test_ux_v5_research.py qa/test_ux_v4_recovery.py -k 'test_review_recovery_lookup or test_signature_transfer_takes_effect_during_lookup or test_signature_recovery_conflict_never_authorizes_replay or test_signature_recovery_does_not_consult_a_different_provider'
 ```
+
+### #681 續查 UC-07-B/D，S07.1 與 S07.2 換人及批次待查
+
+共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`，本輪起點 A `08dc4edaa2380988ec57f0e834e97a798f45412c`，修正 B `71eb816646bdac3a6f2d594f33ee1bbc59861e53`，檢查時 origin/dev `c46785262a34146321d0d1c034c6cd40c8be5343`。沿用 Codex 對 f2f0e3ba 的五項退修。以下為新增的恢復情境。
+
+`apps/api/src/modules/report_signature/signing.py` 的 SigningDesk.batch_by_key 依 tenant_id、actor_id、原請求鍵查詢，batch 會再查權限。另一位簽署人查無資料，無法證明原簽署人沒有送出。改動在 `apps/admin/src/features/report_signature/SignWorkspace.tsx` 的 batchStore、signBatch、findBatch。測試在 `tests/modules/report_signature/ux5-signing-outcome.test.mjs`，實際掛載 SignScreen，jsdom 模擬身分及 HTTP。
+
+| 情境 | A 加 B 測試 | B |
+| --- | --- | --- |
+| 同一分頁同版換人再切回 | 第二人仍可按查詢原批次 | 按 actor_id 與版本分存。原本人可查回原鍵，全程一筆 POST。 |
+| 舊版未記名鍵 | 404 刪除原鍵 | 提示切回原公司由原簽署人查詢，查到批次才清除。舊鍵若一直查無，無法自動判定歸屬，維持待查。 |
+| 查無報告、只可讀本人結果、換公司、回原公司 | 報告與結果都拒絕時仍可查。前一版測試亦見換公司發出一次請求。 | 前者停用，僅可讀本人結果時保留查詢，404 仍待查。版本租戶不同不送查詢。核對原租戶後 resource_not_found 才可重新確認。 |
+| 回覆晚於重開及下一次送件 | 第一筆回覆刪去第二筆待查鍵，重開無查詢按鈕 | 只清除相同請求，重開查回第二鍵。第二筆在模擬明確查無後由使用者重新確認。 |
+
+重現以 A 的 git archive 取 apps/admin，連結相同 node_modules，再放入 B 的測試檔。第一行 A 退出 1，四敗。B 分支整組 354 過，零略過，含上述四例。B 的另一份隔離副本只套前節 fb174de1 畫面提案，151 過，零略過。兩組 tsc -b 與測試均退出 0。過程中 813e2a01 的 tsc 報首項可能不存在，改以非空 tuple 約束。1673d695 單檔 77 過 1 敗，原因為模擬仍允許讀本人結果，B 分開覆蓋完全拒絕和僅可讀本人結果。
+
+```bash
+node --test --test-name-pattern='original company|late original receipt|another signer cannot|legacy batch' tests/modules/report_signature/ux5-signing-outcome.test.mjs
+# B，分支
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 tests/modules/report_signature/*.mjs tests/modules/research/*.test.mjs apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs
+# B，隔離畫面
+git apply tests/modules/research/uc06-freeze.patch
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs tests/modules/research/ux5-{research-page,research-screens,upload-recovery}.test.mjs tests/modules/report_signature/ux5-signing-outcome.test.mjs
+```
