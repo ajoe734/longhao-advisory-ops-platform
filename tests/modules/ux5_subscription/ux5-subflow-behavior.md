@@ -3407,3 +3407,7 @@ run_renewal_cases() {
 run_renewal_cases "$one"
 run_renewal_cases qa/test_ux_v5_opportunity.py -k 'test_f_ or renewal'
 ```
+
+#### 11.81.1 自動續約提案全檔回歸
+
+從 #688 的 `a7899b2730a3db57dc98683d0967f4134bffca82` 匯出隔離副本。此版與核對時的 dev `8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 仍共用原 QA blob `7b8ac33c65a39b3d66cace21b51570c1be95001d`。沿用 §11.81 命令，將 git archive 版本換成上述 #688 版本，套用同一提案後執行 `run_renewal_cases qa/test_ux_v5_opportunity.py`。103 過、0 失敗、0 跳過，退出 0，408.31 秒，僅 Starlette TestClient 使用 httpx 的棄用警告。此結果涵蓋整份商機 QA，未變更正式工作樹的 QA。UX5-OPPORTUNITY 仍列此檔，待 Supervisor 核對寫入範圍。§11.81 兩項驗收仍待驗。
