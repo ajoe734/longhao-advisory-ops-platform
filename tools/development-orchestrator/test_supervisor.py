@@ -3378,9 +3378,10 @@ class ProviderReportPreloadTests(unittest.TestCase):
         self.assertEqual(result, "Codex")
 
     def test_poll_workers_accepts_provider_report_kwarg(self) -> None:
-        # Verifies the new poll_workers signature accepts an optional 3rd
-        # positional arg and threads it into retry_due_workers without
-        # triggering a second load_provider_report call.
+        # Verifies the poll_workers signature accepts an optional 3rd positional
+        # arg without triggering a second load_provider_report call. Polling only
+        # settles; the same report reaches retry_due_workers through
+        # relaunch_due_workers, once the settled attempts are on file.
         config = self._config()
         state: dict = {"workers": {}, "queue": {"events": {}}}
         sentinel = {"providers": {}}
@@ -3393,10 +3394,13 @@ class ProviderReportPreloadTests(unittest.TestCase):
              mock.patch.object(supervisor, "load_provider_report") as mock_load:
             # MUST NOT raise; signature accepts the 3rd positional arg.
             supervisor.poll_workers(config, state, sentinel)
+            mock_retry.assert_not_called()
+            supervisor.relaunch_due_workers(config, state, sentinel)
         # When provider_report is given, load_provider_report MUST NOT be called.
         mock_load.assert_not_called()
         # retry_due_workers must receive the sentinel that was passed in.
-        self.assertEqual(mock_retry.call_args[0][2], sentinel)
+        mock_retry.assert_called_once()
+        self.assertIs(mock_retry.call_args[0][2], sentinel)
 
 
 class WorkerProcessReaperTests(unittest.TestCase):
@@ -3527,6 +3531,18 @@ class BreakFullDeadlockTests(unittest.TestCase):
             changed = supervisor.break_full_deadlock(self.CONFIG, state, self._STATUS)
         self.assertTrue(changed)
         self.assertNotIn("claude2", state["provider_pauses"])
+
+    def test_event_held_by_the_pause_does_not_keep_the_lane_paused(self):
+        report = {"providers": {"claude2": {"installed": True, "auth_ready": True}}}
+        for held, recovered in (("provider_paused", True), ("release_intake", False)):
+            with self.subTest(held=held):
+                state = self._wedged_state()
+                state["queue"]["events"]["E"] = {
+                    "status": "waiting_capacity", "blocked_reason": f"resource_admission:{held}"}
+                with mock.patch.object(supervisor, "_force_recovery_probe", return_value=report), \
+                     mock.patch.object(supervisor, "write_activity_log"):
+                    changed = supervisor.break_full_deadlock(self.CONFIG, state, self._STATUS)
+                self.assertEqual((changed, "claude2" not in state["provider_pauses"]), (recovered, recovered))
 
 class CodexRevokedTokenClassificationTests(unittest.TestCase):
     """Fix ①: codex CLI revoked/expired-session 401s only surface as runtime
@@ -3967,9 +3983,9 @@ class AntigravityModelRotationTests(unittest.TestCase):
 
     def test_rotation_flow(self) -> None:
         import contextlib
-        # 1) Other pool warm -> cool gemini, redispatch, no lane pause.
-        state: dict = {}
+        # 1) Other pool warm -> cool gemini, leave the redispatch to retry_due_workers, no lane pause.
         worker = self._worker(slot="gemini")
+        state: dict = {"workers": {worker["run_id"]: worker}}
         req = supervisor.DeliveryRequest(agent_id="gemini", provider="gemini", delivery_mode="antigravity", message="go")
         with contextlib.ExitStack() as es:
             request_for_worker = es.enter_context(
@@ -3987,11 +4003,27 @@ class AntigravityModelRotationTests(unittest.TestCase):
             handled_again = supervisor.maybe_rotate_antigravity_lane(
                 self.config, state, {}, worker, {"kind": "capacity"}, "hit your limit", authorized=True
             )
-        self.assertTrue(handled)
-        self.assertTrue(handled_again)
-        self.assertEqual(worker["status"], "rotated")
+            self.assertTrue(handled)
+            self.assertTrue(handled_again)
+            request_for_worker.assert_called_once()
+            start.assert_not_called()
+            self.assertEqual(worker["status"], "retry_backoff")
+            self.assertEqual(worker["relaunch"]["kind"], "rotation")
+
+            due = datetime.now(timezone.utc)
+            self.assertTrue(supervisor.retry_due_workers(self.config, state, {}, due))
+            self.assertFalse(supervisor.retry_due_workers(self.config, state, {}, due))
+            # A late failure signal does not rotate a second time either.
+            self.assertTrue(supervisor.maybe_rotate_antigravity_lane(
+                self.config, state, {}, worker, {"kind": "capacity"}, "hit your limit", authorized=True
+            ))
         start.assert_called_once()
-        request_for_worker.assert_called_once()
+        self.assertIs(start.call_args.args[3], req)  # The same lane.
+        self.assertEqual(start.call_args.kwargs["parent_run_id"], "gemini-run-1")
+        self.assertEqual(start.call_args.kwargs["attempt_count"], 1)
+        self.assertEqual(worker["status"], "rotated")
+        self.assertEqual(worker["rotation_redispatch_run_id"], "gemini-run-2")
+        self.assertNotIn("relaunch", worker)
         # gemini slot recorded as cooling; lane NOT paused.
         cooldowns = load_rotation_cooldowns(self.config, "gemini")
         self.assertGreater(cooldowns["gemini_until"], 0)
