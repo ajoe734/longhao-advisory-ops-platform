@@ -2433,11 +2433,13 @@ def prepare_dev10_operations_fixture(
             if ev.tenant_id == world.tenant_id
             and ev.action == "m07.receive_analyst_signature"
             and ev.aggregate_id == sig_body["signature_request_id"]
+            and ev.result == "rejected"
+            and ev.reason_code is not None
         ]
     )
     require(
-        audit_matches and audit_matches[-1] == "provider_verification_failed",
-        f"UC-07.return M07 audit reason must be provider_verification_failed, got {audit_matches!r}",
+        audit_matches == ["provider_verification_failed"],
+        f"UC-07.return M07 audit reason must be ['provider_verification_failed'], got {audit_matches!r}",
     )
     rv_id = sig_body["report_version_id"]
     rv_detail = seeder.call("analyst-signer", "GET", f"/report-versions/{rv_id}", expect=(200,)).body
