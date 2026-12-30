@@ -3240,3 +3240,7 @@ run_cases -rs tests/modules/audit/test_ux5_service_referral_integration.py
 ```
 
 副本沿用 admin 依賴連結。套用及逆序退出 0，all_relay.log 1 過、29 未選。財務和稽核首次同程序收集因 conftest.NOW 衝突退出 2，見 all_worker.log。按上述命令分程序跑，各退出 0，test_m14_contract_worker_http.log 36 過，test_ux5_service_referral_integration.log 4 過、1 警告，均無略過。合成供應商，DOM 透過 ASGI，未啟動瀏覽器服務。
+
+ce845f29 本機 clone 僅改轉介補丁兩組計數並連結 admin 依賴，重跑上述 test_isolated_host 退出 0。host.log 外層 1 過、1 警告，內層 45 過、1 略過、1 警告。test_ux5_service_referral_postgres.py:65 多連線 PG 需要授權 hosted runner。申辦 run_cases qa/test_ux_v5_subscriptions.py tests/modules/ux5_subscription 退出 0，sub.log 126 過、1 警告、無略過。此組在 f1ad4068 啟動，期間合併 #735 並提交本節 d9f1233f，兩次提交均未修改本組程式或案例，不算鎖版驗收。
+
+保留 §11.71–74 未解項。待 Supervisor 協調 #745 單寫交接、§11.74 所列三檔及 project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 範圍。接合後須依實際樹更新補丁與索引並重跑，現有草稿仍會在轉介套用與 M14 逆序失敗。尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、1440×900 繁中瀏覽器、operational_acceptance_sha 和 ux_v5_acceptance_report。無正式外部整合或部署驗收。
