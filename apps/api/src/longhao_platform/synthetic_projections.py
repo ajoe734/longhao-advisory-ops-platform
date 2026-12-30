@@ -21,6 +21,7 @@ from longhao_platform.synthetic_world import SyntheticWorld
 
 if TYPE_CHECKING:
     from modules.aml_cft.ports import OriginalPayment
+    from modules.contracts_entitlements.domain import ApplicationSnapshot
     from modules.finance_control.closing import OpenLedger
     from modules.kyc_suitability.domain import ServiceAssessment
 
@@ -45,12 +46,21 @@ def project_application_to_m02(world: SyntheticWorld, envelope: dict[str, Any]) 
     applications = world.service("M02", "applications")
     if not application_id or applications is None:
         return
+    snapshot = current_application_snapshot(world, world.tenant_id, application_id)
+    if snapshot is not None:
+        applications.register(snapshot)
+
+
+def current_application_snapshot(world: SyntheticWorld, tenant_id: str, application_id: str) -> ApplicationSnapshot | None:
+    """M01 can withdraw a signed application without emitting another application event."""
+    if tenant_id != world.tenant_id:
+        return None
     application = _m01_application(world, application_id)
     if application is None:
-        return
-    from modules.contracts_entitlements.ports import ApplicationSnapshot
+        return None
+    from modules.contracts_entitlements.domain import ApplicationSnapshot
 
-    applications.register(ApplicationSnapshot(
+    return ApplicationSnapshot(
         id=application.id,
         tenant_id=application.tenant_id,
         version=application.version,
@@ -61,7 +71,7 @@ def project_application_to_m02(world: SyntheticWorld, envelope: dict[str, Any]) 
         preceding_contract_id=application.preceding_contract_id,
         state=application.state,
         customer_signature_id=application.customer_signature_id,
-    ))
+    )
 
 
 def project_revision_to_m02(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -989,7 +999,7 @@ class _CatalogSales:
     def _application_available(self, tenant_id, customer_id, application_id):
         # The initial handoff can close during due diligence. Use the fixed
         # selection bound to the application for acceptance and new periods.
-        record = self.subscriptions.records.get((tenant_id, application_id))
+        record = self.subscriptions.binding(tenant_id, application_id)
         if record is None or record.handoff_id is None:
             return True  # M02 alone owns legacy contracts and non-model plans.
         return record.customer_id == customer_id and self._available(tenant_id, record.portfolios)

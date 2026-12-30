@@ -15,7 +15,7 @@ from .telemetry import M02Telemetry
 _IDEMPOTENT_OPERATIONS = {
     "create_contract_package", "approve_contract_package", "create_customer_signature", "receive_customer_signature",
     "decide_company_acceptance", "create_contract_amendment", "terminate_contract", "evaluate_entitlements",
-    "suspend_entitlement",
+    "suspend_entitlement", "record_renewal_instruction",
 }
 
 @dataclass(frozen=True)
@@ -128,7 +128,13 @@ class M02Controller:
         if operation_id == "decide_company_acceptance":
             return self.service.decide_company_acceptance(context, path["application_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_contract":
-            return self.service.get_contract(context, path["contract_id"], correlation_id=correlation_id)
+            return self.service.get_contract(
+                context, path["contract_id"], correlation_id=correlation_id,
+                change_operation=headers.get("x-contract-change-operation"), change_key=headers.get("x-contract-change-key"),
+            )
+        if operation_id == "record_renewal_instruction":
+            return self.service.record_renewal_instruction(context, path["contract_id"], body,
+                expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "create_contract_amendment":
             return self.service.create_contract_amendment(context, path["contract_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "terminate_contract":
@@ -183,6 +189,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/applications/{application_id}/company-acceptance", "decide_company_acceptance"),
     ("GET", "/contracts/{contract_id}", "get_contract"),
     ("POST", "/contracts/{contract_id}/amendments", "create_contract_amendment"),
+    ("POST", "/contracts/{contract_id}/renewal-instructions", "record_renewal_instruction"),
     ("POST", "/contracts/{contract_id}/termination", "terminate_contract"),
     ("GET", "/customers/{customer_id}/entitlements", "list_customer_entitlements"),
     ("POST", "/contracts/{contract_id}/entitlement-evaluations", "evaluate_entitlements"),

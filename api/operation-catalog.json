@@ -498,6 +498,22 @@
   {
     "module": "M02",
     "method": "post",
+    "path": "/contracts/{contract_id}/renewal-instructions",
+    "operation_id": "record_renewal_instruction",
+    "request": "RenewalInstructionRequest",
+    "response": "Contract",
+    "summary": "依客戶原件登記本期的自動續訂授權或不續約",
+    "roles": [
+      "contract_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "contract.renewal_instruction_recorded"
+  },
+  {
+    "module": "M02",
+    "method": "post",
     "path": "/contracts/{contract_id}/termination",
     "operation_id": "terminate_contract",
     "request": "TerminationRequest",

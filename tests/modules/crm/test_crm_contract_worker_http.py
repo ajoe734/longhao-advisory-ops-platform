@@ -240,25 +240,28 @@ def test_consumer_rejects_unsupported_event_type(consumer, actors):
     assert excinfo.value.code == "unsupported_event_type"
 
 
-def test_consumer_applies_every_officially_registered_m10_subscribed_event(consumer):
-    """``events/registry.json`` lists M10 as a consumer of 22 event
-    types; every one of them must be handled by ``M10EventConsumer._apply``
-    using the real published example from ``events/examples``, not just the
-    prior 18/20 this once silently fell short of (missing
-    ``crm.opportunity_changed``/``crm.suppression_changed``, M10's own
-    self-consumed events)."""
+def test_consumer_applies_every_officially_registered_m10_subscribed_event(evidence):
+    """Exercise every published example, including ones that reuse a sequence."""
     import json
     from pathlib import Path
 
+    from crm.consumer import M10EventConsumer
+    from modules.crm.repository import InMemoryRepository
+    from modules.crm.service import CrmService
+
     root = Path(__file__).resolve().parents[3]
     registry = json.loads((root / "events" / "registry.json").read_text(encoding="utf-8"))
-    consumed_types = [row["event_type"] for row in registry if "M10" in (row.get("consumers") or [])]
-    assert len(consumed_types) == 22, "this test's own premise (22 M10-subscribed event types) drifted from the registry"
+    subscriptions = [row for row in registry if "M10" in (row.get("consumers") or [])]
+    assert len(subscriptions) == len({row["event_type"] for row in subscriptions}) == 23
 
-    for event_type in consumed_types:
-        example = json.loads((root / "events" / "examples" / f"{event_type}.v1.json").read_text(encoding="utf-8"))
+    for row in subscriptions:
+        repository = InMemoryRepository()
+        consumer = M10EventConsumer(repository, CrmService(repository, evidence, environment="test"))
+        example = json.loads((root / "events" / row["example"]).read_text(encoding="utf-8"))
+        assert example["event_type"] == row["event_type"]
         result = consumer.consume(example)
-        assert result.status == "applied", f"{event_type}: {result.result_code}"
+        assert result.status == "applied" and result.result_code != "stale_sequence_ignored", row["event_type"]
+        assert consumer.consume(example).status == "duplicate", row["event_type"]
 
 
 def test_outbox_publisher_resolves_unknown_result_via_lookup(repository, service, actors):

@@ -321,12 +321,38 @@ def test_e_n01_one_request_through_two_channels_is_one_case(s, contract, monkeyp
     assert generate(s, "S07").body["decisions"] == [] and len(opportunities(s, customer)) == 1
 
 
+def seed_automatic_renewal(s, member):
+    key = (s.world.tenant_id, member["contract_service_id"])
+    s.world.modules["M02"].repository.atomic(
+        lambda state: setattr(state.contract_services[key], "auto_renew", True))
+
+
+def test_automatic_renewal_seed_is_scoped_to_tenant_and_service(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    repo = s.world.modules["M02"].repository
+    tenant, service_id = s.world.tenant_id, member["contract_service_id"]
+    target = (tenant, service_id)
+    other_service, other_tenant = str(uuid4()), str(uuid4())
+
+    def add_controls(state):
+        service = state.contract_services[target]
+        assert service.auto_renew is False
+        state.contract_services[tenant, other_service] = replace(service, id=other_service)
+        state.contract_services[other_tenant, service_id] = replace(service, tenant_id=other_tenant)
+
+    repo.atomic(add_controls)
+    expected = repo.snapshot().contract_services
+    expected[target] = replace(expected[target], auto_renew=True)
+    seed_automatic_renewal(s, member)
+    assert repo.snapshot().contract_services == expected
+
+
 def test_f_n01_an_ordinary_automatic_renewal_never_reaches_sales(s, contract, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
+    seed_automatic_renewal(s, member)
     customer, before = member["customer_id"], originals(s, member)
-    # No command sets automatic renewal yet (UX5-SUBSCRIPTION), so the stored M02 flag is set here.
-    s.world.modules["M02"].repository.atomic(
-        lambda state: [setattr(row, "auto_renew", True) for row in state.contract_services.values()])
+    service, = before[0]["services"]
+    assert service["contract_service_id"] == member["contract_service_id"] and service["auto_renew"] is True
     at(s, ends_at(before[1]) - timedelta(days=20))
     signal, = [row for row in native(s, "S05") if row.customer_id == customer]
     feed(s, monkeypatch, signal)

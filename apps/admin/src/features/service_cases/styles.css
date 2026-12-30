@@ -10,5 +10,10 @@
 .m13-timeline li[data-direction="internal"] { border-inline-start-color: #7c3aed; background: #f5f3ff; }
 .m13-timeline li[data-direction="outbound"] { border-inline-start-color: #075985; background: #e0f2fe; }
 .m13-warning { color: #9a3412; font-weight: 600; }
+:is(.m13-resolution, .m13-reopen) { display: grid; gap: .75rem; min-width: 0; margin: 0; padding: 1rem; border: 1px solid var(--border, #cbd5e1); border-radius: .5rem; }
+:is(.m13-resolution, .m13-reopen) legend { padding-inline: .35rem; font-weight: 600; }
+:is(.m13-resolution, .m13-reopen) label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; }
+:is(.m13-resolution, .m13-reopen) :is(select, textarea) { max-width: 100%; padding: .5rem; }
+:is(.m13-resolution, .m13-reopen) button { justify-self: start; }
 button:focus-visible, input:focus-visible { outline: 3px solid #0ea5e9; outline-offset: 2px; }
 @media (max-width: 48rem) { .m13-table, .m13-table tbody, .m13-table tr, .m13-table td, .m13-table th { display: block; } .m13-table thead { position: absolute; clip: rect(0 0 0 0); } }

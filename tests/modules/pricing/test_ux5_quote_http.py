@@ -44,11 +44,23 @@ def headers(who, cmd):
             "Idempotency-Key": cmd.idempotency_key}
 
 
+# The platform has no pricing route of its own until pricing-host.patch mounts the closed ones.
+UNMOUNTED = 401 if hasattr(PlatformRuntime, "pricing_sources") else 404
+
+
+def mount(app, *routers):
+    """Serve these routes first. With pricing-host.patch, create_app already mounted the closed ones."""
+    before = len(app.router.routes)
+    for router in routers:
+        app.include_router(router, prefix="/api/v1")
+    app.router.routes[:] = app.router.routes[before:] + app.router.routes[:before]
+
+
 def isolated_app(issuer, commands):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=issuer,
                                         discover_modules=False)
     app = create_app(runtime)
-    app.include_router(create_quote_router(runtime.authenticator, commands), prefix="/api/v1")
+    mount(app, create_quote_router(runtime.authenticator, commands))
     return app
 
 
@@ -281,11 +293,14 @@ def test_read_parameters_never_select_an_unrequested_version(client, path, appro
                headers={"Authorization": who}, json={"verified": True})
 
 
-def check_acceptance(client, version, accepted):
+def check_acceptance(client, version, status):
     response = client.get(ACCEPTANCE, headers={"Authorization": "ops", "If-Match": f'"{version}"'})
     assert response.status_code == 200, response.text
     assert response.headers["etag"] == f'"{version}"'
-    assert response.json() == {"quote_id": str(QUOTE), "version": version, "accepted": accepted}
+    assert response.json() == {"quote_id": str(QUOTE), "version": version, "status": status,
+                               "accepted": status == "accepted",
+                               **({"application_conditions": ["application"], "contract_impact": "no_application"}
+                                  if status == "accepted" else {})}
 
 
 def test_internal_and_preview_projections_are_separate(client, path, service, sources, approved):
@@ -300,7 +315,7 @@ def test_internal_and_preview_projections_are_separate(client, path, service, so
     assert "etag" not in response.headers
     assert response.json() == service.preview(OPS, QUOTE)
     assert response.json().keys() == {
-        "quote_id", "version", "service_code", "service_scope", "fixed_price", "billing_interval",
+        "customer_id", "quote_id", "version", "service_code", "service_scope", "fixed_price", "billing_interval",
         "relationship", "service_start", "service_end", "start_condition", "withdrawal_condition",
         "valid_from", "valid_until",
     }
@@ -308,7 +323,7 @@ def test_internal_and_preview_projections_are_separate(client, path, service, so
     assert response.json()["version"] == 1
     for private in ("internal cost floor", "synthetic-band", approved.snapshot.digest, str(CHECKER.actor_id)):
         assert private not in response.text
-    check_acceptance(client, 2, False)
+    check_acceptance(client, 2, "awaiting_customer")
     sources.policy = None
     reject(client, path, "GET", PREVIEW, 409, "QUOTE_PREVIEW_UNAVAILABLE", headers={"Authorization": "ops"})
     assert snapshot(path) == before
@@ -334,18 +349,18 @@ def test_unknown_lookup_replay_and_expiry_do_not_confer_consent(client, path, so
     sources.receipts["unknown"] = replace(sources.receipts["accept"], evidence_id="unknown", outcome="unknown")
     unknown = client.post(RECEIPTS, headers=headers("adapter", ACCEPT), json={"evidence_id": "unknown"})
     assert unknown.json()["status"] == "unknown"
-    check_acceptance(client, 3, False)
+    check_acceptance(client, 3, "unknown")
     current = replace(ACCEPT, expected_version=3, idempotency_key=str(uuid4()))
     h = headers("adapter", current)
     response = client.post(RECEIPTS, headers=h, json=current.payload)
     assert response.json()["status"] == "accepted"
-    check_acceptance(client, 4, True)
+    check_acceptance(client, 4, "accepted")
     before = snapshot(path)
     sources.now = END
-    check_acceptance(client, 4, False)
+    check_acceptance(client, 4, "expired")
     replay = client.post(RECEIPTS, headers=h, json=current.payload)
     assert replay.json() == response.json() and replay.headers["idempotency-replayed"] == "true"
-    check_acceptance(client, 4, False)
+    check_acceptance(client, 4, "expired")
     assert snapshot(path) == before
 
 
@@ -378,8 +393,8 @@ def test_full_http_flow_keeps_original_contract_and_subscription_unchanged(
     world, client = demo.world, demo.client
     subscriptions = world.service("M02", "subscriptions")
     # This app and all seeded module repositories are scoped to one test.
-    assert client.get(URL).status_code == 404
-    client.app.include_router(create_quote_router(client.app.state.runtime.authenticator, service), prefix="/api/v1")
+    assert client.get(URL).status_code == UNMOUNTED
+    mount(client.app, create_quote_router(client.app.state.runtime.authenticator, service))
 
     def records():
         return (tuple(world.modules[m].repository.snapshot() for m in ("M01", "M02", "M10", "M12", "M14")),

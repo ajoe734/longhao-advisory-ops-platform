@@ -334,7 +334,7 @@ class CompanyReturnWorker:
 
 
 class DueStartWorker:
-    """Re-evaluates a period once its agreed start arrives and its payment condition is met.
+    """Re-evaluates contracts at period end and when a new period can start.
 
     ``evaluate_entitlements`` reads every gate again at that moment, so a
     condition that lapsed while waiting suspends the entitlement instead of
@@ -350,36 +350,45 @@ class DueStartWorker:
     def run_once(self, limit: int = 20) -> WorkerResult:
         now = self.service._clock()
 
-        def due(state: StoreState) -> dict[tuple[str, str], tuple[Any, Any]]:
+        def due(state: StoreState) -> dict[tuple[str, str], tuple[Any, Any, str]]:
             rows = {}
             for (tenant_id, _), entitlement in state.entitlements.items():
-                if entitlement.status not in {"locked", "eligible"}:
+                if entitlement.status in {"expired", "revoked"}:
                     continue
                 period = state.contract_services[(tenant_id, entitlement.contract_service_id)]
                 contract = state.contracts[(tenant_id, entitlement.contract_id)]
-                started = period.starts_at <= now < period.ends_at
+                if contract.status == "terminated" or contract.termination_due(now):
+                    continue  # DueTerminationWorker owns the registered cutoff.
+                key = tenant_id, contract.id
+                if now >= period.ends_at:
+                    # One evaluation covers all periods. Ending the old one must not
+                    # depend on a renewal, its payment, or permission to start it.
+                    rows[key] = (contract, entitlement, "end")
+                    continue
+                if key in rows or entitlement.status not in {"locked", "eligible"}:
+                    continue
                 paid = self.service.payment_ref(state, contract, period)
                 waiting = entitlement.status == "locked" and paid is not None and paid.startswith("not-required:")
-                if paid is not None and (started or waiting):
-                    rows.setdefault((tenant_id, contract.id), (contract, entitlement))
+                if paid is not None and (period.starts_at <= now or waiting):
+                    rows[key] = (contract, entitlement, "start")
             return rows
 
         processed = retried = 0
-        for (tenant_id, contract_id), (contract, entitlement) in self.repository.read(due).items():
+        for (tenant_id, contract_id), (contract, entitlement, action) in self.repository.read(due).items():
             if processed + retried >= limit:
                 break
-            if not self.service._capabilities_available(tenant_id, (entitlement.feature_code,), SERVICE_ACTIVATION):
+            if action == "start" and not self.service._capabilities_available(tenant_id, (entitlement.feature_code,), SERVICE_ACTIVATION):
                 continue  # Evaluating now would only record another refusal; wait for the company approval.
             try:
                 self.service.evaluate_entitlements(
                     _entitlement_service_identity(tenant_id), contract_id,
-                    {"cause_event_id": entitlement.id, "policy_version": "worker-due-start-v1"},
+                    {"cause_event_id": entitlement.id, "policy_version": f"worker-due-{action}-v1"},
                     expected_version=contract.version,
-                    idempotency_key=f"worker-due-start:{entitlement.id}:{entitlement.version}",
+                    idempotency_key=f"worker-due-{action}:{entitlement.id}:{entitlement.version}",
                 )
                 processed += 1
             except Exception:
-                retried += 1  # Still eligible, so the next run picks it up again.
+                retried += 1  # Unchanged periods are picked up again on the next run.
         return WorkerResult(processed, retried, 0)
 
 

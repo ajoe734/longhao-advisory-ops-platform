@@ -10,6 +10,9 @@ from modules.finance_control.service import FinanceControlService
 _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
     "application.company_decided": ("M02", "application", {"application_id", "acceptance_id", "decision", "contract_id"}),
     "contract.effective": ("M02", "contract", {"contract_id", "customer_id", "effective_at", "service_starts_at", "service_ends_at"}),
+    "contract.renewal_instruction_recorded": ("M02", "contract", {
+        "contract_id", "customer_id", "contract_service_ids", "decision", "service_ends_at", "recorded_at",
+    }),
     "contract.terminated": ("M02", "contract", {"contract_id", "customer_id", "terminated_at", "refund_evaluation_required"}),
     "contract.service_ended": ("M02", "contract_service", {"contract_service_id", "contract_id", "customer_id", "ended_at"}),
     "commission.run_approved": ("M12", "commission_run", {"run_id", "policy_id", "approval_id", "ledger_manifest_sha256"}),
@@ -43,6 +46,7 @@ class M14EventConsumer:
         self._dispatch: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "application.company_decided": service.apply_application_company_decided,
             "contract.effective": service.apply_contract_effective,
+            "contract.renewal_instruction_recorded": service.apply_renewal_instruction_recorded,
             "contract.terminated": service.apply_contract_terminated,
             "contract.service_ended": service.apply_contract_service_ended,
             "commission.run_approved": service.apply_commission_run_approved,
@@ -59,7 +63,7 @@ class M14EventConsumer:
 
     @staticmethod
     def _validate_envelope(envelope: dict[str, Any]) -> None:
-        if set(envelope) != _ENVELOPE_FIELDS:
+        if not isinstance(envelope, dict) or set(envelope) != _ENVELOPE_FIELDS or not isinstance(envelope["event_type"], str):
             raise ValidationError("event envelope fields do not match schema", code="event_schema_invalid")
         contract = _CONTRACTS.get(envelope["event_type"])
         if not contract:
@@ -67,9 +71,9 @@ class M14EventConsumer:
         producer, aggregate_type, payload_fields = contract
         if envelope["schema_version"] != "1.0.0" or envelope["producer"] != producer or envelope["aggregate_type"] != aggregate_type:
             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
-        if set(envelope["payload"]) != payload_fields:
+        if not isinstance(envelope["payload"], dict) or set(envelope["payload"]) != payload_fields:
             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
-        if not isinstance(envelope["sequence_no"], int) or envelope["sequence_no"] < 1:
+        if type(envelope["sequence_no"]) is not int or envelope["sequence_no"] < 1:
             raise ValidationError("sequence_no must be positive", field_name="sequence_no")

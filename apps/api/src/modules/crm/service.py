@@ -456,7 +456,7 @@ class CrmService:
             if assignment and owner_id != opportunity.owner_actor_id:
                 raise ConflictError("source assignment must preserve its original assignee", code="source_assignment_fixed")
             self._require_available_owner(context.tenant_id, owner_id, now)
-            if assignment and opportunity.status not in OPPORTUNITY_OPEN_STATES:
+            if (assignment or opportunity.loss_reason_code == "declined") and opportunity.status not in OPPORTUNITY_OPEN_STATES:
                 raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
             if body["action_type"] != "resolve_issue":
                 self._require_outreach(state, opportunity, now)
@@ -919,6 +919,7 @@ class CrmService:
 
         def transaction(state: StoreState) -> tuple[int, int, int]:
             nonlocal created, updated, skipped
+            updated += self._retire_declined_renewals(state, tenant_id, now, correlation_id)
             for (tenant, _), contract in list(state.contracts.items()):
                 if tenant != tenant_id or contract.service_ends_at is None:
                     continue
@@ -964,6 +965,77 @@ class CrmService:
 
         self.repository.atomic(transaction)
         return SweepSummary(created, updated, skipped)
+
+    def _confirmed_refusal(self, state, opportunity, assignment, now):
+        """Match the precise period. A separate payment, claim or complaint stays with its handler."""
+        tenant = opportunity.tenant_id
+        if assignment:
+            signal = assignment.signal
+            if assignment.source != "S05" or assignment.reclassified or not signal.current_entitlement_id:
+                return False
+            contract_id, right_id, end = signal.current_contract_id, signal.current_entitlement_id, assignment.service_ends_at
+        else:
+            # A legacy manual offer without a specific contract cannot be auto-closed.
+            contract_id, right_id = opportunity.contract_service_id, None
+            contract = state.contracts.get((tenant, contract_id))
+            if (not contract or contract.customer_id != opportunity.customer_id or contract.terminated_at
+                    or not contract.effective_at or contract.effective_at > opportunity.created_at):
+                return False
+            end = contract.service_ends_at
+        if not contract_id or not end or end <= now:
+            return False
+        facts = self.source_inputs.renewal(tenant, contract_id, right_id, now)
+        if (not facts or facts.renewal_instruction != "declined" or facts.mode != "manual"
+                or facts.ends_at != end or facts.termination_registered
+                or facts.payment != "none" or facts.successor_contract_id):
+            return False
+        if assignment:
+            if not self.source_inputs.current_service_active(tenant, signal, now):
+                return False
+            if self._contact_limit_reason(state, tenant, signal, now, assignment) in {"outreach_suppressed", "service_restricted"}:
+                return False
+        elif (self._sales_push_blocked(state, tenant, opportunity.customer_id, now)[0]
+              or any(case.tenant_id == tenant and case.customer_id == opportunity.customer_id
+                     and case.open and case.category == "complaint" for case in state.support_cases.values())):
+            return False
+        return not any(row.tenant_id == tenant and row.opportunity_id == opportunity.id
+                       and row.decision_status in {"proposed", "under_review", "disputed", "approved"}
+                       for row in state.conversions.values())
+
+    def _retire_declined_renewals(self, state, tenant, now, correlation_id):
+        """Retire sales proposals once, under the worklist worker's own identity."""
+        if self.source_inputs is None:
+            return 0
+        updated = 0
+        for (owner, key), opportunity in state.opportunities.items():
+            if owner != tenant or opportunity.kind != "renewal" or opportunity.status not in OPPORTUNITY_OPEN_STATES:
+                continue
+            assignment = state.source_assignments.get((tenant, key))
+            if not self._confirmed_refusal(state, opportunity, assignment, now):
+                continue
+            self._record_loss(state, opportunity, assignment, "declined", now)
+            opportunity.version += 1
+            opportunity.updated_at = now
+            self._emit_opportunity_changed(state, opportunity, correlation_id)
+            worker = ActorContext(tenant, "00000000-0000-0000-0000-000000000001", frozenset(),
+                                  principal_type="service", purpose="worklist_sweep")
+            self._audit(state, worker, "close_declined_renewal", "opportunity", key, opportunity.version,
+                        correlation_id, "succeeded", "non_renewal_registered")
+            updated += 1
+        return updated
+
+    def _record_loss(self, state, opportunity, assignment, reason, now):
+        opportunity.status = "lost"
+        opportunity.loss_reason_code = reason
+        if assignment:
+            assignment.failed_at = now
+            assignment.failure_reason = reason
+            assignment.outcome = reason
+            assignment.next_step = None
+            assignment.next_step_due_at = None
+        for item in state.work_items.values():
+            if item.tenant_id == opportunity.tenant_id and item.opportunity_id == opportunity.id:
+                self._complete_work_item(item, now)
 
     @staticmethod
     def _renewal_cycle(contract_id: str, ends_at: datetime) -> str:
@@ -1438,8 +1510,12 @@ class CrmService:
         assignment = state.source_assignments.get((opportunity.tenant_id, opportunity.id))
         if not assignment:
             self._check_complaint(state, opportunity.tenant_id, opportunity.customer_id, now)
-            if opportunity.kind == "renewal" and opportunity.status in OPPORTUNITY_OPEN_STATES:
-                self._require_manual_renewal(state, opportunity.tenant_id, opportunity.customer_id, opportunity.contract_service_id, now)
+            if opportunity.kind == "renewal":
+                if opportunity.status == "lost" and opportunity.loss_reason_code == "declined":
+                    raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
+                if opportunity.status in OPPORTUNITY_OPEN_STATES:
+                    self._require_manual_renewal(state, opportunity.tenant_id, opportunity.customer_id,
+                                                 opportunity.contract_service_id, now)
             if opportunity.claim_assignment_id:
                 claim = self.source_inputs.current_claim(opportunity.tenant_id, opportunity.customer_id, now) if self.source_inputs else None
                 if claim != (opportunity.owner_actor_id, opportunity.claim_assignment_id, opportunity.source_pool_entry_id):

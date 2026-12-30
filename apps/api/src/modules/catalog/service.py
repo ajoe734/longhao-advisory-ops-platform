@@ -46,6 +46,7 @@ from .decisions import (
 from .external_sync import SYNC_ACTIONS, CatalogSyncPort, CatalogSyncRequest, usable_receipt
 from .listing import (
     baseline_of,
+    can_restrict,
     change_of,
     compare,
     customer_record,
@@ -269,6 +270,20 @@ class PortfolioCatalogService:
             if before is not None and (record, rows) != before:
                 raise StaleVersionError("catalog source or listing has changed", current_version=record.version)
             next_state, event_type = self._transition(context, record, action, recheck=_needs_recheck(rows, record))
+            # A return of an approval also withdraws sales. Returning a draft
+            # only sends the draft back for correction. Check under the write
+            # lock even when an emergency pause carries no impact digest.
+            if action == "pause" or (action == "request_changes" and record.state == "approved"):
+                if not can_restrict(rows, record):
+                    if scheduled_after(rows, record, self._clock()) is not None:
+                        raise ConflictError(
+                            "a newer approved revision is scheduled; pause that revision to stop the model",
+                            code="catalog_newer_revision_scheduled",
+                        )
+                    raise ConflictError(
+                        "this revision cannot restrict the model; check the latest approval",
+                        code="catalog_not_controlling_revision",
+                    )
             if action in _FORWARD_ACTIONS:
                 check_source(record, rows)
             missing = missing_evidence(record.snapshot) if action in _FORWARD_ACTIONS else []
@@ -299,11 +314,6 @@ class PortfolioCatalogService:
                 elif decision["resume_scope"] is not None:
                     raise ConflictError("this model has no pause to end", code="catalog_listing_not_paused")
             elif action == "pause":
-                if scheduled_after(rows, record, now) is not None:
-                    raise ConflictError(
-                        "a newer approved revision is scheduled; pause that revision to stop the model",
-                        code="catalog_newer_revision_scheduled",
-                    )
                 details = pause_details(decision, impact, context.actor_id, current_version=record.version)
             elif action == "research_verified":
                 details = classification_details(decision, change[0])
@@ -756,9 +766,11 @@ class PortfolioCatalogService:
             if record.state == "quarantined":
                 raise ConflictError("catalog source is quarantined", code="catalog_snapshot_quarantined")
             rows = self._lineage_records(state, record)
-            # The live or paused listing stays assessable while its successor is under review.
-            deciding = deciding_revision(rows, self._clock())
-            assessable = {self._latest_usable(rows).id, *([deciding.id] if deciding else [])}
+            # A draft needs a treatment preview. A scheduled approval can
+            # stop sales even while an earlier listing is still in effect.
+            assessable = {row.id for row in (
+                self._latest_usable(rows), deciding_revision(rows, self._clock()), latest_approval(rows),
+            ) if row is not None}
             if record.id not in assessable or not self._is_selected(
                 record, expected_version, expected_portfolio_ref, expected_source_snapshot_sha256,
             ):
@@ -1244,15 +1256,14 @@ class PortfolioCatalogService:
     def _staff_response(self, state: CatalogStore, record: PortfolioCatalogRecord, context: ActorContext) -> dict[str, Any]:
         rows, now = self._lineage_records(state, record), self._clock()
         published = published_record(rows, now)
-        actions = self._allowed_actions(context, record, recheck=_needs_recheck(rows, record))
+        actions = self._allowed_actions(context, record, recheck=_needs_recheck(rows, record),
+                                        restrict=can_restrict(rows, record))
         blocker = source_change(rows, record) if record.state in _PENDING_STATES else None
         if blocker or missing_evidence(record.snapshot):
             actions = [action for action in actions if action not in _FORWARD_ACTIONS]
         if not blocker and record.state in {"pending_product", "pending_research", "paused"}:
             # A text draft may still be edited and checked, but cannot be approved.
             blocker = unresolved_quarantine(rows)
-        if scheduled_after(rows, record, now) is not None:
-            actions = [action for action in actions if action != "pause"]
         return record.to_staff_api(
             allowed_actions=actions,
             published_listing_version=published.snapshot_version if published else None,
@@ -1262,7 +1273,9 @@ class PortfolioCatalogService:
         )
 
     @staticmethod
-    def _allowed_actions(context: ActorContext, record: PortfolioCatalogRecord, *, recheck: bool) -> list[str]:
+    def _allowed_actions(
+        context: ActorContext, record: PortfolioCatalogRecord, *, recheck: bool, restrict: bool,
+    ) -> list[str]:
         if record.state in {"quarantined", "snapshot_retained"}:
             return []
         actions: list[str] = []
@@ -1272,10 +1285,11 @@ class PortfolioCatalogService:
             actions.append("research_verified")
         if record.state == "pending_compliance" and not recheck and "compliance_reviewer" in context.roles:
             actions.append("compliance_approved")
-        if record.state in {"pending_product", "pending_research", "pending_compliance", "approved"} and not context.roles.isdisjoint(_STAFF_READ_ROLES):
-            actions.append("request_changes")
-        if record.state in {"pending_product", "pending_research", "pending_compliance", "approved"} and not context.roles.isdisjoint(_PAUSE_ROLES):
-            actions.append("pause")
+        if record.state in _PENDING_STATES or (record.state == "approved" and restrict):
+            if not context.roles.isdisjoint(_STAFF_READ_ROLES):
+                actions.append("request_changes")
+            if restrict and not context.roles.isdisjoint(_PAUSE_ROLES):
+                actions.append("pause")
         return actions
 
     @staticmethod

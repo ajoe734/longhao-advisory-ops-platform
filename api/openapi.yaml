@@ -1937,6 +1937,25 @@ paths:
         name: contract_id
         required: true
         schema: *id001
+      - in: header
+        name: X-Contract-Change-Operation
+        required: false
+        schema:
+          type: string
+          enum:
+          - create_contract_amendment
+          - terminate_contract
+          - record_renewal_instruction
+        description: 契約營運查詢本人原操作時，與 X-Contract-Change-Key 一併提供。
+      - in: header
+        name: X-Contract-Change-Key
+        required: false
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 原操作的 Idempotency-Key，須同時指定操作。查無回執時仍須保留待查。
       x-module: M02
       x-allowed-roles:
       - contract_operator
@@ -2044,6 +2063,71 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/AmendmentRequest'
+  /contracts/{contract_id}/renewal-instructions:
+    post:
+      operationId: record_renewal_instruction
+      summary: 依客戶原件登記本期的自動續訂授權或不續約
+      tags:
+      - M02
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: contract_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M02
+      x-allowed-roles:
+      - contract_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m02.record_renewal_instruction
+      x-idempotency-required: true
+      description: 依契約版本核對同一期完整服務及本人原件。明示不續約時停止本期提案，保留已付權益至期末。結果未知時以原操作與原鍵查詢 get_contract。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Contract'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenewalInstructionRequest'
   /contracts/{contract_id}/termination:
     post:
       operationId: terminate_contract
@@ -25872,6 +25956,31 @@ components:
             $ref: '#/components/schemas/ContractServiceRead'
           minItems: 1
           maxItems: 200
+        change_receipt:
+          type: object
+          additionalProperties: false
+          properties:
+            operation:
+              type: string
+              enum:
+              - create_contract_amendment
+              - terminate_contract
+              - record_renewal_instruction
+            key:
+              type: string
+              minLength: 8
+              maxLength: 128
+              pattern: ^[A-Za-z0-9._:-]+$
+            actor_id: *id001
+            contract_version: *id019
+            request_sha256: *id017
+          required:
+          - operation
+          - key
+          - actor_id
+          - contract_version
+          - request_sha256
+          description: 僅限 get_contract 查得本人於指定契約的成功回執。版本為原操作寫入後的契約版本，摘要涵蓋 contract_id 與原請求本文。
       required:
       - id
       - tenant_id
@@ -25921,6 +26030,29 @@ components:
       - new_package_version_id
       - service_selections
       - effective_at
+    RenewalInstructionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        decision:
+          type: string
+          enum:
+          - declined
+          - authorized
+        contract_service_ids:
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+        requested_at: *id018
+        customer_request_evidence_id: *id001
+      required:
+      - decision
+      - contract_service_ids
+      - requested_at
+      - customer_request_evidence_id
+      description: 原件載明的 UTC 請求時間及指定契約同一期的全部服務。授權須在該期付款前取得。登記意願不執行扣款、增訂或終止。
     TerminationRequest:
       type: object
       additionalProperties: false
@@ -37099,6 +37231,20 @@ components:
           - suspended
           - expired
           - revoked
+        auto_renew:
+          type: boolean
+          description: 客戶是否已授權該期自動續訂。單憑關閉狀態不能推定客戶拒絕續約。
+        can_authorize_renewal:
+          type: boolean
+          description: 契約營運可憑原件登記該期付款前授權時才為真。全組服務均須符合。
+        renewal_instruction:
+          anyOf:
+          - type: string
+            enum:
+            - declined
+            - authorized
+          - type: 'null'
+          description: declined 表示客戶明示不續約，authorized 表示已授權。未登記時為空。
       required:
       - contract_service_id
       - service_code
@@ -38099,6 +38245,11 @@ components:
         reason_code:
           type: string
           maxLength: 80
+        event_ref:
+          type: string
+          maxLength: 128
+          description: 申辦進度所示的原開通事件。若與目前權益不符，回傳 409 並要求重新查詢。
+          minLength: 1
       required:
       - reason_code
     SubscriptionPlan:

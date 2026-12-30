@@ -26,12 +26,15 @@ import xml.etree.ElementTree as ET
 import zlib
 
 HERE = Path(__file__).resolve().parent
-PRODUCT_SHA = "991d0cf8cdb4fe0717008e928b6dc0a28cfb1599"
-CATALOG_SHA = "313f3a1fdd0eb69b8635773cbe96caff33ff767c"
+PRODUCT_SHA = "562b9208c53ce31f21b87e36b9c8174ebcdab7f2"
+CATALOG_SHA = PRODUCT_SHA
 TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 VIEWPORT = (1440, 900)
 VALID_STATUSES = ("passed", "failed", "not_run")
 VALID_CHANNELS = {"chrome": "Google Chrome", "msedge": "Microsoft Edge"}
+BROWSER_VERIFIED = "Receipt verified OK"
+OPERATIONAL_VERIFIED = "Operational receipt verified OK"
+CATALOG_VERIFIED = "Catalog junction receipt verified OK"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.png$")
@@ -62,18 +65,23 @@ ROWS = [
 ROW_SPECS: dict[str, dict[str, object]] = {
     "S03.1-eligible": {
         "phase": "phase_1_eligible",
-        "assertions": ("符合資格", "模型組合比較"),
+        "assertions": (
+            "開啟適合度評估", "原案客戶", "客戶 ID 與原案不符。",
+            "查看評估", "原案客戶", "客戶 ID 與原案不符。",
+            "符合資格", "模型組合比較", "尚無新資料、新規則或核定重評事件，暫不需重新評估。",
+        ),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-N01": {
         "phase": "phase_1_eligible",
         "assertions": (
-            "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
+            "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
             "符合資格 · 符合該次評估規則",
+            "適合度釐清與重大變動處理",
             "有可申辦的既有組合",
             "最終選擇由會員在網站決定，業務不能解除限制。",
         ),
-        "drawer_assertions": frozenset({"符合資格 · 符合該次評估規則"}),
+        "drawer_assertions": frozenset({"符合資格 · 符合該次評估規則", "適合度釐清與重大變動處理"}),
     },
     "AUTH-DENIED": {
         "phase": "phase_1_eligible",
@@ -81,14 +89,14 @@ ROW_SPECS: dict[str, dict[str, object]] = {
         "drawer_assertions": frozenset(),
     },
     "S03.1-stale": {
-        "phase": "phase_1_eligible",
+        "phase": "phase_5_impact",
         "assertions": ("結果已過期", "此結果不可供新申辦，請先核對目前評估。"),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-E01": {
         "phase": "phase_1_eligible",
-        "assertions": ("已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"),
-        "drawer_assertions": frozenset({"已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"}),
+        "assertions": ("目前不可訂閱", "平衡模型", "model-b", "符合資格 · 符合該次評估規則"),
+        "drawer_assertions": frozenset({"model-b", "符合資格 · 符合該次評估規則"}),
     },
     "S03.2-clarifiable": {
         "phase": "phase_2_missing_data",
@@ -97,7 +105,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
     },
     "UC-03-A-E02": {
         "phase": "phase_2_missing_data",
-        "assertions": ("需釐清 · 客戶尚未提供投資期限", "已登記釐清。", "符合資格"),
+        "assertions": ("需釐清 · 客戶尚未提供投資期限", "已登記釐清。", "目前匹配結果與原案評估不符，無法送出。", "開啟適合度評估", "原案客戶", "符合資格"),
         "drawer_assertions": frozenset({"需釐清 · 客戶尚未提供投資期限"}),
     },
     "S03.1-no_match": {
@@ -122,7 +130,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
     },
     "UC-03-B-N01": {
         "phase": "phase_3_no_match",
-        "assertions": ("已回覆待重評", "已確認無可提供方案"),
+        "assertions": ("已回覆待重評", "目前匹配結果與原案評估不符，無法送出。", "開啟適合度評估", "原案客戶", "目前無可提供的合適組合", "已確認無可提供方案"),
         "drawer_assertions": frozenset({"已回覆待重評", "已確認無可提供方案"}),
     },
     "UC-03-B-E02": {
@@ -164,7 +172,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
     },
     "UC-03-C-E01": {
         "phase": "phase_7_overdue",
-        "assertions": ("需釐清 · 投資屬性已到期或資料不足", "逾期未重評 1", "符合資格"),
+        "assertions": ("需釐清 · 投資屬性已到期或資料不足", "逾期未重評 1", "目前匹配結果與原案評估不符，無法送出。", "開啟適合度評估", "原案客戶", "符合資格"),
         "drawer_assertions": frozenset({"需釐清 · 投資屬性已到期或資料不足"}),
     },
     "RECOVERY-UNKNOWN": {
@@ -172,15 +180,20 @@ ROW_SPECS: dict[str, dict[str, object]] = {
         "assertions": (
             "結果未知",
             "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。",
+            "結果未知",
+            "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。",
             "無權限或找不到評估",
+            "參考代碼：",
             "已保存：確認無可提供方案。規則結果與契約不變。",
+            "以送出時的版本核對收據，不會套用到新評估。",
+            "已核對原命令收據（確認無可提供方案），未再次執行。",
         ),
         "drawer_assertions": frozenset(),
     },
 }
 
 EXPECTED_PHASE_WRITES_FULL: dict[str, tuple[tuple[str, str, int | str], ...]] = {
-    "phase_1_eligible": (("/evaluations", "evaluate", 200), ("/evaluations", "evaluate", 200)),
+    "phase_1_eligible": (("/evaluations", "evaluate", 200),),
     "phase_2_missing_data": (("/evaluations", "request_clarification", 200), ("/evaluations", "evaluate", 200)),
     "phase_3_no_match": (
         ("/clarification", "explain", 200),
@@ -194,6 +207,8 @@ EXPECTED_PHASE_WRITES_FULL: dict[str, tuple[tuple[str, str, int | str], ...]] = 
     "phase_7_overdue": (("/evaluations", "evaluate", 200),),
     "phase_8_recovery_unknown": (
         ("/clarification", "confirm_no_match", "FAILED"),
+        ("/clarification", "confirm_no_match", "FAILED"),
+        ("/clarification", "confirm_no_match", 200),
         ("/clarification", "confirm_no_match", 200),
     ),
 }
@@ -215,9 +230,9 @@ PHASES = [
 
 KNOWN_LIMITATIONS = [
     {
-        "id": "reevaluate_without_new_data",
+        "id": "policy_pending_approval",
         "status": "known_limitation_not_passed",
-        "summary": "沒有新資料仍可按「重新評估」（重按僅留稽核、不產生新評估，與設計「有新資料／新規則／核定事件才啟用」尚有差距）。",
+        "summary": "門檻、重評週期與人工覆核範圍待具名業務核定。",
     },
     {
         "id": "product_restrictions_no_source",
@@ -258,7 +273,42 @@ CATALOG_JUNCTION_GROUP_NAMES = [
 REQUIRED_CATALOG_PAUSE_TESTS = [
     "test_catalog_pause_prevents_new_subscription_after_selection",
     "test_catalog_pause_after_checkout_blocks_starting_signature",
+    "test_catalog_pause_preserves_active_addon_and_checks_the_next_period_again",
 ]
+
+
+REQUIRED_CASES = {
+    "matching": {
+        "test_staff_reads_and_replays_check_sale_without_changing_the_evaluation",
+        "test_clarification_receipt_before_profile_completion_cannot_write_to_later_run",
+        "test_original_receipt_after_assessment_change_never_writes_to_new_case[evaluate]",
+        "test_original_receipt_after_assessment_change_never_writes_to_new_case[request_clarification]",
+        "test_original_receipt_after_assessment_change_never_writes_to_new_case[confirm_no_match]",
+    },
+    "matching_a_e01": {"test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old_choice"},
+    "catalog_sales": set(REQUIRED_CATALOG_PAUSE_TESTS),
+    "matching_pg16_zero_skip": {
+        "test_rebuilt_postgres_repository_and_service_reach_the_same_conclusion",
+        "test_configured_postgres_host_serves_the_route_without_new_revisions",
+        "test_seeded_numbered_upgrade_preserves_history_and_receipts[template0]",
+        "test_existing_store_refused_without_changing_originals[dev12]",
+        "test_existing_store_refused_without_changing_originals[reinstall]",
+        "test_forced_tenant_isolation_and_append_only_grants",
+        "test_service_suspension_reasons_proposal_rls_and_grants",
+        "test_restart_preserves_exact_receipts_and_historical_handoff",
+        "test_first_write_competition[True]",
+        "test_first_write_competition[False]",
+        "test_rollback_after_audit_and_outbox[before_insert]",
+        "test_rollback_after_audit_and_outbox[commit]",
+        "test_denied_replays_and_cross_tenant_routes",
+        "test_database_scope_protection_and_host_guards",
+        "test_kyc_and_workers_use_same_tenant_store",
+    },
+}
+
+
+def missing_cases(group, details):
+    return sorted(REQUIRED_CASES.get(group, set()) - {c["name"] for c in details if c["outcome"] == "passed"})
 
 
 def require(condition: bool, reason: str) -> None:
@@ -448,6 +498,11 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 if persona and auth_header == persona.authorization:
                     return replace(principal, enabled=False)
             return principal
+
+    def subject_of(data):
+        return {key: data[key] for key in (
+            "id", "customer_id", "application_id", "tenant_id", "version", "questionnaire_version", "rule_version",
+        )}
 
     def build_phase_app(phase_id: str) -> dict[str, object]:
         authority = CompanyAuthorityFixture()
@@ -691,14 +746,9 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
             final_assessment = send(
                 "suitability-reviewer", "GET", f"/api/v1/suitability-assessments/{state['assessment_id']}"
             ).json()
-            state["subject"] = {
-                "id": final_assessment["id"],
-                "customer_id": final_assessment["customer_id"],
-                "tenant_id": final_assessment["tenant_id"],
-                "version": final_assessment["version"],
-                "questionnaire_version": final_assessment["questionnaire_version"],
-                "rule_version": final_assessment["rule_version"],
-            }
+            state["subject"] = subject_of(final_assessment)
+            if phase_id == "phase_1_eligible":
+                state["extra"]["other_customer_id"] = summary["customers"][1]["customer_id"]
             return state
 
     def read_m02_contracts_and_entitlements(state: dict[str, object]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -860,6 +910,7 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     allowed_risks={"low", "moderate"},
                     restricted_markets={"US"},
                 )
+                result["replacement"] = subject_of(data)
                 return data
 
             if action == "member_select":
@@ -874,7 +925,12 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     version=m_view.json()["version"],
                 )
                 require(sel.status_code == 200, sel.text)
-                state["extra"]["old_handoff_id"] = sel.json()["handoff_id"]
+                if "old_handoff_id" in state["extra"]:
+                    require(refs == ["model-b"], "must reselect the remaining model")
+                    result["prior_handoff_id"] = state["extra"]["old_handoff_id"]
+                else:
+                    state["extra"]["old_handoff_id"] = sel.json()["handoff_id"]
+                result["status"] = sel.status_code
                 result["handoff_id"] = sel.json()["handoff_id"]
                 result["portfolio_refs"] = refs
 
@@ -901,11 +957,17 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 result["non_contract_operator_handling_items"] = non_contract_operator_handling_items
 
             elif action == "pause_model_a":
-                cur = inputs.read(world.tenant_id, customer_id)
-                inputs.set_catalog(
-                    [replace(row, state="paused") if row.portfolio_ref == "model-a" else row for row in cur.listings],
-                    cur.offers,
-                )
+                # Synthetic M05 sale restriction only. Changing the evaluated listing
+                # itself would invalidate the assessment and exercise a different path.
+                original = inputs.blocked_for_sale
+
+                def block_sale(tenant, versions):
+                    blocked = original(tenant, versions)
+                    if tenant == world.tenant_id and "model-a" in versions:
+                        return blocked | frozenset({"model-a"})
+                    return blocked
+
+                inputs.blocked_for_sale = block_sale
                 result["paused"] = "model-a"
 
             elif action == "provide_horizon":
@@ -967,6 +1029,14 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
             elif action == "assess_still_short":
                 data = assess_latest(horizon("6", "high", "low"))
                 result["assessment_id"] = data["id"]
+
+            elif action == "second_no_match":
+                # Let the real worker finish the second run before its separate judgement.
+                assess_latest(horizon("6", "high", "low"))
+                world.tick()
+
+            elif action == "checkpoint":
+                result["effects"] = snapshot_phase(state)["effects"]
 
             elif action == "set_source_timeout":
                 enabled = bool(payload.get("enabled", True))
@@ -1103,6 +1173,11 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 "overdue_notices": len(workspace.overdue_notices),
             },
             "commands": commands,
+            "effects": {
+                "activity": len(workspace.activity), "receipts": len(workspace.receipts),
+                "judgements": len(workspace.judgements), "audits": len(audits), "events": len(events),
+                "version": workspace.version, "runs": len(workspace.runs),
+            },
             "contracts": contracts,
             "entitlements": entitlements,
             "contract_work_items": contract_work_items,
@@ -1125,6 +1200,8 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     "sequence": e.sequence_no,
                     "version": e.aggregate_version,
                     "type": e.event_type,
+                    "action": e.payload["action"],
+                    "evaluation_version": e.payload["evaluation_version"],
                 }
                 for e in events
                 if e.payload.get("purpose") == "suitability_review"
@@ -1303,17 +1380,23 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
                 "evidence": files,
             })
             continue
-        # Check whether every required assertion for this row is present in matching shots.
-        drawer_assertions = info["drawer_assertions"]
-        missing = [
-            text for text in info["assertions"]
-            if not any(
-                text in str(s.get("expected", ""))
-                and text in str(s.get("actual", ""))
-                and (text not in drawer_assertions or (s.get("drawer_open") is True and s.get("root_inert") is True))
-                for s in matching_shots
-            )
-        ]
+        # Repeated labels are distinct observations (both entries and both pending commands).
+        expected = info["assertions"]
+        mismatch = ""
+        for index, text in enumerate(expected):
+            drawer = text in info["drawer_assertions"]
+            if index >= len(matching_shots):
+                mismatch = f"缺少第 {index + 1} 張畫面「{text}」"
+                break
+            shot = matching_shots[index]
+            if shot.get("expected") != text or text not in str(shot.get("actual", "")):
+                mismatch = f"{shot['file']} 應顯示「{text}」"
+                break
+            if shot.get("drawer_open") is not drawer or shot.get("root_inert") is not drawer:
+                mismatch = f"{shot['file']} 的抽屜或背景操作狀態不符"
+                break
+        if not mismatch and len(matching_shots) > len(expected):
+            mismatch = f"多餘的畫面 {files[len(expected)]}"
         row_result = phase.get("row_results", {}).get(row_id)
         if row_result == "failed":
             first_step = str(phase.get("first_failed_step") or phase.get("stage") or row_id)
@@ -1325,26 +1408,15 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
                 "reason": str(phase.get("error") or f"{first_step} 失敗"),
                 "evidence": files,
             })
-        elif missing:
-            if phase.get("result") == "failed":
-                first_step = str(phase.get("first_failed_step") or phase.get("stage") or row_id)
-                rows.append({
-                    "id": row_id,
-                    "phase": phase_id,
-                    "result": "failed",
-                    "first_failed_step": first_step,
-                    "reason": f"{first_step}；缺少必要畫面斷言：{', '.join(missing)}",
-                    "evidence": files,
-                })
-            else:
-                rows.append({
-                    "id": row_id,
-                    "phase": phase_id,
-                    "result": "failed",
-                    "first_failed_step": f"{row_id}:missing_assertion",
-                    "reason": f"缺少必要畫面斷言：{', '.join(missing)}",
-                    "evidence": files,
-                })
+        elif mismatch:
+            rows.append({
+                "id": row_id,
+                "phase": phase_id,
+                "result": "failed",
+                "first_failed_step": str(phase.get("first_failed_step") or phase.get("stage") or f"{row_id}:missing_assertion"),
+                "reason": mismatch,
+                "evidence": files,
+            })
         elif phase.get("result") == "passed":
             rows.append({
                 "id": row_id,
@@ -1373,6 +1445,7 @@ def verify_shot(output: Path, shot: dict[str, object], width: int = 1440, height
     data = path.read_bytes()
     require(sha256_bytes(data) == shot.get("sha256"), f"screenshot sha256 mismatch: {file_name}")
     png_check(data, width, height)
+    require(shot.get("lang") == "zh-Hant", f"wrong document language: {file_name}")
     require(shot.get("visible") is True, f"target not visible: {file_name}")
     require(shot.get("horizontal_overflow") is False, f"horizontal overflow in {file_name}")
     require(shot.get("viewport") == [width, height], f"wrong viewport metadata: {file_name}")
@@ -1424,6 +1497,7 @@ def _require_subject(phase: dict[str, object], world_phase: dict[str, object] | 
     assessment_id = subject.get("id")
     require(isinstance(customer_id, str) and bool(customer_id.strip()), f"{phase.get('id')} missing subject customer_id")
     require(isinstance(assessment_id, str) and bool(assessment_id.strip()), f"{phase.get('id')} missing subject assessment id")
+    require(subject.get("application_id") and _positive(subject.get("version")), "invalid original application or version")
     return customer_id, assessment_id
 
 
@@ -1502,8 +1576,10 @@ def verify_writes_for_phase(
         require(len(keys) == len(set(keys)), f"{phase['id']} writes must use distinct Idempotency-Keys")
         require(all(w.get("replayed") != "true" for w in writes), f"{phase['id']} non-replay write must not be replayed=true")
 
-    if phase["id"] == "phase_8_recovery_unknown":
-        replay = phase.get("replay_check")
+        return
+
+    for name, w_lost, w_replay in (("original_replay", writes[0], writes[3]), ("replay_check", writes[1], writes[2])):
+        replay = phase.get(name)
         require(isinstance(replay, dict), "phase_8_recovery_unknown missing replay_check")
         require(_is_exact_int(replay.get("auth_revoked_post_count"), 0), "POST sent while reviewer permission revoked")
         lost = replay.get("lost")
@@ -1527,11 +1603,221 @@ def verify_writes_for_phase(
         )
         for field in ("url", "match", "key", "body"):
             require(bool(lost.get(field)) and lost.get(field) == retried.get(field), f"replay mismatch on {field}")
-        w_lost, w_replay = writes[0], writes[1]
         for field in ("url", "match", "key", "body", "failure"):
-            require(lost.get(field) == w_lost.get(field), f"replay_check.lost.{field} mismatches writes[0]")
+            require(lost.get(field) == w_lost.get(field), f"replay_check.lost.{field} mismatches lost POST")
         for field in ("url", "match", "key", "body", "status", "replayed"):
-            require(retried.get(field) == w_replay.get(field), f"replay_check.replay.{field} mismatches writes[1]")
+            require(retried.get(field) == w_replay.get(field), f"replay_check.replay.{field} mismatches replay POST")
+
+
+REPLACEMENTS = {
+    "phase_2_missing_data": ("provide_horizon", 1, "eligible"),
+    "phase_3_no_match": ("assess_still_short", 2, "no_match"),
+    "phase_7_overdue": ("renew_overdue_profile", 0, "eligible"),
+    "phase_8_recovery_unknown": ("second_no_match", None, "no_match"),
+}
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _view(row):
+    return {k: row.get(k) for k in ("version", "evaluation_version", "assessment_ref", "state", "stale")}
+
+
+def verify_entries(phase, world, origin, scope):
+    pid, initial, requests = phase["id"], phase["subject"], phase["requests"]
+    customer = initial["customer_id"]
+    staff = f"{origin}/api/v1/customers/{customer}/portfolio-matching"
+    writes = [i for i, r in enumerate(requests) if r["method"] != "GET"]
+    replacements = [t for t in world.get("transitions", []) if "replacement" in t]
+    require(len(replacements) == int(pid in REPLACEMENTS), f"{pid} unexpected replacement count")
+    latest = initial
+    if replacements:
+        action, write, outcome = REPLACEMENTS[pid]
+        transition, = replacements
+        latest = transition["replacement"]
+        require(transition.get("action") == action and isinstance(latest, dict)
+                and latest.get("id") and latest["id"] != initial["id"]
+                and all(latest.get(k) == initial[k] for k in ("tenant_id", "customer_id", "application_id"))
+                and _positive(latest.get("version")) and latest["version"] > initial["version"],
+                f"{pid} wrong replacement")
+    plan = [("360", initial)]
+    if pid == PHASES[0]:
+        plan.append(("application", initial))
+        if scope == "full":
+            plan.extend([("360", initial), ("360", initial)])
+    elif pid == PHASES[-1]:
+        plan.extend([("360", latest), ("reload", latest), ("360", initial), ("reload", initial)])
+    elif replacements:
+        plan.append(("360", latest))
+    entries = phase.get("entries")
+    require(isinstance(entries, list) and len(entries) == len(plan), f"{pid} missing entry")
+
+    def read(index, url, after):
+        require(type(index) is int and after < index < len(requests), f"{pid} read order")
+        req = requests[index]
+        require(req["method"] == "GET" and req["url"] == url and req.get("status") == 200
+                and not req.get("failure"), f"{pid} expected GET {url}")
+        return req
+
+    end = -1
+    for pos, ((source, target), entry) in enumerate(zip(plan, entries, strict=True)):
+        aid = target["id"]
+        require(entry.get("source") == source and entry.get("id") == aid
+                and entry.get("route") == "#/suitability/assessments/" + aid
+                and entry.get("input") == customer, f"{pid} automatic customer/route mismatch")
+        if source == "reload":
+            require(entry.get("navigation") == "reload", "full document reload required")
+        else:
+            path = (f"applications/{target['application_id']}/suitability-assessments" if source == "application"
+                    else f"customers/{customer}/360")
+            row = read(entry.get("list"), origin + "/api/v1/" + path, end)
+            ids = row.get("assessment_ids")
+            require(isinstance(ids, list) and ids.count(aid) == 1, f"{pid} missing original in {source}")
+            if source == "application":
+                require(_is_exact_int(entry.get("position"), ids.index(aid)), "wrong application history row")
+            end = entry["list"]
+        detail = read(entry.get("detail"), origin + "/api/v1/suitability-assessments/" + aid, end)
+        require(all(detail.get(k) == target.get(k) and target.get(k) for k in
+                    ("id", "customer_id", "application_id", "tenant_id", "version", "rule_version", "questionnaire_version"))
+                and detail.get("etag") == entry.get("etag") == f'"{target["version"]}"', f"{pid} wrong detail")
+        match = read(entry.get("staff"), staff, entry["detail"])
+        active = latest if pid == PHASES[-1] and pos >= 3 else target
+        require(match.get("assessment_ref") == active["id"] and _positive(match.get("version"))
+                and _positive(match.get("evaluation_version")), f"{pid} wrong assessment_ref or version")
+        end = entry["staff"]
+        if pid == PHASES[0] and pos < 2:
+            other = world["extra"].get("other_customer_id")
+            switch = entry.get("switch") or {}
+            require(other and other != customer and switch.get("other") == other and switch.get("disabled") is True
+                    and _is_exact_int(switch.get("old_actions"), 0) and switch.get("returned") == customer
+                    and type(switch.get("end")) is int and end < switch["end"] <= writes[0]
+                    and not any(r["url"] == staff for r in requests[end+1:switch["end"]]), "unsafe customer switch")
+            end = switch["end"] - 1
+
+    if pid == PHASES[0]:
+        again = [r for r in requests[entries[1]["switch"]["end"]:writes[0]] if r["url"] == staff]
+        require(len(again) == 1 and again[0].get("status") == 200 and not again[0].get("failure")
+                and _view(again[0]) == _view(requests[entries[0]["staff"]]) == _view(requests[entries[1]["staff"]]),
+                "must query the original again before writing")
+        before, result = again[0], requests[writes[0]]
+        require(sum(s["expected"] == "客戶 ID 與原案不符。" for s in phase["shots"]) == 2, "missing switch image")
+        outcome = "eligible"
+    elif pid in REPLACEMENTS and pid != PHASES[-1]:
+        blocked = phase.get("blocked") or {}
+        stop = blocked.get("end")
+        require(type(stop) is int and entries[0]["staff"] < stop <= entries[1]["list"] < end < writes[write]
+                and _is_exact_int(blocked.get("writes"), write)
+                and sum(i < stop for i in writes) == write and _is_exact_int(blocked.get("old_actions"), 0),
+                f"{pid} old case not blocked")
+        after = writes[write-1] if write else entries[0]["staff"]
+        old = [r for r in requests[after+1:stop] if r["url"] == staff]
+        before, result = requests[end], requests[writes[write]]
+        require(old and old[-1].get("status") == 200 and not old[-1].get("failure")
+                and _view(old[-1]) == _view(blocked) == _view(before)
+                and before["evaluation_version"] > requests[entries[0]["staff"]]["evaluation_version"],
+                f"{pid} failed replacement refresh")
+    else:
+        return latest
+    require(before.get("stale") is True and result.get("match") == f'"{before["version"]}"'
+            and result.get("assessment_ref") == latest["id"] and result.get("state") == outcome
+            and result.get("stale") is False and result.get("version") == before["version"] + 1
+            and result.get("evaluation_version") == before["evaluation_version"] + 1, f"{pid} wrong reevaluation")
+    expected = [initial, initial] if pid == PHASES[0] else [latest]
+    labels = [s["actual"] for s in phase["shots"] if s["expected"] == "原案客戶"]
+    require(labels == [f'原案客戶 {customer} · 適合度評估 {x["id"]}（版本 {x["version"]}）' for x in expected],
+            "missing or mismatched original case image")
+    return latest
+
+
+def verify_recovery(phase, world, latest, staff, posts):
+    reqs, entries = phase["requests"], phase["entries"]
+    a, b, replay_b, replay_a = posts
+    require(entries[0]["staff"] < a < entries[1]["list"] < entries[1]["staff"] < b
+            < entries[2]["detail"] < entries[2]["staff"] < replay_b < entries[3]["list"]
+            < entries[4]["staff"] < replay_a, "reload/POST order")
+    first, second = reqs[entries[0]["staff"]], reqs[entries[1]["staff"]]
+    old = phase["subject"]["id"]
+    history = staff + "?evaluation_version=" + str(first["evaluation_version"])
+    require(first["evaluation_version"] < second["evaluation_version"] and reqs[a]["key"] != reqs[b]["key"],
+            "second operation requires a distinct run and key")
+    require(phase.get("pending_keys") == [sorted([reqs[a]["key"], reqs[b]["key"]]), [reqs[a]["key"]], []],
+            "pending command isolation")
+    for text in ("結果未知", "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。"):
+        require(sum(s["expected"] == text for s in phase["shots"]) == 2, "missing per-command lookup image")
+
+    def reads(start, stop, expected):
+        rows = [r for r in reqs[start:stop] if _split_api_url(r["url"])[1].endswith("/portfolio-matching")]
+        require([(r["url"], r.get("status")) for r in rows] == expected, "incorrect recovery GETs")
+        for r in rows:
+            if r["status"] != 200:
+                continue
+            view = first if r["url"] == history or start == a + 1 else second
+            require(not r.get("failure") and r.get("assessment_ref") == view["assessment_ref"]
+                    and r.get("evaluation_version") == view["evaluation_version"]
+                    and r.get("version") == (first if start == a + 1 else second)["version"] + 1,
+                    "wrong original, history or workspace version")
+
+    current, prior = (staff, 200), (history, 200)
+    reads(a+1, entries[1]["list"], [current])
+    reads(b+1, replay_b, [current, (staff, 403), current, current])
+    for r in reqs[b+1:replay_b]:
+        require(r["method"] == "GET", "write during recovery lookup")
+        if r["url"] == staff and r.get("status") == 403:
+            # Chromium can cancel the unread body after the UI has rendered the 403 headers.
+            reference = r.get("correlation_id")
+            labels = [s["actual"] for s in phase["shots"]
+                      if s["row_id"] == "RECOVERY-UNKNOWN" and s["expected"] == "參考代碼："]
+            require(r.get("failure") in (None, "net::ERR_ABORTED") and isinstance(reference, str)
+                    and reference.strip() and labels == [f"請洽授權人員接手。參考代碼：{reference}"],
+                    "unconfirmed recovery denial")
+        else:
+            require(r.get("status") == 200 and not r.get("failure"), "failed recovery lookup")
+    reads(replay_b+1, entries[3]["list"], [current])
+    reads(entries[3]["staff"], entries[4]["detail"], [current, prior])
+    reads(entries[4]["staff"], replay_a, [current, prior, current, prior])
+    require(first["assessment_ref"] == old and second["assessment_ref"] == latest["id"], "wrong recovery source")
+
+    transitions = world.get("transitions", [])
+    require([r.get("action") for r in transitions] == [
+        "checkpoint", "checkpoint", "second_no_match", "checkpoint", "checkpoint",
+        "set_revoke_reviewer", "set_revoke_reviewer", "checkpoint",
+    ] and transitions[5].get("revoked") is True and transitions[6].get("revoked") is False,
+        "missing revoke/restore checkpoints")
+    snapshots = [t.get("effects") for t in transitions if t["action"] == "checkpoint"]
+    require(all(isinstance(s, dict) and set(s) == {"runs", "activity", "receipts", "judgements", "version", "audits", "events"}
+                and all(type(v) is int and v >= 0 for v in s.values()) for s in snapshots), "missing effect counts")
+    require(snapshots[3] == snapshots[4] == world.get("effects")
+            and all(world["counts"].get(k) == snapshots[4][k] for k in ("activity", "runs", "version", "receipts", "judgements")),
+            "replay duplicated side effects")
+    require(all(len(world.get(k, [])) == 2 for k in ("commands", "audits", "events")), "missing or duplicated command evidence")
+    for i, (name, view, idx, reason) in enumerate([
+        ("original_replay", first, a, "合成未知結果原鍵重播"),
+        ("replay_check", second, b, "合成新版未知結果原鍵重播"),
+    ]):
+        before, after = snapshots[i*2:i*2+2]
+        require(all(after[k] == value + int(k != "runs") for k, value in before.items())
+                and before["receipts"] == before["judgements"] == i and before["version"] == view["version"]
+                and before["runs"] == view["evaluation_version"], "wrong committed side effects")
+        post = reqs[idx]
+        require(post["url"] == staff + "/clarification", "replay endpoint mismatch")
+        require(post["match"] == f'"{view["version"]}"' and json.loads(post["body"]) == {
+            "action": "confirm_no_match", "reason": reason}, "wrong original judgement")
+        for item in ("lost", "replay"):
+            receipt = phase[name][item]
+            require(receipt.get("version") == after["version"] and receipt.get("evaluation_version") == after["runs"],
+                    "wrong returned receipt")
+        cmd = world["commands"][i]
+        audit, event = world["audits"][i], world["events"][i]
+        require(cmd.get("key_sha256") == sha256_bytes(post["key"].encode()) and cmd.get("mode") == "judgement"
+                and cmd.get("action") == ["confirm_no_match", reason, None, None]
+                and cmd.get("version") == audit.get("version") == event.get("version") == after["version"]
+                and cmd.get("evaluation_version") == event.get("evaluation_version") == after["runs"]
+                and cmd.get("actor_id") and cmd["actor_id"] == audit.get("actor_id") == world["commands"][0]["actor_id"]
+                and audit.get("result") == "succeeded" and audit.get("reason") == event.get("action") == "confirm_no_match"
+                and event.get("type") == "portfolio_matching.action_recorded" and event.get("sequence") == after["activity"],
+                "original command, audit or outbox mismatch")
 
 
 def verify_requests_for_phase(
@@ -1571,6 +1857,7 @@ def verify_requests_for_phase(
     origin = next(iter(origins))
 
     customer_id, assessment_id = _require_subject(phase, world_phase)
+    latest = verify_entries(phase, world_phase, origin, scope)
     for idx, req in enumerate(reqs):
         _, path = _split_api_url(req.get("url"))
         if path.startswith("/api/v1/customers/"):
@@ -1582,14 +1869,13 @@ def verify_requests_for_phase(
         elif path.startswith("/api/v1/suitability-assessments/"):
             parts = path.split("/")
             require(
-                len(parts) >= 5 and parts[4] == assessment_id,
+                len(parts) == 5 and parts[4] in {assessment_id, latest["id"]},
                 f"{phase['id']} request[{idx}] targets wrong assessment: {req.get('url')}",
             )
 
     staff_path = f"/api/v1/customers/{customer_id}/portfolio-matching"
     staff_url = f"{origin}{staff_path}"
     clarification_path = f"{staff_path}/clarification"
-    clarification_url = f"{origin}{clarification_path}"
     contract_impact_path = f"{staff_path}/contract-impact"
     available_services_path = f"/api/v1/customers/{customer_id}/available-services"
     assessment_path = f"/api/v1/suitability-assessments/{assessment_id}"
@@ -1607,6 +1893,36 @@ def verify_requests_for_phase(
 
     non_get_indices = [i for i, r in enumerate(reqs) if r.get("method") != "GET"]
     pid = str(phase["id"])
+    if pid == "phase_1_eligible":
+        require(phase.get("unchanged_disabled") is True, "unchanged evaluation must be disabled")
+    if scope == "full" and pid in {"phase_1_eligible", "phase_5_impact"}:
+        pause = pid == "phase_1_eligible"
+        proof = phase.get("pause" if pause else "history") or {}
+        version = proof.get("version")
+        require(type(version) is int and version > 0, "missing historical version")
+        require(SHA64_RE.fullmatch(str(proof.get("before"))) and proof["before"] == proof.get("after"),
+                "historical evidence changed or missing")
+        reads = [i for i, r in enumerate(reqs) if r["method"] == "GET" and r.get("status") == 200
+                 and r["url"] == f"{staff_url}?evaluation_version={version}"]
+        if pause:
+            require(len(reads) == 2 and any(r["url"] == staff_url and r.get("status") == 200
+                    and r["method"] == "GET" for r in reqs[reads[0]+1:reads[1]]), "missing pause reread")
+            require(phase.get("filtered") == ["model-a", "model-b"] and proof.get("filtered") == ["model-b"]
+                    and proof.get("stale") is False, "incorrect sale filter or stale result")
+            scroll = phase.get("drawer_scroll") or {}
+            start, end = scroll.get("start", {}), scroll.get("end", {})
+            require(_is_exact_int(start.get("scroll"), 0) and type(end.get("scroll")) in (int, float)
+                    and end["scroll"] > 0 and all(type(point.get("gap")) in (int, float)
+                    and abs(point["gap"]) <= 1 for point in (start, end)), "drawer header scroll missing or clipped")
+        else:
+            check = phase.get("before_refresh") or {}
+            index = check.get("request_index")
+            require(check.get("disabled") is True and _is_exact_int(check.get("writes"), 0)
+                    and type(index) is int and 0 < index < non_get_indices[0]
+                    and any(r["url"] == staff_url and r.get("status") == 200 for r in reqs[:index])
+                    and any(r["url"] == staff_url and r.get("status") == 200 for r in reqs[index:non_get_indices[0]]),
+                    "missing risk refresh before first write")
+            require(len(reads) == 1 and reads[0] > non_get_indices[-1], "missing post-proposal history")
     if pid == "phase_1_eligible" and scope == "full":
         require(
             any(
@@ -1693,40 +2009,7 @@ def verify_requests_for_phase(
             "phase_6_upgrade_denied missing subject contract-impact GET 200",
         )
     elif pid == "phase_8_recovery_unknown":
-        idx_lost, idx_replay = non_get_indices
-        lost = phase["replay_check"]["lost"]
-        require(lost.get("url") == clarification_url, "phase_8_recovery_unknown replay_check.lost.url mismatch")
-        require(reqs[idx_lost].get("url") == clarification_url, "phase_8_recovery_unknown lost POST url mismatch")
-        require(reqs[idx_replay].get("url") == clarification_url, "phase_8_recovery_unknown replay POST url mismatch")
-        pm_gets = [
-            (i, reqs[i])
-            for i in range(idx_lost + 1, idx_replay)
-            if reqs[i].get("method") == "GET"
-            and _split_api_url(reqs[i].get("url"))[1].endswith("/portfolio-matching")
-        ]
-        require(
-            len(pm_gets) == 4,
-            f"phase_8_recovery_unknown requires exactly 4 portfolio-matching GETs (lookup, revoked, restored, pre-replay), got {len(pm_gets)}",
-        )
-        (idx_lookup, r_lookup), (idx_revoked, r_revoked), (idx_restored, r_restored), (idx_pre_replay, r_pre_replay) = pm_gets
-        for label, rec in (
-            ("lookup", r_lookup),
-            ("revoked", r_revoked),
-            ("restored", r_restored),
-            ("pre_replay", r_pre_replay),
-        ):
-            require(rec.get("url") == staff_url, f"phase_8_recovery_unknown {label} GET url mismatch: {rec.get('url')}")
-        require(_is_exact_int(r_lookup.get("status"), 200) and not r_lookup.get("failure"), "phase_8_recovery_unknown lookup GET must be 200 without failure")
-        require(_is_exact_int(r_revoked.get("status"), 403), "phase_8_recovery_unknown revoked GET must be 403")
-        require(_is_exact_int(r_restored.get("status"), 200) and not r_restored.get("failure"), "phase_8_recovery_unknown restored GET must be 200 without failure")
-        require(_is_exact_int(r_pre_replay.get("status"), 200) and not r_pre_replay.get("failure"), "phase_8_recovery_unknown pre-replay GET must be 200 without failure")
-        for i in range(idx_lost + 1, idx_replay):
-            require(reqs[i].get("method") == "GET", f"phase_8_recovery_unknown unexpected non-GET request[{i}] in recovery window")
-            if i != idx_revoked:
-                require(
-                    _is_exact_int(reqs[i].get("status"), 200) and not reqs[i].get("failure"),
-                    f"phase_8_recovery_unknown request[{i}] in recovery window must be 200 without failure",
-                )
+        verify_recovery(phase, world_phase, latest, staff_url, non_get_indices)
 
 
 def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "full") -> None:
@@ -1737,7 +2020,14 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
     entitlements = world_phase.get("entitlements") or []
 
     if phase_id == "phase_1_eligible" and scope == "full":
+        steps = world_phase.get("transitions", [])
+        require([r.get("action") for r in steps] == ["member_select", "pause_model_a",
+                "verify_old_handoff_invalidated", "member_select"], "missing member reselection")
         old_handoff_id = extra.get("old_handoff_id")
+        require(steps[0].get("handoff_id") == old_handoff_id == steps[3].get("prior_handoff_id")
+                and steps[0].get("portfolio_refs") == ["model-a"] and steps[3].get("portfolio_refs") == ["model-b"]
+                and steps[3].get("handoff_id") and steps[3]["handoff_id"] != old_handoff_id
+                and steps[0].get("status") == steps[3].get("status") == 200, "invalid member reselection")
         require(isinstance(old_handoff_id, str) and bool(old_handoff_id.strip()), "phase_1_eligible missing old_handoff_id")
         chk = extra.get("old_handoff_check")
         require(isinstance(chk, dict), "phase_1_eligible missing old_handoff_check")
@@ -1860,17 +2150,19 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
             "phase_7_overdue RESEARCH_ACCESS must remain active",
         )
     elif phase_id == "phase_8_recovery_unknown":
-        require(counts.get("receipts") == 1, "phase_8_recovery_unknown requires exactly 1 receipt")
-        require(counts.get("judgements") == 1, "phase_8_recovery_unknown requires exactly 1 judgement")
+        require(counts.get("receipts") == 2, "phase_8_recovery_unknown requires two receipts")
+        require(counts.get("judgements") == 2, "phase_8_recovery_unknown requires two judgements")
 
 
 def verify_limitations(items: object) -> None:
     require(isinstance(items, list), "known_limitations must be list")
-    expected_ids = [item["id"] for item in KNOWN_LIMITATIONS]
-    actual_ids = [item.get("id") for item in items if isinstance(item, dict)]
-    require(actual_ids == expected_ids, f"known_limitations mismatch: {actual_ids}")
-    for item in items:
-        require(item.get("status") == "known_limitation_not_passed", f"known limitation cannot be passed: {item}")
+    require(items == KNOWN_LIMITATIONS, "known_limitations mismatch")
+
+
+def verify_run(run_id, attempt):
+    match = re.fullmatch(r"ci-([1-9][0-9]*)-([1-9][0-9]*)", str(run_id))
+    require(match and match[2] == str(attempt), "run/attempt mismatch")
+    return match[1]
 
 
 def read_bound_receipt(
@@ -1884,11 +2176,13 @@ def read_bound_receipt(
     digest: str,
     scope: str = "full",
 ) -> tuple[dict[str, object], dict[str, object]]:
+    verify_run(run_id, attempt)
+    require(scope in {"full", "pilot"}, "unknown scope")
     require(channel in VALID_CHANNELS, f"unsupported channel: {channel}")
-    require(bool(SHA40_RE.match(product_sha)), "invalid product_sha")
-    require(bool(SHA40_RE.match(tool_sha)), "invalid tool_sha")
+    require(product_sha == PRODUCT_SHA, "wrong product SHA")
+    require(bool(SHA40_RE.fullmatch(tool_sha)), "invalid tool_sha")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
-    require(bool(SHA64_RE.match(digest)), "invalid receipt sha256")
+    require(bool(SHA64_RE.fullmatch(digest)), "invalid receipt sha256")
     raw = (output / "receipt.json").read_bytes()
     require(sha256_bytes(raw) == digest, "console receipt sha256 mismatch")
     trace = json.loads(raw)
@@ -1903,6 +2197,7 @@ def read_bound_receipt(
         "scope": scope,
     }
     require(binding == expected_binding, f"binding mismatch: {binding} != {expected_binding}")
+    require(trace.get("platform") == "win32" and trace.get("headed") is True, "expected headed Windows")
     browser = trace.get("browser") or {}
     require(browser.get("brand") == VALID_CHANNELS[channel], f"wrong browser brand: {browser}")
     require(bool(str(browser.get("version", "")).strip()), "missing browser version")
@@ -1945,7 +2240,7 @@ def verify_receipt(
     expected_phases = ["phase_1_eligible"] if scope == "pilot" else PHASES
     require([p.get("id") for p in phases] == expected_phases, "phase list mismatch")
     world_phases = world.get("phases")
-    require(isinstance(world_phases, dict), "match-world.json phases missing")
+    require(isinstance(world_phases, dict) and set(world_phases) == set(expected_phases), "match-world.json phase mismatch")
     rows = trace.get("rows")
     require(isinstance(rows, list), "rows must be list")
     expected_rows = ["S03.1-eligible"] if scope == "pilot" else ROWS
@@ -1962,6 +2257,7 @@ def verify_receipt(
     recomputed = compute_rows(phases, scope=scope)
     require(rows == recomputed, "rows do not match recomputed phase results")
 
+    seen_files = set()
     for phase in phases:
         pid = str(phase.get("id"))
         require(pid in world_phases, f"match-world.json missing phase: {pid}")
@@ -1973,7 +2269,11 @@ def verify_receipt(
             verify_world_for_phase(pid, world_phases[pid], scope=scope)
         verify_writes_for_phase(phase, scope=scope, world_phase=world_phases[pid])
         verify_requests_for_phase(phase, scope=scope, world_phase=world_phases[pid])
-        for shot in phase.get("shots", []):
+        for index, shot in enumerate(phase.get("shots", [])):
+            name, row = shot.get("file", ""), shot.get("row_id")
+            require(row in expected_rows and ROW_SPECS[row]["phase"] == pid, "unexpected screenshot row")
+            require(name not in seen_files and name == f"{pid}-{row}-{index}.png", "mixed or duplicate image")
+            seen_files.add(name)
             verify_shot(output, shot)
         if phase.get("result") == "passed":
             require(bool(phase.get("shots")), f"passed phase missing screenshots: {pid}")
@@ -1985,7 +2285,7 @@ def verify_receipt(
                     require(
                         any(
                             s.get("row_id") == row_id
-                            and text in str(s.get("expected", ""))
+                            and text == s.get("expected")
                             and text in str(s.get("actual", ""))
                             and s.get("drawer_open") is True
                             and s.get("root_inert") is True
@@ -2000,7 +2300,7 @@ def verify_receipt(
     return trace
 
 
-def write_summary_md(output: Path, trace: dict[str, object]) -> None:
+def browser_summary_md(trace: dict[str, object]) -> str:
     binding = trace["binding"]
     browser = trace.get("browser", {})
     lines = [
@@ -2022,13 +2322,7 @@ def write_summary_md(output: Path, trace: dict[str, object]) -> None:
     lines.extend(["", "## 已知限制（未列為通過）", ""])
     for item in trace["known_limitations"]:
         lines.append(f"- `{item['id']}`（`{item['status']}`）：{item['summary']}")
-    lines.extend([
-        "",
-        "## 已知畫面缺口（交原卡 UX5-MATCH，不在本卡修）",
-        "",
-        "- S03.2 抽屜（`ClarificationDrawer.tsx`）捲動時，內容會從固定標題列（`position: sticky; top: 0`）上方露出並被切字，Chrome 與 Edge 兩瀏覽器皆重現（例 `phase_3_no_match-S03.2-rule_conflict-*.png`）。不得寫成排版無問題。",
-    ])
-    (output / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
 
 
 def collect_cmd(args: argparse.Namespace) -> int:
@@ -2072,7 +2366,7 @@ def collect_cmd(args: argparse.Namespace) -> int:
     trace["known_limitations"] = KNOWN_LIMITATIONS
     trace["rows"] = compute_rows(trace.get("phases", []), scope=args.scope)
     receipt_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_summary_md(output, trace)
+    (output / "summary.md").write_text(browser_summary_md(trace), encoding="utf-8")
     digest = sha256_file(receipt_path)
     print(f"Receipt SHA256 {digest}", flush=True)
     has_failure = any(r["result"] != "passed" for r in trace["rows"])
@@ -2159,7 +2453,8 @@ def _run_pytest_groups(
             junit_sha = ""
         ok = (
             proc.returncode == 0
-            and counts["total"] > 0
+            and not missing_cases(name, details)
+            and counts["passed"] > 0
             and counts["failed"] == 0
             and counts["errors"] == 0
             and (not zero_skip or counts["skipped"] == 0)
@@ -2178,6 +2473,8 @@ def _run_pytest_groups(
             "zero_skip_required": zero_skip,
             "returncode": proc.returncode,
             "duration_seconds": duration,
+            "missing_required": missing_cases(name, details),
+            "skipped_cases": [c["name"] for c in details if c["outcome"] == "skipped"],
             "counts": counts,
             "status": status,
             "junit_file": f"junit/{name}.xml",
@@ -2195,6 +2492,41 @@ def _run_pytest_groups(
             records.append(record)
             all_cases[str(record["name"])] = details
     return records, all_cases
+
+
+def linux_summary_md(receipt: dict[str, object]) -> str:
+    operational = receipt["kind"] == "operational"
+    if operational:
+        lines = [
+            "# UX5-MATCH Linux 營運回歸與 PG16 摘要", "",
+            f"- Product SHA: `{receipt['product_sha']}`",
+        ]
+    else:
+        require(receipt["kind"] == "catalog_junction", "unknown Linux receipt kind")
+        lines = [
+            "# UX5-MATCH × UX5-CATALOG 停售接合摘要", "",
+            f"- Base Match Product SHA: `{receipt['base_match_product_sha']}`",
+            f"- Catalog Junction Product SHA: `{receipt['catalog_product_sha']}`",
+        ]
+    lines.extend([
+        f"- Tool SHA: `{receipt['tool_sha']}`",
+        f"- Run / Attempt: `{receipt['run_id']}` / `{receipt['attempt']}`",
+    ])
+    if operational:
+        lines.append(f"- PostgreSQL: `{'; '.join(receipt['pg_versions']) or 'unknown'}`")
+    lines.extend([
+        "",
+        "|組別|狀態|exit|通過|失敗|錯誤|略過|秒數|",
+        "|---|---|---|---|---|---|---|---|",
+    ])
+    for g in receipt["groups"]:
+        c = g["counts"]
+        lines.append(f"|{g['name']}|{g['status']}|{g['returncode']}|{c['passed']}|{c['failed']}|{c['errors']}|{c['skipped']}|{g['duration_seconds']}|")
+    if not operational:
+        lines.extend(["", "## 必驗停售接合案例", ""])
+        for name in REQUIRED_CATALOG_PAUSE_TESTS:
+            lines.append(f"- `{name}`: `{receipt['required_pause_cases'].get(name, 'missing')}`")
+    return "\n".join(lines) + "\n"
 
 
 def operational_cmd(args: argparse.Namespace) -> int:
@@ -2249,21 +2581,7 @@ def operational_cmd(args: argparse.Namespace) -> int:
     }
     receipt_path = output / "operational-receipt.json"
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = [
-        "# UX5-MATCH Linux 營運回歸與 PG16 摘要",
-        "",
-        f"- Product SHA: `{args.product_sha}`",
-        f"- Tool SHA: `{args.tool_sha}`",
-        f"- Run / Attempt: `{args.run_id}` / `{args.attempt}`",
-        f"- PostgreSQL: `{'; '.join(pg_versions) or 'unknown'}`",
-        "",
-        "|組別|狀態|exit|通過|失敗|錯誤|略過|秒數|",
-        "|---|---|---|---|---|---|---|---|",
-    ]
-    for g in records:
-        c = g["counts"]
-        lines.append(f"|{g['name']}|{g['status']}|{g['returncode']}|{c['passed']}|{c['failed']}|{c['errors']}|{c['skipped']}|{g['duration_seconds']}|")
-    (output / "operational-summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (output / "operational-summary.md").write_text(linux_summary_md(receipt), encoding="utf-8")
     digest = sha256_file(receipt_path)
     print(f"Operational Receipt SHA256 {digest}", flush=True)
     return 0 if all(g["status"] == "passed" for g in records) else 1
@@ -2279,7 +2597,9 @@ def verify_operational_receipt(
     digest: str,
     allow_failures: bool = False,
 ) -> dict[str, object]:
-    require(bool(SHA40_RE.match(product_sha)) and bool(SHA40_RE.match(tool_sha)), "invalid SHA")
+    require(product_sha == PRODUCT_SHA, "wrong product SHA")
+    verify_run(run_id, attempt)
+    require(bool(SHA40_RE.fullmatch(product_sha)) and bool(SHA40_RE.fullmatch(tool_sha)), "invalid SHA")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
     raw = (output / "operational-receipt.json").read_bytes()
     require(sha256_bytes(raw) == digest, "operational receipt sha256 mismatch")
@@ -2290,17 +2610,27 @@ def verify_operational_receipt(
     require(data.get("run_id") == run_id and str(data.get("attempt")) == str(attempt), "run mismatch")
     pg_versions = data.get("pg_versions") or []
     require(
-        len(pg_versions) >= 2 and all("server_version_num=16" in line for line in pg_versions),
+        len(pg_versions) == 2 and all(re.match(rf"^{role} server_version_num=16[0-9]{{4}} version=PostgreSQL 16\.", line)
+                                      for role, line in zip(("service", "initdb"), pg_versions)),
         f"PostgreSQL 16 versions not verified: {pg_versions}",
     )
     groups = data.get("groups") or []
     require([g.get("name") for g in groups] == OPERATIONAL_GROUP_NAMES, "operational groups mismatch")
     for g in groups:
+        require(g.get("junit_file") == f"junit/{g['name']}.xml" and g.get("log_file") == f"logs/{g['name']}.log",
+                "group evidence path mismatch")
         xml_path = output / g["junit_file"]
         log_path = output / g["log_file"]
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
-        counts, _ = parse_junit(xml_path)
+        counts, details = parse_junit(xml_path)
+        if not allow_failures:
+            missing = missing_cases(g["name"], details)
+            require(not missing, f"missing required cases: {missing}")
+            require(g["returncode"] == 0 and counts["passed"] > 0
+                    and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
+        require(g.get("skipped_cases") == [c["name"] for c in details if c["outcome"] == "skipped"]
+                and g.get("missing_required") == missing_cases(g["name"], details), "case inventory mismatch")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         if g["name"] == "matching_pg16_zero_skip":
             require(g.get("zero_skip_required") is True, "PG16 group must enforce zero skip")
@@ -2315,14 +2645,6 @@ def verify_operational_receipt(
 def catalog_junction_cmd(args: argparse.Namespace) -> int:
     catalog_dir = args.catalog_dir.resolve()
     output = args.output.resolve()
-    check = subprocess.run(
-        ["git", "-C", str(catalog_dir), "merge-base", "--is-ancestor", args.product_sha, args.catalog_sha],
-        check=False,
-    )
-    is_ancestor = check.returncode == 0
-    if not is_ancestor:
-        raise ValueError(f"{args.product_sha} is not an ancestor of {args.catalog_sha}")
-
     groups = [
         ("catalog_sales", ["tests/modules/catalog/test_ux5_catalog_sales.py"], ["--import-mode=importlib", "--rootdir=."], False),
         ("catalog_subflow", ["tests/modules/catalog/test_ux5_catalog_subflow_behavior.py"], ["--import-mode=importlib", "--rootdir=."], False),
@@ -2339,7 +2661,6 @@ def catalog_junction_cmd(args: argparse.Namespace) -> int:
         "kind": "catalog_junction",
         "base_match_product_sha": args.product_sha,
         "catalog_product_sha": args.catalog_sha,
-        "is_ancestor": is_ancestor,
         "tool_sha": args.tool_sha,
         "run_id": args.run_id,
         "attempt": str(args.attempt),
@@ -2348,25 +2669,7 @@ def catalog_junction_cmd(args: argparse.Namespace) -> int:
     }
     receipt_path = output / "catalog-junction-receipt.json"
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = [
-        "# UX5-MATCH × UX5-CATALOG 停售接合摘要",
-        "",
-        f"- Base Match Product SHA: `{args.product_sha}`",
-        f"- Catalog Junction Product SHA: `{args.catalog_sha}`",
-        f"- `merge-base --is-ancestor`: `{is_ancestor}`",
-        f"- Tool SHA: `{args.tool_sha}`",
-        f"- Run / Attempt: `{args.run_id}` / `{args.attempt}`",
-        "",
-        "|組別|狀態|exit|通過|失敗|錯誤|略過|秒數|",
-        "|---|---|---|---|---|---|---|---|",
-    ]
-    for g in records:
-        c = g["counts"]
-        lines.append(f"|{g['name']}|{g['status']}|{g['returncode']}|{c['passed']}|{c['failed']}|{c['errors']}|{c['skipped']}|{g['duration_seconds']}|")
-    lines.extend(["", "## 必驗停售接合案例", ""])
-    for name in REQUIRED_CATALOG_PAUSE_TESTS:
-        lines.append(f"- `{name}`: `{pause_outcomes.get(name, 'missing')}`")
-    (output / "catalog-junction-summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (output / "catalog-junction-summary.md").write_text(linux_summary_md(receipt), encoding="utf-8")
     digest = sha256_file(receipt_path)
     print(f"Catalog Junction Receipt SHA256 {digest}", flush=True)
     ok = (
@@ -2387,8 +2690,10 @@ def verify_catalog_junction_receipt(
     digest: str,
     allow_failures: bool = False,
 ) -> dict[str, object]:
+    verify_run(run_id, attempt)
+    require(product_sha == catalog_sha == PRODUCT_SHA, "wrong junction SHA")
     for val in (product_sha, catalog_sha, tool_sha):
-        require(bool(SHA40_RE.match(val)), "invalid SHA")
+        require(bool(SHA40_RE.fullmatch(val)), "invalid SHA")
     require(tool_sha not in {product_sha, catalog_sha}, "tool_sha must differ from product SHAs")
     raw = (output / "catalog-junction-receipt.json").read_bytes()
     require(sha256_bytes(raw) == digest, "catalog junction receipt sha256 mismatch")
@@ -2396,18 +2701,26 @@ def verify_catalog_junction_receipt(
     require(data.get("kind") == "catalog_junction", "wrong receipt kind")
     require(data.get("base_match_product_sha") == product_sha, "base_match_product_sha mismatch")
     require(data.get("catalog_product_sha") == catalog_sha, "catalog_product_sha mismatch")
-    require(data.get("is_ancestor") is True, "catalog_sha must contain product_sha")
     require(data.get("tool_sha") == tool_sha, "tool_sha mismatch")
     require(data.get("run_id") == run_id and str(data.get("attempt")) == str(attempt), "run mismatch")
     groups = data.get("groups") or []
     require([g.get("name") for g in groups] == CATALOG_JUNCTION_GROUP_NAMES, "catalog junction groups mismatch")
     all_cases: dict[str, list[dict[str, str]]] = {}
     for g in groups:
+        require(g.get("junit_file") == f"junit/{g['name']}.xml" and g.get("log_file") == f"logs/{g['name']}.log",
+                "group evidence path mismatch")
         xml_path = output / g["junit_file"]
         log_path = output / g["log_file"]
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
         counts, details = parse_junit(xml_path)
+        if not allow_failures:
+            missing = missing_cases(g["name"], details)
+            require(not missing, f"missing required cases: {missing}")
+            require(g["returncode"] == 0 and counts["passed"] > 0
+                    and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
+        require(g.get("skipped_cases") == [c["name"] for c in details if c["outcome"] == "skipped"]
+                and g.get("missing_required") == missing_cases(g["name"], details), "case inventory mismatch")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         all_cases[g["name"]] = details
     pause_outcomes = {
@@ -2423,6 +2736,52 @@ def verify_catalog_junction_receipt(
             f"pause tests not passed: {pause_outcomes}",
         )
     return data
+
+
+def verify_reports(folder: Path, kind: str, receipt: dict[str, object]) -> None:
+    """Compare hosted reports with the verified receipt, allowing Windows line endings."""
+    if kind in VALID_CHANNELS:
+        name, marker = "summary.md", BROWSER_VERIFIED
+        expected = browser_summary_md(receipt)
+    else:
+        name, marker = {
+            "operational": ("operational-summary.md", OPERATIONAL_VERIFIED),
+            "catalog": ("catalog-junction-summary.md", CATALOG_VERIFIED),
+        }[kind]
+        expected = linux_summary_md(receipt)
+    summary = folder / "evidence" / name
+    verified = folder / "verify.txt"
+    require(summary.is_file() and summary.read_text(encoding="utf-8") == expected,
+            f"{kind} summary missing or inconsistent with receipt")
+    require(verified.is_file() and verified.read_text(encoding="utf-8").splitlines() == [marker],
+            f"{kind} verification missing or unsuccessful")
+
+
+def verify_round(root: Path, *, tool_sha: str, run_id: str, attempt: str):
+    """Read the original four artifact folders downloaded for a single hosted run."""
+    number = verify_run(run_id, attempt)
+    common = dict(product_sha=PRODUCT_SHA, tool_sha=tool_sha, run_id=run_id, attempt=attempt)
+    for kind, prefix in (("chrome", ""), ("msedge", ""), ("operational", "Operational "), ("catalog", "Catalog Junction ")):
+        folder = root / f"ux5-match-{kind}-{number}-{attempt}"
+        output = folder / "evidence"
+        console = (folder / "console.txt").read_text(encoding="utf-8")
+        digests = re.findall(rf"^{prefix}Receipt SHA256 ([0-9a-f]{{64}})$", console, re.M)
+        require(len(digests) == 1, f"{kind} missing or duplicate console digest")
+        digest, = digests
+        if kind in VALID_CHANNELS:
+            receipt = verify_receipt(output, channel=kind, digest=digest, **common)
+            stats = f"{len(receipt['rows'])} rows, {sum(len(p['shots']) for p in receipt['phases'])} images"
+        else:
+            if kind == "operational":
+                receipt = verify_operational_receipt(output, digest=digest, **common)
+                versions = (folder / "pg-version.txt").read_text(encoding="utf-8").splitlines()
+                require(versions == receipt["pg_versions"], "PG versions differ from hosted probe")
+            else:
+                receipt = verify_catalog_junction_receipt(output, catalog_sha=CATALOG_SHA, digest=digest, **common)
+            stats = ", ".join(f"{g['name']} {g['counts']['passed']} passed/{g['counts']['skipped']} skipped"
+                              for g in receipt["groups"])
+        verify_reports(folder, kind, receipt)
+        print(f"{kind} {digest} {stats}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2446,6 +2805,12 @@ def main(argv: list[str] | None = None) -> int:
     p_collect.add_argument("--run-id", required=True)
     p_collect.add_argument("--attempt", required=True)
     p_collect.add_argument("--scope", choices=("pilot", "full"), default="full")
+
+    p_round = sub.add_parser("verify-round")
+    p_round.add_argument("--output", type=Path, required=True)
+    p_round.add_argument("--tool-sha", required=True)
+    p_round.add_argument("--run-id", required=True)
+    p_round.add_argument("--attempt", required=True)
 
     p_verify = sub.add_parser("verify")
     p_verify.add_argument("--output", type=Path, required=True)
@@ -2496,6 +2861,13 @@ def main(argv: list[str] | None = None) -> int:
     p_vcat.add_argument("--allow-failures", action="store_true")
 
     args = parser.parse_args(argv)
+    verify_run(args.run_id, args.attempt)
+    if hasattr(args, "product_sha"):
+        require(args.product_sha == getattr(args, "catalog_sha", PRODUCT_SHA) == PRODUCT_SHA, "wrong product SHA")
+        require(SHA40_RE.fullmatch(args.tool_sha) and args.tool_sha != PRODUCT_SHA, "wrong tool SHA")
+    if args.cmd == "verify-round":
+        verify_round(args.output.resolve(), tool_sha=args.tool_sha, run_id=args.run_id, attempt=args.attempt)
+        return 0
     if args.cmd == "collect":
         return collect_cmd(args)
     if args.cmd == "verify":
@@ -2510,7 +2882,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             allow_item_failures=args.allow_item_failures,
         )
-        print("Receipt verified OK")
+        print("Diagnostic only" if args.allow_item_failures or args.scope == "pilot" else BROWSER_VERIFIED)
         return 0
     if args.cmd == "operational":
         return operational_cmd(args)
@@ -2524,7 +2896,7 @@ def main(argv: list[str] | None = None) -> int:
             digest=args.sha256,
             allow_failures=args.allow_failures,
         )
-        print("Operational receipt verified OK")
+        print("Diagnostic only" if args.allow_failures else OPERATIONAL_VERIFIED)
         return 0
     if args.cmd == "catalog-junction":
         return catalog_junction_cmd(args)
@@ -2539,7 +2911,7 @@ def main(argv: list[str] | None = None) -> int:
             digest=args.sha256,
             allow_failures=args.allow_failures,
         )
-        print("Catalog junction receipt verified OK")
+        print("Diagnostic only" if args.allow_failures else CATALOG_VERIFIED)
         return 0
     return 2
 

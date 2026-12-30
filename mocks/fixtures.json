@@ -753,6 +753,52 @@
       "payment_status": "not_required"
     }
   },
+  "record_renewal_instruction": {
+    "module": "M02",
+    "request": {
+      "decision": "declined",
+      "contract_service_ids": [
+        "aa733fc6-6d39-5fa9-b1fc-1410a5033f04"
+      ],
+      "requested_at": "2026-11-22T00:00:00Z",
+      "customer_request_evidence_id": "ae55b5a3-af30-5a1a-a2bd-0df1e89eac29"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "state": "pending_company_acceptance",
+      "customer_signed_at": "2026-11-22T00:00:00Z",
+      "company_accepted_at": null,
+      "effective_at": null,
+      "service_starts_at": null,
+      "service_ends_at": null,
+      "terminated_at": null,
+      "termination_requested_at": null,
+      "termination_effective_at": null,
+      "service_selections": [
+        {
+          "service_code": "synthetic_service_code",
+          "offer_version": "synthetic_offer_version",
+          "quantity": 1,
+          "billing_interval": "month",
+          "quoted_price": {
+            "amount": "100.000000",
+            "currency": "TWD"
+          },
+          "tax_mapping_version": "synthetic_tax_mapping_version"
+        }
+      ],
+      "preceding_contract_id": null
+    }
+  },
   "terminate_contract": {
     "module": "M02",
     "request": {

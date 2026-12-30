@@ -1,7 +1,9 @@
 """UC-16-A to C through the assembled application: termination, refund outcome and dispute.
 
-Business state only changes through HTTP requests, signed callbacks and the background worker. The
-store is read, never written. Identities, customers, money and the refund provider are synthetic.
+Desk.second creates one checkout over HTTP. Its only direct store write seeds each additional
+historical pending checkout and its provider index entry. All captures go through the payment
+adapter's HTTP callback. Other actions use HTTP or the background worker.
+Identities, customers, money and the refund provider are synthetic.
 Cases already proven elsewhere are cited in ux5-refund-subflow-behavior.md, not repeated.
 
 A ``product_gap`` test states what the design requires and fails today. Only ``SpecGap`` counts as that
@@ -19,8 +21,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
 
+from tests.modules.contracts_entitlements.termination import termination_request
 from modules.finance_control.domain import DependencyUnavailableError
 from modules.finance_control.ports import RefundProviderResult, SettlementLine
+from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
     MODEL_SERVICE_CODE, RECOGNITION_POLICY_VERSION, TAX_CODE, TAX_MAPPING_VERSION, _advance_clock as advance_clock, _iso as iso,
     _tax_split as tax_split, harness,
@@ -84,7 +88,7 @@ class Desk:
 
     # ---- second contract, receivable and payment --------------------------------
     def second(self, *, charges=1):
-        """The same member's separate monthly contract. Its one invoice may be charged more than once."""
+        """The same member's separate monthly contract. Extra charges come from pre-existing pending checkouts."""
         h, member, codes = self.harness, "member-a", [MODEL_SERVICE_CODE]
         application = h.start_model_subscription(member, self.deal)[0]["application_id"]
         package = h.model_package_id, h.model_package_sha256
@@ -95,9 +99,13 @@ class Desk:
         bill = self.bill(deal)
         assert bill.status == 201, bill.body
         deal |= {"invoice_id": bill.body["id"], "invoice_line_id": bill.body["lines"][0]["invoice_line_id"]}
-        deal["payments"] = [self.call(MAKER, "POST", "/finance/payment-intents", {
+        first = self.call(MAKER, "POST", "/finance/payment-intents", {
             "application_id": application, "invoice_id": deal["invoice_id"], "amount": money(1200),
-            "method": "card", "return_route": "application_progress"}).body["id"] for _ in range(charges)]
+            "method": "card", "return_route": "application_progress"}).body["id"]
+
+        store = self.world.modules["M14"].repository
+        deal["payments"] = [first] + [
+            historical_checkout(store, self.world.tenant_id, first)["id"] for _ in range(charges - 1)]
         for payment in deal["payments"]:
             assert self.notify(payment, "paid")[1].body["status"] == "accepted"
         assert self.services() == {self.deal["contract_id"]: "active", contract: "active"}
@@ -216,9 +224,9 @@ class Desk:
         return {row["contract_id"]: row["state"] for row in rows}
 
     def end(self, deal, *, days=0, actor="contract-operator", etag=None):
-        body = {"requested_at": iso(self.now - timedelta(days=3)), "effective_at": iso(self.now + timedelta(days=days)),
-                "reason_code": "customer_request", "refund_evaluation_required": True,
-                "customer_request_evidence_id": self.evidence("termination request")}
+        body = termination_request(self.harness, self.customer, deal["contract_id"],
+                                   requested_at=iso(self.now - timedelta(days=3)), effective_at=iso(self.now + timedelta(days=days)),
+                                   reason_code="customer_request", refund_evaluation_required=True)
         response = self.call(actor, "POST", f"/contracts/{deal['contract_id']}/termination", body,
                              etag=etag or self.contract(deal).etag, expect=ANY)
         self.world.tick()
@@ -607,7 +615,6 @@ def test_gap_b_n01_a_duplicate_can_go_back_after_the_revenue_is_posted(desk):
     required(trial.status == 200, (trial.status, trial.body.get("code")))
 
 
-@product_gap("G12", "a second charge on a settled invoice is not reported")
 def test_gap_b_n01_a_second_charge_on_a_settled_invoice_is_flagged(desk):
     deal = desk.second(charges=2)
     items, trace = desk.call(MAKER, "GET", ITEMS).body["items"], desk.trace(deal["payments"][1])

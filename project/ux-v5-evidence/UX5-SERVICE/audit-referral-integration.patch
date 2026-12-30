@@ -1,0 +1,2852 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 8ab94e856584695fe9c8e55275e3e5a291cdda14..ed7e609e1964fcb82defd91279958b855dbceef1 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -604,6 +604,7 @@ jobs:
+               "tests/modules/audit/test_ux5_finding_extension_http.py",
+               "tests/modules/audit/test_ux5_persistence_recovery.py",
+               "tests/modules/audit/test_ux5_population_schema.py",
++              "tests/modules/audit/test_ux5_service_referral_postgres.py",
+               "tests/modules/catalog/test_ux5_postgres_host.py",
+               "tests/modules/catalog/test_ux5_postgres_recovery.py",
+               "tests/modules/catalog/test_ux5_resume_command.py",
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 6d7dfabf6dcb3c70d0e2db4cd2bd3e2113655d5a..3f0a624df294e8d54d6413fc2afb979558e32fa6 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env python3
+ """Rebuild versioned OpenAPI/events/synthetic fixtures; no external systems are accessed."""
++from copy import deepcopy
+ from pathlib import Path
+ import json, yaml, re, uuid
+ ROOT=Path(__file__).resolve().parents[1]
+@@ -196,11 +197,11 @@ op('M13','get','/service-cases','list_service_cases',None,'ServiceCasePage','客
+ op('M13','get','/service-cases/{case_id}','get_service_case',None,'ServiceCase','客服時間軸與關聯契約／研究／退款',service_case_readers)
+ op('M13','post','/service-cases/{case_id}/interactions','add_case_interaction','CaseInteractionCreate','CaseInteraction','記錄跨渠道互動與原始內容證據','service_agent','customer',201,True)
+ op('M13','post','/service-cases/{case_id}/assignment','assign_service_case','AssignmentRequest','ServiceCase','客服承辦人與業務維護人分離','service_supervisor',cas=True)
+-op('M13','post','/service-cases/{case_id}/escalations','escalate_service_case','CaseEscalationRequest','ServiceCase','升級分析師、財會或法遵並限制敏感資料','service_agent',cas=True)
++op('M13','post','/service-cases/{case_id}/escalations','escalate_service_case','CaseEscalationRequest','ServiceCase','升級分析師、財會或法遵並限制敏感資料','service_agent',cas=True,event='support.case_escalated')
+ op('M13','post','/service-cases/{case_id}/response-drafts','draft_service_response','ResponseDraftRequest','ResponseDraft','標準回覆由獲准知識起草；專業說明由指派顧問引用正式研究撰寫',service_case_readers,status=202,cas=True)
+ op('M13','post','/service-cases/{case_id}/resolution','resolve_service_case','CaseResolutionRequest','ServiceCase','記錄解決方式及客戶告知證據',service_case_readers,cas=True,
+    description='投資問題及申訴由已指派且資格有效的專責結案；一般案件沿用客服角色。')
+-op('M13','post','/service-cases/{case_id}/reopen','reopen_service_case','ReasonRequest','ServiceCase','客戶回覆或未解決問題重新開案','service_agent','customer',cas=True)
++op('M13','post','/service-cases/{case_id}/reopen','reopen_service_case','ReasonRequest','ServiceCase','客戶回覆或未解決問題重新開案','service_agent','customer',cas=True,event='support.case_reopened')
+ op('M13','get','/service-cases/{case_id}/fulfillments','list_service_fulfillments',None,'ServiceFulfillmentPage','查詢本案契約履約與工時證據',service_case_readers,etag=False,skip_auto_page=True,
+    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}])
+ op('M13','post','/service-cases/{case_id}/fulfillments','record_service_fulfillment','ServiceFulfillmentRequest','ServiceFulfillment','記錄實際工時、合約服務、核准研究及成果',service_case_readers,status=201,cas=True,event='support.service_fulfilled')
+@@ -653,7 +654,7 @@ S['ServiceCaseCreate']['properties'].update({'delivery_id':nullable(U),'activity
+ CASE_CATEGORY,CASE_PRIORITY,CASE_STATE=(S['ServiceCase']['properties'][name] for name in ('category','priority','state'))
+ OWNER_STATE=string('權責模組目前狀態；unavailable 表示暫時讀不到，不代表沒有。',40)
+ WHOLE={'type':'integer','minimum':0}
+-add('CaseEvent',{'action':string(maxlen=40),'occurred_at':T,'actor_id':U,'target_queue':nullable(S['CaseEscalationRequest']['properties']['target_queue']),
++add('CaseEvent',{'id':U,'case_version':nullable(POS),'evidence_asset_ids':arr(U),'action':string(maxlen=40),'occurred_at':T,'actor_id':U,'target_queue':nullable(S['CaseEscalationRequest']['properties']['target_queue']),
+     'restricted':B,'reason_code':nullable(string(maxlen=80)),'note':nullable(string(maxlen=4000)),
+     'next_step':nullable(string(maxlen=400)),'next_step_due_at':nullable(T)},d='受限事項只顯示已轉交及對象，不含原因。')
+ add('CaseResolutionRecord',{'resolution_code':string(maxlen=80),'resolution_summary':string(maxlen=4000),'resolved_by':U,'resolved_at':T,
+@@ -1206,7 +1207,7 @@ add('AuditBoardReport',{'id':U,'issued_at':T,'issued_by':U,'audience':enum('boar
+ add('AuditPlanSummary',{'id':U,'version':POS,'title':audit_text(160),'kind':audit_plan_kind,'state':audit_workflow,'lead_id':U,'reviewer_id':U})
+ add('AuditDirectoryActor',{'id':U,'label':audit_text(100),'responsible_unit':nullable(audit_unit)})
+ add('AuditEvidenceRequest',{'plan_id':U,'version':POS,'response_workpaper_id':U,'requested_evidence':arr(audit_text(160),1,30)})
+-add('AuditWorkspace',{'evidence_requests':audit_entries('AuditEvidenceRequest'),'access_inbox':arr(ref('AuditAccessRequestList'),0,200),'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
++add('AuditWorkspace',{'service_referral_tenant_id':U,'evidence_requests':audit_entries('AuditEvidenceRequest'),'access_inbox':arr(ref('AuditAccessRequestList'),0,200),'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
+     'reviewers':arr(ref('AuditDirectoryActor'),0,50),'owners':arr(ref('AuditDirectoryActor'),0,50),
+     'next_cursor':nullable(string(maxlen=1024))},['plans','assignments','reviewers','owners','next_cursor'])
+ audit_detail_required = [*audit_plan_req_required,'state','lead_id','scope_sha256','approval','samples','workpapers','findings','evidence_pack','report','policy_status']
+@@ -2328,6 +2329,69 @@ parameters['PayableIfMatch'] = {**parameters['IfMatch'],'schema':{'type':'string
+ responses['Error500'] = {'description':'事件契約缺漏或驗證失敗，整筆命令回滾。',
+                          'headers':{'X-Correlation-Id':{'schema':U}},
+                          'content':{'application/problem+json':{'schema':ref('Problem')}}}
++# UC-14-D -> UC-20-B/C. Preserve the order of existing generated operations and schema anchors.
++ref_event = 'audit.service_referral_changed'
++ref_state = enum('pending_triage','linked_finding','rejected')
++ref_action = enum('escalated','reopened')
++ref_origin = enum('m13_event_id','derived_query_shim')
++ref_visibility = enum('standard','restricted_neutral')
++ref_neutral = nullable(enum('restricted_pending_triage','restricted_linked_finding','restricted_rejected'))
++ref_status = enum('available','pending_verification')
++ref_policy = {'policy_status':enum('TBD'),'policy':obj({k:enum('TBD') for k in
++    ('policy_status','materiality_criteria','remediation_deadline_policy','governance_reporting_schedule')})}
++ref_reason = {**string(maxlen=2000),'minLength':1,'pattern':r'\S'}
++ref_link = {'plan_id':U,'finding_id':U}
++ref_source = {'case_id':U,'case_version':nullable(POS),'observed_case_version':POS,'source_event_id':U,
++    'source_event_id_origin':ref_origin,'action':ref_action,'reason_code':nullable(string(maxlen=200)),
++    'occurred_at':T,'evidence_asset_ids':arr(U),'restricted':B}
++add('AuditServiceReferralSource',ref_source)
++add('AuditServiceReferralCandidate',{**ref_source,'target_queue':nullable(string()),'visibility':ref_visibility})
++add('AuditServiceReferralReceiveRequest',{'case_id':U,'source_event_id':U})
++add('AuditServiceReferralAcceptRequest',{**ref_link,'materiality_rationale':ref_reason})
++add('AuditServiceReferralRejectRequest',{'rejection_reason':ref_reason})
++add('AuditReferralDecision',{'outcome':ref_state,'decided_by':U,'decided_at':T,'policy_status':enum('TBD'),
++    **ref_link,'materiality_rationale':ref_reason,'rejection_reason':ref_reason},['outcome','decided_by','decided_at','policy_status'])
++add('AuditReferralHistory',{'event':enum('received','linked_finding','rejected'),'actor_id':U,'at':T,
++    'state':ref_state,'policy_status':enum('TBD'),**ref_link,'rejection_reason':ref_reason},
++    ['event','actor_id','at','state','policy_status'])
++add('AuditReferralFindingStatus',{'visibility':enum('assigned_plan','not_assigned_to_plan','finding_not_found'),
++    'policy_status':enum('TBD'),'finding_state':nullable(string()),**ref_link,'plan_version':POS,'plan_state':string(),
++    'severity':string(),'due_on':D,'effective_due_on':D,'original_overdue':B,'effective_overdue':B,
++    'submission_count':WHOLE,'review_count':WHOLE,'extension_count':WHOLE,'latest_review_decision':nullable(string()),
++    'latest_review_at':nullable(T),'closed_at':nullable(T)},['visibility','policy_status','finding_state'])
++add('AuditServiceReferral',{'id':U,'tenant_id':U,'version':POS,'state':ref_state,'visibility':ref_visibility,
++    'neutral_status':ref_neutral,'source':ref('AuditServiceReferralSource'),'linked_plan_id':nullable(U),
++    'linked_finding_id':nullable(U),'decision':nullable(ref('AuditReferralDecision')),
++    'finding_status':nullable(ref('AuditReferralFindingStatus')),'history':arr(ref('AuditReferralHistory'),1,2),
++    'created_at':T,'created_by':U,'updated_at':T,**ref_policy})
++ref_rows={'type':'array','items':ref('AuditServiceReferral')}
++add('AuditServiceReferralList',{'items':ref_rows,**ref_policy})
++add('AuditFindingReferralList',{**ref_link,'finding_status':ref('AuditReferralFindingStatus'),'referrals':ref_rows,**ref_policy})
++add('AuditServiceCaseInspection',{'case_id':U,'source_status':ref_status,'no_finding_confirmed':B,
++    'candidates':nullable(arr(ref('AuditServiceReferralCandidate'),0,5000)),'error_code':nullable(string()),
++    'retryable':B,'referrals':ref_rows,**ref_policy})
++add('ServiceAuditReferralStatus',{'case_id':U,'source_status':ref_status,'no_finding_confirmed':B,
++    'items':{'type':'array','items':obj({'referral_id':U,'source_event_id':U,'action':ref_action,'state':ref_state,
++        'visibility':ref_visibility,'neutral_status':ref_neutral,'finding_state_summary':nullable(enum('open','submitted','returned','closed')),
++        'updated_at':T,'policy_status':enum('TBD')})}})
++op('M13','get','/service-cases/{case_id}/audit-referral-status','get_audit_referral_status',None,'ServiceAuditReferralStatus',
++   '依本案權限讀取中性轉介進度',service_case_readers,etag=False)
++op('M14','get','/audit/service-cases/{case_id}/referrals','inspect_audit_service_case_referrals',None,
++   'AuditServiceCaseInspection','核對案件升級及重開事件',audit_roles,etag=False)
++op('M14','get','/audit/service-referrals','list_audit_service_referrals',None,'AuditServiceReferralList','檢視服務案件轉介',
++   audit_roles,etag=False,extra_params=[{'in':'query','name':'state','schema':enum(*ref_state['enum'])},{'in':'query','name':'case_id','schema':U}])
++op('M14','post','/audit/service-referrals','receive_audit_service_referral','AuditServiceReferralReceiveRequest',
++   'AuditServiceReferral','依正式來源事件收件',audit_roles,status=201,event=ref_event)
++op('M14','get','/audit/service-referrals/{referral_id}','get_audit_service_referral',None,'AuditServiceReferral','檢視轉介及原缺失狀態',audit_roles)
++op('M14','post','/audit/service-referrals/{referral_id}/accept','accept_audit_service_referral','AuditServiceReferralAcceptRequest',
++   'AuditServiceReferral','記錄重大性理由並連結有權查閱的未結案缺失',audit_roles,cas=True,event=ref_event)
++op('M14','post','/audit/service-referrals/{referral_id}/reject','reject_audit_service_referral','AuditServiceReferralRejectRequest',
++   'AuditServiceReferral','記錄不接受理由',audit_roles,cas=True,event=ref_event)
++op('M14','get','/audit/plans/{plan_id}/findings/{finding_id}/service-referrals','list_audit_finding_service_referrals',None,
++   'AuditFindingReferralList','查閱原缺失連結的服務案件',audit_roles,etag=False)
++for code in ('502','504'):
++ responses['Error'+code]={'description':'來源事件無效或讀取逾時，保留待查','headers':{'X-Correlation-Id':{'schema':U}},
++                          'content':{'application/problem+json':{'schema':ref('Problem')}}}
+ paths={}
+ for row in OPS:
+  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
+@@ -2362,6 +2426,10 @@ for row in OPS:
+  if mutation:
+   d['requestBody']={'required':True,'content':{'application/json':{'schema':ref(row['request'])}}}
+   d['responses'][str(row['status'])]['headers']['Idempotency-Replayed']={'schema':B}
++ if oid=='receive_audit_service_referral':
++  d['responses']['200']={**deepcopy(d['responses']['201']),'description':'重送，回傳首次收件版本'}
++  for code in ('500','502','504'):
++   d['responses'][code]={'$ref':'#/components/responses/Error'+code}
+  if oid in spending_oids:
+   d['x-synthetic-only']=True
+  paths.setdefault(row['path'],{})[method]=d
+@@ -2450,7 +2518,14 @@ evt('commission.run_calculated','M12','M12','commission_run',{'run_id':U,'policy
+ evt('commission.run_approved','M12','M14','commission_run',{'run_id':U,'policy_id':U,'approval_id':U,'ledger_manifest_sha256':SHA},'internal')
+ evt('commission.adjustment_recorded','M12','M14','commission_adjustment',{'adjustment_id':U,'original_entry_id':U,'refund_id':U,'original_recipient_id':nullable(U)},'internal')
+ evt('support.case_opened','M13','M10,M13','service_case',{'case_id':U,'customer_id':nullable(U),'category':enum('application','contract','access','research_question','billing','refund','complaint','technical','other'),'priority':enum('normal','high','urgent')},'customer_confidential')
+-evt('support.case_escalated','M13','M13','service_case',{'case_id':U,'target_queue':enum('analyst','finance','compliance','technical','service_supervisor'),'due_at':T},'customer_confidential')
++ref_event_keys={'case_id':U,'sla_event_id':U,'case_version':POS,'restricted':B}
++evt('support.case_escalated','M13','M13,M14','service_case',
++    {'case_id':U,'target_queue':S['CaseEscalationRequest']['properties']['target_queue'],'due_at':T,**ref_event_keys},
++    'customer_confidential',optional_fields=('sla_event_id','case_version','restricted'))
++evt('support.case_reopened','M13','M14','service_case',{**ref_event_keys,'occurred_at':T},'customer_confidential')
++evt(ref_event,'M14','','audit_service_referral',{'referral_id':U,'case_id':U,'source_event_id':U,
++    'source_event_id_origin':ref_origin,'action':enum('receive','accept','reject'),'state':ref_state,
++    'linked_plan_id':nullable(U),'linked_finding_id':nullable(U)})
+ evt('support.service_fulfilled','M13','M13','service_fulfillment',{'fulfillment_id':U,'case_id':U,'contract_service_id':U,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME},'customer_confidential','服務單位成本可引用的履約工時，不攜帶會談內容。')
+ evt('support.case_resolved','M13','M10','service_case',{'case_id':U,'customer_id':nullable(U),'resolution_record_id':U},'customer_confidential')
+ evt('finance.payment_confirmed','M14','M02,M10','payment',{'payment_id':U,'application_id':U,'invoice_id':nullable(U),'confirmed_at':T,'evidence_snapshot_id':U},'customer_confidential')
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index 7761e6dcea8f2088cdc91ebbfb53682a59255b2a..47d932ee740a4ffc26165e21d3f2e172b4838263 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -22387,6 +22387,492 @@ paths:
+             schema:
+               $ref: '#/components/schemas/SpendingChangeDecision'
+       x-synthetic-only: true
++  /service-cases/{case_id}/audit-referral-status:
++    get:
++      operationId: get_audit_referral_status
++      summary: 依本案權限讀取中性轉介進度
++      tags:
++      - M13
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: case_id
++        required: true
++        schema: *id001
++      x-module: M13
++      x-allowed-roles:
++      - service_agent
++      - service_supervisor
++      - analyst
++      - compliance_reviewer
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m13.get_audit_referral_status
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ServiceAuditReferralStatus'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /audit/service-cases/{case_id}/referrals:
++    get:
++      operationId: inspect_audit_service_case_referrals
++      summary: 核對案件升級及重開事件
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: case_id
++        required: true
++        schema: *id001
++      x-module: M14
++      x-allowed-roles:
++      - internal_auditor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.inspect_audit_service_case_referrals
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditServiceCaseInspection'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /audit/service-referrals:
++    get:
++      operationId: list_audit_service_referrals
++      summary: 檢視服務案件轉介
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: query
++        name: state
++        schema:
++          type: string
++          enum:
++          - pending_triage
++          - linked_finding
++          - rejected
++      - in: query
++        name: case_id
++        schema: *id001
++      x-module: M14
++      x-allowed-roles:
++      - internal_auditor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.list_audit_service_referrals
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditServiceReferralList'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++    post:
++      operationId: receive_audit_service_referral
++      summary: 依正式來源事件收件
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - $ref: '#/components/parameters/IdempotencyKey'
++      x-module: M14
++      x-allowed-roles:
++      - internal_auditor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.receive_audit_service_referral
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '201':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditServiceReferral'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++        '200':
++          description: 重送，回傳首次收件版本
++          headers:
++            X-Correlation-Id:
++              schema:
++                type: string
++                format: uuid
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema:
++                type: boolean
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditServiceReferral'
++        '500':
++          $ref: '#/components/responses/Error500'
++        '502':
++          $ref: '#/components/responses/Error502'
++        '504':
++          $ref: '#/components/responses/Error504'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/AuditServiceReferralReceiveRequest'
++  /audit/service-referrals/{referral_id}:
++    get:
++      operationId: get_audit_service_referral
++      summary: 檢視轉介及原缺失狀態
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: referral_id
++        required: true
++        schema: *id001
++      x-module: M14
++      x-allowed-roles:
++      - internal_auditor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.get_audit_service_referral
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditServiceReferral'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /audit/service-referrals/{referral_id}/accept:
++    post:
++      operationId: accept_audit_service_referral
++      summary: 記錄重大性理由並連結有權查閱的未結案缺失
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: referral_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M14
++      x-allowed-roles:
++      - internal_auditor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.accept_audit_service_referral
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditServiceReferral'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/AuditServiceReferralAcceptRequest'
++  /audit/service-referrals/{referral_id}/reject:
++    post:
++      operationId: reject_audit_service_referral
++      summary: 記錄不接受理由
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: referral_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M14
++      x-allowed-roles:
++      - internal_auditor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.reject_audit_service_referral
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditServiceReferral'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/AuditServiceReferralRejectRequest'
++  /audit/plans/{plan_id}/findings/{finding_id}/service-referrals:
++    get:
++      operationId: list_audit_finding_service_referrals
++      summary: 查閱原缺失連結的服務案件
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: plan_id
++        required: true
++        schema: *id001
++      - in: path
++        name: finding_id
++        required: true
++        schema: *id001
++      x-module: M14
++      x-allowed-roles:
++      - internal_auditor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.list_audit_finding_service_referrals
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AuditFindingReferralList'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
+ components:
+   securitySchemes:
+     staffBearer:
+@@ -22627,6 +23113,24 @@ components:
+         application/problem+json:
+           schema:
+             $ref: '#/components/schemas/Problem'
++    Error502:
++      description: 來源事件無效或讀取逾時，保留待查
++      headers:
++        X-Correlation-Id:
++          schema: *id001
++      content:
++        application/problem+json:
++          schema:
++            $ref: '#/components/schemas/Problem'
++    Error504:
++      description: 來源事件無效或讀取逾時，保留待查
++      headers:
++        X-Correlation-Id:
++          schema: *id001
++      content:
++        application/problem+json:
++          schema:
++            $ref: '#/components/schemas/Problem'
+   schemas:
+     Money:
+       type: object
+@@ -33367,6 +33871,16 @@ components:
+       type: object
+       additionalProperties: false
+       properties:
++        id: *id001
++        case_version:
++          anyOf:
++          - *id019
++          - type: 'null'
++        evidence_asset_ids:
++          type: array
++          items: *id001
++          minItems: 0
++          maxItems: 500
+         action:
+           type: string
+           maxLength: 40
+@@ -33397,6 +33911,9 @@ components:
+           - *id018
+           - type: 'null'
+       required:
++      - id
++      - case_version
++      - evidence_asset_ids
+       - action
+       - occurred_at
+       - actor_id
+@@ -39158,6 +39675,7 @@ components:
+       type: object
+       additionalProperties: false
+       properties:
++        service_referral_tenant_id: *id001
+         evidence_requests:
+           type: array
+           items:
+@@ -50607,3 +51125,427 @@ components:
+       - items
+       - next_cursor
+       - as_of
++    AuditServiceReferralSource:
++      type: object
++      additionalProperties: false
++      properties:
++        case_id: *id001
++        case_version: &id329
++          anyOf:
++          - *id019
++          - type: 'null'
++        observed_case_version: *id019
++        source_event_id: *id001
++        source_event_id_origin: &id330
++          type: string
++          enum:
++          - m13_event_id
++          - derived_query_shim
++        action: &id331
++          type: string
++          enum:
++          - escalated
++          - reopened
++        reason_code: &id332
++          anyOf:
++          - type: string
++            maxLength: 200
++          - type: 'null'
++        occurred_at: *id018
++        evidence_asset_ids: &id333
++          type: array
++          items: *id001
++          minItems: 0
++          maxItems: 500
++        restricted: *id002
++      required:
++      - case_id
++      - case_version
++      - observed_case_version
++      - source_event_id
++      - source_event_id_origin
++      - action
++      - reason_code
++      - occurred_at
++      - evidence_asset_ids
++      - restricted
++    AuditServiceReferralCandidate:
++      type: object
++      additionalProperties: false
++      properties:
++        case_id: *id001
++        case_version: *id329
++        observed_case_version: *id019
++        source_event_id: *id001
++        source_event_id_origin: *id330
++        action: *id331
++        reason_code: *id332
++        occurred_at: *id018
++        evidence_asset_ids: *id333
++        restricted: *id002
++        target_queue:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++        visibility: &id336
++          type: string
++          enum:
++          - standard
++          - restricted_neutral
++      required:
++      - case_id
++      - case_version
++      - observed_case_version
++      - source_event_id
++      - source_event_id_origin
++      - action
++      - reason_code
++      - occurred_at
++      - evidence_asset_ids
++      - restricted
++      - target_queue
++      - visibility
++    AuditServiceReferralReceiveRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        case_id: *id001
++        source_event_id: *id001
++      required:
++      - case_id
++      - source_event_id
++    AuditServiceReferralAcceptRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        plan_id: *id001
++        finding_id: *id001
++        materiality_rationale: &id334
++          type: string
++          maxLength: 2000
++          minLength: 1
++          pattern: \S
++      required:
++      - plan_id
++      - finding_id
++      - materiality_rationale
++    AuditServiceReferralRejectRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        rejection_reason: *id334
++      required:
++      - rejection_reason
++    AuditReferralDecision:
++      type: object
++      additionalProperties: false
++      properties:
++        outcome: &id335
++          type: string
++          enum:
++          - pending_triage
++          - linked_finding
++          - rejected
++        decided_by: *id001
++        decided_at: *id018
++        policy_status:
++          type: string
++          enum:
++          - TBD
++        plan_id: *id001
++        finding_id: *id001
++        materiality_rationale: *id334
++        rejection_reason: *id334
++      required:
++      - outcome
++      - decided_by
++      - decided_at
++      - policy_status
++    AuditReferralHistory:
++      type: object
++      additionalProperties: false
++      properties:
++        event:
++          type: string
++          enum:
++          - received
++          - linked_finding
++          - rejected
++        actor_id: *id001
++        at: *id018
++        state: *id335
++        policy_status:
++          type: string
++          enum:
++          - TBD
++        plan_id: *id001
++        finding_id: *id001
++        rejection_reason: *id334
++      required:
++      - event
++      - actor_id
++      - at
++      - state
++      - policy_status
++    AuditReferralFindingStatus:
++      type: object
++      additionalProperties: false
++      properties:
++        visibility:
++          type: string
++          enum:
++          - assigned_plan
++          - not_assigned_to_plan
++          - finding_not_found
++        policy_status:
++          type: string
++          enum:
++          - TBD
++        finding_state:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++        plan_id: *id001
++        finding_id: *id001
++        plan_version: *id019
++        plan_state:
++          type: string
++          maxLength: 500
++        severity:
++          type: string
++          maxLength: 500
++        due_on: *id012
++        effective_due_on: *id012
++        original_overdue: *id002
++        effective_overdue: *id002
++        submission_count: *id068
++        review_count: *id068
++        extension_count: *id068
++        latest_review_decision:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++        latest_review_at:
++          anyOf:
++          - *id018
++          - type: 'null'
++        closed_at:
++          anyOf:
++          - *id018
++          - type: 'null'
++      required:
++      - visibility
++      - policy_status
++      - finding_state
++    AuditServiceReferral:
++      type: object
++      additionalProperties: false
++      properties:
++        id: *id001
++        tenant_id: *id001
++        version: *id019
++        state: *id335
++        visibility: *id336
++        neutral_status: &id341
++          anyOf:
++          - type: string
++            enum:
++            - restricted_pending_triage
++            - restricted_linked_finding
++            - restricted_rejected
++          - type: 'null'
++        source:
++          $ref: '#/components/schemas/AuditServiceReferralSource'
++        linked_plan_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        linked_finding_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        decision:
++          anyOf:
++          - $ref: '#/components/schemas/AuditReferralDecision'
++          - type: 'null'
++        finding_status:
++          anyOf:
++          - $ref: '#/components/schemas/AuditReferralFindingStatus'
++          - type: 'null'
++        history:
++          type: array
++          items:
++            $ref: '#/components/schemas/AuditReferralHistory'
++          minItems: 1
++          maxItems: 2
++        created_at: *id018
++        created_by: *id001
++        updated_at: *id018
++        policy_status: &id337
++          type: string
++          enum:
++          - TBD
++        policy: &id338
++          type: object
++          additionalProperties: false
++          properties:
++            policy_status:
++              type: string
++              enum:
++              - TBD
++            materiality_criteria:
++              type: string
++              enum:
++              - TBD
++            remediation_deadline_policy:
++              type: string
++              enum:
++              - TBD
++            governance_reporting_schedule:
++              type: string
++              enum:
++              - TBD
++          required:
++          - policy_status
++          - materiality_criteria
++          - remediation_deadline_policy
++          - governance_reporting_schedule
++      required:
++      - id
++      - tenant_id
++      - version
++      - state
++      - visibility
++      - neutral_status
++      - source
++      - linked_plan_id
++      - linked_finding_id
++      - decision
++      - finding_status
++      - history
++      - created_at
++      - created_by
++      - updated_at
++      - policy_status
++      - policy
++    AuditServiceReferralList:
++      type: object
++      additionalProperties: false
++      properties:
++        items: &id339
++          type: array
++          items:
++            $ref: '#/components/schemas/AuditServiceReferral'
++        policy_status: *id337
++        policy: *id338
++      required:
++      - items
++      - policy_status
++      - policy
++    AuditFindingReferralList:
++      type: object
++      additionalProperties: false
++      properties:
++        plan_id: *id001
++        finding_id: *id001
++        finding_status:
++          $ref: '#/components/schemas/AuditReferralFindingStatus'
++        referrals: *id339
++        policy_status: *id337
++        policy: *id338
++      required:
++      - plan_id
++      - finding_id
++      - finding_status
++      - referrals
++      - policy_status
++      - policy
++    AuditServiceCaseInspection:
++      type: object
++      additionalProperties: false
++      properties:
++        case_id: *id001
++        source_status: &id340
++          type: string
++          enum:
++          - available
++          - pending_verification
++        no_finding_confirmed: *id002
++        candidates:
++          anyOf:
++          - type: array
++            items:
++              $ref: '#/components/schemas/AuditServiceReferralCandidate'
++            minItems: 0
++            maxItems: 5000
++          - type: 'null'
++        error_code:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++        retryable: *id002
++        referrals: *id339
++        policy_status: *id337
++        policy: *id338
++      required:
++      - case_id
++      - source_status
++      - no_finding_confirmed
++      - candidates
++      - error_code
++      - retryable
++      - referrals
++      - policy_status
++      - policy
++    ServiceAuditReferralStatus:
++      type: object
++      additionalProperties: false
++      properties:
++        case_id: *id001
++        source_status: *id340
++        no_finding_confirmed: *id002
++        items:
++          type: array
++          items:
++            type: object
++            additionalProperties: false
++            properties:
++              referral_id: *id001
++              source_event_id: *id001
++              action: *id331
++              state: *id335
++              visibility: *id336
++              neutral_status: *id341
++              finding_state_summary:
++                anyOf:
++                - type: string
++                  enum:
++                  - open
++                  - submitted
++                  - returned
++                  - closed
++                - type: 'null'
++              updated_at: *id018
++              policy_status:
++                type: string
++                enum:
++                - TBD
++            required:
++            - referral_id
++            - source_event_id
++            - action
++            - state
++            - visibility
++            - neutral_status
++            - finding_state_summary
++            - updated_at
++            - policy_status
++      required:
++      - case_id
++      - source_status
++      - no_finding_confirmed
++      - items
+diff --git a/api/operation-catalog.json b/api/operation-catalog.json
+index 84e59a3f75c7d8b6757133ee283e13de313b268b..e7538c86c04f0f43bdbb562634c6d01156d8c6ef 100644
+--- a/api/operation-catalog.json
++++ b/api/operation-catalog.json
+@@ -2535,7 +2535,7 @@
+     "auth": "staff",
+     "status": 200,
+     "compare_and_set": true,
+-    "emits": null
++    "emits": "support.case_escalated"
+   },
+   {
+     "module": "M13",
+@@ -2589,7 +2589,7 @@
+     "auth": "customer",
+     "status": 200,
+     "compare_and_set": true,
+-    "emits": null
++    "emits": "support.case_reopened"
+   },
+   {
+     "module": "M13",
+@@ -6152,5 +6152,136 @@
+     "status": 200,
+     "compare_and_set": true,
+     "emits": "finance.deposit_changed"
++  },
++  {
++    "module": "M13",
++    "method": "get",
++    "path": "/service-cases/{case_id}/audit-referral-status",
++    "operation_id": "get_audit_referral_status",
++    "request": null,
++    "response": "ServiceAuditReferralStatus",
++    "summary": "依本案權限讀取中性轉介進度",
++    "roles": [
++      "service_agent",
++      "service_supervisor",
++      "analyst",
++      "compliance_reviewer"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M14",
++    "method": "get",
++    "path": "/audit/service-cases/{case_id}/referrals",
++    "operation_id": "inspect_audit_service_case_referrals",
++    "request": null,
++    "response": "AuditServiceCaseInspection",
++    "summary": "核對案件升級及重開事件",
++    "roles": [
++      "internal_auditor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M14",
++    "method": "get",
++    "path": "/audit/service-referrals",
++    "operation_id": "list_audit_service_referrals",
++    "request": null,
++    "response": "AuditServiceReferralList",
++    "summary": "檢視服務案件轉介",
++    "roles": [
++      "internal_auditor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M14",
++    "method": "post",
++    "path": "/audit/service-referrals",
++    "operation_id": "receive_audit_service_referral",
++    "request": "AuditServiceReferralReceiveRequest",
++    "response": "AuditServiceReferral",
++    "summary": "依正式來源事件收件",
++    "roles": [
++      "internal_auditor"
++    ],
++    "auth": "staff",
++    "status": 201,
++    "compare_and_set": false,
++    "emits": "audit.service_referral_changed"
++  },
++  {
++    "module": "M14",
++    "method": "get",
++    "path": "/audit/service-referrals/{referral_id}",
++    "operation_id": "get_audit_service_referral",
++    "request": null,
++    "response": "AuditServiceReferral",
++    "summary": "檢視轉介及原缺失狀態",
++    "roles": [
++      "internal_auditor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M14",
++    "method": "post",
++    "path": "/audit/service-referrals/{referral_id}/accept",
++    "operation_id": "accept_audit_service_referral",
++    "request": "AuditServiceReferralAcceptRequest",
++    "response": "AuditServiceReferral",
++    "summary": "記錄重大性理由並連結有權查閱的未結案缺失",
++    "roles": [
++      "internal_auditor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "audit.service_referral_changed"
++  },
++  {
++    "module": "M14",
++    "method": "post",
++    "path": "/audit/service-referrals/{referral_id}/reject",
++    "operation_id": "reject_audit_service_referral",
++    "request": "AuditServiceReferralRejectRequest",
++    "response": "AuditServiceReferral",
++    "summary": "記錄不接受理由",
++    "roles": [
++      "internal_auditor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "audit.service_referral_changed"
++  },
++  {
++    "module": "M14",
++    "method": "get",
++    "path": "/audit/plans/{plan_id}/findings/{finding_id}/service-referrals",
++    "operation_id": "list_audit_finding_service_referrals",
++    "request": null,
++    "response": "AuditFindingReferralList",
++    "summary": "查閱原缺失連結的服務案件",
++    "roles": [
++      "internal_auditor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
+   }
+ ]
+diff --git a/api/schema-index.json b/api/schema-index.json
+index 7393d06d2b16bbae7e8989517f3680b3483a9928..1c1d6c2cbdad3ff3be47447eb3715c177eb64266 100644
+--- a/api/schema-index.json
++++ b/api/schema-index.json
+@@ -1,7 +1,7 @@
+ {
+   "openapi_version": "3.1.0",
+   "contract_version": "1.0.0",
+-  "schema_count": 703,
++  "schema_count": 716,
+   "schemas": [
+     "AccessTicket",
+     "AccountingExport",
+@@ -79,6 +79,7 @@
+     "AuditFindingExtensionRequest",
+     "AuditFindingExtensions",
+     "AuditFindingReceipt",
++    "AuditFindingReferralList",
+     "AuditFindingRequest",
+     "AuditFindingReview",
+     "AuditMissingEvidenceItem",
+@@ -95,6 +96,9 @@
+     "AuditPopulationGapEntry",
+     "AuditPopulationGapRequest",
+     "AuditReason",
++    "AuditReferralDecision",
++    "AuditReferralFindingStatus",
++    "AuditReferralHistory",
+     "AuditRemediationRequest",
+     "AuditRemediationSubmission",
+     "AuditReportDelivery",
+@@ -104,6 +108,14 @@
+     "AuditSamplingRequest",
+     "AuditScopedSource",
+     "AuditScopedSourceList",
++    "AuditServiceCaseInspection",
++    "AuditServiceReferral",
++    "AuditServiceReferralAcceptRequest",
++    "AuditServiceReferralCandidate",
++    "AuditServiceReferralList",
++    "AuditServiceReferralReceiveRequest",
++    "AuditServiceReferralRejectRequest",
++    "AuditServiceReferralSource",
+     "AuditSourceSnapshot",
+     "AuditWorkpaper",
+     "AuditWorkpaperRequest",
+@@ -638,6 +650,7 @@
+     "ServiceAnnualReview",
+     "ServiceAnnualReviewStep",
+     "ServiceAnnualReviewUpdate",
++    "ServiceAuditReferralStatus",
+     "ServiceCase",
+     "ServiceCaseContext",
+     "ServiceCaseCreate",
+diff --git a/apps/admin/src/features/service/CaseContext.tsx b/apps/admin/src/features/service/CaseContext.tsx
+index c120222c6e13962ec7c228fa6fc2f28e768b237d..ee8804ad9188e28b527a4ac098552fda4b4c8eda 100644
+--- a/apps/admin/src/features/service/CaseContext.tsx
++++ b/apps/admin/src/features/service/CaseContext.tsx
+@@ -208,3 +208,25 @@ function ProgressForm({ item, context, run, saved }: {
+     <p>儲存只保留事實與下一步，不會結案，也不改首次收件與回應期限。</p>
+   </form>;
+ }
++
++export function ReferralStatus({ api, caseId }: { api: import("./api").ServiceWorkspaceApi; caseId: string }) {
++  const [result, setResult] = useState<import("./api").NeutralReferrals | "denied" | "loading" | "failed">();
++  async function read() {
++    setResult("loading");
++    try { setResult(await api.referralStatus(caseId)); }
++    catch { setResult("failed"); }
++  }
++  const states = { pending_triage: "待判定", linked_finding: "已連結缺失", rejected: "不接受" };
++  return <section aria-label="案件轉介進度" className="panel ux-service-stack">
++    <h3>案件轉介進度</h3>
++    <button type="button" disabled={result === "loading"} onClick={read}>{result ? "重讀轉介進度" : "查閱轉介進度"}</button>
++    {result === "loading" && <p role="status">正在讀取轉介進度…</p>}
++    {result === "denied" && <p role="alert">無權查閱或找不到案件，請重新確認案件權限。</p>}
++    {(result === "failed" || (typeof result === "object" && result.source_status !== "available")) &&
++      <p role="alert">轉介進度待查，請稍後重讀。</p>}
++    {typeof result === "object" && (result.items.length ? <ul>{result.items.map(row =>
++      <li key={row.referral_id}>{row.visibility === "restricted_neutral" ? "受限事項" : row.action === "escalated" ? "轉交" : "重開"}
++        {" · "}{states[row.state]} · {taipeiTime(row.updated_at)}</li>)}</ul>
++      : result.source_status === "available" && <p>尚未收到本案的轉介紀錄。</p>)}
++  </section>;
++}
+diff --git a/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx b/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx
+index 5009392e651a3198665f52f86ddc38a433cbf176..dcb19171d0b280f43fadfce307e8f3b89a5e6277 100644
+--- a/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx
++++ b/apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx
+@@ -1,4 +1,5 @@
+ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
++import { ReferralStatus } from "./CaseContext";
+ import { useDraft } from "../../shell/drafts";
+ import { addDays, idempotencyKey, taipeiTime } from "../../shell/runtime";
+ import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
+@@ -395,6 +396,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
+     </aside>}
+     <fieldset ref={drafts.fieldset} onChange={drafts.onChange} className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
+       <CaseContext item={item} edits={drafts.edits} run={act} />
++      <ReferralStatus key={item.id + ":" + item.version} api={api} caseId={item.id} />
+       <section className="panel ux-service-stack">
+         <h3>跨通路受理</h3>
+         {contacts.items.length > 0 ? <ul className="ux-service-channels">
+diff --git a/apps/admin/src/features/service/api.ts b/apps/admin/src/features/service/api.ts
+index ba1f8fbf08961d805e1493d2de496864c5ef08d4..a574013e054f0f1d728a8555c261d7365b4c706b 100644
+--- a/apps/admin/src/features/service/api.ts
++++ b/apps/admin/src/features/service/api.ts
+@@ -134,6 +134,17 @@ type CaseChannelEntry = Pick<CaseInteraction, "id" | "channel" | "direction" | "
+
+ export interface PagePosition { cursor?: string; asOf?: string }
+
++export interface NeutralReferrals {
++  case_id: string;
++  source_status: "available" | "pending_verification";
++  no_finding_confirmed: false;
++  items: {
++    referral_id: string; source_event_id: string; action: "escalated" | "reopened";
++    state: "pending_triage" | "linked_finding" | "rejected";
++    visibility: "standard" | "restricted_neutral"; updated_at: string; policy_status: "TBD";
++  }[];
++}
++
+ export class ServiceWorkspaceApi {
+   readonly cases: FetchM13Api;
+   constructor(private readonly fetcher: typeof fetch) {
+@@ -143,6 +154,13 @@ export class ServiceWorkspaceApi {
+   list(queue: ServiceQueue, position: PagePosition = {}) {
+     return this.query<Page<ServiceWorkspaceCase>>("/service-cases", { ...position, queue });
+   }
++  async referralStatus(id: string) {
++    const response = await this.fetcher(`/api/v1${this.path(id)}/audit-referral-status`, { cache: "no-store" });
++    if ([401, 403, 404].includes(response.status)) return "denied" as const;
++    const result = await this.read<NeutralReferrals>(response);
++    if (result.case_id !== id || !Array.isArray(result.items)) throw new Error("案件不符");
++    return result;
++  }
+   async get(id: string) {
+     const result = await this.cases.getCase(id);
+     return { ...result, value: result.value as ServiceWorkspaceCase };
+diff --git a/apps/api/src/modules/service_cases/case_context.py b/apps/api/src/modules/service_cases/case_context.py
+index 5d90e8f94f4012151410ec8f8a1648b68921f508..e4acfef86f7df563d23444003c5084e2b80d4676 100644
+--- a/apps/api/src/modules/service_cases/case_context.py
++++ b/apps/api/src/modules/service_cases/case_context.py
+@@ -380,13 +380,13 @@ class CaseContinuityCommands:
+         return {
+             "description": case.description,
+             "original_content_asset_id": case.original_content_asset_id,
+-            "events": [row.to_api() for row in events],
++            "events": [row.to_api(include_evidence=False) for row in events],
+             "resolutions": [
+                 row.to_api() for row in sorted(
+                     (row for (tenant, _), row in state.case_resolutions.items()
+                      if tenant == case.tenant_id and row.case_id == case.id), key=lambda row: row.resolved_at)
+             ],
+-            "progress": progress.to_api() if progress else None,
++            "progress": progress.to_api(include_evidence=False) if progress else None,
+             "contract": self._contract_context(case),
+             "payment": self._payment_context(case) if sees_money else None,
+             "refund": self._refund_context(case) if sees_money else None,
+diff --git a/apps/api/src/modules/service_cases/domain.py b/apps/api/src/modules/service_cases/domain.py
+index 22566576ec07299d5465454d6fa37405f54990d8..8b084dec7116411395e64b1c28e3b3e311e7c5e3 100644
+--- a/apps/api/src/modules/service_cases/domain.py
++++ b/apps/api/src/modules/service_cases/domain.py
+@@ -545,10 +545,14 @@ class SlaEvent:
+     created_at: datetime = field(default_factory=utc_now)
+     updated_at: datetime = field(default_factory=utc_now)
+
+-    def to_api(self) -> dict[str, Any]:
++    case_version: int | None = None
++
++    def to_api(self, *, include_evidence: bool = True) -> dict[str, Any]:
+         """A restricted hand-over shows that it happened and to whom, never why."""
+         hidden = self.restricted
+         return {
++            "id": self.id, "case_version": self.case_version,
++            "evidence_asset_ids": [] if hidden or not include_evidence else list(self.evidence_asset_ids),
+             "action": self.action, "occurred_at": wire_time(self.occurred_at), "actor_id": self.actor_id,
+             "target_queue": self.target_queue, "restricted": hidden,
+             "reason_code": None if hidden else self.reason_code, "note": None if hidden else self.note,
+diff --git a/apps/api/src/modules/service_cases/http.py b/apps/api/src/modules/service_cases/http.py
+index 3a5ce0218a08d3ea789f2cc07be735f7032476d8..5c6307c1fa6bd90b703622f4cb5b38522bfb6f79 100644
+--- a/apps/api/src/modules/service_cases/http.py
++++ b/apps/api/src/modules/service_cases/http.py
+@@ -103,7 +103,7 @@ class M13Controller:
+         headers = _request_headers(headers or {})
+         correlation_id = headers.get("x-correlation-id") or new_id()
+         response_headers = {"X-Correlation-Id": correlation_id}
+-        if operation_id in {"get_service_costs", "get_annual_review", "list_service_schedule", *_REVIEW_COMMANDS}:
++        if operation_id in {"get_audit_referral_status", "get_service_costs", "get_annual_review", "list_service_schedule", *_REVIEW_COMMANDS}:
+             response_headers["Cache-Control"] = "private, no-store"
+         started = perf_counter()
+         try:
+@@ -217,6 +217,8 @@ class M13Controller:
+                 limit=self._limit(query.get("limit")), as_of=self._as_of(query.get("as_of")),
+                 correlation_id=correlation_id,
+             )
++        if operation_id == "get_audit_referral_status":
++            return self.service.get_audit_referral_status(context, path["case_id"], correlation_id=correlation_id)
+         if operation_id == "get_service_case":
+             return self.service.get_service_case(context, path["case_id"], correlation_id=correlation_id)
+         if operation_id == "list_case_interactions":
+@@ -316,6 +318,7 @@ class M13Controller:
+ ROUTES: tuple[tuple[str, str, str], ...] = (
+     ("POST", "/service-cases", "create_service_case"),
+     ("GET", "/service-cases", "list_service_cases"),
++    ("GET", "/service-cases/{case_id}/audit-referral-status", "get_audit_referral_status"),
+     ("GET", "/service-cases/{case_id}", "get_service_case"),
+     ("GET", "/service-cases/{case_id}/fulfillments", "list_service_fulfillments"),
+     ("POST", "/service-cases/{case_id}/fulfillments", "record_service_fulfillment"),
+diff --git a/apps/api/src/modules/service_cases/plugin.py b/apps/api/src/modules/service_cases/plugin.py
+index bd2a1fe57ed54fb37b468d6353cff2b36f9412ca..64137885f8a59332a9d3dbb90265c308c68de7d9 100644
+--- a/apps/api/src/modules/service_cases/plugin.py
++++ b/apps/api/src/modules/service_cases/plugin.py
+@@ -128,6 +128,13 @@ def _resolve_repository(runtime: Any) -> Repository:
+
+ def register(runtime: Any) -> None:
+     env = runtime.config.environment
++    adapters = getattr(runtime.config, "service_case_adapters", None)
++    if adapters is not None:
++        # The original constructor enforces the production provider guard.
++        service = _RegisteredCaseService(environment=env, **adapters)
++        runtime.include_router(create_fastapi_router(service, _context_resolver(runtime)))
++        runtime.service_case_service = service
++        return
+     repository = _resolve_repository(runtime)
+     assets = FakeObjectAssetStore()
+     knowledge_base = FakeKnowledgeBase()
+@@ -200,3 +207,4 @@ def register(runtime: Any) -> None:
+         world.add_worker("M13.response_dispatch", lambda: sender.run_once("dev-world", tenant_id=world.tenant_id))
+         world.add_worker("M13.suppression_jobs", lambda: suppression_jobs.run_once("dev-world", tenant_id=world.tenant_id))
+     runtime.include_router(router)
++    runtime.service_case_service = service
+diff --git a/apps/api/src/modules/service_cases/postgres_repository.py b/apps/api/src/modules/service_cases/postgres_repository.py
+index 14ca906162968c9ecdd35bf977729be9e39804ac..16fa75b6cbf43add236e70a531e8f43892998487 100644
+--- a/apps/api/src/modules/service_cases/postgres_repository.py
++++ b/apps/api/src/modules/service_cases/postgres_repository.py
+@@ -161,7 +161,7 @@ class PostgresRepository:
+         db.execute("SELECT kind, source, digest FROM support.cost_source_head LIMIT 0")
+         db.execute("SELECT kind, payload FROM support.job LIMIT 0")
+         db.execute("SELECT delivery_id, joined_to_case_id, activity_id, research_request FROM support.case_file LIMIT 0")
+-        db.execute("SELECT next_step, restricted FROM support.sla_event LIMIT 0")
++        db.execute("SELECT next_step, restricted, case_version FROM support.sla_event LIMIT 0")
+         db.execute("SELECT work_source_id, corrects_id FROM support.fulfillment LIMIT 0")
+         db.execute("SELECT publication_id FROM support.response_draft LIMIT 0")
+         db.execute("SELECT participants FROM support.service_activity LIMIT 0")
+diff --git a/apps/api/src/modules/service_cases/service.py b/apps/api/src/modules/service_cases/service.py
+index 4a31bcbc0f38ae34653dbd1149237b00f626c281..9b4278444a308a3197da29d7d7cd02486e5dc34d 100644
+--- a/apps/api/src/modules/service_cases/service.py
++++ b/apps/api/src/modules/service_cases/service.py
+@@ -578,6 +578,40 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+         outcome = self.repository.atomic(query, scope=Scope(context.tenant_id))
+         return ServiceResponse(outcome.value, outcome.status)
+
++    audit_referral_status = None
++
++    def get_audit_referral_status(self, context: ActorContext, case_id: str, *, correlation_id: str) -> ServiceResponse:
++        # Reuse the full case gate, including live specialist assignment and qualification.
++        case = self.get_service_case(context, case_id, correlation_id=correlation_id)
++        if self.audit_referral_status is None:
++            raise DependencyUnavailableError("referral readback unavailable")
++        return ServiceResponse(self.audit_referral_status(context.tenant_id, case.data["id"]), 200)
++
++    def get_audit_referral_events(self, context: ActorContext, case_id: str, *, correlation_id: str) -> ServiceResponse:
++        """Purpose-bound internal port. This does not grant access to the service workspace."""
++        if (context.principal_type != "staff" or context.purpose != "internal_audit_referral"
++                or "internal_auditor" not in context.roles):
++            raise ForbiddenError("audit referral purpose required")
++        case_id = require_uuid(case_id, "case_id")
++        correlation_id = self._correlation(correlation_id)
++
++        def query(state: StoreState) -> ServiceResponse:
++            case = self._stored_case(state, context.tenant_id, case_id)
++            self._audit(state, context, "get_audit_referral_events", "service_case", case.id,
++                        case.version, correlation_id, "succeeded")
++            events = []
++            for (tenant, _), event in state.sla_events.items():
++                if tenant != context.tenant_id or event.case_id != case.id or event.action not in {"escalated", "reopened"}:
++                    continue
++                row = event.to_api()
++                events.append({key: row[key] for key in (
++                    "id", "case_version", "action", "occurred_at", "restricted", "reason_code", "evidence_asset_ids"
++                )} | {"target_queue": None if event.restricted else event.target_queue})
++            return ServiceResponse({"id": case.id, "tenant_id": context.tenant_id, "version": case.version,
++                                    "context": {"events": events}}, 200)
++
++        return self.repository.atomic(query, scope=Scope(context.tenant_id))
++
+     def get_service_case(self, context: ActorContext, case_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+         case_id = require_uuid(case_id, "case_id")
+         self._authorize_case_staff_principal(context)
+@@ -1173,6 +1207,7 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="escalated",
+                 occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
+                 target_queue=target_queue, round_id=case.round_id,
++                case_version=case.version, evidence_asset_ids=[context_asset_id],
+                 # A complaint review is ordinary work. Any other compliance referral may be a restricted matter.
+                 restricted=target_queue == "compliance" and case.category != "complaint",
+             )
+@@ -1186,7 +1221,9 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+                 state, event_type="support.case_escalated", tenant_id=context.tenant_id,
+                 aggregate_type="service_case", aggregate_id=case_id, aggregate_version=case.version,
+                 correlation_id=correlation_id, idempotency_key=f"{idempotency_key}:case-escalated",
+-                payload={"case_id": case_id, "target_queue": target_queue, "due_at": wire_time(due_at)},
++                payload={"case_id": case_id, "target_queue": target_queue, "due_at": wire_time(due_at),
++                         "sla_event_id": sla_event_id, "case_version": case.version,
++                         "restricted": state.sla_events[context.tenant_id, sla_event_id].restricted},
+                 now=now,
+             )
+             return self._case_outcome(case, context, 200, state)
+@@ -1461,7 +1498,14 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+             state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
+                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="reopened",
+                 occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
+-                note=note, evidence_asset_ids=evidence_ids, round_id=sla_event_id,
++                note=note, evidence_asset_ids=evidence_ids, round_id=sla_event_id, case_version=case.version,
++            )
++            self._emit(
++                state, event_type="support.case_reopened", tenant_id=context.tenant_id,
++                aggregate_type="service_case", aggregate_id=case_id, aggregate_version=case.version,
++                correlation_id=correlation_id, idempotency_key=f"{idempotency_key}:case-reopened",
++                payload={"case_id": case_id, "sla_event_id": sla_event_id, "case_version": case.version,
++                         "occurred_at": wire_time(now), "restricted": False}, now=now,
+             )
+             case.round_id = sla_event_id
+             return self._case_outcome(case, context, 200, state)
+diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
+index f1eab45fc55a16af18d1b18505fb7d7305bd53e9..0e533f41b28ea12eb387170df2cb0eededfd8492 100644
+--- a/config/rbac-matrix.csv
++++ b/config/rbac-matrix.csv
+@@ -357,3 +357,11 @@ M13,list_service_activities,GET,/service-activities,service_agent|service_superv
+ M13,create_service_activity,POST,/service-activities,service_agent,tenant_and_scope,tenant + active contract service + published research
+ M13,record_activity_attendance,POST,/service-activities/{activity_id}/attendance,service_agent,tenant_and_scope,tenant + attendance evidence + current contact consent
+ M13,cancel_service_activity,POST,/service-activities/{activity_id}/cancellation,service_agent,tenant_and_scope,tenant + no recorded attendance
++M13,get_audit_referral_status,GET,/service-cases/{case_id}/audit-referral-status,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + original case visibility + neutral status only
++M14,inspect_audit_service_case_referrals,GET,/audit/service-cases/{case_id}/referrals,internal_auditor,tenant_and_scope,tenant + human internal auditor + plan assignment for finding access
++M14,list_audit_service_referrals,GET,/audit/service-referrals,internal_auditor,tenant_and_scope,tenant + human internal auditor + plan assignment for finding access
++M14,receive_audit_service_referral,POST,/audit/service-referrals,internal_auditor,tenant_and_scope,tenant + human internal auditor + plan assignment for finding access
++M14,get_audit_service_referral,GET,/audit/service-referrals/{referral_id},internal_auditor,tenant_and_scope,tenant + human internal auditor + plan assignment for finding access
++M14,accept_audit_service_referral,POST,/audit/service-referrals/{referral_id}/accept,internal_auditor,tenant_and_scope,tenant + human internal auditor + plan assignment for finding access
++M14,reject_audit_service_referral,POST,/audit/service-referrals/{referral_id}/reject,internal_auditor,tenant_and_scope,tenant + human internal auditor + plan assignment for finding access
++M14,list_audit_finding_service_referrals,GET,/audit/plans/{plan_id}/findings/{finding_id}/service-referrals,internal_auditor,tenant_and_scope,tenant + human internal auditor + plan assignment for finding access
+diff --git a/database/migrations/0011_audit_service_referral.sql b/database/migrations/0011_audit_service_referral.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..9871f0ec2d0d265f9d534e9e294677d7498bfacc
+--- /dev/null
++++ b/database/migrations/0011_audit_service_referral.sql
+@@ -0,0 +1,97 @@
++-- Proposed 0011 after 0010. No data is synthesized for earlier SLA events.
++BEGIN;
++SET LOCAL lock_timeout = '5s';
++ALTER TABLE support.sla_event ADD COLUMN case_version integer CHECK (case_version > 0);
++
++CREATE TABLE internal_audit.service_referral (
++  tenant_id uuid NOT NULL REFERENCES core.tenant(id),
++  id uuid NOT NULL,
++  version integer NOT NULL DEFAULT 1,
++  state text NOT NULL CHECK (state IN ('pending_triage','linked_finding','rejected')),
++  case_id uuid NOT NULL,
++  source_event_id uuid NOT NULL,
++  source_event_id_origin text NOT NULL CHECK (source_event_id_origin IN ('m13_event_id','derived_query_shim')),
++  source_fingerprint char(64) NOT NULL CHECK (source_fingerprint ~ '^[a-f0-9]{64}$'),
++  initial_snapshot_json jsonb NOT NULL,
++  linked_plan_id uuid,
++  linked_finding_id uuid,
++  decision_json jsonb,
++  created_by uuid NOT NULL,
++  created_at timestamptz NOT NULL,
++  updated_at timestamptz NOT NULL,
++  PRIMARY KEY (tenant_id,id),
++  UNIQUE (tenant_id,source_event_id),
++  UNIQUE (tenant_id,id,source_event_id,source_event_id_origin,source_fingerprint),
++  FOREIGN KEY (tenant_id,created_by) REFERENCES core.actor(tenant_id,id),
++  FOREIGN KEY (tenant_id,linked_plan_id) REFERENCES internal_audit.plan(tenant_id,id),
++  FOREIGN KEY (tenant_id,linked_plan_id,linked_finding_id) REFERENCES internal_audit.record(tenant_id,plan_id,id),
++  CHECK ((state='linked_finding') = (linked_plan_id IS NOT NULL)),
++  CHECK ((state='linked_finding') = (linked_finding_id IS NOT NULL)),
++  CHECK ((version=1 AND state='pending_triage' AND decision_json IS NULL) OR
++         (version=2 AND state<>'pending_triage' AND decision_json IS NOT NULL)),
++  CHECK (initial_snapshot_json @> jsonb_build_object(
++    'id',id,'tenant_id',tenant_id,'version',1,'state','pending_triage','created_by',created_by,
++    'source_fingerprint',source_fingerprint,'policy_status','TBD',
++    'source',jsonb_build_object('source_event_id',source_event_id,'case_id',case_id,
++                               'source_event_id_origin',source_event_id_origin))),
++  CHECK (initial_snapshot_json @> '{"source":{"restricted":false}}' OR
++         initial_snapshot_json @> '{"source":{"restricted":true,"reason_code":null,"evidence_asset_ids":[]}}')
++);
++CREATE INDEX referral_case ON internal_audit.service_referral(tenant_id,case_id);
++CREATE TRIGGER audit_service_referral_version BEFORE UPDATE ON internal_audit.service_referral
++  FOR EACH ROW EXECUTE FUNCTION core.touch_version();
++
++CREATE TABLE internal_audit.service_referral_history (
++  tenant_id uuid NOT NULL,
++  referral_id uuid NOT NULL,
++  seq integer NOT NULL CHECK (seq IN (1,2)),
++  event_kind text NOT NULL CHECK (event_kind IN ('received','linked_finding','rejected')),
++  actor_id uuid NOT NULL,
++  recorded_at timestamptz NOT NULL,
++  detail_json jsonb NOT NULL,
++  PRIMARY KEY (tenant_id,referral_id,seq),
++  FOREIGN KEY (tenant_id,referral_id) REFERENCES internal_audit.service_referral(tenant_id,id),
++  FOREIGN KEY (tenant_id,actor_id) REFERENCES core.actor(tenant_id,id),
++  CHECK ((seq=1) = (event_kind='received')),
++  CHECK (detail_json @> jsonb_build_object('event',event_kind,'actor_id',actor_id,'policy_status','TBD'))
++);
++
++-- Only the offline migration steward can install a verified old ID -> SLA ID binding.
++-- Each side is unique. Keep the old source, history and receipt identities unchanged.
++CREATE TABLE internal_audit.service_referral_event_alias (
++  tenant_id uuid NOT NULL,
++  alias_source_event_id uuid NOT NULL,
++  alias_origin text NOT NULL DEFAULT 'm13_event_id' CHECK (alias_origin='m13_event_id'),
++  referral_id uuid NOT NULL,
++  legacy_id uuid NOT NULL CHECK (legacy_id <> alias_source_event_id),
++  legacy_origin text NOT NULL DEFAULT 'derived_query_shim' CHECK (legacy_origin='derived_query_shim'),
++  legacy_fingerprint char(64) NOT NULL,
++  official_fingerprint char(64) NOT NULL CHECK (official_fingerprint ~ '^[a-f0-9]{64}$'),
++  proof_asset_id uuid NOT NULL,
++  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
++  PRIMARY KEY (tenant_id,alias_source_event_id),
++  UNIQUE (tenant_id,referral_id),
++  FOREIGN KEY (tenant_id,proof_asset_id) REFERENCES core.object_asset(tenant_id,id),
++  FOREIGN KEY (tenant_id,referral_id,legacy_id,legacy_origin,legacy_fingerprint)
++    REFERENCES internal_audit.service_referral(tenant_id,id,source_event_id,source_event_id_origin,source_fingerprint)
++);
++
++DO $$
++DECLARE relation regclass;
++BEGIN
++  FOREACH relation IN ARRAY ARRAY['internal_audit.service_referral'::regclass,
++    'internal_audit.service_referral_history'::regclass,'internal_audit.service_referral_event_alias'::regclass]
++  LOOP
++    EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY',relation);
++    EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY',relation);
++    EXECUTE format('CREATE POLICY tenant_isolation ON %s USING (tenant_id=core.current_tenant_id()) WITH CHECK (tenant_id=core.current_tenant_id())',relation);
++    EXECUTE format('CREATE TRIGGER no_truncate BEFORE TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION core.reject_evidence_mutation()',relation);
++    IF relation <> 'internal_audit.service_referral'::regclass THEN
++      EXECUTE format('CREATE TRIGGER immutable BEFORE UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation()',relation);
++    END IF;
++  END LOOP;
++END $$;
++GRANT SELECT,INSERT ON internal_audit.service_referral, internal_audit.service_referral_history TO longhao_m14;
++GRANT UPDATE (state,linked_plan_id,linked_finding_id,decision_json) ON internal_audit.service_referral TO longhao_m14;
++GRANT SELECT ON internal_audit.service_referral_event_alias TO longhao_m14;
++COMMIT;
+diff --git a/events/examples/audit.service_referral_changed.v1.json b/events/examples/audit.service_referral_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..545375fd8b242a37da635b3866321ac290efde5e
+--- /dev/null
++++ b/events/examples/audit.service_referral_changed.v1.json
+@@ -0,0 +1,28 @@
++{
++  "event_id": "7e1cf9e3-879b-5935-a2c9-25e8b729e387",
++  "event_type": "audit.service_referral_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "audit_service_referral",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "audit.service_referral_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "466d54c918ef8ae6bf2d4e5447b6f2b6cf3847154fbbfc231ab909994bdedfbb",
++  "payload": {
++    "referral_id": "948c7f6b-7a32-543c-b4ee-802d1baa6572",
++    "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++    "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
++    "source_event_id_origin": "m13_event_id",
++    "action": "receive",
++    "state": "pending_triage",
++    "linked_plan_id": null,
++    "linked_finding_id": null
++  }
++}
+diff --git a/events/examples/support.case_escalated.v1.json b/events/examples/support.case_escalated.v1.json
+index d318af51371a0aadc1c204df835ab1b257fea59b..ffbd9a0a3baa7af4bbc93c7fdb32fd354233d81c 100644
+--- a/events/examples/support.case_escalated.v1.json
++++ b/events/examples/support.case_escalated.v1.json
+@@ -14,10 +14,13 @@
+   "causation_id": null,
+   "idempotency_key": "support.case_escalated:synthetic-1",
+   "classification": "customer_confidential",
+-  "payload_sha256": "decedcfd6c59647c10338c92586f9b75be8afea779286e9eaad7b0ac40b8bda5",
++  "payload_sha256": "c4027538532bf0f27d09079b415061ba1c2c15145e86e482dbe1940a9df86aa4",
+   "payload": {
+     "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+     "target_queue": "analyst",
+-    "due_at": "2026-12-22T00:00:00Z"
++    "due_at": "2026-12-22T00:00:00Z",
++    "sla_event_id": "93fef3d1-0bdb-53f9-9f20-2449f385fbbc",
++    "case_version": 1,
++    "restricted": false
+   }
+ }
+diff --git a/events/examples/support.case_reopened.v1.json b/events/examples/support.case_reopened.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..222c83f37d5a1b9aae62d35aa59b04655f9c2c40
+--- /dev/null
++++ b/events/examples/support.case_reopened.v1.json
+@@ -0,0 +1,25 @@
++{
++  "event_id": "82668ba8-f82f-5c66-aacc-7f502953731e",
++  "event_type": "support.case_reopened",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M13",
++  "aggregate_type": "service_case",
++  "aggregate_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "support.case_reopened:synthetic-1",
++  "classification": "customer_confidential",
++  "payload_sha256": "7172eebcd4b372901b5f5330e4a7fd9fef162f13d34ed402f2f678cb8a16443a",
++  "payload": {
++    "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++    "sla_event_id": "93fef3d1-0bdb-53f9-9f20-2449f385fbbc",
++    "case_version": 1,
++    "restricted": false,
++    "occurred_at": "2026-11-22T00:00:00Z"
++  }
++}
+diff --git a/events/registry.json b/events/registry.json
+index bf8c8e9a58082ea783eee11c56ef9a1439b2b03d..c53100e1e11d1567e46191b34f9dd7c053719a06 100644
+--- a/events/registry.json
++++ b/events/registry.json
+@@ -857,7 +857,8 @@
+     "schema_version": "1.0.0",
+     "producer": "M13",
+     "consumers": [
+-      "M13"
++      "M13",
++      "M14"
+     ],
+     "aggregate_type": "service_case",
+     "classification": "customer_confidential",
+@@ -868,6 +869,36 @@
+     "delivery_semantics": "at_least_once",
+     "dedup_key": "consumer:tenant_id:event_id"
+   },
++  {
++    "event_type": "support.case_reopened",
++    "schema_version": "1.0.0",
++    "producer": "M13",
++    "consumers": [
++      "M14"
++    ],
++    "aggregate_type": "service_case",
++    "classification": "customer_confidential",
++    "purpose": "",
++    "schema": "schemas/support.case_reopened.v1.schema.json",
++    "example": "examples/support.case_reopened.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
++  {
++    "event_type": "audit.service_referral_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [],
++    "aggregate_type": "audit_service_referral",
++    "classification": "internal",
++    "purpose": "",
++    "schema": "schemas/audit.service_referral_changed.v1.schema.json",
++    "example": "examples/audit.service_referral_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
+   {
+     "event_type": "support.service_fulfilled",
+     "schema_version": "1.0.0",
+diff --git a/events/schemas/audit.service_referral_changed.v1.schema.json b/events/schemas/audit.service_referral_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..61b217c053855e498e823156cce6d7eb13b610ee
+--- /dev/null
++++ b/events/schemas/audit.service_referral_changed.v1.schema.json
+@@ -0,0 +1,177 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/audit.service_referral_changed.v1.schema.json",
++  "title": "audit.service_referral_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "audit.service_referral_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "audit_service_referral",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "referral_id": {
++          "type": "string",
++          "format": "uuid"
++        },
++        "case_id": {
++          "type": "string",
++          "format": "uuid"
++        },
++        "source_event_id": {
++          "type": "string",
++          "format": "uuid"
++        },
++        "source_event_id_origin": {
++          "type": "string",
++          "enum": [
++            "m13_event_id",
++            "derived_query_shim"
++          ]
++        },
++        "action": {
++          "type": "string",
++          "enum": [
++            "receive",
++            "accept",
++            "reject"
++          ]
++        },
++        "state": {
++          "type": "string",
++          "enum": [
++            "pending_triage",
++            "linked_finding",
++            "rejected"
++          ]
++        },
++        "linked_plan_id": {
++          "anyOf": [
++            {
++              "type": "string",
++              "format": "uuid"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "linked_finding_id": {
++          "anyOf": [
++            {
++              "type": "string",
++              "format": "uuid"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        }
++      },
++      "required": [
++        "referral_id",
++        "case_id",
++        "source_event_id",
++        "source_event_id_origin",
++        "action",
++        "state",
++        "linked_plan_id",
++        "linked_finding_id"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "LongGood內部已持久化事實；consumer不得直接相信事件即可越過自身授權與版本檢查。"
++}
+diff --git a/events/schemas/support.case_escalated.v1.schema.json b/events/schemas/support.case_escalated.v1.schema.json
+index c713a0822a6c8552a48744b92e150fdb117f82e4..b5bb997216d41a3b36ac349d5cd19659defdce9c 100644
+--- a/events/schemas/support.case_escalated.v1.schema.json
++++ b/events/schemas/support.case_escalated.v1.schema.json
+@@ -103,6 +103,17 @@
+           "format": "date-time",
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
+           "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++        },
++        "sla_event_id": {
++          "type": "string",
++          "format": "uuid"
++        },
++        "case_version": {
++          "type": "integer",
++          "minimum": 1
++        },
++        "restricted": {
++          "type": "boolean"
+         }
+       },
+       "required": [
+diff --git a/events/schemas/support.case_reopened.v1.schema.json b/events/schemas/support.case_reopened.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5cb619a4953c1198e374cf487d748fe6ba388a2
+--- /dev/null
++++ b/events/schemas/support.case_reopened.v1.schema.json
+@@ -0,0 +1,138 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/support.case_reopened.v1.schema.json",
++  "title": "support.case_reopened",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "support.case_reopened",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M13",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "service_case",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "customer_confidential",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "case_id": {
++          "type": "string",
++          "format": "uuid"
++        },
++        "sla_event_id": {
++          "type": "string",
++          "format": "uuid"
++        },
++        "case_version": {
++          "type": "integer",
++          "minimum": 1
++        },
++        "restricted": {
++          "type": "boolean"
++        },
++        "occurred_at": {
++          "type": "string",
++          "format": "date-time",
++          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++          "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++        }
++      },
++      "required": [
++        "case_id",
++        "sla_event_id",
++        "case_version",
++        "restricted",
++        "occurred_at"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "LongGood內部已持久化事實；consumer不得直接相信事件即可越過自身授權與版本檢查。"
++}
+diff --git a/mocks/fixtures.json b/mocks/fixtures.json
+index c8c8524897d0f0e206638227794e7280b1e9adbc..3997b8498e11d414a98c45047114b15fdb498e69 100644
+--- a/mocks/fixtures.json
++++ b/mocks/fixtures.json
+@@ -10489,5 +10489,275 @@
+       "events": [],
+       "simulation_only": true
+     }
++  },
++  "get_audit_referral_status": {
++    "module": "M13",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++      "source_status": "available",
++      "no_finding_confirmed": false,
++      "items": []
++    }
++  },
++  "inspect_audit_service_case_referrals": {
++    "module": "M14",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++      "source_status": "available",
++      "no_finding_confirmed": false,
++      "candidates": null,
++      "error_code": null,
++      "retryable": false,
++      "referrals": [],
++      "policy_status": "TBD",
++      "policy": {
++        "policy_status": "TBD",
++        "materiality_criteria": "TBD",
++        "remediation_deadline_policy": "TBD",
++        "governance_reporting_schedule": "TBD"
++      }
++    }
++  },
++  "list_audit_service_referrals": {
++    "module": "M14",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "items": [],
++      "policy_status": "TBD",
++      "policy": {
++        "policy_status": "TBD",
++        "materiality_criteria": "TBD",
++        "remediation_deadline_policy": "TBD",
++        "governance_reporting_schedule": "TBD"
++      }
++    }
++  },
++  "receive_audit_service_referral": {
++    "module": "M14",
++    "request": {
++      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++      "source_event_id": "52f35115-7769-5a00-ad5a-041965559783"
++    },
++    "response_status": 201,
++    "response": {
++      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
++      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++      "version": 1,
++      "state": "pending_triage",
++      "visibility": "standard",
++      "neutral_status": null,
++      "source": {
++        "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++        "case_version": null,
++        "observed_case_version": 1,
++        "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
++        "source_event_id_origin": "m13_event_id",
++        "action": "escalated",
++        "reason_code": null,
++        "occurred_at": "2026-11-22T00:00:00Z",
++        "evidence_asset_ids": [],
++        "restricted": false
++      },
++      "linked_plan_id": null,
++      "linked_finding_id": null,
++      "decision": null,
++      "finding_status": null,
++      "history": [
++        {
++          "event": "received",
++          "actor_id": "4cdaa91b-f3f6-5cab-a73c-bc5b89c09cf7",
++          "at": "2026-11-22T00:00:00Z",
++          "state": "pending_triage",
++          "policy_status": "TBD"
++        }
++      ],
++      "created_at": "2026-11-22T00:00:00Z",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "updated_at": "2026-11-22T00:00:00Z",
++      "policy_status": "TBD",
++      "policy": {
++        "policy_status": "TBD",
++        "materiality_criteria": "TBD",
++        "remediation_deadline_policy": "TBD",
++        "governance_reporting_schedule": "TBD"
++      }
++    }
++  },
++  "get_audit_service_referral": {
++    "module": "M14",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
++      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++      "version": 1,
++      "state": "pending_triage",
++      "visibility": "standard",
++      "neutral_status": null,
++      "source": {
++        "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++        "case_version": null,
++        "observed_case_version": 1,
++        "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
++        "source_event_id_origin": "m13_event_id",
++        "action": "escalated",
++        "reason_code": null,
++        "occurred_at": "2026-11-22T00:00:00Z",
++        "evidence_asset_ids": [],
++        "restricted": false
++      },
++      "linked_plan_id": null,
++      "linked_finding_id": null,
++      "decision": null,
++      "finding_status": null,
++      "history": [
++        {
++          "event": "received",
++          "actor_id": "4cdaa91b-f3f6-5cab-a73c-bc5b89c09cf7",
++          "at": "2026-11-22T00:00:00Z",
++          "state": "pending_triage",
++          "policy_status": "TBD"
++        }
++      ],
++      "created_at": "2026-11-22T00:00:00Z",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "updated_at": "2026-11-22T00:00:00Z",
++      "policy_status": "TBD",
++      "policy": {
++        "policy_status": "TBD",
++        "materiality_criteria": "TBD",
++        "remediation_deadline_policy": "TBD",
++        "governance_reporting_schedule": "TBD"
++      }
++    }
++  },
++  "accept_audit_service_referral": {
++    "module": "M14",
++    "request": {
++      "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
++      "finding_id": "731404ba-6000-56e9-9281-a239fa15e1b6",
++      "materiality_rationale": "synthetic_materiality_rationale"
++    },
++    "response_status": 200,
++    "response": {
++      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
++      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++      "version": 1,
++      "state": "pending_triage",
++      "visibility": "standard",
++      "neutral_status": null,
++      "source": {
++        "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++        "case_version": null,
++        "observed_case_version": 1,
++        "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
++        "source_event_id_origin": "m13_event_id",
++        "action": "escalated",
++        "reason_code": null,
++        "occurred_at": "2026-11-22T00:00:00Z",
++        "evidence_asset_ids": [],
++        "restricted": false
++      },
++      "linked_plan_id": null,
++      "linked_finding_id": null,
++      "decision": null,
++      "finding_status": null,
++      "history": [
++        {
++          "event": "received",
++          "actor_id": "4cdaa91b-f3f6-5cab-a73c-bc5b89c09cf7",
++          "at": "2026-11-22T00:00:00Z",
++          "state": "pending_triage",
++          "policy_status": "TBD"
++        }
++      ],
++      "created_at": "2026-11-22T00:00:00Z",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "updated_at": "2026-11-22T00:00:00Z",
++      "policy_status": "TBD",
++      "policy": {
++        "policy_status": "TBD",
++        "materiality_criteria": "TBD",
++        "remediation_deadline_policy": "TBD",
++        "governance_reporting_schedule": "TBD"
++      }
++    }
++  },
++  "reject_audit_service_referral": {
++    "module": "M14",
++    "request": {
++      "rejection_reason": "synthetic_rejection_reason"
++    },
++    "response_status": 200,
++    "response": {
++      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
++      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++      "version": 1,
++      "state": "pending_triage",
++      "visibility": "standard",
++      "neutral_status": null,
++      "source": {
++        "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
++        "case_version": null,
++        "observed_case_version": 1,
++        "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
++        "source_event_id_origin": "m13_event_id",
++        "action": "escalated",
++        "reason_code": null,
++        "occurred_at": "2026-11-22T00:00:00Z",
++        "evidence_asset_ids": [],
++        "restricted": false
++      },
++      "linked_plan_id": null,
++      "linked_finding_id": null,
++      "decision": null,
++      "finding_status": null,
++      "history": [
++        {
++          "event": "received",
++          "actor_id": "4cdaa91b-f3f6-5cab-a73c-bc5b89c09cf7",
++          "at": "2026-11-22T00:00:00Z",
++          "state": "pending_triage",
++          "policy_status": "TBD"
++        }
++      ],
++      "created_at": "2026-11-22T00:00:00Z",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "updated_at": "2026-11-22T00:00:00Z",
++      "policy_status": "TBD",
++      "policy": {
++        "policy_status": "TBD",
++        "materiality_criteria": "TBD",
++        "remediation_deadline_policy": "TBD",
++        "governance_reporting_schedule": "TBD"
++      }
++    }
++  },
++  "list_audit_finding_service_referrals": {
++    "module": "M14",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
++      "finding_id": "731404ba-6000-56e9-9281-a239fa15e1b6",
++      "finding_status": {
++        "visibility": "assigned_plan",
++        "policy_status": "TBD",
++        "finding_state": null
++      },
++      "referrals": [],
++      "policy_status": "TBD",
++      "policy": {
++        "policy_status": "TBD",
++        "materiality_criteria": "TBD",
++        "remediation_deadline_policy": "TBD",
++        "governance_reporting_schedule": "TBD"
++      }
++    }
+   }
+ }
+diff --git a/qa/test-catalog.json b/qa/test-catalog.json
+index 5cd18989b404d66120c39cc0c53143602180e48b..18c3c989bcab3e9f8be6459cdb43526d69ebd8d6 100644
+--- a/qa/test-catalog.json
++++ b/qa/test-catalog.json
+@@ -2,9 +2,39 @@
+   "schema_version": "1.0.0",
+   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
+   "scope": "all_fourteen_modules",
+-  "module_case_count": 246,
++  "module_case_count": 247,
+   "end_to_end_case_count": 14,
+   "tests": [
++    {
++      "id": "UAT-UX5-SERVICE-REFERRAL",
++      "requirement_id": "UC-20-C",
++      "task_id": "UX5-SERVICE",
++      "module": "M14",
++      "title": "服務案件轉介至既有稽核缺失與案件端中性回讀",
++      "given": "兩租戶合成身分、服務事件、已發布計畫與缺失",
++      "when": "內稽檢視事件、接收、重送、連結或不接受，服務人員依案件權限回讀",
++      "expected": "同一事件只有一筆轉介，重啟後保留原始歷程與既有缺失進度，案件端只取得中性摘要，拒絕跨租戶、停用與過期版本",
++      "operation_ids": [
++        "inspect_audit_service_case_referrals",
++        "receive_audit_service_referral",
++        "list_audit_service_referrals",
++        "get_audit_service_referral",
++        "accept_audit_service_referral",
++        "reject_audit_service_referral",
++        "list_audit_finding_service_referrals",
++        "get_audit_referral_status"
++      ],
++      "tables": [],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "正式宿主 HTTP、畫面、來源切換、遮罩與權限隔離",
++        "PostgreSQL 雙連線及重啟後的歷程、稽核與回執"
++      ]
++    },
+     {
+       "id": "UAT-UX4-KPI-012",
+       "requirement_id": "UC-12",
+diff --git a/tests/modules/audit/test_ux5_population_schema.py b/tests/modules/audit/test_ux5_population_schema.py
+index 027872a04896f2252974725df9e0a2d87692aade..586c9e8bce5b456f2118f1a839a96c4bb7cbc87c 100644
+--- a/tests/modules/audit/test_ux5_population_schema.py
++++ b/tests/modules/audit/test_ux5_population_schema.py
+@@ -24,7 +24,8 @@ def test_numbered_audit_tables_and_tenant_keys():
+             if isinstance(stmt, ast.CreateStmt) and stmt.relation.schemaname == "internal_audit":
+                 assert stmt.relation.relname not in tables
+                 tables[stmt.relation.relname] = stmt
+-    assert set(tables) == {"plan", *HISTORY}
++    assert set(tables) == {"plan", *HISTORY, "service_referral", "service_referral_history",
++                           "service_referral_event_alias"}
+     targets = set()
+     for name, table in tables.items():
+         for fk in table.tableElts:
+@@ -32,6 +33,14 @@ def test_numbered_audit_tables_and_tenant_keys():
+                 assert fk.fk_attrs[0].sval == fk.pk_attrs[0].sval == "tenant_id"
+                 if fk.pktable.schemaname == "internal_audit":
+                     assert fk.pktable.relname in tables
++                    if fk.pktable.relname == "service_referral":
++                        assert name in {"service_referral_history", "service_referral_event_alias"}
++                        assert (fk.fk_attrs[1].sval, fk.pk_attrs[1].sval) == ("referral_id", "id")
++                        continue
++                    if name == "service_referral":
++                        assert fk.fk_attrs[1].sval == "linked_plan_id"
++                        assert fk.pk_attrs[1].sval == ("id" if fk.pktable.relname == "plan" else "plan_id")
++                        continue
+                     if name in TABLES:
+                         targets.add(fk.pktable.relname)
+                     assert fk.fk_attrs[1].sval == "plan_id"
+diff --git a/tests/modules/audit/test_ux5_service_referral_postgres.py b/tests/modules/audit/test_ux5_service_referral_postgres.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc5e4f9e76b90776ae53986c5d501d9bfd214814
+--- /dev/null
++++ b/tests/modules/audit/test_ux5_service_referral_postgres.py
+@@ -0,0 +1,158 @@
++"""Exercise the shared referral migration and both real repositories on the patched host."""
++import json
++import subprocess
++import sys
++from uuid import UUID, uuid4
++
++from longhao_platform.contracts import ROOT
++from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
++from modules.audit.population import digest
++from modules.audit.postgres_repository import PostgresRepository
++from modules.audit.service_referral import M13ServiceCaseQueryAdapter, _normalize_source_event, referral_id_for
++from qa.test_ux_v4_audit import get, post
++from tests.modules.audit import test_ux5_persistence_recovery as recovery
++from tests.modules.audit.test_ux5_audit_migration import offline  # noqa: F401
++from tests.modules.audit.test_ux5_service_referral_integration import REF, inspect_path, service_event
++
++cluster = recovery.cluster
++
++
++def test_referral_migration(offline):
++    from tests.modules.audit.test_ux5_population_schema import ASSERTIONS, reject, verify
++
++    checks = [ASSERTIONS, "SET ROLE longhao_m14;"]
++    for name in ("service_referral", "service_referral_history", "service_referral_event_alias"):
++        table = "internal_audit." + name
++        checks += [
++            f"SELECT * FROM {table};",
++            verify(name, f"SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='{table}'::regclass"),
++            reject("delete " + name, f"DELETE FROM {table}", "42501"),
++            reject("rewrite " + name, f"UPDATE {table} SET tenant_id=tenant_id", "42501"),
++            reject("truncate " + name, f"TRUNCATE {table} CASCADE", "42501"),
++        ]
++    checks += [
++        reject("runtime alias", "INSERT INTO internal_audit.service_referral_event_alias DEFAULT VALUES", "42501"),
++        reject("rewrite original", "UPDATE internal_audit.service_referral SET initial_snapshot_json='{}'", "42501"),
++        "RESET ROLE; SET ROLE longhao_m13;",
++        "SELECT case_version FROM support.sla_event;",
++        reject("service investigation", "SELECT decision_json FROM internal_audit.service_referral", "42501"),
++    ]
++    log = offline(*(path.read_text() for path in recovery.numbered_migrations()),
++                  (ROOT / "database/proposals/ux-v5/service/persistence.sql").read_text(), *checks)
++    assert log.count("rejected (42501)") == 12
++
++
++def pg_host(root):
++    from modules.service_cases.postgres_repository import PostgresRepository as M13Repository
++    from tests.modules.audit.test_ux5_population_lock import Source
++
++    from modules.service_cases.automation import LocalDraftingAssistant
++    from modules.service_cases.ports import (
++        FakeChannelBindings, FakeIntegrationKeys, FakeKnowledgeBase, FakeObjectAssetStore, FakeSuppressionRequests,
++    )
++
++    providers = recovery.AuditProviders(f"host={root} dbname=postgres user=audit_test", recovery.TestArchive(root),
++                                         recovery.TestChain(), recovery.directory, Source(), recovery.POLICY)
++    config = recovery.AuditConfig(environment="test", audit_providers=providers, service_case_adapters=dict(
++        repository=M13Repository(f"host={root} dbname=postgres user=referral_m13"),
++        object_assets=FakeObjectAssetStore(), knowledge_base=FakeKnowledgeBase(), channel_bindings=FakeChannelBindings(),
++        suppression=FakeSuppressionRequests(), assistant=LocalDraftingAssistant(), integration_keys=FakeIntegrationKeys(),
++    ))
++    runtime = recovery.PlatformRuntime.bootstrap(config, authenticator=recovery.ExtendedSyntheticAuth())
++    return recovery.TestClient(recovery.create_app(runtime))
++
++
++def test_postgres_restart(cluster):
++    root, admin = cluster
++    admin.execute((ROOT / "database/proposals/ux-v5/service/persistence.sql").read_text())
++    admin.execute("CREATE ROLE referral_m13 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m13")
++    admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
++                     VALUES (%s,%s,'service-agent','human','synthetic')""",
++                  (SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY["service-agent"].id))
++    with pg_host(root) as client:
++        payload, _ = service_event(client, asset=recovery.proof_asset(client))
++        assert post(client, REF, payload, key="rollback-commit").status_code == 503
++        assert get(client, REF).json()["items"] == []
++        first, second = recovery.parallel(lambda key: post(client, REF, payload, key=key), ["pg-first", "pg-second"])
++        assert sorted([first.status_code, second.status_code]) == [200, 201], (first.text, second.text)
++        assert first.json() == second.json()
++        path = REF + "/" + first.json()["id"]
++        plan = recovery.write_plan(client)
++        body = {"plan_id": plan["id"], "finding_id": plan["findings"][0]["id"], "materiality_rationale": "合成判定"}
++        assert post(client, path + "/accept", body, key="rollback-commit", version=1).status_code == 503
++        assert get(client, path).json() == first.json()
++        decisions = recovery.parallel(lambda key: post(client, path + "/accept", body, key=key, version=1),
++                                      ["pg-decide-a", "pg-decide-b"])
++        assert sorted(r.status_code for r in decisions) == [200, 412]
++        decision = next(r for r in decisions if r.status_code == 200)
++        assert decision.json()["finding_status"]["finding_state"] == "open"
++        assert admin.execute("""
++            SELECT (SELECT count(*) FROM internal_audit.service_referral),
++                   (SELECT count(*) FROM internal_audit.service_referral_history),
++                   (SELECT count(*) FROM core.audit_event WHERE resource_type='audit_service_referral'),
++                   (SELECT count(*) FROM core.outbox WHERE event_type='audit.service_referral_changed'),
++                   (SELECT count(*) FROM core.idempotency_record WHERE operation LIKE 'm14.%audit_service_referral')
++        """).fetchone() == (1, 2, 2, 2, 3)
++
++    # Fresh process, two fresh repositories, same durable receipts and M13 event.
++    subprocess.run([sys.executable, "-m", "tests.modules.audit.test_ux5_service_referral_postgres", root],
++                   input=json.dumps([payload, first.json(), decision.json(), body, decision.request.headers["Idempotency-Key"]]),
++                   text=True, check=True, cwd=ROOT)
++    with pg_host(root) as client:
++        assert get(client, REF, "outside-tenant").json()["items"] == []
++        other, _ = service_event(client, asset=recovery.proof_asset(client), restricted=True)
++        assert post(client, REF, other, key="pg-second").status_code == 409
++        check_cutover(client, admin, other)
++
++
++def check_cutover(client, admin, payload):
++    """Simulate an imported PR713 snapshot and a steward-provided exact crosswalk, never a date match."""
++    runtime = client.app.state.runtime
++    tenant = SYNTHETIC_TENANT_ID
++    repo = PostgresRepository(runtime.catalog, runtime.config.audit_providers)
++    actor = PERSONAS_BY_KEY["internal-auditor"].principal()
++    cid, official = UUID(payload["case_id"]), UUID(payload["source_event_id"])
++    port = M13ServiceCaseQueryAdapter(runtime.service_case_service)
++    event, = port.list_case_events(actor, cid, correlation_id=uuid4())
++    source, current = _normalize_source_event(event, expected_case_id=cid, expected_event_id=official)
++    legacy = uuid4()
++    rid = referral_id_for(tenant, legacy)
++    old = {**source, "case_version": None, "source_event_id_origin": "derived_query_shim",
++           "source_event_id": str(legacy), "evidence_asset_ids": []}
++    old_hash = digest({k: v for k, v in old.items() if k != "observed_case_version"})
++    instant = source["occurred_at"]
++    initial = dict(id=str(rid), tenant_id=str(tenant), version=1, state="pending_triage",
++                   source=old, source_fingerprint=old_hash, decision=None, linked_plan_id=None,
++                   linked_finding_id=None, policy_status="TBD", created_at=instant, updated_at=instant,
++                   created_by=str(actor.actor_id), history=[dict(event="received", at=instant,
++                   actor_id=str(actor.actor_id), state="pending_triage", policy_status="TBD")])
++    binding = dict(tenant_id=str(tenant), case_id=str(cid), referral_id=str(rid), legacy_id=str(legacy),
++                   legacy_fingerprint=old_hash, alias_source_event_id=str(official), official_fingerprint=current)
++    with repo.transaction(tenant, write=True) as tx:
++        tx.save_referral(rid, dict(initial, initial_snapshot=initial))
++        proof = tx.asset(binding)
++    assert post(client, REF, payload).json()["code"] == "AUDIT_REFERRAL_CUTOVER_INCOMPLETE"
++    assert get(client, inspect_path(payload)).json()["source_status"] == "pending_verification"
++    admin.execute("""INSERT INTO internal_audit.service_referral_event_alias
++                     (tenant_id,referral_id,legacy_id,legacy_fingerprint,alias_source_event_id,official_fingerprint,proof_asset_id)
++                     VALUES (%s,%s,%s,%s,%s,%s,%s)""", (tenant, rid, legacy, old_hash, official, current, proof))
++    assert get(client, inspect_path(payload)).json()["candidates"] == []
++    for event_id in (legacy, official):
++        result = post(client, REF, {**payload, "source_event_id": str(event_id)}, key="cross-cutover")
++        assert result.status_code == 200 and result.headers["Idempotency-Replayed"] == "true"
++        assert result.json()["id"] == str(rid) and result.json()["history"] == initial["history"]
++        assert result.json()["source"]["case_version"] is None
++    assert len(get(client, REF, case_id=str(cid)).json()["items"]) == 1
++
++
++if __name__ == "__main__":
++    payload, first, accepted, body, key = json.load(sys.stdin)
++    with pg_host(sys.argv[1]) as client:
++        for retry in ("pg-first", "pg-second"):
++            result = post(client, REF, payload, key=retry)
++            assert result.status_code == 200 and result.json() == first
++        path = REF + "/" + first["id"]
++        assert get(client, path).json() == accepted
++        result = post(client, path + "/accept", body, key=key, version=1)
++        assert result.headers["Idempotency-Replayed"] == "true" and result.json() == accepted
++        assert len(result.json()["history"]) == 2
+diff --git a/workers/tasks/finance_control/consumer.py b/workers/tasks/finance_control/consumer.py
+index 6cd2666f253c9539b8b07103fb485a9d51d0b78b..f1fd551d503f1d8fce7013b0aec01e335a9b2fb4 100644
+--- a/workers/tasks/finance_control/consumer.py
++++ b/workers/tasks/finance_control/consumer.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+
++from workers.tasks.service_referral_events import validate_notice
++
+ from dataclasses import dataclass
+ from typing import Any, Callable
+
+@@ -15,6 +17,8 @@ _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
+     "commission.run_approved": ("M12", "commission_run", {"run_id", "policy_id", "approval_id", "ledger_manifest_sha256"}),
+     "commission.adjustment_recorded": ("M12", "commission_adjustment", {"adjustment_id", "original_entry_id", "refund_id", "original_recipient_id"}),
+     "finance.accounting_export_acknowledged": ("M14", "accounting_export", {"export_id", "status", "acknowledgement_id", "export_sha256"}),
++    "support.case_escalated": ("M13", "service_case", {"case_id", "target_queue", "due_at"}),
++    "support.case_reopened": ("M13", "service_case", {"case_id", "sla_event_id", "case_version", "restricted", "occurred_at"}),
+     "audit.legal_hold_changed": ("M14", "legal_hold", {"legal_hold_id", "state", "scope"}),
+ }
+
+@@ -53,8 +57,12 @@ class M14EventConsumer:
+
+     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
+         self._validate_envelope(envelope)
+-        handler = self._dispatch[envelope["event_type"]]
+-        result = handler(envelope)
++        if envelope["event_type"] in {"support.case_escalated", "support.case_reopened"}:
++            # A read-through signal for audit, never a finance projection.
++            # Repeated delivery is harmless. Only the authenticated audit
++            # command may create an intake receipt after re-reading M13.
++            return ConsumeResult("observed", "manual_triage_required")
++        result = self._dispatch[envelope["event_type"]](envelope)
+         return ConsumeResult(result["status"], result.get("result_code"))
+
+     @staticmethod
+@@ -67,7 +75,9 @@ class M14EventConsumer:
+         producer, aggregate_type, payload_fields = contract
+         if envelope["schema_version"] != "1.0.0" or envelope["producer"] != producer or envelope["aggregate_type"] != aggregate_type:
+             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
+-        if not isinstance(envelope["payload"], dict) or set(envelope["payload"]) != payload_fields:
++        if envelope["event_type"] in {"support.case_escalated", "support.case_reopened"}:
++            validate_notice(envelope, ValidationError)
++        elif not isinstance(envelope["payload"], dict) or set(envelope["payload"]) != payload_fields:
+             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
+             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
+diff --git a/workers/tasks/service_cases/consumer.py b/workers/tasks/service_cases/consumer.py
+index 06ef2263287d44f4f1cfc2bfc864cbcdc13f9b1c..29d7dd1aba798e82f9dad9996f7587fbe6c39d85 100644
+--- a/workers/tasks/service_cases/consumer.py
++++ b/workers/tasks/service_cases/consumer.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+
++from workers.tasks.service_referral_events import validate_notice
++
+ from longhao_platform.event_ordering import is_sequence_gap
+
+ from dataclasses import dataclass
+@@ -213,7 +215,9 @@ class M13EventConsumer:
+         producer, aggregate_type, payload_fields = contract
+         if envelope["schema_version"] != "1.0.0" or envelope["producer"] != producer or envelope["aggregate_type"] != aggregate_type:
+             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
+-        if set(envelope["payload"]) != payload_fields:
++        if envelope["event_type"] == "support.case_escalated":
++            validate_notice(envelope, ValidationError)
++        elif set(envelope["payload"]) != payload_fields:
+             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
+             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
+diff --git a/workers/tasks/service_referral_events.py b/workers/tasks/service_referral_events.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2026cc0a3d8ff8e05278da9982ef30e1262ce2d
+--- /dev/null
++++ b/workers/tasks/service_referral_events.py
+@@ -0,0 +1,26 @@
++"""Validate the two support notices at both subscribed inboxes."""
++from functools import lru_cache
++
++from longhao_platform.contracts import EventCatalog, ROOT
++from longhao_platform.types import PlatformError
++
++
++@lru_cache(maxsize=1)
++def _catalog():
++    return EventCatalog.load(ROOT / "events/registry.json")
++
++
++def validate_notice(envelope, error):
++    try:
++        _catalog().validate(envelope)
++    except PlatformError as exc:
++        raise error("invalid support notice", code="event_schema_invalid") from exc
++    payload = envelope["payload"]
++    identity = {"sla_event_id", "case_version", "restricted"}
++    # Legacy escalation notices have none of the three fields. Partial upgrades
++    # cannot identify an authoritative event and must not be consumed.
++    if identity.intersection(payload) and (
++        not identity.issubset(payload) or payload["case_version"] != envelope["aggregate_version"]
++        or payload["case_id"] != envelope["aggregate_id"]
++    ):
++        raise error("support notice identity mismatch", code="event_schema_invalid")
+diff --git a/apps/api/src/modules/analytics/module_facts.py b/apps/api/src/modules/analytics/module_facts.py
+index 9fad0762..113cce74 100644
+--- a/apps/api/src/modules/analytics/module_facts.py
++++ b/apps/api/src/modules/analytics/module_facts.py
+@@ -59,2 +59,3 @@ M13_READ_ONLY_AUDIT_ACTIONS = frozenset({
+     "get_service_case",
++    "get_audit_referral_events",
+     "list_service_cases",

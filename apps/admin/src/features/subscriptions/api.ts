@@ -109,7 +109,15 @@ export async function request<T>(fetcher: typeof fetch, path: string, command?: 
     credentials: "same-origin", method: command ? "POST" : "GET", headers,
     body: command ? JSON.stringify(command.body) : undefined,
   });
-  const value = await response.json();
+  // A proxy may return plain text or an empty body. Keep the HTTP status for
+  // access decisions, without displaying an untrusted response as a problem.
+  const value = await response.json().catch((error: unknown) => {
+    if (command || response.ok) throw error;
+    return null;
+  });
+  if (!command && !response.ok && (!value || typeof value !== "object" || Array.isArray(value))) {
+    throw new SubscriptionApiError(response.status, { detail: "無法讀取伺服器回應" });
+  }
   // FastAPI request validation returns a list, which may include the submitted input.
   if (response.status === 422 && Array.isArray(value?.detail)) {
     const preceding = value.detail.some((issue: { loc?: unknown } | null) =>

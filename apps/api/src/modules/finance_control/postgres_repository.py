@@ -65,7 +65,7 @@ from .domain import (
     require_uuid,
     wire_time,
 )
-from .repository import ContractSnapshot, StoreState, T
+from .repository import ContractSnapshot, RenewalInstructionNotice, StoreState, T
 
 _SCALE = Decimal("0.000001")
 _AMOUNT_LIMIT = Decimal(10) ** 14
@@ -85,6 +85,7 @@ _READ_WRITE = (
     "core.outbox", "core.inbox",
 )
 _READ_INSERT = (
+    "finance.renewal_notice",
     "finance.invoice_line", "finance.settlement", "finance.service_schedule", "finance.revenue_recognition",
     "finance.refund_allocation", "finance.journal_line", "finance.provider_callback_receipt",
     "finance.legal_hold_subject", "finance.command_response", "finance.reconciliation_automation_run",
@@ -478,6 +479,19 @@ class _Unit:
         for row in self.rows("SELECT * FROM core.inbox WHERE tenant_id=%s AND consumer='M14' ORDER BY received_at, id"):
             state.inbox[self.tenant, "M14", row["producer"], row["event_id"]] = _build(InboxReceipt, row)
 
+        for row in self.rows("SELECT * FROM finance.renewal_notice WHERE tenant_id=%s ORDER BY event_id"):
+            state.renewal_notices[self.tenant, row["event_id"]] = _build(
+                RenewalInstructionNotice, row, contract_service_ids=tuple(row["contract_service_ids"]))
+        self._check_renewals(state)
+
+    def _check_renewals(self, state: StoreState) -> None:
+        applied = {(self.tenant, row.event_id): (row.aggregate_id, row.aggregate_version)
+                   for row in state.inbox.values()
+                   if row.producer == "M02" and row.event_type == "contract.renewal_instruction_recorded"
+                   and row.status == "applied" and row.result_code == "applied"}
+        _require(applied == {key: (notice.contract_id, notice.aggregate_version)
+                             for key, notice in state.renewal_notices.items()})
+
     def _load_receipts(self, state: StoreState) -> None:
         for row in self.rows("SELECT * FROM finance.provider_callback_receipt WHERE tenant_id=%s ORDER BY recorded_at, event_id"):
             kind = row["callback_type"]
@@ -687,12 +701,19 @@ class _Unit:
                 self.update("core.outbox", {"event_id": row.event_id}, _columns(old, renamed=_OUTBOX), _columns(row, renamed=_OUTBOX))
         for _, old, row in self._changes(before.inbox, after.inbox):
             if old is None:
-                self.insert("core.inbox", **_columns(row), received_at=datetime.now(timezone.utc), **self._source_event(row))
+                self.insert("core.inbox", **_columns(row, skip=("aggregate_version",)), received_at=datetime.now(timezone.utc), **self._source_event(row))
             else:
+                if row.aggregate_version != old.aggregate_version:
+                    raise ConflictError("inbox aggregate version changed", code="source_event_mismatch")
                 self.update("core.inbox", {"consumer": "M14", "producer": row.producer, "event_id": row.event_id}, _columns(old), _columns(row))
 
+        self._check_renewals(after)
+        for (_, event_id), old, notice in self._changes(before.renewal_notices, after.renewal_notices):
+            _require(old is None)
+            self.insert("finance.renewal_notice", event_id=event_id, **_columns(notice))
+
     def _source_event(self, row: InboxReceipt) -> dict[str, Any]:
-        """The receipt has no schema or aggregate version. Take them from the producer's own event."""
+        """Use the producer’s original metadata after checking the consumer receipt."""
         source = next(self.rows("""
             SELECT schema_version, aggregate_type, aggregate_version, event_type, aggregate_id, sequence_no, payload_sha256
             FROM core.outbox WHERE tenant_id=%s AND producer=%s AND event_id=%s
@@ -701,6 +722,8 @@ class _Unit:
             raise _unavailable("source_event_not_found", "the producer's original event is not available yet")
         if any(source[name] != getattr(row, name) for name in ("event_type", "aggregate_id", "sequence_no", "payload_sha256")):
             raise ConflictError("the event does not match the producer's original", code="source_event_mismatch")
+        if row.aggregate_version is not None and row.aggregate_version != source["aggregate_version"]:
+            raise ConflictError("inbox aggregate version differs from the source", code="source_event_mismatch")
         return {name: source[name] for name in ("schema_version", "aggregate_type", "aggregate_version")}
 
     def _flush_receipts(self, before: StoreState, after: StoreState) -> None:

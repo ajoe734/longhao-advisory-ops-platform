@@ -4,7 +4,7 @@ from datetime import timedelta
 from longhao_platform.synthetic_seed import iso
 from qa.test_ux_v4_crm import call, generate
 from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (
-    at, ends_at, enrol, feed, native, opportunities, originals, s, work_items,
+    at, ends_at, enrol, feed, native, opportunities, originals, renewal_notice, s, work_items,
 )
 from tests.modules.crm.termination import termination_request
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (
@@ -70,3 +70,33 @@ def test_registered_nonrenewal_stops_sales_before_paid_service_ends(s, monkeypat
     assert not opportunities(s, customer)
     assert all(item["state"] == "completed" for item in work_items(s, customer) if item["worklist"] == "renewal")
     assert originals(s, member)[1] == rights
+
+
+def test_instruction_does_not_block_later_termination_on_the_m02_stream(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    cid, tenant = member["contract_id"], s.world.tenant_id
+    path = f"/contracts/{cid}"
+    crm = s.service("M10", "service")
+    contract, rights = originals(s, member)
+    tag = call(s, "contract-operator", "GET", path).etag
+    call(s, "contract-operator", "POST", path + "/renewal-instructions", renewal_notice(s, member, contract), tag)
+    s.world.tick()
+    state = crm.repository.snapshot()
+    assert state.contracts[tenant, cid].terminated_at is None
+    assert originals(s, member)[1] == rights
+    notice = termination_request(
+        s, member["customer_id"], cid, requested_at=iso(s.now), effective_at=contract["service_ends_at"],
+        reason_code="customer_requested_termination", refund_evaluation_required=False,
+    )
+    tag = call(s, "contract-operator", "GET", path).etag
+    call(s, "contract-operator", "POST", path + "/termination", notice, tag)
+    end = ends_at(rights)
+    monkeypatch.setattr(s.service("M02", "service"), "_clock", lambda: end)
+    s.world.tick()
+    state = crm.repository.snapshot()
+    receipts = sorted((row.sequence_no, row.status, row.result_code) for row in state.inbox.values()
+                      if row.tenant_id == tenant and row.producer == "M02" and row.aggregate_id == cid)
+    assert receipts == [(1, "applied", "contract_projection_updated"),
+                        (2, "applied", "renewal_recheck_requested"),
+                        (3, "applied", "contract_termination_recorded")]
+    assert state.contracts[tenant, cid].terminated_at == end

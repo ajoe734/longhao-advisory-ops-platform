@@ -6,6 +6,7 @@ import {
 } from "./api";
 import type { AuditEventRow, Page } from "../finance_control/types";
 import { SourceSelection } from "./SourceSelection";
+import { FindingReferrals } from "./ServiceReferralPanel";
 import { FindingDeadline } from "./FindingDeadline";
 import { FindingExtension } from "./FindingExtension";
 import { WorkpaperResponsesPanel } from "./WorkpaperResponses";
@@ -390,9 +391,10 @@ function AccessRequestsPanel({ api, plan, onSavePlan }: {
   </section>;
 }
 
-function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canReview, canCreateRecurrence, reviewerId, onSavePlan, onExtensionSaved }: {
+function PlanFindingItem({ showReferrals, api, plan, owners, row, ownerLabel, paperLinks, canReview, canCreateRecurrence, reviewerId, onSavePlan, onExtensionSaved }: {
   api: AuditApi;
   plan: Plan;
+  showReferrals?: boolean;
   owners: DirectoryActor[];
   row: Plan["findings"][number];
   ownerLabel: string;
@@ -408,6 +410,7 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
     <summary>{row.title} · {severities[row.severity]} · {findingStates[row.state]}{row.related_finding_id ? " · 再發" : ""}</summary>
     <FindingHistory finding={row} extension={extension} /><p>責任人 {ownerLabel}</p>
     <p>關聯底稿 {paperLinks}</p>
+    {showReferrals && <FindingReferrals api={api} plan={plan} finding={row.id} />}
     {row.related_finding_id && <p>再發來源：{row.related_plan_id ?? plan.id} ／ {row.related_finding_id}</p>}
     {canReview && row.state === "submitted" &&
       <Action scope="target" label="提交獨立複查" version={plan.version} onSaved={onSavePlan} submit={(form, intent) => {
@@ -457,9 +460,10 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
   </details>;
 }
 
-export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreated, onExtensionSaved }: {
+export function PlanDetail({ showReferrals, api, plan, owners, reviewers = [], onSave, onCreated, onExtensionSaved }: {
   api: AuditApi;
   plan: Plan;
+  showReferrals?: boolean;
   owners: DirectoryActor[];
   onSave: (plan: Plan) => void;
   reviewers?: DirectoryActor[];
@@ -676,7 +680,7 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
     {showS203 && <section className="audit-section" aria-label="S20.3 缺失改善、獨立複查與報告">
       <h4>缺失與改善</h4>
       {!plan.findings.length && <p>尚無缺失。</p>}
-      {plan.findings.map((row) => <PlanFindingItem key={row.id} api={api} plan={plan} owners={owners} row={row}
+      {plan.findings.map((row) => <PlanFindingItem showReferrals={showReferrals} key={row.id} api={api} plan={plan} owners={owners} row={row}
         ownerLabel={names([row.owner_id])[row.owner_id] ?? row.owner_id}
         paperLinks={refLinks("paper", [row.workpaper_id], papers)}
         canReview={can("review_audit_finding")}

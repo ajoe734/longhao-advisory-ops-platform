@@ -1,4 +1,4 @@
-import type { AcceptanceReview, ApiProblem, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, SignatureSession } from "./types";
+import type { AcceptanceReview, ApiProblem, ChangeLookup, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, RenewalInstruction, SignatureSession } from "./types";
 
 export class M02ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -19,8 +19,9 @@ export interface M02Api {
   createCustomerSignature(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureSession>>;
   getAcceptanceReview(applicationId: string): Promise<Versioned<AcceptanceReview>>;
   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<CompanyAcceptance>>;
-  getContract(contractId: string): Promise<Versioned<Contract>>;
+  getContract(contractId: string, lookup?: ChangeLookup): Promise<Versioned<Contract>>;
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
+  recordRenewalInstruction(contractId: string, etag: string, body: RenewalInstruction, key: string): Promise<Versioned<Contract>>;
   terminateContract(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Contract>>;
   listCustomerEntitlements(customerId: string, params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<Entitlement>>;
   evaluateEntitlements(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<EntitlementDecision>>;
@@ -58,12 +59,22 @@ export class FetchM02Api implements M02Api {
         });
       });
   }
-  getContract(contractId: string) { return this.versioned<Contract>(`/contracts/${encodeURIComponent(contractId)}`); }
+  getContract(contractId: string, lookup?: ChangeLookup) {
+    return this.versioned<Contract>(`/contracts/${encodeURIComponent(contractId)}`, lookup && {
+      "X-Contract-Change-Operation": lookup.operation, "X-Contract-Change-Key": lookup.key,
+    });
+  }
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<Record<string, unknown>>("POST", `/contracts/${encodeURIComponent(contractId)}/amendments`, body, key, etag);
+    return this.command<Record<string, unknown>>("POST", `/contracts/${encodeURIComponent(contractId)}/amendments`, body, key, etag,
+      response => this.readChange<Record<string, unknown>>(response, 201));
+  }
+  recordRenewalInstruction(contractId: string, etag: string, body: RenewalInstruction, key: string) {
+    return this.command<Contract>("POST", `/contracts/${encodeURIComponent(contractId)}/renewal-instructions`, body, key, etag,
+      response => this.readChange<Contract>(response, 200));
   }
   terminateContract(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<Contract>("POST", `/contracts/${encodeURIComponent(contractId)}/termination`, body, key, etag);
+    return this.command<Contract>("POST", `/contracts/${encodeURIComponent(contractId)}/termination`, body, key, etag,
+      response => this.readChange<Contract>(response, 200));
   }
   listCustomerEntitlements(customerId: string, params: { state?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<Entitlement>>(`/customers/${encodeURIComponent(customerId)}/entitlements`, params);
@@ -75,6 +86,17 @@ export class FetchM02Api implements M02Api {
     return this.command<Entitlement>("POST", `/entitlements/${encodeURIComponent(entitlementId)}/suspension`, body, key, etag);
   }
 
+  private async readChange<T>(response: Response, expected: number): Promise<T> {
+    if (response.status === expected) return this.read<T>(response);
+    const problem = await response.json().catch(() => null);
+    throw new M02ApiError({
+      status: response.status, code: problem?.code ?? "change_unconfirmed",
+      detail: problem?.detail ?? "契約變更結果尚未確認。",
+      correlation_id: response.headers.get("X-Correlation-Id") ?? problem?.correlation_id ?? "",
+      retryable: false,
+    });
+  }
+
   private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
     const query = new URLSearchParams();
     Object.entries(values).forEach(([name, value]) => value !== undefined && query.set(name === "asOf" ? "as_of" : name, String(value)));
@@ -82,8 +104,8 @@ export class FetchM02Api implements M02Api {
     return this.read<T>(response);
   }
 
-  private async versioned<T>(path: string): Promise<Versioned<T>> {
-    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin" });
+  private async versioned<T>(path: string, headers?: HeadersInit): Promise<Versioned<T>> {
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin", headers });
     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 
