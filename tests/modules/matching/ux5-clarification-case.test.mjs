@@ -167,6 +167,53 @@ test("an unknown judgement is checked first and replayed with its original key a
   for (const name of ["Idempotency-Key", "If-Match"]) assert.equal(second.headers.get(name), first.headers.get(name));
 });
 
+for (const [label, action, wrong] of [
+  ["判斷評次不符", "confirm_no_match", { evaluation_version: 5 }],
+  ["釐清評次不符", "request_clarification", { evaluation_version: 5 }],
+  ["釐清評估不符", "request_clarification", { assessment_ref: other }],
+  ["未登記釐清", "request_clarification", { clarification_requested: false }],
+]) {
+  test(`原筆收據：${label} 的 200 不解鎖，核對原鍵及評次後才能清除`, async t => {
+    const judgement = action === "confirm_no_match";
+    const body = judgement ? { action, reason: "合成不合適依據" } : { action };
+    const updated = { ...noMatch, version: 12, clarification_requested: !judgement };
+    const decision = { ...record, version: 12, progress: "no_match_confirmed", judgements: [{ ...saved, ...body }] };
+    const confirmed = judgement ? decision : updated;
+    let writes = 0;
+    const ui = await mount(t, ({ method, url }) => {
+      if (method === "POST") {
+        writes++;
+        return receipt(writes < 3 ? { ...confirmed, ...wrong } : confirmed, String(writes > 1));
+      }
+      if (url.endsWith("/clarification")) return Response.json(writes && judgement ? decision : { ...record, version: writes ? 12 : 11 });
+      return Response.json(writes ? updated : noMatch);
+    });
+    if (judgement) (await ui.judge(action, body.reason)).click();
+    else button(ui.panel(), "請求釐清").click();
+    for (const count of [1, 2]) {
+      await until(() => writes === count && (ui.window.sessionStorage.length === 0 ||
+        (button(ui.panel(), "查詢原筆") && !button(ui.panel(), "以原鍵重播"))));
+      assert.equal(ui.window.sessionStorage.length, 1, "錯誤收據不得清除原鍵");
+      assert.ok(ui.panel().textContent.includes(ui.posts()[0].headers.get("Idempotency-Key")));
+      assert.doesNotMatch(ui.panel().textContent, /已保存|已登記釐清/);
+      button(ui.panel(), "查詢原筆").click();
+      await until(() => button(ui.panel(), "以原鍵重播"));
+      assert.ok(button(ui.panel(), "請求釐清").disabled);
+      assert.equal(ui.posts().length, count);
+      button(ui.panel(), "以原鍵重播").click();
+    }
+    // The GET before replay can already show the clarification. It cannot prove this command succeeded.
+    await until(() => writes === 3 && !button(ui.panel(), "以原鍵重播") &&
+      ui.panel().textContent.includes(judgement ? "已保存：確認無可提供方案" : "已登記釐清"));
+    assert.equal(ui.window.sessionStorage.length, 0);
+    const key = ui.posts()[0].headers.get("Idempotency-Key");
+    assert.ok(key);
+    assert.deepEqual(ui.posts().map(row => [row.url, row.headers.get("Idempotency-Key"),
+      row.headers.get("If-Match"), JSON.parse(row.body)]),
+      Array(3).fill([path(customer) + (judgement ? "/clarification" : "/evaluations"), key, '"11"', body]));
+  });
+}
+
 test("an unavailable record hides nothing else, and stale data closes the form", async t => {
   let current = null;
   const ui = await mount(t, ({ url }) => url.includes("/clarification")

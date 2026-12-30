@@ -2,6 +2,121 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
+## 2026-12-30 W05 原筆收據與正式宿主複驗
+
+基準 `dev@287bdc8b1a5fb90ffef316f8f27e7a5f00068a04`。保留 [#734](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/734) 的 412 等待修正。以下使用原生 `codex/ux5-match` 的產品及測試版 `851bd8550e9ba959719b95eaf39b98eb532ad84b`。API、事件、RBAC、migration 與正式政策皆未改。完整逐項對照見[三流程與六例外](#子流程差異表)、[八態](#畫面狀態差異表)、[欄位和操作](#畫面欄位與操作差異表)與[既有限制](#需要先知道的事)。
+
+| 觸發／驗收項 | 正式呼叫與修正 | 舊版 → 修正後 | 驗證與限制 |
+|---|---|---|---|
+| UC-03-A／B 的請求釐清收到其他評次、其他評估或未登記的 200 | [MatchingScreen.command](../../../apps/admin/src/features/matching/MatchingScreen.tsx) 對 `/evaluations` 的 `request_clarification` 同時驗 `evaluation_version`、`assessment_ref` 及 `clarification_requested`。正常畫面採已讀回的評估引用，核對舊案採原案或缺 Profile 的空引用 | `760596fa` 及 `1b030aac` 三例皆誤清原鍵 → 修後三例均保留原鍵且鎖住新操作，明示重播收到正確收據才解鎖 | [原筆收據測試](ux5-clarification-case.test.mjs)，合成 HTTP 故意回錯資料，未觀察到正式 API 回錯收據 |
+| UC-03-B／C 的專業判斷收到同客戶其他評次的 200 | 同一個 `command` 送 `/clarification` 時，原有客戶、版本與重播標記檢查外，正常送出及重播都核對送出評次 | 同兩版各一例誤清原鍵 → 正確保留。四例均在首送及第一次重播收到錯誤收據。即使 GET 已顯示結果也不能代替原收據。第二次明示重播才承認，三次 POST 的 URL、鍵、If-Match 11 及內容相同 | 合成收據無法證明資料庫寫入數。後端 [MatchingService](../../../apps/api/src/modules/matching/service.py) 的 `staff_command`、`record_judgement` 都作用於既有評次，只有 `evaluate` 能另起評次。`_command` 先核對已存收據再比對版本 |
+| 整頁撤權及僅契約來源拒絕 | [原案撤權測試](ux5-revocation-boundary.test.mjs) 新增 `MATCHING_LIVE_HOST=1`，直接測 checkout 的管理台來源，不套補丁。復權另測換租戶或 KYC 送件 | `50674841` 和 `851bd855` 的原宿主各 **1 過、10 敗**，exit 1。十例都停在整頁仍有適合度摘要。僅契約來源拒絕應保留評估，該例通過。接回預演 **11 過**，exit 0 | SERVICE [#673](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/673) 的 `fa685e56` 也仍使用宿主 `b9604db6`。唯一寫入者須接回[補丁](handoff/revocation-host.patch)，再以原宿主模式實跑。未改共享畫面或重套退款測試補丁 |
+| `operational_acceptance_sha` | 舊完整 CI 的 CRM 月份失敗見下節及 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735) | 未登錄 | 待同步後獨審、新 SHA 完整 CI、合併後的 PG16 多連線、恢復與停售接合 |
+| `ux_v5_acceptance_report` | [#733](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/733) 的產品固定在 `562b9208` | 未登錄 | 待上述整合版 Windows Chrome、Edge 1440×900 繁中原圖、請求、收據與未參與者核驗 |
+
+### 重跑原筆收據和接回預演
+
+Node 22.23.5，正式 App、1440×900 繁中 JSDOM，HTTP 合成。工作樹紀錄位於 `.artifacts/UX5-MATCH/`。可攜證據以本表、入庫案例及 PR 為準。
+
+```bash
+node --test --test-name-pattern='原筆收據：' tests/modules/matching/ux5-clarification-case.test.mjs
+node --test --test-concurrency=2 --test-name-pattern='原筆收據：|uses the original command' tests/modules/matching/ux5-clarification-{case,drawer}.test.mjs
+MATCHING_CHECK_TYPES=1 node --test --test-concurrency=2 apps/admin/tests/matching*.test.mjs tests/modules/matching/*.test.mjs
+MATCHING_LIVE_HOST=1 node --test tests/modules/matching/ux5-revocation-boundary.test.mjs
+```
+
+- 在 `1b030aac47a1936e961eb97b9973deb88926a7ad` 執行首行，另把新版案例放進 `760596fa98530fc828b3253586489614ea04960e` 的 `git archive` 管理台副本執行相同命令。各 0 過 4 敗，exit 1，預期保留一筆卻為零，見 `receipt-repro.log`、`receipt-760596fa.log`。兩版產品 blob 都是 `2e14d47f`。
+- 修正後第一次選測 2 過 4 敗，exit 1。三例等待誤中預查已顯示的「已登記釐清」，改等第三次 POST 且重播按鈕消失。另有[抽屜測試](ux5-clarification-drawer.test.mjs)的舊收據回未登記，改為評次 4 已登記，後續 GET 取得可再次釐清的評次 5。保留按鈕、請求順序、鍵、版本和內容斷言。重跑第二行 6 過，exit 0。見 `receipt-after-first.log`、`receipt-after.log`。
+- 第三行 225 過，0 敗、0 略過，exit 0。含隔離補丁 11 例及其 TypeScript，見 `dom.log`。第四行才是未套補丁的結果，見 `live851.log`，不可用前三行取代。原版 TypeScript、管理台封裝、`node --check tests/e2e/ux5_uat/matching.mjs`、`python3 -B -m longhao_platform.main --check` 分別 exit 0，載入 14 個模組。管理台取 `git archive 851bd855 apps/admin` 後連結相依，`npm run build --prefix apps/admin` 的 Vite 提醒主檔大於 500 kB。
+- 以 `git merge-tree --write-tree 851bd855 fa685e569592d3e55601ef3fdb5d62a2d2153764` 得 `687f0b127b82501ee6020d347c588fbb0a678d06`。在該樹的管理台及匹配測試暫存副本執行 `git apply --check` 和 `git apply --whitespace=error tests/modules/matching/handoff/revocation-host.patch`，確認宿主 blob `c26bd313`。第四行再加 `MATCHING_CHECK_TYPES=1`，11 過、0 略過，exit 0，見 `service-live.log`。第一次前綴測試副本缺 `tsconfig.node.json`，建置 exit 1，未進案例。由同樹補齊設定後依下方 [412 命令](#2026-12-30-w05-412-測試等待條件)跑整個 `matching-context.test.mjs`，412、413 各 21 過、0 略過，exit 0。見 `prefix-412.log`、`prefix-413.log`。無正式合併或修改 SERVICE 分支。
+
+## 2026-12-30 原案撤權與復權
+
+**整合狀態仍待 SERVICE 接回。** [#733 工具的 phase 8 記錄](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/9cda85cf4d984c42a63332b3b3b1926bc9f08480/tools/ux5-match-windows/README.md) 指出，重播預查 403 後雖然沒有 POST，原案識別資料和適合度摘要仍在。以下結果分開記錄原宿主及套用補丁的正式 App。兩者都只在 1440×900 繁中 JSDOM 驗證，HTTP 使用合成回應。
+
+- 基準為 `dev@287bdc8b1a5fb90ffef316f8f27e7a5f00068a04`。派工的 `codex/ux5-match` 由 `82772df911be80fd516dfae651704e36f5cbcd61` 快轉到 [#734](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/734) 的 `claude/ux5-match@6eb8d2b2d2fc4868d6aab0b68ce1ae37a6653697`。原生 worker 只有本次 Codex，無舊工作樹、同案 stash 或待存的受追蹤變更。派工目錄原有的相依連結未納入 Git。下方 W05 等待條件和前輪歷史均保留。
+- 核對主庫外 `../longhao-follow-1230-32/packet/matching/` 的 README、`view.patch`（SHA-256 `8c971bf0544eff69ca9a14b97eadc958335e870e09d90c1de2f9252d05560ef2`）、`tests.patch`（`c7d826a2472ca983d6d12659964e10ce8deafba0b3247226c30341d2cb9b0ff4`）與 `verify.sh`。兩補丁對原候選可套用。只將測試草稿套到暫存測試檔重現，未執行整庫複製或採計草稿的通過數。入庫改用同一個摘要顯示位置，重查另驗原案歸屬，測試獨立於 SERVICE 檔。
+- 前輪核對從 UX4 [#85](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/85) 的 `cc4e74878659352138570b7bbbeff4cd2379171c`（手填客戶、硬條件、歷史唯讀）到 DEV–DEV-21、#561、#613、#654、#700、#727、#734。沿用[三條子流程逐步與六項例外](#子流程差異表)、[八態與共用互動](#畫面狀態差異表)、[欄位及操作](#畫面欄位與操作差異表)和[完成結果](#完成結果)。DEV-22、23、24 是取證工具。本次沒有改變會員選擇、硬條件先於偏好、拒絕推銷、更正、服務歸屬與歷史判斷。正式門檻、週期及人工覆核範圍仍待核定，原有[相依與限制](#需要先知道的事)保留。
+
+### 原案撤權差異與測試
+
+[新回歸](ux5-revocation-boundary.test.mjs)最先提交於 `88d8d24af7958fb3a224463360bddb26cbd66d67`，當時產品及宿主與 #734 完全相同。草稿與入庫反例分別跑出 0 過、4 敗、0 略過，exit 1。四次皆停在拒絕後仍有 `#conditions` 或 `.m03-stack`。修正與測試版為 `cfee3642d638fe0e94591644740931d6d84a267d`。
+
+| 觸發／位置 | #734 原因 | 隔離補丁的結果與證據 | 未接回的限制 |
+|---|---|---|---|
+| 360 → S03.1，UC-03-A | Customer360「開啟適合度評估」→ UI-08。摘要及查詢欄在拒絕狀態外 | 先填 S03.2 理由再關抽屜。查詢 403 撤下資料，按「查詢」依序 GET 原評估與匹配。等待時無摘要，成功後顯示重讀條件且草稿清空，0 POST | 原宿主仍留摘要 |
+| 申請 → S03.1，UC-03-B | 公司承接決定 → SuitabilityHistory「查看評估」→ 同一路由 | 同上。核對整頁文字、所有元素屬性、輸入值、抽屜、連結及操作，拒絕只保留通用原因、參考代碼和查詢 | 原宿主仍留摘要 |
+| 歷史釐清，UC-03-B／C | `load/readOriginal` 核對 v1 舊鍵的第 3 次評估時拒絕 | 歷史 403，0 POST。復權查原案、目前及歷史，明示重播後再讀目前與歷史才 POST。原鍵、If-Match 10、request_clarification，收據已重播才解鎖 | 原宿主仍留摘要 |
+| 重評回應遺失，UC-03-C | `command` 在 A 已換 B 後預查被拒 | 原 evaluate 已送 1 次，預查 403 至復權查完增量 0。明示重播再查目前及第 4 次原評估，原路徑、鍵、If-Match 11 和內容完全相同，確認收據才清鍵 | 原宿主仍留摘要 |
+| 其餘讀取及拒絕界線 | `denyView` 收到 EvaluationFacts、ClarificationDrawer、MatchingMetrics 或 ContractImpactPanel 的整案拒絕 | 釐清 404、歷史 404、統計 401、契約 403 都撤下原案。僅 `matching_contract_access_denied` 保留授權評估。重讀原案 404、換客戶／申請／版本、ETag 不符或匹配 503 均保持遮蔽，0 POST | 6 項合成案例，實機尚待接回 |
+| #733 phase 8 同一客戶兩筆 S03.2 未決判斷 | `confirm_no_match` 兩次回應遺失後，新案預查 403 | 彈窗、摘要、兩鍵及兩個理由均隱藏。重載時只轉移 sessionStorage，原案及匹配重讀中仍遮蔽。先新後舊逐次明示重播，兩個 URL、原鍵、版本 13／11 及各自理由皆相符，未決 2 → 1 → 0 | 合成 HTTP，不能證明實際資料庫副作用 |
+| `operational_acceptance_sha` | #734 完整 CI 失敗 | 未登錄。須在含 CRM 修正的候選通過新獨審、完整 CI、合併後重驗 | SERVICE、#733、PG16 及固定整合版本尚待核對 |
+| `ux_v5_acceptance_report` | #733 的原件不能證明本次修正 | 未登錄。待同版 Chrome／Edge 繁中 1440×900 原圖、請求、收據和逐項結果交未參與者核驗 | 不沿用舊核准或把合成 DOM 當作瀏覽器通過 |
+
+### SERVICE 接回位置
+
+[宿主補丁](handoff/revocation-host.patch)只對 `apps/admin/src/screens/suitabilityMatching.tsx` 的 `SuitabilityMatchingScreen`。宿主基準 blob `b9604db642b25027e7d733afbdfcd968ed5e87aa`，隔離套用後 `c26bd3134f9331c9ca85f5c1436b4ffcc7457dc1`。接回者在已含 [MatchingScreen](../../../apps/admin/src/features/matching/MatchingScreen.tsx) 的整合版本執行下列 `git apply --check`，再由 SERVICE 套用同一補丁。原案摘要與 ActionError 必須只由 `renderDetail` 產生，移除舊的並列顯示。未綁原案的獨立查詢、原評估讀取失敗及角色限制保留。現有 UI-08 註冊與兩入口不變。本次沒有寫入 `apps/admin/src/screens/` 或 `apps/admin/tests/`。
+
+- `readAssessment` 共用 M03 GET，重查禁止快取，複核路由、ETag、正整數版本及原租戶、客戶、申請與 KYC 歸屬。未取得有效原案及匹配回應前不還原摘要。拒絕清除未送出的判斷及處理草稿，未知命令留在原分頁，未授權時不顯示。深連結本身仍在網址列。
+- `requestScope` 與 `isTarget` 照舊覆核審查者、輸入與目前路由。只有讀回綁定原案可以在沒有輸入欄時開始。命令仍須明示操作，`command` 重播前再驗授權、評次、版本下限及引用。`kyc_suitability/service.py::get_suitability_assessment` 按租戶查原件，`matching/http.py::_staff/_command` 驗角色及標頭，`MatchingService._command` 先查原收據再比對版本。未改 API、RBAC、事件、migration、持久化或外部系統。
+- 重跑最初的四例直接掛載 `cfee3642` 未接回宿主仍為 0 過、4 敗、0 略過，exit 1。這是宿主接回前的已知缺口。隔離測試在暫存目錄只取管理台來源、建置設定與實際掛載程式，成功套用補丁或驗證已接回的反向差異後才建置。
+
+### 本輪命令及紀錄
+
+Node 22.23.5、Python 3.12.3。以下指令在對應提交執行。最初四例可直接在 `88d8d24a` 執行第一個 Node 指令（省略型別環境變數）。工作樹的本機紀錄在 `.artifacts/UX5-MATCH/`，可移交的重現案例與結果在本檔及 PR。
+
+```bash
+git apply --check tests/modules/matching/handoff/revocation-host.patch
+MATCHING_CHECK_TYPES=1 node --test tests/modules/matching/ux5-revocation-boundary.test.mjs
+node --test --test-concurrency=2 apps/admin/tests/matching*.test.mjs tests/modules/matching/*.test.mjs
+node apps/admin/node_modules/typescript/bin/tsc -p apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile "$TMPDIR/ux5-match.tsbuildinfo"
+node --check tests/e2e/ux5_uat/matching.mjs
+```
+
+- `cfee3642` 上述各項 exit 0。測試使用封鎖網路的 Node 預載檔。全組 220 過、0 敗、0 略過（含補丁 10 項，勿重複相加）。擴充中曾有 9 過 1 敗，連續拒絕時測試讀到上一筆狀態。改為等待新 GET 的 loading 後才回覆，重跑 10 過、0 敗、0 略過，含隔離 TypeScript。原宿主 TypeScript 另過。紀錄 `before.log`、`repro.log`、`host-pending.log`、`sources.log`、`sources2.log`、`all-dom.log`。
+- 加入雙未決回歸後，在 `960afc9557d97e79ba88b551bef3f7926c39639a` 重跑，全組 **221 過、0 敗、0 略過**，內含隔離補丁 11 項。單跑 11 項及隔離 TypeScript 均 exit 0，見 `final-dom.log` 和 `full-boundary.log`。產品與補丁均與 `cfee3642` 相同。
+- 另在暫存管理台以原宿主 `npm run build --prefix apps/admin` 成功，Vite 有主檔大小警告。隔離套用補丁後，依下節 412 前綴命令，在同一 Node 測試入口依序匯入 `matching-context`、`matching-desktop`、`ux5-clarification-case`、`ux5-evaluation-recovery` 四個 .test.mjs。含歷史、跨客戶、未知、412 比較及重載，54 過、0 敗、0 略過，exit 0。見 `build.log`、`patched-412.log`。
+- [#734 完整 CI 52589292829](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52589292829/job/162726282428) 的 QA 為 629 過、1 敗，exit 1。唯一失敗為 `qa/test_ux_v4_crm.py:261` 的歷史批次 6 與預期 7。[#733 完整 CI 52601196021](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52601196021/job/162767261052) 同樣 629 過、1 敗，exit 1。其 `9cda85cf` 工具的 `checkBinding` 固定產品 `562b9208`，舊版原件不能代替新整合版。只追 UX5-UAT-DEV-27 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735)。合併後需正常合併 origin/dev 重驗，由 Antigravity2 獨審新 SHA，完整 CI 另驗所有工作及先前略過的步驟。
+- `cfee3642` 本機補跑 `python3 -B -m longhao_platform.main --check`（ready 14）、上述建置、`python3 -B scripts/prepare_worktrees.py --base HEAD`（僅列 14 項計畫）、`git show --format= --check HEAD`、`python3 -B scripts/validate_contracts.py`（358 操作、702 schema、82 事件）均 exit 0。`python3 -B scripts/check_public_repository.py` exit 1，唯一報項為派工前已存在的未追蹤絕對連結 `apps/admin/node_modules`。確認這是唯一未追蹤項後，只在該次程序的 Git excludes 排除此連結，重驗 2,755 檔 exit 0。未刪改連結，完整 CI 仍須使用乾淨 checkout。
+
+### Python 行為、原件及相依
+
+沿用下方「原案改查後寫入另一客戶」的 `run_matching_suite`（Python 3.12.3，記憶體資料、行程內 HTTP）。收據、KYC、matching 由 `b63962fa676263f418f4bd634743d896f25de403` 開始，QA、M02 由 `cfee3642` 開始。執行期間後續提交只涉及匹配前端、宿主補丁、Node 測試及本檔。各組 Python 產品、測試、API、資料庫檔和收據工具均未變更。
+
+| 指令參數（接在 `run_matching_suite` 後） | 通過 | 失敗 | 略過 | exit | 證據 |
+|---|---:|---:|---:|---:|---|
+| `tests/e2e/ux5_uat/test_matching.py` | 66 | 0 | 0 | 0 | `receipt.log` 離線收據，未開瀏覽器 |
+| `tests/modules/kyc_suitability` | 38 | 0 | 0 | 0 | `kyc.log` 原評估及權限 |
+| `--import-mode=importlib --rootdir=. tests/modules/matching` | 382 | 0 | 13 | 0 | `matching.log` 含 A／B／C、六例外、舊版本與跨戶、撤回、授權及離線 migration |
+| `tests/modules/contracts_entitlements/test_ux5_matching_service_scope.py` | 7 | 0 | 0 | 0 | `scope.log` 服務暫停及恢復 |
+| `--import-mode=importlib --rootdir=. qa/test_ux_v{4,5}_matching.py qa/test_ux_v4_shell.py qa/test_ux_v5_workbench_assignment.py` | 39 | 0 | 0 | 0 | `qa-separate.log` QA、殼層與工作台 |
+
+合計 532 過、0 敗、13 略過。最後兩列若合用 importlib 在同一程序收集，M02 的 `from conftest import` 找不到本模組 fixture，收集錯誤 1、exit 2（`qa.log`）。依專案分程序執行的結果如表，未修改測試或跳過斷言。Starlette 的 httpx 棄用提示保留。13 個略過分屬 `test_ux5_matching_migration.py` 5 項、`test_ux5_postgres_recovery.py` 8 項，均要求 hosted PostgreSQL 多連線。離線可驗編號 0008 與暫停來源提案，未在本機啟動資料庫或套用正式 migration。
+
+截至本次紀錄，#735 的[快檢 52610900001](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52610900001) 成功，尚未合入 dev。#733 已前進至 `456249f5eee037373b0569709a3060cd23e56ab8`，`checkBinding` 仍固定舊產品版本。上述兩卡均由各自 owner 處理。完整推送 HEAD 與實際 PR head 分列於 #734 的本輪紀錄，等待同步後再鎖新候選。
+
+## 2026-12-30 W05 412 測試等待條件
+
+Codex2 驗收 [#727](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/727) 合併版 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（獨審 HEAD `82772df911be80fd516dfae651704e36f5cbcd61`）後退修 W05 的測試。本輪只改 [原案組](../../../apps/admin/tests/matching-context.test.mjs) 的等待條件與本檔，產品、API、事件及 migration 未改。
+
+`shell/runtime.ts` 以隨機 UUID 產生原鍵，`MatchingScreen.tsx` 在結果未知時顯示原鍵。舊測試在整個匹配區塊搜尋「412」，鍵內剛好含 412 時會提前成立，此時還沒有「重新整理」按鈕。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與證據 | 未驗項與限制 |
+|---|---|---|---|---|
+| W05「缺 Profile 的釐清未送達」偶發失敗 | 新增 `versionConflict`，等 `role=alert` 明示「匹配版本衝突（412）」且「重新整理」可操作。之後的比較核對、清鍵及 POST 序列斷言未動 | `287bdc8b`（該檔、產品及 host 與 `82772df9` 相同）412 前綴 1 過 1 敗，exit 1，錯在按「重新整理」時按鈕不存在。413 前綴 2 過，exit 0。修後 412、413 前綴及一般隨機鍵各 2 過，exit 0 | 下方命令。修正版 `2d2a135098cd1834721aa55affbaef97d6774f4f`，Node 22.23.5 | JSDOM 1440×900，模擬 HTTP |
+| 同檔同類等待 | 全檔以「412」作等待條件的僅兩處，另一處在「原案核對時版本倒退不發送」。兩處均改用 `versionConflict` | 另一處使用固定鍵，未曾因此失敗。修後三種鍵全檔各 21 過，exit 0 | 同上，含已送達、未送達、403 及重載雙鍵 | 無 |
+| 匹配前端整組 | 上述兩組測試檔 | 舊版以 412 前綴跑 209 過 1 敗，exit 1，僅上述一例失敗。修後一般隨機鍵、412 前綴各 210 過、0 敗、0 略過，exit 0 | 下方命令 | 本輪未重跑 Python、PG16 與建置 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 不在本輪範圍 | 均未登錄 | PG16 多連線與 Windows 雙瀏覽器原件由 UX5-MATCH-DEV-24 交付 | 待新候選獨審、同版 CI 及合併後重驗 |
+
+```bash
+# prefix 分別為 412 與 413。一般隨機鍵則省略 --import。
+node --import="data:text/javascript,import c from 'node:crypto';let n=0;c.randomUUID=()=>'${prefix}00000-0000-4000-8000-'+String(++n).padStart(12,'0')" \
+  --test --test-name-pattern='缺 Profile 的釐清' apps/admin/tests/matching-context.test.mjs
+node --test --test-concurrency=2 apps/admin/tests/matching*.test.mjs tests/modules/matching/*.test.mjs
+```
+
+全檔測試省略 `--test-name-pattern`。整組的 412 前綴版在第二行加上同一個 `--import`。分支以一般合併保留 `82772df9` 的歷史，合併結果與 `dev@287bdc8b1a5fb90ffef316f8f27e7a5f00068a04` 內容相同。新候選完整 SHA 與快檢見 PR 及交審紀錄，不沿用 #727 的簽核。
+
 ## 2026-12-29 換評估後核對原命令
 
 Codex2 獨審 [#727](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/727) 退回 `d9ffc9787451a559fb35a4e669f9266b07533dae`（基準 `dev@42f437e2a5eee1d2d60ac67533b2b80d7e1fadfd`）。前輪 #700 的兩入口改查誤寫已消除。這次處理 W01、W05 在**同一客戶**從適合度評估 A 換到 B 時的兩個缺陷。產品及測試版 `b5d8b810f00ef9739d5a22b5081d4efdc5deb950` 後只補本檔，最終候選 SHA、整組回歸及同版快檢見 #727。
@@ -630,7 +745,10 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | S03.2 等待客戶 | 缺 | 已補，分開待建立更正案、等待客戶與已回覆待重評，只計相關更正案，列出最後回覆 |
 | S03.2 判斷與規則衝突 | 缺 | 已補，只能提規則檢討，沒有放行單一客戶的操作 |
 | S03.2 既有服務待決 | 缺 | 已補，在契約影響區塊逐件提出建議，契約作業員在「我的工作」收到 |
-| 共用狀態 | 已符合 | 載入、失敗、無權限、結果未知與版本衝突沿用共用 `StatePanel` 與原有恢復流程，重播前讀取被拒時隱藏客戶資料且不送出，恢復授權後以原鍵、版本及內容重播 |
+| 共用狀態 | 已符合 | 沿用 `StatePanel` 載入、失敗、結果未知、版本比較與明示恢復。原案拒絕另列下兩項 |
+| S03.1／S03.2 原案撤權 | 需修改 | 專屬區塊已修。歷史查詢、重評預查、360 及申請入口拒絕時撤下客戶、評估、查詢欄、草稿與原鍵，復權按查詢重取原件及匹配，明示重播再預查 |
+| UI-08 原案外層摘要 | 缺 | **待 SERVICE 接回**。擴充後原宿主 10 例仍顯示摘要，僅契約拒絕正常。[隔離套用補丁](#service-接回位置)才通過，待固定整合版實機重驗 |
+| S03.1／S03.2 收據核對 | 需修改 | [核對評次與釐清登記](#重跑原筆收據和接回預演)，不符時維持結果未知，保留原鍵 |
 
 ## 畫面欄位與操作差異表
 
@@ -638,7 +756,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 
 | S03.1 | 補前 | 現況 |
 |---|---|---|
-| 客戶 360／申請開啟原案 | 需修改 | 已符合。以已授權原評估帶入客戶，改字即撤下舊操作。核對評估引用、客戶與評次後才可送出，見[原案退修](#2026-12-29-原案改查後寫入另一客戶) |
+| 客戶 360／申請開啟原案 | 需修改 | 已授權時以原評估帶入客戶，改字即撤下舊操作。核對評估引用、客戶與評次後才可送出，見[原案退修](#2026-12-29-原案改查後寫入另一客戶)。撤權後的外層摘要待 SERVICE 接回 |
 | Profile 版本／評估時點 | 已符合 | 已符合。頁面列版本與評次，時點在抽屜與歷次評估 |
 | 風險承受／投資期限／流動需求 | 缺 | 已符合。客戶答案與核定風險分列，沒有回答時顯示尚未回答，不帶預設值 |
 | 市場及產品限制 | 缺 | **部分符合**。列出市場限制。產品限制沒有資料來源 |
