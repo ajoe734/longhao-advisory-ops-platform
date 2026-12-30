@@ -1013,18 +1013,47 @@ python3 -B test_receipt.py 82ac21cea48b8607c5f4f6daae468d3efa3c2200 52699474081 
 | 4、8 | Chrome 159.0.8154.59 共 37 張，Edge 159.0.4402.55 共 38 張，均 1440×900，各一張 same。各 9 過 3 未跑，八專屬各 6 過 2 未跑。兩台 delivery:64 失敗，Edge layout 三列逾時，G1/2/3/4A/8/9 失敗 | 檢查時點、修訂待簽、舊連結權益不足缺入口。保留合成標示及繁中文字斷言，未做 OCR 或外部驗收 |
 | 7、10 | 上表及兩輪副本。git diff --check、python3 -B scripts/validate_docs.py、node --check delivery.mjs、node --test --test-reporter=spec test_delivery.mjs 17 過、python3 -B -m unittest -v test_receipt 74 過，均退出 0。三組 hosted 工具測試各 17、74 過 | B 同 SHA 快檢與獨審以候選紀錄為準，完整 CI 在核准後執行 |
 
-### 第九次收證紀錄
+第九次三段原文保存在 `56b589b8491c2dc9e91464de12a077429c4c3545` 的本檔。下方只列新一輪原件。
 
-<!-- evidence linux 8bfd6084dc58115507c9e86c98dedbd7359ffd22687d736fec7268a1e640cf99 -->
+## 第九輪核准後的完整 CI 退回與第十次收證
+
+PR #695 的 Codex 獨審核准版 `56b589b8491c2dc9e91464de12a077429c4c3545` 在[完整 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52712759891/job/163138819338) 的 qa 組 629 過、1 敗。第 261 行以單月預期核對跨年資料。台北時間兩天後分派的舊規則案件已屬次月，故第一批分母為 6，次月另有 1。
+
+合併含 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735) 的 dev `4b74bc8795006fa30c5393fb1d1f9123e09cd70b` 得到[收證 A](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52722977011) `c8b8a974fdb3706760673ee148ad9ab7e3b71893`。六檔與前候選相同。基準變更觸發三組重收，產品仍為 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。紀錄 B 只更新本檔。
+
+| 驗收與觸發情境 | 依據與驗證 | 結果與限制 |
+|---|---|---|
+| 10，月底後兩天再分派 | `python3 -m pytest -q qa/test_ux_v4_crm.py::test_rule_simulation_independent_approval_and_historic_cohorts`。#735 固定 SyntheticSourceInputs 與服務時鐘，核對分派月份 | 前候選退出 1，重現 6 與 7 不符。A 同月、台北跨年 2 過，退出 0。B 須重走快檢、獨審及完整 CI |
+| 1、2、9 | 三組 checkout、preflight、before、after 及工作日誌。相對 dev 只新增指定六檔 | 雙 SHA 一致且產品乾淨，同庫 PR、contents read、固定 actions。未改產品斷言、契約或 migration |
+| 3、5、6 | Linux matrix、M09.json 的原件查詢與送出次數、restore、pg16.log | UC-08 十三案、G18 四變體、DOM 59 過。PG 16.16，M08 240 含 PG 55，M09 419 含 PG 162，全跑過。G1、2、3、4A、8、9 失敗 |
+| 4、8 | Chrome 159.0.8154.59 共 38 張，Edge 159.0.4402.55 共 39 張，1440×900 繁中圖各一張 same | 各 9 過 3 未跑。八專屬各 6 過，修訂待簽、舊連結權益不足未跑，另缺檢查時點。兩台 delivery:64 失敗，Edge layout 三列錯誤。保留母卡接線及外部驗收 |
+| 7、8、10 | 三包 ZIP 摘要、111 檔與日誌三段逐字核對。開頭的 verify、record 及下列跨輪測試 | 三組 collect 退出 1 仍上傳。原件 verify 1、record 0，54 列中 37 過、8 敗、3 錯誤、6 未跑。66 個反例皆 2、2 且無區塊，測試退出 0 |
+
+A 的 `git diff --check origin/dev...HEAD`、`python3 -B scripts/validate_docs.py`、工具目錄的 `node --check delivery.mjs`、`node --test --test-reporter=spec test_delivery.mjs`（17 過）、`python3 -B -m unittest test_receipt`（74 過）均退出 0。重現紀錄在 `/tmp/UX5-DELIVERY-DEV-20-ci52712759891` 的 failed.log、old、new、node、unit、docs。下方 D 留存 artifacts.json、jobs.json、log、三包 ZIP、evidence、verify、record、hosted。
+
+```bash
+D=/tmp/UX5-DELIVERY-DEV-20-52722977011-1
+python3 -B test_receipt.py c8b8a974fdb3706760673ee148ad9ab7e3b71893 52722977011 1 "$D/evidence" /tmp/UX5-DELIVERY-DEV-20-52699474081-1/evidence
+```
+
+| 平台 | artifact ID | ZIP SHA-256 | 含收據檔數 |
+|---|---|---|---|
+| msedge | 18229731319 | 117fd9577c188b58f0f290e42343e118490c07736c7d36bd18326bde0673814c | 47 |
+| linux | 18229344003 | 29ceceb18f3c646789e4525e757c74c38858e15456b70636bb848480d89d1b66 | 19 |
+| chrome | 18229092125 | 6099347cd72a51c0280f1ab9578334cfb2713a504b345b11a35736b05c3f8d6a | 45 |
+
+### 第十次收證紀錄
+
+<!-- evidence linux 4751e25af97371831039521b7d53402778c68bbfa8472ed788f8adcf93af5948 -->
 #### linux
 
 | 欄位 | 值 |
 |---|---|
-| 工具 SHA（A） | `82ac21cea48b8607c5f4f6daae468d3efa3c2200` |
+| 工具 SHA（A） | `c8b8a974fdb3706760673ee148ad9ab7e3b71893` |
 | 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
-| run | `52699474081` |
+| run | `52722977011` |
 | attempt | `1` |
-| 收據 SHA-256 | `f811549b116c094ca9333315626cdc22576a4228709236b300344b754f8a1188` |
+| 收據 SHA-256 | `47a8becb1966a3a83031ea95a3af79ec955bab245dc831eb40a0196695e6ce68` |
 | collect 退出碼 | `1` |
 
 | 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
@@ -1075,16 +1104,16 @@ python3 -B test_receipt.py 82ac21cea48b8607c5f4f6daae468d3efa3c2200 52699474081 
 
 <!-- /evidence linux -->
 
-<!-- evidence chrome 929553e7912bd12f8c5a3f33714b4efcad8863c94f103cc7ef0e6f1681b99ca9 -->
+<!-- evidence chrome 4fca2382f11d7a4a27f70d463975a8725161c23246f67a88c56d49c2c7ef9b25 -->
 #### chrome
 
 | 欄位 | 值 |
 |---|---|
-| 工具 SHA（A） | `82ac21cea48b8607c5f4f6daae468d3efa3c2200` |
+| 工具 SHA（A） | `c8b8a974fdb3706760673ee148ad9ab7e3b71893` |
 | 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
-| run | `52699474081` |
+| run | `52722977011` |
 | attempt | `1` |
-| 收據 SHA-256 | `effcea308bd673fd44e23e096b7fcef3471bef3f9e018a7b2ec13753c23c8482` |
+| 收據 SHA-256 | `1e96ccd102d37517366b33a541ed38ecbf157dcaf0fa5554ab80cdb4808978f1` |
 | collect 退出碼 | `1` |
 
 | 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
@@ -1112,25 +1141,25 @@ python3 -B test_receipt.py 82ac21cea48b8607c5f4f6daae468d3efa3c2200 52699474081 
 |---|---|---|---|---|---|---|
 | `UAT 未提供` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
 | `short` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
-| `long` | 原樣 | 1392 | 1122 | 40 | 無 | 無 |
+| `long` | 原樣 | 1387 | 1122 | 40 | 無 | 無 |
 | `delivery.mjs` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
 | `UAT 未提供` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 | `short` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
-| `long` | 補齊 | 1393 | 1122 | 40 | 有 | 有 |
+| `long` | 補齊 | 1391 | 1122 | 40 | 有 | 有 |
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
 <!-- /evidence chrome -->
 
-<!-- evidence msedge 5e42197f858bb7be44e05308e6d176594d61025e6c9759f5244661aa84704fdc -->
+<!-- evidence msedge 6d2701b7ba4ec8cdbc88ce3d23e30530a6c62c8a5ee647a94a0d9357fdd3b44c -->
 #### msedge
 
 | 欄位 | 值 |
 |---|---|
-| 工具 SHA（A） | `82ac21cea48b8607c5f4f6daae468d3efa3c2200` |
+| 工具 SHA（A） | `c8b8a974fdb3706760673ee148ad9ab7e3b71893` |
 | 產品 SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
-| run | `52699474081` |
+| run | `52722977011` |
 | attempt | `1` |
-| 收據 SHA-256 | `9012c25040778ad86485e352284559cc4c7f4cc1e12f9239d86c06dbc9b46447` |
+| 收據 SHA-256 | `b963e5fb305257561102fe6ddc65e679700abd856fe0304a4367cf0025b52010` |
 | collect 退出碼 | `1` |
 
 | 組別 | 退出碼 | 總數 | 實跑 | 通過 | 失敗 | 錯誤 | 略過 | 未執行 |
@@ -1162,11 +1191,11 @@ python3 -B test_receipt.py 82ac21cea48b8607c5f4f6daae468d3efa3c2200 52699474081 
 |---|---|---|---|---|---|---|
 | `UAT 未提供` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
 | `short` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
-| `long` | 原樣 | 1385 | 1122 | 40 | 無 | 無 |
+| `long` | 原樣 | 1390 | 1122 | 40 | 無 | 無 |
 | `delivery.mjs` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |
 | `UAT 未提供` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 | `short` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
-| `long` | 補齊 | 1388 | 1122 | 40 | 有 | 有 |
+| `long` | 補齊 | 1390 | 1122 | 40 | 有 | 有 |
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
 <!-- /evidence msedge -->
