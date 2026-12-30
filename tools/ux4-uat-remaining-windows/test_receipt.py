@@ -52,6 +52,46 @@ def _sample_path_for_regex(pattern: str) -> str:
     return s
 
 
+def _recipient(n: int) -> dict[str, object]:
+    ids = [f"00000000-0000-4000-8000-0000000001{n}{k}" for k in range(4)]
+    return {
+        "delivery_id": "00000000-0000-4000-8000-000000000001" if n == 1 else ids[0], "customer_id": ids[1],
+        "state": "delivered", "accepted_at": "2026-12-27T00:00:00Z", "receipt_id": ids[2], "event_id": ids[3],
+        "content_sha256": "a" * 64,
+    }
+
+
+def _reversal(n: int, amount: str) -> dict[str, object]:
+    entry, recipient, adjustment = (f"00000000-0000-4000-8000-0000000002{n}{k}" for k in range(3))
+    return {"run_id": "00000000-0000-4000-8000-000000000200", "entry_id": entry, "recipient_id": recipient,
+            "adjustment_id": adjustment, "amount": amount, "currency": "TWD"}
+
+
+def _commission_rows(original_ids: dict[str, object]) -> str:
+    return " ".join(
+        f"{r['run_id']} {r['entry_id']} {r['recipient_id']} {r['amount']} TWD {r['adjustment_id']} · approved · {r['amount']} TWD"
+        for r in original_ids.get("commission_reversals") or []
+    )
+
+
+def _callback_replay() -> dict[str, object]:
+    refund, journal = "00000000-0000-4000-8000-0000000000d1", "00000000-0000-4000-8000-000000000001"
+    return {
+        "available": True, "refund_id": refund, "callback_refund_id": refund,
+        "callback_event_id": "00000000-0000-4000-8000-0000000000d2",
+        "quarantined_event_id": "00000000-0000-4000-8000-0000000000d3",
+        "duplicate_status": "duplicate", "quarantined_status": "quarantined",
+        "receipt_id": "00000000-0000-4000-8000-000000000009",
+        "journal_ids_before": [journal], "journal_ids_after": [journal],
+        "submit_count_before": 1, "submit_count_after": 1,
+        "before_refund_version": 1, "after_refund_version": 1,
+    }
+
+
+def _refund_page(refund: object, state: str, extra: str = "") -> str:
+    return f"UI-29・M14 退款核決 退款 {refund} 重查進度 目前進度 {state} 申請／核准金額 500 TWD{extra}"
+
+
 def _sample_value_for_id_key(key: str) -> object:
     sample_uuid = "00000000-0000-4000-8000-000000000001"
     if key.endswith("_sha256"):
@@ -88,16 +128,33 @@ def _sample_value_for_id_key(key: str) -> object:
         return "AML 合成作業證據"
     if key == "recipient_count":
         return 2
+    if key == "recipients":
+        return [_recipient(1), _recipient(2)]
+    if key == "commission_reversals":
+        return [_reversal(1, "-15"), _reversal(2, "-35")]
+    if key in ("commission_run_id", "commission_entry_id", "commission_recipient_id", "adjustment_id"):
+        return _reversal(1, "-15")[{"commission_run_id": "run_id", "commission_entry_id": "entry_id",
+                                    "commission_recipient_id": "recipient_id", "adjustment_id": "adjustment_id"}[key]]
+    if key == "synthetic_webhook_replay":
+        return _callback_replay()
+    if key == "confirmed_refund_id":
+        return "00000000-0000-4000-8000-0000000000d1"
+    if key == "draft_state":
+        return "ready_to_sign"
+    if key == "publication_state":
+        return "corrected"
+    if key == "withdrawn_state":
+        return "withdrawn"
+    if key == "correction_publication_id":
+        return "00000000-0000-4000-8000-0000000000e3"
+    if key == "withdrawn_publication_id":
+        return "00000000-0000-4000-8000-0000000000e4"
     if key in ("v1_mature_denominator", "v2_mature_denominator", "mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
         return 10
     if key == "reversal_amount":
-        return -100
+        return "-15"
     if key == "service_contribution":
         return 1000.0
-    if key == "member_b_delivery":
-        return "00000000-0000-4000-8000-000000000002"
-    if key == "commission_entry_id":
-        return "00000000-0000-4000-8000-000000000003"
     if key == "cross_tenant_identity":
         return ro.SECOND_TENANT_KEY
     if key == "assessment_state":
@@ -175,10 +232,10 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "f05_signed_bundle": str(original_ids.get("bundle_manifest_sha256")),
         "f05_signed_report": str(original_ids.get("report_sha256")),
         "receipts_outbox": str(original_ids.get("outbox_event_id")),
-        "F11_delivered_id": str(original_ids.get("model_delivery")),
+        "F11_delivered_id": f"{original_ids.get('publication_id')} 交付 {original_ids.get('model_delivery')}",
         "F11_accepted_id": str(original_ids.get("private_delivery")),
         "F11_unknown_id": str(original_ids.get("unknown_delivery")),
-        "F11_replacement_id": str(original_ids.get("correction_id")),
+        "F11_replacement_id": f"{original_ids.get('correction_publication_id')} 交付 {original_ids.get('correction_id')}",
         "F11_correction": "更正原交付 " + str(original_ids.get("model_delivery")),
         **{"F11_" + k: "目前狀態：" + k for k in ("delivered", "accepted", "unknown")},
         "F12_contract_visible": str(original_ids.get("contract_id")),
@@ -187,7 +244,6 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F12_member_report_visible": "執行狀態未知",
         "F13_visible": str(original_ids.get("customer_id")),
         "F13_cross_customer_denied": "無權限",
-        "uc19_signing_block": "本人簽署狀態：有未解除的標的利益衝突",
         "uc21_kpi_unknown_resolution_receipt": "Unknown 未解時間來源紀錄",
         "uc21_unknown_todo_visible": "確認訊號交付結果",
         "uc21_selected_delivery": "交付 " + str(original_ids.get("unknown_delivery")),
@@ -196,9 +252,9 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "uc18_recovered_history": "1 筆合成使用 · NT$ 10.00",
         "uc18_approved_saved": "已保存法遵決定。",
         "uc18_use_recorded": "uc18-placement-1",
-        "f05_signer_preview_visible": str(original_ids.get("uploaded_version_id")),
         "uc19_self_pending": "個人交易申報・待覆核・",
         "uc19_reassigned_assignee_visible": str(original_ids.get("reassigned_staff_id")),
+        "uc19_original_view_new_assignee": f"承辦 {original_ids.get('reassigned_staff_id')}",
         "F15_journal_visible": str(original_ids.get("journal_id")),
         "F16_payment": str(original_ids.get("referred_payment_id")),
         "F16_supervisor_case": str(original_ids.get("aml_case_id")),
@@ -214,7 +270,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F19_approved": "個人交易申報・已核准・",
         "F19_change": str(original_ids.get("change_id")),
         "receipts_publication_visible": str(original_ids.get("publication_id")),
-        "F06_visible": "新客有效留資／行銷聯絡",
+        "F06_visible": "新客有效留資／行銷聯絡 3c4e11d4 ・共 2 筆 按優先序列 未指派 認領",
         "F10_visible": str(original_ids.get("application_id")),
         "uc19_trade_submitted": "個人交易申報・待覆核・",
         "x10_funnel_v1": "v1",
@@ -249,7 +305,10 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F04_before": original_ids.get("before_pct"), "F04_after": original_ids.get("after_pct"),
         "F04_assigned": "已指派分析師 " + str(original_ids.get("analyst_id")),
         "F11_publication": "原發布 " + str(original_ids.get("publication_id")),
-        "F11_revoked": "狀態：withdrawn",
+        "F11_withdrawn_publication": "原發布 " + str(original_ids.get("withdrawn_publication_id")),
+        "uc19_signing_block": f"承辦 {original_ids.get('staff_id')}・本人簽署狀態：有未解除的標的利益衝突",
+        "x1_publication_row_count": len(original_ids.get("recipients") or []),
+        "flow_control_commission_row_count": len(original_ids.get("commission_reversals") or []),
         "F11_receipt": f"回執 {original_ids.get('receipt_id')} · 事件 {original_ids.get('event_id')}",
         "F11_entitlement": f"權益 {original_ids.get('entitlement_id')} · 快照版本 {original_ids.get('entitlement_version')}",
         "uc19_blocked_title": str(original_ids.get("work_title")),
@@ -328,15 +387,12 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "sales_economics_visible": "三條服務鏈的收入與成本",
         "flow_control_payment": str(original_ids.get("payment_id")),
         "flow_control_economics": "三條服務鏈的收入與成本",
-        "flow_control_refund": f"{original_ids.get('journal_id')} {original_ids.get('recognition_id')}",
-        "flow_control_commission_trace": "原獎金批次與退款調整",
         "flow_control_aml_case": f"案件 {original_ids.get('aml_case_id')}",
         "flow_control_audit_independent_review": f"獨立複核 {original_ids.get('evidence_pack_sha256')}",
-        "x3_assessment_visible": "適合度詳情 不適合",
         "x3_no_match_reason_visible": "適合度未通過，停止推薦",
         "x3_matching_assessment_visible": str(original_ids.get("assessment_id")),
         "F19_review_due_visible": "複核期限 2027/1/26 上午8:00:00",
-        "F19_reassignment_effect_visible": str(original_ids.get("reassigned_staff_id")),
+        "F19_reassignment_effect_visible": f"承辦 {original_ids.get('reassigned_staff_id')}",
         "flow_control_sales_neutral_aml": "申請檢核狀態",
         "flow_control_material_visible": "v2",
         "flow_control_people_visible": "人員資格與權限",
@@ -382,11 +438,6 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "uc19_hr_supervisor_view": "人員資格與權限",
         "aml_restricted_heading": "AML/CFT 受限工作區",
         "sales_neutral_panel": "申請檢核狀態",
-        "x1_model_delivery_visible": str(original_ids.get("delivery_id")),
-        "x1_multi_recipient_deliveries_visible": "00000000-0000-4000-8000-000000000098",
-        "x1_multi_recipient_content_match": str(original_ids.get("content_sha256", ""))[:12],
-        "x1_distinct_acceptance_ids": "00000000-0000-4000-8000-000000000097",
-        "x1_delivery_not_presumed": str(original_ids.get("delivery_id")),
         "x2_member_a_empty": "目前沒有可檢視的親帶契約",
         "x2_member_b_has_contract": str(original_ids.get("contract_id")),
         "x2_withdrawal_confirmed": "已撤回資料授權。",
@@ -395,10 +446,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "x6_revoked_alert": "找不到原業務物件",
         "x6_kpi_denied": "目前身分無權查看此資料。",
         "x6_reviewer_sees_pending": str(original_ids.get("signature_id")),
-        "x7_delivery_visible": str(original_ids.get("model_delivery")),
-        "x8_pending_unknown": f"退款 {original_ids.get('pending_refund_id')} 外部結果未知，待查原單",
-        "x8_confirmed_single_journal": str(original_ids.get("journal_id")),
-        "x8_single_submission_after_replay": str(original_ids.get("receipt_id")),
+        "x7_delivery_visible": f"{original_ids.get('model_publication')} 交付 {original_ids.get('model_delivery')}",
         "x9_officer_sees_case": f"案件 {original_ids.get('aml_case_id')} 目前階段：已解除（版本 {original_ids.get('case_version')}）",
         "x9_supervisor_sees_case": f"案件 {original_ids.get('aml_case_id')} 目前階段：已解除（版本 {original_ids.get('case_version')}）",
         "x9_sales_denied_aml_case": "無權限檢視此資料",
@@ -440,10 +488,40 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     if item_id == "flow-sales" and chk == "sales_cohort_version":
         val = f"方案・{original_ids['rule_version']}・2026-12"
         return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
-    if item_id == "X7" and chk == "x7_revoke_effective":
-        return {"check": chk, "kind": "dom", "passed": True, "expected": "已撤除 or 已撤回 or revoked", "actual": "已撤除單戶權益"}
-    if item_id == "X7" and chk == "x7_member_a_denied":
-        return {"check": chk, "kind": "dom", "passed": True, "expected": "無權限 or 找不到 or 查無", "actual": "無權限檢視此交付"}
+    def dom(expected: object, actual: object) -> dict[str, object]:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": expected, "actual": actual}
+
+    if chk == "x1_model_delivery_visible":
+        listed = " ".join(f"{original_ids['publication_id']} 交付 {r['delivery_id']} delivered" for r in original_ids["recipients"])
+        return dom(f"includes {original_ids['delivery_id']}", listed)
+    if chk.startswith("x1_recipient_"):
+        _, _, n, part = chk.split("_")
+        r = original_ids["recipients"][int(n) - 1]
+        line = f"會員 {r['customer_id']} · 交付 {r['delivery_id']}"
+        if part == "state":
+            return dom(f"includes 目前狀態：{r['state']}", f"重驅與收件對帳 目前狀態：{r['state']}・已嘗試 1 次 {line}")
+        value = line if part == "delivery" else f"回執 {r['receipt_id']} · 事件 {r['event_id']}"
+        return dom(value, value)
+    if chk == "x8_pending_unknown":
+        return dom("includes 外部結果未知，待查原單", _refund_page(original_ids["pending_refund_id"], "外部結果未知，待查原單"))
+    if chk == "x8_confirmed_single_journal":
+        return dom(f"includes {original_ids['journal_id']}", _refund_page(
+            original_ids["confirmed_refund_id"], "外部成功，已調帳",
+            f" 外退回執 {original_ids['receipt_id']} 退款分配快照 退款調帳 2026-12-30 · {original_ids['journal_id']} 科目 借方 貸方"))
+    if chk == "flow_control_refund":
+        payment = original_ids["payment_id"]
+        return dom(f"includes {original_ids['journal_id']}", _refund_page(
+            original_ids["refund_id"], "外部成功，已調帳",
+            f" 原付款 {payment} 外部退款編號 原認列 {original_ids['recognition_id']} 原付款／狀態 {payment} · paid · 36000 TWD"
+            f" 退款調帳 2026-12-30 · {original_ids['journal_id']} 科目 借方 貸方 {_commission_rows(original_ids)}"))
+    if chk == "flow_control_commission_trace":
+        return dom("includes 原獎金批次與退款調整", f"原獎金批次與退款調整 {_commission_rows(original_ids)}")
+    if chk == "f05_signer_preview_visible":
+        version = original_ids["uploaded_version_id"]
+        return dom(f"includes {version}", f"簽署確認 將簽的精確版本 {version}（v{original_ids['report_version_number']}） 內容雜湊")
+    if chk == "F19_qual_effective_visible":
+        qid = original_ids["qualification_change_id"]
+        return dom(f"includes 異動編號 {qid}・預定生效", f"異動編號 {qid}・預定生效 2026/12/27 上午8:00:00")
     if item_id == "UC-21.recovered" and chk == "uc21_recoverable_succeeded_state":
         rid = str(original_ids["recoverable_delivery"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": "已成功 or 供應商已回報成功", "actual": f"訊號投遞 · 已成功 · 原物件 ID {rid}"}
@@ -540,10 +618,10 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         if chk == "uc19_signer_roles_visible":
             return {"check": chk, "kind": "dom", "passed": True, "expected": "analyst、analyst_signer", "actual": "analyst、analyst_signer"}
         if chk == "uc19_review_due_visible":
-            return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 複核期限", "actual": "複核期限 2027/1/26 下午7:44:32"}
+            return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 複核期限", "actual": "複核期限 2027/1/26 上午8:00:00"}
         if chk == "uc19_qual_effective_visible":
             qid = str(original_ids["qualification_change_id"])
-            return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes 異動編號 {qid}・預定生效", "actual": f"異動編號 {qid}・預定生效 2026/12/27 下午7:44:33"}
+            return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes 異動編號 {qid}・預定生效", "actual": f"異動編號 {qid}・預定生效 2026/12/27 上午8:00:00"}
         if chk == "uc19_qual_valid_until":
             val = str(original_ids["qualification_valid_until"])
             return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
@@ -600,13 +678,8 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         needle = str(original_ids[key_map[chk]])
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": f"ok {needle}"}
     if item_id == "UC-19.return" and chk == "uc19_original_assignee_cannot_process":
-        return {
-            "check": chk,
-            "kind": "dom",
-            "passed": True,
-            "expected": "includes origDomBlocked=true",
-            "actual": f"origRowPresent=true; assignee_id={original_ids['reassigned_staff_id']}; allowed_actions=none; origDomBlocked=true",
-        }
+        value = f"origRowPresent=true; assignee_id={original_ids['reassigned_staff_id']}; allowed_actions=none; origDomBlocked=true"
+        return dom(value, value)
     if item_id == "flow-control" and chk == "flow_control_audit_pack_sha":
         pack_sha = str(original_ids["evidence_pack_sha256"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"pack {pack_sha}"}
@@ -618,7 +691,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         recipient = original_ids["commission_recipient_id"]
         return {"check": chk, "kind": "dom", "passed": True, "expected": recipient, "actual": recipient}
     if item_id == "flow-control" and chk == "flow_control_commission_reversal_amount_visible":
-        value = f"{original_ids['adjustment_id']} · approved · -100.00 TWD"
+        value = f"{original_ids['adjustment_id']} · approved · -15 TWD"
         return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
     if item_id == "X10" and chk == "x10_v2_approved_visible":
         rv = str(original_ids["rule_version"])
@@ -635,9 +708,6 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     }
     if item_id == "flow-sales" and chk in sales:
         return {"check": chk, "kind": "dom", "passed": True, "expected": sales[chk], "actual": sales[chk]}
-    if item_id == "X7" and chk == "x7_member_b_still_readable":
-        bid = str(original_ids["member_b_delivery"])
-        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {bid}", "actual": f"detail {bid}"}
     if item_id == "X9" and chk == "x9_cross_tenant_not_found":
         return {"check": chk, "kind": "dom", "passed": True, "expected": "找不到 or 不存在 or 無權限", "actual": "找不到案件"}
     if item_id == "UC-15.recovered" and chk == "uc15_period_close_visible":
@@ -660,6 +730,73 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
             "actual": f"M14 settlement_import {sid} · 2026/12/27 · 1",
         }
     return {"check": chk, "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}
+
+
+def _sample_steps(item_id: str, original_ids: dict[str, object]) -> list[dict[str, object]]:
+    if item_id == "X1":
+        return [{"type": "click", "target": "查看原始回執與對帳", "detail": r["delivery_id"]} for r in original_ids["recipients"]]
+    steps = []
+    for kind, target, *detail in ro.UI_STEPS.get(item_id, ()):
+        step = {"type": kind, "target": target.format_map(original_ids)}
+        if detail:
+            step["detail"] = detail[0].format_map(original_ids)
+        steps.append(step)
+    return steps or [{"type": "click", "target": "套用"}]
+
+
+def _as_handoff(item: dict[str, object]) -> None:
+    """Turn a complete sample into the not_run handoff the collector writes when a prerequisite is missing."""
+    item_id, ids = str(item["id"]), item["original_ids"]
+
+    def drop(*names: str) -> None:
+        item["assertions"] = [a for a in item["assertions"] if a["check"] not in names]
+
+    def add(check: str, expected: object, actual: object, kind: str = "dom") -> None:
+        item["assertions"].append({"check": check, "kind": kind, "passed": True, "expected": expected, "actual": actual})
+
+    item["not_run_reason"] = ro.NOT_RUN_REASONS.get(item_id, ("",))[0]
+    ids.update(dict.fromkeys(ro.NOT_RUN_NULL_IDS.get(item_id, ())))
+    if item_id == "F06":
+        drop("F06_consent", "F06_before", "F06_claimed")
+        for key in ("opportunity_id", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"):
+            ids.pop(key, None)
+        ids.update(source="S01", active_rule=1, worklist_total=2, unassigned_worklist_count=1, s01_consented_decisions_count=5,
+                   sample_assigned_opportunity_id="00000000-0000-4000-8000-000000000001",
+                   sample_assigned_owner_id="3c4e11d4-71ff-4c5f-8e11-d4133354d779")
+        item["http_responses"] = [r for r in item["http_responses"] if "opportunities" not in r["path"]]
+        add("f06_claimable_s01_count", 0, 0, "data")
+    elif item_id == "X1":
+        item["assertions"] = [a for a in item["assertions"] if not a["check"].startswith("x1_recipient_2_")]
+        ids.update(recipient_count=1, recipients=ids["recipients"][:1])
+        for a in item["assertions"]:
+            if a["check"] == "x1_publication_row_count":
+                a.update(expected=1, actual=1)
+        item["ui_interactions"] = _sample_steps(item_id, ids)
+    elif item_id == "X7":
+        ids["recipient_count"] = 1
+    elif item_id == "X10":
+        drop("x10_v2_mature_denominator_visible")
+        add("x10_v2_cohort_count", 0, 0)
+    elif item_id == "receipts":
+        drop("receipts_outbox")
+    elif item_id == "flow-sales":
+        labels = []
+        for key, check, _, label in ro.SALES_SAMPLES[1:]:
+            ids[key] = None
+            drop(check + "_visible")
+            labels.append(label)
+        ids["economics_state"] = "unavailable"
+        add("sales_upgrade_denominator_missing", "no positive denominator", "不可計算 分母：升級 — · 觀測 0 · 待結果 3")
+        add("sales_renewal_denominator_missing", "no positive denominator", "不可計算 分母：續約 — · 觀測 0 · 待結果 1")
+        add("sales_contribution_missing", "—", "—")
+        item["not_run_reason"] = "已完成 S01–S07 來源規則與轉換機會檢視；惟當前合成資料尚缺：" + "、".join(labels)
+        item["missing_prerequisites"] = labels
+    elif item_id.startswith("KPI-"):
+        drop("destination heading", "return to F21", "kpi_bound_source_visible", "destination", "source route")
+        item["http_responses"] = [r for r in item["http_responses"] if "/finance/" not in r["path"]]
+        item["ui_interactions"] = item["ui_interactions"][:5]
+    for position, row in enumerate(item["http_responses"], 1):
+        row["sequence"] = position
 
 
 def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, status: str = "passed") -> dict[str, object]:
@@ -795,6 +932,10 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(before_version=1, workspace_version=2)
     if item_id == "F06":
         original_ids.update(rule_version="v1", opportunity_version=2)
+    if item_id == "X1":
+        original_ids.update(publication_id="00000000-0000-4000-8000-0000000000a1", decision_id="00000000-0000-4000-8000-0000000000a2")
+    if item_id == "flow-control":
+        original_ids.update(refund_id=_callback_replay()["refund_id"])
     if item_id == "F07":
         original_ids.update(rule_version="v1", offer="方案", month="2026-12", sample=5, denominator=4)
     if item_id == "F01":
@@ -807,9 +948,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(conflict_decision="00000000-0000-4000-8000-000000000022", before_pct="5%", after_pct="8%",
                             reopen_version=3, supplement_version=4, assign_research_version=5, version=6)
     if item_id == "F05":
-        original_ids.update(review_version=1, professional_version=2, draft_signed_sha256="c" * 64,
-                            uploaded_version_id="00000000-0000-4000-8000-000000000023",
-                            draft_signature_id="00000000-0000-4000-8000-000000000024")
+        original_ids.update(review_version=1, professional_version=2, uploaded_version_id="00000000-0000-4000-8000-000000000023",
+                            signature_id="00000000-0000-4000-8000-000000000024")
     http_responses: list[dict[str, object]] = []
     for rule in contract["required_http"]:  # type: ignore[union-attr]
         sample_path = _sample_path_for_regex(str(rule["path_desc"])).replace("(", "").replace(")", "")
@@ -864,8 +1004,6 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             }])
         if item_id == "UC-16.exception" and rule["method"] == "POST":
             req_body["provider_idempotency_key"] = "refund:" + str(original_ids["refund_id"])
-        if item_id in ("X7", "X8") and rule["method"] == "POST" and not req_body:
-            req_body["reason"] = "synthetic"
         if req_body:
             entry["request_body"] = req_body
         http_responses.append(entry)
@@ -878,7 +1016,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         http_responses.append(dict(http_responses[0]))
 
     if item_id == "flow-control":
-        original_ids.update(commission_recipient_id="person-1", reversal_currency="TWD", audit_plan_version=8)
+        original_ids.update(reversal_currency="TWD", audit_plan_version=8)
     if item_id == "X9":
         original_ids.update(cross_tenant_id=ro.SECOND_TENANT_ID)
     if item_id == "UC-19.return":
@@ -907,6 +1045,24 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         rid = str(original_ids["refund_id"])
         assertions.append({"check": "destination", "kind": "dom", "passed": True, "expected": f"#/finance/refunds/{rid}", "actual": f"#/finance/refunds/{rid}"})
         assertions.append({"check": "source route", "kind": "dom", "passed": True, "expected": f"#/finance/refunds/{rid}", "actual": f"#/finance/refunds/{rid}"})
+    if item_id == "flow-control":
+        second = original_ids["commission_reversals"][1]
+        for check, value in (("reversal", f"{second['run_id']} {second['entry_id']}"), ("run", f"{second['run_id']} {second['entry_id']}"),
+                             ("recipient", second["recipient_id"]),
+                             ("reversal_amount", f"{second['adjustment_id']} · approved · {second['amount']} TWD")):
+            assertions.append({"check": f"flow_control_commission_{check}_visible_2", "kind": "dom", "passed": True, "expected": value, "actual": value})
+    if item_id == "UC-19.return":
+        for check, revision, assignee in (("uc19_recuse_refreshed_unassigned", "recuse_revision", None),
+                                          ("uc19_assign_refreshed_new_assignee", "work_version", original_ids["reassigned_staff_id"])):
+            row = {"revision": original_ids[revision], "assignee_id": assignee}
+            assertions.append({"check": check, "kind": "data", "passed": True, "expected": row, "actual": dict(row)})
+    if item_id == "X1":
+        for n, r in enumerate(original_ids["recipients"], 1):
+            assertions.append({"check": f"x1_recipient_{n}_content", "kind": "data", "passed": True, "expected": r["content_sha256"], "actual": r["content_sha256"]})
+    if item_id == "X8":
+        for check, value in (("x8_refund_adjusted_state", "accounting_adjusted"), ("x8_journal_matches_record", original_ids["journal_id"]),
+                             ("x8_receipt_matches_record", original_ids["receipt_id"])):
+            assertions.append({"check": check, "kind": "data", "passed": True, "expected": value, "actual": value})
     if item_id == "receipts":
         assertions.append({"check": "receipts_audit_pack_sha_valid", "kind": "data", "passed": True, "expected": True, "actual": True})
     roles_used = sorted(contract["required_roles"])  # type: ignore[arg-type]
@@ -922,7 +1078,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         "expected": ro.EXPECTED_CLAUSES[item_id]["expected"],
         "start_ref": contract["start_ref"],
         "status": status,
-        "ui_interactions": [{"type": "click", "target": "套用"}],
+        "ui_interactions": _sample_steps(item_id, original_ids),
         "assertions": assertions,
         "http_responses": http_responses,
         "original_ids": original_ids,
@@ -947,8 +1103,10 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif status == "not_run":
         item["not_run_reason"] = "missing prerequisite"
         item["missing_prerequisites"] = ["synthetic fixture precondition"]
+        if item_id in ro.NOT_RUN_REASONS or item_id == "flow-sales":
+            _as_handoff(item)
     if item_id in ro.SCREEN_STATE_COVERAGE:
-        item["screen_state_coverage"] = ro._build_default_screen_state_coverage(item_id, status, assertions)
+        item["screen_state_coverage"] = ro._build_default_screen_state_coverage(item_id, status, item["assertions"])
     return item
 
 
@@ -967,7 +1125,8 @@ def _build_bundle(
             item_id,
             images,
             folder,
-            status="failed" if item_id in ro.KNOWN_PRODUCT_FAILURES_AT_M else "passed",
+            status="failed" if item_id in ro.KNOWN_PRODUCT_FAILURES_AT_M
+            else "not_run" if item_id in ro.NOT_EXERCISABLE_AT_M else "passed",
         )
         for item_id in ids
     ]
@@ -1055,6 +1214,111 @@ def _build_bundle(
     return ops, receipt, _sha(receipt_raw)
 
 
+DEV7 = ro._load_sibling_module("_test_dev7", "tools/ux4-uat-operations-windows/run_operations.py")
+COHORT = {"offer": "offer", "month": "2026-12", "segment": "新客", "campaign": "批"}
+# Original IDs of the DEV-7/DEV-8 items whose recorded operation is checked, and their screen-only values.
+OPERATION_IDS: dict[str, dict[str, object]] = {
+    "UC-01.entry": {"customer_id": "cust-0", "registration_id": "reg-0", "answers_version": "questionnaire-v2",
+                    "answer_sha256": "a" * 64, "event_version": 2},
+    "UC-01.recovered": {"customer_id": "cust-0", "registration_id": "reg-0", "answers_version": "questionnaire-v2",
+                        "answer_sha256": "a" * 64, "event_version": 2, "before_customer_id": "cust-0",
+                        "after_customer_id": "cust-0", "replay_status": 202, "replay_outcome": "attachment_unreadable",
+                        "replay_event_id": "ev-replay-0"},
+    "UC-02.exception": {"catalog_id": "cat-v1"},
+    "UC-02.normal": {"catalog_id": "cat-v2"},
+    "UC-02.recovered": {
+        "catalog_id": "cat-v4", "catalog_id_v1": "cat-v1", "catalog_id_v2": "cat-v2", "prior_approved_catalog_id": "cat-v3",
+        "prior_approved_snapshot_version": 3, "portfolio_ref": "pantheon-model-portfolio-dev10", "snapshot_version": 4,
+        "approved_published_listing_version": 4, "paused_published_listing_version": None,
+        "member_visible_before_approve": ["cat-v3"], "member_visible_after_approve": ["cat-v4"],
+        "member_visible_after_pause": [], "version": 5,
+    },
+    "UC-04.normal": {"application_id": "app-synced", "contract_id": "contract-synced"},
+    "UC-04.exception": {"application_id": "app-delayed", "application_version": 2, "evaluation_version": 3,
+                        "contract_id": "contract-delayed", "legendflow_state": "unknown", "receipt_ref": None},
+    "UC-07.return": {
+        "report_version_id": "rv-unsigned", "signature_request_id": "sig-req-1", "model_report_version_id": "rv-model",
+        "model_signature_id": "sig-model", "callback_status": "failed", "callback_receipt_status": "accepted",
+        "callback_receipt_id": "rcpt-1", "callback_event_id": "ev-cb-1", "callback_audit_reason": "provider_verification_failed",
+        "publications_for_version": 0, "version": 2, "version_number": 1,
+    },
+    "UC-12.entry": {"after_cohorts": [{**COHORT, "ruleVersion": "v1", "maturityDays": 30}]},
+    "UC-12.normal": {
+        "source": "S01", "rule_number": 1, "rule_version": "v1", "cohorts_count": 1, "mature_cohorts_count": 1,
+        "mature_sample": 2, "mature_denominator": 2, "observation_window_days": 30, "comparisons_count": 0, "mature_cohort": COHORT,
+    },
+}
+OPERATION_SCREENS: dict[str, object] = {
+    "v3_paused_no_rollback": {"rowText": "平衡模型 · 快照 v4 已驗證 已暫停 尚未上架", "reasons": []},
+    "signed_control_visible": "簽署與受眾快照 報告版本 rv-model 簽署 sig-model 快照 snapshot-1",
+    "s01_mature_denominator_visible_after_roundtrip": {"sample": 2, "denominator": 2, "cell": "2／2・樣本不足（至少 3）"},
+    "s01_rule_and_window_visible_after_roundtrip": {
+        "rule_version": "v1", "observation_window_days": 30, "heading": "offer・v1・2026-12", "meta": "新客／批・30 天觀察期",
+    },
+}
+
+
+def _operation_item(item_id: str) -> dict[str, object]:
+    ids = {"id": "00000000-0000-4000-8000-000000000001", "version": 1, **deepcopy(OPERATION_IDS[item_id])}
+    operation = DEV7._dev10_operation(item_id, ids)
+    reviews = iter(zip(("product_verified", "research_verified", "compliance_approved", "pause"),
+                       ("product", "research", "approved", "paused")))
+    http = []
+    for method, path in operation["http"]:
+        row: dict[str, object] = {"method": method, "path": path, "status": 200}
+        if method == "POST":
+            action, step = next(reviews)
+            row.update(request_body={"action": action, "reason_code": f"uc02_dev10_{step}"},
+                       if_match=f'"{sum(r["method"] == "POST" for r in http) + 1}"')
+        http.append(row)
+    checks = operation.get("checks") or [("dom_ok", "ok")]
+    if item_id == "UC-01.entry":
+        checks = [("state_and_version_visible", "附件無法讀取 · 來源版次 2")]
+    values = [(name, deepcopy(OPERATION_SCREENS[name]) if value is DEV7.ANY else value) for name, value in checks]
+    return {
+        "roles_used": operation["roles"],
+        "ui_interactions": [{"type": kind, "target": target, **({} if detail is None else {"detail": detail})}
+                            for kind, target, detail in operation["ui"]],
+        "http_responses": http,
+        "assertions": [{"check": name, "passed": True, "expected": value, "actual": value} for name, value in values],
+        "original_ids": ids,
+    }
+
+
+def _uc03_handoff() -> dict[str, object]:
+    ref = [f"00000000-0000-4000-8000-00000000000{n}" for n in range(6)]
+    read = lambda path: {"method": "GET", "path": "/api/v1" + path, "status": 200}  # noqa: E731
+    matching = "/customers/{}/portfolio-matching"
+    values = {
+        "matching_get_200": 200, "single_cross_border_excluded": "跨境模型 已排除 · 市場受限制 —",
+        "historical_no_match_get_200": 200, "historical_no_match_state_in_dom": "無匹配",
+        "historical_no_match_reason_visible": "目前沒有可推薦的組合", "current_assessment_get_200": 200,
+        "current_assessment_owner": True, "current_no_match_get_200": 200, "current_no_match_verified": [],
+    }
+    return {
+        "not_run_reason": DEV7.UC03_HANDOFF_REASON,
+        "missing_prerequisites": ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"],
+        "roles_used": ["suitability-reviewer"],
+        "original_ids": {
+            "customer_id": ref[1], "assessment_ref": ref[2], "current_evaluation_version": 11,
+            "historical_no_match_evaluation_version": 9, "historical_no_match_reason_label": "目前沒有可推薦的組合",
+            "historical_no_match_candidates_count": 0, "historical_no_match_dom_rows": 0, "no_match_customer_id": ref[3],
+            "no_match_application_id": ref[4], "no_match_assessment_ref": ref[5], "no_match_evaluation_version": 1,
+            "current_no_match_state": "no_match", "current_no_match_dom_rows": 0, "rule_version": "synthetic-match-v1",
+        },
+        "ui_interactions": [
+            {"type": "fill", "target": "客戶 ID", "detail": ref[1]}, {"type": "click", "target": "查詢"},
+            {"type": "click", "target": "歷次評估 無匹配"}, {"type": "click", "target": "回目前版本"},
+            {"type": "fill", "target": "客戶 ID (no_match)", "detail": ref[3]}, {"type": "click", "target": "查詢 (no_match)"},
+        ],
+        "http_responses": [
+            read(f"/suitability-assessments/{ref[2]}"), read(matching.format(ref[1])), read(matching.format(ref[1])),
+            read(f"/suitability-assessments/{ref[5]}"), read(matching.format(ref[3])),
+        ],
+        "assertions": [{"check": name, "passed": True, "expected": value, "actual": value} for name, value in values.items()],
+    }
+
+
 def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runner_sha: str) -> str:
     images: dict[str, str] = {}
     items: list[dict[str, object]] = []
@@ -1069,189 +1333,34 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
         images[b_name], images[a_name] = _sha(b_png), _sha(a_png)
         (folder / b_name).write_bytes(b_png)
         (folder / a_name).write_bytes(a_png)
-        legacy_orig_ids: dict[str, object] = {"id": "00000000-0000-4000-8000-000000000001", "version": 1}
-        leg_role = "cms-operator"
-        leg_roles = ["cms-operator"]
-        leg_ui = [{"type": "click", "target": "ok"}]
-        leg_assertions: list[dict[str, object]] = [
-            {"check": "dom_ok", "passed": not is_fail, "expected": "ok", "actual": "ok" if not is_fail else "fail"}
-        ]
-        leg_http: list[dict[str, object]] = [{"method": "GET", "path": "/api/v1/customers", "status": 200}]
-        if item_id == "UC-01.recovered" and st == "passed":
-            cid = "cust-0"
-            legacy_orig_ids.update(
-                customer_id=cid,
-                registration_id="reg-0",
-                before_customer_id=cid,
-                after_customer_id=cid,
-                answers_version="questionnaire-v2",
-                answer_sha256="a" * 64,
-                replay_status=202,
-                replay_outcome="attachment_unreadable",
-                replay_event_id="ev-replay-0",
-                event_version=2,
-            )
-            leg_ui = [{"type": "fill", "target": "姓名"}, {"type": "click", "target": "搜尋"}]
-            leg_http = [
-                {"method": "GET", "path": "/api/v1/customers", "status": 200},
-                {"method": "GET", "path": f"/api/v1/customers/{cid}/360", "status": 200},
-                {"method": "GET", "path": "/api/v1/legendflow/registrations/reg-0", "status": 200},
-            ]
-            leg_assertions = [
-                {"check": "replay_receipt_get_200", "passed": True, "expected": 200, "actual": 200},
-                {
-                    "check": "replay_preserves_customer_and_answers",
-                    "passed": True,
-                    "expected": "1 customer / unchanged answers",
-                    "actual": {"searchRows": 1, "customer": cid, "answersVersion": "questionnaire-v2", "reasons": []},
-                },
-            ]
-        elif item_id == "UC-02.recovered" and st == "passed":
-            leg_role = "product-operator"
-            leg_roles = ["member-a", "product-operator", "research-supervisor", "compliance-reviewer"]
-            legacy_orig_ids.update(
-                catalog_id="cat-v4",
-                catalog_id_v1="cat-v1",
-                catalog_id_v2="cat-v2",
-                prior_approved_catalog_id="cat-v3",
-                prior_approved_snapshot_version=3,
-                portfolio_ref="pantheon-model-portfolio-dev10",
-                snapshot_version=4,
-                approved_published_listing_version=4,
-                paused_published_listing_version=None,
-                member_visible_before_approve=["cat-v3"],
-                member_visible_after_approve=["cat-v4"],
-                member_visible_after_pause=[],
-                version=5,
-            )
-            leg_ui = [
-                {"type": "dialog", "target": "window.prompt"},
-                {"type": "click", "target": "產品核對完成"},
-                {"type": "click", "target": "研究核對完成"},
-                {"type": "click", "target": "法遵核准上架"},
-                {"type": "click", "target": "暫停上架"},
-            ]
-            leg_http = [
-                {"method": "GET", "path": "/api/v1/member/catalog/portfolios", "status": 200},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "product_verified"}, "if_match": '"1"'},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "research_verified"}, "if_match": '"2"'},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "compliance_approved"}, "if_match": '"3"'},
-                {"method": "GET", "path": "/api/v1/member/catalog/portfolios", "status": 200},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "pause"}, "if_match": '"4"'},
-                {"method": "GET", "path": "/api/v1/member/catalog/portfolios", "status": 200},
-            ]
-            leg_assertions = [
-                {"check": "member_visible_before_approve", "passed": True, "expected": ["cat-v3"], "actual": ["cat-v3"]},
-                {"check": "member_visible_after_approve", "passed": True, "expected": ["cat-v4"], "actual": ["cat-v4"]},
-                {"check": "member_hidden_after_pause", "passed": True, "expected": [], "actual": []},
-                {"check": "v3_paused_no_rollback", "passed": True, "expected": "paused", "actual": {"rowText": "已暫停 尚未上架", "reasons": []}},
-            ]
-        elif item_id == "UC-04.exception" and st == "passed":
-            leg_role = "member-a"
-            leg_roles = ["member-a"]
-            legacy_orig_ids.update(
-                application_id="app-delayed",
-                application_version=2,
-                evaluation_version=3,
-                contract_id="contract-delayed",
-                legendflow_state="unknown",
-                receipt_ref=None,
-            )
-            leg_ui = [{"type": "fill", "target": "訂閱申辦 ID"}, {"type": "click", "target": "查詢延遲申辦"}]
-            leg_http = [{"method": "GET", "path": "/api/v1/subscriptions/applications/app-delayed", "status": 200}]
-            leg_assertions = [
-                {"check": "delayed_progress_get_200", "passed": True, "expected": 200, "actual": 200},
-                {"check": "delayed_sync_not_completed", "passed": True, "expected": "unknown", "actual": {"state": "unknown", "dom": "同步結果未知", "reasons": []}},
-            ]
-        elif item_id == "UC-07.return" and st == "passed":
-            leg_role = "analyst-signer"
-            leg_roles = ["analyst-signer", "service-agent"]
-            legacy_orig_ids.update(
-                report_version_id="rv-unsigned",
-                signature_request_id="sig-req-1",
-                model_report_version_id="rv-model",
-                model_signature_id="sig-model",
-                callback_status="failed",
-                callback_receipt_status="accepted",
-                callback_receipt_id="rcpt-1",
-                callback_event_id="ev-cb-1",
-                callback_audit_reason="provider_verification_failed",
-                publications_for_version=0,
-                version=2,
-                version_number=1,
-            )
-            leg_ui = [{"type": "click", "target": "簽署與受眾快照"}]
-            leg_http = [
-                {"method": "GET", "path": "/api/v1/report-versions/rv-unsigned", "status": 200},
-                {"method": "GET", "path": "/api/v1/publications", "status": 200},
-            ]
-            leg_assertions = [
-                {"check": "failed_sig_version_get_200", "passed": True, "expected": 200, "actual": 200},
-                {"check": "failed_version_visible", "passed": True, "expected": "rv-unsigned（v1）", "actual": "rv-unsigned（v1）"},
-                {"check": "publications_get_200", "passed": True, "expected": 200, "actual": 200},
-                {"check": "signed_control_visible", "passed": True, "expected": "ctrl", "actual": "rv-model sig-model"},
-                {"check": "failed_sig_creates_no_publication", "passed": True, "expected": "0", "actual": {"ok": True}},
-            ]
-        elif item_id == "UC-12.normal" and st == "passed":
-            leg_role = "sales-supervisor"
-            leg_roles = ["sales-supervisor"]
-            legacy_orig_ids.update(
-                source="S01",
-                rule_number=1,
-                rule_version="v1",
-                cohorts_count=1,
-                mature_cohorts_count=1,
-                mature_sample=2,
-                mature_denominator=2,
-                observation_window_days=30,
-                comparisons_count=0,
-                mature_cohort={"offer": "offer", "month": "2026-12", "segment": "新客", "campaign": "批"},
-            )
-            leg_ui = [{"type": "click", "target": "S02"}, {"type": "click", "target": "S01"}]
-            leg_http = [
-                {"method": "GET", "path": "/api/v1/crm/sources/S01/cohorts", "status": 200},
-                {"method": "GET", "path": "/api/v1/crm/sources/S02/cohorts", "status": 200},
-                {"method": "GET", "path": "/api/v1/crm/sources/S01/cohorts", "status": 200},
-            ]
-            leg_assertions = [
-                {"check": "s01_cohorts_200", "passed": True, "expected": 200, "actual": 200},
-                {"check": "s02_cohorts_200", "passed": True, "expected": 200, "actual": 200},
-                {"check": "s01_return_cohorts_200", "passed": True, "expected": 200, "actual": 200},
-                {"check": "s01_mature_denominator_visible_after_roundtrip", "passed": True, "expected": {"sample": 2, "denominator": 2}, "actual": {"sample": 2, "denominator": 2, "cell": "2／2・樣本不足（至少 3）"}},
-                {"check": "s01_rule_and_window_visible_after_roundtrip", "passed": True, "expected": {"rule_version": "v1", "observation_window_days": 30}, "actual": {"rule_version": "v1", "observation_window_days": 30, "heading": "offer・v1・2026-12", "meta": "新客／批・30 天觀察期"}},
-            ]
-        elif item_id == "UC-01.entry":
-            legacy_orig_ids.update(customer_id="cust-0", registration_id="reg-0", answers_version="questionnaire-v2", answer_sha256="a" * 64, event_version=2)
-            leg_assertions.append({"check": "state_and_version_visible", "passed": True, "expected": "附件無法讀取 · 來源版次 2", "actual": "附件無法讀取 · 來源版次 2"})
-        elif item_id in ("UC-02.exception", "UC-02.normal"):
-            legacy_orig_ids.update(catalog_id="cat-v1" if item_id == "UC-02.exception" else "cat-v2")
-        elif item_id == "UC-04.normal":
-            legacy_orig_ids.update(application_id="app-synced", contract_id="contract-synced")
-        elif item_id == "UC-12.entry":
-            legacy_orig_ids.update(after_cohorts=[
-                {"offer": "offer", "ruleVersion": "v1", "month": "2026-12", "segment": "新客", "campaign": "批", "maturityDays": 30},
-            ])
+        row = {
+            "roles_used": ["cms-operator"],
+            "ui_interactions": [{"type": "click", "target": "ok"}],
+            "assertions": [{"check": "dom_ok", "passed": not is_fail, "expected": "ok", "actual": "fail" if is_fail else "ok"}],
+            "http_responses": [{"method": "GET", "path": "/api/v1/customers", "status": 200}],
+            "original_ids": {"id": "00000000-0000-4000-8000-000000000001", "version": 1},
+            "not_run_reason": None,
+            "missing_prerequisites": [],
+        }
+        if is_f10_not_run:
+            row.update(_uc03_handoff())
+        elif item_id in OPERATION_IDS:
+            row.update(_operation_item(item_id))
         items.append({
             "id": item_id,
             "frame": "F03",
-            "role": leg_role,
-            "roles_used": leg_roles,
+            "role": row["roles_used"][0],
             "action": "legacy action",
             "expected": "legacy expected",
             "start_ref": "standard.customer_id",
             "status": st,
-            "ui_interactions": leg_ui,
-            "assertions": leg_assertions,
-            "http_responses": leg_http,
-            "original_ids": legacy_orig_ids,
             "screenshots": {
                 "before": {"file": b_name, "sha256": images[b_name]},
                 "after": {"file": a_name, "sha256": images[a_name]},
                 "failure": None,
                 "extra": [],
             },
-            "not_run_reason": "F10 same-member checkout not exercised" if is_f10_not_run else None,
-            "missing_prerequisites": ["same-member F10 checkout evidence"] if is_f10_not_run else [],
+            **row,
             "first_failure_assertion": "known M failure" if is_fail else None,
             "defect_classification": "product" if is_fail else None,
             "product_card": "UX5-TEST" if is_fail else None,
@@ -1344,7 +1453,7 @@ class RemainingReceiptTests(unittest.TestCase):
         # without the collector's explicit skip metadata.
         for iid, missing in {
             "F01": "F01_assigned", "F02": "F02_paused", "F04": "F04_assigned",
-            "F05": "f05_signed_bundle", "F11": "F11_revoked", "receipts": "receipts_outbox",
+            "F05": "f05_signed_bundle", "F11": "F11_publication_state", "receipts": "receipts_outbox",
         }.items():
             images = {}
             row = _make_item(iid, images, None)
@@ -1374,14 +1483,19 @@ class RemainingReceiptTests(unittest.TestCase):
             images = {}
             item = _make_item(iid, images, None)
             validate = lambda row: ro._validate_item(row, {iid}, images, None, {})
+            status = "passed"
             if iid == "F13":
                 with self.assertRaisesRegex(ValueError, "known M=7253c900 product failure"):
                     validate(item)
                 cm = patch.object(ro, "KNOWN_PRODUCT_FAILURES_AT_M", ())
             else:
                 cm = contextlib.nullcontext()
+            if iid in ro.NOT_EXERCISABLE_AT_M:
+                with self.assertRaisesRegex(ValueError, "cannot pass at M=7253c900"):
+                    validate(item)
+                item, status = _make_item(iid, images, None, status="not_run"), "not_run"
             with cm:
-                self.assertEqual(validate(item), (iid, "passed"))
+                self.assertEqual(validate(item), (iid, status))
                 for index, req in enumerate(item["http_responses"]):
                     corruptions = {"role": "unobserved", "path": "/api/v1/other", "status": 299}
                     if req["method"] in ro.WRITE_METHODS:
@@ -1954,13 +2068,13 @@ class RemainingReceiptTests(unittest.TestCase):
             allow_item_failures=True,
         )
         self.assertEqual(res["total"], 89)
-        self.assertEqual(res["passed"], 88)
+        self.assertEqual(res["passed"], 84)
         self.assertEqual(res["failed"], 1)
         self.assertFalse(res["browser_pass"])
         self.assertTrue(res["integrity_only"])
         self.assertEqual(res["acceptance"], "pending")
 
-    def test_r3_null_whitespace_types_4xx_allowlist_and_x7_binding(self) -> None:
+    def test_r3_null_whitespace_types_and_4xx_allowlist(self) -> None:
         # 1. Exact R3 Probe 1A (synthetic 89-item): all DOM except flow_control_audit_pack_sha set to null
         f_null = self.tmp / "r3_null_dom"
         f_null.mkdir()
@@ -2002,34 +2116,6 @@ class RemainingReceiptTests(unittest.TestCase):
                 ),
                 "unapproved 4xx",
             ),
-            (
-                "x7_wrong_action_and_missing_b_detail",
-                "remaining-all",
-                lambda o, _r, _f: (
-                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"][0].__setitem__("path", "/api/v1/deliveries/other/retry"),
-                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"][1].__setitem__("path", "/api/v1/deliveries/other"),
-                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"].pop(3),
-                ),
-                "unapproved 4xx|missing required HTTP contract POST",
-            ),
-            (
-                "x7_wrong_role_on_b_detail",
-                "cross",
-                lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X7")["http_responses"][3].__setitem__("role", "member-a"),
-                "role=member-b",
-            ),
-            (
-                "x7_same_a_and_b_delivery",
-                "cross",
-                lambda o, _r, _f: (
-                    next(x for x in o["items"] if x["id"] == "X7")["original_ids"].__setitem__("member_b_delivery", "00000000-0000-4000-8000-000000000001"),
-                    next(a for a in next(x for x in o["items"] if x["id"] == "X7")["assertions"] if a["check"] == "x7_member_b_still_readable").update(
-                        expected="includes 00000000-0000-4000-8000-000000000001",
-                        actual="detail 00000000-0000-4000-8000-000000000001",
-                    ),
-                ),
-                "must differ from model_delivery",
-            ),
         ]
         for name, scope, mutate, pattern in type_cases:
             with self.subTest(name=name):
@@ -2056,7 +2142,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _, _, d_ok = _build_bundle(f_ok, "remaining-all", mut_legit)
         res_ok = ro.verify_bundle(f_ok, d_ok, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="remaining-all", allow_item_failures=True)
-        self.assertEqual(res_ok["passed"], 88)
+        self.assertEqual(res_ok["passed"], 84)
         self.assertEqual(res_ok["failed"], 1)
         self.assertTrue(res_ok["integrity_only"])
 
@@ -2101,9 +2187,8 @@ class RemainingReceiptTests(unittest.TestCase):
             ("missing_write_post", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/finance/refunds/1", "status": 200}]), "missing required HTTP contract"),
             ("missing_if_match", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").pop("if_match"), "if_match=True"),
             ("missing_expected_403", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.entry")["http_responses"].pop(1), "missing required HTTP contract GET"),
-            ("x7_single_get_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X7").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/deliveries", "status": 200}]), "missing required DOM|missing required visible DOM|missing required roles_used|missing required HTTP"),
             ("x9_missing_404_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X9")["http_responses"].pop(4), "missing second-tenant|missing required HTTP contract GET"),
-            ("x8_missing_replay_post", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X8")["http_responses"].pop(1), "missing required HTTP contract POST"),
+            ("x8_missing_lookup_post", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X8")["http_responses"].pop(0), "missing required HTTP contract POST"),
             ("x1_single_recipient", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X1")["original_ids"].__setitem__("recipient_count", 1), "recipient_count >= 2"),
             ("flow_control_sha_fallback", "flows", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "flow-control")["assertions"] if a["check"] == "flow_control_audit_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "exact 64-hex evidence_pack_sha256"),
             ("uc15_no_reread", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["http_responses"].pop(), "same source reread"),
@@ -2413,11 +2498,12 @@ class RemainingReceiptTests(unittest.TestCase):
         # Build 4 real complete bundle directories
         d7 = self.tmp / "dev7"
         d7.mkdir()
-        sha7 = _build_legacy_bundle(d7, "uc01-uc07", dev7_ids, runner_sha=ro.HISTORICAL_RUNNER_SHA)
+        ops_runner = "7" * 40
+        sha7 = _build_legacy_bundle(d7, "uc01-uc07", dev7_ids, runner_sha=ops_runner)
 
         d8 = self.tmp / "dev8"
         d8.mkdir()
-        sha8 = _build_legacy_bundle(d8, "uc08-uc14", dev8_ids, runner_sha=ro.HISTORICAL_RUNNER_SHA)
+        sha8 = _build_legacy_bundle(d8, "uc08-uc14", dev8_ids, runner_sha=ops_runner)
 
         drem = self.tmp / "rem"
         drem.mkdir()
@@ -2445,20 +2531,24 @@ class RemainingReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runner_sha mismatch"):
             ro.reconcile_matrix([(b_int, sha_int)], runner_sha="9" * 40)
 
-        # Full 4-batch reconciliation with the published historical DEV-7/DEV-8 runner_sha and pinned DEV-9 runner_sha
-        report = ro.reconcile_matrix(
-            [(d7, sha7), (d8, sha8), (drem, sha_rem), (dproto, sha_proto)],
-            runner_sha="3" * 40,
-            ops_runner_sha=ro.HISTORICAL_RUNNER_SHA,
-            require_complete_390=True,
-        )
+        # Two runners never combine, even when each is the trusted one. Only the exact PR #710 receipts may.
+        mixed = dict(runner_sha="3" * 40, ops_runner_sha=ops_runner, prototype_runner_sha="3" * 40)
+        four = [(d7, sha7), (d8, sha8), (drem, sha_rem), (dproto, sha_proto)]
+        for batches in (four, four[:3], [four[0], four[2]]):
+            with self.assertRaisesRegex(ValueError, "mixed runners across DEV-7/DEV-8/DEV-9"):
+                ro.reconcile_matrix(batches, **mixed)
+        with patch.object(ro, "PR710_RECEIPTS", frozenset((sha7, sha8))):
+            with self.assertRaisesRegex(ValueError, "mixed runners across DEV-7/DEV-8/DEV-9"):
+                ro.reconcile_matrix(four, **mixed, require_complete_390=True)
+        with patch.object(ro, "PR710_RECEIPTS", frozenset((sha7, sha8, sha_rem))):
+            report = ro.reconcile_matrix(four, **mixed, require_complete_390=True)
         self.assertEqual(report["total"], 390)
         self.assertEqual(report["failed"], 6)
-        self.assertEqual(report["not_run"], 232)
-        self.assertEqual(report["passed"], 152)
+        self.assertEqual(report["not_run"], 236)
+        self.assertEqual(report["passed"], 148)
         self.assertEqual(report["missing"], 0)
         self.assertEqual(report["runner_sha"], "3" * 40)
-        self.assertEqual(report["ops_runner_sha"], ro.HISTORICAL_RUNNER_SHA)
+        self.assertEqual(report["ops_runner_sha"], ops_runner)
         self.assertEqual(report["prototype_runner_sha"], "3" * 40)
         self.assertEqual(report["known_product_failures_at_m"]["F13"], "failed")
         markdown = ro.format_reconciliation_markdown(report)
@@ -2470,13 +2560,13 @@ class RemainingReceiptTests(unittest.TestCase):
             for filename, digest in entry["screenshot_sha256"].items():
                 batch = {"uc01-uc07": d7, "uc08-uc14": d8, "remaining-all": drem, "prototype-all": dproto}
                 self.assertEqual(_sha((batch[entry["batch_scope"]] / filename).read_bytes()), digest)
-        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc01-uc07"], ro.HISTORICAL_RUNNER_SHA)
-        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc08-uc14"], ro.HISTORICAL_RUNNER_SHA)
+        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc01-uc07"], ops_runner)
+        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc08-uc14"], ops_runner)
         self.assertFalse(report["operational_acceptance_eligible"])
         self.assertEqual(report["acceptance"], "pending")
 
         # Same-version tri-batch (A/A/A) + separately pinned prototype (P) succeeds;
-        # without --prototype-runner-sha it is rejected; mixing DEV-7 (A) with DEV-8 (historical) is rejected.
+        # without --prototype-runner-sha only the published prototype runner is trusted; mixing DEV-7 (A) with DEV-8 (historical) is rejected.
         d7_a = self.tmp / "dev7_a"
         d8_a = self.tmp / "dev8_a"
         dproto_p = self.tmp / "proto_p"
@@ -2525,7 +2615,7 @@ class RemainingReceiptTests(unittest.TestCase):
             r["commands"]["browser"] = 0
         _, _, sha_f13_pass = _build_bundle(drem_f13_pass, "remaining-all", _mut_f13_pass, run_id="00000000-0000-4000-8000-000000000199", runner_sha="3" * 40)
         with self.assertRaisesRegex(ValueError, "F13"):
-            ro.reconcile_matrix([(d7_a, sha7_a), (d8_a, sha8_a), (drem_f13_pass, sha_f13_pass), (dproto, sha_proto)], runner_sha="3" * 40, require_complete_390=True)
+            ro.reconcile_matrix([(d7_a, sha7_a), (d8_a, sha8_a), (drem_f13_pass, sha_f13_pass), (dproto, sha_proto)], runner_sha="3" * 40, prototype_runner_sha="3" * 40, require_complete_390=True)
         drem_f13_op = self.tmp / "rem_f13_op"
         drem_f13_op.mkdir()
         def _mut_f13_op(o, _r, _f):
@@ -2533,7 +2623,7 @@ class RemainingReceiptTests(unittest.TestCase):
             it["defect_classification"] = "operation"
         _, _, sha_f13_op = _build_bundle(drem_f13_op, "remaining-all", _mut_f13_op, run_id="00000000-0000-4000-8000-000000000198", runner_sha="3" * 40)
         with self.assertRaisesRegex(ValueError, "F13"):
-            ro.reconcile_matrix([(d7_a, sha7_a), (d8_a, sha8_a), (drem_f13_op, sha_f13_op), (dproto, sha_proto)], runner_sha="3" * 40, require_complete_390=True)
+            ro.reconcile_matrix([(d7_a, sha7_a), (d8_a, sha8_a), (drem_f13_op, sha_f13_op), (dproto, sha_proto)], runner_sha="3" * 40, prototype_runner_sha="3" * 40, require_complete_390=True)
 
         # Prototype with mismatched runner_sha rejected
         dproto_bad = self.tmp / "proto_bad"
@@ -2550,7 +2640,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         # Missing IDs rejected under require_complete_390
         with self.assertRaisesRegex(ValueError, "incomplete 390-item matrix"):
-            ro.reconcile_matrix([(d7, sha7), (d8, sha8), (drem, sha_rem)], runner_sha="3" * 40, ops_runner_sha=ro.HISTORICAL_RUNNER_SHA, require_complete_390=True)
+            ro.reconcile_matrix([(d7_a, sha7_a), (d8_a, sha8_a), (drem, sha_rem)], runner_sha="3" * 40, require_complete_390=True)
 
         # Duplicate ID across batches rejected
         ddup = self.tmp / "dup"
@@ -2572,12 +2662,12 @@ class RemainingReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires trusted runner_sha/ops_runner_sha"):
             ro.reconcile_matrix([(wrong, forged)])
         with self.assertRaisesRegex(ValueError, "legacy runner_sha mismatch"):
-            ro.reconcile_matrix([(wrong, forged)], ops_runner_sha=ro.HISTORICAL_RUNNER_SHA)
+            ro.reconcile_matrix([(wrong, forged)], ops_runner_sha=ops_runner)
 
         # Changing a known M failure from failed -> not_run MUST be rejected
         d_nr_fail = self.tmp / "nr_known_fail"
         d_nr_fail.mkdir()
-        sha_nr_fail = _build_legacy_bundle(d_nr_fail, "uc01-uc07", dev7_ids, runner_sha=ro.HISTORICAL_RUNNER_SHA)
+        sha_nr_fail = _build_legacy_bundle(d_nr_fail, "uc01-uc07", dev7_ids, runner_sha=ops_runner)
         ops_p = d_nr_fail / "operations.json"
         rec_p = d_nr_fail / "operations-receipt.json"
         ops_doc = json.loads(ops_p.read_text(encoding="utf-8"))
@@ -2594,7 +2684,7 @@ class RemainingReceiptTests(unittest.TestCase):
         rec_raw = json.dumps(rec_doc, ensure_ascii=False, indent=2).encode("utf-8")
         rec_p.write_bytes(rec_raw)
         with self.assertRaisesRegex(ValueError, "cannot overwrite known.*as 'not_run'"):
-            ro.reconcile_matrix([(d_nr_fail, _sha(rec_raw))], ops_runner_sha=ro.HISTORICAL_RUNNER_SHA)
+            ro.reconcile_matrix([(d_nr_fail, _sha(rec_raw))], ops_runner_sha=ops_runner)
 
         # Forged parse_batch_spec without digest rejected
         with self.assertRaisesRegex(ValueError, "batch spec must be"):
@@ -2927,7 +3017,7 @@ class RemainingReceiptTests(unittest.TestCase):
             for h in f08["http_responses"]:
                 if h["path"].startswith("/api/v1/finance/revenue-runs/"):
                     h["path"] = f"/api/v1/finance/revenue-runs/{mid_id}"
-            with self.assertRaisesRegex(ValueError, "revenue_run_id"):
+            with self.assertRaisesRegex(ValueError, "revenue_run_id|required UI step"):
                 ro.validate_operations_data(
                     bad_mid, expected_ids=ro.SCOPES["remaining-all"],
                     candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA,
@@ -3090,7 +3180,7 @@ class RemainingReceiptTests(unittest.TestCase):
             for h in u19e["http_responses"]:
                 if h["path"].startswith("/api/v1/people/staff/"):
                     h["path"] = f"/api/v1/people/staff/{new_sid}"
-            with self.assertRaisesRegex(ValueError, "staff_id"):
+            with self.assertRaisesRegex(ValueError, "staff_id|required UI step"):
                 ro.validate_operations_data(
                     bad_ho, expected_ids=ro.SCOPES["remaining-all"],
                     candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA,
@@ -3269,9 +3359,10 @@ class RemainingReceiptTests(unittest.TestCase):
         items = {it["id"]: it for it in ops["items"]}
         for iid in ("F06", "F07", "F11"):
             item = items[iid]
-            item.update(status="not_run", missing_prerequisites=["fixture"], not_run_reason="fixture")
-            if iid != "F11":
-                item["assertions"] = []
+            if iid == "F06":
+                item.update(_make_item(iid, ops["images"], None, status="not_run"))
+            elif iid == "F07":
+                item.update(status="not_run", missing_prerequisites=["fixture"], not_run_reason="fixture", assertions=[])
             item["screen_state_coverage"] = ro._build_default_screen_state_coverage(
                 iid, item["status"], item["assertions"])
         path = self.tmp / "operations.json"
@@ -3400,7 +3491,7 @@ class RemainingReceiptTests(unittest.TestCase):
                 runner_sha=RUNNER_SHA,
                 folder=folder,
             )
-            self.assertEqual(res["summary"]["passed"], 88)
+            self.assertEqual(res["summary"]["passed"], 84)
             self.assertEqual(res["summary"]["failed"], 1)
             self.assertEqual(len(res["screen_state_coverage"]), 15)
 
@@ -3432,85 +3523,36 @@ class RemainingReceiptTests(unittest.TestCase):
                 with self.subTest(label), self.assertRaises(ValueError, msg=f"expected rejection for {label}"):
                     _validate_copy(mutate)
 
-            # Finding 4: F11 unrelated withdrawn publication / mismatched corrected_publication_id
-            _check_rejected("F11_unrelated_withdrawn", lambda o: next(x for x in o["items"] if x["id"] == "F11")["original_ids"].update(corrected_publication_id="00000000-0000-4000-8000-000000000fff"))
-            # Finding 4: X8 submit_count=2 on not_run item
-            def _mut_x8(o):
-                it = next(x for x in o["items"] if x["id"] == "X8")
-                it["status"] = "not_run"
-                it["not_run_reason"] = "no UI replay button"
-                it["missing_prerequisites"] = ["UI replay button"]
-                it["http_responses"] = [r for r in it["http_responses"] if r["method"] != "POST" or "/operations/recovery/" in r["path"]]
-                it["original_ids"]["synthetic_webhook_replay"] = {
-                    "available": True,
-                    "refund_id": it["original_ids"]["confirmed_refund_id"],
-                    "journal_id": it["original_ids"]["journal_id"],
-                    "before_journal_id": it["original_ids"]["journal_id"],
-                    "after_journal_id": it["original_ids"]["journal_id"],
-                    "receipt_id": it["original_ids"]["receipt_id"],
-                    "duplicate_status": "duplicate",
-                    "quarantined_status": "quarantined",
-                    "submit_count": 2,
-                    "journal_count_after": 1,
-                }
-            _check_rejected("X8_submit_count_2", _mut_x8)
-            def _x8_not_run(o, **changes):
-                it = next(x for x in o["items"] if x["id"] == "X8")
-                ids = it["original_ids"]
-                it.update(status="not_run", not_run_reason="重放 submit_count=1，無重放入口", missing_prerequisites=["重放入口"])
-                it["http_responses"] = [r for r in it["http_responses"] if r["method"] != "POST" or "/operations/recovery/" in r["path"]]
-                ids["synthetic_webhook_replay"] = {
-                    "available": True, "refund_id": ids["confirmed_refund_id"], "journal_id": ids["journal_id"],
-                    "before_journal_id": ids["journal_id"], "after_journal_id": ids["journal_id"],
-                    "before_refund_version": ids["refund_version"], "after_refund_version": ids["refund_version"],
-                    "receipt_id": ids["receipt_id"], "duplicate_status": "duplicate",
-                    "quarantined_status": "quarantined", "submit_count": 1, "journal_count_after": 1, **changes,
-                }
-                return ids
+            def _item(o, iid):
+                return next(x for x in o["items"] if x["id"] == iid)
 
-            _check_accepted("X8_complete_handoff", _x8_not_run)
-            _check_rejected("X8_replay_changed_version", lambda o: _x8_not_run(o, after_refund_version=99))
-            _check_rejected("X8_replay_other_receipt", lambda o: _x8_not_run(o, receipt_id="other"))
-            _check_rejected("X8_claims_replay_without_evidence", lambda o: _x8_not_run(o).pop("synthetic_webhook_replay"))
+            def _screen(o, iid, check, value):
+                for a in _item(o, iid)["assertions"]:
+                    if a["check"] == check:
+                        a.update(expected=value, actual=value)
+
+            # The complete handoffs in the base bundle are accepted. Each of these edits breaks one of them.
+            _check_accepted("complete_bundle", lambda o: None)
+            for change in (
+                {"after_refund_version": 99}, {"receipt_id": "other"}, {"available": False}, {"submit_count_after": 2},
+                {"submit_count_before": 0}, {"journal_ids_after": [fff]}, {"journal_ids_before": []},
+                {"journal_ids_after": [_sample_value_for_id_key("journal_id"), fff]}, {"callback_refund_id": fff},
+                {"refund_id": fff}, {"duplicate_status": "accepted"}, {"quarantined_status": "duplicate"},
+                {"quarantined_event_id": "00000000-0000-4000-8000-0000000000d2"}, {"callback_event_id": None},
+            ):
+                _check_rejected(f"X8_replay_{change}", lambda o, change=change: _item(o, "X8")["original_ids"]["synthetic_webhook_replay"].update(change))
+            for key in ("synthetic_webhook_replay", "pending_refund_id", "receipt_id", "journal_id"):
+                _check_rejected(f"X8_without_{key}", lambda o, key=key: _item(o, "X8")["original_ids"].pop(key))
+            _check_rejected("X8_other_pending_refund", lambda o: _item(o, "X8")["original_ids"].update(pending_refund_id=fff))
+            _check_rejected("X8_pending_is_confirmed", lambda o: _item(o, "X8")["original_ids"].update(
+                pending_refund_id=_item(o, "X8")["original_ids"]["confirmed_refund_id"]))
             for key, value in (("refund_version", 99), ("refund_id", fff), ("journal_id", fff)):
-                def _other_refund(o, key=key, value=value):
-                    _x8_not_run(o)
-                    next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"][key] = value
-                _check_rejected(f"flow_control_other_{key}", _other_refund)
-            _check_rejected("X8_other_pending_refund", lambda o: _x8_not_run(o).update(pending_refund_id=fff))
-
-            def _f11_not_run(o, **changes):
-                it = next(x for x in o["items"] if x["id"] == "F11")
-                ids = it["original_ids"]
-                it.update(status="not_run", not_run_reason="corrected 與 withdrawn 互斥", missing_prerequisites=["同筆撤回"])
-                correction_pub = "00000000-0000-4000-8000-000000000c0f"
-                ids.update(
-                    publication_state="corrected", corrected_publication_id=ids["publication_id"],
-                    correction_publication_id=correction_pub, separate_withdrawn_publication_id=fff, **changes,
-                )
-                for a in it["assertions"]:
-                    if a["check"] == "F11_revoked":
-                        a.update(expected="狀態：corrected", actual="狀態：corrected")
-                    if a["check"] == "F11_replacement_id":
-                        a.update(actual=f"{correction_pub} 交付 {ids['correction_id']}")
-                return ids
-
-            _check_accepted("F11_complete_handoff", _f11_not_run)
-
-            # PR #710 originals predate the correction and replay fields and must stay readable.
-            def _legacy_not_run(o):
-                f11 = _f11_not_run(o)
-                for key in ("corrected_publication_id", "correction_publication_id", "separate_withdrawn_publication_id"):
-                    del f11[key]
-                f11["publication_state"] = "published"
-                _x8_not_run(o).pop("synthetic_webhook_replay")
-                next(x for x in o["items"] if x["id"] == "X8")["not_run_reason"] = "管理端無重放 PSP 退款回調入口"
-
-            _check_accepted("legacy_710_not_run", _legacy_not_run)
-            _check_rejected("F11_handoff_without_original", lambda o: _f11_not_run(o).pop("corrected_publication_id"))
-            _check_rejected("F11_handoff_unrelated_withdrawn", lambda o: _f11_not_run(o).update(corrected_publication_id=fff))
-            _check_rejected("F11_handoff_other_correction", lambda o: _f11_not_run(o).update(correction_publication_id=fff))
-            _check_rejected("F11_handoff_other_unknown", lambda o: _f11_not_run(o).update(unknown_delivery=fff))
+                _check_rejected(f"flow_control_other_{key}", lambda o, key=key, value=value: _item(o, "flow-control")["original_ids"].update({key: value}))
+            for key in ("publication_id", "correction_publication_id", "withdrawn_publication_id", "unknown_delivery", "correction_id"):
+                _check_rejected(f"F11_other_{key}", lambda o, key=key: _item(o, "F11")["original_ids"].update({key: fff}))
+                _check_rejected(f"F11_without_{key}", lambda o, key=key: _item(o, "F11")["original_ids"].pop(key))
+            _check_rejected("F11_claims_both_ends", lambda o: _item(o, "F11")["original_ids"].update(publication_state="withdrawn"))
+            _check_rejected("F11_drops_the_missing_withdrawal", lambda o: _item(o, "F11")["original_ids"].pop("same_publication_withdrawal"))
 
             for iid, changes in (
                 ("flow-control", {"recognition_id": fff}),
@@ -3540,33 +3582,9 @@ class RemainingReceiptTests(unittest.TestCase):
             # bf4993d7 regression: UC-19.return data assertion expected/actual must match as dicts, not str vs dict
             def _mut_uc19_data_type(o):
                 it = next(x for x in o["items"] if x["id"] == "UC-19.return")
-                it["assertions"].append({
-                    "check": "uc19_recuse_refreshed_unassigned",
-                    "kind": "data",
-                    "passed": True,
-                    "expected": "revision=3, assignee_id=null",
-                    "actual": {"revision": 3, "assignee_id": None},
-                })
+                row = next(a for a in it["assertions"] if a["check"] == "uc19_recuse_refreshed_unassigned")
+                row["expected"] = "revision=2, assignee_id=null"
             _check_rejected("UC-19.return_data_str_vs_dict", _mut_uc19_data_type)
-            # Valid dict expected/actual on UC-19.return refreshed assertions must pass
-            valid_dict_ops = deepcopy(ops)
-            u19r = next(x for x in valid_dict_ops["items"] if x["id"] == "UC-19.return")
-            u19r["assertions"].append({
-                "check": "uc19_recuse_refreshed_unassigned",
-                "kind": "data",
-                "passed": True,
-                "expected": {"revision": 3, "assignee_id": None},
-                "actual": {"revision": 3, "assignee_id": None},
-            })
-            ro.validate_operations_data(
-                valid_dict_ops,
-                expected_ids=ro.SCOPES["remaining-all"],
-                candidate_sha=ro.EXPECTED_TOOL_SHA,
-                product_sha=ro.EXPECTED_PRODUCT_SHA,
-                uat_pr=ro.EXPECTED_UAT_PR,
-                runner_sha=RUNNER_SHA,
-                folder=folder,
-            )
             # bf4993d7 regression: F19_review_due_visible rejects blank dash
             _check_rejected("F19_blank_review_due", lambda o: next(a for a in next(x for x in o["items"] if x["id"] == "F19")["assertions"] if a["check"] == "F19_review_due_visible").update(actual="複核期限 —"))
             # Finding 6: X3 DOM says 適合度詳情 適合 (not 不適合)
@@ -3584,6 +3602,224 @@ class RemainingReceiptTests(unittest.TestCase):
                     if h.get("role") == old:
                         h["role"] = "tenant-3-sales"
             _check_rejected("X9_unconfigured_tenant_3_sales", _mut_x9)
+
+    def test_dev10_codex749_forged_passes_and_empty_handoffs(self) -> None:
+        """Counterexamples from the #749 review: relabelled evidence must not raise the passed count."""
+        fff = "00000000-0000-4000-8000-000000000fff"
+        ops, _, _ = _build_bundle(self.tmp, "remaining-all")
+
+        def validate(mutate) -> dict[str, object]:
+            doc = deepcopy(ops)
+            mutate({row["id"]: row for row in doc["items"]})
+            return ro.validate_operations_data(
+                doc, expected_ids=ro.SCOPES["remaining-all"], candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=ro.EXPECTED_UAT_PR, runner_sha=RUNNER_SHA,
+            )
+
+        def rejected(label: str, mutate, pattern: str) -> None:
+            with self.subTest(label), self.assertRaisesRegex(ValueError, pattern):
+                validate(mutate)
+
+        def screen(row, check: str, value: object) -> None:
+            for a in row["assertions"]:
+                if a["check"] == check:
+                    a.update(expected=value, actual=value)
+
+        def promote(row) -> None:
+            row.update(status="passed", not_run_reason=None, missing_prerequisites=[])
+
+        validate(lambda items: None)
+
+        # 2. Items the fixed product cannot exercise never pass, whatever their records claim.
+        def forged_f05(items):
+            promote(items["F05"])
+            ids = items["F05"]["original_ids"]
+            ids.update(draft_signature_id=ids["review_case_id"], draft_signed_sha256=ids["source_download_sha256"])
+
+        def forged_f11(items):
+            promote(items["F11"])
+            items["F11"]["original_ids"]["publication_state"] = "withdrawn"
+            screen(items["F11"], "F11_publication_state", "狀態：withdrawn")
+
+        def forged_x8(items):
+            row = items["X8"]
+            promote(row)
+            row["original_ids"]["synthetic_webhook_replay"].update(available=False, submit_count_after=2)
+            refund = row["original_ids"]["confirmed_refund_id"]
+            row["http_responses"].insert(-1, {"method": "POST", "path": f"/api/v1/finance/refunds/{refund}/replay", "status": 200,
+                                              "role": "finance-operator", "request_body": {"reason": "synthetic"}})
+            for n, r in enumerate(row["http_responses"], 1):
+                r["sequence"] = n
+            for check, value in (("x8_single_submission_after_replay", str(row["original_ids"]["receipt_id"])), ("x8_single_posting_after_replay", 1)):
+                row["assertions"].append({"check": check, "kind": "dom", "passed": True, "expected": value, "actual": value})
+
+        rejected("F05 reuses other IDs as a signature", forged_f05, "F05: cannot pass at M")
+        rejected("F11 relabelled as withdrawn", forged_f11, "F11: cannot pass at M")
+        rejected("X8 forged replay", forged_x8, "X8: cannot pass at M")
+        rejected("X7 relabelled", lambda items: promote(items["X7"]), "X7: cannot pass at M")
+
+        # 2. X1 needs a separate delivery and receipt for every recipient.
+        def x1(mutate):
+            def run(items):
+                row = items["X1"]
+                mutate(row, row["original_ids"]["recipients"])
+            return run
+
+        def handoff_x1(items):
+            _as_handoff(items["X1"])
+            items["X1"].update(status="not_run", missing_prerequisites=["第二位訂戶"])
+
+        self.assertEqual(validate(handoff_x1)["item_statuses"]["X1"], "not_run")
+
+        def one_recipient_twice(items):
+            handoff_x1(items)
+            row = items["X1"]
+            promote(row)
+            ids = row["original_ids"]
+            ids.update(recipient_count=2)
+            ids["recipients"].append({**ids["recipients"][0], "delivery_id": ids["publication_id"]})
+            row["ui_interactions"].append({"type": "click", "target": "重新整理交付列表"})
+
+        rejected("X1 second delivery is the publication", one_recipient_twice, "X1")
+        rejected("X1 count only", x1(lambda row, r: (row["original_ids"].update(recipients=r[:1]))), "X1: every recipient")
+        for key in ("delivery_id", "customer_id", "receipt_id", "event_id"):
+            rejected(f"X1 shared {key}", x1(lambda row, r, key=key: r[1].update({key: r[0][key]})), f"own {key}|every recipient")
+        rejected("X1 second receipt never opened", x1(lambda row, r: row["ui_interactions"].pop()), "receipt must be opened")
+        rejected("X1 second receipt not on screen", x1(lambda row, r: screen(row, "x1_recipient_2_receipt", f"回執 {fff} · 事件 {fff}")), "recipient 2")
+        rejected("X1 other content", x1(lambda row, r: r[1].update(content_sha256="b" * 64)), "recipient 2")
+        rejected("X1 undefined state", x1(lambda row, r: r[1].update(state=None)), "recipient 2")
+
+        # 4. An unrelated click cannot replace the item's own operations.
+        for iid in ("X3", "F07", "UC-19.exception", "UC-19.return", "F19", "flow-control", "X9", "UC-17.recovered", "F16", "KPI-refund_completion_time"):
+            rejected(f"{iid} unrelated click", lambda items, iid=iid: items[iid].update(
+                ui_interactions=[{"type": "click", "target": "無關"}]), re.escape(iid) + ": missing required UI step")
+        for iid, index in (("X3", 0), ("UC-19.exception", 2), ("UC-19.return", 0), ("UC-19.return", 1), ("F19", 1), ("flow-control", 1), ("X9", 2)):
+            rejected(f"{iid} step {index} on another record", lambda items, iid=iid, index=index: items[iid]["ui_interactions"][index].update(
+                detail=fff), re.escape(iid) + ": missing required UI step")
+        rejected("UC-19.return reversed steps", lambda items: items["UC-19.return"]["ui_interactions"].reverse(), "missing required UI step")
+        rejected("X3 conclusion about another product", lambda items: screen(
+            items["X3"], "x3_assessment_conclusion", "適合 其他標的：不適合"), "x3_assessment_conclusion")
+        for check in ("x9_sales_denied_aml_case", "x9_sales_neutral_panel", "x9_cross_tenant_not_found"):
+            for key in ("aml_case_id", "payment_id"):
+                def leak(items, check=check, key=key):
+                    row = items["X9"]
+                    row["original_ids"]["payment_id"] = fff  # Tell the payment apart from the case.
+                    a = next(a for a in row["assertions"] if a["check"] == check)
+                    a["actual"] += " " + str(row["original_ids"][key])
+                rejected(f"X9 {check} leaks {key}", leak, "leaked")
+
+        # 5. A dependent item cannot outlive its prerequisite, and needs the same person, case and payment.
+        for prerequisite, dependents in (
+            ("UC-19.entry", "UC-19.normal|F19"), ("UC-19.normal", "UC-19.exception|UC-19.recovered"),
+            ("UC-17.recovered", "F16|X9|flow-control"), ("UC-18.recovered", "F17|flow-control"),
+            ("UC-20.recovered", "F18|flow-control"), ("UC-19.return", "F19"), ("UC-16.normal", "UC-16.exception|F15"),
+        ):
+            def skip(items, prerequisite=prerequisite):
+                items[prerequisite].update(status="not_run", not_run_reason="未執行", missing_prerequisites=["fixture"],
+                                           assertions=[], http_responses=[], ui_interactions=[], original_ids={})
+            rejected(f"{prerequisite} skipped", skip, f"({dependents.replace('.', chr(92) + '.')}): cannot pass while prerequisite {re.escape(prerequisite)}")
+
+        def blocked_chain(items):
+            """What the collector writes: every dependent names the prerequisite that did not pass."""
+            for iid, waiting in (("UC-20.return", None), ("UC-20.recovered", ["UC-20.return"]),
+                                 ("F18", ["UC-20.recovered"]), ("flow-control", ["UC-20.recovered"])):
+                items[iid].update(
+                    status="not_run", assertions=[], http_responses=[], ui_interactions=[], original_ids={},
+                    not_run_reason="fixture" if waiting is None else ro.BLOCKED_REASON_PREFIX + "、".join(waiting),
+                    missing_prerequisites=waiting or ["fixture"],
+                )
+            items["F18"]["screen_state_coverage"] = ro._build_default_screen_state_coverage("F18", "not_run", [])
+
+        self.assertEqual(validate(blocked_chain)["summary"]["not_run"], 8)
+
+        def false_block(items):
+            blocked_chain(items)
+            items["flow-control"].update(not_run_reason=ro.BLOCKED_REASON_PREFIX + "UC-17.recovered", missing_prerequisites=["UC-17.recovered"])
+
+        rejected("blocked by an item that passed", false_block, "flow-control: blocked reason")
+        rejected("blocked item keeps evidence", lambda items: (blocked_chain(items), items["F18"]["original_ids"].update(audit_plan_id=fff)), "cannot claim evidence")
+        rejected("no prerequisite to be blocked by", lambda items: items["X4"].update(
+            status="not_run", not_run_reason=ro.BLOCKED_REASON_PREFIX + "F01", missing_prerequisites=["F01"],
+            assertions=[], http_responses=[], ui_interactions=[], original_ids={}), "no prerequisite")
+        rejected("UC-19.exception other assignee", lambda items: screen(
+            items["UC-19.exception"], "uc19_signing_block", f"承辦 {fff}・本人簽署狀態：有未解除的標的利益衝突"), "uc19_signing_block")
+        for value in (
+            "origRowPresent=false; assignee_id=unrelated; allowed_actions=sign; origDomBlocked=true",
+            "origRowPresent=true; assignee_id=none; allowed_actions=none; origDomBlocked=true",
+        ):
+            rejected(f"UC-19.return {value}", lambda items, value=value: screen(
+                items["UC-19.return"], "uc19_original_assignee_cannot_process", value), "uc19_original_assignee_cannot_process")
+        rejected("UC-19.return refreshed row differs", lambda items: screen(
+            items["UC-19.return"], "uc19_assign_refreshed_new_assignee", {"revision": 3, "assignee_id": fff}), "recorded work item")
+        rejected("F19 qualification since 1999", lambda items: items["F19"]["original_ids"].update(
+            qualification_effective_at="1999-12-27T00:00:00+00:00"), "F19: qualification start")
+
+        def f19_and_screen_1999(items):
+            row = items["F19"]
+            row["original_ids"]["qualification_effective_at"] = "1999-12-27T00:00:00+00:00"
+            a = next(a for a in row["assertions"] if a["check"] == "F19_qual_effective_visible")
+            a["actual"] = a["actual"].replace("2026/12/27", "1999/12/27")
+
+        rejected("F19 disagrees with UC-19.entry", f19_and_screen_1999, "F19: inconsistent qualification_effective_at received from UC-19.entry")
+
+        def edit_text(iid, check, old, new):
+            def run(items):
+                a = next(a for a in items[iid]["assertions"] if a["check"] == check)
+                self.assertIn(old, a["actual"])
+                a["actual"] = a["actual"].replace(old, new)
+            return run
+
+        payment = str(_sample_value_for_id_key("payment_id"))
+        rejected("flow-control refund of another payment", edit_text("flow-control", "flow_control_refund", f"原付款 {payment}", f"原付款 {fff}"), "refund page must show")
+        second = _reversal(2, "-35")
+        row_text = f" {second['run_id']} {second['entry_id']} {second['recipient_id']} -35 TWD {second['adjustment_id']} · approved · -35 TWD"
+        rejected("flow-control second reversal not read", lambda items: items["flow-control"].update(assertions=[
+            a for a in items["flow-control"]["assertions"] if not a["check"].endswith("_2")]), "_2 must read")
+        rejected("flow-control second reversal not recorded", lambda items: items["flow-control"]["original_ids"]["commission_reversals"].pop(), "do not match the approved reversals|row count")
+        rejected("flow-control refund page lacks a reversal", edit_text("flow-control", "flow_control_refund", row_text, ""), "do not match the approved reversals")
+        rejected("flow-control unapproved row", edit_text("flow-control", "flow_control_commission_trace", "· approved · -35", "· proposed · -35"), "do not match the approved reversals")
+
+        # 6. A handoff keeps the evidence and the explicit nulls behind its reason.
+        def handoff(iid):
+            def run(items):
+                if items[iid]["status"] != "not_run":
+                    items[iid].update(status="not_run", missing_prerequisites=["fixture"])
+                    _as_handoff(items[iid])
+                    if iid in ro.SCREEN_STATE_COVERAGE:
+                        items[iid]["screen_state_coverage"] = ro._build_default_screen_state_coverage(iid, "not_run", items[iid]["assertions"])
+                return items[iid]
+            return run
+
+        for iid in (*ro.NOT_RUN_REASONS, "flow-sales"):
+            with self.subTest(iid=iid, case="complete handoff"):
+                validate(handoff(iid))
+            for field, empty in (("original_ids", {}), ("assertions", []), ("http_responses", []), ("roles_used", [])):
+                rejected(f"{iid} handoff without {field}", lambda items, iid=iid, field=field, empty=empty: handoff(iid)(items).update(
+                    {field: empty}, **({"screen_state_coverage": ro._build_default_screen_state_coverage(iid, "not_run", [])}
+                                       if field == "assertions" and iid in ro.SCREEN_STATE_COVERAGE else {})), re.escape(iid))
+            if iid != "X7":
+                rejected(f"{iid} handoff without steps", lambda items, iid=iid: handoff(iid)(items).update(ui_interactions=[]), re.escape(iid))
+            rejected(f"{iid} handoff with another reason", lambda items, iid=iid: handoff(iid)(items).update(not_run_reason="未執行"), re.escape(iid) + ": (unknown not_run reason|reason must name)")
+        for iid, keys in ro.NOT_RUN_NULL_IDS.items():
+            for key in keys:
+                rejected(f"{iid} {key} filled with zero", lambda items, iid=iid, key=key: handoff(iid)(items)["original_ids"].update({key: 0}), f"{iid}: {key} must be an explicit null")
+                rejected(f"{iid} {key} dropped", lambda items, iid=iid, key=key: handoff(iid)(items)["original_ids"].pop(key), f"{iid}: {key} must be an explicit null")
+        for key in ("upgrade_denominator", "renewal_denominator", "service_contribution"):
+            rejected(f"flow-sales {key} filled with zero", lambda items, key=key: handoff("flow-sales")(items)["original_ids"].update({key: 0}), "flow-sales: reason must name")
+        rejected("flow-sales hides a real denominator", lambda items: screen(
+            handoff("flow-sales")(items), "sales_upgrade_denominator_missing", "50% 分母：升級 4 · 觀測 4 · 待結果 0"), "without a positive denominator|no positive denominator")
+        rejected("X10 v1 denominator filled with zero", lambda items: handoff("X10")(items)["original_ids"].update(v1_mature_denominator=0), "X10")
+        rejected("F06 count not on screen", lambda items: handoff("F06")(items)["original_ids"].update(unassigned_worklist_count=0), "F06: worklist counts")
+
+    def test_dev10_prerequisites_match_the_collector(self) -> None:
+        script = "import { PREREQUISITES, EXECUTION_ORDER } from './operations.mjs'; console.log(JSON.stringify([PREREQUISITES, EXECUTION_ORDER]));"
+        res = subprocess.run(["node", "--input-type=module", "-e", script], cwd=HERE, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        prerequisites, order = json.loads(res.stdout)
+        self.assertEqual({k: tuple(v) for k, v in prerequisites.items()}, ro.PREREQUISITES)
+        for iid, waiting in ro.PREREQUISITES.items():
+            for p in waiting:
+                self.assertLess(order.index(p), order.index(iid), f"{p} must run before {iid}")
 
     def test_dev10_second_tenant_and_reconcile_rejections(self) -> None:
         # Second-tenant key must satisfy verifier regex and be distinct from all tenant-1 personas.
