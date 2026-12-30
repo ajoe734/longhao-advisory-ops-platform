@@ -63,10 +63,13 @@ from control_plane.usecases.write_scope_transfer import (
     _atomic_write_sidecar,
     _audit_log_path,
     _current_places_of_worktrees,
+    _directory_meets_scope,
     _explicit_task_branches,
     _hold_log_lock,
     _is_json_object,
+    _is_provisioned_node_modules_link,
     _jsonl_text,
+    _landing_in_scope,
     _lease_is_for_coordination,
     _resolve_runtime_guard_paths,
     _task_branch_matches,
@@ -134,22 +137,58 @@ def reviewed_by(task: Mapping[str, Any], agent: str) -> bool:
     return agent.strip().casefold() in _reviewers_on_record(task)
 
 
+def former_owners(task: Mapping[str, Any]) -> set[str]:
+    """Who worked on this delivery before its present owner, by every record of it, and who submitted it."""
+    handoff, moves = task.get("candidate_review_handoff"), task.get("seat_fallbacks")
+    names = [*(task.get("previous_owners") or []), handoff.get("owner") if isinstance(handoff, Mapping) else None]
+    names += [move.get("previous") for move in (moves if isinstance(moves, list) else []) if isinstance(move, Mapping)
+              and move.get("seat") == "owner" and move.get("candidate_sha") == task.get("candidate_sha")]
+    return {name.strip().casefold() for name in names if isinstance(name, str) and name.strip()}
+
+
 def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> str | None:
     """The deployment or operational evidence that does not name the merged commit, or None."""
     return next((key for key in MERGE_EVIDENCE
                  if key in evidence and str(evidence[key] or "").strip() != merge_sha), None)
 
 
+def _reviewer_moves(task: Mapping[str, Any], since: datetime) -> list[Mapping[str, Any]] | None:
+    """The recorded changes of the reviewer seat of this candidate, or None if the record does not say.
+
+    The records are only ever appended and stay when a new candidate comes. Those of
+    earlier ones stand in front, and are older than anything asked about this one.
+    """
+    records = task.get("seat_fallbacks")
+    if records is None:
+        return []
+    if not isinstance(records, list) or any(
+            not isinstance(row, Mapping) or row.get("seat") not in ("owner", "waiting_for", "reviewer") for row in records):
+        return None
+    moves = [row for row in records if row["seat"] == "reviewer"]
+    while moves and moves[0].get("candidate_sha") != task.get("candidate_sha"):
+        at = _parse_aware_timestamp(moves.pop(0).get("at"))
+        if at is None or at > since:
+            return None
+    return moves
+
+
 def _was_reviewer(task: Mapping[str, Any], agent: str, since: datetime, until: datetime) -> bool:
     """This agent had the reviewer seat of the candidate all that time, by the recorded seat changes.
 
     The seat may have moved on since. That takes nothing away from a decision made in it.
+    A reviewer who is back in the seat was not in it all the time, so any recorded change
+    has to be part of a complete chain.
     """
     holder, current = _candidate_review_authority(task), task.get("reviewer")
-    if holder is None or not _verified_reviewer_seat_chain(task, holder, current):
+    moves = _reviewer_moves(task, since)
+    if holder is None or moves is None:
+        return False
+    if not moves:
         return agent == holder == current
+    if not _verified_reviewer_seat_chain({**task, "seat_fallbacks": moves}, holder, current):
+        return False
     start = None
-    for move in (*(row for row in task["seat_fallbacks"] if row["seat"] == "reviewer"), None):
+    for move in (*moves, None):
         end = _parse_aware_timestamp(move["at"]) if move else None
         if agent == holder and (start is None or start <= since) and (end is None or until <= end):
             return True
@@ -213,6 +252,8 @@ def acceptance_transfer_block(task: Any) -> str | None:
     if any(str(key).startswith(("quick_check_", "full_check_")) for key in task) and (
             task.get("full_check_status") != "success"):
         return "the full check of its candidate has not passed"
+    if str(task.get("task_class") or "").strip().lower() == "planning":
+        return "it is a planning task, whose owner works in the main checkout and not on its branch"
     if not isinstance(task.get("candidate_branch"), str) or not task["candidate_branch"].strip():
         return "it has no recorded candidate branch"
     if collection_branch(task) is None:
@@ -226,10 +267,7 @@ def acceptance_transfer_block(task: Any) -> str | None:
     previous = task.get("previous_owners") or []
     if not isinstance(previous, list) or any(not isinstance(name, str) for name in previous):
         return "its previous_owners record is malformed"
-    # A seat may have moved without previous_owners. The handoff still names the author.
-    author = (task.get("candidate_review_handoff") or {}).get("owner") or task["owner"]
-    if {task["reviewer"].strip().casefold(), *_reviewers_on_record(task)} & {
-            name.strip().casefold() for name in (*previous, author)}:
+    if {task["reviewer"].strip().casefold(), *_reviewers_on_record(task)} & former_owners(task):
         return "its reviewer is a previous implementation owner"
     if reviewed_by(task, task["owner"]):
         return f"its owner {task['owner']} reviewed this candidate, and a previous owner cannot be its reviewer"
@@ -271,6 +309,11 @@ def _named_tasks(record: Mapping[str, Any], runs: Mapping[str, list[Mapping[str,
         return tasks if tasks or any(_lease_is_for_coordination(source) for source in sources) else None
     except CardNotNamed:
         return None
+
+
+def _was_dispatched(receipt: Any) -> bool:
+    """The run had this card. One that only looks after the board can leave a receipt too, without such a role."""
+    return not isinstance(receipt, Mapping) or receipt.get("role") in ("owner", "reviewer")
 
 
 def _may_still_act(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any], *, tracked: bool) -> str | None:
@@ -331,13 +374,24 @@ def guard_idle_runtime(
         raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has {found}")
 
     cards = {row.get("id"): row for row in state.get("tasks") or [] if isinstance(row, Mapping)}
-    runs: dict[str, list[Mapping[str, Any]]] = {}
+    # The receipt of a run says whose card it had, whatever its record says and also after that is gone.
+    receipts: dict[str, list[Any]] = {}
+    outcomes = task.get("worker_outcomes")
+    for run_id, receipt in (outcomes.items() if isinstance(outcomes, Mapping) else ()):
+        lease_id = receipt.get("lease_id") if isinstance(receipt, Mapping) else None
+        for name in {run_id.strip(), str(lease_id or "").strip()} - {""}:
+            receipts.setdefault(name, []).append(receipt)
+    runs: dict[str, list[Mapping[str, Any]]] = {name: [{"task_id": task_id}] for name in receipts}
     own, others = [], []
     for records, tracked in ((workers, True), (pruned, False)):
         for run_id, worker in records.items():
-            for name in {run_id, *names_of_run(worker)}:
+            names = {run_id.strip(), *names_of_run(worker)}
+            for name in names:
                 runs.setdefault(name, []).append(worker)
             named = _named_tasks(worker, {})
+            if named is not None and any(
+                    named or _was_dispatched(receipt) for name in names for receipt in receipts.get(name, ())):
+                named = named | {task_id}
             if named is None or task_id in named:
                 own.append(worker)
                 unfinished = _may_still_act(run_id, worker, task, tracked=tracked)
@@ -347,12 +401,6 @@ def guard_idle_runtime(
                     refuse(unfinished, named)
             elif all(_may_still_act(run_id, worker, cards.get(name) or {}, tracked=tracked) for name in named or {""}):
                 others.append((run_id, worker))
-    # The receipt of a run says whose card it had, also after its record is gone.
-    receipts = task.get("worker_outcomes")
-    for run_id, receipt in (receipts.items() if isinstance(receipts, Mapping) else ()):
-        lease_id = receipt.get("lease_id") if isinstance(receipt, Mapping) else None
-        for name in {run_id, str(lease_id or "").strip()} - {""}:
-            runs.setdefault(name, []).append({"task_id": task_id})
     for kind, rows in (("dispatch pause", pauses), ("pending approval", pending)):
         for row in rows:
             named = _named_tasks(row, runs)
@@ -402,18 +450,20 @@ def merge_contains_candidate(task: Mapping[str, Any], root: Path) -> bool:
     return result.returncode == 0 and os.fsdecode(result.stdout).strip() == merged
 
 
-def _has_uncommitted_work(worktree: Path) -> bool:
+def _uncommitted(worktree: Path, root: Path) -> Iterator[str]:
+    """The changed and the untracked files, without the links to node_modules that the dispatcher made."""
     # Explicit options: the worktree's own configuration may hide such files.
-    for entry in _git(worktree, "status", "--porcelain", "-z", "--untracked-files=all",
+    for entry in _git(worktree, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
                       "--ignore-submodules=none").split("\0"):
-        if not entry:
-            continue
-        path = worktree / entry[3:]
-        # The dispatcher links node_modules into every worktree it creates.
-        if entry.startswith("?? ") and path.name == "node_modules" and path.is_symlink():
-            continue
-        return True
-    return False
+        if entry and not (entry.startswith("?? ") and _is_provisioned_node_modules_link(worktree, entry[3:], root)):
+            yield entry[3:]
+
+
+def _in_write_scopes(path: str, task: Mapping[str, Any]) -> bool:
+    in_scope = _landing_in_scope()
+    # A repository inside this one is listed as a directory, whatever it holds.
+    return any(in_scope(path, scope) or path.endswith("/") and _directory_meets_scope(path, scope)
+               for scope in task.get("write_scopes") or [])
 
 
 def _is_task_worktree(name: str, checked_out: str, task_id: str, other_tasks: Iterable[str]) -> bool:
@@ -432,24 +482,49 @@ def _is_task_worktree(name: str, checked_out: str, task_id: str, other_tasks: It
 
 
 def _worktrees(root: Path) -> list[dict[str, str]]:
-    return [dict(line.partition(" ")[::2] for line in block.splitlines())
-            for block in _git(root, "worktree", "list", "--porcelain").split("\n\n") if block.strip()]
+    return [dict(line.partition(" ")[::2] for line in block.split("\0"))
+            for block in _git(root, "worktree", "list", "--porcelain", "-z").split("\0\0") if block.strip("\0")]
 
 
-def second_checkout(branch: str, root: Path, worktree_root: Path) -> str | None:
-    """Why the dispatcher would check this branch out again, or None.
+def _unfinished_operation(git_dir: Path, branch: str) -> bool:
+    """A rebase or bisect that stopped here goes on to move this branch, and Git checks it out nowhere else."""
+    for name in ("rebase-merge/head-name", "rebase-merge/update-refs", "rebase-apply/head-name", "BISECT_START"):
+        with suppress(FileNotFoundError, NotADirectoryError):
+            if {branch, f"refs/heads/{branch}"} & set(os.fsdecode((git_dir / name).read_bytes()).split()):
+                return True
+    return False
 
-    It continues only in a worktree under its own root, outside the reviewers'
-    directory. Any other checkout stays writable beside the one it then adds.
+
+def branch_block(branch: str, root: Path, worktree_root: Path) -> str | None:
+    """Why the dispatcher would not go on with this branch in a worktree that the new owner has alone, or None.
+
+    It continues in a worktree that lies in a directory under its own root, outside the
+    reviewers' one, and reads its path from a list of lines without blanks around them. Any
+    other checkout stays writable beside the one it then adds. If it can add none, it falls
+    back to the main checkout.
     """
-    used = [Path(entry["worktree"]).resolve() for entry in _worktrees(root)
-            if entry.get("branch") == f"refs/heads/{branch}"]
-    for path in used:
-        if (path == root.resolve() or not path.is_relative_to(worktree_root)
-                or path.is_relative_to(worktree_root / "review")):
-            return f"its branch {branch} is checked out in {path}, where the new owner would not continue"
+    used = [entry["worktree"] for entry in _worktrees(root) if entry.get("branch") == f"refs/heads/{branch}"]
+    for name in used:
+        path = registered_place(Path(name))
+        if (path == root.resolve() or not path.parent.is_relative_to(worktree_root)
+                or path.is_relative_to(worktree_root / "review") or name != name.strip() or not name.isprintable()):
+            return f"its branch {branch} is checked out in {str(path)!r}, where the new owner would not continue"
     if len(used) > 1:
         return f"its branch {branch} is checked out in {len(used)} worktrees"
+    if used:
+        return None
+    common = _common_dir(root)
+    try:
+        stopped = next((path for path in (common, *common.glob("worktrees/*")) if _unfinished_operation(path, branch)), None)
+    except OSError as exc:
+        raise SystemExit(f"Cannot verify Git before acceptance transfer: {exc}") from exc
+    if stopped:
+        return f"an unfinished rebase or bisect of its branch {branch} is recorded in {stopped}"
+    heads = _git(root, "for-each-ref", "--format=%(refname)", "refs/heads").split()
+    ref = f"refs/heads/{branch}"
+    taken = next((name for name in heads if name.startswith(f"{ref}/") or ref.startswith(f"{name}/")), None)
+    if taken:
+        return f"its branch {branch} cannot be created beside {taken.removeprefix('refs/heads/')}"
     return None
 
 
@@ -469,23 +544,70 @@ def _launch_records(worker: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         for record in (given, worker.get("metadata")) if isinstance(record, Mapping))]
 
 
+def _common_dir(path: Path) -> Path:
+    return Path(_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")).resolve()
+
+
+def _workspace_block(path: Path, task: Mapping[str, Any], branches: set[str], root: Path) -> str | None:
+    """What a run of this task left in the main checkout, or in a place of its own such as a clone.
+
+    The worktrees of this repository are checked by their registrations. Nothing is left
+    at a place that is gone or empty.
+    """
+    try:
+        if not path.is_dir():
+            return None
+        empty = not any(path.iterdir())
+    except OSError as exc:
+        raise SystemExit(f"Cannot verify the workspace {path} of {task['id']}: {exc}") from exc
+    found = _run_git(path, "rev-parse", "--show-toplevel")
+    clone, place, main = Path(os.fsdecode(found.stdout).removesuffix("\n")), path.resolve(), root.resolve()
+    ours = found.returncode == 0 and _common_dir(path) == _common_dir(root)
+    # Git says nothing about what it ignores in the main checkout, such as the rest of a removed worktree.
+    if ours and (clone != main or place == main or _run_git(root, "check-ignore", "--quiet", str(place)).returncode != 0):
+        # Everyone uses the main checkout, so only the files of this task say anything about it.
+        if clone == main and any(_in_write_scopes(name, task) for name in _uncommitted(main, main)):
+            return f"there are uncommitted changes within its write scopes in the main checkout {main}"
+        return None
+    if ours or found.returncode != 0:
+        return None if empty else f"nothing accounts for what a run of it left in {path}, which is no Git worktree"
+    if any(_uncommitted(clone, main)):
+        return f"there are uncommitted changes in {clone}"
+    tips = [name for name in _git(clone, "for-each-ref", "--format=%(refname)", "refs/heads").split()
+            if _task_branch_matches(name.removeprefix("refs/heads/"), task["id"], branches)]
+    if _run_git(clone, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0:
+        tips.append("HEAD")
+    candidate = task["candidate_sha"]
+    merged = [candidate] if _run_git(clone, "cat-file", "-e", f"{candidate}^{{commit}}").returncode == 0 else []
+    if tips and _git(clone, "rev-list", "--max-count=1", *tips, "--not", *merged, "--remotes").strip():
+        return f"there are local commits in {clone} that were never pushed"
+    return None
+
+
 def worktree_block(
     state: Mapping[str, Any], task: Mapping[str, Any], runs: RuntimeRuns, root: Path, worktree_root: Path,
 ) -> str | None:
     """Work on this task that the new owner could not see, or a place it could not have alone. None if neither."""
     task_id, branch = task["id"], collection_branch(task)
     explicit = _explicit_task_branches(task) | {branch}
+    records = [record for worker in runs.own for record in _launch_records(worker)]
+    # Its runs can have worked on other branches before. Nobody goes on there, but their commits still count.
+    worked = explicit | {str(record.get("task_branch") or "").strip() for record in records} - {"", "dev", "main", "master"}
     other_tasks = {str(name) for name in (
         *(row.get("id") for row in state.get("tasks") or [] if isinstance(row, Mapping)),
         *(state.get("archived_task_ids") or [])) if name and name != task_id}
     # A worktree can have been moved, detached and renamed since. Its registration stays with the run that had it.
-    kept = {place for worker in runs.own for record in _launch_records(worker)
-            for place in _current_places_of_worktrees(root, record)}
+    kept = {place for record in records for place in _current_places_of_worktrees(root, record)}
+    named = {registered_place(path) for record in records for path in worker_workspace_paths(record)}
+    for path in sorted(kept | named):
+        reason = _workspace_block(path, task, worked, root)
+        if reason:
+            return reason
     places, tips = {}, []
     for entry in _worktrees(root):
         path = registered_place(Path(entry["worktree"]))
         checked_out = entry.get("branch", "").removeprefix("refs/heads/")
-        if not (path in kept or _task_branch_matches(checked_out, task_id, explicit)
+        if not (path in kept or _task_branch_matches(checked_out, task_id, worked)
                 or _is_task_worktree(path.name, checked_out, task_id, other_tasks)):
             continue
         if not path.is_dir():
@@ -493,13 +615,13 @@ def worktree_block(
         if path != root.resolve() and not is_registered_worktree(root, path):
             # Git would answer for the repository around it instead.
             raise SystemExit(f"Cannot verify Git worktree {path} of {task_id}: something else is in its place")
-        if _has_uncommitted_work(path):
+        if any(_uncommitted(path, root.resolve())):
             return f"there are uncommitted changes in {path}"
         if entry.get("HEAD", "").strip("0"):
             tips.append(entry["HEAD"])
         places[_git(path, "rev-parse", "--absolute-git-dir").strip()] = path.resolve()
     refs = [name for name in _git(root, "for-each-ref", "--format=%(refname)", "refs/heads").split()
-            if _task_branch_matches(name.removeprefix("refs/heads/"), task_id, explicit)]
+            if _task_branch_matches(name.removeprefix("refs/heads/"), task_id, worked)]
     if refs:
         tips += _git(root, "rev-parse", *refs).split()
     # The candidate itself is merged, even after its remote branch was deleted.
@@ -518,7 +640,7 @@ def worktree_block(
                        if registration in registered or any(_same_or_inside(path, place) for path in used)), None)
         if shared:
             return f"worker {run_id} of other work may still use its worktree {shared}"
-    return second_checkout(branch, root, worktree_root)
+    return branch_block(branch, root, worktree_root)
 
 
 @dataclass(frozen=True)

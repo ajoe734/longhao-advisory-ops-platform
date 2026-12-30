@@ -64,6 +64,7 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     collection_was_transferred,
     delivery_is_merged,
     evidence_of_another_commit,
+    former_owners,
     guard_acceptance_transfer,
     prepare_owner_transfer,
     reviewed_by,
@@ -2053,9 +2054,12 @@ def reviewer_eligible(task: dict[str, Any], reviewer: str) -> bool:
             task_is_dispatch_eligible_for_agent(task, reviewer, "reviewer", root=ROOT))
 
 
-def _delivery_authors(task: dict[str, Any]) -> set[str]:
-    handoff = task.get("candidate_review_handoff") or {}
-    return {canonical_agent_name(name).casefold() for name in (*(task.get("previous_owners") or []), handoff.get("owner"))}
+def _keep_former_owner(task: dict[str, Any], old_owner: str) -> None:
+    """The next owner did not do this work alone. Its reviewer has to be independent of everyone who did."""
+    previous = list(task.get("previous_owners") or [])
+    if old_owner.strip().casefold() not in {str(name).strip().casefold() for name in previous}:
+        previous.append(old_owner)
+    task["previous_owners"] = previous
 
 
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
@@ -2115,9 +2119,10 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             changed = sorted(key for key in FIXED_DELIVERY_FIELDS & given.keys() if given[key] != task.get(key))
             if changed:
                 raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
-        if collection_was_transferred(task) and reviewer.casefold() in _delivery_authors(task):
+        merged = seat_changed and delivery_is_merged(task)
+        if merged and reviewer.casefold() in former_owners(task) | {old_owner.casefold()}:
             raise SystemExit(f"{reviewer} worked on this delivery and cannot review it")
-        if collection_was_transferred(task) and reviewed_by(task, owner):
+        if merged and reviewed_by(task, owner):
             raise SystemExit(f"{owner} reviewed this candidate and cannot collect its evidence")
         task["owner"] = owner
         task["reviewer"] = reviewer
@@ -2134,6 +2139,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
                 task[field_name] = parse_csv_env(env_name)
         if metadata:
             task.update(metadata)
+        if merged and owner != old_owner:
+            _keep_former_owner(task, old_owner)
         task["last_update"] = timestamp
         task.setdefault("next", "Ownership updated")
         task.setdefault("candidate_lifecycle_version", 1)
@@ -2195,6 +2202,8 @@ def _worker_worktree_root() -> Path:
             settings.update((data.get("branch_strategy") or {}).get("worker_worktrees") or {})
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             raise SystemExit(f"Cannot verify where worktrees are kept: {name}: {exc}") from exc
+    if settings.get("enabled", True) is False:
+        raise SystemExit("Cannot transfer acceptance: worker worktrees are disabled, so its owner would work in the main checkout")
     # An absolute setting replaces ROOT here.
     return (ROOT / Path(str(settings.get("root") or ".artifacts/worktrees/auto").strip()).expanduser()).resolve()
 
@@ -2537,10 +2546,7 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             reviewer=reviewer,
         )
     if (continuing_failed_evidence or transferring_acceptance) and owner_changed and old_owner:
-        prev_list = list(task.get("previous_owners", []) or [])
-        if old_owner.strip().casefold() not in {str(v).strip().casefold() for v in prev_list}:
-            prev_list.append(old_owner)
-        task["previous_owners"] = prev_list
+        _keep_former_owner(task, old_owner)
     if transferring_acceptance:
         # Owners and seconds repeat when a task goes back and forth. This does not. It
         # also tells the dispatcher to continue on the candidate branch. Management

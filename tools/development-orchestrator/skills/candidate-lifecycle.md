@@ -152,7 +152,10 @@ and activity log unchanged, when:
   pending request stays, and the assigned reviewer settles it first. A decision counts when
   its reviewer had the seat from the request to the decision, whoever has it now. After a
   seat change only a complete chain of `seat_fallbacks` for this candidate shows that: from
-  the reviewer of the handoff to the current one, recorded by Supervisor, in order;
+  the reviewer of the handoff to the current one, recorded by Supervisor, in order. This
+  holds as well when the reviewer of the handoff is back in the seat. Without any recorded
+  change of that seat they had it all the time. Changes for an earlier candidate do not
+  count if they stand in front and are older than the request;
 - a hold, any human, credential, production, deployment or external data gate,
   `requires_human_approval`, a pending `gate_status`, a completion track in
   `external_wait`, `waiting_for` or an open blocker exists;
@@ -163,7 +166,8 @@ and activity log unchanged, when:
 - the task has a dispatch pause or a pending approval. Every entry in the queue's `pending`
   list counts, whatever its own status says. Workers, pauses and approvals belong to every
   task named by the record, its worker, that worker's request snapshot or the receipt of
-  the run. One that names no task counts as this task's, unless it is a chair, planning or
+  the run. A receipt counts by its run ID and its `lease_id`, also when the record of a
+  running worker names another task. One that names no task counts as this task's, unless it is a chair, planning or
   coordination run without a task's write scopes. So does an approval whose run may have
   been dropped from the runtime state;
 - the runtime state or approval queue is missing or cannot be read, the runtime state lost
@@ -172,7 +176,13 @@ and activity log unchanged, when:
 - a worktree of this task has uncommitted or untracked files, or a task branch has
   commits that were never pushed. This includes the dispatcher's numbered directories,
   detached worktrees, review worktrees, the worktrees of earlier owners, and every worktree
-  that a recorded run of this task had, wherever it was moved;
+  and every branch that a recorded run of this task had, wherever the worktree was moved and
+  whatever it has checked out now. Only the `node_modules` links that the dispatcher makes,
+  to the same place in the main checkout, are no work;
+- a recorded run of this task worked in a place of its own, and work is left there: a clone
+  with uncommitted files or commits that were never pushed, or a directory with files that
+  no Git worktree accounts for. In the main checkout, which everyone uses, only uncommitted
+  files within the `write_scopes` of the task count. A place that is gone holds nothing;
 - a registered worktree of this task is missing, or something else is in its place;
 - a run of other work that may still act uses the same branch or one of these worktrees.
   Its workspace, branch and Git registration count wherever the dispatcher looks for them:
@@ -180,9 +190,14 @@ and activity log unchanged, when:
 - the dispatcher would not continue on the recorded branch: `execution_branch` is not
   text, there is none and `candidate_branch` is `not_applicable`, or Git or a shell does not
   take the name. It would start a new branch for the new owner instead;
+- the dispatcher would send the new owner to the main checkout: the task is a `planning`
+  one, `worker_worktrees.enabled` is `false`, or Git cannot check the branch out, because an
+  existing branch such as `a/b` rules out `a/b/c`, or an unfinished rebase or bisect holds
+  it. A branch that is only on the remote, or not made yet, is no obstacle;
 - the branch is checked out where the dispatcher would not continue: outside its worktree
-  root, in the reviewers' directory, or in more than one worktree. It would otherwise add a
-  second writable checkout;
+  root or at that root itself, in the reviewers' directory, in more than one worktree, or at
+  a path that it misreads, with a blank at the end or a line break. It would otherwise add a
+  second writable checkout or not find the directory;
 - another unfinished task has a `dependency-track` on this delivery. That receipt names
   the implementation owner, so a transfer would stop the dependent work.
 
@@ -241,7 +256,10 @@ keeps its candidate, merge and evidence on every route:
   A helper that records `resolved_parent_status: blocked` still updates what it waits for;
 - later pull request observations through `reconcile-candidate` are ignored;
 - while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer,
-  or the reviewer who approved the candidate or decided its acceptance review the owner. It
+  or the reviewer who approved the candidate or decided its acceptance review the owner.
+  Whoever gives up the owner seat is added to `previous_owners` and counts as an earlier
+  owner at once, also when both seats change in one command. This holds for every merged
+  delivery, transferred or not. For a transferred one `assign` also
   cannot change the status, candidate, merge, evidence, required acceptance or the acceptance
   text, whether they come from `TASK_ACCEPTANCE` or from the metadata.
 
