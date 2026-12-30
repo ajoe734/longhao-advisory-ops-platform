@@ -1748,3 +1748,24 @@ node --experimental-strip-types --test --test-concurrency=1 apps/admin/tests/res
 ```
 
 B 分支 359 過，隔離畫面 156 過，皆 0 敗、0 略過，兩次 Node 與兩次 tsc 退出 0。兩份待移交補丁同前節，B 上合併 git apply --check 退出 0。未改 API、事件、migration。正式畫面待單寫交接，退修 3 仍待 recovery/sources.py 加入 write_scopes，前節分支 9 敗及鎖序風險保留。退修 1、2、4、5 仍需接回後整合回歸。未驗正式提供者、PG 或正式簽署政策。operational_acceptance_sha、ux_v5_acceptance_report 待同版快檢、獨審、完整 CI、合併與 hosted 1440×900 繁中營運驗收。
+
+### #681 UC-07-B/D 同一版本 ID 的簽署包核對（S07.1、S07.2）
+
+延續 Codex 對 f2f0e3ba 退修 5 的批次收據。共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`，origin/dev `52625bea487c6f1760f3245864fd912f9da55f18`。A `ca03bbb9b71167aeb0ed919164ad533611effe6f` 加測試為 `122bee8f0b5df75000df17aed3ddbc7403db13f2`。B `e2090e878b10eb1f2aae51c25ab9e505001e3250`，另補相容案例 C `2fbe168da8dc439cded802534c3bdefb69699d3f`。
+
+api/build_contracts.py 的 SigningBatchCreate 和 SigningBatch 共用 SIGNING_ITEM。apps/api/src/modules/report_signature/signing.py 的 SigningDesk._items 排序必要覆核 ID，batch 讀回凍結項目與目前狀態。FetchM07Api.requestSigningBatch、findSigningBatch、getSigningBatch 均讀取此契約。apps/admin/src/features/report_signature/types.ts 補齊 SigningItem，SignWorkspace.tsx 的 scopeOf 和 matchesBatch 在原有本人、順序、排除理由核對外保存並比較版本、兩項摘要和排序後覆核 ID。舊紀錄僅能核對原先保存的欄位。未保存憑證或本文。
+
+| 情境 | A 加測試 → B | 驗證 |
+| --- | --- | --- |
+| 相同 ID 換版、換本文摘要、換整包摘要、換覆核 ID，或查回另一版本 | 原先清除原鍵 → 保留原鍵，正確回覆才解除，只有一次 POST | 第一行 8 敗 → 8 過 |
+| 更新時同一批次少覆核 | 原先覆蓋前次結果 → 顯示更新失敗且可重查 | 第一行另 1 敗 → 1 過。合計退出 1 → 0 |
+| 既有分頁只存清單 ID，或後端排序相同覆核 ID | C 另補 2 例皆過，舊清單錯件不清鍵，相同清單能恢復，排序不改送件 | jsdom 掛載 SignScreen，合成身分及模擬 HTTP |
+
+```bash
+node --test --test-name-pattern='preserves the original batch key|refresh must match' tests/modules/report_signature/ux5-signing-outcome.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 tests/modules/report_signature/*.mjs tests/modules/research/*.test.mjs apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs
+node --test tests/modules/report_signature/ux5-signing-outcome.test.mjs
+```
+
+B 第二、三行退出 0，tsc 通過，Node 363 過、0 敗、0 略過。C 第四行退出 0，89 過、0 敗、0 略過，與第三行重疊。未變動 API、事件或 migration。前節兩補丁 SHA256 不變，C 合併 git apply --check 退出 0，未套入。仍待 Supervisor 協調 research.tsx 單寫與 recovery/sources.py 擴權。退修 3 分支原 9 敗、鎖序 9 組成環及退修 1/2/4/5 整合回歸保留。operational_acceptance_sha、ux_v5_acceptance_report 待驗，尚需同版快檢、獨審、完整 CI、合併及 hosted 1440×900 繁中驗收。本輪未驗 PG、外部供應商或正式簽署政策。
