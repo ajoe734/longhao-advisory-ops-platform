@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   browserGuard,
+  uc19Recusable, uc19Receipt, uc19Evidence, uc19Target,
   recordCustomerRows,
   ProductDefectError,
   checkDraftIsolation,
@@ -3840,4 +3841,80 @@ test("DEV-10 F11 reads separate withdrawn_publication_id and fails closed to not
   const missingDev10 = await runF11({ withDev10: false, pubState: "published" });
   assert.ok(missingDev10.ctx.notRun);
   assert.equal(missingDev10.ctx.item.original_ids.publication_id, f11Pub);
+});
+
+test("UC-19.return binds an actionable version without falling back to a different case", () => {
+  const row = { state: "ready_to_sign", allowed_actions: ["recuse"], revision: 2, report_version_id: "wanted" };
+  const other = { ...row, report_version_id: "other" };
+  assert.equal(uc19Recusable([other, row], "wanted"), row);
+  for (const rows of [[other], [row, row], [other, { ...row, allowed_actions: [] }]]) {
+    assert.throws(() => uc19Recusable(rows, "wanted"));
+  }
+  const page = { locator: tag => ({ filter: criteria => ({ tag, ...criteria }) }) };
+  const target = uc19Target(page, { title: "A+B" });
+  assert.equal(target.has.tag, "h4");
+  assert.ok(target.has.hasText.test("A+B"));
+  assert.ok(!target.has.hasText.test("A+B old"));
+  assert.ok(!target.has.hasText.test("AAAB"));
+});
+
+test("UC-19.return waits on the selected input, rejects another row, and disposes handles", async () => {
+  const sibling = { value: "sibling" };
+  let created = "", released = 0;
+  const input = {
+    inputValue: async () => created,
+    elementHandle: async () => ({ isConnected: true, value: created, dispose: () => { released++; } }),
+  };
+  const section = {
+    locator: () => input,
+    getByRole: () => ({ click: async () => { created = "chosen"; } }),
+  };
+  const page = { waitForFunction: async (fn, handle) => {
+    assert.notEqual(handle, sibling);
+    assert.ok(fn(handle));
+    assert.equal(fn({ ...handle, value: " " }), false);
+    assert.equal(fn({ ...handle, isConnected: false }), false);
+  } };
+  assert.equal(await uc19Evidence(page, section), "chosen");
+  assert.equal(released, 1);
+  await assert.rejects(uc19Evidence(page, section), /previous evidence/);
+  created = "";
+  await assert.rejects(uc19Evidence({ waitForFunction: async () => { throw Error("timeout"); } }, section), /timeout/);
+  assert.equal(released, 2);
+});
+
+test("UC-19.return requires both exact revisions, original evidence and assignee", () => {
+  for (const [revision, action, assignee] of [[3, "recuse", null], [4, "assign", "replacement"]]) {
+    const step = { revision, action, assignee_id: assignee, evidence_id: "proof" };
+    const body = { report_version_id: "report", revision, assignee_id: assignee, history: [step] };
+    const verify = (changes, etagVersion = revision) => uc19Receipt(
+      { body: { ...body, ...changes }, etagVersion }, "report", revision - 1, action, "proof", assignee);
+    verify({});
+    assert.throws(() => verify({}, revision - 1));
+    for (const change of [{ report_version_id: "other" }, { revision: revision + 1 },
+      { assignee_id: "wrong" }, { history: [{ ...step, evidence_id: "sibling" }] }]) {
+      assert.throws(() => verify(change));
+    }
+  }
+});
+
+test("DEV-10 PR #738 regressions: UC-19.return prefers dev10 work item and scopes evidence_id wait to target section", () => {
+  const opsSrc = readFileSync(new URL("./operations.mjs", import.meta.url), "utf8");
+  assert.ok(opsSrc.includes("const preferredWorkId = ctx.records.dev10?.uc19_people?.report_version_id ?? null;"));
+  assert.ok(opsSrc.includes("await uc19Evidence(ctx.page, recuseSection)"));
+  assert.ok(opsSrc.includes("await uc19Evidence(ctx.page, assignSection)"));
+  assert.ok(!opsSrc.includes('document.querySelector("section.people-work input[name=\'evidence_id\']")'));
+
+  const pySrc = readFileSync(new URL("./run_operations.py", import.meta.url), "utf8");
+  // X3 uses real M03 not_suitable assessment (no _nm_read monkeypatch)
+  assert.ok(pySrc.includes("def _create_real_no_match_customer("));
+  assert.ok(!pySrc.includes("def _nm_read("));
+  // flow-control/X8 fall back to nullcontext on frozen M=7253c900 without earned_refund_window
+  assert.ok(pySrc.includes('getattr(finance_qa, "earned_refund_window", nullcontext)()'));
+  // UC-21.recovered ordering: DEV-10 setup runs strictly BEFORE manual_scenarios.scroll
+  const scrollFnIdx = pySrc.indexOf("def scroll_with_dev10(");
+  assert.ok(scrollFnIdx > 0);
+  const prepIdx = pySrc.indexOf("prepare_dev10_remaining_fixture(seeder, records)", scrollFnIdx);
+  const origScrollIdx = pySrc.indexOf("original_scroll(seeder, records)", scrollFnIdx);
+  assert.ok(prepIdx > scrollFnIdx && origScrollIdx > prepIdx);
 });

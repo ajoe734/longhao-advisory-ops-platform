@@ -5405,8 +5405,274 @@ def _publish_model_signal(seeder, records, title_suffix: str) -> dict[str, objec
     }
 
 
+def _install_no_match_customer_persona(runtime) -> dict[str, str]:
+    """Attach a deterministic test-only customer identity for creating a real M03 not_suitable assessment."""
+    from longhao_platform.types import PlatformError, Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 no-match customer persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = "Bearer synthetic-dev10-no-match-customer"
+    actor_uuid = UUID("8d32b701-4f6a-4c22-9e11-2a5b6c7d8e9f")
+    principal = Principal(
+        actor_uuid,
+        base_auth.tenant_id(),
+        "dev10-nomatch@synthetic.invalid",
+        frozenset({"customer"}),
+        actor_type="customer",
+    )
+    if not getattr(base_auth, "_dev10_no_match_customer_installed", False):
+        orig_auth = base_auth.authenticate
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return principal
+            return orig_auth(request)
+
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_no_match_customer_installed = True
+    return {"actor_id": str(actor_uuid), "authorization": token}
+
+
+def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-x3-nm") -> dict[str, object]:
+    """Create a real customer with an actual M03 not_suitable SuitabilityAssessment (no monkeypatch)."""
+    from longhao_platform import synthetic_seed as seed
+    from modules.contracts_entitlements.domain import canonical_hash
+    from modules.customer_identity_application.ports import VerifiedIdentity
+
+    runtime = seeder.client.app.state.runtime
+    world = seeder.world
+    persona = _install_no_match_customer_persona(runtime)
+    nm_token = persona["authorization"]
+    nm_actor_id = persona["actor_id"]
+    nm_headers = {"Authorization": nm_token}
+
+    nm_proof = seeder.asset(f"{label_prefix} identity proof")
+    seeder.service("M01", "identity_provider").register(
+        nm_proof.asset_id,
+        VerifiedIdentity(
+            "legendflow",
+            f"synthetic:{label_prefix}-{uuid4()}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            seeder.now,
+            seeder.now + timedelta(days=30),
+            "aal2",
+            "合成 X3 無匹配客戶",
+            f"{label_prefix}@example.invalid",
+            "+886900000499",
+        ),
+    )
+    nm_cid = seeder.call(
+        "cms-operator",
+        "POST",
+        "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": nm_proof.asset_id,
+            "display_name": "合成 X3 無匹配客戶",
+            "marketing_source_ref": f"campaign:synthetic-{label_prefix}",
+        },
+    ).body["id"]
+    world.link_customer(nm_actor_id, nm_cid)
+
+    pkg_doc = seeder.asset(
+        f"contract package ADVISORY-NM {label_prefix}",
+        content=f"synthetic advisory nm contract terms {label_prefix}",
+    )
+    pkg = seeder.call(
+        "contract-operator",
+        "POST",
+        "/contract-packages",
+        {
+            "package_code": "ADVISORY-NM",
+            "version_label": "2026.11",
+            "service_codes": [seed.SERVICE_CODE],
+            "effective_from": seed.iso(seeder.now - timedelta(days=1)),
+            "acceptance_terms_version": "terms-2026.11",
+            "documents": [{
+                "asset_id": pkg_doc.asset_id,
+                "sha256": pkg_doc.sha256,
+                "media_type": "application/pdf",
+                "classification": "internal",
+                "scan_status": "clean",
+            }],
+        },
+    )
+    pkg_approved = seeder.call(
+        "compliance-reviewer",
+        "POST",
+        f"/contract-packages/{pkg.body['id']}/approval",
+        {"decision": "approve", "reason_code": "terms_reviewed"},
+        etag=pkg.etag,
+    )
+    pkg_id = pkg.body["id"]
+    pkg_sha = canonical_hash(pkg_approved.body["documents"])
+
+    nm_app = seeder.call(
+        "cms-operator",
+        "POST",
+        "/applications",
+        {
+            "customer_id": nm_cid,
+            "package_version_id": pkg_id,
+            "intent": "new",
+            "service_selections": [{
+                "service_code": seed.SERVICE_CODE,
+                "offer_version": "offer-2026.11",
+                "quantity": 1,
+                "billing_interval": "year",
+                "quoted_price": {"amount": "12000.00", "currency": "TWD"},
+                "tax_mapping_version": seed.TAX_MAPPING_VERSION,
+            }],
+        },
+    ).body["id"]
+
+    esign_consent = seed._consent(seeder, nm_cid, "electronic_signing", f"{label_prefix} esign consent")
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    session = seeder.call(
+        "contract-operator",
+        "POST",
+        f"/applications/{nm_app}/customer-signature",
+        {
+            "package_version_id": pkg_id,
+            "package_sha256": pkg_sha,
+            "electronic_signing_consent_id": esign_consent,
+            "return_route": "application_progress",
+        },
+        etag=cur_app.etag,
+    ).body
+    signed_doc = seeder.asset(f"signed contract {nm_app}", content=f"synthetic signed container {nm_app}", customer_id=nm_cid)
+    verif_doc = seeder.asset(f"signature verification {nm_app}")
+    seeder.call(
+        "signature-adapter",
+        "POST",
+        "/webhooks/customer-signatures",
+        {
+            "event_id": str(uuid4()),
+            "provider_session_ref": session["provider_session_ref"],
+            "application_id": nm_app,
+            "package_version_id": pkg_id,
+            "document_sha256": pkg_sha,
+            "result": "signed",
+            "signed_asset_id": signed_doc.asset_id,
+            "signed_file_sha256": signed_doc.sha256,
+            "provider_signed_at": seed.iso(seeder.now),
+            "verification_evidence_asset_id": verif_doc.asset_id,
+        },
+        headers=seeder.webhook_headers("m02-signature-provider", signature="valid"),
+    )
+    signature_id = seed.latest_event(world, "application.customer_signed", application_id=nm_app)["payload"]["customer_signature_id"]
+
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    submission = seeder.call(
+        None,
+        "POST",
+        f"/applications/{nm_app}/kyc-submissions",
+        {"form_version": "m03-kyc-form-v1", "customer_signature_id": signature_id},
+        etag=cur_app.etag,
+        headers=nm_headers,
+    )
+    kyc_id = submission.body["id"]
+    identity_doc = seeder.asset(
+        f"{label_prefix} identity document",
+        content=f"synthetic identity document {label_prefix}",
+        customer_id=nm_cid,
+        classification="customer_confidential",
+    )
+    upload = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/document-uploads",
+        {
+            "document_type": "identity_front",
+            "filename_extension": "png",
+            "media_type": "image/png",
+            "size_bytes": 20480,
+            "sha256": identity_doc.sha256,
+        },
+        etag=submission.etag,
+        headers=nm_headers,
+    )
+    document_id = upload.body["asset_id"]
+    world.tick()
+    decl_consent = seed._consent(seeder, nm_cid, "suitability_declaration", f"{label_prefix} kyc declaration")
+    submitted = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/submit",
+        {
+            "form_version": "m03-kyc-form-v1",
+            "document_ids": [document_id],
+            "declaration_consent_id": decl_consent,
+            "answers": [
+                {"question_id": "occupation", "answer_type": "text", "text_value": "工程師"},
+                {"question_id": "identity_basis", "answer_type": "choice", "choice_codes": ["national_id"]},
+            ],
+        },
+        etag=upload.etag,
+        headers=nm_headers,
+    )
+    seeder.call(
+        "kyc-reviewer",
+        "POST",
+        f"/kyc-submissions/{kyc_id}/decision",
+        {
+            "decision": "approve",
+            "identity_verification_method": "manual_document_review",
+            "verification_evidence_ids": [document_id],
+            "reason_code": "evidence_confirmed",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=submitted.etag,
+    )
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    nm_assess_id = seeder.call(
+        "suitability-reviewer",
+        "POST",
+        f"/applications/{nm_app}/suitability-assessments",
+        {
+            "kyc_submission_id": kyc_id,
+            "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1",
+            "service_codes": ["leveraged_fx"],
+            "decision": "not_suitable",
+            "answers": [
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["low"]},
+                {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "1"},
+            ],
+            "conditions": [],
+            "reason_code": "risk_tolerance_mismatch",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=cur_app.etag,
+    ).body["id"]
+    world.tick()
+    nm_assess = seeder.call("suitability-reviewer", "GET", f"/suitability-assessments/{nm_assess_id}", expect=(200,)).body
+    require(nm_assess.get("id") == nm_assess_id, "X3 suitability assessment readback mismatch")
+    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
+    require(
+        nm_view.get("state") == "no_match"
+        and (nm_view.get("candidates") or []) == []
+        and nm_view.get("assessment_ref") == nm_assess_id,
+        f"X3 no-match customer unexpected matching view: {nm_view}",
+    )
+    return {
+        "customer_id": nm_cid,
+        "assessment_id": nm_assess_id,
+        "state": nm_view.get("state"),
+        "candidates_count": 0,
+        "version": nm_view.get("version"),
+    }
+
+
 def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[str, object]:
-    """Seed isolated DEV-10 prerequisites for remaining 15 items strictly after baseline extend."""
+    """Seed isolated DEV-10 prerequisites for remaining 15 items strictly before manual_scenarios.scroll."""
+    from contextlib import nullcontext
     from dataclasses import replace as _replace
     from decimal import Decimal
     from hashlib import sha256 as _sha256
@@ -5415,7 +5681,6 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
     from unittest.mock import patch
 
     from longhao_platform import synthetic_seed as seed
-    from modules.customer_identity_application.ports import VerifiedIdentity
     from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
     from modules.legendflow_delivery.ports import IntegrationKey
     from qa import test_ux_v4_crm as crm_qa
@@ -5433,63 +5698,8 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
     world = seeder.world
     dev10: dict[str, object] = {}
 
-    # 1. X3 — Dedicated customer with CURRENT matching state = no_match.
-    nm_proof = seeder.asset("dev10 x3 no-match identity proof")
-    seeder.service("M01", "identity_provider").register(
-        nm_proof.asset_id,
-        VerifiedIdentity(
-            "legendflow", f"synthetic:dev10-x3-nm-{uuid4()}",
-            "https://legendflow.example.invalid", "longhao-ops",
-            seeder.now, seeder.now + timedelta(days=30), "aal2",
-            "合成 X3 無匹配客戶", "dev10-x3-nm@example.invalid", "+886900000499",
-        ),
-    )
-    nm_cid = seeder.call(
-        "cms-operator", "POST", "/customers",
-        {
-            "external_system": "legendflow",
-            "verified_identity_proof_ref": nm_proof.asset_id,
-            "display_name": "合成 X3 無匹配客戶",
-            "marketing_source_ref": "campaign:synthetic-dev10-x3",
-        },
-    ).body["id"]
-    nm_assess_id = str(uuid4())
-    seeder.service("M03", "matching_inputs").set_profile_facts(
-        nm_cid, nm_assess_id, 1, allowed_risks={"low"}, restricted_markets={"TW", "US", "JP", "EU"},
-    )
-    world.tick()
-    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
-    if nm_view.get("state") != "no_match":
-        from dataclasses import replace as _replace_dc
-        from modules.matching.domain import Profile as _MatchingProfile
-        _mi = seeder.service("M03", "matching_inputs")
-        _orig_read = _mi.read
-
-        def _nm_read(tenant_id, customer_id, _orig=_orig_read, _cid=nm_cid, _aid=nm_assess_id, _until=seeder.now + timedelta(days=365)):
-            inputs = _orig(tenant_id, customer_id)
-            if customer_id == _cid and inputs.exists:
-                return _replace_dc(
-                    inputs,
-                    profile=_MatchingProfile(
-                        _aid, "1", "not_suitable", _until,
-                        frozenset(), frozenset(), frozenset(), frozenset(),
-                    ),
-                )
-            return inputs
-
-        _mi.read = _nm_read
-        nm_cur = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching")
-        nm_view = seeder.call(
-            "suitability-reviewer", "POST", f"/customers/{nm_cid}/portfolio-matching/evaluations",
-            {"action": "evaluate"}, etag=nm_cur.etag,
-        ).body
-    dev10["no_match"] = {
-        "customer_id": nm_cid,
-        "assessment_id": nm_view.get("assessment_ref") or nm_assess_id,
-        "state": nm_view.get("state"),
-        "candidates_count": len(nm_view.get("candidates") or []),
-        "version": nm_view.get("version"),
-    }
+    # 1. X3 — Dedicated customer with a real M03 not_suitable SuitabilityAssessment (GET 200 -> 適合度詳情).
+    dev10["no_match"] = _create_real_no_match_customer(seeder, label_prefix="dev10-x3-nm")
 
     # 2. F06 — Verify whether M10 exposes an unassigned claimable S01 worklist item.
     worklist_items = seeder.call("sales", "GET", "/crm/worklists").body.get("items") or []
@@ -5712,10 +5922,11 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
         dev10["uc19_people"] = {"available": False, "handoff_reason": str(exc)}
 
     # 7. flow-control — Confirmed EARNED refund reaching original commission run/entry once.
+    # earned_refund_window exists on newer dev but NOT on frozen M=7253c900; fall back to nullcontext().
     try:
         std_info = records["standard"]
         fin_info = records["finance"]
-        with finance_qa.earned_refund_window():
+        with getattr(finance_qa, "earned_refund_window", nullcontext)():
             earned_body = finance_qa.refund_body(
                 seeder, std_info, 500, recognition=fin_info["recognition"], earned=500
             )
@@ -5743,14 +5954,20 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
                 )
         comm_trace = seeder.call("finance-operator", "GET", f"/commissions/refunds/{r_id}/trace").body
         items_with_adj = [it for it in (comm_trace.get("items") or []) if it.get("adjustment")]
+        all_approved = all(it["adjustment"].get("state") == "approved" for it in items_with_adj)
         dev10["flow_control_earned_refund"] = {
-            "available": len(items_with_adj) >= 1 and impact.get("refund", {}).get("state") == "accounting_adjusted",
+            "available": (
+                len(items_with_adj) >= 1
+                and all_approved
+                and impact.get("refund", {}).get("state") == "accounting_adjusted"
+            ),
             "refund_id": r_id,
             "refund_version": impact.get("refund", {}).get("version"),
             "journal_id": (impact.get("journal") or {}).get("id"),
             "receipt_id": receipt_asset,
             "callback_status": cb_out.get("status"),
             "commission_adjustment_count": len(items_with_adj),
+            "commission_adjustments_approved": all_approved,
             "commission_run_id": items_with_adj[0]["original_run_id"] if items_with_adj else None,
             "commission_entry_id": items_with_adj[0]["original_entry_id"] if items_with_adj else None,
             "adjustment_id": items_with_adj[0]["adjustment"]["id"] if items_with_adj else None,
@@ -5759,6 +5976,10 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
         }
     except Exception as exc:
         dev10["flow_control_earned_refund"] = {"available": False, "handoff_reason": str(exc)}
+    require(
+        dev10["flow_control_earned_refund"].get("available") is True,
+        f"flow-control earned refund fixture unavailable: {dev10['flow_control_earned_refund']}",
+    )
 
     # 8. X8 — Real synthetic PSP refund webhook replay (duplicate + quarantined) against single journal.
     fc = dev10.get("flow_control_earned_refund")
@@ -5784,6 +6005,10 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
             "handoff_reason": "earned refund callback body unavailable for replay",
             "ui_replay_button_missing": True,
         }
+    require(
+        dev10["x8_replay"].get("available") is True,
+        f"X8 replay fixture unavailable: {dev10['x8_replay']}",
+    )
 
     # 9. X9 — Second-tenant AML identity verified in dev-identities.
     dev10["x9_second_tenant"] = {
@@ -5796,20 +6021,39 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
 
 
 def serve_policy_scenario():
-    """Finish setup writes before the pinned extension seeds the unknown deliveries."""
+    """Run DEV-10 setup strictly before manual_scenarios.scroll so UC-21.recovered stays unknown."""
     from unittest.mock import patch
     import manual_scenarios
     import run_windows
 
-    original = manual_scenarios.extend
+    original_extend = manual_scenarios.extend
+    original_scroll = manual_scenarios.scroll
+
+    def scroll_with_dev10(seeder, records):
+        # Run DEV-10 fixture (which executes world.tick()) BEFORE scroll seeds
+        # records["recovery"]["recoverable"], leaving ZERO world.tick() calls
+        # after the recoverable unknown delivery is staged.
+        prepare_dev10_remaining_fixture(seeder, records)
+        original_scroll(seeder, records)
+        recoverable = (records.get("recovery") or {}).get("recoverable")
+        if recoverable:
+            rec_view = seeder.call(
+                "delivery-operator", "GET", f"/operations/recovery/{recoverable}?kind=delivery"
+            ).body
+            require(
+                rec_view.get("state") == "unknown",
+                f"UC-21.recovered delivery must remain unknown before browser run, got {rec_view.get('state')}",
+            )
 
     def extend(seeder, records):
         install_second_tenant_persona(seeder.client.app.state.runtime)
         prepare_policy_fixture(seeder.client, Path.cwd() / ".f17-model-hold")
-        original(seeder, records)
-        prepare_dev10_remaining_fixture(seeder, records)
+        original_extend(seeder, records)
 
-    with patch.object(manual_scenarios, "extend", extend):
+    with (
+        patch.object(manual_scenarios, "scroll", scroll_with_dev10),
+        patch.object(manual_scenarios, "extend", extend),
+    ):
         return run_windows.serve_fixture("manual")
 
 

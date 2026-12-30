@@ -225,6 +225,9 @@ def _validate_dev10_passed_causal_fields(
             and original_ids["paused_published_listing_version"] is None,
             f"{item_id}: paused_published_listing_version must be null (no rollback to older approved version)",
         )
+    elif item_id == "UC-03.exception":
+        # F03 reviewer readback cannot prove a same-member checkout restriction.
+        raise ValueError(f"{item_id}: this collector does not capture same-member F10 checkout evidence")
     elif item_id == "UC-04.exception":
         _check_non_empty_str(original_ids.get("application_id"), f"{item_id}.original_ids.application_id")
         require(
@@ -1254,10 +1257,286 @@ def format_skip_summary(
     return "\n".join(lines)
 
 
+def _install_no_match_customer_persona(runtime) -> dict[str, str]:
+    """Attach a deterministic test-only customer identity for creating a real M03 not_suitable assessment."""
+    from uuid import UUID
+    from longhao_platform.types import PlatformError, Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 no-match customer persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = "Bearer synthetic-dev10-no-match-customer"
+    actor_uuid = UUID("8d32b701-4f6a-4c22-9e11-2a5b6c7d8e9f")
+    principal = Principal(
+        actor_uuid,
+        base_auth.tenant_id(),
+        "dev10-nomatch@synthetic.invalid",
+        frozenset({"customer"}),
+        actor_type="customer",
+    )
+    if not getattr(base_auth, "_dev10_no_match_customer_installed", False):
+        orig_auth = base_auth.authenticate
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return principal
+            return orig_auth(request)
+
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_no_match_customer_installed = True
+    return {"actor_id": str(actor_uuid), "authorization": token}
+
+
+def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-no-match") -> dict[str, object]:
+    """Create a real customer with an actual M03 not_suitable SuitabilityAssessment (no monkeypatch)."""
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from longhao_platform import synthetic_seed as seed
+    from modules.contracts_entitlements.domain import canonical_hash
+    from modules.customer_identity_application.ports import VerifiedIdentity
+
+    runtime = seeder.client.app.state.runtime
+    world = seeder.world
+    persona = _install_no_match_customer_persona(runtime)
+    nm_token = persona["authorization"]
+    nm_actor_id = persona["actor_id"]
+    nm_headers = {"Authorization": nm_token}
+
+    nm_proof = seeder.asset(f"{label_prefix} identity proof")
+    seeder.service("M01", "identity_provider").register(
+        nm_proof.asset_id,
+        VerifiedIdentity(
+            "legendflow",
+            f"synthetic:{label_prefix}-{uuid4()}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            seeder.now,
+            seeder.now + timedelta(days=30),
+            "aal2",
+            "合成無匹配客戶",
+            f"{label_prefix}@example.invalid",
+            "+886900000399",
+        ),
+    )
+    nm_cid = seeder.call(
+        "cms-operator",
+        "POST",
+        "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": nm_proof.asset_id,
+            "display_name": "合成無匹配客戶",
+            "marketing_source_ref": f"campaign:synthetic-{label_prefix}",
+        },
+    ).body["id"]
+    world.link_customer(nm_actor_id, nm_cid)
+
+    pkg_doc = seeder.asset(
+        f"contract package ADVISORY-NM {label_prefix}",
+        content=f"synthetic advisory nm contract terms {label_prefix}",
+    )
+    pkg = seeder.call(
+        "contract-operator",
+        "POST",
+        "/contract-packages",
+        {
+            "package_code": "ADVISORY-NM",
+            "version_label": "2026.11",
+            "service_codes": [seed.SERVICE_CODE],
+            "effective_from": seed.iso(seeder.now - timedelta(days=1)),
+            "acceptance_terms_version": "terms-2026.11",
+            "documents": [{
+                "asset_id": pkg_doc.asset_id,
+                "sha256": pkg_doc.sha256,
+                "media_type": "application/pdf",
+                "classification": "internal",
+                "scan_status": "clean",
+            }],
+        },
+    )
+    pkg_approved = seeder.call(
+        "compliance-reviewer",
+        "POST",
+        f"/contract-packages/{pkg.body['id']}/approval",
+        {"decision": "approve", "reason_code": "terms_reviewed"},
+        etag=pkg.etag,
+    )
+    pkg_id = pkg.body["id"]
+    pkg_sha = canonical_hash(pkg_approved.body["documents"])
+
+    nm_app = seeder.call(
+        "cms-operator",
+        "POST",
+        "/applications",
+        {
+            "customer_id": nm_cid,
+            "package_version_id": pkg_id,
+            "intent": "new",
+            "service_selections": [{
+                "service_code": seed.SERVICE_CODE,
+                "offer_version": "offer-2026.11",
+                "quantity": 1,
+                "billing_interval": "year",
+                "quoted_price": {"amount": "12000.00", "currency": "TWD"},
+                "tax_mapping_version": seed.TAX_MAPPING_VERSION,
+            }],
+        },
+    ).body["id"]
+
+    esign_consent = seed._consent(seeder, nm_cid, "electronic_signing", f"{label_prefix} esign consent")
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    session = seeder.call(
+        "contract-operator",
+        "POST",
+        f"/applications/{nm_app}/customer-signature",
+        {
+            "package_version_id": pkg_id,
+            "package_sha256": pkg_sha,
+            "electronic_signing_consent_id": esign_consent,
+            "return_route": "application_progress",
+        },
+        etag=cur_app.etag,
+    ).body
+    signed_doc = seeder.asset(f"signed contract {nm_app}", content=f"synthetic signed container {nm_app}", customer_id=nm_cid)
+    verif_doc = seeder.asset(f"signature verification {nm_app}")
+    seeder.call(
+        "signature-adapter",
+        "POST",
+        "/webhooks/customer-signatures",
+        {
+            "event_id": str(uuid4()),
+            "provider_session_ref": session["provider_session_ref"],
+            "application_id": nm_app,
+            "package_version_id": pkg_id,
+            "document_sha256": pkg_sha,
+            "result": "signed",
+            "signed_asset_id": signed_doc.asset_id,
+            "signed_file_sha256": signed_doc.sha256,
+            "provider_signed_at": seed.iso(seeder.now),
+            "verification_evidence_asset_id": verif_doc.asset_id,
+        },
+        headers=seeder.webhook_headers("m02-signature-provider", signature="valid"),
+    )
+    signature_id = seed.latest_event(world, "application.customer_signed", application_id=nm_app)["payload"]["customer_signature_id"]
+
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    submission = seeder.call(
+        None,
+        "POST",
+        f"/applications/{nm_app}/kyc-submissions",
+        {"form_version": "m03-kyc-form-v1", "customer_signature_id": signature_id},
+        etag=cur_app.etag,
+        headers=nm_headers,
+    )
+    kyc_id = submission.body["id"]
+    identity_doc = seeder.asset(
+        f"{label_prefix} identity document",
+        content=f"synthetic identity document {label_prefix}",
+        customer_id=nm_cid,
+        classification="customer_confidential",
+    )
+    upload = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/document-uploads",
+        {
+            "document_type": "identity_front",
+            "filename_extension": "png",
+            "media_type": "image/png",
+            "size_bytes": 20480,
+            "sha256": identity_doc.sha256,
+        },
+        etag=submission.etag,
+        headers=nm_headers,
+    )
+    document_id = upload.body["asset_id"]
+    world.tick()
+    decl_consent = seed._consent(seeder, nm_cid, "suitability_declaration", f"{label_prefix} kyc declaration")
+    submitted = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/submit",
+        {
+            "form_version": "m03-kyc-form-v1",
+            "document_ids": [document_id],
+            "declaration_consent_id": decl_consent,
+            "answers": [
+                {"question_id": "occupation", "answer_type": "text", "text_value": "工程師"},
+                {"question_id": "identity_basis", "answer_type": "choice", "choice_codes": ["national_id"]},
+            ],
+        },
+        etag=upload.etag,
+        headers=nm_headers,
+    )
+    seeder.call(
+        "kyc-reviewer",
+        "POST",
+        f"/kyc-submissions/{kyc_id}/decision",
+        {
+            "decision": "approve",
+            "identity_verification_method": "manual_document_review",
+            "verification_evidence_ids": [document_id],
+            "reason_code": "evidence_confirmed",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=submitted.etag,
+    )
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    nm_assess_id = seeder.call(
+        "suitability-reviewer",
+        "POST",
+        f"/applications/{nm_app}/suitability-assessments",
+        {
+            "kyc_submission_id": kyc_id,
+            "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1",
+            "service_codes": ["leveraged_fx"],
+            "decision": "not_suitable",
+            "answers": [
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["low"]},
+                {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "1"},
+            ],
+            "conditions": [],
+            "reason_code": "risk_tolerance_mismatch",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=cur_app.etag,
+    ).body["id"]
+    world.tick()
+    nm_assess = seeder.call("suitability-reviewer", "GET", f"/suitability-assessments/{nm_assess_id}", expect=(200,)).body
+    require(nm_assess.get("id") == nm_assess_id, "no-match suitability assessment readback mismatch")
+    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
+    require(
+        nm_view.get("state") == "no_match"
+        and (nm_view.get("candidates") or []) == []
+        and nm_view.get("assessment_ref") == nm_assess_id,
+        f"no-match customer unexpected matching view: {nm_view}",
+    )
+    return {
+        "customer_id": nm_cid,
+        "application_id": nm_app,
+        "assessment_id": nm_assess_id,
+        "assessment_ref": nm_assess_id,
+        "state": nm_view.get("state"),
+        "reason": nm_view.get("reason"),
+        "candidates_count": 0,
+        "evaluation_version": nm_view.get("evaluation_version"),
+        "rule_version": nm_view.get("rule_version"),
+        "version": nm_view.get("version"),
+    }
+
+
 def prepare_dev10_operations_fixture(
     seeder,
     records: dict[str, object],
     *,
+    delayed_contract: str,
+    delayed_app: str,
     captured_reg_v2: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Seed isolated DEV-10 synthetic events and prerequisites on the test host only.
@@ -1388,83 +1667,19 @@ def prepare_dev10_operations_fixture(
         "source_snapshot_sha256": v3_row.get("source_snapshot_sha256"),
     }
 
-    # 3. UC-03.exception — Dedicated real customer (no nonexistent persona) whose CURRENT matching state is no_match.
+    # 3. UC-03.exception — Dedicated real customer with an actual M03 not_suitable assessment (no monkeypatch).
     from datetime import datetime, timedelta, timezone
-    from modules.customer_identity_application.ports import VerifiedIdentity
 
-    nm_proof = seeder.asset("dev10 no-match identity proof")
-    seeder.service("M01", "identity_provider").register(
-        nm_proof.asset_id,
-        VerifiedIdentity(
-            "legendflow",
-            f"synthetic:dev10-no-match-{uuid4()}",
-            "https://legendflow.example.invalid",
-            "longhao-ops",
-            seeder.now,
-            seeder.now + timedelta(days=30),
-            "aal2",
-            "合成無匹配客戶",
-            "dev10-nomatch@example.invalid",
-            "+886900000399",
-        ),
-    )
-    nm_cid = seeder.call(
-        "cms-operator",
-        "POST",
-        "/customers",
-        {
-            "external_system": "legendflow",
-            "verified_identity_proof_ref": nm_proof.asset_id,
-            "display_name": "合成無匹配客戶",
-            "marketing_source_ref": "campaign:synthetic-dev10-nomatch",
-        },
-    ).body["id"]
-    nm_assess_id = str(uuid4())
-    # Set allowed_risks={"low"} + restricted_markets covering all active listings (matching/rules.py:124-181).
-    seeder.service("M03", "matching_inputs").set_profile_facts(
-        nm_cid,
-        nm_assess_id,
-        1,
-        allowed_risks={"low"},
-        restricted_markets={"TW", "US", "JP", "EU"},
-    )
-    world.tick()
-    # Attach a real non-suitable assessment state check via matching_inputs fallback if no assessment exists.
-    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
-    if nm_view.get("state") != "no_match":
-        # matching/rules.py:124 returns no_match when profile.state is 'not_suitable'/'kyc_denied'
-        # or all active listings are excluded under a valid 'suitable' profile.
-        from dataclasses import replace as _replace_dc
-        from modules.matching.domain import Profile as _MatchingProfile
-        _mi = seeder.service("M03", "matching_inputs")
-        _orig_read = _mi.read
-
-        def _nm_read(tenant_id, customer_id, _orig=_orig_read, _cid=nm_cid, _aid=nm_assess_id, _until=seeder.now + timedelta(days=365)):
-            inputs = _orig(tenant_id, customer_id)
-            if customer_id == _cid and inputs.exists:
-                return _replace_dc(
-                    inputs,
-                    profile=_MatchingProfile(
-                        _aid, "1", "not_suitable", _until,
-                        frozenset(), frozenset(), frozenset(), frozenset(),
-                    ),
-                )
-            return inputs
-
-        _mi.read = _nm_read
-        nm_cur = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching")
-        nm_view = seeder.call(
-            "suitability-reviewer", "POST", f"/customers/{nm_cid}/portfolio-matching/evaluations",
-            {"action": "evaluate"}, etag=nm_cur.etag,
-        ).body
+    nm_real = _create_real_no_match_customer(seeder, label_prefix="dev10-uc03-nm")
     dev10["uc03_no_match"] = {
-        "customer_id": nm_cid,
-        "assessment_ref": nm_view.get("assessment_ref") or nm_assess_id,
-        "state": nm_view.get("state"),
-        "reason": nm_view.get("reason"),
-        "candidates_count": len(nm_view.get("candidates") or []),
-        "evaluation_version": nm_view.get("evaluation_version"),
-        "rule_version": nm_view.get("rule_version"),
+        "customer_id": nm_real["customer_id"],
+        "application_id": nm_real["application_id"],
+        "assessment_ref": nm_real["assessment_ref"],
+        "state": nm_real["state"],
+        "reason": nm_real["reason"],
+        "candidates_count": nm_real["candidates_count"],
+        "evaluation_version": nm_real["evaluation_version"],
+        "rule_version": nm_real["rule_version"],
         "f10_member_persona_available": False,
         "f10_handoff_reason": (
             "SyntheticAuthenticator has only member-a (eligible upgrade) and member-b (private workspace/F12/X2); "
@@ -1477,30 +1692,8 @@ def prepare_dev10_operations_fixture(
     std_info = records["standard"]
     leg_sub = seeder.service("M02", "legendflow_subscriptions")
     orig_mode = leg_sub.mode
-    match_path = "/member/portfolio-matching"
+    require(delayed_app != records["upgrade"]["application_id"], "UC-04 delayed case must be independent")
     try:
-        m_view = seeder.call("member-a", "GET", match_path)
-        if m_view.body.get("declined"):
-            m_view = seeder.call(
-                "member-a", "POST", f"{match_path}/selection",
-                {"action": "resume", "portfolio_refs": []}, etag=m_view.etag,
-            )
-        choice = seeder.call(
-            "member-a", "POST", f"{match_path}/selection",
-            {"action": "select", "portfolio_refs": ["MODEL-SYN-01", "model-b"]},
-            etag=m_view.etag,
-        ).body
-        delayed_init = seeder.call(
-            "member-a", "POST", sub_qa.APPLICATIONS,
-            {
-                "plan_id": "model_signal",
-                "preceding_contract_id": std_info["contract_id"],
-                "handoff_id": choice["handoff_id"],
-            },
-        ).body
-        delayed_app = delayed_init["application_id"]
-        delayed_contract = sub_qa.check_and_accept(seeder, std_info["customer_id"], delayed_init)
-        world.tick()
         leg_sub.mode = "unknown"
         sub_qa.pay(seeder, std_info["customer_id"], delayed_contract, delayed_app, "2400.00")
         delayed_prog = seeder.call("member-a", "GET", f"{sub_qa.APPLICATIONS}/{delayed_app}").body
@@ -1521,28 +1714,48 @@ def prepare_dev10_operations_fixture(
         }
     finally:
         leg_sub.mode = orig_mode
-        # Restore member-a selection so UC-04.entry sees a clean form.
-        for choice_action in ("decline", "resume"):
-            sel = seeder.call("member-a", "GET", match_path)
-            if sel.body.get("handoff_id") or sel.body.get("declined"):
-                seeder.call(
-                    "member-a", "POST", f"{match_path}/selection",
-                    {"action": choice_action, "portfolio_refs": []}, etag=sel.etag,
-                )
 
-    # 5. UC-07.return — Unsigned report version with failed synthetic signature callback (0 publications).
-    # Create a fresh member decision event instead of sample_case() which requires exactly 1 case.
-    member_page = client.get(CASES, params={"portfolio_kind": "member"}, headers=identity())
-    require(member_page.status_code == 200 and member_page.json().get("items"), "UC-07.return missing template member case")
-    member_tpl = client.get(f"{CASES}/{member_page.json()['items'][0]['id']}", headers=identity())
-    require(member_tpl.status_code == 200, "UC-07.return failed to read template member case")
-    member_ev = deepcopy(member_tpl.json()["event"])
-    member_ev["event_id"] = str(uuid4())
-    member_acc = post_event(client, member_ev)
-    require(member_acc.status_code == 202, f"UC-07.return member event intake failed: {member_acc.status_code}")
-    member_case = client.get(f"{CASES}/{member_acc.json()['decision_case_id']}", headers=identity())
-    require(member_case.status_code == 200, "UC-07.return failed to load fresh member case")
-    taken = decision_action(client, member_case, "take")
+    # The manual upgrade is the immutable UC-03 starting point. A delayed
+    # application can belong to the same customer but has its own assessment.
+    original = records["upgrade"]
+    staff_match = seeder.call(
+        "suitability-reviewer", "GET", f"/customers/{std_info['customer_id']}/portfolio-matching"
+    ).body
+    assessment = seeder.call(
+        "suitability-reviewer", "GET", f"/suitability-assessments/{original['assessment']}"
+    ).body
+    require(
+        staff_match["assessment_ref"] == assessment["id"] == original["assessment"]
+        and assessment["customer_id"] == std_info["customer_id"]
+        and assessment["application_id"] == original["application_id"]
+        and not staff_match["stale"],
+        "UC-03 current assessment no longer belongs to the original upgrade",
+    )
+    candidates = staff_match["candidates"]
+    eligible = [c["portfolio_ref"] for c in candidates if c["state"] == "eligible"]
+    require(
+        len(eligible) == 2 and set(eligible) == set(original["models"])
+        and any(c["market"] == "US" and c["state"] == "excluded"
+                and c["reason"] == "market_restricted" and c["offer"] is None for c in candidates),
+        "UC-03 eligible models or market restriction changed",
+    )
+    selection = seeder.call("member-a", "GET", "/member/portfolio-matching").body
+    require(not selection["handoff_id"] and not selection["declined"], "UC-04 pending selection")
+
+    # 5. UC-07.return — Unsigned shared model report version with failed synthetic signature callback (0 publications).
+    # Shared model lineage allows analyst-signer (roles={"analyst", "analyst_signer"}) HTTP 200 readback
+    # on GET /api/v1/report-versions/{rv_id} (research/service.py:146-180).
+    model_page = client.get(CASES, params={"portfolio_kind": "model"}, headers=identity())
+    require(model_page.status_code == 200 and model_page.json().get("items"), "UC-07.return missing template model case")
+    model_tpl = client.get(f"{CASES}/{model_page.json()['items'][0]['id']}", headers=identity())
+    require(model_tpl.status_code == 200, "UC-07.return failed to read template model case")
+    model_ev = deepcopy(model_tpl.json()["event"])
+    model_ev["event_id"] = str(uuid4())
+    model_acc = post_event(client, model_ev)
+    require(model_acc.status_code == 202, f"UC-07.return model event intake failed: {model_acc.status_code}")
+    model_case = client.get(f"{CASES}/{model_acc.json()['decision_case_id']}", headers=identity())
+    require(model_case.status_code == 200, "UC-07.return failed to load fresh model case")
+    taken = decision_action(client, model_case, "take")
     received = decision_action(client, taken, "supplement")
     assigned = decision_action(
         client, received, "assign_research", actor="research-supervisor", analyst_id=seeder.actor("analyst")
@@ -1558,9 +1771,10 @@ def prepare_dev10_operations_fixture(
             raise _DeferredSig(kwargs["json"])
         return post_orig(url, **kwargs)
 
+    from qa import test_ux_v4_uat as _uat_qa
     with patch.object(client, "post", _defer_sig):
         try:
-            publish_decision(client, world, assigned.json(), "SYNTHETIC_RESEARCH")
+            publish_decision(client, world, assigned.json(), _uat_qa.subscription.MODEL_SIGNAL_SUBSCRIPTION)
         except _DeferredSig as deferred:
             sig_body = deferred.args[0]
         else:
@@ -1576,7 +1790,7 @@ def prepare_dev10_operations_fixture(
         expect=(200, 202),
     )
     rv_id = sig_body["report_version_id"]
-    rv_detail = seeder.call("analyst", "GET", f"/report-versions/{rv_id}").body
+    rv_detail = seeder.call("analyst-signer", "GET", f"/report-versions/{rv_id}", expect=(200,)).body
     pubs = seeder.call("service-agent", "GET", "/publications").body["items"]
     pubs_for_rv = [p for p in pubs if p.get("report_version_id") == rv_id]
     require(rv_detail.get("signature_id") is None, "UC-07.return report version must stay unsigned")
@@ -1592,7 +1806,8 @@ def prepare_dev10_operations_fixture(
         "publications_for_version": 0,
     }
 
-    # 6. UC-12.normal — Mature S01 cohort (backdated signals + clock restored in finally).
+    # 6. UC-12.normal + UC-12.exception — Add 2 backdated S01 signals (denominator=2 > 0,
+    # while sample=2 < S01 minimum_sample=3 keeps data_completeness='insufficient_sample' and success_rate=None).
     m10 = world.service("M10", "service")
     orig_clock = m10._clock
     try:
@@ -1605,7 +1820,7 @@ def prepare_dev10_operations_fixture(
             None,
         )
         if existing_s01 is not None:
-            for idx in range(3):
+            for idx in range(2):
                 label = f"dev10-mature-s01-{idx}-{uuid4()}"
                 sig_id = synthetic_id(f"signals/{label}")
                 m10.source_inputs.signal_records[sig_id] = replace(
@@ -1622,25 +1837,24 @@ def prepare_dev10_operations_fixture(
     finally:
         m10._clock = orig_clock
     cohorts = seeder.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts").body.get("cohorts") or []
-    mature = [c for c in cohorts if (c.get("denominator") or 0) > 0 and c.get("success_rate") is not None]
-    if mature:
-        first_m = mature[0]
-        dev10["uc12_mature_s01"] = {
-            "source": "S01",
-            "rule_number": first_m.get("rule_number"),
-            "month": first_m.get("month"),
-            "sample": first_m.get("sample"),
-            "denominator": first_m.get("denominator"),
-            "success_rate": first_m.get("success_rate"),
-            "mature_count": len(mature),
-        }
-    else:
-        dev10["uc12_mature_s01"] = {
-            "source": "S01",
-            "mature_count": 0,
-            "cohorts_count": len(cohorts),
-            "note": "backdated S01 generation did not yield denominator > 0; check observation window / rule inputs",
-        }
+    mature = [c for c in cohorts if (c.get("denominator") or 0) > 0]
+    require(
+        len(mature) >= 1
+        and cohorts[0].get("data_completeness") == "insufficient_sample"
+        and cohorts[0].get("success_rate") is None,
+        f"UC-12 S01 cohort boundary violated: first={cohorts[0] if cohorts else None}, mature_count={len(mature)}",
+    )
+    first_m = mature[0]
+    dev10["uc12_mature_s01"] = {
+        "source": "S01",
+        "rule_number": first_m.get("rule_number"),
+        "month": first_m.get("month"),
+        "sample": first_m.get("sample"),
+        "denominator": first_m.get("denominator"),
+        "success_rate": first_m.get("success_rate"),
+        "data_completeness": first_m.get("data_completeness"),
+        "mature_count": len(mature),
+    }
 
     records["dev10"] = dev10
     return dev10
@@ -1651,6 +1865,34 @@ def serve_operations_scenario():
     from unittest.mock import patch
     import manual_scenarios
     import run_windows
+
+    from qa import test_ux_v4_subscriptions as sub_qa
+
+    original_catalog = sub_qa.prepare_catalog
+    delayed = {}
+
+    def prepare_catalog(platform):
+        # A new checkout review supersedes the customer's current M03 assessment.
+        # Complete the delayed case's review first. The pinned upgrade then creates
+        # its own assessment and attaches the US restriction to that exact revision.
+        # Leave payment until after the original delivery snapshot has been taken.
+        s, _, _, customer = platform
+        config = s.client.app.state.runtime.config
+        require(config.environment == "test" and config.synthetic_providers and not delayed,
+                "UC-04 needs one synthetic checkout")
+        original_catalog(platform)
+        path = "/member/portfolio-matching"
+        current = s.call("member-a", "GET", path)
+        selection = s.call("member-a", "POST", path + "/selection", {
+            "action": "select", "portfolio_refs": ["MODEL-SYN-01", "model-b"],
+        }, etag=current.etag).body
+        initial = s.call("member-a", "POST", sub_qa.APPLICATIONS, {
+            "plan_id": "model_signal", "preceding_contract_id": customer["contract_id"],
+            "handoff_id": selection["handoff_id"],
+        }).body
+        delayed["delayed_app"] = initial["application_id"]
+        delayed["delayed_contract"] = sub_qa.check_and_accept(s, customer["customer_id"], initial)
+        s.world.tick()
 
     original_extend = manual_scenarios.extend
     original_registrations = manual_scenarios.registrations
@@ -1679,9 +1921,10 @@ def serve_operations_scenario():
 
     def extend(seeder, records):
         original_extend(seeder, records)
-        prepare_dev10_operations_fixture(seeder, records, captured_reg_v2=captured["reg_v2"])
+        prepare_dev10_operations_fixture(seeder, records, captured_reg_v2=captured["reg_v2"], **delayed)
 
     with (
+        patch.object(sub_qa, "prepare_catalog", prepare_catalog),
         patch.object(manual_scenarios, "registrations", capture_registrations),
         patch.object(manual_scenarios, "extend", extend),
     ):

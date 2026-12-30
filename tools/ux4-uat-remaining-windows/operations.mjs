@@ -6325,6 +6325,54 @@ function tradeRecord(ctx) {
   });
 }
 
+export function uc19Recusable(items, reportId) {
+  assert.ok(Array.isArray(items), "missing signer work list");
+  assert.ok(typeof reportId === "string" && reportId.trim(), "missing conflict case identity");
+  const matches = items.filter(w => w.report_version_id === reportId);
+  assert.equal(matches.length, 1, "missing or duplicate conflict case");
+  const [work] = matches;
+  assert.ok(work.state === "ready_to_sign" && Array.isArray(work.allowed_actions) && work.allowed_actions.includes("recuse"));
+  assert.ok(Number.isInteger(work.revision) && work.revision > 0);
+  return work;
+}
+
+export function uc19Target(page, work) {
+  assert.ok(typeof work.title === "string" && work.title.trim());
+  // The pinned UI has no version attribute. Require one exact visible heading.
+  return page.locator("section.people-work").filter({
+    has: page.locator("h4").filter({ hasText: new RegExp("^" + escapeRegExp(work.title) + "$") }),
+  });
+}
+
+export async function uc19Evidence(page, section) {
+  const input = section.locator("input[name='evidence_id']");
+  assert.equal(await input.inputValue(), "", "unexpected previous evidence");
+  await section.getByRole("button", { name: "建立合成證據", exact: true }).click();
+  const handle = await input.elementHandle();
+  try {
+    await page.waitForFunction(el => el.isConnected && el.value.trim() !== "",
+      handle, { timeout: 15000 });
+    const value = (await input.inputValue()).trim();
+    assert.ok(value, "empty evidence after refresh");
+    return value;
+  } finally {
+    await handle.dispose();
+  }
+}
+
+export function uc19Receipt(reply, reportId, previousVersion, action, evidenceId, assignee) {
+  const { body, etagVersion } = reply;
+  assert.equal(body.report_version_id, reportId);
+  assert.equal(body.revision, previousVersion + 1);
+  assert.equal(etagVersion, body.revision);
+  assert.equal(body.assignee_id, assignee);
+  const step = body.history.at(-1);
+  assert.equal(step.revision, body.revision);
+  assert.equal(step.action, action);
+  assert.equal(step.evidence_id, evidenceId);
+  assert.equal(step.assignee_id, assignee);
+}
+
 async function runUc19(ctx) {
   switch (ctx.item.id) {
     case "UC-19.entry": {
@@ -6567,11 +6615,8 @@ async function runUc19(ctx) {
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const recusable = (signerWork?.items || []).find(w =>
-        w.state === "ready_to_sign"
-        && Array.isArray(w.allowed_actions)
-        && w.allowed_actions.includes("recuse"),
-      ) ?? null;
+      const preferredWorkId = ctx.records.dev10?.uc19_people?.report_version_id ?? null;
+      const recusable = preferredWorkId === null ? null : uc19Recusable(signerWork?.items, preferredWorkId);
       if (!recusable) {
         const supWork = await observeJson(
           ctx,
@@ -6591,20 +6636,19 @@ async function runUc19(ctx) {
       }
       const reportVerId = recusable.report_version_id;
       const beforeWorkVer = recusable.revision ?? null;
-      const recuseSection = ctx.page.locator("section.people-work").filter({ hasText: recusable.title }).first();
+      assert.equal(recusable.assignee_id, ctx.runState.analystSignerStaffId);
+      const recuseSection = uc19Target(ctx.page, recusable);
+      assert.equal(await recuseSection.count(), 1, "ambiguous signer work");
       await recuseSection.locator("details summary").filter({ hasText: "記錄迴避或改派" }).click();
       await recuseSection.locator("input[name='reason']").fill("uc19_instrument_conflict_recuse");
-      await recuseSection.getByRole("button", { name: "建立合成證據" }).click();
-      await ctx.page.waitForFunction(() => {
-        const el = document.querySelector("section.people-work input[name='evidence_id']");
-        return Boolean(el && el.value && el.value.trim().length > 0);
-      }, null, { timeout: 15000 });
+      const recuseEvidence = await uc19Evidence(ctx.page, recuseSection);
       const recused = await waitApiPostWithEtag(
         ctx,
         `/api/v1/people/work-items/${reportVerId}/actions`,
         () => recuseSection.getByRole("button", { name: "迴避此件" }).click(),
         200,
       );
+      uc19Receipt(recused, reportVerId, beforeWorkVer, "recuse", recuseEvidence, null);
       ctx.interact("click", "迴避此件");
       await waitTextInMain(ctx, "uc19_recuse_recorded", "迴避已記錄。");
 
@@ -6629,21 +6673,22 @@ async function runUc19(ctx) {
         );
         break;
       }
-      const assignSection = ctx.page.locator("section.people-work").filter({ hasText: supItem.title }).first();
+      assert.equal(supItem.revision, recused.etagVersion);
+      assert.equal(supItem.assignee_id, null);
+      assert.notEqual(nextAssignee, recusable.assignee_id);
+      const assignSection = uc19Target(ctx.page, supItem);
+      assert.equal(await assignSection.count(), 1, "ambiguous supervisor work");
       await assignSection.locator("details summary").filter({ hasText: "記錄迴避或改派" }).click();
       await assignSection.locator("select[name='assignee_id']").selectOption(nextAssignee);
       await assignSection.locator("input[name='reason']").fill("uc19_supervisor_reassign");
-      await assignSection.getByRole("button", { name: "建立合成證據" }).click();
-      await ctx.page.waitForFunction(() => {
-        const el = document.querySelector("section.people-work input[name='evidence_id']");
-        return Boolean(el && el.value && el.value.trim().length > 0);
-      }, null, { timeout: 15000 });
+      const assignEvidence = await uc19Evidence(ctx.page, assignSection);
       const assigned = await waitApiPostWithEtag(
         ctx,
         `/api/v1/people/work-items/${reportVerId}/actions`,
         () => assignSection.getByRole("button", { name: "改派" }).click(),
         200,
       );
+      uc19Receipt(assigned, reportVerId, recused.etagVersion, "assign", assignEvidence, nextAssignee);
       ctx.interact("click", "改派");
       ctx.runState.reassignReportId = reportVerId;
       await waitTextInMain(ctx, "uc19_reassign_recorded", "改派已記錄。");

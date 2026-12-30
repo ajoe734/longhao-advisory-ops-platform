@@ -223,26 +223,66 @@ export function verifyUc02PausedNoFallback({
   return { ok: reasons.length === 0, reasons };
 }
 
-export function verifyUc03NoMatchReadback({
-  state,
-  candidatesCount,
-  domRowCount,
-  f10Blocked = null,
-} = {}) {
+// A historical evaluation has the same pathname as the current matching view.
+export function matchUc03Current(origin, path) {
+  const authenticated = matchAuth(path);
+  return response => {
+    const url = new URL(response.url());
+    return url.origin === new URL(origin).origin && !url.search && authenticated(response);
+  };
+}
+
+function uc03OwnsAssessment(fixture, assessment) {
+  return ["customer_id", "application_id", "assessment_ref"].every(key => nonEmptyString(fixture?.[key]))
+    && assessment?.id === fixture.assessment_ref
+    && assessment.customer_id === fixture.customer_id
+    && assessment.application_id === fixture.application_id
+    && assessment.state === "not_suitable";
+}
+
+export function verifyUc03NoMatchReadback({ fixture, assessment, matching, dom } = {}) {
   const reasons = [];
-  if (state !== "no_match" && state !== "suitability_denied") {
-    reasons.push(`expected current state no_match/suitability_denied, got ${String(state)}`);
+  if (!uc03OwnsAssessment(fixture, assessment)) reasons.push("assessment owner or decision mismatch");
+  if (!nonEmptyString(matching?.assessment_ref) || matching.assessment_ref !== assessment?.id
+      || matching.state !== "no_match" || matching.reason !== "suitability_denied"
+      || matching.stale !== false || !Array.isArray(matching.candidates) || matching.candidates.length !== 0) {
+    reasons.push("expected a current denied assessment with zero candidates");
   }
-  if (candidatesCount !== 0) {
-    reasons.push(`expected candidatesCount === 0, got ${candidatesCount}`);
+  if (!Number.isSafeInteger(matching?.evaluation_version) || matching.evaluation_version <= 0
+      || !nonEmptyString(matching.rule_version)
+      || matching.evaluation_version !== fixture?.evaluation_version || matching.rule_version !== fixture?.rule_version
+      || matching.state !== fixture?.state || matching.reason !== fixture?.reason || fixture?.candidates_count !== 0) {
+    reasons.push("matching evaluation differs from the dedicated fixture");
   }
-  if (domRowCount !== 0) {
-    reasons.push(`expected domRowCount === 0, got ${domRowCount}`);
-  }
-  if (f10Blocked === false) {
-    reasons.push("F10 checkout block was not verified");
+  const versionText = normalizeText(dom?.versionText);
+  if (dom?.customerId !== assessment?.customer_id || dom?.heading !== "無匹配"
+      || dom.reason !== "適合度未通過，停止推薦" || dom.rowCount !== 0 || dom.current !== true
+      || !verifyDomAssessmentMatchesExpected(dom.assessmentText, assessment?.id).matches
+      || !versionText.startsWith(`評估 ${matching?.evaluation_version} · `)
+      || !versionText.endsWith(` · ${matching?.rule_version}`)) {
+    reasons.push("matching DOM is stale or belongs to another evaluation");
   }
   return { ok: reasons.length === 0, reasons };
+}
+
+export function recordUc03NoMatch(ctx, evidence) {
+  const result = verifyUc03NoMatchReadback(evidence);
+  ctx.check("current_no_match_verified", result.ok, "same customer and current denied assessment", result.reasons);
+  const { assessment, matching, dom } = evidence;
+  Object.assign(ctx.item.original_ids, {
+    no_match_customer_id: assessment.customer_id,
+    no_match_application_id: assessment.application_id,
+    no_match_assessment_ref: matching.assessment_ref,
+    no_match_evaluation_version: matching.evaluation_version,
+    current_no_match_state: matching.state,
+    current_no_match_dom_rows: dom.rowCount,
+    rule_version: matching.rule_version,
+  });
+  // F03 is a reviewer readback. This collector has no same-member F10 checkout operation.
+  ctx.setNotRun(
+    "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。",
+    ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"],
+  );
 }
 
 export function verifyUc04DelayedReadback({
@@ -265,6 +305,38 @@ export function verifyUc04DelayedReadback({
     reasons.push(`delayed item must not display completed receipt in DOM: ${text}`);
   }
   return { ok: reasons.length === 0, reasons };
+}
+
+// The failure case needs a complete page and a positive, already-signed control.
+export function checkUc07Readback(failed, version, model, page) {
+  assert.ok(nonEmptyString(failed?.report_version_id) && nonEmptyString(failed.signature_request_id));
+  assert.equal(failed.callback_http_status, 202);
+  assert.equal(failed.callback_status, "failed");
+  assert.equal(failed.publications_for_version, 0);
+  assert.equal(version.id, failed.report_version_id);
+  assert.equal(version.report_id, failed.report_id);
+  assert.equal(version.version_number, failed.version_number);
+  assert.equal(version.version, failed.version);
+  assert.equal(version.state, "ready_to_sign");
+  assert.equal(version.signature_id, null);
+  assert.ok([model.version, model.publication, model.signature].every(nonEmptyString));
+  assert.notEqual(version.id, model.version);
+  assert.ok(Array.isArray(page.items) && page.items.length > 0);
+  assert.equal(page.next_cursor, null, "partial page cannot establish zero publications");
+  assert.equal(page.items.length, page.total_estimate);
+  assert.equal(new Set(page.items.map(row => row.id)).size, page.items.length);
+  assert.ok(page.items.every(row => nonEmptyString(row.id) && nonEmptyString(row.report_version_id)));
+  const control = page.items.filter(row => row.report_version_id === model.version);
+  assert.equal(control.length, 1);
+  assert.equal(control[0].id, model.publication);
+  assert.equal(control[0].signature_id, model.signature);
+  assert.equal(control[0].state, "published");
+  const result = verifyUc07FailedSigNoPublication({
+    reportVersionId: version.id, signatureId: version.signature_id,
+    callbackStatus: failed.callback_status, publications: page.items,
+  });
+  assert.ok(result.ok, result.reasons.join(", "));
+  return result;
 }
 
 export function verifyUc07FailedSigNoPublication({
@@ -315,6 +387,8 @@ export function validateDev10PassedItem(item) {
     if (!Object.hasOwn(ids, "paused_published_listing_version") || ids.paused_published_listing_version !== null) {
       errors.push("UC-02.recovered: paused_published_listing_version must be null");
     }
+  } else if (item.id === "UC-03.exception") {
+    errors.push("UC-03.exception: this collector does not capture same-member F10 checkout evidence");
   } else if (item.id === "UC-04.exception") {
     if (!nonEmptyString(ids.application_id)) errors.push("UC-04.exception: missing application_id");
     if (ids.legendflow_state !== "unknown") errors.push("UC-04.exception: legendflow_state must be 'unknown'");
@@ -1407,32 +1481,45 @@ async function runUc01To07(session) {
         ctx.interact("click", "回目前版本");
         const nmFixture = records.dev10?.uc03_no_match;
         if (nmFixture?.customer_id && nmFixture?.assessment_ref) {
-          await ctx.visit(f03Role, `/suitability/assessments/${nmFixture.assessment_ref}`);
-          await ctx.page.locator("#matching-title").waitFor();
-          await ctx.page.getByLabel("客戶 ID").fill(nmFixture.customer_id);
-          ctx.interact("fill", "客戶 ID (no_match)", nmFixture.customer_id);
+          const ref = nmFixture.assessment_ref;
+          const [detailRes] = await Promise.all([
+            ctx.page.waitForResponse(matchUc03Current(ctx.origin, `/api/v1/suitability-assessments/${encodeURIComponent(ref)}`)),
+            ctx.visit(f03Role, `/suitability/assessments/${encodeURIComponent(ref)}`),
+          ]);
+          ctx.check("current_assessment_get_200", detailRes.status() === 200, 200, detailRes.status());
+          const assessment = await detailRes.json();
+          const ownerMatches = uc03OwnsAssessment(nmFixture, assessment);
+          ctx.check("current_assessment_owner", ownerMatches, true, ownerMatches);
+          await ctx.page.locator("header.m03-panel h1").filter({ hasText: /^不適合$/ }).waitFor();
+          const lookup = matchingPanel.getByLabel("客戶 ID");
+          await lookup.fill(assessment.customer_id);
+          ctx.interact("fill", "客戶 ID (no_match)", assessment.customer_id);
+          const path = `/api/v1/customers/${encodeURIComponent(assessment.customer_id)}/portfolio-matching`;
           const [nmRes] = await Promise.all([
-            ctx.page.waitForResponse(matchAuth(`/api/v1/customers/${nmFixture.customer_id}/portfolio-matching`, "GET")),
-            ctx.page.getByRole("button", { name: "查詢", exact: true }).click(),
+            ctx.page.waitForResponse(matchUc03Current(ctx.origin, path)),
+            matchingPanel.getByRole("button", { name: "查詢", exact: true }).click(),
           ]);
           ctx.interact("click", "查詢 (no_match)");
           ctx.check("current_no_match_get_200", nmRes.status() === 200, 200, nmRes.status());
           const nmBody = await nmRes.json();
-          const nmHeading = normalizeText(await matchingPanel.locator("h4").first().innerText());
-          const nmDomRows = await matchingPanel.locator("table tbody tr").count();
-          const nmCheck = verifyUc03NoMatchReadback({
-            state: nmBody.state,
-            candidatesCount: nmBody.candidates?.length ?? -1,
-            domRowCount: nmDomRows,
-            f10Blocked: nmFixture.f10_member_persona_available ? true : null,
-          });
-          ctx.check("current_no_match_verified", nmCheck.ok && nmHeading === "無匹配", "no_match / 0 candidates", { state: nmBody.state, heading: nmHeading, domRows: nmDomRows, reasons: nmCheck.reasons });
+          // The old historical panel also says 無匹配. Wait for the new assessment and current-only action.
+          const assessmentLine = matchingPanel.locator("p").filter({ hasText: `適合度評估 ${assessment.id} ·` });
+          const evaluate = matchingPanel.getByRole("button", { name: "重新評估", exact: true });
+          await assessmentLine.waitFor();
+          await evaluate.waitFor();
           await ensureVisibleInViewport(matchingPanel, "UC-03.exception current no_match", "start");
-          await ctx.after();
+          await assertInViewport(assessmentLine, "UC-03.exception current assessment");
+          const dom = {
+            customerId: await lookup.inputValue(),
+            heading: normalizeText(await matchingPanel.locator("h4").first().innerText()),
+            reason: normalizeText(await matchingPanel.locator('p[role="status"]').innerText()),
+            assessmentText: await assessmentLine.innerText(),
+            versionText: await matchingPanel.locator("p").filter({ hasText: /^評估\s/ }).innerText(),
+            current: await evaluate.isEnabled(),
+            rowCount: await matchingPanel.locator("tbody tr").count(),
+          };
           ctx.item.original_ids = {
             customer_id: stdCustomerId,
-            no_match_customer_id: nmFixture.customer_id,
-            no_match_assessment_ref: nmFixture.assessment_ref,
             assessment_ref: currBody.assessment_ref,
             current_evaluation_version: currBody.evaluation_version,
             historical_no_match_evaluation_version: histBody.evaluation_version,
@@ -1440,16 +1527,9 @@ async function runUc01To07(session) {
             historical_no_match_reason_label: reasonText,
             historical_no_match_candidates_count: histBody.candidates?.length ?? 0,
             historical_no_match_dom_rows: histCandCount,
-            current_no_match_state: nmBody.state,
-            current_no_match_dom_rows: nmDomRows,
-            rule_version: nmBody.rule_version ?? histBody.rule_version,
           };
-          if (!nmFixture.f10_member_persona_available) {
-            ctx.setNotRun(
-              `已於 F03 核對專用無匹配客戶 ${nmFixture.customer_id} 當前狀態為 ${nmBody.state}（candidates=0、DOM=0），並核對會員甲跨境排除與歷史無匹配。惟 ${nmFixture.f10_handoff_reason || "缺第三位獨立會員身分於 F10 驗證全拒禁申辦"}`,
-              ["獨立於 member-a/member-b 之第三位 no_match 合成會員身分，以於 F10 /applications 驗證全拒時不得申辦"],
-            );
-          }
+          recordUc03NoMatch(ctx, { fixture: nmFixture, assessment, matching: nmBody, dom });
+          await ctx.after();
           return;
         }
         ctx.item.original_ids = {
@@ -2141,7 +2221,11 @@ async function runUc01To07(session) {
         ]);
         ctx.check("failed_sig_version_get_200", rvRes.status() === 200, 200, rvRes.status());
         const rvBody = await rvRes.json();
-        await ctx.page.locator(".m07-panel").first().waitFor();
+        const details = ctx.page.locator('.m07-panel[aria-labelledby="sign-confirm-title"] dl');
+        await details.waitFor();
+        const fields = await readDefinitionList(details);
+        const expected = `${failedSig.report_version_id}（v${failedSig.version_number}）`;
+        ctx.check("failed_version_visible", fields["將簽的精確版本"] === expected, expected, fields["將簽的精確版本"]);
         await ctx.before();
         const [pubRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth("/api/v1/publications", "GET")),
@@ -2149,12 +2233,20 @@ async function runUc01To07(session) {
         ]);
         ctx.check("publications_get_200", pubRes.status() === 200, 200, pubRes.status());
         const pubBody = await pubRes.json();
-        const sigCheck = verifyUc07FailedSigNoPublication({
-          reportVersionId: failedSig.report_version_id,
-          signatureId: rvBody.signature_id ?? null,
-          callbackStatus: failedSig.callback_status,
-          publications: pubBody.items || [],
-        });
+        const sigCheck = checkUc07Readback(failedSig, rvBody, modelInfo, pubBody);
+        const table = ctx.page.getByRole("table", { name: "發布清單", exact: true });
+        await table.waitFor();
+        const rows = table.locator("tbody tr");
+        assert.equal(await rows.count(), pubBody.items.length);
+        const control = rows.filter({ hasText: modelInfo.publication });
+        assert.equal(await control.count(), 1);
+        await control.locator("summary").click();
+        ctx.interact("click", "簽署與受眾快照");
+        const proof = normalizeText(await control.innerText());
+        ctx.check("signed_control_visible",
+          proof.includes(`報告版本 ${modelInfo.version}`) && proof.includes(`簽署 ${modelInfo.signature}`),
+          `${modelInfo.version} / ${modelInfo.signature}`, proof);
+        await ensureVisibleInViewport(control, "UC-07.return signed control", "center");
         ctx.check("failed_sig_creates_no_publication", sigCheck.ok, "unsigned / 0 publications", sigCheck);
         ctx.item.original_ids = {
           report_version_id: failedSig.report_version_id,

@@ -1009,7 +1009,8 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
     statuses: dict[str, str] = {}
     for item_id in ids:
         is_fail = item_id in ro.KNOWN_PRODUCT_FAILURES_AT_M
-        st = "failed" if is_fail else "passed"
+        is_f10_not_run = item_id == "UC-03.exception"
+        st = "failed" if is_fail else ("not_run" if is_f10_not_run else "passed")
         statuses[item_id] = st
         b_name, a_name = f"{item_id}-before.png", f"{item_id}-after.png"
         b_png, a_png = _png_for(f"leg-{item_id}-B"), _png_for(f"leg-{item_id}-A")
@@ -1057,15 +1058,17 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
                 "failure": None,
                 "extra": [],
             },
-            "not_run_reason": None,
-            "missing_prerequisites": [],
+            "not_run_reason": "F10 same-member checkout not exercised" if is_f10_not_run else None,
+            "missing_prerequisites": ["same-member F10 checkout evidence"] if is_f10_not_run else [],
             "first_failure_assertion": "known M failure" if is_fail else None,
             "defect_classification": "product" if is_fail else None,
             "product_card": "UX5-TEST" if is_fail else None,
             "product_file": None,
             "dev_fix_commit": None,
         })
+    passed_count = sum(1 for s in statuses.values() if s == "passed")
     failed_count = sum(1 for s in statuses.values() if s == "failed")
+    not_run_count = sum(1 for s in statuses.values() if s == "not_run")
     ops = {
         "schema": ro.LEGACY_OPERATIONS_SCHEMA,
         "origin": "http://127.0.0.1:45679",
@@ -1111,9 +1114,9 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
         "commands": commands,
         "summary": {
             "total": len(ids),
-            "passed": len(ids) - failed_count,
+            "passed": passed_count,
             "failed": failed_count,
-            "not_run": 0,
+            "not_run": not_run_count,
             "remaining_manual_matrix_not_run": 159 - len(ids),
             "remaining_prototype_nav_not_run": 231,
         },
@@ -2236,8 +2239,8 @@ class RemainingReceiptTests(unittest.TestCase):
         )
         self.assertEqual(report["total"], 390)
         self.assertEqual(report["failed"], 5)
-        self.assertEqual(report["not_run"], 231)
-        self.assertEqual(report["passed"], 154)
+        self.assertEqual(report["not_run"], 232)
+        self.assertEqual(report["passed"], 153)
         self.assertEqual(report["missing"], 0)
         self.assertEqual(report["runner_sha"], "3" * 40)
         markdown = ro.format_reconciliation_markdown(report)

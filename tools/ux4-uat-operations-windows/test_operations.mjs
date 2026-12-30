@@ -25,8 +25,11 @@ import {
   verifyUc01ReplayReadback,
   verifyUc02PausedNoFallback,
   verifyUc03NoMatchReadback,
+  matchUc03Current,
+  recordUc03NoMatch,
   verifyUc04DelayedReadback,
   verifyUc07FailedSigNoPublication,
+  checkUc07Readback,
 } from "./operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -106,6 +109,12 @@ function buildBundle(dir, scope, mutator) {
   const images = {};
   const ids = SCOPES[scope];
   const items = ids.map(id => makePassedItem(id, images, dir));
+  const blocked = items.find(item => item.id === "UC-03.exception");
+  if (blocked) {
+    blocked.status = "not_run";
+    blocked.not_run_reason = "F10 same-member checkout not exercised";
+    blocked.missing_prerequisites = ["same-member F10 checkout evidence"];
+  }
   const ops = {
     schema: SCHEMA,
     origin: "http://127.0.0.1:45678",
@@ -147,9 +156,9 @@ function buildBundle(dir, scope, mutator) {
     commands: Object.fromEntries(SETUP_COMMANDS.map(c => [c, 0])),
     summary: {
       total: ids.length,
-      passed: ids.length,
+      passed: items.filter(item => item.status === "passed").length,
       failed: 0,
-      not_run: 0,
+      not_run: items.filter(item => item.status === "not_run").length,
       remaining_manual_matrix_not_run: 159 - ids.length,
       remaining_prototype_nav_not_run: 231,
     },
@@ -209,7 +218,11 @@ test("valid uc01 and uc01-uc07 bundles pass offline verification", () => {
       assert.equal(res.status, 0, res.stderr || res.stdout);
       const out = JSON.parse(res.stdout);
       assert.equal(out.schema, SCHEMA);
-      assert.equal(out.passed, SCOPES[scope].length);
+      const missingF10 = scope === "uc01-uc07" ? 1 : 0;
+      assert.equal(out.total, SCOPES[scope].length);
+      assert.equal(out.passed, SCOPES[scope].length - missingF10);
+      assert.equal(out.not_run, missingF10);
+      assert.equal(out.failed, 0);
       assert.equal(out.acceptance, "pending");
       assert.equal(out.visual_review_required, true);
     });
@@ -943,7 +956,7 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
   );
 
   assert.equal(
-    verifyUc03NoMatchReadback({ state: "no_match", candidatesCount: 0, domRowCount: 0, f10Blocked: true }).ok,
+    verifyUc03NoMatchReadback(uc03Evidence()).ok,
     true,
   );
   assert.equal(
@@ -1061,4 +1074,242 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
       assert.notEqual(res.status, 0);
     });
   }
+});
+
+test("UC-07.return needs a complete negative result and the signed model control", () => {
+  const failed = { report_version_id: "unsigned", report_id: "report", signature_request_id: "request",
+    callback_http_status: 202, callback_status: "failed", publications_for_version: 0, version: 8, version_number: 1 };
+  const version = { id: "unsigned", report_id: "report", version: 8, version_number: 1,
+    signature_id: null, state: "ready_to_sign" };
+  const model = { version: "signed", signature: "existing", publication: "publication" };
+  const row = { id: "publication", report_version_id: "signed", signature_id: "existing", state: "published" };
+  const page = { items: [row], total_estimate: 1, next_cursor: null };
+  const verify = (v = {}, p = {}, f = {}) =>
+    checkUc07Readback({ ...failed, ...f }, { ...version, ...v }, model, { ...page, ...p });
+  assert.equal(verify().publicationsForVersion, 0);
+  for (const v of [{ id: "other" }, { version: 7 }, { signature_id: "present" },
+    { signature_id: undefined }, { state: "signed" }, { report_id: "different" }]) {
+    assert.throws(() => verify(v));
+  }
+  for (const p of [{ items: undefined }, { items: [], total_estimate: 0 }, { next_cursor: "more" },
+    { total_estimate: 2 }, { items: [row, row], total_estimate: 2 },
+    { items: [{ ...row, signature_id: "other" }] },
+    { items: [row, { ...row, id: "new", report_version_id: "unsigned" }], total_estimate: 2 }]) {
+    assert.throws(() => verify({}, p));
+  }
+  for (const f of [{ callback_http_status: 200 }, { callback_status: "verified" }, { signature_request_id: "" }]) {
+    assert.throws(() => verify({}, {}, f));
+  }
+});
+
+test("DEV-10 PR #738 regression guards in operations run_operations.py", () => {
+  const pySrc = readFileSync(RUN_OPERATIONS, "utf8");
+  // UC-03.exception uses real M03 not_suitable assessment (no _nm_read monkeypatch)
+  assert.ok(pySrc.includes("def _create_real_no_match_customer("));
+  assert.ok(!pySrc.includes("def _nm_read("));
+  // UC-07.return uses shared model lineage so analyst-signer gets HTTP 200
+  assert.ok(pySrc.includes('params={"portfolio_kind": "model"}'));
+  assert.ok(pySrc.includes('seeder.call("analyst-signer", "GET", f"/report-versions/{rv_id}", expect=(200,))'));
+  // UC-12.normal + UC-12.exception boundary: 2 signals -> denominator=2 > 0 & insufficient_sample
+  assert.ok(pySrc.includes("for idx in range(2):"));
+  assert.ok(pySrc.includes('cohorts[0].get("data_completeness") == "insufficient_sample"'));
+});
+
+test("DEV-10 UC-03 keeps the upgrade assessment tied to its own application", () => {
+  const pySrc = readFileSync(RUN_OPERATIONS, "utf8");
+  const start = pySrc.indexOf("def prepare_dev10_operations_fixture(");
+  const end = pySrc.indexOf("def serve_operations_scenario(", start);
+  assert.ok(start >= 0 && end > start);
+  const fixture = pySrc.slice(start, end);
+  // Supplement the API checks. A matching screen ID alone cannot prove ownership.
+  assert.doesNotMatch(fixture, /(?:records\[["']upgrade["']\]|original)\[["']assessment["']\]\s*=(?!=)/);
+  assert.ok(fixture.includes('delayed_app != records["upgrade"]["application_id"]'));
+  assert.ok(fixture.includes('original = records["upgrade"]'));
+  assert.ok(fixture.includes(`"/suitability-assessments/{original['assessment']}"`));
+  assert.ok(fixture.includes('staff_match["assessment_ref"] == assessment["id"] == original["assessment"]'));
+  assert.ok(fixture.includes('assessment["application_id"] == original["application_id"]'));
+  assert.ok(fixture.includes('assessment["customer_id"] == std_info["customer_id"]'));
+  assert.ok(fixture.includes('len(eligible) == 2 and set(eligible) == set(original["models"])'));
+  assert.ok(fixture.includes('c["market"] == "US" and c["state"] == "excluded"'));
+  assert.ok(fixture.includes('c["reason"] == "market_restricted" and c["offer"] is None'));
+});
+
+
+function uc03Evidence() {
+  const fixture = {
+    customer_id: "dedicated", application_id: "application", assessment_ref: "assessment",
+    state: "no_match", reason: "suitability_denied", candidates_count: 0,
+    evaluation_version: 2, rule_version: "rule-v1",
+  };
+  const assessment = {
+    customer_id: "dedicated", application_id: "application", id: "assessment", state: "not_suitable",
+  };
+  const matching = {
+    assessment_ref: "assessment", state: "no_match", reason: "suitability_denied",
+    evaluation_version: 2, rule_version: "rule-v1", stale: false, candidates: [],
+  };
+  const dom = {
+    customerId: "dedicated", heading: "無匹配", reason: "適合度未通過，停止推薦",
+    assessmentText: "適合度評估 assessment · Profile 版本 1",
+    versionText: "評估 2 · 合成時間 · rule-v1", current: true, rowCount: 0,
+  };
+  return { fixture, assessment, matching, dom };
+}
+
+test("UC-03 accepts only an authenticated current GET for the exact customer", () => {
+  const origin = "https://fixture.invalid";
+  const path = "/api/v1/customers/dedicated/portfolio-matching";
+  const match = matchUc03Current(origin, path);
+  const current = new URL(path, origin);
+  const historical = new URL(current);
+  historical.searchParams.set("evaluation_version", "2");
+  const response = (url, method = "GET", authorized = true) => ({
+    url: () => url.href, request: () => ({ method: () => method, headers: () => ({ authorization: authorized }) }),
+  });
+  assert.equal(match(response(current)), true);
+  for (const wrong of [response(historical), response(current, "POST"), response(current, "GET", false),
+    response(new URL(path.replace("dedicated", "other"), origin)), response(new URL(path, "https://other.invalid"))]) {
+    assert.equal(match(wrong), false);
+  }
+});
+
+test("UC-03 rejects a mismatched assessment, stale API or stale no-match DOM", () => {
+  const mismatches = {
+    fixture: [{ application_id: undefined }, { assessment_ref: "" }, { candidates_count: 1 }, { state: "eligible" }],
+    assessment: [{ id: "previous" }, { customer_id: "other" }, { application_id: "prior" }, { state: "suitable" }],
+    matching: [{ assessment_ref: "other" }, { assessment_ref: null }, { state: "suitability_denied" },
+      { state: "eligible" }, { reason: "no_eligible_listing" }, { stale: true }, { stale: undefined },
+      { evaluation_version: 1 }, { rule_version: "old" }, { candidates: {} }, { candidates: [{}] }],
+    dom: [{ customerId: "other" }, { heading: "符合資格" }, { reason: "目前沒有可推薦的組合" },
+      { assessmentText: "適合度評估 assessment-old · Profile 版本 1" }, { current: false },
+      { versionText: "評估 20 · 合成時間 · rule-v1" }, { versionText: "評估 2 · 合成時間 · old" }, { rowCount: 1 }],
+  };
+  for (const [section, cases] of Object.entries(mismatches)) {
+    for (const change of cases) {
+      const evidence = uc03Evidence();
+      Object.assign(evidence[section], change);
+      assert.equal(verifyUc03NoMatchReadback(evidence).ok, false, section + " " + Object.keys(change)[0]);
+    }
+  }
+});
+
+test("UC-03 reviewer readback and any persona flag leave F10 not_run", () => {
+  for (const flag of [true, false, null, undefined, "true", 1]) {
+    const evidence = uc03Evidence();
+    evidence.fixture.f10_member_persona_available = flag;
+    const item = { original_ids: { customer_id: "standard" } };
+    const ctx = {
+      item,
+      check(name, ok) { assert.ok(ok, name); },
+      setNotRun(reason, missing) {
+        assert.match(reason, /F10/);
+        assert.ok(missing.length);
+        item.status = "not_run";
+      },
+    };
+    recordUc03NoMatch(ctx, evidence);
+    assert.equal(item.status, "not_run");
+    assert.equal(item.original_ids.customer_id, "standard");
+    assert.equal(item.original_ids.no_match_customer_id, evidence.assessment.customer_id);
+    assert.equal(item.original_ids.no_match_assessment_ref, evidence.matching.assessment_ref);
+    assert.equal(verifyUc03NoMatchReadback({
+      state: "no_match", candidatesCount: 0, domRowCount: 0, f10Blocked: flag,
+    }).ok, false);
+  }
+});
+
+test("UC-03 bundle rejects a passed F10 based on a persona flag", () => {
+  withTemp(dir => {
+    const { ops } = buildBundle(dir, "uc01-uc07");
+    const item = ops.items.find(row => row.id === "UC-03.exception");
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01-uc07"), []);
+    Object.assign(item, { status: "passed", not_run_reason: null, missing_prerequisites: [] });
+    item.original_ids.f10_member_persona_available = true;
+    assert.ok(validateEvidenceBundle(ops, "uc01-uc07").some(error => error.includes("UC-03.exception:") && error.includes("F10")));
+  });
+});
+
+function withUc03Receipt(status, flag, check, omitPrerequisite = false) {
+  withTemp(dir => {
+    const scope = "uc01-uc07";
+    const { ops, receiptHash } = buildBundle(dir, scope, ({ ops, receipt }) => {
+      const item = ops.items.find(row => row.id === "UC-03.exception");
+      const evidence = uc03Evidence();
+      item.roles_used = ["suitability-reviewer"];
+      recordUc03NoMatch({
+        item,
+        check(name, ok) { assert.ok(ok, name); },
+        setNotRun(reason, missing) {
+          item.status = "not_run";
+          item.not_run_reason = reason;
+          item.missing_prerequisites = missing;
+        },
+      }, evidence);
+      assert.equal(item.status, "not_run");
+      if (flag !== undefined) item.original_ids.f10_member_persona_available = flag;
+      if (status !== "not_run") {
+        item.status = status;
+        item.not_run_reason = null;
+        item.missing_prerequisites = [];
+      }
+      if (omitPrerequisite) item.missing_prerequisites = [];
+      if (status === "failed") {
+        item.first_failure_assertion = "synthetic stale F03 panel";
+        item.defect_classification = "operation";
+      }
+      receipt.item_statuses[item.id] = item.status;
+      for (const key of ["passed", "not_run", "failed"]) {
+        receipt.summary[key] = ops.items.filter(row => row.status === key).length;
+      }
+    });
+    check(validateEvidenceBundle(ops, scope), (...args) => runVerify(dir, receiptHash, scope, args));
+  });
+}
+
+test("UC-03 Python checks unsupported F10 passes with missing, false and true flags", () => {
+  for (const flag of [undefined, false, true]) {
+    withUc03Receipt("passed", flag, (errors, verify) => {
+      assert.ok(errors.some(error => error.includes("UC-03.exception") && error.includes("F10")));
+      const result = verify();
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /UC-03\.exception: .*same-member F10 checkout evidence/);
+      if (flag === true) {
+        const relaxed = verify("--allow-item-failures");
+        assert.equal(relaxed.status, 1);
+        assert.match(relaxed.stderr, /UC-03\.exception: .*same-member F10 checkout evidence/);
+      }
+    });
+  }
+});
+
+test("UC-03 Python keeps legitimate not_run and the 35-case denominator", () => {
+  withUc03Receipt("not_run", true, (errors, verify) => {
+    assert.deepEqual(errors, []);
+    const result = verify();
+    assert.equal(result.status, 0);
+    const { total, passed, failed, not_run } = JSON.parse(result.stdout);
+    assert.deepEqual([total, passed, failed, not_run], [35, 34, 0, 1]);
+  });
+});
+
+test("UC-03 Python keeps the required prerequisite on not_run", () => {
+  withUc03Receipt("not_run", false, (errors, verify) => {
+    assert.ok(errors.some(error => error.includes("missing_prerequisites")));
+    const result = verify();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /UC-03\.exception\.missing_prerequisites/);
+  }, true);
+});
+
+test("UC-03 Python retains failed status under the existing opt-in switch only", () => {
+  withUc03Receipt("failed", undefined, (errors, verify) => {
+    assert.deepEqual(errors, []);
+    const declined = verify();
+    assert.equal(declined.status, 1);
+    assert.match(declined.stderr, /bundle contains 1 failed item/);
+    const accepted = verify("--allow-item-failures");
+    assert.equal(accepted.status, 0);
+    const { total, passed, failed, not_run } = JSON.parse(accepted.stdout);
+    assert.deepEqual([total, passed, failed, not_run], [35, 34, 1, 0]);
+  });
 });
