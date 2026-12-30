@@ -2700,6 +2700,12 @@ class FinanceControlService:
             snapshot = state.contracts.get((tenant_id, contract_id))
             if snapshot and snapshot.customer_id and snapshot.customer_id != notice.customer_id:
                 raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
+            # M02 records the entire service period. A later decision may reorder its IDs.
+            for (tenant, _), prior in state.renewal_notices.items():
+                if (tenant == tenant_id and prior.contract_id == contract_id
+                        and prior.service_ends_at == notice.service_ends_at
+                        and set(prior.contract_service_ids) != set(service_ids)):
+                    raise ConflictError("renewal service mismatch", code="renewal_service_mismatch")
             state.renewal_notices[tenant_id, event_id] = notice
 
         return self._apply_event({**envelope, "aggregate_id": contract_id}, _RENEWAL_EVENT, project)

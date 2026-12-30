@@ -765,3 +765,25 @@ def test_production_composition_refuses_fake_adapters():
             InMemoryRepository(), FakeRefundProvider(), FakeSettlementStatements(), FakeEvidenceAssets(), FakeTaxMappings(),
             environment="production",
         )
+
+
+def test_renewal_period_binds_complete_service_set(m14):
+    consumer = M14EventConsumer(m14["service"])
+    first = _renewal_instruction()
+    assert consumer.consume(first).status == "applied"
+    before = m14["repository"].snapshot()
+    payload = first["payload"]
+    services = payload["contract_service_ids"]
+
+    def decline(ids):
+        return _incoming(first["event_type"], "M02", "contract", first["aggregate_id"], 2,
+                         {**payload, "decision": "declined", "contract_service_ids": ids})
+
+    for invalid in (services[:1], [services[0], str(uuid4())]):
+        with pytest.raises(ConflictError) as exc:
+            consumer.consume(decline(invalid))
+        assert exc.value.code == "renewal_service_mismatch"
+        assert m14["repository"].snapshot() == before
+    correct = decline(services[::-1])
+    assert consumer.consume(correct).status == "applied"
+    assert consumer.consume(correct).status == "duplicate"

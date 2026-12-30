@@ -1,4 +1,4 @@
-"""Run in the isolated #665 + finance.patch + ledger-inbox.diff tree. No PostgreSQL server."""
+"""Exercise M14 persistence bindings without a PostgreSQL server."""
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
