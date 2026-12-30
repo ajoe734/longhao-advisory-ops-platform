@@ -1791,3 +1791,42 @@ PYTHONPATH=.:apps/api/src LONGHAO_ENV=test LONGHAO_SYNTHETIC_PROVIDERS=true LONG
 ```
 
 B 核對兩補丁摘要同前，合併 git apply --check 退出 0。未套用。仍待 Supervisor 移交 research.tsx 單寫、將 recovery/sources.py 加入 write_scopes，並協調平台與 M07 鎖序。保留退修 3 分支原 9 敗、鎖序 133 組中 9 組成環及退修 1、2、4、5 接回後整合回歸。
+
+### #681 退修 3，UC-07-B 同一會員在研究與復原命令的鎖序
+
+Codex 審查 f2f0e3ba06e10a66000db7e766b2945e27d2a5f0。共同基底 eae02b94f4511613b7f58ab04f462a0bb86a3b3a，分支起點 c8adaccd1b90e6b8d415566fbae2165942bb620b。另以 dev b1e6421068af246b2de7612087bde2d06b467571 和該起點做 git merge-tree，無衝突，樹 caea9ce99c82b2e9adbab594f6981a30bb9f7904。dev 的 RecoverySources._publication_lookup 已有異動，保留其版本。以下套件都只套在獨立副本，正式分支僅加入 probe、提案和本節。
+
+| 情境與依據 | 命令結果 |
+| --- | --- |
+| 原 QA 的 test_member_signature_query_handoff_and_callback 搭配 test_member_research_is_private_from_download_to_signature，合成靜態投組在 decision/synthetic.py 的 SyntheticMemberPortfolioLookup.lookup 先回傳 | 起點加 lock_trace，2 過，102 組、0 成環，退出 0。沒有走到 M02.lookup_binding 的讀鎖。 |
+| tests/modules/research/signature_recovery_lock_probe.py 使用 bound_event 建立 M02 綁定，同一 TestClient、同一組實體鎖，經 handed_off、Desk.ready、sign、復原查原筆。ObservedLock 委派原 RLock，依執行緒排除重入 | 95c19ba42f423ae8bd4908417f3b7048ad7563fa 的 probe 在分支產品碼與下列 A 各 1 敗，120 組、9 成環，退出 1。B 1 過，117 組、0 成環，退出 0。觀察到相反取鎖順序，未製造死鎖。 |
+| 60a358a3404b394338ff3efab4bbb27127881fea 加入同鍵重播、交接、時間線及 M06 和決策鎖 | A 退出 1，1 敗。平台鎖內再取 M07、M06、inbox，120 組、9 成環。B 退出 0，1 過，117 組、0 成環。重播原收據，時間線只有查詢和交接，請求／簽章／發布 1/0/0。 |
+| f905c98e4d1fb7d6959205ad53da58397113513e 的 signature-recovery-order.patch，SHA256 dbfaa996a266e891cc9e952c5099c3bc869199c20c8ef1b3c2a4264f007ef9b4 | B 選測含撤權、調職、矛盾結果、供應商不符及原件重查，23 過、214 未選，105 組、0 成環，退出 0。各次 Python 皆 2 棄用警告。A 的 tsc 和 Node 皆退出 0，390 過、0 敗、0 略過。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 仍待正式接回、整體回歸、同版快檢、獨審、完整 CI、合併及 hosted 1440×900 繁中驗收。未驗 PG、真實供應商及正式簽署政策。無 API、事件、migration 異動。 |
+
+提案僅處理合成環境。longhao_platform/http.py 裝配 WorldResearchState。recovery/service.py 的 RecoveryWorkbench.act 只在簽署命令且已裝配收件匣時，先經 research_state.hold、決策 repository.read，再進 commands.execute。保留命令內授權、版本、稽核、outbox、查後複核與重播複核。SQLiteDecisionRepository.read 內層沿用外層快照。代價是同步合成查詢期間持有上游鎖，可能延後其他命令。RecoverySources._require_synthetic 僅容許假供應商，不能將此做法延伸到外部網路 I/O 或視為 PG 鎖序驗收。未涵蓋繞過 act 的直接命令呼叫。
+
+重跑時在本分支 60a358a3 或其後執行，root 為主庫。A 為整合樹加前述兩個補丁，B 再加鎖序提案。兩版 probe 均明確指定檔案，不在一般 pytest 自動收集內。
+
+```bash
+root=$(dirname "$(realpath "$(git rev-parse --git-common-dir)")")
+src=$PWD
+d=$(mktemp -d)
+git archive $(git merge-tree --write-tree b1e6421068af246b2de7612087bde2d06b467571 c8adaccd1b90e6b8d415566fbae2165942bb620b) | tar -x -C "$d"
+cp tests/modules/research/signature_recovery_lock_probe.py "$d/tests/modules/research/"
+cd "$d"
+git init -q
+git apply tests/modules/research/uc06-freeze.patch "$root/../longhao-follow-1230-32/packet/research/query.patch"
+ln -s "$root/apps/admin/node_modules" apps/admin/node_modules
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 tests/modules/report_signature/*.mjs tests/modules/research/*.test.mjs apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs
+check_recovery_order() {
+  PYTHONPATH=.:apps/api/src LONGHAO_ENV=test LONGHAO_SYNTHETIC_PROVIDERS=true LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$root/.venv/bin/python" -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider -q --tb=short --disable-warnings -p tests.modules.research.lock_trace "$@"
+}
+check_recovery_order tests/modules/research/signature_recovery_lock_probe.py  # A 退出 1
+git apply "$src/tests/modules/research/signature-recovery-order.patch"
+check_recovery_order tests/modules/research/signature_recovery_lock_probe.py  # B
+check_recovery_order qa/test_ux_v4_recovery.py qa/test_ux_v5_research.py -k 'signature_recovery or review_recovery or signature_transfer or member_research_grant or member_signature or unknown_signature or signature_receipt or recovery_rechecks_original'
+```
+
+請 Supervisor 協調 research.tsx 單寫與 recovery/sources.py、recovery/service.py 兩檔範圍。三補丁在分支合併 git apply --check 退出 0。分支退修 3 原 9 敗仍未消除。退修 1、2、4、5 保留整合回歸，不重套 02、04、05 或 cases.patch。
