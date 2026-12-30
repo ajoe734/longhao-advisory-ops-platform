@@ -82,6 +82,79 @@ test("UC-02-A-N01 a new model goes from source check to approval, and is visible
   assert.equal(ui.server.posts("/reviews").length, 3, "a lookup never approves again");
 });
 
+test("S02.2 host reports the single loaded module in the synthetic catalogue", async t => {
+  const ui = await mount(t, { prepare: 'source()' });
+  assert.equal(text(ui.document.querySelector(".status.loaded")), "1/14 已載入・本機降級模式");
+});
+
+test("S02.2 denied summary stays read-only after submission and on reopening", async t => {
+  const ui = await mount(t, { prepare: "source()" });
+  await decide(ui, "model-a", "送出上架審查");
+  for (const entry of ["submitted", "reopened"]) {
+    if (entry === "reopened") await ui.click("查看上架審查", ui.details);
+    await until(ui.review);
+    assert.match(text(ui.review()), /權限不足，只顯示審查摘要.*研究主管/);
+    assert.match(text(ui.review()), /變更前後描述及揭露差異/);
+    assert.deepEqual([...ui.review().querySelectorAll("button")].map(text), ["取消"], entry);
+    assert.equal(ui.review().querySelectorAll("form,input,select,textarea").length, 0);
+    await ui.click("取消", ui.review);
+  }
+  assert.deepEqual(ui.server.posts("/reviews").map(call => body(call).action), ["product_verified"]);
+  // The summary is read-only. The first listing still has a separate, authorized workflow pause.
+  await ui.click("評估暫停影響", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /首次核定前.*暫停.*審查/);
+  assert.doesNotMatch(text(ui.review()), /限制在伺服器接受時立即生效/);
+});
+
+test("S02.2 sync unknown looks up the same saved decision without another review", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  await ui.open("model-a");
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => text(ui.details()).includes("結果未知"));
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /同步未知.*核定已保存.*結果未知，對外目錄尚無回執/);
+  await ui.click("查原目錄同步", ui.review);
+  await until(() => !ui.button("查原目錄同步", ui.review())?.disabled && ui.server.posts("/sync-checks").length === 2);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  await ui.server.run('h.sync.result = "accepted"');
+  await ui.click("查原目錄同步", ui.review);
+  await until(() => text(ui.review()).includes("對外目錄已接收；會員可見"));
+  assert.doesNotMatch(text(ui.review()), /同步未知|查原目錄同步/);
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 1, "description-v1"]]);
+  const checks = ui.server.posts("/sync-checks");
+  assert.equal(checks.length, 3);
+  assert.equal(new Set(checks.map(c => c.url.pathname)).size, 1);
+  assert.deepEqual(checks.map(c => c.headers["if-match"]), ['"4"', '"4"', '"4"']);
+  assert.equal(ui.server.posts("/reviews").length, 0);
+  assert.equal(await ui.server.run('result = len(payloads("portfolio.catalog_approved"))'), 1);
+});
+
+for (const stage of ["draft", "pending", "synced"]) {
+  test(`S02.2 wrong revision cannot start a model pause from any entry (${stage})`, async t => {
+    const update = stage === "draft" ? 'source("model-a", 2, risk_level="high")'
+      : 'approved("model-a", 2, display_name="更名")';
+    const ui = await mount(t, { prepare: `h.accept(approved())
+${stage === "synced" ? `h.accept(${update})` : update}` });
+    const [target, wrong] = stage === "draft" ? [1, 2] : [2, 1];
+    assert.ok(!ui.button("評估暫停影響", ui.row("model-a", wrong)));
+    await ui.open("model-a", wrong);
+    assert.ok(ui.button("評估暫停影響", ui.details()).disabled);
+    assert.ok(text(ui.details()).includes("最新核定版 v" + target));
+    await ui.click("查看上架審查", ui.details);
+    await until(ui.review);
+    assert.ok(!ui.button("選擇評估暫停影響", ui.review()));
+    assert.ok(text(ui.review()).includes("最新核定版 v" + target));
+    await ui.click("取消", ui.review);
+    await decide(ui, "model-a", "評估暫停影響", { new_subscriptions: "stop", existing_services: "keep_active" }, target);
+    assert.deepEqual(await ui.server.run("result = public()"), []);
+    const [event] = await ui.server.run('result = payloads("portfolio.catalog_paused")');
+    assert.equal(event.snapshot_version, target);
+    assert.equal(ui.server.posts("/reviews").length, 1);
+  });
+}
+
 test("UC-02-A-E01 a return without its fee basis or trade evidence cannot be submitted or claimed", async t => {
   const ui = await mount(t, { prepare: 'source("model-a", evidence=False)' });
   await ui.open("model-a");
