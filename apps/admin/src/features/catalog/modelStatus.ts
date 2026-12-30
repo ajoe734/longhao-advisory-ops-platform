@@ -75,17 +75,22 @@ export function isPublished(row: PortfolioCatalogRecord) {
 export const catalogViews = { all: "全部版本", pending: "待核定", open: "可新訂閱", existing: "僅既有服務", paused: "暫停" } as const;
 export type CatalogView = keyof typeof catalogViews;
 
-function inView(row: PortfolioCatalogRecord, view: CatalogView) {
+function hasCurrentPause(row: PortfolioCatalogRecord) {
   const limit = row.service_restriction;
-  // The backend still names the pause while this revision's resume is scheduled.
-  const paused = row.listing_state === "paused" || (row.listing_state === "approved" &&
-    limit && limit.new_subscriptions !== "open" && row.reviews?.some(r => r.id === limit.review_id && r.action === "pause"));
+  // Before first approval a workflow pause has no model-level restriction.
+  if (!limit) return row.listing_state === "paused" && !row.reviews?.some(r => r.action === "compliance_approved");
+  // Every revision carries the same restriction, including during a scheduled resume.
+  return limit.new_subscriptions !== "open" && row.reviews?.some(r => r.id === limit.review_id && r.action === "pause");
+}
+
+function inView(row: PortfolioCatalogRecord, view: CatalogView) {
   switch (view) {
     case "all": return true;
     case "pending": return isPending(row);
-    case "open": return isPublished(row) && (!limit || limit.new_subscriptions === "open");
-    case "existing": return paused && limit?.existing_services === "keep_active";
-    case "paused": return paused;
+    // While a new approval awaits its receipt, members may still see its predecessor.
+    case "open": return row.customer_visible === true && row.service_restriction?.new_subscriptions === "open";
+    case "existing": return row.service_restriction?.existing_services === "keep_active" && hasCurrentPause(row);
+    case "paused": return hasCurrentPause(row);
   }
 }
 
