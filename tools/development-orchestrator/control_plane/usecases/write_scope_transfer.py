@@ -1052,6 +1052,67 @@ def _verify_task_merged_candidate_attribution(
         _verify_candidate_and_merge_in_git(repo_root, candidate_sha, merge_sha, base_ref, tid)
 
 
+def _tip_covered_by_merged_candidate(
+    repo_dir: Path,
+    tip_ref: str,
+    base_ref: str,
+    task_id: str,
+    task: Mapping[str, Any],
+    *,
+    target_label: str,
+) -> bool:
+    """Return True iff ``tip_ref`` is an ancestor of (or equal to) a verified merged candidate of ``task``."""
+    merge_sha = str(task.get("merge_sha") or "").strip()
+    if merge_sha and merge_sha != "not_applicable" and not _is_valid_full_sha(merge_sha):
+        raise SystemExit(f"Invalid merge_sha {merge_sha!r} on {task_id}")
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    if not (merge_sha and merge_sha != "not_applicable" and _is_valid_full_sha(candidate_sha)):
+        return False
+
+    _verify_task_merged_candidate_attribution(task, repo_dir, require_git_if_repo=False)
+    _verify_candidate_and_merge_in_git(repo_dir, candidate_sha, merge_sha, base_ref, task_id)
+
+    try:
+        tip_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{tip_ref}^{{commit}}"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"Cannot inspect tip of {target_label} for {task_id}: {exc}"
+        ) from exc
+    tip_sha = tip_proc.stdout.strip()
+    if tip_proc.returncode != 0 or not _is_valid_full_sha(tip_sha):
+        raise SystemExit(
+            f"Cannot inspect tip of {target_label} for {task_id}: "
+            f"{(tip_proc.stderr or tip_proc.stdout).strip() or tip_sha!r}"
+        )
+
+    try:
+        anc_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", tip_sha, candidate_sha],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"Cannot verify ancestry of {target_label} ({tip_sha}) against candidate_sha {candidate_sha} for {task_id}: {exc}"
+        ) from exc
+    if anc_proc.returncode == 0:
+        return True
+    if anc_proc.returncode == 1:
+        return False
+    raise SystemExit(
+        f"Cannot verify ancestry of {target_label} ({tip_sha}) against candidate_sha {candidate_sha} for {task_id}: "
+        f"{(anc_proc.stderr or anc_proc.stdout).strip()}"
+    )
+
+
 def _is_provisioned_node_modules_link(worktree_path: Path, relative: str, repo_root: Path) -> bool:
     """A dependency link the supervisor put into the worktree, pointing at the same place in the canonical checkout.
 
@@ -1133,24 +1194,15 @@ def _check_worker_worktree_clean(
             f"Cannot parse unmerged commit count for {task_id} at {worktree_path}: {rev_list.stdout!r}"
         ) from exc
     if ahead > 0:
-        candidate_sha = str(task.get("candidate_sha") or "").strip()
-        if merge_sha and merge_sha != "not_applicable" and _is_valid_full_sha(candidate_sha):
-            _verify_task_merged_candidate_attribution(task, worktree_path, require_git_if_repo=False)
-            _verify_candidate_and_merge_in_git(worktree_path, candidate_sha, merge_sha, base_ref, task_id)
-            try:
-                head_proc = subprocess.run(
-                    ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                    timeout=15,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise SystemExit(
-                    f"Cannot verify HEAD for {task_id} at {worktree_path}: {exc}"
-                ) from exc
-            if head_proc.returncode == 0 and head_proc.stdout.strip() == candidate_sha:
-                return
+        if _tip_covered_by_merged_candidate(
+            worktree_path,
+            "HEAD",
+            base_ref,
+            task_id,
+            task,
+            target_label=f"worktree {worktree_path}",
+        ):
+            return
         raise SystemExit(
             f"Unmerged local commits ({ahead}) exist in worktree for {task_id} at {worktree_path}"
         )
@@ -1456,21 +1508,14 @@ def _guard_task_git_workspaces_and_branches(
                     f"Cannot parse commit count on branch {branch} for {tid}: {rev_list.stdout!r}"
                 ) from exc
             if ahead > 0:
-                try:
-                    tip_proc = subprocess.run(
-                        ["git", "-C", str(repo_root), "rev-parse", f"refs/heads/{branch}"],
-                        text=True,
-                        capture_output=True,
-                        check=False,
-                        timeout=15,
-                    )
-                except (OSError, subprocess.SubprocessError) as exc:
-                    raise SystemExit(
-                        f"Cannot inspect tip of branch {branch} for {tid}: {exc}"
-                    ) from exc
-                candidate_sha = str(task.get("candidate_sha") or "").strip()
-                if tip_proc.returncode == 0 and _is_valid_full_sha(candidate_sha) and tip_proc.stdout.strip() == candidate_sha:
-                    _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
+                if _tip_covered_by_merged_candidate(
+                    repo_root,
+                    f"refs/heads/{branch}",
+                    base_ref,
+                    tid,
+                    task,
+                    target_label=f"branch {branch}",
+                ):
                     continue
                 raise SystemExit(
                     f"Unmerged local commits ({ahead}) exist on branch {branch} for {tid}"

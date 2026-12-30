@@ -14743,5 +14743,610 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertIsNotNone(proc.poll())
         self.assertFalse(self.transfer(transfer_id="tx1").ok)
 
+
+class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        proc = subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            cwd=cwd or self.root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    def _add_registered_worktree(self, name: str, *git_args: str, detach: bool = False) -> Path:
+        if not hasattr(self, "_wt_parent"):
+            temp_dir = tempfile.TemporaryDirectory()
+            self.addCleanup(temp_dir.cleanup)
+            self._wt_parent = Path(temp_dir.name)
+        wt_path = self._wt_parent / name
+        cmd = ["worktree", "add"]
+        if detach:
+            cmd.append("--detach")
+        cmd.append(str(wt_path))
+        cmd.extend(git_args)
+        self._git(*cmd)
+
+        def _cleanup_wt() -> None:
+            if (self.root / ".git").exists():
+                subprocess.run(
+                    ["git", "-C", str(self.root), "worktree", "remove", "--force", str(wt_path)],
+                    capture_output=True,
+                    check=False,
+                )
+
+        self.addCleanup(_cleanup_wt)
+        return wt_path
+
+    def _setup_squash_merged_ancestor_repo(
+        self,
+        *,
+        source_status: str = "acceptance",
+        extra_dev_commit: bool = True,
+    ) -> dict[str, str]:
+        self._git("init", "-b", "dev")
+        (self.root / "README.md").write_text("base\n", encoding="utf-8")
+        comm_dir = self.root / "apps/api/src/modules/commissions"
+        comm_dir.mkdir(parents=True, exist_ok=True)
+        (comm_dir / "payout.py").write_text("def payout(): return 0\n", encoding="utf-8")
+        self._git("add", "README.md", "apps/api/src/modules/commissions/payout.py")
+        self._git("commit", "-m", "base")
+        base_sha = self._git("rev-parse", "HEAD")
+        self._git("update-ref", "refs/remotes/origin/dev", base_sha)
+
+        # Older branch with 5 commits ahead of origin/dev (mirrors ba126fc8 vs 4491bcf4).
+        self._git("checkout", "-b", "claude/ux5-attribution", base_sha)
+        for idx in range(1, 6):
+            (comm_dir / f"old_{idx}.py").write_text(f"# old commit {idx}\n", encoding="utf-8")
+            self._git("add", f"apps/api/src/modules/commissions/old_{idx}.py")
+            self._git("commit", "-m", f"old step {idx}")
+        old_tip_sha = self._git("rev-parse", "HEAD")
+
+        # Intermediate unrelated dev commit so candidate merge is non-linear.
+        mid_dev_sha = base_sha
+        if extra_dev_commit:
+            self._git("checkout", "dev")
+            (self.root / "unrelated.txt").write_text("dev moved forward\n", encoding="utf-8")
+            self._git("add", "unrelated.txt")
+            self._git("commit", "-m", "unrelated dev commit")
+            mid_dev_sha = self._git("rev-parse", "HEAD")
+
+        # Candidate branch built on top of old_tip_sha (and incorporating mid_dev_sha if present).
+        self._git("checkout", "-b", "antigravity2/ux5-attribution", old_tip_sha)
+        if extra_dev_commit:
+            self._git("merge", "--no-ff", mid_dev_sha, "-m", "sync dev")
+        for idx in range(1, 3):
+            (comm_dir / f"cand_{idx}.py").write_text(f"# cand commit {idx}\n", encoding="utf-8")
+            self._git("add", f"apps/api/src/modules/commissions/cand_{idx}.py")
+            self._git("commit", "-m", f"candidate step {idx}")
+        candidate_sha = self._git("rev-parse", "HEAD")
+
+        # Squash-merge candidate into dev (simulates GitHub squash merge).
+        self._git("checkout", "dev")
+        self._git("merge", "--squash", "antigravity2/ux5-attribution")
+        self._git("commit", "-m", "squash merge candidate")
+        merge_sha = self._git("rev-parse", "HEAD")
+        self._git("update-ref", "refs/remotes/origin/dev", merge_sha)
+
+        # Verify fixture matches the real-world ancestor scenario.
+        ahead = int(self._git("rev-list", "--count", "origin/dev..refs/heads/claude/ux5-attribution"))
+        self.assertEqual(ahead, 5)
+        self.assertNotEqual(old_tip_sha, candidate_sha)
+        anc = subprocess.run(
+            ["git", "-C", str(self.root), "merge-base", "--is-ancestor", old_tip_sha, candidate_sha],
+            check=False,
+        )
+        self.assertEqual(anc.returncode, 0)
+
+        board = deepcopy(self.initial_board)
+        board["tasks"][0].update(
+            {
+                "status": source_status,
+                "owner": "Claude2",
+                "reviewer": "Claude",
+                "candidate_sha": candidate_sha,
+                "merge_sha": merge_sha,
+                "reviewed_sha": candidate_sha,
+                "ci_sha": candidate_sha,
+                "ci_status": "success",
+                "candidate_generation": "gen-merged-1",
+                "candidate_branch": "antigravity2/ux5-attribution",
+                "candidate_review_handoff": {
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "candidate_sha": candidate_sha,
+                    "candidate_generation": "gen-merged-1",
+                    "candidate_branch": "antigravity2/ux5-attribution",
+                },
+                "acceptance_evidence": {"operational_acceptance_sha": merge_sha},
+            }
+        )
+        self.write_board(board)
+        return {
+            "base_sha": base_sha,
+            "old_tip_sha": old_tip_sha,
+            "candidate_sha": candidate_sha,
+            "merge_sha": merge_sha,
+        }
+
+    def _run_formal_transfer(self, transfer_id: str, *, scopes: list[str] | None = None):
+        src_ver, tgt_ver = self.versions()
+        payload = {
+            "scopes": COMMISSIONS_SCOPES if scopes is None else scopes,
+            "expected_source_version": src_ver,
+            "expected_target_version": tgt_ver,
+            "transfer_id": transfer_id,
+        }
+        return run_task_board_command(
+            self.config,
+            TRANSFER_WRITE_SCOPE_COMMAND,
+            ["UX5-ATTRIBUTION", "UX5-BONUS", "Transfer after merged candidate covers ancestor"],
+            environ={
+                "AI_NAME": "Supervisor",
+                TRANSFER_PAYLOAD_ENV: json.dumps(payload),
+            },
+        )
+
+    def _reset_board_for_case(self, board: dict, runtime_state: dict | None = None) -> bytes:
+        self.write_board(deepcopy(board))
+        self.write_runtime_state(
+            deepcopy(runtime_state)
+            if runtime_state is not None
+            else {"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}}
+        )
+        self.write_approval_queue({"version": 1, "pending": [], "history": []})
+        if self.log_file.exists():
+            self.log_file.unlink()
+        return self.status_file.read_bytes()
+
+    def test_reproduce_and_allow_equal_and_ancestor_branch_and_registered_worktree(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+
+        # 1. Equal candidate branch only (ancestor branch temporarily absent).
+        self._git("branch", "-D", "claude/ux5-attribution")
+        self._reset_board_for_case(base_board)
+        res_eq = self._run_formal_transfer("xfer-equal-branch")
+        self.assertTrue(res_eq.ok, res_eq.error)
+        self.assertEqual(len(self.read_logs()), 1)
+
+        # Restore ancestor branch at old_tip_sha (5 commits ahead of origin/dev).
+        self._git("branch", "claude/ux5-attribution", info["old_tip_sha"])
+
+        # 2. Ancestor branch alongside candidate branch in status="acceptance" and status="blocked".
+        for status in ("acceptance", "blocked"):
+            with self.subTest(source_status=status):
+                b = deepcopy(base_board)
+                b["tasks"][0]["status"] = status
+                self._reset_board_for_case(b)
+                before_src = deepcopy(self.read_task("UX5-ATTRIBUTION"))
+                res = self._run_formal_transfer(f"xfer-ancestor-branch-{status}")
+                self.assertTrue(res.ok, res.error)
+                after_src = self.read_task("UX5-ATTRIBUTION")
+                self.assertEqual(after_src["write_scopes"], ATTRIBUTION_OWN_SCOPES)
+                self.assertEqual(after_src["write_scope_version"], 1)
+                self.assertEqual(self.read_task("UX5-BONUS")["write_scopes"], BONUS_OWN_SCOPES + COMMISSIONS_SCOPES)
+                self.assertEqual(len(self.read_logs()), 1)
+                for key in (
+                    "status",
+                    "candidate_sha",
+                    "merge_sha",
+                    "reviewed_sha",
+                    "ci_sha",
+                    "ci_status",
+                    "candidate_generation",
+                    "acceptance_evidence",
+                    "required_acceptance",
+                ):
+                    self.assertEqual(after_src[key], before_src[key], f"source.{key} drifted")
+
+        # 3. Registered worktrees: ancestor branch, detached at ancestor, at candidate_sha, and worker workspace_root.
+        wt_old_branch = self._add_registered_worktree("wt-old-branch", "claude/ux5-attribution")
+        wt_old_detached = self._add_registered_worktree("claude-ux5-attribution", info["old_tip_sha"], detach=True)
+        wt_cand = self._add_registered_worktree("wt-cand", "antigravity2/ux5-attribution")
+        self.assertTrue(wt_old_branch.exists() and wt_old_detached.exists() and wt_cand.exists())
+
+        self._reset_board_for_case(
+            base_board,
+            {
+                "workers": {
+                    "w-done-old": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(wt_old_branch),
+                    }
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+            },
+        )
+        res_wt = self._run_formal_transfer("xfer-ancestor-worktrees")
+        self.assertTrue(res_wt.ok, res_wt.error)
+        self.assertEqual(len(self.read_logs()), 1)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scope_version"], 1)
+
+    def test_rejects_post_candidate_and_diverged_commits_on_branch_and_worktree_with_zero_writes(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+        wt_branch = self._add_registered_worktree("wt-ux5-attribution", "claude/ux5-attribution")
+        wt_cand = self._add_registered_worktree("wt-cand-check", "antigravity2/ux5-attribution")
+
+        # Post-candidate commit on candidate branch & worktree.
+        (wt_cand / "extra_after_cand.py").write_text("# unmerged after candidate\n", encoding="utf-8")
+        self._git("add", "extra_after_cand.py", cwd=wt_cand)
+        self._git("commit", "-m", "post candidate commit", cwd=wt_cand)
+        before_bytes = self._reset_board_for_case(
+            base_board,
+            {
+                "workers": {
+                    "w-done-cand": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(wt_cand),
+                    }
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+            },
+        )
+        res_post_cand_wt = self._run_formal_transfer("xfer-reject-post-cand-wt")
+        self.assertFalse(res_post_cand_wt.ok)
+        self.assertIn("Unmerged local commits", res_post_cand_wt.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        before_bytes = self._reset_board_for_case(base_board)
+        res_post_cand_br = self._run_formal_transfer("xfer-reject-post-cand-br")
+        self.assertFalse(res_post_cand_br.ok)
+        self.assertIn("Unmerged local commits", res_post_cand_br.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("reset", "--hard", info["candidate_sha"], cwd=wt_cand)
+
+        # Diverged commit on ancestor branch (branched from old_tip_sha, not ancestor of candidate_sha).
+        (wt_branch / "diverged.py").write_text("# diverged work\n", encoding="utf-8")
+        self._git("add", "diverged.py", cwd=wt_branch)
+        self._git("commit", "-m", "diverged from old tip", cwd=wt_branch)
+        before_bytes = self._reset_board_for_case(
+            base_board,
+            {
+                "workers": {
+                    "w-done-div": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(wt_branch),
+                    }
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+            },
+        )
+        res_div_wt = self._run_formal_transfer("xfer-reject-diverged-wt")
+        self.assertFalse(res_div_wt.ok)
+        self.assertIn("Unmerged local commits", res_div_wt.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        before_bytes = self._reset_board_for_case(base_board)
+        res_div_br = self._run_formal_transfer("xfer-reject-diverged-br")
+        self.assertFalse(res_div_br.ok)
+        self.assertIn("Unmerged local commits", res_div_br.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # Diverged branch from base_sha (not ancestor of candidate_sha).
+        self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_branch)
+        self._git("checkout", "-b", "other/ux5-attribution", info["base_sha"], cwd=wt_branch)
+        (wt_branch / "from_base.py").write_text("# from base\n", encoding="utf-8")
+        self._git("add", "from_base.py", cwd=wt_branch)
+        self._git("commit", "-m", "diverged from base", cwd=wt_branch)
+        before_bytes = self._reset_board_for_case(base_board)
+        res_div_base = self._run_formal_transfer("xfer-reject-diverged-base")
+        self.assertFalse(res_div_base.ok)
+        self.assertIn("Unmerged local commits", res_div_base.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+    def test_rejects_missing_or_invalid_attribution_and_merge_evidence_for_ancestor_refs(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+        wt_old = self._add_registered_worktree("wt-old-evidence", "claude/ux5-attribution")
+        rt_with_wt = {
+            "workers": {
+                "w-old": {
+                    "task_id": "UX5-ATTRIBUTION",
+                    "status": "completed",
+                    "workspace_root": str(wt_old),
+                }
+            },
+            "pending_handoff_keys": [],
+            "queue": {"events": {}},
+        }
+
+        # Create a commit not merged into origin/dev for merge_sha checks.
+        self._git("checkout", "-b", "unmerged-tip", info["base_sha"])
+        (self.root / "unmerged.txt").write_text("not in dev\n", encoding="utf-8")
+        self._git("add", "unmerged.txt")
+        self._git("commit", "-m", "unmerged")
+        unmerged_sha = self._git("rev-parse", "HEAD")
+        self._git("checkout", "dev")
+
+        # Create an unrelated merged commit whose tree/patch does not match candidate_sha.
+        (self.root / "other_merge.txt").write_text("other\n", encoding="utf-8")
+        self._git("add", "other_merge.txt")
+        self._git("commit", "-m", "other commit on dev")
+        other_dev_sha = self._git("rev-parse", "HEAD")
+        self._git("update-ref", "refs/remotes/origin/dev", other_dev_sha)
+
+        bad_patches = [
+            ("missing_merge_sha", {"merge_sha": ""}),
+            ("not_applicable_merge_sha", {"merge_sha": "not_applicable"}),
+            ("unmerged_merge_sha", {"merge_sha": unmerged_sha}),
+            ("mismatched_merge_sha", {"merge_sha": other_dev_sha}),
+            ("missing_generation", {"candidate_generation": ""}),
+            ("missing_reviewed_sha", {"reviewed_sha": ""}),
+            ("mismatched_reviewed_sha", {"reviewed_sha": info["old_tip_sha"]}),
+            ("mismatched_ci_sha", {"ci_sha": info["old_tip_sha"]}),
+            ("failed_ci_status", {"ci_status": "failed"}),
+            ("queued_ci_status", {"ci_status": "queued"}),
+            ("same_owner_reviewer", {"reviewer": "Claude2"}),
+            ("pending_acceptance_review", {"acceptance_review_request": {"state": "pending"}}),
+            (
+                "reopened_same_candidate",
+                {
+                    "acceptance_review_request": {
+                        "state": "reopened",
+                        "task_id": "UX5-ATTRIBUTION",
+                        "reviewer": "Claude",
+                        "resolved_by": "Claude",
+                        "resolved_at": "2026-12-30T00:00:00Z",
+                        "request_id": "req-reopen-same",
+                        "resolution": "reopen same candidate",
+                        "candidate_generation": "gen-merged-1",
+                        "candidate_sha": info["candidate_sha"],
+                        "reviewed_sha": info["candidate_sha"],
+                        "merge_sha": info["merge_sha"],
+                    }
+                },
+            ),
+            ("mismatched_operational_evidence", {"acceptance_evidence": {"operational_acceptance_sha": info["base_sha"]}}),
+        ]
+        for label, patch in bad_patches:
+            with self.subTest(case=label):
+                b = deepcopy(base_board)
+                b["tasks"][0].update(patch)
+                before_bytes = self._reset_board_for_case(b, rt_with_wt)
+                res = self._run_formal_transfer(f"xfer-bad-{label}")
+                self.assertFalse(res.ok, f"{label} unexpectedly succeeded")
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # Fail-closed when git merge-base --is-ancestor returns exit code 128 or raises SubprocessError.
+        real_run = subprocess.run
+        for mode in ("exit128", "timeout"):
+            with self.subTest(git_error=mode):
+                before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+
+                def _fail_anc(cmd, *args, **kwargs):
+                    if (
+                        isinstance(cmd, (list, tuple))
+                        and "merge-base" in cmd
+                        and "--is-ancestor" in cmd
+                        and info["old_tip_sha"] in cmd
+                        and info["candidate_sha"] in cmd
+                    ):
+                        if mode == "timeout":
+                            raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+                        return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: bad object")
+                    return real_run(cmd, *args, **kwargs)
+
+                with mock.patch.object(write_scope_transfer.subprocess, "run", side_effect=_fail_anc):
+                    res = self._run_formal_transfer(f"xfer-git-err-{mode}")
+                self.assertFalse(res.ok, f"{mode} unexpectedly succeeded")
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+    def test_rejects_dirty_worktree_pending_approval_and_active_worker_on_ancestor_refs(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+        wt_old = self._add_registered_worktree("wt-old-dirty", "claude/ux5-attribution")
+        rt_with_wt = {
+            "workers": {
+                "w-old": {
+                    "task_id": "UX5-ATTRIBUTION",
+                    "status": "completed",
+                    "workspace_root": str(wt_old),
+                }
+            },
+            "pending_handoff_keys": [],
+            "queue": {"events": {}},
+        }
+
+        # 1. Dirty registered worktree: untracked, modified, staged.
+        (wt_old / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        res_untracked = self._run_formal_transfer("xfer-dirty-untracked")
+        self.assertFalse(res_untracked.ok)
+        self.assertIn("Unsaved uncommitted changes", res_untracked.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        (wt_old / "untracked.txt").unlink()
+
+        target_file = wt_old / "apps/api/src/modules/commissions/old_1.py"
+        orig_text = target_file.read_text(encoding="utf-8")
+        target_file.write_text(orig_text + "# edited\n", encoding="utf-8")
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        res_mod = self._run_formal_transfer("xfer-dirty-mod")
+        self.assertFalse(res_mod.ok)
+        self.assertIn("Unsaved uncommitted changes", res_mod.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        self._git("add", "apps/api/src/modules/commissions/old_1.py", cwd=wt_old)
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        res_staged = self._run_formal_transfer("xfer-dirty-staged")
+        self.assertFalse(res_staged.ok)
+        self.assertIn("Unsaved uncommitted changes", res_staged.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_old)
+
+        # 2. Pending approval in queue, task-level approval fields, pending board handoff.
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        self.write_approval_queue(
+            {"version": 1, "pending": [{"approval_id": "apr-1", "task_id": "UX5-ATTRIBUTION", "status": "pending"}]}
+        )
+        res_apr = self._run_formal_transfer("xfer-pending-apr")
+        self.assertFalse(res_apr.ok)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        for patch in (
+            {"pending_approval": True},
+            {"pending_review_decision": True},
+        ):
+            b = deepcopy(base_board)
+            b["tasks"][0].update(patch)
+            before_bytes = self._reset_board_for_case(b, rt_with_wt)
+            res_fld = self._run_formal_transfer(f"xfer-pending-field-{next(iter(patch))}")
+            self.assertFalse(res_fld.ok)
+            self.assert_board_unchanged(before_bytes, log_count=0)
+
+        b_handoff = deepcopy(base_board)
+        b_handoff["handoffs"] = [{"task_id": "UX5-ATTRIBUTION", "from": "Claude", "to": "Claude2", "status": "pending"}]
+        before_bytes = self._reset_board_for_case(b_handoff, rt_with_wt)
+        res_ho = self._run_formal_transfer("xfer-pending-handoff")
+        self.assertFalse(res_ho.ok)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # 3. Active worker lease, live PID, and registered worktree held by another running worker.
+        for label, workers in (
+            ("running_owner", {"w-run": {"task_id": "UX5-ATTRIBUTION", "status": "running", "workspace_root": str(wt_old)}}),
+            ("live_pid", {"w-pid": {"task_id": "UX5-ATTRIBUTION", "status": "completed", "workspace_root": str(wt_old), "pid": os.getpid()}}),
+            (
+                "held_by_other",
+                {
+                    "w-old": {"task_id": "UX5-ATTRIBUTION", "status": "completed", "workspace_root": str(wt_old)},
+                    "w-other": {"task_id": "UX5-OTHER", "status": "running", "workspace_root": str(wt_old)},
+                },
+            ),
+        ):
+            with self.subTest(worker_case=label):
+                before_bytes = self._reset_board_for_case(
+                    base_board,
+                    {"workers": workers, "pending_handoff_keys": [], "queue": {"events": {}}},
+                )
+                res_w = self._run_formal_transfer(f"xfer-worker-{label}")
+                self.assertFalse(res_w.ok, f"{label} unexpectedly succeeded")
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # 4. Canonical checkout on ancestor branch with unsaved file in transferred scope.
+        self._git("worktree", "remove", "--force", str(wt_old))
+        self._git("checkout", "claude/ux5-attribution")
+        unsaved_in_scope = self.root / "apps/api/src/modules/commissions/dirty_shared.py"
+        unsaved_in_scope.write_text("# unsaved\n", encoding="utf-8")
+        try:
+            before_bytes = self._reset_board_for_case(base_board)
+            res_shared = self._run_formal_transfer("xfer-dirty-shared-checkout")
+            self.assertFalse(res_shared.ok)
+            self.assertIn("Unsaved uncommitted changes", res_shared.error)
+            self.assert_board_unchanged(before_bytes, log_count=0)
+        finally:
+            unsaved_in_scope.unlink(missing_ok=True)
+            self._git("checkout", "dev")
+
+    def test_three_round_formal_entrypoint_regression_zero_writes_on_reject_and_single_transfer(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="blocked")
+        base_board = self.read_board()
+        wt_old = self._add_registered_worktree("wt-old-reg", "claude/ux5-attribution")
+        wt_cand = self._add_registered_worktree("wt-cand-reg", "antigravity2/ux5-attribution")
+        clean_rt = {
+            "workers": {
+                "w-old": {
+                    "task_id": "UX5-ATTRIBUTION",
+                    "status": "completed",
+                    "workspace_root": str(wt_old),
+                }
+            },
+            "pending_handoff_keys": [],
+            "queue": {"events": {}},
+        }
+
+        for round_no in (1, 2, 3):
+            with self.subTest(round=round_no):
+                # Reject 1: post-candidate commit.
+                (wt_cand / f"post_r{round_no}.py").write_text("# post\n", encoding="utf-8")
+                self._git("add", f"post_r{round_no}.py", cwd=wt_cand)
+                self._git("commit", "-m", f"post round {round_no}", cwd=wt_cand)
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-post")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+                self._git("reset", "--hard", info["candidate_sha"], cwd=wt_cand)
+
+                # Reject 2: diverged commit on ancestor branch.
+                (wt_old / f"div_r{round_no}.py").write_text("# div\n", encoding="utf-8")
+                self._git("add", f"div_r{round_no}.py", cwd=wt_old)
+                self._git("commit", "-m", f"div round {round_no}", cwd=wt_old)
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-div")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+                self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_old)
+
+                # Reject 3: dirty worktree.
+                (wt_old / f"dirty_r{round_no}.py").write_text("# dirty\n", encoding="utf-8")
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-dirty")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+                (wt_old / f"dirty_r{round_no}.py").unlink()
+
+                # Reject 4: missing merge evidence.
+                b_miss = deepcopy(base_board)
+                b_miss["tasks"][0]["merge_sha"] = ""
+                before_bytes = self._reset_board_for_case(b_miss, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-missing-merge")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+                # Reject 5: pending approval.
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                self.write_approval_queue(
+                    {"version": 1, "pending": [{"approval_id": f"apr-r{round_no}", "task_id": "UX5-ATTRIBUTION", "status": "pending"}]}
+                )
+                res = self._run_formal_transfer(f"r{round_no}-pending-apr")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+                # Reject 6: active worker.
+                before_bytes = self._reset_board_for_case(
+                    base_board,
+                    {
+                        "workers": {"w-active": {"task_id": "UX5-ATTRIBUTION", "status": "running"}},
+                        "pending_handoff_keys": [],
+                        "queue": {"events": {}},
+                    },
+                )
+                res = self._run_formal_transfer(f"r{round_no}-active-worker")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # Clean valid transfer executes strictly once, replay and stale-version retries write nothing.
+        self._reset_board_for_case(base_board, clean_rt)
+        stale_src_ver, stale_tgt_ver = self.versions()
+        res_ok = self._run_formal_transfer("xfer-single-ok")
+        self.assertTrue(res_ok.ok, res_ok.error)
+        self.assertEqual(len(self.read_logs()), 1)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scope_version"], 1)
+        self.assertEqual(len(self.read_task("UX5-ATTRIBUTION")["write_scope_transfer_history"]), 1)
+        self.assertEqual(len(self.read_task("UX5-BONUS")["write_scope_transfer_history"]), 1)
+        committed_bytes = self.status_file.read_bytes()
+
+        res_replay = self._run_formal_transfer("xfer-single-ok")
+        self.assertFalse(res_replay.ok)
+        self.assertIn("Replay rejected", res_replay.error)
+        self.assert_board_unchanged(committed_bytes, log_count=1)
+
+        res_stale = self.transfer(
+            transfer_id="xfer-stale-retry",
+            expected_source_version=stale_src_ver,
+            expected_target_version=stale_tgt_ver,
+        )
+        self.assertFalse(res_stale.ok)
+        self.assertIn("version mismatch", res_stale.error)
+        self.assert_board_unchanged(committed_bytes, log_count=1)
+
+
 if __name__ == "__main__":
     unittest.main()
