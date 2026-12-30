@@ -2209,12 +2209,22 @@ def prepare_dev10_operations_fixture(
         "UC-01 replay mutated original answers",
     )
     require(count_before == 1 and count_after == 1, "UC-01 replay duplicated customer row")
-    replay_outcome = replay_resp.body.get("status")
+    replay_body = replay_resp.body if isinstance(replay_resp.body, dict) else {}
+    require(
+        replay_body.get("id") == reg_id
+        and replay_body.get("customer_id") == before_customer
+        and replay_body.get("event_version") == before_receipt["event_version"]
+        and replay_body.get("answers_version") == before_receipt["answers_version"]
+        and replay_body.get("answer_sha256") == before_receipt["answer_sha256"]
+        and replay_body.get("state") == before_receipt["state"],
+        f"UC-01 replay did not preserve exact registration state/version: {replay_body!r}",
+    )
+    replay_outcome = replay_body.get("state") or replay_body.get("status")
     require(
         isinstance(replay_outcome, str)
         and replay_outcome.strip() != ""
         and replay_outcome.lower() not in ("quarantined", "rejected", "failed"),
-        f"UC-01 replay rejected/quarantined: {replay_resp.body!r}",
+        f"UC-01 replay rejected/quarantined: {replay_body!r}",
     )
     dev10["uc01_replay"] = {
         "registration_id": reg_id,
