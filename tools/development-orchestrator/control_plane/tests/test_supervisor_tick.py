@@ -961,6 +961,19 @@ class RelaunchTests(TickOnDisk):
                 self.assertNotIn("relaunch", state["workers"]["R"])
                 self.assertEqual(lane in state["provider_pauses"], kind != "retry")
 
+    def test_full_lane_settles_the_attempt_instead_of_waiting_for_itself(self) -> None:
+        for kind, room in (("fallback", 1), ("fallback", 0), ("rotation", 0)):
+            with self.subTest(kind=kind, room=room):
+                lane = self.seed(kind)
+                self.config["ready_dispatcher"]["max_tasks_per_agent"] = room
+                with patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False):
+                    self.tick()
+                state = self.persisted()
+                self.assertEqual(state["workers"]["R"]["status"], "failed")
+                self.assertNotIn("relaunch", state["workers"]["R"])
+                self.assertIn(lane, state["provider_pauses"])
+                self.assertEqual((self.delivered, self.workspace_calls), ([], 0))
+
     def test_resource_shortage_after_the_slow_steps_postpones_what_follows(self) -> None:
         for kind in self.KINDS:
             with self.subTest(kind=kind):

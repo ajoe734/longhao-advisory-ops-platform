@@ -6561,7 +6561,10 @@ def retry_due_workers(
                 else "Retry skipped: this attempt already ended or was already retried."
             ))
         else:
-            if str(outcome or "").startswith("resource_admission:"):
+            # A full lane can be full of this very attempt, or closed for good, so a rotation or a fallback
+            # does not wait for room there.
+            lane_full = bool(kind) and outcome == "resource_admission:lane worker limit reached"
+            if str(outcome or "").startswith("resource_admission:") and not lane_full:
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
                 worker["status"] = "retry_backoff"
                 worker["next_retry_at"] = (
