@@ -598,6 +598,21 @@ class Integrity(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.check_tap("layout", flipped, 1)
 
+    def test_edge_diagnostics_follow_each_completed_wait(self):
+        names = TAPS["layout"]
+        edge = '# {"edge":"159.0.4402.55","pageOverflow":0}\n'
+        red = tap(names, dict(zip(names, STOPS["layout"]))).replace("  ...\n", "  ...\n" + edge)
+        green = tap(names, plain=False).replace("  ...\n", "  ...\n" + edge)
+        for text, code in ((red, 1), (green, 0)):
+            d.check_tap("layout", text, code, "159.0.4402.55")
+            for bad in (text.replace(edge, "", 1), text.replace(edge, edge * 2, 1),
+                        text.replace("159.0.4402.55", "159.0.8154.59")):
+                with self.assertRaisesRegex(ValueError, "Edge diagnostic"):
+                    d.check_tap("layout", bad, code, "159.0.4402.55")
+        for field in ("failureType: 'testCodeFailure'", "code: 'ERR_TEST_FAILURE'", "name: 'TimeoutError'", "error: 'failed'"):
+            with self.assertRaisesRegex(ValueError, "failure diagnostic"):
+                d.check_tap("layout", green.replace("  ---", "  ---\n  " + field, 1), 0, "159.0.4402.55")
+
     def test_checkout_and_raw_files(self):
         meta = self.meta
         d.write(self.dir / "preflight.json", meta)
@@ -2927,6 +2942,14 @@ def hosted(tool, run, attempt, evidence, older):
                 check("whole", lambda raw: raw.partition(b"\n")[0] + b"\n" + old)
                 if old.partition(b"\n")[2] != (evidence / lane / (group + ".log")).read_bytes().partition(b"\n")[2]:
                     check("body", lambda raw: raw.partition(b"\n")[0] + b"\n" + old.partition(b"\n")[2])
+    def borrow_duration(raw):
+        prior = (older / "linux/dom.log").read_bytes()
+        for line, old in zip(raw.splitlines(), prior.splitlines()):
+            if line.startswith(b"  duration_ms:") and old.startswith(b"  duration_ms:") and old != line:
+                return raw.replace(line, old, 1)
+        raise AssertionError("need different DOM durations")
+
+    probe("single-duration", borrow_duration, "dom", stream=True)
     probe("bail", lambda raw: raw.replace(b"\n", b"\nBail out!\n", 1), "dom", stream=True)
     probe("short-green", lambda raw: raw.replace(b"not ok 2", b"ok 2").replace(b"# pass 0", b"# pass 1").replace(b"# fail 3", b"# fail 2"),
           "layout", lane="msedge", stream=True)
