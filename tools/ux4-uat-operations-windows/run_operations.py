@@ -1306,14 +1306,17 @@ def collect(
                     commands["browser"] = proc.returncode
                 require(server.poll() is None, "fixture stopped early")
             finally:
-                if server.stdin is not None:
-                    server.stdin.close()
                 try:
-                    server.wait(timeout=15)
+                    if server.stdin is not None:
+                        server.stdin.close()
+                    try:
+                        server.wait(timeout=15)
+                    finally:
+                        if server.poll() is None:
+                            run_windows.stop_tree(server)
+                        commands["fixture"] = server.returncode
                 finally:
-                    if server.poll() is None:
-                        run_windows.stop_tree(server)
-                    commands["fixture"] = server.returncode
+                    fixture_stderr_fh.close()
             require(commands["fixture"] == 0, f"fixture shutdown failed: {commands['fixture']}")
             require(commands["browser"] in (0, 1), f"browser exited unexpectedly: {commands['browser']}")
         report["stage"] = "closed"
