@@ -1724,3 +1724,27 @@ PYTHON="$root/.venv/bin/python" bash "$pack/offline.sh" -p tests.modules.researc
 | 退修 1、2、4、5 及 3 的原筆查詢 | 合成 TestClient 整組 237 過、0 略過、2 警告，1054.61 秒，退出 0。退修 3 的原 9 敗僅在套用 query.patch 的副本消除。正式分支的 RecoverySources.lookup 仍待移交。 |
 | 鎖序風險 | 133 組中 9 組成環。復原命令 recovery/http.py:135 → recovery/service.py:203 → longhao_platform/store.py:127 → recovery/service.py:220 → recovery/sources.py:206 → report_signature/service.py:1213 先持平台鎖再讀 M07。反向 decision/service.py:591 → decision/research_port.py:36 先持 M07，經 decision/synthetic.py:76 → member_portfolio/service.py:178 讀 store.py:288。另含 M06 與 M05，詳見 decision-decline-contract.md。未觀察到實際死鎖。query.patch 只改 lookup，未解前面的取鎖路徑，需復原模組協調。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 兩項待驗。未修改 API、事件或 migration。未驗 PG 或真實提供者，正式簽署及覆核政策待核定。仍需 research.tsx 單寫移交、recovery/sources.py 擴權、分支整合回歸、同版快檢與獨審、完整 CI、合併及 hosted 1440×900 繁中營運驗收。 |
+
+### #681 續查 S07.1、S07.2 批次收據與更新（UC-07-B/D）
+
+共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`，查核時 origin/dev `52625bea487c6f1760f3245864fd912f9da55f18`。A `42d29a0970a302d9a5eba4a4c5261a5ad0d1883b` 快檢 52675185814 成功。B `a530a9bc265104b85aa727c08227ca97c484b549`。承接 Codex 對 f2f0e3ba 的第 5 項，追加檢查瀏覽器如何處理後端原收據。測試於 tests/modules/report_signature/ux5-signing-outcome.test.mjs 掛載 SignScreen，使用 jsdom、合成身分和 HTTP 替身。
+
+| 觸發與正式路徑 | A 加 B 的測試 | B 修改 apps/admin/src/features/report_signature/SignWorkspace.tsx |
+| --- | --- | --- |
+| apps/api/src/modules/report_signature/signing.py 的 SigningDesk.request_batch.lookup 有預約或舊收據缺狀態時回 409 signing_batch_pending 或 signing_batch_receipt_unavailable | 兩例皆丟失原鍵 | signBatch 留鍵待查，保留既有 signing_batch_changed 可重選流程。 |
+| POST 202 缺少勾選的第二件，或 signer_id 不符 | 兩例皆丟失原鍵 | scopeOf 記錄有序版本 ID、排除項及原因，不存憑證與本文。matchesBatch 核對本人、主件、狀態與清單。四例重開後 findBatch 查到別件仍保留原鍵，查到正確清單才移除，各僅一次 POST。舊分頁無清單紀錄時無法比對完整清單。 |
+| GET 更新收到別批 ID 或清單被替換 | 首次錯批即未顯示更新失敗 | refreshBatch 比對已開啟批次，兩次錯配保留先前結果並提示更新失敗，正確回覆才更新。 |
+
+A 由 git archive 取 apps/admin、tests/modules/report_signature，連結相同 node_modules，僅換 B 測試。首行 A 退出 1，五敗。B 分支執行第二、三行。隔離副本從 B 取 apps/admin、tests/modules/research、tests/modules/report_signature，連結相同 node_modules，執行最後三行。
+
+```bash
+node --test --test-name-pattern='preserves the original batch key|refresh must match' tests/modules/report_signature/ux5-signing-outcome.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 tests/modules/report_signature/*.mjs tests/modules/research/*.test.mjs apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs
+# 僅隔離副本
+git apply tests/modules/research/uc06-freeze.patch
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs tests/modules/research/ux5-{research-page,research-screens,upload-recovery}.test.mjs tests/modules/report_signature/ux5-signing-outcome.test.mjs
+```
+
+B 分支 359 過，隔離畫面 156 過，皆 0 敗、0 略過，兩次 Node 與兩次 tsc 退出 0。兩份待移交補丁同前節，B 上合併 git apply --check 退出 0。未改 API、事件、migration。正式畫面待單寫交接，退修 3 仍待 recovery/sources.py 加入 write_scopes，前節分支 9 敗及鎖序風險保留。退修 1、2、4、5 仍需接回後整合回歸。未驗正式提供者、PG 或正式簽署政策。operational_acceptance_sha、ux_v5_acceptance_report 待同版快檢、獨審、完整 CI、合併與 hosted 1440×900 繁中營運驗收。
