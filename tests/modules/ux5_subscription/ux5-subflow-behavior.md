@@ -3280,3 +3280,18 @@ host.log 退出 0，外層 1 過，內層 45 過、1 略過。test_ux5_service_r
 其餘四組分別為 ux5_subscription.log 148 過（含商機）、finance_control.log 211 過、ownership_pool.log 277 過、contracts_entitlements.log 125 過。各退出 0，各 1 則 TestClient 棄用警告，共 761 過、無略過。test_gap_e_e03_the_member_cannot_withdraw_the_request_themselves 通過表示重現 M01 缺口。這些結果僅適用於隔離樹，未包含後續 dev 6eb2caec8fa13ac4345576ffcc0f17b4c2007bb3 的 #731。
 
 保留 §11.71–75 未解項。#745 尚未交接，§11.75 所列財務三檔與轉介補丁仍待 Supervisor 補範圍。正式接合前須重新核對 dev、#745 及轉介補丁原文。草稿仍會拒收續約與轉介套用失敗。未交審，尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、1440×900 繁中瀏覽器、operational_acceptance_sha 及 ux_v5_acceptance_report。未驗正式外部服務或部署。
+
+### 11.77 續約先到時，生效與終止也須核對客戶
+
+#688 以 b989815019f4606d9bb993c9b1b41913a5886f5d 為共同基底。前版 7f8929a656b76ea0f1e1a05cc377a2274eec7836，交接補丁版 96a4c217f87da2abb7a004e30f9b84f95e3ad25e。只改 tests/modules/contracts_entitlements/handoff/finance.patch 及本節，未套用到正式 M14、未改 API、事件或 migration。下列命令沿用 §11.58 的環境、h、run_cases 及 §11.73 的 p、check_relay。暫存輸出在工作樹 .artifacts/ux5-7f8929a6-isolated/。
+
+|觸發情境|原始碼、重現與結果|
+|---|---|
+|先收到客戶甲的續約授權，再收到同租戶同契約客戶乙的生效或終止|原補丁只在 apply_renewal_instruction_recorded 檢查既有意願。兩種後續事件都能直接進入 _project_contract_effective 或 _project_contract_terminated。把同租戶同契約比對移入 FinanceControlService._apply_event 的交易，保留與已生效快照比對。拒收後整份 repository 快照不變，正確客戶同序號可套用，重送 duplicate。|
+|舊補丁與新版比較|在 git archive 7f8929a6 副本套用舊 finance.patch，僅換上新版補丁的測試檔。t=tests/modules/finance_control/test_m14_contract_worker_http.py，run_cases "$t" -k renewal_customer_binds 退出 1，兩例均未拋 ConflictError，36 未選（red.log）。改套新版服務後 run_cases "$t" 退出 0，38 過（green.log）。git apply --check "$h/finance.patch"、git diff --check HEAD^ HEAD 均退出 0。|
+
+另將前版與 #745 c79bbed87b5b3eec46e51759c4c1412ce4641b07 用 git merge-tree --write-tree 試合，退出 1，唯一衝突在商機測試說明。解包樹 9aecd1f005a6c599ef5221724b5cfe0d9fa591fc，套用 git diff --binary b9898150 ac3c20d09a1f813f62514fef631be71fffba56de，再用 96a4c217 的 finance.patch 及 §11.76 兩份 ledger diff，依 §11.73、76 修說明、保留 M11 applied。僅在副本執行，未套轉介補丁。
+
+- run_cases "$t" "$p" 退出 0，60 過、1 則 TestClient 棄用警告（combo.log）。M01 的 test_gap 仍表示缺口可重現。
+- check_relay 退出 0，1 過、29 未選（relay.log）。三端逆序缺序後依次套用 1–4，逐筆重送均 duplicate，M14 兩次讀回通過。
+- 正式分支仍有 §11.76 的兩項阻擋。git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 退出 1，api/schema-index.json:1 和 qa/test-catalog.json:2 不合。M14 服務、消費端和測試仍待 Supervisor 協調 #745 及補範圍。正式接合須使用本節新版補丁。未驗正式 PG、外部服務、1440×900 繁中瀏覽器。尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、operational_acceptance_sha 和 ux_v5_acceptance_report。
