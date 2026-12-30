@@ -3918,3 +3918,209 @@ test("DEV-10 PR #738 regressions: UC-19.return prefers dev10 work item and scope
   const origScrollIdx = pySrc.indexOf("original_scroll(seeder, records)", scrollFnIdx);
   assert.ok(prepIdx > scrollFnIdx && origScrollIdx > prepIdx);
 });
+
+function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorResponse = false } = {}) {
+  const reportId = "rv-uc19-return";
+  const signerId = "staff-signer-1";
+  const nextAssignee = "staff-analyst-2";
+  const title = "研究報告待簽項";
+  const workListPath = "/api/v1/people/work-items";
+  const actionPath = `/api/v1/people/work-items/${reportId}/actions`;
+  const initialWork = {
+    report_version_id: reportId,
+    title,
+    state: "ready_to_sign",
+    revision: 2,
+    assignee_id: signerId,
+    allowed_actions: ["recuse"],
+    eligible_assignees: [],
+  };
+  const recusedWork = {
+    ...initialWork,
+    revision: 3,
+    assignee_id: null,
+    allowed_actions: ["assign"],
+    eligible_assignees: [{ staff_id: nextAssignee, name: "分析師二" }],
+    history: [{ revision: 3, action: "recuse", assignee_id: null, evidence_id: "ev-recuse" }],
+  };
+  const assignedWork = {
+    ...recusedWork,
+    revision: 4,
+    assignee_id: nextAssignee,
+    allowed_actions: [],
+    history: [
+      ...recusedWork.history,
+      { revision: 4, action: "assign", assignee_id: nextAssignee, evidence_id: "ev-assign" },
+    ],
+  };
+
+  const events = [];
+  const waiters = new Set();
+  let role = null;
+  let postCount = 0;
+  let assignRefreshed = false;
+  let currentEvidence = { recuse: "", assign: "" };
+
+  function emit(who, urlPath, body, etag, method = "GET", expired = false) {
+    const response = {
+      url: () => "https://example.invalid" + urlPath,
+      request: () => ({ method: () => method, headers: () => ({ authorization: `Bearer synthetic-${who}` }) }),
+      status: () => 200,
+      headers: () => ({ "content-type": "application/json", ...(etag ? { etag } : {}) }),
+      json: async () => {
+        if (expired) throw new Error("response.json: Protocol error (Network.getResponseBody): No resource with given identifier found");
+        events.push(`${who}:${method}:${urlPath}`);
+        return body;
+      },
+    };
+    for (const w of [...waiters]) {
+      if (w.matches(response)) {
+        waiters.delete(w);
+        w.resolve(response);
+      }
+    }
+  }
+
+  function makeSection(phase) {
+    const isRecuse = phase === "recuse";
+    const evidenceInput = {
+      inputValue: async () => currentEvidence[phase],
+      elementHandle: async () => ({
+        isConnected: true,
+        value: currentEvidence[phase],
+        dispose: () => {},
+      }),
+    };
+    return {
+      count: async () => 1,
+      locator: sel => {
+        if (sel === "details summary") return { filter: () => ({ click: async () => {} }) };
+        if (sel === "input[name='reason']") return { fill: async () => {} };
+        if (sel === "input[name='evidence_id']") return evidenceInput;
+        if (sel === "select[name='assignee_id']") return { selectOption: async v => assert.equal(v, nextAssignee) };
+        throw new Error(`unexpected section locator: ${sel}`);
+      },
+      getByRole: (_r, opts) => ({
+        click: async () => {
+          if (opts?.name === "建立合成證據") {
+            currentEvidence[phase] = isRecuse ? "ev-recuse" : "ev-assign";
+            return;
+          }
+          if (opts?.name === "迴避此件") {
+            postCount += 1;
+            emit("analyst-signer", actionPath, recusedWork, '"3"', "POST");
+            setImmediate(() => emit("analyst-signer", workListPath, { items: [recusedWork] }, null, "GET"));
+            return;
+          }
+          if (opts?.name === "改派") {
+            postCount += 1;
+            emit("research-supervisor", actionPath, assignedWork, '"4"', "POST");
+            setImmediate(() => {
+              assignRefreshed = true;
+              emit("research-supervisor", workListPath, { items: [assignedWork] }, null, "GET");
+            });
+            return;
+          }
+          throw new Error(`unexpected button: ${opts?.name}`);
+        },
+      }),
+      getByText: needle => ({
+        first: () => ({
+          waitFor: async () => {
+            if (needle === nextAssignee && !assignRefreshed) {
+              throw new Error("assignee checked before post-assign refresh completed");
+            }
+          },
+        }),
+      }),
+      waitFor: async () => {},
+      innerText: async () => (assignRefreshed ? `承辦 ${nextAssignee}` : "承辦 待安排"),
+    };
+  }
+
+  const page = {
+    locator: sel => {
+      if (sel === "section.people-work") {
+        return {
+          filter: () => makeSection(role === "research-supervisor" ? "assign" : "recuse"),
+        };
+      }
+      if (sel === "#main") {
+        return {
+          getByText: needle => ({
+            first: () => ({
+              waitFor: async () => {},
+              innerText: async () => needle,
+            }),
+          }),
+        };
+      }
+      return {
+        filter: () => ({ first: () => ({ waitFor: async () => {}, innerText: async () => "" }) }),
+        first: () => ({ waitFor: async () => {}, innerText: async () => "" }),
+      };
+    },
+    waitForFunction: async (fn, handle) => {
+      if (handle === null) return;
+      assert.ok(fn(handle));
+    },
+    waitForResponse: matches => new Promise((resolve, reject) => {
+      const listener = { matches, resolve };
+      waiters.add(listener);
+      setTimeout(() => {
+        if (waiters.delete(listener)) reject(new Error("timed out waiting for role-scoped work-items response"));
+      }, 200);
+    }),
+  };
+
+  const { ctx, item } = makeFakeCtx("UC-19.return", {
+    records: { dev10: { uc19_people: { report_version_id: reportId } } },
+  });
+  ctx.page = page;
+  ctx.runState = { analystSignerStaffId: signerId };
+  ctx.visit = async targetRole => {
+    role = targetRole;
+    if (targetRole === "analyst-signer") {
+      setImmediate(() => emit("analyst-signer", workListPath, { items: [initialWork] }, null, "GET"));
+    } else if (targetRole === "research-supervisor") {
+      setImmediate(() => {
+        if (emitLateSignerOnSupVisit) {
+          emit("analyst-signer", workListPath, { items: [recusedWork] }, null, "GET", true);
+        }
+        if (!omitSupervisorResponse) {
+          emit("research-supervisor", workListPath, { items: [recusedWork] }, null, "GET");
+        }
+      });
+    }
+  };
+  return { ctx, item, events, getPostCount: () => postCount, reportId, nextAssignee };
+}
+
+test("UC-19.return scopes work-items waits by role and awaits post-recuse and post-assign refreshes", async () => {
+  const probe = peopleReturnFixture({ emitLateSignerOnSupVisit: true, omitSupervisorResponse: false });
+  await dispatchItem(probe.ctx);
+  assert.equal(probe.getPostCount(), 2);
+  assert.equal(probe.ctx.runState.reassignReportId, probe.reportId);
+  assert.deepEqual(probe.item.original_ids, {
+    report_version_id: probe.reportId,
+    reassigned_staff_id: probe.nextAssignee,
+    before_work_version: 2,
+    recuse_revision: 3,
+    work_version: 4,
+  });
+  assert.deepEqual(probe.events, [
+    "analyst-signer:GET:/api/v1/people/work-items",
+    "analyst-signer:POST:/api/v1/people/work-items/rv-uc19-return/actions",
+    "analyst-signer:GET:/api/v1/people/work-items",
+    "research-supervisor:GET:/api/v1/people/work-items",
+    "research-supervisor:POST:/api/v1/people/work-items/rv-uc19-return/actions",
+    "research-supervisor:GET:/api/v1/people/work-items",
+  ]);
+});
+
+test("UC-19.return rejects wrong-role analyst-signer work-items response during research-supervisor visit", async () => {
+  const probe = peopleReturnFixture({ emitLateSignerOnSupVisit: true, omitSupervisorResponse: true });
+  await assert.rejects(() => dispatchItem(probe.ctx), /timed out waiting for role-scoped work-items response/);
+  assert.equal(probe.getPostCount(), 1);
+  assert.equal(probe.ctx.runState.reassignReportId, undefined);
+});

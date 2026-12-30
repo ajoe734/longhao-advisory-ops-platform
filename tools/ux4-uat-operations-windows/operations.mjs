@@ -1475,12 +1475,17 @@ async function runUc01To07(session) {
         ctx.check("historical_no_match_reason_visible", Boolean(reasonText), "non-empty reason", reasonText);
         await ensureVisibleInViewport(matchingPanel, "UC-03.exception historical no_match", "start");
         await assertInViewport(matchingPanel.locator("h4").first(), "UC-03.exception 無匹配 heading");
-        await ctx.after();
+        const nmFixture = records.dev10?.uc03_no_match;
+        const hasNoMatchFixture = Boolean(nmFixture?.customer_id && nmFixture?.assessment_ref);
+        if (hasNoMatchFixture) {
+          await ctx.extra("historical-no-match");
+        } else {
+          await ctx.after();
+        }
 
         await matchingPanel.getByRole("button", { name: "回目前版本", exact: true }).click();
         ctx.interact("click", "回目前版本");
-        const nmFixture = records.dev10?.uc03_no_match;
-        if (nmFixture?.customer_id && nmFixture?.assessment_ref) {
+        if (hasNoMatchFixture) {
           const ref = nmFixture.assessment_ref;
           const [detailRes] = await Promise.all([
             ctx.page.waitForResponse(matchUc03Current(ctx.origin, `/api/v1/suitability-assessments/${encodeURIComponent(ref)}`)),

@@ -1313,3 +1313,38 @@ test("UC-03 Python retains failed status under the existing opt-in switch only",
     assert.deepEqual([total, passed, failed, not_run], [35, 34, 1, 0]);
   });
 });
+
+test("UC-03.exception captures historical snapshot as extra and avoids duplicate ctx.after() EEXIST", () => {
+  const opsSrc = readFileSync(new URL("./operations.mjs", import.meta.url), "utf8");
+  const start = opsSrc.indexOf('await runItem("UC-03.exception", async ctx => {');
+  const end = opsSrc.indexOf("// --- UC-04 reads/positive/gap ---", start);
+  assert.ok(start >= 0 && end > start);
+  const block = opsSrc.slice(start, end);
+  assert.ok(block.includes("const hasNoMatchFixture = Boolean(nmFixture?.customer_id && nmFixture?.assessment_ref);"));
+  assert.ok(block.includes('if (hasNoMatchFixture) {\n          await ctx.extra("historical-no-match");\n        } else {\n          await ctx.after();\n        }'));
+  assert.equal((block.match(/\bctx\.after\(\)/g) || []).length, 2);
+  assert.ok(block.includes("if (hasNoMatchFixture) {"));
+
+  withTemp(dir => {
+    const scope = "uc01-uc07";
+    const { ops, receiptHash } = buildBundle(dir, scope, ({ ops, receipt, dir: outDir }) => {
+      const item = ops.items.find(row => row.id === "UC-03.exception");
+      const extraName = "UC-03.exception-historical-no-match.png";
+      const extraPng = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from("UC-03-HIST"), FAKE_PNG.subarray(50)]);
+      const extraHash = sha256(extraPng);
+      writeFileSync(join(outDir, extraName), extraPng);
+      ops.images[extraName] = extraHash;
+      item.screenshots.extra = [{ file: extraName, sha256: extraHash }];
+      item.status = "not_run";
+      item.not_run_reason = "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。";
+      item.missing_prerequisites = ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"];
+      receipt.item_statuses[item.id] = "not_run";
+      for (const key of ["passed", "not_run", "failed"]) {
+        receipt.summary[key] = ops.items.filter(row => row.status === key).length;
+      }
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, scope), []);
+    const verified = runVerify(dir, receiptHash, scope);
+    assert.equal(verified.status, 0, verified.stderr || verified.stdout);
+  });
+});

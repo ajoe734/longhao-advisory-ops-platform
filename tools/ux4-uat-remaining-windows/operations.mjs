@@ -6612,6 +6612,10 @@ async function runUc19(ctx) {
         ctx,
         "/api/v1/people/work-items",
         () => ctx.visit("analyst-signer", "/admin/access"),
+        null,
+        200,
+        "GET",
+        "analyst-signer",
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
@@ -6622,8 +6626,13 @@ async function runUc19(ctx) {
           ctx,
           "/api/v1/people/work-items",
           () => ctx.visit("research-supervisor", "/admin/access"),
+          null,
+          200,
+          "GET",
+          "research-supervisor",
         );
         void supWork;
+        await waitNotLoading(ctx.page);
         await ctx.after();
         ctx.item.original_ids = {
           policy_version: signerWork?.policy?.version ?? null,
@@ -6642,12 +6651,17 @@ async function runUc19(ctx) {
       await recuseSection.locator("details summary").filter({ hasText: "記錄迴避或改派" }).click();
       await recuseSection.locator("input[name='reason']").fill("uc19_instrument_conflict_recuse");
       const recuseEvidence = await uc19Evidence(ctx.page, recuseSection);
-      const recused = await waitApiPostWithEtag(
-        ctx,
-        `/api/v1/people/work-items/${reportVerId}/actions`,
-        () => recuseSection.getByRole("button", { name: "迴避此件" }).click(),
-        200,
-      );
+      const [recused, recuseRefreshed] = await Promise.all([
+        waitApiPostWithEtag(
+          ctx,
+          `/api/v1/people/work-items/${reportVerId}/actions`,
+          () => recuseSection.getByRole("button", { name: "迴避此件" }).click(),
+          200,
+        ),
+        ctx.page.waitForResponse(matchAuthPath("/api/v1/people/work-items", "GET", "analyst-signer")),
+      ]);
+      same(ctx, "GET /api/v1/people/work-items", recuseRefreshed.status(), 200, "http");
+      await recuseRefreshed.json();
       uc19Receipt(recused, reportVerId, beforeWorkVer, "recuse", recuseEvidence, null);
       ctx.interact("click", "迴避此件");
       await waitTextInMain(ctx, "uc19_recuse_recorded", "迴避已記錄。");
@@ -6656,6 +6670,10 @@ async function runUc19(ctx) {
         ctx,
         "/api/v1/people/work-items",
         () => ctx.visit("research-supervisor", "/admin/access"),
+        null,
+        200,
+        "GET",
+        "research-supervisor",
       );
       await waitNotLoading(ctx.page);
       const supItem = (supWork?.items || []).find(w => w.report_version_id === reportVerId) ?? null;
@@ -6682,17 +6700,24 @@ async function runUc19(ctx) {
       await assignSection.locator("select[name='assignee_id']").selectOption(nextAssignee);
       await assignSection.locator("input[name='reason']").fill("uc19_supervisor_reassign");
       const assignEvidence = await uc19Evidence(ctx.page, assignSection);
-      const assigned = await waitApiPostWithEtag(
-        ctx,
-        `/api/v1/people/work-items/${reportVerId}/actions`,
-        () => assignSection.getByRole("button", { name: "改派" }).click(),
-        200,
-      );
+      const [assigned, assignRefreshed] = await Promise.all([
+        waitApiPostWithEtag(
+          ctx,
+          `/api/v1/people/work-items/${reportVerId}/actions`,
+          () => assignSection.getByRole("button", { name: "改派" }).click(),
+          200,
+        ),
+        ctx.page.waitForResponse(matchAuthPath("/api/v1/people/work-items", "GET", "research-supervisor")),
+      ]);
+      same(ctx, "GET /api/v1/people/work-items", assignRefreshed.status(), 200, "http");
+      await assignRefreshed.json();
       uc19Receipt(assigned, reportVerId, recused.etagVersion, "assign", assignEvidence, nextAssignee);
       ctx.interact("click", "改派");
       ctx.runState.reassignReportId = reportVerId;
       await waitTextInMain(ctx, "uc19_reassign_recorded", "改派已記錄。");
+      await assignSection.getByText(nextAssignee, { exact: false }).first().waitFor({ state: "visible" });
       await textIncludes(ctx, "uc19_reassigned_assignee_visible", assignSection, nextAssignee);
+      await waitNotLoading(ctx.page);
       await ctx.after();
       ctx.item.original_ids = {
         report_version_id: reportVerId,
