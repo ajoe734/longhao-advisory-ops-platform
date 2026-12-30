@@ -305,7 +305,6 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         run = {"agent_id": REVIEWER.lower(), "status": "completed", "reservation_id": "middle"}
         return ({**run, "run_id": "old", **(of_this_task or {"task_id": TASK})}, {**run, "run_id": "lease", "task_id": "OTHER"})
 
-    @contextmanager
     def failing_close(self, after=lambda: None):
         """Every close of the activity log takes effect and then reports an I/O error."""
         close, log = os.close, self.log
