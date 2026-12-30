@@ -1169,7 +1169,7 @@ def _build_item_contracts(
         "workspace_version", "report_version_id", "report_version_number",
         "bundle_manifest_sha256", "publication_id", "delivery_id",
     )
-    contracts["flow-sales"]["required_roles"] = {"sales-supervisor", "sales", "finance-operator"}
+    contracts["flow-sales"]["required_roles"] = {"sales-supervisor", "sales", "contract-operator", "finance-operator"}
     contracts["flow-sales"]["required_http"] = [
         *(
             _rule("GET", rf"^/api/v1/crm/sources/S0{i}$", (200,), role="sales-supervisor")
@@ -1177,21 +1177,31 @@ def _build_item_contracts(
         ),
         _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)$", (200,), bind_id_key="opportunity_id", role="sales"),
+        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="contract_id", role="contract-operator"),
+        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="upgrade_contract_id", role="contract-operator"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/crm/sources/S02/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
-        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
+        # The page loads once and is read again after 套用.
+        *(rule for _ in range(2) for rule in (
+            _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
+        )),
     ]
     contracts["flow-sales"]["required_dom_checks"] = (
         "worklist_s01_visible", "sales_opportunity_visible", "sales_opportunity_converted",
+        "sales_standard_contract_visible", "sales_upgrade_contract_visible",
         "funnel_screening_visible", "sales_economics_visible",
+        "sales_upgrade_metric_cell", "sales_renewal_metric_cell",
+        "sales_recognized_revenue_visible", "sales_total_cost_visible",
         "sales_cohort_version", "sales_mature_cohort_visible", "sales_upgrade_denominator_visible",
         "sales_renewal_denominator_visible", "sales_contribution_visible",
     )
     contracts["flow-sales"]["required_original_id_keys"] = (
-        "opportunity_id", "application_id", "rule_version",
-        "mature_cohort_denominator", "upgrade_denominator",
+        "opportunity_id", "customer_id", "application_id", "contract_id", "conversion_id",
+        "upgrade_application_id", "upgrade_contract_id", "rule_version", "sales_s01",
+        "mature_cohort_denominator", "mature_opportunity_ids", "upgrade_denominator",
         "renewal_denominator", "service_contribution",
     )
     contracts["flow-control"]["required_roles"] = {
@@ -1282,14 +1292,19 @@ def _build_item_contracts(
         "F05": [
             _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
             _rule("GET", r"^/api/v1/review-cases/([^/]+)/research-artifacts/[^/]+$", (200,), bind_id_key="review_case_id", role="analyst"),
-            _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="upload_version", bind_id_key="review_case_id", role="analyst", body_fields={"filename": "f05-revision.md"}),
-            _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="review_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="analyst-reviewer", body_fields={"review_type": "professional", "disposition": "approve"}),
-            _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="professional_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="compliance-reviewer", body_fields={"review_type": "compliance", "disposition": "approve"}),
+            _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="upload_version", bind_id_key="review_case_id", role="analyst", body_fields={
+                "filename": "f05-revision.md", "change_summary": "F05 修訂與版本比較", "signal_text": "合成對客訊號修訂文案"}),
+            _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="review_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="analyst-reviewer", body_fields={
+                "review_type": "professional", "disposition": "approve", "note": "F05 獨立專業覆核通過",
+                "checklist": {"source_confirmed": True, "figures_confirmed": True, "risks_confirmed": True}}),
+            _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="professional_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="compliance-reviewer", body_fields={
+                "review_type": "compliance", "disposition": "approve", "note": "F05 獨立法遵覆核通過",
+                "checklist": {"source_confirmed": True, "figures_confirmed": True, "risks_confirmed": True}}),
             _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), role="analyst-signer", bind_id_key="uploaded_version_id"),
             _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), role="analyst", bind_id_key="report_version_id"),
         ],
         "F06": [
-            _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales"),
+            _rule("GET", r"^/api/v1/crm/worklists$", (200,), role="sales"),
             _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)$", (200,), bind_id_key="opportunity_id", role="sales"),
             _rule("POST", r"^/api/v1/crm/opportunities/([^/]+)/next-actions$", (201,), bind_id_key="opportunity_id",
                   role="sales", if_match_from_id_key="before_version", body_fields={"reason_code": "claimed_from_workbench"},
@@ -1427,7 +1442,7 @@ def _build_item_contracts(
                 "F04_event_visible", "F04_assigned", "F04_review", "F04_review_href", "F04_history"),
         "F05": ("F05_visible", "f05_source_download_sha256", "f05_diff_visible", "f05_signer_preview_visible",
                 "f05_signed_version", "f05_signed_bundle", "f05_signed_report"),
-        "F06": ("F06_visible", "F06_consent", "F06_before", "F06_claimed"),
+        "F06": ("F06_visible", "F06_consent", "F06_candidate_row", "F06_before", "F06_row_before", "F06_claimed", "F06_row_after"),
         "F07": ("F07_visible", "F07_cohort", "F07_sample"),
         "F08": ("F08_visible", "F08_trace_recognition_run", "F08_trace_amounts", "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence", "F08_revenue_visible"),
         "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase", "F09_no_price_edit_input"),
@@ -1470,8 +1485,8 @@ def _build_item_contracts(
                 "after_pct", "analyst_id", "review_case_id", "reopen_version", "supplement_version", "assign_research_version"),
         "F05": ("review_case_id", "uploaded_version_id", "report_version_number", "source_download_sha256", "review_version", "upload_version", "professional_version",
                 "report_version_id", "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_sha256", "draft_state"),
-        "F06": ("opportunity_id", "rule_version", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"),
-        "F07": ("sales_s01", "rule_version", "offer", "month", "sample", "denominator"),
+        "F06": ("work_item_id", "customer_id", "opportunity_id", "rule_version", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"),
+        "F07": ("sales_s01", "mature_opportunity_ids", "rule_version", "offer", "month", "sample", "denominator"),
         "F08": ("reconciliation_id", "review_evidence_id", "checker_id", "before_version", "reconciliation_version", "payment_id", "recognition_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
         "F09": ("models", "matching_version"),
         "F10": ("application_id", "withdrawn_application_id", "rejected_application_id", "contract_id", "upgrade_contract_id",
@@ -1637,7 +1652,7 @@ def _build_item_contracts(
     )
     contracts["X10"]["required_original_id_keys"] = (
         "sales_s01", "rule_version", "baseline_rule_version", "baseline_revision", "draft_revision", "simulated_revision",
-        "v1_mature_denominator", "v2_mature_denominator",
+        "v1_mature_denominator", "v2_mature_denominator", "v1_mature_opportunity_ids", "v2_mature_opportunity_ids",
     )
 
     # UC-15..21 (35 items)
@@ -1853,10 +1868,13 @@ def _build_item_contracts(
     contracts["UC-19.return"]["required_roles"] = {"analyst-signer", "research-supervisor"}
     contracts["UC-19.return"]["required_http"] = [
         _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
-        _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="before_work_version", bind_id_key="report_version_id", role="analyst-signer", body_fields={"action": "recuse"}),
+        _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="before_work_version", bind_id_key="report_version_id", role="analyst-signer",
+              body_fields={"action": "recuse", "reason": "uc19_instrument_conflict_recuse"}, body_id_keys={"evidence_id": "recuse_evidence_id"}),
         _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
         _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
-        _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="recuse_revision", bind_id_key="report_version_id", role="research-supervisor", body_fields={"action": "assign"}, body_id_keys={"assignee_id": "reassigned_staff_id"}),
+        _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="recuse_revision", bind_id_key="report_version_id", role="research-supervisor",
+              body_fields={"action": "assign", "reason": "uc19_supervisor_reassign"},
+              body_id_keys={"assignee_id": "reassigned_staff_id", "evidence_id": "assign_evidence_id"}),
         _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
         _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
     ]
@@ -1871,7 +1889,8 @@ def _build_item_contracts(
     contracts["UC-19.recovered"]["required_roles"] = {"hr-supervisor", "compliance-supervisor"}
     contracts["UC-19.recovered"]["required_http"] = [
         _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role="compliance-supervisor"),
-        _rule("POST", r"^/api/v1/people/changes/([^/]+)/decision$", (200,), if_match_from_id_key="before_change_revision", bind_id_key="change_id", role="compliance-supervisor", body_fields={"decision": "approve"}),
+        _rule("POST", r"^/api/v1/people/changes/([^/]+)/decision$", (200,), if_match_from_id_key="before_change_revision", bind_id_key="change_id", role="compliance-supervisor",
+              body_fields={"decision": "approve", "reason": "uc19_independent_approve"}),
         _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role="hr-supervisor"),
     ]
     contracts["UC-19.recovered"]["required_dom_checks"] = (
@@ -4075,6 +4094,400 @@ def _validate_x8_readbacks(ids: dict[str, object], assertions: list[dict[str, ob
 
 
 # Items that stay not_run after real work: the exact reason, the null readbacks and the checks that back it.
+KPI_STATE_LABELS = {
+    "complete": "完整", "partial": "含未完成樣本", "unavailable": "不可計算", "restricted": "權限不足", "segmented": "依分層呈現",
+}
+DELIVERY_STATE_LABELS = {
+    "queued": "已排隊", "accepted": "供應商已受理", "sent": "已送出", "delivered": "已送達", "failed": "失敗（可重試）",
+    "expired": "已過期（不可重送）", "suppressed": "已抑制（權限/偏好）", "unknown": "結果未知（待對帳）",
+}
+CRM_STATE_LABELS = {"open": "待處理", "in_progress": "處理中", "completed": "已完成", "suppressed": "已抑制聯絡", "cancelled": "已取消"}
+COHORT_HEADING_RE = re.compile(r"\S+・v[0-9]+・[0-9]{4}-[0-9]{2}(?= )")
+COHORT_KEYS = ("offer", "month", "segment", "campaign")
+
+
+def _screen_number(value: object, *, ratio: bool = False) -> str:
+    """Format an API amount like the analytics screen: zh-TW grouping, six decimals, or a two-decimal percentage."""
+    if value is None:
+        return "—"
+    number = Decimal(str(value)) * (100 if ratio else 1)
+    text = format(number.quantize(Decimal("0.01" if ratio else "0.000001"), rounding=ROUND_HALF_UP), ",f")
+    return text.rstrip("0").rstrip(".") + ("%" if ratio else "")
+
+
+def _kpi_cell(metric: dict[str, object]) -> str:
+    """The complete "value and sample" cell the analytics screen renders for one metric."""
+    def value(row: dict[str, object]) -> str:
+        if row["value"] is None:
+            return KPI_STATE_LABELS[str(row["state"])]
+        return _screen_number(row["value"], ratio=metric["unit"] == "ratio")
+
+    parts = [value(metric)]
+    if metric["observations"] is not None:
+        parts.append(f"分母：{metric['denominator_label']} {_screen_number(metric['denominator'])}"
+                     f" · 觀測 {metric['observations']} · 待結果 {metric['pending']}")
+    for group in metric["groups"]:
+        parts.append(f"{group['key']} · {value(group)} · 分母 {_screen_number(group['denominator'])}")
+        parts += group["gaps"]
+        if metric["can_drill"]:
+            parts.append("查看分層來源")
+    return " ".join(parts)
+
+
+def _kpi_sample(metric: dict[str, object]) -> dict[str, object] | None:
+    """The first group, or the ungrouped metric, that reports a usable denominator."""
+    rows = metric["groups"] if metric["state"] == "segmented" else [metric]
+    return next((r for r in rows if r["state"] in ("complete", "partial") and Decimal(str(r["denominator"] or 0)) > 0), None)
+
+
+def _validate_readbacks(
+    item_id: str, ids: dict[str, object], responses: list[dict[str, object]], assertions: list[dict[str, object]], *, passed: bool,
+) -> None:
+    """Compare original IDs, API responses and screen text of the items whose samples were counted from any of the three alone."""
+    seen: dict[str, list[object]] = {}
+    for a in assertions:
+        seen.setdefault(str(a["check"]), []).append(a["actual"])
+
+    def shown(check: str) -> str:
+        require(len(seen.get(check, ())) == 1, f"{item_id}: missing or ambiguous {check}")
+        return str(seen[check][0])
+
+    def same(label: str, actual: object, expected: object) -> None:
+        require(json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                f"{item_id}: {label} {actual!r} does not match its own response ({expected!r})")
+
+    def recorded(check: str, *expected: object) -> None:
+        same(check, seen.get(check, []), list(expected))
+
+    def read(path: str, role: str | None = None, method: str = "GET") -> list[dict[str, object]]:
+        """Responses in the order received, each with the sequence of its request."""
+        rows = [r for r in responses if r["method"] == method and r["path"] == f"/api/v1{path}"
+                and 200 <= r["status"] < 300 and (role is None or r.get("role") == role)]
+        require(bool(rows), f"{item_id}: missing {method} {path} response for {role or 'any role'}")
+        require(all(isinstance(r.get("response_body"), dict) for r in rows), f"{item_id}: {method} {path} kept no response fields")
+        return [{**r["response_body"], "sequence": r["sequence"]} for r in rows]
+
+    def fields(row: dict[str, object], *keys: str) -> list[object]:
+        return [row.get(key) for key in keys]
+
+    def counts(row: dict[str, object]) -> str:
+        short = row["sample"] < row["minimum_sample"]
+        return f"{row['sample']}／{row['denominator']}" + (f"・樣本不足（至少 {row['minimum_sample']}）" if short else "")
+
+    def heading(row: dict[str, object]) -> str:
+        return f"{row['offer']}・v{row['rule_number']}・{row['month']}"
+
+    def cohort_pages(role: str) -> list[dict[str, object]]:
+        pages = read("/crm/sources/S01/cohorts", role)
+        require(all(page["source"] == "S01" for page in pages), f"{item_id}: cohort response of another source")
+        return pages
+
+    def on_page(page: str, cohorts: list[dict[str, object]]) -> None:
+        """The page lists exactly these cohorts, each with its own window and counts below its heading."""
+        start = page.find("業務績效與篩選品質")
+        end = page.find(" 篩選品質 版本 ", start)
+        require(0 <= start < end, f"{item_id}: the cohort section is not on screen")
+        section = page[start:end]
+        headings = list(COHORT_HEADING_RE.finditer(section))
+        same("cohort headings", [m.group() for m in headings], [heading(row) for row in cohorts])
+        require(len(COHORT_HEADING_RE.findall(page)) == len(cohorts), f"{item_id}: a cohort heading outside the cohort section")
+        for m, following, row in zip(headings, [*headings[1:], None], cohorts):
+            block = section[m.end():following.start() if following else len(section)]
+            require(
+                block.startswith(f" {row['segment']}／{row['campaign']}・{row['maturity_days']} 天觀察期 ")
+                and f" 來源整體 {row['assigned']}（{row['immature']} 未成熟） {counts(row)} " in block
+                and block.rstrip().endswith(f"下鑽 {len(row['opportunity_ids'])} 筆機會"),
+                f"{item_id}: cohort {heading(row)} does not show its window, counts and opportunities",
+            )
+
+    def mature(row: dict[str, object], label: str) -> None:
+        opportunities = row["opportunity_ids"]
+        require(
+            type(row["denominator"]) is int and row["sample"] == row["denominator"] > 0
+            and row["assigned"] == row["sample"] + row["immature"] == len(set(opportunities)) == len(opportunities)
+            and all(UUID_RE.fullmatch(str(v)) for v in opportunities)
+            and row["success_rate"] is not None and row["sample"] >= row["minimum_sample"],
+            f"{item_id}: {label} is not a complete mature cohort: {row!r}",
+        )
+
+    def seeded(cohorts: list[dict[str, object]]) -> None:
+        known = {v for row in cohorts for v in row["opportunity_ids"]}
+        require(set(ids["sales_s01"]) <= known, f"{item_id}: sales_s01 is not in the S01 cohorts")
+
+    if item_id == "F07":
+        before, after = cohort_pages("sales-supervisor")[0]["cohorts"], cohort_pages("sales-supervisor")[-1]["cohorts"]
+        key = [ids["offer"], ids["month"], ids["segment"], ids["campaign"], ids["rule_version"], ids["observation_window_days"]]
+        snapshots = []
+        for side, cohorts in (("before", before), ("after", after)):
+            rows = [r for r in cohorts if [*fields(r, *COHORT_KEYS), f"v{r['rule_number']}", r["maturity_days"]] == key]
+            require(len(rows) == 1, f"F07: the {side} response has no single matching cohort")
+            mature(rows[0], f"the {side} cohort")
+            snapshots.append({
+                **{k: rows[0][k] for k in ("sample", "denominator", "assigned", "immature")},
+                "observation_window_days": rows[0]["maturity_days"], "opportunity_ids": sorted(rows[0]["opportunity_ids"]),
+            })
+        same("mature cohort", {**{k: ids.get(k) for k in snapshots[0]}, "opportunity_ids": sorted(ids["mature_opportunity_ids"])}, snapshots[1])
+        rows = [a for a in assertions if a["check"] == "F07_before_after_match"]
+        require(len(rows) == 1, "F07: missing or ambiguous F07_before_after_match")
+        same("F07_before_after_match", [rows[0]["expected"], rows[0]["actual"]], snapshots)
+        same("cohort after the round trip", snapshots[1], snapshots[0])
+        on_page(shown("F07_visible"), before)
+        seeded(after)
+    elif item_id == "X10":
+        pages = cohort_pages("sales-supervisor")
+        supervisor = pages[-1]
+        cohorts, comparisons = supervisor["cohorts"], supervisor["comparisons"]
+        page = shown("x10_funnel_v1")
+        on_page(page, cohorts)
+        seeded(cohorts)
+        marketing = cohort_pages("marketing")[-1]
+        require(marketing["sequence"] > supervisor["sequence"], "X10: marketing must read after the supervisor")
+        same("marketing view", [marketing["comparisons"], [[c["opportunity_ids"], c["salespeople"]] for c in marketing["cohorts"]]],
+             [[], [[[], []] for _ in cohorts]])
+        same("marketing counts", [[*fields(c, *COHORT_KEYS, "rule_number", "denominator")] for c in marketing["cohorts"]],
+             [[*fields(c, *COHORT_KEYS, "rule_number", "denominator")] for c in cohorts])
+        written = {(r["number"], r["status"]): r for r in read("/crm/sources/S01/rules", method="POST")}
+        require([k for k in written] == [(2, "draft"), (2, "simulated"), (2, "approved")], f"X10: rule responses {list(written)!r}")
+        draft = next(r for r in responses if r["method"] == "POST" and r["request_body"].get("action") == "draft")["request_body"]
+        saved = written[2, "approved"]
+        effective = datetime.fromisoformat(str(saved["effective_from"]))
+        require(
+            effective == datetime.fromisoformat(str(draft["effective_from"]))
+            and effective == datetime.fromisoformat(str(ids.get("draft_effective_from")))
+            and {k: v for k, v in saved["settings"].items() if v is not None} == draft["settings"],
+            "X10: the approved rule is not the drafted rule",
+        )
+        compared = ids.get("compared_cohort")
+        require(isinstance(compared, dict) and set(compared) == {*COHORT_KEYS, "observation_window_days"}, "X10: missing compared_cohort")
+
+        def version(number: int) -> dict[str, object]:
+            rows = [c for c in cohorts if c["rule_number"] == number
+                    and [*fields(c, *COHORT_KEYS), c["maturity_days"]] == [compared[k] for k in (*COHORT_KEYS, "observation_window_days")]]
+            require(len(rows) == 1, f"X10: v{number} has no single cohort with the same offer, segment, campaign, month and window")
+            mature(rows[0], f"v{number}")
+            same(f"v{number} cohort", [ids[f"v{number}_mature_denominator"], sorted(ids[f"v{number}_mature_opportunity_ids"])],
+                 [rows[0]["denominator"], sorted(rows[0]["opportunity_ids"])])
+            same(f"x10_v{number}_mature_denominator_visible", shown(f"x10_v{number}_mature_denominator_visible"),
+                 f"{heading(rows[0])} · {counts(rows[0])}")
+            return rows[0]
+
+        baseline = version(1)
+        if not passed:
+            require(not any(c["rule_number"] == 2 for c in cohorts) and comparisons == [],
+                    "X10: reason claims no v2 sample but the response has one")
+            require(" 目前缺少相同方案、月份、客群、活動與觀察期的成熟比較樣本。 " in page, "X10: the comparison panel is not empty")
+            return
+        current = version(2)
+        require(not set(baseline["opportunity_ids"]) & set(current["opportunity_ids"]), "X10: v1 and v2 share an opportunity")
+        month = effective.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m")
+        require(month <= str(compared["month"]), f"X10: v2 takes effect in {month}, after its {compared['month']} cohort")
+        people = [{p["owner_id"]: p["success_rate"] for p in row["salespeople"]} for row in (baseline, current)]
+        require(len(people[0]) >= 2 and set(people[0]) == set(people[1]) and None not in (*people[0].values(), *people[1].values()),
+                "X10: the versions need the same salespeople with mature samples")
+        review = all(people[1][owner] < rate for owner, rate in people[0].items())
+        found = [c for c in comparisons if fields(c, *COHORT_KEYS, "baseline_number", "current_number") == [*(compared[k] for k in COHORT_KEYS), 1, 2]]
+        same("comparison", [c["review_required"] for c in found], [review])
+        verdict = "全體可比業務成功率下降，待檢討規則" if review else "未觀察到全體可比業務同步下降"
+        require(" 規則版本比較 " in page and f" {'／'.join(str(compared[k]) for k in COHORT_KEYS)} v1 → v2 {verdict} " in page.split(" 規則版本比較 ", 1)[-1],
+                "X10: the v1 and v2 comparison is not on screen")
+    elif item_id == "flow-sales":
+        [opportunity] = read(f"/crm/opportunities/{ids['opportunity_id']}", "sales")
+        same("opportunity", fields(opportunity, "id", "customer_id", "state"), [ids["opportunity_id"], ids["customer_id"], "converted"])
+        require(f"客戶（遮罩）：{str(ids['customer_id'])[:8]}…・已轉換・" in shown("sales_opportunity_visible"),
+                "flow-sales: the converted opportunity is not the customer's")
+        recorded("sales_opportunity_id_match", ids["opportunity_id"])
+        # The conversion belongs to the standard application. The upgrade contract follows it and is listed apart.
+        for name, contract, application, preceding in (
+            ("standard", ids["contract_id"], ids["application_id"], None),
+            ("upgrade", ids["upgrade_contract_id"], ids["upgrade_application_id"], ids["contract_id"]),
+        ):
+            same(f"{name} contract", fields(read(f"/contracts/{contract}", "contract-operator")[-1], "id", "application_id", "customer_id", "preceding_contract_id"),
+                 [contract, application, ids["customer_id"], preceding])
+            recorded(f"sales_{name}_contract_visible", contract)
+            recorded(f"sales_{name}_application_match", application)
+            recorded(f"sales_{name}_customer_match", ids["customer_id"])
+        recorded("sales_upgrade_follows_standard", ids["contract_id"])
+        for n in range(1, 8):
+            rules = [page["active_rule"] for page in read(f"/crm/sources/S0{n}", "sales-supervisor")]
+            require(all(type(rule) is int and rule > 0 for rule in rules), f"flow-sales: S0{n} has no active rule")
+            # S01 is read when the page opens and again after the other sources.
+            recorded(f"sales_source_S0{n}_has_rule", *(rules[:1] + rules[-1:] if n == 1 else rules[-1:]))
+        same("rule_version", ids["rule_version"], f"v{read('/crm/sources/S01', 'sales-supervisor')[-1]['active_rule']}")
+        cohorts = cohort_pages("sales-supervisor")[-1]["cohorts"]
+        recorded("sales_cohorts_source_s01", "S01")
+        page = shown("funnel_screening_visible")
+        on_page(page, cohorts)
+        seeded(cohorts)
+        ready = next((c for c in cohorts if c["denominator"] > 0 and c["success_rate"] is not None), None)
+        same("mature cohort", [ids["mature_cohort_denominator"], ids.get("mature_opportunity_ids")],
+             [ready["denominator"], ready["opportunity_ids"]] if ready else [None, None])
+        if ready:
+            mature(ready, "the S01 cohort")
+            recorded("sales_cohort_version", heading(ready))
+            recorded("sales_mature_cohort_visible", counts(ready))
+        metrics = read("/analytics/metrics", "sales-supervisor")[-1]
+        recorded("sales_metric_mode", metrics["mode"])
+        by_metric = {m["id"]: m for m in metrics["metrics"]}
+        for name, metric_id in (("upgrade", "same_source_upgrade_rate"), ("renewal", "renewal_rate")):
+            metric = by_metric.get(metric_id)
+            require(metric is not None, f"flow-sales: missing metric {metric_id}")
+            cell, sample = _kpi_cell(metric), _kpi_sample(metric)
+            recorded(f"sales_{name}_metric_cell", cell)
+            require(f" {metric['title']} " in page and f" {cell} " in page, f"flow-sales: {metric_id} on the page differs from its response")
+            same(f"{name} sample", [ids[f"{name}_denominator"], ids.get(f"{name}_group"), ids.get(f"{name}_label")],
+                 [int(Decimal(str(sample["denominator"]))) if sample else None, sample.get("key") if sample else None, metric["denominator_label"]])
+        # The economics that count are the ones read back after 套用, not the first load of the page.
+        denied = [r for r in responses if r["path"] == "/api/v1/crm/funnel-metrics" and r.get("role") == "finance-operator"]
+        require([r["status"] for r in denied] == [403], "flow-sales: finance must be denied the sales funnel once")
+        applied = [r["sequence"] for r in read("/analytics/metrics", "finance-operator")]
+        economics = read("/analytics/service-economics", "finance-operator")
+        require(len(applied) == len(economics) == 2 and applied[0] < economics[0]["sequence"] < applied[1] < economics[1]["sequence"],
+                "flow-sales: missing the metrics and economics read after 套用")
+        latest = economics[-1]
+        recorded("sales_economics_mode", latest["mode"])
+        same("economics", fields(ids, "currency", "economics_state"), fields(latest, "currency", "state"))
+        ledger = shown("sales_economics_visible")
+        for key, title, check, value in (
+            ("recognized_revenue", "已認列收入", "sales_recognized_revenue_visible", (latest["consolidated"] or {}).get("recognized")),
+            ("total_cost", "總服務成本", "sales_total_cost_visible", latest["total_cost"]),
+            ("service_contribution", "服務貢獻", None, latest["contribution"]),
+        ):
+            require((ids[key] is None) == (value is None) and (value is None or Decimal(str(ids[key])) == Decimal(str(value))),
+                    f"flow-sales: {key} {ids[key]!r} is not the recorded {value!r}")
+            recorded(check or f"sales_contribution_{'missing' if value is None else 'visible'}", _screen_number(value))
+            require(f" {title} {_screen_number(value)} " in ledger, f"flow-sales: {title} on screen is not {_screen_number(value)}")
+    elif item_id == "X1":
+        rows = [r for r in read("/deliveries", "delivery-operator")[-1]["items"] if r["publication_id"] == ids["publication_id"]]
+        expected = []
+        for row in rows:
+            receipt = next((r for r in row["receipts"] or [] if r["state"] == row["state"] and r["applied"] is True), {})
+            expected.append({
+                "delivery_id": row["id"], "customer_id": row["customer_id"], "state": row["state"], "accepted_at": row["accepted_at"],
+                "receipt_id": receipt.get("id"), "event_id": receipt.get("event_id"), "content_sha256": row["content_sha256"],
+            })
+        same("recipients", ids["recipients"], expected)
+        publication = read(f"/publications/{ids['publication_id']}", "service-agent")[-1]
+        same("publication", fields(publication, "id", "state", "recipient_count"), [ids["publication_id"], "published", len(rows)])
+        same("version", ids["version"], next((r["version"] for r in rows if r["id"] == ids["delivery_id"]), None))
+        page = shown("x1_model_delivery_visible")
+        total = Counter(r["state"] for r in rows)
+        summary = (f"發布 {ids['publication_id']} 會員 ID 共 {len(rows)} 筆 · 未知 {total['unknown']} · 失敗 {total['failed']}"
+                   f" · 停止 {total['suppressed']} · 已送達 {total['delivered']} ")
+        require(f" {summary}" in page and f"・共 {len(rows)} 筆 " in page, f"X1: the page does not show {summary!r}")
+        table = page.split(" 操作 ", 1)[-1].split(" 安全執行模式 ", 1)[0]
+        lines = []
+        for row in rows:
+            times = [_taipei_display_time(row[k]) if row[k] else "未提供" for k in ("accepted_at", "sent_at", "delivered_at", "read_at")]
+            lines.append(" ".join((row["publication_id"], "交付", row["id"], f"{row['customer_id'][:8]}…", row["channel"],
+                                   DELIVERY_STATE_LABELS[row["state"]], *times, row["provider_message_ref"] or "未提供",
+                                   row["last_error_code"] or "—", "查看原始回執與對帳")))
+        same("delivery rows", table, " ".join(lines))
+        for key in ("provider_message_ref", "entitlement_id"):
+            values = [r[key] for r in rows]
+            require(None not in values and len(set(values)) == len(values), f"X1: each recipient needs its own {key}")
+        for n, row in enumerate(rows, 1):
+            panel = shown(f"x1_recipient_{n}_state")
+            require(f"上次 provider ref：{row['provider_message_ref']} 會員 {row['customer_id']} · 交付 {row['id']} "
+                    f"權益 {row['entitlement_id']} · 快照版本 {row['entitlement_version']}" in panel,
+                    f"X1: recipient {n} opened another delivery")
+    elif item_id == "X7":
+        rows = [r for r in read("/deliveries", "delivery-operator")[-1]["items"] if r["publication_id"] == ids["model_publication"]]
+        same("model delivery", [[r["id"], r["version"]] for r in rows if r["id"] == ids["model_delivery"]], [[ids["model_delivery"], ids["version"]]])
+        same("recipient_count", ids["recipient_count"], len({r["customer_id"] for r in rows}))
+    elif item_id == "F05":
+        [draft] = read(f"/report-versions/{ids['uploaded_version_id']}", "analyst-signer")
+        same("uploaded revision", fields(draft, "id", "version_number", "state", "signature_id", "signed_file_sha256"),
+             fields(ids, "uploaded_version_id", "report_version_number", "draft_state", "draft_signature_id", "draft_signed_sha256"))
+        [signed] = read(f"/report-versions/{ids['report_version_id']}", "analyst")
+        same("signed model version", fields(signed, "id", "state", "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_content_sha256"),
+             [ids["report_version_id"], "signed", *fields(ids, "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_sha256")])
+        root = f"/review-cases/{ids['review_case_id']}/research-versions"
+        reviews = read(f"{root}/{ids['uploaded_version_id']}/review", method="POST")
+        for reply, revision in ((read(root, "analyst", "POST")[0], ids["review_version"]), (reviews[0], ids["professional_version"])):
+            current = [v["version"] for v in reply["versions"] if v["id"] == reply["report"]["current_version_id"] == ids["uploaded_version_id"]]
+            same("uploaded revision version", current, [revision])
+    elif item_id == "F06":
+        lists = read("/crm/worklists", "sales")
+        source = read("/crm/sources/S01", "sales")[-1]
+        consented = [d for d in source["decisions"]
+                     if d["rule_number"] == ids["active_rule"] and d["consent_evidence_id"] and d["opportunity_id"]]
+        same("active_rule", ids["active_rule"], source["active_rule"])
+        page, first = shown("F06_visible"), lists[0]["items"]
+        require(f"・共 {len(first)} 筆 " in page and page.count(" 未指派 ") == sum(r["owner_id"] is None for r in first),
+                "F06: the worklist on screen is not the one read before the claim")
+
+        def line(row: dict[str, object], action: str) -> str:
+            owner = f"{row['owner_id'][:8]}…" if row["owner_id"] else "未指派"
+            return (f" {row['customer_id'][:8]}… {'、'.join(row['reason_codes'])} {row['action_type']} "
+                    f"{_taipei_display_time(row['due_at'])} {owner} {CRM_STATE_LABELS[row['state']]} {action}")
+
+        if not passed:
+            same("worklist counts", fields(ids, "worklist_total", "unassigned_worklist_count", "s01_consented_decisions_count"),
+                 [len(first), sum(r["owner_id"] is None for r in first), len(consented)])
+            require(not any(r["owner_id"] is None and "set_next_action" in (r["allowed_actions"] or [])
+                            and any(fields(r, "opportunity_id", "customer_id") == fields(d, "opportunity_id", "customer_id") for d in consented)
+                            for r in first), "F06: reason claims no claimable item but the response has one")
+            require([ids["sample_assigned_opportunity_id"], ids["sample_assigned_owner_id"]]
+                    in [fields(r, "opportunity_id", "owner_id") for r in first], "F06: the assigned sample is not in the worklist")
+            return
+        require(len(lists) >= 2, "F06: the worklist must be read before and after the claim")
+        opened = [r for r in first if r["id"] == ids.get("work_item_id")]
+        same("unclaimed item", [[*fields(r, "opportunity_id", "customer_id", "owner_id"), "set_next_action" in r["allowed_actions"]] for r in opened],
+             [[ids["opportunity_id"], ids["customer_id"], None, True]])
+        same("consent", [fields(d, "customer_id", "consent_evidence_id") for d in consented if d["opportunity_id"] == ids["opportunity_id"]],
+             [[ids["customer_id"], ids["consent_evidence_id"]]])
+        path = f"/crm/opportunities/{ids['opportunity_id']}"
+        [original], [claim] = read(path, "sales"), read(f"{path}/next-actions", "sales", "POST")
+        same("opportunity", fields(original, "id", "customer_id", "version"), fields(ids, "opportunity_id", "customer_id", "before_version"))
+        request = next(r["request_body"] for r in responses if r["method"] == "POST")
+        same("claim request", request, {
+            "owner_id": ids["owner_id"], "action_type": opened[0]["action_type"], "due_at": opened[0]["due_at"], "reason_code": "claimed_from_workbench",
+        })
+        same("claimed item", fields(claim, "id", "opportunity_id", "customer_id", "owner_id"),
+             fields(ids, "work_item_id", "opportunity_id", "customer_id", "owner_id"))
+        require(lists[0]["sequence"] < original["sequence"] < claim["sequence"] < lists[-1]["sequence"], "F06: wrong read and claim order")
+        after = [r for r in lists[-1]["items"] if r["id"] == ids["work_item_id"]]
+        same("item after the claim", [fields(r, "opportunity_id", "customer_id", "owner_id") for r in after],
+             [fields(ids, "opportunity_id", "customer_id", "owner_id")])
+        candidate = shown("F06_candidate_row")
+        require(
+            candidate.startswith(f"{ids['customer_id'][:8]} ") and candidate.endswith(f" 開啟 {ids['opportunity_id'][:8]}")
+            and f" {ids['rule_version']} " in candidate and f" {ids['consent_evidence_id'][:8]} " in candidate and candidate in page,
+            "F06: the consented candidate row is not on screen",
+        )
+        require(shown("F06_row_before").endswith(line(opened[0], "認領")) and shown("F06_row_before") in page
+                and shown("F06_row_after").endswith(line(after[0], "更新下一步")), "F06: the same row must show the item before and after the claim")
+    elif item_id == "UC-19.return":
+        rows = [
+            (page["sequence"], next((r for r in page["items"] if r["report_version_id"] == ids["report_version_id"]), {}))
+            for page in read("/people/work-items")
+        ]
+        recuse, assign = read(f"/people/work-items/{ids['report_version_id']}/actions", method="POST")
+        for label, start, end, revision, assignee in (
+            ("before the recusal", 0, recuse["sequence"], "before_work_version", ids["original_assignee_id"]),
+            ("after the recusal", recuse["sequence"], assign["sequence"], "recuse_revision", None),
+            ("after the reassignment", assign["sequence"], math.inf, "work_version", ids["reassigned_staff_id"]),
+        ):
+            views = [fields(row, "revision", "assignee_id") for sequence, row in rows if start < sequence < end]
+            require(bool(views), f"UC-19.return: no work list read {label}")
+            for view in views:
+                same(f"work item {label}", view, [ids[revision], assignee])
+    elif item_id == "X8":
+        replay, refund = ids["synthetic_webhook_replay"], ids["confirmed_refund_id"]
+        impact = read(f"/finance/refunds/{refund}/impact", "finance-operator")[-1]
+        same("confirmed refund", [impact["refund"], impact["journal"], impact["provider_receipt_asset_id"]], [
+            {"id": refund, "version": ids["refund_version"], "state": "accounting_adjusted"},
+            {"id": ids["journal_id"], "source_id": refund}, ids["receipt_id"],
+        ])
+        dev7 = _load_dev7_module()
+        events = [dev7.dev10_event_id(kind, refund) for kind in ("x8-refund-callback", "x8-refund-callback-repeat")]
+        same("callback events", [replay.get("callback_event_id"), replay.get("quarantined_event_id")], events)
+        same("callback exchanges", replay.get("exchanges"), [
+            {"request": {"event_id": event, "refund_id": refund, "evidence_asset_id": ids["receipt_id"]}, "response": {"status": status}}
+            for event, status in zip(events, ("duplicate", "quarantined"))
+        ])
+
+
 NOT_RUN_REASONS: dict[str, tuple[str, ...]] = {
     "F05": ("已分查本輪異人覆核草稿與合成已簽模型包。草稿缺同版合資格模擬簽署回執",),
     "F06": ("無具同意證據、連結 S01 商機且允許認領的未指派待辦",),
@@ -4091,7 +4504,7 @@ NOT_RUN_NULL_IDS: dict[str, tuple[str, ...]] = {
     "F06": ("claimable_opportunity_id",),
     "F11": ("same_publication_withdrawal",),
     "X7": ("member_b_delivery",),
-    "X10": ("v2_mature_denominator",),
+    "X10": ("v2_mature_denominator", "v2_mature_opportunity_ids"),
     "receipts": ("outbox_event_id",),
 }
 SALES_SAMPLES: tuple[tuple[str, str, str, str], ...] = (
@@ -4118,15 +4531,15 @@ def _validate_not_run_handoff(item_id: str, item: dict[str, object], contract: d
             and item["missing_prerequisites"] == labels,
             f"flow-sales: reason must name exactly the null samples {labels!r}",
         )
-        absent_ids = {row[0] for row in missing}
+        absent_ids = {row[0] for row in missing} | ({"mature_opportunity_ids"} if ids.get("mature_cohort_denominator") is None else set())
         absent_checks = {row[1] + "_visible" for row in missing}
         if "mature_cohort_denominator" in absent_ids:
             absent_checks.add("sales_cohort_version")
     else:
         require(reason in NOT_RUN_REASONS[item_id], f"{item_id}: unknown not_run reason {reason!r}")
     if item_id == "F06":
-        absent_ids |= {"opportunity_id", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"}
-        absent_checks = {"F06_consent", "F06_before", "F06_claimed"}
+        absent_ids |= {"work_item_id", "customer_id", "opportunity_id", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"}
+        absent_checks = set(contract["required_dom_checks"]) - {"F06_visible"}
         rules = [r for r in rules if "opportunities" not in r["path_desc"]]
     elif item_id == "X1":
         absent_checks = {c for c in contract["required_dom_checks"] if c.startswith("x1_recipient_2_")}
@@ -4202,6 +4615,7 @@ def _validate_not_run_handoff(item_id: str, item: dict[str, object], contract: d
         _validate_visible_fields(item_id, ids, assertions, allow_missing=True)
     elif item_id == "flow-sales":
         _validate_visible_fields(item_id, ids, assertions, allow_missing=True)
+    _validate_readbacks(item_id, ids, responses, assertions, passed=False)
 
 
 def _validate_item(
@@ -4274,6 +4688,9 @@ def _validate_item(
         require(method in WRITE_METHODS or method == "GET", f"{item_id}: unexpected HTTP method")
         if method in WRITE_METHODS:
             require(path.startswith("/api/"), f"{item_id}.http_responses[{idx}].path for write must start with /api/")
+            if not published_710:
+                contract_error = _load_dev7_module().write_contract_error(resp)
+                require(contract_error is None, f"{item_id}: {contract_error}")
         if "expected" in resp:
             require(isinstance(resp["expected"], bool), f"{item_id}.http_responses[{idx}].expected must be bool")
         if "if_match" in resp and resp["if_match"] is not None:
@@ -4462,6 +4879,8 @@ def _validate_item(
         if item_id == "X10":
             _validate_x10_dual_control(original_ids, http_responses, assertions)
         _validate_business_dom_values(item_id, original_ids, assertions)
+        if not published_710:
+            _validate_readbacks(item_id, original_ids, http_responses, assertions, passed=True)
         if item_id == "UC-19.return":
             wi_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == "GET /api/v1/people/work-items"]
             require(
@@ -5494,8 +5913,11 @@ def format_screen_state_coverage_markdown(coverage: dict[str, dict] | None = Non
     return "\n".join(lines)
 
 
-def _validate_handoffs(items: list[dict[str, object]]) -> None:
-    """Compare independent screen observations on either side of each handoff."""
+def _validate_handoffs(items: list[dict[str, object]], published_710: bool = False) -> None:
+    """Compare independent screen observations on either side of each handoff.
+
+    The pinned #710 original predates the IDs that not_run items hand over, so only its passed items are compared.
+    """
     by_id = {row["id"]: row for row in items}
     observed = {row["id"]: row["original_ids"] for row in items if row["status"] == "passed"}
     for target, prerequisites in PREREQUISITES.items():
@@ -5520,6 +5942,33 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
             a, b = observed[source].get(left), observed[target].get(right)
             require(a is not None and _exact_equal(a, b),
                     f"{target}: inconsistent {right} received from {source}.{left}")
+    if published_710:
+        return
+    # X1, X7 and F05 read the same model signal on their own page visits, whether or not flow-model passed.
+    if "X1" in by_id and "X7" in by_id:
+        x1, x7 = by_id["X1"]["original_ids"], by_id["X7"]["original_ids"]
+        report = next((r["response_body"].get("report_version_id") for r in by_id["X1"]["http_responses"]
+                       if r["path"] == f"/api/v1/publications/{x1.get('publication_id')}" and isinstance(r.get("response_body"), dict)), None)
+        for key, a, b in (("model_publication", x1.get("publication_id"), x7.get("model_publication")),
+                          ("model_delivery", x1.get("delivery_id"), x7.get("model_delivery")),
+                          ("report_version_id", report, x7.get("report_version_id"))):
+            require(a is not None and _exact_equal(a, b), f"X7: {key} {b!r} is not the model signal X1 read")
+        if "F05" in by_id:
+            require(by_id["F05"]["original_ids"].get("report_version_id") == report, "F05: report_version_id is not the model signal X1 read")
+    if "flow-sales" in by_id:
+        sales = by_id["flow-sales"]["original_ids"]
+        for source, pairs in (
+            ("flow-standard", (("customer_id", "customer_id"), ("contract_id", "contract_id"))),
+            ("F10", (("application_id", "upgrade_application_id"), ("upgrade_contract_id", "upgrade_contract_id"), ("contract_id", "contract_id"))),
+        ):
+            for left, right in pairs:
+                if source in observed:
+                    require(_exact_equal(observed[source].get(left), sales.get(right)),
+                            f"flow-sales: inconsistent {right} received from {source}.{left}")
+        listed = [str(a["actual"]) for a in by_id.get("flow-standard", {}).get("assertions", ()) if a["check"] == "standard_customer"]
+        for contract, application in (("contract_id", "application_id"), ("upgrade_contract_id", "upgrade_application_id")):
+            require(all(f" {sales.get(contract)} {sales.get(application)} effective " in page for page in listed),
+                    f"flow-sales: {application} is not the application of {contract} on the flow-standard screen")
     # Bind flow-model to F05, X7, and X1 even when they remain not_run handoffs.
     if "flow-model" in observed:
         fm = observed["flow-model"]
@@ -5694,7 +6143,7 @@ def validate_operations_data(
 
     missing_ids = [item_id for item_id in expected_ids if item_id not in seen]
     require(not missing_ids, f"missing item ids: {missing_ids}")
-    _validate_handoffs(items)
+    _validate_handoffs(items, published_710)
 
     counts = {
         "total": len(expected_ids),
@@ -7012,6 +7461,7 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
             )
             r_path, r_id, _pkey = finance_qa.approve_and_send(seeder, earned_body)
             cb_body, receipt_asset = finance_qa.confirmed_callback(seeder, r_id, 500)
+            cb_body["event_id"] = _load_dev7_module().dev10_event_id("x8-refund-callback", r_id)
             cb_out = finance_qa.send_callback(seeder, cb_body)
             world.tick()
         impact = seeder.call("finance-operator", "GET", f"{r_path}/impact").body
@@ -7085,7 +7535,7 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
 
         before = observe()
         dup_out = finance_qa.send_callback(seeder, cb_body)
-        second_event = {**cb_body, "event_id": str(uuid4())}
+        second_event = {**cb_body, "event_id": _load_dev7_module().dev10_event_id("x8-refund-callback-repeat", r_id)}
         quar_out = finance_qa.send_callback(seeder, second_event)
         after = observe()
         dev10["x8_replay"] = {
@@ -7101,6 +7551,10 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
             "callback_refund_id": cb_body["refund_id"],
             "callback_event_id": cb_body["event_id"],
             "quarantined_event_id": second_event["event_id"],
+            "exchanges": [
+                {"request": {key: sent[key] for key in ("event_id", "refund_id", "evidence_asset_id")}, "response": {"status": reply["status"]}}
+                for sent, reply in ((cb_body, dup_out), (second_event, quar_out))
+            ],
             "duplicate_status": dup_out.get("status"),
             "quarantined_status": quar_out.get("status"),
             "receipt_id": after["receipt_id"],

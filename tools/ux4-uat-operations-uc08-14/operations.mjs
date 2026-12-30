@@ -1671,6 +1671,16 @@ async function runUc12Normal(ctx) {
   await ctx.ensureVisibleInViewport(perf, "UC-12.normal cohort maturity", "start");
   const beforeSnap = await readDomCohortDetails(ctx.page, perf, "S01");
   const beforeMatch = matchMatureCohortInDom(initBody.cohorts, beforeSnap.cards);
+  if (beforeMatch.hasMature) {
+    // Kept on its own: the values read after the round trip cannot stand in for these.
+    const card = beforeMatch.domCard;
+    ctx.check(
+      "s01_mature_cohort_visible_before_roundtrip",
+      beforeMatch.denominatorMatched && beforeMatch.ruleAndWindowMatched,
+      { sample: beforeMatch.apiCohort.sample, denominator: beforeMatch.apiCohort.denominator },
+      card && { heading: card.heading, meta: card.meta, cell: card.overallCellText },
+    );
+  }
   await ctx.before();
 
   // Switch away to S02 and verify banner changes before returning to S01.

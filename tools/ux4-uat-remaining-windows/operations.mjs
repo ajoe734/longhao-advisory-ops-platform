@@ -20,6 +20,7 @@ import {
   matchAuth,
   normalizeText,
   parseCliArgs,
+  projectResponse,
   readDefinitionList,
   readStreamSha256,
   resolveRef,
@@ -1063,6 +1064,9 @@ function compareMatureCohorts(supCohorts, baselineRuleNumber, currentRuleNumber)
       reason: `comparison entry lacks positive mature denominators (v${baselineRuleNumber}=${String(v1Denom)}, v${currentRuleNumber}=${String(v2Denom)})`,
     };
   }
+  if (v1.maturity_days !== v2.maturity_days || v1.opportunity_ids.some(id => v2.opportunity_ids.includes(id))) {
+    return { outcome: "failed", reason: "comparison cohorts share an opportunity or use different observation windows" };
+  }
   if (v1.success_rate == null || v2.success_rate == null) {
     return { outcome: "failed", reason: "comparison cohorts missing success_rate despite positive mature denominator" };
   }
@@ -1198,19 +1202,16 @@ export function verifyFlowSalesMetrics({ cohortsDoc, metricsDoc, economicsDoc, e
   const upgrade = salesSample(metricsList.find(m => m.id === "same_source_upgrade_rate"));
   const renewal = salesSample(metricsList.find(m => m.id === "renewal_rate"));
   if (upgrade.error || renewal.error) return { outcome: "failed", reason: upgrade.error || renewal.error };
-  let contribution = null;
-  let recognizedRevenue = null;
-  let totalCost = null;
-  if (economicsDoc?.contribution != null) {
-    const recognized = Number(economicsDoc?.consolidated?.recognized_revenue ?? economicsDoc?.consolidated?.recognized ?? economicsDoc?.revenue ?? NaN);
-    const total = Number(economicsDoc?.total_cost ?? NaN);
-    contribution = Number(economicsDoc.contribution);
-    if (![recognized, total, contribution].every(Number.isFinite)
-        || Math.abs((recognized - total) - contribution) > 0.02) {
-      return { outcome: "failed", reason: "service contribution mismatch" };
-    }
-    recognizedRevenue = recognized;
-    totalCost = total;
+  // Revenue is recognized before the costs are complete, so each amount stands on its own.
+  const [recognizedRevenue, totalCost, contribution] = [
+    economicsDoc?.consolidated?.recognized, economicsDoc?.total_cost, economicsDoc?.contribution,
+  ].map(value => (value == null ? null : Number(value)));
+  if ([recognizedRevenue, totalCost, contribution].some(value => value !== null && !Number.isFinite(value))) {
+    return { outcome: "failed", reason: "invalid service economics amount" };
+  }
+  if (contribution !== null && (recognizedRevenue === null || totalCost === null
+      || Math.abs((recognizedRevenue - totalCost) - contribution) > 0.02)) {
+    return { outcome: "failed", reason: "service contribution mismatch" };
   }
   const mature = cohorts.find(c => c.denominator > 0 && c.success_rate != null);
   const upgradeGroup = typeof upgrade.sample?.key === "string" && upgrade.sample.key.trim() ? upgrade.sample.key : null;
@@ -2223,6 +2224,19 @@ async function runFlowSales(ctx) {
   await textIncludes(ctx, "sales_opportunity_converted", ctx.page.locator("#main"), "已轉換");
   same(ctx, "sales_opportunity_id_match", oppData?.id, standard.opportunity_id, "data");
 
+  // M10 claimed this conversion on the standard application. The upgrade is a separate contract that follows it.
+  const contracts = {};
+  for (const [name, source] of [["standard", standard], ["upgrade", upgrade]]) {
+    const contract = await observeJson(ctx, `/api/v1/contracts/${source.contract_id}`,
+      () => ctx.visit("contract-operator", `/contracts/${source.contract_id}`));
+    await waitNotLoading(ctx.page);
+    same(ctx, `sales_${name}_contract_visible`, await readDlValue(ctx.page.locator("#main dl"), "契約編號"), source.contract_id);
+    same(ctx, `sales_${name}_application_match`, contract.application_id, source.application_id, "data");
+    same(ctx, `sales_${name}_customer_match`, contract.customer_id, oppData.customer_id, "data");
+    contracts[name] = contract;
+  }
+  same(ctx, "sales_upgrade_follows_standard", contracts.upgrade.preceding_contract_id, standard.contract_id, "data");
+
   const cohortPath = "/api/v1/crm/sources/S01/cohorts";
   const [cohortResponse, metricsDoc] = await Promise.all([
     ctx.page.waitForResponse(matchAuth(cohortPath)),
@@ -2263,9 +2277,12 @@ async function runFlowSales(ctx) {
     if (error) throw new Error(id + ": " + error);
     const row = ctx.page.locator(".analytics > .analytics-table tbody tr")
       .filter({ has: ctx.page.getByText(metric.title, { exact: true }) });
+    // The whole cell, so that every group and its state stay on record beside the chosen sample.
+    const whole = normalizeText(await row.locator("td").first().innerText());
+    ctx.check(check.replace("_denominator_visible", "_metric_cell"), containsField(whole, "分母：" + metric.denominator_label),
+      "includes 分母：" + metric.denominator_label, whole);
     if (!sample) {
-      const shown = normalizeText(await row.locator("td").first().innerText());
-      ctx.check(check.replace("_visible", "_missing"), !POSITIVE_DENOMINATOR_RE.test(shown), "no positive denominator", shown);
+      ctx.check(check.replace("_visible", "_missing"), !POSITIVE_DENOMINATOR_RE.test(whole), "no positive denominator", whole);
       continue;
     }
     const cell = sample.key
@@ -2300,7 +2317,12 @@ async function runFlowSales(ctx) {
   ctx.item.original_ids = {
     opportunity_id: standard.opportunity_id,
     sales_s01: sales.S01,
-    application_id: upgrade.application_id,
+    customer_id: standard.customer_id,
+    application_id: standard.application_id,
+    contract_id: standard.contract_id,
+    conversion_id: standard.conversion_id,
+    upgrade_application_id: upgrade.application_id,
+    upgrade_contract_id: upgrade.contract_id,
     rule_version: observedRuleVersion,
     currency: econ?.currency ?? null,
     economics_state: econ?.state ?? null,
@@ -2319,8 +2341,11 @@ async function runFlowSales(ctx) {
   if (salesCheck.outcome === "failed") {
     throw new Error(`flow-sales business check failed: ${salesCheck.reason}`);
   }
-  const contribution = ctx.page.locator(".analytics-economics tbody tr")
-    .filter({ has: ctx.page.getByRole("rowheader", { name: "服務貢獻", exact: true }) }).locator("td").first();
+  const total = title => ctx.page.locator(".analytics-economics tbody tr")
+    .filter({ has: ctx.page.getByRole("rowheader", { name: title, exact: true }) }).locator("td").first();
+  await textEq(ctx, "sales_recognized_revenue_visible", total("已認列收入"), amount(econ.consolidated?.recognized));
+  await textEq(ctx, "sales_total_cost_visible", total("總服務成本"), amount(econ.total_cost));
+  const contribution = total("服務貢獻");
   await textEq(ctx, econ.contribution == null ? "sales_contribution_missing" : "sales_contribution_visible",
     contribution, amount(econ.contribution));
   if (salesCheck.outcome === "not_run") {
@@ -2974,7 +2999,13 @@ async function runScreen(ctx) {
       const consent = matches.find(row => row.opportunity_id === id).consent_evidence_id;
       const candidate = ctx.page.locator("tr").filter({ has: ctx.page.locator(`a[href="#/crm/opportunities/${id}"]`) });
       await textEq(ctx, "F06_consent", candidate.locator("td").nth(4), consent.slice(0, 8));
-      const row = ctx.page.locator("section[aria-labelledby='worklist-table'] tbody tr").nth(index);
+      const rows = ctx.page.locator("section[aria-labelledby='worklist-table'] tbody tr");
+      const row = rows.nth(index);
+      const whole = async locator => normalizeText(await locator.innerText());
+      const listed = await whole(candidate);
+      ctx.check("F06_candidate_row", listed.endsWith(" 開啟 " + id.slice(0, 8)), "includes 開啟 " + id.slice(0, 8), listed);
+      const before = await whole(row);
+      ctx.check("F06_row_before", before.includes(" 未指派 "), "includes " + target.customer_id.slice(0, 8) + "…", before);
       await textEq(ctx, "F06_before", row.locator("td").nth(5), "未指派");
       const path = "/api/v1/crm/opportunities/" + id;
       let original, assigned;
@@ -2986,12 +3017,13 @@ async function runScreen(ctx) {
       });
       ctx.interact("click", "認領同意聯絡商機", id);
       const owner = assigned.body.owner_id;
-      const claimed = refreshed.items.findIndex(item => item.opportunity_id === id && item.owner_id === owner);
+      const claimed = refreshed.items.findIndex(item => item.id === target.id && item.opportunity_id === id && item.owner_id === owner);
       assert.ok(owner && claimed >= 0);
-      const ownerCell = ctx.page.locator("section[aria-labelledby='worklist-table'] tbody tr").nth(claimed).locator("td").nth(5);
-      await textEq(ctx, "F06_claimed", ownerCell, owner.slice(0, 8) + "…");
+      const after = await whole(rows.nth(claimed));
+      ctx.check("F06_row_after", after.includes(" " + owner.slice(0, 8) + "… "), "includes " + owner.slice(0, 8) + "…", after);
+      await textEq(ctx, "F06_claimed", rows.nth(claimed).locator("td").nth(5), owner.slice(0, 8) + "…");
       ctx.item.original_ids = {
-        active_rule: rule,
+        active_rule: rule, work_item_id: target.id, customer_id: target.customer_id,
         claimable_opportunity_id: id,
         opportunity_id: id, consent_evidence_id: consent, owner_id: owner, rule_version: `v${rule}`,
         before_version: original.etagVersion, opportunity_version: assigned.etagVersion,
@@ -3044,8 +3076,10 @@ async function runScreen(ctx) {
       ctx.check(
         "F07_before_after_match",
         beforeAfterMatch,
-        { sample: previous.sample, denominator: previous.denominator, assigned: previous.assigned, immature: previous.immature, opportunity_ids: sortedIds(previous.opportunity_ids ?? []) },
-        { sample: cohort.sample, denominator: cohort.denominator, assigned: cohort.assigned, immature: cohort.immature, opportunity_ids: sortedIds(cohort.opportunity_ids) },
+        ...[previous, cohort].map(row => ({
+          sample: row.sample, denominator: row.denominator, assigned: row.assigned, immature: row.immature,
+          observation_window_days: row.maturity_days, opportunity_ids: sortedIds(row.opportunity_ids ?? []),
+        })),
         "data",
       );
       assert.ok(beforeAfterMatch, "F07 mature cohort changed across S01 -> S02 -> S01 switch");
@@ -4697,6 +4731,7 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       same(ctx, "x10_marketing_no_drill_link", await ctx.page.getByRole("link", { name: "查看來源規則與候選" }).count(), 0, "dom");
       const x10Res = checkMarketingCohorts(mktCohorts) ?? pair;
+      const baselineCohort = pair.outcome === "passed" ? pair.baseline : v1Mature;
       ctx.item.original_ids = {
         sales_s01: sales.S01,
         baseline_revision: baselineRule.revision,
@@ -4704,14 +4739,18 @@ async function runCross(ctx) {
         simulated_revision: simulated.revision,
         rule_version: `v${v2RuleVersion}`,
         baseline_rule_version: "v1",
-        v1_mature_denominator: (pair.outcome === "passed" ? pair.v1MatureDenominator : v1Mature?.denominator) ?? null,
+        draft_effective_from: drafted.effective_from,
+        v1_mature_denominator: baselineCohort?.denominator ?? null,
         v2_mature_denominator: x10Res.v2MatureDenominator ?? null,
-        v1_mature_opportunity_ids: Array.isArray(pair.outcome === "passed" ? pair.baseline?.opportunity_ids : v1Mature?.opportunity_ids)
-          ? [...(pair.outcome === "passed" ? pair.baseline.opportunity_ids : v1Mature.opportunity_ids)]
-          : null,
+        v1_mature_opportunity_ids: baselineCohort ? [...baselineCohort.opportunity_ids] : null,
         v2_mature_opportunity_ids: pair.outcome === "passed" && Array.isArray(pair.current?.opportunity_ids)
           ? [...pair.current.opportunity_ids]
           : null,
+        compared_cohort: baselineCohort ? {
+          offer: baselineCohort.offer, month: baselineCohort.month,
+          segment: baselineCohort.segment, campaign: baselineCohort.campaign,
+          observation_window_days: baselineCohort.maturity_days,
+        } : null,
       };
       if (x10Res.outcome === "failed") {
         throw new Error(`X10 verification failed: ${x10Res.reason}`);
@@ -7648,6 +7687,7 @@ export async function runRemainingItems(session) {
 export function browserGuard(origin) {
   let failure;
   let item;
+  const bodies = new WeakMap();
   const stop = category => {
     const position = item
       ? `${item.id} after ${item.ui_interactions.length} interactions, ${item.assertions.length} checks`
@@ -7661,6 +7701,7 @@ export function browserGuard(origin) {
     assertHealthy,
     get failure() { return failure; },
     track(active) { item = active; },
+    body(request) { return bodies.get(request); },
     checkOrigin(url) {
       if (new URL(url).origin !== origin) stop("off-origin");
       assertHealthy();
@@ -7684,6 +7725,9 @@ export function browserGuard(origin) {
         assertHealthy();
         stage = "status " + response.status();
         assert.ok(response.status() < 300 || response.status() >= 400);
+        // Read here: the browser drops a response body on the next navigation.
+        stage = "body";
+        if (url.pathname.startsWith("/api/")) bodies.set(route.request(), await response.body());
         stage = "fulfill";
         await route.fulfill({ response });
       } catch {
@@ -7808,6 +7852,8 @@ export async function runRemainingSession(args) {
             const path = sanitizeHttpPath(response.url());
             const statusCode = response.status();
             const entry = { method, path, status: statusCode, sequence: currentHttp.length + 1 };
+            const readback = projectResponse(path, statusCode, guard.body(response.request()));
+            if (readback !== undefined) entry.response_body = readback;
             if (method === "GET" && /^\/api\/v1\/people\/staff\/[^/]+$/.test(path)) {
               entry.staff_etag = response.headers().etag;
             }

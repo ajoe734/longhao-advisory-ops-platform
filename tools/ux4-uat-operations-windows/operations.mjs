@@ -23,6 +23,206 @@ export const SCOPES = {
 
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
+const pick = (row, keys) => Object.fromEntries(keys.split(" ").map(key => [key, row?.[key] ?? null]));
+const pickAll = (rows, keys) => (Array.isArray(rows) ? rows.map(row => pick(row, keys)) : null);
+const COHORT_COUNTS = "assigned sample denominator immature minimum_sample success_rate";
+const LISTING = "id portfolio_ref snapshot_version listing_version listing_state published_listing_version version";
+const REPORT_VERSION = "id report_id version version_number state signature_id signed_file_sha256 report_content_sha256 bundle_manifest_sha256";
+const PUBLICATION = "id report_version_id signature_id audience_snapshot_id bundle_manifest_sha256 state version recipient_count";
+const KPI = "state value numerator denominator observations pending gaps";
+const WORK_ITEM = "id opportunity_id customer_id owner_id action_type due_at reason_codes state allowed_actions";
+const REVIEW_VERSIONS = body => ({
+  report: pick(body.report, "id current_version_id"),
+  versions: pickAll(body.versions, "id version_number version state"),
+});
+
+/** The response fields each screen reads. The validators compare them with the screen and the original IDs. */
+const RESPONSE_READBACKS = [
+  [/^\/crm\/sources\/S0[1-7]\/cohorts$/, body => ({
+    source: body.source,
+    cohorts: (body.cohorts ?? []).map(row => ({
+      ...pick(row, `offer rule_number month segment campaign maturity_days ${COHORT_COUNTS} opportunity_ids`),
+      salespeople: pickAll(row.salespeople, `owner_id ${COHORT_COUNTS}`),
+    })),
+    comparisons: pickAll(body.comparisons, "offer month segment campaign baseline_number current_number review_required"),
+  })],
+  [/^\/crm\/sources\/S0[1-7]$/, body => ({
+    ...pick(body, "source active_rule"),
+    rules: pickAll(body.rules, "number revision status effective_from settings"),
+    decisions: pickAll(body.decisions, "rule_number customer_id consent_evidence_id opportunity_id owner_id"),
+  })],
+  [/^\/crm\/sources\/S0[1-7]\/rules$/, body => pick(body, "number revision status effective_from settings maker_id checker_id")],
+  [/^\/crm\/worklists$/, body => ({ items: pickAll(body.items, WORK_ITEM) })],
+  [/^\/crm\/opportunities\/[^/]+$/, body => pick(body, "id customer_id owner_id type state version converted_at")],
+  [/^\/crm\/opportunities\/[^/]+\/next-actions$/, body => pick(body, WORK_ITEM)],
+  [/^\/analytics\/metrics$/, body => ({
+    mode: body.mode,
+    metrics: (body.metrics ?? []).filter(row => ["same_source_upgrade_rate", "renewal_rate"].includes(row.id))
+      .map(row => ({ ...pick(row, `id title denominator_label unit can_drill ${KPI}`), groups: pickAll(row.groups, `key ${KPI}`) })),
+  })],
+  [/^\/analytics\/service-economics$/, body => pick(body, "mode currency state consolidated total_cost contribution")],
+  [/^\/deliveries$/, body => ({
+    items: (body.items ?? []).map(row => ({
+      ...pick(row, "id publication_id customer_id channel state version accepted_at sent_at delivered_at read_at last_error_code provider_message_ref content_sha256 entitlement_id entitlement_version replaces_delivery_id"),
+      receipts: pickAll(row.receipts, "id event_id state applied"),
+    })),
+  })],
+  [/^\/publications$/, body => ({ items: pickAll(body.items, PUBLICATION) })],
+  [/^\/publications\/[^/]+$/, body => pick(body, PUBLICATION)],
+  [/^\/report-versions\/[^/]+$/, body => ({
+    ...pick(body, REPORT_VERSION), decision_scope: pick(body.decision_scope, "decision_case_id event_id event_sha256"),
+  })],
+  [/^\/review-cases\/[^/]+\/(?:research-workbench|research-versions(?:\/[^/]+\/review)?)$/, REVIEW_VERSIONS],
+  [/^\/contracts\/[^/]+$/, body => pick(body, "id application_id customer_id preceding_contract_id state version")],
+  [/^\/subscriptions\/applications\/[^/]+$/, body => ({
+    ...pick(body, "application_id application_version evaluation_version package_version_id preceding_contract_id contract_id contract_state effective_at company_acceptance state fixed_total checks"),
+    customer_signature: pick(body.customer_signature, "state id at"),
+    payment: pick(body.payment, "state id"),
+    entitlement: pick(body.entitlement, "state active_ids"),
+    legendflow: {
+      state: body.legendflow?.state ?? null,
+      receipt: body.legendflow?.receipt ? pick(body.legendflow.receipt, "application_id receipt_ref received_at") : null,
+    },
+  })],
+  [/^\/legendflow\/registrations\/[^/]+$/, body => ({
+    ...pick(body, "id customer_id state event_version answers_version answer_sha256"),
+    attachments: pickAll(body.attachments, "attachment_version media_type state sha256"),
+  })],
+  [/^\/(?:member\/)?catalog\/portfolios$/, body => ({ items: pickAll(body.items, LISTING) })],
+  [/^\/catalog\/portfolios\/[^/]+\/reviews$/, body => pick(body, LISTING)],
+  [/^\/suitability-assessments\/[^/]+$/, body => pick(body, "id customer_id application_id state")],
+  [/^\/customers\/[^/]+\/portfolio-matching$/, body => ({
+    ...pick(body, "state reason stale assessment_ref evaluation_version rule_version"),
+    candidates: pickAll(body.candidates, "portfolio_ref market state reason"),
+  })],
+  [/^\/people\/work-items$/, body => ({ items: pickAll(body.items, "report_version_id revision assignee_id state signing_block") })],
+  [/^\/people\/work-items\/[^/]+\/actions$/, body => pick(body, "report_version_id revision assignee_id state")],
+  [/^\/finance\/refunds\/[^/]+\/impact$/, body => ({
+    refund: pick(body.refund, "id version state"), journal: body.journal ? pick(body.journal, "id source_id") : null,
+    provider_receipt_asset_id: body.provider_receipt_asset_id ?? null,
+  })],
+];
+
+export function projectResponse(path, status, raw) {
+  if (status < 200 || status >= 300 || raw == null) return undefined;
+  const read = RESPONSE_READBACKS.find(([pattern]) => pattern.test(path.replace(/^\/api\/v1/, "")))?.[1];
+  return read ? read(JSON.parse(raw.toString("utf8"))) : undefined;
+}
+
+const TEXT = "text", UUID = "uuid", TIME = "time", HASH = "hex64", COUNT = "int0", POSITIVE = "int1", LIST = "list", IDS = "uuids";
+const MATERIAL_KIND = "advertisement|event", MATERIAL_AUDIENCE = "public|prospects|members", MATERIAL_CHANNEL = "website|email|social|event|print";
+const MONEY = { amount: "decimal", currency: "currency" };
+/**
+ * Request bodies of the write endpoints these collectors use, from api/openapi.yaml at product 7253c900.
+ * The product rejects a missing or an undeclared field, so a recorded success must carry exactly these.
+ * A trailing "?" marks an optional field and "a|b" the allowed values.
+ */
+export const WRITE_CONTRACTS = {
+  "/aml/cases/*/actions": [{ action: "=request_edd|request_information|escalate|record_investigation|record_filing_reference", reason_code: TEXT, restricted_note_asset_id: UUID, "restricted_evidence_ids?": "uuids0", "due_at?": "time?" }],
+  "/aml/cases/*/decision": [{ decision: "=approve|deny|request_information", risk_level: "=low|standard|high", reason_code: TEXT, restricted_evidence_ids: IDS, "independent_reviewer_id?": "uuid?", "expires_at?": "time?" }],
+  "/aml/payment-referrals": [{ original_payment_id: UUID }],
+  "/applications/*/withdrawal": [{ reason_code: TEXT, "note?": TEXT, "evidence_asset_ids?": "uuids0" }],
+  "/audit/plans/*/findings": [{ title: TEXT, description: TEXT, severity: "=low|medium|high|critical", due_on: "date", workpaper_id: UUID, responsible_unit: "=finance|customer_service", owner_id: UUID }],
+  "/audit/plans/*/findings/*/remediation": [{ summary: TEXT, evidence_text: TEXT }],
+  "/audit/plans/*/findings/*/review": [{ decision: "=return|close", submission_sha256: HASH, note: TEXT }],
+  "/audit/plans/*/reports": [{ note: TEXT }],
+  "/audit/plans/*/workpapers": [{ title: TEXT, procedure: TEXT, conclusion: TEXT, sample_ids: IDS }],
+  "/catalog/portfolios/*/reviews": [{ action: "=product_verified|research_verified|compliance_approved|request_changes|pause", reason_code: TEXT, evidence_ref: UUID, "note?": "text?" }],
+  "/compliance/materials/*/decisions": [{ revision: POSITIVE, revision_sha256: HASH, decision: "=approve|return|withdraw", reason: TEXT, evidence_asset_id: UUID }],
+  "/compliance/materials/*/submissions": [{ revision: POSITIVE, revision_sha256: HASH }],
+  "/compliance/materials/*/uses": [{ revision: POSITIVE, revision_sha256: HASH, purpose: "=" + MATERIAL_KIND, audience: "=" + MATERIAL_AUDIENCE, channel: "=" + MATERIAL_CHANNEL, placement_ref: TEXT, evidence_asset_id: UUID, cost_twd_cents: COUNT, opportunities: COUNT, conversions: COUNT }],
+  "/compliance/materials/*/versions": [{ title: TEXT, purpose: "=" + MATERIAL_KIND, audience: "=" + MATERIAL_AUDIENCE, channel: "=" + MATERIAL_CHANNEL, service_scope: "=existing_services|model_signal_subscription|dedicated_member_portfolio", source_ref: TEXT, content_asset_id: UUID }],
+  "/crm/opportunities/*/next-actions": [{ owner_id: UUID, action_type: "=call|message|meeting|complete_documents|renewal_offer|upgrade_assessment|resolve_issue", due_at: TIME, reason_code: TEXT, "note?": TEXT }],
+  "/crm/opportunities/*/source-case": [
+    { action: "=recommend" },
+    { action: "=record_outcome", outcome: "=contacted|unreachable|interested|deferred|applying", next_step: TEXT },
+    { action: "=close_failed", outcome: "=declined|unsuitable|application_failed" },
+  ],
+  "/crm/sources/*/rules": [
+    { action: "=draft", number: POSITIVE, effective_from: TIME, settings: { maturity_days: POSITIVE, minimum_sample: POSITIVE, minimum_signals: COUNT, "renewal_window_days?": "int1?" } },
+    { action: "=simulate|approve|return", number: POSITIVE },
+  ],
+  "/customers/*/portfolio-matching/evaluations": [{ action: "=evaluate|request_clarification" }],
+  "/decision-cases/*/actions": [
+    { action: "=take|request_evidence|return_to_source|reopen|retain_original|supplement", reason: TEXT },
+    { action: "=link_research", reason: TEXT, report_version_id: UUID },
+    { action: "=assign_research", reason: TEXT, analyst_id: UUID },
+  ],
+  "/deliveries/*/reconciliation": [{ reason_code: TEXT, "last_known_provider_message_ref?": "text?" }],
+  "/finance/reconciliation-items/*/resolution": [{ decision: "=match|correct_mapping|accept_timing|reject|escalate", "payment_id?": "uuid?", reason_code: TEXT, evidence_asset_id: UUID }],
+  "/finance/refunds/preview": [{ customer_id: UUID, contract_id: UUID, original_payment_id: UUID, "case_id?": "uuid?", reason_code: TEXT, requested_amount: MONEY, allocations: LIST, calculation_policy_version: TEXT, customer_request_evidence_id: UUID, "preview_sha256?": HASH }],
+  "/finance/refunds/*/approval": [{ decision: "=approve|reject|request_changes", reason_code: TEXT, "note?": TEXT, "evidence_asset_ids?": "uuids0" }],
+  "/finance/refunds/*/execution": [{ approval_record_id: UUID, original_payment_id: UUID, provider_idempotency_key: TEXT, last_provider_status: "=not_submitted|confirmed_absent" }],
+  "/legendflow/registrations/*/correction-requests": [{ requested_fields: LIST, reason_code: TEXT, "note?": TEXT }],
+  "/member-portfolio-workspaces/*/authorization": [{ scopes: "list0", policy_version: TEXT, policy_sha256: HASH }],
+  "/member-portfolio-workspaces/*/portfolio": [{ source_snapshot_id: UUID, advisor_id: UUID }],
+  "/member/portfolio-matching/selection": [{ action: "=select|decline|resume", portfolio_refs: "list0" }],
+  "/operations/recovery/*/actions": [
+    { action: "=query_original", "reason?": "null" },
+    { action: "=handoff", reason: "=callback_evidence_required|provider_confirmation_required|domain_follow_up" },
+  ],
+  "/people/changes/*/decision": [{ decision: "=approve|return", reason: TEXT }],
+  "/people/staff/*/changes": [{ kind: "=trade_declaration", details: { period: "month", instruments: LIST }, effective_at: TIME, reason: TEXT, evidence_id: UUID }],
+  "/people/work-items/*/actions": [
+    { action: "=recuse", reason: TEXT, evidence_id: UUID },
+    { action: "=assign", assignee_id: UUID, reason: TEXT, evidence_id: UUID },
+  ],
+  "/report-versions/*/freeze": [{ report_content_sha256: HASH, bundle_manifest_sha256: HASH, required_review_ids: "uuids0", canonicalization: "=RFC8785" }],
+  "/review-cases/*/research-versions": [{ filename: TEXT, content: TEXT, change_summary: TEXT, signal_text: TEXT, "base_version_id?": "uuid?", "title?": "text?", "instrument?": { market: TEXT, instrument_code: TEXT, instrument_type: "=equity|etf|fund|bond|other_approved" } }],
+  "/review-cases/*/research-versions/*/publication-scope": [{ action: "=entry|update|exit|hold|correction", rationale: TEXT, signal_text: TEXT, template_version: TEXT, audience_policy: { policy_id: UUID, policy_version: TEXT, service_codes: LIST, restriction_policy_version: TEXT }, valid_from: TIME, valid_until: TIME, "supersedes_recommendation_version_id?": "uuid?" }],
+  "/review-cases/*/research-versions/*/review": [{ review_type: "=professional|compliance", disposition: "=approve|request_evidence|return|reject", note: TEXT, checklist: { source_confirmed: "bool", figures_confirmed: "bool", risks_confirmed: "bool" } }],
+  "/service-cases/*/assignment": [{ assignee_id: UUID, reason_code: TEXT, "effective_at?": TIME }],
+  "/service-cases/*/interactions": [{ channel: "=web|line|email|phone|onsite", direction: "=inbound|outbound|internal", occurred_at: TIME, content_asset_id: UUID, summary: TEXT, "publication_reference_ids?": "uuids0", "recording_consent_evidence_id?": "uuid?", "external_message_id?": "text?" }],
+  "/service-cases/*/response-drafts": [{ knowledge_version: TEXT, approved_source_refs: LIST, intent: "=status|procedure|approved_report_explanation|billing_explanation", requested_tone: "=professional|concise", model_policy_version: TEXT }],
+  "/service-response-drafts/*/approval": [{ draft_content_sha256: HASH, decision: "=approve|reject", approval_mode: "=human_reviewed|approved_low_risk_template", template_version: TEXT, policy_version: TEXT, reason_code: TEXT, publication_reference_ids: "uuids0", valid_until: TIME }],
+  "/subscriptions/applications": [{ plan_id: "=model_signal|standard_member|dedicated_member", "handoff_id?": "uuid?", "preceding_contract_id?": "uuid?" }],
+};
+
+const FIELD_PATTERNS = {
+  uuid: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, hex64: /^[0-9a-f]{64}$/,
+  time: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/, date: /^\d{4}-\d{2}-\d{2}$/, month: /^\d{4}-(?:0[1-9]|1[0-2])$/,
+  decimal: /^-?(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/, currency: /^[A-Z]{3}$/, text: /\S/,
+};
+function fieldMatches(type, value) {
+  if (typeof type === "object") return bodyMatches(type, value, true);
+  if (type === "null") return value === null;
+  if (type.startsWith("=")) return typeof value === "string" && type.slice(1).split("|").includes(value);
+  if (type.endsWith("?")) return value === null || fieldMatches(type.slice(0, -1), value);
+  if (type === "bool") return typeof value === "boolean";
+  if (type.startsWith("int")) return Number.isSafeInteger(value) && value >= Number(type.slice(3));
+  if (type.startsWith("list")) return Array.isArray(value) && (type === "list0" || value.length > 0);
+  if (type.startsWith("uuids")) {
+    return Array.isArray(value) && (type === "uuids0" || value.length > 0) && value.every(id => fieldMatches("uuid", id));
+  }
+  return typeof value === "string" && FIELD_PATTERNS[type].test(value);
+}
+function bodyMatches(shape, body, typed) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const fields = new Map(Object.entries(shape).map(([key, type]) => [key.replace(/\?$/, ""), [type, key.endsWith("?")]]));
+  return Object.keys(body).every(key => fields.has(key))
+    && [...fields].every(([key, [type, optional]]) => (Object.hasOwn(body, key) ? !typed || fieldMatches(type, body[key]) : optional));
+}
+/** Null when the recorded request is one the product at M accepts. A 422 rejects a value, so only its fields count. */
+export function writeContractError(response) {
+  if (!WRITE_METHODS.has(response?.method)) return null;
+  const path = String(response.path).replace(/^\/api\/v1/, "");
+  const shapes = Object.entries(WRITE_CONTRACTS)
+    .find(([pattern]) => new RegExp(`^${pattern.replaceAll("*", "[^/]+")}$`).test(path))?.[1];
+  if (!shapes) return `no request contract for ${response.method} ${response.path}`;
+  return shapes.some(shape => bodyMatches(shape, response.request_body, response.status !== 422)) ? null
+    : `request body of ${response.method} ${response.path} does not match the product contract`;
+}
+
+const DEV10_EVENT_NAMESPACE = "9d0c1f5e-6c0a-5c53-9b53-0d1ed1a90010";
+/** The synthetic provider derives each event ID from the record it is about, so an ID of another event never matches. */
+export function dev10EventId(kind, ...parts) {
+  const digest = createHash("sha1").update(Buffer.from(DEV10_EVENT_NAMESPACE.replaceAll("-", ""), "hex"))
+    .update([kind, ...parts].join(":"), "utf8").digest().subarray(0, 16);
+  digest[6] = (digest[6] & 0x0f) | 0x50;
+  digest[8] = (digest[8] & 0x3f) | 0x80;
+  return digest.toString("hex").replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
 export function findUnexpected4xx(httpResponses) {
   if (!Array.isArray(httpResponses)) return [];
   return httpResponses.filter(
@@ -199,8 +399,8 @@ export function verifyUc01ReplayReadback({
     ) {
       reasons.push(`invalid replay_outcome: ${String(replayMeta.replay_outcome)}`);
     }
-    if (!nonEmptyString(replayMeta.replay_event_id)) {
-      reasons.push("missing replay_event_id");
+    if (!nonEmptyString(replayMeta.replay_event_id) || replayMeta.exchange?.request?.event_id !== replayMeta.replay_event_id) {
+      reasons.push("missing or unrelated replay_event_id");
     }
     if (replayMeta.customer_id && replayMeta.customer_id !== beforeCustomerId) {
       reasons.push("replayMeta.customer_id mismatch");
@@ -434,7 +634,9 @@ const isPositiveInt = value => Number.isInteger(value) && value >= 1;
 const findPassingAssertion = (assertions, check) =>
   Array.isArray(assertions) ? assertions.find(a => a && a.check === check && a.passed === true) : undefined;
 
-const ANY = Symbol("matched against the screen text separately");
+const ANY = Symbol("compared with the response in dev10ReadbackErrors");
+const ISO_TIME = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z";
+const textOf = (...parts) => new RegExp(`^${parts.join("")}$`);
 const SAMPLE_CELL_RE = /^([0-9]+)／([0-9]+)(?:・樣本不足（至少 ([0-9]+)）)?$/;
 const sameJson = (a, b) => {
   const plain = value => Array.isArray(value) ? value.map(plain)
@@ -447,7 +649,8 @@ const sameJson = (a, b) => {
 /**
  * Exact steps, business requests and observed values of a DEV-10 item or the control read beside it.
  * `ui` lists every [type, target, detail]. `http` lists every "METHOD path" in order, except the
- * page-load reads named in `ambient`. `checks` lists every assertion in order with its actual value.
+ * page-load reads named in `ambient`. `checks` lists every assertion in order with its actual value or
+ * the pattern its whole text must match. ANY marks a value compared with the response it was read from.
  */
 function dev10Operation(id, ids) {
   const get = (...paths) => paths.map(path => `GET ${path}`);
@@ -470,7 +673,7 @@ function dev10Operation(id, ids) {
         ["customer_id_matches", ids.customer_id],
         ["questionnaire_version_submitted", ids.answers_version],
         ["questionnaire_hash_sha256", ids.answer_sha256],
-        ["attachment_unreadable_and_sha256", ANY],
+        ["attachment_unreadable_and_sha256", textOf("\\d+ \\S+ unreadable ", ids.attachment_sha256)],
       ] : [
         ["replay_receipt_get_200", 200],
         ["replay_preserves_customer_and_answers", {
@@ -486,10 +689,10 @@ function dev10Operation(id, ids) {
       http: get("/api/v1/catalog/portfolios", "/api/v1/catalog/portfolios"),
       checks: [
         ["catalog_reload_200", 200],
-        ["quarantined_state", ANY],
-        ["not_published", ANY],
+        ["quarantined_state", textOf(".+ 快照 v", ids.snapshot_version, " .+ · 未驗證 來源／績效隔離 performance_not_verified 尚未上架")],
+        ["not_published", textOf(".+ 快照 v", ids.snapshot_version, " .+ · 未驗證 來源／績效隔離 performance_not_verified 尚未上架")],
         ["no_review_actions_on_quarantined", 0],
-        ["performance_unverified_in_details", ANY],
+        ["performance_unverified_in_details", textOf("-?[\\d.,]+%・未驗證・\\S.*")],
       ],
     };
   }
@@ -510,9 +713,9 @@ function dev10Operation(id, ids) {
         ambient: ["/api/v1/catalog/portfolios"],
         checks: [
           ["catalog_review_product-operator_200", 200],
-          ["after_product_not_published", ANY],
+          ["after_product_not_published", textOf("pending_research / .+ 快照 v", ids.snapshot_version, " .+ 待研究核對 尚未上架(?: 退回補正| 暫停上架)*")],
           ["catalog_review_research-supervisor_200", 200],
-          ["after_research_not_published", ANY],
+          ["after_research_not_published", textOf("pending_compliance / .+ 快照 v", ids.snapshot_version, " .+ 待法遵核准 尚未上架(?: 退回補正| 暫停上架)*")],
           ["catalog_review_compliance-reviewer_200", 200],
           [`after_compliance_approved_v${ids.snapshot_version}`, `approved / v${ids.snapshot_version}`],
         ],
@@ -552,10 +755,10 @@ function dev10Operation(id, ids) {
       ambient: ["/api/v1/subscriptions/plans"],
       checks: !delayed ? [
         ["progress_get_200", 200],
-        ["signature_verified", ANY],
+        ["signature_verified", textOf("已驗證 ", ISO_TIME)],
         ["checks_passed", { kyc: "通過", suit: "通過", aml: "通過" }],
         ["acceptance_effective_entitlement_separate", ANY],
-        ["fixed_total_matches", ANY],
+        ["fixed_total_matches", textOf("\\d+\\.\\d{2} [A-Z]{3}")],
       ] : [
         ["delayed_progress_get_200", 200],
         ["delayed_sync_not_completed", { state: "unknown", dom: "待查原回執", reasons: [] }],
@@ -576,7 +779,7 @@ function dev10Operation(id, ids) {
         ["exact_version_shown", `${ids.report_version_id}（v${ids.version_number}）`],
         ["content_hash_matches", ids.report_content_sha256],
         ["bundle_hash_matches", ids.bundle_manifest_sha256],
-        ["decision_event_matches", ANY],
+        ["decision_event_matches", textOf("[0-9a-f-]{36} · [0-9a-f]{64}")],
         ["already_signed_cannot_resign", true],
       ],
     };
@@ -595,7 +798,7 @@ function dev10Operation(id, ids) {
       httpStatuses: [200, 200, 403, 200, 200],
       checks: [
         ["publication_get_200", 200],
-        ["publication_state_and_audience", ANY],
+        ["publication_state_and_audience", textOf("原內容 狀態：published 受眾人數：[1-9]\\d* 報告版本：", ids.report_version_id, " 有效期限：\\S.*")],
         ["publication_signature_and_snapshot", {
           signature: ids.signature_id, audience: ids.audience_snapshot_id,
         }],
@@ -606,8 +809,8 @@ function dev10Operation(id, ids) {
         ["sign_button_disabled", true],
         ["deliveries_get_200", 200],
         ["unique_delivery_row_for_publication_and_member", 1],
-        ["delivery_summary_unique_delivered", ANY],
-        ["target_row_delivered_in_dom", ANY],
+        ["delivery_summary_unique_delivered", `發布 ${ids.publication_id} 會員 ID 共 1 筆 · 未知 0 · 失敗 0 · 停止 0 · 已送達 1`],
+        ["target_row_delivered_in_dom", textOf(ids.publication_id, " 交付 ", ids.delivery_id, " ", String(ids.customer_id).slice(0, 8), "… \\S+ 已送達 .+ 查看原始回執與對帳")],
         ["single_publication_for_member_content", [ids.publication_id]],
       ],
     };
@@ -634,15 +837,16 @@ function dev10Operation(id, ids) {
       ambient: ["/api/v1/crm/funnel-metrics", "/api/v1/analytics/metrics"],
       checks: id === "UC-12.entry" ? [
         ["s01_cohorts_200", 200],
-        ["s01_active_status_before", ANY],
+        ["s01_active_status_before", textOf("新客留資・\\S.* 更新（台北）・合成資料")],
         ["s01_cohort_cards_parsed_before", ANY],
         ["s02_cohorts_200", 200],
-        ["s02_active_status_switched", ANY],
+        ["s02_active_status_switched", textOf("活動後同意聯絡・\\S.* 更新（台北）・合成資料")],
         ["s01_return_cohorts_200", 200],
-        ["s01_active_status_after", ANY],
+        ["s01_active_status_after", textOf("新客留資・\\S.* 更新（台北）・合成資料")],
         ["s01_cohort_conditions_unchanged_after_roundtrip", ANY],
       ] : [
         ["s01_cohorts_200", 200],
+        ["s01_mature_cohort_visible_before_roundtrip", ANY],
         ["s02_cohorts_200", 200],
         ["s01_return_cohorts_200", 200],
         ["s01_mature_denominator_visible_after_roundtrip", ANY],
@@ -686,8 +890,215 @@ function validateDev10Operation(item) {
     errors.push(`${id}: assertions do not match the required operation`);
   } else {
     for (const [i, [name, value]] of operation.checks.entries()) {
-      if (value !== ANY && !sameJson(checks[i].actual, value)) errors.push(`${id}: ${name} observed another value`);
+      const actual = checks[i].actual;
+      const matches = value === ANY
+        || (value instanceof RegExp ? typeof actual === "string" && value.test(actual) : sameJson(actual, value));
+      if (!matches) errors.push(`${id}: ${name} observed another value`);
     }
+  }
+  return errors;
+}
+
+const cohortKey = row => JSON.stringify(["offer", "rule_number", "month", "segment", "campaign", "maturity_days"].map(key => row?.[key]));
+const cohortCard = row => ({
+  offer: row.offer, ruleVersion: `v${row.rule_number}`, month: row.month,
+  segment: row.segment, campaign: row.campaign, maturityDays: row.maturity_days,
+});
+const cohortText = row => ({
+  heading: `${row.offer}・v${row.rule_number}・${row.month}`,
+  meta: `${row.segment}／${row.campaign}・${row.maturity_days} 天觀察期`,
+});
+const cohortCell = row =>
+  `${row.sample}／${row.denominator}${row.sample < row.minimum_sample ? `・樣本不足（至少 ${row.minimum_sample}）` : ""}`;
+
+/** Compare a DEV-10 item, or its control read, with the responses its own page visits received. */
+function dev10ReadbackErrors(item) {
+  const { id, original_ids: ids } = item;
+  const errors = [];
+  const seen = Object.fromEntries((item.assertions ?? []).map(a => [a?.check, a?.actual]));
+  const same = (label, actual, expected) => {
+    if (!sameJson(actual, expected)) errors.push(`${id}: ${label} does not match the response read for this item`);
+  };
+  const read = (path, method = "GET") => (item.http_responses ?? [])
+    .filter(r => r?.method === method && r.path === `/api/v1${path}` && r.status >= 200 && r.status < 300)
+    .map(r => r.response_body ?? {});
+  const fields = (row, expected) => Object.fromEntries(Object.keys(expected).map(key => [key, row?.[key]]));
+  const matches = (label, row, expected) => same(label, fields(row, expected), expected);
+
+  if (id === "UC-01.entry" || id === "UC-01.recovered") {
+    const receipt = {
+      id: ids.registration_id, customer_id: ids.customer_id, state: "attachment_unreadable",
+      event_version: ids.event_version, answers_version: ids.answers_version, answer_sha256: ids.answer_sha256,
+    };
+    const [registration] = read(`/legendflow/registrations/${ids.registration_id}`);
+    matches("registration receipt", registration, receipt);
+    if (id === "UC-01.entry") {
+      same("attachment_unreadable_and_sha256", [seen.attachment_unreadable_and_sha256],
+        (registration?.attachments ?? []).filter(row => row.sha256 === ids.attachment_sha256)
+          .map(row => `${row.attachment_version} ${row.media_type} ${row.state} ${row.sha256}`));
+    } else {
+      const { state, id: registrationId, ...answers } = receipt;
+      same("replay_exchange", ids.replay_exchange, {
+        request: { event_id: ids.replay_event_id, registration_id: registrationId, ...answers },
+        status: ids.replay_status,
+        response: receipt,
+      });
+      same("replay_event_id", ids.replay_event_id, dev10EventId("uc01-replay", ids.registration_id, ids.event_version));
+    }
+  } else if (id === "UC-02.exception") {
+    matches("quarantined listing", (read("/catalog/portfolios").at(-1)?.items ?? []).find(row => row.id === ids.catalog_id), {
+      snapshot_version: ids.snapshot_version, listing_state: "quarantined", published_listing_version: null,
+    });
+  } else if (id === "UC-02.normal" || id === "UC-02.recovered") {
+    const v = ids.snapshot_version;
+    // An earlier approved snapshot stays listed until this one is approved. A pause withdraws both.
+    const prior = ids.prior_approved_snapshot_version ?? null;
+    const states = [["pending_research", prior], ["pending_compliance", prior], ["approved", v], ["paused", null]]
+      .slice(0, id === "UC-02.normal" ? 3 : 4);
+    same("review responses", read(`/catalog/portfolios/${ids.catalog_id}/reviews`, "POST")
+      .map(row => [row.id, row.snapshot_version, row.listing_state, row.published_listing_version, row.version]),
+    states.map(([state, published], i) => [ids.catalog_id, v, state, published, ids.version - states.length + 1 + i]));
+    if (id === "UC-02.recovered") {
+      same("member catalogue", read("/member/catalog/portfolios")
+        .map(page => (page.items ?? []).filter(row => row.portfolio_ref === ids.portfolio_ref).map(row => row.id)),
+      [ids.member_visible_before_approve, ids.member_visible_after_approve, ids.member_visible_after_pause]);
+    }
+  } else if (id === "UC-04.normal" || id === "UC-04.exception") {
+    const [progress] = read(`/subscriptions/applications/${ids.application_id}`);
+    matches("application", progress, {
+      application_id: ids.application_id, application_version: ids.application_version,
+      evaluation_version: ids.evaluation_version, contract_id: ids.contract_id,
+    });
+    if (id === "UC-04.exception") {
+      same("LegendFlow state", progress?.legendflow, { state: ids.legendflow_state, receipt: ids.receipt_ref });
+    } else {
+      const { customer_signature: signature, payment, entitlement, legendflow, fixed_total: total } = progress ?? {};
+      matches("application links", progress, {
+        package_version_id: ids.package_version_id, preceding_contract_id: ids.preceding_contract_id,
+        checks: { kyc: "passed", suitability: "passed", business_clearance: "passed" },
+        company_acceptance: "accepted", contract_state: "effective",
+      });
+      same("signature", [signature?.state, signature?.id], ["verified", ids.signature_id]);
+      same("payment", payment, { state: "confirmed", id: ids.payment_id });
+      same("entitlement", entitlement, { state: "active", active_ids: ids.entitlements });
+      same("LegendFlow receipt", [legendflow?.state, legendflow?.receipt?.application_id], ["acknowledged", ids.application_id]);
+      const shown = {
+        "申辦狀態": "已承接", "方案成交總額": `${total?.amount} ${total?.currency}`, "客簽": `已驗證 ${signature?.at}`,
+        KYC: "通過", "適合度": "通過", "AML 業務准入": "通過", "公司承接": "已承接",
+        "契約生效": `已生效 ${progress?.effective_at}`, "財會收款": `已確認 ${payment?.id}`,
+        "訊號權益": `已開通 ${(entitlement?.active_ids ?? []).join("、")}`,
+        "LegendFlow 同步": `已收到合成回執 ${legendflow?.receipt?.receipt_ref} · ${legendflow?.receipt?.received_at}`,
+        "原契約": ids.preceding_contract_id,
+      };
+      same("acceptance_effective_entitlement_separate", seen.acceptance_effective_entitlement_separate, shown);
+      same("signature_verified", seen.signature_verified, shown["客簽"]);
+      same("fixed_total_matches", seen.fixed_total_matches, shown["方案成交總額"]);
+    }
+  } else if (id === "UC-07.entry") {
+    const [version] = read(`/report-versions/${ids.report_version_id}`);
+    matches("report version", version, {
+      id: ids.report_version_id, report_id: ids.report_id, version: ids.version, version_number: ids.version_number, state: "signed",
+      signature_id: ids.signature_id, bundle_manifest_sha256: ids.bundle_manifest_sha256, report_content_sha256: ids.report_content_sha256,
+    });
+    same("decision_event_matches", seen.decision_event_matches, `${version?.decision_scope?.event_id} · ${version?.decision_scope?.event_sha256}`);
+  } else if (id === "UC-07.normal") {
+    const publication = {
+      id: ids.publication_id, report_version_id: ids.report_version_id, signature_id: ids.signature_id,
+      audience_snapshot_id: ids.audience_snapshot_id, version: ids.publication_version, state: "published",
+    };
+    const [detail] = read(`/publications/${ids.publication_id}`);
+    matches("publication", detail, publication);
+    same("publication audience", String(seen.publication_state_and_audience).match(/受眾人數：(\d+)/)?.[1], String(detail?.recipient_count));
+    const [version] = read(`/report-versions/${ids.report_version_id}`);
+    matches("report version", version, {
+      id: ids.report_version_id, version: ids.report_version, version_number: ids.report_version_number,
+      state: "signed", signature_id: ids.signature_id,
+    });
+    same("sign_content_hash_matches", seen.sign_content_hash_matches, version?.report_content_sha256);
+    same("sign_bundle_hash_matches", seen.sign_bundle_hash_matches, version?.bundle_manifest_sha256);
+    const rows = (read("/deliveries")[0]?.items ?? []).filter(row => row.publication_id === ids.publication_id);
+    same("delivery", rows.map(row => [row.id, row.customer_id, row.version, row.state]),
+      [[ids.delivery_id, ids.customer_id, ids.delivery_version, "delivered"]]);
+  } else if (id === "UC-07.return") {
+    matches("failed report version", read(`/report-versions/${ids.report_version_id}`)[0], {
+      id: ids.report_version_id, version: ids.version, version_number: ids.version_number, state: "ready_to_sign", signature_id: null,
+    });
+    const publications = read("/publications")[0]?.items ?? [];
+    same("publications of the failed version", publications.filter(row => row.report_version_id === ids.report_version_id), []);
+    const control = publications.filter(row => row.report_version_id === ids.model_report_version_id);
+    same("signed control", control.map(row => [row.signature_id, row.state]), [[ids.model_signature_id, "published"]]);
+    if (!String(seen.signed_control_visible).startsWith(`${control[0]?.id} 簽署與受眾快照 報告版本 ${ids.model_report_version_id} `
+      + `簽署 ${ids.model_signature_id} 快照 ${control[0]?.audience_snapshot_id} `)) {
+      errors.push("UC-07.return: signed_control_visible is not the publication read for the control version");
+    }
+    same("callback_exchange", ids.callback_exchange, {
+      request: {
+        event_id: ids.callback_event_id, signature_request_id: ids.signature_request_id,
+        report_version_id: ids.report_version_id, verification_result: ids.callback_status,
+      },
+      status: 202,
+      response: { status: ids.callback_receipt_status, event_id: ids.callback_event_id, receipt_id: ids.callback_receipt_id },
+    });
+    same("callback_event_id", ids.callback_event_id, dev10EventId("uc07-failed-callback", ids.signature_request_id));
+  } else if (id === "UC-12.entry" || id === "UC-12.normal") {
+    const [before, after] = read("/crm/sources/S01/cohorts").map(body => body.cohorts ?? []);
+    same("source", [...read("/crm/sources/S01/cohorts"), ...read("/crm/sources/S02/cohorts")].map(body => body.source), ["S01", "S01", "S02"]);
+    if (id === "UC-12.entry") {
+      same("before_cohorts", ids.before_cohorts, before?.map(cohortCard));
+      same("after_cohorts", ids.after_cohorts, after?.map(cohortCard));
+      same("s01_cohort_cards_parsed_before", seen.s01_cohort_cards_parsed_before, before?.map(cohortText));
+      return errors;
+    }
+    const key = cohortKey({ ...ids.mature_cohort, rule_number: ids.rule_number, maturity_days: ids.observation_window_days });
+    for (const [side, rows, shown] of [
+      ["before", before, seen.s01_mature_cohort_visible_before_roundtrip],
+      ["after", after, {
+        ...fields(seen.s01_rule_and_window_visible_after_roundtrip, { heading: 0, meta: 0 }),
+        cell: seen.s01_mature_denominator_visible_after_roundtrip?.cell,
+      }],
+    ]) {
+      const found = (rows ?? []).filter(row => cohortKey(row) === key);
+      if (found.length !== 1) {
+        errors.push(`UC-12.normal: the ${side} response has no single matching mature cohort`);
+        continue;
+      }
+      const [row] = found;
+      matches(`${side} cohort`, { ...row, opportunity_ids: [...(row.opportunity_ids ?? [])].sort() }, {
+        sample: ids.mature_sample, denominator: ids.mature_denominator, assigned: ids.mature_assigned,
+        immature: ids.mature_immature, minimum_sample: ids.minimum_sample,
+        opportunity_ids: [...(ids.mature_opportunity_ids ?? [])].sort(),
+      });
+      same(`${side} screen`, shown, { ...cohortText(row), cell: cohortCell(row) });
+    }
+    same("cohort counts", [ids.cohorts_count, ids.mature_cohorts_count, ids.comparisons_count], [
+      after?.length, after?.filter(row => row.denominator > 0).length, read("/crm/sources/S01/cohorts")[1]?.comparisons?.length,
+    ]);
+  } else if (id === "UC-12.exception") {
+    const row = read("/crm/sources/S01/cohorts")[0]?.cohorts?.[0];
+    matches("first cohort", row, { rule_number: ids.rule_number, sample: ids.sample, denominator: ids.denominator, success_rate: ids.success_rate });
+    if (!row || !String(seen.insufficient_sample_not_zero_percent).startsWith(`來源整體 ${row.assigned}（${row.immature} 未成熟） ${cohortCell(row)} `)) {
+      errors.push("UC-12.exception: insufficient_sample_not_zero_percent does not show the first cohort");
+    }
+  } else if (id === "UC-03.exception") {
+    const matching = customer => read(`/customers/${customer}/portfolio-matching`);
+    const [current, historical] = matching(ids.customer_id);
+    const [denied] = matching(ids.no_match_customer_id);
+    matches("current assessment", read(`/suitability-assessments/${ids.assessment_ref}`)[0], { id: ids.assessment_ref, customer_id: ids.customer_id });
+    matches("current matching", current, { evaluation_version: ids.current_evaluation_version, assessment_ref: ids.assessment_ref });
+    if (!(current?.candidates ?? []).some(row => sameJson(fields(row, { market: 0, state: 0, reason: 0 }),
+      { market: "US", state: "excluded", reason: "market_restricted" }))) {
+      errors.push("UC-03.exception: the current matching response has no market-restricted US candidate");
+    }
+    matches("historical matching", historical, {
+      state: "no_match", reason: ids.historical_no_match_reason, evaluation_version: ids.historical_no_match_evaluation_version, candidates: [],
+    });
+    matches("denied assessment", read(`/suitability-assessments/${ids.no_match_assessment_ref}`)[0], {
+      id: ids.no_match_assessment_ref, customer_id: ids.no_match_customer_id, application_id: ids.no_match_application_id, state: "not_suitable",
+    });
+    matches("denied matching", denied, {
+      state: ids.current_no_match_state, reason: "suitability_denied", stale: false, assessment_ref: ids.no_match_assessment_ref,
+      evaluation_version: ids.no_match_evaluation_version, rule_version: ids.rule_version, candidates: [],
+    });
   }
   return errors;
 }
@@ -711,7 +1122,7 @@ const DEV10_CONTROLS = {
   "UC-02.recovered": ["UC-02.exception", "UC-02.normal"],
   "UC-04.exception": ["UC-04.normal"],
   "UC-07.return": ["UC-07.entry", "UC-07.normal"],
-  "UC-12.normal": ["UC-12.entry"],
+  "UC-12.normal": ["UC-12.entry", "UC-12.exception"],
 };
 
 export function validateDev10Controls(items) {
@@ -752,6 +1163,11 @@ export function validateDev10Controls(items) {
       same("model_report_version_id", seen[1].report_version_id);
       same("model_signature_id", seen[0].signature_id);
       same("model_signature_id", seen[1].signature_id);
+      for (const [check, key] of [["sign_content_hash_matches", "report_content_sha256"], ["sign_bundle_hash_matches", "bundle_manifest_sha256"]]) {
+        if (findPassingAssertion(controls[1].assertions, check)?.actual !== seen[0][key]) {
+          errors.push(`UC-07.return: ${check} in UC-07.normal is not the version UC-07.entry read`);
+        }
+      }
       const exc = byId.get("UC-07.exception")?.original_ids;
       if (exc && (ids.model_report_version_id === exc.version_id || ids.model_signature_id === exc.signature_id)) {
         errors.push("UC-07.return: model control cannot be borrowed from UC-07.exception");
@@ -764,6 +1180,14 @@ export function validateDev10Controls(items) {
         card && Object.keys(card).length === Object.keys(mature).length
         && Object.entries(mature).every(([key, value]) => card[key] === value));
       if (matches.length !== 1) errors.push("UC-12.normal: mature_cohort is not one of the UC-12.entry cohort cards");
+      // Each item reads the same synthetic cohort on its own page visit.
+      const key = cohortKey({ ...ids.mature_cohort, rule_number: ids.rule_number, maturity_days: ids.observation_window_days });
+      const cohorts = [item, ...controls].map(row => (row.http_responses ?? [])
+        .filter(r => r?.path === "/api/v1/crm/sources/S01/cohorts")
+        .map(r => (r.response_body?.cohorts ?? []).filter(cohort => cohortKey(cohort) === key))).flat();
+      if (cohorts.length < 6 || cohorts.some(found => found.length !== 1 || !sameJson(found, cohorts[0]))) {
+        errors.push("UC-12.normal: UC-12.entry and UC-12.exception read another sample for the same cohort");
+      }
     }
   }
   return errors;
@@ -771,7 +1195,7 @@ export function validateDev10Controls(items) {
 
 export function validateDev10PassedItem(item) {
   if (!item || item.status !== "passed") return [];
-  const errors = validateDev10Operation(item);
+  const errors = [...validateDev10Operation(item), ...dev10ReadbackErrors(item)];
   const ids = item.original_ids || {};
   const resps = Array.isArray(item.http_responses) ? item.http_responses : [];
   const assertions = Array.isArray(item.assertions) ? item.assertions : [];
@@ -1046,7 +1470,7 @@ function validateUc03Handoff(item) {
   ) {
     errors.push(`${id}: handoff is missing the F03 screen readbacks`);
   }
-  return errors;
+  return [...errors, ...dev10ReadbackErrors(item)];
 }
 
 export function validateItemRecord(item, expectedIds, images) {
@@ -1107,6 +1531,8 @@ export function validateItemRecord(item, expectedIds, images) {
       if (resp.if_match !== undefined && resp.if_match !== null && typeof resp.if_match !== "string") {
         errors.push(`${id}: http_responses[${i}].if_match must be string or null`);
       }
+      const contractError = writeContractError(resp);
+      if (contractError) errors.push(`${id}: ${contractError}`);
     }
   }
   if (!item.original_ids || typeof item.original_ids !== "object" || Array.isArray(item.original_ids)) {
@@ -1367,12 +1793,15 @@ export async function runOperationsSession(args, { scopes, executionOrder = null
       serviceWorkers: "block",
       acceptDownloads: true,
     });
+    const bodies = new WeakMap();
     await context.route("**/*", async route => {
       try {
         const url = new URL(route.request().url());
         assert.ok(url.origin === origin && !url.username && !url.password);
         const response = await route.fetch({ maxRedirects: 0 });
         assert.ok(response.status() < 300 || response.status() >= 400);
+        // Read here: the browser drops a response body on the next navigation.
+        if (url.pathname.startsWith("/api/")) bodies.set(route.request(), await response.body());
         await route.fulfill({ response });
       } catch {
         unhealthy = true;
@@ -1401,6 +1830,8 @@ export async function runOperationsSession(args, { scopes, executionOrder = null
             const path = sanitizeHttpPath(response.url());
             const status = response.status();
             const entry = { method, path, status };
+            const readback = projectResponse(path, status, bodies.get(response.request()));
+            if (readback !== undefined) entry.response_body = readback;
             if (WRITE_METHODS.has(method)) {
               const postData = response.request().postData();
               if (postData) {
@@ -2932,6 +3363,7 @@ async function runUc01To07(session) {
           callback_receipt_status: failedSig.callback_receipt_status,
           callback_receipt_id: failedSig.callback_receipt_id,
           callback_event_id: failedSig.callback_event_id,
+          callback_exchange: failedSig.exchange,
           callback_audit_reason: failedSig.callback_audit_reason,
           publications_for_version: sigCheck.publicationsForVersion,
           version: rvBody.version,
@@ -3066,6 +3498,7 @@ async function runUc01To07(session) {
         replay_status: replay.replay_status,
         replay_outcome: replay.replay_outcome,
         replay_event_id: replay.replay_event_id,
+        replay_exchange: replay.exchange,
         event_version: body.event_version,
       };
       await ensureVisibleInViewport(section, "UC-01.recovered receipt", "start");

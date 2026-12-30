@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 
 SCHEMA = "UX4-UAT-Operations-Windows/1"
 EXPECTED_PRODUCT_SHA = "7253c90065bbc2c5591360c4e25bb14255fe3efa"
@@ -80,7 +81,7 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
-ANY = object()
+ANY = object()  # compared with the response in _validate_dev10_readbacks
 DEV10_PORTFOLIO_REF = "pantheon-model-portfolio-dev10"
 # Receipts published by PR #710 (runs 51960658094/1 and 51960658096/1), before the DEV-10 operation contracts.
 PR710_RECEIPTS = frozenset((
@@ -335,13 +336,240 @@ def _same_json_types(left: object, right: object) -> bool:
     return True
 
 
+# Request bodies of the write endpoints these collectors use, from api/openapi.yaml at product 7253c900.
+# The product rejects a missing or an undeclared field, so a recorded success must carry exactly these.
+# A trailing "?" marks an optional field and "a|b" the allowed values. operations.mjs keeps the same table.
+WRITE_CONTRACTS: dict[str, tuple[dict[str, object], ...]] = {
+    "/aml/cases/*/actions": (
+        {"action": "=request_edd|request_information|escalate|record_investigation|record_filing_reference",
+         "reason_code": "text", "restricted_note_asset_id": "uuid", "restricted_evidence_ids?": "uuids0",
+         "due_at?": "time?"},
+    ),
+    "/aml/cases/*/decision": (
+        {"decision": "=approve|deny|request_information", "risk_level": "=low|standard|high",
+         "reason_code": "text", "restricted_evidence_ids": "uuids", "independent_reviewer_id?": "uuid?",
+         "expires_at?": "time?"},
+    ),
+    "/aml/payment-referrals": ({"original_payment_id": "uuid"},),
+    "/applications/*/withdrawal": ({"reason_code": "text", "note?": "text", "evidence_asset_ids?": "uuids0"},),
+    "/audit/plans/*/findings": (
+        {"title": "text", "description": "text", "severity": "=low|medium|high|critical", "due_on": "date",
+         "workpaper_id": "uuid", "responsible_unit": "=finance|customer_service", "owner_id": "uuid"},
+    ),
+    "/audit/plans/*/findings/*/remediation": ({"summary": "text", "evidence_text": "text"},),
+    "/audit/plans/*/findings/*/review": (
+        {"decision": "=return|close", "submission_sha256": "hex64", "note": "text"},
+    ),
+    "/audit/plans/*/reports": ({"note": "text"},),
+    "/audit/plans/*/workpapers": (
+        {"title": "text", "procedure": "text", "conclusion": "text", "sample_ids": "uuids"},
+    ),
+    "/catalog/portfolios/*/reviews": (
+        {"action": "=product_verified|research_verified|compliance_approved|request_changes|pause",
+         "reason_code": "text", "evidence_ref": "uuid", "note?": "text?"},
+    ),
+    "/compliance/materials/*/decisions": (
+        {"revision": "int1", "revision_sha256": "hex64", "decision": "=approve|return|withdraw",
+         "reason": "text", "evidence_asset_id": "uuid"},
+    ),
+    "/compliance/materials/*/submissions": ({"revision": "int1", "revision_sha256": "hex64"},),
+    "/compliance/materials/*/uses": (
+        {"revision": "int1", "revision_sha256": "hex64", "purpose": "=advertisement|event",
+         "audience": "=public|prospects|members", "channel": "=website|email|social|event|print",
+         "placement_ref": "text", "evidence_asset_id": "uuid", "cost_twd_cents": "int0", "opportunities": "int0",
+         "conversions": "int0"},
+    ),
+    "/compliance/materials/*/versions": (
+        {"title": "text", "purpose": "=advertisement|event", "audience": "=public|prospects|members",
+         "channel": "=website|email|social|event|print",
+         "service_scope": "=existing_services|model_signal_subscription|dedicated_member_portfolio",
+         "source_ref": "text", "content_asset_id": "uuid"},
+    ),
+    "/crm/opportunities/*/next-actions": (
+        {"owner_id": "uuid",
+         "action_type": "=call|message|meeting|complete_documents|renewal_offer|upgrade_assessment|resolve_issue",
+         "due_at": "time", "reason_code": "text", "note?": "text"},
+    ),
+    "/crm/opportunities/*/source-case": (
+        {"action": "=recommend"},
+        {"action": "=record_outcome", "outcome": "=contacted|unreachable|interested|deferred|applying",
+         "next_step": "text"},
+        {"action": "=close_failed", "outcome": "=declined|unsuitable|application_failed"},
+    ),
+    "/crm/sources/*/rules": (
+        {"action": "=draft", "number": "int1", "effective_from": "time",
+         "settings": {"maturity_days": "int1", "minimum_sample": "int1", "minimum_signals": "int0", "renewal_window_days?": "int1?"}},
+        {"action": "=simulate|approve|return", "number": "int1"},
+    ),
+    "/customers/*/portfolio-matching/evaluations": ({"action": "=evaluate|request_clarification"},),
+    "/decision-cases/*/actions": (
+        {"action": "=take|request_evidence|return_to_source|reopen|retain_original|supplement", "reason": "text"},
+        {"action": "=link_research", "reason": "text", "report_version_id": "uuid"},
+        {"action": "=assign_research", "reason": "text", "analyst_id": "uuid"},
+    ),
+    "/deliveries/*/reconciliation": ({"reason_code": "text", "last_known_provider_message_ref?": "text?"},),
+    "/finance/reconciliation-items/*/resolution": (
+        {"decision": "=match|correct_mapping|accept_timing|reject|escalate", "payment_id?": "uuid?",
+         "reason_code": "text", "evidence_asset_id": "uuid"},
+    ),
+    "/finance/refunds/preview": (
+        {"customer_id": "uuid", "contract_id": "uuid", "original_payment_id": "uuid", "case_id?": "uuid?",
+         "reason_code": "text", "requested_amount": {"amount": "decimal", "currency": "currency"},
+         "allocations": "list", "calculation_policy_version": "text", "customer_request_evidence_id": "uuid",
+         "preview_sha256?": "hex64"},
+    ),
+    "/finance/refunds/*/approval": (
+        {"decision": "=approve|reject|request_changes", "reason_code": "text", "note?": "text",
+         "evidence_asset_ids?": "uuids0"},
+    ),
+    "/finance/refunds/*/execution": (
+        {"approval_record_id": "uuid", "original_payment_id": "uuid", "provider_idempotency_key": "text",
+         "last_provider_status": "=not_submitted|confirmed_absent"},
+    ),
+    "/legendflow/registrations/*/correction-requests": (
+        {"requested_fields": "list", "reason_code": "text", "note?": "text"},
+    ),
+    "/member-portfolio-workspaces/*/authorization": (
+        {"scopes": "list0", "policy_version": "text", "policy_sha256": "hex64"},
+    ),
+    "/member-portfolio-workspaces/*/portfolio": ({"source_snapshot_id": "uuid", "advisor_id": "uuid"},),
+    "/member/portfolio-matching/selection": ({"action": "=select|decline|resume", "portfolio_refs": "list0"},),
+    "/operations/recovery/*/actions": (
+        {"action": "=query_original", "reason?": "null"},
+        {"action": "=handoff",
+         "reason": "=callback_evidence_required|provider_confirmation_required|domain_follow_up"},
+    ),
+    "/people/changes/*/decision": ({"decision": "=approve|return", "reason": "text"},),
+    "/people/staff/*/changes": (
+        {"kind": "=trade_declaration", "details": {"period": "month", "instruments": "list"},
+         "effective_at": "time", "reason": "text", "evidence_id": "uuid"},
+    ),
+    "/people/work-items/*/actions": (
+        {"action": "=recuse", "reason": "text", "evidence_id": "uuid"},
+        {"action": "=assign", "assignee_id": "uuid", "reason": "text", "evidence_id": "uuid"},
+    ),
+    "/report-versions/*/freeze": (
+        {"report_content_sha256": "hex64", "bundle_manifest_sha256": "hex64", "required_review_ids": "uuids0",
+         "canonicalization": "=RFC8785"},
+    ),
+    "/review-cases/*/research-versions": (
+        {"filename": "text", "content": "text", "change_summary": "text", "signal_text": "text",
+         "base_version_id?": "uuid?", "title?": "text?",
+         "instrument?": {"market": "text", "instrument_code": "text", "instrument_type": "=equity|etf|fund|bond|other_approved"}},
+    ),
+    "/review-cases/*/research-versions/*/publication-scope": (
+        {"action": "=entry|update|exit|hold|correction", "rationale": "text", "signal_text": "text",
+         "template_version": "text",
+         "audience_policy": {"policy_id": "uuid", "policy_version": "text", "service_codes": "list", "restriction_policy_version": "text"},
+         "valid_from": "time", "valid_until": "time", "supersedes_recommendation_version_id?": "uuid?"},
+    ),
+    "/review-cases/*/research-versions/*/review": (
+        {"review_type": "=professional|compliance", "disposition": "=approve|request_evidence|return|reject",
+         "note": "text",
+         "checklist": {"source_confirmed": "bool", "figures_confirmed": "bool", "risks_confirmed": "bool"}},
+    ),
+    "/service-cases/*/assignment": ({"assignee_id": "uuid", "reason_code": "text", "effective_at?": "time"},),
+    "/service-cases/*/interactions": (
+        {"channel": "=web|line|email|phone|onsite", "direction": "=inbound|outbound|internal",
+         "occurred_at": "time", "content_asset_id": "uuid", "summary": "text",
+         "publication_reference_ids?": "uuids0", "recording_consent_evidence_id?": "uuid?",
+         "external_message_id?": "text?"},
+    ),
+    "/service-cases/*/response-drafts": (
+        {"knowledge_version": "text", "approved_source_refs": "list",
+         "intent": "=status|procedure|approved_report_explanation|billing_explanation",
+         "requested_tone": "=professional|concise", "model_policy_version": "text"},
+    ),
+    "/service-response-drafts/*/approval": (
+        {"draft_content_sha256": "hex64", "decision": "=approve|reject",
+         "approval_mode": "=human_reviewed|approved_low_risk_template", "template_version": "text",
+         "policy_version": "text", "reason_code": "text", "publication_reference_ids": "uuids0",
+         "valid_until": "time"},
+    ),
+    "/subscriptions/applications": (
+        {"plan_id": "=model_signal|standard_member|dedicated_member", "handoff_id?": "uuid?",
+         "preceding_contract_id?": "uuid?"},
+    ),
+}
+FIELD_PATTERNS = {
+    "uuid": UUID_RE,
+    "hex64": HEX64,
+    "time": re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$", re.ASCII),
+    "date": re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII),
+    "month": re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$", re.ASCII),
+    "decimal": re.compile(r"^-?(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$", re.ASCII),
+    "currency": re.compile(r"^[A-Z]{3}$"),
+}
+
+
+def _field_matches(kind: object, value: object) -> bool:
+    if isinstance(kind, dict):
+        return _body_matches(kind, value, typed=True)
+    assert isinstance(kind, str)
+    if kind == "null":
+        return value is None
+    if kind.startswith("="):
+        return isinstance(value, str) and value in kind[1:].split("|")
+    if kind.endswith("?"):
+        return value is None or _field_matches(kind[:-1], value)
+    if kind == "bool":
+        return type(value) is bool
+    if kind.startswith("int"):
+        return type(value) is int and value >= int(kind[3:])
+    if kind.startswith("list"):
+        return isinstance(value, list) and (kind == "list0" or len(value) > 0)
+    if kind.startswith("uuids"):
+        return isinstance(value, list) and (kind == "uuids0" or len(value) > 0) and all(_is_uuid(v) for v in value)
+    if kind == "text":
+        return isinstance(value, str) and value.strip() != ""
+    return isinstance(value, str) and FIELD_PATTERNS[kind].fullmatch(value) is not None
+
+
+def _body_matches(shape: dict[str, object], body: object, *, typed: bool) -> bool:
+    if not isinstance(body, dict):
+        return False
+    fields = {key.removesuffix("?"): (kind, key.endswith("?")) for key, kind in shape.items()}
+    return set(body) <= set(fields) and all(
+        (not typed or _field_matches(kind, body[key])) if key in body else optional
+        for key, (kind, optional) in fields.items()
+    )
+
+
+def write_contract_error(response: dict[str, object]) -> str | None:
+    """None when the recorded request is one the product at M accepts. A 422 rejects a value, so only its fields count."""
+    method = response.get("method")
+    if method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    path = str(response.get("path")).removeprefix("/api/v1")
+    shapes = next((shapes for pattern, shapes in WRITE_CONTRACTS.items()
+                   if re.fullmatch(pattern.replace("*", "[^/]+"), path)), None)
+    if shapes is None:
+        return f"no request contract for {method} {response.get('path')}"
+    if any(_body_matches(shape, response.get("request_body"), typed=response.get("status") != 422) for shape in shapes):
+        return None
+    return f"request body of {method} {response.get('path')} does not match the product contract"
+
+
+DEV10_EVENT_NAMESPACE = uuid.UUID("9d0c1f5e-6c0a-5c53-9b53-0d1ed1a90010")
+
+
+def dev10_event_id(kind: str, *parts: object) -> str:
+    """The synthetic provider derives each event ID from the record it is about, so an ID of another event never matches."""
+    return str(uuid.uuid5(DEV10_EVENT_NAMESPACE, ":".join([kind, *map(str, parts)])))
+
+
 def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] | None:
     """Exact steps, business requests and observed values of a DEV-10 item or the control read beside it.
 
     `ui` lists every (type, target, detail). `http` lists every (method, path) in order, except the
-    page-load reads named in `ambient`. `checks` lists every assertion in order with its actual value;
-    ANY marks a value matched separately against the screen text.
+    page-load reads named in `ambient`. `checks` lists every assertion in order with its actual value or
+    the pattern its whole text must match. ANY marks a value compared with the response it was read from.
     """
+    def text(*parts: object) -> re.Pattern[str]:
+        return re.compile("".join(map(str, parts)), re.ASCII)
+
+    iso_time = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z"
+
     def get(*paths: object) -> list[tuple[str, str]]:
         return [("GET", str(path)) for path in paths]
 
@@ -367,7 +595,7 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
                 ("customer_id_matches", customer),
                 ("questionnaire_version_submitted", ids.get("answers_version")),
                 ("questionnaire_hash_sha256", ids.get("answer_sha256")),
-                ("attachment_unreadable_and_sha256", ANY),
+                ("attachment_unreadable_and_sha256", text(r"\d+ \S+ unreadable ", ids.get("attachment_sha256"))),
             ]
         elif item_id == "UC-01.recovered":
             operation["checks"] = [
@@ -385,10 +613,16 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
             "http": get("/api/v1/catalog/portfolios", "/api/v1/catalog/portfolios"),
             "checks": [
                 ("catalog_reload_200", 200),
-                ("quarantined_state", ANY),
-                ("not_published", ANY),
+                ("quarantined_state", text(
+                    r".+ 快照 v", ids.get("snapshot_version"),
+                    r" .+ · 未驗證 來源／績效隔離 performance_not_verified 尚未上架",
+                )),
+                ("not_published", text(
+                    r".+ 快照 v", ids.get("snapshot_version"),
+                    r" .+ · 未驗證 來源／績效隔離 performance_not_verified 尚未上架",
+                )),
                 ("no_review_actions_on_quarantined", 0),
-                ("performance_unverified_in_details", ANY),
+                ("performance_unverified_in_details", text(r"-?[\d.,]+%・未驗證・\S.*")),
             ],
         }
     if item_id in ("UC-02.normal", "UC-02.recovered"):
@@ -411,9 +645,13 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
                 "ambient": ("/api/v1/catalog/portfolios",),
                 "checks": [
                     ("catalog_review_product-operator_200", 200),
-                    ("after_product_not_published", ANY),
+                    ("after_product_not_published", text(
+                        r"pending_research / .+ 快照 v", ids.get("snapshot_version"), r" .+ 待研究核對 尚未上架(?: 退回補正| 暫停上架)*",
+                    )),
                     ("catalog_review_research-supervisor_200", 200),
-                    ("after_research_not_published", ANY),
+                    ("after_research_not_published", text(
+                        r"pending_compliance / .+ 快照 v", ids.get("snapshot_version"), r" .+ 待法遵核准 尚未上架(?: 退回補正| 暫停上架)*",
+                    )),
                     ("catalog_review_compliance-reviewer_200", 200),
                     (f"after_compliance_approved_v{ids.get('snapshot_version')}",
                      f"approved / v{ids.get('snapshot_version')}"),
@@ -462,10 +700,10 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
         else:
             operation["checks"] = [
                 ("progress_get_200", 200),
-                ("signature_verified", ANY),
+                ("signature_verified", text("已驗證 ", iso_time)),
                 ("checks_passed", {"kyc": "通過", "suit": "通過", "aml": "通過"}),
                 ("acceptance_effective_entitlement_separate", ANY),
-                ("fixed_total_matches", ANY),
+                ("fixed_total_matches", text(r"\d+\.\d{2} [A-Z]{3}")),
             ]
         return operation
     if item_id == "UC-07.entry":
@@ -483,7 +721,7 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
                 ("exact_version_shown", f"{rv_id}（v{ids.get('version_number')}）"),
                 ("content_hash_matches", ids.get("report_content_sha256")),
                 ("bundle_hash_matches", ids.get("bundle_manifest_sha256")),
-                ("decision_event_matches", ANY),
+                ("decision_event_matches", text("[0-9a-f-]{36} · [0-9a-f]{64}")),
                 ("already_signed_cannot_resign", True),
             ],
         }
@@ -502,7 +740,9 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
             "http_statuses": [200, 200, 403, 200, 200],
             "checks": [
                 ("publication_get_200", 200),
-                ("publication_state_and_audience", ANY),
+                ("publication_state_and_audience", text(
+                    r"原內容 狀態：published 受眾人數：[1-9]\d* 報告版本：", rv_id, r" 有效期限：\S.*",
+                )),
                 ("publication_signature_and_snapshot", {
                     "signature": ids.get("signature_id"), "audience": ids.get("audience_snapshot_id"),
                 }),
@@ -513,8 +753,12 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
                 ("sign_button_disabled", True),
                 ("deliveries_get_200", 200),
                 ("unique_delivery_row_for_publication_and_member", 1),
-                ("delivery_summary_unique_delivered", ANY),
-                ("target_row_delivered_in_dom", ANY),
+                ("delivery_summary_unique_delivered",
+                 f"發布 {pub_id} 會員 ID 共 1 筆 · 未知 0 · 失敗 0 · 停止 0 · 已送達 1"),
+                ("target_row_delivered_in_dom", text(
+                    pub_id, " 交付 ", ids.get("delivery_id"), " ", str(ids.get("customer_id"))[:8],
+                    r"… \S+ 已送達 .+ 查看原始回執與對帳",
+                )),
                 ("single_publication_for_member_content", [pub_id]),
             ],
         }
@@ -543,6 +787,7 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
         if item_id == "UC-12.normal":
             operation["checks"] = [
                 ("s01_cohorts_200", 200),
+                ("s01_mature_cohort_visible_before_roundtrip", ANY),
                 ("s02_cohorts_200", 200),
                 ("s01_return_cohorts_200", 200),
                 ("s01_mature_denominator_visible_after_roundtrip", ANY),
@@ -551,12 +796,12 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
         else:
             operation["checks"] = [
                 ("s01_cohorts_200", 200),
-                ("s01_active_status_before", ANY),
+                ("s01_active_status_before", text(r"新客留資・\S.* 更新（台北）・合成資料")),
                 ("s01_cohort_cards_parsed_before", ANY),
                 ("s02_cohorts_200", 200),
-                ("s02_active_status_switched", ANY),
+                ("s02_active_status_switched", text(r"活動後同意聯絡・\S.* 更新（台北）・合成資料")),
                 ("s01_return_cohorts_200", 200),
-                ("s01_active_status_after", ANY),
+                ("s01_active_status_after", text(r"新客留資・\S.* 更新（台北）・合成資料")),
                 ("s01_cohort_conditions_unchanged_after_roundtrip", ANY),
             ]
         return operation
@@ -595,7 +840,12 @@ def _validate_dev10_operation(item: dict[str, object]) -> None:
         f"{item_id}: assertions do not match the required operation",
     )
     for row, (name, value) in zip(checks, operation["checks"], strict=True):
-        if value is not ANY:
+        if isinstance(value, re.Pattern):
+            require(
+                isinstance(row["actual"], str) and value.fullmatch(row["actual"]) is not None,
+                f"{item_id}: {name} observed {row['actual']!r}, expected {value.pattern!r}",
+            )
+        elif value is not ANY:
             require(
                 json.dumps(row["actual"], sort_keys=True) == json.dumps(value, sort_keys=True)
                 and _same_json_types(row["actual"], value),
@@ -603,13 +853,258 @@ def _validate_dev10_operation(item: dict[str, object]) -> None:
             )
 
 
+def _cohort_key(row: dict[str, object]) -> tuple[object, ...]:
+    return tuple(row.get(key) for key in ("offer", "rule_number", "month", "segment", "campaign", "maturity_days"))
+
+
+def _cohort_text(row: dict[str, object]) -> dict[str, str]:
+    return {
+        "heading": f"{row.get('offer')}・v{row.get('rule_number')}・{row.get('month')}",
+        "meta": f"{row.get('segment')}／{row.get('campaign')}・{row.get('maturity_days')} 天觀察期",
+    }
+
+
+def _cohort_cell(row: dict[str, object]) -> str:
+    sample, floor = row.get("sample"), row.get("minimum_sample")
+    short = type(sample) is int and type(floor) is int and sample < floor
+    return f"{sample}／{row.get('denominator')}" + (f"・樣本不足（至少 {floor}）" if short else "")
+
+
+def _validate_dev10_readbacks(item: dict[str, object]) -> None:
+    """Compare a DEV-10 item, or its control read, with the responses its own page visits received."""
+    item_id, ids = str(item["id"]), item["original_ids"]
+    seen = {a["check"]: a["actual"] for a in item["assertions"]}
+
+    def same(label: str, actual: object, expected: object) -> None:
+        require(
+            json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            f"{item_id}: {label} {actual!r} does not match the response read for this item ({expected!r})",
+        )
+
+    def read(path: str, method: str = "GET") -> list[dict[str, object]]:
+        return [r.get("response_body") or {} for r in item["http_responses"]
+                if r["method"] == method and r["path"] == f"/api/v1{path}" and 200 <= r["status"] < 300]
+
+    def first(rows: list[dict[str, object]]) -> dict[str, object]:
+        return rows[0] if rows else {}
+
+    def matches(label: str, row: dict[str, object], expected: dict[str, object]) -> None:
+        same(label, {key: row.get(key) for key in expected}, expected)
+
+    if item_id in ("UC-01.entry", "UC-01.recovered"):
+        answers = {key: ids.get(key) for key in ("customer_id", "event_version", "answers_version", "answer_sha256")}
+        receipt = {"id": ids.get("registration_id"), "state": "attachment_unreadable", **answers}
+        registration = first(read(f"/legendflow/registrations/{ids.get('registration_id')}"))
+        matches("registration receipt", registration, receipt)
+        if item_id == "UC-01.entry":
+            same("attachment_unreadable_and_sha256", [seen.get("attachment_unreadable_and_sha256")], [
+                f"{row.get('attachment_version')} {row.get('media_type')} {row.get('state')} {row.get('sha256')}"
+                for row in registration.get("attachments") or [] if row.get("sha256") == ids.get("attachment_sha256")
+            ])
+        else:
+            same("replay_exchange", ids.get("replay_exchange"), {
+                "request": {"event_id": ids.get("replay_event_id"), "registration_id": ids.get("registration_id"), **answers},
+                "status": ids.get("replay_status"),
+                "response": receipt,
+            })
+            same("replay_event_id", ids.get("replay_event_id"),
+                 dev10_event_id("uc01-replay", ids.get("registration_id"), ids.get("event_version")))
+    elif item_id == "UC-02.exception":
+        pages = read("/catalog/portfolios")
+        rows = [r for r in (pages[-1].get("items") or [] if pages else []) if r.get("id") == ids.get("catalog_id")]
+        matches("quarantined listing", first(rows), {
+            "snapshot_version": ids.get("snapshot_version"), "listing_state": "quarantined", "published_listing_version": None,
+        })
+    elif item_id in ("UC-02.normal", "UC-02.recovered"):
+        v, last = ids.get("snapshot_version"), ids.get("version")
+        # An earlier approved snapshot stays listed until this one is approved. A pause withdraws both.
+        prior = ids.get("prior_approved_snapshot_version")
+        states = [("pending_research", prior), ("pending_compliance", prior), ("approved", v), ("paused", None)]
+        states = states[:3] if item_id == "UC-02.normal" else states
+        require(_is_positive_int(last), f"{item_id}: version must be positive int")
+        same("review responses", [
+            [r.get(key) for key in ("id", "snapshot_version", "listing_state", "published_listing_version", "version")]
+            for r in read(f"/catalog/portfolios/{ids.get('catalog_id')}/reviews", "POST")
+        ], [[ids.get("catalog_id"), v, state, published, last - len(states) + 1 + n]
+            for n, (state, published) in enumerate(states)])
+        if item_id == "UC-02.recovered":
+            same("member catalogue", [
+                [r.get("id") for r in page.get("items") or [] if r.get("portfolio_ref") == ids.get("portfolio_ref")]
+                for page in read("/member/catalog/portfolios")
+            ], [ids.get(f"member_visible_{when}") for when in ("before_approve", "after_approve", "after_pause")])
+    elif item_id in ("UC-04.normal", "UC-04.exception"):
+        progress = first(read(f"/subscriptions/applications/{ids.get('application_id')}"))
+        matches("application", progress, {
+            key: ids.get(key) for key in ("application_id", "application_version", "evaluation_version", "contract_id")
+        })
+        legendflow = progress.get("legendflow") or {}
+        if item_id == "UC-04.exception":
+            same("LegendFlow state", legendflow, {"state": ids.get("legendflow_state"), "receipt": ids.get("receipt_ref")})
+        else:
+            signature, payment, entitlement, total = (
+                progress.get(key) or {} for key in ("customer_signature", "payment", "entitlement", "fixed_total"))
+            receipt = legendflow.get("receipt") or {}
+            matches("application links", progress, {
+                "package_version_id": ids.get("package_version_id"), "preceding_contract_id": ids.get("preceding_contract_id"),
+                "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "passed"},
+                "company_acceptance": "accepted", "contract_state": "effective",
+            })
+            same("signature", [signature.get("state"), signature.get("id")], ["verified", ids.get("signature_id")])
+            same("payment", payment, {"state": "confirmed", "id": ids.get("payment_id")})
+            same("entitlement", entitlement, {"state": "active", "active_ids": ids.get("entitlements")})
+            same("LegendFlow receipt", [legendflow.get("state"), receipt.get("application_id")],
+                 ["acknowledged", ids.get("application_id")])
+            shown = {
+                "申辦狀態": "已承接", "方案成交總額": f"{total.get('amount')} {total.get('currency')}",
+                "客簽": f"已驗證 {signature.get('at')}", "KYC": "通過", "適合度": "通過", "AML 業務准入": "通過",
+                "公司承接": "已承接", "契約生效": f"已生效 {progress.get('effective_at')}",
+                "財會收款": f"已確認 {payment.get('id')}",
+                "訊號權益": "已開通 " + "、".join(map(str, entitlement.get("active_ids") or [])),
+                "LegendFlow 同步": f"已收到合成回執 {receipt.get('receipt_ref')} · {receipt.get('received_at')}",
+                "原契約": ids.get("preceding_contract_id"),
+            }
+            same("acceptance_effective_entitlement_separate", seen.get("acceptance_effective_entitlement_separate"), shown)
+            same("signature_verified", seen.get("signature_verified"), shown["客簽"])
+            same("fixed_total_matches", seen.get("fixed_total_matches"), shown["方案成交總額"])
+    elif item_id == "UC-07.entry":
+        version = first(read(f"/report-versions/{ids.get('report_version_id')}"))
+        matches("report version", version, {
+            "id": ids.get("report_version_id"), "state": "signed",
+            **{key: ids.get(key) for key in ("report_id", "version", "version_number", "signature_id",
+                                             "bundle_manifest_sha256", "report_content_sha256")},
+        })
+        decision = version.get("decision_scope") or {}
+        same("decision_event_matches", seen.get("decision_event_matches"),
+             f"{decision.get('event_id')} · {decision.get('event_sha256')}")
+    elif item_id == "UC-07.normal":
+        publication = first(read(f"/publications/{ids.get('publication_id')}"))
+        matches("publication", publication, {
+            "id": ids.get("publication_id"), "version": ids.get("publication_version"), "state": "published",
+            **{key: ids.get(key) for key in ("report_version_id", "signature_id", "audience_snapshot_id")},
+        })
+        audience = re.search(r"受眾人數：(\d+)", str(seen.get("publication_state_and_audience")))
+        same("publication audience", audience and audience[1], str(publication.get("recipient_count")))
+        version = first(read(f"/report-versions/{ids.get('report_version_id')}"))
+        matches("report version", version, {
+            "id": ids.get("report_version_id"), "version": ids.get("report_version"),
+            "version_number": ids.get("report_version_number"), "state": "signed", "signature_id": ids.get("signature_id"),
+        })
+        same("sign_content_hash_matches", seen.get("sign_content_hash_matches"), version.get("report_content_sha256"))
+        same("sign_bundle_hash_matches", seen.get("sign_bundle_hash_matches"), version.get("bundle_manifest_sha256"))
+        same("delivery", [
+            [r.get(key) for key in ("id", "customer_id", "version", "state")]
+            for r in first(read("/deliveries")).get("items") or [] if r.get("publication_id") == ids.get("publication_id")
+        ], [[ids.get("delivery_id"), ids.get("customer_id"), ids.get("delivery_version"), "delivered"]])
+    elif item_id == "UC-07.return":
+        matches("failed report version", first(read(f"/report-versions/{ids.get('report_version_id')}")), {
+            "id": ids.get("report_version_id"), "version": ids.get("version"), "version_number": ids.get("version_number"),
+            "state": "ready_to_sign", "signature_id": None,
+        })
+        publications = first(read("/publications")).get("items") or []
+        same("publications of the failed version",
+             [r for r in publications if r.get("report_version_id") == ids.get("report_version_id")], [])
+        control = [r for r in publications if r.get("report_version_id") == ids.get("model_report_version_id")]
+        same("signed control", [[r.get("signature_id"), r.get("state")] for r in control],
+             [[ids.get("model_signature_id"), "published"]])
+        require(
+            str(seen.get("signed_control_visible")).startswith(
+                f"{control[0].get('id')} 簽署與受眾快照 報告版本 {ids.get('model_report_version_id')} "
+                f"簽署 {ids.get('model_signature_id')} 快照 {control[0].get('audience_snapshot_id')} "),
+            f"{item_id}: signed_control_visible is not the publication read for the control version",
+        )
+        same("callback_exchange", ids.get("callback_exchange"), {
+            "request": {
+                "event_id": ids.get("callback_event_id"), "signature_request_id": ids.get("signature_request_id"),
+                "report_version_id": ids.get("report_version_id"), "verification_result": ids.get("callback_status"),
+            },
+            "status": 202,
+            "response": {"status": ids.get("callback_receipt_status"), "event_id": ids.get("callback_event_id"),
+                         "receipt_id": ids.get("callback_receipt_id")},
+        })
+        same("callback_event_id", ids.get("callback_event_id"),
+             dev10_event_id("uc07-failed-callback", ids.get("signature_request_id")))
+    elif item_id in ("UC-12.entry", "UC-12.normal"):
+        pages = read("/crm/sources/S01/cohorts")
+        same("source", [p.get("source") for p in (*pages, *read("/crm/sources/S02/cohorts"))], ["S01", "S01", "S02"])
+        before, after = (page.get("cohorts") or [] for page in pages)
+        if item_id == "UC-12.entry":
+            def card(row: dict[str, object]) -> dict[str, object]:
+                return {
+                    "offer": row.get("offer"), "ruleVersion": f"v{row.get('rule_number')}", "month": row.get("month"),
+                    "segment": row.get("segment"), "campaign": row.get("campaign"), "maturityDays": row.get("maturity_days"),
+                }
+
+            same("before_cohorts", ids.get("before_cohorts"), [card(r) for r in before])
+            same("after_cohorts", ids.get("after_cohorts"), [card(r) for r in after])
+            same("s01_cohort_cards_parsed_before", seen.get("s01_cohort_cards_parsed_before"), [_cohort_text(r) for r in before])
+            return
+        cohort = ids.get("mature_cohort") if isinstance(ids.get("mature_cohort"), dict) else {}
+        key = _cohort_key({**cohort, "rule_number": ids.get("rule_number"), "maturity_days": ids.get("observation_window_days")})
+        window = seen.get("s01_rule_and_window_visible_after_roundtrip")
+        cell = seen.get("s01_mature_denominator_visible_after_roundtrip")
+        window, cell = (value if isinstance(value, dict) else {} for value in (window, cell))
+        for side, rows, shown in (
+            ("before", before, seen.get("s01_mature_cohort_visible_before_roundtrip")),
+            ("after", after, {"heading": window.get("heading"), "meta": window.get("meta"), "cell": cell.get("cell")}),
+        ):
+            found = [r for r in rows if _cohort_key(r) == key]
+            require(len(found) == 1, f"{item_id}: the {side} response has no single matching mature cohort")
+            row = found[0]
+            matches(f"{side} cohort", {**row, "opportunity_ids": sorted(row.get("opportunity_ids") or [])}, {
+                "sample": ids.get("mature_sample"), "denominator": ids.get("mature_denominator"),
+                "assigned": ids.get("mature_assigned"), "immature": ids.get("mature_immature"),
+                "minimum_sample": ids.get("minimum_sample"),
+                "opportunity_ids": sorted(map(str, ids.get("mature_opportunity_ids") or [])),
+            })
+            same(f"{side} screen", shown, {**_cohort_text(row), "cell": _cohort_cell(row)})
+        same("cohort counts", [ids.get(k) for k in ("cohorts_count", "mature_cohorts_count", "comparisons_count")], [
+            len(after), sum(1 for r in after if (r.get("denominator") or 0) > 0), len(pages[1].get("comparisons") or []),
+        ])
+    elif item_id == "UC-12.exception":
+        row = first(first(read("/crm/sources/S01/cohorts")).get("cohorts") or [])
+        matches("first cohort", row, {key: ids.get(key) for key in ("rule_number", "sample", "denominator", "success_rate")})
+        require(
+            str(seen.get("insufficient_sample_not_zero_percent")).startswith(
+                f"來源整體 {row.get('assigned')}（{row.get('immature')} 未成熟） {_cohort_cell(row)} "),
+            f"{item_id}: insufficient_sample_not_zero_percent does not show the first cohort",
+        )
+    elif item_id == "UC-03.exception":
+        pages = read(f"/customers/{ids.get('customer_id')}/portfolio-matching")
+        current, historical = (pages + [{}, {}])[:2]
+        matches("current assessment", first(read(f"/suitability-assessments/{ids.get('assessment_ref')}")),
+                {"id": ids.get("assessment_ref"), "customer_id": ids.get("customer_id")})
+        matches("current matching", current,
+                {"evaluation_version": ids.get("current_evaluation_version"), "assessment_ref": ids.get("assessment_ref")})
+        require(
+            any([c.get(k) for k in ("market", "state", "reason")] == ["US", "excluded", "market_restricted"]
+                for c in current.get("candidates") or []),
+            f"{item_id}: the current matching response has no market-restricted US candidate",
+        )
+        matches("historical matching", historical, {
+            "state": "no_match", "reason": ids.get("historical_no_match_reason"),
+            "evaluation_version": ids.get("historical_no_match_evaluation_version"), "candidates": [],
+        })
+        matches("denied assessment", first(read(f"/suitability-assessments/{ids.get('no_match_assessment_ref')}")), {
+            "id": ids.get("no_match_assessment_ref"), "customer_id": ids.get("no_match_customer_id"),
+            "application_id": ids.get("no_match_application_id"), "state": "not_suitable",
+        })
+        matches("denied matching", first(read(f"/customers/{ids.get('no_match_customer_id')}/portfolio-matching")), {
+            "state": ids.get("current_no_match_state"), "reason": "suitability_denied", "stale": False,
+            "assessment_ref": ids.get("no_match_assessment_ref"), "evaluation_version": ids.get("no_match_evaluation_version"),
+            "rule_version": ids.get("rule_version"), "candidates": [],
+        })
+
+
 def _validate_dev10_passed_causal_fields(
     item_id: str,
     original_ids: dict[str, object],
     item: dict[str, object],
+    published_710: bool = False,
 ) -> None:
     """Match a passed DEV-10 item, or its control read, with the recorded operation and screen values."""
     _validate_dev10_operation(item)
+    if not published_710:  # The pinned #710 originals predate the recorded response fields.
+        _validate_dev10_readbacks(item)
     http_responses = item.get("http_responses") if isinstance(item.get("http_responses"), list) else []
     assertions = item.get("assertions") if isinstance(item.get("assertions"), list) else []
 
@@ -999,17 +1494,16 @@ def _validate_uc03_handoff(item: dict[str, object]) -> None:
     require(
         [a["check"] for a in rows] == UC03_REQUIRED_CHECKS
         and len(seen) == len(UC03_REQUIRED_CHECKS)
-        and seen.get("matching_get_200") == 200
+        and all(type(seen.get(key)) is int and seen[key] == 200 for key in UC03_REQUIRED_CHECKS if key.endswith("_get_200"))
         and str(seen.get("single_cross_border_excluded")).endswith("已排除 · 市場受限制 —")
         and seen.get("historical_no_match_state_in_dom") == "無匹配"
         and isinstance(seen.get("historical_no_match_reason_visible"), str)
         and seen.get("historical_no_match_reason_visible") == reason_label
-        and seen.get("current_assessment_get_200") == 200
         and seen.get("current_assessment_owner") is True
-        and seen.get("current_no_match_get_200") == 200
         and seen.get("current_no_match_verified") == [],
         f"{item_id}: handoff is missing the F03 screen readbacks",
     )
+    _validate_dev10_readbacks(item)
 
 
 def _validate_item(
@@ -1070,6 +1564,9 @@ def _validate_item(
                 resp["if_match"] is None or isinstance(resp["if_match"], str),
                 f"{item_id}.http_responses[{idx}].if_match must be str or null",
             )
+        if not published_710:
+            contract_error = write_contract_error(resp)
+            require(contract_error is None, f"{item_id}: {contract_error}")
 
     original_ids = item.get("original_ids")
     require(isinstance(original_ids, dict), f"{item_id}.original_ids must be an object")
@@ -1120,7 +1617,7 @@ def _validate_item(
             _has_original_version(original_ids),
             f"{item_id}: passed item original_ids requires a non-empty original version (version / *_version / *_version_number)",
         )
-        _validate_dev10_passed_causal_fields(item_id, original_ids, item)
+        _validate_dev10_passed_causal_fields(item_id, original_ids, item, published_710)
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
@@ -1154,7 +1651,7 @@ DEV10_CONTROLS = {
     "UC-02.recovered": ("UC-02.exception", "UC-02.normal"),
     "UC-04.exception": ("UC-04.normal",),
     "UC-07.return": ("UC-07.entry", "UC-07.normal"),
-    "UC-12.normal": ("UC-12.entry",),
+    "UC-12.normal": ("UC-12.entry", "UC-12.exception"),
 }
 
 
@@ -1201,6 +1698,11 @@ def _validate_dev10_controls(items: list[dict[str, object]]) -> None:
             require_same("model_report_version_id", seen[1].get("report_version_id"))
             require_same("model_signature_id", seen[0].get("signature_id"))
             require_same("model_signature_id", seen[1].get("signature_id"))
+            for check, key in (("sign_content_hash_matches", "report_content_sha256"),
+                               ("sign_bundle_hash_matches", "bundle_manifest_sha256")):
+                shown = _find_assertion(controls[1]["assertions"], check)
+                require(shown is not None and shown["actual"] == seen[0].get(key),
+                        f"{item_id}: {check} in UC-07.normal is not the version UC-07.entry read")
             exc = by_id.get("UC-07.exception", {}).get("original_ids")
             if isinstance(exc, dict):
                 require(
@@ -1220,6 +1722,18 @@ def _validate_dev10_controls(items: list[dict[str, object]]) -> None:
             require(
                 cards.count(mature) == 1,
                 f"{item_id}: mature_cohort is not one of the UC-12.entry cohort cards",
+            )
+            # Each item reads the same synthetic cohort on its own page visit.
+            key = _cohort_key({**ids["mature_cohort"], "rule_number": ids["rule_number"],
+                               "maturity_days": ids["observation_window_days"]})
+            cohorts = [
+                [c for c in (r.get("response_body") or {}).get("cohorts") or [] if _cohort_key(c) == key]
+                for row in (by_id[item_id], *controls) for r in row["http_responses"]
+                if r["path"] == "/api/v1/crm/sources/S01/cohorts"
+            ]
+            require(
+                len(cohorts) >= 6 and all(len(found) == 1 and found == cohorts[0] for found in cohorts),
+                f"{item_id}: UC-12.entry and UC-12.exception read another sample for the same cohort",
             )
 
 
@@ -2592,9 +3106,10 @@ def prepare_dev10_operations_fixture(
     # Reconstruct exact v2 submitted registration event from captured webhook payload
     # (or fallback with a fresh verified identity proof if invoked directly without spy).
     # Schema: modules/customer_identity_application/service.py:853-896 & domain.py:368-389
+    replay_event_id = dev10_event_id("uc01-replay", reg_id, before_receipt["event_version"])
     if captured_reg_v2 is not None:
         replay_payload = dict(captured_reg_v2)
-        replay_payload["event_id"] = str(uuid4())
+        replay_payload["event_id"] = replay_event_id
     else:
         from datetime import timedelta as _td
         from modules.customer_identity_application.ports import VerifiedIdentity as _VI
@@ -2625,7 +3140,7 @@ def prepare_dev10_operations_fixture(
                     "readable": bool(att.get("readable", False)),
                 })
         replay_payload = {
-            "event_id": str(uuid4()),
+            "event_id": replay_event_id,
             "registration_id": reg_id,
             "verified_identity_proof_ref": fresh_proof.asset_id,
             "event_version": before_receipt["event_version"],
@@ -2683,6 +3198,14 @@ def prepare_dev10_operations_fixture(
         "answer_sha256": after_receipt["answer_sha256"],
         "event_version": after_receipt["event_version"],
         "customer_count": count_after,
+        # The event as sent and the receipt it returned.
+        "exchange": {
+            "request": {key: replay_payload[key] for key in (
+                "event_id", "registration_id", "customer_id", "event_version", "answers_version", "answer_sha256")},
+            "status": replay_resp.status,
+            "response": {key: replay_body[key] for key in (
+                "id", "state", "customer_id", "event_version", "answers_version", "answer_sha256")},
+        },
     }
 
     # 2. UC-02.recovered — Seed a dedicated DEV-10 lineage (pantheon-model-portfolio-dev10)
@@ -2848,7 +3371,11 @@ def prepare_dev10_operations_fixture(
         else:
             raise ValueError("UC-07.return did not trigger deferred signature callback")
 
-    failed_cb = {**sig_body, "event_id": str(uuid4()), "verification_result": "failed"}
+    failed_cb = {
+        **sig_body,
+        "event_id": dev10_event_id("uc07-failed-callback", sig_body["signature_request_id"]),
+        "verification_result": "failed",
+    }
     cb_resp = seeder.call(
         "signature-adapter",
         "POST",
@@ -2905,6 +3432,12 @@ def prepare_dev10_operations_fixture(
         "callback_event_id": failed_cb["event_id"],
         "callback_audit_reason": audit_matches[-1],
         "callback_http_status": cb_resp.status,
+        "exchange": {
+            "request": {key: failed_cb[key] for key in (
+                "event_id", "signature_request_id", "report_version_id", "verification_result")},
+            "status": cb_resp.status,
+            "response": {key: cb_body[key] for key in ("status", "event_id", "receipt_id")},
+        },
         "publications_for_version": 0,
     }
 
