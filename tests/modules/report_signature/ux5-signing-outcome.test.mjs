@@ -107,9 +107,9 @@ async function mount(t, options = {}) {
     throw new Error("unexpected GET " + path);
   };
   let app;
-  server.open = async () => {
+  server.open = async (actor = identity) => {
     app = createRoot(document.querySelector("main"));
-    await act(async () => app.render(createElement(SignScreen, { path: `/report-versions/${server.row.id}/sign`, template: "/report-versions/:id/sign", identity, fetcher })));
+    await act(async () => app.render(createElement(SignScreen, { path: `/report-versions/${server.row.id}/sign`, template: "/report-versions/:id/sign", identity: actor, fetcher })));
     await act(async () => { await new Promise(done => setTimeout(done)); });
   };
   server.close = () => act(() => app.unmount());
@@ -251,6 +251,41 @@ test("UC-07-D keeps exclusions when only the main item is confirmed", async t =>
   assert.deepEqual(server.posts[0].body.items.map(row => row.report_version_id), [main.id]);
   assert.deepEqual(server.posts[0].body.exclusions, [{ report_version_id: second.id, reason_code: "insufficient_data" }]);
   assert.match(page(), /排除 1 件.*資料不足/);
+});
+
+test("UC-07-D another signer cannot consume the pending batch for this version", async t => {
+  const server = await mount(t, { others: [second] });
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.match(page(), /批次簽署結果未知/);
+  await server.close();
+  await server.open({ ...identity, actor_id: id(2) });
+  assert.ok(!button("查詢原批次"));
+  await server.close();
+  await server.open();
+  let lookup;
+  server.find = path => { lookup = path; return Response.json(accepted([main, second])); };
+  await click(button("查詢原批次"));
+  assert.equal(lookup, "/signing-batches/by-request/" + encodeURIComponent(server.posts[0].key));
+  assert.equal(server.posts.length, 1);
+  assert.equal(window.sessionStorage.length, 0);
+});
+
+test("UC-07-D a 404 cannot clear a legacy batch of unknown ownership", async t => {
+  const server = await mount(t);
+  await server.close();
+  const legacy = "longhao.admin.m07.batch.v1:" + main.id;
+  window.sessionStorage.setItem(legacy, "previous-request");
+  await server.open();
+  await click(button("查詢原批次"));
+  assert.equal(window.sessionStorage.getItem(legacy), "previous-request");
+  assert.ok(button("查詢原批次"));
+  server.find = () => Response.json(accepted([main, second]));
+  await click(button("查詢原批次"));
+  assert.equal(window.sessionStorage.length, 0);
+  assert.equal(server.posts.length, 0);
 });
 
 test("a lost batch reply survives a reload and is looked up by its original key", async t => {

@@ -20,13 +20,31 @@ type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" 
 const SENT = ["signature_pending", "signed", "superseded", "withdrawn"];
 
 /** The batch request stays in this tab until its answer is known, so a lost reply is looked up and never sent twice. */
-function batchStore(id: string) {
-  const name = `longhao.admin.m07.batch.v1:${id}`;
+function batchStore(id: string, actorId?: string) {
+  const name = `longhao.admin.m07.batch.v2:${actorId}:${id}`;
+  const legacy = `longhao.admin.m07.batch.v1:${id}`;
   return {
-    read: () => { try { return window.sessionStorage.getItem(name); } catch { return null; } },
-    write: (key: string | null) => {
-      if (key === null) window.sessionStorage.removeItem(name);
-      else window.sessionStorage.setItem(name, key);
+    read() {
+      if (!actorId) return null;
+      try {
+        const raw = window.sessionStorage.getItem(name);
+        if (raw) {
+          const row = JSON.parse(raw);
+          if (typeof row?.key === "string" && typeof row.tenant === "string") return { key: String(row.key), tenant: String(row.tenant) };
+        }
+        // Old tabs did not record the signer. Only a positive lookup establishes ownership.
+        const key = window.sessionStorage.getItem(legacy);
+        return key ? { key, tenant: null } : null;
+      } catch { return null; }
+    },
+    save(row: { key: string; tenant: string }) {
+      window.sessionStorage.setItem(name, JSON.stringify(row));
+    },
+    clear(row: { key: string; tenant: string | null }) {
+      // A late reply must not remove a newer request from a reopened screen.
+      const slot = row.tenant === null ? legacy : name;
+      const expected = row.tenant === null ? row.key : JSON.stringify(row);
+      if (window.sessionStorage.getItem(slot) === expected) window.sessionStorage.removeItem(slot);
     },
   };
 }
@@ -48,7 +66,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   const [batchReading, setBatchReading] = useState<BatchReading>("current");
   // The signature state S07.2 shows now, or null while it is read again or not on the page.
   const [signature, setSignature] = useState<SignatureOutcomeState | null>(null);
-  const store = useMemo(() => batchStore(id), [id]);
+  const store = useMemo(() => batchStore(id, actorId), [id, actorId]);
   const [lostBatch, setLostBatch] = useState(() => store.read());
   const [{ view, reviewed, outcomeOnly }, reread, setPage] = useViewState<SignPage>(
     () => api.getReportVersion(id).then((result) => ({ view: { kind: "ready" as const, value: result.value }, reviewed: result }))
@@ -247,7 +265,8 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     markChanged(chosen.filter((row) => latest.get(row.id) !== JSON.stringify(row)).map((row) => row.id), others);
     if (chosen.some((row) => latest.get(row.id) !== JSON.stringify(row))) return;
     const key = idempotencyKey("request_signing_batch");
-    store.write(key);
+    const request = { key, tenant: items[0].tenant_id };
+    store.save(request);
     try {
       const sent = await api.requestSigningBatch({
         credential_id: credential, signing_intent_confirmed: true,
@@ -258,16 +277,16 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         exclusions: excluded.map((row) => ({
           report_version_id: row.id, reason_code: row.blocked_reason ?? selection[row.id]?.reason ?? "not_reviewed" })),
       }, key);
-      store.write(null);
+      store.clear(request);
       if (current !== attempt.current) return;
       openBatch(sent);
     } catch (failure) {
       const refused = failure instanceof M07ApiError && failure.problem.status >= 400 && failure.problem.status < 500 && failure.problem.status !== 408;
-      if (refused) store.write(null);
+      if (refused) store.clear(request);
       if (current !== attempt.current) return;
       if (!refused) {
         drop();
-        setLostBatch(key);
+        setLostBatch(request);
         return setError("批次簽署結果未知。請先查詢原批次，勿重新簽署。");
       }
       if (failure.problem.code !== "signing_batch_changed") throw failure;
@@ -287,20 +306,24 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   };
   const findBatch = async () => {
     if (!lostBatch) return;
+    if (lostBatch.tenant && reviewed && lostBatch.tenant !== reviewed.value.tenant_id) {
+      return setError("批次所屬公司不同，請切回原公司查詢。");
+    }
     const current = ++attempt.current;
     setPending(true);
     setError(null);
     try {
-      const found = await api.findSigningBatch(lostBatch);
+      const found = await api.findSigningBatch(lostBatch.key);
       if (current !== attempt.current) return;
-      store.write(null);
+      store.clear(lostBatch);
       setLostBatch(null);
       openBatch(found);
     } catch (failure) {
       if (current !== attempt.current) return;
       setPending(false);
-      if (failure instanceof M07ApiError && failure.problem.status === 404) {
-        store.write(null);
+      if (failure instanceof M07ApiError && failure.problem.status === 404 && failure.problem.code === "resource_not_found" &&
+          lostBatch.tenant && lostBatch.tenant === reviewed?.value.tenant_id) {
+        store.clear(lostBatch);
         setLostBatch(null);
         setError("查無原批次，確認沒有送出任何簽署。請重新查詢資格並確認清單。");
       } else setError("原批次仍待查，請稍後再查詢。");
