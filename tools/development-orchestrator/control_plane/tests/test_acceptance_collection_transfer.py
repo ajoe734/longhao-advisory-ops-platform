@@ -80,12 +80,14 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
 
         self.path = self.root / "ai-status.json"
         self.log = self.root / "ai-activity-log.jsonl"
-        # Not under .orchestrator: that directory makes an in-process sync write
-        # task briefs, and `common` may have resolved the canonical root already.
+        # Not under .orchestrator: that directory makes a sync write task briefs. In this
+        # process `common` may have resolved the canonical root already, so the briefs
+        # need an absolute place, or they would end up in the real repository.
         self.runtime = self.root.parent / "state.json"
         self.approvals = self.root.parent / "approval-queue.json"
+        self.briefs = self.root.parent / "briefs"
         self.config = {"paths": {"status_file": str(self.path), "state_file": str(self.runtime),
-                                 "approval_queue": str(self.approvals)},
+                                 "approval_queue": str(self.approvals), "task_briefs_dir": str(self.briefs)},
                        "branch_strategy": {"worker_worktrees": {"root": str(self.auto)}}}
         self.set_runtime()
         self.approvals.write_text(json.dumps({"pending": []}))
@@ -202,7 +204,7 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         config = {
             **self.config, "providers": {}, "watcher": {"max_seen_events": 2000, "replay_on_start": False},
             "paths": {**self.config["paths"], "state_file": str(dispatched), "event_queue": str(place / "events.jsonl"),
-                      "activity_log": str(place / "dispatch-log.jsonl"), "task_briefs_dir": str(place / "briefs")},
+                      "activity_log": str(place / "dispatch-log.jsonl"), "task_briefs_dir": str(self.briefs)},
             "agents": {name.lower(): {
                 "id": name.lower(), "display_name": name, "provider": "file", "adapter": "file_inbox",
                 "file_inbox_path": str(place / "inbox" / f"{name.lower()}.md")} for name in (OLD, NEW, REVIEWER)},
@@ -344,6 +346,7 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assertTrue(self.command("request-acceptance-review", [TASK, "check", "docs/x.md"], OLD,
                                      ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
         refuse("review request is outstanding")
+        self.assertTrue((self.briefs / f"{TASK}.md").is_file())  # Written in this process, and not into the repository.
 
     def test_replay_cannot_hand_over_twice(self):
         binding = self.binding()
