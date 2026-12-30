@@ -381,8 +381,6 @@ def second_checkout(branch: str, root: Path, worktree_root: Path) -> str | None:
     used = [Path(entry["worktree"]).resolve() for entry in _worktrees(root)
             if entry.get("branch") == f"refs/heads/{branch}"]
     for path in used:
-        if not path.is_dir():
-            return f"the worktree {path} of its branch {branch} is missing but still registered"
         if (path == root.resolve() or not path.is_relative_to(worktree_root)
                 or path.is_relative_to(worktree_root / "review")):
             return f"its branch {branch} is checked out in {path}, where the new owner would not continue"
@@ -433,8 +431,8 @@ def worktree_block(
     for run_id, worker in runs.others:
         request = worker.get("request_snapshot")
         given = request.get("metadata") if isinstance(request, Mapping) else None
-        if any(isinstance(record, Mapping) and record.get("task_branch") == branch for record in (worker, given)):
-            return f"worker {run_id} of other work may still use its branch {branch}"
+        if any(isinstance(record, Mapping) and str(record.get("task_branch") or "") in explicit for record in (worker, given)):
+            return f"worker {run_id} of other work may still use its branch"
         used = {*(path.resolve() for path in worker_workspace_paths(worker)),
                 *(path.resolve() for path in _current_places_of_worktrees(root, worker))}
         shared = next((place for place in places if any(_same_or_inside(path, place) for path in used)), None)
