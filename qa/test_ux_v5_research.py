@@ -639,6 +639,13 @@ def test_uc07_d_n01_and_e01_a_batch_signs_only_the_confirmed_list(desk):
     assert desk.outcome(first)["reading"]["state"] == "readable"
     assert workspace(desk.client, path_c).json()["open_issues"][0]["description"] == "新增匯率風險"
     assert another["review_case_id"] not in json.dumps(final)
+    assert final["exclusions"] == confirmed["exclusions"]
+    for excluded, decision in zip(final["exclusions"], (decisions[3], decisions[2]), strict=True):
+        version_id = excluded["report_version_id"]
+        original = desk.outcome({"id": version_id})
+        assert (original["report_version_id"], original["review_case_id"]) == (version_id, decision["review_case_id"])
+        assert original["signature"]["state"] == "not_requested"
+    assert desk.count() == (2, 1, 1)
 
 
 def test_uc07_d_a_batch_refuses_mixed_research_duplicates_and_missing_intent(desk):
