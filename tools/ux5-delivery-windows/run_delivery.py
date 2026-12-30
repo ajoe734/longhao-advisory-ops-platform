@@ -2765,19 +2765,20 @@ def check_tap(group, text, code, version=None):
     rows = tap_rows(text)
     require(not re.search(r"^\s*Bail out!", text, re.M | re.I), group + ": TAP bailout")
     versions = re.findall(r"^\s*TAP version\b.*$", text, re.M)
-    require((text.startswith("TAP version 13\n") and versions == ["TAP version 13"])
-            or (code not in (0, 1) and not rows and not versions), group + ": TAP version")
+    started = text.startswith("TAP version 13\n") and versions == ["TAP version 13"]
     for row in rows:
         if not row["red"] and not row["aside"]:
             require(not re.search(r"^(?:\s+(?:failureType|error|code|stack|name|exitCode|signal):|# \w*Error\b)"
                                   r"|\bERR_TEST_FAILURE\b", "\n".join(row["notes"]), re.M),
                     group + ": failure diagnostic on green row")
     if code not in (0, 1) and not re.search(r"^1\.\.\d", text, re.M):
+        require(started or (not rows and not versions), group + ": TAP version")
         require([r["number"] for r in rows] == list(range(1, len(rows) + 1)) and len({r["name"] for r in rows}) == len(rows) <= FIXED[group][0]
                 and not re.search(r"^# (tests|pass|fail) \d", text, re.M), group + ": TAP rows of a stopped group")
         return
     require(re.findall(r"^1\.\.(\d+)\s*$", text, re.M) == [str(len(rows))], group + ": TAP plan")
     require([r["number"] for r in rows] == list(range(1, len(rows) + 1)), group + ": TAP rows")
+    require(started, group + ": TAP version")
     require((len(rows), digest_of(r["name"] for r in rows)) == FIXED[group], group + ": other tests")
     if group == "layout" and version is not None:
         check_layout_versions(text, rows, version)
