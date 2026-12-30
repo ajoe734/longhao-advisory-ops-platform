@@ -10,9 +10,12 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from typing import Any
 
+from adapters.base import DeliveryRequest, DeliveryResult
+from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 from control_plane.infra import runtime_repo
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.usecases.supervisor_tick import (
@@ -252,13 +255,23 @@ class ReleaseIntakeTests(unittest.TestCase):
             self.assertIn("process_queue", self.run_tick()[0])
 
 
-class SlowHousekeepingTests(unittest.TestCase):
-    """The state file, read while a slow step is still blocked, through the real entry point."""
+class TickOnDisk(unittest.TestCase):
+    """The state file, read while a step is still blocked, through the real entry point."""
 
     SLOW_STEPS = ("provider_capabilities", "cleanup_inactive_worker_worktrees",
                   "sync_github_bus", "maintain_disk_guard")
 
     def setUp(self) -> None:
+        self.fresh_root()
+        for name in self.SLOW_STEPS:
+            target = "build_provider_capabilities" if name == "provider_capabilities" else name
+            result = {"providers": {}} if name == "provider_capabilities" else False
+            self.patch(target, lambda *_a, _result=result, **_k: _result)
+        self.patch("utc_now", self.now)
+        self.patch("save_runtime_state", self.save)
+
+    def fresh_root(self) -> None:
+        """Start over in a directory of its own: what an earlier scenario ended stays on file there."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -284,12 +297,6 @@ class SlowHousekeepingTests(unittest.TestCase):
         self.write_report()
         self.clock = datetime.now(timezone.utc).replace(microsecond=0)
         self.saves = 0
-        for name in self.SLOW_STEPS:
-            target = "build_provider_capabilities" if name == "provider_capabilities" else name
-            result = {"providers": {}} if name == "provider_capabilities" else False
-            self.patch(target, lambda *_a, _result=result, **_k: _result)
-        self.patch("utc_now", self.now)
-        self.patch("save_runtime_state", self.save)
 
     def patch(self, name: str, value: Any) -> None:
         patcher = patch.object(runtime, name, value)
@@ -313,9 +320,10 @@ class SlowHousekeepingTests(unittest.TestCase):
 
     def edit(self, change: Any) -> None:
         """What the release controller and provider-pause do: rewrite the document."""
-        state = self.persisted()
-        change(state)
-        runtime_repo.save_runtime_state(self.config, state)
+        with runtime_repo.runtime_state_lock(self.root / "state.json"):
+            state = self.persisted()
+            change(state)
+            runtime_repo.save_runtime_state(self.config, state)
 
     def take_lease(self, state: dict[str, Any]) -> None:
         issued = int(self.clock.timestamp())
@@ -324,9 +332,21 @@ class SlowHousekeepingTests(unittest.TestCase):
             "pid": live["pid"], "started_at": live["started_at"], "marker": "rollout",
             "issued": issued, "expires": issued + 60, "deadline": issued + 120}
 
-    def seed_exited_worker(self, run_id: str) -> None:
+    def pause_lane(self, state: dict[str, Any], lane: str = "codex") -> None:
+        state["provider_pauses"][lane] = {
+            "kind": "quota", "schema": 3, "scope": "lane", "lane_id": lane,
+            "resume_at": self.clock.timestamp() + 86400}
+
+    def take_lease_and_pause(self, state: dict[str, Any]) -> None:
+        self.take_lease(state)
+        self.pause_lane(state)
+
+    def exited_pid(self) -> int:
         process = subprocess.Popen([sys.executable, "-c", "pass"])
         process.wait(timeout=30)
+        return process.pid
+
+    def seed_exited_worker(self, run_id: str) -> None:
         event = {"event_id": "E", "task_id": "T", "target_agent": "codex", "message": "work"}
         (self.root / "events.jsonl").write_text(json.dumps(event) + "\n")
         stamp = self.now()
@@ -334,7 +354,7 @@ class SlowHousekeepingTests(unittest.TestCase):
             "initialized_at": stamp,
             "queue": {"events": {"E": {"status": "started", "attempt_count": 1}}},
             "workers": {run_id: {"run_id": run_id, "task_id": "T", "agent_id": "codex",
-                              "provider": "codex", "status": "running", "pid": process.pid,
+                              "provider": "codex", "status": "running", "pid": self.exited_pid(),
                               "queue_event_id": "E", "last_event_at": stamp}},
             "supervisor": {"pid": runtime.os.getpid(), "started_at": stamp,
                            "last_heartbeat_at": stamp, "lifecycle": "running"},
@@ -344,7 +364,7 @@ class SlowHousekeepingTests(unittest.TestCase):
         runtime.run_once(self.config, watch=watch, quiet=True, manage_pid_file=False)
 
     def tick_blocked_in(self, step: str, inspect: Any, *, watch: bool = True,
-                        error: Exception | None = None) -> BaseException | None:
+                        error: Exception | None = None, result: Any = False) -> BaseException | None:
         """Run one tick, call inspect() while `step` is blocked, then let it return."""
         entered, release = threading.Event(), threading.Event()
         raised: list[BaseException] = []
@@ -354,7 +374,7 @@ class SlowHousekeepingTests(unittest.TestCase):
             release.wait(30)
             if error:
                 raise error
-            return {"providers": {}} if step == "provider_capabilities" else False
+            return {"providers": {}} if step == "provider_capabilities" else result
 
         def run() -> None:
             try:
@@ -380,20 +400,21 @@ class SlowHousekeepingTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         return raised[0] if raised else None
 
+
+class SlowHousekeepingTests(TickOnDisk):
     def test_heartbeat_and_exit_are_on_disk_before_any_slow_step_returns(self) -> None:
         for step in self.SLOW_STEPS:
             for watch in (True, False):
                 with self.subTest(step=step, watch=watch):
-                    self.write_report()
-                    run_id = f"{step}-{watch}"
-                    self.seed_exited_worker(run_id)
+                    self.fresh_root()
+                    self.seed_exited_worker("W")
                     self.clock += timedelta(seconds=60)
                     began = self.now()
 
                     def inspect() -> None:
                         state = self.persisted()
                         self.assertEqual(state["supervisor"]["last_heartbeat_at"], began)
-                        self.assertNotEqual(state["workers"][run_id]["status"], "running")
+                        self.assertNotEqual(state["workers"]["W"]["status"], "running")
                         tick = state["supervisor"]["tick"]
                         self.assertEqual(tick["started_at"], began)
                         self.assertEqual(tick["last_completed_phase"], "reconcile")
@@ -501,12 +522,6 @@ class SlowHousekeepingTests(unittest.TestCase):
                     lambda: self.edit(lambda state: state["maintenance"].pop("release_intake"))))
                 self.assertNotIn("release_intake", self.persisted()["maintenance"])
 
-    def take_lease_and_pause(self, state: dict[str, Any]) -> None:
-        self.take_lease(state)
-        state["provider_pauses"]["codex"] = {
-            "kind": "quota", "schema": 3, "scope": "lane", "lane_id": "codex",
-            "resume_at": self.clock.timestamp() + 86400}
-
     def assert_lease_and_pause_hold(self, dispatch: Any, deliver: Any) -> None:
         dispatch.assert_not_called()
         deliver.assert_not_called()
@@ -514,6 +529,120 @@ class SlowHousekeepingTests(unittest.TestCase):
         self.assertEqual(state["maintenance"]["release_intake"]["marker"], "rollout")
         self.assertIn("codex", state["provider_pauses"])
         self.assertEqual(state["supervisor"]["tick"]["completed_at"], self.now())
+
+    def publish_against_another_writer(self, publish: Any) -> None:
+        """Have a second thread take a lease and pause a lane between the read-back and the save."""
+        attempted, finished = threading.Event(), threading.Event()
+        errors: list[Exception] = []
+        waited: list[bool] = []
+
+        def other_writer() -> None:
+            path = runtime_repo.runtime_state_lock_path(self.root / "state.json")
+            lock = runtime_repo._runtime_lock_state(path).lock
+            free = lock.acquire(blocking=False)
+            waited.append(not free)
+            attempted.set()
+            try:
+                self.edit(self.take_lease_and_pause)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                if free:
+                    lock.release()
+                finished.set()
+
+        writer = threading.Thread(target=other_writer, daemon=True)
+
+        def save(config: dict[str, Any], state: dict[str, Any]) -> None:
+            if not attempted.is_set():
+                writer.start()
+                self.assertTrue(attempted.wait(10))
+                if not waited[0]:
+                    self.assertTrue(finished.wait(10))
+            runtime_repo.save_runtime_state(config, state)
+
+        with patch.object(runtime, "save_runtime_state", save):
+            publish()
+        writer.join(10)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual((errors, waited), ([], [True]))
+
+    def assert_held_on_disk(self) -> None:
+        state = self.persisted()
+        self.assertEqual(state["maintenance"].get("release_intake", {}).get("marker"), "rollout")
+        self.assertIn("codex", state["provider_pauses"])
+
+    def test_no_writer_gets_between_reading_the_state_back_and_saving_it(self) -> None:
+        with self.subTest("commit"):
+            self.tick()
+            runner = SupervisorTickRunner(runtime.supervisor_tick_ports())
+            state = runner._load(self.config)
+
+            def commit() -> None:
+                runner.ports = runtime.supervisor_tick_ports()
+                runner._commit(self.config, state, "execution", complete=True)
+
+            self.publish_against_another_writer(commit)
+            self.assert_held_on_disk()
+            self.assertTrue(runner._intake_paused(self.config, state))
+            self.assertIn("codex", state["provider_pauses"])
+        with self.subTest("failure record"):
+            self.fresh_root()
+            self.tick()
+
+            def record() -> None:
+                SupervisorTickRunner(runtime.supervisor_tick_ports())._record_failure(
+                    self.config, RuntimeError("offline"))
+
+            self.publish_against_another_writer(record)
+            self.assert_held_on_disk()
+            self.assertIn("offline", self.persisted()["supervisor"]["tick"]["last_failure"]["error"])
+        with self.subTest("whole tick"):
+            self.fresh_root()
+            self.seed_exited_worker("W")
+            with patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False), \
+                    patch.object(runtime, "process_queue", return_value=False) as deliver:
+                self.publish_against_another_writer(self.tick)
+            self.assert_held_on_disk()
+            deliver.assert_not_called()
+
+    def test_lease_written_before_the_poll_saves_an_exit_survives_it(self) -> None:
+        self.seed_exited_worker("W")
+
+        def land(*_args: Any) -> list[str]:
+            self.edit(self.take_lease_and_pause)
+            return []
+
+        with patch.object(runtime, "expire_provider_pauses", land), \
+                patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False), \
+                patch.object(runtime, "process_queue", return_value=False) as deliver:
+            self.tick()
+        self.assert_held_on_disk()
+        self.assertNotEqual(self.persisted()["workers"]["W"]["status"], "running")
+        deliver.assert_not_called()
+
+    def test_failed_save_releases_the_state_lock(self) -> None:
+        self.tick()
+        with patch.object(runtime, "save_runtime_state", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            self.tick()
+        writer = threading.Thread(target=self.edit, args=(self.take_lease_and_pause,), daemon=True)
+        writer.start()
+        writer.join(10)
+        self.assertFalse(writer.is_alive())
+        self.assert_held_on_disk()
+
+    def test_lost_state_directory_is_not_made_again(self) -> None:
+        directory = self.root / "nested"
+        directory.mkdir()
+        self.config["paths"]["state_file"] = str(directory / "state.json")
+        self.tick()
+        runner = SupervisorTickRunner(runtime.supervisor_tick_ports())
+        state = runner._load(self.config)
+        directory.rename(self.root / "moved")
+        with self.assertRaises(runtime_repo.RuntimeStateLost):
+            runner._commit(self.config, state, "execution")
+        self.assertFalse(directory.exists())
 
     def test_lease_and_pause_written_while_the_tick_is_saving_stop_dispatch(self) -> None:
         """Another writer replaces the file before the save that preceded it has returned."""
@@ -603,6 +732,282 @@ class SlowHousekeepingTests(unittest.TestCase):
         self.assertEqual(state["provider_pauses"]["contested"]["reason"], "this tick")
         self.assertEqual([item["worker_run_id"] for item in state["dispatch_pauses"]],
                          ["kept", "added"])
+
+
+class RelaunchTests(TickOnDisk):
+    """A retry, a rotation and an inbox fallback start after the exits are on file, or not at all.
+
+    Only the worktree and the provider's CLI are replaced; admission, leases and
+    refusals are the real ones.
+    """
+
+    KINDS = ("retry", "rotation", "fallback")
+    ENDED = {"retry": "retried", "rotation": "rotated", "fallback": "fallback"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        live = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(live.wait, 30)
+        self.addCleanup(live.stdin.close)
+        self.live_pid = live.pid
+        self.delivered: list[tuple[str, str]] = []
+        self.delivery_error: str | None = None
+        self.workspace_calls = 0
+        self.patch("build_adapter", lambda name, **_kwargs: SimpleNamespace(
+            deliver=lambda request: self.deliver(name, request)))
+        self.patch("ensure_execution_workspace", self.workspace)
+        detect = runtime.detect_worker_failure_signal
+        self.patch("detect_worker_failure_signal", lambda worker: runtime.WorkerFailureSignal(
+            "No capacity available", "antigravity_stream_result_error", True,
+        ) if worker["run_id"] == "R" and worker["pid"] != self.live_pid else detect(worker))
+
+    def deliver(self, adapter: str, request: Any) -> DeliveryResult:
+        if self.delivery_error:
+            return DeliveryResult(False, adapter, request.agent_id, adapter, False, False, error=self.delivery_error)
+        self.delivered.append((adapter, request.task_id))
+        return DeliveryResult(True, adapter, request.agent_id, adapter, True, False,
+                              run_id=runtime.new_runtime_id("next"), pid=self.live_pid)
+
+    def workspace(self, *_args: Any) -> tuple[Path, str, str, str]:
+        self.workspace_calls += 1
+        return self.root, "task/u", "dev", "existing_worktree"
+
+    def card(self, task_id: str, owner: str) -> dict[str, Any]:
+        return {"id": task_id, "status": "in_progress", "owner": owner, "reviewer": "Pi", "depends_on": [],
+                "write_scopes": [f"src/{task_id}"], "mutates_canonical": True, "candidate_lifecycle_version": 1}
+
+    def seed(self, kind: str, lane: str = "codex") -> str:
+        """An exited worker W, and R, which something has to follow; returns the lane of R."""
+        self.fresh_root()
+        self.delivered.clear()
+        self.workspace_calls = 0
+        lane = "gemini" if kind == "rotation" else lane
+        rotation = {"enabled": True, "primary": "", "fallback": "other", "cooldown_seconds": 900}
+        self.config["agents"]["gemini"] = {
+            "id": "gemini", "display_name": "Gemini", "provider": "gemini", "adapter": "antigravity"}
+        if lane == "claude":
+            self.config["agents"]["claude"] = {
+                "id": "claude", "display_name": "Claude", "provider": "claude", "adapter": "claude_cli"}
+        self.config["agents"]["codex"]["adapter"] = "codex"
+        self.config["providers"] = {"gemini": {"antigravity": {"model_rotation": rotation}}}
+        self.config["paths"]["antigravity_rotation"] = str(self.root / "rotation.json")
+        self.config["worker_retry"] = {"max_attempts": 0, "fallback_mode": "file_inbox"}
+        # W is over by then. The parent of a retry or a fallback keeps counting in its lane; a rotated one does not.
+        self.config["ready_dispatcher"]["max_tasks_per_agent"] = 1 if kind == "rotation" else 2
+        self.seed_exited_worker("W")
+        card = self.card("U", lane.capitalize())
+        board = json.loads((self.root / "ai-status.json").read_text())
+        board["tasks"][0]["write_scopes"] = ["src/T"]
+        board["tasks"].append(card)
+        (self.root / "ai-status.json").write_text(json.dumps(board))
+        with (self.root / "events.jsonl").open("a") as queue:
+            queue.write(json.dumps({"event_id": "F", "task_id": "U", "target_agent": lane, "message": "go",
+                                    "reason": "owned_in_progress_dispatch"}) + "\n")
+        request = DeliveryRequest(
+            agent_id=lane, provider=lane, delivery_mode="codex", message="go", task_id="U",
+            reason="owned_in_progress_dispatch", metadata={"mode": "execution", "task": card})
+        parent = {"run_id": "R", "task_id": "U", "agent_id": lane, "provider": lane, "status": "running",
+                  "pid": self.exited_pid(), "queue_event_id": "F", "last_event_at": self.now(), "attempt_count": 1,
+                  "retry_count": 0, "request_snapshot": runtime.request_snapshot(request)}
+        if kind == "retry":
+            parent.update(status="retry_backoff", next_retry_at="2020-01-01T00:00:00Z", retry_count=1)
+
+        def add(state: dict[str, Any]) -> None:
+            state["workers"]["R"] = parent
+            state["queue"]["events"]["F"] = {"status": "started", "attempt_count": 1, "run_id": "R"}
+
+        self.edit(add)
+        return lane
+
+    def assert_waiting(self, kind: str) -> dict[str, Any]:
+        """W is settled on file, and R still holds its card until something follows it."""
+        state = self.persisted()
+        self.assertNotIn(state["workers"]["W"]["status"], ACTIVE_WORKER_STATUSES)
+        waiting = state["workers"]["R"]
+        self.assertEqual(waiting["status"], "retry_backoff")
+        self.assertEqual((waiting.get("relaunch") or {}).get("kind"), None if kind == "retry" else kind)
+        self.assertEqual(state["queue"]["events"]["F"]["status"], "started")
+        self.assertEqual(self.delivered, [])
+        return state
+
+    def assert_launched(self, kind: str) -> None:
+        self.assertEqual(self.delivered, [
+            ({"retry": "codex", "rotation": "antigravity", "fallback": "file_inbox"}[kind], "U")])
+        workers = self.persisted()["workers"]
+        parent = workers["R"]
+        self.assertEqual(parent["status"], self.ENDED[kind], parent.get("last_error"))
+        self.assertNotIn("relaunch", parent)
+        successor = {"retry": "superseded_by_run_id", "rotation": "rotation_redispatch_run_id",
+                     "fallback": "fallback_run_id"}[kind]
+        child = workers[parent[successor]]
+        self.assertEqual((child["parent_run_id"], child["status"]), ("R", "running"))
+        self.assertEqual(child["retry_count"], 1 if kind == "retry" else 0)
+
+    def test_exits_are_on_disk_while_the_worktree_of_what_follows_blocks(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                self.seed(kind)
+                self.clock += timedelta(seconds=60)
+                began = self.now()
+
+                def inspect() -> None:
+                    state = self.assert_waiting(kind)
+                    self.assertEqual(state["supervisor"]["last_heartbeat_at"], began)
+                    self.assertEqual(state["supervisor"]["tick"]["last_completed_phase"], "reconcile")
+
+                self.assertIsNone(self.tick_blocked_in(
+                    "ensure_execution_workspace", inspect, result=self.workspace()))
+                self.assert_launched(kind)
+
+    def test_lease_keeps_what_follows_back_until_it_is_over(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                self.seed(kind)
+                self.edit(self.take_lease)
+                self.tick()
+                self.assertEqual(self.workspace_calls, 0)
+                state = self.assert_waiting(kind)
+                self.assertEqual(state["maintenance"]["release_intake"]["marker"], "rollout")
+                self.clock += timedelta(seconds=90)
+                self.tick()
+                self.assert_launched(kind)
+
+    def test_lease_or_pause_written_while_the_worktree_blocks_stops_the_launch(self) -> None:
+        for kind in self.KINDS:
+            for hold in ("lease", "pause"):
+                with self.subTest(kind=kind, hold=hold):
+                    lane = self.seed(kind)
+
+                    def land() -> None:
+                        self.assert_waiting(kind)
+                        self.edit(self.take_lease if hold == "lease" else lambda state: self.pause_lane(state, lane))
+
+                    with patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False):
+                        self.assertIsNone(self.tick_blocked_in(
+                            "ensure_execution_workspace", land, result=self.workspace()))
+                    state = self.persisted()
+                    if hold == "lease":
+                        self.assertEqual(state["maintenance"]["release_intake"]["marker"], "rollout")
+                    else:
+                        self.assertEqual(state["provider_pauses"][lane]["kind"], "quota")
+                    if (kind, hold) == ("fallback", "pause"):
+                        self.assert_launched(kind)  # The inbox does not use the lane's provider.
+                    else:
+                        self.assert_waiting(kind)
+                        self.assertFalse([run for run in state["workers"] if run not in ("W", "R")])
+
+    def test_first_relaunch_does_not_let_the_next_one_past_a_new_lease(self) -> None:
+        self.seed("retry")
+
+        def second(state: dict[str, Any]) -> None:
+            state["workers"]["R2"] = {**deepcopy(state["workers"]["R"]), "run_id": "R2", "task_id": "V",
+                                      "queue_event_id": "G"}
+            snapshot = state["workers"]["R2"]["request_snapshot"]
+            snapshot["task_id"] = "V"
+            snapshot["metadata"]["task"] = self.card("V", "Codex")
+            state["queue"]["events"]["G"] = {"status": "started", "attempt_count": 1, "run_id": "R2"}
+
+        board = json.loads((self.root / "ai-status.json").read_text())
+        board["tasks"].append(self.card("V", "Codex"))
+        (self.root / "ai-status.json").write_text(json.dumps(board))
+        with (self.root / "events.jsonl").open("a") as queue:
+            queue.write(json.dumps({"event_id": "G", "task_id": "V", "target_agent": "codex", "message": "go",
+                                    "reason": "owned_in_progress_dispatch"}) + "\n")
+        self.config["ready_dispatcher"]["max_tasks_per_agent"] = 9
+        self.edit(second)
+        deliver = self.deliver
+
+        def deliver_then_lease(adapter: str, request: Any) -> DeliveryResult:
+            result = deliver(adapter, request)
+            self.edit(self.take_lease)
+            return result
+
+        self.deliver = deliver_then_lease
+        self.tick()
+        self.assertEqual((len(self.delivered), self.workspace_calls), (1, 1))
+        state = self.persisted()
+        self.assertEqual(sorted(state["workers"][run]["status"] for run in ("R", "R2")), ["retried", "retry_backoff"])
+        self.assertIn("release_intake", state["maintenance"])
+
+    def test_lease_written_while_a_dispatched_card_waits_for_its_worktree_defers_it(self) -> None:
+        for lease in (False, True):
+            with self.subTest(lease=lease):
+                self.seed("retry")
+                self.config["ready_dispatcher"]["enabled"] = True
+                (self.root / "events.jsonl").write_text("")
+                state = runtime_repo.load_runtime_state(self.config)
+                state["workers"].clear()
+                state["queue"]["events"].clear()
+                runtime_repo.save_runtime_state(self.config, state)
+                self.assertIsNone(self.tick_blocked_in(
+                    "ensure_execution_workspace",
+                    lambda: self.edit(self.take_lease) if lease else None, result=self.workspace()))
+                record, = self.persisted()["queue"]["events"].values()
+                self.assertEqual(self.delivered, [] if lease else [("codex", "U")])
+                self.assertEqual((record["status"], record.get("blocked_reason")),
+                                 ("waiting_capacity", "resource_admission:release_intake") if lease
+                                 else ("started", None))
+
+    def test_failed_relaunch_settles_the_attempt_as_before(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                lane = self.seed(kind)
+                self.delivery_error = "cli is gone"
+                with patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False):
+                    self.tick()
+                self.delivery_error = None
+                state = self.persisted()
+                self.assertEqual(state["workers"]["R"]["status"], "failed")
+                self.assertNotIn("relaunch", state["workers"]["R"])
+                self.assertEqual(lane in state["provider_pauses"], kind != "retry")
+
+    def test_resource_shortage_after_the_slow_steps_postpones_what_follows(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                self.seed(kind)
+
+                def sample(_config: Any, state: dict[str, Any]) -> bool:
+                    state.setdefault("resource_guard", {})["memory_pressure_some_avg10"] = 95.0
+                    return True
+
+                with patch.object(runtime, "maintain_disk_guard", sample):
+                    self.tick()
+                self.assertEqual(self.workspace_calls, 0)
+                self.assert_waiting(kind)
+
+    def test_approved_session_resumes_in_the_poll_also_under_a_lease(self) -> None:
+        for lease in (False, True):
+            with self.subTest(lease=lease):
+                self.seed("retry", "claude")
+                stamp = self.now()
+
+                def suspend(state: dict[str, Any]) -> None:
+                    state["workers"]["W"]["status"] = "completed"
+                    worker = state["workers"]["R"]
+                    worker.update(status="suspended_approval", session_id="s", mode="claude_cli", deferred_action="A",
+                                  workspace_root=str(self.root.resolve()), task_branch="claude/u")
+                    worker.pop("next_retry_at")
+                    if lease:
+                        self.take_lease(state)
+
+                self.edit(suspend)
+                (self.root / "approvals.json").write_text(json.dumps({"pending": [], "history": [{
+                    "approval_id": "A", "worker_run_id": "R", "task_id": "U", "decision": "allow",
+                    "status": "resolved", "created_at": stamp, "resolved_at": stamp}]}))
+                on_file: list[str] = []
+
+                def resume(_config: Any, worker: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                    on_file.append(self.persisted()["workers"]["R"]["delivery_phase"])
+                    worker.update(pid=self.live_pid, status="running", deferred_action=None)
+                    return {"pid": self.live_pid}
+
+                with patch.object(runtime, "resume_claude_worker", resume):
+                    self.assertIsNone(self.tick_blocked_in(
+                        "sync_github_bus",
+                        lambda: self.assertEqual(self.persisted()["workers"]["R"]["status"], "running")))
+                self.assertEqual(on_file, ["delivering"])
+                self.assertEqual(self.persisted()["workers"]["R"]["last_approval_id"], "A")
+                self.assertEqual((self.delivered, self.workspace_calls), ([], 0))
 
 
 if __name__ == "__main__":
