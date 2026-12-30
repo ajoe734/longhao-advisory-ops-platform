@@ -22,7 +22,17 @@ import {
   selectExecutionPlan,
   validateEvidenceBundle,
   verifyDomAssessmentMatchesExpected,
+  verifyUc01ReplayReadback,
+  verifyUc02PausedNoFallback,
+  verifyUc03NoMatchReadback,
+  matchUc03Current,
+  recordUc03NoMatch,
+  verifyUc04DelayedReadback,
+  verifyUc07FailedSigNoPublication,
+  checkUc07Readback,
 } from "./operations.mjs";
+import { SCOPES as DEV8_SCOPES } from "../ux4-uat-operations-uc08-14/operations.mjs";
+import { SCOPES as DEV9_SCOPES } from "../ux4-uat-remaining-windows/operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUN_OPERATIONS = join(HERE, "run_operations.py");
@@ -47,6 +57,154 @@ function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+function applyDev10Defaults(item) {
+  const custId = "00000000-0000-0000-0000-000000000001";
+  const shaA = "a".repeat(64);
+  if (item.id === "UC-01.recovered") {
+    item.role = "cms-operator";
+    item.roles_used = ["cms-operator"];
+    item.ui_interactions = [
+      { type: "fill", target: "姓名", detail: "合成客戶" },
+      { type: "click", target: "搜尋" },
+    ];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/customers", status: 200 },
+      { method: "GET", path: `/api/v1/customers/${custId}/360`, status: 200 },
+      { method: "GET", path: "/api/v1/legendflow/registrations/reg-0", status: 200 },
+    ];
+    item.original_ids = {
+      customer_id: custId,
+      registration_id: "reg-0",
+      before_customer_id: custId,
+      after_customer_id: custId,
+      answers_version: 2,
+      answer_sha256: shaA,
+      replay_status: 202,
+      replay_outcome: "duplicate",
+      replay_event_id: "ev-replay-0",
+      event_version: 2,
+    };
+    item.assertions = [
+      { check: "replay_receipt_get_200", passed: true, expected: 200, actual: 200 },
+      {
+        check: "replay_preserves_customer_and_answers",
+        passed: true,
+        expected: "1 customer / unchanged answers",
+        actual: { searchRows: 1, customer: custId, answersVersion: 2, reasons: [] },
+      },
+    ];
+  } else if (item.id === "UC-02.recovered") {
+    item.role = "product-operator";
+    item.roles_used = ["member-a", "product-operator", "research-supervisor", "compliance-reviewer"];
+    item.ui_interactions = [
+      { type: "dialog", target: "window.prompt", detail: "product-operator: uc02_dev10_product" },
+      { type: "click", target: "產品核對完成 (v4 product-operator)" },
+      { type: "click", target: "研究核對完成 (v4 research-supervisor)" },
+      { type: "click", target: "法遵核准上架 (v4 compliance-reviewer)" },
+      { type: "click", target: "暫停上架 (v4 product-operator)" },
+    ];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "product_verified" }, if_match: '"1"' },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "research_verified" }, if_match: '"2"' },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "compliance_approved" }, if_match: '"3"' },
+      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "pause" }, if_match: '"4"' },
+      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
+    ];
+    item.original_ids = {
+      catalog_id: "cat-v4",
+      catalog_id_v1: "cat-v1",
+      catalog_id_v2: "cat-v2",
+      prior_approved_catalog_id: "cat-v3",
+      prior_approved_snapshot_version: 3,
+      portfolio_ref: "pantheon-model-portfolio-dev10",
+      snapshot_version: 4,
+      approved_published_listing_version: 4,
+      paused_published_listing_version: null,
+      member_visible_before_approve: ["cat-v3"],
+      member_visible_after_approve: ["cat-v4"],
+      member_visible_after_pause: [],
+      version: 5,
+    };
+    item.assertions = [
+      { check: "member_visible_before_approve", passed: true, expected: ["cat-v3"], actual: ["cat-v3"] },
+      { check: "member_visible_after_approve", passed: true, expected: ["cat-v4"], actual: ["cat-v4"] },
+      { check: "member_hidden_after_pause", passed: true, expected: [], actual: [] },
+      {
+        check: "v3_paused_no_rollback",
+        passed: true,
+        expected: "paused / 尚未上架 / no rollback",
+        actual: { rowText: "快照 v4 已暫停 尚未上架", reasons: [] },
+      },
+    ];
+  } else if (item.id === "UC-04.exception") {
+    item.role = "member-a";
+    item.roles_used = ["member-a"];
+    item.ui_interactions = [
+      { type: "fill", target: "訂閱申辦 ID", detail: "app-delayed" },
+      { type: "click", target: "查詢延遲申辦" },
+    ];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/subscriptions/applications/app-delayed", status: 200 },
+    ];
+    item.original_ids = {
+      application_id: "app-delayed",
+      application_version: 2,
+      evaluation_version: 3,
+      contract_id: "contract-delayed",
+      legendflow_state: "unknown",
+      receipt_ref: null,
+    };
+    item.assertions = [
+      { check: "delayed_progress_get_200", passed: true, expected: 200, actual: 200 },
+      {
+        check: "delayed_sync_not_completed",
+        passed: true,
+        expected: "unknown without receipt",
+        actual: { state: "unknown", dom: "同步結果未知，待確認", reasons: [] },
+      },
+    ];
+  } else if (item.id === "UC-07.return") {
+    item.role = "analyst-signer";
+    item.roles_used = ["analyst-signer", "service-agent"];
+    item.ui_interactions = [{ type: "click", target: "簽署與受眾快照" }];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/report-versions/rv-unsigned", status: 200 },
+      { method: "GET", path: "/api/v1/publications", status: 200 },
+    ];
+    item.original_ids = {
+      report_version_id: "rv-unsigned",
+      signature_request_id: "sig-req-1",
+      model_report_version_id: "rv-model-signed",
+      model_signature_id: "sig-model-1",
+      callback_status: "failed",
+      callback_receipt_status: "accepted",
+      callback_receipt_id: "rcpt-1",
+      callback_event_id: "ev-cb-1",
+      callback_audit_reason: "provider_verification_failed",
+      publications_for_version: 0,
+      version: 2,
+      version_number: 1,
+    };
+    item.assertions = [
+      { check: "failed_sig_version_get_200", passed: true, expected: 200, actual: 200 },
+      { check: "failed_version_visible", passed: true, expected: "rv-unsigned（v1）", actual: "rv-unsigned（v1）" },
+      { check: "publications_get_200", passed: true, expected: 200, actual: 200 },
+      {
+        check: "signed_control_visible",
+        passed: true,
+        expected: "rv-model-signed / sig-model-1",
+        actual: "報告版本 rv-model-signed 簽署 sig-model-1",
+      },
+      { check: "failed_sig_creates_no_publication", passed: true, expected: "unsigned / 0 publications", actual: { ok: true, publicationsForVersion: 0 } },
+    ];
+  } else {
+    item.original_ids = { customer_id: custId, version: 1 };
+  }
+  return item;
+}
+
 function makePassedItem(id, images, dir) {
   const beforeName = `${id}-before.png`;
   const afterName = `${id}-after.png`;
@@ -60,7 +218,7 @@ function makePassedItem(id, images, dir) {
     writeFileSync(join(dir, beforeName), pngBefore);
     writeFileSync(join(dir, afterName), pngAfter);
   }
-  return {
+  return applyDev10Defaults({
     id,
     frame: "F13",
     role: "cms-operator",
@@ -86,13 +244,19 @@ function makePassedItem(id, images, dir) {
     product_card: null,
     product_file: null,
     dev_fix_commit: null,
-  };
+  });
 }
 
 function buildBundle(dir, scope, mutator) {
   const images = {};
   const ids = SCOPES[scope];
   const items = ids.map(id => makePassedItem(id, images, dir));
+  const blocked = items.find(item => item.id === "UC-03.exception");
+  if (blocked) {
+    blocked.status = "not_run";
+    blocked.not_run_reason = "F10 same-member checkout not exercised";
+    blocked.missing_prerequisites = ["same-member F10 checkout evidence"];
+  }
   const ops = {
     schema: SCHEMA,
     origin: "http://127.0.0.1:45678",
@@ -134,9 +298,9 @@ function buildBundle(dir, scope, mutator) {
     commands: Object.fromEntries(SETUP_COMMANDS.map(c => [c, 0])),
     summary: {
       total: ids.length,
-      passed: ids.length,
+      passed: items.filter(item => item.status === "passed").length,
       failed: 0,
-      not_run: 0,
+      not_run: items.filter(item => item.status === "not_run").length,
       remaining_manual_matrix_not_run: 159 - ids.length,
       remaining_prototype_nav_not_run: 231,
     },
@@ -196,7 +360,11 @@ test("valid uc01 and uc01-uc07 bundles pass offline verification", () => {
       assert.equal(res.status, 0, res.stderr || res.stdout);
       const out = JSON.parse(res.stdout);
       assert.equal(out.schema, SCHEMA);
-      assert.equal(out.passed, SCOPES[scope].length);
+      const missingF10 = scope === "uc01-uc07" ? 1 : 0;
+      assert.equal(out.total, SCOPES[scope].length);
+      assert.equal(out.passed, SCOPES[scope].length - missingF10);
+      assert.equal(out.not_run, missingF10);
+      assert.equal(out.failed, 0);
       assert.equal(out.acceptance, "pending");
       assert.equal(out.visual_review_required, true);
     });
@@ -839,7 +1007,7 @@ test("check-skip allows dual-batch Commit B READMEs when own README is included,
   withTemp(repoDir => {
     const { shaA } = initSkipTestRepo(repoDir);
     writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
-    writeRepoFile(repoDir, SIBLING_README_REL, "# DEV-8 updated\n");
+    writeRepoFile(repoDir, SIBLING_README_REL, makeTriadReadme("DEV-8", DEV8_SCOPES["uc08-uc14"], shaA, "8".repeat(64), "UC-08.recovered", "UX5-DELIVERY"));
     git(repoDir, "add", README_REL, SIBLING_README_REL);
     git(repoDir, "commit", "-m", "Commit B both batch READMEs");
     const shaBoth = git(repoDir, "rev-parse", "HEAD");
@@ -878,5 +1046,736 @@ test("check-skip allows dual-batch Commit B READMEs when own README is included,
     const extra = runCheckSkip(repoDir, shaExtra, ["--evidence-sha", shaA]);
     assert.equal(extra.skip, false);
     assert.match(extra.reason, /non-README changes/i);
+  });
+});
+
+test("DEV-10 pure readback helpers accept valid causal evidence and reject mismatches", () => {
+  assert.equal(
+    verifyUc01ReplayReadback({
+      beforeCustomerId: "cust-1",
+      afterCustomerId: "cust-1",
+      searchRowCount: 1,
+      beforeAnswersVersion: "questionnaire-v2",
+      afterAnswersVersion: "questionnaire-v2",
+      beforeAnswerSha: "a".repeat(64),
+      afterAnswerSha: "a".repeat(64),
+      replayMeta: { replay_status: 202, replay_outcome: "duplicate", replay_event_id: "ev-1", customer_id: "cust-1" },
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc01ReplayReadback({
+      beforeCustomerId: "cust-1",
+      afterCustomerId: "cust-1",
+      searchRowCount: 1,
+      beforeAnswersVersion: "questionnaire-v2",
+      afterAnswersVersion: "questionnaire-v2",
+      beforeAnswerSha: "a".repeat(64),
+      afterAnswerSha: "a".repeat(64),
+      replayMeta: { replay_status: 202, replay_outcome: "quarantined", replay_event_id: "ev-1", customer_id: "cust-1" },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    verifyUc01ReplayReadback({
+      beforeCustomerId: "cust-1",
+      afterCustomerId: "cust-2",
+      searchRowCount: 2,
+      beforeAnswersVersion: 2,
+      afterAnswersVersion: 3,
+      beforeAnswerSha: "a".repeat(64),
+      afterAnswerSha: "b".repeat(64),
+    }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc02PausedNoFallback({
+      snapshotVersion: 4,
+      priorApprovedVersion: 3,
+      priorApprovedRef: "cat-v3",
+      listingState: "paused",
+      publishedListingVersion: null,
+      memberVisibleBeforeApproveRefs: ["cat-v3"],
+      memberVisibleAfterApproveRefs: ["cat-v4"],
+      memberVisibleAfterPauseRefs: [],
+      pausedRef: "cat-v4",
+    }).ok,
+    true,
+  );
+  // Codex #738 Finding 3 repro: older approved v2 left visible after pausing v3 MUST fail!
+  assert.equal(
+    verifyUc02PausedNoFallback({
+      snapshotVersion: 3,
+      priorApprovedVersion: 2,
+      priorApprovedRef: "cat-v2",
+      listingState: "paused",
+      publishedListingVersion: null,
+      memberVisibleBeforeApproveRefs: ["v2"],
+      memberVisibleAfterApproveRefs: ["v3"],
+      memberVisibleAfterPauseRefs: ["v2"],
+      pausedRef: "v3",
+    }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc03NoMatchReadback(uc03Evidence()).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc03NoMatchReadback({ state: "eligible", candidatesCount: 1, domRowCount: 1, f10Blocked: false }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "同步結果未知" }).ok,
+    true,
+  );
+  // Real DOM text rendered by frozen M for delayed LegendFlow sync.
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "待查原回執" }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "待查原回執（已完成）" }).ok,
+    false,
+  );
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "待查原回執 已收到合成回執" }).ok,
+    false,
+  );
+  // Codex #738 Finding 2 repro: completed wording MUST fail delayed readback!
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "已完成" }).ok,
+    false,
+  );
+  assert.equal(
+    verifyUc04DelayedReadback({
+      legendflowState: "acknowledged",
+      receiptRef: "synthetic-legendflow:1",
+      domSyncText: "已收到合成回執 synthetic-legendflow:1",
+    }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc07FailedSigNoPublication({
+      reportVersionId: "rv-1",
+      signatureId: null,
+      callbackStatus: "failed",
+      callbackReceiptStatus: "accepted",
+      publications: [{ report_version_id: "rv-other" }],
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc07FailedSigNoPublication({
+      reportVersionId: "rv-1",
+      signatureId: null,
+      callbackStatus: "failed",
+      callbackReceiptStatus: "quarantined",
+      publications: [{ report_version_id: "rv-other" }],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    verifyUc07FailedSigNoPublication({
+      reportVersionId: "rv-1",
+      signatureId: "sig-1",
+      callbackStatus: "failed",
+      publications: [{ report_version_id: "rv-1" }],
+    }).ok,
+    false,
+  );
+});
+
+test("DEV-10 verifier rejects forged passed causal fields while allowing historical not_run", () => {
+  // UC-01.recovered forged passed with mismatched customer IDs
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      const target = ops.items.find(i => i.id === "UC-01.recovered");
+      target.original_ids.after_customer_id = "cust-2";
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01", SCOPES).some(e => e.includes("UC-01.recovered")));
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+  });
+
+  // UC-01.recovered valid passed
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01");
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+
+  // UC-01.recovered historical not_run remains valid under integrity verify
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      const target = ops.items.find(i => i.id === "UC-01.recovered");
+      target.status = "not_run";
+      target.not_run_reason = "historical missing replay";
+      target.missing_prerequisites = ["replay entrypoint"];
+      receipt.item_statuses["UC-01.recovered"] = "not_run";
+      receipt.summary.passed -= 1;
+      receipt.summary.not_run += 1;
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+
+  // Codex #738 Finding 2: replacing UI/HTTP/assertions with unrelated click + GET /unrelated + unrelated=true MUST fail!
+  for (const targetId of ["UC-01.recovered", "UC-02.recovered", "UC-04.exception", "UC-07.return"]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+        const it = ops.items.find(i => i.id === targetId);
+        it.ui_interactions = [{ type: "click", target: "unrelated button" }];
+        it.http_responses = [{ method: "GET", path: "/unrelated", status: 200 }];
+        it.assertions = [{ check: "unrelated", passed: true, expected: true, actual: true }];
+        if (targetId === "UC-01.recovered") {
+          delete it.original_ids.replay_status;
+          delete it.original_ids.event_version;
+          delete it.original_ids.answer_sha256;
+        } else if (targetId === "UC-02.recovered") {
+          delete it.original_ids.catalog_id_v1;
+          delete it.original_ids.catalog_id_v2;
+        } else if (targetId === "UC-04.exception") {
+          it.original_ids.receipt_ref = "completed";
+        } else if (targetId === "UC-07.return") {
+          delete it.original_ids.signature_request_id;
+          delete it.original_ids.model_report_version_id;
+          delete it.original_ids.model_signature_id;
+        }
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes(targetId)), `${targetId} should be rejected by JS`);
+      const res = runVerify(dir, receiptHash, "uc01-uc07");
+      assert.notEqual(res.status, 0, `${targetId} should be rejected by Python`);
+    });
+  }
+
+  // UC-07.return quarantined receipt status MUST fail even with HTTP 202
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+      ops.items.find(i => i.id === "UC-07.return").original_ids.callback_receipt_status = "quarantined";
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes("UC-07.return")));
+    assert.notEqual(runVerify(dir, receiptHash, "uc01-uc07").status, 0);
+  });
+
+  // UC-02.recovered, UC-04.exception, UC-07.return forged passed rejected
+  for (const [badId, mutate] of [
+    ["UC-02.recovered", it => { it.original_ids.paused_published_listing_version = 2; }],
+    ["UC-02.recovered", it => { it.original_ids.version = 9; }],
+    ["UC-02.recovered", it => { it.http_responses.filter(r => r.method === "POST").at(-1).request_body.action = "compliance_approved"; }],
+    ["UC-04.exception", it => { it.original_ids.legendflow_state = "acknowledged"; }],
+    ["UC-07.return", it => { it.original_ids.publications_for_version = 1; }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+        mutate(ops.items.find(i => i.id === badId));
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes(badId)));
+      const res = runVerify(dir, receiptHash, "uc01-uc07");
+      assert.notEqual(res.status, 0);
+    });
+  }
+
+  // Codex #738 Finding 1: --verify --allow-item-failures rejects wrong --runner-sha B
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ receipt }) => {
+      receipt.runner_sha = "1".repeat(40);
+    });
+    const wrongRunner = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures", "--runner-sha", "2".repeat(40)]);
+    assert.notEqual(wrongRunner.status, 0);
+    assert.match(wrongRunner.stderr, /runner_sha mismatch/i);
+    const rightRunner = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures", "--runner-sha", "1".repeat(40)]);
+    assert.equal(rightRunner.status, 0, rightRunner.stderr || rightRunner.stdout);
+  });
+});
+
+test("UC-07.return needs a complete negative result and the signed model control", () => {
+  const failed = {
+    report_version_id: "unsigned", report_id: "report", signature_request_id: "request",
+    callback_http_status: 202, callback_status: "failed",
+    callback_receipt_status: "accepted", callback_receipt_id: "rcpt-1",
+    callback_event_id: "ev-cb-1", callback_audit_reason: "provider_verification_failed",
+    publications_for_version: 0, version: 8, version_number: 1,
+  };
+  const version = { id: "unsigned", report_id: "report", version: 8, version_number: 1,
+    signature_id: null, state: "ready_to_sign" };
+  const model = { version: "signed", signature: "existing", publication: "publication" };
+  const row = { id: "publication", report_version_id: "signed", signature_id: "existing", state: "published" };
+  const page = { items: [row], total_estimate: 1, next_cursor: null };
+  const verify = (v = {}, p = {}, f = {}) =>
+    checkUc07Readback({ ...failed, ...f }, { ...version, ...v }, model, { ...page, ...p });
+  assert.equal(verify().publicationsForVersion, 0);
+  for (const v of [{ id: "other" }, { version: 7 }, { signature_id: "present" },
+    { signature_id: undefined }, { state: "signed" }, { report_id: "different" }]) {
+    assert.throws(() => verify(v));
+  }
+  for (const p of [{ items: undefined }, { items: [], total_estimate: 0 }, { next_cursor: "more" },
+    { total_estimate: 2 }, { items: [row, row], total_estimate: 2 },
+    { items: [{ ...row, signature_id: "other" }] },
+    { items: [row, { ...row, id: "new", report_version_id: "unsigned" }], total_estimate: 2 }]) {
+    assert.throws(() => verify({}, p));
+  }
+  for (const f of [{ callback_http_status: 200 }, { callback_status: "verified" }, { callback_receipt_status: "quarantined" }, { callback_audit_reason: "signature_payload_mismatch" }, { signature_request_id: "" }]) {
+    assert.throws(() => verify({}, {}, f));
+  }
+});
+
+test("DEV-10 PR #738 regression guards in operations run_operations.py", () => {
+  const pySrc = readFileSync(RUN_OPERATIONS, "utf8");
+  // UC-03.exception uses real M03 not_suitable assessment (no _nm_read monkeypatch)
+  assert.ok(pySrc.includes("def _create_real_no_match_customer("));
+  assert.ok(!pySrc.includes("def _nm_read("));
+  // UC-07.return uses shared model lineage so analyst-signer gets HTTP 200
+  assert.ok(pySrc.includes('params={"portfolio_kind": "model"}'));
+  assert.ok(pySrc.includes('seeder.call("analyst-signer", "GET", f"/report-versions/{rv_id}", expect=(200,))'));
+  // UC-12.normal + UC-12.exception boundary: 2 signals -> denominator=2 > 0 & insufficient_sample
+  assert.ok(pySrc.includes("for idx in range(2):"));
+  assert.ok(pySrc.includes('cohorts[0].get("data_completeness") == "insufficient_sample"'));
+});
+
+test("DEV-10 UC-03 keeps the upgrade assessment tied to its own application", () => {
+  const pySrc = readFileSync(RUN_OPERATIONS, "utf8");
+  const start = pySrc.indexOf("def prepare_dev10_operations_fixture(");
+  const end = pySrc.indexOf("def serve_operations_scenario(", start);
+  assert.ok(start >= 0 && end > start);
+  const fixture = pySrc.slice(start, end);
+  // Supplement the API checks. A matching screen ID alone cannot prove ownership.
+  assert.doesNotMatch(fixture, /(?:records\[["']upgrade["']\]|original)\[["']assessment["']\]\s*=(?!=)/);
+  assert.ok(fixture.includes('delayed_app != records["upgrade"]["application_id"]'));
+  assert.ok(fixture.includes('original = records["upgrade"]'));
+  assert.ok(fixture.includes(`"/suitability-assessments/{original['assessment']}"`));
+  assert.ok(fixture.includes('staff_match["assessment_ref"] == assessment["id"] == original["assessment"]'));
+  assert.ok(fixture.includes('assessment["application_id"] == original["application_id"]'));
+  assert.ok(fixture.includes('assessment["customer_id"] == std_info["customer_id"]'));
+  assert.ok(fixture.includes('len(eligible) == 2 and set(eligible) == set(original["models"])'));
+  assert.ok(fixture.includes('c["market"] == "US" and c["state"] == "excluded"'));
+  assert.ok(fixture.includes('c["reason"] == "market_restricted" and c["offer"] is None'));
+});
+
+
+function uc03Evidence() {
+  const fixture = {
+    customer_id: "dedicated", application_id: "application", assessment_ref: "assessment",
+    state: "no_match", reason: "suitability_denied", candidates_count: 0,
+    evaluation_version: 2, rule_version: "rule-v1",
+  };
+  const assessment = {
+    customer_id: "dedicated", application_id: "application", id: "assessment", state: "not_suitable",
+  };
+  const matching = {
+    assessment_ref: "assessment", state: "no_match", reason: "suitability_denied",
+    evaluation_version: 2, rule_version: "rule-v1", stale: false, candidates: [],
+  };
+  const dom = {
+    customerId: "dedicated", heading: "無匹配", reason: "適合度未通過，停止推薦",
+    assessmentText: "適合度評估 assessment · Profile 版本 1",
+    versionText: "評估 2 · 合成時間 · rule-v1", current: true, rowCount: 0,
+  };
+  return { fixture, assessment, matching, dom };
+}
+
+test("UC-03 accepts only an authenticated current GET for the exact customer", () => {
+  const origin = "https://fixture.invalid";
+  const path = "/api/v1/customers/dedicated/portfolio-matching";
+  const match = matchUc03Current(origin, path);
+  const current = new URL(path, origin);
+  const historical = new URL(current);
+  historical.searchParams.set("evaluation_version", "2");
+  const response = (url, method = "GET", authorized = true) => ({
+    url: () => url.href, request: () => ({ method: () => method, headers: () => ({ authorization: authorized }) }),
+  });
+  assert.equal(match(response(current)), true);
+  for (const wrong of [response(historical), response(current, "POST"), response(current, "GET", false),
+    response(new URL(path.replace("dedicated", "other"), origin)), response(new URL(path, "https://other.invalid"))]) {
+    assert.equal(match(wrong), false);
+  }
+});
+
+test("UC-03 rejects a mismatched assessment, stale API or stale no-match DOM", () => {
+  const mismatches = {
+    fixture: [{ application_id: undefined }, { assessment_ref: "" }, { candidates_count: 1 }, { state: "eligible" }],
+    assessment: [{ id: "previous" }, { customer_id: "other" }, { application_id: "prior" }, { state: "suitable" }],
+    matching: [{ assessment_ref: "other" }, { assessment_ref: null }, { state: "suitability_denied" },
+      { state: "eligible" }, { reason: "no_eligible_listing" }, { stale: true }, { stale: undefined },
+      { evaluation_version: 1 }, { rule_version: "old" }, { candidates: {} }, { candidates: [{}] }],
+    dom: [{ customerId: "other" }, { heading: "符合資格" }, { reason: "目前沒有可推薦的組合" },
+      { assessmentText: "適合度評估 assessment-old · Profile 版本 1" }, { current: false },
+      { versionText: "評估 20 · 合成時間 · rule-v1" }, { versionText: "評估 2 · 合成時間 · old" }, { rowCount: 1 }],
+  };
+  for (const [section, cases] of Object.entries(mismatches)) {
+    for (const change of cases) {
+      const evidence = uc03Evidence();
+      Object.assign(evidence[section], change);
+      assert.equal(verifyUc03NoMatchReadback(evidence).ok, false, section + " " + Object.keys(change)[0]);
+    }
+  }
+});
+
+test("UC-03 reviewer readback and any persona flag leave F10 not_run", () => {
+  for (const flag of [true, false, null, undefined, "true", 1]) {
+    const evidence = uc03Evidence();
+    evidence.fixture.f10_member_persona_available = flag;
+    const item = { original_ids: { customer_id: "standard" } };
+    const ctx = {
+      item,
+      check(name, ok) { assert.ok(ok, name); },
+      setNotRun(reason, missing) {
+        assert.match(reason, /F10/);
+        assert.ok(missing.length);
+        item.status = "not_run";
+      },
+    };
+    recordUc03NoMatch(ctx, evidence);
+    assert.equal(item.status, "not_run");
+    assert.equal(item.original_ids.customer_id, "standard");
+    assert.equal(item.original_ids.no_match_customer_id, evidence.assessment.customer_id);
+    assert.equal(item.original_ids.no_match_assessment_ref, evidence.matching.assessment_ref);
+    assert.equal(verifyUc03NoMatchReadback({
+      state: "no_match", candidatesCount: 0, domRowCount: 0, f10Blocked: flag,
+    }).ok, false);
+  }
+});
+
+test("UC-03 bundle rejects a passed F10 based on a persona flag", () => {
+  withTemp(dir => {
+    const { ops } = buildBundle(dir, "uc01-uc07");
+    const item = ops.items.find(row => row.id === "UC-03.exception");
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01-uc07"), []);
+    Object.assign(item, { status: "passed", not_run_reason: null, missing_prerequisites: [] });
+    item.original_ids.f10_member_persona_available = true;
+    assert.ok(validateEvidenceBundle(ops, "uc01-uc07").some(error => error.includes("UC-03.exception:") && error.includes("F10")));
+  });
+});
+
+function withUc03Receipt(status, flag, check, omitPrerequisite = false) {
+  withTemp(dir => {
+    const scope = "uc01-uc07";
+    const { ops, receiptHash } = buildBundle(dir, scope, ({ ops, receipt }) => {
+      const item = ops.items.find(row => row.id === "UC-03.exception");
+      const evidence = uc03Evidence();
+      item.roles_used = ["suitability-reviewer"];
+      recordUc03NoMatch({
+        item,
+        check(name, ok) { assert.ok(ok, name); },
+        setNotRun(reason, missing) {
+          item.status = "not_run";
+          item.not_run_reason = reason;
+          item.missing_prerequisites = missing;
+        },
+      }, evidence);
+      assert.equal(item.status, "not_run");
+      if (flag !== undefined) item.original_ids.f10_member_persona_available = flag;
+      if (status !== "not_run") {
+        item.status = status;
+        item.not_run_reason = null;
+        item.missing_prerequisites = [];
+      }
+      if (omitPrerequisite) item.missing_prerequisites = [];
+      if (status === "failed") {
+        item.first_failure_assertion = "synthetic stale F03 panel";
+        item.defect_classification = "operation";
+      }
+      receipt.item_statuses[item.id] = item.status;
+      for (const key of ["passed", "not_run", "failed"]) {
+        receipt.summary[key] = ops.items.filter(row => row.status === key).length;
+      }
+    });
+    check(validateEvidenceBundle(ops, scope), (...args) => runVerify(dir, receiptHash, scope, args));
+  });
+}
+
+test("UC-03 Python checks unsupported F10 passes with missing, false and true flags", () => {
+  for (const flag of [undefined, false, true]) {
+    withUc03Receipt("passed", flag, (errors, verify) => {
+      assert.ok(errors.some(error => error.includes("UC-03.exception") && error.includes("F10")));
+      const result = verify();
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /UC-03\.exception: .*same-member F10 checkout evidence/);
+      if (flag === true) {
+        const relaxed = verify("--allow-item-failures");
+        assert.equal(relaxed.status, 1);
+        assert.match(relaxed.stderr, /UC-03\.exception: .*same-member F10 checkout evidence/);
+      }
+    });
+  }
+});
+
+test("UC-03 Python keeps legitimate not_run and the 35-case denominator", () => {
+  withUc03Receipt("not_run", true, (errors, verify) => {
+    assert.deepEqual(errors, []);
+    const result = verify();
+    assert.equal(result.status, 0);
+    const { total, passed, failed, not_run } = JSON.parse(result.stdout);
+    assert.deepEqual([total, passed, failed, not_run], [35, 34, 0, 1]);
+  });
+});
+
+test("UC-03 Python keeps the required prerequisite on not_run", () => {
+  withUc03Receipt("not_run", false, (errors, verify) => {
+    assert.ok(errors.some(error => error.includes("missing_prerequisites")));
+    const result = verify();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /UC-03\.exception\.missing_prerequisites/);
+  }, true);
+});
+
+test("UC-03 Python retains failed status under the existing opt-in switch only", () => {
+  withUc03Receipt("failed", undefined, (errors, verify) => {
+    assert.deepEqual(errors, []);
+    const declined = verify();
+    assert.equal(declined.status, 1);
+    assert.match(declined.stderr, /bundle contains 1 failed item/);
+    const accepted = verify("--allow-item-failures");
+    assert.equal(accepted.status, 0);
+    const { total, passed, failed, not_run } = JSON.parse(accepted.stdout);
+    assert.deepEqual([total, passed, failed, not_run], [35, 34, 1, 0]);
+  });
+});
+
+test("UC-03.exception captures historical snapshot as extra and avoids duplicate ctx.after() EEXIST", () => {
+  const opsSrc = readFileSync(new URL("./operations.mjs", import.meta.url), "utf8");
+  const start = opsSrc.indexOf('await runItem("UC-03.exception", async ctx => {');
+  const end = opsSrc.indexOf("// --- UC-04 reads/positive/gap ---", start);
+  assert.ok(start >= 0 && end > start);
+  const block = opsSrc.slice(start, end);
+  assert.ok(block.includes("const hasNoMatchFixture = Boolean(nmFixture?.customer_id && nmFixture?.assessment_ref);"));
+  assert.ok(block.includes('if (hasNoMatchFixture) {\n          await ctx.extra("historical-no-match");\n        } else {\n          await ctx.after();\n        }'));
+  assert.equal((block.match(/\bctx\.after\(\)/g) || []).length, 2);
+  assert.ok(block.includes("if (hasNoMatchFixture) {"));
+
+  withTemp(dir => {
+    const scope = "uc01-uc07";
+    const { ops, receiptHash } = buildBundle(dir, scope, ({ ops, receipt, dir: outDir }) => {
+      const item = ops.items.find(row => row.id === "UC-03.exception");
+      const extraName = "UC-03.exception-historical-no-match.png";
+      const extraPng = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from("UC-03-HIST"), FAKE_PNG.subarray(50)]);
+      const extraHash = sha256(extraPng);
+      writeFileSync(join(outDir, extraName), extraPng);
+      ops.images[extraName] = extraHash;
+      item.screenshots.extra = [{ file: extraName, sha256: extraHash }];
+      item.status = "not_run";
+      item.not_run_reason = "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。";
+      item.missing_prerequisites = ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"];
+      receipt.item_statuses[item.id] = "not_run";
+      for (const key of ["passed", "not_run", "failed"]) {
+        receipt.summary[key] = ops.items.filter(row => row.status === key).length;
+      }
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, scope), []);
+    const verified = runVerify(dir, receiptHash, scope);
+    assert.equal(verified.status, 0, verified.stderr || verified.stdout);
+  });
+});
+
+const TRIAD_DEV7_README = "tools/ux4-uat-operations-windows/README.md";
+const TRIAD_DEV8_README = "tools/ux4-uat-operations-uc08-14/README.md";
+const TRIAD_DEV9_README = "tools/ux4-uat-remaining-windows/README.md";
+const TRIAD_DEV7_PY = join(HERE, "run_operations.py");
+const TRIAD_DEV8_PY = join(HERE, "../ux4-uat-operations-uc08-14/run_operations.py");
+const TRIAD_DEV9_PY = join(HERE, "../ux4-uat-remaining-windows/run_operations.py");
+
+function makeTriadReadme(title, ids, evidenceSha, receiptSha, failedId = null, productCard = "UX4-PROFILE") {
+  const rows = ids.map(id => {
+    if (failedId && id === failedId) {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | 產品缺陷（\`${productCard}\`）：synthetic defect |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  const failed = failedId ? 1 : 0;
+  const passed = ids.length - failed;
+  const collectExit = failed > 0 ? 1 : 0;
+  return [
+    `# ${title}`,
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [52699999999](https://example.invalid/runs/52699999999)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    `| ${ids.length} 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: 0\`** |`,
+    `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
+    "",
+    `## ${ids.length} 項逐項結果`,
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function runRunnerCheckSkip(runnerPy, repoDir, headSha, scope, extraArgs = []) {
+  const res = spawnSync(
+    "python3",
+    [
+      "-B", runnerPy,
+      "--check-skip", repoDir,
+      "--head-sha", headSha,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
+function initTriadRepo(repoDir) {
+  git(repoDir, "init");
+  git(repoDir, "config", "user.name", "Test User");
+  git(repoDir, "config", "user.email", "test@example.invalid");
+  git(repoDir, "config", "core.autocrlf", "false");
+  const prevSha = "1".repeat(40);
+  writeRepoFile(repoDir, "tools/ux4-uat-operations-windows/run_operations.py", "# dev7 v1\n");
+  writeRepoFile(repoDir, "tools/ux4-uat-operations-uc08-14/run_operations.py", "# dev8 v1\n");
+  writeRepoFile(repoDir, "tools/ux4-uat-remaining-windows/run_operations.py", "# dev9 v1\n");
+  writeRepoFile(repoDir, TRIAD_DEV7_README, makeTriadReadme("DEV-7", SCOPES["uc01-uc07"], prevSha, "a".repeat(64), "UC-01.return"));
+  writeRepoFile(repoDir, TRIAD_DEV8_README, makeTriadReadme("DEV-8", DEV8_SCOPES["uc08-uc14"], prevSha, "b".repeat(64), "UC-08.recovered", "UX5-DELIVERY"));
+  writeRepoFile(repoDir, TRIAD_DEV9_README, makeTriadReadme("DEV-9", DEV9_SCOPES["remaining-all"], prevSha, "c".repeat(64), "F13"));
+  git(repoDir, "add", ".");
+  git(repoDir, "commit", "-m", "Commit A");
+  return git(repoDir, "rev-parse", "HEAD");
+}
+
+function writeAllTriadReadmes(repoDir, shaA, { r7 = "d".repeat(64), r8 = "e".repeat(64), r9 = "f".repeat(64), e7 = shaA, e8 = shaA, e9 = shaA } = {}) {
+  writeRepoFile(repoDir, TRIAD_DEV7_README, makeTriadReadme("DEV-7", SCOPES["uc01-uc07"], e7, r7, "UC-01.return"));
+  writeRepoFile(repoDir, TRIAD_DEV8_README, makeTriadReadme("DEV-8", DEV8_SCOPES["uc08-uc14"], e8, r8, "UC-08.recovered", "UX5-DELIVERY"));
+  writeRepoFile(repoDir, TRIAD_DEV9_README, makeTriadReadme("DEV-9", DEV9_SCOPES["remaining-all"], e9, r9, "F13"));
+}
+
+test("tri-batch check-skip allows simultaneous updates of all three READMEs and rejects non-README, non-parent, bad receipt, and missing record", () => {
+  const runners = [
+    ["DEV-7", TRIAD_DEV7_PY, "uc01-uc07"],
+    ["DEV-8", TRIAD_DEV8_PY, "uc08-uc14"],
+    ["DEV-9", TRIAD_DEV9_PY, "remaining-all"],
+  ];
+
+  // (a) Positive: all 3 READMEs updated together citing direct parent Commit A with distinct receipts.
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA);
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B all three READMEs");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, true, `${label}: ${out.reason}`);
+      assert.deepEqual([...out.changed_files].sort(), [TRIAD_DEV7_README, TRIAD_DEV8_README, TRIAD_DEV9_README].sort());
+    }
+  });
+
+  // (b) Negative: all 3 READMEs + 1 non-README file.
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA);
+    writeRepoFile(repoDir, "docs/extra.md", "non-readme\n");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B plus extra file");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /non-README changes/i, label);
+    }
+  });
+
+  // (c) Negative: recorded Commit A is NOT the direct parent of HEAD.
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeRepoFile(repoDir, TRIAD_DEV7_README, makeTriadReadme("DEV-7", SCOPES["uc01-uc07"], shaA, "1".repeat(64), "UC-01.return"));
+    git(repoDir, "add", TRIAD_DEV7_README);
+    git(repoDir, "commit", "-m", "Intermediate commit");
+    writeAllTriadReadmes(repoDir, shaA);
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B citing grandparent");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /not the direct parent/i, label);
+    }
+  });
+
+  // (d) Negative: receipt digest mismatch (expected flag, unchanged from parent, duplicate across batches, malformed).
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA);
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B valid");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope, ["--receipt-sha256", "9".repeat(64)]);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /receipt SHA-256 mismatch/i, label);
+    }
+  });
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA, { r9: "c".repeat(64) });
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B stale DEV-9 receipt");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /unchanged from direct parent/i, label);
+    }
+  });
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA, { r7: "d".repeat(64), r8: "d".repeat(64) });
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B duplicate receipt");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /duplicate receipt SHA-256/i, label);
+    }
+  });
+
+  // (e) Negative: missing any one batch README update or broken sibling record.
+  for (const omit of [TRIAD_DEV7_README, TRIAD_DEV8_README, TRIAD_DEV9_README]) {
+    withTemp(repoDir => {
+      const shaA = initTriadRepo(repoDir);
+      writeAllTriadReadmes(repoDir, shaA);
+      git(repoDir, "checkout", shaA, "--", omit);
+      git(repoDir, "add", ".");
+      git(repoDir, "commit", "-m", `Commit B missing ${omit}`);
+      const shaB = git(repoDir, "rev-parse", "HEAD");
+      for (const [label, py, scope] of runners) {
+        const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+        assert.equal(out.skip, false, `${label} omitting ${omit}`);
+        assert.match(out.reason, /missing required batch README update|does not include|evidence_sha not found/i, `${label} omitting ${omit}`);
+      }
+    });
+  }
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA, { e8: "2".repeat(40) });
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B sibling cites wrong SHA");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /cites evidence_sha|not the direct parent|evidence_sha not found/i, label);
+    }
   });
 });
