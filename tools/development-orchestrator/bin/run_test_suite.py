@@ -46,31 +46,51 @@ def groups(ids: list[str], size: int = GROUP_SIZE) -> list[list[str]]:
     return shared
 
 
+def run_selected(tests: list[str]) -> int:
+    seen = []
+
+    class Result(unittest.TextTestResult):
+        def startTest(self, test):
+            seen.append(test.id())
+            super().startTest(test)
+
+    suite = unittest.TestLoader().loadTestsFromNames(tests)
+    result = unittest.TextTestRunner(resultclass=Result).run(suite)
+    if seen != tests:
+        print(f"Expected {tests}, ran {seen}", file=sys.stderr)
+    print(f"\nGROUP {result.testsRun} {len(result.skipped)}", file=sys.stderr)
+    return int(seen != tests or not result.wasSuccessful() or bool(result.skipped))
+
+
 def run_group(root: Path, tests: list[str]) -> tuple[int, int, int, str]:
     done = subprocess.run(
-        [sys.executable, "-m", "unittest", *tests],
+        [sys.executable, __file__, "--root", str(root), "--group", *tests],
         cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL,
     )
-    ran = re.findall(r"^Ran (\d+) tests? in ", done.stderr, re.M)
-    skipped = re.findall(r"^OK \(.*?skipped=(\d+)|^FAILED \(.*?skipped=(\d+)", done.stderr, re.M)
-    return done.returncode, int(ran[-1]) if ran else 0, sum(int(a or b) for a, b in skipped[-1:]), done.stderr
+    report = re.search(r"^GROUP (\d+) (\d+)$", done.stderr, re.M)
+    if not report:
+        return 1, 0, 0, f"No result for {tests}\n{done.stderr}"
+    return done.returncode, int(report[1]), int(report[2]), done.stderr
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=max(1, min(6, (os.cpu_count() or 2) // 2 + 1)))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--group", nargs="+", help=argparse.SUPPRESS)
     args = parser.parse_args()
     root, started = args.root.resolve(), time.monotonic()
     sys.path[0] = str(root)  # As in the processes below. The scripts beside this file are no test modules.
+    if args.group:
+        return run_selected(args.group)
     ids = discover(root)
     if not ids or len(ids) != len(set(ids)):
         raise SystemExit(f"found {len(ids)} tests, {len(set(ids))} different ones")
+    batches = groups(ids)
     ran, skipped, failed = 0, 0, []
     with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs)) as pool:
-        for tests, (code, count, left_out, output) in zip(
-            groups(ids), pool.map(lambda tests: run_group(root, tests), groups(ids))
-        ):
+        results = pool.map(lambda tests: run_group(root, tests), batches)
+        for tests, (code, count, left_out, output) in zip(batches, results, strict=True):
             ran, skipped = ran + count, skipped + left_out
             if code or count != len(tests):
                 failed.append(output)
@@ -80,7 +100,7 @@ def main() -> int:
     if ran != len(ids):
         print(f"FAILED ({len(ids)} tests were found, {ran} ran)", file=sys.stderr)
         return 1
-    print("FAILED" if failed else f"OK (skipped={skipped})", file=sys.stderr)
+    print(f"{'FAILED' if failed else 'OK'} (skipped={skipped})", file=sys.stderr)
     return 1 if failed else 0
 
 

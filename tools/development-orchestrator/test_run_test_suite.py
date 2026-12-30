@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 import tempfile
@@ -37,12 +36,12 @@ class RunTestSuiteTests(unittest.TestCase):
             "test_many.py": self.module(*["pass"] * 20),
             "package/__init__.py": "",
             "package/tests/__init__.py": "",
-            "package/tests/test_inner.py": self.module("pass", "self.skipTest('no tool')"),
+            "package/tests/test_inner.py": self.module("pass", "pass"),
             "helper.py": "raise RuntimeError('is no test module')\n",
         })
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertRegex(done.stderr, r"(?m)^Ran 22 tests in ")
-        self.assertRegex(done.stderr, r"(?m)^OK \(skipped=1\)$")
+        self.assertRegex(done.stderr, r"(?m)^OK \(skipped=0\)$")
 
     def test_one_failure_fails_the_run_and_is_shown(self) -> None:
         for body in ("self.fail('broken here')", "raise RuntimeError('broken here')"):
@@ -50,10 +49,13 @@ class RunTestSuiteTests(unittest.TestCase):
                 done = self.run_suite({"test_a.py": self.module(*["pass"] * 9, body), "test_b.py": self.module("pass")})
                 self.assertEqual(done.returncode, 1)
                 self.assertIn("broken here", done.stderr)
-                self.assertEqual(done.stderr.strip().splitlines()[-1], "FAILED")
+                self.assertTrue(done.stderr.strip().endswith("FAILED (skipped=0)"))
 
     def test_tests_that_never_ran_fail_the_run(self) -> None:
         for name, files in {
+            "skipped": {"test_a.py": self.module("self.skipTest('no tool')")},
+            "same count, wrong IDs": {"test_a.py": self.module("pass", "self.fail()") +
+                "    def run(self, result): return unittest.TestCase.run(T('test_0'), result)\n"},
             "process ended": {"test_a.py": self.module("os._exit(0)", "pass"), "test_b.py": self.module("pass")},
             "cannot be imported": {"test_a.py": "import no_such_module\n", "test_b.py": self.module("pass")},
             "nothing found": {"other.py": ""},
@@ -79,7 +81,7 @@ class RunTestSuiteTests(unittest.TestCase):
                 tools = root / "tools" / "development-orchestrator"
                 (tools / "bin").mkdir(parents=True)
                 (tools / "bin" / SCRIPT.name).write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
-                (tools / "test_a.py").write_text(self.module("pass", body), encoding="utf-8")
+                (tools / "test_a.py").write_text(self.module(body), encoding="utf-8")
                 git("init", "-q", "-b", "dev")
                 git("add", "-A")
                 git("commit", "-q", "-m", "base")
@@ -87,7 +89,7 @@ class RunTestSuiteTests(unittest.TestCase):
                     {"paths": {"status_file": str(root / "status.json")}}, git("rev-parse", "HEAD"), integration_ref="dev"
                 )
                 self.assertEqual(allowed, expected, detail)
-                self.assertTrue(re.search(r"^Ran 2 tests in " if expected else "broken here|FAILED", detail), detail)
+                self.assertRegex(detail, r"^Ran 1 tests in " if expected else "broken here|FAILED")
 
 
 if __name__ == "__main__":
