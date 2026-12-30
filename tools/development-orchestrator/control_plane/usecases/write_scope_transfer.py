@@ -158,6 +158,12 @@ def normalize_write_scope(raw: Any) -> str:
     """Validate and normalize a declared write_scope path without losing dir semantics."""
     if not isinstance(raw, str):
         raise SystemExit(f"Invalid write_scope (expected string): {raw!r}")
+    return _normalized_scope(raw)
+
+
+@lru_cache(maxsize=4096)
+def _normalized_scope(raw: str) -> str:
+    """Comparing the scopes of all cards asks for the same few paths many thousand times."""
     if not raw or raw != raw.strip():
         raise SystemExit(f"Invalid write_scope (empty or surrounding whitespace): {raw!r}")
     # Dispatch hands scopes on through JSONL files whose readers split at every Unicode line break.
@@ -196,6 +202,7 @@ def _has_glob(text: str) -> bool:
     return any(ch in _GLOB_CHARS for ch in text)
 
 
+@lru_cache(maxsize=4096)
 def _scope_parts(scope: str) -> tuple[tuple[str, ...], bool, bool]:
     """Return (segments, is_dir, has_glob).
 

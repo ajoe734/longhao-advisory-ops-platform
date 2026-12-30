@@ -202,6 +202,22 @@ class ReleaseLifecycleTests(unittest.TestCase):
             self.assertIn("orchestrator tests failed", result.stderr)
             self.assertFalse((artifact_root / "releases" / "active").exists())
 
+    def test_activate_runs_the_suite_of_the_release_in_several_processes(self) -> None:
+        for tests_pass in (True, False):
+            with self.subTest(tests_pass=tests_pass), tempfile.TemporaryDirectory() as tmpdir:
+                repo, artifact_root = self._repo_with_release(tmpdir, "orchestrator-new", tests_pass=tests_pass)
+                runner = artifact_root / "releases/orchestrator-new/tools/development-orchestrator/bin/run_test_suite.py"
+                runner.parent.mkdir()
+                runner.write_text((SCRIPT.parent / runner.name).read_text(encoding="utf-8"), encoding="utf-8")
+                result = subprocess.run(
+                    [str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                     "activate", "--integration-ref", "dev", "orchestrator-new"],
+                    capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0 if tests_pass else 3, result.stderr)
+                self.assertIn("verified orchestrator-new: Ran 1 tests in" if tests_pass else "tests failed in the candidate",
+                              result.stdout + result.stderr)
+                self.assertEqual((artifact_root / "releases/active").is_symlink(), tests_pass)
+
     def test_skip_verify_allows_rollback_to_a_release_that_cannot_be_verified(self) -> None:
         """Emergency rollback must never be blocked by a failing test suite."""
         with tempfile.TemporaryDirectory() as tmpdir:
