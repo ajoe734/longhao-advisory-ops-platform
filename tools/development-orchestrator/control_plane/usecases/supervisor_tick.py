@@ -230,7 +230,6 @@ class SupervisorTickRunner:
             status = self.ports.load_status(config)
         focus_mode = self.ports.desired_focus_mode(status)
         self.ports.notify("WATCHDOG=1")
-        provider_report = self._cached_provider_report(config)
         if self.ports.prune_stale_approvals(config):
             changed = True
 
@@ -252,15 +251,16 @@ class SupervisorTickRunner:
             return self._intake_paused(config, state)
 
         status = self.ports.load_status(config)
+        # The provider report on file may be out of date and refreshing it can block, so
+        # what depends on it (another lane for a card, an inbox lane to be freed, a chair
+        # decision) waits for the second poll.
         changed = self.ports.poll_workers(
-            config, state, provider_report, save=save, resume_approved=False
+            config, state, save=save, resume_approved=False, before_refresh=True
         ) or changed
         changed = self._reconcile_queue(config, state, status, changed)
         # The chair reads the worker and event settled just above, and a reload
         # prunes both, so all three belong to one commit.
-        changed = self.ports.refresh_chair_review_state(
-            config, state, provider_report
-        ) or changed
+        changed = self.ports.refresh_chair_review_state(config, state, None) or changed
         self._complete()
         # Exits are published here, before anything that can block, and nothing has
         # been started for them yet. If that fails the tick stops, rather than start
@@ -269,10 +269,10 @@ class SupervisorTickRunner:
         provider_report, changed = self._housekeep(config, state, focus_mode, changed)
 
         status = self.ports.load_status(config)
-        focus_mode = self.ports.desired_focus_mode(status)
         # Only now: the report on file until here can name an account the lane has left.
         # Expiry applies once, to the state that will actually be dispatched.
         self._phase = "provider_pauses"
+        self._adopt_external_updates(config, state)
         changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
         changed = self._prune_pauses(config, state, status, provider_report, changed)
         self._complete()
@@ -289,6 +289,14 @@ class SupervisorTickRunner:
             changed = True
             self._complete()
             save()
+        self._phase = "chair_review"
+        if self.ports.refresh_chair_review_state(config, state, provider_report):
+            changed = True
+            self._complete()
+            save()
+        # The poll and the chair may have given cards to another lane.
+        status = self.ports.load_status(config)
+        focus_mode = self.ports.desired_focus_mode(status)
         plan = build_tick_plan(focus_mode, draining=draining)
         completed = [TickPhase.RECONCILE]
         for phase in plan.phases[1:]:
@@ -370,14 +378,6 @@ class SupervisorTickRunner:
             once=options.once,
         )
         return TickResult(changed, True, plan.focus_mode, tuple(completed))
-
-    def _cached_provider_report(self, config: dict[str, Any]) -> dict[str, Any]:
-        """Read the last report. Refreshing it runs provider CLIs, so that waits."""
-        supervisor_config = {
-            **(config.get("supervisor") or {}),
-            "provider_capabilities_refresh_interval_seconds": 0,
-        }
-        return self.ports.load_provider_report({**config, "supervisor": supervisor_config})
 
     def _housekeep(
         self,

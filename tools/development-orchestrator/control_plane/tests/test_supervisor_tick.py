@@ -15,6 +15,7 @@ from unittest.mock import patch
 from typing import Any
 
 from adapters.base import DeliveryRequest, DeliveryResult
+from adapters.file_inbox import FileInboxAdapter
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 from control_plane.infra import runtime_repo
 from control_plane.runtime import supervisor_runtime as runtime
@@ -111,8 +112,7 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         calls: list[str] = []
         runner = SupervisorTickRunner(recording_ports(calls, focus_mode="execution"))
         runner.run({"supervisor": {}, "watcher": {}}, SupervisorTickOptions(watch=True))
-        # One read of the cached report for polling, one that may refresh it for dispatch.
-        self.assertEqual(calls.count("load_provider_report"), 2)
+        self.assertEqual(calls.count("load_provider_report"), 1)
         self.assertEqual(calls.count("poll_workers"), 2)
         self.assertEqual(calls.count("save_runtime_state"), 3)
         self.assertEqual(calls.count("reconcile_queue"), 2)
@@ -1377,6 +1377,247 @@ class RelaunchTests(TickOnDisk):
                     self.assert_approval_unused()
                     pressure = 0.0
                     self.assert_goes_on_once("approval")
+
+    def seed_reassignment(self, retry_count: int, role: str = "owner") -> None:
+        """W has just exited, and so has R, whose card U can go from Claude to Codex. The report on file is an hour old."""
+        self.seed("fallback", "claude")
+        self.config["chair_review"] = {"enabled": False}
+        self.config["worker_retry"]["fallback_mode"] = "none"
+        self.config["ready_dispatcher"].update(owned_statuses=["in_progress"], review_statuses=["review"])
+        self.config["worker_reassignment"] = {
+            "enabled": True, "after_attempts": 2, "owner_fallbacks": {"Claude": ["Codex"]},
+            "reviewer_fallbacks": {"Claude": ["Codex"]}, "eligible_statuses": ["in_progress", "review"]}
+        self.edit_board(lambda tasks: tasks[1].update(
+            {"reviewer": "Gemini"} if role == "owner" else {"status": "review", "owner": "Gemini", "reviewer": "Claude"}))
+
+        def change(state: dict[str, Any]) -> None:
+            state["workers"]["R"]["retry_count"] = retry_count
+            if role == "reviewer":
+                state["workers"]["R"]["request_snapshot"]["reason"] = "review_ready_dispatch"
+
+        self.edit(change)
+        self.write_report(3600)
+        self.reassigned: list[tuple[str, str]] = []
+
+        def persist(_config: Any, **card: Any) -> bool:
+            self.reassigned.append((card["new_owner"], card["new_reviewer"]))
+            self.edit_board(lambda tasks: tasks[1].update(owner=card["new_owner"], reviewer=card["new_reviewer"]))
+            return True
+
+        patcher = patch.object(runtime, "persist_task_reassignment", persist)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def codex_report(self, ready: bool) -> dict[str, Any]:
+        return {"providers": {"codex": {"auth_ready": ready}}, "generated_at": self.now()}
+
+    def assert_exits_on_disk_undecided(self) -> None:
+        state = self.persisted()
+        self.assertEqual(state["workers"].get("W", {"status": "completed"})["status"], "completed")
+        self.assertEqual(state["workers"]["R"]["status"], "retry_backoff")
+        self.assertEqual(state["workers"]["R"]["relaunch"]["kind"], "undecided")
+        self.assertEqual(state["provider_pauses"], {})
+        self.assertEqual(state["supervisor"]["tick"]["last_completed_phase"], "reconcile")
+        self.assertEqual(self.reassigned, [])
+
+    def test_card_of_a_failed_attempt_moves_by_the_refreshed_report(self) -> None:
+        for role, moved in (("owner", ("Codex", "Gemini")), ("reviewer", ("Gemini", "Codex"))):
+            for retry_count in (0, 1):
+                for ready in (True, False):
+                    for lease in (False, True):
+                        with self.subTest(role=role, retry_count=retry_count, ready=ready, lease=lease):
+                            self.seed_reassignment(retry_count, role)
+                            if lease:
+                                self.edit(self.take_lease)
+                            self.assertIsNone(self.tick_blocked_in(
+                                "build_provider_capabilities", self.assert_exits_on_disk_undecided,
+                                result=self.codex_report(ready)))
+                            self.assertEqual(self.reassigned, [moved] if ready else [])
+                            worker = self.persisted()["workers"]["R"]
+                            self.assertEqual(worker["status"], "reassigned" if ready else "failed")
+                            self.assertNotIn("relaunch", worker)
+                            self.tick()
+                            self.assertEqual(len(self.reassigned), int(ready))
+                            self.assertEqual(self.delivered, [])
+
+    def test_retry_below_the_threshold_is_scheduled_once_without_a_report(self) -> None:
+        self.seed_reassignment(0)
+        self.config["worker_retry"].update(max_attempts=5, backoff_schedule_seconds=[600])
+
+        def scheduled() -> None:
+            worker = self.persisted()["workers"]["R"]
+            self.assertEqual((worker["status"], worker["retry_count"], self.reassigned), ("retry_backoff", 1, []))
+            self.assertNotIn("relaunch", worker)
+
+        self.assertIsNone(self.tick_blocked_in(
+            "build_provider_capabilities", scheduled, result=self.codex_report(True)))
+        scheduled()
+
+    def test_retry_at_the_threshold_is_scheduled_only_if_no_lane_can_take_the_card(self) -> None:
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                self.seed_reassignment(1)
+                self.config["worker_retry"].update(max_attempts=5, backoff_schedule_seconds=[600])
+                self.assertIsNone(self.tick_blocked_in(
+                    "build_provider_capabilities", self.assert_exits_on_disk_undecided,
+                    result=self.codex_report(ready)))
+                worker = self.persisted()["workers"]["R"]
+                self.assertEqual((worker["status"], worker["retry_count"]),
+                                 ("reassigned", 1) if ready else ("retry_backoff", 2))
+                self.assertNotIn("relaunch", worker)
+                self.assertEqual(len(self.reassigned), int(ready))
+
+    def test_exit_without_a_known_failure_moves_its_card_by_the_refreshed_report(self) -> None:
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                self.seed_reassignment(0)
+                with patch.object(runtime, "detect_worker_failure_signal", return_value=None):
+                    self.assertIsNone(self.tick_blocked_in(
+                        "build_provider_capabilities", self.assert_exits_on_disk_undecided,
+                        result=self.codex_report(ready)))
+                self.assertEqual(self.reassigned, [("Codex", "Gemini")] if ready else [])
+                self.assertEqual(self.persisted()["workers"]["R"]["status"], "reassigned" if ready else "failed")
+
+    def test_live_failure_is_acted_on_after_the_refresh(self) -> None:
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                self.seed_reassignment(1)
+                process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                           stdin=subprocess.PIPE)
+                self.addCleanup(process.wait, 30)
+                self.addCleanup(process.stdin.close)
+                self.edit(lambda state: state["workers"]["R"].update(pid=process.pid))
+
+                def inspect() -> None:
+                    state = self.persisted()
+                    self.assertEqual((state["workers"]["W"]["status"], state["workers"]["R"]["status"]),
+                                     ("completed", "running"))
+                    self.assertIsNone(process.poll())
+                    self.assertEqual(self.reassigned, [])
+
+                self.assertIsNone(self.tick_blocked_in(
+                    "build_provider_capabilities", inspect, result=self.codex_report(ready)))
+                self.assertIsNotNone(process.wait(30))
+                self.assertEqual(self.reassigned, [("Codex", "Gemini")] if ready else [])
+                self.assertEqual(self.persisted()["workers"]["R"]["status"], "reassigned" if ready else "failed")
+
+    def test_failed_refresh_keeps_the_exit_and_the_next_tick_decides_once(self) -> None:
+        self.seed_reassignment(1)
+        for _ in range(2):
+            error = self.tick_blocked_in("build_provider_capabilities", self.assert_exits_on_disk_undecided,
+                                         error=RuntimeError("cli broke"))
+            self.assertEqual(str(error), "cli broke")
+            self.assert_exits_on_disk_undecided()
+        self.assertIsNone(self.tick_blocked_in(
+            "build_provider_capabilities", self.assert_exits_on_disk_undecided, result=self.codex_report(True)))
+        self.assertEqual(self.persisted()["workers"]["R"]["status"], "reassigned")
+        self.tick()
+        self.assertEqual(self.reassigned, [("Codex", "Gemini")])
+
+    def test_outcome_reported_during_the_refresh_settles_an_undecided_exit(self) -> None:
+        self.seed_reassignment(0)
+
+        def report_outcome() -> None:
+            self.assert_exits_on_disk_undecided()
+            self.edit_board(lambda tasks: tasks[1].update(status="review", worker_outcomes={"R": {
+                "outcome": "advanced", "command": "handoff", "agent": "Claude", "role": "owner", "at": self.now()}}))
+
+        with patch.object(runtime, "detect_worker_failure_signal", return_value=None):
+            self.assertIsNone(self.tick_blocked_in(
+                "build_provider_capabilities", report_outcome, result=self.codex_report(True)))
+        self.assertEqual((self.persisted()["workers"]["R"]["status"], self.reassigned), ("completed", []))
+
+    def test_pause_written_during_the_refresh_keeps_the_card_from_that_lane(self) -> None:
+        self.seed_reassignment(1)
+        with patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False):
+            self.assertIsNone(self.tick_blocked_in(
+                "build_provider_capabilities", lambda: self.edit(self.pause_lane), result=self.codex_report(True)))
+        self.assertEqual((self.persisted()["workers"]["R"]["status"], self.reassigned), ("failed", []))
+
+    def test_card_moved_by_the_second_poll_is_dispatched_in_the_same_tick(self) -> None:
+        self.seed_reassignment(1)
+        self.config["ready_dispatcher"]["enabled"] = True
+        self.edit_board(lambda tasks: tasks[0].update(status="done"))
+        self.assertIsNone(self.tick_blocked_in(
+            "build_provider_capabilities", self.assert_exits_on_disk_undecided, result=self.codex_report(True)))
+        self.assertEqual((self.reassigned, self.delivered), ([("Codex", "Gemini")], [("codex", "U")]))
+        self.tick()
+        self.assertEqual(len(self.delivered), 1)
+
+    def seed_inbox_fallback(self) -> None:
+        """U was handed out through the inbox while claude could not sign in; nobody has reported its end."""
+        runtime._FALLBACK_REAP_COUNTS.clear()
+        self.addCleanup(runtime._FALLBACK_REAP_COUNTS.clear)
+        self.queue_ordinary("claude", "card")
+        self.config["agents"]["claude"]["adapter"] = "file_inbox"
+        self.config["ready_dispatcher"].update(
+            owned_statuses=["in_progress"], active_worker_statuses=["running", "manual_pending"])
+        self.deliver = lambda _name, request: FileInboxAdapter(
+            config=self.config, provider_capabilities={}).deliver(request)
+        self.tick()
+        worker, = self.persisted()["workers"].values()
+        self.assertEqual((worker["status"], worker["mode"]), ("manual_pending", "file_inbox"))
+        self.config["agents"]["claude"]["adapter"] = "claude_cli"
+        self.deliver = lambda *_args: self.fail("The card was handed out again.")
+
+    def test_inbox_lane_is_freed_only_when_the_refreshed_report_shows_the_sign_in(self) -> None:
+        def report(ready: bool) -> dict[str, Any]:
+            return {"generated_at": "2020-01-01T00:00:00Z", "providers": {"claude": {
+                "auth_ready": ready, "local_cli_worker_supported": True}}}
+
+        for cached in (True, False):
+            for ready in (True, False):
+                with self.subTest(cached=cached, ready=ready):
+                    self.seed_inbox_fallback()
+                    (self.root / "provider_capabilities.json").write_text(json.dumps(report(cached)))
+                    held = self.persisted()
+
+                    def inspect() -> None:
+                        state = self.persisted()
+                        self.assertEqual(set(state["workers"]), set(held["workers"]))
+                        self.assertEqual(set(state["queue"]["events"]), set(held["queue"]["events"]))
+                        self.assertEqual(runtime._FALLBACK_REAP_COUNTS, {})
+
+                    self.assertIsNone(self.tick_blocked_in(
+                        "build_provider_capabilities", inspect, result=report(ready)))
+                    if not ready:
+                        inspect()
+                        continue
+                    for _ in range(2):
+                        state = self.persisted()
+                        self.assertEqual((state["workers"], state["queue"]["events"]), ({}, {}))
+                        self.assertEqual(runtime._FALLBACK_REAP_COUNTS, {"U": 1})
+                        # The payload may have been read, so the card waits for its outcome.
+                        run_id, = held["workers"]
+                        self.assertIn(run_id, json.dumps(state["maintenance"]))
+                        with patch.object(runtime, "build_provider_capabilities", return_value=report(True)):
+                            self.tick()
+
+    def test_chair_decision_waits_for_the_refreshed_report(self) -> None:
+        self.tick()
+        packet = self.root / "chair.json"
+        packet.write_text("{}")
+        self.edit(lambda state: state.setdefault("chair_review", {}).update(active_review={
+            "agent": "Codex", "agent_id": "codex", "reason": "reassignment_triage", "queue_event_id": "C",
+            "markdown_path": str(packet), "json_path": str(packet)}))
+        reports: list[Any] = []
+
+        def apply(_config: Any, _state: Any, _payload: Any, report: Any) -> bool:
+            reports.append(report)
+            return False
+
+        fresh = self.codex_report(False)
+        self.write_report(3600)
+        with patch.object(runtime, "validate_chair_review_payload", return_value=None), \
+                patch.object(runtime, "validate_chair_review_context", return_value=None), \
+                patch.object(runtime, "apply_chair_reassignment_actions", apply), \
+                patch.object(runtime, "apply_chair_task_actions", apply):
+            self.assertIsNone(self.tick_blocked_in(
+                "build_provider_capabilities", lambda: self.assertEqual(reports, []), result=fresh))
+            self.tick()
+        self.assertEqual(reports, [fresh, fresh])
+        self.assertIsNone(self.persisted()["chair_review"]["active_review"])
+
 
 
 if __name__ == "__main__":
