@@ -22,6 +22,7 @@ REPO_ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import run_operations as ro  # noqa: E402
 
+DEV7 = ro._load_dev7_module()
 RUNNER_SHA = "b" * 40
 RUN_ID = "00000000-0000-4000-8000-000000000099"
 FAKE_PNG = (
@@ -750,9 +751,299 @@ def _sample_steps(item_id: str, original_ids: dict[str, object]) -> list[dict[st
     return steps or [{"type": "click", "target": "套用"}]
 
 
+def _sample_field(kind: object) -> object:
+    """A value of one declared request field, see WRITE_CONTRACTS."""
+    if isinstance(kind, dict):
+        return {key: _sample_field(value) for key, value in kind.items() if not key.endswith("?")}
+    if kind.startswith("="):
+        return kind[1:].split("|")[0]
+    uid = "00000000-0000-4000-8000-000000000001"
+    return {"uuid": uid, "hex64": "a" * 64, "time": "2026-12-27T00:00:00.000Z", "date": "2026-12-27", "month": "2026-12", "decimal": "100",
+            "currency": "TWD", "text": "synthetic", "bool": True, "int0": 0, "int1": 1, "list": ["synthetic"], "list0": [], "uuids": [uid],
+            "uuids0": []}[kind]
+
+
+def _complete_request(entry: dict[str, object]) -> None:
+    """Add the fields the product requires beside the ones a contract rule names."""
+    body = entry.setdefault("request_body", {})
+    shapes = next(shapes for pattern, shapes in DEV7.WRITE_CONTRACTS.items()
+                  if re.fullmatch(pattern.replace("*", "[^/]+"), entry["path"].removeprefix("/api/v1")))
+    for shape in shapes:
+        filled = {**{key: _sample_field(kind) for key, kind in shape.items() if not key.endswith("?")}, **body}
+        if DEV7.write_contract_error({**entry, "request_body": filled}) is None:
+            entry["request_body"] = filled
+            return
+    raise AssertionError(f"no complete sample request for {entry['method']} {entry['path']}: {body!r}")
+
+
+OWNERS = ("0a000001-0000-4000-8000-000000000000", "0a000002-0000-4000-8000-000000000000")
+SALES_S01 = [f"0b0000{n:02d}-0000-4000-8000-000000000000" for n in range(1, 5)]
+MATURE_V1 = [f"0c0000{n:02d}-0000-4000-8000-000000000000" for n in range(1, 11)]
+MATURE_V2 = [f"0d0000{n:02d}-0000-4000-8000-000000000000" for n in range(1, 11)]
+
+
+def _cohort(opportunities: list[str], *, rule: int = 1, month: str = "2026-11", offer: str = "方案", mature: bool = True,
+            rates: tuple[float, float] = (0.5, 0.5)) -> dict[str, object]:
+    count = len(opportunities)
+    sample = count if mature else 0
+    return {
+        "offer": offer, "rule_number": rule, "month": month, "segment": "初次接觸", "campaign": "合成來源批次", "maturity_days": 7,
+        "assigned": count, "sample": sample, "denominator": sample, "immature": count - sample, "minimum_sample": 3,
+        "success_rate": 0.5 if mature else None, "opportunity_ids": list(opportunities),
+        "salespeople": [{"owner_id": owner, "assigned": count // 2, "sample": sample // 2, "denominator": sample // 2,
+                         "immature": (count - sample) // 2, "minimum_sample": 3, "success_rate": rate if mature else None}
+                        for owner, rate in zip(OWNERS, rates)],
+    }
+
+
+def _cohort_page(cohorts: list[dict[str, object]], comparison: str = "目前缺少相同方案、月份、客群、活動與觀察期的成熟比較樣本。") -> str:
+    """The performance section as SourcePerformance.tsx renders it."""
+    blocks = []
+    for c in cohorts:
+        short = "" if c["sample"] >= c["minimum_sample"] else f"・樣本不足（至少 {c['minimum_sample']}）"
+        blocks.append(f"{c['offer']}・v{c['rule_number']}・{c['month']} {c['segment']}／{c['campaign']}・{c['maturity_days']} 天觀察期 業務 指派數 "
+                      f"來源整體 {c['assigned']}（{c['immature']} 未成熟） {c['sample']}／{c['denominator']}{short} 5・50% 0・0% 2026/11/16 "
+                      f"下鑽 {len(c['opportunity_ids'])} 筆機會")
+    return (f"經營分析 業務績效與篩選品質 S01 新客留資 {' '.join(blocks)} 篩選品質 版本 方案／期間／客群 v1 查看來源規則與候選 "
+            f"規則版本比較 {comparison} 漏斗看板")
+
+
+def _with_responses(item: dict[str, object], **options) -> dict[str, object]:
+    """Give one item the IDs, screen text and API responses of a single consistent visit."""
+    item_id, ids, passed = str(item["id"]), item["original_ids"], item["status"] == "passed"
+    uid = "00000000-0000-4000-8000-000000000001"
+
+    def put(check: str, actual: object, expected: object = None, kind: str = "dom") -> None:
+        rows = [a for a in item["assertions"] if a["check"] == check]
+        if not rows:
+            rows = [{"check": check, "kind": kind, "passed": True}]
+            item["assertions"].append(rows[0])
+        for row in rows:
+            row.update(expected=actual if expected is None else expected, actual=actual)
+
+    def respond(path: str, *bodies: dict[str, object], method: str = "GET", role: str | None = None) -> None:
+        """The last body answers every further read of the same path."""
+        rows = [r for r in item["http_responses"] if r["method"] == method and r["path"] == f"/api/v1{path}"
+                and r["status"] < 300 and role in (None, r.get("role"))]
+        assert rows, f"{item_id}: no {method} {path} request"
+        for n, row in enumerate(rows):
+            row["response_body"] = deepcopy(bodies[min(n, len(bodies) - 1)])
+
+    def cohort_ids(row: dict[str, object]) -> dict[str, object]:
+        return {key: row[key] for key in ("offer", "month", "segment", "campaign")}
+
+    young = _cohort(SALES_S01, month="2026-12", mature=False)
+    if item_id == "F07":
+        cohort = _cohort(MATURE_V1[:4])
+        respond("/crm/sources/S01/cohorts", {"source": "S01", "cohorts": [cohort, young], "comparisons": []})
+        respond("/crm/sources/S02/cohorts", {"source": "S02", "cohorts": [], "comparisons": []})
+        ids.update(cohort_ids(cohort), sales_s01=list(SALES_S01), mature_opportunity_ids=MATURE_V1[:4], sample=4, denominator=4, assigned=4)
+        snapshot = {"sample": 4, "denominator": 4, "assigned": 4, "immature": 0, "observation_window_days": 7, "opportunity_ids": MATURE_V1[:4]}
+        put("F07_before_after_match", snapshot, dict(snapshot), "data")
+        put("F07_visible", _cohort_page([cohort, young]), "includes 績效")
+        put("F07_cohort", "方案・v1・2026-11")
+    elif item_id == "X10":
+        rows = [_cohort(MATURE_V1, offer="o"), *([_cohort(MATURE_V2, offer="o", rule=2)] if passed else []), young]
+        compared = [{**cohort_ids(rows[0]), "baseline_number": 1, "current_number": 2, "review_required": False}] if passed else []
+        respond("/crm/sources/S01/cohorts", {"source": "S01", "cohorts": rows, "comparisons": compared}, role="sales-supervisor")
+        respond("/crm/sources/S01/cohorts", {
+            "source": "S01", "cohorts": [{**c, "opportunity_ids": [], "salespeople": []} for c in rows], "comparisons": [],
+        }, role="marketing")
+        effective = "2026-11-01T00:00:00.000Z"
+        for post, (revision, state) in zip([r for r in item["http_responses"] if r["method"] == "POST"],
+                                           ((1, "draft"), (2, "simulated"), (3, "approved"))):
+            settings = {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": 1}
+            if state == "draft":
+                post["request_body"] = {"action": "draft", "number": 2, "effective_from": effective, "settings": settings}
+            post["response_body"] = {"number": 2, "revision": revision, "status": state, "effective_from": effective.replace(".000Z", ".000000Z"),
+                                     "settings": {**settings, "renewal_window_days": None}}
+        ids.update(
+            sales_s01=list(SALES_S01), draft_effective_from=effective.replace(".000Z", ".000000Z"),
+            compared_cohort={**cohort_ids(rows[0]), "observation_window_days": 7}, v1_mature_denominator=10, v1_mature_opportunity_ids=list(MATURE_V1),
+            v2_mature_denominator=10 if passed else None, v2_mature_opportunity_ids=list(MATURE_V2) if passed else None,
+        )
+        put("x10_v1_mature_denominator_visible", "o・v1・2026-11 · 10／10")
+        page = _cohort_page(rows)
+        if passed:
+            put("x10_v2_mature_denominator_visible", "o・v2・2026-11 · 10／10")
+            page = _cohort_page(rows, "o／2026-11／初次接觸／合成來源批次 v1 → v2 未觀察到全體可比業務同步下降")
+        put("x10_funnel_v1", page, "token v1")
+    elif item_id == "flow-sales":
+        sizes = options.get("sizes", (10, 10) if passed else (None, None))
+        group, mature = options.get("group"), options.get("mature", 4)
+        money = options.get("economics", ("1000", "200", "800") if passed else ("138285.71", None, None))
+        ids.update(
+            customer_id=uid, application_id="00000000-0000-4000-8000-000000005a01", contract_id=uid, upgrade_application_id=uid,
+            upgrade_contract_id="00000000-0000-4000-8000-0000000000c2", rule_version="v1", currency="TWD", sales_s01=list(SALES_S01),
+            mature_cohort_denominator=mature, mature_opportunity_ids=MATURE_V1[:mature], upgrade_denominator=sizes[0], renewal_denominator=sizes[1],
+            upgrade_group=group, renewal_group=None, upgrade_label="升級", renewal_label="續約",
+            economics_state="complete" if None not in money else "unavailable",
+            **dict(zip(("recognized_revenue", "total_cost", "service_contribution"), (None if v is None else float(v) for v in money))),
+        )
+        respond(f"/crm/opportunities/{ids['opportunity_id']}", {"id": ids["opportunity_id"], "customer_id": uid, "state": "converted"})
+        put("sales_opportunity_visible", f"業務機會 客戶（遮罩）：{uid[:8]}…・已轉換・到期：2027/1/5", "includes 業務機會")
+        put("sales_opportunity_id_match", ids["opportunity_id"], kind="data")
+        for name, prefix, preceding in (("standard", "", None), ("upgrade", "upgrade_", uid)):
+            contract, application = ids[prefix + "contract_id"], ids[prefix + "application_id"]
+            respond(f"/contracts/{contract}", {"id": contract, "application_id": application, "customer_id": uid, "preceding_contract_id": preceding})
+            put(f"sales_{name}_contract_visible", contract)
+            put(f"sales_{name}_application_match", application, kind="data")
+            put(f"sales_{name}_customer_match", uid, kind="data")
+        put("sales_upgrade_follows_standard", uid, kind="data")
+        for n in range(1, 8):
+            respond(f"/crm/sources/S0{n}", {"source": f"S0{n}", "active_rule": 1})
+            item["assertions"] += [{"check": f"sales_source_S0{n}_has_rule", "kind": "data", "passed": True, "expected": "active_rule >= 1", "actual": 1}
+                                   for _ in range(2 if n == 1 else 1) if len([a for a in item["assertions"] if a["check"] == f"sales_source_S0{n}_has_rule"]) < (2 if n == 1 else 1)]
+        cohorts = [_cohort(MATURE_V1[:mature]), young]
+        respond("/crm/sources/S01/cohorts", {"source": "S01", "cohorts": cohorts, "comparisons": []})
+        respond("/crm/sources/S02/cohorts", {"source": "S02", "cohorts": [], "comparisons": []})
+        put("sales_cohorts_source_s01", "S01", kind="data")
+        put("sales_cohort_version", "方案・v1・2026-11")
+        put("sales_mature_cohort_visible", f"{mature}／{mature}")
+        cells, metrics = {}, []
+        for name, metric_id, title, label, size in (("upgrade", "same_source_upgrade_rate", "同來源升級率", "升級", sizes[0]),
+                                                    ("renewal", "renewal_rate", "到期 cohort 續約率", "續約", sizes[1])):
+            row = {"state": "unavailable", "value": None, "numerator": None, "denominator": None, "observations": 11, "pending": 2, "gaps": ["樣本不足。"]}
+            if size:
+                row = {**row, "state": "complete", "value": "0.1", "numerator": str(size // 10), "denominator": str(size), "gaps": []}
+            text = "10%" if size else "不可計算"
+            denominator = format(size, ",") if size else "—"
+            if name == "upgrade" and group:
+                metrics.append({"id": metric_id, "title": title, "denominator_label": label, "unit": "ratio", "can_drill": True, **row,
+                                "state": "segmented", "value": None, "denominator": None, "groups": [{"key": group, **row}]})
+                cells[name] = f"依分層呈現 分母：{label} — · 觀測 11 · 待結果 2 {group} · {text} · 分母 {denominator} 查看分層來源"
+                put(f"sales_{name}_denominator_visible", f"{group} · {text} · 分母 {denominator}")
+            else:
+                metrics.append({"id": metric_id, "title": title, "denominator_label": label, "unit": "ratio", "can_drill": True, **row, "groups": []})
+                cells[name] = f"{text} 分母：{label} {denominator} · 觀測 11 · 待結果 2"
+                put(f"sales_{name}_denominator_{'visible' if size else 'missing'}", f"分母：{label} {denominator} · 觀測 11 · 待結果 2" if size else cells[name],
+                    None if size else "no positive denominator")
+            put(f"sales_{name}_metric_cell", cells[name], f"includes 分母：{label}")
+        respond("/analytics/metrics", {"mode": "module_data", "metrics": metrics})
+        put("sales_metric_mode", "module_data", kind="data")
+        put("sales_economics_mode", "module_data", kind="data")
+        put("funnel_screening_visible", f"指標 同來源升級率 公式 {cells['upgrade']} 來源 到期 cohort 續約率 公式 {cells['renewal']} 來源 {_cohort_page(cohorts)}", "includes 篩選品質")
+        respond("/analytics/service-economics", {"mode": "module_data", "currency": "TWD", "state": ids["economics_state"],
+                                                 "consolidated": {"recognized": money[0]}, "total_cost": money[1], "contribution": money[2]})
+        shown = ["—" if v is None else format(float(v), ",.2f").rstrip("0").rstrip(".") for v in money]
+        for check, value in zip(("sales_recognized_revenue_visible", "sales_total_cost_visible",
+                                 "sales_contribution_missing" if money[2] is None else "sales_contribution_visible"), shown):
+            put(check, value)
+        put("sales_economics_visible", f"三條服務鏈的收入與成本 已認列收入 {shown[0]} — 總服務成本 {shown[1]} — 服務貢獻 {shown[2]} — 財務紀錄", "includes 三條服務鏈的收入與成本")
+        denied = [r for r in item["http_responses"] if r["path"].endswith("/funnel-metrics") and r.get("role") == "finance-operator"]
+        if not denied:
+            first = next(n for n, r in enumerate(item["http_responses"]) if r.get("role") == "finance-operator")
+            item["http_responses"].insert(first, {"method": "GET", "path": "/api/v1/crm/funnel-metrics", "status": 403, "expected": True, "role": "finance-operator"})
+    elif item_id in ("X1", "X7"):
+        publication, recipients = ids["publication_id" if item_id == "X1" else "model_publication"], [_recipient(1), _recipient(2)]
+        recipients = recipients[:ids["recipient_count"]]
+        rows = [{
+            "id": r["delivery_id"], "publication_id": publication, "customer_id": r["customer_id"], "channel": "legendflow", "state": r["state"],
+            "version": 1, "accepted_at": r["accepted_at"], "sent_at": None, "delivered_at": r["accepted_at"], "read_at": None, "last_error_code": None,
+            "provider_message_ref": f"synthetic-{publication}:{n}", "content_sha256": r["content_sha256"],
+            "entitlement_id": f"0e00000{n}-0000-4000-8000-000000000000", "entitlement_version": 2,
+            "receipts": [{"id": r["receipt_id"], "event_id": r["event_id"], "state": r["state"], "applied": True}],
+        } for n, r in enumerate(recipients, 1)]
+        other = {**rows[0], "id": "0f000001-0000-4000-8000-000000000000", "publication_id": "0f000002-0000-4000-8000-000000000000"}
+        respond("/deliveries", {"items": [other, *rows]})
+        if item_id == "X1":
+            respond(f"/publications/{publication}", {"id": publication, "report_version_id": uid, "state": "published", "recipient_count": len(rows)})
+            lines = " ".join(f"{publication} 交付 {r['id']} {r['customer_id'][:8]}… legendflow 已送達 2026/12/27 上午8:00:00 未提供 2026/12/27 上午8:00:00 "
+                             f"未提供 {r['provider_message_ref']} — 查看原始回執與對帳" for r in rows)
+            put("x1_model_delivery_visible", f"通路交付 發布 {publication} 會員 ID 共 {len(rows)} 筆 · 未知 0 · 失敗 0 · 停止 0 · 已送達 {len(rows)} 更新回執 "
+                f"快照時間：2026/12/27・共 {len(rows)} 筆 逐客戶、逐渠道投遞狀態 操作 {lines} 安全執行模式 本機環境", f"includes {ids['delivery_id']}")
+            for n, r in enumerate(rows, 1):
+                put(f"x1_recipient_{n}_state", f"重驅與收件對帳 {publication} 目前狀態：{r['state']}・已嘗試 1 次・上次 provider ref：{r['provider_message_ref']} "
+                    f"會員 {r['customer_id']} · 交付 {r['id']} 權益 {r['entitlement_id']} · 快照版本 2", f"includes 目前狀態：{r['state']}")
+    elif item_id == "F05":
+        def version(**fields: object) -> dict[str, object]:
+            return {"id": None, "version_number": 1, "state": None, "signature_id": None, "signed_file_sha256": None, **fields}
+
+        root, uploaded = f"/review-cases/{ids['review_case_id']}/research-versions", ids["uploaded_version_id"]
+        ids.update(signed_file_sha256="b" * 64, draft_state="in_review", draft_signature_id=None, draft_signed_sha256=None)
+        replies = [{"report": {"current_version_id": uploaded}, "versions": [{"id": uploaded, "version_number": 1, "version": n}]} for n in (1, 2, 3)]
+        respond(root, replies[0], method="POST")
+        respond(f"{root}/{uploaded}/review", *replies[1:], method="POST")
+        respond(f"/report-versions/{uploaded}", version(id=uploaded, state="in_review"))
+        respond(f"/report-versions/{ids['report_version_id']}", version(
+            id=ids["report_version_id"], state="signed", signature_id=ids["signature_id"], signed_file_sha256="b" * 64,
+            bundle_manifest_sha256=ids["bundle_manifest_sha256"], report_content_sha256=ids["report_sha256"],
+        ))
+    elif item_id == "F06":
+        customer, opportunity, consent, owner, target = (f"0{k}000001-0000-4000-8000-000000000000" for k in "12345")
+        base = {"customer_id": customer, "action_type": "call", "due_at": "2027-01-14T04:31:42.000000Z", "reason_codes": ["unassigned_web"], "state": "open"}
+        claimed = {**base, "id": "09000001-0000-4000-8000-000000000000", "opportunity_id": "09000002-0000-4000-8000-000000000000", "owner_id": owner,
+                   "allowed_actions": ["set_next_action"]}
+        open_item = {**base, "id": target, "opportunity_id": opportunity if passed else None, "owner_id": None, "allowed_actions": ["set_next_action"]}
+
+        def line(owned: str, action: str) -> str:
+            return f"公司 Pool {customer[:8]}… unassigned_web call 2027/1/14 下午12:31:42 {owned} 待處理 {action}"
+
+        decision = {"rule_number": 1, "customer_id": customer, "consent_evidence_id": consent, "opportunity_id": opportunity, "owner_id": owner}
+        candidate = f"{customer[:8]} 初次接觸 v1 線上研究訂閱 {consent[:8]} {owner[:8]} 已分派 開啟 {opportunity[:8]}"
+        put("F06_visible", f"業務機會中心 新客有效留資／行銷聯絡 {candidate} CRM 工作清單 快照時間：2026/12/31・共 2 筆 按優先序列的名單 "
+            f"{line('未指派', '認領')} {line(owner[:8] + '…', '更新下一步')} 安全提示", "includes 新客有效留資／行銷聯絡")
+        if not passed:
+            ids.update(worklist_total=2, unassigned_worklist_count=1, s01_consented_decisions_count=1,
+                       sample_assigned_opportunity_id=claimed["opportunity_id"], sample_assigned_owner_id=owner)
+            item["http_responses"] = [{"method": "GET", "path": f"/api/v1/crm/{path}", "status": 200, "role": "sales"} for path in ("sources/S01", "worklists")]
+            respond("/crm/sources/S01", {"source": "S01", "active_rule": 1, "decisions": [decision]})
+            respond("/crm/worklists", {"items": [open_item, claimed]})
+            for position, row in enumerate(item["http_responses"], 1):
+                row["sequence"] = position
+            return item
+        ids.update(work_item_id=target, customer_id=customer, opportunity_id=opportunity, claimable_opportunity_id=opportunity, consent_evidence_id=consent, owner_id=owner)
+        read = {"method": "GET", "status": 200, "role": "sales"}
+        path = f"/api/v1/crm/opportunities/{opportunity}"
+        item["http_responses"] = [
+            {**read, "path": "/api/v1/crm/sources/S01"}, {**read, "path": "/api/v1/crm/worklists"},
+            {**read, "path": path, "response_body": {"id": opportunity, "customer_id": customer, "version": 1}},
+            {**read, "method": "POST", "path": f"{path}/next-actions", "status": 201, "if_match": '"1"',
+             "request_body": {"owner_id": owner, "action_type": "call", "due_at": open_item["due_at"], "reason_code": "claimed_from_workbench"},
+             "response_body": {**open_item, "owner_id": owner}},
+            {**read, "path": "/api/v1/crm/worklists"},
+        ]
+        respond("/crm/sources/S01", {"source": "S01", "active_rule": 1, "decisions": [decision]})
+        respond("/crm/worklists", {"items": [open_item, claimed]}, {"items": [{**open_item, "owner_id": owner}, claimed]})
+        put("F06_candidate_row", candidate, f"includes 開啟 {opportunity[:8]}")
+        put("F06_row_before", line("未指派", "認領"), f"includes {customer[:8]}…")
+        put("F06_row_after", line(owner[:8] + "…", "更新下一步"), f"includes {owner[:8]}…")
+        put("F06_consent", consent[:8])
+        put("F06_claimed", owner[:8] + "…")
+        item["ui_interactions"] = _sample_steps(item_id, ids)
+    elif item_id == "UC-19.return":
+        def work(revision: object, assignee: object) -> dict[str, object]:
+            return {"report_version_id": ids["report_version_id"], "revision": revision, "assignee_id": assignee, "state": "ready_to_sign"}
+
+        states = [work(ids["before_work_version"], ids["original_assignee_id"]), work(ids["recuse_revision"], None),
+                  work(ids["work_version"], ids["reassigned_staff_id"])]
+        writes = 0
+        for row in item["http_responses"]:
+            writes += row["method"] == "POST"
+            row["response_body"] = deepcopy(states[writes] if row["method"] == "POST" else {"items": [states[writes]]})
+    elif item_id == "X8":
+        refund = ids["confirmed_refund_id"]
+        events = [DEV7.dev10_event_id(kind, refund) for kind in ("x8-refund-callback", "x8-refund-callback-repeat")]
+        ids["synthetic_webhook_replay"].update(callback_event_id=events[0], quarantined_event_id=events[1], exchanges=[
+            {"request": {"event_id": event, "refund_id": refund, "evidence_asset_id": ids["receipt_id"]}, "response": {"status": status}}
+            for event, status in zip(events, ("duplicate", "quarantined"))
+        ])
+        respond(f"/finance/refunds/{refund}/impact", {
+            "refund": {"id": refund, "version": ids["refund_version"], "state": "accounting_adjusted"},
+            "journal": {"id": ids["journal_id"], "source_id": refund}, "provider_receipt_asset_id": ids["receipt_id"],
+        })
+    elif item_id == "flow-standard":
+        put("standard_customer", f"{uid} 契約 申請 狀態 {uid} 00000000-0000-4000-8000-000000005a01 effective 2026-12-30 — 1 "
+            f"00000000-0000-4000-8000-0000000000c2 {uid} effective 2026-12-30 — 2 註冊收件", f"includes {uid}")
+    for position, row in enumerate(item["http_responses"], 1):
+        row["sequence"] = position
+    return item
+
+
 def _as_handoff(item: dict[str, object]) -> None:
     """Turn a complete sample into the not_run handoff the collector writes when a prerequisite is missing."""
     item_id, ids = str(item["id"]), item["original_ids"]
+    item["status"] = "not_run"
 
     def drop(*names: str) -> None:
         item["assertions"] = [a for a in item["assertions"] if a["check"] not in names]
@@ -763,7 +1054,7 @@ def _as_handoff(item: dict[str, object]) -> None:
     item["not_run_reason"] = ro.NOT_RUN_REASONS.get(item_id, ("",))[0]
     ids.update(dict.fromkeys(ro.NOT_RUN_NULL_IDS.get(item_id, ())))
     if item_id == "F06":
-        drop("F06_consent", "F06_before", "F06_claimed")
+        drop("F06_consent", "F06_before", "F06_claimed", "F06_candidate_row", "F06_row_before", "F06_row_after")
         for key in ("opportunity_id", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"):
             ids.pop(key, None)
         ids.update(source="S01", active_rule=1, worklist_total=2, unassigned_worklist_count=1, s01_consented_decisions_count=5,
@@ -807,8 +1098,7 @@ def _as_handoff(item: dict[str, object]) -> None:
         drop("destination heading", "return to F21", "kpi_bound_source_visible", "destination", "source route")
         item["http_responses"] = [r for r in item["http_responses"] if "/finance/" not in r["path"]]
         item["ui_interactions"] = item["ui_interactions"][:5]
-    for position, row in enumerate(item["http_responses"], 1):
-        row["sequence"] = position
+    _with_responses(item)
 
 
 def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, status: str = "passed") -> dict[str, object]:
@@ -994,6 +1284,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         )
     if item_id == "flow-control":
         original_ids.update(refund_id=_callback_replay()["refund_id"])
+    if item_id == "flow-sales":
+        original_ids["upgrade_contract_id"] = "00000000-0000-4000-8000-0000000000c2"
     if item_id == "F07":
         opp4 = [f"00000000-0000-4000-8000-00000000f7{n:02d}" for n in range(1, 5)]
         original_ids.update(
@@ -1067,8 +1359,9 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             }])
         if item_id == "UC-16.exception" and rule["method"] == "POST":
             req_body["provider_idempotency_key"] = "refund:" + str(original_ids["refund_id"])
-        if req_body:
+        if rule["method"] in ro.WRITE_METHODS:
             entry["request_body"] = req_body
+            _complete_request(entry)
         http_responses.append(entry)
 
     if item_id == "UC-19.exception":
@@ -1186,6 +1479,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         item["missing_prerequisites"] = ["synthetic fixture precondition"]
         if item_id in ro.NOT_RUN_REASONS or item_id == "flow-sales":
             _as_handoff(item)
+    elif status == "passed":
+        _with_responses(item)
     if item_id in ro.SCREEN_STATE_COVERAGE:
         item["screen_state_coverage"] = ro._build_default_screen_state_coverage(item_id, status, item["assertions"])
     return item
@@ -1295,14 +1590,14 @@ def _build_bundle(
     return ops, receipt, _sha(receipt_raw)
 
 
-DEV7 = ro._load_sibling_module("_test_dev7", "tools/ux4-uat-operations-windows/run_operations.py")
 LEGACY_MATRIX = json.loads((REPO_ROOT / "tests/e2e/ux4_uat/windows/manual_matrix.json").read_text(encoding="utf-8"))
 COHORT = {"offer": "offer", "month": "2026-12", "segment": "新客", "campaign": "批"}
+COHORT_CARDS = [{**COHORT, "month": month, "ruleVersion": "v1", "maturityDays": 30} for month in ("2026-12", "2027-01")]
 _LEG_SHA_A = "a" * 64
 _LEG_SHA_B = "b" * 64
 _LEG_CUST = "00000000-0000-4000-8000-000000000001"
 _LEG_REG = "00000000-0000-4000-8000-000000000011"
-_LEG_REPLAY_EV = "00000000-0000-4000-8000-000000000012"
+_LEG_REPLAY_EV = DEV7.dev10_event_id("uc01-replay", _LEG_REG, 2)
 _LEG_APP_D = "00000000-0000-4000-8000-000000000041"
 _LEG_CTR_D = "00000000-0000-4000-8000-000000000042"
 _LEG_APP_S = "00000000-0000-4000-8000-000000000043"
@@ -1312,10 +1607,15 @@ _LEG_SIG_REQ = "00000000-0000-4000-8000-000000000072"
 _LEG_RV_M = "00000000-0000-4000-8000-000000000073"
 _LEG_SIG_M = "00000000-0000-4000-8000-000000000074"
 _LEG_RCPT = "00000000-0000-4000-8000-000000000075"
-_LEG_CB_EV = "00000000-0000-4000-8000-000000000076"
+_LEG_CB_EV = DEV7.dev10_event_id("uc07-failed-callback", _LEG_SIG_REQ)
 _LEG_RPT = "00000000-0000-4000-8000-000000000077"
 _LEG_PUB = "00000000-0000-4000-8000-000000000078"
 _LEG_AUD = "00000000-0000-4000-8000-000000000079"
+_LEG_DELIVERY = "00000000-0000-4000-8000-000000000080"
+_LEG_TIME = "2026-12-30T20:31:00.000000Z"
+_LEG_ANSWERS = {"customer_id": _LEG_CUST, "event_version": 2, "answers_version": "questionnaire-v2", "answer_sha256": _LEG_SHA_A}
+_LEG_RECEIPT = {"id": _LEG_REG, "state": "attachment_unreadable", **_LEG_ANSWERS}
+_LEG_PACKAGE, _LEG_PRECEDING, _LEG_SIGNED, _LEG_PAYMENT, _LEG_RIGHT = (f"00000000-0000-4000-8000-0000000000{n}" for n in range(45, 50))
 # Original IDs of the DEV-7/DEV-8 items whose recorded operation is checked, and their screen-only values.
 OPERATION_IDS: dict[str, dict[str, object]] = {
     "UC-01.entry": {"customer_id": _LEG_CUST, "registration_id": _LEG_REG, "answers_version": "questionnaire-v2",
@@ -1323,8 +1623,10 @@ OPERATION_IDS: dict[str, dict[str, object]] = {
     "UC-01.recovered": {"customer_id": _LEG_CUST, "registration_id": _LEG_REG, "answers_version": "questionnaire-v2",
                         "answer_sha256": _LEG_SHA_A, "event_version": 2, "before_customer_id": _LEG_CUST,
                         "after_customer_id": _LEG_CUST, "replay_status": 202, "replay_outcome": "attachment_unreadable",
-                        "replay_event_id": _LEG_REPLAY_EV},
-    "UC-02.exception": {"catalog_id": "cat-v1"},
+                        "replay_event_id": _LEG_REPLAY_EV, "replay_exchange": {
+                            "request": {"event_id": _LEG_REPLAY_EV, "registration_id": _LEG_REG, **_LEG_ANSWERS},
+                            "status": 202, "response": _LEG_RECEIPT}},
+    "UC-02.exception": {"catalog_id": "cat-v1", "snapshot_version": 1},
     "UC-02.normal": {"catalog_id": "cat-v2", "snapshot_version": 2, "version": 4},
     "UC-02.recovered": {
         "catalog_id": "cat-v4", "catalog_id_v1": "cat-v1", "catalog_id_v2": "cat-v2", "prior_approved_catalog_id": "cat-v3",
@@ -1333,7 +1635,11 @@ OPERATION_IDS: dict[str, dict[str, object]] = {
         "member_visible_before_approve": ["cat-v3"], "member_visible_after_approve": ["cat-v4"],
         "member_visible_after_pause": [], "version": 5,
     },
-    "UC-04.normal": {"application_id": _LEG_APP_S, "contract_id": _LEG_CTR_S},
+    "UC-04.normal": {
+        "application_id": _LEG_APP_S, "contract_id": _LEG_CTR_S, "application_version": 6, "evaluation_version": 2,
+        "package_version_id": _LEG_PACKAGE, "preceding_contract_id": _LEG_PRECEDING, "signature_id": _LEG_SIGNED,
+        "payment_id": _LEG_PAYMENT, "entitlements": [_LEG_RIGHT],
+    },
     "UC-04.exception": {"application_id": _LEG_APP_D, "application_version": 2, "evaluation_version": 3,
                         "contract_id": _LEG_CTR_D, "legendflow_state": "unknown", "receipt_ref": None},
     "UC-07.entry": {
@@ -1342,50 +1648,127 @@ OPERATION_IDS: dict[str, dict[str, object]] = {
     },
     "UC-07.normal": {
         "publication_id": _LEG_PUB, "report_version_id": _LEG_RV_M, "signature_id": _LEG_SIG_M,
-        "audience_snapshot_id": _LEG_AUD, "customer_id": _LEG_CUST, "version": 2,
+        "audience_snapshot_id": _LEG_AUD, "customer_id": _LEG_CUST, "report_version": 2, "report_version_number": 2,
+        "publication_version": 1, "delivery_id": _LEG_DELIVERY, "delivery_version": 3,
     },
     "UC-07.return": {
         "report_version_id": _LEG_RV_U, "signature_request_id": _LEG_SIG_REQ, "model_report_version_id": _LEG_RV_M,
         "model_signature_id": _LEG_SIG_M, "callback_status": "failed", "callback_receipt_status": "accepted",
         "callback_receipt_id": _LEG_RCPT, "callback_event_id": _LEG_CB_EV, "callback_audit_reason": "provider_verification_failed",
+        "callback_exchange": {
+            "request": {"event_id": _LEG_CB_EV, "signature_request_id": _LEG_SIG_REQ, "report_version_id": _LEG_RV_U, "verification_result": "failed"},
+            "status": 202, "response": {"status": "accepted", "event_id": _LEG_CB_EV, "receipt_id": _LEG_RCPT},
+        },
         "publications_for_version": 0, "version": 2, "version_number": 1,
     },
-    "UC-12.entry": {"after_cohorts": [{**COHORT, "ruleVersion": "v1", "maturityDays": 30}]},
+    "UC-12.entry": {"before_cohorts": COHORT_CARDS, "after_cohorts": COHORT_CARDS},
     "UC-12.normal": {
-        "source": "S01", "rule_number": 1, "rule_version": "v1", "cohorts_count": 1, "mature_cohorts_count": 1,
+        "source": "S01", "rule_number": 1, "rule_version": "v1", "cohorts_count": 2, "mature_cohorts_count": 1,
         "mature_sample": 2, "mature_denominator": 2, "mature_assigned": 2, "mature_immature": 0, "minimum_sample": 3,
         "mature_opportunity_ids": ["00000000-0000-4000-8000-000000001201", "00000000-0000-4000-8000-000000001202"],
         "observation_window_days": 30, "comparisons_count": 0, "mature_cohort": COHORT,
     },
 }
 OPERATION_SCREENS: dict[str, object] = {
-    "attachment_unreadable_and_sha256": f"unreadable {_LEG_SHA_B}",
-    "quarantined_state": "已隔離",
-    "not_published": "尚未上架",
-    "performance_unverified_in_details": "尚未核實",
-    "after_product_not_published": "尚未上架",
-    "after_research_not_published": "尚未上架",
-    "signature_verified": True,
-    "acceptance_effective_entitlement_separate": True,
-    "fixed_total_matches": True,
-    "decision_event_matches": True,
-    "publication_state_and_audience": True,
+    "attachment_unreadable_and_sha256": f"2 application/pdf unreadable {_LEG_SHA_B}",
+    "quarantined_state": "平衡模型 · 快照 v1 agent-1 · 未驗證 來源／績效隔離 performance_not_verified 尚未上架",
+    "not_published": "平衡模型 · 快照 v1 agent-1 · 未驗證 來源／績效隔離 performance_not_verified 尚未上架",
+    "performance_unverified_in_details": "3.75%・未驗證・2026/12/10 上午8:00:00",
+    "after_product_not_published": "pending_research / 平衡模型 · 快照 v2 agent-1 · 已驗證 待研究核對 尚未上架 退回補正 暫停上架",
+    "after_research_not_published": "pending_compliance / 平衡模型 · 快照 v2 agent-1 · 已驗證 待法遵核准 尚未上架 退回補正",
+    "signature_verified": f"已驗證 {_LEG_TIME}",
+    "acceptance_effective_entitlement_separate": {
+        "申辦狀態": "已承接", "方案成交總額": "2400.00 TWD", "客簽": f"已驗證 {_LEG_TIME}", "KYC": "通過", "適合度": "通過",
+        "AML 業務准入": "通過", "公司承接": "已承接", "契約生效": f"已生效 {_LEG_TIME}", "財會收款": f"已確認 {_LEG_PAYMENT}",
+        "訊號權益": f"已開通 {_LEG_RIGHT}", "LegendFlow 同步": f"已收到合成回執 receipt-1 · {_LEG_TIME}", "原契約": _LEG_PRECEDING,
+    },
+    "fixed_total_matches": "2400.00 TWD",
+    "decision_event_matches": f"{_LEG_RPT} · {_LEG_SHA_A}",
+    "publication_state_and_audience": f"原內容 狀態：published 受眾人數：1 報告版本：{_LEG_RV_M} 有效期限：2027/1/30",
     "sign_content_hash_matches": _LEG_SHA_A,
     "sign_bundle_hash_matches": _LEG_SHA_B,
-    "delivery_summary_unique_delivered": True,
-    "target_row_delivered_in_dom": True,
+    "target_row_delivered_in_dom": f"{_LEG_PUB} 交付 {_LEG_DELIVERY} {_LEG_CUST[:8]}… legendflow 已送達 2026/12/31 查看原始回執與對帳",
     "v3_paused_no_rollback": {"rowText": "平衡模型 · 快照 v4 已驗證 已暫停 尚未上架", "reasons": []},
-    "signed_control_visible": f"簽署與受眾快照 報告版本 {_LEG_RV_M} 簽署 {_LEG_SIG_M} 快照 snapshot-1",
-    "s01_active_status_before": True,
-    "s01_cohort_cards_parsed_before": 1,
-    "s02_active_status_switched": True,
-    "s01_active_status_after": True,
-    "s01_cohort_conditions_unchanged_after_roundtrip": {"diffs": [], "after": [{**COHORT, "ruleVersion": "v1", "maturityDays": 30}]},
+    "signed_control_visible": f"{_LEG_PUB} 簽署與受眾快照 報告版本 {_LEG_RV_M} 簽署 {_LEG_SIG_M} 快照 {_LEG_AUD} subscription:v1",
+    "s01_active_status_before": "新客留資・2026/12/31 上午4:32:11 更新（台北）・合成資料",
+    "s01_cohort_cards_parsed_before": [{"heading": f"offer・v1・{c['month']}", "meta": "新客／批・30 天觀察期"} for c in COHORT_CARDS],
+    "s02_active_status_switched": "活動後同意聯絡・2026/12/31 上午4:32:11 更新（台北）・合成資料",
+    "s01_active_status_after": "新客留資・2026/12/31 上午4:32:11 更新（台北）・合成資料",
+    "s01_cohort_conditions_unchanged_after_roundtrip": {"diffs": [], "after": COHORT_CARDS},
+    "s01_mature_cohort_visible_before_roundtrip": {
+        "heading": "offer・v1・2026-12", "meta": "新客／批・30 天觀察期", "cell": "2／2・樣本不足（至少 3）"},
     "s01_mature_denominator_visible_after_roundtrip": {"sample": 2, "denominator": 2, "cell": "2／2・樣本不足（至少 3）"},
     "s01_rule_and_window_visible_after_roundtrip": {
         "rule_version": "v1", "observation_window_days": 30, "heading": "offer・v1・2026-12", "meta": "新客／批・30 天觀察期",
     },
 }
+
+
+def _operation_responses(item_id: str) -> dict[str, list[dict[str, object]]]:
+    """The response fields one DEV-7/DEV-8 item read, by "METHOD path". Repeated reads take them in order."""
+    def listing(catalog_id: str, snapshot: int, state: str | None = None, published: int | None = None, version: int | None = None) -> dict[str, object]:
+        return {"id": catalog_id, "portfolio_ref": "pantheon-model-portfolio-dev10", "snapshot_version": snapshot,
+                "listing_state": state, "published_listing_version": published, "version": version}
+
+    signed = {"id": _LEG_RV_M, "report_id": _LEG_RPT, "version": 2, "version_number": 2, "state": "signed", "signature_id": _LEG_SIG_M,
+              "report_content_sha256": _LEG_SHA_A, "bundle_manifest_sha256": _LEG_SHA_B,
+              "decision_scope": {"event_id": _LEG_RPT, "event_sha256": _LEG_SHA_A}}
+    publication = {"id": _LEG_PUB, "report_version_id": _LEG_RV_M, "signature_id": _LEG_SIG_M, "audience_snapshot_id": _LEG_AUD,
+                   "state": "published", "version": 1, "recipient_count": 1}
+    registration = {**_LEG_RECEIPT, "attachments": [
+        {"attachment_version": 2, "media_type": "application/pdf", "state": "unreadable", "sha256": _LEG_SHA_B}]}
+    cohorts = [
+        {**COHORT, "month": month, "rule_number": 1, "maturity_days": 30, "assigned": 2, "sample": sample, "denominator": sample,
+         "immature": 2 - sample, "minimum_sample": 3, "success_rate": None, "opportunity_ids": opportunities}
+        for month, sample, opportunities in (
+            ("2026-12", 2, OPERATION_IDS["UC-12.normal"]["mature_opportunity_ids"]),
+            ("2027-01", 0, [f"00000000-0000-4000-8000-00000000120{n}" for n in (3, 4)]))
+    ]
+    sources = {f"GET /crm/sources/{source}/cohorts": [{"source": source, "cohorts": rows, "comparisons": []}]
+               for source, rows in (("S01", cohorts), ("S02", []))}
+    return {
+        "UC-01.entry": {f"GET /legendflow/registrations/{_LEG_REG}": [registration]},
+        "UC-01.recovered": {f"GET /legendflow/registrations/{_LEG_REG}": [registration]},
+        "UC-02.exception": {"GET /catalog/portfolios": [{"items": [listing("cat-v1", 1, "quarantined", None, 1)]}]},
+        "UC-02.normal": {"POST /catalog/portfolios/cat-v2/reviews": [
+            listing("cat-v2", 2, *row) for row in (("pending_research", None, 2), ("pending_compliance", None, 3), ("approved", 2, 4))]},
+        "UC-02.recovered": {
+            "GET /member/catalog/portfolios": [{"items": [listing("cat-v3", 3)]}, {"items": [listing("cat-v4", 4)]}, {"items": []}],
+            "POST /catalog/portfolios/cat-v4/reviews": [listing("cat-v4", 4, *row) for row in (
+                ("pending_research", 3, 2), ("pending_compliance", 3, 3), ("approved", 4, 4), ("paused", None, 5))],
+        },
+        "UC-04.normal": {f"GET /subscriptions/applications/{_LEG_APP_S}": [{
+            **{key: value for key, value in OPERATION_IDS["UC-04.normal"].items() if key not in ("signature_id", "payment_id", "entitlements")},
+            "contract_state": "effective", "effective_at": _LEG_TIME, "company_acceptance": "accepted",
+            "fixed_total": {"amount": "2400.00", "currency": "TWD"},
+            "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "passed"},
+            "customer_signature": {"state": "verified", "id": _LEG_SIGNED, "at": _LEG_TIME},
+            "payment": {"state": "confirmed", "id": _LEG_PAYMENT}, "entitlement": {"state": "active", "active_ids": [_LEG_RIGHT]},
+            "legendflow": {"state": "acknowledged", "receipt": {"application_id": _LEG_APP_S, "receipt_ref": "receipt-1", "received_at": _LEG_TIME}},
+        }]},
+        "UC-04.exception": {f"GET /subscriptions/applications/{_LEG_APP_D}": [{
+            "application_id": _LEG_APP_D, "application_version": 2, "evaluation_version": 3, "contract_id": _LEG_CTR_D,
+            "legendflow": {"state": "unknown", "receipt": None}}]},
+        "UC-07.entry": {f"GET /report-versions/{_LEG_RV_M}": [signed]},
+        "UC-07.normal": {
+            "GET /publications": [{"items": [publication]}], f"GET /publications/{_LEG_PUB}": [publication],
+            f"GET /report-versions/{_LEG_RV_M}": [signed],
+            "GET /deliveries": [{"items": [{"id": _LEG_DELIVERY, "publication_id": _LEG_PUB, "customer_id": _LEG_CUST, "state": "delivered", "version": 3}]}],
+        },
+        "UC-07.return": {
+            f"GET /report-versions/{_LEG_RV_U}": [{**signed, "id": _LEG_RV_U, "version_number": 1, "state": "ready_to_sign", "signature_id": None}],
+            "GET /publications": [{"items": [publication]}],
+        },
+        "UC-12.entry": sources, "UC-12.normal": sources, "UC-12.exception": sources,
+    }[item_id]
+
+
+def _respond(item_id: str, http: list[dict[str, object]]) -> None:
+    for key, bodies in _operation_responses(item_id).items():
+        method, path = key.split(" ")
+        rows = [r for r in http if r["method"] == method and r["path"] == f"/api/v1{path}" and r["status"] == 200]
+        for n, row in enumerate(rows):
+            row["response_body"] = deepcopy(bodies[min(n, len(bodies) - 1)])
 
 
 def _operation_item(item_id: str) -> dict[str, object]:
@@ -1415,7 +1798,8 @@ def _operation_item(item_id: str) -> dict[str, object]:
         "s01_mature_denominator_visible_after_roundtrip": {"sample": 2, "denominator": 2},
         "s01_rule_and_window_visible_after_roundtrip": {"rule_version": "v1", "observation_window_days": 30},
     }
-    values = [(name, deepcopy(OPERATION_SCREENS[name]) if value is DEV7.ANY else value) for name, value in checks]
+    values = [(name, value if name not in OPERATION_SCREENS else deepcopy(OPERATION_SCREENS[name])) for name, value in checks]
+    _respond(item_id, http)
     return {
         "roles_used": operation["roles"],
         "ui_interactions": [{"type": kind, "target": target, **({} if detail is None else {"detail": detail})}
@@ -1431,7 +1815,14 @@ def _operation_item(item_id: str) -> dict[str, object]:
 
 def _uc03_handoff() -> dict[str, object]:
     ref = [f"00000000-0000-4000-8000-00000000000{n}" for n in range(6)]
-    read = lambda path: {"method": "GET", "path": "/api/v1" + path, "status": 200}  # noqa: E731
+    def read(path: str, body: dict[str, object]) -> dict[str, object]:
+        return {"method": "GET", "path": "/api/v1" + path, "status": 200, "response_body": body}
+
+    def matched(state: str, reason: str, version: int, assessment: str | None, *candidates: dict[str, object]) -> dict[str, object]:
+        return {"state": state, "reason": reason, "stale": False, "assessment_ref": assessment, "evaluation_version": version,
+                "rule_version": "synthetic-match-v1", "candidates": list(candidates)}
+
+    foreign = {"portfolio_ref": "model-foreign", "market": "US", "state": "excluded", "reason": "market_restricted"}
     matching = "/customers/{}/portfolio-matching"
     values = {
         "matching_get_200": 200, "single_cross_border_excluded": "跨境模型 已排除 · 市場受限制 —",
@@ -1445,7 +1836,8 @@ def _uc03_handoff() -> dict[str, object]:
         "roles_used": ["suitability-reviewer"],
         "original_ids": {
             "customer_id": ref[1], "assessment_ref": ref[2], "current_evaluation_version": 11,
-            "historical_no_match_evaluation_version": 9, "historical_no_match_reason_label": "目前沒有可推薦的組合",
+            "historical_no_match_evaluation_version": 9, "historical_no_match_reason": "no_eligible_listing",
+            "historical_no_match_reason_label": "目前沒有可推薦的組合",
             "historical_no_match_candidates_count": 0, "historical_no_match_dom_rows": 0, "no_match_customer_id": ref[3],
             "no_match_application_id": ref[4], "no_match_assessment_ref": ref[5], "no_match_evaluation_version": 1,
             "current_no_match_state": "no_match", "current_no_match_dom_rows": 0, "rule_version": "synthetic-match-v1",
@@ -1456,8 +1848,11 @@ def _uc03_handoff() -> dict[str, object]:
             {"type": "fill", "target": "客戶 ID (no_match)", "detail": ref[3]}, {"type": "click", "target": "查詢 (no_match)"},
         ],
         "http_responses": [
-            read(f"/suitability-assessments/{ref[2]}"), read(matching.format(ref[1])), read(matching.format(ref[1])),
-            read(f"/suitability-assessments/{ref[5]}"), read(matching.format(ref[3])),
+            read(f"/suitability-assessments/{ref[2]}", {"id": ref[2], "customer_id": ref[1], "application_id": None, "state": "suitable"}),
+            read(matching.format(ref[1]), matched("eligible", "eligible_listings", 11, ref[2], foreign)),
+            read(matching.format(ref[1]), matched("no_match", "no_eligible_listing", 9, None)),
+            read(f"/suitability-assessments/{ref[5]}", {"id": ref[5], "customer_id": ref[3], "application_id": ref[4], "state": "not_suitable"}),
+            read(matching.format(ref[3]), matched("no_match", "suitability_denied", 1, ref[5])),
         ],
         "assertions": [{"check": name, "passed": True, "expected": value, "actual": value} for name, value in values.items()],
     }
@@ -1496,6 +1891,12 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
             extra_shots = [{"file": e_name, "sha256": images[e_name]}]
         elif item_id in OPERATION_IDS:
             row.update(_operation_item(item_id))
+        elif item_id == "UC-12.exception":
+            row["original_ids"] = {"source": "S01", "rule_number": 1, "rule_version": 1, "sample": 2, "denominator": 2, "success_rate": None}
+            row["http_responses"] = [{"method": "GET", "path": f"/api/v1/crm/sources/{source}/cohorts", "status": 200} for source in ("S01", "S02", "S01")]
+            row["assertions"].append({"check": "insufficient_sample_not_zero_percent", "passed": True, "expected": "樣本不足 / 不可計算 (not 0%)",
+                                      "actual": "來源整體 2（0 未成熟） 2／2・樣本不足（至少 3） 0・不可計算 0・不可計算 2026/11/16"})
+            _respond(item_id, row["http_responses"])
         m_entry = LEGACY_MATRIX[item_id]
         items.append({
             "id": item_id,
@@ -1961,7 +2362,7 @@ class RemainingReceiptTests(unittest.TestCase):
         )
         self.assertTrue(export_file.is_file(), proc.stdout + proc.stderr)
         emitted = [json.loads(line) for line in export_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        self.assertEqual([f["id"] for f in emitted], ["X1", "X1", "X7", "X8", "X9", "UC-15.normal", "X10", "X10", "flow-sales", "flow-control", "F11"], proc.stderr)
+        self.assertEqual([f["id"] for f in emitted], ["X1", "X1", "X7", "X8", "X9", "UC-15.normal", "X10", "X10", "flow-sales", "flow-control", "F11", "F06"], proc.stderr)
         for item in emitted:
             item_id = item["id"]
             item["expected"] = ro.EXPECTED_CLAUSES[item_id]["expected"]
@@ -2095,21 +2496,10 @@ class RemainingReceiptTests(unittest.TestCase):
     def test_r4_grouped_counts_and_display_formats(self) -> None:
         images = {}
         item = _make_item("flow-sales", images, None)
-        item["original_ids"].update(
-            upgrade_group="S01", upgrade_denominator=1234,
-            mature_cohort_denominator=10,
-            mature_opportunity_ids=[f"00000000-0000-4000-8000-0000000052{n:02d}" for n in range(1, 13)],
-            recognized_revenue=0, total_cost=1000.25, service_contribution=-1000.25,
-        )
-        values = {
-            "sales_mature_cohort_visible": "10／10",
-            "sales_upgrade_denominator_visible": "S01 · 10% · 分母 1,234",
-            "sales_contribution_visible": "-1,000.25",
-            "sales_economics_visible": "三條服務鏈的收入與成本 服務貢獻 -1,000.25",
-        }
-        for a in item["assertions"]:
-            if a["check"] in values:
-                a.update(expected=values[a["check"]], actual=values[a["check"]])
+        _with_responses(item, group="S01", sizes=(1230, 10), mature=10, economics=("0", "1000.25", "-1000.25"))
+        shown = {a["check"]: a["actual"] for a in item["assertions"]}
+        self.assertEqual([shown[f"sales_{key}_visible"] for key in ("upgrade_denominator", "contribution", "total_cost")],
+                         ["S01 · 10% · 分母 1,230", "-1,000.25", "1,000.25"])
         ro._validate_item(item, {"flow-sales"}, images, None, {})
         item["original_ids"]["upgrade_group"] = "S02"
         with self.assertRaisesRegex(ValueError, "wrong upgrade denominator"):
@@ -2271,7 +2661,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("duplicate_pack_sha_fallback", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["assertions"].append({"check": "flow_control_audit_pack_sha", "kind": "dom", "passed": True, "expected": "includes SHA-256", "actual": "SHA-256"}), "exact 64-hex evidence_pack_sha256"),
             ("self_compare_commission_dom", "flows", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "flow-control")["assertions"] if a["check"] == "flow_control_commission_reversal_visible").update(expected="00000000-0000-4000-8000-000000000003", actual="00000000-0000-4000-8000-000000000003"), "not self-comparison"),
             ("x9_dom_leaks_case_id", "cross", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "X9")["assertions"] if a["check"] == "x9_cross_tenant_not_found").update(expected="找不到", actual="找不到 00000000-0000-4000-8000-000000000001"), "leaked restricted aml_case_id"),
-            ("forged_403_on_keyboard_passed", "remaining-all", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "keyboard")["http_responses"].append({"method": "POST", "path": "/api/v1/finance/refunds", "status": 403, "expected": True}), "unapproved 4xx"),
+            ("forged_403_on_keyboard_passed", "remaining-all", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "keyboard")["http_responses"].append({"method": "POST", "path": "/api/v1/people/changes/x/decision", "status": 403, "expected": True, "request_body": {"decision": "approve", "reason": "r"}}), "unapproved 4xx"),
             (
                 "forged_403_on_keyboard_not_run",
                 "interactions",
@@ -2280,7 +2670,7 @@ class RemainingReceiptTests(unittest.TestCase):
                         status="not_run",
                         not_run_reason="missing fixture",
                         missing_prerequisites=["fixture"],
-                        http_responses=[{"method": "POST", "path": "/api/v1/finance/refunds", "status": 403, "expected": True}],
+                        http_responses=[{"method": "POST", "path": "/api/v1/people/changes/x/decision", "status": 403, "expected": True, "request_body": {"decision": "approve", "reason": "r"}}],
                     ),
                     r["item_statuses"].__setitem__("keyboard", "not_run"),
                     r["summary"].update(passed=4, not_run=1),
@@ -2368,7 +2758,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("uc15_wrong_evidence", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["original_ids"].update(review_evidence_id="other"), "matching review evidence"),
             ("flow_control_unearned", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"].update(reversal_amount=0), "negative reversal"),
             ("flow_control_mixed", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"].update(adjustment_id="other"), "matching approved adjustment"),
-            ("finance_masked_sales", "flows", lambda o, _r, _f: next(h for x in o["items"] if x["id"] == "flow-sales" for h in x["http_responses"] if h["path"].endswith("/analytics/metrics")).update(role="finance-operator"), "role=sales-supervisor"),
+            ("finance_masked_sales", "flows", lambda o, _r, _f: next(h for x in o["items"] if x["id"] == "flow-sales" for h in x["http_responses"] if h["path"].endswith("/analytics/metrics")).update(role="finance-operator"), "for sales-supervisor"),
             ("flow_sales_zero_denom", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-sales")["original_ids"].__setitem__("upgrade_denominator", 0), "positive upgrade_denominator"),
             ("seeded_placeholder", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("audit_plan_id", "seeded"), "placeholder value"),
             ("wrong_frame", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("frame", "F99"), "frame mismatch"),
@@ -3826,7 +4216,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         rejected("F05 reuses other IDs as a signature", forged_f05, "F05: cannot pass at M")
         rejected("F11 relabelled as withdrawn", forged_f11, "F11: cannot pass at M")
-        rejected("X8 forged replay", forged_x8, "X8: cannot pass at M")
+        rejected("X8 forged replay", forged_x8, "X8: no request contract")
         rejected("X7 relabelled", lambda items: promote(items["X7"]), "X7: cannot pass at M")
 
         # 2. X1 needs a separate delivery and receipt for every recipient.
@@ -3838,7 +4228,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         def handoff_x1(items):
             _as_handoff(items["X1"])
-            items["X1"].update(status="not_run", missing_prerequisites=["第二位訂戶"])
+            items["X1"].update(missing_prerequisites=["第二位訂戶"])
 
         self.assertEqual(validate(handoff_x1)["item_statuses"]["X1"], "not_run")
 
@@ -3981,6 +4371,302 @@ class RemainingReceiptTests(unittest.TestCase):
             handoff("flow-sales")(items), "sales_upgrade_denominator_missing", "50% 分母：升級 4 · 觀測 4 · 待結果 0"), "without a positive denominator|no positive denominator")
         rejected("X10 v1 denominator filled with zero", lambda items: handoff("X10")(items)["original_ids"].update(v1_mature_denominator=0), "X10")
         rejected("F06 count not on screen", lambda items: handoff("F06")(items)["original_ids"].update(unassigned_worklist_count=0), "F06: worklist counts")
+
+    def test_dev10_samples_bind_ids_responses_and_screen(self) -> None:
+        """Counterexamples from the #738 review of 5710ba18. Each changes one or two of the three sources, never all."""
+        ops, _, _ = _build_bundle(self.tmp, "remaining-all")
+        other = "00000000-0000-4000-8000-000000000fff"
+
+        def validate(mutate) -> dict[str, object]:
+            doc = deepcopy(ops)
+            mutate({row["id"]: row for row in doc["items"]})
+            return ro.validate_operations_data(
+                doc, expected_ids=ro.SCOPES["remaining-all"], candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=ro.EXPECTED_UAT_PR, runner_sha=RUNNER_SHA,
+            )
+
+        def rejected(label: str, mutate, pattern: str) -> None:
+            with self.subTest(label), self.assertRaisesRegex(ValueError, pattern):
+                validate(mutate)
+
+        def one(iid, mutate, *, handoff: bool = False):
+            def run(items):
+                if handoff:
+                    _as_handoff(items[iid])
+                    items[iid]["missing_prerequisites"] = items[iid]["missing_prerequisites"] or ["fixture"]
+                    if iid in ro.SCREEN_STATE_COVERAGE:
+                        items[iid]["screen_state_coverage"] = ro._build_default_screen_state_coverage(iid, "not_run", items[iid]["assertions"])
+                mutate(items[iid])
+            return run
+
+        def shown(row, check: str, change) -> None:
+            rows = [a for a in row["assertions"] if a["check"] == check]
+            assert rows, check
+            for a in rows:
+                a["actual"] = change(a["actual"])
+
+        def bodies(row, path: str, method: str = "GET") -> list[dict[str, object]]:
+            found = [r["response_body"] for r in row["http_responses"] if r["method"] == method and r["path"].endswith(path) and "response_body" in r]
+            assert found, path
+            return found
+
+        def text(check: str, old: str, new: str):
+            def change(row):
+                before = next(a["actual"] for a in row["assertions"] if a["check"] == check)
+                assert old in before, (check, old, before)
+                shown(row, check, lambda value: value.replace(old, new))
+            return change
+
+        def drop(row, keep) -> None:
+            row["http_responses"] = [r for r in row["http_responses"] if keep(r)]
+            for n, r in enumerate(row["http_responses"], 1):
+                r["sequence"] = n
+
+        def without(iid: str, n: int, *keys: str):
+            def change(row):
+                body = [r for r in row["http_responses"] if r["method"] == "POST"][n]["request_body"]
+                for key in keys:
+                    del body[key]
+            return one(iid, change, handoff=iid in ("F05",))
+
+        # The complete samples pass, so each rejection below comes from its own change.
+        self.assertEqual([validate(lambda items: None)["item_statuses"][i] for i in ("X10", "flow-sales", "X1", "F06", "F07")], ["passed"] * 5)
+
+        # 1. X10: a second version needs its own cohort, sample and comparison.
+        def reuse_v1(row):
+            row["original_ids"]["v2_mature_opportunity_ids"] = list(row["original_ids"]["v1_mature_opportunity_ids"])
+
+        def reuse_v1_everywhere(row):
+            reuse_v1(row)
+            for body in bodies(row, "/cohorts")[:1]:
+                body["cohorts"][1]["opportunity_ids"] = list(body["cohorts"][0]["opportunity_ids"])
+
+        def cohort_body(change):
+            return lambda row: change(bodies(row, "/cohorts")[0])
+
+        rejected("X10 reuses the v1 opportunities", one("X10", reuse_v1), "X10: v2 cohort")
+        rejected("X10 reuses the v1 opportunities in the response too", one("X10", reuse_v1_everywhere), "X10: v1 and v2 share an opportunity")
+        rejected("X10 v2 heading only", one("X10", cohort_body(lambda b: b["cohorts"].pop(1))), "X10: cohort headings")
+        rejected("X10 heading added after the section", one("X10", lambda row: shown(row, "x10_funnel_v1", lambda v: v + " o・v3・2026-11 ")), "outside the cohort section")
+        for field, value in (("month", "2026-10"), ("segment", "舊客"), ("campaign", "其他"), ("maturity_days", 30)):
+            rejected(f"X10 v2 of another {field}", one("X10", cohort_body(lambda b, f=field, v=value: b["cohorts"][1].update({f: v}))), "X10: ")
+        rejected("X10 comparison missing", one("X10", cohort_body(lambda b: b["comparisons"].clear())), "X10: comparison")
+        rejected("X10 comparison not on screen", one("X10", text("x10_funnel_v1", "v1 → v2", "v1 → v3")), "comparison is not on screen")
+        rejected("X10 comparison verdict differs", one("X10", cohort_body(lambda b: b["comparisons"][0].update(review_required=True))), "X10: comparison")
+        rejected("X10 one salesperson", one("X10", cohort_body(lambda b: [c["salespeople"].pop() for c in b["cohorts"][:2]])), "same salespeople")
+        rejected("X10 v2 effective after its cohort", one("X10", lambda row: [
+            row["original_ids"].update(draft_effective_from="2027-01-01T00:00:00.000000Z"),
+            next(r for r in row["http_responses"] if r["method"] == "POST")["request_body"].update(effective_from="2027-01-01T00:00:00.000Z"),
+            *(b.update(effective_from="2027-01-01T00:00:00.000000Z") for b in bodies(row, "/rules", "POST")),
+        ]), "takes effect in 2027-01")
+        rejected("X10 marketing sees opportunities", one("X10", lambda row: bodies(row, "/cohorts")[1]["cohorts"][0].update(opportunity_ids=[other])), "marketing view")
+        rejected("X10 handoff without the v1 opportunities", one("X10", lambda row: row["original_ids"].pop("v1_mature_opportunity_ids"), handoff=True), "v1_mature_opportunity_ids")
+        rejected("X10 handoff hides a v2 sample", one("X10", lambda row: bodies(row, "/cohorts")[0]["cohorts"].insert(1, _cohort(MATURE_V2, offer="o", rule=2)), handoff=True), "X10: cohort headings")
+        rejected("X10 draft without its rule", without("X10", 0, "effective_from", "settings"), "product contract")
+
+        # 2. flow-sales: group, denominator, amounts and state come from the response of that visit.
+        def sales_group(row):
+            row["original_ids"].update(upgrade_group="S99", upgrade_denominator=3)
+            shown(row, "sales_upgrade_denominator_visible", lambda _: "S99 · 100% · 分母 3")
+            for a in row["assertions"]:
+                if a["check"] == "sales_upgrade_denominator_visible":
+                    a["expected"] = a["actual"]
+
+        def sales_amounts(row):
+            row["original_ids"].update(recognized_revenue=15, total_cost=3, service_contribution=12)
+            for a in row["assertions"]:
+                if a["check"] == "sales_contribution_visible":
+                    a.update(expected="12", actual="12")
+            text("sales_economics_visible", "服務貢獻 800", "服務貢獻 12")(row)
+
+        rejected("flow-sales invented group", one("flow-sales", sales_group), "flow-sales: upgrade sample")
+        rejected("flow-sales invented amounts", one("flow-sales", sales_amounts), "flow-sales: recognized_revenue")
+        rejected("flow-sales denominator only on screen", one("flow-sales", lambda row: bodies(row, "/analytics/metrics")[0]["metrics"][0].update(denominator="7")), "sales_upgrade_metric_cell")
+        rejected("flow-sales metric on the page differs", one("flow-sales", text("funnel_screening_visible", "分母：升級 10", "分母：升級 —")), "same_source_upgrade_rate on the page|contradicts")
+        rejected("flow-sales state differs", one("flow-sales", lambda row: bodies(row, "/service-economics")[1].update(state="unavailable")), "flow-sales: economics")
+        rejected("flow-sales upgrade application for the standard contract", one("flow-sales", lambda row: row["original_ids"].update(
+            application_id=row["original_ids"]["upgrade_application_id"])), "flow-sales: standard contract")
+        rejected("flow-sales upgrade does not follow the contract", one("flow-sales", lambda row: bodies(row, "0000000000c2")[0].update(preceding_contract_id=other)), "flow-sales: upgrade contract")
+        rejected("flow-sales application of another contract", lambda items: [
+            items["flow-sales"]["original_ids"].update(application_id=other), bodies(items["flow-sales"], "/contracts/00000000-0000-4000-8000-000000000001")[0].update(application_id=other),
+            shown(items["flow-sales"], "sales_standard_application_match", lambda _: other),
+            next(a for a in items["flow-sales"]["assertions"] if a["check"] == "sales_standard_application_match").update(expected=other),
+        ], "not the application of contract_id on the flow-standard screen")
+        for label, change, pattern in (
+            ("without mature opportunities", lambda row: row["original_ids"].pop("mature_opportunity_ids"), "mature_opportunity_ids"),
+            ("without source checks", lambda row: row.update(assertions=[a for a in row["assertions"] if not a["check"].startswith("sales_source_")]), "sales_source_S01_has_rule"),
+            ("without the opportunity match", lambda row: row.update(assertions=[a for a in row["assertions"] if a["check"] != "sales_opportunity_id_match"]), "sales_opportunity_id_match"),
+            ("without the data modes", lambda row: row.update(assertions=[a for a in row["assertions"] if not a["check"].endswith("_mode")]), "_mode"),
+            ("without the reads after 套用", lambda row: drop(row, lambda r, last=[r for r in row["http_responses"] if r["path"].endswith("/service-economics")][0]:
+                                                        r.get("role") != "finance-operator" or r is last), "missing required HTTP contract"),
+            ("without the denied funnel", lambda row: drop(row, lambda r: not r["path"].endswith("/funnel-metrics")), "denied the sales funnel"),
+            ("forgets the recognized revenue", lambda row: row["original_ids"].update(recognized_revenue=None), "flow-sales: recognized_revenue"),
+        ):
+            rejected(f"flow-sales handoff {label}", one("flow-sales", change, handoff=True), pattern)
+
+        # 3. X1: the list, its totals, the opened delivery and the receipt describe the same recipients.
+        def only_first(body):
+            body["items"] = [r for r in body["items"] if r["id"] != _recipient(2)["delivery_id"]]
+
+        rejected("X1 second recipient is not in the response", one("X1", lambda row: only_first(bodies(row, "/deliveries")[0])), "X1: recipients")
+        rejected("X1 publication has one recipient", one("X1", lambda row: bodies(row, f"/publications/{row['original_ids']['publication_id']}")[0].update(recipient_count=1)), "X1: publication")
+        rejected("X1 one delivered", one("X1", text("x1_model_delivery_visible", "已送達 2", "已送達 1")), "the page does not show")
+        rejected("X1 row appended after the page", one("X1", lambda row: shown(row, "x1_model_delivery_visible", lambda v: v.replace("— 查看原始回執與對帳 安全", "安全") + " — 查看原始回執與對帳")), "X1: delivery rows")
+        rejected("X1 row without its state", one("X1", text("x1_model_delivery_visible", "legendflow 已送達", "legendflow 結果未知（待對帳）")), "X1: delivery rows")
+        rejected("X1 shared provider reference", one("X1", lambda row: bodies(row, "/deliveries")[0]["items"][2].update(
+            provider_message_ref=bodies(row, "/deliveries")[0]["items"][1]["provider_message_ref"])), "X1: ")
+        rejected("X1 opened the first delivery twice", one("X1", text("x1_recipient_2_state", "synthetic-", "other-")), "recipient 2 opened another delivery")
+        rejected("X7 delivery of another publication", one("X7", lambda row: bodies(row, "/deliveries")[0]["items"][1].update(publication_id=other)), "X7: model delivery")
+        rejected("X7 report is not the one X1 read", one("X7", lambda row: row["original_ids"].update(report_version_id=other)), "X7: (?:report_version_id|inconsistent)")
+
+        # 4. F06: the same row before and after the claim, and a request the product accepts.
+        def claim(row):
+            return next(r for r in row["http_responses"] if r["method"] == "POST")
+
+        rejected("F06 request without action and due time", one("F06", lambda row: [claim(row)["request_body"].pop(k) for k in ("action_type", "due_at")]), "product contract")
+        rejected("F06 request for another action", one("F06", lambda row: claim(row)["request_body"].update(action_type="meeting")), "F06: claim request")
+        rejected("F06 no list before the claim", one("F06", lambda row: drop(row, lambda r, first=[r for r in row["http_responses"] if r["path"].endswith("/worklists")][0]: r is not first)), "not the one read before the claim|missing required HTTP contract")
+        rejected("F06 no list after the claim", one("F06", lambda row: row["http_responses"].pop()), "must be read before and after the claim")
+        rejected("F06 already assigned before", one("F06", lambda row: bodies(row, "/worklists")[0]["items"][0].update(owner_id=other)), "F06: ")
+        rejected("F06 still unassigned after", one("F06", lambda row: bodies(row, "/worklists")[1]["items"][0].update(owner_id=None)), "F06: item after the claim")
+        rejected("F06 consent of another opportunity", one("F06", lambda row: bodies(row, "/sources/S01")[0]["decisions"][0].update(opportunity_id=other)), "F06: consent")
+        rejected("F06 consent not on the page", one("F06", text("F06_visible", " 0300", " 0399")), "candidate row is not on screen")
+        rejected("F06 another row after the claim", one("F06", text("F06_row_after", "unassigned_web", "renewal_due")), "same row")
+        rejected("F06 handoff hides a claimable item", one("F06", lambda row: bodies(row, "/worklists")[0]["items"][0].update(
+            opportunity_id=bodies(row, "/sources/S01")[0]["decisions"][0]["opportunity_id"]), handoff=True), "the response has one")
+
+        # 5. F07: both reads, the recorded snapshots and the page hold the same sample.
+        def snapshots(change):
+            def run(row):
+                a = next(a for a in row["assertions"] if a["check"] == "F07_before_after_match")
+                a["expected"], a["actual"] = change(a["expected"]), change(a["actual"])
+            return run
+
+        rejected("F07 opportunities of the immature cohort", one("F07", lambda row: row["original_ids"].update(mature_opportunity_ids=list(SALES_S01))), "F07: mature cohort")
+        rejected("F07 empty snapshots", one("F07", snapshots(lambda v: {**v, "sample": 0, "denominator": 0, "assigned": 0, "immature": 0, "opportunity_ids": []})), "F07_before_after_match")
+        rejected("F07 snapshots without values", one("F07", snapshots(lambda _: True)), "F07_before_after_match")
+        rejected("F07 changed between the reads", one("F07", lambda row: bodies(row, "/S01/cohorts")[0]["cohorts"][0]["opportunity_ids"].__setitem__(0, other)), "F07: ")
+        rejected("F07 page shows another sample", one("F07", text("F07_visible", "來源整體 4（0 未成熟） 4／4", "來源整體 4（1 未成熟） 3／3")), "F07")
+
+        # 6. Requests the product refuses, and IDs of another record.
+        for iid, n, keys in (("UC-19.return", 0, ("reason",)), ("UC-19.return", 1, ("reason",)), ("UC-19.normal", 0, ("effective_at",)),
+                             ("UC-19.recovered", 0, ("reason",)), ("F05", 0, ("content", "change_summary", "signal_text")),
+                             ("F05", 1, ("note", "checklist")), ("F05", 2, ("note", "checklist"))):
+            rejected(f"{iid} request {n} without {keys}", without(iid, n, *keys), re.escape(iid) + ": request body")
+        rejected("UC-19.return recusal changed nobody", one("UC-19.return", lambda row: [
+            b["items"][0].update(assignee_id=row["original_ids"]["original_assignee_id"]) for b in bodies(row, "/people/work-items")[1:2]]), "work item after the recusal")
+        rejected("F05 signed file of the download", one("F05", lambda row: row["original_ids"].update(signed_file_sha256=row["original_ids"]["source_download_sha256"])), "F05: signed model version")
+
+        def orphan_signature(items):
+            items["flow-model"].update(status="not_run", not_run_reason="未執行", missing_prerequisites=["fixture"], assertions=[],
+                                       http_responses=[], ui_interactions=[], original_ids={})
+            items["F05"]["original_ids"]["signature_id"] = items["F11"]["original_ids"]["receipt_id"]
+
+        rejected("F05 signature of a receipt while flow-model is absent", orphan_signature, "F05: signed model version")
+        for key in ("callback_event_id", "quarantined_event_id"):
+            rejected(f"X8 {key} is the receipt", one("X8", lambda row, key=key: row["original_ids"]["synthetic_webhook_replay"].update(
+                {key: row["original_ids"]["receipt_id"]})), "X8: (?:callback events|callback does not belong)")
+        rejected("X8 exchange of another refund", one("X8", lambda row: row["original_ids"]["synthetic_webhook_replay"]["exchanges"][0]["request"].update(refund_id=other)), "X8: callback exchanges")
+        rejected("no response kept", one("F07", lambda row: [r.pop("response_body", None) for r in row["http_responses"]]), "kept no response fields")
+
+    def test_pinned_710_originals_reconcile_without_the_later_fields(self) -> None:
+        """The #710 originals predate the handed-over IDs. Only those three receipts may omit them."""
+        ops_runner, new_runner = "c" * 40, "d" * 40
+
+        def legacy(name: str, ops: dict[str, object]) -> None:
+            for row in ops["items"]:
+                for response in row["http_responses"]:
+                    response.pop("response_body", None)
+                if name == "d9" and row["id"] == "X7":
+                    del row["original_ids"]["report_version_id"]
+                elif name == "d9" and row["id"] == "X1":
+                    row["original_ids"] = {k: v for k, v in row["original_ids"].items() if k != "recipients"}
+                    row.update(status="not_run", not_run_reason="fixture", missing_prerequisites=["fixture"])
+                elif row["id"] in ("UC-01.recovered", "UC-02.recovered", "UC-03.exception", "UC-04.exception", "UC-07.return", "UC-12.normal", "X10",
+                                   "flow-sales", "F06", "F07", "F19", "UC-19.return", "UC-19.exception", "flow-control", "X9"):
+                    row.update(status="not_run", not_run_reason="fixture", missing_prerequisites=["fixture"])
+                    if "screen_state_coverage" in row:
+                        row["screen_state_coverage"] = ro._build_default_screen_state_coverage(row["id"], "not_run", row["assertions"])
+
+        def write(folder: Path, name: str, ids: tuple[str, ...], runner: str, mutate) -> str:
+            folder.mkdir()
+            if name == "d9":
+                ops, receipt, _ = _build_bundle(folder, "remaining-all", runner_sha=runner)
+            else:
+                _build_legacy_bundle(folder, "uc01-uc07" if name == "d7" else "uc08-uc14", ids, runner_sha=runner)
+                ops, receipt = (json.loads((folder / f).read_text(encoding="utf-8")) for f in ("operations.json", "operations-receipt.json"))
+            mutate(name, ops)
+            statuses = {row["id"]: row["status"] for row in ops["items"]}
+            receipt["item_statuses"] = {i: statuses[i] for i in receipt["expected_ids"]}
+            receipt["summary"].update({k: list(statuses.values()).count(k) for k in ("passed", "failed", "not_run")})
+            if name == "d9":
+                receipt["screen_state_coverage"] = {row["id"]: {"status": row["status"], **row["screen_state_coverage"]}
+                                                    for row in ops["items"] if "screen_state_coverage" in row}
+            raw = json.dumps(ops, ensure_ascii=False).encode("utf-8")
+            (folder / "operations.json").write_bytes(raw)
+            receipt["operations_sha256"] = _sha(raw)
+            raw = json.dumps(receipt, ensure_ascii=False).encode("utf-8")
+            (folder / "operations-receipt.json").write_bytes(raw)
+            return _sha(raw)
+
+        proto_test = ro._load_sibling_module("_test_proto_helper_710", "tools/ux4-uat-prototype-windows/test_receipt.py")
+        dev8 = ro._load_sibling_module("_test_dev8_710", "tools/ux4-uat-operations-uc08-14/run_operations.py")
+        scopes = {"d7": DEV7.SCOPES["uc01-uc07"], "d8": dev8.SCOPES["uc08-uc14"], "d9": ()}
+        with tempfile.TemporaryDirectory(prefix="ux4-710-") as name:
+            td = Path(name)
+            (td / "dp").mkdir()
+            _, _, prototype = proto_test._build_bundle(td / "dp", scope="prototype-all", session_mode="unauthenticated_probe", status="not_run", runner_sha=RUNNER_SHA)
+            pinned = {key: write(td / key, key, ids, RUNNER_SHA if key == "d9" else ops_runner, legacy) for key, ids in scopes.items()}
+            current = {f"new-{key}": write(td / f"new-{key}", key, ids, new_runner, lambda *_: None) for key, ids in scopes.items()}
+
+            def reconcile(*folders: str, runner: str = RUNNER_SHA, ops: str = ops_runner, receipts=frozenset(pinned.values())) -> tuple[int, str]:
+                load, known = ro._load_sibling_module, {**pinned, **current}
+
+                def load_pinned(*args):
+                    module = load(*args)
+                    if hasattr(module, "PR710_RECEIPTS"):
+                        module.PR710_RECEIPTS = receipts
+                    return module
+
+                args = ["--reconcile-matrix", "--require-complete-390", "--runner-sha", runner, "--ops-runner-sha", ops,
+                        "--prototype-runner-sha", RUNNER_SHA, "--batch", f"{td / 'dp'}={prototype}", "--report-json", str(td / "r.json"), "--report-md", str(td / "r.md")]
+                for folder in folders:
+                    args += ["--batch", f"{td / folder}={known[folder]}"]
+                errors = io.StringIO()
+                with (patch.object(ro, "PR710_RECEIPTS", receipts), patch.object(ro, "_load_sibling_module", load_pinned),
+                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors)):
+                    return ro.run_cli(args), errors.getvalue()
+
+            self.assertEqual(reconcile("d7", "d8", "d9"), (0, ""))
+            self.assertEqual(json.loads((td / "r.json").read_text(encoding="utf-8"))["total"], 390)
+            self.assertEqual(reconcile("new-d7", "new-d8", "new-d9", runner=new_runner, ops=new_runner), (0, ""))
+            # The exception follows the receipt digest, not the shape of the file or a flag.
+            for label, folders, options, pattern in (
+                ("not pinned", ("d7", "d8", "d9"), {"receipts": frozenset()}, "does not match the response"),
+                ("pinned DEV-7/8 with a new DEV-9", ("d7", "d8", "new-d9"), {"runner": new_runner}, "mixed runners"),
+                ("new DEV-7/8 with the pinned DEV-9", ("new-d7", "new-d8", "d9"), {"ops": new_runner}, "mixed runners"),
+                ("pinned DEV-7 with a new DEV-8", ("d7", "new-d8", "d9"), {}, "runner_sha mismatch"),
+            ):
+                with self.subTest(label):
+                    code, error = reconcile(*folders, **options)
+                    self.assertEqual(code, 1, label)
+                    self.assertRegex(error, pattern)
+
+    @unittest.skipUnless(os.environ.get("UX4_PR710_ORIGINALS"), "needs the four extracted #710 originals")
+    def test_real_710_originals_reconcile(self) -> None:
+        """README command 1 on the published originals: dev7, dev8, rem and proto below UX4_PR710_ORIGINALS."""
+        root = Path(os.environ["UX4_PR710_ORIGINALS"])
+        report = self.tmp / "710.json"
+        args = ["--reconcile-matrix", "--require-complete-390", "--runner-sha", "45050e6e6b992fed6f193c5e8b098b81ffcfdcc4",
+                "--ops-runner-sha", "b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a", "--prototype-runner-sha", ro.PROTOTYPE_RUNNER_SHA,
+                "--report-json", str(report), "--report-md", str(self.tmp / "710.md")]
+        for name, receipt in (("dev7", "operations"), ("dev8", "operations"), ("rem", "operations"), ("proto", "prototype")):
+            folder = root / name / "evidence"
+            args += ["--batch", f"{folder}={_sha((folder / f'{receipt}-receipt.json').read_bytes())}"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ro.run_cli(args), 0)
+        totals = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual([totals[k] for k in ("passed", "failed", "not_run", "missing")], [119, 6, 265, 0])
 
     def test_dev10_prerequisites_match_the_collector(self) -> None:
         script = "import { PREREQUISITES, EXECUTION_ORDER } from './operations.mjs'; console.log(JSON.stringify([PREREQUISITES, EXECUTION_ORDER]));"

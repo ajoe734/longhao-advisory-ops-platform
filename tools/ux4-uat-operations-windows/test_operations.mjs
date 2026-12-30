@@ -13,11 +13,14 @@ import {
   EXPECTED_UAT_PR,
   SCHEMA,
   SCOPES,
+  WRITE_CONTRACTS,
   compareReceiptModelsWithSelection,
+  dev10EventId,
   extractPortfolioRefFromDomItem,
   findUnexpected4xx,
   normalizeText,
   parseAssessmentIdFromDom,
+  projectResponse,
   sanitizeHttpPath,
   selectExecutionPlan,
   validateEvidenceBundle,
@@ -30,6 +33,7 @@ import {
   verifyUc04DelayedReadback,
   verifyUc07FailedSigNoPublication,
   checkUc07Readback,
+  writeContractError,
 } from "./operations.mjs";
 import { SCOPES as DEV8_SCOPES } from "../ux4-uat-operations-uc08-14/operations.mjs";
 import { SCOPES as DEV9_SCOPES } from "../ux4-uat-remaining-windows/operations.mjs";
@@ -93,10 +97,20 @@ const reviewSteps = (reasons, label) => reasons.flatMap((reason, i) => [
   { type: "click", target: `${REVIEW_BUTTONS[i][1]} (${label}${REVIEW_BUTTONS[i][0]})` },
 ]);
 
+/** Attach the response fields the collector keeps. An array answers repeated reads of one path in order. */
+function attachResponses(item, answers) {
+  for (const [key, answer] of Object.entries(answers)) {
+    const [method, path] = key.split(" ");
+    const rows = item.http_responses.filter(r => r.method === method && r.path === `/api/v1${path}` && r.status === 200);
+    assert.ok(rows.length, `${item.id}: no request for ${key}`);
+    rows.forEach((row, i) => { row.response_body = structuredClone(Array.isArray(answer) ? answer[i] : answer); });
+  }
+}
+
 function applyDev10Defaults(item) {
   const custId = "00000000-0000-4000-8000-000000000001";
   const regId = "00000000-0000-4000-8000-000000000011";
-  const replayEvId = "00000000-0000-4000-8000-000000000012";
+  const replayEvId = dev10EventId("uc01-replay", regId, 2);
   const appDelayedId = "00000000-0000-4000-8000-000000000041";
   const contractDelayedId = "00000000-0000-4000-8000-000000000042";
   const appSyncedId = "00000000-0000-4000-8000-000000000043";
@@ -106,12 +120,32 @@ function applyDev10Defaults(item) {
   const rvModelSigned = "00000000-0000-4000-8000-000000000073";
   const sigModel1 = "00000000-0000-4000-8000-000000000074";
   const rcpt1 = "00000000-0000-4000-8000-000000000075";
-  const evCb1 = "00000000-0000-4000-8000-000000000076";
+  const evCb1 = dev10EventId("uc07-failed-callback", sigReq1);
   const reportId = "00000000-0000-4000-8000-000000000077";
   const pubId = "00000000-0000-4000-8000-000000000078";
   const audSnapId = "00000000-0000-4000-8000-000000000079";
+  const deliveryId = "00000000-0000-4000-8000-000000000080";
+  const decisionId = "00000000-0000-4000-8000-000000000081";
   const shaA = "a".repeat(64);
   const shaB = "b".repeat(64);
+  const receipt = {
+    id: regId, customer_id: custId, state: "attachment_unreadable", event_version: 2, answers_version: 2, answer_sha256: shaA,
+  };
+  const registration = {
+    ...receipt, attachments: [{ attachment_version: 2, media_type: "application/pdf", state: "unreadable", sha256: shaB }],
+  };
+  const listing = (id, snapshot, state, published, version) => ({
+    id, portfolio_ref: "pantheon-model-portfolio-dev10", snapshot_version: snapshot, listing_state: state,
+    published_listing_version: published, version,
+  });
+  const signedVersion = {
+    id: rvModelSigned, report_id: reportId, version: 2, version_number: 2, state: "signed", signature_id: sigModel1,
+    report_content_sha256: shaA, bundle_manifest_sha256: shaB, decision_scope: { event_id: decisionId, event_sha256: shaA },
+  };
+  const publication = {
+    id: pubId, report_version_id: rvModelSigned, signature_id: sigModel1, audience_snapshot_id: audSnapId,
+    state: "published", version: 1, recipient_count: 1,
+  };
   if (item.id === "UC-01.recovered") {
     item.roles_used = ["cms-operator"];
     Object.assign(item, customerReceiptOperation(custId, regId));
@@ -125,8 +159,14 @@ function applyDev10Defaults(item) {
       replay_status: 202,
       replay_outcome: "attachment_unreadable",
       replay_event_id: replayEvId,
+      replay_exchange: {
+        request: { event_id: replayEvId, registration_id: regId, customer_id: custId, event_version: 2, answers_version: 2, answer_sha256: shaA },
+        status: 202,
+        response: receipt,
+      },
       event_version: 2,
     };
+    attachResponses(item, { [`GET /legendflow/registrations/${regId}`]: registration });
     item.assertions = [
       { check: "replay_receipt_get_200", passed: true, expected: 200, actual: 200 },
       {
@@ -140,11 +180,11 @@ function applyDev10Defaults(item) {
     item.roles_used = ["member-a", "product-operator", "research-supervisor", "compliance-reviewer"];
     const reasons = ["product", "research", "approved", "paused"].map(step => `uc02_dev10_${step}`);
     const reviews = catalogReviews("cat-v4", reasons);
-    const member = okGet("/api/v1/member/catalog/portfolios");
+    const member = () => okGet("/api/v1/member/catalog/portfolios");
     item.ui_interactions = reviewSteps(reasons, "v4 ");
     item.http_responses = [
-      okGet("/api/v1/subscriptions/plans"), member, okGet("/api/v1/catalog/portfolios"),
-      ...reviews.slice(0, 3), member, reviews[3], member,
+      okGet("/api/v1/subscriptions/plans"), member(), okGet("/api/v1/catalog/portfolios"),
+      ...reviews.slice(0, 3), member(), reviews[3], member(),
     ];
     item.original_ids = {
       catalog_id: "cat-v4",
@@ -179,6 +219,12 @@ function applyDev10Defaults(item) {
         actual: { rowText: "平衡模型 · 快照 v4 已驗證 已暫停 尚未上架", reasons: [] },
       },
     ];
+    attachResponses(item, {
+      "GET /member/catalog/portfolios": [["cat-v3"], ["cat-v4"], []].map(ids => ({ items: ids.map(id => listing(id)) })),
+      "POST /catalog/portfolios/cat-v4/reviews": [
+        ["pending_research", 3], ["pending_compliance", 3], ["approved", 4], ["paused", null],
+      ].map(([state, published], i) => listing("cat-v4", 4, state, published, i + 2)),
+    });
   } else if (item.id === "UC-04.exception") {
     item.roles_used = ["member-a"];
     item.ui_interactions = [
@@ -205,6 +251,10 @@ function applyDev10Defaults(item) {
         actual: { state: "unknown", dom: "待查原回執", reasons: [] },
       },
     ];
+    attachResponses(item, { [`GET /subscriptions/applications/${appDelayedId}`]: {
+      application_id: appDelayedId, application_version: 2, evaluation_version: 3, contract_id: contractDelayedId,
+      legendflow: { state: "unknown", receipt: null },
+    } });
   } else if (item.id === "UC-07.entry") {
     item.roles_used = ["analyst"];
     item.ui_interactions = [{ type: "click", target: "查看所有報告版本" }];
@@ -227,9 +277,10 @@ function applyDev10Defaults(item) {
       passing("exact_version_shown", `${rvModelSigned}（v2）`),
       passing("content_hash_matches", shaA),
       passing("bundle_hash_matches", shaB),
-      passing("decision_event_matches", true),
+      passing("decision_event_matches", `${decisionId} · ${shaA}`, decisionId),
       passing("already_signed_cannot_resign", true),
     ];
+    attachResponses(item, { [`GET /report-versions/${rvModelSigned}`]: signedVersion });
   } else if (item.id === "UC-07.normal") {
     item.roles_used = ["service-agent", "analyst-reviewer", "delivery-operator"];
     item.ui_interactions = [
@@ -249,11 +300,15 @@ function applyDev10Defaults(item) {
       signature_id: sigModel1,
       audience_snapshot_id: audSnapId,
       customer_id: custId,
-      version: 2,
+      report_version: 2,
+      report_version_number: 2,
+      publication_version: 1,
+      delivery_id: deliveryId,
+      delivery_version: 3,
     };
     item.assertions = [
       passing("publication_get_200", 200),
-      passing("publication_state_and_audience", true),
+      passing("publication_state_and_audience", `原內容 狀態：published 受眾人數：1 報告版本：${rvModelSigned} 有效期限：2027/1/30 上午4:31:57`),
       passing("publication_signature_and_snapshot", { signature: sigModel1, audience: audSnapId }),
       passing("service_agent_sign_denied_403", 403),
       passing("sign_version_get_200", 200),
@@ -262,10 +317,16 @@ function applyDev10Defaults(item) {
       passing("sign_button_disabled", true),
       passing("deliveries_get_200", 200),
       passing("unique_delivery_row_for_publication_and_member", 1),
-      passing("delivery_summary_unique_delivered", true),
-      passing("target_row_delivered_in_dom", true),
+      passing("delivery_summary_unique_delivered", `發布 ${pubId} 會員 ID 共 1 筆 · 未知 0 · 失敗 0 · 停止 0 · 已送達 1`),
+      passing("target_row_delivered_in_dom", `${pubId} 交付 ${deliveryId} ${custId.slice(0, 8)}… legendflow 已送達 2026/12/31 上午4:31:58 查看原始回執與對帳`),
       passing("single_publication_for_member_content", [pubId]),
     ];
+    attachResponses(item, {
+      "GET /publications": { items: [publication] },
+      [`GET /publications/${pubId}`]: publication,
+      [`GET /report-versions/${rvModelSigned}`]: signedVersion,
+      "GET /deliveries": { items: [{ id: deliveryId, publication_id: pubId, customer_id: custId, state: "delivered", version: 3 }] },
+    });
   } else if (item.id === "UC-07.return") {
     item.roles_used = ["analyst-signer", "service-agent"];
     item.ui_interactions = [{ type: "click", target: "簽署與受眾快照" }];
@@ -282,6 +343,11 @@ function applyDev10Defaults(item) {
       callback_receipt_status: "accepted",
       callback_receipt_id: rcpt1,
       callback_event_id: evCb1,
+      callback_exchange: {
+        request: { event_id: evCb1, signature_request_id: sigReq1, report_version_id: rvUnsigned, verification_result: "failed" },
+        status: 202,
+        response: { status: "accepted", event_id: evCb1, receipt_id: rcpt1 },
+      },
       callback_audit_reason: "provider_verification_failed",
       publications_for_version: 0,
       version: 2,
@@ -295,10 +361,14 @@ function applyDev10Defaults(item) {
         check: "signed_control_visible",
         passed: true,
         expected: `${rvModelSigned} / ${sigModel1}`,
-        actual: `簽署與受眾快照 報告版本 ${rvModelSigned} 簽署 ${sigModel1} 快照 snapshot-1`,
+        actual: `${pubId} 簽署與受眾快照 報告版本 ${rvModelSigned} 簽署 ${sigModel1} 快照 ${audSnapId} subscription:v1`,
       },
       { check: "failed_sig_creates_no_publication", passed: true, expected: "unsigned / 0 publications", actual: { ok: true, reasons: [], publicationsForVersion: 0 } },
     ];
+    attachResponses(item, {
+      [`GET /report-versions/${rvUnsigned}`]: { id: rvUnsigned, version: 2, version_number: 1, state: "ready_to_sign", signature_id: null },
+      "GET /publications": { items: [publication] },
+    });
   } else {
     item.original_ids = { customer_id: custId, version: 1 };
     if (item.id === "UC-01.entry") {
@@ -313,21 +383,24 @@ function applyDev10Defaults(item) {
         passing("customer_id_matches", custId),
         passing("questionnaire_version_submitted", 2),
         passing("questionnaire_hash_sha256", shaA),
-        passing("attachment_unreadable_and_sha256", `unreadable ${shaB}`),
+        passing("attachment_unreadable_and_sha256", `2 application/pdf unreadable ${shaB}`),
       ];
+      attachResponses(item, { [`GET /legendflow/registrations/${regId}`]: registration });
     }
     if (item.id === "UC-02.exception") {
-      item.original_ids.catalog_id = "cat-v1";
+      Object.assign(item.original_ids, { catalog_id: "cat-v1", snapshot_version: 1 });
+      const quarantined = "平衡模型 · TW · 快照 v1 agent-1 · 未驗證 來源／績效隔離 performance_not_verified 尚未上架";
       item.roles_used = ["product-operator"];
       item.ui_interactions = ["重新載入", "核對來源、績效與對客說明 (快照 v1)"].map(target => ({ type: "click", target }));
       item.http_responses = [okGet("/api/v1/catalog/portfolios"), okGet("/api/v1/catalog/portfolios")];
       item.assertions = [
         passing("catalog_reload_200", 200),
-        passing("quarantined_state", "已隔離"),
-        passing("not_published", "尚未上架"),
+        passing("quarantined_state", quarantined),
+        passing("not_published", quarantined),
         passing("no_review_actions_on_quarantined", 0),
-        passing("performance_unverified_in_details", "尚未核實"),
+        passing("performance_unverified_in_details", "3.75%・未驗證・2026/12/10 上午8:00:00"),
       ];
+      attachResponses(item, { "GET /catalog/portfolios": { items: [listing("cat-v1", 1, "quarantined", null, 1)] } });
     }
     if (item.id === "UC-02.normal") {
       const reasons = ["uc02_product_verified", "uc02_research_verified", "uc02_compliance_approved"];
@@ -339,25 +412,47 @@ function applyDev10Defaults(item) {
       item.http_responses = catalogReviews("cat-v2", reasons);
       item.assertions = [
         passing("catalog_review_product-operator_200", 200),
-        passing("after_product_not_published", "尚未上架"),
+        passing("after_product_not_published", "pending_research / 平衡模型 · TW · 快照 v2 agent-1 · 已驗證 待研究核對 尚未上架 退回補正 暫停上架"),
         passing("catalog_review_research-supervisor_200", 200),
-        passing("after_research_not_published", "尚未上架"),
+        passing("after_research_not_published", "pending_compliance / 平衡模型 · TW · 快照 v2 agent-1 · 已驗證 待法遵核准 尚未上架 退回補正"),
         passing("catalog_review_compliance-reviewer_200", 200),
         passing("after_compliance_approved_v2", "approved / v2"),
       ];
+      attachResponses(item, { "POST /catalog/portfolios/cat-v2/reviews": [
+        ["pending_research", null], ["pending_compliance", null], ["approved", 2],
+      ].map(([state, published], i) => listing("cat-v2", 2, state, published, i + 2)) });
     }
     if (item.id === "UC-04.normal") {
-      Object.assign(item.original_ids, { application_id: appSyncedId, contract_id: contractSyncedId });
+      const [packageId, precedingId, signatureId, paymentId, ...entitlements] = [45, 46, 47, 48, 49, 50]
+        .map(n => `00000000-0000-4000-8000-0000000000${n}`);
+      const [signedAt, effectiveAt, receivedAt] = [1, 2, 3].map(n => `2026-12-30T20:31:0${n}.000000Z`);
+      Object.assign(item.original_ids, {
+        application_id: appSyncedId, contract_id: contractSyncedId, application_version: 6, evaluation_version: 2,
+        package_version_id: packageId, preceding_contract_id: precedingId, signature_id: signatureId, payment_id: paymentId, entitlements,
+      });
       item.roles_used = ["member-a"];
       item.ui_interactions = [{ type: "fill", target: "訂閱申辦 ID", detail: appSyncedId }, { type: "click", target: "查詢申辦" }];
       item.http_responses = [okGet(`/api/v1/subscriptions/applications/${appSyncedId}`)];
       item.assertions = [
         passing("progress_get_200", 200),
-        passing("signature_verified", true),
+        passing("signature_verified", `已驗證 ${signedAt}`),
         passing("checks_passed", { kyc: "通過", suit: "通過", aml: "通過" }),
-        passing("acceptance_effective_entitlement_separate", true),
-        passing("fixed_total_matches", true),
+        passing("acceptance_effective_entitlement_separate", {
+          "申辦狀態": "已承接", "方案成交總額": "2400.00 TWD", "客簽": `已驗證 ${signedAt}`, KYC: "通過", "適合度": "通過",
+          "AML 業務准入": "通過", "公司承接": "已承接", "契約生效": `已生效 ${effectiveAt}`, "財會收款": `已確認 ${paymentId}`,
+          "訊號權益": `已開通 ${entitlements.join("、")}`, "LegendFlow 同步": `已收到合成回執 receipt-1 · ${receivedAt}`, "原契約": precedingId,
+        }),
+        passing("fixed_total_matches", "2400.00 TWD"),
       ];
+      attachResponses(item, { [`GET /subscriptions/applications/${appSyncedId}`]: {
+        application_id: appSyncedId, application_version: 6, evaluation_version: 2, contract_id: contractSyncedId,
+        package_version_id: packageId, preceding_contract_id: precedingId, contract_state: "effective", effective_at: effectiveAt,
+        company_acceptance: "accepted", fixed_total: { amount: "2400.00", currency: "TWD" },
+        checks: { kyc: "passed", suitability: "passed", business_clearance: "passed" },
+        customer_signature: { state: "verified", id: signatureId, at: signedAt }, payment: { state: "confirmed", id: paymentId },
+        entitlement: { state: "active", active_ids: entitlements },
+        legendflow: { state: "acknowledged", receipt: { application_id: appSyncedId, receipt_ref: "receipt-1", received_at: receivedAt } },
+      } });
     }
   }
   return item;
@@ -410,7 +505,11 @@ function makePassedItem(id, images, dir) {
 /** A not_run UC-03.exception with every F03 readback its reason claims. */
 function uc03Handoff() {
   const id = n => `00000000-0000-4000-8000-00000000000${n}`;
-  const matching = customer => okGet(`/api/v1/customers/${customer}/portfolio-matching`);
+  const matching = (customer, response_body) => ({
+    ...okGet(`/api/v1/customers/${customer}/portfolio-matching`),
+    response_body: { stale: false, rule_version: "synthetic-match-v1", candidates: [], ...response_body },
+  });
+  const assessment = response_body => ({ ...okGet(`/api/v1/suitability-assessments/${response_body.id}`), response_body });
   return {
     status: "not_run",
     not_run_reason: "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。",
@@ -434,8 +533,13 @@ function uc03Handoff() {
       { type: "click", target: "查詢 (no_match)" },
     ],
     http_responses: [
-      okGet(`/api/v1/suitability-assessments/${id(2)}`), matching(id(1)), okGet("/api/v1/portfolio-matching/metrics"), matching(id(1)),
-      okGet(`/api/v1/suitability-assessments/${id(5)}`), matching(id(3)),
+      assessment({ id: id(2), customer_id: id(1), application_id: id(6), state: "suitable" }),
+      matching(id(1), { state: "eligible", evaluation_version: 11, assessment_ref: id(2),
+        candidates: [{ portfolio_ref: "model-foreign", market: "US", state: "excluded", reason: "market_restricted" }] }),
+      okGet("/api/v1/portfolio-matching/metrics"),
+      matching(id(1), { state: "no_match", reason: "no_eligible_listing", evaluation_version: 9 }),
+      assessment({ id: id(5), customer_id: id(3), application_id: id(4), state: "not_suitable" }),
+      matching(id(3), { state: "no_match", reason: "suitability_denied", evaluation_version: 1, assessment_ref: id(5) }),
     ],
     assertions: [
       passing("matching_get_200", 200),
@@ -1182,9 +1286,9 @@ test("rejects unexpected 4xx HTTP response on passed item while permitting expec
     const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
       ops.items[0].http_responses.push({
         method: "POST",
-        path: "/api/v1/customers",
+        path: "/api/v1/subscriptions/applications",
         status: 422,
-        request_body: { bad: true },
+        request_body: { plan_id: "standard_member", preceding_contract_id: "bad-contract" },
       });
     });
     assert.ok(validateEvidenceBundle(ops, "uc01", SCOPES).some(e => e.includes("unexpected 4xx")));
@@ -1197,11 +1301,11 @@ test("rejects unexpected 4xx HTTP response on passed item while permitting expec
     const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
       ops.items[1].http_responses.push({
         method: "POST",
-        path: "/api/v1/customers",
+        path: "/api/v1/subscriptions/applications",
         status: 422,
         expected: true,
         if_match: '"1"',
-        request_body: { bad: true },
+        request_body: { plan_id: "standard_member", preceding_contract_id: "bad-contract" },
       });
     });
     assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
@@ -1267,7 +1371,7 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
       afterAnswersVersion: "questionnaire-v2",
       beforeAnswerSha: "a".repeat(64),
       afterAnswerSha: "a".repeat(64),
-      replayMeta: { replay_status: 202, replay_outcome: "duplicate", replay_event_id: "ev-1", customer_id: "cust-1" },
+      replayMeta: { replay_status: 202, replay_outcome: "duplicate", replay_event_id: "ev-1", exchange: { request: { event_id: "ev-1" } }, customer_id: "cust-1" },
     }).ok,
     true,
   );
@@ -1280,7 +1384,7 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
       afterAnswersVersion: "questionnaire-v2",
       beforeAnswerSha: "a".repeat(64),
       afterAnswerSha: "a".repeat(64),
-      replayMeta: { replay_status: 202, replay_outcome: "quarantined", replay_event_id: "ev-1", customer_id: "cust-1" },
+      replayMeta: { replay_status: 202, replay_outcome: "quarantined", replay_event_id: "ev-1", exchange: { request: { event_id: "ev-1" } }, customer_id: "cust-1" },
     }).ok,
     false,
   );
@@ -1585,6 +1689,7 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
       const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
         const changed = ops.items.find(i => i.id === changedId);
         Object.assign(changed.original_ids, change);
+        if (changedId === "UC-01.entry") Object.assign(changed.http_responses.at(-1).response_body, change);
         if (changedId === "UC-01.entry" && "answer_sha256" in change) {
           changed.assertions.find(a => a.check === "questionnaire_hash_sha256").actual = change.answer_sha256;
         }
@@ -1685,6 +1790,137 @@ test("DEV-10 items need the recorded operation, not only passed flags", () => {
       assert.match(res.stderr, new RegExp(id.replace(".", "\\.")), label);
     });
   }
+});
+
+test("DEV-10 values must match the screen text and the response read for the same item", () => {
+  const byCheck = (it, check) => it.assertions.find(a => a.check === check);
+  const show = (check, value) => it => { byCheck(it, check).actual = value; };
+  const swapText = (check, from, to) => it => { byCheck(it, check).actual = byCheck(it, check).actual.replace(from, to); };
+  const respond = (path, change) => it => {
+    const rows = it.http_responses.filter(r => r.path.endsWith(path) && r.response_body);
+    assert.ok(rows.length, path);
+    rows.forEach(r => change(r.response_body));
+  };
+  const other = "00000000-0000-4000-8000-0000000000ee";
+  for (const [id, label, mutate] of [
+    // Screen text that contradicts its own check, the #738 counterexamples first.
+    ["UC-02.exception", "listed", show("not_published", "已上架")],
+    ["UC-02.exception", "listed at the end of the row", swapText("not_published", "尚未上架", "已上架")],
+    ["UC-02.exception", "not quarantined", show("quarantined_state", "已核准")],
+    ["UC-02.exception", "verified performance", swapText("performance_unverified_in_details", "未驗證", "已驗證")],
+    ["UC-02.normal", "listed after the product review", show("after_product_not_published", "approved / 已上架")],
+    ["UC-02.normal", "listed after the research review", show("after_research_not_published", "approved / 已上架")],
+    ["UC-04.normal", "unsigned", show("signature_verified", "未驗證")],
+    ["UC-04.normal", "another total", show("fixed_total_matches", "1.00 TWD")],
+    ["UC-04.normal", "payment pending", it => { byCheck(it, "acceptance_effective_entitlement_separate").actual["財會收款"] = "待確認"; }],
+    ["UC-07.entry", "another decision", show("decision_event_matches", `${other} · ${"a".repeat(64)}`)],
+    ["UC-07.normal", "zero bundle hash", show("sign_bundle_hash_matches", "0".repeat(64))],
+    ["UC-07.normal", "zero content hash", show("sign_content_hash_matches", "0".repeat(64))],
+    ["UC-07.normal", "withdrawn", swapText("publication_state_and_audience", "published", "withdrawn")],
+    ["UC-07.normal", "undelivered summary", swapText("delivery_summary_unique_delivered", "已送達 1", "已送達 0")],
+    ["UC-07.normal", "failed delivery row", swapText("target_row_delivered_in_dom", "已送達", "失敗（可重試）")],
+    ["UC-03.exception", "historical read returned 500", show("historical_no_match_get_200", 500)],
+    // An event, receipt or request that belongs to another record.
+    ["UC-01.recovered", "event of another callback", it => { it.original_ids.replay_event_id = dev10EventId("uc07-failed-callback", other); }],
+    ["UC-01.recovered", "event of another receipt in both places", it => {
+      it.original_ids.replay_event_id = it.original_ids.replay_exchange.request.event_id = dev10EventId("uc01-replay", other, 2);
+    }],
+    ["UC-01.recovered", "no exchange", it => { delete it.original_ids.replay_exchange; }],
+    ["UC-07.return", "another signature request", it => { it.original_ids.signature_request_id = other; }],
+    ["UC-07.return", "another signature request in both places", it => {
+      it.original_ids.signature_request_id = it.original_ids.callback_exchange.request.signature_request_id = other;
+    }],
+    ["UC-07.return", "another callback receipt", it => { it.original_ids.callback_receipt_id = other; }],
+    ["UC-04.exception", "another contract", it => { it.original_ids.contract_id = other; }],
+    // The response alone says something else.
+    ["UC-01.entry", "receipt was read again as validated", respond("000000000011", b => { b.state = "validated"; })],
+    ["UC-02.exception", "listing is approved", respond("/catalog/portfolios", b => { b.items[0].listing_state = "approved"; })],
+    ["UC-02.normal", "approval changed nothing", respond("/reviews", b => { b.listing_state = "pending_research"; })],
+    ["UC-02.recovered", "pause kept the listing", respond("/reviews", b => { b.published_listing_version = 4; })],
+    ["UC-04.normal", "payment is pending", respond("000000000043", b => { b.payment.state = "pending"; })],
+    ["UC-04.exception", "receipt arrived", respond("000000000041", b => { b.legendflow.receipt = { receipt_ref: "receipt-2" }; })],
+    ["UC-07.return", "signed after all", respond("000000000071", b => { b.signature_id = other; })],
+    ["UC-07.return", "failed version was published", respond("/publications", b => { b.items.push({ ...b.items[0], report_version_id: "00000000-0000-4000-8000-000000000071" }); })],
+    ["UC-03.exception", "historical evaluation has candidates", it => { it.http_responses.filter(r => r.path.endsWith("portfolio-matching"))[1].response_body.candidates = [{}]; }],
+    ["UC-04.exception", "no response kept", it => { delete it.http_responses[0].response_body; }],
+    // Requests the product would refuse.
+    ["UC-02.normal", "review without a reason", it => { delete it.http_responses[0].request_body.reason_code; }],
+    ["UC-02.normal", "undeclared field", it => { it.http_responses[0].request_body.force = true; }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => mutate(ops.items.find(i => i.id === id)));
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.startsWith(`${id}:`)), `JS should reject ${id} ${label}`);
+      const res = runVerify(dir, receiptHash, "uc01-uc07", ["--allow-item-failures"]);
+      assert.equal(res.status, 1, `Python should reject ${id} ${label}`);
+      assert.match(res.stderr, new RegExp(id.replace(".", "\\.")), label);
+    });
+  }
+});
+
+test("request contracts and event IDs are the same in JS and Python", () => {
+  const python = code => {
+    const res = spawnSync("python3", ["-B", "-c", `import json, sys; sys.path.insert(0, ${JSON.stringify(HERE)}); import run_operations as ro; ${code}`], { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  assert.deepEqual(python("print(json.dumps(ro.WRITE_CONTRACTS))"), JSON.parse(JSON.stringify(WRITE_CONTRACTS)));
+  assert.equal(python('print(json.dumps(ro.dev10_event_id("uc01-replay", "收件", 2)))'), dev10EventId("uc01-replay", "收件", 2));
+  const uuid = "00000000-0000-4000-8000-000000000001";
+  const due = "2027-01-14T00:00:00.000Z";
+  const post = (path, request_body, status = 200) => ({ method: "POST", path: `/api/v1${path}`, status, request_body });
+  const claim = { owner_id: uuid, action_type: "call", due_at: due, reason_code: "claimed_from_workbench" };
+  const settings = { maturity_days: 7, minimum_sample: 3, minimum_signals: 0 };
+  const checklist = { source_confirmed: true, figures_confirmed: true, risks_confirmed: true };
+  const without = (body, ...keys) => Object.fromEntries(Object.entries(body).filter(([key]) => !keys.includes(key)));
+  const draft = { action: "draft", number: 2, effective_from: due, settings };
+  const trade = { kind: "trade_declaration", effective_at: due, details: { period: "2026-12", instruments: ["TWSE:2330"] }, reason: "r", evidence_id: uuid };
+  const upload = { filename: "a.md", content: "a", change_summary: "a", signal_text: "a" };
+  const review = { review_type: "professional", disposition: "approve", note: "n", checklist };
+  const cases = [
+    [true, post(`/crm/opportunities/${uuid}/next-actions`, claim, 201)],
+    [false, post(`/crm/opportunities/${uuid}/next-actions`, without(claim, "action_type", "due_at"), 201)],
+    [false, post(`/crm/opportunities/${uuid}/next-actions`, { ...claim, action_type: "協助完成申辦" }, 201)],
+    [true, post("/crm/sources/S01/rules", draft)],
+    [false, post("/crm/sources/S01/rules", without(draft, "effective_from", "settings"))],
+    [false, post("/crm/sources/S01/rules", { ...draft, settings: { ...settings, maturity_days: 0 } })],
+    [true, post("/crm/sources/S01/rules", { action: "approve", number: 2 })],
+    [false, post("/crm/sources/S01/rules", { action: "approve", number: 2, settings })],
+    [true, post(`/people/work-items/${uuid}/actions`, { action: "recuse", reason: "r", evidence_id: uuid })],
+    [false, post(`/people/work-items/${uuid}/actions`, { action: "recuse", evidence_id: uuid })],
+    [false, post(`/people/work-items/${uuid}/actions`, { action: "assign", reason: "r", evidence_id: uuid })],
+    [true, post(`/people/staff/${uuid}/changes`, trade, 201)],
+    [false, post(`/people/staff/${uuid}/changes`, without(trade, "effective_at"), 201)],
+    [false, post(`/people/changes/${uuid}/decision`, { decision: "approve" })],
+    [true, post(`/review-cases/${uuid}/research-versions`, upload, 201)],
+    [false, post(`/review-cases/${uuid}/research-versions`, { filename: "a.md" }, 201)],
+    [true, post(`/review-cases/${uuid}/research-versions/${uuid}/review`, review, 201)],
+    [false, post(`/review-cases/${uuid}/research-versions/${uuid}/review`, without(review, "note", "checklist"), 201)],
+    [false, post(`/review-cases/${uuid}/research-versions/${uuid}/review`, { ...review, checklist: { ...checklist, risks_confirmed: 1 } }, 201)],
+    [true, post("/subscriptions/applications", { plan_id: "standard_member", preceding_contract_id: "bad-contract" }, 422)],
+    [false, post("/subscriptions/applications", { plan_id: "standard_member", preceding_contract_id: "bad-contract" }, 201)],
+    [false, post("/unknown", {})],
+    [true, { method: "GET", path: "/api/v1/unknown", status: 200 }],
+  ];
+  const verdicts = python(`print(json.dumps([ro.write_contract_error(r) is None for r in json.loads(${JSON.stringify(JSON.stringify(cases.map(([, r]) => r)))})]))`);
+  for (const [i, [accepted, response]] of cases.entries()) {
+    assert.equal(writeContractError(response) === null, accepted, `JS ${i} ${JSON.stringify(response)}`);
+    assert.equal(verdicts[i], accepted, `Python ${i} ${JSON.stringify(response)}`);
+  }
+});
+
+test("only the fields a screen reads are kept, and only from a successful response", () => {
+  const raw = body => Buffer.from(JSON.stringify(body));
+  const keep = (path, body, status = 200) => projectResponse(`/api/v1${path}`, status, raw(body));
+  assert.deepEqual(keep("/crm/opportunities/1", { id: "1", version: 2, tenant_id: "t", state: "open" }),
+    { id: "1", customer_id: null, owner_id: null, type: null, state: "open", version: 2, converted_at: null });
+  assert.deepEqual(keep("/publications", { items: [] }), { items: [] });
+  const cohort = { offer: "o", rule_number: 1, opportunity_ids: ["1"], salespeople: [{ owner_id: "p", valid_demand: 9 }], assigned_from: "x" };
+  const [kept] = keep("/crm/sources/S01/cohorts", { source: "S01", cohorts: [cohort], comparisons: [] }).cohorts;
+  assert.deepEqual([kept.opportunity_ids, kept.salespeople[0].owner_id, "assigned_from" in kept, "valid_demand" in kept.salespeople[0]], [["1"], "p", false, false]);
+  assert.deepEqual(keep("/analytics/metrics", { mode: "module_data", metrics: [{ id: "renewal_rate", groups: [] }, { id: "valid_delivery_rate" }] }).metrics.map(m => m.id), ["renewal_rate"]);
+  assert.equal(keep("/publications", { detail: "denied" }, 403), undefined);
+  assert.equal(projectResponse("/api/v1/publications", 200, undefined), undefined);
+  assert.equal(keep("/customers", { items: [{ name: "x" }] }), undefined);
 });
 
 test("UC-03.exception handoff keeps the F03 readbacks its reason claims", () => {
@@ -1880,6 +2116,7 @@ function withUc03Receipt(status, flag, check, omitPrerequisite = false) {
       const item = ops.items.find(row => row.id === "UC-03.exception");
       const evidence = uc03Evidence();
       item.assertions.pop(); // Recorded again below from the readback itself.
+      Object.assign(item.http_responses.at(-1).response_body, evidence.matching);
       recordUc03NoMatch({
         item,
         check(name, ok, expected, actual) {

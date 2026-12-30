@@ -105,27 +105,38 @@ function makePassedItem(id, images, dir) {
     product_file: null,
     dev_fix_commit: null,
   };
+  const cohort = (month, sample, opportunity_ids) => ({
+    offer: "offer", rule_number: 1, month, segment: "新客", campaign: "批", maturity_days: 30,
+    assigned: 2, sample, denominator: sample, immature: 2 - sample, minimum_sample: 3, success_rate: null, opportunity_ids,
+    salespeople: [],
+  });
+  const uuids = (...numbers) => numbers.map(n => `00000000-0000-4000-8000-000000000${n}`);
+  const mature = cohort("2026-12", 2, uuids(101, 102));
   const s01Roundtrip = {
     role: "sales-supervisor",
     roles_used: ["sales-supervisor"],
     ui_interactions: ["來源頁籤 S02", "來源頁籤 S01"].map(target => ({ type: "click", target })),
     http_responses: ["S01", "S02", "S01"].map(source => ({
       method: "GET", path: `/api/v1/crm/sources/${source}/cohorts`, status: 200,
+      response_body: structuredClone({
+        source, cohorts: source === "S01" ? [mature, cohort("2027-01", 0, uuids(103, 104))] : [], comparisons: [],
+      }),
     })),
   };
   if (id === "UC-12.entry") {
     Object.assign(item, s01Roundtrip);
-    item.original_ids.after_cohorts = [
-      { offer: "offer", ruleVersion: "v1", month: "2026-12", segment: "新客", campaign: "批", maturityDays: 30 },
-    ];
+    const cards = ["2026-12", "2027-01"].map(month => (
+      { offer: "offer", ruleVersion: "v1", month, segment: "新客", campaign: "批", maturityDays: 30 }));
+    Object.assign(item.original_ids, { before_cohorts: cards, after_cohorts: cards });
+    const status = source => `${source}・2026/12/31 上午4:32:11 更新（台北）・合成資料`;
     item.assertions = [
       { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
-      { check: "s01_active_status_before", passed: true, expected: true, actual: true },
-      { check: "s01_cohort_cards_parsed_before", passed: true, expected: 1, actual: 1 },
+      { check: "s01_active_status_before", passed: true, expected: "新客留資・...", actual: status("新客留資") },
+      { check: "s01_cohort_cards_parsed_before", passed: true, expected: ">= 1 parseable cohort cards", actual: ["2026-12", "2027-01"].map(month => ({ heading: `offer・v1・${month}`, meta: "新客／批・30 天觀察期" })) },
       { check: "s02_cohorts_200", passed: true, expected: 200, actual: 200 },
-      { check: "s02_active_status_switched", passed: true, expected: true, actual: true },
+      { check: "s02_active_status_switched", passed: true, expected: "活動後同意聯絡・...", actual: status("活動後同意聯絡") },
       { check: "s01_return_cohorts_200", passed: true, expected: 200, actual: 200 },
-      { check: "s01_active_status_after", passed: true, expected: true, actual: true },
+      { check: "s01_active_status_after", passed: true, expected: "新客留資・...", actual: status("新客留資") },
       { check: "s01_cohort_conditions_unchanged_after_roundtrip", passed: true, expected: { diffs: [] }, actual: { diffs: [], after: item.original_ids.after_cohorts } },
     ];
   }
@@ -135,7 +146,7 @@ function makePassedItem(id, images, dir) {
       source: "S01",
       rule_number: 1,
       rule_version: "v1",
-      cohorts_count: 1,
+      cohorts_count: 2,
       mature_cohorts_count: 1,
       mature_sample: 2,
       mature_denominator: 2,
@@ -152,10 +163,20 @@ function makePassedItem(id, images, dir) {
     };
     item.assertions = [
       { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_mature_cohort_visible_before_roundtrip", passed: true, expected: { sample: 2, denominator: 2 }, actual: { heading: "offer・v1・2026-12", meta: "新客／批・30 天觀察期", cell: "2／2・樣本不足（至少 3）" } },
       { check: "s02_cohorts_200", passed: true, expected: 200, actual: 200 },
       { check: "s01_return_cohorts_200", passed: true, expected: 200, actual: 200 },
       { check: "s01_mature_denominator_visible_after_roundtrip", passed: true, expected: { sample: 2, denominator: 2 }, actual: { sample: 2, denominator: 2, cell: "2／2・樣本不足（至少 3）" } },
       { check: "s01_rule_and_window_visible_after_roundtrip", passed: true, expected: { rule_version: "v1", observation_window_days: 30 }, actual: { rule_version: "v1", observation_window_days: 30, heading: "offer・v1・2026-12", meta: "新客／批・30 天觀察期" } },
+    ];
+  }
+  if (id === "UC-12.exception") {
+    Object.assign(item, s01Roundtrip);
+    item.original_ids = { source: "S01", rule_number: 1, rule_version: 1, sample: 2, denominator: 2, success_rate: null };
+    item.assertions = [
+      { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "insufficient_sample_not_zero_percent", passed: true, expected: "樣本不足 / 不可計算 (not 0%)",
+        actual: "來源整體 2（0 未成熟） 2／2・樣本不足（至少 3） 0・不可計算 0・不可計算 2026/11/16 上午4:31:57 ～ 2026/11/16 上午4:31:57" },
     ];
   }
   return item;
@@ -483,7 +504,7 @@ test("rejects missing item, duplicate item, wrong SHA, tampered PNG, and unexpec
     const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].http_responses.push({
         method: "POST",
-        path: "/api/v1/deliveries/reconcile",
+        path: "/api/v1/deliveries/00000000-0000-4000-8000-000000000001/reconciliation",
         status: 422,
         request_body: { reason_code: "bad" },
       });
@@ -497,11 +518,11 @@ test("rejects missing item, duplicate item, wrong SHA, tampered PNG, and unexpec
     const { ops, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].http_responses.push({
         method: "POST",
-        path: "/api/v1/member-portfolios/x/portfolio",
+        path: "/api/v1/member-portfolio-workspaces/x/portfolio",
         status: 404,
         expected: true,
         if_match: '"2"',
-        request_body: { source_snapshot_id: "00000000-0000-0000-0000-000000000099" },
+        request_body: { source_snapshot_id: "00000000-0000-0000-0000-000000000099", advisor_id: "00000000-0000-0000-0000-000000000001" },
       });
     });
     assert.deepEqual(validateEvidenceBundle(ops, "uc08-entry", SCOPES), []);
@@ -1106,6 +1127,14 @@ test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --run
     assert.equal(right.status, 0, right.stderr || right.stdout);
   });
 
+  const cohortRows = it => it.http_responses.filter(r => r.path.endsWith("/S01/cohorts")).map(r => r.response_body.cohorts[0]);
+  const oneOfOne = it => {
+    const ids = it.original_ids;
+    Object.assign(ids, { mature_sample: 1, mature_denominator: 1, mature_assigned: 1, mature_opportunity_ids: ids.mature_opportunity_ids.slice(0, 1) });
+    const shown = it.assertions.find(a => a.check === "s01_mature_denominator_visible_after_roundtrip");
+    shown.expected = { sample: 1, denominator: 1 };
+    shown.actual = { sample: 1, denominator: 1, cell: "1／1・樣本不足（至少 3）" };
+  };
   // Forged UC-12.normal DOM assertion values (wrong denominator / rule / window) MUST fail in both JS and Python
   for (const [label, mutate] of [
     ["wrong_denom", it => {
@@ -1142,10 +1171,32 @@ test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --run
     ["mismatched_original_rule_version", it => {
       it.original_ids.rule_version = "v2";
     }],
+    ["one_of_one_on_the_later_screen", oneOfOne],
+    ["one_of_one_on_both_screens", it => {
+      oneOfOne(it);
+      it.assertions[1].actual.cell = "1／1・樣本不足（至少 3）";
+    }],
+    ["one_of_one_everywhere_in_this_item", it => {
+      oneOfOne(it);
+      it.assertions[1].actual.cell = "1／1・樣本不足（至少 3）";
+      for (const row of cohortRows(it)) {
+        Object.assign(row, { assigned: 1, sample: 1, denominator: 1, opportunity_ids: row.opportunity_ids.slice(0, 1) });
+      }
+    }],
+    ["sample_changed_between_the_reads", it => { cohortRows(it)[1].opportunity_ids[0] = "00000000-0000-4000-8000-000000000109"; }],
+    ["no_screen_before_the_round_trip", it => { it.assertions.splice(1, 1); }],
+    ["no_response_kept", it => { it.http_responses.forEach(r => { delete r.response_body; }); }],
+    ["entry_s02_shows_s01", (_it, entry) => { entry.assertions.find(a => a.check === "s02_active_status_switched").actual = "新客留資"; }],
+    ["entry_reads_another_sample", (_it, entry) => { cohortRows(entry).forEach(row => { row.sample = row.denominator = 1; }); }],
+    ["exception_reads_another_sample", (_it, _entry, exception) => { cohortRows(exception).forEach(row => { row.assigned = 3; }); }],
+    ["exception_shows_another_sample", (_it, _entry, exception) => {
+      const row = exception.assertions.at(-1);
+      row.actual = row.actual.replace("2／2", "1／1");
+    }],
   ]) {
     withTemp(dir => {
       const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
-        mutate(ops.items.find(i => i.id === "UC-12.normal"), ops.items.find(i => i.id === "UC-12.entry"));
+        mutate(...["normal", "entry", "exception"].map(state => ops.items.find(i => i.id === `UC-12.${state}`)));
       });
       assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.")), `JS should reject ${label}`);
       const res = runVerify(dir, receiptHash, "uc08-uc14");

@@ -4288,7 +4288,8 @@ def _validate_readbacks(
         found = [c for c in comparisons if fields(c, *COHORT_KEYS, "baseline_number", "current_number") == [*(compared[k] for k in COHORT_KEYS), 1, 2]]
         same("comparison", [c["review_required"] for c in found], [review])
         verdict = "全體可比業務成功率下降，待檢討規則" if review else "未觀察到全體可比業務同步下降"
-        require(" 規則版本比較 " in page and f" {'／'.join(str(compared[k]) for k in COHORT_KEYS)} v1 → v2 {verdict} " in page.split(" 規則版本比較 ", 1)[-1],
+        panel = page.partition(" 規則版本比較")[2]
+        require(f" {'／'.join(str(compared[k]) for k in COHORT_KEYS)} v1 → v2 {verdict} " in panel,
                 "X10: the v1 and v2 comparison is not on screen")
     elif item_id == "flow-sales":
         [opportunity] = read(f"/crm/opportunities/{ids['opportunity_id']}", "sales")

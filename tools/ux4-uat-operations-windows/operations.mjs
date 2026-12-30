@@ -127,7 +127,7 @@ export const WRITE_CONTRACTS = {
   "/audit/plans/*/findings/*/review": [{ decision: "=return|close", submission_sha256: HASH, note: TEXT }],
   "/audit/plans/*/reports": [{ note: TEXT }],
   "/audit/plans/*/workpapers": [{ title: TEXT, procedure: TEXT, conclusion: TEXT, sample_ids: IDS }],
-  "/catalog/portfolios/*/reviews": [{ action: "=product_verified|research_verified|compliance_approved|request_changes|pause", reason_code: TEXT, evidence_ref: UUID, "note?": "text?" }],
+  "/catalog/portfolios/*/reviews": [{ action: "=product_verified|research_verified|compliance_approved|request_changes|pause", reason_code: TEXT, evidence_ref: TEXT, "note?": "text?" }],
   "/compliance/materials/*/decisions": [{ revision: POSITIVE, revision_sha256: HASH, decision: "=approve|return|withdraw", reason: TEXT, evidence_asset_id: UUID }],
   "/compliance/materials/*/submissions": [{ revision: POSITIVE, revision_sha256: HASH }],
   "/compliance/materials/*/uses": [{ revision: POSITIVE, revision_sha256: HASH, purpose: "=" + MATERIAL_KIND, audience: "=" + MATERIAL_AUDIENCE, channel: "=" + MATERIAL_CHANNEL, placement_ref: TEXT, evidence_asset_id: UUID, cost_twd_cents: COUNT, opportunities: COUNT, conversions: COUNT }],

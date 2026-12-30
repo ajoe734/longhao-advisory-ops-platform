@@ -366,7 +366,7 @@ WRITE_CONTRACTS: dict[str, tuple[dict[str, object], ...]] = {
     ),
     "/catalog/portfolios/*/reviews": (
         {"action": "=product_verified|research_verified|compliance_approved|request_changes|pause",
-         "reason_code": "text", "evidence_ref": "uuid", "note?": "text?"},
+         "reason_code": "text", "evidence_ref": "text", "note?": "text?"},
     ),
     "/compliance/materials/*/decisions": (
         {"revision": "int1", "revision_sha256": "hex64", "decision": "=approve|return|withdraw",
@@ -1102,6 +1102,9 @@ def _validate_dev10_passed_causal_fields(
     published_710: bool = False,
 ) -> None:
     """Match a passed DEV-10 item, or its control read, with the recorded operation and screen values."""
+    if item_id == "UC-03.exception":
+        # F03 reviewer readback cannot prove a same-member checkout restriction.
+        raise ValueError(f"{item_id}: this collector does not capture same-member F10 checkout evidence")
     _validate_dev10_operation(item)
     if not published_710:  # The pinned #710 originals predate the recorded response fields.
         _validate_dev10_readbacks(item)
@@ -1242,9 +1245,6 @@ def _validate_dev10_passed_causal_fields(
             and row_text.endswith(" 已暫停 尚未上架"),
             f"{item_id}: v3_paused_no_rollback actual missing paused/unpublished DOM proof: {p_actual!r}",
         )
-    elif item_id == "UC-03.exception":
-        # F03 reviewer readback cannot prove a same-member checkout restriction.
-        raise ValueError(f"{item_id}: this collector does not capture same-member F10 checkout evidence")
     elif item_id == "UC-04.exception":
         app_id = _check_non_empty_str(original_ids.get("application_id"), f"{item_id}.original_ids.application_id")
         contract_id = _check_non_empty_str(original_ids.get("contract_id"), f"{item_id}.original_ids.contract_id")
