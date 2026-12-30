@@ -49,20 +49,22 @@
 ### 第二階段（第 2 輪 Commit A 正式 35 項完整重跑收證）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
-> - **Commit A（`a58304411116b9bf8ad1d9b8f643e1a3794b4d20`）**：`UX4-UAT-DEV-10`（PR `#738`）完成 Codex 獨審八項退修與新增授權之 `runUc12Normal` 切回 S01 後 DOM 成熟分母／規則／觀察窗讀回後，於代管 Windows Edge 依 `EXECUTION_ORDER` 重新完整實跑 `UC-08` 至 `UC-14` 共 35 項（Run `52683251130`／attempt 1）。`UC-12.normal` 與 `UC-08.return`（延後 `M09` `seed_accepted` 消除競態）皆確定性 `passed`；因受測版 `7253c900` 之真實產品缺陷 `UC-08.recovered`（`UX5-DELIVERY`：HTTP `403`），`collect` 退出碼維持 **`1`（紅燈失敗）** 並上傳完整原件（81 張 PNG，72 個相異雜湊）；`--verify --runner-sha a58304411116b9bf8ad1d9b8f643e1a3794b4d20 --allow-item-failures` 退出 `0`、嚴格 `--verify` 退出 `1`。**`operation` 失敗為 `0` 項。**
-> - **Commit B（本三批次 README-only 紀錄提交）**：僅修改 `tools/ux4-uat-operations-uc08-14/README.md`、`tools/ux4-uat-operations-windows/README.md` 與 `tools/ux4-uat-remaining-windows/README.md`，記錄同一 Commit A（`a58304411116b9bf8ad1d9b8f643e1a3794b4d20`）於 DEV-7、DEV-8 與 DEV-9 的完整 SHA、run、attempt、收據摘要與結果，並保留既有歷史紀錄（含 `c2ee3738`、`d64b6a25`、`bf4993d7` 及中繼除錯批次）。三批次 workflow 各自以 PR head 完整歷史核對「A 為 head 直接父提交」、「`A..head` 差異僅含核准三批次 README」、「各組紀錄均綁定 A 且收據摘要與前一版不同且互不重複」，成立才略過重複收證並在執行摘要明示 Commit A 實際退出碼 `1` 與失敗項目；**Commit B 的綠燈僅代表僅 README 變更而略過重複收證，略過不算通過，實測結果以 Commit A 原件為準（其中 6 項凍結 `M` 產品缺陷仍失敗）。**
+> - **Commit A（`bd73acb5aaa1f3e06607c5c312b26544da4c3591`）**：分支 `claude2/ux4-uat-dev-10`（PR `#749`）在代管 Windows Edge 依 `EXECUTION_ORDER` 重跑 `UC-08` 至 `UC-14` 共 35 項（Run `52740310807`）。`UC-12.normal` 與 `UC-08.return` 通過。`UC-08.recovered` 仍因受測版 `7253c900` 的產品缺陷（`UX5-DELIVERY`，HTTP `403`）失敗，收證工作以退出碼 `1` 結束並上傳完整原件。
+> - **Commit B（README-only 紀錄提交）**：直接接在 Commit A 之後，只改三份批次 README。符合略過條件時，工作流不重跑收證。**略過不算通過，實測結果以 Commit A 原件為準，其中 6 項凍結 `M` 產品缺陷仍失敗。**
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `a58304411116b9bf8ad1d9b8f643e1a3794b4d20` |
-| Run／attempt | [52683251130](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52683251130)／1 |
-| 主控台 Operations Receipt SHA-256 | `86fd5ac85696a501aab76e589c499805265e5671ecc165de7d043379fcacbc61` |
-| `records.json` SHA-256 | `36202953de93f3c135db630f1d2d8a331d62535c257489db6574545ce21d4cce` |
-| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`ea942bf530c925dcc6702579693d859e19ba9cc46b587afa98dad3551f1170ad` |
-| 產物 | `ux4-uat-operations-uc08-14-windows-52683251130-1`（ID `18213575582`，大小 `5118678` bytes，保留至 `2027-03-30T05:00:26Z`，GitHub artifact digest `sha256:ed9e479bb2248f90a8f1752d3a2bfb8fbc5d9541191d2a73002397a9103aa9a8`，共 `81` 張 PNG／`72` 個相異雜湊） |
+| 收證提交（Commit A） | `bd73acb5aaa1f3e06607c5c312b26544da4c3591` |
+| Run／attempt | [52740310807](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52740310807)／1 |
+| 主控台 Operations Receipt SHA-256 | `ec9f7053d6e9d1c52d1436d543f2ac30570ca8d871cee63784ae03dec8c7ed46` |
+| `records.json` SHA-256 | `6bade2c943134891fd46f2683f95253b6bd648ea86e4697565b235e8372e84fe` |
+| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`ea6c24a4b486d648f619a40d6fdcc4f40d4e1cd1a3759955de4bf92596a72526` |
+| 產物 | artifact ID `18235479279`，原始 ZIP `5154619` bytes，SHA-256 `1154371da413a27edc446f9b10adc9819d9dff5563aa19326ed8b8e6c36055ab`。`81` 張 PNG，`72` 個相異雜湊。attempt 取自派工紀錄，原件沒有這個欄位 |
 | 35 項結果統計 | **`passed: 32`、`failed: 1`、`not_run: 2`** |
-| 離線核驗（代管與本機） | `--verify --runner-sha a58304411116b9bf8ad1d9b8f643e1a3794b4d20 --allow-item-failures` 退出 `0`；嚴格 `--verify` 退出 `1`（`bundle contains 1 failed item(s)`）；錯版 `--runner-sha bf4993d794e01a40f31fc9ad588f0b52b49d9f6a` 退出 `1`；`images_verified: 81`、`visual_review_required: true`、`acceptance: "pending"` |
+| 離線核驗（本機） | `--verify --runner-sha bd73acb5aaa1f3e06607c5c312b26544da4c3591 --allow-item-failures` 退出 `0`；不加旗標退出 `1`；錯版 `--runner-sha 6a924d0ecbff75d3c85c7e8be0e3e4b377c8b0a8` 退出 `1`。`images_verified: 81`、`visual_review_required: true`、`acceptance: "pending"` |
 | `collect` 退出碼 | `1`（因 1 項產品缺陷 `failed`，依規工作失敗但仍上傳全部原件並續跑不受影響項目） |
+
+> DEV-8 前版 Commit A `a58304411116b9bf8ad1d9b8f643e1a3794b4d20`／Run [`52683251130`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52683251130)／1：收據 `86fd5ac85696a501aab76e589c499805265e5671ecc165de7d043379fcacbc61`，`records` `36202953de93f3c135db630f1d2d8a331d62535c257489db6574545ce21d4cce`，`operations` `ea942bf530c925dcc6702579693d859e19ba9cc46b587afa98dad3551f1170ad`，產物 `18213575582`／`5118678` bytes／`81` PNGs，`32/1/2`。
 
 > 歷史基準：前輪 DEV-10 `c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8`（Run [`52653033886`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52653033886)／2，收據 `c3efd2527b8168e12c2227792efdf433d87ac0830adffc3d5afba9f06e383e9b`，`records` `ea9735a159805cea4bc3dcd76f557b9b179aacb02f22264be9530e8d6833dc00`，`operations` `ef5f1972264a3fb9ab9fce8df1b3915b5cfcb0561ce522bb413c6b8d8b37f995`，產物 `18201142542`／`5113471` bytes／`81` PNGs，`32/1/2`；attempt 1 收據 `ed272493acd7585233e378240f2269a5c34ed2b47e7a15256e4b206f3b8ab1a5`，`30/3/2`）；DEV-8 第 2 輪 Commit A `b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a`（Run [`51960658096`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51960658096)／1，收據 `f1cf4a81386c440c39518eb579b43e3c8fe8268889546113bac0b9bb51781065`，`records` `a126adf07cff202deb2e9efc62d0fd4155e0ce0571b5d8dd71f6110deed0d66d`，`operations` `a9c40509a911591d292ae736bb0951c17ca8d1d18fde1d864acf81a8d13fdc57`，產物 `17917620979`／`5067870` bytes／`81` PNGs，`31/1/3`）；第 1 輪 Commit A（`8906383dde222fcf9f93c746b24cda42f3c3f599` / Run `51885639498`/1，收據 `223c406600d6fa540dd195c76367fba82330bdf3528039feb106f0dd24625605`，`31/0/4`）、`c2b097ef`（Run `51950214856`/1，收據 `5186b05dacbbbc0fc235390b45e3a0c704046d570a2ced510f0bcf20a2c97375`，`31/0/4`）、`d397fcad`（Run `51958178285`/1，收據 `f69138dccf4ca7757edd08f300b98a4ba54362c8200af1cea7ac8a0892f30b0d`，`28/4/3`）。
 
@@ -84,8 +86,8 @@
 | `UC-08.normal` | `passed` | `delivery-operator` | `GET 200` | `UC-08.normal-before.png`, `UC-08.normal-model-detail.png`, `UC-08.normal-after.png` | `model.delivery` 為 `delivered`（`read_at` 未提供／不支援），`private.delivery` 為 `accepted`（`delivered_at` 未提供），兩交付與會員明確分離未混算 |
 | `UC-08.exception` | `passed` | `delivery-operator` | `GET 200` | `UC-08.exception-before.png`, `UC-08.exception-after.png` | `recovery.unknown.0` 顯示 `目前狀態：unknown`、`結果未明，僅查詢原交付，不重送。`，且 `送出重驅申請` 停用 |
 | `UC-08.return` | `passed` | `delivery-operator` | `GET 200, POST 202` | `UC-08.return-before.png`, `UC-08.return-after.png` | 送出 `POST /api/v1/deliveries/{id}/reconciliation`（`202`）後保持原交付 ID，狀態由 `unknown` 更新為 `accepted`、顯示 `synthetic-original-message` 且版本遞增 |
-| `UC-08.recovered` | `failed` | `delivery-operator, analyst-reviewer` | `GET 200, GET 403` | `UC-08.recovered-before.png`, `UC-08.recovered-after.png` | **產品缺陷（`UX5-DELIVERY`）**：已核對 `model.delivery` 原始回執去重為 1 筆（`5e95853e-...` / 事件 `12ac20a4-...`）；但唯一具 `link_publication_correction` 權限之 `analyst-reviewer` 開啟 UI-17 回 HTTP `403`（「無權限」），因 `publication/service.py:393` `get_publication` 遺漏 `analyst_reviewer`。另列資料缺件：`MODEL-SYN-01` 僅預置單一已發布版本，缺第二筆已發布替代發布與撤回情境（追 `#111`）。無虛擬點擊（`ui_interactions: []`） |
-| `UC-09.entry` | `passed` | `member-portfolio-advisor` | `GET 200` | `UC-09.entry-before.png`, `UC-09.entry-after.png` | 親帶顧問開啟 `private.contract`，畫面核對 `專屬投組可使用`、契約標題與 `親帶權益效期` 實值（`2027-12-26T14:32:05.856818Z`） |
+| `UC-08.recovered` | `failed` | `delivery-operator, analyst-reviewer` | `GET 200, GET 403` | `UC-08.recovered-before.png`, `UC-08.recovered-after.png` | **產品缺陷（`UX5-DELIVERY`）**：已核對 `model.delivery` 原始回執去重為 1 筆（`c66be720-...` / 事件 `28e5c464-...`）；但唯一具 `link_publication_correction` 權限之 `analyst-reviewer` 開啟 UI-17 回 HTTP `403`（「無權限」），因 `publication/service.py:393` `get_publication` 遺漏 `analyst_reviewer`。另列資料缺件：`MODEL-SYN-01` 僅預置單一已發布版本，缺第二筆已發布替代發布與撤回情境（追 `#111`）。無虛擬點擊（`ui_interactions: []`） |
+| `UC-09.entry` | `passed` | `member-portfolio-advisor` | `GET 200` | `UC-09.entry-before.png`, `UC-09.entry-after.png` | 親帶顧問開啟 `private.contract`，畫面核對 `專屬投組可使用`、契約標題與 `親帶權益效期` 實值（`2027-12-30T11:29:10.447089Z`） |
 | `UC-09.normal` | `passed` | `member-portfolio-supervisor` | `GET 200` | `UC-09.normal-before.png`, `UC-09.normal-after.png` | 主管核對 `授權用途`（含 `專屬投組分析`）、`授權版本`、`Member Portfolio reference`（`private.portfolio`）與 `Pantheon Agent reference` |
 | `UC-09.exception` | `passed` | `member-a` | `GET 200` | `UC-09.exception-before.png`, `UC-09.exception-after.png` | `member-a` 在 F12 看不到 `private.contract`（顯示 `目前沒有可檢視的親帶契約。` 與 `目前沒有可撤回的資料授權。`），鍵盤跳轉主要內容後另核對本人申辦版本 |
 | `UC-09.return` | `passed` | `member-b, member-portfolio-advisor, member-portfolio-supervisor` | `GET 200, POST 200` | `UC-09.return-before.png`, `UC-09.return-withdrawn.png`, `UC-09.return-member-post-withdrawal.png`, `UC-09.return-advisor-hidden.png`, `UC-09.return-after.png` | **排在 `UC-10.*`～`UC-14.*` 之後執行**：`member-b` 撤回授權（`POST /authorization` 回 `200`），可撤回清單清空，工作區轉為 `待會員確認資料用途` 與 `尚無有效用途授權`；已揭露 `member-b` 本人依 `member_portfolio/service.py:239` 仍可見原 Portfolio／Agent 關聯，同時核對顧問已看不到該契約、主管顯示 `目前沒有可使用的來源與 Agent 關聯。`（0 綁定欄位） |
@@ -94,7 +96,7 @@
 | `UC-10.normal` | `passed` | `delivery-operator` | `GET 200` | `UC-10.normal-before.png`, `UC-10.normal-after.png` | `/deliveries?publication=<private.publication>` 僅 1 筆唯一收件人（`member-b`），不含 `member-a` |
 | `UC-10.exception` | `passed` | `member-a` | `GET 200` | `UC-10.exception-before.png`, `UC-10.exception-after.png` | `member-a` 在 F12 看不到 `private.contract`，無任何 `送出本人回報` 按鈕 |
 | `UC-10.return` | `passed` | `member-portfolio-supervisor` | `GET 200, POST 404` | `UC-10.return-before.png`, `UC-10.return-after.png` | 以不存在來源快照 UUID 送出重綁（預期 `POST /portfolio` 回 `404`），畫面顯示 `找不到屬於本會員的已驗證資料來源。`，原 `Member Portfolio reference` 保持不變 |
-| `UC-10.recovered` | `not_run` | `member-b` | `GET 200` | `UC-10.recovered-before.png`, `UC-10.recovered-after.png` | 已在畫面核對既有合成決策 `cdc8c407-...` 顯示 `未採納・執行狀態未知` 及展開 `回報歷史` 無成交證據（並以正向對照確認 `member-b` 可見 `送出本人回報`）；但補研決策 `private.decision`（`139375c7-...`）未出現在 F12 `decisions` 清單（依矩陣不得冒充） |
+| `UC-10.recovered` | `not_run` | `member-b` | `GET 200` | `UC-10.recovered-before.png`, `UC-10.recovered-after.png` | 已在畫面核對既有合成決策 `ef9e09cf-...` 顯示 `未採納・執行狀態未知` 及展開 `回報歷史` 無成交證據（並以正向對照確認 `member-b` 可見 `送出本人回報`）；但補研決策 `private.decision`（`871dc981-...`）未出現在 F12 `decisions` 清單（依矩陣不得冒充） |
 | `UC-11.entry` | `passed` | `sales-supervisor` | `GET 200` | `UC-11.entry-before.png`, `UC-11.entry-s04.png`, `UC-11.entry-after.png` | 逐一點選 `S01`–`S07`，確認 7 來源皆為 `v1` `生效中` 且各自條件相異（正向對照：`sales-supervisor` 可見 `產生名單並公平分派`） |
 | `UC-11.normal` | `passed` | `sales` | `GET 200` | `UC-11.normal-before.png`, `UC-11.normal-after.png` | `sales` 僅見本人獲派商機（無 `產生名單並公平分派` 按鈕），開啟後核對 `機會承辦`、`入選條件`、`聯絡同意` |
 | `UC-11.exception` | `passed` | `sales-supervisor` | `GET 200` | `UC-11.exception-before.png`, `UC-11.exception-after.png` | `S02` 顯示 `已有未結商機，抑制重複` 且未建立重複商機連結（正向對照：已指派列含商機連結） |
@@ -132,7 +134,8 @@
 | `d397fcad` | [`51958178273`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51958178273)／1 | `passed: 25`、`failed: 4`、`not_run: 6`（收據 `c5d70ddb...9987`、`68` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
 | `b3dd6ad6` | [`51960658094`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51960658094)／1 | `passed: 25`、`failed: 4`、`not_run: 6`（收據 `28788a2f...4551`、`68` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
 | `c2ee3738` | [`52653033856`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52653033856)／1 | `passed: 29`、`failed: 4`、`not_run: 2`（收據 `7bf114e1...5061`、`77` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
-| **`a5830441`（最終 DEV-10）** | [`52683251361`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52683251361)／1 | `passed: 29`、`failed: 4`、`not_run: 2`（收據 `537cc572...883d`、`77` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
+| `a5830441` | [`52683251361`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52683251361)／1 | `passed: 29`、`failed: 4`、`not_run: 2`（收據 `537cc572...883d`、`77` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
+| **`bd73acb5`（目前 DEV-10）** | [`52740310917`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52740310917)／1 | `passed: 29`、`failed: 4`、`not_run: 2`（收據 `ad2195d9...c164`、`77` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
 
 ### `UX4-UAT-DEV-7` 的 4 項 `failed` 與承接產品卡
 
@@ -212,10 +215,11 @@ python3 -B tools/ux4-uat-operations-uc08-14/run_operations.py \
 ## UX4-UAT-DEV-10 統一三批次 README-only skip 與同版結果（接回母卡 `UX4-UAT`）
 
 - 本批 `DEV-8` `run_operations.py` 與共用 `DEV-7`／`DEV-9` 已統一三批次 `sibling_readme_rel_paths`，要求 Commit A 為 Commit B 直接父提交、非 README 變更不得略過、觸發批次 README 缺一不得略過、各組須綁定同一 Commit A 且收據摘要不得與前一版相同或跨組重複。
-- Commit B 的綠燈僅代表僅 README 變更而略過重複收證（不算通過），實測結果以 Commit A（`a58304411116b9bf8ad1d9b8f643e1a3794b4d20`）原件為準：`DEV-7` `29/4/2`、`DEV-8` `32/1/2`、`DEV-9` `70/1/18`（合計 `131 passed / 6 failed / 22 非原型 not_run / 231 原型 not_run`，共 390 列不重不漏）。母卡 `UX4-UAT` 兩項驗收鍵未登錄，維持 `acceptance: "pending"`。
+- Commit B 略過收證不算通過，實測結果以 Commit A（`bd73acb5aaa1f3e06607c5c312b26544da4c3591`）原件為準：DEV-7 `29/4/2`、DEV-8 `32/1/2`、DEV-9 `70/1/18`，合計 131 過、6 敗、22 筆非原型未執行、231 筆原型未執行，共 390 列不重不漏。前版 `a58304411116b9bf8ad1d9b8f643e1a3794b4d20` 的計數相同。母卡 `UX4-UAT` 兩項驗收未登錄，維持 `acceptance: "pending"`。
 - `DEV-8 node` 離線測試：`18/18` 通過（0 fail / 0 skipped；含 `runUc12Normal` 切回 S01 後 DOM 成熟分母／規則／觀察窗核對、移除預設 `?? 1` 值與 PR `#738` `--verify --runner-sha` 反例）。
 - **PR `#738`（`d64b6a25` / Commit A `c2ee3738` → 最終 Commit A `a5830441`）Codex 獨審 §0.7 退修（DEV-8 範圍）**：
   - Findings 1–3：`verify_bundle` 強制校驗 40-hex `runner_sha`（不再硬鎖舊 `b3dd6ad6` 放行混版）；共用驗證器強制 `UC-12.normal` 綁定角色、操作、HTTP 路徑、`rule_version === "v" + rule_number`、`observation_window_days` 與 `mature_cohorts_count > 0`。
   - **已解除原 scope blocker 並完成實測**：新增授權 `tools/ux4-uat-operations-uc08-14/operations.mjs` 後，已重寫 `runUc12Normal`（匯出 `parseSampleDenominatorCell`、`matchMatureCohortInDom`、`readDomCohortDetails`），改僅依切回 S01 後之實際 `cohorts` 回應與當前 DOM 逐項核對成熟分母、規則與觀察窗，刪除切換前回應與預設值；Run `52683251130`/1 實測 `UC-12.normal` 通過、`UC-08.return` 確定性通過（`32/1/2`，0 `operation` 失敗）。
   - 變異負例實測：將真實 `a5830441` 原件 `UC-12.normal` `rule_version` 篡改為 `"v999"`，驗證器拒絕（`exit=1`）。
 - **`a5830441` 之後的修正**：分支 `claude/ux4-uat-dev-10` 收緊了共用驗證器，並調整 DEV-9 收證動作。逐項重現、尚未取得的同版 Edge 原件與離線結果見 [DEV-9 README 第五節](../ux4-uat-remaining-windows/README.md)。
+- **`bd73acb5` 同版原件**：21 筆逐案結果、圖像核對限制與 390 列對帳見 [DEV-9 README 第七節](../ux4-uat-remaining-windows/README.md)。
