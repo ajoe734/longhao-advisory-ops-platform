@@ -48,14 +48,20 @@ def junit(path, suites=SUITES):
         name = cls.removeprefix("tests.modules.").replace(".", "/")
         require(cls.startswith("tests.modules.") and name in groups, cls)
         groups[name].append(row.attrib["name"])
+    verify_cases(groups, suites)
+    totals = dict(tests=len(suite), failures=0, errors=0, skipped=0)
+    require(len(suite) and all(suite.get(k) == str(v) for k, v in totals.items()), "totals")
+    payments = groups.get("finance_control/test_ux5_payment_collection", [])
+    return dict(totals, cases=groups, payment_collection={case: "passed" for case in payments})
+
+
+def verify_cases(groups, suites=SUITES):
+    require(groups.keys() == suites.keys(), "suite inventory")
     for name, cases in groups.items():
         count, fingerprint = suites[name]
         require(count > 0 and len(cases) == len(set(cases)) == count, name)
         names = [re.sub(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", "UUID", case) for case in cases]
         require(hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest() == fingerprint, name)
-    totals = dict(tests=len(suite), failures=0, errors=0, skipped=0)
-    require(len(suite) and all(suite.get(k) == str(v) for k, v in totals.items()), "totals")
-    return dict(totals, cases=groups)
 
 
 def binding(lane, tool, run):
@@ -68,18 +74,44 @@ def index(out):
     return {p.name: digest(p) for p in sorted(out.iterdir()) if p.name != "receipt.json"}
 
 
-def verify(out, expected, sha):
-    receipt = out / "receipt.json"
-    require(digest(receipt) == sha, "receipt digest")
-    data = json.loads(receipt.read_bytes())
-    require(data == dict(expected, files=index(out), exit=0), "binding, exit or file digest")
+def inspect_evidence(out, expected):
     require(json.loads((out / "checkout.json").read_bytes()) == expected, "checkout")
+    require((out / "commands.log").stat().st_size > 0, "command log")
     if expected["lane"] == "pg":
         version = (out / "postgres.txt").read_text().strip()
         require(re.fullmatch(r"postgres \(PostgreSQL\) 16\.\d+.*", version), version)
         require(junit(out / "junit.xml") == json.loads((out / "results.json").read_bytes()), "results")
-    else:
-        subprocess.run(["node", HERE / "ledger.mjs", "verify", out, json.dumps(expected)], check=True)
+        return []
+    gaps = subprocess.check_output(["node", HERE / "ledger.mjs", "integrity", out, json.dumps(expected)])
+    return json.loads(gaps)
+
+
+def verify(out, expected, sha, *, strict=True):
+    receipt = out / "receipt.json"
+    require(digest(receipt) == sha, "receipt digest")
+    data = json.loads(receipt.read_bytes())
+    gaps = data.pop("not_run", None)
+    require(data == dict(expected, files=index(out), exit=0, integrity="complete", acceptance="incomplete"),
+            "binding, exit, verdict or file digest")
+    require(gaps == inspect_evidence(out, expected), "not_run mismatch")
+    print(expected["lane"], "integrity=complete acceptance=incomplete not_run=", len(gaps), flush=True)
+    if strict:
+        require(not gaps, f"required design states or batch operations missing: {len(gaps)}")
+
+
+def seal(out, expected, exit_code):
+    # Keep failed originals and their digest too. Only verified evidence can be complete.
+    receipt = out / "receipt.json"
+    record = dict(expected, files=index(out), exit=exit_code, integrity="failed", acceptance="incomplete")
+    try:
+        require(exit_code == 0, f"capture exited {exit_code}")
+        record["not_run"] = inspect_evidence(out, expected)
+        record["integrity"] = "complete"
+    finally:
+        write(receipt, record)
+        sha = digest(receipt)
+        print(expected, "receipt SHA256", sha, flush=True)
+    verify(out, expected, sha, strict=False)
 
 
 def bridge():
@@ -118,11 +150,23 @@ def bridge():
 
 def capture(out, expected):
     out.mkdir()
+    try:
+        exit_code = run_lane(out, expected)
+    except Exception:
+        write(out / "receipt.json", dict(expected, files=index(out), exit=1, integrity="failed", acceptance="incomplete"))
+        print(expected, "receipt SHA256", digest(out / "receipt.json"), flush=True)
+        raise
+    seal(out, expected, exit_code)
+
+
+def run_lane(out, expected):
+    actual = dict(expected)
     for role in ("tool", "product"):
-        head = subprocess.check_output(["git", "-C", role, "rev-parse", "HEAD"], text=True).strip()
-        require(head == expected[role + "_sha"], role)
+        actual[role + "_sha"] = subprocess.check_output(["git", "-C", role, "rev-parse", "HEAD"], text=True).strip()
+    write(out / "checkout.json", actual)
+    require(actual == expected, "checkout")
+    for role in ("tool", "product"):
         subprocess.run(["git", "-C", role, "diff", "--exit-code", "HEAD", "--"], check=True)
-    write(out / "checkout.json", expected)
     if expected["lane"] == "pg":
         postgres = "/usr/lib/postgresql/16/bin/postgres"
         version = subprocess.check_output([postgres, "--version"], text=True)
@@ -143,20 +187,17 @@ def capture(out, expected):
         except (KeyError, ValueError, ET.ParseError) as error:
             results = {"rejected": str(error)}
         write(out / "results.json", results)
-    write(out / "receipt.json", dict(expected, files=index(out), exit=result.returncode))
-    sha = digest(out / "receipt.json")
-    print(expected, "receipt SHA256", sha, flush=True)
-    verify(out, expected, sha)
+    return result.returncode
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["bridge"]:
         bridge()
         sys.exit(0)
-    if sys.argv[1:2] == ["pair"]:
-        _, tool, run, pg, pg_sha, edge, edge_sha = sys.argv[1:]
+    if sys.argv[1:2] in (["pair"], ["check-pair"]):
+        action, tool, run, pg, pg_sha, edge, edge_sha = sys.argv[1:]
         verify(Path(pg), binding("pg", tool, run), pg_sha)
-        verify(Path(edge), binding("edge", tool, run), edge_sha)
+        verify(Path(edge), binding("edge", tool, run), edge_sha, strict=action == "pair")
         sys.exit(0)
     action, folder, lane, tool, run, *args = sys.argv[1:]
     context = binding(lane, tool, run)
