@@ -33,7 +33,7 @@ function approvalIds(pkg: SigningPackage): string[] {
 
 /** Keep the version the analyst saw, even when a newer read succeeds. */
 export async function prepareFreeze(api: Pick<M07Api, "getReportVersion" | "getSigningPackage">,
-  report: AdvisoryReport, viewed: ReportVersion) {
+  report: AdvisoryReport, viewed: ReportVersion, isActive: () => boolean = () => true) {
   if (![report.id, report.tenant_id, report.review_case_id, viewed.id].every(id => typeof id === "string" && uuid.test(id)) ||
       ![viewed.report_content_sha256, viewed.bundle_manifest_sha256].every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash)) ||
       !Number.isSafeInteger(viewed.version) || !Number.isSafeInteger(viewed.version_number)) {
@@ -49,6 +49,7 @@ export async function prepareFreeze(api: Pick<M07Api, "getReportVersion" | "getS
   }
   // required_review_ids is the result of freeze, never a substitute for approvals.
   if (viewed.required_review_ids.length || current.required_review_ids.length) throw new Error(changed);
+  if (!isActive()) throw new Error(changed);
   const pkg = await api.getSigningPackage(viewed.id);
   if (pkg.report_id !== report.id || pkg.review_case_id !== report.review_case_id || pkg.report_version_id !== viewed.id ||
       pkg.version !== viewed.version || pkg.version_number !== viewed.version_number || pkg.state !== viewed.state) {
