@@ -811,3 +811,25 @@ def test_renewal_service_cannot_move_to_another_contract_or_stream(m14, kind):
         consumer.consume(wrong)
     assert error.value.code == "renewal_service_mismatch"
     assert m14["repository"].snapshot() == before
+
+
+def test_service_end_before_renewal_binds_customer_and_contract(m14):
+    consumer = M14EventConsumer(m14["service"])
+    first = _renewal_instruction()
+    payload = first["payload"]
+    service = payload["contract_service_ids"][0]
+    ended = _incoming("contract.service_ended", "M02", "contract_service", service, 1, {
+        "contract_id": payload["contract_id"], "contract_service_id": service,
+        "customer_id": payload["customer_id"], "ended_at": payload["service_ends_at"],
+    })
+    assert consumer.consume(ended).status == "applied"
+    before = m14["repository"].snapshot()
+    for field, code in (("contract_id", "renewal_service_mismatch"), ("customer_id", "renewal_customer_mismatch")):
+        changed = {**payload, field: str(uuid4())}
+        with pytest.raises(ConflictError) as error:
+            consumer.consume(_incoming(first["event_type"], "M02", "contract", changed["contract_id"], 1, changed))
+        assert error.value.code == code
+        assert m14["repository"].snapshot() == before
+    assert consumer.consume(first).status == "applied"
+    assert consumer.consume(first).status == "duplicate"
+    assert m14["repository"].snapshot().contracts == before.contracts

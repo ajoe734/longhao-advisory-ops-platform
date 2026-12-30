@@ -2845,6 +2845,7 @@ class FinanceControlService:
     def _project_contract_service_ended(state: StoreState, tenant_id: str, payload: dict[str, Any], now: datetime) -> None:
         contract_id = require_uuid(payload["contract_id"], "contract_id")
         snapshot = state.contracts.setdefault((tenant_id, contract_id), ContractSnapshot(contract_id=contract_id))
+        snapshot.customer_id = require_uuid(payload["customer_id"], "customer_id")
         snapshot.ended_services[str(payload["contract_service_id"])] = parse_time(payload["ended_at"], "ended_at")
 
     @staticmethod
