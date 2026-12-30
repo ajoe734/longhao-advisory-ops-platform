@@ -3236,8 +3236,10 @@ def integrates_cleanly_with_dev(
                 # is not evidence of a conflict, so the gate abstains rather
                 # than reporting one that was never found.
                 return True, f"pre-merge check skipped: merge into {integration_ref} failed: {trim_text(merge_output, 200)}"
+            suite = tree / tools_dir / "bin" / "run_test_suite.py"
             proc = subprocess.run(
-                [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
+                [sys.executable, str(suite)] if suite.is_file()
+                else [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
                 cwd=str(tree / tools_dir),
                 capture_output=True,
                 text=True,

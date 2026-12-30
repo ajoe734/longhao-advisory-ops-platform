@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from control_plane.infra import runtime_repo as runtime_state
 
@@ -175,6 +176,43 @@ class RuntimeStateMigrationTests(unittest.TestCase):
         runtime_state.clear_dispatch_pause(state, task_id="P3-002", worker_run_id="codex-1")
         self.assertEqual(state["dispatch_pauses"], [])
 
+
+
+class PrunedEvidenceLimitTests(unittest.TestCase):
+    """The worktrees of a record are read from the disk; doing so for all of them at each eviction took minutes."""
+
+    LIMIT = 5
+
+    def bounded(self, *records: tuple[str, str, bool]) -> tuple[list[str], int]:
+        """Each record: when it ended, the worktree it holds, whether something of it is still owed."""
+        evidence = {
+            f"r{number}": {"run_id": f"r{number}", "completed_at": at, "held": place, "owed": owed}
+            for number, (at, place, owed) in enumerate(records)
+        }
+        with mock.patch.object(runtime_state, "_PRUNED_WORKER_EVIDENCE_LIMIT", self.LIMIT), \
+             mock.patch.object(runtime_state, "_is_pinned_pruned_evidence", side_effect=lambda _, rec: rec["owed"]), \
+             mock.patch.object(runtime_state, "_held_worktrees",
+                               side_effect=lambda rec: {("CARD", rec["held"])} if rec["held"] else set()) as looked_up:
+            return list(runtime_state._bounded_evidence(evidence)), looked_up.call_count
+
+    def test_only_records_in_question_are_looked_up(self) -> None:
+        self.assertEqual(self.bounded(*[("1", "", False)] * 5), ([f"r{n}" for n in range(5)], 0))
+        self.assertEqual(self.bounded(("2", "", False), ("1", "", False), *[("3", "", False)] * 5),
+                         ([f"r{n}" for n in range(2, 7)], 2))
+
+    def test_the_last_attempt_in_a_worktree_and_what_is_owed_stay(self) -> None:
+        kept, _ = self.bounded(
+            ("1", "a", False), ("2", "a", False), ("3", "b", False), ("0", "", True), ("4", "", False),
+            ("5", "", False), ("6", "", False), ("7", "", False),
+        )
+        self.assertEqual(kept, ["r1", "r2", "r3", "r6", "r7"])
+        # An attempt that still owes something does not stand in for the last settled one.
+        kept, _ = self.bounded(("1", "a", False), ("9", "a", True), *[("2", "", False)] * 4)
+        self.assertEqual(kept, ["r0", "r1", "r3", "r4", "r5"])
+
+    def test_more_than_the_limit_stays_when_all_of_it_counts(self) -> None:
+        records = [(str(n), f"place-{n}", n % 2 == 0) for n in range(8)]
+        self.assertEqual(self.bounded(*records)[0], [f"r{n}" for n in range(8)])
 
 
 class PruneExpiredReassignmentGuardsTests(unittest.TestCase):
