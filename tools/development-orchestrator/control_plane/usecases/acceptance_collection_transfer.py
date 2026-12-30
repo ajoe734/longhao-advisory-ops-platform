@@ -30,6 +30,7 @@ from control_plane.domain.dispatch_policy import (
     _candidate_review_authority,
     _parse_aware_timestamp,
     acceptance_review_snapshot,
+    branch_continued_by_owner,
     cards_of_lease,
     current_approval_id,
     is_failed_evidence_request,
@@ -59,12 +60,13 @@ from control_plane.usecases.write_scope_transfer import (
     _current_places_of_worktrees,
     _explicit_task_branches,
     _hold_log_lock,
+    _is_json_object,
+    _jsonl_text,
     _lease_is_for_coordination,
-    _records_mentioning,
-    _repair_torn_audit_log,
     _resolve_runtime_guard_paths,
     _task_branch_matches,
     _task_worktree_name_re,
+    _without_torn_audit,
     is_registered_worktree,
     registered_place,
 )
@@ -113,6 +115,11 @@ def approvals_of_candidate(task: Mapping[str, Any]) -> set[str]:
     found = (current_approval_id({**task, "reviewer": reviewer})
              for reviewer in (_candidate_review_authority(task), task.get("reviewer")) if reviewer)
     return {run for run in found if run}
+
+
+def approved_by(task: Mapping[str, Any], agent: str) -> bool:
+    """This agent is the independent reviewer whose approval covers the candidate, whoever has the seat now."""
+    return (_candidate_review_authority(task) or "").strip().casefold() == agent.strip().casefold()
 
 
 def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> str | None:
@@ -179,6 +186,8 @@ def acceptance_transfer_block(task: Any) -> str | None:
         return "the full check of its candidate has not passed"
     if not isinstance(task.get("candidate_branch"), str) or not task["candidate_branch"].strip():
         return "it has no recorded candidate branch"
+    if collection_branch(task) is None:
+        return "its recorded branch cannot be continued; the dispatcher would start another one"
     if not review_allows_current_merge(task, allow_reviewer_seat_chain=True):
         return "its review does not cover the merged candidate"
     # The seat may have moved since, but the approval belongs to the reviewer of this handoff.
@@ -193,6 +202,8 @@ def acceptance_transfer_block(task: Any) -> str | None:
     if {task["reviewer"].strip().casefold(), approver.strip().casefold()} & {
             name.strip().casefold() for name in (*previous, author)}:
         return "its reviewer is a previous implementation owner"
+    if approved_by(task, task["owner"]):
+        return f"its owner {task['owner']} approved this candidate, and a previous owner cannot be its reviewer"
     required = task.get("required_acceptance")
     evidence = task.get("acceptance_evidence") or {}
     if (not isinstance(required, list) or not isinstance(evidence, Mapping)
@@ -211,9 +222,9 @@ def transferable_acceptance(task: Any) -> bool:
     return acceptance_transfer_block(task) is None
 
 
-def collection_branch(task: Mapping[str, Any]) -> str:
-    """The branch the collection continues on, whoever owns it."""
-    return str(task.get("execution_branch") or "").strip() or task["candidate_branch"].strip()
+def collection_branch(task: Mapping[str, Any]) -> str | None:
+    """The branch the dispatcher sends the next owner of the collection to, or None if it would start another one."""
+    return branch_continued_by_owner({**task, "owner_transfer_id": task.get("owner_transfer_id") or "next"})
 
 
 def _named_tasks(record: Mapping[str, Any], runs: Mapping[str, list[Mapping[str, Any]]]) -> set[str] | None:
@@ -512,14 +523,80 @@ def _former_board_path(status_file: Path) -> Path:
     return status_file.with_name(f".{status_file.name}.before-owner-transfer")
 
 
+def has_open_line(fd: int) -> bool:
+    """Somebody left the last line of the log without its newline. Blanks alone are not a line."""
+    start, line = os.fstat(fd).st_size, b""
+    while start and b"\n" not in line:
+        size = min(start, 65536)
+        start -= size
+        line = os.pread(fd, size, start) + line
+    return bool(line.rpartition(b"\n")[2].strip())
+
+
+def settle_log_entry(log_path: Path, entry: bytes, *, keep: bool = True) -> bool:
+    """Whether the log holds this entry as a line of its own. Anything else that was written of it is gone then.
+
+    The log says so itself, whichever call reported an error. Hold its lock. Writers
+    that do not take it can append at any time, so the log is never cut or replaced:
+    blanks go over the bytes of this entry only. JSON allows them in front of the next
+    record, and they need no space on a full disk. Without ``keep`` a whole line goes too.
+    """
+    try:
+        fd = os.open(log_path, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    try:
+        data = b""
+        while chunk := os.pread(fd, 1 << 26, len(data)):
+            data += chunk
+        rows, start = [], 0
+        for line in data.split(b"\n"):
+            rows.append((start, line, start + len(line) < len(data)))
+            start += len(line) + 1
+        whole = keep and any(ended and line.strip() == entry for _, line, ended in rows)
+        for start, line, ended in rows:
+            at, size = line.find(entry), len(entry)
+            if at < 0 and not whole and not _is_json_object(line):
+                # A cut entry is the start of a line, behind blanks of an earlier one.
+                text = line.lstrip(b" ")
+                at, size = len(line) - len(text), len(text) - len(_without_torn_audit(text, [entry]))
+            if at < 0 or not size or whole and ended and line.strip() == entry:
+                continue
+            # A line that has nothing else goes with its newline.
+            size += ended and not (line[:at] + line[at + size:]).strip()
+            while size:
+                written = os.pwrite(fd, b" " * size, start + at)
+                if not written:
+                    raise OSError(f"short write while clearing an entry of {log_path}")
+                at, size = at + written, size - written
+        return whole
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
+class UnsettledTransfer(SystemExit):
+    """Whether a transfer is complete is not known yet. The next command settles it."""
+
+
+def _transfer_is_logged(status_file: Path, entry: Mapping[str, Any]) -> bool:
+    log = _audit_log_path(status_file)
+    with _hold_log_lock(log):
+        return settle_log_entry(log, _jsonl_text(entry).encode("utf-8"))
+
+
 @contextmanager
 def recoverable_commit(status_file: Path, log_entry: Mapping[str, Any]) -> Iterator[None]:
     """Save a board and its log entry together, or neither, also when the disk is full by then.
 
     Whatever needs space is written before the board changes. The board gets a
     second name, which only has to be renamed to put it back, byte for byte. The
-    log entry is kept as well: if this process dies in between, or the rename
-    fails, ``finish_interrupted_transfer`` completes the log in the next command.
+    log entry, which carries the ID of the transfer, is kept as well.
+
+    Afterwards the log decides, not the error: with the whole entry in it the
+    transfer has happened, and without any of it the old board comes back. If
+    neither can be reached, or this process dies, the kept entry stays and
+    ``finish_interrupted_transfer`` settles the transfer in the next command.
     """
     pending, former = _pending_transfer_path(status_file), _former_board_path(status_file)
     try:
@@ -529,13 +606,24 @@ def recoverable_commit(status_file: Path, log_entry: Mapping[str, Any]) -> Itera
     except BaseException:
         _forget_transfer(status_file)
         raise
+    error: BaseException | None = None
     try:
         yield
-    except BaseException:
-        os.replace(former, status_file)
-        _forget_transfer(status_file)
-        raise
+    except BaseException as exc:
+        error = exc
+    try:
+        logged = _transfer_is_logged(status_file, log_entry)
+        if not logged:
+            os.replace(former, status_file)
+    except OSError as exc:
+        raise UnsettledTransfer(
+            f"The owner transfer {log_entry.get('owner_transfer_id')} is not settled: {error or exc}. "
+            "The next command that changes the board completes it if it was saved") from exc
     _forget_transfer(status_file)
+    if not logged:
+        raise error or OSError("the activity log did not keep the entry of the owner transfer")
+    if error is not None and not isinstance(error, Exception):
+        raise error
 
 
 def _forget_transfer(status_file: Path) -> None:
@@ -548,21 +636,22 @@ def _forget_transfer(status_file: Path) -> None:
 def finish_interrupted_transfer(
     status_file: Path, state: Mapping[str, Any], append_log: Callable[[dict[str, Any]], None],
 ) -> None:
-    """Write the log entry of a saved transfer whose command could not. Call it before the board changes again."""
+    """Complete the log of a saved transfer whose command could not. Call it before the board changes again.
+
+    The kept entry goes only once the board does not have the transfer, or the log has its whole line.
+    """
     pending = _pending_transfer_path(status_file)
     if not pending.exists():
         return
     try:
         (entry,) = json.loads(pending.read_text(encoding="utf-8"))
         transfer_id = entry["owner_transfer_id"]
-        if any(isinstance(row, Mapping) and row.get("owner_transfer_id") == transfer_id for row in state.get("tasks") or []):
-            _repair_torn_audit_log(status_file, [entry])
-            log = _audit_log_path(status_file)
-            with _hold_log_lock(log):
-                lines = log.read_bytes().split(b"\n") if log.exists() else []
-            if not any(record.get("owner_transfer_id") == transfer_id
-                       for record in _records_mentioning(lines, transfer_id.encode())):
-                append_log(entry)
+        logged = _transfer_is_logged(status_file, entry)
+        if not logged and any(isinstance(row, Mapping) and row.get("owner_transfer_id") == transfer_id
+                              for row in state.get("tasks") or []):
+            append_log(entry)
+            if not _transfer_is_logged(status_file, entry):
+                raise OSError("the activity log did not keep its entry")
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise SystemExit(f"Cannot finish the owner transfer recorded in {pending}: {exc}") from exc
     _forget_transfer(status_file)
@@ -616,6 +705,9 @@ def guard_acceptance_transfer(
         refuse(f"{owner} already owns it")
     if not task_is_dispatch_eligible_for_agent({**task, "owner": owner}, owner, "owner"):
         refuse(f"{owner} is outside task eligibility")
+    # The new owner becomes a previous one at the next transfer, which needs the same review.
+    if approved_by(task, owner):
+        refuse(f"{owner} approved this candidate, and a previous owner cannot be its reviewer")
     if any(isinstance(row, Mapping) and row.get("task_id") == task_id
            and row.get("status") not in CLOSED_BLOCKER_STATUSES for row in state.get("blockers") or []):
         refuse("it has an open blocker")

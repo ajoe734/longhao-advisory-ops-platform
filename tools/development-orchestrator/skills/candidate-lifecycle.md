@@ -144,6 +144,9 @@ and activity log unchanged, when:
   holds for a squash merge and for a merge commit;
 - the new owner is outside `eligible_agents`, or the reviewer is a previous owner or the
   owner who submitted the candidate;
+- the current or the new owner is the reviewer who approved this candidate, also when
+  another agent has that seat now. As a previous owner it could no longer be the independent
+  reviewer, and the collection could not change hands again;
 - an acceptance review request is outstanding or has no complete reviewer decision. A
   pending request stays, and the assigned reviewer settles it first;
 - a hold, any human, credential, production, deployment or external data gate,
@@ -170,7 +173,9 @@ and activity log unchanged, when:
 - a run of other work that may still act uses the same branch or one of these worktrees.
   Its workspace, branch and Git registration count wherever the dispatcher looks for them:
   in the run's record, its request or the metadata its adapter reported;
-- the branch name cannot be used by the dispatcher;
+- the dispatcher would not continue on the recorded branch: `execution_branch` is not
+  text, there is none and `candidate_branch` is `not_applicable`, or Git or a shell does not
+  take the name. It would start a new branch for the new owner instead;
 - the branch is checked out where the dispatcher would not continue: outside its worktree
   root, in the reviewers' directory, or in more than one worktree. It would otherwise add a
   second writable checkout;
@@ -182,17 +187,29 @@ The transfer adds the old owner to `previous_owners` and records a new
 branch field before and after the command and rejects any change, so
 `candidate_generation` and `execution_branch` stay as they were. The dispatcher sends the
 owner of a transferred collection to its `execution_branch`, or to its `candidate_branch`
-when none is set. The activity log entry is written after the board is saved. If saving,
-writing or closing the log fails, the board is restored and the log keeps no entry and no
-part of one, so the same command can be repeated. Restoring only renames a second name of
-the old board and needs no space on a full disk. `current-work.md` may name the new owner
-until the next command writes it again. Records of other writers are never cut. If one of
-them is already behind a complete line, the entry stays and the transfer counts. Behind an
-incomplete one, spaces replace what was written of the entry, and the transfer fails.
+when none is set.
 
-If the process dies between the board and the log, or the old board cannot be put back, the
-transfer counts. Its entry is kept in `.ai-status.json.owner-transfer`, and the next command
-that changes the board writes it once before anything else, or refuses if it cannot.
+The activity log entry carries the `owner_transfer_id` and is written after the board is
+saved. If an error is reported, the log decides, not the call that failed:
+
+- the whole entry is there as a line that ends with LF: the transfer has happened and the
+  command succeeds, also when closing the log failed;
+- it is not: spaces replace whatever was written of it, the board is restored, and the same
+  command can be repeated. The activity log is never cut or rewritten for this, because a
+  writer without its lock may append at any time. A line of spaces can stay behind, or
+  spaces in front of the next record. Restoring the board only renames a second name of it
+  and needs no space on a full disk. `current-work.md` may name the new owner until the next
+  command writes it again;
+- the log cannot be read or cleared, or the old board cannot be put back: the command fails
+  and says that the transfer is not settled. Do not repeat it. Run `sync` first.
+
+In the last case, and when the process dies on the way, the entry is kept in
+`.ai-status.json.owner-transfer`. The next command that changes the board settles it before
+anything else: it writes the entry once if the board has that transfer and the log lacks the
+whole line, and refuses if it cannot. The file goes only after that check.
+
+Only LF separates entries of the activity log. Entries escape U+0085, U+2028 and U+2029, and
+readers must not split on them.
 
 The new owner collects evidence only. Until the reviewer reopens it, a transferred delivery
 keeps its candidate, merge and evidence on every route:
@@ -202,8 +219,8 @@ keeps its candidate, merge and evidence on every route:
 - a finished unblock helper leaves it blocked, and Supervisor then restores `acceptance`.
   A helper that records `resolved_parent_status: blocked` still updates what it waits for;
 - later pull request observations through `reconcile-candidate` are ignored;
-- while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer,
-  and it cannot change the status, candidate, merge, evidence, required acceptance or the
+- while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer
+  or the reviewer who approved the candidate its owner, and it cannot change the status, candidate, merge, evidence, required acceptance or the
   acceptance text, whether they come from `TASK_ACCEPTANCE` or from the metadata.
 
 A long collection keeps the approval of the reviewer it was submitted to, and of the one in

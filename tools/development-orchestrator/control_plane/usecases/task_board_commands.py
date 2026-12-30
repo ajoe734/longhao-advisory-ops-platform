@@ -16,6 +16,7 @@ from control_plane.infra.task_board_repo import TaskBoardUnreadable, read_task_b
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.usecases.acceptance_collection_transfer import (
     OwnerTransfer,
+    UnsettledTransfer,
     approvals_of_candidate,
     delivery_is_merged,
     finish_interrupted_transfer,
@@ -185,6 +186,8 @@ class TaskBoardCommandExecutor:
                 else:
                     self.runtime.save_state(staged)
                 transfer.append_log()
+        except UnsettledTransfer:
+            raise
         except BaseException:
             # The summaries may name the new owner already. The next command writes them again in any case.
             try:

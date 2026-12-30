@@ -58,16 +58,20 @@ from control_plane.domain.dispatch_policy import (
 from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
+    approved_by,
     claim_snapshot,
     collection_branch,
     collection_was_transferred,
     delivery_is_merged,
     evidence_of_another_commit,
     guard_acceptance_transfer,
+    has_open_line,
     prepare_owner_transfer,
+    settle_log_entry,
     transferable_acceptance,  # noqa: F401 - management preflight
 )
 from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
+from control_plane.usecases.write_scope_transfer import _jsonl_text  # noqa: E402
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
     merged_acceptance_resume_identity,
@@ -225,70 +229,24 @@ def _hold_jsonl_lock(path: Path):
             handle.close()
 
 
-def _take_back_append(path: Path, pieces: list[tuple[int, bytes]], *, blank: bool) -> bool:
-    """Remove what a failed append wrote, given as offsets and bytes. Nobody else's bytes are touched.
-
-    A piece at the end of the log is cut off. With ``blank``, spaces replace one that
-    another writer is behind already. JSON allows them in front of that record, and
-    writing over bytes that exist needs no space on a full disk.
-    """
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except OSError:
-        return False
-    taken_back = False
-    with suppress(OSError):
-        for start, written in reversed(pieces):
-            if os.pread(fd, len(written), start) != written:
-                break
-            if os.fstat(fd).st_size == start + len(written):
-                os.ftruncate(fd, start)
-                continue
-            # The newline that ended somebody's cut line stays, or the next record would join it.
-            ended = b"\n" if start == pieces[0][0] and written.startswith(b"\n") else b""
-            if not blank or os.pwrite(fd, ended.ljust(len(written)), start) != len(written):
-                break
-        else:
-            taken_back = True
-    with suppress(OSError):
-        os.close(fd)
-    return taken_back
-
-
 def _append_jsonl_line(path: Path, line: str) -> None:
     """Append one entry as a line of its own, or raise and leave none of it.
 
-    Returning means that the entry is in the log. Other writers may append without the lock.
+    What the log holds afterwards decides which, not the call that failed.
     """
-    payload = (line + "\n").encode("utf-8")
+    entry = line.encode("utf-8")
     with _hold_jsonl_lock(path):
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o644)
-        pieces: list[tuple[int, bytes]] = []
-        whole = False
         try:
+            fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o644)
             try:
-                size = os.fstat(fd).st_size
-                if size and os.pread(fd, 1, size - 1) != b"\n":
-                    payload = b"\n" + payload
-                written = 0
-                while written < len(payload):
-                    chunk = os.write(fd, payload[written:])
-                    if chunk == 0:
-                        raise OSError(f"short write while appending {path}")
-                    # Appending moves the offset to where this piece really ended.
-                    pieces.append((os.lseek(fd, 0, os.SEEK_CUR) - chunk, payload[written:written + chunk]))
-                    written += chunk
-                if any(start + len(piece) != after for (start, piece), (after, _) in zip(pieces, pieces[1:])):
-                    raise OSError(f"another writer appended to {path} in the middle of this entry")
-                whole = True
+                payload = (b"\n" if has_open_line(fd) else b"") + entry + b"\n"
+                # In one write, so that no other writer can get in between.
+                if os.write(fd, payload) != len(payload):
+                    raise OSError(f"short write while appending {path}")
             finally:
-                # Closing can be what reports that the write failed.
                 os.close(fd)
         except BaseException as exc:
-            # Part of a line can already read as a whole entry, and the next
-            # entry would join it. Only a whole line may stay.
-            taken_back = _take_back_append(path, pieces, blank=not whole)
-            if taken_back or not whole or not isinstance(exc, Exception):
+            if not settle_log_entry(path, entry, keep=isinstance(exc, Exception)):
                 raise
 
 
@@ -1035,7 +993,8 @@ def load_logs() -> list[dict[str, Any]]:
     if not LOG_FILE.exists():
         return []
     logs: list[dict[str, Any]] = []
-    for line_no, line in enumerate(LOG_FILE.read_text(encoding="utf-8").splitlines(), start=1):
+    # Only LF separates entries: str.splitlines() would also cut inside a JSON string.
+    for line_no, line in enumerate(LOG_FILE.read_text(encoding="utf-8", errors="replace").split("\n"), start=1):
         if not line.strip():
             continue
         entries = _decode_log_line(line)
@@ -1178,7 +1137,7 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 def append_log(entry: dict[str, Any]) -> None:
-    _append_jsonl_line(LOG_FILE, json.dumps(entry, ensure_ascii=False))
+    _append_jsonl_line(LOG_FILE, _jsonl_text(entry))
 
 
 class BoardState(dict):
@@ -2174,6 +2133,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
                 raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
         if collection_was_transferred(task) and reviewer.casefold() in _delivery_authors(task):
             raise SystemExit(f"{reviewer} worked on this delivery and cannot review it")
+        if collection_was_transferred(task) and approved_by(task, owner):
+            raise SystemExit(f"{owner} approved this candidate and cannot collect its evidence")
         task["owner"] = owner
         task["reviewer"] = reviewer
         if title:

@@ -143,7 +143,15 @@ class OwnerTransferCommitTests(DispatchEnvironmentIsolation, unittest.TestCase):
             raise error
 
     def execute(self, *, stage: bool = True, refused: BaseException | None = None,
-                append_error: BaseException | None = None) -> None:
+                append_error: BaseException | None = None, logged: bool = True) -> None:
+        entry = {"type": "reassign", "owner_transfer_id": "transfer-1"}
+
+        def append() -> None:
+            self.record("append", append_error)
+            if logged:
+                with (self.status_file.parent / "ai-activity-log.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(entry) + "\n")
+
         class State(dict):
             owner_transfer = None
 
@@ -159,7 +167,7 @@ class OwnerTransferCommitTests(DispatchEnvironmentIsolation, unittest.TestCase):
         def change(state: State, _args: list[str]) -> None:
             state["owner"] = "new"
             state.owner_transfer = OwnerTransfer(
-                {}, lambda: self.record("append", append_error), self.state_file, self.approval_file,
+                entry, append, self.state_file, self.approval_file,
                 lambda: self.record("verify", refused))
 
         found = save if stage else save_state
@@ -214,6 +222,14 @@ class OwnerTransferCommitTests(DispatchEnvironmentIsolation, unittest.TestCase):
                                      ["save new:locked", "append:locked", "restore:locked"])
                     self.assertEqual(self.status_file.read_bytes(), before)
                     self.assertEqual(list(self.status_file.parent.glob(".ai-status.json.*owner-transfer")), [])
+
+
+    def test_a_transfer_that_is_not_in_the_log_has_not_happened(self) -> None:
+        before = self.status_file.read_bytes()
+        with self.assertRaisesRegex(OSError, "did not keep the entry"):
+            self.execute(logged=False)
+        self.assertEqual(self.status_file.read_bytes(), before)
+        self.assertEqual(list(self.status_file.parent.glob(".ai-status.json.*owner-transfer")), [])
 
 
 class TaskBoardGatewayTests(unittest.TestCase):
