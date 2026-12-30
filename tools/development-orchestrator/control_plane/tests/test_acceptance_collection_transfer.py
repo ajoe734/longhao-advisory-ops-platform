@@ -266,6 +266,25 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         workspace = Path(given["workspace_root"])
         return workspace, self.git("branch", "--show-current", cwd=workspace), given["workspace_source"]
 
+    def assert_dispatches_nobody(self):
+        """What a refusal is for: the same board with its new owner gets no worker, because its workspace is in use."""
+        board, used = self.path.read_bytes(), self.places_of_branch()
+        state = json.loads(board)
+        state["tasks"][0].update(owner=NEW, previous_owners=[OLD], owner_transfer_id="0" * 32)
+        self.path.write_text(json.dumps(state))
+        with self.assertRaises(AssertionError):
+            self.dispatch(NEW)
+        state = json.loads(self.dispatcher[0].read_text())
+        self.assertNotIn(TASK, [run["task_id"] for run in state["workers"].values()])
+        self.assertIn("resource_admission:workspace_in_use", json.dumps(state["queue"]))
+        self.path.write_bytes(board)
+        for made in self.places_of_branch() - used:
+            self.git("worktree", "remove", "--force", made)
+
+    def places_of_branch(self):
+        blocks = self.git("worktree", "list", "--porcelain").split("\n\n")
+        return {block.splitlines()[0].removeprefix("worktree ") for block in blocks if f"branch refs/heads/{BRANCH}" in block}
+
     @contextmanager
     def before_save(self, action):
         """Something that happens after the checks of the command and before it saves the board."""
@@ -1494,20 +1513,6 @@ class ManagementTests(AcceptanceCollectionBoard):
         other = {"run_id": "other", "task_id": "OTHER", "agent_id": "codex", "status": "running", "task_branch": "codex/other"}
         former = {"workspace_root": str(self.auto / "former"), "workspace_git_dir": registration}
 
-        def dispatched_nobody():
-            """What the refusal is for: the same board with its new owner gets no worker."""
-            board = self.path.read_bytes()
-            self.edit(owner=NEW, previous_owners=[OLD], owner_transfer_id="0" * 32)
-            with self.assertRaises(AssertionError):
-                self.dispatch(NEW)
-            state = json.loads(self.dispatcher[0].read_text())
-            self.assertEqual([run["task_id"] for run in state["workers"].values()], ["OTHER"])
-            self.assertIn("resource_admission:workspace_in_use", json.dumps(state["queue"]))
-            self.path.write_bytes(board)
-            made = self.git("worktree", "list", "--porcelain").count(f"branch refs/heads/{BRANCH}")
-            self.assertEqual(made, 1)
-            self.git("worktree", "remove", "--force", str(second if first.is_dir() and not (first / ".git").exists() else first))
-
         for name, places in (
                 ("place", {"workspace_root": str(first)}), ("numbered place", {"workspace_root": str(second)}),
                 ("registration", former), ("reported", {"metadata": {"workspace_root": str(first)}}),
@@ -1518,7 +1523,7 @@ class ManagementTests(AcceptanceCollectionBoard):
                 worker = {"other": {**other, **places}}
                 self.assert_refused_at_both_checks(lambda: self.set_runtime(workers=worker), "of other work may still use")
                 self.set_runtime(workers=worker)
-                dispatched_nobody()
+                self.assert_dispatches_nobody()
                 self.set_runtime()
                 if name == "numbered place":
                     first.rmdir()
@@ -1544,6 +1549,103 @@ class ManagementTests(AcceptanceCollectionBoard):
                 self.git("worktree", "remove", "--force", str(place))
                 if name == "first place":
                     first.rmdir()
+
+    def on_file(self, worker):
+        """What the dispatcher's own load and save leave of this record. In a place of its own, whose state only grows."""
+        with tempfile.TemporaryDirectory() as place:
+            config = {"paths": {name: str(Path(place) / name) for name in ("status_file", "state_file", "event_queue")}}
+            Path(place, "state_file").write_text(json.dumps({**json.loads(self.runtime.read_text()), "workers": {worker["run_id"]: worker}}))
+            runtime_repo.save_runtime_state(config, runtime_repo.load_runtime_state(config))
+            found = json.loads(Path(place, "state_file").read_text())
+        self.assertEqual((found["workers"], list(found["maintenance"]["pruned_worker_evidence"])), ({}, [worker["run_id"]]))
+        return found["maintenance"]["pruned_worker_evidence"][worker["run_id"]]
+
+    def check_workspaces(self, others, cases, *beside):
+        """Each case is a name, a record on file, and whether the dispatcher keeps its workspace from the new owner.
+
+        The branch is in its worktree, or in none, or loses its worktree between the two checks.
+        """
+        original, new = self.task(), self.auto / "claude2-ci-collect-1"
+        registrations = {self.worktree: self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree),
+                         new: str(self.root / ".git" / "worktrees" / new.name)}
+
+        def leave():
+            self.git("worktree", "remove", str(self.worktree))
+
+        def come_back():
+            for made in self.places_of_branch() - {str(self.worktree)}:
+                self.git("worktree", "remove", "--force", made)
+            if not self.worktree.exists():
+                self.git("worktree", "add", "-q", str(self.worktree), BRANCH)
+
+        for name, record, kept in cases:
+            for place, late in ((self.worktree, False), (new, False), (new, True)):
+                if late and record["task_branch"] == BRANCH:
+                    continue  # In the way from the start.
+                with self.subTest(name=name, place=place.name, late=late):
+                    come_back()
+                    self.write(original, *others)
+                    here = {"PLACE": str(place), "REGISTRATION": registrations[place]}
+                    rows = (*beside, {key: here.get(value, value) if isinstance(value, str) else value for key, value in record.items()})
+                    evidence = {"pruned_worker_evidence": {row["run_id"]: row for row in rows}, "ended_runs": []}
+                    if place == new and not late:
+                        leave()
+                    self.set_runtime()
+                    if kept and not late:
+                        self.assert_refused_at_both_checks(lambda: self.set_runtime(maintenance=evidence), "of other work may still use")
+                    self.set_runtime(maintenance=evidence)
+                    if late:
+                        with self.before_save(leave):
+                            if kept:
+                                self.assert_refused(self.transfer, "of other work may still use")
+                            else:
+                                self.assertTrue(self.transfer().ok)
+                    elif not kept:
+                        self.manage()
+                    if kept:
+                        self.assert_dispatches_nobody()
+                    else:
+                        self.assert_transferred(dict(original))
+                        self.assertEqual(self.dispatch(NEW)[:2], (place, BRANCH))
+        come_back()
+        self.write(original)
+
+    def test_a_receipt_does_not_free_the_workspace_of_a_wait_that_was_dropped(self):
+        waiting = {"run_id": "other", "task_id": "OTHER", "agent_id": "codex", "status": "manual_pending", "mode": "file_inbox",
+                   "task_branch": "codex/other", "workspace_root": "PLACE"}
+        away = {**waiting, "workspace_root": str(self.auto / "elsewhere")}
+        cases = [(name, self.on_file(record), kept) for name, record, kept in (
+            ("its place", waiting, True), ("its branch", {**away, "task_branch": BRANCH}, True),
+            ("its registration", {**away, "workspace_git_dir": "REGISTRATION"}, True),
+            ("elsewhere", away, False), ("completed", {**waiting, "status": "completed"}, False),
+            ("a reviewer", {**waiting, "request_snapshot": self.request_of("OTHER", dispatch_role="reviewer")}, False))]
+        self.assertEqual(cases[0][1]["status"], "manual_pending")
+        self.set_runtime(maintenance={"pruned_worker_evidence": {"other": cases[0][1]}, "ended_runs": []})
+        other = {"id": "OTHER", "title": "Other", "phase": "test", "status": "done", "owner": REVIEWER, "reviewer": NEW}
+        self.write(self.task(), other)
+        result = self.command("progress", ["OTHER", "end"], REVIEWER, ORCH_RUN_ID="other", WORKER_DELIVERY_FINAL="1")
+        self.assertTrue(result.ok, result.error)
+        other = {**self.state()["tasks"][1], "status": "done"}
+        self.assertIsNotNone(runtime_repo.delivery_receipt("other", cases[0][1], other))
+        self.check_workspaces([other], cases)
+
+    def test_only_the_receipt_on_its_first_card_frees_the_workspace_of_a_delivery(self):
+        delivered = self.on_file({
+            "run_id": "lease", "reservation_id": "middle", "task_id": "OTHER", "agent_id": "codex", "status": "completed",
+            "mode": "file_inbox", "task_branch": "codex/other", "workspace_root": "PLACE", "request_snapshot": self.request_of("EXTRA")})
+        self.assertEqual(supervisor_runtime.cards_of_lease(delivered), ["OTHER", "EXTRA"])
+        receipt = {"lease": {"outcome": "progress", "command": "progress", "agent": REVIEWER, "role": "owner", "final": True,
+                             "lease_id": "middle"}}
+        away = {**delivered, "workspace_root": str(self.auto / "elsewhere")}
+        cards = [{"id": name, "title": name, "phase": "test", "status": "done", "owner": REVIEWER, "reviewer": NEW}
+                 for name in ("OTHER", "EXTRA")]
+        # Also where only another record of that run, which worked elsewhere, names this task.
+        for beside in ((), self.records_of_one_run()[:1]):
+            for ending, cases in (("EXTRA", [("there", delivered, True), ("elsewhere", away, False)]),
+                                  ("OTHER", [("there", delivered, False)])):
+                with self.subTest(beside=len(beside), ending=ending):
+                    self.check_workspaces([{**card, "worker_outcomes": receipt} if card["id"] == ending else card for card in cards],
+                                          cases, *beside)
 
     def test_the_registration_of_a_new_worktree_is_the_one_git_makes(self):
         self.auto.mkdir(parents=True, exist_ok=True)

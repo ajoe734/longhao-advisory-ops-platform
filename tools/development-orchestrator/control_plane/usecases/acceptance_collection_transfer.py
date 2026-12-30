@@ -36,9 +36,11 @@ from control_plane.domain.dispatch_policy import (
     _verified_reviewer_seat_chain,
     acceptance_review_snapshot,
     branch_continued_by_owner,
+    card_of_lease,
     cards_of_lease,
     current_approval_id,
     is_failed_evidence_request,
+    lease_is_read_only,
     review_allows_current_merge,
     unsettled_failed_evidence_history_entry,
 )
@@ -46,6 +48,7 @@ from control_plane.domain.task_records import task_is_dispatch_eligible_for_agen
 from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker
 from control_plane.infra.approval_repo import ApprovalRepository
 from control_plane.infra.runtime_repo import (
+    delivery_is_unsettled,
     delivery_receipt,
     end_is_unknown,
     has_forgotten_runs,
@@ -430,12 +433,29 @@ def _may_still_act(run_id: str, worker: Mapping[str, Any], task: Mapping[str, An
     return None
 
 
+def _keeps_its_workspace(
+    run_id: str, worker: Mapping[str, Any], task_id: str, cards: Mapping[Any, Mapping[str, Any]],
+) -> bool:
+    """Whether the dispatcher starts nobody for this task in the workspace this record names.
+
+    That is another question than whether the run is over, and the rule here is the
+    dispatcher's own. It takes each record by itself, also one of a run that had this task.
+    A status that was open when the record was dropped stays open whatever the receipts say,
+    and only a receipt on the first card a record names ends a delivery.
+    """
+    if task_id in cards_of_lease(worker) or lease_is_read_only(worker):
+        return False
+    return not is_terminal_worker(worker) or worker_pid_alive_or_unknown(worker) or (
+        delivery_is_unsettled(worker) and delivery_receipt(run_id, worker, cards.get(card_of_lease(worker))) is None)
+
+
 @dataclass(frozen=True)
 class RuntimeRuns:
     """What the dispatcher's records say about who worked, and who may still work, where."""
 
     own: tuple[Mapping[str, Any], ...]  # Runs of this task, and those that do not say whose they were.
     others: tuple[tuple[str, Mapping[str, Any]], ...]  # Runs of other work that may still act.
+    occupying: tuple[tuple[str, Mapping[str, Any]], ...]  # Records whose workspace the dispatcher gives to nobody else.
 
 
 def guard_idle_runtime(
@@ -476,6 +496,7 @@ def guard_idle_runtime(
                for run_id, worker in found.items()]
     attributed, runs = _attribute_runs([(run_id, worker) for run_id, worker, _ in records], task, cards)
     own, others = [], []
+    occupying = [(run_id, worker) for run_id, worker, _ in records if _keeps_its_workspace(run_id, worker, task_id, cards)]
     for (run_id, worker, tracked), (named, ours, has_receipt) in zip(records, attributed):
         if named is None or ours:
             own.append(worker)
@@ -499,7 +520,7 @@ def guard_idle_runtime(
                 named = None  # Whose card that run had is lost, whatever the entry says.
             if named is None or task_id in named:
                 refuse(kind, named)
-    return RuntimeRuns(tuple(own), tuple(others))
+    return RuntimeRuns(tuple(own), tuple(others), tuple(occupying))
 
 
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -675,6 +696,23 @@ def _launch_records(worker: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         for record in (given, worker.get("metadata")) if isinstance(record, Mapping))]
 
 
+def _is_sent_to(worker: Mapping[str, Any], branch: str, landing: Mapping[str, Path]) -> bool:
+    """Whether the dispatcher takes the workspace of this run for the one of the next owner.
+
+    ``landing`` has the registration and the place of that one. Unlike ``_launch_records``
+    this goes by the one value the dispatcher goes by, so that work which is over does not
+    count for more than it does there.
+    """
+    request = worker.get("request_snapshot")
+    given, reported = (found if isinstance(found, Mapping) else {} for found in (
+        request.get("metadata") if isinstance(request, Mapping) else None, worker.get("metadata")))
+    launched_on, registration, place = (
+        str((given[key] if given.get(key) is not None else reported.get(key)) or worker.get(key) or "")
+        for key in ("task_branch", "workspace_git_dir", "workspace_root"))
+    return launched_on.strip() == branch or registration in landing or (
+        bool(place) and Path(place).expanduser().resolve() in landing.values())
+
+
 def _common_dir(path: Path) -> Path:
     return Path(_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")).resolve()
 
@@ -734,7 +772,7 @@ def worktree_block(
         reason = _workspace_block(path, task, worked, root)
         if reason:
             return reason
-    places, tips, worktrees = {}, [], _worktrees(root)
+    places, landing, tips, worktrees = {}, {}, [], _worktrees(root)
     for entry in worktrees:
         path = registered_place(Path(entry["worktree"]))
         checked_out = entry.get("branch", "").removeprefix("refs/heads/")
@@ -750,7 +788,10 @@ def worktree_block(
             return f"there are uncommitted changes in {path}"
         if entry.get("HEAD", "").strip("0"):
             tips.append(entry["HEAD"])
-        places[_git(path, "rev-parse", "--absolute-git-dir").strip()] = path.resolve()
+        registration = _git(path, "rev-parse", "--absolute-git-dir").strip()
+        places[registration] = path.resolve()
+        if checked_out == branch:
+            landing[registration] = path.resolve()
     refs = [name for name in _git(root, "for-each-ref", "--format=%(refname)", "refs/heads").split()
             if _task_branch_matches(name.removeprefix("refs/heads/"), task_id, worked)]
     if refs:
@@ -762,7 +803,8 @@ def worktree_block(
         # The dispatcher would make one, at a place or with a registration that other work may still have on record.
         place = new_worktree_place(owner, task_id, branch, worktree_root)
         if place is not None:
-            places[str(_next_registration(place, root))] = place.resolve()
+            landing[str(_next_registration(place, root))] = place.resolve()
+            places.update(landing)
     for run_id, worker in runs.others:
         records = _launch_records(worker)
         if any(str(record.get("task_branch") or "").strip() in explicit for record in records):
@@ -776,6 +818,9 @@ def worktree_block(
                        if registration in registered or any(_same_or_inside(path, place) for path in used)), None)
         if shared:
             return f"worker {run_id} of other work may still use its worktree {shared}"
+    held = next((run_id for run_id, worker in runs.occupying if _is_sent_to(worker, branch, landing)), None)
+    if held:
+        return f"worker {held} of other work may still use the workspace of {owner}, where the dispatcher would start nobody"
     return branch_block(branch, owner, task_id, root, worktree_root)
 
 

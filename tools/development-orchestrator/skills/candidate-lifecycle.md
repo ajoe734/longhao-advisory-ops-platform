@@ -198,6 +198,12 @@ and activity log unchanged, when:
   in the run's record, its request or the metadata its adapter reported. If the branch is in
   no worktree, this includes the directory that the dispatcher would make for the new owner,
   and the registration that Git would give it, which can be the one of a removed worktree;
+- the dispatcher would start nobody in the workspace of the new owner because a record of a
+  writer that does not name this task still has it, also when the run itself is over. It goes
+  by each record alone: one dropped to `maintenance.pruned_worker_evidence` in an open status
+  such as `manual_pending` keeps its branch, directory and registration whatever its receipt
+  says, and an inbox delivery that names several tasks ends only with the receipt on the first
+  one. This also counts where another record of the same run names this task;
 - the dispatcher would not continue on the recorded branch: `execution_branch` is not
   text, there is none and `candidate_branch` is `not_applicable`, or Git or a shell does not
   take the name. It would start a new branch for the new owner instead;
