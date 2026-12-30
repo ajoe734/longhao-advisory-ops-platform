@@ -3777,16 +3777,23 @@ async function runScreen(ctx) {
           && typeof c.effective_at === "string" && c.effective_at.trim()
           && typeof c.details?.valid_until === "string" && c.details.valid_until.trim(),
       ) ?? null;
-      const dueLine = normalizeText(await ctx.page.locator("p").filter({ hasText: /^複核期限 / }).first().innerText());
+      const staffPanel = ctx.page.locator("#main section.panel").filter({ hasText: `人員 ID ${staff.staff_id}` }).first();
+      const roleDueText = normalizeText(await staffPanel.locator("p").filter({ hasText: /^有效職務 / }).first().innerText());
+      const roleDueParts = roleDueText.split("・複核期限 ");
+      assert.equal(roleDueParts.length, 2, `F19 unexpected role/review line: ${roleDueText}`);
+      const duePart = roleDueParts[1];
+      const hasValidDue = typeof reviewDue === "string" && reviewDue.trim() !== "" && duePart !== "—" && /\d{4}[/-]\d{1,2}[/-]\d{1,2}/.test(duePart);
       ctx.check(
         "F19_review_due_visible",
-        typeof reviewDue === "string" && reviewDue.trim() !== "" && dueLine.startsWith("複核期限 ") && !dueLine.includes("—"),
+        hasValidDue,
         "includes 複核期限",
-        dueLine,
+        `複核期限 ${duePart}`,
         "dom",
       );
       if (qualChange) {
-        const qualDetails = ctx.page.locator("details").filter({ hasText: `異動編號 ${qualChange.id}` }).first();
+        const qualDetails = staffPanel.locator("details").filter({
+          has: ctx.page.locator("p", { hasText: `異動編號 ${qualChange.id}・` }),
+        }).first();
         await qualDetails.locator("summary").click();
         ctx.interact("click", "展開已核准資格登錄期間", qualChange.id);
         const validUntilVal = await readDlValue(qualDetails, "有效期限");
@@ -6828,7 +6835,7 @@ async function runUc19(ctx) {
       ctx.check(
         "uc19_recuse_refreshed_unassigned",
         Boolean(recusedRow) && recusedRow.revision === recused.etagVersion && recusedRow.assignee_id === null,
-        `revision=${recused.etagVersion}, assignee_id=null`,
+        { revision: recused.etagVersion, assignee_id: null },
         recusedRow ? { revision: recusedRow.revision, assignee_id: recusedRow.assignee_id } : null,
         "data",
       );
@@ -6885,7 +6892,7 @@ async function runUc19(ctx) {
       ctx.check(
         "uc19_assign_refreshed_new_assignee",
         Boolean(assignedRow) && assignedRow.revision === assigned.etagVersion && assignedRow.assignee_id === nextAssignee,
-        `revision=${assigned.etagVersion}, assignee_id=${nextAssignee}`,
+        { revision: assigned.etagVersion, assignee_id: nextAssignee },
         assignedRow ? { revision: assignedRow.revision, assignee_id: assignedRow.assignee_id } : null,
         "data",
       );

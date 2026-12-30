@@ -21,10 +21,12 @@ import {
   evaluatePositiveResolveControl,
   findEditablePriceInputs,
   isActiveCrmSourceStatus,
+  matchMatureCohortInDom,
   parseCrmCohortCard,
   parseDeliveryDetailHeader,
   parseMemberWorkspaceStatus,
   parsePublicationOriginalCard,
+  parseSampleDenominatorCell,
   selectExecutionPlan,
   validateEvidenceBundle,
   verifyPublicationMatchesDelivery,
@@ -126,8 +128,8 @@ function makePassedItem(id, images, dir) {
       { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
       { check: "s02_cohorts_200", passed: true, expected: 200, actual: 200 },
       { check: "s01_return_cohorts_200", passed: true, expected: 200, actual: 200 },
-      { check: "s01_mature_denominator_visible_after_roundtrip", passed: true, expected: "2", actual: "2／2" },
-      { check: "s01_rule_and_window_visible_after_roundtrip", passed: true, expected: "v1 · 30d", actual: "v1 · 觀察窗 30 天" },
+      { check: "s01_mature_denominator_visible_after_roundtrip", passed: true, expected: { sample: 2, denominator: 2 }, actual: { sample: 2, denominator: 2, cell: "2／2・樣本不足（至少 3）" } },
+      { check: "s01_rule_and_window_visible_after_roundtrip", passed: true, expected: { rule_version: "v1", observation_window_days: 30 }, actual: { rule_version: "v1", observation_window_days: 30, heading: "offer・v1・2026-12", meta: "新客／批・30 天觀察期" } },
     ];
   }
   return item;
@@ -1077,4 +1079,107 @@ test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --run
     const right = runVerify(dir, receiptHash, "uc08-uc14", ["--allow-item-failures", "--runner-sha", "1".repeat(40)]);
     assert.equal(right.status, 0, right.stderr || right.stdout);
   });
+
+  // Forged UC-12.normal DOM assertion values (wrong denominator / rule / window) MUST fail in both JS and Python
+  for (const [label, mutate] of [
+    ["wrong_denom", it => {
+      const a = it.assertions.find(x => x.check === "s01_mature_denominator_visible_after_roundtrip");
+      a.actual = { sample: 2, denominator: 99, cell: "2／99" };
+    }],
+    ["wrong_rule_version", it => {
+      const a = it.assertions.find(x => x.check === "s01_rule_and_window_visible_after_roundtrip");
+      a.actual = { rule_version: "v2", observation_window_days: 30 };
+    }],
+    ["wrong_window_days", it => {
+      const a = it.assertions.find(x => x.check === "s01_rule_and_window_visible_after_roundtrip");
+      a.actual = { rule_version: "v1", observation_window_days: 7 };
+    }],
+    ["mismatched_original_rule_version", it => {
+      it.original_ids.rule_version = "v2";
+    }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
+        mutate(ops.items.find(i => i.id === "UC-12.normal"));
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.normal")), `JS should reject ${label}`);
+      const res = runVerify(dir, receiptHash, "uc08-uc14");
+      assert.notEqual(res.status, 0, `Python should reject ${label}`);
+    });
+  }
+});
+
+test("DEV-10 UC-12.normal pure helpers verify post-roundtrip mature denominator, rule version, and observation window", () => {
+  assert.deepEqual(parseSampleDenominatorCell("2／2・樣本不足（至少 3）"), {
+    sample: 2,
+    denominator: 2,
+    insufficientSample: true,
+    minimumSample: 3,
+  });
+  assert.deepEqual(parseSampleDenominatorCell("5／5"), {
+    sample: 5,
+    denominator: 5,
+    insufficientSample: false,
+    minimumSample: null,
+  });
+  assert.equal(parseSampleDenominatorCell("樣本不足"), null);
+
+  const apiCohort = {
+    offer: "online@offer-2026.11",
+    rule_number: 1,
+    month: "2026-12",
+    segment: "初次接觸",
+    campaign: "合成來源批次",
+    maturity_days: 7,
+    sample: 2,
+    denominator: 2,
+  };
+  const validCard = {
+    heading: "online@offer-2026.11・v1・2026-12",
+    meta: "初次接觸／合成來源批次・7 天觀察期",
+    overallCellText: "2／2・樣本不足（至少 3）",
+    parsed: parseCrmCohortCard("online@offer-2026.11・v1・2026-12", "初次接觸／合成來源批次・7 天觀察期"),
+    overall: parseSampleDenominatorCell("2／2・樣本不足（至少 3）"),
+  };
+  const ok = matchMatureCohortInDom([apiCohort], [validCard]);
+  assert.equal(ok.hasMature, true);
+  assert.equal(ok.matureCount, 1);
+  assert.equal(ok.denominatorMatched, true);
+  assert.equal(ok.ruleAndWindowMatched, true);
+  assert.deepEqual(ok.reasons, []);
+
+  // Zero-denominator immature response -> hasMature: false
+  const immature = matchMatureCohortInDom([{ ...apiCohort, sample: 0, denominator: 0 }], [validCard]);
+  assert.equal(immature.hasMature, false);
+  assert.equal(immature.matureCount, 0);
+
+  // Mismatched DOM denominator -> denominatorMatched: false
+  const badDenom = matchMatureCohortInDom([apiCohort], [{
+    ...validCard,
+    overallCellText: "2／5",
+    overall: parseSampleDenominatorCell("2／5"),
+  }]);
+  assert.equal(badDenom.hasMature, true);
+  assert.equal(badDenom.denominatorMatched, false);
+  assert.equal(badDenom.ruleAndWindowMatched, true);
+
+  // Mismatched DOM observation window -> ruleAndWindowMatched: false
+  const badWindow = matchMatureCohortInDom([apiCohort], [{
+    ...validCard,
+    meta: "初次接觸／合成來源批次・30 天觀察期",
+    parsed: parseCrmCohortCard(validCard.heading, "初次接觸／合成來源批次・30 天觀察期"),
+  }]);
+  assert.equal(badWindow.hasMature, true);
+  assert.equal(badWindow.denominatorMatched, true);
+  assert.equal(badWindow.ruleAndWindowMatched, false);
+
+  // Mismatched DOM rule version -> card not found, both false
+  const badRule = matchMatureCohortInDom([apiCohort], [{
+    ...validCard,
+    heading: "online@offer-2026.11・v2・2026-12",
+    parsed: parseCrmCohortCard("online@offer-2026.11・v2・2026-12", validCard.meta),
+  }]);
+  assert.equal(badRule.hasMature, true);
+  assert.equal(badRule.denominatorMatched, false);
+  assert.equal(badRule.ruleAndWindowMatched, false);
 });

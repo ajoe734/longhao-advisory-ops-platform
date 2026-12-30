@@ -1210,8 +1210,8 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
                 {"check": "s01_cohorts_200", "passed": True, "expected": 200, "actual": 200},
                 {"check": "s02_cohorts_200", "passed": True, "expected": 200, "actual": 200},
                 {"check": "s01_return_cohorts_200", "passed": True, "expected": 200, "actual": 200},
-                {"check": "s01_mature_denominator_visible_after_roundtrip", "passed": True, "expected": "2", "actual": "2／2"},
-                {"check": "s01_rule_and_window_visible_after_roundtrip", "passed": True, "expected": "v1", "actual": "v1 · 30d"},
+                {"check": "s01_mature_denominator_visible_after_roundtrip", "passed": True, "expected": {"sample": 2, "denominator": 2}, "actual": {"sample": 2, "denominator": 2, "cell": "2／2・樣本不足（至少 3）"}},
+                {"check": "s01_rule_and_window_visible_after_roundtrip", "passed": True, "expected": {"rule_version": "v1", "observation_window_days": 30}, "actual": {"rule_version": "v1", "observation_window_days": 30, "heading": "offer・v1・2026-12", "meta": "新客／批・30 天觀察期"}},
             ]
         items.append({
             "id": item_id,
@@ -3439,6 +3439,38 @@ class RemainingReceiptTests(unittest.TestCase):
                 it["missing_prerequisites"] = ["second signer"]
                 it["http_responses"] = []
             _check_rejected("UC-19.return_not_run_with_F19_passed", _mut_uc19_ret_nr)
+            # bf4993d7 regression: UC-19.return data assertion expected/actual must match as dicts, not str vs dict
+            def _mut_uc19_data_type(o):
+                it = next(x for x in o["items"] if x["id"] == "UC-19.return")
+                it["assertions"].append({
+                    "check": "uc19_recuse_refreshed_unassigned",
+                    "kind": "data",
+                    "passed": True,
+                    "expected": "revision=3, assignee_id=null",
+                    "actual": {"revision": 3, "assignee_id": None},
+                })
+            _check_rejected("UC-19.return_data_str_vs_dict", _mut_uc19_data_type)
+            # Valid dict expected/actual on UC-19.return refreshed assertions must pass
+            valid_dict_ops = deepcopy(ops)
+            u19r = next(x for x in valid_dict_ops["items"] if x["id"] == "UC-19.return")
+            u19r["assertions"].append({
+                "check": "uc19_recuse_refreshed_unassigned",
+                "kind": "data",
+                "passed": True,
+                "expected": {"revision": 3, "assignee_id": None},
+                "actual": {"revision": 3, "assignee_id": None},
+            })
+            ro.validate_operations_data(
+                valid_dict_ops,
+                expected_ids=ro.SCOPES["remaining-all"],
+                candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA,
+                uat_pr=ro.EXPECTED_UAT_PR,
+                runner_sha=RUNNER_SHA,
+                folder=folder,
+            )
+            # bf4993d7 regression: F19_review_due_visible rejects blank dash
+            _check_rejected("F19_blank_review_due", lambda o: next(a for a in next(x for x in o["items"] if x["id"] == "F19")["assertions"] if a["check"] == "F19_review_due_visible").update(actual="複核期限 —"))
             # Finding 6: X3 DOM says 適合度詳情 適合 (not 不適合)
             _check_rejected("X3_suitable_dom", lambda o: next(a for a in next(x for x in o["items"] if x["id"] == "X3")["assertions"] if a["check"] == "x3_assessment_visible").update(actual="適合度詳情 適合"))
             # Finding 6: flow-control mutated referred_payment_id or AML DOM "案件 0 筆"

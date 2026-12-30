@@ -581,7 +581,11 @@ export function validateDev10PassedItem(item) {
   } else if (item.id === "UC-12.normal") {
     if (ids.source !== "S01") errors.push("UC-12.normal: source must be S01");
     if (!isPositiveInt(ids.rule_number)) errors.push("UC-12.normal: rule_number must be positive int");
-    if (!nonEmptyString(ids.rule_version)) errors.push("UC-12.normal: missing rule_version");
+    if (!nonEmptyString(ids.rule_version)) {
+      errors.push("UC-12.normal: missing rule_version");
+    } else if (isPositiveInt(ids.rule_number) && ids.rule_version !== `v${ids.rule_number}`) {
+      errors.push(`UC-12.normal: rule_version must equal v${ids.rule_number}, got ${ids.rule_version}`);
+    }
     if (!isPositiveInt(ids.cohorts_count)) errors.push("UC-12.normal: cohorts_count must be positive int");
     if (!isPositiveInt(ids.mature_cohorts_count)) errors.push("UC-12.normal: mature_cohorts_count must be >= 1");
     if (!isPositiveInt(ids.mature_denominator)) errors.push("UC-12.normal: mature_denominator must be >= 1");
@@ -608,10 +612,31 @@ export function validateDev10PassedItem(item) {
       "s01_cohorts_200",
       "s02_cohorts_200",
       "s01_return_cohorts_200",
-      "s01_mature_denominator_visible_after_roundtrip",
-      "s01_rule_and_window_visible_after_roundtrip",
     ]) {
       if (!findPassingAssertion(assertions, chk)) errors.push(`UC-12.normal: missing assertion ${chk}`);
+    }
+    const denomAssert = findPassingAssertion(assertions, "s01_mature_denominator_visible_after_roundtrip");
+    if (!denomAssert) {
+      errors.push("UC-12.normal: missing assertion s01_mature_denominator_visible_after_roundtrip");
+    } else if (denomAssert.actual && typeof denomAssert.actual === "object") {
+      if (denomAssert.actual.denominator !== ids.mature_denominator || !isPositiveInt(denomAssert.actual.denominator)) {
+        errors.push(`UC-12.normal: s01_mature_denominator_visible_after_roundtrip denominator mismatch`);
+      }
+    } else if (typeof denomAssert.actual !== "string" || !denomAssert.actual.includes(`／${ids.mature_denominator}`)) {
+      errors.push(`UC-12.normal: s01_mature_denominator_visible_after_roundtrip actual must confirm ／${ids.mature_denominator}`);
+    }
+    const rwAssert = findPassingAssertion(assertions, "s01_rule_and_window_visible_after_roundtrip");
+    if (!rwAssert) {
+      errors.push("UC-12.normal: missing assertion s01_rule_and_window_visible_after_roundtrip");
+    } else if (rwAssert.actual && typeof rwAssert.actual === "object") {
+      if (rwAssert.actual.rule_version !== ids.rule_version || rwAssert.actual.observation_window_days !== ids.observation_window_days) {
+        errors.push("UC-12.normal: s01_rule_and_window_visible_after_roundtrip mismatch");
+      }
+    } else {
+      const rwStr = String(rwAssert.actual ?? "");
+      if (!rwStr.includes(ids.rule_version) || !rwStr.includes(`${ids.observation_window_days} 天觀察期`)) {
+        errors.push(`UC-12.normal: s01_rule_and_window_visible_after_roundtrip actual must confirm ${ids.rule_version} and ${ids.observation_window_days} 天觀察期`);
+      }
     }
   }
   return errors;

@@ -584,20 +584,27 @@ def _validate_dev10_passed_causal_fields(
         )
     elif item_id == "UC-12.normal":
         require(original_ids.get("source") == "S01", f"{item_id}: source must be 'S01'")
-        require(_is_positive_int(original_ids.get("rule_number")), f"{item_id}: rule_number must be positive int")
-        _check_non_empty_str(original_ids.get("rule_version"), f"{item_id}.original_ids.rule_version")
+        rule_num = original_ids.get("rule_number")
+        require(_is_positive_int(rule_num), f"{item_id}: rule_number must be positive int")
+        rule_ver = _check_non_empty_str(original_ids.get("rule_version"), f"{item_id}.original_ids.rule_version")
+        require(
+            rule_ver == f"v{rule_num}",
+            f"{item_id}: rule_version must equal 'v{rule_num}', got {rule_ver!r}",
+        )
         require(_is_positive_int(original_ids.get("cohorts_count")), f"{item_id}: cohorts_count must be positive int")
         require(
             _is_positive_int(original_ids.get("mature_cohorts_count")),
             f"{item_id}: mature_cohorts_count must be >= 1, got {original_ids.get('mature_cohorts_count')!r}",
         )
+        mature_denom = original_ids.get("mature_denominator")
         require(
-            _is_positive_int(original_ids.get("mature_denominator")),
-            f"{item_id}: mature_denominator must be >= 1, got {original_ids.get('mature_denominator')!r}",
+            _is_positive_int(mature_denom),
+            f"{item_id}: mature_denominator must be >= 1, got {mature_denom!r}",
         )
+        obs_days = original_ids.get("observation_window_days")
         require(
-            _is_positive_int(original_ids.get("observation_window_days")),
-            f"{item_id}: observation_window_days must be >= 1, got {original_ids.get('observation_window_days')!r}",
+            _is_positive_int(obs_days),
+            f"{item_id}: observation_window_days must be >= 1, got {obs_days!r}",
         )
         require("sales-supervisor" in roles_used, f"{item_id}: missing required role sales-supervisor")
         require(
@@ -628,10 +635,35 @@ def _validate_dev10_passed_causal_fields(
             "s01_cohorts_200",
             "s02_cohorts_200",
             "s01_return_cohorts_200",
-            "s01_mature_denominator_visible_after_roundtrip",
-            "s01_rule_and_window_visible_after_roundtrip",
         ):
             require(_find_assertion(assertions, req_chk) is not None, f"{item_id}: missing passing assertion {req_chk}")
+        denom_assert = _find_assertion(assertions, "s01_mature_denominator_visible_after_roundtrip")
+        require(denom_assert is not None, f"{item_id}: missing passing assertion s01_mature_denominator_visible_after_roundtrip")
+        d_act = denom_assert.get("actual")
+        if isinstance(d_act, dict):
+            require(
+                d_act.get("denominator") == mature_denom and _is_positive_int(d_act.get("denominator")),
+                f"{item_id}: s01_mature_denominator_visible_after_roundtrip denominator mismatch: expected {mature_denom!r}, got {d_act!r}",
+            )
+        else:
+            require(
+                isinstance(d_act, str) and f"／{mature_denom}" in d_act,
+                f"{item_id}: s01_mature_denominator_visible_after_roundtrip actual must confirm ／{mature_denom}, got {d_act!r}",
+            )
+        rw_assert = _find_assertion(assertions, "s01_rule_and_window_visible_after_roundtrip")
+        require(rw_assert is not None, f"{item_id}: missing passing assertion s01_rule_and_window_visible_after_roundtrip")
+        rw_act = rw_assert.get("actual")
+        if isinstance(rw_act, dict):
+            require(
+                rw_act.get("rule_version") == rule_ver and rw_act.get("observation_window_days") == obs_days,
+                f"{item_id}: s01_rule_and_window_visible_after_roundtrip mismatch: expected {rule_ver}/{obs_days}, got {rw_act!r}",
+            )
+        else:
+            rw_str = str(rw_act or "")
+            require(
+                rule_ver in rw_str and f"{obs_days} 天觀察期" in rw_str,
+                f"{item_id}: s01_rule_and_window_visible_after_roundtrip actual must confirm {rule_ver} and {obs_days} 天觀察期, got {rw_act!r}",
+            )
 
 
 def _validate_item(
@@ -1187,26 +1219,40 @@ def collect(
             )
             report["stage"] = "fixture"
             write_json(receipt_path, report)
-            server = subprocess.Popen(
-                [
-                    str(python_exe),
-                    "-B",
-                    "-c",
-                    "import runpy, sys; runpy.run_path(sys.argv[1])['serve_operations_scenario']()",
-                    str(Path(__file__).resolve()),
-                ],
-                cwd=repo,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            fixture_stderr_path = work / "fixture-stderr.log"
+            fixture_stderr_fh = fixture_stderr_path.open("wb")
+            try:
+                server = subprocess.Popen(
+                    [
+                        str(python_exe),
+                        "-B",
+                        "-c",
+                        "import runpy, sys; runpy.run_path(sys.argv[1])['serve_operations_scenario']()",
+                        str(Path(__file__).resolve()),
+                    ],
+                    cwd=repo,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=fixture_stderr_fh,
+                )
+            except Exception:
+                fixture_stderr_fh.close()
+                raise
             try:
                 deadline = time.monotonic() + 600
                 listener = repo / "listener.json"
                 while not listener.exists():
-                    require(server.poll() is None and time.monotonic() < deadline,
-                            "Workbench fixture failed or timed out")
+                    if server.poll() is not None or time.monotonic() >= deadline:
+                        fixture_stderr_fh.flush()
+                        tail_lines: list[str] = []
+                        try:
+                            raw_err = fixture_stderr_path.read_text(encoding="utf-8", errors="replace")
+                            tail_lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()][-10:]
+                        except OSError:
+                            tail_lines = []
+                        detail = f": {' | '.join(tail_lines)}" if tail_lines else ""
+                        raise ValueError(f"Workbench fixture failed or timed out{detail}")
                     time.sleep(0.2)
                 origin = check_loopback(decode_json(listener.read_bytes()))
                 report["origin"] = origin
@@ -2372,7 +2418,7 @@ def prepare_dev10_operations_fixture(
             ev.reason_code
             for ev in state.audit_events
             if ev.tenant_id == world.tenant_id
-            and ev.action == "receive_analyst_signature"
+            and ev.action == "m07.receive_analyst_signature"
             and ev.aggregate_id == sig_body["signature_request_id"]
         ]
     )

@@ -4253,6 +4253,14 @@ test("UC-19.return scopes work-items waits by role and awaits post-recuse and po
     "research-supervisor:GET:/api/v1/people/work-items",
     "analyst-signer:GET:/api/v1/people/work-items",
   ]);
+  const recuseCheck = probe.item.assertions.find(a => a.check === "uc19_recuse_refreshed_unassigned");
+  assert.ok(recuseCheck && recuseCheck.passed === true);
+  assert.deepEqual(recuseCheck.expected, { revision: 3, assignee_id: null });
+  assert.deepEqual(recuseCheck.actual, { revision: 3, assignee_id: null });
+  const assignCheck = probe.item.assertions.find(a => a.check === "uc19_assign_refreshed_new_assignee");
+  assert.ok(assignCheck && assignCheck.passed === true);
+  assert.deepEqual(assignCheck.expected, { revision: 4, assignee_id: probe.nextAssignee });
+  assert.deepEqual(assignCheck.actual, { revision: 4, assignee_id: probe.nextAssignee });
 });
 
 test("UC-19.return rejects wrong-role analyst-signer work-items response during research-supervisor visit", async () => {
@@ -4260,4 +4268,11 @@ test("UC-19.return rejects wrong-role analyst-signer work-items response during 
   await assert.rejects(() => dispatchItem(probe.ctx), /timed out waiting for role-scoped work-items response/);
   assert.equal(probe.getPostCount(), 1);
   assert.equal(probe.ctx.runState.reassignReportId, undefined);
+});
+
+test("F19 reads 複核期限 from 有效職務 line inside staffPanel and rejects blank", () => {
+  const opsSrc = readFileSync(new URL("./operations.mjs", import.meta.url), "utf8");
+  assert.ok(opsSrc.includes('const staffPanel = ctx.page.locator("#main section.panel").filter({ hasText: `人員 ID ${staff.staff_id}` }).first();'));
+  assert.ok(opsSrc.includes('const roleDueText = normalizeText(await staffPanel.locator("p").filter({ hasText: /^有效職務 / }).first().innerText());'));
+  assert.ok(!opsSrc.includes('ctx.page.locator("p").filter({ hasText: /^複核期限 / })'));
 });
