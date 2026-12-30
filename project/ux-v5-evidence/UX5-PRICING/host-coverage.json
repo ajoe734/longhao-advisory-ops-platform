@@ -3,7 +3,7 @@
   "parent": "UX5-PRICING",
   "base": "b989815019f4606d9bb993c9b1b41913a5886f5d",
   "design": "440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5",
-  "note": "tested 為正式 App DOM、hosted Chrome 與 PG16 的同一實跑版。之後只有本目錄兩份交接文件的提交，最終候選由 #723 的 head 與 handoff 鎖定，須由完整檢查對該 SHA 重新產生原件。隔離副本已套補丁，主線仍待 steward 接回。不得用舊候選或本檔代填母卡。",
+  "note": "tested 為正式 App DOM 的實跑版。各案的 chrome 欄屬 hosted.chrome.tested，pending 表示修正版尚無 Chrome 結果。tested 之後只有本目錄兩份交接文件的提交，最終候選由 #723 的 head 與 handoff 鎖定，須由完整檢查對該 SHA 重新產生原件。隔離副本已套補丁，主線仍待 steward 接回。不得用舊候選或本檔代填母卡。",
   "steps": [
     {
       "flow": "UC-13-A",
@@ -837,7 +837,7 @@
       "state": "資料用途受限",
       "case": "restricted",
       "dom": "pass",
-      "chrome": "pass",
+      "chrome": "pending",
       "requests": 2,
       "commands": 0,
       "deliveries": 0,
@@ -1106,8 +1106,8 @@
       "case": "S13.2-stale-page",
       "covers": "變更需求後舊頁送核被拒，無實績可改依可信需求",
       "dom": "pass",
-      "chrome": "pass",
-      "requests": 8,
+      "chrome": "pending",
+      "requests": 9,
       "commands": 2,
       "deliveries": 0,
       "expected_images": [
@@ -1116,7 +1116,7 @@
       ]
     }
   ],
-  "tested": "75016df72e394c93d456bcdad7f22e3f9a9a1964",
+  "tested": "8eafc9380cad56fbb5a88dac5ab95698481fcf0c",
   "takeover": "b7043ef8f4f79957a22376f6b2eae5134bf4760e",
   "patch_sha256": "df12b029c7a70ea022e2c3a38d2a1a635325a38086da199e745d1d276e502baf",
   "review_history": {
@@ -1141,11 +1141,14 @@
     "full_check_failure": "a33d0d9ea7ce8b905df3bbc9d27e7b2e0bb6a06d",
     "full_check_failure_run": 52642912692,
     "full_check_repair": "75016df72e394c93d456bcdad7f22e3f9a9a1964",
-    "round_3_dom": "bad9efbf8c3fac4f5e2e4f25bade29c4c5ec8e90"
+    "round_3_dom": "bad9efbf8c3fac4f5e2e4f25bade29c4c5ec8e90",
+    "second_full_check_failure": "5519a2d02fe621db66c6e5f5e7015422e7f3421a",
+    "second_full_check_failure_run": 52675580263,
+    "second_full_check_repair": "8eafc9380cad56fbb5a88dac5ab95698481fcf0c"
   },
   "dom": {
-    "http_sha256": "997c27bbf6a799953016403fab918704f9336efe4fcdfe9de2ab613082e29db5",
-    "http": 206,
+    "http_sha256": "91d066e71c5f2d04e8082b46155567f9982bd94171bec667b1748a741cbd3ca8",
+    "http": 207,
     "commands": 36,
     "deliveries": 4,
     "including_fixture_deliveries": 19,
@@ -1170,13 +1173,17 @@
       "screenshots": 62,
       "viewport": "1440x900",
       "http_sha256": "e66ee2c030a480e71ac9eb0cdee9864d6fa28a04109ddb5f47708a1c8c000f29",
-      "receipt_sha256": "6622c5f9b47a6a53974c2fefe57639f88f0c96e79f3b2f883b0769a1efaf143e"
+      "receipt_sha256": "6622c5f9b47a6a53974c2fefe57639f88f0c96e79f3b2f883b0769a1efaf143e",
+      "tested": "75016df72e394c93d456bcdad7f22e3f9a9a1964",
+      "run": 52655892542
     },
     "pg16_two_connections": {
       "plan_persistence": 62,
       "quote_persistence": 42,
       "failed": 0,
-      "skipped": 0
+      "skipped": 0,
+      "tested": "75016df72e394c93d456bcdad7f22e3f9a9a1964",
+      "run": 52655892542
     },
     "ci": "pending_for_final_candidate",
     "reviewer": "Claude2",
@@ -1188,6 +1195,12 @@
     "verify": "node tests/modules/pricing/ux5-workspace-browser.mjs verify <pair/pricing>",
     "tested": "75016df72e394c93d456bcdad7f22e3f9a9a1964",
     "run": 52655892542,
-    "attempt": 1
+    "attempt": 1,
+    "tested_repair": {
+      "tested": "8eafc9380cad56fbb5a88dac5ab95698481fcf0c",
+      "run": 52686730636,
+      "database-runtime-and-isolation": "success",
+      "ux5-uat": "pending"
+    }
   }
 }

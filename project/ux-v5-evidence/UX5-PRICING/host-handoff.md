@@ -13,8 +13,8 @@
 | 舊基準 | `04403c090d633c0a865cdd1f23fa7d3928461351`，三個補丁目標的 blob 到 b9898150 均未變 |
 | 首輪及第二輪退修 | `bb6765d8aaba441700aa8988fbbeae5603184ccd`、`0cf2c15870c252b5ab00f5d0d9b6b9f3be995fd6`，Codex 分別於 2026-12-28 16:30、19:57 UTC reopen |
 | 接手 | #706 原 head `3cfe851595cb294f4a7053c52f6dd1d5a3089bc8` 已在本機同步版 `b7043ef8f4f79957a22376f6b2eae5134bf4760e` 內，專用分支快轉保留兩者 |
-| 本輪程式與收證入口 | `75016df72e394c93d456bcdad7f22e3f9a9a1964`。DOM、Chrome、PG16 都在此版實跑。前輪 DOM 為 `bad9efbf8c3fac4f5e2e4f25bade29c4c5ec8e90`，再前輪為 `b22b12507e6b099ec1f80ef72382a6239c00c396`，只留作歷史 |
-| 最終候選 | `codex2/ux5-pricing-dev-20` 與 [PR #723](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/723)。以 handoff 的 candidate_sha 與 PR head 核對，審查者 Claude2。`75016df72e394c93d456bcdad7f22e3f9a9a1964` 之後只改本目錄兩份交接文件。#706 停在 f41cff8e，不再作為候選 |
+| 本輪程式與收證入口 | `8eafc9380cad56fbb5a88dac5ab95698481fcf0c`。Python、Node、DOM、型別與 build 都在此版實跑。hosted Chrome 原件仍屬 `75016df72e394c93d456bcdad7f22e3f9a9a1964`，本版結果待取得。前輪 DOM 為 `75016df72e394c93d456bcdad7f22e3f9a9a1964`，更早為 `bad9efbf8c3fac4f5e2e4f25bade29c4c5ec8e90`，再前輪為 `b22b12507e6b099ec1f80ef72382a6239c00c396`，只留作歷史 |
+| 最終候選 | `codex2/ux5-pricing-dev-20` 與 [PR #723](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/723)。以 handoff 的 candidate_sha 與 PR head 核對，審查者 Claude2。`8eafc9380cad56fbb5a88dac5ab95698481fcf0c` 之後只改本目錄兩份交接文件。#706 停在 f41cff8e，不再作為候選 |
 | 補丁 SHA-256 | `df12b029c7a70ea022e2c3a38d2a1a635325a38086da199e745d1d276e502baf`，保留原補丁 |
 
 DEV-1 至 DEV-19 沿用定價歷史 `b52f5acd` 至 `0e49e6dc`。DEV-1、5、8、9、11、12 提供試算、精度、授權與面板往返，DEV-2–4、6、7 提供版本、命令、HTTP、儲存與工作頁，DEV-10 組裝，DEV-13、14、16、17 提供方案、容量、期間與儲存，DEV-15、18、19 提供子流程、保存、交付、澄清與申辦條款驗證。既有 assessment_http_bridge.py 繼續負責評估的 HTTP 測試。本卡工作區從正式路由讀寫，不使用該測試橋接器作為資料來源。
@@ -45,11 +45,11 @@ DEV-1 至 DEV-19 沿用定價歷史 `b52f5acd` 至 `0e49e6dc`。DEV-1、5、8、
 | contracts-and-documentation（162908892743） | 首個失敗步驟是 Module test suites and qa。全部模組只有 qa 失敗，629 過 1 敗：`qa/test_ux_v4_crm.py::test_rule_simulation_independent_approval_and_historic_cohorts`，期望 (1, 7, 0)，實得 (1, 6, 0.0) 與另一列。其後 build、公開內容與空白檢查未執行 | 候選未含 #735 的 CRM 測試時鐘修正。普通 merge b9898150，未改 CRM 檔案 | 同一檔案本機同步前 1 敗 6 過，同步後 8 過 |
 | ux5-uat（162908892543） | 工作顯示為取消，實際先有本卡 Chrome 案例 `not ok 3247`，600 秒逾時。50 張圖在約 80 秒內完成，之後從 S13.2-stale-page 起沒有進展，也沒有收據。S13.3-application 缺圖，前後約隔 16 秒 | 見下方 | Chrome 0 份收據 → 34 案、62 張圖通過 |
 
-**停住的原因**　`see` 以 `Promise.all(reading)` 無上限等待回應內容。Playwright 1.59.1 的 `Response.body()` 要等請求結束事件，換頁丟棄進行中的請求時該事件可能不會到。替身頁面重現了同樣的無限等待。原執行沒有留下當時等待的請求，因此這是與紀錄相符的推定，不是直接觀察。
+**停住的原因**　`see` 以 `Promise.all(reading)` 無上限等待回應內容。Playwright 1.59.1 的 `Response.body()` 要等請求結束事件，換頁丟棄進行中的請求時該事件可能不會到。替身頁面重現了同樣的無限等待。原執行沒有留下當時等待的請求，當時只能推定。下一次完整檢查留下了直接紀錄，見「第二次完整檢查失敗」。
 
 **S13.3-accepted 的原因未確定**　缺圖與 15 秒逾時相符，但舊版在逾時後遺失錯誤內容。本輪同一案例通過，不能證明偶發原因已消除。若再發生，紀錄會直接指出動作、請求與畫面。
 
-修正都在 [ux5-workspace-browser.mjs](../../../tests/modules/pricing/ux5-workspace-browser.mjs) 與 [ux5-fixed-quote-workbench.test.mjs](../../../tests/modules/pricing/ux5-fixed-quote-workbench.test.mjs)，產品程式、案例與斷言未改：
+修正都在 [ux5-workspace-browser.mjs](../../../tests/modules/pricing/ux5-workspace-browser.mjs) 與 [ux5-fixed-quote-workbench.test.mjs](../../../tests/modules/pricing/ux5-fixed-quote-workbench.test.mjs)，當時產品程式、案例與斷言未改：
 
 - 換頁前先等全部請求結束並記錄。10 秒未結束就讓該案失敗並列出請求，不帶到下一案。
 - 每案上限 90 秒。無法繼續時停止，其餘計入 not_run，仍寫收據並以失敗退出。
@@ -57,6 +57,19 @@ DEV-1 至 DEV-19 沿用定價歷史 `b52f5acd` 至 `0e49e6dc`。DEV-1、5、8、
 - 測試逾時會一併結束子程序，不再拖到整個工作被取消。
 
 新增兩個回歸案例 `a body that never arrives fails its own case by name and not the next one`、`the page is left only after its requests have been answered and recorded`。舊等待邏輯兩例都不通過（等待未結束），新版兩例通過。另以臨時副本插入一個失敗與一個永不結束的案例，結果為 1 過、2 敗、31 not_run，退出 1。
+
+## 第二次完整檢查失敗
+
+已核准的 `5519a2d02fe621db66c6e5f5e7015422e7f3421a` 在 [完整檢查 52675580263](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52675580263) 只有 ux5-uat（163016962928）失敗，其餘必要工作成功。本卡 Chrome 案例 `not ok 3247` 有兩案不通過。
+
+| 案例 | 紀錄中的事實 | 原因與修正 |
+| --- | --- | --- |
+| S13.2-stale-page | 舊頁送核已得 409，但同案的 GET assessment 10 秒內沒有完整回應。下一案的最近請求列出它的狀態是 412 | assessmentHost.ts 遇拒絕回應時不讀內容，Chrome 因此不結束該請求。讀取與保存現在都先讀完內容再判斷，畫面結果不變 |
+| restricted | 遲到的 412 被記入這一案，紀錄為 `a response was not recorded` | 前一案連帶造成。放棄等待的請求之後才回來時，不再記入下一案 |
+
+412 只在需求變更早於首次評估讀取時出現，所以 `75016df7` 同一案例能通過。S13.2-stale-page 現在先完成一次評估再變更需求，並重查評估，每次都走到 412。該案請求數由 8 變 9，斷言沒有減少。
+
+新增六例 `a refused read or save is read to the end`（401、403、404、409、412、503），並加強 `a body that never arrives fails its own case by name and not the next one`。舊程式七例全敗，新程式全過。Chrome 不結束請求的行為無法在本 VM 重現，修正是否足夠仍須由 hosted Chrome 確認。
 
 ## Claude2 第三輪退修
 
@@ -181,7 +194,7 @@ python -m pytest -q --tb=short "$T/test_ux5_workspace_host.py" "$T/test_ux5_quot
 
 ## 實跑結果
 
-本輪程式、DOM 與 hosted 原件皆為 `75016df72e394c93d456bcdad7f22e3f9a9a1964`。僅在臨時副本套用補丁，終版以 handoff 鎖定。Python 3.12.3、pytest 9.2.0、Node 22.23.5。
+除標明 hosted Chrome 的一列外，本輪結果皆為 `8eafc9380cad56fbb5a88dac5ab95698481fcf0c`。僅在臨時副本套用補丁，終版以 handoff 鎖定。Python 3.12.3、pytest 9.2.0、Node 22.23.5。
 
 ```bash
 T=tests/modules/pricing
@@ -200,16 +213,16 @@ node "$T/ux5-workspace-browser.mjs" dom "$copy/dom"
 | --- | --- |
 | 空白、補丁、組裝、型別、build | 退出 0。三個基準 blob 相符，產物含定價工作區。Vite 提示輸出目錄位於前端專案外及大於 500 kB 的分塊 |
 | Python | 退出 0。共 883，779 過、0 敗、101 略過（plan_persistence 61、quote_persistence 40，限 hosted PG16）、3 個既有嚴格 xfail（G9 申辦承接、G10 財務契約識別、G15 回寫原機會）。含隔離副本正式入口 |
-| Node | 退出 0。129 項，128 過、0 敗，僅略過限 hosted 的 Chrome 1 項 |
-| 正式 App DOM | 退出 0，34 過、0 敗、0 略過、0 未跑。206 個 HTTP 請求均有回應，含 36 筆 POST，操作觸發交付 4 份。連同建案共 19 次送出，19 個不同摘要，查原件 5 次。契約、權益、財會與歸屬紀錄未因畫面操作改變 |
-| CRM 與文件 | `qa/test_ux_v4_crm.py` 8 過。validate_docs、validate_contracts 退出 0 |
-| hosted Chrome | [run 52655892542](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52655892542) 的 ux5-uat 成功。34 過、0 敗、0 略過、0 未跑，206 個回應、62 張 1440×900 圖。下載後以 verify 命令離線核對，退出 0。前次缺的 12 張圖已由 owner 逐張目視，其餘 50 張只做雜湊與尺寸核對。該工作的 Node 與 DOM 共 3805 過、0 略過 |
-| hosted PG16 | 同一 run 的 database-runtime-and-isolation 成功。plan_persistence 62 過、quote_persistence 42 過，0 敗、0 略過，含 test_a_document_handed_over_is_only_looked_up_until_its_result_is_known |
-| 新候選 PR 快檢、Claude2 獨審、完整 CI | 依同一 candidate_sha 的 #723 與機器交接紀錄核對。run 52655892542 是交審前為定位 Chrome 失敗而手動啟動，SHA 早於最終候選，不能代替核准後的完整檢查 |
+| Node | 退出 0。135 項，134 過、0 敗，僅略過限 hosted 的 Chrome 1 項 |
+| 正式 App DOM | 退出 0，34 過、0 敗、0 略過、0 未跑。207 個 HTTP 請求均有回應，含 36 筆 POST，操作觸發交付 4 份。連同建案共 19 次送出，19 個不同摘要，查原件 5 次。契約、權益、財會與歸屬紀錄未因畫面操作改變 |
+| CRM 與文件 | `qa/test_ux_v4_crm.py` 8 過，屬 `75016df7`，本輪未重跑。validate_docs、validate_contracts 本輪退出 0 |
+| hosted Chrome | 本版在 [run 52686730636](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52686730636) 執行，撰寫時 ux5-uat 尚未結束，結果未取得。以下為 `75016df7` 的歷史結果。[run 52655892542](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52655892542) 的 ux5-uat 成功。34 過、0 敗、0 略過、0 未跑，206 個回應、62 張 1440×900 圖。下載後以 verify 命令離線核對，退出 0。前次缺的 12 張圖已由 owner 逐張目視，其餘 50 張只做雜湊與尺寸核對。該工作的 Node 與 DOM 共 3805 過、0 略過 |
+| hosted PG16 | 本版 run 52686730636 的 database-runtime-and-isolation（163053536082）成功，JUnit 計數未下載核對。以下計數屬 `75016df7` 的 run 52655892542。plan_persistence 62 過、quote_persistence 42 過，0 敗、0 略過，含 test_a_document_handed_over_is_only_looked_up_until_its_result_is_known |
+| 新候選 PR 快檢、Claude2 獨審、完整 CI | 依同一 candidate_sha 的 #723 與機器交接紀錄核對。run 52655892542 與 52686730636 都由 owner 在交審前手動啟動，SHA 早於最終候選，不能代替最終候選的完整檢查 |
 
 ## 畫面狀態
 
-十五個專屬狀態、四個共用情境與十五個流程及恢復案例。每列顯示 DOM 實際請求、POST、交付次數。各案的預期截圖 ID 在 [host-coverage.json](host-coverage.json) 的 expected_images。DOM 零張圖，Chrome 62 張。兩欄結果都屬 `75016df7`，不沿用舊候選截圖。
+十五個專屬狀態、四個共用情境與十五個流程及恢復案例。每列顯示 DOM 實際請求、POST、交付次數。各案的預期截圖 ID 在 [host-coverage.json](host-coverage.json) 的 expected_images。DOM 零張圖，Chrome 62 張。DOM 欄屬 `8eafc938`。Chrome 欄屬 `75016df7`，只作歷史。標「待驗」的兩案在 `5519a2d0` 失敗，尚無修正版的 Chrome 結果。全部 34 案都須由最終候選重新產生。
 
 | 畫面 | 狀態或流程 | 案例 | 請求／命令／交付 | DOM | Chrome 1440×900 |
 | --- | --- | --- | --- | --- | --- |
@@ -229,7 +242,7 @@ node "$T/ux5-workspace-browser.mjs" dom "$copy/dom"
 | S13.3 | 拒絕／過期 | `S13.3-rejected` | 10／0／0 | 通過 | 通過 |
 | S13.3 | 回執未知 | `S13.3-unknown` | 6／0／0 | 通過 | 通過 |
 | S13 | 權限不足 | `denied` | 1／0／0 | 通過 | 通過 |
-| S13 | 資料用途受限 | `restricted` | 2／0／0 | 通過 | 通過 |
+| S13 | 資料用途受限 | `restricted` | 2／0／0 | 通過 | 待驗 |
 | S13 | 他人已修改 | `conflict` | 7／2／0 | 通過 | 通過 |
 | S13 | 聯絡限制 | `contact` | 3／1／0 | 通過 | 通過 |
 | 流程 | 方案建立、更新、送核、退回、修訂、核准、暫停與恢復 | `UC-13-A` | 28／9／0 | 通過 | 通過 |
@@ -246,7 +259,7 @@ node "$T/ux5-workspace-browser.mjs" dom "$copy/dom"
 | 流程 | 交付逾時、插入未知回執、重啟查原摘要、確認交付後原版過期另提新版 | `UC-13-C-E03` | 12／2／1 | 通過 | 通過 |
 | 流程 | 交付未明即使過期仍禁止改價，重啟只查原摘要 | `UC-13-C-E03-expired` | 6／1／1 | 通過 | 通過 |
 | 流程 | 原案改綁，營運、業務與主管都看不到舊報價或申辦 | `moved-contract` | 4／0／0 | 通過 | 通過 |
-| 流程 | 變更需求後舊頁送核被拒，無實績可改依可信需求 | `S13.2-stale-page` | 8／2／0 | 通過 | 通過 |
+| 流程 | 變更需求後舊頁送核被拒，無實績可改依可信需求 | `S13.2-stale-page` | 9／2／0 | 通過 | 待驗 |
 
 ### 同 SHA 原件核對
 
