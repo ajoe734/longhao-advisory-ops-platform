@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { currentPath } from "../../platform";
+import { FetchM03Api, M03ApiError } from "../kyc_suitability/api";
 import type { SuitabilityAssessment } from "../kyc_suitability/types";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
@@ -124,11 +125,16 @@ function historyLabels(view: MatchingView, scope: string, previous: Page | null)
 export async function requestScope(identity: ScreenProps["identity"], endpoint: string, signal: AbortSignal) {
   const reviewer = "suitability_reviewer";
   if (!identity?.key || !identity.actor_id || !identity.roles.includes(reviewer)) return null;
-  const matches = (await fetchDevIdentities(signal))?.filter(row => row.key === identity.key);
-  if (matches?.length !== 1) return null;
+  // An unavailable roster cannot confirm access. Keep cancellation distinct so a
+  // superseded read (or a contract timeout) cannot revoke a newer view.
+  const roster = await fetchDevIdentities(signal).catch(() => null);
+  signal.throwIfAborted();
+  if (!Array.isArray(roster)) return null;
+  const matches = roster.filter(row => row?.key === identity.key);
+  if (matches.length !== 1) return null;
   const [actor] = matches;
   if (!actor || actor.actor_id !== identity.actor_id || actor.actor_type !== identity.actor_type
-    || !actor.roles.includes(reviewer)) return null;
+    || !Array.isArray(actor.roles) || !actor.roles.includes(reviewer)) return null;
   return JSON.stringify(["portfolio-matching:v1", identity.actor_id, endpoint]);
 }
 
@@ -293,10 +299,32 @@ function customerEndpoint(id: string) {
   return `/api/v1/customers/${encodeURIComponent(id)}/portfolio-matching`;
 }
 
-export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<ScreenProps, "fetcher" | "identity" | "path"> & {
-  assessment: Pick<SuitabilityAssessment, "id" | "customer_id" | "version"> | null;
+const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+
+// The route and every retry must resolve the same immutable M03 record.
+export async function readAssessment(fetcher: typeof fetch, id: string, signal?: AbortSignal) {
+  const api = new FetchM03Api("/api/v1", async (url, init) => {
+    const response = await fetcher(url, { ...init, signal, cache: "no-store" });
+    // A refusal may have no JSON body. Never render provider details or distinguish a hidden record.
+    if (denied(response)) throw new M03ApiError({ status: 403, code: "assessment_denied",
+      correlation_id: reference(response), detail: "無權限或找不到評估", retryable: false });
+    return response;
+  });
+  const { value, etag } = await api.getSuitabilityAssessment(id);
+  if (!uuid.test(id) || value.id !== id.toLowerCase() || !uuid.test(value.customer_id)
+    || !positiveInteger(value.version) || etag !== `"${value.version}"`
+    || !strings(value.conditions) || !strings(value.allowed_actions)) {
+    throw new Error("INVALID_ASSESSMENT");
+  }
+  return value;
+}
+
+export function MatchingScreen({ fetcher, identity, path, assessment, renderDetail }: Pick<ScreenProps, "fetcher" | "identity" | "path"> & {
+  assessment: SuitabilityAssessment | null;
+  renderDetail?: (value: SuitabilityAssessment) => ReactNode;
 }) {
   const original = assessment?.customer_id.toLowerCase();
+  const [detail, setDetail] = useState<SuitabilityAssessment | null>(null);
   const [lookup, setLookup] = useState(original ?? "");
   const input = useRef<HTMLInputElement>(null);
   const customer = lookup.trim().toLowerCase();
@@ -314,6 +342,15 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
   }
   const [notice, setNotice] = useState<string | null>(null);
   const [eligibleOnly, setEligibleOnly] = useState(false);
+  const concealed = !!assessment && (!detail || page?.kind === "denied");
+  useLayoutEffect(() => {
+    if (page?.kind !== "denied") return;
+    setDetail(null);
+    setDrafts(noDrafts);
+    setVerified(null);
+    setNotice(null);
+    setEligibleOnly(false);
+  }, [page?.kind]);
   const active = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => active.current?.abort(), [fetcher, identity, path]);
   useEffect(() => {
@@ -391,7 +428,11 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
   }
 
   async function load(endpoint: string, run: number | null = null, saved: string | null = null, recoverRun?: number) {
-    if (!isTarget(endpoint)) return;
+    // While concealed there is no input. Only the original, current read may start.
+    if (concealed) {
+      if (!original || endpoint !== customerEndpoint(original) || different || run !== null
+        || recoverRun !== undefined || currentPath().split("?")[0] !== path) return;
+    } else if (!isTarget(endpoint)) return;
     const signal = begin();
     setNotice(saved);
     setEligibleOnly(false);
@@ -404,6 +445,18 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
       : page.kind === "failed" ? page.previous : undefined;
     setPage({ endpoint, run, kind: "loading" });
     try {
+      // The first load follows the host's GET. Following a denial, discard that snapshot
+      // and keep the replacement out of the DOM until matching and history agree.
+      let resolved = detail ?? assessment;
+      if (assessment && concealed && page) {
+        resolved = await readAssessment(fetcher, assessment.id, signal);
+        if (signal.aborted) return;
+        if (resolved.customer_id.toLowerCase() !== original || resolved.version !== assessment.version
+          || resolved.tenant_id !== assessment.tenant_id || resolved.application_id !== assessment.application_id
+          || resolved.kyc_submission_id !== assessment.kyc_submission_id) {
+          throw new Error("INVALID_ASSESSMENT");
+        }
+      }
       const response = await fetcher(endpoint + (run === null ? "" : `?evaluation_version=${run}`), { signal, cache: "no-store" });
       if (signal.aborted) return;
       if (denied(response)) {
@@ -443,6 +496,7 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
             setDrafts(noDrafts);
             if (!entry || !superseded(entry, data)
               || (recoverRun !== undefined && (assessment || entry.evaluation !== recoverRun))) {
+              setDetail(resolved);
               setPage({ endpoint, run, kind: "mismatch" });
               return;
             }
@@ -453,7 +507,9 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
               if (prior.assessment_ref !== targetRef) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
             }
             const { version, evaluation_version } = data;
-            setPage({ endpoint, run, scope, recoverRun, kind: "recovery", attempt: observeCurrent(entry, version),
+            const observed = observeCurrent(entry, version);
+            setDetail(resolved);
+            setPage({ endpoint, run, scope, recoverRun, kind: "recovery", attempt: observed,
               view: { version, evaluation_version }, at: new Date().toISOString() });
             return;
           }
@@ -461,11 +517,16 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
           if (entry) pending = observeCurrent(entry, data.version);
           selectRun(data);
         }
+        const runLabels = historyLabels(data, scope, page);
+        setDetail(resolved);
         setPage({ endpoint, run, scope, attempt: pending, earlierRuns: earlier,
-          kind: "ready", view: data, runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
+          kind: "ready", view: data, runLabels, at: new Date().toISOString() });
       }
-    } catch {
-      if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_READ", previous });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof M03ApiError && error.problem.status === 403) {
+        setPage({ endpoint, run, kind: "denied", reference: error.problem.correlation_id });
+      } else setPage({ ...target, kind: "failed", reference: "MATCHING_READ", previous });
     }
   }
 
@@ -577,7 +638,7 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
         if (signal.aborted) return;
         const customer = decodeURIComponent(endpoint.split("/")[4] ?? "");
         if (response.status !== 200 || !validClarification(data, customer) || data.version < request.version
-          || (checked.kind === "recovery" && data.evaluation_version !== request.evaluation)
+          || data.evaluation_version !== request.evaluation
           || !["true", "false"].includes(replayed ?? "")) throw new Error("MATCHING_RECEIPT");
         replaceAttempt(storage, request);
         const kind = request.action === "propose_service_handling" ? "handling" : "judgement";
@@ -588,11 +649,13 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
       }
       if (response.ok) {
         const data = await readView(response);
+        // Clarification records the existing run. Only evaluate can produce a new one.
+        const originalRef = checked.kind === "ready" ? checked.view.assessment_ref : assessment?.id ?? null;
         if (signal.aborted) return;
         if (data.version < request.version || (replay && !["true", "false"].includes(replayed ?? ""))
-          || (checked.kind === "recovery" && request.action === "request_clarification"
+          || (request.action === "request_clarification"
             && (!data.clarification_requested || data.evaluation_version !== request.evaluation
-              || data.assessment_ref !== (assessment?.id ?? null)))) {
+              || data.assessment_ref !== originalRef))) {
           throw new Error("MATCHING_RECEIPT");
         }
         replaceAttempt(storage, request);
@@ -623,16 +686,19 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
   const refresh = () => { if (page) void load(page.endpoint, page.run, null, page.recoverRun); };
   const checking = page?.kind === "check" || !!checked;
   const subject = checked ? decodeURIComponent(checked.endpoint.split("/")[4] ?? "") : "";
-  return <section className="panel" aria-labelledby="matching-title">
+  const panel = <section className="panel" aria-labelledby="matching-title">
     <h3 id="matching-title">投資屬性與模型組合匹配</h3>
-    {assessment && <p>原案客戶 {original} · 適合度評估 {assessment.id}（版本 {assessment.version}）</p>}
-    <form className="lookup" onSubmit={lookupCustomer}>
-      <label>客戶 ID<input ref={input} required type="text" value={lookup} aria-invalid={different}
-        onChange={(event) => editLookup(event.target.value)} /></label>
-      <button type="submit" disabled={different}>查詢</button>
-      {different && original && <button type="button" onClick={() => editLookup(original)}>帶回原案客戶</button>}
-    </form>
-    {different && <p role="alert">客戶 ID 與原案不符。請帶回原案客戶後重新查詢，或由其他客戶的 360 開啟評估。</p>}
+    {concealed ? <button type="button" disabled={!page || page.kind === "loading"}
+      onClick={() => original && void load(customerEndpoint(original))}>查詢</button> : <>
+      {detail && <p>原案客戶 {original} · 適合度評估 {detail.id}（版本 {detail.version}）</p>}
+      <form className="lookup" onSubmit={lookupCustomer}>
+        <label>客戶 ID<input ref={input} required type="text" value={lookup} aria-invalid={different}
+          onChange={(event) => editLookup(event.target.value)} /></label>
+        <button type="submit" disabled={different}>查詢</button>
+        {different && original && <button type="button" onClick={() => editLookup(original)}>帶回原案客戶</button>}
+      </form>
+      {different && <p role="alert">客戶 ID 與原案不符。請帶回原案客戶後重新查詢，或由其他客戶的 360 開啟評估。</p>}
+    </>}
     {page?.kind === "mismatch" && <p role={notice ? "status" : "alert"}>
       {notice ?? "目前匹配結果與原案評估不符，無法送出。"}
       <a href={`#/customers/${customer}`}>回客戶 360 核對評估</a></p>}
@@ -642,7 +708,8 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
     {notice && page?.kind === "ready" && <p role="status">{notice}</p>}
     {page?.kind === "loading" && <StatePanel kind="loading" title="載入評估中" />}
     {page?.kind === "sending" && <p role="status">送出中，請勿重送。</p>}
-    {page?.kind === "denied" && <StatePanel kind="denied" title="無權限或找不到評估" reference={page.reference} />}
+    {page?.kind === "denied" && <StatePanel kind="denied" reference={page.reference}
+      title={page.reference === "MATCHING_IDENTITY" ? "無法確認審查權限，請重新查詢" : "無權限或找不到評估"} />}
     {page?.kind === "failed" && <StatePanel kind="failed" title="暫時無法評估" reference={page.reference}
       previous={page.previous} retry={refresh} />}
     {attempt && status === "unknown" && <StatePanel kind="unknown" request={attempt.key}
@@ -751,6 +818,7 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
         fetcher={fetcher} cohort={view.cohort} onDenied={denyView} />}
     </>}
   </section>;
+  return <>{!concealed && detail && renderDetail?.(detail)}{panel}</>;
 }
 
 function validMetrics(data: unknown, cohort: string): data is Metrics {
