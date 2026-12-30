@@ -14,7 +14,7 @@ from longhao_platform.synthetic_seed import (
 )
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Principal
-from modules.crm.synthetic_sources import OFFERS, WINDOWS, synthetic_id
+from modules.crm.synthetic_sources import OFFERS, WINDOWS, SyntheticSourceInputs, synthetic_id
 from modules.customer_identity_application.ports import VerifiedIdentity
 
 
@@ -160,6 +160,7 @@ def test_public_api_restart_preserves_source_history_and_rejects_duplicate_repla
     world_one = existing_world(runtime_one)
     first = Seeder(TestClient(app_one), world_one)
     service_one = world_one.service("M10", "service")
+    service_one.source_inputs = SyntheticSourceInputs(world_one, frozen_now)
     service_one._clock = lambda: frozen_now
 
     source = "/crm/sources/S01"
@@ -191,6 +192,8 @@ def test_public_api_restart_preserves_source_history_and_rejects_duplicate_repla
     world_two = existing_world(runtime_two)
     second = Seeder(TestClient(app_two), world_two)
     service_two = world_two.service("M10", "service")
+    # Replay the same upstream events, including their original timestamps.
+    service_two.source_inputs = SyntheticSourceInputs(world_two, frozen_now)
     service_two._clock = lambda: recovered_at
 
     source_after = call(second, "sales-supervisor", "GET", source).body
@@ -208,14 +211,28 @@ def test_public_api_restart_preserves_source_history_and_rejects_duplicate_repla
     }
 
 
-def test_rule_simulation_independent_approval_and_historic_cohorts(crm):
+@pytest.mark.parametrize(("now", "expected_cohorts"), [
+    # Two days later the second batch is assigned at 23:59 or 00:00 in Taipei.
+    pytest.param(
+        datetime(2026, 12, 29, 15, 59, tzinfo=timezone.utc),
+        [(1, "2026-12", 7, 0), (2, "2026-12", 1, None)],
+        id="same-month",
+    ),
+    pytest.param(
+        datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+        [(1, "2026-12", 6, 0), (1, "2027-01", 1, None), (2, "2027-01", 1, None)],
+        id="taipei-new-year",
+    ),
+])
+def test_rule_simulation_independent_approval_and_historic_cohorts(crm, now, expected_cohorts):
     _runtime, _app, s, m10 = crm
-    now = datetime.now(timezone.utc)
+    m10.source_inputs = SyntheticSourceInputs(s.world, now)
     m10._clock = lambda: now
     first = generate(s, "S01").body["decisions"][0]
     source = "/crm/sources/S01"
     rules = source + "/rules"
-    first_kpi = call(s, "sales-supervisor", "GET", source + "/cohorts").body["cohorts"][0]
+    first_kpi, = call(s, "sales-supervisor", "GET", source + "/cohorts").body["cohorts"]
+    assert (first_kpi["rule_number"], first_kpi["month"]) == (1, "2026-12")
     assert first_kpi["assigned"] == 6 and first_kpi["immature"] == 6
     assert first_kpi["denominator"] == 0 and first_kpi["success_rate"] is None
     settings = {"maturity_days": 10, "minimum_signals": 2, "minimum_sample": 2, **WINDOWS}
@@ -258,9 +275,12 @@ def test_rule_simulation_independent_approval_and_historic_cohorts(crm):
     assert call(s, "sales-supervisor", "GET", case_path(first)).body["rule_number"] == 1
     now += timedelta(days=10)
     report = call(s, "sales-supervisor", "GET", source + "/cohorts").body
-    assert [(r["rule_number"], r["denominator"], r["success_rate"]) for r in report["cohorts"]] == [(1, 7, 0), (2, 1, None)]
+    # A late signal retains its original rule but belongs to its assignment month.
+    assert [(r["rule_number"], r["month"], r["denominator"], r["success_rate"])
+            for r in report["cohorts"]] == expected_cohorts
     assert any(r["rule_number"] == 2 and r["exclusion_rate"] == 0.5 for r in report["screening"])
     marketing = call(s, "marketing", "GET", source + "/cohorts").body
+    assert len(marketing["cohorts"]) == len(expected_cohorts)
     assert all(r["opportunity_ids"] == r["salespeople"] == [] for r in marketing["cohorts"])
     call(s, "marketing", "GET", source, expect=(403,))
 
@@ -412,7 +432,8 @@ def test_verified_conversion_uses_the_fixed_offer_and_existing_m10_m12_path(crm)
     assert case["maintenance_owner_id"] is None and case["commission_recipient_id"] is None
     assert any(row.event_type == "crm.conversion_decided" and row.payload["decision"] == "approved"
                for row in m10.repository.snapshot().outbox.values())
-    m10._clock = lambda: datetime.now(timezone.utc) + timedelta(days=8)
+    assigned_at = datetime.fromisoformat(decision["assigned_at"].replace("Z", "+00:00"))
+    m10._clock = lambda: assigned_at + timedelta(days=8)
     cohort = call(s, "sales-supervisor", "GET", "/crm/sources/S01/cohorts").body["cohorts"][0]
     assert (cohort["sample"], cohort["successes"], cohort["valid_demand"], cohort["success_rate"]) == (6, 1, 1, 1 / 6)
 
