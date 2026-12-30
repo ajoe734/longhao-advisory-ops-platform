@@ -104,6 +104,7 @@ async function mount(t, options = {}) {
     if (path === base + "/signing-outcome") return server.outcome ? Response.json(server.outcome()) : problem(404, "resource_not_found");
     if (path.startsWith("/signing-batches/by-request/")) return server.find(path);
     if (path === "/signing-batches/" + id(90)) return server.readBatch();
+    if (server.excludedOutcome && path.endsWith("/signing-outcome")) return server.excludedOutcome(path);
     throw new Error("unexpected GET " + path);
   };
   let app;
@@ -203,7 +204,23 @@ test("UC-07-D sends exactly the chosen list with a reason for every other item",
   assert.deepEqual(body.items[1], { report_version_id: second.id, version: 4, report_content_sha256: second.report_content_sha256,
     bundle_manifest_sha256: second.bundle_manifest_sha256, required_review_ids: second.required_review_ids });
   assert.deepEqual(body.exclusions, [{ report_version_id: third.id, reason_code: "not_applicable" }, { report_version_id: late.id, reason_code: "review_incomplete" }]);
-  assert.match(page(), /本次批次（2 件）.*乙決策.*排除 2 件，回原研究案處理：不適用本研究、覆核未完成/);
+  assert.match(page(), /本次批次（2 件）.*乙決策.*排除 2 件/);
+  const excluded = [...document.querySelectorAll('[aria-labelledby="batch-result-title"] button')].filter(b => b.textContent.includes("查詢原研究案"));
+  assert.equal(excluded.length, 2);
+  assert.match(excluded[0].parentElement.textContent, new RegExp(third.id + ".*不適用本研究"));
+  assert.match(excluded[1].parentElement.textContent, new RegExp(late.id + ".*覆核未完成"));
+  const paths = [];
+  const replies = [problem(403, "denied"), Response.json(outcome(main)), Response.json(outcome(late, {}, {}, { review_case_id: id(71), title: "丁研究" }))];
+  server.excludedOutcome = path => { paths.push(path); return replies.shift(); };
+  for (let i = 0; i < 2; i++) {
+    await click(excluded[1]);
+    assert.match(excluded[1].parentElement.textContent, /無法核對原研究案/);
+    assert.equal(document.querySelector('[aria-labelledby="batch-result-title"] a[href^="#/reviews/"]'), null);
+  }
+  await click(excluded[1]);
+  assert.equal(link("回原研究案：丁研究"), "#/reviews/" + id(71));
+  assert.deepEqual(paths, Array(3).fill("/report-versions/" + late.id + "/signing-outcome"));
+  onlyBatchPosted(server);
   assert.equal(link("乙決策"), `#/report-versions/${second.id}/sign`);
   assert.equal(window.sessionStorage.length, 0);
 });
