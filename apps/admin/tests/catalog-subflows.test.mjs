@@ -163,6 +163,42 @@ async function deferSync(ui, view, result, model = "model-a") {
 }
 
 for (const view of ["details", "review"]) {
+  test(`late sync from ${view} cannot reopen a closed panel or leave an error on the next visit`, async t => {
+    const ui = await mount(t, { prepare: "approved()" });
+    for (const result of [401, 404, 409, 412, "offline", "unknown", "rejected"]) {
+      const release = await deferSync(ui, view, result);
+      if (view === "review") await ui.click("取消", ui.review);
+      await ui.click("關閉詳情", ui.details);
+      const calls = ui.server.calls.length;
+      await release();
+      assert.equal(ui.server.calls.length, calls);
+      assert.ok(!ui.details() && !ui.review() && ui.row("model-a"));
+      assert.equal(ui.document.querySelector("[role=alert]"), null);
+      await ui.open("model-a");
+      assert.doesNotMatch(text(ui.details()), /最後查詢|查詢中|對外目錄拒收/);
+      await ui.click("關閉詳情", ui.details);
+    }
+    assert.equal(ui.server.posts("/reviews").length, 0);
+  });
+
+  test(`late sync from ${view} cannot clear a newer lookup on another model or a reopened panel`, async t => {
+    const ui = await mount(t, { prepare: 'approved()\napproved("model-b")' });
+    const first = await deferSync(ui, view, "offline");
+    const second = await deferSync(ui, view, "unknown", "model-b");
+    await first();
+    assert.ok(ui.button("查原目錄同步", ui[view]()).disabled);
+    assert.match(text(ui[view]()), /model-b.*查詢中/s);
+    await ui.click("核對詳情", () => ui.row("model-b"));
+    const third = await deferSync(ui, view, "rejected", "model-b");
+    await second();
+    assert.ok(ui.button("查原目錄同步", ui[view]()).disabled);
+    await third();
+    await until(() => text(ui[view]()).includes("對外目錄拒收這筆上架決定"));
+    assert.match(text(ui[view]()), /model-b/);
+    assert.equal(ui.server.posts("/sync-checks").length, 3);
+    assert.equal(ui.server.posts("/reviews").length, 0);
+  });
+
   for (const result of ["accepted", "rejected", "unknown", 403]) {
     for (const action of ["退回修正", "評估暫停影響"]) {
       test(`late sync from ${view} (${result}) preserves model B ${action}`, async t => {
@@ -212,6 +248,97 @@ for (const view of ["details", "review"]) {
       });
     }
   }
+}
+
+test("late sync leaves the same model's review summary, correction and description drafts alone", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  const summary = await deferSync(ui, "details", "unknown");
+  await ui.click("查看上架審查", ui.details);
+  await summary();
+  assert.doesNotMatch(text(ui.review()), /最後查詢/);
+  await ui.click("核對詳情", () => ui.row("model-a"));
+
+  const correction = await deferSync(ui, "review", "offline");
+  await ui.click("選擇退回修正", ui.review);
+  await ui.set(ui.review, { note: "確認使用的快照" });
+  await correction();
+  assert.doesNotMatch(text(ui.details()), /最後查詢/);
+  assert.equal(ui.review().querySelector("[name=note]").value, "確認使用的快照");
+  assert.ok(!ui.button("查原目錄同步", ui.details()));
+  await ui.click("取消", ui.review);
+  await ui.click("關閉詳情", ui.details);
+
+  const revision = await deferSync(ui, "details", "accepted");
+  await ui.click("建立說明新版", ui.details);
+  await ui.set(ui.revision, { version: "new-copy", text: "保留未送出的內容" });
+  await revision();
+  assert.equal(ui.revision().querySelector("[name=version]").value, "new-copy");
+  assert.equal(ui.revision().querySelector("[name=text]").value, "保留未送出的內容");
+  assert.equal(ui.server.posts("/description-revisions").length, 0);
+});
+
+test("late sync preserves the resume draft and a changed version still blocks a fresh readiness check", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: `
+record = approved()
+paused = h.review(record["id"], record["version"], cases.SUPERVISOR, "pause",
+                  extra={"pause_scope": {"new_subscriptions": "pause", "existing_services": "keep_active"}}).json()
+assert h.confirm_resume_risk(paused).status_code == 200` });
+  const release = await deferSync(ui, "review", 403);
+  await ui.click("查看恢復條件", () => ui.row("model-a"));
+  await ui.set(ui.resume, { reason_code: "checked_risk" });
+  await release();
+  assert.equal(ui.resume().querySelector("[name=reason_code]").value, "checked_risk");
+  await ui.click("關閉", ui.resume);
+  await ui.click("關閉詳情", ui.details);
+
+  // A definite receipt already advanced the server version before its response arrived.
+  const changed = await deferSync(ui, "details", "rejected");
+  await ui.click("查看恢復條件", () => ui.row("model-a"));
+  await until(() => text(ui.resume()).includes("請重新載入型錄"));
+  await changed();
+  assert.match(text(ui.resume()), /請重新載入型錄/);
+  assert.ok(!ui.resume().querySelector("form"));
+  assert.equal(ui.server.posts("/resumes").length, 0);
+});
+
+test("late sync after an identity switch cannot request details as the former actor", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  const release = await deferSync(ui, "review", 412);
+  await ui.as("research");
+  await ui.choose("model-a", "退回修正");
+  await ui.set(ui.review, { note: "研究補件" });
+  const calls = ui.server.calls.length;
+  await release();
+  assert.equal(ui.server.calls.length, calls);
+  assert.equal(ui.review().querySelector("[name=note]").value, "研究補件");
+});
+
+for (const failRead of [false, true]) {
+  test(`late sync 412 cannot replace a new draft when the detail read ${failRead ? "fails" : "succeeds"}`, async t => {
+    const ui = await mount(t, { prepare: 'approved()\napproved("model-b")' });
+    await ui.open("model-a");
+    await ui.server.run('h.accept(next(r for r in h.list_staff().json()["items"] if r["portfolio_ref"] == "model-a"))');
+    const gate = Promise.withResolvers();
+    let status, latest;
+    ui.server.after = async (call, response) => {
+      if (call.url.pathname.endsWith("/sync-checks")) status = response.status;
+      if (call.method === "GET") {
+        latest = await response.clone().json();
+        await gate.promise;
+        if (failRead) throw new TypeError("offline");
+      }
+    };
+    await ui.click("查原目錄同步", ui.details);
+    await until(() => latest);
+    assert.equal(status, 412);
+    assert.deepEqual([latest.portfolio_ref, latest.version], ["model-a", 5]);
+    await ui.choose("model-b", "退回修正");
+    await ui.set(ui.review, { note: "保留乙案" });
+    gate.resolve();
+    await nextFrame(ui);
+    assert.equal(ui.review()?.querySelector("[name=note]")?.value, "保留乙案");
+    assert.equal(ui.server.posts("/reviews").length, 0);
+  });
 }
 
 for (const stage of ["draft", "pending", "synced"]) {
