@@ -79,6 +79,7 @@ PNG_FOOTER = b"\0\0\0\0IEND\xaeB\x60\x82"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+DEV10_PORTFOLIO_REF = "pantheon-model-portfolio-dev10"
 
 
 @dataclass(frozen=True)
@@ -360,12 +361,10 @@ def _validate_dev10_passed_causal_fields(
             type(replay_status) is int and replay_status in (200, 202),
             f"{item_id}: replay_status must be 200 or 202, got {replay_status!r}",
         )
-        replay_outcome = _check_non_empty_str(
-            original_ids.get("replay_outcome"), f"{item_id}.original_ids.replay_outcome"
-        )
+        # The seeded receipt; UC-01.entry reads the same state as 附件無法讀取.
         require(
-            replay_outcome.lower() not in ("quarantined", "rejected", "failed"),
-            f"{item_id}: replay_outcome must not be {replay_outcome!r}",
+            original_ids.get("replay_outcome") == "attachment_unreadable",
+            f"{item_id}: replay_outcome must keep the original receipt state, got {original_ids.get('replay_outcome')!r}",
         )
         _check_non_empty_str(original_ids.get("replay_event_id"), f"{item_id}.original_ids.replay_event_id")
         require(
@@ -409,7 +408,10 @@ def _validate_dev10_passed_causal_fields(
             len({cat_id, cat_v1, cat_v2, prior_id}) == 4,
             f"{item_id}: catalog IDs (v1, v2, prior_approved, candidate) must be distinct",
         )
-        _check_non_empty_str(original_ids.get("portfolio_ref"), f"{item_id}.original_ids.portfolio_ref")
+        require(
+            original_ids.get("portfolio_ref") == DEV10_PORTFOLIO_REF,
+            f"{item_id}: portfolio_ref must be the DEV-10 fixture lineage, got {original_ids.get('portfolio_ref')!r}",
+        )
         snap_ver = original_ids.get("snapshot_version")
         prior_ver = original_ids.get("prior_approved_snapshot_version")
         require(
@@ -603,6 +605,10 @@ def _validate_dev10_passed_causal_fields(
             f"{item_id}: rule_version must equal 'v{rule_num}', got {rule_ver!r}",
         )
         require(_is_positive_int(original_ids.get("cohorts_count")), f"{item_id}: cohorts_count must be positive int")
+        require(
+            type(original_ids.get("comparisons_count")) is int and original_ids["comparisons_count"] >= 0,
+            f"{item_id}: comparisons_count must be a non-negative int",
+        )
         require(
             _is_positive_int(original_ids.get("mature_cohorts_count")),
             f"{item_id}: mature_cohorts_count must be >= 1, got {original_ids.get('mature_cohorts_count')!r}",
@@ -808,6 +814,68 @@ def _validate_item(
     return item_id, status
 
 
+# Passed DEV-10 items and the items that read the same records on their own page visits.
+DEV10_CONTROLS = {
+    "UC-01.recovered": ("UC-01.entry",),
+    "UC-02.recovered": ("UC-02.exception", "UC-02.normal"),
+    "UC-04.exception": ("UC-04.normal",),
+    "UC-12.normal": ("UC-12.entry",),
+}
+
+
+def _validate_dev10_controls(items: list[dict[str, object]]) -> None:
+    """Match passed DEV-10 values with the same values read independently by a control item."""
+    by_id = {row["id"]: row for row in items}
+    for item_id, control_ids in DEV10_CONTROLS.items():
+        controls = [by_id[c] for c in control_ids if c in by_id]
+        if by_id.get(item_id, {}).get("status") != "passed" or len(controls) != len(control_ids):
+            continue  # Partial scopes and prerequisites are accounted for separately.
+        for control in controls:
+            require(
+                control["status"] == "passed",
+                f"{item_id}: cannot pass while control {control['id']} is {control['status']!r}",
+            )
+        ids = by_id[item_id]["original_ids"]
+        seen = [control["original_ids"] for control in controls]
+
+        def require_same(key: str, expected: object) -> None:
+            require(
+                expected is not None and type(ids.get(key)) is type(expected) and ids[key] == expected,
+                f"{item_id}: {key} {ids.get(key)!r} does not match {', '.join(control_ids)} ({expected!r})",
+            )
+
+        if item_id == "UC-01.recovered":
+            for key in ("registration_id", "customer_id", "answers_version", "answer_sha256", "event_version"):
+                require_same(key, seen[0].get(key))
+            header = _find_assertion(controls[0]["assertions"], "state_and_version_visible")
+            require(
+                header is not None and header.get("actual") == f"附件無法讀取 · 來源版次 {ids['event_version']}",
+                f"{item_id}: replayed receipt state and version do not match the UC-01.entry screen",
+            )
+        elif item_id == "UC-02.recovered":
+            require_same("catalog_id_v1", seen[0].get("catalog_id"))
+            require_same("catalog_id_v2", seen[1].get("catalog_id"))
+        elif item_id == "UC-04.exception":
+            for key in ("application_id", "contract_id"):
+                require(
+                    seen[0].get(key) is not None and ids[key] != seen[0][key],
+                    f"{item_id}: {key} must differ from the synchronised application in UC-04.normal",
+                )
+        else:
+            cards = seen[0].get("after_cohorts")
+            require(isinstance(cards, list), f"{item_id}: UC-12.entry has no cohort cards")
+            require_same("cohorts_count", len(cards))
+            mature = {
+                **ids["mature_cohort"],
+                "ruleVersion": ids["rule_version"],
+                "maturityDays": ids["observation_window_days"],
+            }
+            require(
+                cards.count(mature) == 1,
+                f"{item_id}: mature_cohort is not one of the UC-12.entry cohort cards",
+            )
+
+
 def validate_operations_data(
     ops: object,
     *,
@@ -864,6 +932,7 @@ def validate_operations_data(
 
     missing_ids = [item_id for item_id in expected_ids if item_id not in seen]
     require(not missing_ids, f"missing item ids: {missing_ids}")
+    _validate_dev10_controls(items)
 
     counts = {
         "total": len(expected_ids),
@@ -2271,11 +2340,10 @@ def prepare_dev10_operations_fixture(
     # so UC-02.entry..return on pantheon-model-portfolio-001 remain untouched:
     # approve v3 (prior approved visible to member-a), then ingest v4 (pending_product)
     # so browser UI approves v4 -> pauses v4 -> verifies member-a sees neither v4 nor v3.
-    dev10_portfolio_ref = "pantheon-model-portfolio-dev10"
     v3_payload = catalog_qa.catalog_snapshot(
         str(uuid4()), source_version=3, label="平衡模型（DEV-10 舊版）", verified=True
     )
-    v3_payload["portfolio"]["external_id"] = dev10_portfolio_ref
+    v3_payload["portfolio"]["external_id"] = DEV10_PORTFOLIO_REF
     v3_resp = catalog_qa.ingest(client, v3_payload, "catalog-dev10-prior-v3")
     require(v3_resp.status_code in (200, 201, 202), f"catalog dev10 v3 ingest failed: {v3_resp.status_code}")
     v3_row = v3_resp.json()
@@ -2290,7 +2358,7 @@ def prepare_dev10_operations_fixture(
         require(rev.status_code == 200, f"catalog dev10 v3 {step_action} failed: {rev.status_code}")
     member_before = seeder.call("member-a", "GET", "/member/catalog/portfolios", expect=(200,)).body["items"]
     member_before_lineage = [
-        item for item in member_before if item.get("portfolio_ref") == dev10_portfolio_ref
+        item for item in member_before if item.get("portfolio_ref") == DEV10_PORTFOLIO_REF
     ]
     require(
         len(member_before_lineage) == 1
@@ -2302,13 +2370,13 @@ def prepare_dev10_operations_fixture(
     v4_payload = catalog_qa.catalog_snapshot(
         str(uuid4()), source_version=4, label="平衡模型（DEV-10 新版）", verified=True
     )
-    v4_payload["portfolio"]["external_id"] = dev10_portfolio_ref
+    v4_payload["portfolio"]["external_id"] = DEV10_PORTFOLIO_REF
     v4_resp = catalog_qa.ingest(client, v4_payload, "catalog-dev10-candidate-v4")
     require(v4_resp.status_code in (200, 201, 202), f"catalog dev10 v4 ingest failed: {v4_resp.status_code}")
     v4_row = v4_resp.json()
     dev10["uc02_v3"] = {
         "id": v4_row["id"],
-        "portfolio_ref": dev10_portfolio_ref,
+        "portfolio_ref": DEV10_PORTFOLIO_REF,
         "snapshot_version": v4_row["snapshot_version"],
         "listing_state": v4_row["listing_state"],
         "version": v4_row["version"],

@@ -80,7 +80,7 @@ function applyDev10Defaults(item) {
       answers_version: 2,
       answer_sha256: shaA,
       replay_status: 202,
-      replay_outcome: "duplicate",
+      replay_outcome: "attachment_unreadable",
       replay_event_id: "ev-replay-0",
       event_version: 2,
     };
@@ -201,6 +201,13 @@ function applyDev10Defaults(item) {
     ];
   } else {
     item.original_ids = { customer_id: custId, version: 1 };
+    if (item.id === "UC-01.entry") {
+      Object.assign(item.original_ids, { registration_id: "reg-0", answers_version: 2, answer_sha256: shaA, event_version: 2 });
+      item.assertions.push({ check: "state_and_version_visible", passed: true, expected: "附件無法讀取 · 來源版次 2", actual: "附件無法讀取 · 來源版次 2" });
+    }
+    if (item.id === "UC-02.exception") item.original_ids.catalog_id = "cat-v1";
+    if (item.id === "UC-02.normal") item.original_ids.catalog_id = "cat-v2";
+    if (item.id === "UC-04.normal") Object.assign(item.original_ids, { application_id: "app-synced", contract_id: "contract-synced" });
   }
   return item;
 }
@@ -1281,6 +1288,50 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
       assert.notEqual(res.status, 0);
     });
   }
+
+  // Values another item read on its own page visit: changing either side must fail in JS and Python.
+  for (const [badId, changedId, change] of [
+    ["UC-01.recovered", "UC-01.recovered", { answer_sha256: "e".repeat(64) }],
+    ["UC-01.recovered", "UC-01.recovered", { event_version: 93 }],
+    ["UC-01.recovered", "UC-01.recovered", { replay_outcome: "validated" }],
+    ["UC-01.recovered", "UC-01.entry", { answer_sha256: "e".repeat(64) }],
+    ["UC-01.recovered", "UC-01.entry", { event_version: null }],
+    ["UC-02.recovered", "UC-02.recovered", { catalog_id_v1: "cat-other" }],
+    ["UC-02.recovered", "UC-02.recovered", { catalog_id_v2: "cat-other" }],
+    ["UC-02.recovered", "UC-02.recovered", { catalog_id_v1: "cat-v2", catalog_id_v2: "cat-v1" }],
+    ["UC-02.recovered", "UC-02.recovered", { portfolio_ref: "pantheon-model-portfolio-001" }],
+    ["UC-02.recovered", "UC-02.normal", { catalog_id: "cat-other" }],
+    ["UC-04.exception", "UC-04.exception", { contract_id: "contract-synced" }],
+    ["UC-04.exception", "UC-04.normal", { application_id: "app-delayed" }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+        Object.assign(ops.items.find(i => i.id === changedId).original_ids, change);
+      });
+      const label = `${changedId} ${JSON.stringify(change)}`;
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.startsWith(`${badId}:`)), `JS should reject ${label}`);
+      const res = runVerify(dir, receiptHash, "uc01-uc07");
+      assert.notEqual(res.status, 0, `Python should reject ${label}`);
+      assert.match(res.stderr, new RegExp(badId.replace(".", "\\.")), label);
+    });
+  }
+
+  // A recovered item has nothing to compare with once its control did not pass.
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops, receipt }) => {
+      const it = ops.items.find(i => i.id === "UC-02.normal");
+      it.status = "not_run";
+      it.not_run_reason = "control not exercised";
+      it.missing_prerequisites = ["catalog v2 review"];
+      receipt.item_statuses[it.id] = "not_run";
+      receipt.summary.passed -= 1;
+      receipt.summary.not_run += 1;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes("while control UC-02.normal is not_run")));
+    const res = runVerify(dir, receiptHash, "uc01-uc07", ["--allow-item-failures"]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /while control UC-02\.normal is 'not_run'/);
+  });
 
   // Codex #738 Finding 1: --verify --allow-item-failures rejects wrong --runner-sha B
   withTemp(dir => {

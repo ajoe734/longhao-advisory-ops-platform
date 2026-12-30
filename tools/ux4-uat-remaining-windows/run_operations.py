@@ -1853,7 +1853,7 @@ def _build_item_contracts(
         "uc19_hr_people_visible", "uc19_self_pending", "uc19_self_cannot_approve_own_change",
         "uc19_blocked_title", "uc19_signing_block", "uc19_no_sign_link",
     )
-    contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version", "work_title", "work_version", "report_version_id", "signing_block")
+    contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version", "work_title", "work_version", "report_version_id", "signing_block", "period")
     contracts["UC-19.return"]["required_roles"] = {"analyst-signer", "research-supervisor"}
     contracts["UC-19.return"]["required_http"] = [
         _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="before_work_version", bind_id_key="report_version_id", role="analyst-signer", body_fields={"action": "recuse"}),
@@ -4014,7 +4014,7 @@ HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("UC-18.recovered", "flow-control", (("material_id", "material_id"),)),
     ("UC-18.recovered", "F17", (("material_id", "material_id"), ("use_id", "use_id"), ("version", "material_version"))),
     ("UC-19.entry", "UC-19.normal", (("staff_id", "staff_id"),)),
-    ("UC-19.normal", "UC-19.exception", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "change_version"), ("people_version", "people_version"))),
+    ("UC-19.normal", "UC-19.exception", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "change_version"), ("people_version", "people_version"), ("period", "period"))),
     ("UC-19.exception", "UC-19.return", (("report_version_id", "report_version_id"), ("work_version", "before_work_version"), ("staff_id", "original_assignee_id"))),
     ("UC-19.normal", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "before_change_revision"))),
     ("UC-19.exception", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "before_staff_revision"))),
@@ -4845,6 +4845,12 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
             a, b = observed[source].get(left), observed[target].get(right)
             require(a is not None and _exact_equal(a, b),
                     f"{target}: inconsistent {right} received from {source}.{left}")
+    # X8 stays not_run without a replay button, but it still reads the same refund on its own page.
+    x8_ids = by_id["X8"]["original_ids"] if "X8" in by_id else {}
+    if "flow-control" in observed and "synthetic_webhook_replay" in x8_ids:
+        for left, right in (("confirmed_refund_id", "refund_id"), ("refund_version", "refund_version"), ("journal_id", "journal_id")):
+            a, b = x8_ids.get(left), observed["flow-control"].get(right)
+            require(a is not None and _exact_equal(a, b), f"flow-control: inconsistent {right} received from X8.{left}")
     if "midnight" in observed and "F08" in observed:
         require(
             observed["F08"]["revenue_run_id"] != observed["midnight"]["approved_run_id"],

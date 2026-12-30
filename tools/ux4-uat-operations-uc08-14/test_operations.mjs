@@ -102,6 +102,11 @@ function makePassedItem(id, images, dir) {
     product_file: null,
     dev_fix_commit: null,
   };
+  if (id === "UC-12.entry") {
+    item.original_ids.after_cohorts = [
+      { offer: "offer", ruleVersion: "v1", month: "2026-12", segment: "新客", campaign: "批", maturityDays: 30 },
+    ];
+  }
   if (id === "UC-12.normal") {
     item.frame = "F07";
     item.role = "sales-supervisor";
@@ -124,6 +129,7 @@ function makePassedItem(id, images, dir) {
       mature_sample: 2,
       mature_denominator: 2,
       observation_window_days: 30,
+      comparisons_count: 0,
       mature_cohort: { offer: "offer", month: "2026-12", segment: "新客", campaign: "批" },
     };
     item.assertions = [
@@ -1100,13 +1106,18 @@ test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --run
     ["other_cohort_month", it => { it.original_ids.mature_cohort.month = "2026-11"; }],
     ["other_cohort_segment", it => { it.original_ids.mature_cohort.segment = "舊客"; }],
     ["mature_exceeds_total", it => { it.original_ids.mature_cohorts_count = 9; }],
+    ["other_cohorts_count", it => { it.original_ids.cohorts_count = 93; }],
+    ["missing_comparisons_count", it => { delete it.original_ids.comparisons_count; }],
+    ["negative_comparisons_count", it => { it.original_ids.comparisons_count = -1; }],
+    ["entry_without_cohort", (_it, entry) => { entry.original_ids.after_cohorts = []; }],
+    ["entry_other_cohort", (_it, entry) => { entry.original_ids.after_cohorts[0].month = "2026-11"; }],
     ["mismatched_original_rule_version", it => {
       it.original_ids.rule_version = "v2";
     }],
   ]) {
     withTemp(dir => {
       const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
-        mutate(ops.items.find(i => i.id === "UC-12.normal"));
+        mutate(ops.items.find(i => i.id === "UC-12.normal"), ops.items.find(i => i.id === "UC-12.entry"));
       });
       assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.normal")), `JS should reject ${label}`);
       const res = runVerify(dir, receiptHash, "uc08-uc14");

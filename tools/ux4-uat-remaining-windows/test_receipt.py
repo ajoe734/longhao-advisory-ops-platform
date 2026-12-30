@@ -725,7 +725,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(material_version=6, policy_revision=1, policy_maker="maker", policy_checker="checker",
                             policy_returned_at="2026-12-27T00:00:00Z")
     elif item_id == "UC-19.exception":
-        original_ids.update(people_version=6, signing_block="PEOPLE_INSTRUMENT_CONFLICT")
+        original_ids.update(people_version=6, signing_block="PEOPLE_INSTRUMENT_CONFLICT", period="2026-12")
     elif item_id == "UC-21.return":
         original_ids.update(refund_id="00000000-0000-4000-8000-0000000000f1", recovery_version=3)
     elif item_id == "F16":
@@ -1087,7 +1087,7 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
                 answers_version="questionnaire-v2",
                 answer_sha256="a" * 64,
                 replay_status=202,
-                replay_outcome="duplicate",
+                replay_outcome="attachment_unreadable",
                 replay_event_id="ev-replay-0",
                 event_version=2,
             )
@@ -1204,6 +1204,7 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
                 mature_sample=2,
                 mature_denominator=2,
                 observation_window_days=30,
+                comparisons_count=0,
                 mature_cohort={"offer": "offer", "month": "2026-12", "segment": "新客", "campaign": "批"},
             )
             leg_ui = [{"type": "click", "target": "S02"}, {"type": "click", "target": "S01"}]
@@ -1219,6 +1220,17 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
                 {"check": "s01_mature_denominator_visible_after_roundtrip", "passed": True, "expected": {"sample": 2, "denominator": 2}, "actual": {"sample": 2, "denominator": 2, "cell": "2／2・樣本不足（至少 3）"}},
                 {"check": "s01_rule_and_window_visible_after_roundtrip", "passed": True, "expected": {"rule_version": "v1", "observation_window_days": 30}, "actual": {"rule_version": "v1", "observation_window_days": 30, "heading": "offer・v1・2026-12", "meta": "新客／批・30 天觀察期"}},
             ]
+        elif item_id == "UC-01.entry":
+            legacy_orig_ids.update(customer_id="cust-0", registration_id="reg-0", answers_version="questionnaire-v2", answer_sha256="a" * 64, event_version=2)
+            leg_assertions.append({"check": "state_and_version_visible", "passed": True, "expected": "附件無法讀取 · 來源版次 2", "actual": "附件無法讀取 · 來源版次 2"})
+        elif item_id in ("UC-02.exception", "UC-02.normal"):
+            legacy_orig_ids.update(catalog_id="cat-v1" if item_id == "UC-02.exception" else "cat-v2")
+        elif item_id == "UC-04.normal":
+            legacy_orig_ids.update(application_id="app-synced", contract_id="contract-synced")
+        elif item_id == "UC-12.entry":
+            legacy_orig_ids.update(after_cohorts=[
+                {"offer": "offer", "ruleVersion": "v1", "month": "2026-12", "segment": "新客", "campaign": "批", "maturityDays": 30},
+            ])
         items.append({
             "id": item_id,
             "frame": "F03",
@@ -3460,6 +3472,11 @@ class RemainingReceiptTests(unittest.TestCase):
             _check_rejected("X8_replay_changed_version", lambda o: _x8_not_run(o, after_refund_version=99))
             _check_rejected("X8_replay_other_receipt", lambda o: _x8_not_run(o, receipt_id="other"))
             _check_rejected("X8_claims_replay_without_evidence", lambda o: _x8_not_run(o).pop("synthetic_webhook_replay"))
+            for key, value in (("refund_version", 99), ("refund_id", fff), ("journal_id", fff)):
+                def _other_refund(o, key=key, value=value):
+                    _x8_not_run(o)
+                    next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"][key] = value
+                _check_rejected(f"flow_control_other_{key}", _other_refund)
             _check_rejected("X8_other_pending_refund", lambda o: _x8_not_run(o).update(pending_refund_id=fff))
 
             def _f11_not_run(o, **changes):
@@ -3502,6 +3519,8 @@ class RemainingReceiptTests(unittest.TestCase):
                 ("UC-19.return", {"original_assignee_id": fff}),
                 ("UC-19.return", {"original_assignee_id": _sample_value_for_id_key("reassigned_staff_id")}),
                 ("F19", {"review_due_at": "2027-01-27T00:00:00+00:00"}),
+                ("UC-19.exception", {"period": "2026-11"}),
+                ("UC-19.exception", {"period": None}),
                 ("X9", {"case_version": 99}),
                 ("X9", {"cross_tenant_id": None}),
             ):

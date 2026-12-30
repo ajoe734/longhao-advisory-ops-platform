@@ -419,6 +419,61 @@ const hasUi = (steps, type, substr) =>
 const findPassingAssertion = (assertions, check) =>
   Array.isArray(assertions) ? assertions.find(a => a && a.check === check && a.passed === true) : undefined;
 
+const DEV10_PORTFOLIO_REF = "pantheon-model-portfolio-dev10";
+// Passed DEV-10 items and the items that read the same records on their own page visits.
+const DEV10_CONTROLS = {
+  "UC-01.recovered": ["UC-01.entry"],
+  "UC-02.recovered": ["UC-02.exception", "UC-02.normal"],
+  "UC-04.exception": ["UC-04.normal"],
+  "UC-12.normal": ["UC-12.entry"],
+};
+
+export function validateDev10Controls(items) {
+  const errors = [];
+  const byId = new Map(items.map(item => [item?.id, item]));
+  for (const [id, controlIds] of Object.entries(DEV10_CONTROLS)) {
+    const item = byId.get(id);
+    const controls = controlIds.map(c => byId.get(c)).filter(Boolean);
+    // Partial scopes and prerequisites are accounted for separately.
+    if (item?.status !== "passed" || controls.length !== controlIds.length) continue;
+    const blocked = controls.filter(c => c.status !== "passed");
+    if (blocked.length) {
+      errors.push(...blocked.map(c => `${id}: cannot pass while control ${c.id} is ${c.status}`));
+      continue;
+    }
+    const ids = item.original_ids ?? {};
+    const seen = controls.map(c => c.original_ids ?? {});
+    const same = (key, expected) => {
+      if (expected == null || ids[key] !== expected) errors.push(`${id}: ${key} does not match ${controlIds.join(", ")}`);
+    };
+    if (id === "UC-01.recovered") {
+      for (const key of ["registration_id", "customer_id", "answers_version", "answer_sha256", "event_version"]) same(key, seen[0][key]);
+      const header = findPassingAssertion(controls[0].assertions, "state_and_version_visible");
+      if (header?.actual !== `附件無法讀取 · 來源版次 ${ids.event_version}`) {
+        errors.push("UC-01.recovered: replayed receipt state and version do not match the UC-01.entry screen");
+      }
+    } else if (id === "UC-02.recovered") {
+      same("catalog_id_v1", seen[0].catalog_id);
+      same("catalog_id_v2", seen[1].catalog_id);
+    } else if (id === "UC-04.exception") {
+      for (const key of ["application_id", "contract_id"]) {
+        if (seen[0][key] == null || ids[key] === seen[0][key]) {
+          errors.push(`UC-04.exception: ${key} must differ from the synchronised application in UC-04.normal`);
+        }
+      }
+    } else {
+      const cards = Array.isArray(seen[0].after_cohorts) ? seen[0].after_cohorts : null;
+      same("cohorts_count", cards?.length);
+      const mature = { ...ids.mature_cohort, ruleVersion: ids.rule_version, maturityDays: ids.observation_window_days };
+      const matches = (cards ?? []).filter(card =>
+        card && Object.keys(card).length === Object.keys(mature).length
+        && Object.entries(mature).every(([key, value]) => card[key] === value));
+      if (matches.length !== 1) errors.push("UC-12.normal: mature_cohort is not one of the UC-12.entry cohort cards");
+    }
+  }
+  return errors;
+}
+
 export function validateDev10PassedItem(item) {
   const errors = [];
   if (!item || item.status !== "passed") return errors;
@@ -439,9 +494,8 @@ export function validateDev10PassedItem(item) {
       errors.push("UC-01.recovered: answer_sha256 must be 64-hex");
     }
     if (![200, 202].includes(ids.replay_status)) errors.push("UC-01.recovered: replay_status must be 200 or 202");
-    if (!nonEmptyString(ids.replay_outcome) || ["quarantined", "rejected", "failed"].includes(ids.replay_outcome.toLowerCase())) {
-      errors.push("UC-01.recovered: invalid replay_outcome");
-    }
+    // The seeded receipt; UC-01.entry reads the same state as 附件無法讀取.
+    if (ids.replay_outcome !== "attachment_unreadable") errors.push("UC-01.recovered: replay_outcome must keep the original receipt state");
     if (!nonEmptyString(ids.replay_event_id)) errors.push("UC-01.recovered: missing replay_event_id");
     if (!isPositiveInt(ids.event_version)) errors.push("UC-01.recovered: event_version must be positive int");
     if (!roles.includes("cms-operator")) errors.push("UC-01.recovered: missing role cms-operator");
@@ -463,7 +517,7 @@ export function validateDev10PassedItem(item) {
     if (!idList.every(nonEmptyString) || new Set(idList).size !== 4) {
       errors.push("UC-02.recovered: catalog IDs (v1, v2, prior_approved, candidate) must be distinct non-empty strings");
     }
-    if (!nonEmptyString(ids.portfolio_ref)) errors.push("UC-02.recovered: missing portfolio_ref");
+    if (ids.portfolio_ref !== DEV10_PORTFOLIO_REF) errors.push("UC-02.recovered: portfolio_ref must be the DEV-10 fixture lineage");
     if (!Number.isInteger(ids.snapshot_version) || ids.snapshot_version < 3) {
       errors.push("UC-02.recovered: snapshot_version must be >= 3");
     }
@@ -595,6 +649,7 @@ export function validateDev10PassedItem(item) {
       errors.push(`UC-12.normal: rule_version must equal v${ids.rule_number}, got ${ids.rule_version}`);
     }
     if (!isPositiveInt(ids.cohorts_count)) errors.push("UC-12.normal: cohorts_count must be positive int");
+    if (!Number.isInteger(ids.comparisons_count) || ids.comparisons_count < 0) errors.push("UC-12.normal: comparisons_count must be a non-negative int");
     if (!isPositiveInt(ids.mature_cohorts_count)) errors.push("UC-12.normal: mature_cohorts_count must be >= 1");
     if (!isPositiveInt(ids.mature_denominator)) errors.push("UC-12.normal: mature_denominator must be >= 1");
     if (!isPositiveInt(ids.observation_window_days)) errors.push("UC-12.normal: observation_window_days must be >= 1");
@@ -799,6 +854,7 @@ export function validateEvidenceBundle(bundle, scope, scopes = SCOPES) {
   for (const id of expected) {
     if (!seen.has(id)) errors.push(`missing id: ${id}`);
   }
+  errors.push(...validateDev10Controls(bundle?.items || []));
   return errors;
 }
 

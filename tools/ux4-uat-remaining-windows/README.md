@@ -805,6 +805,75 @@ PY
 
 **尚未取得的證據：** 本輪改動了 `UC-19.return` 與 `X8` 的收證動作，`a5830441` 原件不能代表新候選的 Edge 結果。新候選的 PR 建立後會重跑三組 Windows 收證，審查時須以該同版原件為準。
 
-**仍無法獨立對照的欄位：** `UC-01.recovered` 的重放事件與答案摘要、`UC-04.exception` 的申請與契約版次、`UC-07.return` 的簽署要求與回調編號，在瀏覽器原件中只有一份記錄。這些欄位只由收據 SHA-256 防止事後竄改。
+**無法獨立對照的欄位：** 第六節已重新盤點，並更正本節原先不完整的清單。
 
-離線結果：DEV-7 `38/38`、DEV-8 `18/18`、DEV-9 `83/83`；DEV-9 收據 47 項，46 項通過、1 項因未提供 `UX4_R4_OPERATIONS_ZIP` 略過；原型收據 `8/8`。
+離線結果：DEV-7 `38/38`、DEV-8 `18/18`、DEV-9 `83/83`；DEV-9 收據 47 項，46 項通過、1 項因缺 R5 舊原件（`UX4_R5_OPERATIONS_ZIP`）略過；原型收據 `8/8`。
+
+### 六、欄位綁定重新盤點與 `6a924d0e` 原件狀態（分支 `claude2/ux4-uat-dev-10`）
+
+以 `a5830441` 三組真實原件，對 21 筆中已通過的 12 筆逐欄改值或刪除，再交驗證器判定。`6a924d0e` 的驗證器仍會接受下表的竄改。本輪只改驗證器，沒有改收證動作，所以 `6a924d0e` 的原件仍可用新驗證器核對。
+
+| 案例 | `6a924d0e` 仍接受的竄改 | 本輪對照來源 | 配對反例 |
+| --- | --- | --- | --- |
+| `UC-01.recovered` | 改 `answer_sha256`、`event_version`、`replay_outcome` | `UC-01.entry` 另次開啟同一收件的摘要、版次，以及畫面「附件無法讀取 · 來源版次 2」。`replay_outcome` 須為原收件狀態，取代原先只排除三個字詞的檢查 | 兩案任一邊改值或缺值 |
+| `UC-02.recovered` | 改 `catalog_id_v1`、`catalog_id_v2`、`portfolio_ref` | v1 對 `UC-02.exception`，v2 對 `UC-02.normal`。`portfolio_ref` 須為夾具的 DEV-10 系譜，取代原先只查非空的檢查 | 改值、v1 與 v2 對調、換成 `001` 系譜 |
+| `UC-04.exception` | 把 `contract_id` 換成已同步案的契約 | 申請與契約都不得等於 `UC-04.normal` 的已同步案 | 契約或申請與已同步案相同 |
+| `UC-12.normal` | 改 `cohorts_count`，刪 `comparisons_count` | 群組數與成熟群組須對應 `UC-12.entry` 畫面的群組卡。`comparisons_count` 須為非負整數 | 改群組數、刪除或負值、卡片清單為空或月份不同 |
+| `UC-19.exception` | 改或刪 `period` | `UC-19.normal` 送出申報時的期間 | 改值、刪除 |
+| `flow-control` | 改 `refund_version` | `X8` 另頁讀取同一筆退款的版次、分錄與退款 ID | 三欄各改一次 |
+
+對照案沒有通過時，被對照的案例也不得通過。DEV-7／DEV-8 的規則在 JS 與 Python 兩端相同，DEV-9 的規則在 Python 收據驗證器。
+
+**原件裡沒有第二份讀回，無法獨立對照的欄位：**
+
+| 案例 | 欄位 | 目前只驗到 |
+| --- | --- | --- |
+| `UC-01.recovered` | `replay_event_id` | 非空 |
+| `UC-04.exception` | `application_version`、`evaluation_version` | 正整數 |
+| `UC-04.exception` | `contract_id` | 非空，且不是已同步案的契約 |
+| `UC-07.return` | `signature_request_id`、`callback_receipt_id`、`callback_event_id` | 非空 |
+| `UC-07.return` | `version` | 正整數。畫面只顯示 `version_number` |
+| `UC-12.normal` | `comparisons_count` | 非負整數 |
+| `X3` | `version` | 有值。畫面只顯示評估次數與規則版次，沒有匹配版次 |
+
+這些欄位只靠收據 SHA-256 防止事後竄改，不能當成獨立證據。
+
+**`6a924d0e` 同版原件：** 三份 ZIP 尚未取得，所以逐案分類、圖像核對及同版 390 列對帳都還沒做。以下只來自 job 日誌：
+
+| 批次 | Run／attempt | Artifact ID | 日誌統計（過／敗／未執行） | 日誌列出的產品失敗 | 收據 SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| DEV-7 | `52697188759`／1 | `18217813119` | 29／4／2 | `UC-01.return`、`UC-02.return`、`UC-06.entry`、`UC-06.recovered` | `bfbc77abe98c9c7330fb4d4621bb10c396b73e1854c04ffe79fd47fdaf100c84` |
+| DEV-8 | `52697188896`／1 | `18217279816` | 32／1／2 | `UC-08.recovered` | `1967586f65d50362e7b897a4bef5d444fc15430db70df7da6dfdd4333e10c185` |
+| DEV-9 | `52697188752`／1 | `18218043819` | 70／1／18 | `F13` | `f596b6232fb11f3065332cb966fc696075d831a5eed71938e72d9e2c293cba20` |
+
+六項失敗與凍結 `M` 的已知產品失敗相同，全部保留。日誌沒有列出未執行項的 ID，不能用 `a5830441` 的清單代替。`52697188839`／1 只代表 `Specification and database verification` 成功，不是完整 CI 或產品驗收。
+
+取得 ZIP 後，先核對封存檔 SHA-256（DEV-7 `aa77a09c58afef77b18a548fdfa1dc94b08ec6a5f7d9c9046b328caf9e0e598b`、DEV-8 `1088d7179ef1e8e05e3db8587d9488ddeff7b1322774fdb3292aa2134a3897c8`、DEV-9 `cb57ab04ba5fdaa81f8e298a9a1ef03047709d230d1c40c5c7e52c135941e9f8`），解壓至 `$OUT/{dev7,dev8,rem,proto}` 後執行：
+
+```sh
+python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
+  --reconcile-matrix --require-complete-390 \
+  --runner-sha 6a924d0ecbff75d3c85c7e8be0e3e4b377c8b0a8 \
+  --prototype-runner-sha 45050e6e6b992fed6f193c5e8b098b81ffcfdcc4 \
+  --batch "$OUT/dev7/evidence"=bfbc77abe98c9c7330fb4d4621bb10c396b73e1854c04ffe79fd47fdaf100c84 \
+  --batch "$OUT/dev8/evidence"=1967586f65d50362e7b897a4bef5d444fc15430db70df7da6dfdd4333e10c185 \
+  --batch "$OUT/rem/evidence"=f596b6232fb11f3065332cb966fc696075d831a5eed71938e72d9e2c293cba20 \
+  --batch "$OUT/proto/evidence"=9626d1f1995acf7cf2376b2e6134f533f053aae991a573a656e41db807b1058d \
+  --report-json "$OUT"/reconcile-390-6a924d0e.json \
+  --report-md "$OUT"/reconcile-390-6a924d0e.md
+```
+
+本分支的新 SHA 會另收一輪原件。`6a924d0e` 的原件只能代表 `6a924d0e`。
+
+**本輪檢查結果：**
+
+| 檢查 | 結果 |
+| --- | --- |
+| Node 回歸 | DEV-7 `38/38`、DEV-8 `18/18`、DEV-9 `83/83` |
+| DEV-9 收據回歸 | 47 項中 46 項通過，1 項略過（缺 runner `8522d125` 的 R5 舊原件）。提供 `UX4_R4_OPERATIONS_ZIP` 的真實原件測試已實跑通過 |
+| 原型回歸 | `tests/e2e/ux4_uat/windows` `14/14`、`tools/ux4-uat-prototype-windows` `8/8` |
+| `a5830441` 原件的正式 390 對帳 | exit `0`：`131` 過、`6` 敗、`22` 非原型未執行、`231` 原型未執行，無重複或缺漏 |
+| 混版與缺件 | 舊原件冒充 `6a924d0e`、缺 DEV-8、重複 DEV-7、錯原型 SHA、錯摘要、混入 `c2ee3738`，皆 exit `1` |
+| 上輪竄改清單 | Python `129` 筆、JS `20` 筆全部拒收 |
+
+`a5830441` 的結果只證明驗證器行為，不代表 `6a924d0e` 或本分支新 SHA 的 Edge 實測。
