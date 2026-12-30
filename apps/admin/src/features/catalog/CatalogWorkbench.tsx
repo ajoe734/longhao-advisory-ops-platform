@@ -103,7 +103,7 @@ export function CatalogWorkbench({
   onRevise?: (record: PortfolioCatalogRecord, draft: DescriptionDraft, isCurrent: () => boolean,
     saved: () => void) => Promise<void | "refresh">;
   onConfirmRisk?: (record: PortfolioCatalogRecord, body: RiskConfirmation, isCurrent: () => boolean) => Promise<void | "refresh">;
-  onCheckSync?: (record: PortfolioCatalogRecord) => void;
+  onCheckSync?: (record: PortfolioCatalogRecord, view: OpenRequest["view"]) => void;
   onReload: () => void;
 }) {
   // Claim the row synchronously, before React commits disabled.
@@ -308,6 +308,14 @@ export function CatalogWorkbench({
     </div>;
   }
 
+  function syncProps(record: CatalogListRow, view: OpenRequest["view"]) {
+    return {
+      sync: sync?.id === record.id ? sync : undefined,
+      syncing: syncing === record.id,
+      onCheckSync: onCheckSync && !unanswered(unconfirmed, record) ? () => onCheckSync(record, view) : undefined,
+    };
+  }
+
   const selected = state.kind === "ready" && picked?.records === state.value
     ? state.value.find(row => row.id === picked.id) : undefined;
   if (picked && !selected) setPicked(null);
@@ -355,9 +363,7 @@ export function CatalogWorkbench({
     <SourceRevisionComparison records={state.value} />
     {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)}>
       <ListingOverview key={`${rowKey(selected)}:${selected.version}`} record={selected} records={state.value}
-        sync={sync?.id === selected.id ? sync : undefined} syncing={syncing === selected.id}
-        isCurrent={() => state.value.includes(selected)}
-        onCheckSync={onCheckSync && !unanswered(unconfirmed, selected) ? () => onCheckSync(selected) : undefined} />
+        isCurrent={() => state.value.includes(selected)} {...syncProps(selected, "details")} />
       {detailActions(selected, state.value)}
     </PortfolioSourceDetails>}
     {revising && revisingRow && <DescriptionRevision key={revising.sequence} record={revisingRow}
@@ -369,6 +375,7 @@ export function CatalogWorkbench({
         void hold(revisingRow, undefined, () => onRevise(revisingRow, draft, () => generation === sequence.current, saved));
       }} />}
     {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
+      {...syncProps(reviewing, "review")}
       records={state.value} baseline={state.value.find(row => row.id === reviewing.baseline?.record_id)}
       initialDraft={choice.initialDraft} isCurrent={() => checkSelection(choice)}
       onChoose={action => choose(reviewing, state.value, action, choice.trigger)}

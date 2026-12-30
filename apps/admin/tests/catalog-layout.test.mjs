@@ -77,7 +77,7 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
 
   // A — after submission the same operator cannot approve. An unknown receipt only permits lookup.
   await open("product");
-  await read(page.locator(".status.loaded"), "1/14 已載入・本機降級模式");
+  await page.getByText("1/14 已載入・本機降級模式", { exact: true }).waitFor();
   const [model, source, times] = await row("model-a").evaluate(tr =>
     Array.from(tr.cells).slice(0, 3).map(cell => cell.innerText));
   assert.match(model, /^平衡模型\nbalanced · TW · model-a$/);
@@ -117,10 +117,19 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
   await click(details, "查原目錄同步");
   await read(details, "結果未知，對外目錄尚無回執");
   await capture("S02.1-sync-unknown", details);
+  await click(details, "查看上架審查");
+  await read(review, "同步未知");
+  await read(review, "結果未知，對外目錄尚無回執");
+  await capture("S02.2-sync-unknown", review);
+  const reviewsBeforeReceipt = server.posts("/reviews").length;
+  assert.deepEqual(await server.run("result = public()"), []);
   await server.run('h.sync.result = "accepted"');
-  await click(details, "查原目錄同步");
+  await click(review, "查原目錄同步");
+  await read(review, "對外目錄已接收；會員可見");
+  await capture("S02.2-sync-confirmed", review);
   await read(details, "對外目錄已接收；會員可見");
   assert.equal(server.posts("/sync-checks").length, 2);
+  assert.equal(server.posts("/reviews").length, reviewsBeforeReceipt);
   assert.deepEqual(await server.run("result = public()"), [["model-a", 1, "description-v1"]]);
 
   // B — the affected audience and the required treatment plan belong to this revision alone.

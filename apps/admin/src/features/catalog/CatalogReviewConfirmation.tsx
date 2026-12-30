@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, type FormEvent } from "react";
 import { StatePanel } from "../../shell/states";
+import { SyncField, type SyncProps } from "./ListingOverview";
 import { changedFields, changeLabels, isPending, pauseGuidance, reviewingRole, revisionLabel, riskLabels, roleLabels, serviceStatus } from "./modelStatus";
 import { actionLabel, formatTime, listingLabel, SourceChangeNotice } from "./PortfolioSourceDetails";
 import { initialFields, needsImpact, readDecision, ReviewDecisionFields, type Subject } from "./ReviewDecision";
@@ -34,7 +35,9 @@ function Differences({ record, baseline }: Subject) {
 }
 
 /** S02.2. Without ``action`` it is the review summary. The service decides who may do what. */
-export function CatalogReviewConfirmation({ record, records, baseline, action, initialDraft, isCurrent, onChoose, onCancel, onConfirm }: Subject & {
+export function CatalogReviewConfirmation({
+  record, records, baseline, action, initialDraft, isCurrent, onChoose, onCancel, onConfirm, ...sync
+}: Subject & SyncProps & {
   record: CatalogListRow;
   records: PortfolioCatalogRecord[];
   action?: ReviewAction;
@@ -87,6 +90,7 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
       <div><dt>預定動作</dt><dd>{action ? actionLabel(action) : "尚未選擇"}</dd></div>
       <div><dt>生效時間</dt><dd>{record.effective_at ? formatTime(record.effective_at) : "待核定"}</dd></div>
       <div><dt>期限</dt><dd>依核定時限（待核定）</dd></div>
+      {!action && !denied && <SyncField record={record} {...sync} />}
     </dl>
     {guidance && <p>{guidance}。</p>}
     {record.source_change
