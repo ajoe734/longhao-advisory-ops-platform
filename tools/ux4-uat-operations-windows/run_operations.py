@@ -375,7 +375,7 @@ def _validate_dev10_passed_causal_fields(
         require("cms-operator" in roles_used, f"{item_id}: missing required role cms-operator")
         require(
             _has_http(http_responses, "GET", "/api/v1/customers", (200,))
-            and _has_http(http_responses, "GET", f"/api/v1/customers/{before_cid}", (200,))
+            and _has_http(http_responses, "GET", f"/api/v1/customers/{before_cid}/360", (200,))
             and _has_http(http_responses, "GET", f"/api/v1/legendflow/registrations/{reg_id}", (200,)),
             f"{item_id}: missing required customer/registration readback HTTP calls",
         )
@@ -2578,8 +2578,24 @@ def serve_operations_scenario():
             seeder.call = orig_call
 
     def extend(seeder, records):
-        original_extend(seeder, records)
-        prepare_dev10_operations_fixture(seeder, records, captured_reg_v2=captured["reg_v2"], **delayed)
+        # Defer M09 channel_send.seed_accepted until after DEV-10 seeding finishes:
+        # prepare_dev10_operations_fixture invokes world.tick(), which would otherwise
+        # auto-reconcile recovery.recoverable from unknown to accepted before Edge starts.
+        channel = seeder.service("M09", "channel_send")
+        orig_seed_accepted = channel.seed_accepted
+        deferred_seed_accepted: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def defer_seed_accepted(*args, **kwargs):
+            deferred_seed_accepted.append((args, kwargs))
+
+        channel.seed_accepted = defer_seed_accepted
+        try:
+            original_extend(seeder, records)
+            prepare_dev10_operations_fixture(seeder, records, captured_reg_v2=captured["reg_v2"], **delayed)
+        finally:
+            channel.seed_accepted = orig_seed_accepted
+        for args, kwargs in deferred_seed_accepted:
+            orig_seed_accepted(*args, **kwargs)
 
     with (
         patch.object(sub_qa, "prepare_catalog", prepare_catalog),

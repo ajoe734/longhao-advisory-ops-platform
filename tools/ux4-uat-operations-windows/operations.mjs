@@ -445,7 +445,7 @@ export function validateDev10PassedItem(item) {
     if (!nonEmptyString(ids.replay_event_id)) errors.push("UC-01.recovered: missing replay_event_id");
     if (!isPositiveInt(ids.event_version)) errors.push("UC-01.recovered: event_version must be positive int");
     if (!roles.includes("cms-operator")) errors.push("UC-01.recovered: missing role cms-operator");
-    if (!hasHttp(resps, "GET", "/api/v1/customers") || !hasHttp(resps, "GET", `/api/v1/customers/${ids.before_customer_id}`) || !hasHttp(resps, "GET", `/api/v1/legendflow/registrations/${ids.registration_id}`)) {
+    if (!hasHttp(resps, "GET", "/api/v1/customers") || !hasHttp(resps, "GET", `/api/v1/customers/${ids.before_customer_id}/360`) || !hasHttp(resps, "GET", `/api/v1/legendflow/registrations/${ids.registration_id}`)) {
       errors.push("UC-01.recovered: missing required customer/registration readback HTTP calls");
     }
     if (!hasUi(ui, "fill", "姓名") && !hasUi(ui, "fill", "客戶") && !hasUi(ui, "click", "搜尋")) {

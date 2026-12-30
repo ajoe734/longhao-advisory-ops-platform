@@ -69,7 +69,7 @@ function applyDev10Defaults(item) {
     ];
     item.http_responses = [
       { method: "GET", path: "/api/v1/customers", status: 200 },
-      { method: "GET", path: `/api/v1/customers/${custId}`, status: 200 },
+      { method: "GET", path: `/api/v1/customers/${custId}/360`, status: 200 },
       { method: "GET", path: "/api/v1/legendflow/registrations/reg-0", status: 200 },
     ];
     item.original_ids = {
