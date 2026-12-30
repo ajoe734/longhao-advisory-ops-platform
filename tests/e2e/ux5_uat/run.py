@@ -1086,7 +1086,7 @@ class ServiceFlow:
     @staticmethod
     def desk(s):
         from datetime import timedelta
-        from longhao_platform.synthetic_seed import iso, onboard_customer, publish_research, seed_configuration
+        from longhao_platform.synthetic_seed import _consent, iso, onboard_customer, publish_research, seed_configuration
         from modules.service_cases.ports import WorkSession
         from qa.test_ux_v4_service import AGENT, MEMBER, REVIEWER, detail, handoff, open_case
         from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
@@ -1105,7 +1105,7 @@ class ServiceFlow:
         flow.to_adviser(s, ids["question"])
         ids["handed"] = case("合成登入問題", "access")
         s.call(AGENT, "POST", f"/service-cases/{ids['handed']}/escalations", dict(
-            target_queue="technical", reason_code="login_provider_check", due_at=iso(s.now + timedelta(days=1)),
+            target_queue="technical", reason_code="查登入服務商紀錄", due_at=iso(s.now + timedelta(days=1)),
             minimum_necessary_context_asset_id=s.asset("合成登入錯誤紀錄").asset_id), etag=detail(s, ids["handed"]).etag)
         ids["restricted"] = case("合成專責事項", "billing")
         s.call(AGENT, "POST", f"/service-cases/{ids['restricted']}/escalations", dict(
@@ -1125,6 +1125,9 @@ class ServiceFlow:
         flow.activity_costs(s, row, amount=None, complete=False, budget="900", estimate="1100")
         ids["served"] = served["id"]
         ids["activity"] = s.call(AGENT, "POST", "/service-activities", briefing(s, profile, usable)).body["id"]
+        ids["willing"] = s.call(AGENT, "POST", "/service-activities", briefing(
+            s, profile, usable, title="合成會員交流會")).body["id"]
+        ids["consent"] = _consent(s, customer, "marketing", "synthetic activity follow-up")
         ids["signed_in"] = s.asset("合成簽到").asset_id
         return ids
 
@@ -1211,6 +1214,15 @@ class ServiceFlow:
             refund = seed.world.modules["M14"].repository.snapshot().refunds[receipt.TENANT, self.ids[name]["refund_id"]]
             cases["activity"] = dict(attendance=person.attendance, follow_up=person.follow_up, revisions=len(person.revisions),
                                      sales_unchanged=self.sales_effects(seed) == self.sales[name])
+            willing = state.activities[receipt.TENANT, self.ids[name]["willing"]]
+            attendee, = willing.participants
+            opened = [c for c in state.cases.values() if c.activity_id == willing.id]
+            if len(opened) == 1:
+                follow, = opened
+                self.ids[name]["follow"] = follow.id
+                cases["follow"] = dict(state=follow.status, origin=follow.service_origin, attendance=attendee.attendance,
+                                       agreement=attendee.follow_up, customer_matches=follow.customer_id == attendee.customer_id,
+                                       consent_matches=follow.contact_consent_id == attendee.contact_consent_id == self.ids[name]["consent"])
             cases["refund"]["refund"] = refund.status
         return dict(ids=self.ids, http=self.http, reviews=reviews, cases=cases, time_records=time_records)
 

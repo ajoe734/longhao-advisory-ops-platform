@@ -1,5 +1,6 @@
+import { createDataGapHttpPort, createImprovementHttpPort, createImprovementReader } from "./AnalyticsImprovementHttpPort";
 import { dataGapSession, improvementSession } from "./AnalyticsImprovementSession";
-import { AnalyticsImprovementComparison, AnalyticsImprovementHandoff, type ImprovementPort } from "./AnalyticsImprovementHandoff";
+import { AnalyticsImprovementComparison, AnalyticsImprovementHandoff, type ImprovementPort, type ImprovementWorkRef } from "./AnalyticsImprovementHandoff";
 import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { instantMicros, validDay } from "./AnalyticsTime";
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
@@ -20,7 +21,10 @@ export type Metric = Summary & {
   unit: "ratio" | "minutes" | "TWD"; source_version: string | null; can_drill: boolean;
   groups: (Summary & { key: string })[];
 };
-export type Metrics = Envelope & { metrics: Metric[]; can_view_economics: boolean };
+export type Metrics = Envelope & {
+  metrics: Metric[]; can_view_economics: boolean;
+  handoff?: { improvement_version: number | null; data_gap_version: number | null; works: ImprovementWorkRef[] };
+};
 type Source = { module: string; resource: string; id: string; at: string; version: string; link: string | null };
 export type Selection = { metric: Metric; group?: string; offset: number };
 export type RecordPage = Envelope & {
@@ -683,10 +687,14 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   };
   const policyState = economicsResult.kind === "ready" ? economicsResult.value.policy_state : undefined;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
-  const hasDimensionFilters = Boolean(filters.source?.trim() || filters.service?.trim() || filters.rule_version?.trim());
+  const dimensions = {
+    ...(filters.source?.trim() && { source: filters.source.trim() }),
+    ...(filters.service?.trim() && { service: filters.service.trim() }),
+    ...(filters.rule_version?.trim() && { rule_version: filters.rule_version.trim() }),
+  };
   return {
     economics, result, column: display && { data: display, costs, policyState, onSelect: setSelection },
-    selection: showDrill, setSelection, drill, conflict, costs, economicsResult, hasDimensionFilters,
+    selection: showDrill, setSelection, drill, conflict, costs, economicsResult, dimensions, hasDimensionFilters: Object.keys(dimensions).length > 0,
     retryEconomics: () => setEconRetry(n => n + 1),
   };
 }
@@ -769,6 +777,9 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
       session.revoke();
       gapSession.revoke();
     } else if (current) {
+      gapSession.revoke(request => request.scope === "metric"
+        ? current.data.metrics.some(metric => metric.id === request.metric && metric.can_drill && metric.state !== "restricted")
+        : current.data.can_view_economics);
       for (const metric of current.data.metrics) {
         if (!metric.can_drill || metric.state === "restricted") session.revoke(metric.id);
       }
@@ -778,6 +789,16 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
   // to it, even when the response uses an equivalent timezone offset.
   const anchor = analysis.result.kind === "ready" ? analysis.result.value : undefined;
   const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!anchor, saved, "baseline", anchor);
+  const access = anchor?.mode === "module_data" ? anchor.handoff : undefined;
+  const ports = useMemo(() => {
+    const target = (version?: number | null) => version == null ? undefined : { expected_version: version };
+    const improvement = improvementPort ?? createImprovementHttpPort(fetcher, target(access?.improvement_version), access);
+    return {
+      improvement,
+      reader: improvement ?? (access?.works.length ? createImprovementReader(fetcher, access) : undefined),
+      gaps: dataGapPort ?? createDataGapHttpPort(fetcher, target(access?.data_gap_version)),
+    };
+  }, [access, fetcher, improvementPort, dataGapPort]);
   const previous = baseline.column;
   const restore = useSourceReturn(saved, layoutSettled(analysis) &&
     (!current || !query.baseline || layoutSettled(baseline)));
@@ -797,7 +818,7 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
     }
   }, [analysis.result, baseline.result, current, filter, query, saved, view]);
   const serverFilters = <AnalyticsServerFilter query={query.analysis} onApply={onApplyServerFilters} />;
-  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} dataGapPort={dataGapPort} dataGapSession={gapSession} />;
+  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} dataGapPort={ports.gaps} dataGapSession={gapSession} />;
   if (!current) return <>
     {gaps}
     {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}
@@ -825,15 +846,15 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
     <div className={previous ? "analytics-periods" : undefined}>
       <SourceNavigation.Provider value={{ side: "analysis", view: saved, restore }}>
         <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload}>
-          <AnalyticsImprovementHandoff session={session} view={analysis} port={improvementPort} />
+          <AnalyticsImprovementHandoff session={session} view={analysis} port={ports.improvement} />
         </PeriodDetails>
       </SourceNavigation.Provider>
       {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved, restore }}>
         <PeriodDetails view={baseline} label="基準期間" reload={reload} />
       </SourceNavigation.Provider>}
     </div>
-    {improvementPort?.compare && query.analysis.mode === "module_data" && (
-      <AnalyticsImprovementComparison session={session} view={analysis} port={improvementPort} />
+    {ports.reader?.compare && query.analysis.mode === "module_data" && (
+      <AnalyticsImprovementComparison session={session} view={analysis} port={ports.reader} />
     )}
   </>;
 }

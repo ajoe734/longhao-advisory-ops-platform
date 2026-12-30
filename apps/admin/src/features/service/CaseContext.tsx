@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from "react";
 import { StatePanel } from "../../shell/states";
 import { taipeiTime } from "../../shell/runtime";
+import { CATEGORY, CHANNELS, DELIVERY as DISPATCH, PRIORITY, RETURN_REASON_CODES, reasonText } from "../service_cases/labels";
 import type { CaseCategory } from "../service_cases/types";
 import type { CaseContextValue, CaseEvent, ServiceWorkspaceCase } from "./api";
-import { CHANNELS } from "./CaseIntake";
 
 const EVENT: Record<string, string> = {
   started: "受理", assigned: "指派", escalated: "轉交", progress: "處理進度", returned: "退回補正", reopened: "重開",
@@ -22,15 +22,11 @@ const REFUND: Record<string, string> = {
   confirmed: "已確認退款", accounting_adjusted: "已退款並完成帳務", closed: "已完成", rejected: "財會已拒絕", unavailable: "暫時讀不到",
 };
 const DELIVERY: Record<string, string> = {
-  queued: "已排程", accepted: "通路已接受", sent: "已送出", delivered: "已送達，不代表已讀", failed: "送出失敗",
-  expired: "已過期", suppressed: "已停止發送", unknown: "結果待查", unavailable: "暫時讀不到",
+  ...DISPATCH, delivered: "已送達，不代表已讀",
+  suppressed: "已停止發送", unavailable: "暫時讀不到",
 };
 const RESEARCH: Record<string, string> = {
   published: "有效", withdrawn: "已撤回", replaced: "已有更正版", expired: "已過期", queued: "尚未發布", unavailable: "暫時讀不到",
-};
-const CATEGORY: Record<CaseCategory, string> = {
-  billing: "帳務", access: "登入與權益", technical: "網站問題", contract: "契約服務", research_question: "研究說明或個別建議",
-  application: "申辦", refund: "退款", complaint: "申訴", other: "其他",
 };
 const RELATION = { original: "原案", joined: "已併入本案", possible_duplicate: "可能同案" };
 
@@ -42,6 +38,17 @@ function reader(event: FormEvent<HTMLFormElement>) {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   return (name: string) => String(form.get(name) ?? "").trim();
+}
+
+export function queueLabel(queue: string) {
+  return QUEUE[queue] ?? "承辦單位";
+}
+
+/** Whether the queue holding this case may not be named here. Work saved after the hand-over does not reveal it. */
+export function restrictedHandoff(item: ServiceWorkspaceCase): boolean {
+  if (!item.handoff_queue) return false;
+  const handoff = [...item.context?.events ?? []].reverse().find(row => row.target_queue);
+  return handoff ? handoff.restricted : item.handoff_queue === "compliance";
 }
 
 /** The research this case can still cite in a reply. A withdrawn or replaced version is shown, never cited. */
@@ -56,7 +63,7 @@ export function CaseContext({ item, edits, run }: { item: ServiceWorkspaceCase; 
   if (!context) return <p role="alert">原案脈絡未載入，無法確認原問題與前次承諾。請重讀原案。</p>;
   const can = (action: CaseAction) => item.allowed_actions.includes(action);
   return <>
-    <CaseFacts context={context} />
+    <CaseFacts item={item} context={context} />
     {item.work_queue === "advisory" && !context.contract && <p role="status">本案未連結有效契約服務。請先明確回覆可處理與超出的範圍；客戶另有新增需求時才交業務，不以升級作為處理原問題的條件。</p>}
     <OriginalProblem item={item} context={context} />
     <CaseHistory context={context} />
@@ -79,8 +86,7 @@ export function CaseContext({ item, edits, run }: { item: ServiceWorkspaceCase; 
     }}>
       <h3>退回處理</h3>
       <label>缺漏類型<select name="gap">
-        <option value="missing_customer_answer">未回答原問題</option><option value="missing_evidence">缺少證據</option>
-        <option value="unfinished_subtask">子任務未完成</option><option value="time_record_unclear">工時需校正</option>
+        {Object.entries(RETURN_REASON_CODES).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
       </select></label>
       <label>具體缺漏<textarea name="missing" maxLength={4000} required /></label>
       <button type="submit">退回承辦補正</button>
@@ -88,17 +94,16 @@ export function CaseContext({ item, edits, run }: { item: ServiceWorkspaceCase; 
   </>;
 }
 
-function CaseFacts({ context }: { context: CaseContextValue }) {
-  const last = context.events[context.events.length - 1];
+function CaseFacts({ item, context }: { item: ServiceWorkspaceCase; context: CaseContextValue }) {
   const returned = [...context.events].reverse().find(row => row.action === "returned" || row.action === "progress");
   const { research } = context;
   return <>
-    {returned?.action === "returned" && <StatePanel kind="returned" issue={returned.note ?? returned.reason_code ?? "請洽覆核者"} owner="目前承辦"
+    {returned?.action === "returned" && <StatePanel kind="returned" issue={returned.note ?? (returned.reason_code ? reasonText(returned.reason_code) : "請洽覆核者")} owner="目前承辦"
       method="補正後儲存處理" release="已回應缺漏並記錄下一步" reviewPoint="結案確認" />}
-    {last?.restricted && <p role="status">此事項由專責人員處理中，一般服務頁不顯示內容。請勿向客戶說明原因。</p>}
+    {restrictedHandoff(item) && !["resolved", "closed"].includes(item.state) && <p role="status">此事項由專責人員處理中，一般服務頁不顯示內容。請勿向客戶說明原因。</p>}
     {research && research.state && research.state !== "published" && <section className="panel worklist-state error" role="alert" data-state="research-unusable">
       <h3>研究{RESEARCH[research.state] ?? "目前不可引用"}，不能用於新的回覆</h3>
-      <p>客戶當時收到的版本 {research.publication_id}{research.withdrawal_reason && `・撤回原因 ${research.withdrawal_reason}`}
+      <p>客戶當時收到的版本 {research.publication_id}{research.withdrawal_reason && `・撤回原因 ${reasonText(research.withdrawal_reason)}`}
         {research.replacement_publication_id && `・更正版 ${research.replacement_publication_id}`}</p>
       <p>請顧問改用有效研究，或送研究確認。原引用會保留。</p>
     </section>}
@@ -109,13 +114,13 @@ function CaseFacts({ context }: { context: CaseContextValue }) {
     <section className="panel ux-service-stack" aria-label="原交易與交付">
       <h3>原契約、款項、交付與研究</h3>
       <dl className="ux-service-facts">
-        {context.contract && <><dt>契約</dt><dd>{context.contract.id}・{CONTRACT[context.contract.state] ?? context.contract.state}
+        {context.contract && <><dt>契約</dt><dd>{context.contract.id}・{CONTRACT[context.contract.state] ?? "狀態待確認"}
           {context.contract.ended_at && `・終止於 ${taipeiTime(context.contract.ended_at)}`}</dd></>}
-        {context.payment && <><dt>原付款</dt><dd>{context.payment.id}・{PAYMENT[context.payment.state] ?? context.payment.state}</dd></>}
-        {context.refund && <><dt>原退款</dt><dd>{context.refund.id ?? "編號未知"}・{REFUND[context.refund.state] ?? context.refund.state}</dd></>}
-        {context.delivery && <><dt>原交付</dt><dd>{context.delivery.id}・{DELIVERY[context.delivery.state] ?? context.delivery.state}
+        {context.payment && <><dt>原付款</dt><dd>{context.payment.id}・{PAYMENT[context.payment.state] ?? "狀態待確認"}</dd></>}
+        {context.refund && <><dt>原退款</dt><dd>{context.refund.id ?? "編號未知"}・{REFUND[context.refund.state] ?? "狀態待確認"}</dd></>}
+        {context.delivery && <><dt>原交付</dt><dd>{context.delivery.id}・{DELIVERY[context.delivery.state] ?? "狀態待確認"}
           ・受影響自 {taipeiTime(context.delivery.affected_at)}・{context.delivery.recovered_at ? `已於 ${taipeiTime(context.delivery.recovered_at)} 恢復` : "尚未確認恢復"}</dd></>}
-        {research?.publication_id && <><dt>正式研究</dt><dd>{research.title ?? research.publication_id}・{RESEARCH[research.state ?? "unavailable"] ?? research.state}
+        {research?.publication_id && <><dt>正式研究</dt><dd>{research.title ?? research.publication_id}・{RESEARCH[research.state ?? "unavailable"] ?? "狀態待確認"}
           {research.review_case_id && <>・<a href={`#/reviews/${encodeURIComponent(research.review_case_id)}`}>研究原案</a></>}</dd></>}
         {context.activity && <><dt>來源活動</dt><dd>{context.activity.title}・{taipeiTime(context.activity.scheduled_at)}</dd></>}
       </dl>
@@ -139,16 +144,16 @@ function OriginalProblem({ item, context }: { item: ServiceWorkspaceCase; contex
 }
 
 function eventText(row: CaseEvent) {
-  const target = row.target_queue ? `至${QUEUE[row.target_queue] ?? row.target_queue}` : "";
-  if (row.restricted) return `${EVENT[row.action] ?? row.action}${target}・專責處理中`;
-  return `${EVENT[row.action] ?? row.action}${target}${row.reason_code && !["progress", "started"].includes(row.action) ? `・理由 ${row.reason_code}` : ""}`;
+  if (row.restricted) return `${EVENT[row.action] ?? "案件紀錄"}・專責處理中`;
+  const target = row.target_queue ? `至${queueLabel(row.target_queue)}` : "";
+  return `${EVENT[row.action] ?? "案件紀錄"}${target}${row.reason_code && !["progress", "started"].includes(row.action) ? `・理由 ${reasonText(row.reason_code)}` : ""}`;
 }
 
 function CaseHistory({ context }: { context: CaseContextValue }) {
   return <details className="panel" open={context.resolutions.length > 0}>
     <summary>承諾、交接與處置歷程（{context.events.length}）</summary>
     <ol>{context.events.map((row, index) => <li key={index}>
-      {taipeiTime(row.occurred_at)}・{eventText(row)}{row.note && <p>{row.note}</p>}{row.next_step && <p>下一步：{row.next_step}</p>}
+      {taipeiTime(row.occurred_at)}・{eventText(row)}{!row.restricted && row.note && <p>{row.note}</p>}{!row.restricted && row.next_step && <p>下一步：{row.next_step}</p>}
     </li>)}</ol>
     {context.resolutions.length > 0 && <><h4>各次處置結果</h4><ol>{context.resolutions.map((row, index) => <li key={index}>
       {taipeiTime(row.resolved_at)}・{row.resolution_summary}{row.follow_up_due_at && `・後續 ${taipeiTime(row.follow_up_due_at)}`}
@@ -197,7 +202,7 @@ function ProgressForm({ item, context, run, saved }: {
       onChange={event => setCategory(event.target.value as CaseCategory)}>
       {Object.entries(CATEGORY).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
     <label>優先層級<select name="priority" data-initial={item.priority} defaultValue={item.priority}>
-      <option value="normal">一般</option><option value="high">高</option><option value="urgent">緊急</option></select></label>
+      {Object.entries(PRIORITY).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
     {!context.contract && item.customer_id && <label>補連原契約 ID（選填）<input name="contract" /></label>}
     {!context.payment && item.customer_id && <label>補連原付款 ID（選填）<input name="payment" /></label>}
     <label>已查明的事實<textarea name="note" maxLength={4000} required /></label>

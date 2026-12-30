@@ -410,6 +410,7 @@ class EconomyInput:
     customer_results: CustomerResultSnapshot | None = None
     forecast: ForecastSnapshot | None = None
     blocked_ledger_chains: frozenset[tuple[str, str | None]] = frozenset()
+    statement_version: str | None = None
 
 
 class Facts(Protocol):
@@ -420,6 +421,14 @@ class Facts(Protocol):
 @dataclass(frozen=True)
 class CostStatement:
     """Period-scoped cost ledger read through `cost_statement_port.CostStatementPort`.
+
+    ``version`` is the cross-period cost methodology/statement schema version
+    (for example ``m14-cost-statement-v1``), NOT a per-period revision or month
+    tag (such as ``stmt-2026-01``). Per-period identity belongs to
+    ``(tenant, start, end)`` and individual ``CostInput.evidence.{id, version}``.
+    Cross-period ``service_cost_per_customer`` comparison and
+    ``contribution_delta`` require matching ``CostStatement.version`` so
+    incompatible cost methodologies are never subtracted.
 
     Never populated by HTTP parameters. There is no implicit source: a
     caller must explicitly inject a port, and the only implementation

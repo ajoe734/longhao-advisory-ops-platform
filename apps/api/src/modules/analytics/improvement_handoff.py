@@ -13,7 +13,7 @@ from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import PlatformError, Principal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .domain import ALL_BY_ID, CHAINS, ECON_ROLES, TAIPEI, Period, decimal_wire, local_date_time, wire
+from .domain import ALL_BY_ID, CHAINS, ECON_ROLES, TAIPEI, Period, decimal_wire, is_valid_evidence_version, local_date_time, wire
 from .service import AnalyticsService, _parse_filters
 
 OWNERS = {
@@ -54,6 +54,12 @@ class Selection(Model):
     end: str
     as_of: str
     record_id: str
+    source: str | None = Field(default=None, max_length=160, exclude_if=lambda v: v is None)
+    service: str | None = Field(default=None, max_length=160, exclude_if=lambda v: v is None)
+    rule_version: str | None = Field(default=None, max_length=160, exclude_if=lambda v: v is None)
+
+    def filters(self):
+        return dict(source=self.source, service=self.service, rule_version=self.rule_version)
 
 
 class Reference(Model):
@@ -75,6 +81,7 @@ class Snapshot(Model):
     denominator: str
     evidence: tuple[Reference, ...]
     fingerprint: str
+    population_digest: str
 
 
 class Request(Model):
@@ -113,6 +120,7 @@ class ImprovementWorkRecord(Model):
     module: Literal["M10", "M13", "M06", "M14"]
     owner_id: str
     selection: Selection
+    population_digest: str | None = None
     baseline_value: str
     baseline_numerator: str
     baseline_denominator: str
@@ -131,7 +139,52 @@ class ComparisonRequest(Model):
     as_of: str | None = None
 
 
+class Quality(Model):
+    group: str | None
+    metric: str
+    source_version: str
+    value: str
+    numerator: str
+    denominator: str
+
+
+class Accounting(Model):
+    policy_state: str
+    currency: str | None
+    recognized: str | None
+    collected: str | None
+    refunded: str | None
+    commission_paid: str | None
+    direct_cost: str | None
+    shared_cost: str | None
+    total_cost: str | None
+    contribution: str | None
+    statement_version: str | None
+    evidence_digest: str
+    gaps: tuple[str, ...]
+
+
+class ComparisonPeriod(Model):
+    start: str
+    end: str
+    as_of: str
+    group: str | None
+    metric_version: str
+    source_version: str
+    rule_versions: tuple[str, ...]
+    record_ids: tuple[str, ...]
+    population_digest: str
+    numerator: str
+    denominator: str
+    accounting: Accounting | None
+    quality: tuple[Quality, ...]
+
+
 class ComparisonResult(Model):
+    selection: Selection | None = None
+    baseline: ComparisonPeriod | None = None
+    followup: ComparisonPeriod | None = None
+    contribution_delta: str | None = None
     state: Literal["not_connected", "comparable", "immature", "not_comparable"]
     comparable: bool
     work_id: str
@@ -200,6 +253,12 @@ def _digest(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _result(receipt, digest):
+    if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
+        return Result(state="unknown")
+    return Result(state="confirmed", work_id=receipt.work_id)
+
+
 def _invalid():
     return PlatformError(422, "IMPROVEMENT_INVALID", "請確認問題、責任、措施、目標與觀察期間。")
 
@@ -215,6 +274,25 @@ def _improvement_source_roles(metric_id: str) -> frozenset[str]:
     if metric_id == "service_cost_per_customer":
         return definition.detail_roles & ECON_ROLES
     return definition.detail_roles
+
+
+def can_access_improvements(principal: Principal, modules=None) -> bool:
+    return principal.enabled and principal.actor_type == "human" and any(
+        principal.roles & _improvement_source_roles(metric)
+        for metric, owner in OWNERS.items() if modules is None or owner in modules
+    )
+
+
+def read_authorized_work(port: ImprovementWorkPort, principal: Principal, work_id: str) -> ImprovementWorkRecord:
+    if not can_access_improvements(principal):
+        raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
+    work = port.read(principal, work_id)
+    if (not isinstance(work, ImprovementWorkRecord) or work.tenant_id != str(principal.tenant_id)
+            or work.work_id != work_id):
+        raise PlatformError(404, "IMPROVEMENT_WORK_NOT_FOUND", "找不到指定的改善工作。")
+    if not principal.roles & _improvement_source_roles(work.selection.metric):
+        raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED", "目前身分無權比較此改善工作。")
+    return work
 
 
 _MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
@@ -289,45 +367,132 @@ class ImprovementHandoff:
         self.ports = dict(ports or {})
         self.work_port = work_port
 
-    def _collect_records_and_rules(
-        self,
-        principal: Principal,
-        metric_id: str,
-        start: str,
-        end: str,
-        as_of: str,
-        group: str | None,
-        expected_source_version: str,
-        overview: dict,
-    ) -> tuple[dict[str, dict], tuple[str, ...], list[str]]:
-        args = (start, end, "module_data", as_of)
-        rows: dict[str, dict] = {}
+    def _population(self, principal, selected, overview, metric, target, group, period, record_id=None):
+        metric_id = selected.metric
+        args = period.start.isoformat(), period.end.isoformat(), "module_data", wire(period.as_of)
+        if (overview["period"] != period.view() or overview["mode"] != "module_data"
+                or target["state"] != "complete" or target["pending"] or target["gaps"]
+                or not metric["can_drill"] or not is_valid_evidence_version(metric["source_version"])):
+            raise _stale()
+        rows = {}
         offset = 0
         while True:
-            page = self.analytics.records(principal, metric_id, *args, group, offset, 100)
-            if (page["gaps"] or page["source_version"] != expected_source_version
+            page = self.analytics.records(principal, metric_id, *args, group, offset, 100, **selected.filters())
+            if (page["metric"] != metric_id or page["gaps"] or page["total"] != target["observations"]
+                    or page["source_version"] != metric["source_version"]
                     or any(page[k] != overview[k] for k in ("period", "mode", "metric_version"))):
-                return {}, (), ["明細來源或快照不一致。"]
+                raise _stale()
             for row in page["records"]:
-                if (row["state"] != "observed" or row["group"] != group
+                if (not period.contains(datetime.fromisoformat(row["at"])) or row["state"] != "observed" or row["group"] != group
                         or not row["id"].strip() or row["id"] in rows):
-                    return {}, (), ["明細含未完成或重複樣本。"]
+                    raise _stale()
+                if not row["sources"] or any(not is_valid_evidence_version(ref["version"]) for ref in row["sources"]):
+                    raise _stale()
                 rows[row["id"]] = row
+            if page["next_offset"] is not None and (
+                not page["records"] or page["next_offset"] != len(rows) or len(rows) >= page["total"]
+            ):
+                raise _stale()
             offset = page["next_offset"]
             if offset is None:
                 break
-        if metric_id in M10_COHORT_METRICS:
-            rules: set[str] = set()
+        if len(rows) != target["observations"] or not rows or (record_id is not None and record_id not in rows):
+            raise _stale()
+        for field in ("numerator", "denominator"):
+            if decimal_wire(sum(Decimal(r[field]) for r in rows.values())) != target[field]:
+                raise _stale()
+
+        # Bind the entire cohort/metric, but forward only selected evidence without navigation links.
+        evidence = tuple(Reference(**{k: ref[k] for k in Reference.model_fields})
+                         for ref in rows[record_id or next(iter(rows))]["sources"])
+        if metric_id == "service_cost_per_customer":
+            if (group not in CHAINS or set(rows) != {group}
+                    or not any(ref.module == "M14" and ref.resource == "active_contract_service"
+                               and ref.version == metric["source_version"] for ref in evidence)):
+                raise _stale()
+            rules = {overview["metric_version"]}  # computation rule, separate from statement version
+        elif metric_id in M10_COHORT_METRICS:
+            rules = set()
+            renewal = metric_id == "renewal_rate"
+            published_renewal = renewal and self.analytics.policy.contract_profile == "v4_published"
+            if _comparable_group_signature(metric_id, group) is None:
+                raise _stale()
+            parts = group.split("／")
             for row in rows.values():
-                versions = {ref["version"] for ref in row["sources"]
-                            if ref["module"] == "M10" and ref["resource"] == "source_generation"}
-                if len(versions) != 1:
-                    return rows, (), ["無法確認唯一來源規則版本。"]
+                at = datetime.fromisoformat(row["at"])
+                if parts[1 if renewal else 3] != at.astimezone(TAIPEI).strftime("%Y-%m"):
+                    raise _stale()
+                generations = [ref for ref in row["sources"]
+                               if ref["module"] == "M10" and ref["resource"] == "source_generation"]
+                if not generations:
+                    raise _stale()
+                if renewal:
+                    # S05 decisions may precede expiry. The effective rule revision is
+                    # distinct from the generation's historical rule number.
+                    prefix = parts[2]
+                    decisions = {f"S05@{ref['version']}" for ref in row["sources"]
+                                 if ref["module"] == "M10" and ref["resource"] == "source_decision"}
+                    if prefix not in decisions or not any(
+                        ref["module"] == "M02" and ref["resource"] == "expiring_entitlement"
+                        and ref["id"] == row["id"] and datetime.fromisoformat(ref["at"]) == at
+                        for ref in row["sources"]
+                    ):
+                        raise _stale()
+                    if published_renewal:
+                        # Published records expose the run number, not the revision.
+                        rules.update(ref["version"] for ref in generations)
+                        continue
+                    revisions = [ref for ref in row["sources"]
+                                 if ref["module"] == "M10" and ref["resource"] == "source_rule"]
+                    if len(revisions) != 1 or revisions[0]["id"] != prefix or datetime.fromisoformat(revisions[0]["at"]) > at:
+                        raise _stale()
+                    versions = {revisions[0]["version"]}
+                else:
+                    if any(datetime.fromisoformat(ref["at"]) != at for ref in generations):
+                        raise _stale()
+                    versions = {ref["version"] for ref in generations}
+                    prefix = f"{parts[0]}@{parts[2]}"
+                if len(versions) != 1 or not next(iter(versions)).startswith(prefix + "."):
+                    raise _stale()
                 rules.update(versions)
-            if len(rules) != 1:
-                return rows, (), ["同一分層存在多個規則版本。"]
-            return rows, tuple(sorted(rules)), []
-        return rows, (overview["metric_version"],), []
+            if len(rules) != 1 or (not published_renewal and selected.rule_version and selected.rule_version not in rules):
+                raise _stale()
+        elif metric_id == "retention_rate":
+            if not all(any(ref["module"] == "M02" and ref["resource"] == "entitlement" for ref in row["sources"])
+                       for row in rows.values()):
+                raise _stale()
+            rules = {overview["metric_version"]}
+        elif metric_id == "research_basis_completeness":
+            for row in rows.values():
+                pairs = {(ref["module"], ref["resource"]) for ref in row["sources"]}
+                if not {("M05", "decision_event"), ("M07", "report_version"), ("M08", "publication")} <= pairs:
+                    raise _stale()
+            rules = {overview["metric_version"]}
+        elif metric_id == "automatic_reconciliation_rate":
+            for row in rows.values():
+                if not any(ref["module"] == "M14" and ref["resource"] == "settlement_import" for ref in row["sources"]):
+                    raise _stale()
+            rules = {overview["metric_version"]}
+        elif metric_id in M13_QUALITY_METRICS:
+            for row in rows.values():
+                if not any(ref["module"] == "M13" and ref["resource"] == "service_case" for ref in row["sources"]):
+                    raise _stale()
+                if metric_id == "obligation_completion_rate" and Decimal(row["numerator"]) > 0:
+                    if not any(ref["module"] == "M13" and ref["resource"] == "service_fulfillment" for ref in row["sources"]):
+                        raise _stale()
+            rules = {overview["metric_version"]}
+        else:
+            raise _invalid()
+
+        # Navigation links depend on the current reader, not on population membership.
+        material = {key: {**row, "sources": [
+            {k: ref[k] for k in Reference.model_fields} for ref in row["sources"]
+        ]} for key, row in rows.items()}
+        digest = _digest(dict(tenant=str(principal.tenant_id), metric=metric_id, group=group,
+                              filters=selected.filters(), period=period.view(), record_id=record_id,
+                              metric_version=overview["metric_version"], source_version=metric["source_version"],
+                              rows=material))
+        return tuple(sorted(rows)), tuple(sorted(rules)), evidence, digest
 
     def preview(self, principal: Principal, selection: dict) -> Snapshot:
         try:
@@ -347,7 +512,7 @@ class ImprovementHandoff:
             raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
 
         args = selected.start, selected.end, "module_data", selected.as_of
-        overview = self.analytics.view(principal, *args)
+        overview = self.analytics.view(principal, *args, **selected.filters())
         metric = next((m for m in overview["metrics"] if m["id"] == selected.metric), None)
         if metric is None:
             raise _stale()
@@ -363,82 +528,18 @@ class ImprovementHandoff:
                 or target["state"] != "complete" or not metric["source_version"]):
             raise _stale()
 
-        rows = {}
-        offset = 0
-        while True:
-            page = self.analytics.records(principal, selected.metric, *args, selected.group, offset, 100)
-            if (page["gaps"] or page["total"] != target["observations"]
-                    or page["source_version"] != metric["source_version"]
-                    or any(page[k] != overview[k] for k in ("period", "mode", "metric_version"))):
-                raise _stale()
-            for row in page["records"]:
-                if (row["state"] != "observed" or row["group"] != selected.group
-                        or not row["id"].strip() or row["id"] in rows):
-                    raise _stale()
-                rows[row["id"]] = row
-            offset = page["next_offset"]
-            if offset is None:
-                break
-        if len(rows) != target["observations"] or selected.record_id not in rows:
-            raise _stale()
-        for field in ("numerator", "denominator"):
-            if decimal_wire(sum(Decimal(r[field]) for r in rows.values())) != target[field]:
-                raise _stale()
-
-        # Bind the entire cohort/metric, but forward only selected evidence without navigation links.
-        evidence = tuple(Reference(**{k: ref[k] for k in Reference.model_fields})
-                         for ref in rows[selected.record_id]["sources"])
-        if selected.metric == "service_cost_per_customer":
-            if (selected.group not in CHAINS or selected.record_id != selected.group
-                    or not any(ref.module == "M14" and ref.resource == "active_contract_service"
-                               and ref.version == metric["source_version"] for ref in evidence)):
-                raise _stale()
-            rules = {overview["metric_version"]}  # computation rule, separate from statement version
-        elif selected.metric in M10_COHORT_METRICS:
-            rules = set()
-            for row in rows.values():
-                versions = {ref["version"] for ref in row["sources"]
-                            if ref["module"] == "M10" and ref["resource"] == "source_generation"}
-                if len(versions) != 1:
-                    raise _stale()
-                rules.update(versions)
-            if len(rules) != 1:
-                raise _stale()
-        elif selected.metric == "retention_rate":
-            if not all(any(ref["module"] == "M02" and ref["resource"] == "entitlement" for ref in row["sources"])
-                       for row in rows.values()):
-                raise _stale()
-            rules = {overview["metric_version"]}
-        elif selected.metric == "research_basis_completeness":
-            for row in rows.values():
-                pairs = {(ref["module"], ref["resource"]) for ref in row["sources"]}
-                if not {("M05", "decision_event"), ("M07", "report_version"), ("M08", "publication")} <= pairs:
-                    raise _stale()
-            rules = {overview["metric_version"]}
-        elif selected.metric == "automatic_reconciliation_rate":
-            for row in rows.values():
-                if not any(ref["module"] == "M14" and ref["resource"] == "settlement_import" for ref in row["sources"]):
-                    raise _stale()
-            rules = {overview["metric_version"]}
-        elif selected.metric in M13_QUALITY_METRICS:
-            for row in rows.values():
-                if not any(ref["module"] == "M13" and ref["resource"] == "service_case" for ref in row["sources"]):
-                    raise _stale()
-                if selected.metric == "obligation_completion_rate" and Decimal(row["numerator"]) > 0:
-                    if not any(ref["module"] == "M13" and ref["resource"] == "service_fulfillment" for ref in row["sources"]):
-                        raise _stale()
-            rules = {overview["metric_version"]}
-        else:
-            raise _invalid()
-
-        data = dict(selection=selected.model_dump(), metric_version=overview["metric_version"],
-                    source_version=metric["source_version"], rule_versions=tuple(sorted(rules)),
+        period = Period.parse(selected.start, selected.end, selected.as_of, self.analytics.clock())
+        _, rules, evidence, population_digest = self._population(
+            principal, selected, overview, metric, target, selected.group, period, selected.record_id,
+        )
+        data = dict(selection=selected.model_dump(), population_digest=population_digest, metric_version=overview["metric_version"],
+                    source_version=metric["source_version"], rule_versions=rules,
                     value=target["value"], unit=metric["unit"], numerator=target["numerator"],
                     denominator=target["denominator"], evidence=tuple(ref.model_dump() for ref in evidence))
-        fingerprint = _digest(dict(data, tenant=str(principal.tenant_id), actor=str(principal.actor_id), rows=rows))
+        fingerprint = _digest(dict(data, tenant=str(principal.tenant_id), actor=str(principal.actor_id)))
         return Snapshot(**data, fingerprint=fingerprint)
 
-    def submit(self, principal: Principal, payload: dict) -> Result:
+    def submit(self, principal: Principal, payload: dict, *, lookup_only: bool = False) -> Result:
         try:
             request = Request.model_validate(payload)
             start, end = date.fromisoformat(request.observe_from), date.fromisoformat(request.observe_until)
@@ -447,7 +548,7 @@ class ImprovementHandoff:
             if as_of_dt.tzinfo is None:
                 raise ValueError("naive as_of")
             cutoff = as_of_dt.astimezone(TAIPEI).date()
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise _invalid() from exc
         definition = ALL_BY_ID.get(request.selection.metric)
         if (definition is None or OWNERS[request.selection.metric] != request.module
@@ -464,65 +565,102 @@ class ImprovementHandoff:
         observe_too_long = (end - start) > timedelta(days=366)
         port = self.ports.get(request.module)
         digest = _digest(request.model_dump())
-        lookup_first = port is not None and (
-            self.analytics.policy.contract_profile == "ux5_extended" or hasattr(port, "lookup_receipt")
-        )
-        if lookup_first:
-            # Authorize first, then recover an already-accepted receipt by key/digest
-            # before checking current snapshot freshness or the 366-day limit so recovery is never blocked.
-            try:
-                if hasattr(port, "lookup_receipt"):
-                    receipt = port.lookup_receipt(principal, request, digest)
-                else:
-                    receipt = port.lookup(principal, Command(request=request, source=None, digest=digest))
-            except (TimeoutError, ConnectionError):
-                return Result(state="unknown")
-            if receipt is not None:
-                if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
-                    return Result(state="unknown")
-                return Result(state="confirmed", work_id=receipt.work_id)
+        def checked_source():
             if observe_too_long:
                 raise _invalid()
             source = self.preview(principal, request.selection.model_dump())
             if source.fingerprint != request.fingerprint:
                 raise _stale()
-            command = Command(request=request, source=source, digest=digest)
-            try:
-                receipt = port.execute(principal, command)
-            except (TimeoutError, ConnectionError):
-                return Result(state="unknown")
-            if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-                return Result(state="unknown")
-            return Result(state="confirmed", work_id=receipt.work_id)
+            return source
 
+        # Published v4 rejects stale new submissions before contacting the owner.
+        source = checked_source() if not lookup_only and self.analytics.policy.contract_profile == "v4_published" else None
         if port is None:
-            if observe_too_long:
-                raise _invalid()
-            source = self.preview(principal, request.selection.model_dump())
-            if source.fingerprint != request.fingerprint:
-                raise _stale()
+            if source is None and not lookup_only:
+                checked_source()
             return Result(state="not_connected")
-        source = self.preview(principal, request.selection.model_dump())
-        if source.fingerprint != request.fingerprint:
-            raise _stale()
-        command = Command(request=request, source=source, digest=digest)
         try:
-            receipt = port.lookup(principal, command)
+            receipt = port.lookup(principal, Command(request=request, source=source, digest=digest))
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
-        if receipt is not None:
-            if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-                return Result(state="unknown")
-            return Result(state="confirmed", work_id=receipt.work_id)
-        if observe_too_long:
-            raise _invalid()
+        if receipt is not None or lookup_only:
+            return _result(receipt, digest)
+        command = Command(request=request, source=source or checked_source(), digest=digest)
         try:
             receipt = port.execute(principal, command)
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
-        if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-            return Result(state="unknown")
-        return Result(state="confirmed", work_id=receipt.work_id)
+        return _result(receipt, digest)
+
+    def _period_evidence(self, principal, selected, overview, period, group, metric, node, record_id=None):
+        ids, rules, _, digest = self._population(
+            principal, selected, overview, metric, node, group, period, record_id,
+        )
+        quality = []
+        for item in overview["metrics"]:
+            if item["id"] not in M13_QUALITY_METRICS | {"retention_rate"} or not is_valid_evidence_version(item["source_version"]):
+                continue
+            for summary in item["groups"] or [item]:
+                if summary["state"] == "complete" and not summary["pending"] and not summary["gaps"]:
+                    quality.append(Quality(metric=item["id"], group=summary.get("key"),
+                                           source_version=item["source_version"], value=summary["value"],
+                                           numerator=summary["numerator"], denominator=summary["denominator"]))
+
+        accounting = None
+        documents = set()
+        if principal.roles & ECON_ROLES:
+            econ, statement, business_times = self.analytics.economics_snapshot(
+                principal, period.start.isoformat(), period.end.isoformat(), "module_data", wire(period.as_of),
+            )
+            if any(econ[k] != overview[k] for k in ("period", "mode", "metric_version")):
+                raise _stale()
+            cost = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
+            if statement and statement != cost["source_version"]:
+                raise _stale()
+            entries = (*econ["entries"], *econ["allocations"])
+            if len(business_times) != len(entries):
+                raise _stale()
+            for entry, business_at in zip(entries, business_times):
+                ref = entry["source"]
+                ref_at = datetime.fromisoformat(ref["at"])
+                if (not is_valid_evidence_version(ref["version"])
+                        or not period.contains(business_at)
+                        or ref_at.tzinfo is None or ref_at > period.as_of):
+                    raise _stale()
+                documents.add((ref["module"], ref["resource"], ref["id"]))
+            if selected.metric == "service_cost_per_customer":
+                chain = next((row for row in econ["chains"] if row["id"] == group), None)
+                if not chain or chain["total_cost"] != node["numerator"] or econ["currency"] != "TWD":
+                    raise _stale()
+            flows = econ["consolidated"]
+            gaps = list(econ["gaps"])
+            if econ["policy_state"] != "approved":
+                gaps.append("成本分攤政策尚未核定。")
+            if not is_valid_evidence_version(statement):
+                gaps.append("缺少成本清冊版本。")
+            if flows["refunded"] is None:
+                gaps.append("退款來源不完整。")
+            if flows["commission_paid"] is None:
+                gaps.append("佣金成本來源不完整。")
+            classified = econ["policy_state"] == "approved" and is_valid_evidence_version(statement)
+            accounting = Accounting(
+                policy_state=econ["policy_state"], currency=econ["currency"],
+                recognized=flows["recognized"], collected=flows["collected"], refunded=flows["refunded"],
+                commission_paid=flows["commission_paid"], direct_cost=econ.get("direct_cost") if classified else None,
+                shared_cost=econ.get("shared_cost") if classified else None,
+                total_cost=econ["total_cost"] if classified else None,
+                contribution=econ["contribution"] if econ["state"] == "complete" and not gaps else None,
+                statement_version=statement, gaps=tuple(gaps),
+                evidence_digest=_digest(dict(tenant=str(principal.tenant_id), period=econ["period"],
+                                             version=statement, metric_version=econ["metric_version"],
+                                             entries=econ["entries"], allocations=econ["allocations"])),
+            )
+        return ComparisonPeriod(
+            start=period.start.isoformat(), end=period.end.isoformat(), as_of=wire(period.as_of),
+            group=group, metric_version=overview["metric_version"], source_version=metric["source_version"],
+            rule_versions=rules, record_ids=ids, population_digest=digest, numerator=node["numerator"],
+            denominator=node["denominator"], accounting=accounting, quality=tuple(quality),
+        ), documents
 
     def compare(self, principal: Principal, payload: dict) -> ComparisonResult:
         try:
@@ -536,16 +674,8 @@ class ImprovementHandoff:
                 state="not_connected", comparable=False, work_id=req.work_id,
                 reasons=("改善工作讀取介面尚未接通。",),
             )
-        work = self.work_port.read(principal, req.work_id)
-        if (
-            not isinstance(work, ImprovementWorkRecord)
-            or work.tenant_id != str(principal.tenant_id)
-            or work.work_id != req.work_id
-        ):
-            raise PlatformError(404, "IMPROVEMENT_WORK_NOT_FOUND", "找不到指定的改善工作。")
-        definition = ALL_BY_ID.get(work.selection.metric)
-        if definition is None or not (principal.roles & _improvement_source_roles(work.selection.metric)):
-            raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED", "目前身分無權比較此改善工作。")
+        work = read_authorized_work(self.work_port, principal, req.work_id)
+        definition = ALL_BY_ID[work.selection.metric]
 
         try:
             base_start = date.fromisoformat(work.selection.start)
@@ -556,7 +686,7 @@ class ImprovementHandoff:
             if work_as_of_dt.tzinfo is None:
                 raise ValueError("naive work as_of")
             work_cutoff = work_as_of_dt.astimezone(TAIPEI).date()
-        except ValueError:
+        except (ValueError, OverflowError):
             return ComparisonResult(
                 state="not_comparable", comparable=False, work_id=req.work_id,
                 metric=work.selection.metric, unit=work.unit, as_of=req.as_of,
@@ -608,10 +738,10 @@ class ImprovementHandoff:
             reasons.append("改善工作缺少有效的基準數值、分子或分母。")
 
         baseline_overview = self.analytics.view(
-            principal, work.selection.start, work.selection.end, "module_data", work.selection.as_of,
+            principal, work.selection.start, work.selection.end, "module_data", work.selection.as_of, **work.selection.filters(),
         )
         followup_overview = self.analytics.view(
-            principal, work.observe_from, work.observe_until, "module_data", as_of_str,
+            principal, work.observe_from, work.observe_until, "module_data", as_of_str, **work.selection.filters(),
         )
         base_metric = next((m for m in baseline_overview["metrics"] if m["id"] == work.selection.metric), None)
         follow_metric = next((m for m in followup_overview["metrics"] if m["id"] == work.selection.metric), None)
@@ -637,26 +767,14 @@ class ImprovementHandoff:
                     reasons.append("分層指標缺少基準分層鍵，不可比較。")
                 else:
                     base_node = next((g for g in base_metric["groups"] if g["key"] == work.selection.group), None)
-                    exact = [g for g in follow_metric["groups"] if g["key"] == work.selection.group]
-                    if len(exact) == 1:
-                        follow_node = exact[0]
+                    sig = _comparable_group_signature(work.selection.metric, work.selection.group)
+                    matches = [g for g in follow_metric["groups"] if sig is not None and
+                               _comparable_group_signature(work.selection.metric, g["key"]) == sig]
+                    if len(matches) == 1:
+                        follow_node = matches[0]
                         follow_group_key = follow_node["key"]
-                    elif len(exact) > 1:
-                        reasons.append("觀察期存在多個相同分層鍵，避免混組，不可比較。")
                     else:
-                        sig = _comparable_group_signature(work.selection.metric, work.selection.group)
-                        matches = (
-                            [g for g in follow_metric["groups"]
-                             if _comparable_group_signature(work.selection.metric, g["key"]) == sig]
-                            if sig is not None else []
-                        )
-                        if len(matches) == 1:
-                            follow_node = matches[0]
-                            follow_group_key = follow_node["key"]
-                        elif len(matches) > 1:
-                            reasons.append("觀察期存在多個相同維度分層，避免混組，不可比較。")
-                        else:
-                            reasons.append("觀察期缺少相同可比維度分層，不可比較。")
+                        reasons.append("觀察期缺少唯一可比維度分層，避免混組，不可比較。")
             else:
                 if work.selection.group is not None or base_metric["groups"] or follow_metric["groups"]:
                     reasons.append("未分組指標不得混入分層比較。")
@@ -679,35 +797,39 @@ class ImprovementHandoff:
                         or work_base_num != actual_b_num
                         or work_base_den != actual_b_den):
                     reasons.append("原基準快照數值、分子或分母與改善工作記錄不符，不可比較。")
-                base_rows, base_rules, base_issues = self._collect_records_and_rules(
-                    principal, work.selection.metric, work.selection.start, work.selection.end,
-                    work.selection.as_of, work.selection.group, base_metric["source_version"], baseline_overview,
-                )
-                if (base_issues or work.selection.record_id not in base_rows
-                        or len(base_rows) != base_node["observations"]
-                        or decimal_wire(sum((Decimal(r["numerator"]) for r in base_rows.values()), Decimal(0))) != base_node["numerator"]
-                        or decimal_wire(sum((Decimal(r["denominator"]) for r in base_rows.values()), Decimal(0))) != base_node["denominator"]
-                        or base_rules != tuple(sorted(work.rule_versions))):
-                    reasons.append("基準快照紀錄或規則版本與改善工作不符，不可比較。")
 
-            if (follow_node and follow_node["state"] == "complete" and follow_node["pending"] == 0
-                    and not follow_node["gaps"] and follow_metric["source_version"]):
-                follow_rows, follow_rules, follow_issues = self._collect_records_and_rules(
-                    principal, work.selection.metric, work.observe_from, work.observe_until,
-                    as_of_str, follow_group_key, follow_metric["source_version"], followup_overview,
+        baseline = followup = None
+        contribution_delta = None
+        if not reasons:
+            try:
+                baseline, baseline_docs = self._period_evidence(
+                    principal, work.selection, baseline_overview, Period(base_start, base_end, work_as_of_dt),
+                    work.selection.group, base_metric, base_node, work.selection.record_id,
                 )
-                if (follow_issues or len(follow_rows) != follow_node["observations"]
-                        or decimal_wire(sum((Decimal(r["numerator"]) for r in follow_rows.values()), Decimal(0))) != follow_node["numerator"]
-                        or decimal_wire(sum((Decimal(r["denominator"]) for r in follow_rows.values()), Decimal(0))) != follow_node["denominator"]
-                        or follow_rules != tuple(sorted(work.rule_versions))):
-                    reasons.append("觀察期規則版本或明細與原改善工作不符，不可比較。")
-
-            if work.selection.metric == "service_cost_per_customer":
-                base_econ = self.analytics.economics(principal, work.selection.start, work.selection.end, "module_data", work.selection.as_of)
-                follow_econ = self.analytics.economics(principal, work.observe_from, work.observe_until, "module_data", as_of_str)
-                policy_state = follow_econ["policy_state"]
-                if base_econ["policy_state"] != "approved" or follow_econ["policy_state"] != "approved":
-                    reasons.append("成本分攤政策尚未核定，不可比較。")
+                followup, followup_docs = self._period_evidence(
+                    principal, work.selection, followup_overview, period, follow_group_key, follow_metric, follow_node,
+                )
+                if (baseline_docs & followup_docs or baseline.population_digest != work.population_digest
+                        or baseline.rule_versions != work.rule_versions or followup.rule_versions != work.rule_versions):
+                    raise _stale()
+                if work.selection.metric in M10_COHORT_METRICS and set(baseline.record_ids).intersection(followup.record_ids):
+                    raise _stale()
+                before, after = baseline.accounting, followup.accounting
+                if before and after:
+                    policy_state = "approved" if before.policy_state == after.policy_state == "approved" else "TBD"
+                    if (before.currency and before.currency == after.currency and before.contribution and after.contribution
+                            and before.statement_version == after.statement_version):
+                        contribution_delta = decimal_wire(Decimal(after.contribution) - Decimal(before.contribution))
+                    if work.selection.metric == "service_cost_per_customer" and (
+                        not before.statement_version or not after.statement_version or
+                        policy_state != "approved" or before.total_cost is None or after.total_cost is None
+                        or not before.currency or before.currency != after.currency
+                    ):
+                        reasons.append("成本來源不完整或分攤政策尚未核定，不可比較。")
+            except PlatformError as exc:
+                if exc.status not in (404, 409):
+                    raise
+                reasons.append("兩期母體、來源或規則版本與原改善工作不符，不可比較。")
 
         if reasons:
             return ComparisonResult(
@@ -723,6 +845,8 @@ class ImprovementHandoff:
         target_met = follow_val >= target_dec if definition.direction == "higher" else follow_val <= target_dec
         return ComparisonResult(
             state="comparable", comparable=True, work_id=work.work_id,
+            selection=work.selection.model_copy(update={"as_of": wire(work_as_of_dt)}),
+            baseline=baseline, followup=followup, contribution_delta=contribution_delta,
             metric=work.selection.metric, unit=work.unit, as_of=as_of_str,
             baseline_value=decimal_wire(base_val), followup_value=decimal_wire(follow_val),
             delta=decimal_wire(delta), target=decimal_wire(target_dec),
@@ -737,7 +861,7 @@ class DataGapHandoff:
         self.analytics = analytics
         self.ports = dict(ports or {})
 
-    def dispatch(self, principal: Principal, payload: dict) -> Result:
+    def dispatch(self, principal: Principal, payload: dict, *, lookup_only: bool = False) -> Result:
         try:
             request = DataGapRequest.model_validate(payload)
             owner = UUID(request.owner_id)
@@ -761,7 +885,7 @@ class DataGapHandoff:
                 not definition.grouped or not request.group.strip() or request.group != request.group.strip()
             ):
                 raise PlatformError(422, "DATA_GAP_INVALID", "請指定有效的缺口分層鍵。")
-            self.analytics._context(principal, definition.roles, request.start, request.end, "module_data", request.as_of)
+            self.analytics._context(principal, definition.detail_roles, request.start, request.end, "module_data", request.as_of)
         else:
             if any(v is not None for v in (
                 request.metric, request.group, request.source, request.service, request.rule_version,
@@ -781,10 +905,10 @@ class DataGapHandoff:
                 receipt = port.lookup(principal, lookup_command)
             except (TimeoutError, ConnectionError):
                 return Result(state="unknown")
-            if receipt is not None:
-                if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
-                    return Result(state="unknown")
-                return Result(state="confirmed", work_id=receipt.work_id)
+            if receipt is not None or lookup_only:
+                return _result(receipt, digest)
+        elif lookup_only:
+            return Result(state="not_connected")
 
         if request.scope == "metric":
             overview = self.analytics.view(
@@ -855,6 +979,4 @@ class DataGapHandoff:
             receipt = port.execute(principal, command)
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
-        if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-            return Result(state="unknown")
-        return Result(state="confirmed", work_id=receipt.work_id)
+        return _result(receipt, digest)
