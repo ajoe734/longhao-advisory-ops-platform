@@ -85,6 +85,7 @@ async function mount(t, port, cost, { compare = false, drillOnly = false, summar
       return port.preview ? port.preview(source) : source;
     },
     submit: async request => { sent.push(JSON.parse(JSON.stringify(request))); return port.submit(request); },
+    recover: port.recover && (async request => { sent.push(JSON.parse(JSON.stringify(request))); return port.recover(request); }),
   };
   t.after(() => {
     window.close();
@@ -134,11 +135,36 @@ test("合成承接只傳 DEV-18 Request，連點與確認後不重送", async t 
   const { click, sent, form, snapshot, button } = await mount(t, { submit: () => ({ state: "confirmed", work_id: "W1" }) });
   assert.deepEqual([...form().querySelectorAll("input")].map(i => i.name), Object.keys(fields));
   await click("核對改善來源");
+  await until(() => button("送出改善提案") && !button("送出改善提案").disabled);
   const submit = button("送出改善提案");
   submit.click();
   submit.click();
   await until(() => form().textContent.includes("已確認改善工作 W1"));
   assert.equal(button("送出改善提案"), undefined);
+  assert.match(sent[0].idempotency_key, /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.deepEqual(sent, [{ ...fields, module: "M10", selection: snapshot.selection,
+    expected_version: 7, fingerprint: snapshot.fingerprint, idempotency_key: sent[0].idempotency_key }]);
+});
+
+test("非同步預覽未就緒零送件，啟用後連點仍恰送一筆", async t => {
+  const pending = Promise.withResolvers();
+  const { click, sent, form, snapshot, button } = await mount(t, {
+    preview: () => pending.promise,
+    submit: () => ({ state: "confirmed", work_id: "W1" }),
+  });
+  await click("核對改善來源");
+  await until(() => form().textContent.includes("正在核對完整群組與來源"));
+  assert.equal(button("送出改善提案"), undefined);
+  assert.equal(button("核對改善來源"), undefined);
+  assert.equal(sent.length, 0);
+  pending.resolve(snapshot);
+  await until(() => button("送出改善提案") && !button("送出改善提案").disabled);
+  const submit = button("送出改善提案");
+  submit.click();
+  submit.click();
+  await until(() => form().textContent.includes("已確認改善工作 W1"));
+  assert.equal(button("送出改善提案"), undefined);
+  assert.equal(sent.length, 1);
   assert.match(sent[0].idempotency_key, /^[A-Za-z0-9._:-]{8,128}$/);
   assert.deepEqual(sent, [{ ...fields, module: "M10", selection: snapshot.selection,
     expected_version: 7, fingerprint: snapshot.fingerprint, idempotency_key: sent[0].idempotency_key }]);
@@ -162,6 +188,7 @@ for (const [status, message] of [[403, "權限不足"], [409, "版本或來源�
     const { click, button, sent, form } = await mount(t, { submit() { throw { status }; } });
     await click("核對改善來源");
     await click("送出改善提案");
+    await until(() => form().textContent.includes(message));
     assert.ok(form().textContent.includes(message));
     assert.equal(form().elements.measure.value, fields.measure);
     assert.ok(form().elements.measure.readOnly);
@@ -172,8 +199,8 @@ for (const [status, message] of [[403, "權限不足"], [409, "版本或來源�
 }
 
 test("未知、斷線與缺工作編號都不自動重送，明示續辦沿用原鍵與全部欄位", async t => {
-  const results = [{ state: "unknown" }, null, { state: "confirmed" }, { state: "confirmed", work_id: "W2" }];
-  const { click, sent, form, window } = await mount(t, { submit() {
+  const results = [null, { state: "confirmed" }, { state: "confirmed", work_id: "W2" }];
+  const { click, sent, form, window } = await mount(t, { submit: () => ({ state: "unknown" }), recover() {
     const result = results.shift();
     if (!result) throw new Error("timeout");
     return result;
@@ -184,12 +211,14 @@ test("未知、斷線與缺工作編號都不自動重送，明示續辦沿用�
     window.render();
     await delay(25);
     assert.equal(sent.length, count);
+    await until(() => form().textContent.includes("結果未知"));
     assert.match(form().textContent, /結果未知/);
     assert.ok(form().elements.target.readOnly);
     assert.equal(form().elements.target.value, fields.target);
     await click("以原提案查回並續辦");
     assert.deepEqual(sent[count], sent[0]);
   }
+  await until(() => form().textContent.includes("已確認改善工作 W2"));
   assert.match(form().textContent, /已確認改善工作 W2/);
 });
 
@@ -197,6 +226,7 @@ test("核對發現來源換版或數值、規則、證據不符時禁止送出",
   for (const change of [{ source_version: "v3" }, { value: "1" }, { rule_versions: ["new"] }, { evidence: [] }]) {
     const { click, form, sent, button } = await mount(t, { preview: source => ({ ...source, ...change }) });
     await click("核對改善來源");
+    await until(() => form().textContent.includes("來源不一致"));
     assert.match(form().textContent, /來源不一致/);
     assert.equal(button("送出改善提案"), undefined);
     assert.equal(sent.length, 0);
@@ -221,6 +251,7 @@ test("期間編輯、重新套用與撤權移除舊來源及續辦入口", async
   const { click, edit, form, state, sent, button, find } = await mount(t, { submit: () => ({ state: "unknown" }) });
   await click("核對改善來源");
   await click("送出改善提案");
+  await until(() => button("以原提案查回並續辦"));
   assert.ok(button("以原提案查回並續辦"));
   edit('[aria-describedby="analytics-range"]', "2026-12-02");
   await until(() => !form());
@@ -234,11 +265,15 @@ test("期間編輯、重新套用與撤權移除舊來源及續辦入口", async
 });
 
 test("承接版本改變拒絕舊鍵重播", async t => {
-  const { click, window, form, sent } = await mount(t, { submit: () => ({ state: "unknown" }) });
+  const { click, window, form, sent, button } = await mount(t, { submit: () => ({ state: "unknown" }) });
   await click("核對改善來源");
   await click("送出改善提案");
+  await until(() => button("以原提案查回並續辦"));
+  assert.ok(button("以原提案查回並續辦").disabled);
+  button("以原提案查回並續辦").click();
   window.port.expected_version++;
-  await click("以原提案查回並續辦");
+  window.render();
+  await until(() => form().textContent.includes("版本或來源不一致"));
   assert.match(form().textContent, /版本或來源不一致/);
   assert.equal(sent.length, 1);
 });
@@ -307,6 +342,7 @@ test("M13 使用正式 AnalyticsService 與 DEV-18 預覽，合成帳務與承�
   edit('[name="target"]', "120.55");
   await click("核對改善來源");
   await click("送出改善提案");
+  await until(() => form().textContent.includes("未接通"));
   assert.equal(sent[0].module, "M13");
   assert.equal(sent[0].target, "120.55");
   assert.equal(sent[0].fingerprint, cost.source.fingerprint);
@@ -317,6 +353,7 @@ test("M13 使用正式 AnalyticsService 與 DEV-18 預覽，合成帳務與承�
 test("改選第二筆授權依據不沿用第一筆，換版重讀不保留送出能力", async t => {
   const { click, edit, form, state, sent, button } = await mount(t, {});
   await click("核對改善來源");
+  await until(() => button("送出改善提案") && !button("送出改善提案").disabled);
   await click("關閉提案");
   edit('select[name="record"]', "1");
   await click("提出改善");
@@ -352,6 +389,7 @@ for (const status of [400, 422]) {
     const { click, form, edit, button, sent } = await mount(t, { submit() { throw { status }; } });
     await click("核對改善來源");
     await click("送出改善提案");
+    await until(() => form().textContent.includes("驗證未通過"));
     assert.doesNotMatch(form().textContent, /結果未知|已確認改善工作/);
     assert.match(form().textContent, /驗證未通過/);
     assert.equal(form().elements.measure.value, fields.measure);

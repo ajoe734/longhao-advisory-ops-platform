@@ -70,8 +70,12 @@ export function inspectTarget(el) {
   };
 }
 
+const requestRows = new WeakMap();
+const recorded = response => requestRows.get(response.request());
+const projection = ({ version, evaluation_version, assessment_ref, state, stale }) =>
+  ({ version, evaluation_version, assessment_ref, state, stale });
+
 export function recordWrites(page, writes, requests = null) {
-  const pending = new Map();
   const inFlight = new Set();
   const waiters = new Set();
   const notify = () => {
@@ -94,24 +98,29 @@ export function recordWrites(page, writes, requests = null) {
         key: headers["idempotency-key"] ?? null,
       }),
     };
-    pending.set(req, row);
+    requestRows.set(req, row);
     inFlight.add(req);
     if (requests) requests.push(row);
     if (method !== "GET") writes.push(row);
   });
-  page.on("response", res => {
+  page.on("response", async res => {
     const req = res.request();
-    const row = pending.get(req);
+    const row = requestRows.get(req);
     if (!row) return;
     row.status = res.status();
     row.replayed = res.headers()["idempotency-replayed"] ?? null;
     row.etag = res.headers().etag ?? null;
     row.correlation_id = res.headers()["x-correlation-id"] ?? null;
+    if (row.method === "GET" && row.status === 200 && res.json
+      && new URL(row.url).pathname.endsWith("/portfolio-matching")) {
+      const body = await res.json().catch(() => null);
+      if (body) Object.assign(row, projection(body));
+    }
     inFlight.delete(req);
     notify();
   });
   page.on("requestfailed", req => {
-    const row = pending.get(req);
+    const row = requestRows.get(req);
     if (row) {
       row.failure = req.failure()?.errorText ?? "failed";
       inFlight.delete(req);
@@ -149,7 +158,7 @@ export function verifyReplayContract(replayCheck, writes = null) {
     assert.equal(replay[field], lost[field], `replay.${field} must match lost.${field}`);
   }
   if (writes !== null) {
-    assert.equal(writes.length, 2, `replay phase must have exactly 2 POST writes, got ${writes.length}`);
+    assert.equal(writes.length, 2, `each command requires one original POST and one replay, got ${writes.length}`);
     const [wLost, wReplay] = writes;
     assert.equal(wLost.status, undefined, "writes[0] lost request must not have HTTP status");
     for (const field of ["url", "match", "key", "body", "failure"]) {
@@ -219,25 +228,155 @@ async function capture(page, output, phase, rowId, locator, expected, { drawerOp
   phase.shots.push({ row_id: rowId, file, sha256: sha256(bytes), expected, ...target });
 }
 
-async function openAndQuery(page, origin, subject, actor = REVIEWER) {
-  const entry = `${origin}/admin/?as=${actor}#/suitability/assessments/${subject.id}`;
-  if (page.url() === entry) {
-    await page.reload({ waitUntil: "domcontentloaded" });
-  } else {
-    await page.goto(entry, { waitUntil: "domcontentloaded" });
+const mismatch = "目前匹配結果與原案評估不符，無法送出。";
+const wrongCustomer = "客戶 ID 與原案不符。";
+const panelOf = page => page.getByRole("region", { name: "投資屬性與模型組合匹配" });
+const staffPath = (origin, subject) => origin + "/api/v1/customers/" + subject.customer_id + "/portfolio-matching";
+const getOK = (page, url) => page.waitForResponse(r => r.url() === url && r.request().method() === "GET" && r.status() === 200);
+export function checkEntry(subject, detail, view, entry) {
+  for (const field of ["id", "customer_id", "application_id", "tenant_id", "version", "rule_version", "questionnaire_version"]) {
+    assert.ok(subject[field]);
+    assert.equal(detail[field], subject[field], "assessment " + field);
   }
-  const panel = page.getByRole("region", { name: "投資屬性與模型組合匹配" });
-  await panel.getByLabel("客戶 ID").waitFor({ state: "visible" });
-  await panel.getByLabel("客戶 ID").fill(subject.customer_id);
-  const staffPath = `${origin}/api/v1/customers/${subject.customer_id}/portfolio-matching`;
-  const [res] = await Promise.all([
-    page.waitForResponse(r => r.url() === staffPath && r.request().method() === "GET"),
-    button(panel, "查詢").click(),
+  assert.equal(entry.route, "#/suitability/assessments/" + subject.id);
+  assert.equal(entry.input, subject.customer_id);
+  assert.equal(entry.etag, '"' + subject.version + '"');
+  assert.equal(view.assessment_ref, subject.id);
+  assert.ok(Number.isSafeInteger(view.evaluation_version) && view.evaluation_version > 0);
+  assert.ok(Number.isSafeInteger(view.version) && view.version > 0);
+}
+
+async function enter(page, origin, phase, subject, output, { source = "360", row, back, previous } = {}) {
+  phase.stage = "entry:" + source + ":" + subject.id;
+  const panel = panelOf(page);
+  const url = staffPath(origin, subject);
+  const index = response => phase.requests.indexOf(recorded(response));
+  const entry = { source, id: subject.id };
+  let open;
+  if (source === "reload") {
+    assert.equal(new URL(page.url()).hash, "#/suitability/assessments/" + subject.id);
+    open = () => page.reload({ waitUntil: "domcontentloaded" });
+  } else {
+    const app = source === "application";
+    const path = app ? "/applications/" + subject.application_id : "/customers/" + subject.customer_id;
+    const [list] = await Promise.all([
+      getOK(page, origin + "/api/v1" + path + (app ? "/suitability-assessments" : "/360")),
+      back ? panel.getByRole("link", { name: "回客戶 360 核對評估" }).click()
+        : page.goto(origin + "/admin/?as=" + REVIEWER + "#" + path, { waitUntil: "domcontentloaded" }),
+    ]);
+    assert.equal(new URL(page.url()).hash, "#" + path);
+    const data = await list.json();
+    let target;
+    const label = app ? "查看評估" : "開啟適合度評估";
+    if (app) {
+      // SuitabilityHistory renders the API list in order, without a visible ID.
+      const ids = data.items.map(item => item.id);
+      const position = ids.indexOf(subject.id);
+      assert.ok(position >= 0 && position === ids.lastIndexOf(subject.id));
+      assert.equal(data.items[position].customer_id, subject.customer_id);
+      await button(page, "處理公司承接決定").click();
+      target = button(page.getByRole("dialog"), label).nth(position);
+      recorded(list).assessment_ids = ids;
+      entry.position = position;
+    } else {
+      assert.equal(data.customer.id, subject.customer_id);
+      const profile = data.sources.find(s => s.source === "profile" && s.source_status === "available");
+      const ids = profile.items.map(item => item.assessment_id).filter(Boolean);
+      assert.ok(ids.includes(subject.id));
+      recorded(list).assessment_ids = ids;
+      await page.getByRole("article", { name: "投資 Profile" }).getByRole("button").click();
+      target = button(page.locator(".m01-source-detail tbody tr").filter({ has: exactText(page, subject.id) }), label);
+    }
+    entry.list = index(list);
+    if (row) await capture(page, output, phase, row, target, label);
+    open = () => target.click();
+  }
+  // Install both listeners before the click. No manual lookup can satisfy this pair.
+  const [detail, staff] = await Promise.all([
+    getOK(page, origin + "/api/v1/suitability-assessments/" + subject.id), getOK(page, url), open(),
   ]);
-  assert.equal(res.status(), 200, `staff GET expected 200, got ${res.status()}`);
-  const body = await res.json();
-  await panel.getByRole("heading", { level: 4 }).first().waitFor({ state: "visible" });
-  return { panel, body, staffPath };
+  const [data, body] = await Promise.all([detail.json(), staff.json()]);
+  const input = panel.getByLabel("客戶 ID");
+  await input.waitFor();
+  assert.equal(await page.locator(".identity select").inputValue(), REVIEWER);
+  Object.assign(entry, { route: new URL(page.url()).hash, input: await input.inputValue(),
+    detail: index(detail), staff: index(staff), etag: detail.headers().etag });
+  Object.assign(recorded(detail), Object.fromEntries(Object.keys(subject).map(k => [k, data[k]])));
+  checkEntry(subject, data, previous ?? body, entry);
+  if (source === "reload") {
+    entry.navigation = await page.evaluate(() => performance.getEntriesByType("navigation")[0]?.type);
+    assert.equal(entry.navigation, "reload");
+  }
+  if (previous) {
+    assert.notEqual(body.assessment_ref, subject.id);
+    assert.ok(body.evaluation_version > previous.evaluation_version);
+    await button(panel, "以原鍵重播").waitFor();
+  } else {
+    await panel.getByRole("heading", { level: 4 }).first().waitFor();
+    await panel.locator("#evaluation-facts-title").waitFor();
+    await panel.getByRole("region", { name: "該次評估使用的客戶答案與模型要求" }).locator("dl, p").filter({
+      hasNotText: "載入中",
+    }).first().waitFor();
+  }
+  if (row) {
+    const text = "原案客戶 " + subject.customer_id + " · 適合度評估 " + subject.id + "（版本 " + subject.version + "）";
+    await capture(page, output, phase, row, exactText(panel, text), "原案客戶");
+  }
+  phase.entries.push(entry);
+  return { panel, body, entry };
+}
+
+async function assertNoActions(panel) {
+  assert.equal(await panel.locator("h4, table, button").filter({
+    hasNotText: /^(查詢|帶回原案客戶)$/,
+  }).count(), 0, "old matching controls survived a change of subject");
+}
+
+async function checkSwitch(page, phase, output, entry, other) {
+  const panel = panelOf(page);
+  const input = panel.getByLabel("客戶 ID");
+  const query = button(panel, "查詢");
+  assert.ok(other && other !== phase.subject.customer_id);
+  await button(panel, "重新評估").waitFor();
+  await input.fill(other);
+  assert.ok(await query.isDisabled());
+  await input.press("Enter");
+  await assertNoActions(panel);
+  await capture(page, output, phase, "S03.1-eligible", panel.getByRole("alert").filter({ hasText: wrongCustomer }), wrongCustomer);
+  await button(panel, "帶回原案客戶").click();
+  assert.equal(await input.inputValue(), phase.subject.customer_id);
+  assert.ok(await query.isEnabled());
+  await assertNoActions(panel);
+  assert.equal(phase.writes.length, 0);
+  assert.ok(!phase.requests.some(r => r.url.includes("/customers/" + other + "/")));
+  entry.switch = { other, disabled: true, old_actions: 0, returned: await input.inputValue(), end: phase.requests.length };
+}
+
+async function replaceAndEvaluate(page, origin, token, output, phase, row, action, expected) {
+  const panel = panelOf(page);
+  const writes = phase.writes.length;
+  const { replacement } = await harnessCall(origin, token, "transition", { action });
+  assert.notEqual(replacement.id, phase.subject.id);
+  assert.equal(replacement.customer_id, phase.subject.customer_id);
+  assert.ok(replacement.version > phase.subject.version);
+  const blocked = await refreshMatching(page, panel, staffPath(origin, phase.subject));
+  assert.equal(blocked.assessment_ref, replacement.id);
+  await capture(page, output, phase, row, panel.getByRole("alert").filter({ hasText: mismatch }), mismatch);
+  await assertNoActions(panel);
+  assert.equal(phase.writes.length, writes);
+  phase.blocked = { ...projection(blocked), end: phase.requests.length, writes, old_actions: 0 };
+  const { body } = await enter(page, origin, phase, replacement, output, { row, back: true });
+  assert.deepEqual(projection(body), projection(blocked));
+  assert.equal(body.stale, true);
+  const result = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations");
+  assert.equal(result.res.request().headers()["if-match"], '"' + body.version + '"');
+  assert.equal(result.body.state, expected);
+  assert.equal(result.body.stale, false);
+  assert.equal(result.body.assessment_ref, replacement.id);
+  assert.equal(result.body.evaluation_version, body.evaluation_version + 1);
+  assert.equal(result.body.version, body.version + 1);
+  Object.assign(recorded(result.res), projection(result.body));
+  return result;
 }
 
 async function refreshMatching(page, panel, staffUrl) {
@@ -333,14 +472,23 @@ async function scrollDrawer(page, dialog, phase, output) {
 async function runPhase(page, origin, token, output, phase, scope, reset) {
   const { subject } = reset;
   phase.subject = subject;
+  phase.entries = [];
   const staffUrl = `${origin}/api/v1/customers/${subject.customer_id}/portfolio-matching`;
 
   if (phase.id === "phase_1_eligible") {
     phase.stage = "S03.1-eligible:open";
-    const { panel } = await openAndQuery(page, origin, subject);
+    const row = "S03.1-eligible";
+    const { panel, entry } = await enter(page, origin, phase, subject, output, { row });
+    await checkSwitch(page, phase, output, entry, reset.extra.other_customer_id);
+    const app = await enter(page, origin, phase, subject, output, { row, source: "application" });
+    await checkSwitch(page, phase, output, app.entry, reset.extra.other_customer_id);
+    const [again] = await Promise.all([getOK(page, staffUrl), button(panel, "查詢").click()]);
+    assert.deepEqual(projection(await again.json()), projection(app.body));
     phase.stage = "S03.1-eligible:evaluate";
     const evalRes = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
     assert.equal(evalRes.body.state, "eligible");
+    assert.equal(evalRes.body.assessment_ref, subject.id);
+    Object.assign(recorded(evalRes.res), projection(evalRes.body));
     const heading = panel.getByRole("heading", { name: "符合資格", exact: true });
     await heading.waitFor({ state: "visible" });
     await capture(page, output, phase, "S03.1-eligible", heading, "符合資格");
@@ -383,7 +531,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     assert.equal(await servicesRegion.locator("text=meets_versioned_rules").count(), 0, "sales view must not leak reasons");
 
     phase.stage = "AUTH-DENIED:switch_sales";
-    await page.goto(`${origin}/admin/?as=${REVIEWER}#/suitability/assessments/${subject.id}`, { waitUntil: "domcontentloaded" });
+    await enter(page, origin, phase, subject, output);
     await page.getByRole("region", { name: "投資屬性與模型組合匹配" }).waitFor({ state: "visible" });
     const [deniedRes] = await Promise.all([
       page.waitForResponse(r => r.url().includes(`/api/v1/suitability-assessments/${subject.id}`) && r.status() === 403),
@@ -397,7 +545,9 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
 
     phase.stage = "UC-03-A-E01:pause";
     await harnessCall(origin, token, "transition", { action: "pause_model_a" });
-    const paused = await openAndQuery(page, origin, subject, REVIEWER);
+    // Changing the hash alone retains the selected sales identity.
+    await page.goto("about:blank");
+    const paused = await enter(page, origin, phase, subject, output);
     assert.equal(paused.body.evaluation_version, original.evaluation_version);
     assert.ok(await button(panel, "重新評估").isDisabled());
     const modelA = table.locator("tbody tr").filter({ has: exactText(page, "低風險模型") });
@@ -430,12 +580,15 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     assert.equal(handoffCheck.checkout_code, "match_handoff_unavailable");
     assert.equal(handoffCheck.select_paused_status, 409, "re-selecting paused model-a must return 409");
     assert.equal(handoffCheck.select_paused_code, "matching_selection_ineligible");
+    const selected = await harnessCall(origin, token, "transition", { action: "member_select", portfolio_refs: ["model-b"] });
+    assert.ok(selected.handoff_id && selected.handoff_id !== handoffCheck.old_handoff_id);
+    assert.equal(selected.status, 200);
     return;
   }
 
   if (phase.id === "phase_2_missing_data") {
     phase.stage = "S03.2-clarifiable:open";
-    const { panel } = await openAndQuery(page, origin, subject);
+    const { panel } = await enter(page, origin, phase, subject, output);
     const dialog = await openDrawer(page, panel);
     const clarifiable = dialog.getByRole("status").filter({ hasText: "可釐清" }).first();
     await clarifiable.waitFor({ state: "visible" });
@@ -452,10 +605,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     await capture(page, output, phase, "UC-03-A-E02", clarNote, "已登記釐清。");
 
     phase.stage = "UC-03-A-E02:provide_and_re_evaluate";
-    await harnessCall(origin, token, "transition", { action: "provide_horizon" });
-    await refreshMatching(page, panel, staffUrl);
-    const afterData = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
-    assert.equal(afterData.body.state, "eligible");
+    await replaceAndEvaluate(page, origin, token, output, phase, "UC-03-A-E02", "provide_horizon", "eligible");
     const eligHeading = panel.getByRole("heading", { name: "符合資格", exact: true });
     await capture(page, output, phase, "UC-03-A-E02", eligHeading, "符合資格");
     return;
@@ -463,7 +613,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
 
   if (phase.id === "phase_3_no_match") {
     phase.stage = "S03.1-no_match:open";
-    const { panel } = await openAndQuery(page, origin, subject);
+    const { panel } = await enter(page, origin, phase, subject, output);
     const nmHeading = panel.getByRole("heading", { name: "目前無可提供的合適組合", exact: true });
     await nmHeading.waitFor({ state: "visible" });
     await capture(page, output, phase, "S03.1-no_match", nmHeading, "目前無可提供的合適組合");
@@ -507,10 +657,8 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     await closeDrawer(dialog);
 
     phase.stage = "UC-03-B-N01:re_evaluate_confirm_no_match";
-    await harnessCall(origin, token, "transition", { action: "assess_still_short" });
-    await refreshMatching(page, panel, staffUrl);
-    const second = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
-    assert.equal(second.body.state, "no_match");
+    await replaceAndEvaluate(page, origin, token, output, phase, "UC-03-B-N01", "assess_still_short", "no_match");
+    await capture(page, output, phase, "UC-03-B-N01", nmHeading, "目前無可提供的合適組合");
     dialog = await openDrawer(page, panel);
     await submitJudgement(page, dialog, "confirm_no_match", "確認新資料後仍無合適組合");
     await dialog.waitFor({ state: "detached" });
@@ -524,7 +672,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
 
   if (phase.id === "phase_4_source_failure") {
     phase.stage = "UC-03-B-E02:report_source_failure";
-    const { panel } = await openAndQuery(page, origin, subject);
+    const { panel } = await enter(page, origin, phase, subject, output);
     await panel.getByRole("heading", { name: "目前無可提供的合適組合", exact: true }).waitFor({ state: "visible" });
     const dialog = await openDrawer(page, panel);
     await submitJudgement(page, dialog, "report_source_failure", "合成空型錄同步失敗");
@@ -564,7 +712,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
 
   if (phase.id === "phase_5_impact") {
     phase.stage = "S03.2-existing_service_pending:raise_risk";
-    const { panel, body: beforeImpact } = await openAndQuery(page, origin, subject);
+    const { panel, body: beforeImpact } = await enter(page, origin, phase, subject, output);
     await harnessCall(origin, token, "transition", { action: "raise_model_b_risk" });
     await waitPaint(page);
     phase.before_refresh = { writes: phase.writes.length, disabled: await button(panel, "重新評估").isDisabled(),
@@ -649,7 +797,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
 
   if (phase.id === "phase_6_upgrade_denied") {
     phase.stage = "UC-03-C-E02:open";
-    const { panel } = await openAndQuery(page, origin, subject);
+    const { panel } = await enter(page, origin, phase, subject, output);
     const dialog = await openDrawer(page, panel);
     const deniedSummary = dialog.getByText("無匹配 · 適合度未通過，停止推薦", { exact: false }).first();
     await deniedSummary.waitFor({ state: "visible" });
@@ -692,7 +840,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
 
   if (phase.id === "phase_7_overdue") {
     phase.stage = "UC-03-C-E01:advance_and_tick";
-    const { panel } = await openAndQuery(page, origin, subject);
+    const { panel } = await enter(page, origin, phase, subject, output);
     await harnessCall(origin, token, "transition", { action: "advance_overdue" });
     const overdueTick = await harnessCall(origin, token, "transition", { action: "run_overdue_tick" });
     assert.equal(overdueTick.overdue_notices_status, 200);
@@ -721,10 +869,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     await capture(page, output, phase, "UC-03-C-E01", ovMetric, "逾期未重評 1");
 
     phase.stage = "UC-03-C-E01:renew_and_re_evaluate";
-    await harnessCall(origin, token, "transition", { action: "renew_overdue_profile" });
-    await refreshMatching(page, panel, staffUrl);
-    const renewed = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
-    assert.equal(renewed.body.state, "eligible");
+    const renewed = await replaceAndEvaluate(page, origin, token, output, phase, "UC-03-C-E01", "renew_overdue_profile", "eligible");
     const sortedHistory = [...renewed.body.history].sort((a, b) => a.evaluation_version - b.evaluation_version);
     for (let i = 1; i < sortedHistory.length; i++) {
       assert.ok(
@@ -745,105 +890,176 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
   }
 
   if (phase.id === "phase_8_recovery_unknown") {
-    phase.stage = "RECOVERY-UNKNOWN:open";
-    const { panel } = await openAndQuery(page, origin, subject);
-    const dialog = await openDrawer(page, panel);
+    await recoverBoth(page, origin, token, output, phase);
+  }
+}
 
-    phase.stage = "RECOVERY-UNKNOWN:inject_lost_response";
-    let lost = null;
-    const failedPostPromise = page.waitForEvent("requestfailed", {
-      predicate: req => req.url() === `${staffUrl}/clarification` && req.method() === "POST",
-      timeout: 20000,
-    });
-    await page.route(`${staffUrl}/clarification`, async route => {
+const replayHint = "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。";
+const historicalHint = "以送出時的版本核對收據，不會套用到新評估。";
+const confirmedReceipt = "已核對原命令收據（確認無可提供方案），未再次執行。";
+const savedJudgement = "已保存：確認無可提供方案。規則結果與契約不變。";
+
+async function recoverBoth(page, origin, token, output, phase) {
+  const { subject, writes } = phase;
+  const staff = staffPath(origin, subject);
+  const url = staff + "/clarification";
+  const panel = panelOf(page);
+  const transition = (action, extra = {}) => harnessCall(origin, token, "transition", { action, ...extra });
+  const shot = (locator, text) => capture(page, output, phase, "RECOVERY-UNKNOWN", locator, text);
+  const replayButton = button(panel, "以原鍵重播");
+  const stored = () => page.evaluate(() => Object.keys(sessionStorage)
+    .filter(k => k.includes("portfolio-matching:v1")).map(k => JSON.parse(sessionStorage.getItem(k)).key).sort());
+  const pending = async (key, other) => {
+    await replayButton.waitFor();
+    const content = await panel.innerText();
+    assert.ok(content.includes(key));
+    if (other) assert.ok(!content.includes(other));
+  };
+
+  async function lose(target, reason) {
+    const { body } = await enter(page, origin, phase, target, output);
+    assert.equal(body.state, "no_match");
+    assert.equal(await replayButton.count(), 0);
+    assert.equal(await panel.locator('[data-state="unknown"]').count(), 0);
+    const dialog = await openDrawer(page, panel);
+    await dialog.getByLabel("判斷結論").selectOption("confirm_no_match");
+    await dialog.getByLabel("理由與依據").fill(reason);
+    await transition("checkpoint");
+    let lost;
+    await page.route(url, async route => {
       const req = route.request();
       if (req.method() !== "POST") return route.continue();
       const fetched = await route.fetch({ maxRedirects: 0 });
+      const receipt = await fetched.json();
       lost = {
-        url: req.url(),
-        match: req.headers()["if-match"] ?? null,
-        key: req.headers()["idempotency-key"] ?? null,
-        body: req.postData() ?? "",
-        upstream_status: fetched.status(),
-        upstream_replayed: fetched.headers()["idempotency-replayed"] ?? null,
-        failure: null,
+        url: req.url(), match: req.headers()["if-match"], key: req.headers()["idempotency-key"], body: req.postData(),
+        upstream_status: fetched.status(), upstream_replayed: fetched.headers()["idempotency-replayed"],
+        evaluation_version: receipt.evaluation_version, version: receipt.version,
       };
       await route.abort("failed");
     }, { times: 1 });
-
-    await dialog.getByLabel("判斷結論").selectOption("confirm_no_match");
-    await dialog.getByLabel("理由與依據").fill("合成未知結果原鍵重播");
-    await dialog.locator('form button[type="submit"]').click();
-    const failedPostReq = await failedPostPromise;
-    const realFailure = failedPostReq.failure()?.errorText ?? "";
-    assert.ok(realFailure, "lost request must report a real requestfailed errorText");
-    const unknownPanel = panel.locator('[data-state="unknown"]');
-    await unknownPanel.waitFor({ state: "visible" });
-    assert.ok(lost && lost.upstream_status === 200 && lost.upstream_replayed === "false", "upstream commit failed");
-    lost.failure = realFailure;
-    await capture(page, output, phase, "RECOVERY-UNKNOWN", unknownPanel.getByRole("heading", { name: "結果未知", exact: true }), "結果未知");
-
-    phase.stage = "RECOVERY-UNKNOWN:first_lookup";
-    const [lookupRes] = await Promise.all([
-      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
-      button(panel, "查詢原筆").click(),
+    const [failed] = await Promise.all([
+      page.waitForEvent("requestfailed", { predicate: r => r.url() === url && r.method() === "POST" }),
+      dialog.locator('form button[type="submit"]').click(),
     ]);
-    assert.equal(lookupRes.status(), 200, `first lookup GET expected 200, got ${lookupRes.status()}`);
-    const lookupBody = await lookupRes.json();
-    assert.ok(Number.isSafeInteger(lookupBody.version) && lookupBody.version >= 1, "first lookup version must be >= 1");
-    await button(panel, "以原鍵重播").waitFor({ state: "visible" });
-    const replayHint = panel.getByText("目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。", { exact: false }).first();
-    await replayHint.waitFor({ state: "visible" });
-    await capture(page, output, phase, "RECOVERY-UNKNOWN", replayHint, "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。");
+    lost.failure = failed.failure().errorText;
+    assert.equal(lost.match, '"' + body.version + '"');
+    assert.equal(lost.version, body.version + 1);
+    assert.equal(lost.evaluation_version, body.evaluation_version);
+    await shot(panel.locator('[data-state="unknown"]').getByRole("heading", { name: "結果未知", exact: true }), "結果未知");
+    await transition("checkpoint");
+    const [read] = await Promise.all([getOK(page, staff), button(panel, "查詢原筆").click()]);
+    const current = await read.json();
+    assert.equal(current.assessment_ref, target.id);
+    assert.equal(current.version, lost.version);
+    await pending(lost.key, writes.length > 1 ? writes[0].key : null);
+    await shot(panel.getByText(replayHint, { exact: false }), replayHint);
+    return { lost, current, originalPost: writes.at(-1) };
+  }
 
-    phase.stage = "RECOVERY-UNKNOWN:revoke_and_block_replay";
-    await harnessCall(origin, token, "transition", { action: "set_revoke_reviewer", revoked: true });
-    const writesBeforeRevoked = phase.writes.length;
-    const [revokedRes] = await Promise.all([
-      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
-      button(panel, "以原鍵重播").click(),
-    ]);
-    assert.equal(revokedRes.status(), 403);
-    const deniedPanel = panel.locator('[data-state="denied"]');
-    await deniedPanel.waitFor({ state: "visible" });
-    const authRevokedPostCount = phase.writes.slice(writesBeforeRevoked).filter(w => w.method === "POST").length;
-    assert.equal(authRevokedPostCount, 0, "no POST permitted while reviewer revoked");
-    assert.equal(await panel.locator("text=合成未知結果原鍵重播").count(), 0, "revoked screen must hide reason text");
-    await capture(page, output, phase, "RECOVERY-UNKNOWN", deniedPanel.getByRole("heading", { name: "無權限或找不到評估", exact: true }), "無權限或找不到評估");
-
-    phase.stage = "RECOVERY-UNKNOWN:restore_and_replay";
-    await harnessCall(origin, token, "transition", { action: "set_revoke_reviewer", revoked: false });
-    await panel.getByLabel("客戶 ID").fill(subject.customer_id);
-    const [restoredRes] = await Promise.all([
-      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
-      button(panel, "查詢").click(),
-    ]);
-    assert.equal(restoredRes.status(), 200, `restored GET expected 200, got ${restoredRes.status()}`);
-    await button(panel, "以原鍵重播").waitFor({ state: "visible" });
-    const { res: replayRes } = await clickAndWaitPost(page, () => button(panel, "以原鍵重播").click(), "/clarification", 200);
-    const replayReq = replayRes.request();
-    const replayInfo = {
-      url: replayReq.url(),
-      match: replayReq.headers()["if-match"] ?? null,
-      key: replayReq.headers()["idempotency-key"] ?? null,
-      body: replayReq.postData() ?? "",
-      status: replayRes.status(),
-      replayed: replayRes.headers()["idempotency-replayed"] ?? null,
+  async function replay(item, count, notice) {
+    const { res, body } = await clickAndWaitPost(page, () => replayButton.click(), "/clarification");
+    const req = res.request();
+    const check = {
+      auth_revoked_post_count: count, lost: item.lost,
+      replay: { url: req.url(), match: req.headers()["if-match"], key: req.headers()["idempotency-key"],
+        body: req.postData(), status: res.status(), replayed: res.headers()["idempotency-replayed"],
+        evaluation_version: body.evaluation_version, version: body.version },
     };
-    const replayCheck = { auth_revoked_post_count: authRevokedPostCount, lost, replay: replayInfo };
-    verifyReplayContract(replayCheck, phase.writes);
-    phase.replay_check = replayCheck;
-    const savedNotice = panel.getByRole("status").filter({ hasText: "已保存：確認無可提供方案。規則結果與契約不變。" }).first();
-    await savedNotice.waitFor({ state: "visible" });
-    await capture(page, output, phase, "RECOVERY-UNKNOWN", savedNotice, "已保存：確認無可提供方案。規則結果與契約不變。");
-    assert.equal(await page.evaluate(() => sessionStorage.length), 0, "sessionStorage must be cleared after confirmed replay");
+    assert.equal(body.customer_id, subject.customer_id);
+    assert.equal(body.evaluation_version, item.lost.evaluation_version);
+    assert.equal(body.version, item.lost.version);
+    verifyReplayContract(check, [item.originalPost, writes.at(-1)]);
+    await shot(panel.getByRole("status").filter({ hasText: notice }), notice);
+    return check;
+  }
+
+  const original = await lose(subject, "合成未知結果原鍵重播");
+  const { replacement } = await transition("second_no_match");
+  const newer = await lose(replacement, "合成新版未知結果原鍵重播");
+  const keys = [original.lost.key, newer.lost.key].sort();
+  assert.notEqual(keys[0], keys[1]);
+  assert.deepEqual(await stored(), keys);
+
+  await transition("set_revoke_reviewer", { revoked: true });
+  const before = writes.length;
+  const [denied] = await Promise.all([
+    page.waitForResponse(r => r.url() === staff && r.request().method() === "GET"), replayButton.click(),
+  ]);
+  assert.equal(denied.status(), 403);
+  const refusal = panel.locator('[data-state="denied"]');
+  const reference = denied.headers()["x-correlation-id"];
+  assert.ok(reference);
+  await shot(refusal.getByRole("heading"), "無權限或找不到評估");
+  await shot(refusal.locator("p"), "參考代碼：");
+  assert.equal(phase.shots.at(-1).actual, `請洽授權人員接手。參考代碼：${reference}`);
+  await assertNoActions(panel);
+  assert.equal(await panel.locator('[data-state="unknown"], textarea, #evaluation-facts-title').count(), 0);
+  assert.equal(await page.locator("dialog.matching-clarification[open]").count(), 0);
+  const hidden = await panel.innerText();
+  for (const value of [...keys, "合成未知結果原鍵重播", "合成新版未知結果原鍵重播", "以原鍵重播", "歷次評估"]) {
+    assert.ok(!hidden.includes(value));
+  }
+  await transition("set_revoke_reviewer", { revoked: false });
+  const count = writes.length - before;
+  assert.equal(count, 0);
+  await enter(page, origin, phase, replacement, output, { source: "reload" });
+  await pending(newer.lost.key, original.lost.key);
+  phase.pending_keys = [await stored()];
+  phase.replay_check = await replay(newer, count, savedJudgement);
+  phase.pending_keys.push(await stored());
+  assert.deepEqual(phase.pending_keys[1], [original.lost.key]);
+
+  // A now resolves to B's current workspace. Only the authorized A history permits recovery.
+  await enter(page, origin, phase, subject, output, { previous: original.current });
+  await enter(page, origin, phase, subject, output, { source: "reload", previous: original.current });
+  await pending(original.lost.key, newer.lost.key);
+  await shot(panel.getByText(historicalHint, { exact: false }), historicalHint);
+  phase.original_replay = await replay(original, count, confirmedReceipt);
+  phase.pending_keys.push(await stored());
+  assert.deepEqual(phase.pending_keys, [keys, [original.lost.key], []]);
+  assert.equal(await page.evaluate(() => sessionStorage.length), 0);
+  assert.equal(writes.length, 4);
+  await transition("checkpoint");
+}
+
+export function checkBinding(binding) {
+  assert.equal(binding.product_sha, "562b9208c53ce31f21b87e36b9c8174ebcdab7f2");
+  assert.match(binding.tool_sha, /^[a-f0-9]{40}$/);
+  assert.notEqual(binding.product_sha, binding.tool_sha);
+  assert.match(binding.run_id, /^ci-[1-9][0-9]*-[1-9][0-9]*$/);
+  assert.equal(binding.run_id.split("-")[2], binding.attempt);
+  assert.ok(Object.hasOwn(BRANDS, binding.channel));
+  assert.ok(["full", "pilot"].includes(binding.scope));
+}
+
+export function checkShots(manifest, phase, scope, read) {
+  assert.equal(Object.keys(manifest).length, 19);
+  const rows = Object.entries(manifest).filter(([row, spec]) =>
+    spec.phase === phase.id && (scope !== "pilot" || row === "S03.1-eligible"));
+  assert.ok(rows.length, "unexpected phase " + phase.id);
+  assert.equal(phase.shots.length, rows.reduce((n, [, spec]) => n + spec.assertions.length, 0));
+  for (const [index, shot] of phase.shots.entries()) {
+    assert.equal(shot.file, `${phase.id}-${shot.row_id}-${index}.png`, "wrong screenshot sequence");
+  }
+  for (const [row, spec] of rows) {
+    const shots = phase.shots.filter(s => s.row_id === row);
+    assert.deepEqual(shots.map(s => s.expected), spec.assertions, row + " screenshot order");
+    for (const shot of shots) {
+      const drawerOpen = spec.drawer_assertions.includes(shot.expected);
+      assert.equal(shot.drawer_open, drawerOpen, shot.file);
+      assert.equal(shot.root_inert, drawerOpen, shot.file);
+      checkTarget(shot, shot.expected, 1440, 900, { drawerOpen });
+      assert.equal(shot.lang, "zh-Hant");
+      assert.equal(sha256(read(shot.file)), shot.sha256);
+    }
   }
 }
 
 async function main() {
   const [origin, output] = process.argv.slice(2);
-  const { binding, token } = JSON.parse(readFileSync(0, "utf8"));
-  assert.ok(BRANDS[binding.channel], `unsupported channel ${binding.channel}`);
+  const { binding, token, manifest } = JSON.parse(readFileSync(0, "utf8"));
+  checkBinding(binding);
   const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
   const browser = await chromium.launch({
     channel: binding.channel,
@@ -919,6 +1135,7 @@ async function main() {
           trace.browser = info;
         }
         assert.equal(phase.errors.length, 0, `page errors: ${phase.errors.join("; ")}`);
+        checkShots(manifest, phase, binding.scope, file => readFileSync(join(output, file)));
         phase.result = "passed";
         delete phase.stage;
       } catch (err) {

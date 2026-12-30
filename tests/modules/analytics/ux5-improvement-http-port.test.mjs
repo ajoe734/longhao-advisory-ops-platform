@@ -40,7 +40,7 @@ async function until(check) {
   }
   assert.fail(String(check));
 }
-async function mount(t, { targetState = { expected_version: 7 }, preview, submit } = {}) {
+async function mount(t, { targetState = { expected_version: 7 }, preview, submit, handoff, filters } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/#/crm/funnel", runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -57,7 +57,7 @@ async function mount(t, { targetState = { expected_version: 7 }, preview, submit
     el.dispatchEvent(new window.Event("change", { bubbles: true }));
   }
   const selection = { metric: "rule_conversion_rate", group: "S03／A@v1／2／2026-12／一般／活動",
-    start: "2026-12-01", end: "2027-01-01", as_of: "2026-12-31T16:00:00.123456Z", record_id: "r1" };
+    start: "2026-12-01", end: "2027-01-01", as_of: "2026-12-31T16:00:00.123456Z", record_id: "r1", ...filters };
   const evidence = [{ module: "M10", resource: "source_generation", version: "S03@2.1", id: "g1", at: "2026-12-10T00:00:00Z" }];
   const snapshot = { selection, metric_version: "v2", source_version: "m10-source-generation-v1", rule_versions: ["S03@2.1"],
     value: "0.5", numerator: "1", denominator: "2", unit: "ratio", evidence, fingerprint: "a".repeat(64) };
@@ -82,7 +82,7 @@ async function mount(t, { targetState = { expected_version: 7 }, preview, submit
       ...base, metric: selection.metric, source_version: state.source_version, gaps: [], total: 2, next_offset: null,
       records: ["r1", "r2"].map((id,i) => ({ id, at: evidence[0].at, group: selection.group, state: "observed",
         numerator: String(i), denominator: "1", sources: evidence.map(ref => ({ ...ref, link: null })) })),
-    } : { ...base, can_view_economics: false, metrics: [{ ...summary, ...state, state: "segmented", id: selection.metric,
+    } : { ...base, handoff, can_view_economics: false, metrics: [{ ...summary, ...state, state: "segmented", id: selection.metric,
       unit: "ratio", title: "轉換率", source: "指派", formula: "成功 / 指派", denominator_label: "指派",
       groups: [{ ...summary, key: selection.group }] }] });
   };
@@ -95,6 +95,11 @@ async function mount(t, { targetState = { expected_version: 7 }, preview, submit
   edit('[aria-describedby="analytics-range"]', selection.start);
   edit('form label:nth-child(3) input', selection.end);
   await click("套用");
+  if (filters) {
+    await until(() => find('[name="source_filter"]'));
+    for (const [name, value] of Object.entries(filters)) edit('[name="' + name + '_filter"]', value);
+    await click("套用來源篩選");
+  }
   await click("查看分層來源");
   await until(() => find(".analytics-drill tbody"));
   await click("提出改善");
@@ -126,22 +131,29 @@ test("正式下鑽核對 Selection，送出 DEV-20 Request 並顯示工作編號
 test("只用同源 POST 與 shell 認證，排除額外身分及承接欄位", async t => {
   const { window, snapshot, posts } = await mount(t, { targetState: { expected_version: 0 } });
   const context = { tenant_id: "other", actor_id: "other", roles: ["sales_supervisor"], ports: {} };
-  const selection = { ...snapshot.selection, ...context };
+  const filters = { source: "S03", service: "online_model", rule_version: "S03@2.1" };
+  const selection = { ...snapshot.selection, ...filters, ...context };
   const request = { ...fields, module: "M10", fingerprint: snapshot.fingerprint,
-    expected_version: 0, idempotency_key: "synthetic-key", selection: snapshot.selection };
+    expected_version: 0, idempotency_key: "synthetic-key", selection: { ...snapshot.selection, ...filters } };
   await window.port.preview(selection);
   await window.port.submit({ ...request, selection, ...context });
   await assert.rejects(window.port.submit({ ...request, expected_version: 7 }), { status: 409 });
   assert.deepEqual(posts.map(p => p.url), [PREVIEW, SUBMIT]);
-  assert.deepEqual(posts.map(p => JSON.parse(p.body)), [snapshot.selection, request]);
+  assert.deepEqual(posts.map(p => JSON.parse(p.body)), [request.selection, request]);
   for (const post of posts) {
     assert.equal(post.mode, "same-origin");
     assert.equal(post.credentials, "same-origin");
     assert.equal(post.redirect, "error");
     assert.ok(post.signal);
-    assert.deepEqual(Object.fromEntries(post.headers), {
+    const key = post.headers.get("Idempotency-Key");
+    if (post.url === SUBMIT) assert.equal(key, request.idempotency_key);
+    else assert.match(key, /^[a-f0-9-]{36}$/);
+    const expectedHeaders = {
+      "idempotency-key": key,
       accept: "application/json", authorization: "synthetic-supervisor", "content-type": "application/json",
-    });
+    };
+    if (post.url === SUBMIT) expectedHeaders["if-match"] = '"0"';
+    assert.deepEqual(Object.fromEntries(post.headers), expectedHeaders);
   }
 });
 
@@ -220,6 +232,23 @@ for (const [reason, response] of [
     assert.deepEqual(posts.map(p => p.url), [PREVIEW, SUBMIT, SUBMIT, SUBMIT]);
     assert.ok(JSON.parse(posts[1].body).idempotency_key);
     assert.equal(posts[2].body, posts[1].body);
+    assert.deepEqual(posts.map(p => p.headers.get("Analytics-Lookup-Only")), [null, null, "true", "true"]);
     assert.equal(posts[3].body, posts[1].body);
   });
 }
+
+test("只注入宿主 fetcher，使用授權版本與三項來源篩選核對並送出", async t => {
+  const filters = { source: "S03", service: "online_model", rule_version: "S03@2.1" };
+  const { window, click, form, snapshot, posts } = await mount(t, {
+    targetState: null, handoff: { improvement_version: 4, data_gap_version: null, works: [] }, filters,
+  });
+  assert.equal(window.port, undefined);
+  await click("核對改善來源");
+  await click("送出改善提案");
+  await until(() => form().textContent.includes("已確認改善工作 work-1"));
+  assert.deepEqual(posts.map(p => p.url), [PREVIEW, SUBMIT]);
+  assert.deepEqual(JSON.parse(posts[0].body), snapshot.selection);
+  const body = JSON.parse(posts[1].body);
+  assert.deepEqual(body.selection, snapshot.selection);
+  assert.equal(body.expected_version, 4);
+});

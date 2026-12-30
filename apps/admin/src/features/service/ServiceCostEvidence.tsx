@@ -122,7 +122,7 @@ function CostSummary({ costs }: { costs: ServiceCosts }) {
     <p>財會版本 {costs.finance_version ?? "未提供"}・幣別 {costs.currency ?? "未知"}</p>
     <p>成本版本摘要 {costs.revision ?? "未提供"}</p>
     {costs.items.length > 0 && <>
-      <p>分攤方式 {costs.method}</p>
+      <p>分攤方式 加權最大餘數法</p>
       <ol>{costs.items.map(item => <CostItem key={item.fulfillment_id} item={item} />)}</ol>
     </>}
   </>;

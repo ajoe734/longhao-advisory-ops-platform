@@ -1,25 +1,31 @@
 {
   "status": "local_proposal",
-  "task": "UX5-KPI-DEV-18",
+  "task": "UX5-KPI-DEV-29",
   "parent": "UX5-KPI",
-  "step": "UC-21-H/04",
-  "entry": "modules.analytics.improvement_handoff.ImprovementHandoff",
+  "step": "UC-21-H/04-05 and E02",
+  "entry": "modules.analytics.http.analytics_router",
   "transport": {
-    "task": "UX5-KPI-DEV-20",
-    "status": "module_http_only",
+    "status": "module_http_and_host_patch",
     "auth": "Depends(authenticate) supplies Principal. No query parameters, client identity or port fields.",
-    "body": "application/json object, all input fields required, extra fields forbidden including nested selection",
+    "body": "Strict JSON objects including nested selection. No query, identity or provider arguments.",
     "success": "200 application/json",
     "errors": {
       "format": "application/problem+json via PlatformError. FastAPI request parsing failures use its standard 422 JSON detail.",
       "400": ["UNTRUSTED_TENANT_HEADER"],
       "401": ["AUTHENTICATION_REQUIRED"],
       "403": ["ANALYTICS_ACCESS_DENIED", "IMPROVEMENT_SOURCE_DENIED"],
-      "409": ["IMPROVEMENT_SOURCE_CHANGED"],
-      "422": ["IMPROVEMENT_INVALID", "ANALYTICS_PERIOD_INVALID"],
-      "target": "Propagate target PlatformError including authorization, expected version and key conflicts."
+      "409": ["IMPROVEMENT_SOURCE_CHANGED", "DATA_GAP_NOT_PRESENT"],
+      "422": ["IMPROVEMENT_INVALID", "DATA_GAP_INVALID", "ANALYTICS_PERIOD_INVALID", "ANALYTICS_FILTER_INVALID"],
+      "428": ["IMPROVEMENT_INVALID", "DATA_GAP_INVALID"],
+      "target": "Propagate target PlatformError including authorization, expected version and key conflicts.",
+      "404": ["IMPROVEMENT_WORK_NOT_FOUND"]
     },
-    "pending": ["central OpenAPI/catalog/RBAC", "UI transport", "authorized durable M10/M13 ports"]
+    "pending": ["shared host, RBAC and generated contract integration", "authorized durable owner ports and work history", "approved policy and production source providers"],
+    "headers": {
+      "Idempotency-Key": "Required for every ux5_extended POST. The optional submit/dispatch body idempotency_key must match. Published v4 keeps its existing header compatibility.",
+      "If-Match": "Required strong ETag (^\"(0|[1-9][0-9]{0,17})\"$) for ux5_extended submit and dispatch, matching expected_version. Missing returns 428; duplicate, weak, malformed, or mismatched returns 422. Preview and compare do not require If-Match.",
+      "Analytics-Lookup-Only": "Only submit and dispatch. Supply exactly one true with identical original body, key, and If-Match after an uncertain outcome. Never execute on this path, including a lookup miss."
+    }
   },
   "mode": "module_data",
   "preview": {
@@ -28,9 +34,10 @@
     "operationId": "preview_analytics_improvement",
     "input": ["metric", "group", "record_id", "start", "end", "as_of"],
     "period": "Asia/Taipei [start,end), canonical UTC as_of from AnalyticsService",
-    "returns": ["selection", "metric_version", "source_version", "rule_versions", "unit", "value", "numerator", "denominator", "evidence", "fingerprint"],
-    "binding": "SHA-256 over server selection, tenant, actor, complete group records and snapshot. Re-read on submit. Never use as authorization.",
-    "evidence": ["module", "resource", "id", "version", "at"]
+    "returns": ["selection", "metric_version", "source_version", "rule_versions", "unit", "value", "numerator", "denominator", "evidence", "fingerprint", "population_digest"],
+    "binding": "Tenant, original selection, metric and source versions, canonical period and all pages of complete records without navigation links form the population digest. The fingerprint also binds the snapshot to the actor. Re-read before execute. Neither digest grants access.",
+    "evidence": ["module", "resource", "id", "version", "at"],
+    "optional": ["source", "service", "rule_version"]
   },
   "submit": {
     "method": "POST",
@@ -40,38 +47,85 @@
     "returns": ["state", "work_id"],
     "states": {
       "not_connected": "No configured target. work_id is null.",
-      "unknown": "Uncertain lookup, execution or receipt. work_id is null. Resubmit the identical request and key to look up first.",
+      "unknown": "No confirmed receipt. Retain the original key, digest, owner, version and request. Recover via lookup only.",
       "confirmed": "Matching receipt. work_id is a nonblank string."
     },
-    "input": ["selection", "fingerprint", "module", "owner_id", "problem", "measure", "target", "observe_from", "observe_until", "expected_version", "idempotency_key"],
+    "input": ["selection", "fingerprint", "module", "owner_id", "problem", "measure", "target", "observe_from", "observe_until", "expected_version"],
     "extra_fields": "forbid",
     "owner_id": "nonzero canonical UUID, target must authorize assignee",
     "target": "decimal string, 1-18 integral digits, up to 6 fractional digits, ratio 0..1 or nonnegative TWD",
-    "observation": "Taipei dates [observe_from,observe_until), nonempty, after snapshot day and outside baseline",
+    "observation": "Taipei dates [observe_from, observe_until), 1-366 days, after snapshot day and outside baseline.",
     "expected_version": "nonnegative target integer, never inferred",
     "idempotency_key": "platform IDEMPOTENCY_PATTERN"
   },
   "destinations": {
     "M10": {
-      "metrics": ["rule_conversion_rate", "same_source_upgrade_rate", "renewal_rate"],
-      "rule": "M10 source_generation.version",
+      "metrics": ["rule_conversion_rate", "same_source_upgrade_rate", "renewal_rate", "retention_rate"],
+      "rule": "One source_generation revision for conversions and upgrades. Extended S05 binds the approved source_rule revision to the decision. A later generation may have a different number. Published v4 exposes that run number. Retention uses metric_version.",
       "command": null,
       "gap": "Opportunity next actions and source rule changes cannot record cohort improvement evidence and observation."
     },
     "M13": {
-      "metrics": ["service_cost_per_customer"],
-      "rule": "AnalyticsService metric_version with M14 statement source_version and cost evidence",
+      "metrics": ["service_cost_per_customer", "complaint_rate", "first_contact_resolution_rate", "obligation_completion_rate"],
+      "rule": "metric_version. Cost also requires the M14 statement version, service chain and cost evidence.",
       "command": null,
       "gap": "Customer service intake has no improvement assignment contract."
+    },
+    "M06": {
+      "metrics": ["research_basis_completeness"],
+      "rule": "metric_version, with M05/M07/M08 evidence",
+      "command": null
+    },
+    "M14": {
+      "metrics": ["automatic_reconciliation_rate"],
+      "rule": "metric_version, with settlement_import evidence",
+      "command": null
     }
   },
   "port": {
     "methods": ["lookup(Principal, Command)", "execute(Principal, Command)"],
     "command": ["request", "source", "digest"],
     "authority": "Verified runtime Principal only. Target authorizes both operations, isolates tenant and actor, checks owner and version, atomically deduplicates key and digest with work, audit and outbox.",
-    "lookup": "Only definitive absence permits execute. Uncertainty raises TimeoutError. Same key with different digest is a conflict.",
+    "lookup": "Lookup takes the original request and digest. Source may be null. Only definitive absence for a new submission permits execute after source validation. A lookup-only miss or timeout returns unknown. A digest mismatch is a conflict.",
     "receipt": ["digest", "work_id"],
     "results": ["not_connected", "unknown", "confirmed"],
     "errors": "PlatformError for invalid or unauthorized source, stale fingerprint or target rejection. Never retry with a new key automatically."
+  },
+  "proposal": "remaining-contracts.patch",
+  "context": {
+    "path": "/api/v1/analytics/metrics",
+    "method": "GET",
+    "optional": "handoff on ux5_extended module_data only. Bind access to the principal tenant and actor. Reauthorize each work through ImprovementWorkPort.read. No work rows from client storage.",
+    "fields": ["improvement_version", "data_gap_version", "works"],
+    "work": ["work_id", "metric", "observe_from", "observe_until"],
+    "versions": "Owner-supplied nonnegative integers or null. Read-only works do not require a write version."
+  },
+  "dispatch": {
+    "path": "/api/v1/analytics/data-gaps/dispatch",
+    "method": "POST",
+    "operationId": "dispatch_analytics_data_gap",
+    "input": ["scope", "start", "end", "as_of", "module", "owner_id", "gap_summary", "expected_version"],
+    "scope": {
+      "metric": "Require metric detail access. Only this scope accepts group, source, service and rule_version.",
+      "economics": "Finance only, full period.",
+      "customer_results": "Finance only, authorized results gap.",
+      "forecast": "Finance only, separate forecast gap."
+    },
+    "modules": ["M02", "M06", "M10", "M13", "M14"],
+    "port": "DataGapCommandPort.lookup / execute. Check actual gaps before execution. Same transport, states and receipt rules as submit."
+  },
+  "compare": {
+    "path": "/api/v1/analytics/improvements/compare",
+    "method": "POST",
+    "operationId": "compare_analytics_improvement",
+    "input": ["work_id"],
+    "optional": ["as_of"],
+    "states": ["not_connected", "immature", "not_comparable", "comparable"],
+    "work": "ImprovementWorkPort.read(principal, work_id) supplies exactly the authorized work in this tenant, its selection, baseline population_digest, values, versions, unit, owner, target, observation window and status. No assertion of comparability for a legacy work missing its digest.",
+    "returns": ["work_id", "state", "comparable", "metric", "unit", "as_of", "selection", "baseline", "followup", "baseline_value", "followup_value", "delta", "target", "target_met", "policy_state", "contribution_delta", "reasons"],
+    "period": ["start", "end", "as_of", "group", "metric_version", "source_version", "rule_versions", "record_ids", "population_digest", "numerator", "denominator", "accounting", "quality"],
+    "accounting": ["policy_state", "currency", "statement_version", "evidence_digest", "recognized", "collected", "refunded", "commission_paid", "direct_cost", "shared_cost", "total_cost", "contribution", "gaps"],
+    "quality": ["metric", "group", "source_version", "value", "numerator", "denominator"],
+    "limits": "Only comparable results carry both periods. Accounting is full-period, finance-only. Business time selects period membership; evidence timestamps only need to be timezone-aware and <= as_of. statement_version is the cross-period cost methodology version (not a per-period revision tag); differing methodology versions withhold contribution_delta (null) and mark service_cost_per_customer not_comparable. Unknown costs or pending policy never establish realized contribution. Matching approved statements and currency are required for contribution_delta. Missing quality rows are unknown. target_met concerns only the selected metric."
   }
 }
