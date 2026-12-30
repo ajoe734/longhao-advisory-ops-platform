@@ -19,28 +19,42 @@ type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" 
 // Once a version has been sent, the page shows what became of it (S07.2) instead of the confirmation (S07.1).
 const SENT = ["signature_pending", "signed", "superseded", "withdrawn"];
 
+// Compare the ordered list and exclusion reasons without retaining report text or credentials.
+function scopeOf(batch: { items: { report_version_id: string }[]; exclusions: SigningBatch["exclusions"] }) {
+  return JSON.stringify([batch.items.map(item => item.report_version_id),
+    batch.exclusions.map(item => [item?.report_version_id, item?.reason_code])]);
+}
+
+function matchesBatch(batch: SigningBatch, actor: string | undefined, id: string, scope?: string) {
+  return !!actor && !!batch?.id && batch.signer_id === actor && batch.items?.[0]?.report_version_id === id &&
+    Array.isArray(batch.exclusions) && Array.isArray(batch.items) && batch.items.every(item => item && (item.state === "not_sent" || Object.hasOwn(signatureStates, item.state))) &&
+    (scope === undefined || scope === scopeOf(batch));
+}
+
+type PendingBatch = { key: string; tenant: string | null; scope?: string };
+
 /** The batch request stays in this tab until its answer is known, so a lost reply is looked up and never sent twice. */
 function batchStore(id: string, actorId?: string) {
   const name = `longhao.admin.m07.batch.v2:${actorId}:${id}`;
   const legacy = `longhao.admin.m07.batch.v1:${id}`;
   return {
-    read(): { key: string; tenant: string | null } | null {
+    read(): PendingBatch | null {
       if (!actorId) return null;
       try {
         const raw = window.sessionStorage.getItem(name);
         if (raw) {
           const row = JSON.parse(raw);
-          if (typeof row?.key === "string" && typeof row.tenant === "string") return { key: row.key, tenant: row.tenant };
+          if (typeof row?.key === "string" && typeof row.tenant === "string") return { key: row.key, tenant: row.tenant, scope: row.scope };
         }
         // Old tabs did not record the signer. Only a positive lookup establishes ownership.
         const key = window.sessionStorage.getItem(legacy);
         return key ? { key, tenant: null } : null;
       } catch { return null; }
     },
-    save(row: { key: string; tenant: string }) {
+    save(row: PendingBatch) {
       window.sessionStorage.setItem(name, JSON.stringify(row));
     },
-    clear(row: { key: string; tenant: string | null }) {
+    clear(row: PendingBatch) {
       // A late reply must not remove a newer request from a reopened screen.
       const slot = row.tenant === null ? legacy : name;
       const expected = row.tenant === null ? row.key : JSON.stringify(row);
@@ -83,7 +97,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   // Reads of the page in progress. Only the last one started may change what is shown.
   const versionRead = useRef(0);
   const batchRead = useRef(0);
-  const batchId = useRef<string | null>(null);
+  const currentBatch = useRef<SigningBatch | null>(null);
   const confirmedDifference = useRef("");
   useLayoutEffect(() => {
     setCheck({ kind: "none" });
@@ -99,16 +113,23 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   };
   const showBatch = (next: SigningBatch) => {
     batchRead.current++;
-    batchId.current = next.id;
+    currentBatch.current = next;
     setBatch(next);
     setBatchReading("current");
   };
   /** Read the same batch again by its id. This never sends anything. */
   const refreshBatch = () => {
-    if (!batchId.current) return;
+    const original = currentBatch.current;
+    if (!original) return;
     const turn = ++batchRead.current;
     setBatchReading("reading");
-    api.getSigningBatch(batchId.current).then((next) => { if (turn === batchRead.current) showBatch(next); },
+    api.getSigningBatch(original.id).then((next) => {
+      if (turn !== batchRead.current) return;
+      if (next?.id !== original.id || !matchesBatch(next, actorId, id, scopeOf(original))) {
+        return setBatchReading("failed");
+      }
+      showBatch(next);
+    },
       () => { if (turn === batchRead.current) setBatchReading("failed"); });
   };
   const reload = () => {
@@ -265,23 +286,27 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     markChanged(chosen.filter((row) => latest.get(row.id) !== JSON.stringify(row)).map((row) => row.id), others);
     if (chosen.some((row) => latest.get(row.id) !== JSON.stringify(row))) return;
     const key = idempotencyKey("request_signing_batch");
-    const request = { key, tenant: items[0].tenant_id };
+    const body = {
+      credential_id: credential, signing_intent_confirmed: true,
+      items: items.map((row) => ({
+        report_version_id: row.id, version: row.version, report_content_sha256: row.report_content_sha256,
+        bundle_manifest_sha256: row.bundle_manifest_sha256, required_review_ids: row.required_review_ids,
+      })),
+      exclusions: excluded.map((row) => ({
+        report_version_id: row.id, reason_code: row.blocked_reason ?? selection[row.id]?.reason ?? "not_reviewed" })),
+    };
+    const request = { key, tenant: items[0].tenant_id, scope: scopeOf(body) };
     store.save(request);
     try {
-      const sent = await api.requestSigningBatch({
-        credential_id: credential, signing_intent_confirmed: true,
-        items: items.map((row) => ({
-          report_version_id: row.id, version: row.version, report_content_sha256: row.report_content_sha256,
-          bundle_manifest_sha256: row.bundle_manifest_sha256, required_review_ids: row.required_review_ids,
-        })),
-        exclusions: excluded.map((row) => ({
-          report_version_id: row.id, reason_code: row.blocked_reason ?? selection[row.id]?.reason ?? "not_reviewed" })),
-      }, key);
+      const sent = await api.requestSigningBatch(body, key);
+      if (!matchesBatch(sent, actorId, id, request.scope)) throw new Error("無法核對原批次");
       store.clear(request);
       if (current !== attempt.current) return;
       openBatch(sent);
     } catch (failure) {
-      const refused = failure instanceof M07ApiError && failure.problem.status >= 400 && failure.problem.status < 500 && failure.problem.status !== 408;
+      const refused = failure instanceof M07ApiError && failure.problem.status >= 400 && failure.problem.status < 500 &&
+        failure.problem.status !== 408 && failure.problem.retryable === false &&
+        !["signing_batch_pending", "signing_batch_receipt_unavailable", "idempotency_conflict"].includes(failure.problem.code);
       if (refused) store.clear(request);
       if (current !== attempt.current) return;
       if (!refused) {
@@ -315,6 +340,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     try {
       const found = await api.findSigningBatch(lostBatch.key);
       if (current !== attempt.current) return;
+      if (!matchesBatch(found, actorId, id, lostBatch.scope)) throw new Error("無法核對原批次");
       store.clear(lostBatch);
       setLostBatch(null);
       openBatch(found);

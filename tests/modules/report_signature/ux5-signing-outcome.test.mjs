@@ -1048,3 +1048,46 @@ for (const published of [false, true]) test("S07.2 source replacement requires r
   assert.match(page(), /重新覆核新版/);
   assert.ok(link("回原研究"));
 });
+
+for (const [scenario, respond] of [
+  ["reservation", () => problem(409, "signing_batch_pending")],
+  ["legacy receipt", () => problem(409, "signing_batch_receipt_unavailable")],
+  ["incomplete receipt", () => Response.json(accepted([main]), { status: 202 })],
+  ["different signer", () => Response.json({ ...accepted([main, second]), signer_id: id(2) }, { status: 202 })],
+]) {
+  test("UC-07-D preserves the original batch key for " + scenario, async t => {
+    const server = await mount(t, { others: [second], batch: respond });
+    await click(button("查詢本人簽署資格"));
+    await click(boxes()[0]);
+    await click(consent());
+    await click(button("確認簽署"));
+    assert.equal(window.sessionStorage.length, 1);
+    assert.match(page(), /批次簽署結果未知/);
+    await server.close();
+    await server.open();
+    const paths = [];
+    server.find = path => { paths.push(path); return Response.json(accepted([second])); };
+    await click(button("查詢原批次"));
+    assert.equal(window.sessionStorage.length, 1);
+    assert.match(page(), /原批次仍待查/);
+    server.find = path => { paths.push(path); return Response.json(accepted([main, second])); };
+    await click(button("查詢原批次"));
+    assert.equal(window.sessionStorage.length, 0);
+    assert.deepEqual(paths, Array(2).fill("/signing-batches/by-request/" + encodeURIComponent(server.posts[0].key)));
+    onlyBatchPosted(server);
+  });
+}
+
+test("UC-07-D a refresh must match the original batch and item list", async t => {
+  const server = await sentBatch(t);
+  for (const reply of [{ ...settledBatch("verified", "failed"), id: id(91) }, accepted([main, third])]) {
+    server.readBatch = () => Response.json(reply);
+    await click(button("重新載入批次"));
+    assert.match(page(), /批次結果更新失敗，以下是先前的結果/);
+    assert.deepEqual(batchRows(), ["簽署處理中", "簽署處理中"]);
+  }
+  server.readBatch = () => Response.json(settledBatch("waiting", "failed"));
+  await click(button("重新載入批次"));
+  assert.deepEqual(batchRows(), ["簽署處理中", "明確失敗"]);
+  onlyBatchPosted(server);
+});
