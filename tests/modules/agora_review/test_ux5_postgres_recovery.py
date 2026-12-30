@@ -113,7 +113,9 @@ def _seed_tenant(db, tenant):
         asset = f"60000000-0000-0000-0000-{number:012}"
         insert("core.object_asset", id=asset, storage_key=asset, object_version="1", sha256="e" * 64, byte_length=1,
                media_type="application/json", classification="internal", key_ref="synthetic", retention_policy_id=policy)
-    for candidate in (CANDIDATE_A, CANDIDATE_B, REPLACEMENT_CANDIDATE):
+    # UC-06 pagination uses six distinct upstream candidates.
+    for number in range(1, 7):
+        candidate = f"30000000-0000-0000-0000-{number:012}"
         insert("research.candidate", id=candidate, producer="synthetic", external_candidate_id=candidate, external_version=1,
                origin="persona_autonomous", persona_ref="synthetic", pool_ref="synthetic", artifact_ref=candidate,
                content_sha256="a" * 64, snapshot_asset_id=ASSET, source_occurred_at=NOW, received_at=NOW,
@@ -285,6 +287,8 @@ _EXISTING = [
 def test_existing_behaviour_is_unchanged_on_postgresql(pg, request, monkeypatch, case):
     fixtures = {"m06": vars(_app(pg.dsn)), "monkeypatch": monkeypatch}
     names = case.__code__.co_varnames[:case.__code__.co_argcount]
+    if "foreign_m06" in names:
+        fixtures["foreign_m06"] = vars(_app(pg.dsn, OTHER_TENANT))
     case(**{name: fixtures[name] if name in fixtures else request.getfixturevalue(name) for name in names})
 
 

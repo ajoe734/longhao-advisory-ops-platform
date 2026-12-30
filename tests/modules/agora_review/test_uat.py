@@ -308,7 +308,7 @@ def test_uat_m06_012_research_conversation_never_carries_kyc_or_aml_content(m06,
     assert allowed["status"] == "active"
 
 
-def test_uc06_entry_assignment_and_tenant_precede_pagination(m06, analyst, analyst_reviewer, supervisor):
+def test_uc06_entry_assignment_and_tenant_precede_pagination(m06, foreign_m06, analyst, analyst_reviewer, supervisor):
     from dataclasses import replace
 
     from conftest import OTHER_TENANT, candidate_validated_envelope
@@ -318,12 +318,13 @@ def test_uc06_entry_assignment_and_tenant_precede_pagination(m06, analyst, analy
         case = f"40000000-0000-0000-0000-{n:012}"
         candidate = f"30000000-0000-0000-0000-{n:012}"
         actor = replace(supervisor, tenant_id=OTHER_TENANT) if foreign else supervisor
+        app = foreign_m06 if foreign else m06
         event = candidate_validated_envelope(candidate, case, tenant=actor.tenant_id)
-        assert m06["consumer"].consume(event).result_code == "case_created"
+        assert app["consumer"].consume(event).result_code == "case_created"
         if owner:
-            m06["service"].assign_review_case(
+            app["service"].assign_review_case(
                 actor, case, {"assignee_id": owner, "reason_code": "workload_balance"},
-                expected_version=case_version(m06, case, actor.tenant_id), idempotency_key=f"assign-page-{n}",
+                expected_version=case_version(app, case, actor.tenant_id), idempotency_key=f"assign-page-{n}",
             )
         return case
 
