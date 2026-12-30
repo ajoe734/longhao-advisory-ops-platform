@@ -161,6 +161,487 @@ export function verifyDomAssessmentMatchesExpected(assessmentLineText, expectedA
   };
 }
 
+export function verifyUc01ReplayReadback({
+  beforeCustomerId,
+  afterCustomerId,
+  searchRowCount,
+  beforeAnswersVersion,
+  afterAnswersVersion,
+  beforeAnswerSha,
+  afterAnswerSha,
+  replayMeta = null,
+} = {}) {
+  const reasons = [];
+  if (!nonEmptyString(beforeCustomerId) || !nonEmptyString(afterCustomerId)) {
+    reasons.push("missing before/after customer_id");
+  } else if (beforeCustomerId !== afterCustomerId) {
+    reasons.push(`customer_id changed after replay: ${beforeCustomerId} !== ${afterCustomerId}`);
+  }
+  if (searchRowCount !== 1) {
+    reasons.push(`expected exactly 1 customer row after replay, got ${searchRowCount}`);
+  }
+  const validAnsVer =
+    (typeof beforeAnswersVersion === "string" && beforeAnswersVersion.trim().length > 0) ||
+    (Number.isInteger(beforeAnswersVersion) && beforeAnswersVersion >= 1);
+  if (!validAnsVer || String(beforeAnswersVersion) !== String(afterAnswersVersion)) {
+    reasons.push(`answers_version mismatch: ${beforeAnswersVersion} !== ${afterAnswersVersion}`);
+  }
+  if (!nonEmptyString(beforeAnswerSha) || beforeAnswerSha !== afterAnswerSha) {
+    reasons.push("answer_sha256 mismatch after replay");
+  }
+  if (replayMeta && typeof replayMeta === "object") {
+    if (replayMeta.replay_status !== 200 && replayMeta.replay_status !== 202) {
+      reasons.push(`unexpected replay HTTP status: ${replayMeta.replay_status}`);
+    }
+    if (
+      !nonEmptyString(replayMeta.replay_outcome) ||
+      ["quarantined", "rejected", "failed"].includes(replayMeta.replay_outcome.toLowerCase())
+    ) {
+      reasons.push(`invalid replay_outcome: ${String(replayMeta.replay_outcome)}`);
+    }
+    if (!nonEmptyString(replayMeta.replay_event_id)) {
+      reasons.push("missing replay_event_id");
+    }
+    if (replayMeta.customer_id && replayMeta.customer_id !== beforeCustomerId) {
+      reasons.push("replayMeta.customer_id mismatch");
+    }
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+export function verifyUc02PausedNoFallback({
+  snapshotVersion,
+  priorApprovedVersion,
+  priorApprovedRef,
+  listingState,
+  publishedListingVersion,
+  memberVisibleBeforeApproveRefs,
+  memberVisibleAfterApproveRefs,
+  memberVisibleAfterPauseRefs,
+  pausedRef = null,
+} = {}) {
+  const reasons = [];
+  if (!Number.isInteger(snapshotVersion) || snapshotVersion < 3) {
+    reasons.push(`expected snapshotVersion >= 3, got ${snapshotVersion}`);
+  }
+  if (!nonEmptyString(pausedRef)) {
+    reasons.push("missing pausedRef");
+  }
+  if (!nonEmptyString(priorApprovedRef) || priorApprovedRef === pausedRef) {
+    reasons.push("priorApprovedRef must be non-empty and distinct from pausedRef");
+  }
+  if (!Number.isInteger(priorApprovedVersion) || priorApprovedVersion < 1 || priorApprovedVersion >= snapshotVersion) {
+    reasons.push(`expected 1 <= priorApprovedVersion < ${snapshotVersion}, got ${String(priorApprovedVersion)}`);
+  }
+  if (listingState !== "paused") {
+    reasons.push(`expected listingState 'paused', got ${String(listingState)}`);
+  }
+  if (publishedListingVersion !== null) {
+    reasons.push(`expected publishedListingVersion null after pause (no rollback), got ${String(publishedListingVersion)}`);
+  }
+  if (!Array.isArray(memberVisibleBeforeApproveRefs) || !memberVisibleBeforeApproveRefs.includes(priorApprovedRef) || memberVisibleBeforeApproveRefs.includes(pausedRef)) {
+    reasons.push("member catalog before approval must include priorApprovedRef and exclude pausedRef");
+  }
+  if (!Array.isArray(memberVisibleAfterApproveRefs) || !memberVisibleAfterApproveRefs.includes(pausedRef) || memberVisibleAfterApproveRefs.includes(priorApprovedRef)) {
+    reasons.push("member catalog after approval must replace priorApprovedRef with pausedRef");
+  }
+  if (!Array.isArray(memberVisibleAfterPauseRefs) || memberVisibleAfterPauseRefs.length !== 0 || memberVisibleAfterPauseRefs.includes(pausedRef) || memberVisibleAfterPauseRefs.includes(priorApprovedRef)) {
+    reasons.push(`member catalog after pause must be empty with no rollback, got ${JSON.stringify(memberVisibleAfterPauseRefs)}`);
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+// A historical evaluation has the same pathname as the current matching view.
+export function matchUc03Current(origin, path) {
+  const authenticated = matchAuth(path);
+  return response => {
+    const url = new URL(response.url());
+    return url.origin === new URL(origin).origin && !url.search && authenticated(response);
+  };
+}
+
+function uc03OwnsAssessment(fixture, assessment) {
+  return ["customer_id", "application_id", "assessment_ref"].every(key => nonEmptyString(fixture?.[key]))
+    && assessment?.id === fixture.assessment_ref
+    && assessment.customer_id === fixture.customer_id
+    && assessment.application_id === fixture.application_id
+    && assessment.state === "not_suitable";
+}
+
+export function verifyUc03NoMatchReadback({ fixture, assessment, matching, dom } = {}) {
+  const reasons = [];
+  if (!uc03OwnsAssessment(fixture, assessment)) reasons.push("assessment owner or decision mismatch");
+  if (!nonEmptyString(matching?.assessment_ref) || matching.assessment_ref !== assessment?.id
+      || matching.state !== "no_match" || matching.reason !== "suitability_denied"
+      || matching.stale !== false || !Array.isArray(matching.candidates) || matching.candidates.length !== 0) {
+    reasons.push("expected a current denied assessment with zero candidates");
+  }
+  if (!Number.isSafeInteger(matching?.evaluation_version) || matching.evaluation_version <= 0
+      || !nonEmptyString(matching.rule_version)
+      || matching.evaluation_version !== fixture?.evaluation_version || matching.rule_version !== fixture?.rule_version
+      || matching.state !== fixture?.state || matching.reason !== fixture?.reason || fixture?.candidates_count !== 0) {
+    reasons.push("matching evaluation differs from the dedicated fixture");
+  }
+  const versionText = normalizeText(dom?.versionText);
+  if (dom?.customerId !== assessment?.customer_id || dom?.heading !== "無匹配"
+      || dom.reason !== "適合度未通過，停止推薦" || dom.rowCount !== 0 || dom.current !== true
+      || !verifyDomAssessmentMatchesExpected(dom.assessmentText, assessment?.id).matches
+      || !versionText.startsWith(`評估 ${matching?.evaluation_version} · `)
+      || !versionText.endsWith(` · ${matching?.rule_version}`)) {
+    reasons.push("matching DOM is stale or belongs to another evaluation");
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+export function recordUc03NoMatch(ctx, evidence) {
+  const result = verifyUc03NoMatchReadback(evidence);
+  ctx.check("current_no_match_verified", result.ok, "same customer and current denied assessment", result.reasons);
+  const { assessment, matching, dom } = evidence;
+  Object.assign(ctx.item.original_ids, {
+    no_match_customer_id: assessment.customer_id,
+    no_match_application_id: assessment.application_id,
+    no_match_assessment_ref: matching.assessment_ref,
+    no_match_evaluation_version: matching.evaluation_version,
+    current_no_match_state: matching.state,
+    current_no_match_dom_rows: dom.rowCount,
+    rule_version: matching.rule_version,
+  });
+  // F03 is a reviewer readback. This collector has no same-member F10 checkout operation.
+  ctx.setNotRun(
+    "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。",
+    ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"],
+  );
+}
+
+const DELAYED_COMPLETED_RE = /已完成|已同步|acknowledged|completed|已收到合成回執|synthetic-legendflow:/i;
+const DELAYED_PENDING_RE = /未知|待確認|延遲|待同步|尚未|待查原回執|unknown|pending/i;
+
+export function verifyUc04DelayedReadback({
+  legendflowState,
+  receiptRef,
+  domSyncText,
+} = {}) {
+  const reasons = [];
+  if (legendflowState !== "unknown" && legendflowState !== "pending") {
+    reasons.push(`expected delayed state unknown/pending, got ${String(legendflowState)}`);
+  }
+  if (receiptRef !== null && receiptRef !== undefined) {
+    reasons.push(`expected null receiptRef while delayed, got ${String(receiptRef)}`);
+  }
+  const text = normalizeText(domSyncText);
+  if (!text) {
+    reasons.push("empty LegendFlow sync DOM text");
+  } else {
+    if (DELAYED_COMPLETED_RE.test(text)) {
+      reasons.push(`delayed item must not display completed receipt in DOM: ${text}`);
+    }
+    if (!DELAYED_PENDING_RE.test(text)) {
+      reasons.push(`delayed item DOM must indicate unknown/pending state: ${text}`);
+    }
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+// The failure case needs a complete page and a positive, already-signed control.
+export function checkUc07Readback(failed, version, model, page) {
+  assert.ok(nonEmptyString(failed?.report_version_id) && nonEmptyString(failed.signature_request_id));
+  assert.equal(failed.callback_http_status, 202);
+  assert.equal(failed.callback_status, "failed");
+  assert.equal(failed.callback_receipt_status, "accepted", "quarantined callback must not pass UC-07.return");
+  assert.ok(nonEmptyString(failed.callback_receipt_id), "missing callback_receipt_id");
+  assert.ok(nonEmptyString(failed.callback_event_id), "missing callback_event_id");
+  assert.equal(failed.callback_audit_reason, "provider_verification_failed");
+  assert.equal(failed.publications_for_version, 0);
+  assert.equal(version.id, failed.report_version_id);
+  assert.equal(version.report_id, failed.report_id);
+  assert.equal(version.version_number, failed.version_number);
+  assert.equal(version.version, failed.version);
+  assert.equal(version.state, "ready_to_sign");
+  assert.equal(version.signature_id, null);
+  assert.ok([model.version, model.publication, model.signature].every(nonEmptyString));
+  assert.notEqual(version.id, model.version);
+  assert.ok(Array.isArray(page.items) && page.items.length > 0);
+  assert.equal(page.next_cursor, null, "partial page cannot establish zero publications");
+  assert.equal(page.items.length, page.total_estimate);
+  assert.equal(new Set(page.items.map(row => row.id)).size, page.items.length);
+  assert.ok(page.items.every(row => nonEmptyString(row.id) && nonEmptyString(row.report_version_id)));
+  const control = page.items.filter(row => row.report_version_id === model.version);
+  assert.equal(control.length, 1);
+  assert.equal(control[0].id, model.publication);
+  assert.equal(control[0].signature_id, model.signature);
+  assert.equal(control[0].state, "published");
+  const result = verifyUc07FailedSigNoPublication({
+    reportVersionId: version.id, signatureId: version.signature_id,
+    callbackStatus: failed.callback_status,
+    callbackReceiptStatus: failed.callback_receipt_status,
+    publications: page.items,
+  });
+  assert.ok(result.ok, result.reasons.join(", "));
+  return result;
+}
+
+export function verifyUc07FailedSigNoPublication({
+  reportVersionId,
+  signatureId,
+  callbackStatus,
+  callbackReceiptStatus = "accepted",
+  publications = [],
+} = {}) {
+  const reasons = [];
+  if (!nonEmptyString(reportVersionId)) {
+    reasons.push("missing reportVersionId");
+  }
+  if (signatureId !== null && signatureId !== undefined) {
+    reasons.push(`failed signature must leave signatureId null, got ${String(signatureId)}`);
+  }
+  if (callbackStatus !== "failed") {
+    reasons.push(`expected callbackStatus 'failed', got ${String(callbackStatus)}`);
+  }
+  if (callbackReceiptStatus !== "accepted") {
+    reasons.push(`expected callbackReceiptStatus 'accepted' (reject quarantined), got ${String(callbackReceiptStatus)}`);
+  }
+  const matched = Array.isArray(publications)
+    ? publications.filter(p => p && p.report_version_id === reportVersionId)
+    : [];
+  if (matched.length !== 0) {
+    reasons.push(`expected 0 publications for ${reportVersionId}, got ${matched.length}`);
+  }
+  return { ok: reasons.length === 0, reasons, publicationsForVersion: matched.length };
+}
+
+const isPositiveInt = value => Number.isInteger(value) && value >= 1;
+const hasHttp = (resps, method, path, statuses = [200]) =>
+  Array.isArray(resps) && resps.some(r => r && r.method === method && r.path === path && statuses.includes(r.status));
+const countHttp = (resps, method, path, statuses = [200]) =>
+  Array.isArray(resps) ? resps.filter(r => r && r.method === method && r.path === path && statuses.includes(r.status)).length : 0;
+const hasUi = (steps, type, substr) =>
+  Array.isArray(steps) && steps.some(s => s && s.type === type && typeof s.target === "string" && s.target.includes(substr));
+const findPassingAssertion = (assertions, check) =>
+  Array.isArray(assertions) ? assertions.find(a => a && a.check === check && a.passed === true) : undefined;
+
+export function validateDev10PassedItem(item) {
+  const errors = [];
+  if (!item || item.status !== "passed") return errors;
+  const ids = item.original_ids || {};
+  const roles = Array.isArray(item.roles_used) ? item.roles_used : [];
+  const ui = Array.isArray(item.ui_interactions) ? item.ui_interactions : [];
+  const resps = Array.isArray(item.http_responses) ? item.http_responses : [];
+  const assertions = Array.isArray(item.assertions) ? item.assertions : [];
+
+  if (item.id === "UC-01.recovered") {
+    if (!nonEmptyString(ids.registration_id)) errors.push("UC-01.recovered: missing registration_id");
+    if (!nonEmptyString(ids.customer_id) || !nonEmptyString(ids.before_customer_id) || ids.before_customer_id !== ids.after_customer_id || ids.before_customer_id !== ids.customer_id) {
+      errors.push("UC-01.recovered: before_customer_id must equal after_customer_id and customer_id");
+    }
+    const validAnsVer = nonEmptyString(ids.answers_version) || isPositiveInt(ids.answers_version);
+    if (!validAnsVer) errors.push("UC-01.recovered: answers_version must be non-empty string or positive int");
+    if (!nonEmptyString(ids.answer_sha256) || !/^[0-9a-f]{64}$/.test(ids.answer_sha256)) {
+      errors.push("UC-01.recovered: answer_sha256 must be 64-hex");
+    }
+    if (![200, 202].includes(ids.replay_status)) errors.push("UC-01.recovered: replay_status must be 200 or 202");
+    if (!nonEmptyString(ids.replay_outcome) || ["quarantined", "rejected", "failed"].includes(ids.replay_outcome.toLowerCase())) {
+      errors.push("UC-01.recovered: invalid replay_outcome");
+    }
+    if (!nonEmptyString(ids.replay_event_id)) errors.push("UC-01.recovered: missing replay_event_id");
+    if (!isPositiveInt(ids.event_version)) errors.push("UC-01.recovered: event_version must be positive int");
+    if (!roles.includes("cms-operator")) errors.push("UC-01.recovered: missing role cms-operator");
+    if (!hasHttp(resps, "GET", "/api/v1/customers") || !hasHttp(resps, "GET", `/api/v1/customers/${ids.before_customer_id}/360`) || !hasHttp(resps, "GET", `/api/v1/legendflow/registrations/${ids.registration_id}`)) {
+      errors.push("UC-01.recovered: missing required customer/registration readback HTTP calls");
+    }
+    if (!hasUi(ui, "fill", "姓名") && !hasUi(ui, "fill", "客戶") && !hasUi(ui, "click", "搜尋")) {
+      errors.push("UC-01.recovered: missing customer search/open UI interaction");
+    }
+    if (!findPassingAssertion(assertions, "replay_receipt_get_200")) {
+      errors.push("UC-01.recovered: missing replay_receipt_get_200 assertion");
+    }
+    const pres = findPassingAssertion(assertions, "replay_preserves_customer_and_answers");
+    if (!pres || !pres.actual || pres.actual.searchRows !== 1 || pres.actual.customer !== ids.before_customer_id || String(pres.actual.answersVersion) !== String(ids.answers_version) || !Array.isArray(pres.actual.reasons) || pres.actual.reasons.length !== 0) {
+      errors.push("UC-01.recovered: replay_preserves_customer_and_answers actual mismatch");
+    }
+  } else if (item.id === "UC-02.recovered") {
+    const idList = [ids.catalog_id, ids.catalog_id_v1, ids.catalog_id_v2, ids.prior_approved_catalog_id];
+    if (!idList.every(nonEmptyString) || new Set(idList).size !== 4) {
+      errors.push("UC-02.recovered: catalog IDs (v1, v2, prior_approved, candidate) must be distinct non-empty strings");
+    }
+    if (!nonEmptyString(ids.portfolio_ref)) errors.push("UC-02.recovered: missing portfolio_ref");
+    if (!Number.isInteger(ids.snapshot_version) || ids.snapshot_version < 3) {
+      errors.push("UC-02.recovered: snapshot_version must be >= 3");
+    }
+    if (!Number.isInteger(ids.prior_approved_snapshot_version) || ids.prior_approved_snapshot_version < 1 || ids.prior_approved_snapshot_version >= ids.snapshot_version) {
+      errors.push("UC-02.recovered: invalid prior_approved_snapshot_version");
+    }
+    if (ids.approved_published_listing_version !== ids.snapshot_version) {
+      errors.push("UC-02.recovered: approved_published_listing_version must equal snapshot_version");
+    }
+    if (!Object.hasOwn(ids, "paused_published_listing_version") || ids.paused_published_listing_version !== null) {
+      errors.push("UC-02.recovered: paused_published_listing_version must be null");
+    }
+    const pauseCheck = verifyUc02PausedNoFallback({
+      snapshotVersion: ids.snapshot_version,
+      priorApprovedVersion: ids.prior_approved_snapshot_version,
+      priorApprovedRef: ids.prior_approved_catalog_id,
+      listingState: "paused",
+      publishedListingVersion: ids.paused_published_listing_version,
+      memberVisibleBeforeApproveRefs: ids.member_visible_before_approve,
+      memberVisibleAfterApproveRefs: ids.member_visible_after_approve,
+      memberVisibleAfterPauseRefs: ids.member_visible_after_pause,
+      pausedRef: ids.catalog_id,
+    });
+    if (!pauseCheck.ok) errors.push(`UC-02.recovered: ${pauseCheck.reasons.join("; ")}`);
+    if (!isPositiveInt(ids.version)) errors.push("UC-02.recovered: version must be positive int");
+    for (const r of ["product-operator", "research-supervisor", "compliance-reviewer", "member-a"]) {
+      if (!roles.includes(r)) errors.push(`UC-02.recovered: missing role ${r}`);
+    }
+    for (const btn of ["產品核對完成", "研究核對完成", "法遵核准上架", "暫停上架"]) {
+      if (!hasUi(ui, "click", btn)) errors.push(`UC-02.recovered: missing UI click ${btn}`);
+    }
+    if (!hasUi(ui, "dialog", "window.prompt")) errors.push("UC-02.recovered: missing dialog interaction");
+    if (countHttp(resps, "POST", `/api/v1/catalog/portfolios/${ids.catalog_id}/reviews`) < 4) {
+      errors.push("UC-02.recovered: expected >= 4 POST review 200 calls");
+    }
+    if (countHttp(resps, "GET", "/api/v1/member/catalog/portfolios") < 3) {
+      errors.push("UC-02.recovered: expected >= 3 GET /api/v1/member/catalog/portfolios 200 calls");
+    }
+    for (const chk of ["member_visible_before_approve", "member_visible_after_approve", "member_hidden_after_pause"]) {
+      if (!findPassingAssertion(assertions, chk)) errors.push(`UC-02.recovered: missing assertion ${chk}`);
+    }
+    const pAssert = findPassingAssertion(assertions, "v3_paused_no_rollback");
+    const rowText = typeof pAssert?.actual?.rowText === "string" ? pAssert.actual.rowText : "";
+    if (!pAssert || !Array.isArray(pAssert.actual?.reasons) || pAssert.actual.reasons.length !== 0 || !rowText.includes("已暫停") || !rowText.includes("尚未上架")) {
+      errors.push("UC-02.recovered: v3_paused_no_rollback actual missing paused/unpublished DOM proof");
+    }
+  } else if (item.id === "UC-03.exception") {
+    errors.push("UC-03.exception: this collector does not capture same-member F10 checkout evidence");
+  } else if (item.id === "UC-04.exception") {
+    if (!nonEmptyString(ids.application_id)) errors.push("UC-04.exception: missing application_id");
+    if (!nonEmptyString(ids.contract_id)) errors.push("UC-04.exception: missing contract_id");
+    if (!isPositiveInt(ids.application_version)) errors.push("UC-04.exception: application_version must be positive int");
+    if (!isPositiveInt(ids.evaluation_version)) errors.push("UC-04.exception: evaluation_version must be positive int");
+    if (ids.legendflow_state !== "unknown") errors.push("UC-04.exception: legendflow_state must be 'unknown'");
+    if (!Object.hasOwn(ids, "receipt_ref") || ids.receipt_ref !== null) {
+      errors.push("UC-04.exception: receipt_ref must be explicitly null while delayed");
+    }
+    if (!roles.includes("member-a")) errors.push("UC-04.exception: missing role member-a");
+    if (!hasUi(ui, "fill", "訂閱申辦 ID") || !hasUi(ui, "click", "查詢延遲申辦")) {
+      errors.push("UC-04.exception: missing delayed lookup UI interactions");
+    }
+    if (!hasHttp(resps, "GET", `/api/v1/subscriptions/applications/${ids.application_id}`)) {
+      errors.push("UC-04.exception: missing GET delayed application 200");
+    }
+    if (!findPassingAssertion(assertions, "delayed_progress_get_200")) {
+      errors.push("UC-04.exception: missing delayed_progress_get_200 assertion");
+    }
+    const dAssert = findPassingAssertion(assertions, "delayed_sync_not_completed");
+    const domText = typeof dAssert?.actual?.dom === "string" ? dAssert.actual.dom : "";
+    const delayedRes = verifyUc04DelayedReadback({
+      legendflowState: dAssert?.actual?.state,
+      receiptRef: ids.receipt_ref,
+      domSyncText: domText,
+    });
+    if (!dAssert || !delayedRes.ok) {
+      errors.push(`UC-04.exception: delayed_sync_not_completed invalid (${delayedRes.reasons.join("; ")})`);
+    }
+  } else if (item.id === "UC-07.return") {
+    if (!nonEmptyString(ids.report_version_id)) errors.push("UC-07.return: missing report_version_id");
+    if (!nonEmptyString(ids.signature_request_id)) errors.push("UC-07.return: missing signature_request_id");
+    if (!nonEmptyString(ids.model_report_version_id)) errors.push("UC-07.return: missing model_report_version_id");
+    if (!nonEmptyString(ids.model_signature_id)) errors.push("UC-07.return: missing model_signature_id");
+    if (ids.report_version_id === ids.model_report_version_id) {
+      errors.push("UC-07.return: unsigned version must differ from signed model control");
+    }
+    if (ids.callback_status !== "failed") errors.push("UC-07.return: callback_status must be 'failed'");
+    if (ids.callback_receipt_status !== "accepted") errors.push("UC-07.return: callback_receipt_status must be 'accepted'");
+    if (!nonEmptyString(ids.callback_receipt_id)) errors.push("UC-07.return: missing callback_receipt_id");
+    if (!nonEmptyString(ids.callback_event_id)) errors.push("UC-07.return: missing callback_event_id");
+    if (ids.callback_audit_reason !== "provider_verification_failed") {
+      errors.push("UC-07.return: callback_audit_reason must be 'provider_verification_failed'");
+    }
+    if (ids.publications_for_version !== 0) errors.push("UC-07.return: publications_for_version must be 0");
+    if (!isPositiveInt(ids.version)) errors.push("UC-07.return: version must be positive int");
+    if (!isPositiveInt(ids.version_number)) errors.push("UC-07.return: version_number must be positive int");
+    for (const r of ["analyst-signer", "service-agent"]) {
+      if (!roles.includes(r)) errors.push(`UC-07.return: missing role ${r}`);
+    }
+    if (!hasUi(ui, "click", "簽署與受眾快照")) errors.push("UC-07.return: missing click 簽署與受眾快照");
+    if (!hasHttp(resps, "GET", `/api/v1/report-versions/${ids.report_version_id}`) || !hasHttp(resps, "GET", "/api/v1/publications")) {
+      errors.push("UC-07.return: missing required report-version/publications GET 200 calls");
+    }
+    const fv = findPassingAssertion(assertions, "failed_version_visible");
+    if (!fv || fv.actual !== `${ids.report_version_id}（v${ids.version_number}）`) {
+      errors.push("UC-07.return: failed_version_visible mismatch");
+    }
+    const ctrl = findPassingAssertion(assertions, "signed_control_visible");
+    const ctrlTxt = String(ctrl?.actual ?? "");
+    if (!ctrl || !ctrlTxt.includes(ids.model_report_version_id) || !ctrlTxt.includes(ids.model_signature_id)) {
+      errors.push("UC-07.return: signed_control_visible missing control version/signature");
+    }
+    if (!findPassingAssertion(assertions, "failed_sig_creates_no_publication")) {
+      errors.push("UC-07.return: missing failed_sig_creates_no_publication assertion");
+    }
+  } else if (item.id === "UC-12.normal") {
+    if (ids.source !== "S01") errors.push("UC-12.normal: source must be S01");
+    if (!isPositiveInt(ids.rule_number)) errors.push("UC-12.normal: rule_number must be positive int");
+    if (!nonEmptyString(ids.rule_version)) {
+      errors.push("UC-12.normal: missing rule_version");
+    } else if (isPositiveInt(ids.rule_number) && ids.rule_version !== `v${ids.rule_number}`) {
+      errors.push(`UC-12.normal: rule_version must equal v${ids.rule_number}, got ${ids.rule_version}`);
+    }
+    if (!isPositiveInt(ids.cohorts_count)) errors.push("UC-12.normal: cohorts_count must be positive int");
+    if (!isPositiveInt(ids.mature_cohorts_count)) errors.push("UC-12.normal: mature_cohorts_count must be >= 1");
+    if (!isPositiveInt(ids.mature_denominator)) errors.push("UC-12.normal: mature_denominator must be >= 1");
+    if (!isPositiveInt(ids.observation_window_days)) errors.push("UC-12.normal: observation_window_days must be >= 1");
+    if (!roles.includes("sales-supervisor")) errors.push("UC-12.normal: missing role sales-supervisor");
+    if (!hasUi(ui, "click", "S02") || !hasUi(ui, "click", "S01")) {
+      errors.push("UC-12.normal: missing S02 -> S01 tab switch UI interactions");
+    }
+    const s01P = "/api/v1/crm/sources/S01/cohorts";
+    const s02P = "/api/v1/crm/sources/S02/cohorts";
+    let stage = 0;
+    let hasRoundtrip = false;
+    for (const r of resps) {
+      if (r?.method !== "GET" || r?.status !== 200) continue;
+      if (stage === 0 && r.path === s01P) stage = 1;
+      else if (stage === 1 && r.path === s02P) stage = 2;
+      else if (stage === 2 && r.path === s01P) {
+        hasRoundtrip = true;
+        break;
+      }
+    }
+    if (!hasRoundtrip) errors.push("UC-12.normal: missing ordered S01 -> S02 -> S01 cohorts GET roundtrip");
+    for (const chk of [
+      "s01_cohorts_200",
+      "s02_cohorts_200",
+      "s01_return_cohorts_200",
+    ]) {
+      if (!findPassingAssertion(assertions, chk)) errors.push(`UC-12.normal: missing assertion ${chk}`);
+    }
+    const denomAssert = findPassingAssertion(assertions, "s01_mature_denominator_visible_after_roundtrip");
+    if (!denomAssert) {
+      errors.push("UC-12.normal: missing assertion s01_mature_denominator_visible_after_roundtrip");
+    } else if (denomAssert.actual && typeof denomAssert.actual === "object") {
+      if (denomAssert.actual.denominator !== ids.mature_denominator || !isPositiveInt(denomAssert.actual.denominator)) {
+        errors.push(`UC-12.normal: s01_mature_denominator_visible_after_roundtrip denominator mismatch`);
+      }
+    } else if (typeof denomAssert.actual !== "string" || !denomAssert.actual.includes(`／${ids.mature_denominator}`)) {
+      errors.push(`UC-12.normal: s01_mature_denominator_visible_after_roundtrip actual must confirm ／${ids.mature_denominator}`);
+    }
+    const rwAssert = findPassingAssertion(assertions, "s01_rule_and_window_visible_after_roundtrip");
+    if (!rwAssert) {
+      errors.push("UC-12.normal: missing assertion s01_rule_and_window_visible_after_roundtrip");
+    } else if (rwAssert.actual && typeof rwAssert.actual === "object") {
+      if (rwAssert.actual.rule_version !== ids.rule_version || rwAssert.actual.observation_window_days !== ids.observation_window_days) {
+        errors.push("UC-12.normal: s01_rule_and_window_visible_after_roundtrip mismatch");
+      }
+    } else {
+      const rwStr = String(rwAssert.actual ?? "");
+      if (!rwStr.includes(ids.rule_version) || !rwStr.includes(`${ids.observation_window_days} 天觀察期`)) {
+        errors.push(`UC-12.normal: s01_rule_and_window_visible_after_roundtrip actual must confirm ${ids.rule_version} and ${ids.observation_window_days} 天觀察期`);
+      }
+    }
+  }
+  return errors;
+}
+
 export function validateItemRecord(item, expectedIds, images) {
   const errors = [];
   if (!item || typeof item !== "object") return ["item must be an object"];
@@ -251,6 +732,7 @@ export function validateItemRecord(item, expectedIds, images) {
     if (!hasOriginalVersion(item.original_ids)) {
       errors.push(`${id}: passed requires original version in original_ids`);
     }
+    errors.push(...validateDev10PassedItem(item));
     if (!item.roles_used?.length) errors.push(`${id}: passed requires roles_used`);
     if (!shots.before || !shots.after) errors.push(`${id}: passed requires before and after screenshots`);
   } else if (item.status === "failed") {
@@ -1235,10 +1717,68 @@ async function runUc01To07(session) {
         ctx.check("historical_no_match_reason_visible", Boolean(reasonText), "non-empty reason", reasonText);
         await ensureVisibleInViewport(matchingPanel, "UC-03.exception historical no_match", "start");
         await assertInViewport(matchingPanel.locator("h4").first(), "UC-03.exception 無匹配 heading");
-        await ctx.after();
+        const nmFixture = records.dev10?.uc03_no_match;
+        const hasNoMatchFixture = Boolean(nmFixture?.customer_id && nmFixture?.assessment_ref);
+        if (hasNoMatchFixture) {
+          await ctx.extra("historical-no-match");
+        } else {
+          await ctx.after();
+        }
 
         await matchingPanel.getByRole("button", { name: "回目前版本", exact: true }).click();
         ctx.interact("click", "回目前版本");
+        if (hasNoMatchFixture) {
+          const ref = nmFixture.assessment_ref;
+          const [detailRes] = await Promise.all([
+            ctx.page.waitForResponse(matchUc03Current(ctx.origin, `/api/v1/suitability-assessments/${encodeURIComponent(ref)}`)),
+            ctx.visit(f03Role, `/suitability/assessments/${encodeURIComponent(ref)}`),
+          ]);
+          ctx.check("current_assessment_get_200", detailRes.status() === 200, 200, detailRes.status());
+          const assessment = await detailRes.json();
+          const ownerMatches = uc03OwnsAssessment(nmFixture, assessment);
+          ctx.check("current_assessment_owner", ownerMatches, true, ownerMatches);
+          await ctx.page.locator("header.m03-panel h1").filter({ hasText: /^不適合$/ }).waitFor();
+          const lookup = matchingPanel.getByLabel("客戶 ID");
+          await lookup.fill(assessment.customer_id);
+          ctx.interact("fill", "客戶 ID (no_match)", assessment.customer_id);
+          const path = `/api/v1/customers/${encodeURIComponent(assessment.customer_id)}/portfolio-matching`;
+          const [nmRes] = await Promise.all([
+            ctx.page.waitForResponse(matchUc03Current(ctx.origin, path)),
+            matchingPanel.getByRole("button", { name: "查詢", exact: true }).click(),
+          ]);
+          ctx.interact("click", "查詢 (no_match)");
+          ctx.check("current_no_match_get_200", nmRes.status() === 200, 200, nmRes.status());
+          const nmBody = await nmRes.json();
+          // The old historical panel also says 無匹配. Wait for the new assessment and current-only action.
+          const assessmentLine = matchingPanel.locator("p").filter({ hasText: `適合度評估 ${assessment.id} ·` });
+          const evaluate = matchingPanel.getByRole("button", { name: "重新評估", exact: true });
+          await assessmentLine.waitFor();
+          await evaluate.waitFor();
+          await ensureVisibleInViewport(matchingPanel, "UC-03.exception current no_match", "start");
+          await assertInViewport(assessmentLine, "UC-03.exception current assessment");
+          const dom = {
+            customerId: await lookup.inputValue(),
+            heading: normalizeText(await matchingPanel.locator("h4").first().innerText()),
+            reason: normalizeText(await matchingPanel.locator('p[role="status"]').innerText()),
+            assessmentText: await assessmentLine.innerText(),
+            versionText: await matchingPanel.locator("p").filter({ hasText: /^評估\s/ }).innerText(),
+            current: await evaluate.isEnabled(),
+            rowCount: await matchingPanel.locator("tbody tr").count(),
+          };
+          ctx.item.original_ids = {
+            customer_id: stdCustomerId,
+            assessment_ref: currBody.assessment_ref,
+            current_evaluation_version: currBody.evaluation_version,
+            historical_no_match_evaluation_version: histBody.evaluation_version,
+            historical_no_match_reason: histBody.reason,
+            historical_no_match_reason_label: reasonText,
+            historical_no_match_candidates_count: histBody.candidates?.length ?? 0,
+            historical_no_match_dom_rows: histCandCount,
+          };
+          recordUc03NoMatch(ctx, { fixture: nmFixture, assessment, matching: nmBody, dom });
+          await ctx.after();
+          return;
+        }
         ctx.item.original_ids = {
           customer_id: stdCustomerId,
           assessment_ref: currBody.assessment_ref,
@@ -1403,16 +1943,55 @@ async function runUc01To07(session) {
       });
 
       await runItem("UC-04.exception", async ctx => {
+        const delayed = records.dev10?.uc04_delayed;
+        if (!delayed?.application_id) {
+          ctx.item.original_ids = {
+            application_id: upgradeInfo.application_id,
+            legendflow_state: "acknowledged",
+          };
+          ctx.setNotRun(
+            "同一合成環境之 upgrade 申辦已完成 LegendFlow 同步回執（acknowledged），且管理端畫面未提供注入同步延遲的控制入口。",
+            [
+              "未同步／延遲回執狀態之合成申辦案或注入入口（gap: 延遲由 subscriptions delayed 測）",
+            ],
+          );
+          return;
+        }
+        await ctx.visit("member-a", "/applications");
+        await ctx.page.getByLabel("訂閱申辦 ID").waitFor();
+        await ctx.before();
+        await ctx.page.getByLabel("訂閱申辦 ID").fill(delayed.application_id);
+        ctx.interact("fill", "訂閱申辦 ID", delayed.application_id);
+        const [progRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth(`/api/v1/subscriptions/applications/${delayed.application_id}`, "GET")),
+          ctx.page.locator("form.lookup button[type='submit']").click(),
+        ]);
+        ctx.interact("click", "查詢延遲申辦");
+        ctx.check("delayed_progress_get_200", progRes.status() === 200, 200, progRes.status());
+        const prog = await progRes.json();
+        const progressSection = ctx.page.locator('section[aria-labelledby="subscription-progress"]');
+        await progressSection.waitFor();
+        const dl = await readDefinitionList(progressSection.locator("dl"));
+        const delayedCheck = verifyUc04DelayedReadback({
+          legendflowState: prog.legendflow?.state,
+          receiptRef: prog.legendflow?.receipt?.receipt_ref ?? null,
+          domSyncText: dl["LegendFlow 同步"] ?? "",
+        });
+        ctx.check("delayed_sync_not_completed", delayedCheck.ok, "unknown without receipt", {
+          state: prog.legendflow?.state,
+          dom: dl["LegendFlow 同步"],
+          reasons: delayedCheck.reasons,
+        });
         ctx.item.original_ids = {
-          application_id: upgradeInfo.application_id,
-          legendflow_state: "acknowledged",
+          application_id: delayed.application_id,
+          application_version: prog.application_version,
+          evaluation_version: prog.evaluation_version,
+          contract_id: delayed.contract_id,
+          legendflow_state: prog.legendflow?.state,
+          receipt_ref: prog.legendflow?.receipt?.receipt_ref ?? null,
         };
-        ctx.setNotRun(
-          "同一合成環境之 upgrade 申辦已完成 LegendFlow 同步回執（acknowledged），且管理端畫面未提供注入同步延遲的控制入口。",
-          [
-            "未同步／延遲回執狀態之合成申辦案或注入入口（gap: 延遲由 subscriptions delayed 測）",
-          ],
-        );
+        await ensureVisibleInViewport(progressSection, "UC-04.exception delayed progress", "start");
+        await ctx.after();
       });
 
       // --- UC-05 reads/exception ---
@@ -1869,16 +2448,68 @@ async function runUc01To07(session) {
       });
 
       await runItem("UC-07.return", async ctx => {
+        const failedSig = records.dev10?.uc07_failed_sig;
+        if (!failedSig?.report_version_id) {
+          ctx.item.original_ids = {
+            model_report_version_id: modelInfo.version,
+            model_signature_id: modelInfo.signature,
+          };
+          ctx.setNotRun(
+            "本合成環境未預置未簽版之取消簽署／簽署失敗案件（依任務規格：UC-07.return 目前沒有預置取消案，不得推定通過）。",
+            [
+              "未簽版之取消簽署或簽署失敗合成案例與獲准簽署操作人員情境（gap: 本輪未預置取消案，待獲准簽署操作人員及失敗情境）",
+            ],
+          );
+          return;
+        }
+        const [rvRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth(`/api/v1/report-versions/${failedSig.report_version_id}`, "GET")),
+          ctx.visit("analyst-signer", `/report-versions/${failedSig.report_version_id}/sign`),
+        ]);
+        ctx.check("failed_sig_version_get_200", rvRes.status() === 200, 200, rvRes.status());
+        const rvBody = await rvRes.json();
+        const details = ctx.page.locator('.m07-panel[aria-labelledby="sign-confirm-title"] dl');
+        await details.waitFor();
+        const fields = await readDefinitionList(details);
+        const expected = `${failedSig.report_version_id}（v${failedSig.version_number}）`;
+        ctx.check("failed_version_visible", fields["將簽的精確版本"] === expected, expected, fields["將簽的精確版本"]);
+        await ctx.before();
+        const [pubRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth("/api/v1/publications", "GET")),
+          ctx.visit("service-agent", "/publications/synthetic-id"),
+        ]);
+        ctx.check("publications_get_200", pubRes.status() === 200, 200, pubRes.status());
+        const pubBody = await pubRes.json();
+        const sigCheck = checkUc07Readback(failedSig, rvBody, modelInfo, pubBody);
+        const table = ctx.page.getByRole("table", { name: "發布清單", exact: true });
+        await table.waitFor();
+        const rows = table.locator("tbody tr");
+        assert.equal(await rows.count(), pubBody.items.length);
+        const control = rows.filter({ hasText: modelInfo.publication });
+        assert.equal(await control.count(), 1);
+        await control.locator("summary").click();
+        ctx.interact("click", "簽署與受眾快照");
+        const proof = normalizeText(await control.innerText());
+        ctx.check("signed_control_visible",
+          proof.includes(`報告版本 ${modelInfo.version}`) && proof.includes(`簽署 ${modelInfo.signature}`),
+          `${modelInfo.version} / ${modelInfo.signature}`, proof);
+        await ensureVisibleInViewport(control, "UC-07.return signed control", "center");
+        ctx.check("failed_sig_creates_no_publication", sigCheck.ok, "unsigned / 0 publications", sigCheck);
         ctx.item.original_ids = {
+          report_version_id: failedSig.report_version_id,
+          signature_request_id: failedSig.signature_request_id,
           model_report_version_id: modelInfo.version,
           model_signature_id: modelInfo.signature,
+          callback_status: failedSig.callback_status,
+          callback_receipt_status: failedSig.callback_receipt_status,
+          callback_receipt_id: failedSig.callback_receipt_id,
+          callback_event_id: failedSig.callback_event_id,
+          callback_audit_reason: failedSig.callback_audit_reason,
+          publications_for_version: sigCheck.publicationsForVersion,
+          version: rvBody.version,
+          version_number: rvBody.version_number,
         };
-        ctx.setNotRun(
-          "本合成環境未預置未簽版之取消簽署／簽署失敗案件（依任務規格：UC-07.return 目前沒有預置取消案，不得推定通過）。",
-          [
-            "未簽版之取消簽署或簽署失敗合成案例與獲准簽署操作人員情境（gap: 本輪未預置取消案，待獲准簽署操作人員及失敗情境）",
-          ],
-        );
+        await ctx.after();
       });
     }
 
@@ -1953,17 +2584,64 @@ async function runUc01To07(session) {
     });
 
     await runItem("UC-01.recovered", async ctx => {
+      const replay = records.dev10?.uc01_replay;
+      if (!replay?.registration_id) {
+        ctx.item.original_ids = {
+          customer_id: reg0.customer,
+          registration_id: reg0.registration,
+        };
+        ctx.setNotRun(
+          "管理端 F13 畫面未提供 LegendFlow 註冊事件重送（webhook replay）操作介面；POST /api/v1/webhooks/legendflow/registrations 為外部 legendflow-adapter 入口，依規不得僅由 API 冒充畫面通過。",
+          [
+            "網站端授權之重送觸發入口或測試介面（gap: 重送及重複聯絡由 profile API 驗，網站待授權）",
+            "不直接改寫儲存狀態或以 API 重送折抵畫面操作",
+          ],
+        );
+        return;
+      }
+      await openCustomerSearch(ctx);
+      await ctx.before();
+      const searchRows = await ctx.page.locator("tbody tr").filter({ hasText: reg0.customer }).count();
+      await searchAndOpenCustomer(ctx, reg0.customer);
+      const { status, body } = await openRegistrationReceipt(ctx, reg0.registration);
+      ctx.check("replay_receipt_get_200", status === 200, 200, status);
+      assert.equal(replay.registration_id, reg0.registration);
+      assert.equal(body.id, reg0.registration);
+      assert.equal(body.customer_id, replay.before_customer_id);
+      assert.equal(String(body.answers_version), String(replay.answers_version));
+      assert.equal(body.answer_sha256, replay.answer_sha256);
+      const section = ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"]');
+      const dl = await readDefinitionList(section.locator(".m01-detail-list"));
+      const replayCheck = verifyUc01ReplayReadback({
+        beforeCustomerId: replay.before_customer_id,
+        afterCustomerId: dl["客戶"],
+        searchRowCount: searchRows,
+        beforeAnswersVersion: replay.answers_version,
+        afterAnswersVersion: dl["問卷版本"],
+        beforeAnswerSha: replay.answer_sha256,
+        afterAnswerSha: dl["問卷雜湊"],
+        replayMeta: replay,
+      });
+      ctx.check("replay_preserves_customer_and_answers", replayCheck.ok, "1 customer / unchanged answers", {
+        searchRows,
+        customer: dl["客戶"],
+        answersVersion: dl["問卷版本"],
+        reasons: replayCheck.reasons,
+      });
       ctx.item.original_ids = {
         customer_id: reg0.customer,
         registration_id: reg0.registration,
+        before_customer_id: replay.before_customer_id,
+        after_customer_id: dl["客戶"],
+        answers_version: replay.answers_version,
+        answer_sha256: replay.answer_sha256,
+        replay_status: replay.replay_status,
+        replay_outcome: replay.replay_outcome,
+        replay_event_id: replay.replay_event_id,
+        event_version: body.event_version,
       };
-      ctx.setNotRun(
-        "管理端 F13 畫面未提供 LegendFlow 註冊事件重送（webhook replay）操作介面；POST /api/v1/webhooks/legendflow/registrations 為外部 legendflow-adapter 入口，依規不得僅由 API 冒充畫面通過。",
-        [
-          "網站端授權之重送觸發入口或測試介面（gap: 重送及重複聯絡由 profile API 驗，網站待授權）",
-          "不直接改寫儲存狀態或以 API 重送折抵畫面操作",
-        ],
-      );
+      await ensureVisibleInViewport(section, "UC-01.recovered receipt", "start");
+      await ctx.after();
     });
 
     if (scope === "uc01-uc07") {
@@ -2028,16 +2706,135 @@ async function runUc01To07(session) {
       });
 
       await runItem("UC-02.recovered", async ctx => {
+        const cand = records.dev10?.uc02_v3;
+        if (!cand?.id || !cand?.prior_approved_id || !cand?.portfolio_ref) {
+          ctx.item.original_ids = {
+            catalog_id_v1: records.catalog[0].id,
+            catalog_id_v2: records.catalog[1].id,
+          };
+          ctx.setNotRun(
+            "同一合成環境僅預置 v1（quarantined）與 v2（已於 UC-02.return 退修），管理端 F02 無 Pantheon 新版 snapshot intake 介面可建立同系舊版核准與新版再核上架，亦無前版已上架對照可驗證暫停不回舊版。",
+            [
+              "Pantheon 同系已核准舊版與新版 snapshot（gap: 來源限合成 intake，非 Pantheon 實接）",
+            ],
+          );
+          return;
+        }
+        const readMemberCatalog = async label => {
+          await ctx.visit("member-a", "/applications");
+          const [catRes, fetched] = await Promise.all([
+            ctx.page.waitForResponse(
+              matchAuth("/api/v1/member/catalog/portfolios", "GET"),
+              { timeout: 15000 },
+            ),
+            ctx.page.evaluate(async () => {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 10000);
+              try {
+                const resp = await fetch("/api/v1/member/catalog/portfolios", {
+                  headers: { Authorization: "Bearer synthetic-member-a" },
+                  credentials: "same-origin",
+                  signal: controller.signal,
+                });
+                const text = await resp.text();
+                return { status: resp.status, text };
+              } finally {
+                clearTimeout(timer);
+              }
+            }),
+          ]);
+          assert.equal(fetched.status, 200);
+          ctx.check(`member_catalog_${label}_200`, catRes.status() === 200 && fetched.status === 200, 200, catRes.status());
+          const body = JSON.parse(fetched.text);
+          return (body.items || []).filter(item => item.portfolio_ref === cand.portfolio_ref).map(item => item.id);
+        };
+
+        const candVer = cand.snapshot_version;
+        const catalogRowCand = ctxPage => ctxPage.locator("table.data tbody tr").filter({ hasText: `快照 v${candVer}` });
+        const reviewCand = async (role, buttonLabel, reasonCode) => {
+          await ctx.visit(role, "/catalog");
+          await ctx.page.locator("#portfolio-catalog-title").waitFor();
+          const row = catalogRowCand(ctx.page).first();
+          await row.waitFor();
+          const btn = row.getByRole("button", { name: buttonLabel, exact: true });
+          await btn.waitFor();
+          ctx.page.once("dialog", async dialog => {
+            ctx.interact("dialog", "window.prompt", `${role}: ${reasonCode}`);
+            await dialog.accept(reasonCode);
+          });
+          const [reviewRes] = await Promise.all([
+            ctx.page.waitForResponse(matchAuth(`/api/v1/catalog/portfolios/${cand.id}/reviews`, "POST")),
+            btn.click(),
+          ]);
+          ctx.interact("click", `${buttonLabel} (v${candVer} ${role})`);
+          ctx.check(`catalog_v${candVer}_${role}_200`, reviewRes.status() === 200, 200, reviewRes.status());
+          return reviewRes.json();
+        };
+
+        const memberBefore = await readMemberCatalog("before_approve");
+        ctx.check(
+          "member_visible_before_approve",
+          memberBefore.includes(cand.prior_approved_id) && !memberBefore.includes(cand.id),
+          [cand.prior_approved_id],
+          memberBefore,
+        );
+
+        await ctx.visit("product-operator", "/catalog");
+        await ctx.page.locator("#portfolio-catalog-title").waitFor();
+        await ctx.before();
+        await reviewCand("product-operator", "產品核對完成", "uc02_dev10_product");
+        await reviewCand("research-supervisor", "研究核對完成", "uc02_dev10_research");
+        const approvedCand = await reviewCand("compliance-reviewer", "法遵核准上架", "uc02_dev10_approved");
+        const memberAfterApprove = await readMemberCatalog("after_approve");
+        ctx.check(
+          "member_visible_after_approve",
+          memberAfterApprove.includes(cand.id) && !memberAfterApprove.includes(cand.prior_approved_id),
+          [cand.id],
+          memberAfterApprove,
+        );
+
+        const pausedCand = await reviewCand("product-operator", "暫停上架", "uc02_dev10_paused");
+        await catalogRowCand(ctx.page).filter({ hasText: "已暫停" }).first().waitFor({ timeout: 15000 });
+        const rowText = normalizeText(await catalogRowCand(ctx.page).first().innerText());
+        await ensureVisibleInViewport(catalogRowCand(ctx.page).first(), `UC-02.recovered v${candVer} paused`, "center");
+        await ctx.after();
+
+        const memberAfterPause = await readMemberCatalog("after_pause");
+        ctx.check(
+          "member_hidden_after_pause",
+          memberAfterPause.length === 0,
+          [],
+          memberAfterPause,
+        );
+
+        const hasNullPublished = Object.hasOwn(pausedCand, "published_listing_version") && pausedCand.published_listing_version === null;
+        const pauseCheck = verifyUc02PausedNoFallback({
+          snapshotVersion: approvedCand.snapshot_version,
+          priorApprovedVersion: cand.prior_approved_snapshot_version,
+          priorApprovedRef: cand.prior_approved_id,
+          listingState: pausedCand.listing_state,
+          publishedListingVersion: hasNullPublished ? null : pausedCand.published_listing_version,
+          memberVisibleBeforeApproveRefs: memberBefore,
+          memberVisibleAfterApproveRefs: memberAfterApprove,
+          memberVisibleAfterPauseRefs: memberAfterPause,
+          pausedRef: cand.id,
+        });
+        ctx.check("v3_paused_no_rollback", pauseCheck.ok && rowText.includes("已暫停") && rowText.includes("尚未上架"), "paused / 尚未上架 / no rollback", { rowText, reasons: pauseCheck.reasons });
         ctx.item.original_ids = {
+          catalog_id: cand.id,
           catalog_id_v1: records.catalog[0].id,
           catalog_id_v2: records.catalog[1].id,
+          prior_approved_catalog_id: cand.prior_approved_id,
+          prior_approved_snapshot_version: cand.prior_approved_snapshot_version,
+          portfolio_ref: cand.portfolio_ref,
+          snapshot_version: approvedCand.snapshot_version,
+          approved_published_listing_version: approvedCand.published_listing_version,
+          paused_published_listing_version: hasNullPublished ? null : pausedCand.published_listing_version,
+          member_visible_before_approve: memberBefore,
+          member_visible_after_approve: memberAfterApprove,
+          member_visible_after_pause: memberAfterPause,
+          version: pausedCand.version,
         };
-        ctx.setNotRun(
-          "同一合成環境僅預置 v1（quarantined）與 v2（已於 UC-02.return 退修），管理端 F02 無 Pantheon 新版 snapshot intake 介面可建立 v3 再核上架，亦無前版已上架 v1 可驗證暫停不回舊版。",
-          [
-            "Pantheon 新版 snapshot（v3）與已核准基準版（gap: 來源限合成 intake，非 Pantheon 實接）",
-          ],
-        );
       });
 
       // --- UC-03 return / recovered ---

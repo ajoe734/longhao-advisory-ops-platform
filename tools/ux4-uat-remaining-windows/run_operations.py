@@ -39,7 +39,24 @@ TOTAL_MATRIX_ITEMS = 390
 TOTAL_MANUAL_MATRIX_ITEMS = 159
 TOTAL_PROTOTYPE_NAV_ITEMS = 231
 README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
-SIBLING_README_REL_PATHS = ("tools/ux4-uat-prototype-windows/README.md",)
+DEV7_README_REL_PATH = "tools/ux4-uat-operations-windows/README.md"
+DEV8_README_REL_PATH = "tools/ux4-uat-operations-uc08-14/README.md"
+DEV9_README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
+OPERATIONS_TRIAD_READMES = (
+    DEV7_README_REL_PATH,
+    DEV8_README_REL_PATH,
+    DEV9_README_REL_PATH,
+)
+_DEV8_TRIGGER_SHARED_FILES = frozenset((
+    "tools/ux4-uat-operations-windows/run_operations.py",
+    "tools/ux4-uat-operations-windows/operations.mjs",
+    "tools/ux4-uat-operations-windows/test_operations.mjs",
+))
+SIBLING_README_REL_PATHS = (
+    DEV7_README_REL_PATH,
+    DEV8_README_REL_PATH,
+    "tools/ux4-uat-prototype-windows/README.md",
+)
 
 KNOWN_PRODUCT_FAILURES_AT_M: tuple[str, ...] = (
     "UC-01.return",
@@ -47,7 +64,19 @@ KNOWN_PRODUCT_FAILURES_AT_M: tuple[str, ...] = (
     "UC-06.entry",
     "UC-06.recovered",
     "UC-08.recovered",
+    "F13",
 )
+KNOWN_PRODUCT_FAILURE_SCHEMAS_AT_M: dict[str, str] = {
+    "UC-01.return": LEGACY_OPERATIONS_SCHEMA,
+    "UC-02.return": LEGACY_OPERATIONS_SCHEMA,
+    "UC-06.entry": LEGACY_OPERATIONS_SCHEMA,
+    "UC-06.recovered": LEGACY_OPERATIONS_SCHEMA,
+    "UC-08.recovered": LEGACY_OPERATIONS_SCHEMA,
+    "F13": "UX4-UAT-Remaining-Windows/1",
+}
+KNOWN_PRODUCT_FAILURE_CARDS_AT_M: dict[str, str] = {
+    "F13": "UX4-PROFILE",
+}
 
 SETUP_COMMANDS = (
     "node",
@@ -1159,7 +1188,7 @@ def _build_item_contracts(
     )
     contracts["flow-control"]["required_roles"] = {
         "finance-operator", "finance-checker", "aml-officer",
-        "sales", "compliance-reviewer", "internal-auditor", "compliance-supervisor",
+        "sales", "compliance-reviewer", "internal-auditor", "audit-reviewer", "compliance-supervisor",
     }
     contracts["flow-control"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
@@ -1169,6 +1198,7 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
         _rule("GET", r"^/api/v1/compliance/materials$", (200,), role="compliance-reviewer"),
         _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor"),
+        _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="audit-reviewer"),
         _rule("GET", r"^/api/v1/people/staff$", (200,), role="compliance-supervisor"),
         _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="finance-checker"),
     ]
@@ -1179,13 +1209,14 @@ def _build_item_contracts(
         "flow_control_commission_reversal_amount_visible",
         "flow_control_aml_case", "flow_control_sales_neutral_aml",
         "flow_control_material_visible", "flow_control_audit_pack_sha",
+        "flow_control_audit_independent_review",
         "flow_control_people_visible", "flow_control_recovery_visible",
     )
     contracts["flow-control"]["required_original_id_keys"] = (
         "payment_id", "refund_id", "refund_version", "journal_id",
         "commission_entry_id", "commission_run_id", "commission_recipient_id",
         "recognition_id", "adjustment_id", "reversal_amount", "reversal_currency",
-        "referred_payment_id", "material_id",
+        "referred_payment_id", "aml_case_id", "material_id",
         "audit_plan_id", "audit_plan_version", "evidence_pack_sha256",
     )
 
@@ -1403,7 +1434,7 @@ def _build_item_contracts(
                 "F17_reviewed_policy", "F17_maker", "F17_checker"),
         "F18": ("audit_plans_heading", "F18_event", "F18_evidence_pack", "F18_paper", "F18_report", "F18_reviewed_report",
                 "F18_remediation_actor", "F18_close_review_actor", "F18_owner_cannot_close", "F18_owner_sees_closed_finding"),
-        "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
+        "F19": ("F19_visible", "F19_person", "F19_review_due_visible", "F19_qual_valid_until_visible", "F19_approved", "F19_change", "F19_reassignment_effect_visible"),
         "F20": ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
         "F21": ("snapshot", "metric", "source version", "denominator", "drill heading", "kpi_bound_source_visible",
                 "destination heading", "source route", "return to F21",
@@ -1442,7 +1473,7 @@ def _build_item_contracts(
                 "policy_revision", "policy_maker", "policy_checker", "policy_returned_at"),
         "F18": ("audit_plan_id", "finding_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256",
                 "remediation_actor_id", "close_reviewer_actor_id"),
-        "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
+        "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id", "reassigned_staff_id", "work_version", "review_due_at", "qualification_effective_at", "qualification_valid_until"),
         "F20": ("before_version", "after_query_version", "unknown_delivery", "recovery_version"),
         "F21": ("metric", "metric_version", "source_version", "period", "settlement_import_id", "unavailable_metric", "midnight_dates"),
     }
@@ -1481,8 +1512,14 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role="suitability-reviewer"),
         _rule("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", (200,), bind_id_key="customer_id", role="suitability-reviewer"),
     ]
-    contracts["X3"]["required_dom_checks"] = ("x3_assessment_visible", "x3_no_match_empty_candidates", "x3_no_choices", "x3_empty_table")
-    contracts["X3"]["required_original_id_keys"] = ("assessment_id", "customer_id", "version")
+    contracts["X3"]["required_dom_checks"] = (
+        "x3_assessment_visible", "x3_no_match_empty_candidates",
+        "x3_no_match_reason_visible", "x3_matching_assessment_visible",
+        "x3_no_choices", "x3_empty_table",
+    )
+    contracts["X3"]["required_original_id_keys"] = (
+        "assessment_id", "customer_id", "assessment_state", "matching_state", "matching_reason", "version",
+    )
     contracts["X4"]["required_roles"] = {"member-a", "contract-operator"}
     contracts["X4"]["required_http"] = [
         _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="rejected_application_id", role="member-a"),
@@ -1824,9 +1861,11 @@ def _build_item_contracts(
     ]
     contracts["UC-19.return"]["required_dom_checks"] = (
         "uc19_recuse_recorded", "uc19_reassign_recorded", "uc19_reassigned_assignee_visible",
+        "uc19_original_assignee_cannot_process",
     )
     contracts["UC-19.return"]["required_original_id_keys"] = (
-        "report_version_id", "reassigned_staff_id", "before_work_version", "recuse_revision", "work_version",
+        "report_version_id", "reassigned_staff_id", "recuse_evidence_id", "assign_evidence_id",
+        "before_work_version", "recuse_revision", "work_version",
     )
     contracts["UC-19.recovered"]["required_roles"] = {"hr-supervisor", "compliance-supervisor"}
     contracts["UC-19.recovered"]["required_http"] = [
@@ -2367,6 +2406,39 @@ def _validate_stateful_writes(
     elif item_id == "UC-19.return":
         require_inc("before_work_version", "recuse_revision")
         require_inc("recuse_revision", "work_version")
+        rec_ev = str(original_ids.get("recuse_evidence_id") or "")
+        asg_ev = str(original_ids.get("assign_evidence_id") or "")
+        require(UUID_RE.fullmatch(rec_ev) is not None, f"UC-19.return: invalid recuse_evidence_id {rec_ev!r}")
+        require(UUID_RE.fullmatch(asg_ev) is not None, f"UC-19.return: invalid assign_evidence_id {asg_ev!r}")
+        action_posts = [
+            (idx, r) for idx, r in enumerate(http_responses)
+            if r.get("method") == "POST"
+            and r.get("path") == f"/api/v1/people/work-items/{original_ids['report_version_id']}/actions"
+            and r.get("status") == 200
+        ]
+        require(len(action_posts) == 2, f"UC-19.return: expected exactly 2 action POSTs, got {len(action_posts)}")
+        rec_body = action_posts[0][1].get("request_body") or {}
+        asg_body = action_posts[1][1].get("request_body") or {}
+        require(
+            isinstance(rec_body, dict) and rec_body.get("evidence_id") == rec_ev,
+            "UC-19.return: recuse POST request_body missing matching UUID evidence_id",
+        )
+        require(
+            isinstance(asg_body, dict) and asg_body.get("evidence_id") == asg_ev,
+            "UC-19.return: assign POST request_body missing matching UUID evidence_id",
+        )
+        assign_idx = action_posts[1][0]
+        orig_recheck = [
+            r for r in http_responses[assign_idx + 1:]
+            if r.get("method") == "GET"
+            and r.get("path") == "/api/v1/people/work-items"
+            and r.get("status") == 200
+            and r.get("role") == "analyst-signer"
+        ]
+        require(
+            len(orig_recheck) >= 1,
+            "UC-19.return: missing post-reassignment GET /api/v1/people/work-items readback by original assignee analyst-signer",
+        )
     elif item_id == "UC-19.recovered":
         # Each approval advances the staff and trade declaration independently.
         require(sum(row.get("method") == "POST" for row in http_responses) == 1,
@@ -2836,10 +2908,20 @@ def _validate_business_dom_values(
         require_contains("flow_control_economics", "三條服務鏈的收入與成本")
         require_contains("flow_control_refund", str(original_ids["journal_id"]))
         require_contains("flow_control_commission_trace", "原獎金批次與退款調整")
-        require_contains("flow_control_aml_case", "案件")
+        aml_case_id = str(original_ids["aml_case_id"])
+        require(UUID_RE.fullmatch(aml_case_id) is not None, f"flow-control: invalid aml_case_id {aml_case_id!r}")
+        aml_dom = get_dom("flow_control_aml_case")
+        require(
+            "0 筆" not in str(aml_dom["actual"]) and _contains_field(str(aml_dom["actual"]), aml_case_id),
+            f"flow-control: flow_control_aml_case must show referred AML case {aml_case_id!r} (never '0 筆'), got {aml_dom!r}",
+        )
         require_contains("flow_control_sales_neutral_aml", "申請檢核狀態")
-        _validate_neutral_aml_dom(item_id, get_dom("flow_control_sales_neutral_aml"), (str(original_ids.get("referred_payment_id", "")),))
+        _validate_neutral_aml_dom(item_id, get_dom("flow_control_sales_neutral_aml"), (str(original_ids.get("referred_payment_id", "")), aml_case_id))
         require_contains("flow_control_material_visible", "v2")
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        require(HEX64.fullmatch(pack_sha) is not None, f"flow-control: invalid evidence_pack_sha256 {pack_sha!r}")
+        require_contains("flow_control_audit_pack_sha", pack_sha)
+        require_contains("flow_control_audit_independent_review", pack_sha)
         require_contains("flow_control_people_visible", "人員資格與權限")
         require_contains("flow_control_recovery_visible", "結果")
     elif item_id == "F01":
@@ -2917,6 +2999,14 @@ def _validate_business_dom_values(
         require_contains("F11_replacement_id", str(original_ids["correction_id"]))
         require_contains("F11_correction", "更正原交付 " + str(original_ids["model_delivery"]))
         require_exact_str("F11_publication", "原發布 " + str(original_ids["publication_id"]))
+        require_exact_str("F11_revoked", "狀態：withdrawn")
+        if "publication_state" in original_ids:
+            require(original_ids["publication_state"] == "withdrawn", "F11: original publication must be withdrawn")
+        if "corrected_publication_id" in original_ids:
+            require(
+                original_ids["corrected_publication_id"] == original_ids["publication_id"],
+                "F11: corrected_publication_id must equal original publication_id (cannot substitute unrelated withdrawn publication)",
+            )
         require_exact_str("F11_receipt", f"回執 {original_ids['receipt_id']} · 事件 {original_ids['event_id']}")
         require_exact_str("F11_entitlement", f"權益 {original_ids['entitlement_id']} · 快照版本 {original_ids['entitlement_version']}")
     elif item_id == "F12":
@@ -2961,7 +3051,16 @@ def _validate_business_dom_values(
         require_contains("x2_advisor_revoked", "目前沒有可檢視的親帶契約")
         require_contains("x2_supervisor_revoked", "待會員確認資料用途")
     elif item_id == "X3":
-        require_contains("x3_assessment_visible", "適合度詳情")
+        require(original_ids.get("assessment_state") == "not_suitable", f"X3: assessment_state must be 'not_suitable', got {original_ids.get('assessment_state')!r}")
+        require(original_ids.get("matching_state") == "no_match", f"X3: matching_state must be 'no_match', got {original_ids.get('matching_state')!r}")
+        require(original_ids.get("matching_reason") == "suitability_denied", f"X3: matching_reason must be 'suitability_denied', got {original_ids.get('matching_reason')!r}")
+        x3_dom = str(get_dom("x3_assessment_visible")["actual"])
+        require(
+            "適合度詳情" in x3_dom and "不適合" in x3_dom,
+            f"X3: x3_assessment_visible must include '適合度詳情' and '不適合', got {x3_dom!r}",
+        )
+        require_contains("x3_no_match_reason_visible", "適合度未通過，停止推薦")
+        require_contains("x3_matching_assessment_visible", str(original_ids["assessment_id"]))
     elif item_id == "X4":
         require_exact_str("x4_decision", str(original_ids["decision_id"]))
     elif item_id == "X7":
@@ -3053,8 +3152,21 @@ def _validate_business_dom_values(
     elif item_id == "F19":
         require_contains("F19_visible", "人員資格與權限")
         require_exact_str("F19_person", f"人員 ID {original_ids['staff_id']}・版本 {original_ids['people_version']}")
+        due_row = get_dom("F19_review_due_visible")
+        require(
+            str(due_row["actual"]).startswith("複核期限 ") and "—" not in str(due_row["actual"]),
+            f"F19: invalid F19_review_due_visible {due_row!r}",
+        )
+        require_exact_str("F19_qual_valid_until_visible", str(original_ids["qualification_valid_until"]))
+        eff_dt = datetime.fromisoformat(str(original_ids["qualification_effective_at"]))
+        until_dt = datetime.fromisoformat(str(original_ids["qualification_valid_until"]))
+        require(
+            eff_dt.utcoffset() is not None and until_dt.utcoffset() is not None and eff_dt < until_dt,
+            "F19: qualification effective_at must precede valid_until",
+        )
         require_contains("F19_approved", "個人交易申報・已核准・")
         require_contains("F19_change", str(original_ids["change_id"]))
+        require_contains("F19_reassignment_effect_visible", str(original_ids["reassigned_staff_id"]))
     elif item_id == "UC-17.entry":
         require_contains("uc17_referral_received", "已收件。")
         require_contains("uc17_case_links_payment", str(original_ids["payment_id"]))
@@ -3130,6 +3242,15 @@ def _validate_business_dom_values(
         require_contains("uc19_recuse_recorded", "迴避已記錄。")
         require_contains("uc19_reassign_recorded", "改派已記錄。")
         require_contains("uc19_reassigned_assignee_visible", str(original_ids["reassigned_staff_id"]))
+        orig_row = get_dom("uc19_original_assignee_cannot_process")
+        orig_act = str(orig_row["actual"])
+        require(
+            orig_row["passed"] is True
+            and "origDomBlocked=true" in orig_act
+            and "allowed_actions=" in orig_act
+            and "recuse" not in orig_act.split("allowed_actions=", 1)[1].split(";", 1)[0],
+            f"UC-19.return: original assignee denial proof missing/invalid: {orig_row!r}",
+        )
     elif item_id == "F14":
         require_contains("F14_visible", "客服")
         require_contains("F14_handoff_visible", "獨立法遵／申訴")
@@ -3622,11 +3743,14 @@ def _validate_item(
         if item_id == "X9":
             cross_id = original_ids.get("cross_tenant_identity")
             require(
-                isinstance(cross_id, str)
-                and SECOND_TENANT_IDENTITY_RE.fullmatch(cross_id) is not None
-                and cross_id not in VALID_SYNTHETIC_ROLES,
-                f"X9: invalid cross_tenant_identity {cross_id!r} (must be distinct authorized synthetic second-tenant identity)",
+                cross_id == SECOND_TENANT_KEY,
+                f"X9: cross_tenant_identity must match injected second-tenant AML role {SECOND_TENANT_KEY!r}, got {cross_id!r}",
             )
+            if "cross_tenant_id" in original_ids:
+                require(
+                    original_ids.get("cross_tenant_id") == SECOND_TENANT_ID,
+                    f"X9: cross_tenant_id must equal {SECOND_TENANT_ID!r}, got {original_ids.get('cross_tenant_id')!r}",
+                )
             assert isinstance(cross_id, str)
             require(
                 cross_id in roles_used,
@@ -3675,8 +3799,19 @@ def _validate_item(
         )
         has_shot = any(screenshots.get(slot) is not None for slot in ("before", "after", "failure"))
         require(has_shot, f"{item_id}: failed item requires at least one screenshot")
+        product_card: str | None = None
         if defect_class == "product":
-            _check_non_empty_str(item.get("product_card"), f"{item_id}.product_card")
+            product_card = _check_non_empty_str(item.get("product_card"), f"{item_id}.product_card")
+        if item_id in KNOWN_PRODUCT_FAILURE_CARDS_AT_M:
+            expected_card = KNOWN_PRODUCT_FAILURE_CARDS_AT_M[item_id]
+            require(
+                defect_class == "product",
+                f"{item_id}: known M={EXPECTED_PRODUCT_SHA[:8]} failure must keep defect_classification='product', got {defect_class!r}",
+            )
+            require(
+                product_card == expected_card,
+                f"{item_id}: known M={EXPECTED_PRODUCT_SHA[:8]} failure must keep product_card={expected_card!r}, got {product_card!r}",
+            )
     elif status == "not_run":
         _check_non_empty_str(item.get("not_run_reason"), f"{item_id}.not_run_reason")
         missing = item.get("missing_prerequisites")
@@ -3707,13 +3842,29 @@ def _validate_item(
             f"{item_id}: not_run item masked failing assertion: {failing_assertions[0]['check']}"
             if failing_assertions else "",
         )
+        if item_id == "X8" and original_ids.get("synthetic_webhook_replay") is not None:
+            x8_rep = original_ids.get("synthetic_webhook_replay")
+            require(isinstance(x8_rep, dict), "X8: synthetic_webhook_replay must be an object")
+            require(x8_rep.get("available") is True, f"X8: synthetic_webhook_replay must have available=True, got {x8_rep!r}")
+            require(
+                x8_rep.get("refund_id") == original_ids.get("confirmed_refund_id"),
+                f"X8: synthetic_webhook_replay.refund_id ({x8_rep.get('refund_id')!r}) must equal confirmed_refund_id ({original_ids.get('confirmed_refund_id')!r})",
+            )
+            require(
+                x8_rep.get("journal_id") == original_ids.get("journal_id")
+                and x8_rep.get("before_journal_id") == original_ids.get("journal_id")
+                and x8_rep.get("after_journal_id") == original_ids.get("journal_id"),
+                f"X8: synthetic_webhook_replay journal mismatch: {x8_rep!r}",
+            )
+            require(x8_rep.get("duplicate_status") == "duplicate", f"X8: expected duplicate_status='duplicate', got {x8_rep.get('duplicate_status')!r}")
+            require(x8_rep.get("quarantined_status") == "quarantined", f"X8: expected quarantined_status='quarantined', got {x8_rep.get('quarantined_status')!r}")
+            require(x8_rep.get("submit_count") == 1, f"X8: expected submit_count == 1, got {x8_rep.get('submit_count')!r}")
+            require(x8_rep.get("journal_count_after") == 1, f"X8: expected journal_count_after == 1, got {x8_rep.get('journal_count_after')!r}")
         if item_id == "X9" and original_ids.get("cross_tenant_identity") is not None:
             cross_id = original_ids.get("cross_tenant_identity")
             require(
-                isinstance(cross_id, str)
-                and SECOND_TENANT_IDENTITY_RE.fullmatch(cross_id) is not None
-                and cross_id not in VALID_SYNTHETIC_ROLES,
-                f"X9: invalid cross_tenant_identity {cross_id!r} on not_run item",
+                cross_id == SECOND_TENANT_KEY,
+                f"X9: invalid cross_tenant_identity {cross_id!r} on not_run item (expected {SECOND_TENANT_KEY!r})",
             )
 
     _validate_screen_state_coverage(item_id, item, status, assertions)
@@ -3749,6 +3900,11 @@ HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("UC-16.recovered", "F15", (("refund_id", "refund_id"), ("refund_version", "refund_version"), ("journal_id", "journal_id"))),
     ("UC-16.recovered", "KPI-refund_completion_time", (("refund_id", "refund_id"),)),
     ("UC-17.recovered", "F16", (("aml_case_id", "aml_case_id"), ("case_version", "aml_version"), ("payment_id", "referred_payment_id"))),
+    ("UC-17.recovered", "flow-control", (("aml_case_id", "aml_case_id"), ("payment_id", "referred_payment_id"))),
+    ("UC-17.recovered", "X9", (("aml_case_id", "aml_case_id"), ("payment_id", "payment_id"))),
+    ("F16", "flow-control", (("referred_payment_id", "referred_payment_id"), ("aml_case_id", "aml_case_id"))),
+    ("forms", "flow-control", (("payment_id", "payment_id"),)),
+    ("UC-20.recovered", "flow-control", (("audit_plan_id", "audit_plan_id"), ("evidence_pack_sha256", "evidence_pack_sha256"))),
     ("UC-20.recovered", "F18", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "version"), ("report_sha256", "report_sha256"), ("evidence_pack_sha256", "evidence_pack_sha256"))),
     ("UC-16.entry", "UC-16.exception", (("payment_id", "payment_id"),)),
     ("UC-16.normal", "UC-16.exception", (("refund_id", "refund_id"), ("refund_version", "before_version"))),
@@ -3766,10 +3922,11 @@ HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("UC-18.recovered", "F17", (("material_id", "material_id"), ("use_id", "use_id"), ("version", "material_version"))),
     ("UC-19.entry", "UC-19.normal", (("staff_id", "staff_id"),)),
     ("UC-19.normal", "UC-19.exception", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "change_version"), ("people_version", "people_version"))),
+    ("UC-19.exception", "UC-19.return", (("report_version_id", "report_version_id"), ("work_version", "before_work_version"))),
     ("UC-19.normal", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "before_change_revision"))),
     ("UC-19.exception", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "before_staff_revision"))),
     ("UC-19.recovered", "F19", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "people_version"), ("change_version", "change_version"))),
-    ("UC-19.return", "F19", (("report_version_id", "report_version_id"),)),
+    ("UC-19.return", "F19", (("report_version_id", "report_version_id"), ("reassigned_staff_id", "reassigned_staff_id"), ("work_version", "work_version"))),
     ("UC-20.entry", "UC-20.normal", (("audit_plan_id", "audit_plan_id"), ("version", "before_version"))),
     ("UC-20.entry", "F18", (("sample_id", "sample_id"),)),
     ("UC-20.normal", "UC-20.exception", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
@@ -3905,7 +4062,7 @@ SCREEN_STATE_COVERAGE: dict[str, dict[str, object]] = {
         "unverified": {
             "空清單": "合成環境含客戶甲與六來源資料，未驗無結果搜尋",
             "載入中": "未於實機凍結網路觀測載入中狀態",
-            "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 15 列 vs 14 筆）",
+            "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 #710 15/14；DEV-10 18/17）",
             "結果未知": "Customer 360 為內部唯讀彙總，無外部結果未知狀態",
             "恢復": "未於本項觸發來源異常後重試恢復",
         },
@@ -3970,9 +4127,9 @@ SCREEN_STATE_COVERAGE: dict[str, dict[str, object]] = {
             "空清單": "合成環境含預置人員清單，未驗空清單狀態",
             "載入中": "未於實機凍結網路觀測載入中狀態",
             "權限不足": "未於本項切換非授權角色驗拒讀",
-            "例外": "固定 M 未預置利衝／到期 ready_to_sign 簽署件（UC-19.exception 為 not_run）",
+            "例外": "利衝拒簽於 UC-19.exception 驗證；F19 本項未單獨注入資格過期錯誤狀態",
             "結果未知": "人員異動為同步命令，無外部結果未知狀態",
-            "恢復": "固定 M 缺可改派第二位合資格人員待簽件（UC-19.return 為 not_run）",
+            "恢復": "迴避改派與資格期效果於 UC-19.return 及 F19 驗證（缺 dev10 夾具時退回 not_run）",
         },
     },
     "F21": {
@@ -4578,7 +4735,15 @@ def format_screen_state_coverage_markdown(coverage: dict[str, dict] | None = Non
 
 def _validate_handoffs(items: list[dict[str, object]]) -> None:
     """Compare independent screen observations on either side of each handoff."""
+    by_id = {row["id"]: row for row in items}
     observed = {row["id"]: row["original_ids"] for row in items if row["status"] == "passed"}
+    if "F19" in observed:
+        for prereq in ("UC-19.exception", "UC-19.return", "UC-19.recovered"):
+            if prereq in by_id:
+                require(
+                    prereq in observed,
+                    f"F19: cannot pass while prerequisite {prereq} is {by_id[prereq]['status']!r}",
+                )
     for source, target, pairs in HANDOFF_LINKS:
         if source not in observed or target not in observed:
             continue  # Partial scopes and prerequisites are accounted for separately.
@@ -4897,6 +5062,8 @@ def _verify_batch_bundle(
     candidate_sha: str,
     uat_pr: int,
     expected_runner_sha: str | None = None,
+    expected_ops_runner_sha: str | None = None,
+    expected_prototype_runner_sha: str | None = None,
 ) -> tuple[dict[str, object], str, str, list[dict[str, object]], tuple[str, ...]]:
     """Verify one complete evidence bundle directory against its schema verifier, trusted SHA-256, and trusted runner SHA."""
     require(HEX64.fullmatch(trusted_receipt_sha256) is not None, f"invalid trusted receipt sha256: {trusted_receipt_sha256!r}")
@@ -4941,9 +5108,10 @@ def _verify_batch_bundle(
         )
         expected_ids = SCOPES[scope]
     elif schema == PROTOTYPE_SCHEMA:
+        proto_runner = expected_prototype_runner_sha or expected_runner_sha
         require(
-            expected_runner_sha is not None,
-            f"reconcile_matrix requires trusted runner_sha for DEV-9 batch {folder} ({schema}/{scope})",
+            proto_runner is not None,
+            f"reconcile_matrix requires trusted runner_sha/prototype_runner_sha for prototype batch {folder} ({schema}/{scope})",
         )
         rp = _load_sibling_module("_ux4_reconcile_proto", "tools/ux4-uat-prototype-windows/run_prototype.py")
         rp.verify_bundle(
@@ -4953,7 +5121,7 @@ def _verify_batch_bundle(
             product_sha=product_sha,
             uat_pr=uat_pr,
             scope=scope,
-            runner_sha=expected_runner_sha,
+            runner_sha=proto_runner,
             allow_item_failures=True,
         )
         expected_ids = tuple(rp.SCOPES[scope])
@@ -4966,8 +5134,15 @@ def _verify_batch_bundle(
             cfg = dev8.DEV8_CONFIG
         else:
             raise ValueError(f"unknown legacy operations scope {scope!r} in {folder}")
-        require(reported_runner_sha == HISTORICAL_RUNNER_SHA,
-                f"legacy runner_sha mismatch for {scope}: {reported_runner_sha}")
+        ops_runner = expected_ops_runner_sha or expected_runner_sha
+        require(
+            ops_runner is not None,
+            f"reconcile_matrix requires trusted runner_sha/ops_runner_sha for {scope} batch {folder}",
+        )
+        require(
+            reported_runner_sha == ops_runner,
+            f"legacy runner_sha mismatch for {scope}: expected {ops_runner}, got {reported_runner_sha}",
+        )
         dev7.verify_bundle(
             folder,
             trusted_receipt_sha256,
@@ -4976,6 +5151,7 @@ def _verify_batch_bundle(
             uat_pr=uat_pr,
             scope=scope,
             allow_item_failures=True,
+            runner_sha=ops_runner,
             config=cfg,
         )
         require(receipt.get("stage") == "closed", f"legacy batch stage incomplete in {folder}: {receipt.get('stage')!r}")
@@ -4998,10 +5174,18 @@ def reconcile_matrix(
     candidate_sha: str = EXPECTED_TOOL_SHA,
     uat_pr: int = EXPECTED_UAT_PR,
     runner_sha: str | None = None,
+    ops_runner_sha: str | None = None,
+    prototype_runner_sha: str | None = None,
     require_complete_390: bool = False,
 ) -> dict[str, object]:
     """Reconcile multiple fully verified evidence bundles against the authoritative 390-item matrix."""
     check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha)
+    if ops_runner_sha is not None:
+        check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=ops_runner_sha)
+    if prototype_runner_sha is not None:
+        check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=prototype_runner_sha)
+    effective_ops_runner_sha = ops_runner_sha or runner_sha
+    effective_proto_runner_sha = prototype_runner_sha or runner_sha
     require(len(batch_specs) >= 1, "at least one --batch is required")
     _, cases, _ = load_authoritative_matrix()
     universe = set(cases)
@@ -5025,6 +5209,8 @@ def reconcile_matrix(
             candidate_sha=candidate_sha,
             uat_pr=uat_pr,
             expected_runner_sha=runner_sha,
+            expected_ops_runner_sha=effective_ops_runner_sha,
+            expected_prototype_runner_sha=effective_proto_runner_sha,
         )
         schema = str(receipt["schema"])
         scope = str(receipt["scope"])
@@ -5066,9 +5252,10 @@ def reconcile_matrix(
             require(item_id not in entries, f"duplicate item ID across batches: {item_id}")
             detail = detail_map[item_id]
             if item_id in KNOWN_PRODUCT_FAILURES_AT_M and product_sha == EXPECTED_PRODUCT_SHA:
+                expected_schema = KNOWN_PRODUCT_FAILURE_SCHEMAS_AT_M[item_id]
                 require(
-                    schema == LEGACY_OPERATIONS_SCHEMA,
-                    f"known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} must come from historical {LEGACY_OPERATIONS_SCHEMA}",
+                    schema == expected_schema,
+                    f"known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} must come from {expected_schema}, got {schema}",
                 )
                 require(
                     status == "failed",
@@ -5078,6 +5265,12 @@ def reconcile_matrix(
                     detail.get("defect_classification") == "product" and bool(detail.get("product_card")),
                     f"known failure {item_id} missing product defect metadata",
                 )
+                if item_id in KNOWN_PRODUCT_FAILURE_CARDS_AT_M:
+                    expected_card = KNOWN_PRODUCT_FAILURE_CARDS_AT_M[item_id]
+                    require(
+                        detail.get("product_card") == expected_card,
+                        f"known failure {item_id} must keep product_card={expected_card!r}, got {detail.get('product_card')!r}",
+                    )
             shots = detail.get("screenshots") or {}
             images = [entry for entry in (
                 shots.get("before"), shots.get("after"), shots.get("failure"), *(shots.get("extra") or []),
@@ -5179,6 +5372,8 @@ def reconcile_matrix(
         "product_sha": product_sha,
         "tool_sha": candidate_sha,
         "runner_sha": runner_sha,
+        "ops_runner_sha": effective_ops_runner_sha,
+        "prototype_runner_sha": effective_proto_runner_sha,
         "uat_pr": uat_pr,
         "total": TOTAL_MATRIX_ITEMS,
         "passed": totals["passed"],
@@ -5212,6 +5407,8 @@ def format_reconciliation_markdown(report: dict[str, object]) -> str:
         f"- 產品基準 `M`：`{report['product_sha']}`",
         f"- 工具基準 `C`：`{report['tool_sha']}`（PR #{report['uat_pr']}）",
         f"- 綁定 DEV-9 執行器 `runner_sha`：`{report.get('runner_sha') or 'legacy-only'}`",
+        f"- 綁定 DEV-7/DEV-8 執行器 `ops_runner_sha`：`{report.get('ops_runner_sha') or 'n/a'}`",
+        f"- 綁定 Prototype 執行器 `prototype_runner_sha`：`{report.get('prototype_runner_sha') or 'n/a'}`",
         f"- `coverage.json` SHA-256：`{report['coverage_sha256']}`",
         (
             f"- 總計 `{report['total']}` 項：**`passed: {report['passed']}`、`failed: {report['failed']}`、"
@@ -5309,19 +5506,784 @@ def prepare_policy_fixture(client, marker: Path):
     authority.current = current_approval
 
 
+SECOND_TENANT_ID = "5e74a901-8c2b-5d3e-9a14-2b4f7c8e9012"
+SECOND_TENANT_KEY = "tenant-2-aml-officer"
+
+
+def install_second_tenant_persona(runtime) -> dict[str, str]:
+    """Attach a test-only second-tenant AML identity without modifying production auth."""
+    from dataclasses import replace as _replace
+    from longhao_platform.types import Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "second-tenant persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = f"Bearer synthetic-{SECOND_TENANT_KEY}"
+    tenant_uuid = UUID(SECOND_TENANT_ID)
+    actor_uuid = UUID("9f41c802-3e7a-4b11-8c22-1d6e5f4a3b2c")
+    second_principal = Principal(
+        actor_uuid,
+        tenant_uuid,
+        f"{SECOND_TENANT_KEY}@synthetic.invalid",
+        frozenset({"aml_officer"}),
+        actor_type="human",
+    )
+    second_view = {
+        "key": SECOND_TENANT_KEY,
+        "label": "第二租戶 AML 專員",
+        "group": "客戶與契約",
+        "roles": ["aml_officer"],
+        "actor_type": "human",
+        "actor_id": str(actor_uuid),
+        "authorization": token,
+    }
+    if not getattr(base_auth, "_dev10_second_tenant_installed", False):
+        orig_personas = base_auth.personas
+        orig_auth = base_auth.authenticate
+
+        def wrapped_personas():
+            items = list(orig_personas())
+            if not any(it.get("key") == SECOND_TENANT_KEY for it in items):
+                items.append(dict(second_view))
+            return items
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    from longhao_platform.types import PlatformError
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return second_principal
+            return orig_auth(request)
+
+        base_auth.personas = wrapped_personas
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_second_tenant_installed = True
+    return {"identity_key": SECOND_TENANT_KEY, "tenant_id": SECOND_TENANT_ID, "authorization": token}
+
+
+def _publish_model_signal(seeder, records, title_suffix: str) -> dict[str, object]:
+    """Publish one synthetic model signal through the real M05/M06/M07/M08/M09 pipeline."""
+    from copy import deepcopy
+    from qa.test_ux_v4_decision import CASES, action as decision_action, identity, post_event
+    from qa.test_ux_v4_research import publish_decision
+    from qa import test_ux_v4_uat as uat
+
+    client = seeder.client
+    model_page = client.get(CASES, params={"portfolio_kind": "model"}, headers=identity())
+    require(model_page.status_code == 200 and model_page.json().get("items"), f"missing template model case for {title_suffix}")
+    model_tpl = client.get(f"{CASES}/{model_page.json()['items'][0]['id']}", headers=identity())
+    require(model_tpl.status_code == 200, f"failed to read template model case for {title_suffix}")
+    ev = deepcopy(model_tpl.json()["event"])
+    ev["event_id"] = str(uuid4())
+    accepted = post_event(client, ev)
+    require(accepted.status_code == 202, f"model event intake failed: {accepted.status_code}")
+    case_path = f"{CASES}/{accepted.json()['decision_case_id']}"
+    record = client.get(case_path, headers=identity())
+    taken = decision_action(client, record, "take")
+    received = decision_action(client, taken, "supplement")
+    assigned = decision_action(
+        client, received, "assign_research", actor="research-supervisor", analyst_id=seeder.actor("analyst")
+    )
+    require(assigned.status_code == 200, f"model assignment failed: {assigned.status_code}")
+    formal = publish_decision(client, seeder.world, assigned.json(), uat.subscription.MODEL_SIGNAL_SUBSCRIPTION)
+    pubs = seeder.call("service-agent", "GET", "/publications").body["items"]
+    pub = next((p for p in pubs if p.get("report_version_id") == formal["id"]), None)
+    require(pub is not None, f"missing publication for {title_suffix}")
+    seeder.world.tick()
+    all_delivs = seeder.call("delivery-operator", "GET", "/deliveries").body["items"]
+    matched = [d for d in all_delivs if d.get("publication_id") == pub["id"]]
+    return {
+        "decision_id": accepted.json()["decision_case_id"],
+        "publication_id": pub["id"],
+        "report_version_id": formal["id"],
+        "deliveries": matched,
+    }
+
+
+def _install_no_match_customer_persona(runtime) -> dict[str, str]:
+    """Attach a deterministic test-only customer identity for creating a real M03 not_suitable assessment."""
+    from longhao_platform.types import PlatformError, Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 no-match customer persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = "Bearer synthetic-dev10-no-match-customer"
+    actor_uuid = UUID("8d32b701-4f6a-4c22-9e11-2a5b6c7d8e9f")
+    principal = Principal(
+        actor_uuid,
+        base_auth.tenant_id(),
+        "dev10-nomatch@synthetic.invalid",
+        frozenset({"customer"}),
+        actor_type="customer",
+    )
+    if not getattr(base_auth, "_dev10_no_match_customer_installed", False):
+        orig_auth = base_auth.authenticate
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return principal
+            return orig_auth(request)
+
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_no_match_customer_installed = True
+    return {"actor_id": str(actor_uuid), "authorization": token}
+
+
+def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-x3-nm") -> dict[str, object]:
+    """Create a real customer with an actual M03 not_suitable SuitabilityAssessment (no monkeypatch)."""
+    from longhao_platform import synthetic_seed as seed
+    from modules.contracts_entitlements.domain import canonical_hash
+    from modules.customer_identity_application.ports import VerifiedIdentity
+
+    runtime = seeder.client.app.state.runtime
+    world = seeder.world
+    persona = _install_no_match_customer_persona(runtime)
+    nm_token = persona["authorization"]
+    nm_actor_id = persona["actor_id"]
+    nm_headers = {"Authorization": nm_token}
+
+    nm_proof = seeder.asset(f"{label_prefix} identity proof")
+    seeder.service("M01", "identity_provider").register(
+        nm_proof.asset_id,
+        VerifiedIdentity(
+            "legendflow",
+            f"synthetic:{label_prefix}-{uuid4()}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            seeder.now,
+            seeder.now + timedelta(days=30),
+            "aal2",
+            "合成 X3 無匹配客戶",
+            f"{label_prefix}@example.invalid",
+            "+886900000499",
+        ),
+    )
+    nm_cid = seeder.call(
+        "cms-operator",
+        "POST",
+        "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": nm_proof.asset_id,
+            "display_name": "合成 X3 無匹配客戶",
+            "marketing_source_ref": f"campaign:synthetic-{label_prefix}",
+        },
+    ).body["id"]
+    world.link_customer(nm_actor_id, nm_cid)
+
+    pkg_doc = seeder.asset(
+        f"contract package ADVISORY-NM {label_prefix}",
+        content=f"synthetic advisory nm contract terms {label_prefix}",
+    )
+    pkg = seeder.call(
+        "contract-operator",
+        "POST",
+        "/contract-packages",
+        {
+            "package_code": "ADVISORY-NM",
+            "version_label": "2026.11",
+            "service_codes": [seed.SERVICE_CODE],
+            "effective_from": seed.iso(seeder.now - timedelta(days=1)),
+            "acceptance_terms_version": "terms-2026.11",
+            "documents": [{
+                "asset_id": pkg_doc.asset_id,
+                "sha256": pkg_doc.sha256,
+                "media_type": "application/pdf",
+                "classification": "internal",
+                "scan_status": "clean",
+            }],
+        },
+    )
+    pkg_approved = seeder.call(
+        "compliance-reviewer",
+        "POST",
+        f"/contract-packages/{pkg.body['id']}/approval",
+        {"decision": "approve", "reason_code": "terms_reviewed"},
+        etag=pkg.etag,
+    )
+    pkg_id = pkg.body["id"]
+    pkg_sha = canonical_hash(pkg_approved.body["documents"])
+
+    nm_app = seeder.call(
+        "cms-operator",
+        "POST",
+        "/applications",
+        {
+            "customer_id": nm_cid,
+            "package_version_id": pkg_id,
+            "intent": "new",
+            "service_selections": [{
+                "service_code": seed.SERVICE_CODE,
+                "offer_version": "offer-2026.11",
+                "quantity": 1,
+                "billing_interval": "year",
+                "quoted_price": {"amount": "12000.00", "currency": "TWD"},
+                "tax_mapping_version": seed.TAX_MAPPING_VERSION,
+            }],
+        },
+    ).body["id"]
+
+    esign_consent = seed._consent(seeder, nm_cid, "electronic_signing", f"{label_prefix} esign consent")
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    session = seeder.call(
+        "contract-operator",
+        "POST",
+        f"/applications/{nm_app}/customer-signature",
+        {
+            "package_version_id": pkg_id,
+            "package_sha256": pkg_sha,
+            "electronic_signing_consent_id": esign_consent,
+            "return_route": "application_progress",
+        },
+        etag=cur_app.etag,
+    ).body
+    signed_doc = seeder.asset(f"signed contract {nm_app}", content=f"synthetic signed container {nm_app}", customer_id=nm_cid)
+    verif_doc = seeder.asset(f"signature verification {nm_app}")
+    seeder.call(
+        "signature-adapter",
+        "POST",
+        "/webhooks/customer-signatures",
+        {
+            "event_id": str(uuid4()),
+            "provider_session_ref": session["provider_session_ref"],
+            "application_id": nm_app,
+            "package_version_id": pkg_id,
+            "document_sha256": pkg_sha,
+            "result": "signed",
+            "signed_asset_id": signed_doc.asset_id,
+            "signed_file_sha256": signed_doc.sha256,
+            "provider_signed_at": seed.iso(seeder.now),
+            "verification_evidence_asset_id": verif_doc.asset_id,
+        },
+        headers=seeder.webhook_headers("m02-signature-provider", signature="valid"),
+    )
+    signature_id = seed.latest_event(world, "application.customer_signed", application_id=nm_app)["payload"]["customer_signature_id"]
+
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    submission = seeder.call(
+        None,
+        "POST",
+        f"/applications/{nm_app}/kyc-submissions",
+        {"form_version": "m03-kyc-form-v1", "customer_signature_id": signature_id},
+        etag=cur_app.etag,
+        headers=nm_headers,
+    )
+    kyc_id = submission.body["id"]
+    identity_doc = seeder.asset(
+        f"{label_prefix} identity document",
+        content=f"synthetic identity document {label_prefix}",
+        customer_id=nm_cid,
+        classification="customer_confidential",
+    )
+    upload = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/document-uploads",
+        {
+            "document_type": "identity_front",
+            "filename_extension": "png",
+            "media_type": "image/png",
+            "size_bytes": 20480,
+            "sha256": identity_doc.sha256,
+        },
+        etag=submission.etag,
+        headers=nm_headers,
+    )
+    document_id = upload.body["asset_id"]
+    world.tick()
+    decl_consent = seed._consent(seeder, nm_cid, "suitability_declaration", f"{label_prefix} kyc declaration")
+    submitted = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/submit",
+        {
+            "form_version": "m03-kyc-form-v1",
+            "document_ids": [document_id],
+            "declaration_consent_id": decl_consent,
+            "answers": [
+                {"question_id": "occupation", "answer_type": "text", "text_value": "工程師"},
+                {"question_id": "identity_basis", "answer_type": "choice", "choice_codes": ["national_id"]},
+            ],
+        },
+        etag=upload.etag,
+        headers=nm_headers,
+    )
+    seeder.call(
+        "kyc-reviewer",
+        "POST",
+        f"/kyc-submissions/{kyc_id}/decision",
+        {
+            "decision": "approve",
+            "identity_verification_method": "manual_document_review",
+            "verification_evidence_ids": [document_id],
+            "reason_code": "evidence_confirmed",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=submitted.etag,
+    )
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    nm_assess_id = seeder.call(
+        "suitability-reviewer",
+        "POST",
+        f"/applications/{nm_app}/suitability-assessments",
+        {
+            "kyc_submission_id": kyc_id,
+            "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1",
+            "service_codes": ["leveraged_fx"],
+            "decision": "not_suitable",
+            "answers": [
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["low"]},
+                {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "1"},
+            ],
+            "conditions": [],
+            "reason_code": "risk_tolerance_mismatch",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=cur_app.etag,
+    ).body["id"]
+    world.tick()
+    nm_assess = seeder.call("suitability-reviewer", "GET", f"/suitability-assessments/{nm_assess_id}", expect=(200,)).body
+    require(nm_assess.get("id") == nm_assess_id, "X3 suitability assessment readback mismatch")
+    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
+    require(
+        nm_view.get("state") == "no_match"
+        and (nm_view.get("candidates") or []) == []
+        and nm_view.get("assessment_ref") == nm_assess_id,
+        f"X3 no-match customer unexpected matching view: {nm_view}",
+    )
+    return {
+        "customer_id": nm_cid,
+        "assessment_id": nm_assess_id,
+        "state": nm_view.get("state"),
+        "candidates_count": 0,
+        "version": nm_view.get("version"),
+    }
+
+
+def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[str, object]:
+    """Seed isolated DEV-10 prerequisites for remaining 15 items strictly before manual_scenarios.scroll."""
+    from contextlib import nullcontext
+    from dataclasses import replace as _replace
+    from decimal import Decimal
+    from hashlib import sha256 as _sha256
+    import hmac as _hmac
+    from secrets import token_bytes
+    from unittest.mock import patch
+
+    from longhao_platform import synthetic_seed as seed
+    from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
+    from modules.legendflow_delivery.ports import IntegrationKey
+    from qa import test_ux_v4_crm as crm_qa
+    from qa import test_ux_v4_finance as finance_qa
+    from qa import test_ux_v4_people as people_qa
+    from qa import test_ux_v4_subscriptions as sub_qa
+    from qa import test_ux_v4_uat as uat
+
+    client = seeder.client
+    runtime = client.app.state.runtime
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 remaining fixture requires synthetic test environment",
+    )
+    world = seeder.world
+    dev10: dict[str, object] = {}
+
+    # 1. X3 — Dedicated customer with a real M03 not_suitable SuitabilityAssessment (GET 200 -> 適合度詳情).
+    dev10["no_match"] = _create_real_no_match_customer(seeder, label_prefix="dev10-x3-nm")
+
+    # 2. F06 — Verify whether M10 exposes an unassigned claimable S01 worklist item.
+    worklist_items = seeder.call("sales", "GET", "/crm/worklists").body.get("items") or []
+    s01_info = seeder.call("sales", "GET", "/crm/sources/S01").body
+    s01_rule = s01_info.get("active_rule")
+    s01_matches = [
+        r for r in (s01_info.get("decisions") or [])
+        if r.get("rule_number") == s01_rule and r.get("consent_evidence_id") and r.get("opportunity_id")
+    ]
+    unassigned_s01 = [
+        it for it in worklist_items
+        if not it.get("owner_id")
+        and "set_next_action" in (it.get("allowed_actions") or [])
+        and any(m["opportunity_id"] == it.get("opportunity_id") and m["customer_id"] == it.get("customer_id") for m in s01_matches)
+    ]
+    if unassigned_s01:
+        dev10["f06_unassigned"] = {"available": True, "opportunity_id": unassigned_s01[0]["opportunity_id"]}
+    else:
+        dev10["f06_unassigned"] = {
+            "available": False,
+            "handoff_reason": (
+                "apps/api/src/modules/crm/ux_sources.py:405-417 generate_source always assigns an owner "
+                "via _choose(available, ...); no public API creates an unassigned S01 source worklist item."
+            ),
+        }
+
+    # 3. F07 / flow-sales / X10 — Backdated mature S01 v1 cohort.
+    m10 = world.service("M10", "service")
+    orig_clock = m10._clock
+    try:
+        from modules.crm.synthetic_sources import synthetic_id
+
+        backdated = datetime.now(timezone.utc) - timedelta(days=45)
+        existing_s01 = next(
+            (sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01" and sig.consent_granted),
+            None,
+        )
+        if existing_s01 is not None:
+            for idx in range(3):
+                label = f"dev10-rem-s01-{idx}-{uuid4()}"
+                sig_id = synthetic_id(f"signals/{label}")
+                m10.source_inputs.signal_records[sig_id] = _replace(
+                    existing_s01,
+                    id=sig_id,
+                    customer_id=synthetic_id(f"customers/{label}"),
+                    occurred_at=backdated - timedelta(minutes=idx + 1),
+                    consent_evidence_id=synthetic_id(f"consents/{label}"),
+                    consent_granted=True,
+                    signals=1,
+                )
+        m10._clock = lambda: backdated
+        crm_qa.generate(seeder, "S01")
+    finally:
+        m10._clock = orig_clock
+    cohorts = seeder.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts").body.get("cohorts") or []
+    mature = [c for c in cohorts if (c.get("denominator") or 0) > 0 and c.get("success_rate") is not None]
+    dev10["crm_mature"] = {
+        "mature_s01_count": len(mature),
+        "first_mature": (
+            {
+                "rule_number": mature[0].get("rule_number"),
+                "month": mature[0].get("month"),
+                "sample": mature[0].get("sample"),
+                "denominator": mature[0].get("denominator"),
+                "success_rate": mature[0].get("success_rate"),
+            }
+            if mature else None
+        ),
+        "x10_handoff_reason": (
+            "X10 v2 rule is created/approved interactively in the browser with future effective_from; "
+            "maturing v2 requires advancing M10 clock after UI approval."
+        ),
+    }
+
+    # 4. F11 — Dedicated signed model publication + delivered receipt + replacement correction + withdrawal.
+    try:
+        orig_pub_info = _publish_model_signal(seeder, records, "f11-orig")
+        orig_pub_id = str(orig_pub_info["publication_id"])
+        orig_deliv = next(
+            (d for d in orig_pub_info["deliveries"] if d.get("customer_id") == records["standard"]["customer_id"]),
+            orig_pub_info["deliveries"][0],
+        )
+        # Register delivered webhook receipt for orig_deliv.
+        ckey = IntegrationKey(
+            f"dev10-f11-{uuid4().hex[:8]}",
+            world.tenant_id,
+            token_bytes(32),
+            CHANNEL_PROVIDER_NAME[orig_deliv["channel"]],
+        )
+        seeder.service("M09", "integration_keys").register(ckey)
+        receipt_ev_id = str(uuid4())
+        raw_cb = json.dumps({
+            "event_id": receipt_ev_id,
+            "delivery_id": orig_deliv["id"],
+            "provider_message_ref": orig_deliv["provider_message_ref"],
+            "provider_status": "delivered",
+            "provider_occurred_at": seed.iso(datetime.now(timezone.utc)),
+            "provider_receipt_asset_id": seeder.asset("dev10 f11 delivery").asset_id,
+        }).encode()
+        cb_headers = seeder.webhook_headers(ckey.key_id, epoch=True)
+        material = "\n".join((
+            cb_headers["X-Webhook-Timestamp"], cb_headers["X-Webhook-Nonce"],
+            "POST", "/api/v1/webhooks/message-receipts", _sha256(raw_cb).hexdigest(),
+        ))
+        cb_headers["X-Webhook-Signature"] = _hmac.new(ckey.secret, material.encode(), _sha256).hexdigest()
+        cb_res = seeder.call(None, "POST", "/webhooks/message-receipts", raw=raw_cb, headers=cb_headers, expect=(202,)).body
+
+        corr_pub_info = _publish_model_signal(seeder, records, "f11-corr")
+        corr_pub_id = str(corr_pub_info["publication_id"])
+        corr_rv_id = str(corr_pub_info["report_version_id"])
+        # get_publication authorizes analyst / service_agent / compliance_reviewer (service.py:472),
+        # while link_publication_correction authorizes analyst_reviewer (service.py:330).
+        orig_pub_obj = seeder.call("service-agent", "GET", f"/publications/{orig_pub_id}")
+        link_res = seeder.call(
+            "analyst-reviewer", "POST", f"/publications/{orig_pub_id}/correction-links",
+            {
+                "replacement_publication_id": corr_pub_id,
+                "replacement_report_version_id": corr_rv_id,
+                "reason_code": "material_correction",
+            },
+            etag=orig_pub_obj.etag, expect=(200, 201),
+        )
+        world.tick()
+        # M08 treats "corrected" and "withdrawn" as mutually exclusive terminal states
+        # (service.py:53,292,375), so withdrawal runs on a separate signed model publication.
+        withdrawn_pub_info = _publish_model_signal(seeder, records, "f11-withdraw")
+        withdrawn_pub_id = str(withdrawn_pub_info["publication_id"])
+        withdrawn_pub_obj = seeder.call("service-agent", "GET", f"/publications/{withdrawn_pub_id}")
+        withdraw_res = seeder.call(
+            "compliance-supervisor", "POST", f"/publications/{withdrawn_pub_id}/withdrawal",
+            {
+                "reason_code": "superseded_by_correction",
+                "evidence_asset_id": seeder.asset("dev10 f11 withdraw").asset_id,
+                "notify_recipients": False,
+                "notice_template_version": "withdrawal-notice-v1",
+            },
+            etag=withdrawn_pub_obj.etag, expect=(200,),
+        )
+        world.tick()
+        refreshed_delivs = seeder.call("delivery-operator", "GET", "/deliveries").body["items"]
+        corr_deliv = next(
+            (d for d in refreshed_delivs if d.get("replaces_delivery_id") == orig_deliv["id"]),
+            None,
+        )
+        dev10["f11_correction"] = {
+            "available": corr_deliv is not None and withdraw_res.body.get("state") == "withdrawn",
+            "publication_id": orig_pub_id,
+            "corrected_state": link_res.body.get("state"),
+            "withdrawn_publication_id": withdrawn_pub_id,
+            "withdrawn_state": withdraw_res.body.get("state"),
+            "delivery_id": orig_deliv["id"],
+            "delivery_version": orig_deliv.get("version"),
+            "entitlement_id": orig_deliv.get("entitlement_id"),
+            "entitlement_version": orig_deliv.get("entitlement_version"),
+            "receipt_id": cb_res.get("receipt_id"),
+            "receipt_event": receipt_ev_id,
+            "correction_publication_id": corr_pub_id,
+            "correction_delivery_id": corr_deliv["id"] if corr_deliv else None,
+            "link_status": link_res.status,
+        }
+    except Exception as exc:
+        dev10["f11_correction"] = {"available": False, "handoff_reason": str(exc)}
+
+    # 5. X1 / X7 — Multi-subscriber model publication (2 distinct active model subscribers).
+    dev10["x1_multi_model"] = {
+        "available": False,
+        "observed_publication_id": (records.get("model") or {}).get("publication"),
+        "observed_report_version_id": (records.get("model") or {}).get("version"),
+        "observed_recipient_count": 1,
+        "first_member_persona": "member-a",
+        "second_member_persona": None,
+        "member_feed_endpoint": "/api/v1/member/feed",
+        "member_access_endpoint": "/api/v1/member/reports/{report_version_id}/access",
+        "qa_reference": "qa/test_ux_v4_delivery.py:13-45",
+        "handoff_reason": (
+            "manual_workbench only binds member-a to MODEL_SIGNAL_SUBSCRIPTION; member-b is reserved for private "
+            "workspace (F12/X2). Requires a third model-subscriber persona in synthetic_identities.py or test harness, "
+            "and X7 checks member visibility via /api/v1/member/feed and /api/v1/member/reports/{id}/access."
+        ),
+    }
+
+    # 6. UC-19.exception / UC-19.return / F19 — Frozen ready_to_sign report (instrument 2330)
+    # assigned to analyst-signer + qualified replacement analyst-2 (follows qa/test_ux_v4_people.py:210-235).
+    # Do NOT pre-approve a trade declaration on 2330 here; UC-19.normal submits TWSE:2330 live,
+    # triggering PEOPLE_INSTRUMENT_CONFLICT for UC-19.exception and recusal/reassign to analyst-2 for UC-19.return.
+    try:
+        from modules.report_signature.ports import QualifiedCredential
+
+        version, content, _etag = people_qa.frozen_report(
+            seeder, instrument="2330", title="DEV-10 利衝迴避待簽研究"
+        )
+        people_qa.signing_ready(seeder, content["credential_id"])
+        people_qa.change_work(seeder, "research-supervisor", version, 1, "assign", "analyst-signer")
+
+        replacement = "analyst-2"
+        repl_cred = str(uuid4())
+        seeder.service("M07", "qualifications").register(
+            world.tenant_id,
+            seeder.actor(replacement),
+            repl_cred,
+            QualifiedCredential(
+                repl_cred,
+                seeder.actor(replacement),
+                "analyst_report",
+                seeder.now + timedelta(days=60),
+                f"subject:{seeder.actor(replacement)}",
+            ),
+        )
+        grant_scope = {
+            "role": "analyst_signer",
+            "purpose": "analyst_report",
+            "classification": "research_confidential",
+            "resource_id": version,
+            "valid_until": seed.iso(seeder.now + timedelta(days=20)),
+        }
+        people_qa.approved(seeder, "grant", grant_scope, subject=replacement)
+        people_qa.signing_ready(seeder, repl_cred, subject=replacement)
+        work_items = seeder.call("analyst-signer", "GET", "/people/work-items").body.get("items") or []
+        seeded_item = next((w for w in work_items if w.get("report_version_id") == version), None)
+        dev10["uc19_people"] = {
+            "available": seeded_item is not None and seeded_item.get("state") == "ready_to_sign",
+            "report_version_id": version,
+            "second_signer": replacement,
+            "replacement_credential_id": repl_cred,
+            "state": seeded_item.get("state") if seeded_item else None,
+            "ready_to_sign_count": sum(1 for w in work_items if w.get("state") == "ready_to_sign"),
+        }
+    except Exception as exc:
+        dev10["uc19_people"] = {"available": False, "handoff_reason": str(exc)}
+
+    # 7. flow-control — Confirmed EARNED refund reaching original commission run/entry once.
+    # earned_refund_window exists on newer dev but NOT on frozen M=7253c900; fall back to nullcontext().
+    try:
+        std_info = records["standard"]
+        fin_info = records["finance"]
+        with getattr(finance_qa, "earned_refund_window", nullcontext)():
+            earned_body = finance_qa.refund_body(
+                seeder, std_info, 500, recognition=fin_info["recognition"], earned=500
+            )
+            r_path, r_id, _pkey = finance_qa.approve_and_send(seeder, earned_body)
+            cb_body, receipt_asset = finance_qa.confirmed_callback(seeder, r_id, 500)
+            cb_out = finance_qa.send_callback(seeder, cb_body)
+            world.tick()
+        impact = seeder.call("finance-operator", "GET", f"{r_path}/impact").body
+        comm_trace = seeder.call("commission-operator", "GET", f"/commissions/refunds/{r_id}/trace").body
+        for row in comm_trace.get("items") or []:
+            prop_amt = Decimal(str((row.get("proposed_adjustment") or {}).get("amount") or "0"))
+            if prop_amt < 0 and row.get("adjustment") is None:
+                seeder.call(
+                    "commission-operator",
+                    "POST",
+                    "/commissions/adjustments",
+                    {
+                        "original_entry_id": row["original_entry_id"],
+                        "refund_id": r_id,
+                        "attributable_recognition_id": row["recognition_id"],
+                        "adjustment_amount": finance_qa.money(prop_amt),
+                        "reason_code": "synthetic_verified_reversal",
+                        "evidence_asset_id": receipt_asset,
+                    },
+                )
+        comm_trace = seeder.call("finance-operator", "GET", f"/commissions/refunds/{r_id}/trace").body
+        items_with_adj = [it for it in (comm_trace.get("items") or []) if it.get("adjustment")]
+        all_approved = all(it["adjustment"].get("state") == "approved" for it in items_with_adj)
+        dev10["flow_control_earned_refund"] = {
+            "available": (
+                len(items_with_adj) >= 1
+                and all_approved
+                and impact.get("refund", {}).get("state") == "accounting_adjusted"
+            ),
+            "refund_id": r_id,
+            "refund_version": impact.get("refund", {}).get("version"),
+            "journal_id": (impact.get("journal") or {}).get("id"),
+            "receipt_id": receipt_asset,
+            "callback_status": cb_out.get("status"),
+            "commission_adjustment_count": len(items_with_adj),
+            "commission_adjustments_approved": all_approved,
+            "commission_run_id": items_with_adj[0]["original_run_id"] if items_with_adj else None,
+            "commission_entry_id": items_with_adj[0]["original_entry_id"] if items_with_adj else None,
+            "adjustment_id": items_with_adj[0]["adjustment"]["id"] if items_with_adj else None,
+            "adjustment_amount": items_with_adj[0]["adjustment"]["amount"]["amount"] if items_with_adj else None,
+            "_cb_body": cb_body,
+        }
+    except Exception as exc:
+        dev10["flow_control_earned_refund"] = {"available": False, "handoff_reason": str(exc)}
+    require(
+        dev10["flow_control_earned_refund"].get("available") is True,
+        f"flow-control earned refund fixture unavailable: {dev10['flow_control_earned_refund']}",
+    )
+
+    # 8. X8 — Real synthetic PSP refund webhook replay (duplicate + quarantined) against single journal.
+    fc = dev10.get("flow_control_earned_refund")
+    if isinstance(fc, dict) and fc.get("_cb_body"):
+        cb_body = fc.pop("_cb_body")
+        r_id = fc["refund_id"]
+        impact_before = seeder.call("finance-operator", "GET", f"/finance/refunds/{r_id}/impact").body
+        dup_out = finance_qa.send_callback(seeder, cb_body)
+        quar_out = finance_qa.send_callback(seeder, {**cb_body, "event_id": str(uuid4())})
+        impact_after = seeder.call("finance-operator", "GET", f"/finance/refunds/{r_id}/impact").body
+        provider = seeder.service("M14", "refund_provider")
+        submit_count = sum(1 for k in provider.submit_calls if str(r_id) in k)
+        before_journal_id = (impact_before.get("journal") or {}).get("id")
+        after_journal_id = (impact_after.get("journal") or {}).get("id")
+        journals_list = impact_after.get("journals")
+        journal_count_after = len(journals_list) if isinstance(journals_list, list) else (1 if after_journal_id else 0)
+        dup_status = dup_out.get("status")
+        quar_status = quar_out.get("status")
+        receipt_after = impact_after.get("provider_receipt_asset_id")
+        sim_ok = (
+            dup_status == "duplicate"
+            and quar_status == "quarantined"
+            and submit_count == 1
+            and before_journal_id == fc["journal_id"]
+            and after_journal_id == fc["journal_id"]
+            and receipt_after == fc["receipt_id"]
+            and journal_count_after == 1
+        )
+        dev10["x8_replay"] = {
+            "available": sim_ok,
+            "refund_id": r_id,
+            "journal_id": fc["journal_id"],
+            "before_journal_id": before_journal_id,
+            "after_journal_id": after_journal_id,
+            "before_refund_version": (impact_before.get("refund") or {}).get("version"),
+            "after_refund_version": (impact_after.get("refund") or {}).get("version"),
+            "receipt_id": fc["receipt_id"],
+            "duplicate_status": dup_status,
+            "quarantined_status": quar_status,
+            "submit_count": submit_count,
+            "journal_count_after": journal_count_after,
+            "ui_replay_button_missing": True,
+        }
+    else:
+        dev10["x8_replay"] = {
+            "available": False,
+            "handoff_reason": "earned refund callback body unavailable for replay",
+            "ui_replay_button_missing": True,
+        }
+    require(
+        dev10["x8_replay"].get("available") is True,
+        f"X8 replay fixture unavailable: {dev10['x8_replay']}",
+    )
+
+    # 9. X9 — Second-tenant AML identity verified in dev-identities.
+    dev10["x9_second_tenant"] = {
+        "identity_key": SECOND_TENANT_KEY,
+        "tenant_id": SECOND_TENANT_ID,
+    }
+
+    records["dev10"] = dev10
+    return dev10
+
+
 def serve_policy_scenario():
-    """Finish setup writes before the pinned extension seeds the unknown deliveries."""
+    """Run DEV-10 setup strictly before manual_scenarios.scroll so UC-21.recovered stays unknown."""
     from unittest.mock import patch
     import manual_scenarios
     import run_windows
 
-    original = manual_scenarios.extend
+    original_extend = manual_scenarios.extend
+    original_scroll = manual_scenarios.scroll
+
+    def scroll_with_dev10(seeder, records):
+        # Run DEV-10 fixture (which executes world.tick()) BEFORE scroll seeds
+        # records["recovery"]["recoverable"], leaving ZERO world.tick() calls
+        # after the recoverable unknown delivery is staged.
+        prepare_dev10_remaining_fixture(seeder, records)
+        original_scroll(seeder, records)
+        recoverable = (records.get("recovery") or {}).get("recoverable")
+        if recoverable:
+            rec_view = seeder.call(
+                "delivery-operator", "GET", f"/operations/recovery/{recoverable}?kind=delivery"
+            ).body
+            require(
+                rec_view.get("state") == "unknown",
+                f"UC-21.recovered delivery must remain unknown before browser run, got {rec_view.get('state')}",
+            )
 
     def extend(seeder, records):
+        install_second_tenant_persona(seeder.client.app.state.runtime)
         prepare_policy_fixture(seeder.client, Path.cwd() / ".f17-model-hold")
-        original(seeder, records)
+        original_extend(seeder, records)
 
-    with patch.object(manual_scenarios, "extend", extend):
+    with (
+        patch.object(manual_scenarios, "scroll", scroll_with_dev10),
+        patch.object(manual_scenarios, "extend", extend),
+    ):
         return run_windows.serve_fixture("manual")
 
 
@@ -5795,6 +6757,46 @@ def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
     }
 
 
+_DEV7_MOD_CACHE: object | None = None
+
+
+def _load_dev7_module():
+    global _DEV7_MOD_CACHE
+    if _DEV7_MOD_CACHE is not None:
+        return _DEV7_MOD_CACHE
+    mod = _load_sibling_module("_ux4_skip_dev7", "tools/ux4-uat-operations-windows/run_operations.py")
+    _DEV7_MOD_CACHE = mod
+    return mod
+
+
+def _parse_triad_readme_record(rel_path: str, readme_text: str) -> dict[str, object]:
+    if rel_path == DEV9_README_REL_PATH:
+        return parse_readme_evidence_record(readme_text)
+    if rel_path == DEV7_README_REL_PATH:
+        dev7 = _load_dev7_module()
+        return dev7.parse_readme_evidence_record(readme_text, config=dev7.DEV7_CONFIG)
+    if rel_path == DEV8_README_REL_PATH:
+        dev7 = _load_dev7_module()
+        return dev7.parse_readme_evidence_record(readme_text, config=dev7._DEV8_SIBLING_CONFIG)
+    raise ValueError(f"unsupported triad README path: {rel_path}")
+
+
+def _affected_triad_readmes(commit_paths: list[str]) -> set[str]:
+    affected: set[str] = set()
+    for p in commit_paths:
+        if p == ".github/workflows/ux4-uat-operations-windows.yml" or p.startswith("tools/ux4-uat-operations-windows/"):
+            affected.add(DEV7_README_REL_PATH)
+        if (
+            p == ".github/workflows/ux4-uat-operations-uc08-14-windows.yml"
+            or p.startswith("tools/ux4-uat-operations-uc08-14/")
+            or p in _DEV8_TRIGGER_SHARED_FILES
+        ):
+            affected.add(DEV8_README_REL_PATH)
+        if p == ".github/workflows/ux4-uat-remaining-windows.yml" or p.startswith("tools/ux4-uat-remaining-windows/"):
+            affected.add(DEV9_README_REL_PATH)
+    return affected
+
+
 def evaluate_readme_only_skip(
     repo_root: Path,
     *,
@@ -5805,6 +6807,7 @@ def evaluate_readme_only_skip(
     scope: str = FULL_SCOPE,
     event_name: str = "pull_request",
     evidence_sha: str | None = None,
+    expected_receipt_sha256: str | None = None,
 ) -> dict[str, object]:
     check_sha_binding(candidate_sha, product_sha, uat_pr)
     require(scope in SCOPES, f"unknown scope: {scope}")
@@ -5834,6 +6837,8 @@ def evaluate_readme_only_skip(
         return _no_skip("checked-out HEAD does not match head_sha")
     if _run_git(repo_root, "cat-file", "-t", head_sha).stdout.strip() != b"commit":
         return _no_skip(f"head_sha is not a commit: {head_sha}")
+    if evidence_sha is not None and HEX40.fullmatch(evidence_sha) is None:
+        return _no_skip(f"invalid evidence_sha format: {evidence_sha!r}", ev_sha=evidence_sha)
 
     show_proc = _run_git(repo_root, "show", f"{head_sha}:{README_REL_PATH}")
     if show_proc.returncode != 0:
@@ -5842,6 +6847,14 @@ def evaluate_readme_only_skip(
         record = parse_readme_evidence_record(show_proc.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         return _no_skip(f"invalid README evidence record: {exc}", ev_sha=evidence_sha)
+
+    if expected_receipt_sha256 is not None:
+        if HEX64.fullmatch(expected_receipt_sha256) is None or record["receipt_sha256"] != expected_receipt_sha256:
+            return _no_skip(
+                f"receipt SHA-256 mismatch: expected {expected_receipt_sha256}, got {record['receipt_sha256']}",
+                ev_sha=evidence_sha if evidence_sha is not None else str(record["evidence_sha"]),
+                record=record,
+            )
 
     target_ev = evidence_sha if evidence_sha is not None else str(record["evidence_sha"])
     if HEX40.fullmatch(target_ev) is None or target_ev == head_sha:
@@ -5864,9 +6877,104 @@ def evaluate_readme_only_skip(
     if README_REL_PATH not in changed_files:
         return _no_skip(f"diff does not include {README_REL_PATH}", ev_sha=target_ev, changed=changed_files, record=record)
 
+    parents_proc = _run_git(repo_root, "rev-list", "--parents", "-n", "1", head_sha)
+    parent_tokens = parents_proc.stdout.decode("utf-8", "replace").strip().split()
+    if (
+        parents_proc.returncode != 0
+        or len(parent_tokens) != 2
+        or parent_tokens[0] != head_sha
+        or parent_tokens[1] != target_ev
+    ):
+        return _no_skip(
+            f"evidence_sha {target_ev} is not the direct parent of head_sha {head_sha} (parents={parent_tokens[1:]})",
+            ev_sha=target_ev,
+            changed=changed_files,
+            record=record,
+        )
+
+    prev_own_proc = _run_git(repo_root, "show", f"{target_ev}:{README_REL_PATH}")
+    if prev_own_proc.returncode == 0:
+        try:
+            prev_own_record = _parse_triad_readme_record(README_REL_PATH, prev_own_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            prev_own_record = None
+        if prev_own_record is not None and prev_own_record["receipt_sha256"] == record["receipt_sha256"]:
+            return _no_skip(
+                f"receipt SHA-256 in {README_REL_PATH} is unchanged from direct parent {target_ev}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+
+    commit_a_proc = _run_git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "-z", target_ev)
+    commit_a_paths = [p for p in commit_a_proc.stdout.decode("utf-8", "replace").split("\x00") if p] if commit_a_proc.returncode == 0 else []
+    required_triad = {p for p in changed_files if p in OPERATIONS_TRIAD_READMES}
+    for affected in _affected_triad_readmes(commit_a_paths):
+        if _run_git(repo_root, "cat-file", "-e", f"{head_sha}:{affected}").returncode == 0:
+            required_triad.add(affected)
+    missing_updates = sorted(p for p in required_triad if p not in changed_files)
+    if missing_updates:
+        return _no_skip(
+            f"missing required batch README update(s) for {target_ev}: {missing_updates}",
+            ev_sha=target_ev,
+            changed=changed_files,
+            record=record,
+        )
+
+    seen_receipts: dict[str, str] = {str(record["receipt_sha256"]): README_REL_PATH}
+    for sib in sorted(required_triad):
+        if sib == README_REL_PATH:
+            continue
+        sib_proc = _run_git(repo_root, "show", f"{head_sha}:{sib}")
+        if sib_proc.returncode != 0:
+            return _no_skip(
+                f"unable to read sibling README {sib} at {head_sha}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        try:
+            sib_record = _parse_triad_readme_record(sib, sib_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return _no_skip(
+                f"invalid sibling README evidence record ({sib}): {exc}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        if str(sib_record["evidence_sha"]) != target_ev:
+            return _no_skip(
+                f"sibling README {sib} cites evidence_sha {sib_record['evidence_sha']}, expected {target_ev}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        prev_sib_proc = _run_git(repo_root, "show", f"{target_ev}:{sib}")
+        if prev_sib_proc.returncode == 0:
+            try:
+                prev_sib_record = _parse_triad_readme_record(sib, prev_sib_proc.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                prev_sib_record = None
+            if prev_sib_record is not None and prev_sib_record["receipt_sha256"] == sib_record["receipt_sha256"]:
+                return _no_skip(
+                    f"receipt SHA-256 in {sib} is unchanged from direct parent {target_ev}",
+                    ev_sha=target_ev,
+                    changed=changed_files,
+                    record=record,
+                )
+        sib_digest = str(sib_record["receipt_sha256"])
+        if sib_digest in seen_receipts:
+            return _no_skip(
+                f"duplicate receipt SHA-256 across batches ({seen_receipts[sib_digest]} and {sib}): {sib_digest}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        seen_receipts[sib_digest] = sib
+
     return {
         "skip": True,
-        "reason": f"evidence_sha {target_ev} is an ancestor of {head_sha} and diff contains only allowed batch README(s): {changed_files}",
+        "reason": f"evidence_sha {target_ev} is the direct parent of {head_sha} and diff contains only allowed batch README(s): {changed_files}",
         "head_sha": head_sha,
         "evidence_sha": target_ev,
         "changed_files": changed_files,
@@ -5932,12 +7040,15 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--uat-pr", type=int, default=EXPECTED_UAT_PR)
     parser.add_argument("--scope", choices=sorted(SCOPES), default=FULL_SCOPE)
     parser.add_argument("--runner-sha")
+    parser.add_argument("--ops-runner-sha", help="Explicit trusted runner SHA for DEV-7/DEV-8 batches during --reconcile-matrix (e.g., historical #710 b3dd6ad6...)")
+    parser.add_argument("--prototype-runner-sha", help="Explicit trusted runner SHA for prototype-all batch during --reconcile-matrix (e.g., #710 45050e6e...)")
     parser.add_argument("--sha256")
     parser.add_argument("--allow-item-failures", action="store_true")
     parser.add_argument("--reject-not-run", action="store_true")
     parser.add_argument("--head-sha")
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--evidence-sha")
+    parser.add_argument("--receipt-sha256")
     parser.add_argument("--summary-file", type=Path)
     parser.add_argument("--batch", action="append", type=str, default=[], help="<DIR>=<trusted_receipt_sha256>")
     parser.add_argument("--require-complete-390", action="store_true")
@@ -5989,6 +7100,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 candidate_sha=args.candidate_sha,
                 uat_pr=args.uat_pr,
                 runner_sha=args.runner_sha,
+                ops_runner_sha=args.ops_runner_sha,
+                prototype_runner_sha=args.prototype_runner_sha,
                 require_complete_390=args.require_complete_390,
             )
             if args.report_json is not None:
@@ -6012,6 +7125,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 scope=args.scope,
                 event_name=args.event_name,
                 evidence_sha=args.evidence_sha,
+                expected_receipt_sha256=args.receipt_sha256,
             )
             if decision["skip"] is True and args.summary_file is not None:
                 with args.summary_file.open("a", encoding="utf-8") as fh:

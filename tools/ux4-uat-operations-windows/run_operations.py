@@ -11,6 +11,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -26,9 +27,23 @@ SCHEMA = "UX4-UAT-Operations-Windows/1"
 EXPECTED_PRODUCT_SHA = "7253c90065bbc2c5591360c4e25bb14255fe3efa"
 EXPECTED_TOOL_SHA = "6d0f8743eeb086827dec7559f3f8f829a19edeec"
 EXPECTED_UAT_PR = 120
+MATRIX_BASE = "aac0ca10cd5289f4028e986dd6cdf77168df2b08"
 TOTAL_MANUAL_MATRIX_ITEMS = 159
 TOTAL_PROTOTYPE_NAV_ITEMS = 231
 README_REL_PATH = "tools/ux4-uat-operations-windows/README.md"
+DEV7_README_REL_PATH = "tools/ux4-uat-operations-windows/README.md"
+DEV8_README_REL_PATH = "tools/ux4-uat-operations-uc08-14/README.md"
+DEV9_README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
+OPERATIONS_TRIAD_READMES = (
+    DEV7_README_REL_PATH,
+    DEV8_README_REL_PATH,
+    DEV9_README_REL_PATH,
+)
+_DEV8_TRIGGER_SHARED_FILES = frozenset((
+    "tools/ux4-uat-operations-windows/run_operations.py",
+    "tools/ux4-uat-operations-windows/operations.mjs",
+    "tools/ux4-uat-operations-windows/test_operations.mjs",
+))
 
 STATES = ("entry", "normal", "exception", "return", "recovered")
 SCOPES: dict[str, tuple[str, ...]] = {
@@ -86,8 +101,68 @@ DEV7_CONFIG = BatchConfig(
     operations_mjs=Path(__file__).resolve().with_name("operations.mjs"),
     readme_rel_path=README_REL_PATH,
     item_id_pattern=r"UC-0[1-7]\.(?:entry|normal|exception|return|recovered)",
-    sibling_readme_rel_paths=("tools/ux4-uat-operations-uc08-14/README.md",),
+    sibling_readme_rel_paths=(DEV8_README_REL_PATH, DEV9_README_REL_PATH),
 )
+
+_DEV8_SIBLING_CONFIG = BatchConfig(
+    task_id="UX4-UAT-DEV-8",
+    description="",
+    scopes={
+        "uc08-uc14": tuple(
+            f"UC-{uc:02}.{state}" for uc in range(8, 15) for state in STATES
+        ),
+    },
+    full_scope="uc08-uc14",
+    operations_mjs=Path(__file__).resolve().parents[1] / "ux4-uat-operations-uc08-14" / "operations.mjs",
+    readme_rel_path=DEV8_README_REL_PATH,
+    item_id_pattern=r"UC-(?:0[89]|1[0-4])\.(?:entry|normal|exception|return|recovered)",
+    sibling_readme_rel_paths=(DEV7_README_REL_PATH, DEV9_README_REL_PATH),
+)
+
+_DEV9_MOD_CACHE: object | None = None
+
+
+def _load_dev9_module():
+    global _DEV9_MOD_CACHE
+    if _DEV9_MOD_CACHE is not None:
+        return _DEV9_MOD_CACHE
+    path = Path(__file__).resolve().parents[1] / "ux4-uat-remaining-windows" / "run_operations.py"
+    require(path.is_file(), f"sibling verifier not found: {path}")
+    module_name = "_ux4_skip_dev9"
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    require(spec is not None and spec.loader is not None, f"cannot load module spec: {path}")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    _DEV9_MOD_CACHE = mod
+    return mod
+
+
+def _parse_triad_readme_record(rel_path: str, readme_text: str) -> dict[str, object]:
+    if rel_path == DEV7_README_REL_PATH:
+        return parse_readme_evidence_record(readme_text, config=DEV7_CONFIG)
+    if rel_path == DEV8_README_REL_PATH:
+        return parse_readme_evidence_record(readme_text, config=_DEV8_SIBLING_CONFIG)
+    if rel_path == DEV9_README_REL_PATH:
+        return _load_dev9_module().parse_readme_evidence_record(readme_text)
+    raise ValueError(f"unsupported triad README path: {rel_path}")
+
+
+def _affected_triad_readmes(commit_paths: list[str]) -> set[str]:
+    affected: set[str] = set()
+    for p in commit_paths:
+        if p == ".github/workflows/ux4-uat-operations-windows.yml" or p.startswith("tools/ux4-uat-operations-windows/"):
+            affected.add(DEV7_README_REL_PATH)
+        if (
+            p == ".github/workflows/ux4-uat-operations-uc08-14-windows.yml"
+            or p.startswith("tools/ux4-uat-operations-uc08-14/")
+            or p in _DEV8_TRIGGER_SHARED_FILES
+        ):
+            affected.add(DEV8_README_REL_PATH)
+        if p == ".github/workflows/ux4-uat-remaining-windows.yml" or p.startswith("tools/ux4-uat-remaining-windows/"):
+            affected.add(DEV9_README_REL_PATH)
+    return affected
 
 
 def require(ok: object, message: str) -> None:
@@ -191,6 +266,406 @@ def _check_screenshot_ref(
     return name
 
 
+_DELAYED_COMPLETED_RE = re.compile(
+    r"已完成|已同步|acknowledged|completed|已收到合成回執|synthetic-legendflow:",
+    re.IGNORECASE,
+)
+_DELAYED_PENDING_RE = re.compile(
+    r"未知|待確認|延遲|待同步|尚未|待查原回執|unknown|pending",
+    re.IGNORECASE,
+)
+
+
+def _find_assertion(assertions: list[dict[str, object]], check: str) -> dict[str, object] | None:
+    for row in assertions:
+        if row.get("check") == check and row.get("passed") is True:
+            return row
+    return None
+
+
+def _has_http(
+    http_responses: list[dict[str, object]],
+    method: str,
+    path: str,
+    statuses: tuple[int, ...] = (200,),
+) -> bool:
+    return any(
+        r.get("method") == method and r.get("path") == path and r.get("status") in statuses
+        for r in http_responses
+    )
+
+
+def _count_http(
+    http_responses: list[dict[str, object]],
+    method: str,
+    path: str,
+    statuses: tuple[int, ...] = (200,),
+) -> int:
+    return sum(
+        1
+        for r in http_responses
+        if r.get("method") == method and r.get("path") == path and r.get("status") in statuses
+    )
+
+
+def _has_ui(
+    ui_interactions: list[dict[str, object]],
+    step_type: str,
+    target_substr: str,
+) -> bool:
+    return any(
+        s.get("type") == step_type and target_substr in str(s.get("target") or "")
+        for s in ui_interactions
+    )
+
+
+def _is_positive_int(val: object) -> bool:
+    return type(val) is int and val >= 1
+
+
+def _validate_dev10_passed_causal_fields(
+    item_id: str,
+    original_ids: dict[str, object],
+    item: dict[str, object],
+) -> None:
+    """Enforce DEV-10 causal readback, roles, UI, HTTP, and assertions only when status=passed."""
+    roles_used = item.get("roles_used") if isinstance(item.get("roles_used"), list) else []
+    ui_interactions = item.get("ui_interactions") if isinstance(item.get("ui_interactions"), list) else []
+    http_responses = item.get("http_responses") if isinstance(item.get("http_responses"), list) else []
+    assertions = item.get("assertions") if isinstance(item.get("assertions"), list) else []
+
+    if item_id == "UC-01.recovered":
+        reg_id = _check_non_empty_str(original_ids.get("registration_id"), f"{item_id}.original_ids.registration_id")
+        cust_id = _check_non_empty_str(original_ids.get("customer_id"), f"{item_id}.original_ids.customer_id")
+        before_cid = _check_non_empty_str(
+            original_ids.get("before_customer_id"), f"{item_id}.original_ids.before_customer_id"
+        )
+        after_cid = _check_non_empty_str(
+            original_ids.get("after_customer_id"), f"{item_id}.original_ids.after_customer_id"
+        )
+        require(
+            before_cid == after_cid == cust_id,
+            f"{item_id}: replay must preserve customer_id (customer={cust_id}, before={before_cid}, after={after_cid})",
+        )
+        ans_ver = original_ids.get("answers_version")
+        require(
+            (isinstance(ans_ver, str) and ans_ver.strip() != "")
+            or _is_positive_int(ans_ver),
+            f"{item_id}: answers_version must be a non-empty string or positive int, got {ans_ver!r}",
+        )
+        ans_sha = _check_non_empty_str(original_ids.get("answer_sha256"), f"{item_id}.original_ids.answer_sha256")
+        require(HEX64.fullmatch(ans_sha) is not None, f"{item_id}: answer_sha256 must be 64-hex, got {ans_sha!r}")
+        replay_status = original_ids.get("replay_status")
+        require(
+            type(replay_status) is int and replay_status in (200, 202),
+            f"{item_id}: replay_status must be 200 or 202, got {replay_status!r}",
+        )
+        replay_outcome = _check_non_empty_str(
+            original_ids.get("replay_outcome"), f"{item_id}.original_ids.replay_outcome"
+        )
+        require(
+            replay_outcome.lower() not in ("quarantined", "rejected", "failed"),
+            f"{item_id}: replay_outcome must not be {replay_outcome!r}",
+        )
+        _check_non_empty_str(original_ids.get("replay_event_id"), f"{item_id}.original_ids.replay_event_id")
+        require(
+            _is_positive_int(original_ids.get("event_version")),
+            f"{item_id}: event_version must be positive int, got {original_ids.get('event_version')!r}",
+        )
+        require("cms-operator" in roles_used, f"{item_id}: missing required role cms-operator")
+        require(
+            _has_http(http_responses, "GET", "/api/v1/customers", (200,))
+            and _has_http(http_responses, "GET", f"/api/v1/customers/{before_cid}/360", (200,))
+            and _has_http(http_responses, "GET", f"/api/v1/legendflow/registrations/{reg_id}", (200,)),
+            f"{item_id}: missing required customer/registration readback HTTP calls",
+        )
+        require(
+            _has_ui(ui_interactions, "fill", "姓名") or _has_ui(ui_interactions, "fill", "客戶") or _has_ui(ui_interactions, "click", "搜尋"),
+            f"{item_id}: missing customer search/open UI interaction",
+        )
+        require(
+            _find_assertion(assertions, "replay_receipt_get_200") is not None,
+            f"{item_id}: missing passing replay_receipt_get_200 assertion",
+        )
+        pres_assert = _find_assertion(assertions, "replay_preserves_customer_and_answers")
+        require(pres_assert is not None, f"{item_id}: missing passing replay_preserves_customer_and_answers assertion")
+        actual = pres_assert.get("actual")
+        require(
+            isinstance(actual, dict)
+            and actual.get("searchRows") == 1
+            and actual.get("customer") == before_cid
+            and str(actual.get("answersVersion")) == str(ans_ver)
+            and actual.get("reasons") == [],
+            f"{item_id}: replay_preserves_customer_and_answers actual mismatch: {actual!r}",
+        )
+    elif item_id == "UC-02.recovered":
+        cat_id = _check_non_empty_str(original_ids.get("catalog_id"), f"{item_id}.original_ids.catalog_id")
+        cat_v1 = _check_non_empty_str(original_ids.get("catalog_id_v1"), f"{item_id}.original_ids.catalog_id_v1")
+        cat_v2 = _check_non_empty_str(original_ids.get("catalog_id_v2"), f"{item_id}.original_ids.catalog_id_v2")
+        prior_id = _check_non_empty_str(
+            original_ids.get("prior_approved_catalog_id"), f"{item_id}.original_ids.prior_approved_catalog_id"
+        )
+        require(
+            len({cat_id, cat_v1, cat_v2, prior_id}) == 4,
+            f"{item_id}: catalog IDs (v1, v2, prior_approved, candidate) must be distinct",
+        )
+        _check_non_empty_str(original_ids.get("portfolio_ref"), f"{item_id}.original_ids.portfolio_ref")
+        snap_ver = original_ids.get("snapshot_version")
+        prior_ver = original_ids.get("prior_approved_snapshot_version")
+        require(
+            type(snap_ver) is int and snap_ver >= 3,
+            f"{item_id}: snapshot_version must be >= 3, got {snap_ver!r}",
+        )
+        require(
+            type(prior_ver) is int and 1 <= prior_ver < snap_ver,
+            f"{item_id}: prior_approved_snapshot_version must satisfy 1 <= prior < {snap_ver}, got {prior_ver!r}",
+        )
+        require(
+            original_ids.get("approved_published_listing_version") == snap_ver,
+            f"{item_id}: approved_published_listing_version must equal snapshot_version ({snap_ver})",
+        )
+        require(
+            "paused_published_listing_version" in original_ids
+            and original_ids["paused_published_listing_version"] is None,
+            f"{item_id}: paused_published_listing_version must be null (no rollback to older approved version)",
+        )
+        before_vis = original_ids.get("member_visible_before_approve")
+        after_app_vis = original_ids.get("member_visible_after_approve")
+        after_pause_vis = original_ids.get("member_visible_after_pause")
+        require(
+            isinstance(before_vis, list) and prior_id in before_vis and cat_id not in before_vis,
+            f"{item_id}: member_visible_before_approve must contain prior approved {prior_id} and exclude {cat_id}",
+        )
+        require(
+            isinstance(after_app_vis, list) and cat_id in after_app_vis and prior_id not in after_app_vis,
+            f"{item_id}: member_visible_after_approve must contain {cat_id} and replace {prior_id}",
+        )
+        require(
+            isinstance(after_pause_vis, list) and prior_id not in after_pause_vis and cat_id not in after_pause_vis and len(after_pause_vis) == 0,
+            f"{item_id}: member_visible_after_pause must be empty (no fallback to older approved version), got {after_pause_vis!r}",
+        )
+        require(_is_positive_int(original_ids.get("version")), f"{item_id}: version must be positive int")
+        for req_role in ("product-operator", "research-supervisor", "compliance-reviewer", "member-a"):
+            require(req_role in roles_used, f"{item_id}: missing required role {req_role}")
+        for btn in ("產品核對完成", "研究核對完成", "法遵核准上架", "暫停上架"):
+            require(_has_ui(ui_interactions, "click", btn), f"{item_id}: missing UI click {btn!r}")
+        require(_has_ui(ui_interactions, "dialog", "window.prompt"), f"{item_id}: missing review reason dialog interaction")
+        require(
+            _count_http(http_responses, "POST", f"/api/v1/catalog/portfolios/{cat_id}/reviews", (200,)) >= 4,
+            f"{item_id}: expected >= 4 POST review 200 calls for {cat_id}",
+        )
+        require(
+            _count_http(http_responses, "GET", "/api/v1/member/catalog/portfolios", (200,)) >= 3,
+            f"{item_id}: expected >= 3 GET /api/v1/member/catalog/portfolios 200 calls (before approve, after approve, after pause)",
+        )
+        for req_chk in (
+            "member_visible_before_approve",
+            "member_visible_after_approve",
+            "member_hidden_after_pause",
+            "v3_paused_no_rollback",
+        ):
+            require(_find_assertion(assertions, req_chk) is not None, f"{item_id}: missing passing assertion {req_chk}")
+        pause_assert = _find_assertion(assertions, "v3_paused_no_rollback")
+        assert pause_assert is not None
+        p_actual = pause_assert.get("actual")
+        row_text = str(p_actual.get("rowText") or "") if isinstance(p_actual, dict) else ""
+        require(
+            isinstance(p_actual, dict)
+            and p_actual.get("reasons") == []
+            and "已暫停" in row_text
+            and "尚未上架" in row_text,
+            f"{item_id}: v3_paused_no_rollback actual missing paused/unpublished DOM proof: {p_actual!r}",
+        )
+    elif item_id == "UC-03.exception":
+        # F03 reviewer readback cannot prove a same-member checkout restriction.
+        raise ValueError(f"{item_id}: this collector does not capture same-member F10 checkout evidence")
+    elif item_id == "UC-04.exception":
+        app_id = _check_non_empty_str(original_ids.get("application_id"), f"{item_id}.original_ids.application_id")
+        _check_non_empty_str(original_ids.get("contract_id"), f"{item_id}.original_ids.contract_id")
+        require(
+            _is_positive_int(original_ids.get("application_version")),
+            f"{item_id}: application_version must be positive int",
+        )
+        require(
+            _is_positive_int(original_ids.get("evaluation_version")),
+            f"{item_id}: evaluation_version must be positive int",
+        )
+        require(
+            original_ids.get("legendflow_state") == "unknown",
+            f"{item_id}: legendflow_state must be 'unknown', got {original_ids.get('legendflow_state')!r}",
+        )
+        require(
+            "receipt_ref" in original_ids and original_ids["receipt_ref"] is None,
+            f"{item_id}: receipt_ref must be explicitly null while delayed, got {original_ids.get('receipt_ref')!r}",
+        )
+        require("member-a" in roles_used, f"{item_id}: missing required role member-a")
+        require(
+            _has_ui(ui_interactions, "fill", "訂閱申辦 ID") and _has_ui(ui_interactions, "click", "查詢延遲申辦"),
+            f"{item_id}: missing delayed application lookup UI interactions",
+        )
+        require(
+            _has_http(http_responses, "GET", f"/api/v1/subscriptions/applications/{app_id}", (200,)),
+            f"{item_id}: missing GET /api/v1/subscriptions/applications/{app_id} 200",
+        )
+        require(
+            _find_assertion(assertions, "delayed_progress_get_200") is not None,
+            f"{item_id}: missing passing delayed_progress_get_200 assertion",
+        )
+        delayed_assert = _find_assertion(assertions, "delayed_sync_not_completed")
+        require(delayed_assert is not None, f"{item_id}: missing passing delayed_sync_not_completed assertion")
+        d_actual = delayed_assert.get("actual")
+        dom_text = str(d_actual.get("dom") or "") if isinstance(d_actual, dict) else ""
+        require(
+            isinstance(d_actual, dict)
+            and d_actual.get("state") == "unknown"
+            and d_actual.get("reasons") == []
+            and dom_text.strip() != ""
+            and _DELAYED_COMPLETED_RE.search(dom_text) is None
+            and _DELAYED_PENDING_RE.search(dom_text) is not None,
+            f"{item_id}: delayed_sync_not_completed DOM text invalid (must show unknown/pending, never completed): {d_actual!r}",
+        )
+    elif item_id == "UC-07.return":
+        rv_id = _check_non_empty_str(
+            original_ids.get("report_version_id"), f"{item_id}.original_ids.report_version_id"
+        )
+        _check_non_empty_str(original_ids.get("signature_request_id"), f"{item_id}.original_ids.signature_request_id")
+        model_rv_id = _check_non_empty_str(
+            original_ids.get("model_report_version_id"), f"{item_id}.original_ids.model_report_version_id"
+        )
+        model_sig_id = _check_non_empty_str(
+            original_ids.get("model_signature_id"), f"{item_id}.original_ids.model_signature_id"
+        )
+        require(rv_id != model_rv_id, f"{item_id}: unsigned failed version must differ from signed model control")
+        require(
+            original_ids.get("callback_status") == "failed",
+            f"{item_id}: callback_status must be 'failed', got {original_ids.get('callback_status')!r}",
+        )
+        require(
+            original_ids.get("callback_receipt_status") == "accepted",
+            f"{item_id}: callback_receipt_status must be 'accepted' (reject quarantined), got {original_ids.get('callback_receipt_status')!r}",
+        )
+        _check_non_empty_str(original_ids.get("callback_receipt_id"), f"{item_id}.original_ids.callback_receipt_id")
+        _check_non_empty_str(original_ids.get("callback_event_id"), f"{item_id}.original_ids.callback_event_id")
+        require(
+            original_ids.get("callback_audit_reason") == "provider_verification_failed",
+            f"{item_id}: callback_audit_reason must be 'provider_verification_failed', got {original_ids.get('callback_audit_reason')!r}",
+        )
+        pub_count = original_ids.get("publications_for_version")
+        require(
+            type(pub_count) is int and pub_count == 0,
+            f"{item_id}: publications_for_version must be integer 0, got {pub_count!r}",
+        )
+        require(_is_positive_int(original_ids.get("version")), f"{item_id}: version must be positive int")
+        ver_num = original_ids.get("version_number")
+        require(_is_positive_int(ver_num), f"{item_id}: version_number must be positive int")
+        for req_role in ("analyst-signer", "service-agent"):
+            require(req_role in roles_used, f"{item_id}: missing required role {req_role}")
+        require(_has_ui(ui_interactions, "click", "簽署與受眾快照"), f"{item_id}: missing UI click 簽署與受眾快照")
+        require(
+            _has_http(http_responses, "GET", f"/api/v1/report-versions/{rv_id}", (200,))
+            and _has_http(http_responses, "GET", "/api/v1/publications", (200,)),
+            f"{item_id}: missing required report-version/publications GET 200 calls",
+        )
+        fv_assert = _find_assertion(assertions, "failed_version_visible")
+        require(
+            fv_assert is not None and fv_assert.get("actual") == f"{rv_id}（v{ver_num}）",
+            f"{item_id}: failed_version_visible assertion mismatch",
+        )
+        ctrl_assert = _find_assertion(assertions, "signed_control_visible")
+        require(
+            ctrl_assert is not None
+            and model_rv_id in str(ctrl_assert.get("actual") or "")
+            and model_sig_id in str(ctrl_assert.get("actual") or ""),
+            f"{item_id}: signed_control_visible assertion must confirm control {model_rv_id} / {model_sig_id}",
+        )
+        require(
+            _find_assertion(assertions, "failed_sig_creates_no_publication") is not None,
+            f"{item_id}: missing passing failed_sig_creates_no_publication assertion",
+        )
+    elif item_id == "UC-12.normal":
+        require(original_ids.get("source") == "S01", f"{item_id}: source must be 'S01'")
+        rule_num = original_ids.get("rule_number")
+        require(_is_positive_int(rule_num), f"{item_id}: rule_number must be positive int")
+        rule_ver = _check_non_empty_str(original_ids.get("rule_version"), f"{item_id}.original_ids.rule_version")
+        require(
+            rule_ver == f"v{rule_num}",
+            f"{item_id}: rule_version must equal 'v{rule_num}', got {rule_ver!r}",
+        )
+        require(_is_positive_int(original_ids.get("cohorts_count")), f"{item_id}: cohorts_count must be positive int")
+        require(
+            _is_positive_int(original_ids.get("mature_cohorts_count")),
+            f"{item_id}: mature_cohorts_count must be >= 1, got {original_ids.get('mature_cohorts_count')!r}",
+        )
+        mature_denom = original_ids.get("mature_denominator")
+        require(
+            _is_positive_int(mature_denom),
+            f"{item_id}: mature_denominator must be >= 1, got {mature_denom!r}",
+        )
+        obs_days = original_ids.get("observation_window_days")
+        require(
+            _is_positive_int(obs_days),
+            f"{item_id}: observation_window_days must be >= 1, got {obs_days!r}",
+        )
+        require("sales-supervisor" in roles_used, f"{item_id}: missing required role sales-supervisor")
+        require(
+            _has_ui(ui_interactions, "click", "S02") and _has_ui(ui_interactions, "click", "S01"),
+            f"{item_id}: missing S02 -> S01 tab switch UI interactions",
+        )
+        # Verify S01 -> S02 -> S01 GET sequence in order.
+        cohort_paths = [
+            r.get("path")
+            for r in http_responses
+            if r.get("method") == "GET"
+            and r.get("status") == 200
+            and r.get("path") in ("/api/v1/crm/sources/S01/cohorts", "/api/v1/crm/sources/S02/cohorts")
+        ]
+        s01_p, s02_p = "/api/v1/crm/sources/S01/cohorts", "/api/v1/crm/sources/S02/cohorts"
+        has_roundtrip = False
+        stage = 0
+        for p in cohort_paths:
+            if stage == 0 and p == s01_p:
+                stage = 1
+            elif stage == 1 and p == s02_p:
+                stage = 2
+            elif stage == 2 and p == s01_p:
+                has_roundtrip = True
+                break
+        require(has_roundtrip, f"{item_id}: missing ordered S01 -> S02 -> S01 cohorts GET roundtrip")
+        for req_chk in (
+            "s01_cohorts_200",
+            "s02_cohorts_200",
+            "s01_return_cohorts_200",
+        ):
+            require(_find_assertion(assertions, req_chk) is not None, f"{item_id}: missing passing assertion {req_chk}")
+        denom_assert = _find_assertion(assertions, "s01_mature_denominator_visible_after_roundtrip")
+        require(denom_assert is not None, f"{item_id}: missing passing assertion s01_mature_denominator_visible_after_roundtrip")
+        d_act = denom_assert.get("actual")
+        if isinstance(d_act, dict):
+            require(
+                d_act.get("denominator") == mature_denom and _is_positive_int(d_act.get("denominator")),
+                f"{item_id}: s01_mature_denominator_visible_after_roundtrip denominator mismatch: expected {mature_denom!r}, got {d_act!r}",
+            )
+        else:
+            require(
+                isinstance(d_act, str) and f"／{mature_denom}" in d_act,
+                f"{item_id}: s01_mature_denominator_visible_after_roundtrip actual must confirm ／{mature_denom}, got {d_act!r}",
+            )
+        rw_assert = _find_assertion(assertions, "s01_rule_and_window_visible_after_roundtrip")
+        require(rw_assert is not None, f"{item_id}: missing passing assertion s01_rule_and_window_visible_after_roundtrip")
+        rw_act = rw_assert.get("actual")
+        if isinstance(rw_act, dict):
+            require(
+                rw_act.get("rule_version") == rule_ver and rw_act.get("observation_window_days") == obs_days,
+                f"{item_id}: s01_rule_and_window_visible_after_roundtrip mismatch: expected {rule_ver}/{obs_days}, got {rw_act!r}",
+            )
+        else:
+            rw_str = str(rw_act or "")
+            require(
+                rule_ver in rw_str and f"{obs_days} 天觀察期" in rw_str,
+                f"{item_id}: s01_rule_and_window_visible_after_roundtrip actual must confirm {rule_ver} and {obs_days} 天觀察期, got {rw_act!r}",
+            )
+
+
 def _validate_item(
     item: object,
     expected_ids: set[str],
@@ -280,6 +755,7 @@ def _validate_item(
             _has_original_version(original_ids),
             f"{item_id}: passed item original_ids requires a non-empty original version (version / *_version / *_version_number)",
         )
+        _validate_dev10_passed_causal_fields(item_id, original_ids, item)
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
@@ -386,9 +862,19 @@ def verify_bundle(
     uat_pr: int,
     scope: str,
     allow_item_failures: bool = False,
+    runner_sha: str | None = None,
     config: BatchConfig = DEV7_CONFIG,
 ) -> dict[str, object]:
     check_sha_binding(candidate_sha, product_sha, uat_pr)
+    if runner_sha is not None:
+        require(
+            isinstance(runner_sha, str) and HEX40.fullmatch(runner_sha) is not None,
+            f"invalid runner_sha format: {runner_sha!r}",
+        )
+        require(
+            runner_sha not in (candidate_sha, product_sha, MATRIX_BASE),
+            f"runner_sha must identify the independent runner commit: {runner_sha!r}",
+        )
     require(scope in config.scopes, f"unknown scope: {scope}")
     require(HEX64.fullmatch(receipt_sha256) is not None, "invalid receipt sha256")
     require(folder.is_dir(), f"evidence folder not found: {folder}")
@@ -432,6 +918,21 @@ def verify_bundle(
     require(receipt["product_sha"] == product_sha, "receipt product_sha mismatch")
     require(receipt["tool_sha"] == candidate_sha, "receipt tool_sha mismatch")
     require(receipt["scope"] == scope, "receipt scope mismatch")
+    receipt_runner_sha = receipt.get("runner_sha")
+    if runner_sha is not None:
+        require(
+            isinstance(receipt_runner_sha, str) and HEX40.fullmatch(receipt_runner_sha) is not None,
+            f"invalid receipt runner_sha: {receipt_runner_sha!r}",
+        )
+        require(
+            receipt_runner_sha == runner_sha,
+            f"receipt runner_sha mismatch: expected {runner_sha}, got {receipt_runner_sha}",
+        )
+    elif receipt_runner_sha is not None:
+        require(
+            isinstance(receipt_runner_sha, str) and HEX40.fullmatch(receipt_runner_sha) is not None,
+            f"invalid receipt runner_sha: {receipt_runner_sha!r}",
+        )
 
     expected_ids = config.scopes[scope]
     require(receipt["expected_ids"] == list(expected_ids), "receipt expected_ids mismatch")
@@ -489,6 +990,11 @@ def verify_bundle(
     require(ops["origin"] == receipt["origin"], "origin mismatch between receipt and operations")
     require(ops["records_sha256"] == receipt["records_sha256"], "records_sha256 mismatch")
     require(ops["edge"] == receipt["edge"], "edge mismatch between receipt and operations")
+    if runner_sha is not None and ops.get("runner_sha") is not None:
+        require(
+            ops.get("runner_sha") == runner_sha,
+            f"operations runner_sha mismatch: expected {runner_sha}, got {ops.get('runner_sha')!r}",
+        )
     require(receipt["item_statuses"] == checked["item_statuses"], "receipt item_statuses mismatch")
     require(receipt["summary"] == checked["summary"], "receipt summary mismatch")
 
@@ -713,26 +1219,40 @@ def collect(
             )
             report["stage"] = "fixture"
             write_json(receipt_path, report)
-            server = subprocess.Popen(
-                [
-                    str(python_exe),
-                    "-B",
-                    "-c",
-                    "from run_windows import serve_fixture; import sys; serve_fixture(sys.argv[1])",
-                    "manual",
-                ],
-                cwd=repo,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            fixture_stderr_path = Path(work) / "fixture-stderr.log"
+            fixture_stderr_fh = fixture_stderr_path.open("wb")
+            try:
+                server = subprocess.Popen(
+                    [
+                        str(python_exe),
+                        "-B",
+                        "-c",
+                        "import runpy, sys; runpy.run_path(sys.argv[1])['serve_operations_scenario']()",
+                        str(Path(__file__).resolve()),
+                    ],
+                    cwd=repo,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=fixture_stderr_fh,
+                )
+            except Exception:
+                fixture_stderr_fh.close()
+                raise
             try:
                 deadline = time.monotonic() + 600
                 listener = repo / "listener.json"
                 while not listener.exists():
-                    require(server.poll() is None and time.monotonic() < deadline,
-                            "Workbench fixture failed or timed out")
+                    if server.poll() is not None or time.monotonic() >= deadline:
+                        fixture_stderr_fh.flush()
+                        tail_lines: list[str] = []
+                        try:
+                            raw_err = fixture_stderr_path.read_text(encoding="utf-8", errors="replace")
+                            tail_lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()][-10:]
+                        except OSError:
+                            tail_lines = []
+                        detail = f": {' | '.join(tail_lines)}" if tail_lines else ""
+                        raise ValueError(f"Workbench fixture failed or timed out{detail}")
                     time.sleep(0.2)
                 origin = check_loopback(decode_json(listener.read_bytes()))
                 report["origin"] = origin
@@ -786,14 +1306,17 @@ def collect(
                     commands["browser"] = proc.returncode
                 require(server.poll() is None, "fixture stopped early")
             finally:
-                if server.stdin is not None:
-                    server.stdin.close()
                 try:
-                    server.wait(timeout=15)
+                    if server.stdin is not None:
+                        server.stdin.close()
+                    try:
+                        server.wait(timeout=15)
+                    finally:
+                        if server.poll() is None:
+                            run_windows.stop_tree(server)
+                        commands["fixture"] = server.returncode
                 finally:
-                    if server.poll() is None:
-                        run_windows.stop_tree(server)
-                    commands["fixture"] = server.returncode
+                    fixture_stderr_fh.close()
             require(commands["fixture"] == 0, f"fixture shutdown failed: {commands['fixture']}")
             require(commands["browser"] in (0, 1), f"browser exited unexpectedly: {commands['browser']}")
         report["stage"] = "closed"
@@ -1020,6 +1543,7 @@ def evaluate_readme_only_skip(
     scope: str | None = None,
     event_name: str = "pull_request",
     evidence_sha: str | None = None,
+    expected_receipt_sha256: str | None = None,
     config: BatchConfig = DEV7_CONFIG,
 ) -> dict[str, object]:
     if scope is None:
@@ -1077,6 +1601,14 @@ def evaluate_readme_only_skip(
         record = parse_readme_evidence_record(readme_text, config=config)
     except (UnicodeDecodeError, ValueError) as exc:
         return _no_skip(f"invalid README evidence record: {exc}", ev_sha=evidence_sha)
+
+    if expected_receipt_sha256 is not None:
+        if HEX64.fullmatch(expected_receipt_sha256) is None or record["receipt_sha256"] != expected_receipt_sha256:
+            return _no_skip(
+                f"receipt SHA-256 mismatch: expected {expected_receipt_sha256}, got {record['receipt_sha256']}",
+                ev_sha=evidence_sha if evidence_sha is not None else str(record["evidence_sha"]),
+                record=record,
+            )
 
     target_evidence_sha = evidence_sha if evidence_sha is not None else str(record["evidence_sha"])
     if HEX40.fullmatch(target_evidence_sha) is None:
@@ -1140,9 +1672,104 @@ def evaluate_readme_only_skip(
             record=record,
         )
 
+    parents_proc = _run_git(repo_root, "rev-list", "--parents", "-n", "1", head_sha)
+    parent_tokens = parents_proc.stdout.decode("utf-8", "replace").strip().split()
+    if (
+        parents_proc.returncode != 0
+        or len(parent_tokens) != 2
+        or parent_tokens[0] != head_sha
+        or parent_tokens[1] != target_evidence_sha
+    ):
+        return _no_skip(
+            f"evidence_sha {target_evidence_sha} is not the direct parent of head_sha {head_sha} (parents={parent_tokens[1:]})",
+            ev_sha=target_evidence_sha,
+            changed=changed_files,
+            record=record,
+        )
+
+    prev_own_proc = _run_git(repo_root, "show", f"{target_evidence_sha}:{readme_rel_path}")
+    if prev_own_proc.returncode == 0:
+        try:
+            prev_own_record = _parse_triad_readme_record(readme_rel_path, prev_own_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            prev_own_record = None
+        if prev_own_record is not None and prev_own_record["receipt_sha256"] == record["receipt_sha256"]:
+            return _no_skip(
+                f"receipt SHA-256 in {readme_rel_path} is unchanged from direct parent {target_evidence_sha}",
+                ev_sha=target_evidence_sha,
+                changed=changed_files,
+                record=record,
+            )
+
+    commit_a_proc = _run_git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "-z", target_evidence_sha)
+    commit_a_paths = [p for p in commit_a_proc.stdout.decode("utf-8", "replace").split("\x00") if p] if commit_a_proc.returncode == 0 else []
+    required_triad = {p for p in changed_files if p in OPERATIONS_TRIAD_READMES}
+    for affected in _affected_triad_readmes(commit_a_paths):
+        if _run_git(repo_root, "cat-file", "-e", f"{head_sha}:{affected}").returncode == 0:
+            required_triad.add(affected)
+    missing_updates = sorted(p for p in required_triad if p not in changed_files)
+    if missing_updates:
+        return _no_skip(
+            f"missing required batch README update(s) for {target_evidence_sha}: {missing_updates}",
+            ev_sha=target_evidence_sha,
+            changed=changed_files,
+            record=record,
+        )
+
+    seen_receipts: dict[str, str] = {str(record["receipt_sha256"]): readme_rel_path}
+    for sib in sorted(required_triad):
+        if sib == readme_rel_path:
+            continue
+        sib_proc = _run_git(repo_root, "show", f"{head_sha}:{sib}")
+        if sib_proc.returncode != 0:
+            return _no_skip(
+                f"unable to read sibling README {sib} at {head_sha}",
+                ev_sha=target_evidence_sha,
+                changed=changed_files,
+                record=record,
+            )
+        try:
+            sib_record = _parse_triad_readme_record(sib, sib_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return _no_skip(
+                f"invalid sibling README evidence record ({sib}): {exc}",
+                ev_sha=target_evidence_sha,
+                changed=changed_files,
+                record=record,
+            )
+        if str(sib_record["evidence_sha"]) != target_evidence_sha:
+            return _no_skip(
+                f"sibling README {sib} cites evidence_sha {sib_record['evidence_sha']}, expected {target_evidence_sha}",
+                ev_sha=target_evidence_sha,
+                changed=changed_files,
+                record=record,
+            )
+        prev_sib_proc = _run_git(repo_root, "show", f"{target_evidence_sha}:{sib}")
+        if prev_sib_proc.returncode == 0:
+            try:
+                prev_sib_record = _parse_triad_readme_record(sib, prev_sib_proc.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                prev_sib_record = None
+            if prev_sib_record is not None and prev_sib_record["receipt_sha256"] == sib_record["receipt_sha256"]:
+                return _no_skip(
+                    f"receipt SHA-256 in {sib} is unchanged from direct parent {target_evidence_sha}",
+                    ev_sha=target_evidence_sha,
+                    changed=changed_files,
+                    record=record,
+                )
+        sib_digest = str(sib_record["receipt_sha256"])
+        if sib_digest in seen_receipts:
+            return _no_skip(
+                f"duplicate receipt SHA-256 across batches ({seen_receipts[sib_digest]} and {sib}): {sib_digest}",
+                ev_sha=target_evidence_sha,
+                changed=changed_files,
+                record=record,
+            )
+        seen_receipts[sib_digest] = sib
+
     return {
         "skip": True,
-        "reason": f"evidence_sha {target_evidence_sha} is an ancestor of head_sha {head_sha} and diff contains only allowed batch README(s): {changed_files}",
+        "reason": f"evidence_sha {target_evidence_sha} is the direct parent of head_sha {head_sha} and diff contains only allowed batch README(s): {changed_files}",
         "head_sha": head_sha,
         "evidence_sha": target_evidence_sha,
         "changed_files": changed_files,
@@ -1198,6 +1825,786 @@ def format_skip_summary(
     return "\n".join(lines)
 
 
+def _install_no_match_customer_persona(runtime) -> dict[str, str]:
+    """Attach a deterministic test-only customer identity for creating a real M03 not_suitable assessment."""
+    from uuid import UUID
+    from longhao_platform.types import PlatformError, Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 no-match customer persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = "Bearer synthetic-dev10-no-match-customer"
+    actor_uuid = UUID("8d32b701-4f6a-4c22-9e11-2a5b6c7d8e9f")
+    principal = Principal(
+        actor_uuid,
+        base_auth.tenant_id(),
+        "dev10-nomatch@synthetic.invalid",
+        frozenset({"customer"}),
+        actor_type="customer",
+    )
+    if not getattr(base_auth, "_dev10_no_match_customer_installed", False):
+        orig_auth = base_auth.authenticate
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return principal
+            return orig_auth(request)
+
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_no_match_customer_installed = True
+    return {"actor_id": str(actor_uuid), "authorization": token}
+
+
+def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-no-match") -> dict[str, object]:
+    """Create a real customer with an actual M03 not_suitable SuitabilityAssessment (no monkeypatch)."""
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from longhao_platform import synthetic_seed as seed
+    from modules.contracts_entitlements.domain import canonical_hash
+    from modules.customer_identity_application.ports import VerifiedIdentity
+
+    runtime = seeder.client.app.state.runtime
+    world = seeder.world
+    persona = _install_no_match_customer_persona(runtime)
+    nm_token = persona["authorization"]
+    nm_actor_id = persona["actor_id"]
+    nm_headers = {"Authorization": nm_token}
+
+    nm_proof = seeder.asset(f"{label_prefix} identity proof")
+    seeder.service("M01", "identity_provider").register(
+        nm_proof.asset_id,
+        VerifiedIdentity(
+            "legendflow",
+            f"synthetic:{label_prefix}-{uuid4()}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            seeder.now,
+            seeder.now + timedelta(days=30),
+            "aal2",
+            "合成無匹配客戶",
+            f"{label_prefix}@example.invalid",
+            "+886900000399",
+        ),
+    )
+    nm_cid = seeder.call(
+        "cms-operator",
+        "POST",
+        "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": nm_proof.asset_id,
+            "display_name": "合成無匹配客戶",
+            "marketing_source_ref": f"campaign:synthetic-{label_prefix}",
+        },
+    ).body["id"]
+    world.link_customer(nm_actor_id, nm_cid)
+
+    pkg_doc = seeder.asset(
+        f"contract package ADVISORY-NM {label_prefix}",
+        content=f"synthetic advisory nm contract terms {label_prefix}",
+    )
+    pkg = seeder.call(
+        "contract-operator",
+        "POST",
+        "/contract-packages",
+        {
+            "package_code": "ADVISORY-NM",
+            "version_label": "2026.11",
+            "service_codes": [seed.SERVICE_CODE],
+            "effective_from": seed.iso(seeder.now - timedelta(days=1)),
+            "acceptance_terms_version": "terms-2026.11",
+            "documents": [{
+                "asset_id": pkg_doc.asset_id,
+                "sha256": pkg_doc.sha256,
+                "media_type": "application/pdf",
+                "classification": "internal",
+                "scan_status": "clean",
+            }],
+        },
+    )
+    pkg_approved = seeder.call(
+        "compliance-reviewer",
+        "POST",
+        f"/contract-packages/{pkg.body['id']}/approval",
+        {"decision": "approve", "reason_code": "terms_reviewed"},
+        etag=pkg.etag,
+    )
+    pkg_id = pkg.body["id"]
+    pkg_sha = canonical_hash(pkg_approved.body["documents"])
+
+    nm_app = seeder.call(
+        "cms-operator",
+        "POST",
+        "/applications",
+        {
+            "customer_id": nm_cid,
+            "package_version_id": pkg_id,
+            "intent": "new",
+            "service_selections": [{
+                "service_code": seed.SERVICE_CODE,
+                "offer_version": "offer-2026.11",
+                "quantity": 1,
+                "billing_interval": "year",
+                "quoted_price": {"amount": "12000.00", "currency": "TWD"},
+                "tax_mapping_version": seed.TAX_MAPPING_VERSION,
+            }],
+        },
+    ).body["id"]
+
+    esign_consent = seed._consent(seeder, nm_cid, "electronic_signing", f"{label_prefix} esign consent")
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    session = seeder.call(
+        "contract-operator",
+        "POST",
+        f"/applications/{nm_app}/customer-signature",
+        {
+            "package_version_id": pkg_id,
+            "package_sha256": pkg_sha,
+            "electronic_signing_consent_id": esign_consent,
+            "return_route": "application_progress",
+        },
+        etag=cur_app.etag,
+    ).body
+    signed_doc = seeder.asset(f"signed contract {nm_app}", content=f"synthetic signed container {nm_app}", customer_id=nm_cid)
+    verif_doc = seeder.asset(f"signature verification {nm_app}")
+    seeder.call(
+        "signature-adapter",
+        "POST",
+        "/webhooks/customer-signatures",
+        {
+            "event_id": str(uuid4()),
+            "provider_session_ref": session["provider_session_ref"],
+            "application_id": nm_app,
+            "package_version_id": pkg_id,
+            "document_sha256": pkg_sha,
+            "result": "signed",
+            "signed_asset_id": signed_doc.asset_id,
+            "signed_file_sha256": signed_doc.sha256,
+            "provider_signed_at": seed.iso(seeder.now),
+            "verification_evidence_asset_id": verif_doc.asset_id,
+        },
+        headers=seeder.webhook_headers("m02-signature-provider", signature="valid"),
+    )
+    signature_id = seed.latest_event(world, "application.customer_signed", application_id=nm_app)["payload"]["customer_signature_id"]
+
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    submission = seeder.call(
+        None,
+        "POST",
+        f"/applications/{nm_app}/kyc-submissions",
+        {"form_version": "m03-kyc-form-v1", "customer_signature_id": signature_id},
+        etag=cur_app.etag,
+        headers=nm_headers,
+    )
+    kyc_id = submission.body["id"]
+    identity_doc = seeder.asset(
+        f"{label_prefix} identity document",
+        content=f"synthetic identity document {label_prefix}",
+        customer_id=nm_cid,
+        classification="customer_confidential",
+    )
+    upload = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/document-uploads",
+        {
+            "document_type": "identity_front",
+            "filename_extension": "png",
+            "media_type": "image/png",
+            "size_bytes": 20480,
+            "sha256": identity_doc.sha256,
+        },
+        etag=submission.etag,
+        headers=nm_headers,
+    )
+    document_id = upload.body["asset_id"]
+    world.tick()
+    decl_consent = seed._consent(seeder, nm_cid, "suitability_declaration", f"{label_prefix} kyc declaration")
+    submitted = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/submit",
+        {
+            "form_version": "m03-kyc-form-v1",
+            "document_ids": [document_id],
+            "declaration_consent_id": decl_consent,
+            "answers": [
+                {"question_id": "occupation", "answer_type": "text", "text_value": "工程師"},
+                {"question_id": "identity_basis", "answer_type": "choice", "choice_codes": ["national_id"]},
+            ],
+        },
+        etag=upload.etag,
+        headers=nm_headers,
+    )
+    seeder.call(
+        "kyc-reviewer",
+        "POST",
+        f"/kyc-submissions/{kyc_id}/decision",
+        {
+            "decision": "approve",
+            "identity_verification_method": "manual_document_review",
+            "verification_evidence_ids": [document_id],
+            "reason_code": "evidence_confirmed",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=submitted.etag,
+    )
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    nm_assess_id = seeder.call(
+        "suitability-reviewer",
+        "POST",
+        f"/applications/{nm_app}/suitability-assessments",
+        {
+            "kyc_submission_id": kyc_id,
+            "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1",
+            "service_codes": ["leveraged_fx"],
+            "decision": "not_suitable",
+            "answers": [
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["low"]},
+                {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "1"},
+            ],
+            "conditions": [],
+            "reason_code": "risk_tolerance_mismatch",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=cur_app.etag,
+    ).body["id"]
+    world.tick()
+    nm_assess = seeder.call("suitability-reviewer", "GET", f"/suitability-assessments/{nm_assess_id}", expect=(200,)).body
+    require(nm_assess.get("id") == nm_assess_id, "no-match suitability assessment readback mismatch")
+    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
+    require(
+        nm_view.get("state") == "no_match"
+        and (nm_view.get("candidates") or []) == []
+        and nm_view.get("assessment_ref") == nm_assess_id,
+        f"no-match customer unexpected matching view: {nm_view}",
+    )
+    return {
+        "customer_id": nm_cid,
+        "application_id": nm_app,
+        "assessment_id": nm_assess_id,
+        "assessment_ref": nm_assess_id,
+        "state": nm_view.get("state"),
+        "reason": nm_view.get("reason"),
+        "candidates_count": 0,
+        "evaluation_version": nm_view.get("evaluation_version"),
+        "rule_version": nm_view.get("rule_version"),
+        "version": nm_view.get("version"),
+    }
+
+
+def prepare_dev10_operations_fixture(
+    seeder,
+    records: dict[str, object],
+    *,
+    delayed_contract: str,
+    delayed_app: str,
+    captured_reg_v2: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Seed isolated DEV-10 synthetic events and prerequisites on the test host only.
+
+    Invoked strictly after ``manual_scenarios.extend`` so every existing ``records``
+    key and baseline UC-01..UC-14 scenario remains untouched. Never modifies product
+    code, frozen evidence, or real external services.
+    """
+    from dataclasses import replace
+    from uuid import uuid4
+    from unittest.mock import patch
+
+    from longhao_platform import synthetic_seed as seed
+    from qa import test_ux_v4_catalog as catalog_qa
+    from qa import test_ux_v4_crm as crm_qa
+    from qa import test_ux_v4_profile as profile_qa
+    from qa import test_ux_v4_subscriptions as sub_qa
+    from copy import deepcopy
+    from qa.test_ux_v4_decision import CASES, action as decision_action, identity, post_event
+    from qa.test_ux_v4_research import publish_decision
+
+    client = seeder.client
+    runtime = client.app.state.runtime
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 operations fixture requires synthetic test environment",
+    )
+    world = seeder.world
+    dev10: dict[str, object] = {}
+
+    # 1. UC-01.recovered — Replay reg[0] v2 submitted registration event via real webhook endpoint.
+    reg_list = records.get("registration")
+    require(isinstance(reg_list, list) and len(reg_list) >= 1, "missing registration[0] prerequisite")
+    reg0 = reg_list[0]
+    reg_id = reg0["registration"]
+    before_customer = reg0["customer"]
+    before_receipt = seeder.call("cms-operator", "GET", f"/legendflow/registrations/{reg_id}").body
+    customers_before = seeder.call("cms-operator", "GET", "/customers").body["items"]
+    count_before = sum(1 for row in customers_before if row["id"] == before_customer)
+    # Reconstruct exact v2 submitted registration event from captured webhook payload
+    # (or fallback with a fresh verified identity proof if invoked directly without spy).
+    # Schema: modules/customer_identity_application/service.py:853-896 & domain.py:368-389
+    if captured_reg_v2 is not None:
+        replay_payload = dict(captured_reg_v2)
+        replay_payload["event_id"] = str(uuid4())
+    else:
+        from datetime import timedelta as _td
+        from modules.customer_identity_application.ports import VerifiedIdentity as _VI
+
+        fresh_proof = seeder.asset("dev10 uc01 replay identity proof")
+        seeder.service("M01", "identity_provider").register(
+            fresh_proof.asset_id,
+            _VI(
+                "legendflow",
+                "uat-registration-0",
+                "https://legendflow.example.invalid",
+                "longhao-ops",
+                seeder.now,
+                seeder.now + _td(days=30),
+                "aal2",
+                "uat-registration-0",
+                "uat-duplicate@synthetic.invalid",
+                "+886900000901",
+            ),
+        )
+        raw_attachments = []
+        for att in before_receipt.get("attachments") or []:
+            if isinstance(att, dict) and att.get("asset_id") and att.get("sha256"):
+                raw_attachments.append({
+                    "asset_id": att["asset_id"],
+                    "kind": att.get("kind", "supplementary"),
+                    "sha256": att["sha256"],
+                    "readable": bool(att.get("readable", False)),
+                })
+        replay_payload = {
+            "event_id": str(uuid4()),
+            "registration_id": reg_id,
+            "verified_identity_proof_ref": fresh_proof.asset_id,
+            "event_version": before_receipt["event_version"],
+            "submission_state": before_receipt["submission_state"],
+            "occurred_at": before_receipt["occurred_at"],
+            "customer_id": before_customer,
+            "answers_version": before_receipt["answers_version"],
+            "answer_snapshot_asset_id": before_receipt["answer_snapshot_asset_id"],
+            "answer_sha256": before_receipt["answer_sha256"],
+            "attachments": raw_attachments,
+        }
+    replay_resp = seeder.call(
+        "legendflow-adapter",
+        "POST",
+        "/webhooks/legendflow/registrations",
+        replay_payload,
+        expect=(200, 202),
+    )
+    after_receipt = seeder.call("cms-operator", "GET", f"/legendflow/registrations/{reg_id}").body
+    customers_after = seeder.call("cms-operator", "GET", "/customers").body["items"]
+    count_after = sum(1 for row in customers_after if row["id"] == before_customer)
+    require(after_receipt["customer_id"] == before_customer, "UC-01 replay changed customer_id")
+    require(
+        after_receipt["answers_version"] == before_receipt["answers_version"]
+        and after_receipt["answer_sha256"] == before_receipt["answer_sha256"],
+        "UC-01 replay mutated original answers",
+    )
+    require(count_before == 1 and count_after == 1, "UC-01 replay duplicated customer row")
+    replay_body = replay_resp.body if isinstance(replay_resp.body, dict) else {}
+    require(
+        replay_body.get("id") == reg_id
+        and replay_body.get("customer_id") == before_customer
+        and replay_body.get("event_version") == before_receipt["event_version"]
+        and replay_body.get("answers_version") == before_receipt["answers_version"]
+        and replay_body.get("answer_sha256") == before_receipt["answer_sha256"]
+        and replay_body.get("state") == before_receipt["state"],
+        f"UC-01 replay did not preserve exact registration state/version: {replay_body!r}",
+    )
+    replay_outcome = replay_body.get("state") or replay_body.get("status")
+    require(
+        isinstance(replay_outcome, str)
+        and replay_outcome.strip() != ""
+        and replay_outcome.lower() not in ("quarantined", "rejected", "failed"),
+        f"UC-01 replay rejected/quarantined: {replay_body!r}",
+    )
+    dev10["uc01_replay"] = {
+        "registration_id": reg_id,
+        "customer_id": before_customer,
+        "before_customer_id": before_customer,
+        "after_customer_id": after_receipt["customer_id"],
+        "replay_event_id": replay_payload["event_id"],
+        "replay_status": replay_resp.status,
+        "replay_outcome": replay_outcome,
+        "answers_version": after_receipt["answers_version"],
+        "answer_sha256": after_receipt["answer_sha256"],
+        "event_version": after_receipt["event_version"],
+        "customer_count": count_after,
+    }
+
+    # 2. UC-02.recovered — Seed a dedicated DEV-10 lineage (pantheon-model-portfolio-dev10)
+    # so UC-02.entry..return on pantheon-model-portfolio-001 remain untouched:
+    # approve v3 (prior approved visible to member-a), then ingest v4 (pending_product)
+    # so browser UI approves v4 -> pauses v4 -> verifies member-a sees neither v4 nor v3.
+    dev10_portfolio_ref = "pantheon-model-portfolio-dev10"
+    v3_payload = catalog_qa.catalog_snapshot(
+        str(uuid4()), source_version=3, label="平衡模型（DEV-10 舊版）", verified=True
+    )
+    v3_payload["portfolio"]["external_id"] = dev10_portfolio_ref
+    v3_resp = catalog_qa.ingest(client, v3_payload, "catalog-dev10-prior-v3")
+    require(v3_resp.status_code in (200, 201, 202), f"catalog dev10 v3 ingest failed: {v3_resp.status_code}")
+    v3_row = v3_resp.json()
+    for step_ver, step_actor, step_action in (
+        (1, "product-operator", "product_verified"),
+        (2, "research-supervisor", "research_verified"),
+        (3, "compliance-reviewer", "compliance_approved"),
+    ):
+        rev = catalog_qa.review(
+            client, v3_row["id"], step_ver, step_actor, step_action, f"dev10-v3-{step_action}"
+        )
+        require(rev.status_code == 200, f"catalog dev10 v3 {step_action} failed: {rev.status_code}")
+    member_before = seeder.call("member-a", "GET", "/member/catalog/portfolios", expect=(200,)).body["items"]
+    member_before_lineage = [
+        item for item in member_before if item.get("portfolio_ref") == dev10_portfolio_ref
+    ]
+    require(
+        len(member_before_lineage) == 1
+        and member_before_lineage[0].get("id") == v3_row["id"]
+        and member_before_lineage[0].get("listing_version") == 3,
+        f"UC-02.recovered prior v3 not visible to member-a: {member_before_lineage!r}",
+    )
+
+    v4_payload = catalog_qa.catalog_snapshot(
+        str(uuid4()), source_version=4, label="平衡模型（DEV-10 新版）", verified=True
+    )
+    v4_payload["portfolio"]["external_id"] = dev10_portfolio_ref
+    v4_resp = catalog_qa.ingest(client, v4_payload, "catalog-dev10-candidate-v4")
+    require(v4_resp.status_code in (200, 201, 202), f"catalog dev10 v4 ingest failed: {v4_resp.status_code}")
+    v4_row = v4_resp.json()
+    dev10["uc02_v3"] = {
+        "id": v4_row["id"],
+        "portfolio_ref": dev10_portfolio_ref,
+        "snapshot_version": v4_row["snapshot_version"],
+        "listing_state": v4_row["listing_state"],
+        "version": v4_row["version"],
+        "source_snapshot_sha256": v4_row.get("source_snapshot_sha256"),
+        "prior_approved_id": v3_row["id"],
+        "prior_approved_snapshot_version": v3_row["snapshot_version"],
+        "member_visible_before_approve": [item["id"] for item in member_before_lineage],
+    }
+
+    # 3. UC-03.exception — Dedicated real customer with an actual M03 not_suitable assessment (no monkeypatch).
+    from datetime import datetime, timedelta, timezone
+
+    nm_real = _create_real_no_match_customer(seeder, label_prefix="dev10-uc03-nm")
+    dev10["uc03_no_match"] = {
+        "customer_id": nm_real["customer_id"],
+        "application_id": nm_real["application_id"],
+        "assessment_ref": nm_real["assessment_ref"],
+        "state": nm_real["state"],
+        "reason": nm_real["reason"],
+        "candidates_count": nm_real["candidates_count"],
+        "evaluation_version": nm_real["evaluation_version"],
+        "rule_version": nm_real["rule_version"],
+        "f10_member_persona_available": False,
+        "f10_handoff_reason": (
+            "SyntheticAuthenticator has only member-a (eligible upgrade) and member-b (private workspace/F12/X2); "
+            "no dedicated third member persona exists for F10 checkout block verification."
+        ),
+    }
+
+    # 4. UC-04.exception — Delayed LegendFlow subscription receipt (state=unknown, receipt=None).
+    # Call real HTTP selection/application/sign/accept/pay directly (do NOT call prepare_catalog).
+    std_info = records["standard"]
+    leg_sub = seeder.service("M02", "legendflow_subscriptions")
+    orig_mode = leg_sub.mode
+    require(delayed_app != records["upgrade"]["application_id"], "UC-04 delayed case must be independent")
+    try:
+        leg_sub.mode = "unknown"
+        sub_qa.pay(seeder, std_info["customer_id"], delayed_contract, delayed_app, "2400.00")
+        delayed_prog = seeder.call("member-a", "GET", f"{sub_qa.APPLICATIONS}/{delayed_app}").body
+        require(
+            delayed_prog.get("legendflow", {}).get("state") == "unknown"
+            and delayed_prog.get("legendflow", {}).get("receipt") is None,
+            f"UC-04 delayed state unexpected: {delayed_prog.get('legendflow')}",
+        )
+        dev10["uc04_delayed"] = {
+            "application_id": delayed_app,
+            "application_version": delayed_prog["application_version"],
+            "contract_id": delayed_contract,
+            "evaluation_version": delayed_prog["evaluation_version"],
+            "payment_state": delayed_prog["payment"]["state"],
+            "contract_state": delayed_prog["contract_state"],
+            "legendflow_state": delayed_prog["legendflow"]["state"],
+            "receipt_ref": None,
+        }
+    finally:
+        leg_sub.mode = orig_mode
+
+    # The manual upgrade is the immutable UC-03 starting point. A delayed
+    # application can belong to the same customer but has its own assessment.
+    original = records["upgrade"]
+    staff_match = seeder.call(
+        "suitability-reviewer", "GET", f"/customers/{std_info['customer_id']}/portfolio-matching"
+    ).body
+    assessment = seeder.call(
+        "suitability-reviewer", "GET", f"/suitability-assessments/{original['assessment']}"
+    ).body
+    require(
+        staff_match["assessment_ref"] == assessment["id"] == original["assessment"]
+        and assessment["customer_id"] == std_info["customer_id"]
+        and assessment["application_id"] == original["application_id"]
+        and not staff_match["stale"],
+        "UC-03 current assessment no longer belongs to the original upgrade",
+    )
+    candidates = staff_match["candidates"]
+    eligible = [c["portfolio_ref"] for c in candidates if c["state"] == "eligible"]
+    require(
+        len(eligible) == 2 and set(eligible) == set(original["models"])
+        and any(c["market"] == "US" and c["state"] == "excluded"
+                and c["reason"] == "market_restricted" and c["offer"] is None for c in candidates),
+        "UC-03 eligible models or market restriction changed",
+    )
+    selection = seeder.call("member-a", "GET", "/member/portfolio-matching").body
+    require(not selection["handoff_id"] and not selection["declined"], "UC-04 pending selection")
+
+    # 5. UC-07.return — Unsigned shared model report version with failed synthetic signature callback (0 publications).
+    # Shared model lineage allows analyst-signer (roles={"analyst", "analyst_signer"}) HTTP 200 readback
+    # on GET /api/v1/report-versions/{rv_id} (research/service.py:146-180).
+    model_page = client.get(CASES, params={"portfolio_kind": "model"}, headers=identity())
+    require(model_page.status_code == 200 and model_page.json().get("items"), "UC-07.return missing template model case")
+    model_tpl = client.get(f"{CASES}/{model_page.json()['items'][0]['id']}", headers=identity())
+    require(model_tpl.status_code == 200, "UC-07.return failed to read template model case")
+    model_ev = deepcopy(model_tpl.json()["event"])
+    model_ev["event_id"] = str(uuid4())
+    model_acc = post_event(client, model_ev)
+    require(model_acc.status_code == 202, f"UC-07.return model event intake failed: {model_acc.status_code}")
+    model_case = client.get(f"{CASES}/{model_acc.json()['decision_case_id']}", headers=identity())
+    require(model_case.status_code == 200, "UC-07.return failed to load fresh model case")
+    taken = decision_action(client, model_case, "take")
+    received = decision_action(client, taken, "supplement")
+    assigned = decision_action(
+        client, received, "assign_research", actor="research-supervisor", analyst_id=seeder.actor("analyst")
+    )
+    require(assigned.status_code == 200, "UC-07.return decision assignment failed")
+    post_orig = client.post
+
+    class _DeferredSig(Exception):
+        pass
+
+    def _defer_sig(url, **kwargs):
+        if url == "/api/v1/webhooks/analyst-signatures":
+            raise _DeferredSig(kwargs["json"])
+        return post_orig(url, **kwargs)
+
+    from qa import test_ux_v4_uat as _uat_qa
+    with patch.object(client, "post", _defer_sig):
+        try:
+            publish_decision(client, world, assigned.json(), _uat_qa.subscription.MODEL_SIGNAL_SUBSCRIPTION)
+        except _DeferredSig as deferred:
+            sig_body = deferred.args[0]
+        else:
+            raise ValueError("UC-07.return did not trigger deferred signature callback")
+
+    failed_cb = {**sig_body, "event_id": str(uuid4()), "verification_result": "failed"}
+    cb_resp = seeder.call(
+        "signature-adapter",
+        "POST",
+        "/webhooks/analyst-signatures",
+        failed_cb,
+        headers=seeder.webhook_headers("m07-signature-provider", signature="valid"),
+        expect=(200, 202),
+    )
+    cb_body = cb_resp.body if isinstance(cb_resp.body, dict) else {}
+    require(cb_resp.status == 202, f"UC-07.return callback HTTP status must be 202, got {cb_resp.status}")
+    require(
+        cb_body.get("status") == "accepted",
+        f"UC-07.return callback must be accepted (not quarantined): {cb_body!r}",
+    )
+    require(
+        cb_body.get("event_id") == failed_cb["event_id"],
+        f"UC-07.return callback receipt event_id mismatch: {cb_body!r}",
+    )
+    receipt_id = cb_body.get("receipt_id")
+    require(isinstance(receipt_id, str) and receipt_id.strip() != "", f"UC-07.return missing receipt_id: {cb_body!r}")
+    m07_service = seeder.service("M07", "service")
+    audit_matches = m07_service.repository.read(
+        lambda state: [
+            ev.reason_code
+            for ev in state.audit_events
+            if ev.tenant_id == world.tenant_id
+            and ev.action == "m07.receive_analyst_signature"
+            and ev.aggregate_id == sig_body["signature_request_id"]
+            and ev.result == "rejected"
+            and ev.reason_code is not None
+        ]
+    )
+    require(
+        audit_matches == ["provider_verification_failed"],
+        f"UC-07.return M07 audit reason must be ['provider_verification_failed'], got {audit_matches!r}",
+    )
+    rv_id = sig_body["report_version_id"]
+    rv_detail = seeder.call("analyst-signer", "GET", f"/report-versions/{rv_id}", expect=(200,)).body
+    pubs = seeder.call("service-agent", "GET", "/publications").body["items"]
+    pubs_for_rv = [p for p in pubs if p.get("report_version_id") == rv_id]
+    require(rv_detail.get("state") == "ready_to_sign", f"UC-07.return report version must reopen to ready_to_sign, got {rv_detail.get('state')!r}")
+    require(rv_detail.get("signature_id") is None, "UC-07.return report version must stay unsigned")
+    require(len(pubs_for_rv) == 0, "UC-07.return failed signature must create 0 publications")
+    dev10["uc07_failed_sig"] = {
+        "report_id": rv_detail.get("report_id"),
+        "report_version_id": rv_id,
+        "version_number": rv_detail["version_number"],
+        "version": rv_detail["version"],
+        "signature_request_id": sig_body["signature_request_id"],
+        "callback_status": "failed",
+        "callback_verification_result": "failed",
+        "callback_receipt_status": cb_body["status"],
+        "callback_receipt_id": receipt_id,
+        "callback_event_id": failed_cb["event_id"],
+        "callback_audit_reason": audit_matches[-1],
+        "callback_http_status": cb_resp.status,
+        "publications_for_version": 0,
+    }
+
+    # 6. UC-12.normal + UC-12.exception — Add 2 backdated S01 signals (denominator=2 > 0,
+    # while sample=2 < S01 minimum_sample=3 keeps data_completeness='insufficient_sample' and success_rate=None).
+    m10 = world.service("M10", "service")
+    orig_clock = m10._clock
+    try:
+        from modules.crm.source_policy import SourceSignal
+        from modules.crm.synthetic_sources import synthetic_id
+
+        backdated = datetime.now(timezone.utc) - timedelta(days=45)
+        existing_s01 = next(
+            (sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01" and sig.consent_granted),
+            None,
+        )
+        if existing_s01 is not None:
+            for idx in range(2):
+                label = f"dev10-mature-s01-{idx}-{uuid4()}"
+                sig_id = synthetic_id(f"signals/{label}")
+                m10.source_inputs.signal_records[sig_id] = replace(
+                    existing_s01,
+                    id=sig_id,
+                    customer_id=synthetic_id(f"customers/{label}"),
+                    occurred_at=backdated - timedelta(minutes=idx + 1),
+                    consent_evidence_id=synthetic_id(f"consents/{label}"),
+                    consent_granted=True,
+                    signals=1,
+                )
+        m10._clock = lambda: backdated
+        crm_qa.generate(seeder, "S01")
+    finally:
+        m10._clock = orig_clock
+    cohorts = seeder.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts").body.get("cohorts") or []
+    mature = [c for c in cohorts if (c.get("denominator") or 0) > 0]
+    require(
+        len(mature) >= 1
+        and cohorts[0].get("data_completeness") == "insufficient_sample"
+        and cohorts[0].get("success_rate") is None,
+        f"UC-12 S01 cohort boundary violated: first={cohorts[0] if cohorts else None}, mature_count={len(mature)}",
+    )
+    first_m = mature[0]
+    dev10["uc12_mature_s01"] = {
+        "source": "S01",
+        "rule_number": first_m.get("rule_number"),
+        "month": first_m.get("month"),
+        "sample": first_m.get("sample"),
+        "denominator": first_m.get("denominator"),
+        "success_rate": first_m.get("success_rate"),
+        "data_completeness": first_m.get("data_completeness"),
+        "mature_count": len(mature),
+    }
+
+    records["dev10"] = dev10
+    return dev10
+
+
+def serve_operations_scenario():
+    """Run pinned manual Workbench fixture extended with isolated DEV-10 events & prerequisites."""
+    from unittest.mock import patch
+    import manual_scenarios
+    import run_windows
+
+    from qa import test_ux_v4_subscriptions as sub_qa
+
+    original_catalog = sub_qa.prepare_catalog
+    delayed = {}
+
+    def prepare_catalog(platform):
+        # A new checkout review supersedes the customer's current M03 assessment.
+        # Complete the delayed case's review first. The pinned upgrade then creates
+        # its own assessment and attaches the US restriction to that exact revision.
+        # Leave payment until after the original delivery snapshot has been taken.
+        s, _, _, customer = platform
+        config = s.client.app.state.runtime.config
+        require(config.environment == "test" and config.synthetic_providers and not delayed,
+                "UC-04 needs one synthetic checkout")
+        original_catalog(platform)
+        path = "/member/portfolio-matching"
+        current = s.call("member-a", "GET", path)
+        selection = s.call("member-a", "POST", path + "/selection", {
+            "action": "select", "portfolio_refs": ["MODEL-SYN-01", "model-b"],
+        }, etag=current.etag).body
+        initial = s.call("member-a", "POST", sub_qa.APPLICATIONS, {
+            "plan_id": "model_signal", "preceding_contract_id": customer["contract_id"],
+            "handoff_id": selection["handoff_id"],
+        }).body
+        delayed["delayed_app"] = initial["application_id"]
+        delayed["delayed_contract"] = sub_qa.check_and_accept(s, customer["customer_id"], initial)
+        s.world.tick()
+
+    original_extend = manual_scenarios.extend
+    original_registrations = manual_scenarios.registrations
+    captured: dict[str, dict[str, object] | None] = {"reg_v2": None}
+
+    def capture_registrations(seeder):
+        orig_call = seeder.call
+
+        def spy_call(persona, method, path, body=None, **kwargs):
+            if (
+                method == "POST"
+                and path == "/webhooks/legendflow/registrations"
+                and isinstance(body, dict)
+                and body.get("event_version") == 2
+                and body.get("submission_state") == "submitted"
+                and captured["reg_v2"] is None
+            ):
+                captured["reg_v2"] = dict(body)
+            return orig_call(persona, method, path, body, **kwargs)
+
+        seeder.call = spy_call
+        try:
+            return original_registrations(seeder)
+        finally:
+            seeder.call = orig_call
+
+    def extend(seeder, records):
+        # Defer M09 channel_send.seed_accepted until after DEV-10 seeding finishes:
+        # prepare_dev10_operations_fixture invokes world.tick(), which would otherwise
+        # auto-reconcile recovery.recoverable from unknown to accepted before Edge starts.
+        channel = seeder.service("M09", "channel_send")
+        orig_seed_accepted = channel.seed_accepted
+        deferred_seed_accepted: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def defer_seed_accepted(*args, **kwargs):
+            deferred_seed_accepted.append((args, kwargs))
+
+        channel.seed_accepted = defer_seed_accepted
+        try:
+            original_extend(seeder, records)
+            prepare_dev10_operations_fixture(seeder, records, captured_reg_v2=captured["reg_v2"], **delayed)
+        finally:
+            channel.seed_accepted = orig_seed_accepted
+        for args, kwargs in deferred_seed_accepted:
+            orig_seed_accepted(*args, **kwargs)
+
+    with (
+        patch.object(sub_qa, "prepare_catalog", prepare_catalog),
+        patch.object(manual_scenarios, "registrations", capture_registrations),
+        patch.object(manual_scenarios, "extend", extend),
+    ):
+        return run_windows.serve_fixture("manual")
+
+
 def run_cli(config: BatchConfig = DEV7_CONFIG, argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=config.description, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -1222,6 +2629,7 @@ def run_cli(config: BatchConfig = DEV7_CONFIG, argv: list[str] | None = None) ->
     parser.add_argument("--head-sha", help="PR head commit SHA (--check-skip mode)")
     parser.add_argument("--event-name", default="pull_request", help="GitHub event name (--check-skip mode)")
     parser.add_argument("--evidence-sha", help="optional explicit Commit A SHA override (--check-skip mode)")
+    parser.add_argument("--receipt-sha256", help="optional expected Operations Receipt SHA-256 (--check-skip mode)")
     parser.add_argument("--summary-file", type=Path, help="append Markdown skip summary when skipping (--check-skip mode)")
     args = parser.parse_args(argv)
 
@@ -1267,6 +2675,7 @@ def run_cli(config: BatchConfig = DEV7_CONFIG, argv: list[str] | None = None) ->
                 scope=args.scope,
                 event_name=args.event_name,
                 evidence_sha=args.evidence_sha,
+                expected_receipt_sha256=args.receipt_sha256,
                 config=config,
             )
             if decision["skip"] is True and args.summary_file is not None:
@@ -1298,6 +2707,7 @@ def run_cli(config: BatchConfig = DEV7_CONFIG, argv: list[str] | None = None) ->
                 uat_pr=args.uat_pr,
                 scope=args.scope,
                 allow_item_failures=args.allow_item_failures,
+                runner_sha=args.runner_sha,
                 config=config,
             )
             print(json.dumps(result, ensure_ascii=False))
