@@ -2740,9 +2740,38 @@ ANOTHER_SERVER = "PostgreSQL 16 is not the only server here"
 UNENDED = rf"(\[(?:Errno|WinError) \d+\] .*|timed out after [\d.]+ seconds|{ANOTHER_SERVER})\s*\Z"
 
 
-def check_tap(group, text, code):
+def check_layout_versions(text, rows, version):
+    """Node prints t.diagnostic after its row. Line 114 runs before both pinned wait failures."""
+    seen = set()
+    number = 0
+    for line in text.splitlines():
+        if match := TAP_ROW.fullmatch(line):
+            number = int(match[2])
+        elif line.startswith("# {"):
+            data = json.loads(line[2:])
+            if "edge" in data or "pageOverflow" in data:
+                require(0 < number <= len(rows) and number not in seen and data.get("edge") == version
+                        and type(data.get("pageOverflow")) is int, "layout: Edge diagnostic")
+                require(rows[number - 1]["red"] or data["pageOverflow"] == 0, "layout: overflow on green row")
+                seen.add(number)
+    for row in rows:
+        frames = re.findall(r"delivery-monitor-layout\.mjs:(\d+):\d+\)", "\n".join(row["notes"]))
+        if not row["aside"] and (not row["red"] or any(int(n) > 114 for n in frames)):
+            require(row["number"] in seen, "layout: missing Edge diagnostic")
+
+
+def check_tap(group, text, code, version=None):
     """Raise unless the log is one whole, flat TAP stream of exactly the pinned tests. Of a stopped group it is the beginning."""
     rows = tap_rows(text)
+    require(not re.search(r"^\s*Bail out!", text, re.M | re.I), group + ": TAP bailout")
+    versions = re.findall(r"^\s*TAP version\b.*$", text, re.M)
+    require((text.startswith("TAP version 13\n") and versions == ["TAP version 13"])
+            or (code not in (0, 1) and not rows and not versions), group + ": TAP version")
+    for row in rows:
+        if not row["red"] and not row["aside"]:
+            require(not re.search(r"^(?:\s+(?:failureType|error|code|stack|name|exitCode|signal):|# \w*Error\b)"
+                                  r"|\bERR_TEST_FAILURE\b", "\n".join(row["notes"]), re.M),
+                    group + ": failure diagnostic on green row")
     if code not in (0, 1) and not re.search(r"^1\.\.\d", text, re.M):
         require([r["number"] for r in rows] == list(range(1, len(rows) + 1)) and len({r["name"] for r in rows}) == len(rows) <= FIXED[group][0]
                 and not re.search(r"^# (tests|pass|fail) \d", text, re.M), group + ": TAP rows of a stopped group")
@@ -2750,6 +2779,8 @@ def check_tap(group, text, code):
     require(re.findall(r"^1\.\.(\d+)\s*$", text, re.M) == [str(len(rows))], group + ": TAP plan")
     require([r["number"] for r in rows] == list(range(1, len(rows) + 1)), group + ": TAP rows")
     require((len(rows), digest_of(r["name"] for r in rows)) == FIXED[group], group + ": other tests")
+    if group == "layout" and version is not None:
+        check_layout_versions(text, rows, version)
     counts = {}
     for field in ("tests", "pass", "fail", "cancelled", "skipped", "todo"):
         values = re.findall(rf"^# {field} (\d+)\s*$", text, re.M)
@@ -3114,7 +3145,8 @@ def verify(directory, meta):
         # The collector writes at the end of the log why a group has no exit code.
         require(job["exit"] is not None or re.search(UNENDED, body), group + ": stopped without a reason")
         if group in ["layout", "delivery", "dom"]:
-            check_tap(group, body, job["exit"])
+            version = read(directory / "browser.json")["version"] if group == "layout" else None
+            check_tap(group, body, job["exit"], version)
     require(receipt["report"] == build_report(directory, meta, jobs), "report mismatch")
     if lane == "linux":
         validate_linux(directory, meta, receipt["report"], jobs)

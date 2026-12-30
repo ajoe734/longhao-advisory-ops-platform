@@ -2867,7 +2867,7 @@ def hosted(tool, run, attempt, evidence, older):
     def request(row, line):
         return next(x for x in row["requests"] if x["line"] == line and d.is_step(x))
 
-    def probe(label, change=None, group="M09", part="_b_n01_", lane="linux"):
+    def probe(label, change=None, group="M09", part="_b_n01_", lane="linux", stream=False):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             for other in set(d.LANES) - {lane}:
@@ -2875,13 +2875,20 @@ def hosted(tool, run, attempt, evidence, older):
             directory = root / lane
             shutil.copytree(evidence / lane, directory)
             if change:
-                path = directory / (group + ".json")
-                data = d.read(path)
-                target = next(x for x in data["samples"] if part in x["node"]) if lane == "linux" else data
-                before = copy.deepcopy(target)
-                change(target)
-                assert target != before, label
-                d.write(path, data)
+                if stream:
+                    path = directory / (group + ".log")
+                    before = path.read_bytes()
+                    after = change(before)
+                    assert after != before, label
+                    path.write_bytes(after)
+                else:
+                    path = directory / (group + ".json")
+                    data = d.read(path)
+                    target = next(x for x in data["samples"] if part in x["node"]) if lane == "linux" else data
+                    before = copy.deepcopy(target)
+                    change(target)
+                    assert target != before, label
+                    d.write(path, data)
                 receipt = d.read(directory / "receipt.json")
                 receipt["report"] = d.build_report(directory, receipt["identity"], receipt["jobs"])
                 receipt["files"] = d.inventory(directory)
@@ -2910,6 +2917,24 @@ def hosted(tool, run, attempt, evidence, older):
 
     probe("terminated", terminated, part="_a_e01_")
     probe("control")
+    for lane in d.LANES:
+        for group in (*d.STEPS_BEFORE[lane], *d.GROUPS[lane]):
+            old = (older / lane / (group + ".log")).read_bytes()
+            def check(kind, change):
+                probe(f"{lane}-{group}-{kind}", change, group, lane=lane, stream=True)
+            check("header", lambda raw: raw.replace(b"\n", b"\n" + old.partition(b"\n")[0] + b"\n", 1))
+            if group in ("dom", "delivery", "layout", "build", "linux-install"):
+                check("whole", lambda raw: raw.partition(b"\n")[0] + b"\n" + old)
+                if old.partition(b"\n")[2] != (evidence / lane / (group + ".log")).read_bytes().partition(b"\n")[2]:
+                    check("body", lambda raw: raw.partition(b"\n")[0] + b"\n" + old.partition(b"\n")[2])
+    probe("bail", lambda raw: raw.replace(b"\n", b"\nBail out!\n", 1), "dom", stream=True)
+    probe("short-green", lambda raw: raw.replace(b"not ok 2", b"ok 2").replace(b"# pass 0", b"# pass 1").replace(b"# fail 3", b"# fail 2"),
+          "layout", lane="msedge", stream=True)
+    chrome, edge = (d.read(evidence / lane / "browser.json")["version"].encode() for lane in ("chrome", "msedge"))
+    probe("other-version", lambda raw: raw.replace(edge, chrome), "layout", lane="msedge", stream=True)
+    probe("other-lane", lambda raw: raw.partition(b"\n")[0] + b"\n" +
+          (evidence / "chrome/delivery.log").read_bytes().partition(b"\n")[2], "delivery", lane="msedge", stream=True)
+
 
     def send_wrong(row):
         held = row["locals"]
