@@ -404,3 +404,13 @@ D 的 PG16.2 另跑下列命令，退出 0，3 過、37 未選、零略過，175
 ```bash
 PYTHONPATH=apps/api/src:. python3 -m pytest -q --tb=short tests/modules/recovery/test_ux5_ops_subflow_behavior.py -k 'test_g_e02 or test_cross_process_restart_replay_and_g17_side_effect_conservation' -rs
 ```
+
+### 2026-12-30　#735 合入後重驗 #670
+
+原候選 `af549a0482cd3accafd880698458836f1d44ef26` 的完整 CI 52589849530（job 162728217477）在 QA 通過 629/630。跨年時 `qa/test_ux_v4_crm.py:261` 預期 7，實際 6。普通合併 dev `b989815019f4606d9bb993c9b1b41913a5886f5d` 後，執行版為 `87e38f59f18700da25623aa15ea3a8dc0c2fe626`。#735 在 `test_rule_simulation_independent_approval_and_historic_cohorts` 固定來源時間並分別驗證台北同月及跨年群組。同步未改 OPS 產品程式、契約或 migration。後續提交僅補本節。
+
+| 項目 | 執行版結果 |
+| --- | --- |
+| CRM、S21.2／S21.3 API、外部未知原筆 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short qa/test_ux_v4_crm.py qa/test_ux_v5_ops.py tests/modules/recovery/test_unknown_originals.py -rx` 退出 0，55 過，無略過，459.45 秒。Starlette TestClient 棄用警告 1 則。 |
+| Windows 收證工具 | `node --test tools/ux5-ops-windows/test_ops.mjs` 1 過，`python3 -B tools/ux5-ops-windows/test_receipt.py` 9 過，均退出 0。未跑瀏覽器。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 兩項均未登錄。上表未解項保留，尤其 G17 approved 換鍵重複退款仍待 M14。新候選仍須獨審、完整 CI、合併及同合併版 PG 和 Windows 原件。 |
