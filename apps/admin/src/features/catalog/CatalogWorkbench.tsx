@@ -96,14 +96,14 @@ export function CatalogWorkbench({
   opened?: OpenRequest;
   unconfirmed?: ReadonlyMap<string, SentCommand>;
   sync?: { id: string } & SyncAnswer;
-  syncing?: string;
+  syncing?: { id: string; isCurrent: () => boolean };
   takeDraft?: (record: PortfolioCatalogRecord, action: ReviewAction) => ReviewDraft | undefined;
   onReview: (record: PortfolioCatalogRecord, action: ReviewAction, draft: ReviewDraft,
     isCurrent: () => boolean) => void | Promise<void | "refresh">;
   onRevise?: (record: PortfolioCatalogRecord, draft: DescriptionDraft, isCurrent: () => boolean,
     saved: () => void) => Promise<void | "refresh">;
   onConfirmRisk?: (record: PortfolioCatalogRecord, body: RiskConfirmation, isCurrent: () => boolean) => Promise<void | "refresh">;
-  onCheckSync?: (record: PortfolioCatalogRecord, view: OpenRequest["view"]) => void;
+  onCheckSync?: (record: PortfolioCatalogRecord, view: OpenRequest["view"], isCurrent: () => boolean) => void;
   onReload: () => void;
 }) {
   // Claim the row synchronously, before React commits disabled.
@@ -187,6 +187,12 @@ export function CatalogWorkbench({
   }
 
   const [resuming, setResuming] = useState<ResumeChoice | null>(null);
+
+  // Details can stay mounted behind a form. Only the foreground, read-only
+  // panel may refresh the list. Closing details alone needn't cancel a review.
+  const syncPanel = revising || resuming || choice?.action ? null : choice ?? picked;
+  const activePanel = useRef(syncPanel);
+  useLayoutEffect(() => { activePanel.current = syncPanel; }, [syncPanel]);
 
   function checkResume(choice: ResumeChoice) {
     if (sequence.current !== choice.sequence) return false;
@@ -309,10 +315,21 @@ export function CatalogWorkbench({
   }
 
   function syncProps(record: CatalogListRow, view: OpenRequest["view"]) {
+    const answer = sync?.id === record.id ? sync : undefined;
+    const panel = view === "details" ? picked : choice;
+    const binding = reviewBinding(record);
+    const key = rowKey(record);
+    if (!onCheckSync || !panel || panel !== syncPanel || !binding ||
+        unanswered(unconfirmed, record) || statuses.get(key)?.kind === "pending") return { sync: answer };
+
+    const generation = sequence.current;
+    const isCurrent = () => generation === sequence.current && activePanel.current === panel &&
+      !!rows?.includes(record) && reviewBinding(record) === binding && !unanswered(unconfirmed, record) &&
+      reviews.current.get(key)?.kind !== "pending";
     return {
-      sync: sync?.id === record.id ? sync : undefined,
-      syncing: syncing === record.id,
-      onCheckSync: onCheckSync && !unanswered(unconfirmed, record) ? () => onCheckSync(record, view) : undefined,
+      sync: answer,
+      syncing: syncing?.id === record.id && syncing.isCurrent(),
+      onCheckSync: () => onCheckSync(record, view, isCurrent),
     };
   }
 
