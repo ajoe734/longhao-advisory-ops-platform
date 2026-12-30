@@ -67,6 +67,8 @@ jobs:
         working-directory: product/apps/admin
         run: npm install --ignore-scripts --no-package-lock --no-audit --no-fund
       - run: python -B tool/tools/ux5-ledger-evidence/run_ledger.py capture evidence ${{ matrix.lane }} ${{ env.TOOL_SHA }} ${{ github.run_id }}-${{ github.run_attempt }}
+      - if: matrix.lane == 'pg'
+        run: python -B tool/tools/ux5-ledger-evidence/test_receipt.py --collect product
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

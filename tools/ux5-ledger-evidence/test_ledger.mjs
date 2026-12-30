@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
@@ -676,6 +677,42 @@ test("complete observations pass integrity and stop at the unproven design state
   assert(states([]).every((s) => s.status !== "passed"));
 });
 
+test("seal preserves six reasons, rejects failed observations and keeps strict verification closed", (t) => {
+  const { out, data, context } = fixture(t);
+  const python = process.platform === "win32" ? "python" : "python3";
+  const run = (...args) =>
+    spawnSync(python, ["-B", ...args], { cwd: import.meta.dirname, encoding: "utf8" });
+  const seal = () => {
+    writeFileSync(join(out, "results.json"), JSON.stringify(data));
+    return run(
+      "-c",
+      "import json,sys; from pathlib import Path; from run_ledger import seal; seal(Path(sys.argv[1]),json.loads(sys.argv[2]),0)",
+      out,
+      JSON.stringify(context),
+    );
+  };
+  const receipt = () => readFileSync(join(out, "receipt.json"));
+  writeFileSync(join(out, "checkout.json"), JSON.stringify(context));
+  writeFileSync(join(out, "commands.log"), "synthetic");
+  const ok = seal();
+  assert.equal(ok.status, 0, ok.stderr);
+  const record = JSON.parse(receipt());
+  const hash = createHash("sha256").update(receipt()).digest("hex");
+  assert.ok(ok.stdout.includes(hash));
+  assert.equal(record.integrity, "complete");
+  assert.equal(record.acceptance, "incomplete");
+  assert.equal(record.not_run.length, 6);
+  assert(record.not_run.every((gap) => gap.status === "not_run" && gap.reason.trim()));
+  const strict = run("run_ledger.py", "verify", out, "edge", context.tool_sha, context.run, hash);
+  assert.equal(strict.status, 1);
+  assert.match(strict.stderr, /required design states or batch operations missing: 6/);
+  data.rows[0].status = "failed";
+  const failed = seal();
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /observation status/);
+  assert.equal(JSON.parse(receipt()).integrity, "failed");
+});
+
 test("each altered original fails for its own reason before the design gate", (t) => {
   const { out, data, context } = fixture(t);
   function corrupt(reason, mutate) {
@@ -685,10 +722,11 @@ test("each altered original fails for its own reason before the design gate", (t
       broken.rows[0],
       broken.rows.find((r) => r.id === "3-returned"),
     );
-    assert.throws(() => verify(out, broken, context), reason);
+    assert.throws(() => verifyObservations(out, broken, context), reason);
   }
   corrupt(/PNG digest/, (_, row) => (row.sha256 = "0".repeat(64)));
   corrupt(/scenario failures/, (d) => d.failures.push({ name: "lost" }));
+  corrupt(/observation count/, (d) => d.rows.pop());
   corrupt(/observation status/, (_, row) => (row.status = "not_run"));
   corrupt(/Windows Edge UA/, (d) => (d.ua = "X11 Edg/130.0.1.0"));
   corrupt(/Edge version/, (d) => (d.edge = "129.0.0.1"));
