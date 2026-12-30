@@ -166,15 +166,19 @@ and activity log unchanged, when:
 - a worker of this task is not in a terminal status, may still have a process, or has a
   result that is not recorded. This includes workers that are only left in
   `maintenance.pruned_worker_evidence`. A delivery without a process, such as an inbox
-  payload, ends only with its own final receipt on the task, whatever its status says;
+  payload, ends only with its own final receipt on the task, whatever its status says. If
+  only another record of the run names this task, that receipt is on the task it names;
 - the task has a dispatch pause or a pending approval. Every entry in the queue's `pending`
   list counts, whatever its own status says. Workers, pauses and approvals belong to every
   task named by the record, its worker, that worker's request snapshot or the receipt of
   the run. A receipt counts by its run ID and its `lease_id`, also when the record of a
   running worker names another task, and for every other name that the records of that run
-  have: `run_id`, `launched_run_id` and `reservation_id`. One that names no task counts as
-  this task's, unless it is a chair, planning or coordination run without a task's write
-  scopes. So does an approval whose run may have been dropped from the runtime state;
+  have: `run_id`, `launched_run_id` and `reservation_id`. Several records can be of one run,
+  such as two with the same reservation, and then a task that any of them names counts for
+  all of them. Two records with one name and different reservations are of different runs. A
+  pause or approval that waits under such a name counts for both. One that names no task
+  counts as this task's, unless it is a chair, planning or coordination run without a task's
+  write scopes. So does an approval whose run may have been dropped from the runtime state;
 - the runtime state or approval queue is missing or cannot be read, the runtime state lost
   a section or a worker it had, or `ORCH_STATE_FILE` or `ORCH_APPROVAL_QUEUE_FILE` is
   empty or names another file than the configuration;
@@ -191,7 +195,9 @@ and activity log unchanged, when:
 - a registered worktree of this task is missing, or something else is in its place;
 - a run of other work that may still act uses the same branch or one of these worktrees.
   Its workspace, branch and Git registration count wherever the dispatcher looks for them:
-  in the run's record, its request or the metadata its adapter reported;
+  in the run's record, its request or the metadata its adapter reported. If the branch is in
+  no worktree, this includes the directory that the dispatcher would make for the new owner,
+  and the registration that Git would give it, which can be the one of a removed worktree;
 - the dispatcher would not continue on the recorded branch: `execution_branch` is not
   text, there is none and `candidate_branch` is `not_applicable`, or Git or a shell does not
   take the name. It would start a new branch for the new owner instead;

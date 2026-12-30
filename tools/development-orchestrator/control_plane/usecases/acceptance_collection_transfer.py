@@ -341,32 +341,77 @@ def _all_names(run_id: str, worker: Mapping[str, Any]) -> set[str]:
     return {run_id.strip(), *names_of_run(worker)} - {""}
 
 
-def _receipts_by_name(
-    outcomes: Mapping[str, Any], workers: Iterable[tuple[str, Mapping[str, Any]]],
-) -> dict[str, frozenset[str]]:
-    """Which receipts of the task a run has, by every name it goes by.
+def _names_on_receipt(run_id: str, receipt: Any) -> set[str]:
+    """A receipt has the run ID and the lease ID."""
+    return {run_id.strip(), str(receipt.get("lease_id") or "").strip() if isinstance(receipt, Mapping) else ""} - {""}
 
-    A receipt says whose card the run had, whatever its record says and also after that is
-    gone. It has the run ID and the lease ID. An approval or a pause can have any other
-    name of the same run, which only its records tell.
+
+@dataclass(frozen=True)
+class _Trace:
+    """What a record or a receipt says about which run it is of."""
+
+    names: set[str]
+    delivery: str  # The reservation, which each delivery has of its own. Empty for any run with one of the names.
+
+    def is_of_run(self, other: _Trace) -> bool:
+        """An earlier run can have had the same name. Then only the reservation tells the two apart."""
+        return bool(self.names & other.names) and (
+            not self.delivery or not other.delivery or self.delivery in other.names or other.delivery in self.names)
+
+
+def _runs_of_traces(traces: list[_Trace]) -> list[int]:
+    """A number for each trace, the same for all that are of one run, also by way of others."""
+    run, having = list(range(len(traces))), {}
+
+    def number(index: int) -> int:
+        while run[index] != index:
+            run[index] = index = run[run[index]]
+        return index
+
+    for index, trace in enumerate(traces):
+        for name in trace.names:
+            for other in having.setdefault(name, []):
+                if trace.is_of_run(traces[other]):
+                    run[number(index)] = number(other)
+            having[name].append(index)
+    return [number(index) for index in range(len(traces))]
+
+
+def _attribute_runs(
+    records: list[tuple[str, Mapping[str, Any]]], task: Mapping[str, Any], cards: Mapping[Any, Mapping[str, Any]],
+) -> tuple[list[tuple[set[str] | None, bool, bool]], dict[str, list[Mapping[str, Any]]]]:
+    """What each record names, whether its run had this task and whether that has a receipt on it, and what is known by
+    each name of a run.
+
+    One run can have several records, each with names and a task that the others do not
+    have. Any of them, its request and a receipt on the task say that the run had it. A
+    receipt on another task only shows which names are of one run.
     """
-    groups = [{key.strip(), str(receipt.get("lease_id") or "").strip() if isinstance(receipt, Mapping) else ""} - {""}
-              for key, receipt in outcomes.items()]
-    found: dict[str, frozenset[str]] = {}
-    for key, names in zip(outcomes, groups):
-        for name in names:
-            found[name] = found.get(name, frozenset()) | {key}
-    groups += [_all_names(run_id, worker) for run_id, worker in workers]
-    # Two records can be about one run, each with names that the other does not have.
-    spreading = True
-    while spreading:
-        spreading = False
-        for names in groups:
-            keys = frozenset().union(*(found.get(name, ()) for name in names))
-            for name in names:
-                if keys - found.get(name, frozenset()):
-                    found[name], spreading = keys, True
-    return found
+    def receipts_on(card: Mapping[str, Any]) -> Mapping[str, Any]:
+        found = card.get("worker_outcomes")
+        return found if isinstance(found, Mapping) else {}
+
+    named = [_named_tasks(worker, {}) for _, worker in records]
+    receipts = receipts_on(task)
+    traces = [_Trace(_all_names(run_id, worker), str(worker.get("reservation_id") or worker.get("run_id") or run_id).strip())
+              for run_id, worker in records]
+    traces += [_Trace(_names_on_receipt(run_id, receipt), "") for run_id, receipt in receipts.items()]
+    traces += [_Trace(names, str(receipt["lease_id"]).strip()) for card in cards.values() if card.get("id") != task["id"]
+               for run_id, receipt in receipts_on(card).items() if len(names := _names_on_receipt(run_id, receipt)) > 1]
+    numbers = _runs_of_traces(traces)
+    with_receipt = dict.fromkeys(numbers[len(records):len(records) + len(receipts)], False)
+    for number, receipt in zip(numbers[len(records):], receipts.values()):
+        with_receipt[number] |= _was_dispatched(receipt)
+    ours = {number for number, dispatched in with_receipt.items() if dispatched}
+    ours |= {number for number, tasks in zip(numbers, named) if tasks and (task["id"] in tasks or number in with_receipt)}
+    runs: dict[str, list[Mapping[str, Any]]] = {}
+    for number, trace in zip(numbers, traces):
+        if number in ours or number in with_receipt:
+            runs.update({name: [{"task_id": task["id"]}] for name in trace.names})
+    for (_, worker), trace in zip(records, traces):
+        for name in trace.names:
+            runs.setdefault(name, []).append(worker)
+    return [(tasks, number in ours, number in with_receipt) for tasks, number in zip(named, numbers)], runs
 
 
 def _may_still_act(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any], *, tracked: bool) -> str | None:
@@ -427,28 +472,24 @@ def guard_idle_runtime(
         raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has {found}")
 
     cards = {row.get("id"): row for row in state.get("tasks") or [] if isinstance(row, Mapping)}
-    outcomes = task.get("worker_outcomes")
-    receipts = _receipts_by_name(outcomes if isinstance(outcomes, Mapping) else {}, (*workers.items(), *pruned.items()))
-    runs: dict[str, list[Mapping[str, Any]]] = {name: [{"task_id": task_id}] for name in receipts}
+    records = [(run_id, worker, tracked) for found, tracked in ((workers, True), (pruned, False))
+               for run_id, worker in found.items()]
+    attributed, runs = _attribute_runs([(run_id, worker) for run_id, worker, _ in records], task, cards)
     own, others = [], []
-    for records, tracked in ((workers, True), (pruned, False)):
-        for run_id, worker in records.items():
-            names = _all_names(run_id, worker)
-            for name in names:
-                runs.setdefault(name, []).append(worker)
-            named = _named_tasks(worker, {})
-            if named is not None and any(
-                    named or _was_dispatched(outcomes[key]) for name in names for key in receipts.get(name, ())):
-                named = named | {task_id}
-            if named is None or task_id in named:
-                own.append(worker)
-                unfinished = _may_still_act(run_id, worker, task, tracked=tracked)
-                if unfinished is None and worker_delivery_unverified(run_id, worker):
-                    unfinished = f"worker {run_id} whose result is not recorded"
-                if unfinished:
-                    refuse(unfinished, named)
-            elif all(_may_still_act(run_id, worker, cards.get(name) or {}, tracked=tracked) for name in named or {""}):
-                others.append((run_id, worker))
+    for (run_id, worker, tracked), (named, ours, has_receipt) in zip(records, attributed):
+        if named is None or ours:
+            own.append(worker)
+            # Where only another record of the run names this task, the receipt that ends this one is on its own.
+            ending = [task] if named is None or has_receipt or task_id in named else [
+                cards.get(name) or {} for name in named or {""}]
+            found = [_may_still_act(run_id, worker, card, tracked=tracked) for card in ending]
+            unfinished = found[0] if all(found) else None
+            if unfinished is None and worker_delivery_unverified(run_id, worker):
+                unfinished = f"worker {run_id} whose result is not recorded"
+            if unfinished:
+                refuse(unfinished, named)
+        elif all(_may_still_act(run_id, worker, cards.get(name) or {}, tracked=tracked) for name in named or {""}):
+            others.append((run_id, worker))
     for kind, rows in (("dispatch pause", pauses), ("pending approval", pending)):
         for row in rows:
             named = _named_tasks(row, runs)
@@ -576,24 +617,45 @@ def branch_block(branch: str, owner: str, task_id: str, root: Path, worktree_roo
     return new_worktree_block(owner, task_id, branch, root, worktree_root)
 
 
+def new_worktree_place(owner: str, task_id: str, branch: str, worktree_root: Path) -> Path | None:
+    """The directory where the dispatcher would put this owner, for a branch that is in no worktree.
+
+    It takes the first free directory name, or the first directory that has the branch
+    checked out. It gives a taken name a number up to 19, and after that a name that is
+    always new, for which this gives None.
+    """
+    slug = re.sub(r"[^a-z0-9._-]+", "-", f"{normalize_agent_id(owner)}-{task_id.lower()}").strip("-")
+    for name in (slug, *(f"{slug}-{number}" for number in range(2, 20))):
+        place = worktree_root / name
+        if not place.exists() or os.fsdecode(_run_git(place, "branch", "--show-current").stdout).strip() == branch:
+            return place
+    return None
+
+
+def _next_registration(place: Path, root: Path) -> Path:
+    """The directory in which Git would register a new worktree at this place.
+
+    It has the name of the place, in the form that a ref can have. Git gives a taken one a number.
+    """
+    name = re.sub(r"(\.lock)+$", "", re.sub(r"\.{2,}", ".", place.name))
+    registrations, number = _common_dir(root) / "worktrees", 0
+    while os.path.lexists(registrations / f"{name}{number or ''}"):
+        number += 1
+    return registrations / f"{name}{number or ''}"
+
+
 def new_worktree_block(owner: str, task_id: str, branch: str, root: Path, worktree_root: Path) -> str | None:
     """Why the dispatcher could not start this owner in a worktree of its own, or None. For a branch without one.
 
-    It takes the first free directory name, or the first directory that has the branch
-    checked out. As the branch is in no worktree of this repository, that would be a clone
-    or a link, and it starts nobody there. It gives a taken name a number up to 19, and
-    after that a name that is always new.
+    A directory that has the branch checked out would be a clone or a link, and it starts nobody there.
     """
-    slug = re.sub(r"[^a-z0-9._-]+", "-", f"{normalize_agent_id(owner)}-{task_id.lower()}").strip("-")
-    registered = {registered_place(Path(entry["worktree"])) for entry in _worktrees(root)}
-    for name in (slug, *(f"{slug}-{number}" for number in range(2, 20))):
-        place = worktree_root / name
-        if not place.exists():
-            if place.is_symlink() or place in registered:
-                return f"Git cannot make the worktree of {owner} at {place}, a broken link or a missing worktree"
-            return None
-        if os.fsdecode(_run_git(place, "branch", "--show-current").stdout).strip() == branch:
-            return f"{owner} would be sent to {place}, which has its branch {branch} but is no worktree of this repository"
+    place = new_worktree_place(owner, task_id, branch, worktree_root)
+    if place is None:
+        return None
+    if place.exists():
+        return f"{owner} would be sent to {place}, which has its branch {branch} but is no worktree of this repository"
+    if place.is_symlink() or place in {registered_place(Path(entry["worktree"])) for entry in _worktrees(root)}:
+        return f"Git cannot make the worktree of {owner} at {place}, a broken link or a missing worktree"
     return None
 
 
@@ -672,8 +734,8 @@ def worktree_block(
         reason = _workspace_block(path, task, worked, root)
         if reason:
             return reason
-    places, tips = {}, []
-    for entry in _worktrees(root):
+    places, tips, worktrees = {}, [], _worktrees(root)
+    for entry in worktrees:
         path = registered_place(Path(entry["worktree"]))
         checked_out = entry.get("branch", "").removeprefix("refs/heads/")
         if not (path in kept or _task_branch_matches(checked_out, task_id, worked)
@@ -696,6 +758,11 @@ def worktree_block(
     # The candidate itself is merged, even after its remote branch was deleted.
     if tips and _git(root, "rev-list", "--max-count=1", *tips, "--not", task["candidate_sha"], "--remotes").strip():
         return "there are local commits that were never pushed"
+    if not any(entry.get("branch") == f"refs/heads/{branch}" for entry in worktrees):
+        # The dispatcher would make one, at a place or with a registration that other work may still have on record.
+        place = new_worktree_place(owner, task_id, branch, worktree_root)
+        if place is not None:
+            places[str(_next_registration(place, root))] = place.resolve()
     for run_id, worker in runs.others:
         records = _launch_records(worker)
         if any(str(record.get("task_branch") or "").strip() in explicit for record in records):

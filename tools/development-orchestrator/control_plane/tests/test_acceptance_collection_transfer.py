@@ -27,6 +27,7 @@ from control_plane.domain.dispatch_policy import (
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES, TERMINAL_WORKER_STATUSES
 from control_plane.infra import runtime_repo
 from control_plane.runtime import supervisor_runtime
+from control_plane.usecases import acceptance_collection_transfer
 from control_plane.usecases.task_board_commands import (
     TASK_BOARD_SCRIPT,
     TaskBoardCommandExecutor,
@@ -299,6 +300,12 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
             yield {"workers": workers}
             yield {"maintenance": {"pruned_worker_evidence": workers, "ended_runs": []}}
 
+    def records_of_one_run(self, **of_this_task):
+        """Two records with one reservation. Only the one of the run old says that the run had this task."""
+        run = {"agent_id": REVIEWER.lower(), "status": "completed", "reservation_id": "middle"}
+        return ({**run, "run_id": "old", **(of_this_task or {"task_id": TASK})}, {**run, "run_id": "lease", "task_id": "OTHER"})
+
+    @contextmanager
     def failing_close(self, after=lambda: None):
         """Every close of the activity log takes effect and then reports an I/O error."""
         close, log = os.close, self.log
@@ -1189,6 +1196,18 @@ class ManagementTests(AcceptanceCollectionBoard):
             action()
         self.assertEqual((self.path.read_bytes(), self.log_bytes()), before)
 
+    def assert_refused_at_both_checks(self, conflict, error=""):
+        """The conflict is there from the start, or comes right before the save."""
+        idle, queue = self.runtime.read_bytes(), self.approvals.read_bytes()
+        conflict()
+        self.assert_rejected(self.manage)
+        self.runtime.write_bytes(idle)
+        self.approvals.write_bytes(queue)
+        with self.before_save(conflict):
+            self.assert_refused(self.transfer, error)
+        self.runtime.write_bytes(idle)
+        self.approvals.write_bytes(queue)
+
     def test_transfers_once_and_a_replay_is_stale(self):
         original = self.task()
         for branch in (None, BRANCH):
@@ -1301,6 +1320,81 @@ class ManagementTests(AcceptanceCollectionBoard):
         self.manage()
         self.assert_transferred(original)
 
+    def test_rejects_a_run_that_only_another_of_its_records_ties_to_this_task(self):
+        original, waiting = self.task(), {"worker_run_id": "lease", "task_id": None}
+        for of_this_task in ({"task_id": TASK}, {"task_id": None, "request_snapshot": self.request_of(TASK)}):
+            old, lease = self.records_of_one_run(**of_this_task)
+            evidence = {"maintenance": {"pruned_worker_evidence": {"old": old}, "ended_runs": []}}
+            for places in ({"workers": {"lease": lease}, **evidence}, {"workers": {"old": old, "lease": lease}},
+                           {"maintenance": {"pruned_worker_evidence": {"old": old, "lease": lease}, "ended_runs": []}}):
+                conflicts = [
+                    ("dispatch pause", lambda: self.set_runtime(**places, dispatch_pauses=[waiting])),
+                    ("pending approval", lambda: self.request_approval(**waiting))]
+                if "lease" in places.get("workers", {}):
+                    conflicts.append(("active worker lease", lambda: self.set_runtime(
+                        **{**places, "workers": {**places["workers"], "lease": {**lease, "status": "running"}}})))
+                for error, conflict in conflicts:
+                    with self.subTest(of_this_task=of_this_task, places=places, error=error):
+                        self.set_runtime(**places)
+                        self.assert_refused_at_both_checks(conflict, error)
+        # The receipt of another task can be all that shows that the two names are of one run.
+        self.write(original, {**original, "id": "OTHER", "status": "backlog", "worker_outcomes": {
+            "lease": {"outcome": "progress", "command": "progress", "agent": REVIEWER, "role": "owner", "lease_id": "middle"}}})
+        self.set_runtime(workers={"old": old})
+        self.assert_refused_at_both_checks(lambda: self.request_approval(worker_run_id="lease", task_id="OTHER"), "pending approval")
+        self.write(original)
+        self.set_runtime(workers={"old": old, "lease": lease})
+        self.manage()
+        self.assert_transferred(original)
+
+    def test_rejects_a_run_whose_records_the_dispatcher_moved(self):
+        self.config["paths"]["event_queue"] = str(self.root.parent / "events.jsonl")
+        old, lease = self.records_of_one_run()
+        old.update(workspace_root=str(self.worktree), request_snapshot=self.request_of(TASK))
+        lease.update(workspace_root=str(self.auto / "elsewhere"))
+        self.set_runtime(workers={"old": old, "lease": {**lease, "status": "running"}})
+        runtime_repo.save_runtime_state(self.config, runtime_repo.load_runtime_state(self.config))
+        state = runtime_repo.load_runtime_state(self.config)
+        self.assertEqual((list(state["workers"]), list(state["maintenance"]["pruned_worker_evidence"])), (["lease"], ["old"]))
+        self.assert_rejected(self.manage)
+        state["workers"]["lease"]["status"] = "completed"
+        runtime_repo.save_runtime_state(self.config, state)
+        runtime_repo.save_runtime_state(self.config, runtime_repo.load_runtime_state(self.config))
+        state = json.loads(self.runtime.read_text())
+        self.assertEqual((state["workers"], set(state["maintenance"]["pruned_worker_evidence"])), ({}, {"old", "lease"}))
+        self.assert_refused_at_both_checks(
+            lambda: self.request_approval(worker_run_id="lease", task_id=None), "pending approval")
+
+    def test_a_run_of_other_work_stays_one_beside_a_run_of_this_task(self):
+        original = self.task()
+        old, lease = self.records_of_one_run()
+        running, waiting = {**lease, "status": "running"}, [{"worker_run_id": "lease", "task_id": None}]
+        chair = {"run_id": "lease", "task_id": None, "status": "running", "role": "chair", "reservation_id": "chair",
+                 "request_snapshot": self.request_of(None, control_role="chair")}
+        delivered = {**lease, "mode": "file_inbox"}
+        ending = {"lease": {"outcome": "advanced", "command": "handoff", "agent": REVIEWER, "role": "owner", "lease_id": "middle"}}
+        for name, workers, pruned, pauses, outcomes in (
+                ("no record of this task", {"lease": running}, {"old": {**old, "task_id": "OTHER"}}, waiting, {}),
+                ("another reservation", {"lease": {**running, "reservation_id": "another"}}, {"old": old}, waiting, {}),
+                # An earlier run had the name. Only what waits for a name could be for either.
+                ("a name used before", {"old": {**running, "run_id": "old", "reservation_id": "another"}}, {"old": old}, [], {}),
+                ("chair", {"lease": chair}, {"old": old}, waiting, {}),
+                ("over by its own receipt", {"lease": delivered}, {"old": old}, [], ending)):
+            with self.subTest(name=name):
+                self.write(original, {**original, "id": "OTHER", "status": "backlog", "worker_outcomes": outcomes})
+                self.set_runtime(workers=workers, dispatch_pauses=pauses,
+                                 maintenance={"pruned_worker_evidence": pruned, "ended_runs": []})
+                self.manage()
+                self.assert_transferred(dict(original))
+        # Without that receipt somebody may still read it, and what waits for a name used twice may be for this task.
+        self.write(original)
+        for sections in ({"workers": {"lease": delivered}}, {
+                "workers": {"old": {**running, "run_id": "old", "reservation_id": "another"}},
+                "dispatch_pauses": [{"worker_run_id": "old", "task_id": None}]}):
+            with self.subTest(sections=sections):
+                self.set_runtime(**sections, maintenance={"pruned_worker_evidence": {"old": old}, "ended_runs": []})
+                self.assert_rejected(self.manage)
+
     def test_rejects_a_reviewer_who_owned_it_under_another_name(self):
         original = self.task()
         handoff, move = original["candidate_review_handoff"], {
@@ -1390,6 +1484,77 @@ class ManagementTests(AcceptanceCollectionBoard):
         self.manage()
         self.assert_transferred(dict(original))
         self.assertEqual(self.dispatch(NEW), (self.worktree, BRANCH, "existing_worktree"))
+
+    def test_rejects_a_new_worktree_whose_place_other_work_has(self):
+        original = self.task()
+        self.git("worktree", "remove", str(self.worktree))
+        first, second = (self.auto / f"claude2-ci-collect-1{end}" for end in ("", "-2"))
+        self.git("worktree", "add", "-q", "--detach", str(first), "dev")
+        registration = self.git("rev-parse", "--absolute-git-dir", cwd=first)
+        self.git("worktree", "remove", str(first))
+        other = {"run_id": "other", "task_id": "OTHER", "agent_id": "codex", "status": "running", "task_branch": "codex/other"}
+        former = {"workspace_root": str(self.auto / "former"), "workspace_git_dir": registration}
+
+        def dispatched_nobody():
+            """What the refusal is for: the same board with its new owner gets no worker."""
+            board = self.path.read_bytes()
+            self.edit(owner=NEW, previous_owners=[OLD], owner_transfer_id="0" * 32)
+            with self.assertRaises(AssertionError):
+                self.dispatch(NEW)
+            state = json.loads(self.dispatcher[0].read_text())
+            self.assertEqual([run["task_id"] for run in state["workers"].values()], ["OTHER"])
+            self.assertIn("resource_admission:workspace_in_use", json.dumps(state["queue"]))
+            self.path.write_bytes(board)
+            made = self.git("worktree", "list", "--porcelain").count(f"branch refs/heads/{BRANCH}")
+            self.assertEqual(made, 1)
+            self.git("worktree", "remove", "--force", str(second if first.is_dir() and not (first / ".git").exists() else first))
+
+        for name, places in (
+                ("place", {"workspace_root": str(first)}), ("numbered place", {"workspace_root": str(second)}),
+                ("registration", former), ("reported", {"metadata": {"workspace_root": str(first)}}),
+                ("requested", {"request_snapshot": self.request_of("OTHER", **former)})):
+            with self.subTest(name=name):
+                if name == "numbered place":
+                    first.mkdir()
+                worker = {"other": {**other, **places}}
+                self.assert_refused_at_both_checks(lambda: self.set_runtime(workers=worker), "of other work may still use")
+                self.set_runtime(workers=worker)
+                dispatched_nobody()
+                self.set_runtime()
+                if name == "numbered place":
+                    first.rmdir()
+        # Work that is over, or somewhere else, is no obstacle. Git gives a registration that is there a number.
+        elsewhere = {"workspace_root": str(self.auto / "former"), "workspace_git_dir": f"{registration}-2"}
+        for name, places in (("completed", {"workspace_root": str(first), "status": "completed"}), ("elsewhere", elsewhere),
+                             ("first place", {"workspace_root": str(first)}), ("moved", former)):
+            with self.subTest(name=name):
+                self.write(original)
+                if name == "first place":
+                    first.mkdir()
+                if name == "moved":
+                    self.git("worktree", "add", "-q", "--detach", str(first), "dev")
+                    self.git("worktree", "move", str(first), str(self.auto / "former"))
+                self.set_runtime(workers={"other": {**other, **places}})
+                self.manage()
+                self.assert_transferred(dict(original))
+                self.set_runtime()
+                place = second if name == "first place" else first
+                self.assertEqual(self.dispatch(NEW), (place, BRANCH, "created_worktree"))
+                made = self.git("rev-parse", "--absolute-git-dir", cwd=place)
+                self.assertEqual(made, f"{registration}1" if name == "moved" else str(Path(registration).with_name(place.name)))
+                self.git("worktree", "remove", "--force", str(place))
+                if name == "first place":
+                    first.rmdir()
+
+    def test_the_registration_of_a_new_worktree_is_the_one_git_makes(self):
+        self.auto.mkdir(parents=True, exist_ok=True)
+        for name in ("plain", "a..b", "a...lock", "a.lock.lock", "end."):
+            for number in ("", "1", "2"):
+                with self.subTest(name=name, number=number):
+                    place = self.auto / f"at{number}" / name
+                    expected = acceptance_collection_transfer._next_registration(place, self.root)
+                    self.git("worktree", "add", "-q", "--detach", str(place), "dev")
+                    self.assertEqual(self.git("rev-parse", "--absolute-git-dir", cwd=place), str(expected))
 
     def test_rejects_a_branch_that_the_dispatcher_cannot_check_out(self):
         original = self.task()
