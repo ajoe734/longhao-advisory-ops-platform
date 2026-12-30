@@ -3323,3 +3323,59 @@ M02 service.py 的兩處 contract.service_ended 分別處理終止與到期，ag
 |稽核轉介|63ab982a 執行 git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 退出 1，api/schema-index.json:1、qa/test-catalog.json:2。|run_cases -rs -s tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host 退出 0，外層 1 過，內層 45 過、1 項多連線 PostgreSQL 限授權 hosted runner 略過，audit.log。三組 Python 回歸均有 TestClient 棄用警告。|
 
 待 Supervisor 增補上述轉介補丁、apps/api/src/modules/finance_control/service.py、workers/tasks/finance_control/consumer.py、tests/modules/finance_control/test_m14_contract_worker_http.py。正式分支本輪除合併外只改商機診斷與本節，無新增公開契約或 migration。未驗正式 PG、外部供應商與實際瀏覽器。尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、operational_acceptance_sha 及 ux_v5_acceptance_report。
+
+### 11.80 正式分支的續訂收件、服務歸屬與稽核轉介
+
+草稿 [#688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 沿用 §11.51 的逐步差異表及 §11.79。共同基底 42933338a2adff7d7d14cc52aeb3ff2252daabf8，前版 48cf2f854913c324809633afe9ceff24239d0836。本輪未動 CATALOG 的 subscriptions/service.py 或共用宿主。下列短 SHA 均在該分支。重現使用 §11.58 的 run_cases、環境及 h，Python 3.12.3、Node 22.23.5。測試採合成資料，無真實收付款或網站呼叫。
+
+|觸發與正式入口|前版重現及修復界線|複驗|
+|---|---|---|
+|M14EventConsumer → FinanceControlService.apply_renewal_instruction_recorded|48cf2f85 執行下方商機命令另加 -k f_e04 退出 1，1 過 1 敗 20 未選。第 775 行 M14 拒收。72472ee2 依序接入 finance.patch、ledger-inbox.diff、ledger-renewal.diff，保留 inbox 版本、缺序重試、租戶隔離與原事件查驗。df59897a 移除三份已接入的差異檔，歷史重現以 48cf2f85 取檔。|正式三端逆序探針驗 4→1 進件、1→4 套用、重送去重及終止、付款、退款快照。意願不建立契約或扣款。|
+|M14 同期服務與跨契約事件|72472ee2 在 test_m14_contract_worker_http.py 加 -k renewal_period_binds 退出 1，少一項服務仍受理。df59897a 比較同一期完整集合，允許重排。d64fb6ab 加 -k cannot_move 退出 1，三例皆未拒收。c98e61b0 於 _validate_contract_binding 核對已知服務歸屬及服務結束事件 aggregate_id，診斷 fixture 改送 M02 實際使用的服務 ID。|c98e61b0 加 -k service_end_before_renewal 退出 1，服務先結束時未保留客戶。53911c22 於 _project_contract_service_ended 留存客戶，整檔 44 過，退出 0。首筆完整服務清單由 M02 驗，M14 只能交叉核對已收事實。|
+|M02 record_renewal_instruction|d64fb6ab 補 test_consumed_renewal_evidence_cannot_be_rebound_to_another_decision。外部證據替身把舊 ID 改綁到符合第二次決定的文件。第一次測試誤要求拒收無稽核，退出 1。改驗僅增加一筆 renewal_notice_mismatch 稽核，業務快照不變。|同鍵重送不重複消費。新原件撤回成功且只增一筆 outbox，單例退出 0。|
+|稽核轉介提案|48cf2f85 的 git apply --check 退出 1，兩處計數失配。接入財務後另重現 consumer.py:67。72472ee2 將 schema 703→716、模組案例 246→247，保留 payload 字典檢查。|正式樹檢查補丁適用性，test_isolated_host 依原設計只在 git archive 副本套用，未部署轉介宿主。|
+
+在 53911c22afd8608a1a550a278f36cb4d946d69f4 分開執行下列指令。先前 df59897a 把 M02 與 qa 同程序收集，因同名 conftest 四項匯入錯誤退出 2，已拆開。歷史副本的 214 過不計入。
+
+```bash
+export CANDIDATE_SHA=$(git rev-parse HEAD)
+git diff --check origin/dev...HEAD
+git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_sql.py
+python3 "$h/ledger_renewal_probe.py"
+run_cases -rs tests/modules/contracts_entitlements
+run_cases -rs tests/modules/ownership_pool/test_consumer.py
+run_cases -rs tests/modules/crm/test_ux5_{paid_renewal,renewal_inbox,renewal_instruction,renewal_refresh}.py
+probe="$h/contract_relay_probe.py"
+check_relay  # §11.73
+run_cases -rs tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
+run_cases -rs tests/modules/finance_control tests/diagnostics/test_ux5_finance_control_persistence.py
+run_cases -rs -s tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host
+run_cases -rs tests/modules/refund
+run_cases -rs tests/modules/subscriptions tests/modules/ux5_subscription qa/test_ux_v5_subscriptions.py tests/diagnostics/test_ux5_subscription_persistence.py
+node --test apps/admin/tests/subscription-{states,change}.test.mjs tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs
+```
+
+[前版 quick 52730145736](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52730145736/job/163197316092) 於 48cf2f85 退出 1，唯一失敗是 audit 的 test_isolated_host（358 過、1 敗、23 略過），兩處計數失配。該版 M10 PG16 成功。53911c22 的轉介測試外層 1 過、內層 45 過，1 項多連線 PostgreSQL 限 hosted runner 略過。退款 21 過、20 個既有 strict xfail，與前版相同。含 refund_candidate 固定基準的隔離驗證，不能據此宣稱正式 UC-16 的退費公式、試算退回、重複收款、部分退款未知及爭議處理已完成。
+
+|原驗收項|53911c22 證據與限制|
+|---|---|
+|1 UX4 差異|保留 §11.51 的逐步表、DEV-5 持久化、DEV-6 子流程與 DEV-7 退款基準。本輪由正式 M14 consumer 收件，轉介仍為整合提案。|
+|2 UC-04-A 至 D|A 於約定起日啟用，B 補正、拒收與付款追蹤，C 原事件查詢、重試與失效阻擋，D 並行、取消續訂、定時及即時終止與退款分流。逐例見同目錄 test_ux5_subflow_behavior.py。商機 22 過，含 M01 的 test_gap_e_e03，代表可重現客戶無法自行撤回，非已修。|
+|3 S04.1–3|JSDOM 148 過、0 略，含權限、狀態未知與恢復。S04.1 的載入錯誤與開通待查、S04.2 的權限和容量、S04.3 的同意、並行及退款均保留。|
+|4 條件矩陣|簽署、承接、生效、款項、權益與網站分欄，收款條件依核定版本。無公開 schema 變更。diff、補丁檢查、產生器一致性、SQL 語法（14 檔 2819 句）與 ledger 綁定探針皆退出 0。finance.renewal_notice 含租戶 RLS、inbox 外鍵與不可改寫觸發器，僅在 ledger SQL 提案，無編號 migration。M02 意願持久化提案亦未部署。|
+|5 結果與隔離|M02 89 過、M11 14 過、CRM 62 過。三端逆序 1 過、30 未選。通知不產生付款或延長服務，客戶或服務不符拒收。真實供應商與正式政策未驗。|
+|6 1440×900|本機禁啟動瀏覽器。授權環境在候選 checkout 執行下列命令，保留繁中 1440×900、1280×800 含權限、未知與恢復的 PNG 和 TAP。頁面使用合成回應，無外部驗收。完整 CI 的 ux5-uat 含此測試，預設上傳清單未列 S04 圖片。|
+
+```bash
+npm run build --prefix apps/admin
+export SUBSCRIPTION_SCREENSHOTS="$(mktemp -d)/$(git rev-parse HEAD)"
+mkdir -p "$SUBSCRIPTION_SCREENSHOTS"
+set -o pipefail
+node --test apps/admin/tests/subscription-layout.test.mjs | tee "$SUBSCRIPTION_SCREENSHOTS/layout.tap"
+```
+
+53911c22 以上回歸各組退出 0。訂閱、UC-04、QA 與開通持久化合跑 163 過。財務與持久化 219 過，含新增案件與重啟驗證。部分 Python 組別有 TestClient 棄用警告。舊版 df59897a 拆組重跑亦退出 0，申辦 163 過、財務 215 過。以新增本節後的 PR head 另跑同版回歸與 quick，結果附 #688，不以文件提交之前的結果代替。
+
+**operational_acceptance_sha** 等候同版工程及操作原件後獨立驗收，本輪未登錄。**ux_v5_acceptance_report** 以本節和 §11.51 為對照底稿，尚缺同版畫面原件、獨審、完整 CI、合併及正式驗收。未更動正式環境或外部專案。
