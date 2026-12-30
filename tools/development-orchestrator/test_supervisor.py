@@ -3532,6 +3532,18 @@ class BreakFullDeadlockTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertNotIn("claude2", state["provider_pauses"])
 
+    def test_event_held_by_the_pause_does_not_keep_the_lane_paused(self):
+        report = {"providers": {"claude2": {"installed": True, "auth_ready": True}}}
+        for held, recovered in (("provider_paused", True), ("release_intake", False)):
+            with self.subTest(held=held):
+                state = self._wedged_state()
+                state["queue"]["events"]["E"] = {
+                    "status": "waiting_capacity", "blocked_reason": f"resource_admission:{held}"}
+                with mock.patch.object(supervisor, "_force_recovery_probe", return_value=report), \
+                     mock.patch.object(supervisor, "write_activity_log"):
+                    changed = supervisor.break_full_deadlock(self.CONFIG, state, self._STATUS)
+                self.assertEqual((changed, "claude2" not in state["provider_pauses"]), (recovered, recovered))
+
 class CodexRevokedTokenClassificationTests(unittest.TestCase):
     """Fix ①: codex CLI revoked/expired-session 401s only surface as runtime
     ERROR lines; before the fix they were classified as generic 'terminal' (not
