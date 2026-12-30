@@ -153,6 +153,10 @@ def held(case, name):
     value = HELD.get(case, {}).get(name, {"member_a": ":1", "member_b": ":5"}.get(name))
 
     def message(n):
+        if case in ("A-E01", "B-E01"):
+            recipient = uid(14 if case == "B-E01" else 21 if n == ":19" else 20)
+            publication = uid(13 if case == "B-E01" else 18)
+            return dict(id=full(n), recipient_id=recipient, provider_idempotency_key=f"{publication}:{recipient}:legendflow", rendered_sha256="c" * 64)
         if case == "B-N01":
             recipient = uid(int(n[1:]) - 1)
             return dict(id=full(n), recipient_id=recipient, provider_idempotency_key=f"{uid(1)}:{recipient}:legendflow", rendered_sha256="c" * 64)
@@ -346,6 +350,10 @@ def case_row(source, name, meta, variant="", prefix="::", fixed=False):
             received.setdefault(target, {})[event] = dict(id=receipt, event_id=event, state=state)
         if r["path"] == "/api/v1/deliveries":
             for item in answer.get("items", []):
+                if case in ("A-E01", "B-E01"):
+                    item.update(content_sha256="c" * 64)
+                    if item.get("state") == "accepted":
+                        item.update(provider_message_ref="synthetic-" + row["effects"][-1]["key"])
                 item["receipts"] = list(received.get(item["id"], {}).values())
         if case == "B-N01" and line in (552, 554, 590, 603, 642):
             for item in answer.get("items", [answer]):
@@ -2802,6 +2810,12 @@ def hosted(tool, run, attempt, evidence, older):
         held = row["locals"]
         held["messages"][held["member_b"]["customer_id"]]["provider_idempotency_key"] = row["facts"]["failed"][0]
 
+    def terminated(row):
+        held = row["locals"]
+        a, b = (held["messages_before"][held[k]["customer_id"]] for k in ("member_a", "member_b"))
+        b["provider_idempotency_key"] = a["provider_idempotency_key"]
+
+    probe("terminated", terminated, part="_a_e01_")
     probe("member_b", borrow)
     probe("control")
 

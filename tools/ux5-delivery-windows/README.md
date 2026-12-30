@@ -781,3 +781,14 @@ PR #695 的分支為 `codex2/ux5-delivery-dev-20`，共同基準 `64064990356993
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
 <!-- /evidence msedge -->
+
+### 第七輪獨審退修核對表
+
+Codex 獨審 PR #695，前後候選 d6cfc980399487f9444f1d41577f922fb85579ac → 5f7bb4a82e6a73634cb8f9e7b117a7ffefccbbf4。重現沿用第六輪命令，A 為 052981415dcb1bbc6047cf0a7d41f19c5477b9f7，兩輪依序 52666348212/1、52628509596/1。只改暫存副本，日誌與 PNG 原封不動。
+
+| 驗收 | Finding 與依據 | 舊版重現 | 修正與對照 |
+|---|---|---|---|
+| 3、6、7 | F4 test_uc08.py:389–404、672–715 | 本機只把 messages_before[b] 的鍵換成 a，verify 1、record 0 有區塊，測試退出 1。其餘前輪十四例均 2、2 | check_exception_members 對照會員、原件、送出與清單。原件兩列可讀，換送出鍵拒收 |
+| 3、6–8 | F4/F5 service.py:950–965、1046、1683 | 獨審兩次重驅漏回執或借回應、換參照或過期拒絕仍收 | 待驗事件、工作與回執 |
+| 3、5–7 | F5 pytest_sessionfinish、validate_linux | 獨審 M08、M09、G8 等換輪仍收 | 待驗完整日誌摘要 |
+| 4、6、7 | F3/F5 delivery.mjs、verify | 獨審 Chrome 換鍵及 Edge 換 requests 仍收 | 待驗兩瀏覽器 |

@@ -2188,6 +2188,53 @@ def check_restore(row, case, stop):
                 and call["reply"] == reply, f"G18 line {line}: wrong original or reply")
 
 
+def check_exception_members(row, case, stop):
+    """A-E01 and B-E01 keep the actual messages even though the send assertions use Mock."""
+    held = row.get("locals", {})
+    terminated = case == "A-E01"
+    name = "messages_before" if terminated else "message"
+    if name not in held and stop <= (389 if terminated else 672):
+        return
+    publication = held["research"]["publication_id"]
+    a = held["member_a"]["customer_id"]
+    messages = held[name] if terminated else {a: held[name]}
+    target = held["member_b"]["customer_id"] if terminated else a
+    size = 2 if terminated else 1
+    require(set(messages) == {a, target} and len(messages) == size and
+            all(len({m[k] for m in messages.values()}) == size for k in ("id", "recipient_id")), "distinct originals")
+    for m in messages.values():
+        require(UUID.fullmatch(m["recipient_id"]) and
+                m["provider_idempotency_key"] == f'{publication}:{m["recipient_id"]}:legendflow', "original recipient key")
+    key = messages[target]["provider_idempotency_key"]
+    line, count, answer = (395, 1, "accepted") if terminated else (679, 5, "rejected")
+    sends = [e for e in row["effects"] if e["line"] == line]
+    require(len(row["effects"]) == len(row["traffic"]) and
+            (stop <= line or len(sends) == count), "original send count")
+    for event, call in zip(row["effects"], row["traffic"]):
+        require(event["op"] == call["op"] == "send" and event["key"] == call["key"], "send observation")
+        if event["line"] == line:
+            require(event["key"] == key and call["answer"] == answer, "send to wrong member")
+        else:
+            require(not terminated and event["line"] == 709 and call["answer"] == "accepted", "unexpected send")
+    for r in row["requests"]:
+        if r["line"] not in (384, 399, 710) or r["status"] != 200 or r["path"] != "/api/v1/deliveries":
+            continue
+        items = r["response"]["items"]
+        require(len(items) == len({i["id"] for i in items}) == 2, "delivery listing")
+        for customer, message in messages.items():
+            item = next(i for i in items if i["id"] == message["id"])
+            require((item["customer_id"], item["publication_id"], item["content_sha256"]) ==
+                    (customer, publication, message["rendered_sha256"]), "original listing")
+            ref = "synthetic-" + key if r["line"] == 399 and customer == target else None
+            require(item.get("provider_message_ref") == ref, "original reference")
+        if not terminated:
+            new = next(i for i in items if i["id"] != messages[a]["id"])
+            sent = row["effects"][-1]["key"]
+            require(new["customer_id"] == a and new["publication_id"] != publication
+                    and sent.startswith(new["publication_id"] + ":") and new["provider_message_ref"] == "synthetic-" + sent,
+                    "new publication reference")
+
+
 def check_members(row, stop):
     """test_uc08.py:523–649. The recipient UUID in the key is not the customer or delivery UUID."""
     if stop <= 526 and not row.get("facts"):
@@ -2255,6 +2302,8 @@ def check_links(row):
     stop = next((x["stop"] for x in row["errors"] if x["phase"] == "call"), float("inf"))
     if case == "B-N01":
         check_members(row, stop)
+    if case in ("A-E01", "B-E01"):
+        check_exception_members(row, case, stop)
     if case.startswith("g18["):
         check_restore(row, case, stop)
     check_receipts(row)
