@@ -42,3 +42,17 @@ for (const field of ["tenant_id", "review_case_id", "report_content_sha256", "bu
   test(`matching omissions of ${field} cannot establish the reviewed scope`, () =>
     assert.rejects(prepare({ ...report, [field]: undefined }, { ...viewed, [field]: undefined }), /版本/));
 }
+
+test("a version read finishing after the actor changes must not request a signing package", async () => {
+  const version = Promise.withResolvers();
+  let active = true;
+  let packageReads = 0;
+  const pending = prepareFreeze({
+    getReportVersion: () => version.promise,
+    async getSigningPackage() { packageReads++; throw new Error("unexpected package read"); },
+  }, report, viewed, () => active);
+  active = false;
+  version.resolve({ value: viewed, etag: '"7"' });
+  await assert.rejects(pending, /權限/);
+  assert.equal(packageReads, 0);
+});
