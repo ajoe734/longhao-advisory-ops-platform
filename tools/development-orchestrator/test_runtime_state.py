@@ -190,15 +190,19 @@ class PrunedEvidenceLimitTests(unittest.TestCase):
             for number, (at, place, owed) in enumerate(records)
         }
         with mock.patch.object(runtime_state, "_PRUNED_WORKER_EVIDENCE_LIMIT", self.LIMIT), \
-             mock.patch.object(runtime_state, "_is_pinned_pruned_evidence", side_effect=lambda _, rec: rec["owed"]), \
+             mock.patch.object(runtime_state, "_is_pinned_pruned_evidence", side_effect=lambda _, rec: rec["owed"]) as pinned, \
              mock.patch.object(runtime_state, "_held_worktrees",
                                side_effect=lambda rec: {("CARD", rec["held"])} if rec["held"] else set()) as looked_up:
-            return list(runtime_state._bounded_evidence(evidence)), looked_up.call_count
+            kept = list(runtime_state._bounded_evidence(evidence))
+            self.assertEqual(pinned.call_count, len({call.args[0] for call in pinned.call_args_list}))
+            return kept, looked_up.call_count
 
     def test_only_records_in_question_are_looked_up(self) -> None:
         self.assertEqual(self.bounded(*[("1", "", False)] * 5), ([f"r{n}" for n in range(5)], 0))
         self.assertEqual(self.bounded(("2", "", False), ("1", "", False), *[("3", "", False)] * 5),
                          ([f"r{n}" for n in range(2, 7)], 2))
+        self.assertEqual(self.bounded(("1", "a", False), ("2", "a", False), *[("3", "", False)] * 4),
+                         ([f"r{n}" for n in range(1, 6)], 2))
 
     def test_the_last_attempt_in_a_worktree_and_what_is_owed_stay(self) -> None:
         kept, _ = self.bounded(

@@ -1633,26 +1633,31 @@ def _bounded_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
             or ""
         ),
     )
-    held: dict[str, set[tuple[str, str]]] = {}
+    # None denotes a pinned attempt, which cannot stand in for a settled one.
+    held: dict[str, set[tuple[str, str]] | None] = {}
 
-    def holds(run_id: str, record: Any) -> set[tuple[str, str]]:
+    def holds(run_id: str, record: Any) -> set[tuple[str, str]] | None:
         if run_id not in held:
-            settled = isinstance(record, Mapping) and not _is_pinned_pruned_evidence(run_id, record)
-            held[run_id] = _held_worktrees(record) if settled else set()
+            if not isinstance(record, Mapping):
+                held[run_id] = set()
+            elif _is_pinned_pruned_evidence(run_id, record):
+                held[run_id] = None
+            else:
+                held[run_id] = _held_worktrees(record)
         return held[run_id]
 
     evicted: set[str] = set()
     for at, (run_id, record) in enumerate(oldest_first):
         if len(evicted) == surplus:
             break
-        if isinstance(record, Mapping) and _is_pinned_pruned_evidence(run_id, record):
+        last_in = holds(run_id, record)
+        if last_in is None:
             continue
         # The last attempt of a card in a worktree says as much about it as all before.
-        last_in = set(holds(run_id, record))
-        for later, other in oldest_first[at + 1:]:
+        for later in range(at + 1, len(oldest_first)):
             if not last_in:
                 break
-            last_in -= holds(later, other)
+            last_in = last_in.difference(holds(*oldest_first[later]) or ())
         if not last_in:
             evicted.add(run_id)
     return {run_id: record for run_id, record in evidence.items() if run_id not in evicted}
