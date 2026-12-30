@@ -153,6 +153,9 @@ def held(case, name):
     value = HELD.get(case, {}).get(name, {"member_a": ":1", "member_b": ":5"}.get(name))
 
     def message(n):
+        if case == "B-N01":
+            recipient = uid(int(n[1:]) - 1)
+            return dict(id=full(n), recipient_id=recipient, provider_idempotency_key=f"{uid(1)}:{recipient}:legendflow", rendered_sha256="c" * 64)
         return dict(id=full(n), provider_idempotency_key=full(f":1:{n}:legendflow"), rendered_sha256="c" * 64)
     if name in d.SIGNED:
         return dict(id=full(value), report_content_sha256=content(full(value)), signed_at=f"2026-01-01T00:00:{int(value[1:]):02}+00:00")
@@ -320,7 +323,36 @@ def case_row(source, name, meta, variant="", prefix="::", fixed=False):
         row["lines"] = lines + [54] if case == "g2" else lines[:lines.index(212) + 1] if case == "g9" else lines
     elif case in RED_PROBES:
         row.update(broken(*MESSAGES[case]))
-    return follow(dict(row, **exchanges(case, fixed)))
+    row = follow(dict(row, **exchanges(case, fixed)))
+    if case.startswith("g18"):
+        key = "50000000-0000-0000-0000-000000000001:30000000-0000-0000-0000-000000000001:legendflow"
+        ref = "synthetic-" + key
+        row["facts"]["original"][0] = key
+        row["recovery"] = {k: [uid(3), key, ref] for k in ("original", "restored")}
+        replies = {"[wrong_key]": ["unrelated", ref], "[wrong_reference]": [key, "unrelated"], "[unknown]": [None, None]}
+        for e, call in zip(row["effects"], row["traffic"]):
+            e["key"] = call["key"] = key
+            call["reply"] = {45: [None, ref], 62: replies.get(variant, [key, ref]), 71: [key, ref]}[e["line"]]
+    received = {}
+    for r in row["requests"]:
+        line, answer = r["line"], r["response"]
+        if r["path"] == "/api/v1/webhooks/message-receipts":
+            target = uid({"A-N01": 30, "B-N01": 3, "C-N01": 19}.get(case, 15))
+            event = uid(2000 + (345 if line == 346 else line))
+            state = "read" if line == 349 else "delivered"
+            receipt = uid(4000 + (345 if line == 346 else line))
+            r["receipt"] = dict(delivery_id=target, event_id=event, provider_status=state)
+            answer.update(receipt_id=receipt, event_id=event)
+            received.setdefault(target, {})[event] = dict(id=receipt, event_id=event, state=state)
+        if r["path"] == "/api/v1/deliveries":
+            for item in answer.get("items", []):
+                item["receipts"] = list(received.get(item["id"], {}).values())
+        if case == "B-N01" and line in (552, 554, 590, 603, 642):
+            for item in answer.get("items", [answer]):
+                count = {uid(3): 1, uid(5): {552: 5, 554: 5, 590: 6, 603: 7, 642: 7}[line], uid(7): 6 if line == 642 else 5}
+                item.update(attempt_count=count[item["id"]], content_sha256="c" * 64,
+                            allowed_actions=[] if item["state"] == "delivered" else ["reconcile_delivery"])
+    return row
 
 
 def uc_rows(meta):
@@ -445,6 +477,8 @@ def log(directory, meta, group, body):
 def printed(rows):
     """What pytest prints of these rows with -v -ra --tb=short."""
     lines, red, words = [], [], []
+    if witness := d.observation(rows):
+        lines.append(witness)
     for r in rows:
         phases, node = r["phases"], r["node"]
         word = ("ERROR" if phases.get("setup") == "failed" else "SKIPPED (x)" if "skipped" in phases.values()
@@ -2642,6 +2676,7 @@ class ReadmeOnly(unittest.TestCase):
 def hosted(tool, run, attempt, evidence, older):
     """Replay on independent hosted originals. Never derive these rows from STEPS."""
     d.FIXED.update(PINNED)
+    d.NAMES.update(PINNED_NAMES)
     evidence, older = Path(evidence).resolve(), Path(older).resolve()
     failures = []
 

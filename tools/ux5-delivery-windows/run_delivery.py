@@ -221,7 +221,7 @@ RESPONSE = ("id", "version", "state", "code", "status", "publication_id", "custo
 ASSERTED = {"accepted_at", "delivered_at", "read_at", "published_at", "last_error_code", "withdrawal_reason_code", "attempt_count",
             "recipient_count", "allowed_actions", "provider_message_ref", "content_sha256", "entitlement_id", "replaces_delivery_id",
             "correction_publication_id", "report_version_id", "report_version_ids", "audit_access_id", "receipt_id"}
-INNER = {"audience": ("kind", "snapshot_sha256"), "receipts": ("state",)}
+INNER = {"audience": ("kind", "snapshot_sha256"), "receipts": ("id", "event_id", "state")}
 # A signed address is never kept, so an assertion on it stays with pytest.
 DROPPED = {"download_url"}
 # What no answer shows, by the name that the test gives it: the actions for which G4B asks the service itself, the signed
@@ -242,7 +242,7 @@ def held(name, value):
         return dict(customer_id=str(value["customer_id"]))
     if name in MESSAGES:
         return ({str(k): held("message", v) for k, v in value.items()} if isinstance(value, dict) else
-                dict(id=str(value.id), provider_idempotency_key=value.provider_idempotency_key, rendered_sha256=value.rendered_sha256))
+                dict(id=str(value.id), recipient_id=str(value.recipient_id), provider_idempotency_key=value.provider_idempotency_key, rendered_sha256=value.rendered_sha256))
     return list(map(str, value))
 
 
@@ -320,6 +320,9 @@ def observe(row, code, port, personas):
         row["lines"].append(number)
         names = sys._getframe(1).f_locals
         world = getattr(names.get("seed"), "world", world)
+        if "reply" in names and "original" in names and code.co_name.startswith("test_g18_"):
+            row["recovery"] = {k: [v.id, v.provider_idempotency_key, v.provider_message_ref]
+                               for k in ("original", "restored") if (v := names.get(k)) is not None}
         found = originals(names)
         if found:
             row["facts"] = found
@@ -346,6 +349,12 @@ def observe(row, code, port, personas):
             query={k: v for k, v in parse_qsl(req.url.query.decode()) if k in QUERY}, status=response.status_code,
             key=req.headers.get("idempotency-key"), version=req.headers.get("if-match"),
             replay=response.headers.get("idempotency-replayed"), response=brief(response), line=line, seq=next(order)))
+
+        if req.url.path == WEBHOOK:
+            payload = json.loads(req.content)
+            exchange = row["requests"][-1]
+            exchange["receipt"] = {k: payload[k] for k in ("delivery_id", "event_id", "provider_status")}
+            exchange["response"]["event_id"] = response.json().get("event_id")
 
     hooks = [(events.LINE, on_line, [code]), (events.PY_START, on_start, [*ops, counted]),
              (events.PY_RETURN, on_return, [Client.send.__code__])]
@@ -484,7 +493,10 @@ class Traffic:
             del self.open[id(frame.f_back)]
             answer = str(getattr(value, "status", None) or getattr(value, "outcome", None) or value)
             other = getattr(value, "idempotency_key", None) not in (None, call.key)
-            self.note(kind="answer", n=call.n, answer=answer + " for another key" * other)
+            extra = {}
+            if "::test_g18_" in os.environ.get("PYTEST_CURRENT_TEST", ""):
+                extra["reply"] = [value.idempotency_key, value.provider_message_id]
+            self.note(kind="answer", n=call.n, answer=answer + " for another key" * other, **extra)
 
 
 def watch_child():
@@ -502,6 +514,8 @@ def merge_traffic(directory, rows):
         row = rows.get(e["node"])
         if e["kind"] in ("key", "answer"):
             calls[process, e["n"]][e["kind"]] = e[e["kind"]]
+            if "reply" in e:
+                calls[process, e["n"]]["reply"] = e["reply"]
         elif row is None:
             require(e["kind"] == "process" and not e["child"], "traffic outside a test")
         elif e["kind"] == "call":
@@ -550,10 +564,39 @@ def pytest_runtest_logreport(report):
         sample["duration"] = report.duration
 
 
+WEBHOOK = "/api/v1/webhooks/message-receipts"
+
+
+def observation(rows):
+    """Independent pytest log witness for synthetic originals that vary across runs."""
+    anchors = []
+    for row in rows:
+        case = case_of(row["node"])
+        if not case:
+            continue
+        hooks = [r for r in row["requests"] or [] if r["path"] == WEBHOOK]
+        if case.startswith("g18["):
+            data = [row.get(k) for k in ("facts", "recovery", "effects", "traffic")]
+        elif case == "B-N01":
+            data = [row.get("locals"), hooks]
+        elif hooks:
+            data = hooks
+        else:
+            continue
+        anchors.append([row["identity"], row["node"], data])
+    if anchors:
+        return "delivery-observation " + hashlib.sha256(json.dumps(anchors, sort_keys=True).encode()).hexdigest()
+
+
 def pytest_sessionfinish(session, exitstatus):
     merge_traffic(Path(os.environ["TRAFFIC"]), samples)
+    rows = [dict(node=node, **s) for node, s in samples.items()]
+    if witness := observation(rows):
+        reporter = session.config.pluginmanager.getplugin("terminalreporter")
+        reporter.ensure_newline()
+        reporter.write_line(witness)
     write(Path(os.environ["RESULT"]), dict(identity=json.loads(os.environ["META"]),
-          exit=int(exitstatus), collection=collection, samples=[dict(node=node, **s) for node, s in samples.items()]))
+          exit=int(exitstatus), collection=collection, samples=rows))
 
 
 def asserted(error):
@@ -2079,11 +2122,131 @@ def asked_times(ops):
 SHA256 = re.compile("[0-9a-f]{64}")
 
 
-def check_answers(row, judged=()):
+def check_receipts(row):
+    """Join each signed event to the original already listed and every subsequent projection."""
+    events, receipts, accepted = {}, {}, set()
+    for request in row["requests"]:
+        path, body, line = request["path"], request["response"], request["line"]
+        if path == WEBHOOK:
+            payload = request["receipt"]
+            target, event, state = (payload[k] for k in ("delivery_id", "event_id", "provider_status"))
+            receipt = body.get("receipt_id")
+            require(target in accepted and state == ("read" if line == 349 else "delivered")
+                    and body.get("event_id") == event and all(UUID.fullmatch(str(x)) for x in (event, receipt))
+                    and request["status"] == 202, f"line {line}: receipt without original")
+            require((event in events) == (line == 346) and body["status"] == ("duplicate" if line == 346 else "accepted")
+                    and events.setdefault(event, receipt) == receipt
+                    and receipts.setdefault(receipt, (target, event, state)) == (target, event, state),
+                    f"line {line}: mismatched receipt")
+        elif path == "/api/v1/deliveries" and request["status"] == 200:
+            items = body.get("items", [])
+            if not events:
+                accepted = {x["id"] for x in items if x.get("state") == "accepted"}
+            for item in items:
+                expected = sorted((key, event, state) for key, (target, event, state) in receipts.items() if target == item["id"])
+                actual = sorted((x["id"], x["event_id"], x["state"]) for x in item.get("receipts", []))
+                require(actual == expected, f"line {line}: receipts of {item['id']}")
+
+
+RESTORE_KEY = "50000000-0000-0000-0000-000000000001:30000000-0000-0000-0000-000000000001:legendflow"
+
+
+def check_restore(row, case, stop):
+    key, ref = RESTORE_KEY, "synthetic-" + RESTORE_KEY
+    recovery = row.get("recovery", {})
+    if "original" in row.get("facts", {}):
+        original = recovery["original"]
+        require(original == [row["facts"]["original"][1], key, ref] and row["facts"]["original"][0] == key,
+                "G18 original")
+        if stop > 74 or "restored" in recovery:
+            require(recovery.get("restored") == original, "G18 restored")
+    variant = case.split("[")[1][:-1]
+    first = {"original": [key, ref], "unknown": [None, None], "wrong_key": ["unrelated", ref],
+             "wrong_reference": [key, "unrelated"]}[variant]
+    replies = [(45, "send", [None, ref]), (62, "lookup", first)]
+    if variant != "original":
+        replies.append((71, "lookup", [key, ref]))
+    calls = row["traffic"]
+    require(len(calls) == len(row["effects"]) and sum(n < stop for n, _, _ in replies) <= len(calls) <= len(replies),
+            "G18 lookup count")
+    for effect, call, (line, op, reply) in zip(row["effects"], calls, replies):
+        require(effect["key"] == call["key"] == key and effect["line"] == line and call["op"] == effect["op"] == op
+                and call["reply"] == reply, f"G18 line {line}: wrong original or reply")
+
+
+def check_members(row, stop):
+    """test_uc08.py:523–649. The recipient UUID in the key is not the customer or delivery UUID."""
+    if stop <= 526 and not row.get("facts"):
+        return
+    held, facts = row["locals"], row["facts"]
+    publication = held["research"]["publication_id"]
+    owners, keys = {}, {}
+    for role, member in zip(("delivered", "unknown", "failed"), ("member_a", "member_b", "member_c")):
+        customer = held[member]["customer_id"]
+        message = held["messages"][customer]
+        recipient, delivery = message["recipient_id"], message["id"]
+        key = f"{publication}:{recipient}:legendflow"
+        require(UUID.fullmatch(recipient) and facts[role] == [key, delivery] and message["provider_idempotency_key"] == key,
+                f"{role}: originals of the test")
+        owners[delivery] = (customer, role, message["rendered_sha256"])
+        keys[key] = role
+    require(len(owners) == len(keys) == len(held["messages"]) == 3
+            and {v[0] for v in owners.values()} == set(held["messages"]), "three distinct originals")
+    for r in row["requests"]:
+        line = r["line"]
+        if line not in (552, 554, 590, 603, 642) or r["status"] >= 400:
+            continue
+        listing = line in (552, 554, 642)
+        items = r["response"]["items"] if listing else [r["response"]]
+        wanted = set(owners) if listing else {facts["unknown"][1]}
+        require(len(items) == len(wanted) and {x["id"] for x in items} == wanted, f"line {line}: delivery IDs")
+        for item in items:
+            customer, role, digest = owners[item["id"]]
+            require((item["customer_id"], item["publication_id"], item["content_sha256"]) == (customer, publication, digest),
+                    f"line {line}: delivery owner")
+            count = {"delivered": 1, "failed": 6 if line == 642 else 5,
+                     "unknown": 5 if line < 590 else 6 if line == 590 else 7}[role]
+            actions = [] if role == "delivered" and line != 552 else ["reconcile_delivery"]
+            require(type(item.get("attempt_count")) is int and item["attempt_count"] == count
+                    and item.get("allowed_actions") == actions, f"line {line}: attempts or actions for {role}")
+    turns = row["lines"].count(541)
+    expected = {
+        "delivered": [(541, "send", "accepted")],
+        "unknown": [(541, "send", "timeout")] + [(541, "lookup", "unknown")] * turns
+                   + [(590, "lookup", "unknown"), (603, "lookup", "accepted")],
+        "failed": [(541, "send", "rejected")] * turns + [(634, "send", "accepted")],
+    }
+    actual = {role: [] for role in expected}
+    for event, call in zip(row["effects"], row["traffic"]):
+        role = keys[event["key"]]
+        require(call["key"] == event["key"] and call["op"] == event["op"], "traffic of another original")
+        actual[role].append((event["line"], event["op"], call["answer"]))
+    for role, steps in expected.items():
+        # The count assertion itself may expose an extra send. Other roles and preceding turns still count.
+        found = actual[role]
+        if stop == 560:
+            found = [x for n, x in enumerate(found) if not (n and x[1] == "send" and x == found[n-1])]
+            if role == "failed":
+                found = actual[role][:turns]
+        require(found == steps[:len(found)] and len(found) >= sum(n < stop for n, _, _ in steps),
+                f"before line {stop}: {role} send/lookup order")
+
+
+def check_links(row):
+    case = case_of(row["node"])
+    stop = next((x["stop"] for x in row["errors"] if x["phase"] == "call"), float("inf"))
+    if case == "B-N01":
+        check_members(row, stop)
+    if case.startswith("g18["):
+        check_restore(row, case, stop)
+    check_receipts(row)
+
+
+def check_answers(row):
     """Which version an answer is about. Raises when a report came back for another version than was asked for, one version
     has two contents or one publication two versions, or when a refusal tells more than its code.
 
-    The lines in judged are left out: there the answer can be what stopped the test."""
+    Even the answer that stopped an assertion must respect these invariants."""
     contents, versions, audits, constant = dict(row.get("contents", {})), {}, set(), {}
 
     def same(known, key, value, where):
@@ -2102,8 +2265,6 @@ def check_answers(row, judged=()):
         require(not signed or version in signed, f"{where}: version {version} is not of this test")
         same(versions, publication, version, where)
     for r in row["requests"]:
-        if r["line"] in judged:
-            continue
         where, body, path = f"{row['node']} line {r['line']}", r["response"], r["path"]
         if r["status"] >= 400:
             require(body.get("status", 0) == r["status"] * ("code" in body), f"{where}: {r['status']}, but its answer says {body.get('status')}")
@@ -2150,6 +2311,8 @@ def check_run(row, source):
     done, stop = walk(row, source)
     red = outcome(row) != "passed"
     if not red and step_problem(row):
+        check_links(row)
+        check_answers(row)
         return  # matrix reports this one as an error
     if "call" not in row["phases"]:
         return
@@ -2158,15 +2321,14 @@ def check_run(row, source):
     for event in sorted(row["requests"] + row["effects"], key=lambda e: e["seq"]):
         require(event["line"] in row["lines"][at:], f"{row['node']}: line {event['line']} of an exchange is not in its place")
         at = row["lines"].index(event["line"], at)
-    judged = ()
     if stop:
         check_stop(row, done, stop)
-        judged = judged_by(done, stop[0])[0] | set(range(stop[1], stop[2] + 1))
     elif red:
         # Its teardown broke, but the test itself had come to its end.
         problem = step_problem(row)
         require(not problem, f"{row['node']}: finished, but {problem}")
-    check_answers(row, judged)
+    check_links(row)
+    check_answers(row)
     replay(row, done, stop)
     if stop:
         require(not known_stop(row) or not step_problem(row), f"{row['node']}: the known stop, but {step_problem(row)}")
@@ -2699,7 +2861,10 @@ def validate_linux(directory, meta, report, jobs):
         ended = group["exit"] in (0, 1)
         for r in rows:
             check_phases(r, ended)
-        check_log(name, log_body(directory, name), rows, group["exit"], group["collection"])
+        text = log_body(directory, name)
+        check_log(name, text, rows, group["exit"], group["collection"])
+        if witness := observation(rows):
+            require(re.findall(r"^delivery-observation .*", text, re.M) == [witness], name + ": originals disagree with pytest")
         # Without a collection error every pinned case has its row, whatever became of it.
         if not group["collection"]:
             for key, nodes in [(name, [r["node"] for r in rows]), (name + ":pg", [r["node"] for r in rows if r["pg"]])]:
