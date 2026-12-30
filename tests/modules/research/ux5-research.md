@@ -1855,3 +1855,29 @@ git apply tests/modules/research/{uc06-freeze,signature-original-query,signature
 check_recovery_order tests/modules/research/signature_recovery_lock_probe.py
 check_recovery_order qa/test_ux_v4_recovery.py qa/test_ux_v5_research.py -k 'signature_recovery or review_recovery or signature_transfer or member_research_grant or member_signature or unknown_signature or signature_receipt or recovery_rechecks_original'
 ```
+
+### #681 退修 3，三補丁合併後整組鎖序回歸（隔離副本）
+
+沿用 Codex 對 f2f0e3ba06e10a66000db7e766b2945e27d2a5f0 的五項退修，merge base 為 eae02b94f4511613b7f58ab04f462a0bb86a3b3a。下列 A 為本機、遠端與 PR 同版，快檢成功、四項完整檢查跳過。與 dev 合成的套用前樹為 434ede2d100b1f345ea80045bc4c395f7a92bfd6。分支只執行 git apply --check，退出 0。
+
+| 觸發 | 原證據與本次結果 |
+| --- | --- |
+| 3 恢復工作台與 S07.2 交錯、查原與重播 | 分支原 9 敗。先前僅接查原的隔離整組 133 組鎖序中 9 組成環。本次 RecoveryWorkbench.act 經 RecoverySources.hold_signature、lookup 與 SigningDesk.query_original，連同 1、2、4、5 原回歸及新增持鎖 probe，兩份 QA 全檔加 probe 共 238 過、0 敗、0 跳過、2 警告，1103.24 秒，退出 0。130 組中 0 組成環。只涵蓋本次執行路徑，未證明所有併發情境。 |
+| UC-06.entry、recovered 及簽署畫面 | ReviewQueueScreen 與 ReportVersionsScreen 接 prepareFreeze 後，tsc -b 及 Node 各退出 0，390 過、0 敗、0 跳過。沿用前節角色、版本改變與缺件重現。jsdom 和模擬 HTTP。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 兩項待驗。Supervisor 2026-12-29T21:44:16Z 原卡指定共用畫面待交接，recovery 兩檔仍缺寫入範圍。正式分支未套用，退修 3 未結案。移交後依下列順序接回，重跑正式分支、同版快檢及獨審，另待完整 CI、合併與 hosted 1440×900 繁中驗收。無 API、事件或 migration 變更。合成 TestClient，未驗 PG、外部供應商或正式簽署政策。 |
+
+從工作樹根目錄使用前節 check_recovery_order 函式，Node v22.23.5。
+
+```bash
+root=$(realpath "$(git rev-parse --git-common-dir)/..")
+A=24b3dc9aea983f859cab6479ef2f188788992e53
+d=$(mktemp -d)
+git archive "$(git merge-tree --write-tree 8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32 "$A")" | tar -x -C "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+cd "$d"
+git init -q
+git apply tests/modules/research/{uc06-freeze,signature-original-query,signature-recovery-order}.patch
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 tests/modules/report_signature/*.mjs tests/modules/research/*.test.mjs apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs
+check_recovery_order tests/modules/research/signature_recovery_lock_probe.py qa/test_ux_v4_recovery.py qa/test_ux_v5_research.py
+```
