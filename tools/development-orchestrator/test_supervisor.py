@@ -3996,6 +3996,7 @@ class AntigravityModelRotationTests(unittest.TestCase):
             es.enter_context(mock.patch.object(supervisor, "finalize_queue_event_record"))
             es.enter_context(mock.patch.object(supervisor, "terminate_worker_pid", return_value=True))
             es.enter_context(mock.patch.object(supervisor, "write_activity_log"))
+            es.enter_context(mock.patch.object(supervisor, "load_status", return_value={"tasks": []}))
             start = es.enter_context(mock.patch.object(supervisor, "start_worker_for_request", return_value=(True, "gemini-run-2", None)))
             handled = supervisor.maybe_rotate_antigravity_lane(
                 self.config, state, {}, worker, {"kind": "capacity"}, "hit your limit", authorized=True

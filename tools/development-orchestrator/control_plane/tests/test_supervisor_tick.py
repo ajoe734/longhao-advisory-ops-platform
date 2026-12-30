@@ -1609,14 +1609,16 @@ class RelaunchTests(TickOnDisk):
                             self.assert_ended_once(command)
 
     def test_end_reported_before_the_tick_is_settled_ahead_of_the_refresh(self) -> None:
-        self.seed_reassignment(1)
-        self.leave_rejection_in_log()
-        self.report_end("progress")
-        self.assertIsNone(self.tick_blocked_in(
-            "build_provider_capabilities",
-            lambda: self.assertEqual(self.persisted()["workers"]["R"]["status"], "completed"),
-            result=self.codex_report(True)))
-        self.assert_ended_once("progress")
+        for name in ("R", "lease-R"):  # A report can come before the launch, and its run id, is on file.
+            with self.subTest(name=name):
+                self.seed_reassignment(1)
+                self.leave_rejection_in_log()
+                self.report_end("progress", run_id=name)
+                self.assertIsNone(self.tick_blocked_in(
+                    "build_provider_capabilities",
+                    lambda: self.assertEqual(self.persisted()["workers"]["R"]["status"], "completed"),
+                    result=self.codex_report(True)))
+                self.assert_ended_once("progress")
 
     def test_end_reported_during_a_slow_step_leaves_nothing_to_follow(self) -> None:
         for kind in self.KINDS:
@@ -1703,29 +1705,36 @@ class RelaunchTests(TickOnDisk):
 
     def test_end_reported_under_a_lease_is_settled_and_the_rest_waits_for_its_expiry(self) -> None:
         for kind in self.KINDS:
-            for ended in (True, False):
-                with self.subTest(kind=kind, ended=ended):
-                    self.seed(kind)
-                    self.leave_rejection_in_log()
+            for step in ("build_provider_capabilities", "ensure_execution_workspace"):
+                for ended in (True, False):
+                    with self.subTest(kind=kind, step=step, ended=ended):
+                        self.seed(kind)
+                        self.leave_rejection_in_log()
 
-                    def land() -> None:
-                        self.assert_waiting(kind)
-                        self.edit(self.take_lease)
+                        def land() -> None:
+                            self.assert_waiting(kind)
+                            self.edit(self.take_lease)
+                            if ended:
+                                self.report_end("progress")
+
+                        self.write_report(3600)
+                        self.assertIsNone(self.tick_blocked_in(
+                            step, land, result=(self.root, "task/u", "dev", "existing_worktree")
+                            if step == "ensure_execution_workspace" else {"providers": {}, "generated_at": self.now()}))
+                        self.assertEqual((self.workspace_calls, self.delivered), (0, []))
                         if ended:
-                            self.report_end("progress")
-
-                    self.write_report(3600)
-                    self.assertIsNone(self.tick_blocked_in(
-                        "build_provider_capabilities", land, result={"providers": {}, "generated_at": self.now()}))
-                    self.assertEqual(self.workspace_calls, 0)
-                    if not ended:
-                        self.assert_waiting(kind)
-                    self.clock += timedelta(seconds=90)
-                    self.tick()
-                    if ended:
-                        self.assert_ended_once("progress")
-                    else:
-                        self.assert_launched(kind)
+                            self.assertEqual(self.persisted()["workers"]["R"]["status"], "completed")
+                        else:
+                            self.assert_waiting(kind)
+                        self.assertIn("release_intake", self.persisted()["maintenance"])
+                        self.clock += timedelta(seconds=90)
+                        if ended:
+                            self.assert_ended_once("progress")
+                        else:
+                            self.edit(lambda state: state["workers"]["R"].update(next_retry_at="2020-01-01T00:00:00Z"))
+                            self.tick()
+                            self.tick()
+                            self.assert_launched(kind)
 
     def test_card_whose_attempt_reported_progress_is_dispatched_once_after_its_wait(self) -> None:
         for kind in self.KINDS:

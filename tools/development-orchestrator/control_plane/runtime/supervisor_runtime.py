@@ -6283,8 +6283,7 @@ def finalize_terminal_worker_outcome(
         reason,
         terminal=True,
         state=state,
-        # An empty report knows no lane, so they are looked up as without one.
-        **({"provider_report": provider_report} if provider_report else {}),
+        provider_report=provider_report,
     )
     if reassigned_to:
         worker["status"] = "reassigned"
@@ -8596,8 +8595,14 @@ def poll_workers(
             continue
 
         if alive:
-            # One that has reported its end is only on its way out.
-            live_failure_signal = None if _reported_end(worker, task) else detect_worker_failure_signal(worker)
+            live_failure_signal = detect_worker_failure_signal(worker)
+            if live_failure_signal:
+                # One that has reported its end, maybe since the poll began, is only on its way out.
+                board = _load_dispatch_board(config)
+                if board is None or _reported_end(
+                    worker, task_index_from_status(config, board).get(worker.get("task_id"))
+                ):
+                    live_failure_signal = None
             if live_failure_signal:
                 handled, failure_changed = handle_worker_failure_signal(
                     config,
