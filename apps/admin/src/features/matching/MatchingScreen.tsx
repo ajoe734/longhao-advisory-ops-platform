@@ -125,11 +125,16 @@ function historyLabels(view: MatchingView, scope: string, previous: Page | null)
 export async function requestScope(identity: ScreenProps["identity"], endpoint: string, signal: AbortSignal) {
   const reviewer = "suitability_reviewer";
   if (!identity?.key || !identity.actor_id || !identity.roles.includes(reviewer)) return null;
-  const matches = (await fetchDevIdentities(signal))?.filter(row => row.key === identity.key);
-  if (matches?.length !== 1) return null;
+  // An unavailable roster cannot confirm access. Keep cancellation distinct so a
+  // superseded read (or a contract timeout) cannot revoke a newer view.
+  const roster = await fetchDevIdentities(signal).catch(() => null);
+  signal.throwIfAborted();
+  if (!Array.isArray(roster)) return null;
+  const matches = roster.filter(row => row?.key === identity.key);
+  if (matches.length !== 1) return null;
   const [actor] = matches;
   if (!actor || actor.actor_id !== identity.actor_id || actor.actor_type !== identity.actor_type
-    || !actor.roles.includes(reviewer)) return null;
+    || !Array.isArray(actor.roles) || !actor.roles.includes(reviewer)) return null;
   return JSON.stringify(["portfolio-matching:v1", identity.actor_id, endpoint]);
 }
 
@@ -703,7 +708,8 @@ export function MatchingScreen({ fetcher, identity, path, assessment, renderDeta
     {notice && page?.kind === "ready" && <p role="status">{notice}</p>}
     {page?.kind === "loading" && <StatePanel kind="loading" title="載入評估中" />}
     {page?.kind === "sending" && <p role="status">送出中，請勿重送。</p>}
-    {page?.kind === "denied" && <StatePanel kind="denied" title="無權限或找不到評估" reference={page.reference} />}
+    {page?.kind === "denied" && <StatePanel kind="denied" reference={page.reference}
+      title={page.reference === "MATCHING_IDENTITY" ? "無法確認審查權限，請重新查詢" : "無權限或找不到評估"} />}
     {page?.kind === "failed" && <StatePanel kind="failed" title="暫時無法評估" reference={page.reference}
       previous={page.previous} retry={refresh} />}
     {attempt && status === "unknown" && <StatePanel kind="unknown" request={attempt.key}

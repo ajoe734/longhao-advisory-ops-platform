@@ -266,6 +266,78 @@ for (const source of ["釐清抽屜", "統計", "歷史評次", "契約影響", 
   });
 }
 
+// All three requestScope callers must conceal the bound assessment if the roster cannot verify the actor.
+for (const [label, operation, status] of [
+  ["原案重新查詢", "查詢", 403],
+  ["送出釐清前", "請求釐清", 401],
+  ["重播前", "以原鍵重播", 403],
+  ["契約影響複核", "查詢受影響契約", 403],
+  ["名冊不存在", "查詢", 404],
+  ["名冊暫時無法取得", "查詢", 503],
+  ["角色欄位格式錯誤", "請求釐清", 200],
+]) {
+  test(label + "，無法核實審查員身分時撤下原案並阻止送出", async t => {
+    const prior = { ...noMatch, evaluation_version: 3, rule_version: "prior" };
+    let current = { ...noMatch, history: [prior] };
+    const ui = start(t, ({ url, method }) => {
+      if (method === "POST") {
+        if (ui.posts().length === 1) throw new TypeError("lost response");
+        current = { ...current, version: 12, clarification_requested: true };
+        return receipt(current, "true");
+      }
+      if (url === matching) return Response.json(current);
+      if (url === matching + "/clarification") return Response.json({ ...record, version: current.version });
+      if (url.includes("/contract-impact?")) return Response.json({
+        customer_id: customer, previous: prior, current, is_latest: true, stale: false, portfolios: [],
+        status: "unknown", reason: "unavailable", association_snapshot: null, affected_contracts: null,
+        unaffected_contracts: null, other_contracts: null, ended_contracts: null, upgrade_requests: null,
+      });
+    });
+    await ui.ready();
+    const replay = operation === "以原鍵重播";
+    if (replay) {
+      ui.find("請求釐清").click();
+      await ui.ready("查詢原筆");
+      ui.find("查詢原筆").click();
+      await ui.ready(operation);
+    }
+    const keys = ui.posts().map(post => post.headers.get("Idempotency-Key"));
+    const fetcher = ui.window.fetch;
+    let checks = 0;
+    ui.window.fetch = async (url, init) => {
+      if (url !== "/internal/platform/dev-identities") return fetcher(url, init);
+      checks++;
+      if (status !== 200) return new Response(null, { status });
+      const { items } = await (await fetcher(url, init)).json();
+      return Response.json({ items: [{ ...items[0], roles: "suitability_reviewer" }] });
+    };
+    ui.find(operation).click();
+    await until(() => checks && (ui.posts().length > keys.length ||
+      ui.panel().querySelector('[data-state="denied"],[data-state="failed"]')));
+    assert.equal(checks, 1);
+    assert.equal(ui.posts().length, replay ? 1 : 0);
+    assert.equal(ui.window.sessionStorage.length, keys.length);
+    hidden(ui, ...keys);
+    assert.match(ui.panel().textContent, /MATCHING_IDENTITY/);
+    ui.window.fetch = fetcher;
+    const before = ui.requests.length;
+    ui.find("查詢").click();
+    await ui.ready(replay ? operation : "請求釐清");
+    assert.deepEqual(ui.requests.slice(before, before + 2).map(r => r.url), [detail, matching]);
+    assert.equal(ui.posts().length, keys.length);
+    if (replay) {
+      ui.find(operation).click();
+      await until(() => ui.panel().textContent.includes("已登記釐清"));
+      assert.equal(ui.posts().length, 2);
+      const [first, second] = ui.posts();
+      for (const name of ["Idempotency-Key", "If-Match"]) assert.equal(second.headers.get(name), first.headers.get(name));
+      assert.equal(second.url, first.url);
+      assert.equal(second.body, first.body);
+      assert.equal(ui.window.sessionStorage.length, 0);
+    }
+  });
+}
+
 // #733 phase 8: two lost S03.2 decisions in one tab, reconciled newest first.
 test("同客戶兩筆確認無方案遭拒後重載，依各自的評估、版本、理由與鍵倒序核對", async t => {
   const newer = { ...original, id: other, version: 3 };
