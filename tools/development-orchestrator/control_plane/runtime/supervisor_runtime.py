@@ -3357,8 +3357,8 @@ def start_worker_for_request(
             return "resource_admission:release_intake"
         # Queued events and retries can predate the failure, or override the
         # model used by the scheduler. Apply the same admission check to the
-        # request the adapter will actually deliver.
-        if (adapter_name == "codex" or due_retry_parent is not None) and is_agent_dispatch_paused(
+        # request the adapter will actually deliver. The inbox uses no provider.
+        if (adapter_name != "file_inbox" or due_retry_parent is not None) and is_agent_dispatch_paused(
                 config, state, agent["id"], provider_report=provider_report or {"providers": {}},
                 request_metadata=request_metadata):
             return "resource_admission:provider_paused"
@@ -7497,12 +7497,22 @@ def _other_run_beside_resumed(config: dict[str, Any], state: dict[str, Any], wor
     )
 
 
+def _resume_lane_is_paused(
+    config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any] | None, worker: Mapping[str, Any],
+) -> bool:
+    return is_agent_dispatch_paused(
+        config, state, _worker_seat(worker), provider_report=provider_report or {"providers": {}},
+    )
+
+
 def _resume_approved_worker(
     config: dict[str, Any],
     state: dict[str, Any],
     provider_report: dict[str, Any],
     worker: dict[str, Any],
     approval: dict[str, Any],
+    *,
+    sync: Callable[[], None] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Resume a suspended attempt under the same lock and lease rules as a delivery.
 
@@ -7522,6 +7532,10 @@ def _resume_approved_worker(
 
         def lease_refusal() -> str | None:
             # Neither a decision nor a save takes the board lock, so either can have come since the checks.
+            if sync is not None:
+                sync()
+            if _resume_lane_is_paused(config, state, provider_report, worker):
+                return "resource_admission:provider_paused"
             return _refusal_by_approvals(config, worker, None, str(approval.get("approval_id") or "").strip()) or (
                 _other_run_beside_resumed(config, state, worker)
             )
@@ -7562,8 +7576,14 @@ def handle_worker_approval_state(
     pending: list[dict[str, Any]],
     resolved: list[dict[str, Any]],
     alive: bool,
+    resume: bool = True,
+    sync: Callable[[], None] | None = None,
 ) -> tuple[bool, bool]:
-    """Advance approval state and report (stop_processing, changed)."""
+    """Advance approval state and report (stop_processing, changed).
+
+    Without ``resume`` an exited session that may go on stays suspended, for
+    ``resume_approved_workers``.
+    """
     if pending:
         if not alive and not worker_supports_approval_resume(worker):
             worker["status"] = "failed"
@@ -7649,6 +7669,10 @@ def handle_worker_approval_state(
             return True, changed
         if latest.get("approval_id") != worker.get("last_approval_id"):
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
+                if not resume:
+                    changed = worker.get("status") != "suspended_approval"
+                    worker["status"] = "suspended_approval"
+                    return True, changed
                 # The suspended attempt released its slot. Other work may now
                 # occupy it, so do not consume this approval until a resumed
                 # process can be admitted. Its exact approval/task binding stays
@@ -7663,15 +7687,13 @@ def handle_worker_approval_state(
                     config, admission_state, snapshot.get("metadata") or worker.get("metadata"),
                     agent_id=_worker_seat(worker),
                 )
-                lane_paused = is_agent_dispatch_paused(
-                    config, state, _worker_seat(worker),
-                    provider_report=provider_report or {"providers": {}},
-                )
-                if not admission.allowed or lane_paused:
+                if not admission.allowed or _resume_lane_is_paused(config, state, provider_report, worker):
                     changed = worker.get("status") != "suspended_approval"
                     worker["status"] = "suspended_approval"
                     return True, changed
-                refusal, resumed = _resume_approved_worker(config, state, provider_report, worker, latest)
+                refusal, resumed = _resume_approved_worker(
+                    config, state, provider_report, worker, latest, sync=sync,
+                )
                 if str(refusal or "").startswith("resource_admission:"):
                     changed = worker.get("status") != "suspended_approval"
                     worker["status"] = "suspended_approval"
@@ -8076,36 +8098,78 @@ def _mark_given_up(unseen: dict[str, dict[str, Any]], task_map: dict[str, dict[s
             worker["given_up"] = True
 
 
+def _current_approvals(config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], bool] | None:
+    try:
+        return read_approval_snapshot(config)
+    except KeyError:
+        # Embedded supervisors may supply the repository without a queue path.
+        try:
+            return load_approval_state(config), True
+        except KeyError:
+            return {"pending": [], "history": []}, True
+    except (OSError, ValueError) as exc:
+        console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+        return None
+
+
+def resume_approved_workers(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    *,
+    sync: Callable[[], None] | None = None,
+) -> bool:
+    """Go on with each exited session whose operation was allowed, once the exits ``poll_workers`` saw are on file.
+
+    Checking its worktree can wait on Git, so the decision is read again for each
+    one. This ends or continues admitted work, so a release lease does not hold it
+    back; a pause of its lane does, and ``sync`` brings in one written meanwhile.
+    """
+    changed = False
+    for worker in list(_dict_records(state.get("workers")).values()):
+        if (
+            not waits_for_decision(worker) or worker.get("delivery_phase")
+            or not worker_supports_approval_resume(worker) or _worker_process_alive(worker)
+        ):
+            continue
+        if runtime_state_lost(config, state):
+            return changed
+        snapshot = _current_approvals(config)
+        if snapshot is None or not snapshot[1]:
+            return changed
+        pending, resolved = (_approvals_of_run(snapshot[0][name], worker) for name in ("pending", "history"))
+        if pending or not resolved or _awaited_request_is_lost(worker, resolved):
+            continue  # Nothing to go on with; the poll keeps or ends these.
+        latest = _decision_for_suspended(worker, resolved)
+        if latest is None or latest.get("decision") != "allow" or latest.get("approval_id") == worker.get("last_approval_id"):
+            continue
+        if sync is not None:
+            sync()
+        changed = handle_worker_approval_state(
+            config, state, provider_report, worker, pending=pending, resolved=resolved, alive=False, sync=sync,
+        )[1] or changed
+    return changed
+
+
 def poll_workers(
     config: dict[str, Any],
     state: dict[str, Any],
     provider_report: dict[str, Any] | None = None,
     *,
     save: Callable[[], None] | None = None,
+    resume_approved: bool = True,
 ) -> bool:
     """Settle what became of each attempt and put it on file, with ``save`` if given.
 
-    Nothing new is started here except a session whose approval was decided; that
-    is for ``relaunch_due_workers`` and ``process_queue``, which can wait on Git.
+    Nothing is started before that, because every start can wait on Git. What is
+    approved goes on afterwards, unless the caller sees to that itself; the rest is
+    for ``relaunch_due_workers`` and ``process_queue``.
     """
     changed = False
     if runtime_state_lost(config, state):
         return False  # What this copy remembers may be over; the save says why nothing moves.
 
-    def current_approvals() -> tuple[dict[str, list[dict[str, Any]]], bool] | None:
-        try:
-            return read_approval_snapshot(config)
-        except KeyError:
-            # Embedded supervisors may supply the repository without a queue path.
-            try:
-                return load_approval_state(config), True
-            except KeyError:
-                return {"pending": [], "history": []}, True
-        except (OSError, ValueError) as exc:
-            console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
-            return None
-
-    snapshot = current_approvals()
+    snapshot = _current_approvals(config)
     if snapshot is None:
         return False
     status = _load_dispatch_board(config)
@@ -8150,7 +8214,7 @@ def poll_workers(
             # A final log record, board receipt or approval can arrive after
             # the poll began. Only an observation after exit can settle it.
             update_from_log(config, worker)
-            latest = current_approvals()
+            latest = _current_approvals(config)
             board = _load_dispatch_board(config)
             if latest is None or board is None:
                 continue
@@ -8370,6 +8434,7 @@ def poll_workers(
             pending=pending,
             resolved=resolved,
             alive=alive,
+            resume=False,
         )
         changed = approval_changed or changed
         if stop_processing:
@@ -8467,18 +8532,24 @@ def poll_workers(
             fresh_tasks=task_map,
         ) or changed
     _mark_given_up(unseen, task_map)
-    if (
-        changed
-        and isinstance(config, dict)
-        and (config.get("paths") or {}).get("state_file")
-    ):
-        state_path = config_path(config, "state_file")
-        if state_path.exists():
+
+    def put_on_file() -> None:
+        if (
+            isinstance(config, dict)
+            and (config.get("paths") or {}).get("state_file")
+            and config_path(config, "state_file").exists()
+        ):
             with _board_transaction(config):
                 if save is not None:
                     save()
                 else:
                     save_runtime_state(config, state)
+
+    if changed:
+        put_on_file()
+    if resume_approved and resume_approved_workers(config, state, provider_report):
+        changed = True
+        put_on_file()
     return changed
 
 
@@ -11835,7 +11906,8 @@ def break_full_deadlock(
     provider_report: dict[str, Any] | None = None,
 ) -> bool:
     """Last-resort recovery when no worker occupies a slot and no runnable queue
-    event remains (suspended approval bindings are retained), backlog remains, and either
+    event remains (suspended approval bindings are retained, and an event held by a pause
+    of its lane waits for this very recovery), backlog remains, and either
     - chairman review is blocked for lack of a dispatch-capable lane
     - provider pauses are present while no dispatch-capable lane is available.
 
@@ -11861,8 +11933,12 @@ def break_full_deadlock(
     active_agents, _ = active_worker_indexes(state, active_statuses & OCCUPIED_WORKER_STATUSES)
     if active_agents:
         return False
-    suspended_events = active_worker_queue_event_ids(state, {"suspended_approval"})
-    if any(event_id not in suspended_events for event_id in state.get("queue", {}).get("events", {})):
+    queue_events = state.get("queue", {}).get("events", {})
+    waiting_events = active_worker_queue_event_ids(state, {"suspended_approval"}) | {
+        event_id for event_id, record in _dict_records(queue_events).items()
+        if record.get("status") == "waiting_capacity" and record.get("blocked_reason") == "resource_admission:provider_paused"
+    }
+    if any(event_id not in waiting_events for event_id in queue_events):
         return False
 
     chair_blocked = bool(state.get("chair_review", {}).get("blocked"))
@@ -11973,6 +12049,7 @@ def supervisor_tick_ports() -> SupervisorTickPorts:
         prune_stale_approvals=prune_stale_approvals,
         run_scan=run_scan,
         poll_workers=poll_workers,
+        resume_approved_workers=resume_approved_workers,
         relaunch_due_workers=relaunch_due_workers,
         cleanup_inactive_worker_worktrees=cleanup_inactive_worker_worktrees,
         reconcile_queue_records=reconcile_queue_records,

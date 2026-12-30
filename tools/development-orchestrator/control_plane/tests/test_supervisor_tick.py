@@ -63,6 +63,7 @@ def recording_ports(calls: list[str], *, focus_mode: str) -> SupervisorTickPorts
         prune_stale_approvals=record("prune_approvals", []),
         run_scan=record("scan", False),
         poll_workers=record("poll_workers", False),
+        resume_approved_workers=record("resume_approved", False),
         relaunch_due_workers=record("relaunch_workers", False),
         cleanup_inactive_worker_worktrees=record("cleanup_worktrees", False),
         reconcile_queue_records=record("reconcile_queue", False),

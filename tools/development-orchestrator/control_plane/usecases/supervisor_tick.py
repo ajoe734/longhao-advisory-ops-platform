@@ -67,6 +67,7 @@ class SupervisorTickPorts:
     prune_stale_approvals: Callable[[dict[str, Any]], int]
     run_scan: Callable[..., bool]
     poll_workers: Callable[..., bool]
+    resume_approved_workers: Callable[..., bool]
     relaunch_due_workers: Callable[..., bool]
     cleanup_inactive_worker_worktrees: Callable[[dict[str, Any], dict[str, Any]], bool]
     reconcile_queue_records: Callable[[dict[str, Any], dict[str, Any]], bool]
@@ -250,7 +251,9 @@ class SupervisorTickRunner:
         changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
 
         status = self.ports.load_status(config)
-        changed = self.ports.poll_workers(config, state, provider_report, save=save) or changed
+        changed = self.ports.poll_workers(
+            config, state, provider_report, save=save, resume_approved=False
+        ) or changed
         changed = self._reconcile_queue(config, state, status, provider_report, changed)
         # The chair reads the worker and event settled just above, and a reload
         # prunes both, so all three belong to one commit.
@@ -262,6 +265,8 @@ class SupervisorTickRunner:
         # been started for them yet. If that fails the tick stops, rather than start
         # workers it cannot record.
         self._commit(config, state, focus_mode)
+        self._phase = "approval_resume"
+        changed = self._resume_approved(config, state, focus_mode, provider_report) or changed
         provider_report, changed = self._housekeep(config, state, focus_mode, changed)
 
         status = self.ports.load_status(config)
@@ -296,7 +301,10 @@ class SupervisorTickRunner:
                     config, state, provider_report, intake_paused=intake_paused
                 ) or changed
                 changed = self.ports.poll_workers(
-                    config, state, provider_report, save=save
+                    config, state, provider_report, save=save, resume_approved=False
+                ) or changed
+                changed = self._resume_approved(
+                    config, state, focus_mode, provider_report
                 ) or changed
             elif phase == TickPhase.FINALIZE:
                 status = self.ports.load_status(config)
@@ -349,6 +357,23 @@ class SupervisorTickRunner:
             once=options.once,
         )
         return TickResult(changed, True, plan.focus_mode, tuple(completed))
+
+    def _resume_approved(
+        self,
+        config: dict[str, Any],
+        state: dict[str, Any],
+        focus_mode: str,
+        provider_report: dict[str, Any],
+    ) -> bool:
+        """Go on with approved sessions, also under a lease; their worktree check can wait on Git."""
+        if not self.ports.resume_approved_workers(
+            config, state, provider_report,
+            sync=lambda: self._adopt_external_updates(config, state),
+        ):
+            return False
+        self._complete()
+        self._commit(config, state, focus_mode)
+        return True
 
     def _cached_provider_report(self, config: dict[str, Any]) -> dict[str, Any]:
         """Read the last report. Refreshing it runs provider CLIs, so that waits."""
