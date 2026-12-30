@@ -3176,3 +3176,25 @@ run_cases -rs tests/modules/ux5_subscription "$p"
 - suite.log 最初一次合跑退出 2，八項收集錯誤。多個 conftest 同名導致 M02 和 M14 讀到 M11 fixture。改依上列四個程序分開執行，未修改測試環境或跳過案例。
 - finance_control.log 199 過，ownership_pool.log 277 過，contracts_entitlements.log 125 過，ux5_subscription.log 126 過。四組均退出 0，各一則警告，無略過。含 PostgreSQL 提案與重啟、F-E04 兩案。商機 test_gap_e_e03_the_member_cannot_withdraw_the_request_themselves 通過代表重現 M01 缺口。合計 727 過僅適用於上述組合。
 - 保留 §11.71 未解項。#711 尚未合併，三檔仍待 Supervisor 協調單寫及範圍，未把財務提案帶入草稿。接合後須在實際分支重新驗證。未驗正式部署、外部服務及 1440×900 繁中瀏覽器。Antigravity2 獨審、同版 CI、合併、operational_acceptance_sha 和 ux_v5_acceptance_report 均待辦。
+
+### 11.74 同步 CRM 診斷與 UC-04-D 逆序重送
+
+草稿 #688，前版 1819c4adfcc785956f2c942dec95347eb50efd61 的 quick 52631168145/job/162869627295 已通過，M10 PG16 52631168166/job/162869626562 找不到測試檔，退出 4。普通合併 dev 287bdc8b1a5fb90ffef316f8f27e7a5f00068a04 得 68074e14b3dcef00521a85570c88a84ca99702ff，樹 db44d7b1b29287eced08fdaed58a1b2d6fd1c95c。合併取得整套 CRM 宿主提案、儲存 SQL、診斷與 workflow。本卡未修改 migration 或事件格式。
+
+使用 §11.58 環境和 run_cases、§11.73 的 probe、check_relay 與 p。輸出在工作樹 .artifacts/ux5-68074e14/。以下為合併提交的本機檢查。
+
+|項目|命令與結果|
+|---|---|
+|M10 測試入口|CANDIDATE_SHA=$(git rev-parse HEAD) python3 -m pytest -q -p no:cacheprovider --collect-only tests/diagnostics/test_ux5_crm_persistence.py 退出 0，crm_collect.log 收集 46 項，未執行 PG16。|
+|契約相容|python3 scripts/validate_contracts.py 退出 0，validate.log 359 操作、703 schema、83 事件、656 正例及 669 負例。|
+|S04 互動|node --test apps/admin/tests/subscription-{change,states}.test.mjs tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs 退出 0，ui.log 148 過，無略過。|
+|申辦 QA|run_cases qa/test_ux_v5_subscriptions.py 退出 0，qa.log 21 過、無略過，1 則 TestClient 棄用警告。|
+|UC-04-D|check_relay 退出 1，relay.log 來源 1 過，29 未選。workers/tasks/finance_control/consumer.py 的 M14EventConsumer._validate_envelope 在第 66 行拒收第 3、1 筆 contract.renewal_instruction_recorded，第 4、2 筆重試十次後仍有 sequence_gap。|
+
+另以 git merge-tree --write-tree 68074e14 6c81f652b773ec62077f8b7bc5b0e1f0e6ca6d83 試接 #711，退出 1，樹 fdac31213e5d5093d4cf0c5e038c28f19cdff589。唯一衝突是 p 的開頭說明。沿用 §11.73 的隔離步驟，將 archive 的樹換成此樹。首次在工作樹下解包時 git apply 略過補丁，combined_relay.log 退出 1，中止該組，未採用其餘結果。重跑時在解包目錄執行 export GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" 後才套兩份補丁，核對 M14 事件與 service.apply_renewal_instruction_recorded 接線。合成供應商，未接真實交易。
+
+- green_relay.log 的 check_relay 退出 0，1 過、29 未選，M10、M14、M11 依序收件及重送通過。
+- green_opportunity.log 的 run_cases "$p" -k 'b_e02 or f_e01 or f_e02 or f_e04' 退出 0，5 過、16 未選。
+- memory_payments.log 的 run_cases tests/modules/finance_control/test_ux5_payment_collection.py -k 'not postgres' 退出 0，12 過、11 未選。
+
+以上三項僅為隔離結果。保留 §11.71 至 §11.73 未解項。待 #711 交接及 Supervisor 補入 apps/api/src/modules/finance_control/service.py、workers/tasks/finance_control/consumer.py、tests/modules/finance_control/test_m14_contract_worker_http.py 後，按 §11.73 接回七檔、M11 斷言及三檔，重驗實際分支。尚缺同版 CI、Antigravity2 獨審、1440×900 繁中瀏覽器、operational_acceptance_sha 與 ux_v5_acceptance_report。
