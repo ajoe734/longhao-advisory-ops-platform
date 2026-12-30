@@ -1769,3 +1769,25 @@ node --test tests/modules/report_signature/ux5-signing-outcome.test.mjs
 ```
 
 B 第二、三行退出 0，tsc 通過，Node 363 過、0 敗、0 略過。C 第四行退出 0，89 過、0 敗、0 略過，與第三行重疊。未變動 API、事件或 migration。前節兩補丁 SHA256 不變，C 合併 git apply --check 退出 0，未套入。仍待 Supervisor 協調 research.tsx 單寫與 recovery/sources.py 擴權。退修 3 分支原 9 敗、鎖序 9 組成環及退修 1/2/4/5 整合回歸保留。operational_acceptance_sha、ux_v5_acceptance_report 待驗，尚需同版快檢、獨審、完整 CI、合併及 hosted 1440×900 繁中驗收。本輪未驗 PG、外部供應商或正式簽署政策。
+
+### #681 UC-07-D 步驟 4，S07.2 排除項目回 UC-06
+
+承接 Codex 對 f2f0e3ba 退修 5 的批次回讀。共同基底 eae02b94f4511613b7f58ab04f462a0bb86a3b3a，origin/dev ac3c20d09a1f813f62514fef631be71fffba56de。起點 0f0e57c9426d9e0ed3b0bde512ed0023662cc7e7 的快檢成功，以下為續修檢查點。
+
+api/build_contracts.py 的 SigningBatch.exclusions 只含報告版本 ID 和理由。apps/admin/src/features/report_signature/SignWorkspace.tsx 的 BatchResult 原先只列原因。ExcludedResearch 逐件列出版本與理由，按需經 FetchM07Api.getSigningOutcome 讀取原案。apps/api/src/modules/research/signing.py 的 outcome、_load 由 M07 SigningDesk.signature_status 核對存取權，按租戶與版本取得報告的 review_case_id。核對回傳版本與案號格式後，才提供 registry.json UI-14 的 /reviews/:id 連結。未增加 API、事件、資料欄位或 migration。
+
+| 觸發與版本 | 驗證與結果 |
+| --- | --- |
+| A 5aecc0519919a4b15a635fdbce7f9d80485fd8f3 僅加重現，B 9f4d4e2033373950d6b65aea84ac5b4025dea120 修正 | 第一行 A 退出 1，兩件排除卻找不到入口。B 退出 0，1 過。403 或其他版本無連結，可重查，正確版本才顯示該案。僅一筆批次 POST。第二行 B 退出 0。 |
+| C efaa616110d8c6a3b594b0a71b1f4711222fe3fb 加重開分頁查原批次，沒有候選預覽 | 第三行退出 0，366 過、0 敗、0 略過，含前例。tests/modules/report_signature/ux5-signing-outcome.test.mjs 掛載 SignScreen，jsdom、合成身分與 HTTP 替身。 |
+| D 6d48714cee8b616bdfc7a139d266b4ad9d9ddd30 加正式查詢核對 | 第四行退出 0，1 過、215 未選、2 棄用警告。TestClient、合成供應商。覆核未完成與內容改變各回正確案號，均 not_requested，查後請求、簽章、發布維持 2/1/1。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 兩項待驗。未驗 PG、外部供應商或正式簽署政策。需同版快檢、獨審、完整 CI、合併與 hosted 1440×900 繁中營運驗收。 |
+
+```bash
+node --test --test-name-pattern='sends exactly the chosen list' tests/modules/report_signature/ux5-signing-outcome.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -b)
+node --experimental-strip-types --test --test-concurrency=1 tests/modules/report_signature/*.mjs tests/modules/research/*.test.mjs apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs
+PYTHONPATH=.:apps/api/src LONGHAO_ENV=test LONGHAO_SYNTHETIC_PROVIDERS=true LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ../../../../.venv/bin/python -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py -k test_uc07_d_n01
+```
+
+B 核對兩補丁摘要同前，合併 git apply --check 退出 0。未套用。仍待 Supervisor 移交 research.tsx 單寫、將 recovery/sources.py 加入 write_scopes，並協調平台與 M07 鎖序。保留退修 3 分支原 9 敗、鎖序 133 組中 9 組成環及退修 1、2、4、5 接回後整合回歸。
