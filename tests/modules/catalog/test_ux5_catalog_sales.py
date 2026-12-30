@@ -122,6 +122,38 @@ def test_checkout_checks_every_selected_version_without_reassessing(platform, ch
     assert matching_snapshot(s.world, customer) == before
 
 
+def test_wrong_revision_pause_cannot_claim_to_stop_checkout(platform):
+    s, _, _, member = platform
+    catalog, live, _, _, _, handoff, other = _prepare_catalog_checkout(platform)
+    draft = catalog.receive(2, risk="high")
+    assert catalog.review(draft, "product-operator", "compliance_approved").status_code == 403
+    scope = {"new_subscriptions": "stop", "existing_services": "keep_active"}
+    impact = catalog.impact(draft, "compliance-supervisor")
+    before = catalog.repository.snapshot()
+    wrong = catalog.review(draft, "compliance-supervisor", "pause", pause_scope=scope,
+                           service_impact_sha256=impact["preview_sha256"])
+    if wrong.status_code == 409:
+        assert wrong.json()["code"] == "catalog_not_controlling_revision"
+        assert catalog.repository.snapshot() == before
+        assert catalog.public() == {MODEL: 1}
+        stopped = pause(catalog, live, **scope)
+    else:
+        # Exercise the original false success all the way through the member handoff.
+        assert wrong.status_code == 200, wrong.text
+        stopped = wrong.json()
+    result = s.call("member-a", "POST", APPLICATIONS, {
+        "plan_id": "model_signal", "preceding_contract_id": member["contract_id"], "handoff_id": handoff,
+    }, expect=(201, 409))
+    assert (result.status, result.body.get("code")) == (409, "match_handoff_unavailable")
+    assert wrong.status_code == 409
+    assert not catalog.public() and stopped["service_restriction"]["new_subscriptions"] == "stop"
+    assert catalog.bound(stopped, "resume-readiness", "compliance-supervisor").status_code == 200
+    event, = catalog.events("portfolio.catalog_paused")
+    assert event["portfolio_catalog_id"] == live["id"]
+    view = s.call("member-a", "GET", "/member/portfolio-matching")
+    assert [row["portfolio_ref"] for row in view.body["candidates"]] == [other]
+
+
 def test_catalog_pause_prevents_new_subscription_after_selection(platform):
     s, _, _, customer = platform
     tenant, subject = s.world.tenant_id, customer["customer_id"]

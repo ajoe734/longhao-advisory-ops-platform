@@ -95,6 +95,33 @@ def paused(service, version=1, **source):
     return review(service, approve(service, ingest(service, version, **source)), "compliance_supervisor", "pause")
 
 
+def legacy_paused_draft(service, port, draft, role):
+    """A #737 store can already contain a second, non-controlling pause.
+
+    First verify that a new write is refused. For the old read path, generate
+    the same draft history with the real pre-listing workflow in isolation,
+    then restore that row alongside the approval in the synthetic read model.
+    """
+    before = service.repository.snapshot()
+    with pytest.raises(ConflictError) as refusal:
+        review(service, draft, role, "pause")
+    assert refusal.value.code == "catalog_not_controlling_revision"
+    assert service.repository.snapshot() == before
+
+    key = TENANT, draft["id"]
+    isolated = PortfolioCatalogService(CatalogRepository(), clock=port.clock)
+
+    def seed(state):
+        state.records[key] = before.records[key]
+        state.lineage[TENANT, draft["portfolio_ref"]] = [draft["id"]]
+
+    isolated.repository.atomic(seed)
+    review(isolated, draft, role, "pause")
+    historical = isolated.repository.snapshot().records[key]
+    service.repository.atomic(lambda state: state.records.update({key: historical}))
+    return service.get_staff(STAFF, draft["id"]).data
+
+
 def readiness(service, record, actor=STAFF, **changes):
     return service.check_resume_readiness(actor, record["id"], **{
         "expected_version": record["version"], "expected_portfolio_ref": record["portfolio_ref"],
@@ -228,10 +255,11 @@ def test_revision_received_and_reviewed_before_the_pause_is_not_recovery(catalog
     ("compliance_supervisor", "pause", "paused"),
 ])
 def test_reviews_of_a_returned_or_stopped_revision_do_not_count(catalog, role, action, state):
-    service, _ = catalog
+    service, port = catalog
     record = paused(service)
     second = review(service, review(service, ingest(service, 2), *STEPS[0]), *STEPS[1])
-    second = review(service, second, role, action)
+    second = (legacy_paused_draft(service, port, second, role) if action == "pause"
+              else review(service, second, role, action))
     result = verdicts(readiness(service, record))
     for name in ("product_review", "research_review", "compliance_review"):
         assert result[name] == ("unmet", f"revision_{state}")
@@ -504,9 +532,9 @@ def test_outdated_or_wrong_binding_is_refused(catalog, change):
 
 
 def test_only_the_pause_that_holds_the_listing_can_be_checked(catalog):
-    service, _ = catalog
+    service, port = catalog
     live = approve(service, ingest(service, 1))
-    pending = review(service, ingest(service, 2), "product_operator", "pause")
+    pending = legacy_paused_draft(service, port, ingest(service, 2), "product_operator")
     for record, error in ((live, ConflictError), (pending, StaleVersionError)):
         with pytest.raises(error):
             readiness(service, record)

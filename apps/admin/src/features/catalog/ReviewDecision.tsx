@@ -1,4 +1,4 @@
-import { changeLabels, existingServiceLabels } from "./modelStatus";
+import { changeLabels, existingServiceLabels, isPending } from "./modelStatus";
 import { formatTime } from "./PortfolioSourceDetails";
 import { ServiceDecisions, serviceDecisions, undecidedServices } from "./ServiceDecisions";
 import { affectedCount } from "./serviceImpact";
@@ -153,7 +153,9 @@ export function ReviewDecisionFields({ record, baseline, action, fields, impact 
       <p>目錄核定是服務產品治理，每次對客建議仍須分析師確認。</p>
     </>}
     {action === "pause" && <>
-      <p>限制在伺服器接受時立即生效。歷史報告與回執保留，不會移轉客戶到其他模型。</p>
+      <p>{isPending(record)
+        ? "首次核定前，暫停只會中止本版上架審查。模型尚未開放訂閱。"
+        : "限制在伺服器接受時立即生效。歷史報告與回執保留，不會移轉客戶到其他模型。"}</p>
       <label>新訂閱處理<select {...control("new_subscriptions")}>
         <option value="">請選擇</option>
         <option value="pause">暫停新訂閱</option>
@@ -166,7 +168,7 @@ export function ReviewDecisionFields({ record, baseline, action, fields, impact 
         <input type="text" autoComplete="off" maxLength={120} {...control("follow_up_owner")} /></label>
       {!impact && <label>影響未查證時<select {...control("emergency")}>
         <option value="">先查詢服務影響</option>
-        <option value="yes">緊急限制先行生效，事後補查</option>
+        <option value="yes">{isPending(record) ? "先暫停本版審查，事後補查" : "緊急限制先行生效，事後補查"}</option>
       </select>{note("emergency")}</label>}
     </>}
     {action === "request_changes" && record.listing_state === "approved" &&
