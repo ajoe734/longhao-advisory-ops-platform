@@ -1101,3 +1101,32 @@ test("UC-07-D a refresh must match the original batch and item list", async t =>
   assert.deepEqual(batchRows(), ["簽署處理中", "明確失敗"]);
   onlyBatchPosted(server);
 });
+
+test("UC-07-D an older tab still checks the ordered version IDs before clearing its key", async t => {
+  const server = await mount(t);
+  await server.close();
+  const slot = "longhao.admin.m07.batch.v2:" + identity.actor_id + ":" + main.id;
+  const original = { key: "previous-request", tenant: main.tenant_id, scope: JSON.stringify([[main.id, second.id], []]) };
+  window.sessionStorage.setItem(slot, JSON.stringify(original));
+  await server.open();
+  server.find = () => Response.json(accepted([main, third]));
+  await click(button("查詢原批次"));
+  assert.deepEqual(JSON.parse(window.sessionStorage.getItem(slot)), original);
+  server.find = () => Response.json(accepted([main, second]));
+  await click(button("查詢原批次"));
+  assert.equal(window.sessionStorage.length, 0);
+  assert.equal(server.posts.length, 0);
+});
+
+test("UC-07-D the original receipt may sort the same required review IDs", async t => {
+  const server = await mount(t, { others: [{ ...second, required_review_ids: [id(17), id(16)] }],
+    batch: () => Response.json(accepted([main, { ...second, required_review_ids: [id(16), id(17)] }]), { status: 202 }) });
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  onlyBatchPosted(server);
+  assert.deepEqual(server.posts[0].body.items[1].required_review_ids, [id(17), id(16)]);
+  assert.deepEqual(batchRows(), ["簽署處理中", "簽署處理中"]);
+  assert.equal(window.sessionStorage.length, 0);
+});
