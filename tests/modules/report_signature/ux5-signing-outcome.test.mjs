@@ -288,6 +288,56 @@ test("UC-07-D a 404 cannot clear a legacy batch of unknown ownership", async t =
   assert.equal(server.posts.length, 0);
 });
 
+test("UC-07-D only the original company can confirm an absent batch", async t => {
+  const server = await mount(t, { others: [second] });
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  await server.close();
+  server.row = { ...main, tenant_id: id(12) };
+  let queries = 0;
+  server.find = () => { queries++; return problem(404, "resource_not_found"); };
+  await server.open();
+  await click(button("查詢原批次"));
+  assert.equal(queries, 0);
+  assert.match(page(), /請切回原公司/);
+  await server.close();
+  server.row = main;
+  await server.open();
+  await click(button("查詢原批次"));
+  assert.equal(queries, 1);
+  assert.equal(window.sessionStorage.length, 0);
+  assert.equal(server.posts.length, 1);
+});
+
+test("UC-07-D a late original receipt cannot erase a newer pending request", async t => {
+  const reply = Promise.withResolvers();
+  const server = await mount(t, { others: [second], batch: () => reply.promise });
+  async function submit() {
+    await click(button("查詢本人簽署資格"));
+    await click(boxes()[0]);
+    await click(consent());
+    await click(button("確認簽署"));
+  }
+  await submit();
+  await server.close();
+  await server.open();
+  await click(button("查詢原批次"));
+  assert.match(page(), /確認沒有送出任何簽署/);
+  server.batch = () => problem(503, "UNAVAILABLE");
+  await submit();
+  assert.equal(server.posts.length, 2);
+  await act(async () => { reply.resolve(Response.json(accepted([main, second]), { status: 202 })); });
+  await server.close();
+  await server.open();
+  let lookup;
+  server.find = path => { lookup = path; return Response.json(accepted([main, second])); };
+  await click(button("查詢原批次"));
+  assert.equal(lookup, "/signing-batches/by-request/" + encodeURIComponent(server.posts[1].key));
+  assert.equal(server.posts.length, 2);
+});
+
 test("a lost batch reply survives a reload and is looked up by its original key", async t => {
   const server = await mount(t, { others: [second] });
   await click(button("查詢本人簽署資格"));
