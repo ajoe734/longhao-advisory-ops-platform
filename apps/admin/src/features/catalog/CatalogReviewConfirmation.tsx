@@ -70,6 +70,7 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
   const recheck = record.listing_state === "pending_compliance" && role === "research_supervisor";
   const waiting = role ? roleLabels[role] : undefined;
   const forward = record.allowed_actions.some(item => item !== "request_changes" && item !== "pause");
+  const denied = !action && isPending(record) && !record.source_change && !recheck && !forward;
   const guidance = !action && pauseGuidance(record, records);
   return <section className="panel worklist-state work-item catalog-review" aria-labelledby="catalog-review-title">
     <h3 id="catalog-review-title" ref={title} tabIndex={-1}>上架審查與服務影響確認</h3>
@@ -91,11 +92,10 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
     {record.source_change
       ? <SourceChangeNotice record={record} records={records} />
       : recheck ? <p role="status">暫停後須由研究主管重新核對本版來源、風險與展示權利，法遵才能核定。原限制仍有效。</p>
-      : !action && isPending(record) && (forward
-        ? <p role="status" data-state="approvable"><strong>可審查</strong>，請核對差異與影響後決定。</p>
-        : <StatePanel kind="denied" title="權限不足，只顯示審查摘要"
-          reference={`待${waiting ?? "權責人員"}決定，請轉交處理`} />)}
-    <div className="catalog-review-columns">
+      : denied ? <StatePanel kind="denied" title="權限不足，只顯示審查摘要"
+          reference={`待${waiting ?? "權責人員"}決定，請轉交處理`} />
+      : !action && isPending(record) && <p role="status" data-state="approvable"><strong>可審查</strong>，請核對差異與影響後決定。</p>}
+    {denied ? <Differences {...subject} /> : <div className="catalog-review-columns">
       <Differences {...subject} />
       <form noValidate aria-label="審查決定" onSubmit={confirm} id="catalog-review-form">
         <h4>{action ? actionLabel(action) : "審查結論"}</h4>
@@ -114,7 +114,7 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
           onClick={() => void impact.read()}>{impact.known ? "重新查證服務影響" : "查詢服務影響"}</button>}
         <p className="catalog-boundary">本次只審查此型錄版本。預覽不代表核定，也不會變更會員權益。</p>
       </section>
-    </div>
+    </div>}
     <footer className="worklist-controls">
       <button type="button" onClick={onCancel}>取消</button>
       {action && <button type="submit" form="catalog-review-form" className="primary" disabled={impact.busy}>

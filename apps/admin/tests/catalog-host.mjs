@@ -122,7 +122,9 @@ export async function backend(t) {
     run: code => exchange({ run: code }),
     posts: suffix => calls.filter(call => call.method === "POST" && (!suffix || call.url.pathname.endsWith(suffix))),
     async fetch(path, init = {}) {
-      if (path === "/health/ready") return Response.json({ modules: [{ module_id: "M05", status: "loaded" }] });
+      if (path === "/health/ready") return Response.json({
+        status: "degraded", loaded_modules: 1, modules: [{ module_id: "M05", status: "loaded" }],
+      });
       if (path === "/internal/platform/dev-identities") return Response.json({ items: Object.keys(actors).map(key => ({
         key, actor_type: "human", actor_id: actors[key], roles: [roles[key]], group: "合成", label: key, authorization: key,
       })) });

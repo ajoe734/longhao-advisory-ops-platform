@@ -77,6 +77,7 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
 
   // A — after submission the same operator cannot approve. An unknown receipt only permits lookup.
   await open("product");
+  await read(page.locator(".status.loaded"), "1/14 已載入・本機降級模式");
   const [model, source, times] = await row("model-a").evaluate(tr =>
     Array.from(tr.cells).slice(0, 3).map(cell => cell.innerText));
   assert.match(model, /^平衡模型\nbalanced · TW · model-a$/);
@@ -89,9 +90,20 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
   await click(review, "確認送出上架審查");
   await read(review, "只顯示審查摘要");
   assert.equal(await button(review, "確認核定此版本").count(), 0);
+  assert.equal(await review.locator("form,input,select,textarea").count(), 0);
+  assert.deepEqual(await review.getByRole("button").allInnerTexts(), ["取消"]);
   await capture("S02.2-denied", review);
+  await click(review, "取消");
+  await click(details, "查看上架審查");
+  await read(review, "只顯示審查摘要");
+  assert.deepEqual(await review.getByRole("button").allInnerTexts(), ["取消"]);
+  assert.equal(server.posts("/reviews").length, 1);
 
   const risk = row("model-b", 2);
+  assert.equal(await button(risk, "評估暫停影響").count(), 0);
+  await click(risk, "核對詳情");
+  await read(details, "最新核定版 v1");
+  assert.ok(await button(details, "評估暫停影響").isDisabled());
   await decide(risk, "送出上架審查", "待研究核對");
   await open("research");
   await decide(row("model-a"), "研究核對完成", "待法遵核准");
