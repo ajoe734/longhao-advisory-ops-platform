@@ -454,6 +454,17 @@ def _validate_dev10_passed_causal_fields(
             _count_http(http_responses, "POST", f"/api/v1/catalog/portfolios/{cat_id}/reviews", (200,)) >= 4,
             f"{item_id}: expected >= 4 POST review 200 calls for {cat_id}",
         )
+        reviews = [
+            r for r in http_responses
+            if r.get("method") == "POST" and r.get("path") == f"/api/v1/catalog/portfolios/{cat_id}/reviews"
+        ]
+        require(
+            [(r.get("request_body") or {}).get("action") for r in reviews]
+            == ["product_verified", "research_verified", "compliance_approved", "pause"]
+            and [r.get("if_match") for r in reviews]
+            == [f'"{original_ids["version"] - 4 + step}"' for step in range(4)],
+            f"{item_id}: reviews must verify, approve and pause {cat_id} in order up to version {original_ids['version']}",
+        )
         require(
             _count_http(http_responses, "GET", "/api/v1/member/catalog/portfolios", (200,)) >= 3,
             f"{item_id}: expected >= 3 GET /api/v1/member/catalog/portfolios 200 calls (before approve, after approve, after pause)",
@@ -645,6 +656,14 @@ def _validate_dev10_passed_causal_fields(
                 d_act.get("denominator") == mature_denom and _is_positive_int(d_act.get("denominator")),
                 f"{item_id}: s01_mature_denominator_visible_after_roundtrip denominator mismatch: expected {mature_denom!r}, got {d_act!r}",
             )
+            sample = original_ids.get("mature_sample")
+            require(
+                _is_positive_int(sample)
+                and d_act.get("sample") == sample
+                and str(d_act.get("cell") or "").startswith(f"{sample}／{mature_denom}")
+                and original_ids["mature_cohorts_count"] <= original_ids["cohorts_count"],
+                f"{item_id}: mature_sample {sample!r} must match the visible cohort cell, got {d_act!r}",
+            )
         else:
             require(
                 isinstance(d_act, str) and f"／{mature_denom}" in d_act,
@@ -657,6 +676,14 @@ def _validate_dev10_passed_causal_fields(
             require(
                 rw_act.get("rule_version") == rule_ver and rw_act.get("observation_window_days") == obs_days,
                 f"{item_id}: s01_rule_and_window_visible_after_roundtrip mismatch: expected {rule_ver}/{obs_days}, got {rw_act!r}",
+            )
+            cohort = original_ids.get("mature_cohort")
+            require(
+                isinstance(cohort, dict)
+                and all(isinstance(cohort.get(key), str) and cohort[key] for key in ("offer", "month", "segment", "campaign"))
+                and rw_act.get("heading") == f"{cohort['offer']}・{rule_ver}・{cohort['month']}"
+                and rw_act.get("meta") == f"{cohort['segment']}／{cohort['campaign']}・{obs_days} 天觀察期",
+                f"{item_id}: mature_cohort {cohort!r} must match the visible cohort heading, got {rw_act!r}",
             )
         else:
             rw_str = str(rw_act or "")

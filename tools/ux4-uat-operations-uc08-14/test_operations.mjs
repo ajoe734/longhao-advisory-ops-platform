@@ -121,8 +121,10 @@ function makePassedItem(id, images, dir) {
       rule_version: "v1",
       cohorts_count: 1,
       mature_cohorts_count: 1,
+      mature_sample: 2,
       mature_denominator: 2,
       observation_window_days: 30,
+      mature_cohort: { offer: "offer", month: "2026-12", segment: "新客", campaign: "批" },
     };
     item.assertions = [
       { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
@@ -1094,6 +1096,10 @@ test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --run
       const a = it.assertions.find(x => x.check === "s01_rule_and_window_visible_after_roundtrip");
       a.actual = { rule_version: "v1", observation_window_days: 7 };
     }],
+    ["other_sample", it => { it.original_ids.mature_sample = 7; }],
+    ["other_cohort_month", it => { it.original_ids.mature_cohort.month = "2026-11"; }],
+    ["other_cohort_segment", it => { it.original_ids.mature_cohort.segment = "舊客"; }],
+    ["mature_exceeds_total", it => { it.original_ids.mature_cohorts_count = 9; }],
     ["mismatched_original_rule_version", it => {
       it.original_ids.rule_version = "v2";
     }],

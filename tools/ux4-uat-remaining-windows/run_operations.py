@@ -1864,7 +1864,7 @@ def _build_item_contracts(
         "uc19_original_assignee_cannot_process",
     )
     contracts["UC-19.return"]["required_original_id_keys"] = (
-        "report_version_id", "reassigned_staff_id", "recuse_evidence_id", "assign_evidence_id",
+        "report_version_id", "original_assignee_id", "reassigned_staff_id", "recuse_evidence_id", "assign_evidence_id",
         "before_work_version", "recuse_revision", "work_version",
     )
     contracts["UC-19.recovered"]["required_roles"] = {"hr-supervisor", "compliance-supervisor"}
@@ -2406,6 +2406,10 @@ def _validate_stateful_writes(
     elif item_id == "UC-19.return":
         require_inc("before_work_version", "recuse_revision")
         require_inc("recuse_revision", "work_version")
+        require(
+            original_ids["original_assignee_id"] != original_ids["reassigned_staff_id"],
+            "UC-19.return: work must move to a different person than the original assignee",
+        )
         rec_ev = str(original_ids.get("recuse_evidence_id") or "")
         asg_ev = str(original_ids.get("assign_evidence_id") or "")
         require(UUID_RE.fullmatch(rec_ev) is not None, f"UC-19.return: invalid recuse_evidence_id {rec_ev!r}")
@@ -2907,6 +2911,10 @@ def _validate_business_dom_values(
         require_contains("flow_control_payment", str(original_ids["payment_id"]))
         require_contains("flow_control_economics", "三條服務鏈的收入與成本")
         require_contains("flow_control_refund", str(original_ids["journal_id"]))
+        require(
+            _contains_field(str(get_dom("flow_control_refund")["actual"]), str(original_ids["recognition_id"])),
+            "flow-control: flow_control_refund must show the original recognition_id",
+        )
         require_contains("flow_control_commission_trace", "原獎金批次與退款調整")
         aml_case_id = str(original_ids["aml_case_id"])
         require(UUID_RE.fullmatch(aml_case_id) is not None, f"flow-control: invalid aml_case_id {aml_case_id!r}")
@@ -3089,6 +3097,15 @@ def _validate_business_dom_values(
         case_id = str(original_ids["aml_case_id"])
         require_contains("x9_officer_sees_case", case_id)
         require_contains("x9_supervisor_sees_case", case_id)
+        for check in ("x9_officer_sees_case", "x9_supervisor_sees_case"):
+            require(
+                f"（版本 {original_ids['case_version']}）" in str(get_dom(check)["actual"]),
+                f"X9: {check} must show case_version {original_ids['case_version']!r}",
+            )
+        require(
+            original_ids.get("cross_tenant_id") == SECOND_TENANT_ID,
+            f"X9: cross_tenant_id must be the injected second tenant, got {original_ids.get('cross_tenant_id')!r}",
+        )
         require_contains("x9_sales_denied_aml_case", "無權限檢視此資料")
         require_contains("x9_sales_neutral_panel", "申請檢核狀態")
         _validate_neutral_aml_dom(item_id, get_dom("x9_sales_neutral_panel"), (case_id, str(original_ids.get("payment_id", ""))))
@@ -3156,6 +3173,10 @@ def _validate_business_dom_values(
         require(
             str(due_row["actual"]).startswith("複核期限 ") and "—" not in str(due_row["actual"]),
             f"F19: invalid F19_review_due_visible {due_row!r}",
+        )
+        require(
+            str(due_row["actual"]) == "複核期限 " + _taipei_display_time(str(original_ids["review_due_at"])),
+            f"F19: F19_review_due_visible must show review_due_at {original_ids['review_due_at']!r}, got {due_row!r}",
         )
         require_exact_str("F19_qual_valid_until_visible", str(original_ids["qualification_valid_until"]))
         eff_dt = datetime.fromisoformat(str(original_ids["qualification_effective_at"]))
@@ -3479,6 +3500,54 @@ def _validate_business_dom_values(
                     zrows[0]["expected"] == "Asia/Taipei" and zrows[0]["actual"] == "Asia/Taipei",
                     f"midnight: {zcheck} must be 'Asia/Taipei', got {zrows[0]!r}",
                 )
+
+
+def _taipei_display_time(value: str) -> str:
+    """Format an ISO instant like the admin screens, for example 2027/1/29 下午1:02:58."""
+    instant = datetime.fromisoformat(value)
+    require(instant.utcoffset() is not None, f"timestamp without offset: {value!r}")
+    local = instant.astimezone(timezone(timedelta(hours=8)))
+    half = "上午" if local.hour < 12 else "下午"
+    return f"{local.year}/{local.month}/{local.day} {half}{local.hour % 12 or 12}:{local:%M:%S}"
+
+
+def _validate_f11_correction_handoff(original_ids: dict[str, object], assertions: list[dict[str, object]]) -> None:
+    """A not_run F11 may hand off a correction only for the original publication shown on screen."""
+    publication = original_ids.get("publication_id")
+    require(
+        original_ids.get("corrected_publication_id") == publication,
+        "F11: corrected_publication_id must equal original publication_id on not_run item",
+    )
+    require(
+        original_ids.get("publication_state") == "corrected",
+        f"F11: correction handoff requires publication_state='corrected', got {original_ids.get('publication_state')!r}",
+    )
+    correction = original_ids.get("correction_publication_id")
+    withdrawn = original_ids.get("separate_withdrawn_publication_id")
+    check_uuid(correction, "F11.original_ids.correction_publication_id")
+    require(
+        correction != publication and withdrawn != publication,
+        "F11: correction and separate withdrawn publications must differ from the original publication",
+    )
+    shown = {a["check"]: str(a["actual"]) for a in assertions if a.get("kind") == "dom" and a["passed"] is True}
+    require(
+        shown.get("F11_publication") == f"原發布 {publication}"
+        and shown.get("F11_revoked") == "狀態：corrected"
+        and _contains_field(shown.get("F11_replacement_id", ""), str(original_ids.get("correction_id")))
+        and _contains_field(shown.get("F11_replacement_id", ""), str(correction))
+        and f"更正原交付 {original_ids.get('model_delivery')}" in shown.get("F11_correction", ""),
+        "F11: correction handoff must match the original and replacement shown on screen",
+    )
+    require(
+        all(
+            _contains_field(shown.get(f"F11_{state}_id", ""), str(original_ids.get(key)))
+            for state, key in (("delivered", "model_delivery"), ("accepted", "private_delivery"), ("unknown", "unknown_delivery"))
+        )
+        and shown.get("F11_receipt") == f"回執 {original_ids.get('receipt_id')} · 事件 {original_ids.get('event_id')}"
+        and shown.get("F11_entitlement")
+        == f"權益 {original_ids.get('entitlement_id')} · 快照版本 {original_ids.get('entitlement_version')}",
+        "F11: correction handoff must keep the delivery, receipt and entitlement IDs shown on screen",
+    )
 
 
 def _validate_item(
@@ -3842,7 +3911,14 @@ def _validate_item(
             f"{item_id}: not_run item masked failing assertion: {failing_assertions[0]['check']}"
             if failing_assertions else "",
         )
-        if item_id == "X8" and original_ids.get("synthetic_webhook_replay") is not None:
+        if item_id == "F11" and (
+            original_ids.get("publication_state") == "corrected" or "corrected_publication_id" in original_ids
+        ):
+            _validate_f11_correction_handoff(original_ids, assertions)
+        if item_id == "X8" and (
+            original_ids.get("synthetic_webhook_replay") is not None
+            or "submit_count" in str(item["not_run_reason"])
+        ):
             x8_rep = original_ids.get("synthetic_webhook_replay")
             require(isinstance(x8_rep, dict), "X8: synthetic_webhook_replay must be an object")
             require(x8_rep.get("available") is True, f"X8: synthetic_webhook_replay must have available=True, got {x8_rep!r}")
@@ -3855,6 +3931,22 @@ def _validate_item(
                 and x8_rep.get("before_journal_id") == original_ids.get("journal_id")
                 and x8_rep.get("after_journal_id") == original_ids.get("journal_id"),
                 f"X8: synthetic_webhook_replay journal mismatch: {x8_rep!r}",
+            )
+            require(
+                type(x8_rep.get("before_refund_version")) is int
+                and x8_rep["before_refund_version"] == x8_rep.get("after_refund_version")
+                and x8_rep["after_refund_version"] == original_ids.get("refund_version"),
+                f"X8: synthetic_webhook_replay changed the refund version: {x8_rep!r}",
+            )
+            require(
+                x8_rep.get("receipt_id") == original_ids.get("receipt_id"),
+                f"X8: synthetic_webhook_replay receipt mismatch: {x8_rep!r}",
+            )
+            x8_seen = {a["check"]: str(a["actual"]) for a in assertions if a["passed"] is True}
+            require(
+                _contains_field(x8_seen.get("x8_pending_unknown", ""), str(original_ids.get("pending_refund_id")))
+                and x8_seen.get("x8_same_lookup_key") == original_ids.get("lookup_key_sha256"),
+                "X8: pending refund and lookup key must match the screen readback",
             )
             require(x8_rep.get("duplicate_status") == "duplicate", f"X8: expected duplicate_status='duplicate', got {x8_rep.get('duplicate_status')!r}")
             require(x8_rep.get("quarantined_status") == "quarantined", f"X8: expected quarantined_status='quarantined', got {x8_rep.get('quarantined_status')!r}")
@@ -3919,10 +4011,11 @@ HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("UC-18.exception", "F17", (("material_id", "material_id"),)),
     ("UC-18.return", "UC-18.normal", (("material_id", "material_id"), ("material_version", "before_version"), ("revised_revision_sha256", "approved_revision_sha256"))),
     ("UC-18.normal", "UC-18.recovered", (("material_id", "material_id"), ("use_id", "use_id"), ("approved_revision_sha256", "approved_revision_sha256"), ("creator_id", "creator_id"), ("reviewer_id", "reviewer_id"), ("material_version", "version"))),
+    ("UC-18.recovered", "flow-control", (("material_id", "material_id"),)),
     ("UC-18.recovered", "F17", (("material_id", "material_id"), ("use_id", "use_id"), ("version", "material_version"))),
     ("UC-19.entry", "UC-19.normal", (("staff_id", "staff_id"),)),
     ("UC-19.normal", "UC-19.exception", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "change_version"), ("people_version", "people_version"))),
-    ("UC-19.exception", "UC-19.return", (("report_version_id", "report_version_id"), ("work_version", "before_work_version"))),
+    ("UC-19.exception", "UC-19.return", (("report_version_id", "report_version_id"), ("work_version", "before_work_version"), ("staff_id", "original_assignee_id"))),
     ("UC-19.normal", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "before_change_revision"))),
     ("UC-19.exception", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "before_staff_revision"))),
     ("UC-19.recovered", "F19", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "people_version"), ("change_version", "change_version"))),
@@ -3932,6 +4025,7 @@ HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("UC-20.normal", "UC-20.exception", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
     ("UC-20.exception", "UC-20.return", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
     ("UC-20.return", "UC-20.recovered", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
+    ("UC-20.recovered", "flow-control", (("audit_plan_id", "audit_plan_id"), ("version", "audit_plan_version"), ("evidence_pack_sha256", "evidence_pack_sha256"))),
     ("UC-20.normal", "UC-20.recovered", (("evidence_pack_sha256", "evidence_pack_sha256"),)),
     ("UC-21.entry", "UC-21.normal", (("unknown_delivery", "unknown_delivery"),)),
     ("UC-21.normal", "UC-21.exception", (("unknown_delivery", "unknown_delivery"), ("recovery_version", "before_version"))),

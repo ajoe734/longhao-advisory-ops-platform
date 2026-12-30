@@ -1067,10 +1067,10 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
       return { text: caseId, responses: [{ url: "/api/v1/aml/cases", status: 200, body: { items: [{ id: caseId }] } }] };
     }
     if (op === "click" && String(info.target).includes(".m04-case-row")) {
-      return { text: `案件 ${caseId}`, responses: [{ url: `/api/v1/aml/cases/${caseId}`, status: 200, body: { id: caseId, version: 1 } }] };
+      return { text: `案件 ${caseId} 目前階段：已解除（版本 1）`, responses: [{ url: `/api/v1/aml/cases/${caseId}`, status: 200, body: { id: caseId, version: 1 } }] };
     }
     if (op === "visit" && info.role === "aml-supervisor") {
-      return { text: `案件 ${caseId}`, responses: [{ url: `/api/v1/aml/cases/${caseId}`, status: 200, body: { id: caseId, version: 1 } }] };
+      return { text: `案件 ${caseId} 目前階段：已解除（版本 1）`, responses: [{ url: `/api/v1/aml/cases/${caseId}`, status: 200, body: { id: caseId, version: 1 } }] };
     }
     if (op === "visit" && info.role === "sales" && info.route === `/aml/cases/${caseId}`) {
       return { text: "無權限檢視此資料", responses: omitSalesResp ? [] : [{ url: `/api/v1/aml/cases/${caseId}`, status: salesStatus, body: {} }] };
@@ -1337,7 +1337,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
           ],
         };
       }
-      if (op === "visit" && info.route === "/finance/refunds/ref-1") return { text: "jrn-1", responses: [{
+      if (op === "visit" && info.route === "/finance/refunds/ref-1") return { text: "jrn-1 原認列 earned", responses: [{
         url: "/api/v1/finance/refunds/ref-1/impact", status: 200, body: {
           allocation_snapshot_id: "snapshot", journal: { source_id: "ref-1" }, provider_receipt_asset_id: "receipt",
           refund: { version: 1, id: "ref-1", original_payment_id: "pay-1", confirmed_at: "2026-12-10T00:00:00Z",
@@ -3828,6 +3828,8 @@ test("DEV-10 X8 keeps honest not_run when UI lacks replay button and records syn
           journal_id: journalId,
           before_journal_id: journalId,
           after_journal_id: journalId,
+          before_refund_version: 3,
+          after_refund_version: 3,
           receipt_id: receiptId,
           duplicate_status: "duplicate",
           quarantined_status: "quarantined",
@@ -3855,6 +3857,8 @@ test("DEV-10 X8 keeps honest not_run when UI lacks replay button and records syn
           journal_id: journalId,
           before_journal_id: journalId,
           after_journal_id: journalId,
+          before_refund_version: 3,
+          after_refund_version: 3,
           receipt_id: receiptId,
           duplicate_status: "duplicate",
           quarantined_status: "quarantined",
@@ -3866,6 +3870,9 @@ test("DEV-10 X8 keeps honest not_run when UI lacks replay button and records syn
     },
     page,
   });
+  await assert.rejects(() => dispatchItem(badCtx), /simulation failed/i);
+  badCtx.records.dev10.x8_replay.submit_count = 1;
+  badCtx.records.dev10.x8_replay.after_refund_version = 4;
   await assert.rejects(() => dispatchItem(badCtx), /simulation failed/i);
 });
 
@@ -4050,7 +4057,7 @@ test("DEV-10 PR #738 regressions: UC-19.return prefers dev10 work item and scope
   assert.ok(prepIdx > scrollFnIdx && origScrollIdx > prepIdx);
 });
 
-function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorResponse = false } = {}) {
+function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorResponse = false, hideReassignedRow = false } = {}) {
   const reportId = "rv-uc19-return";
   const signerId = "staff-signer-1";
   const nextAssignee = "staff-analyst-2";
@@ -4165,7 +4172,12 @@ function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorRe
           },
         }),
       }),
-      waitFor: async () => {},
+      waitFor: async () => {
+        if (hideReassignedRow && assignRefreshed && role === "analyst-signer") {
+          throw new Error("reassigned work row is not on screen");
+        }
+      },
+      scrollIntoViewIfNeeded: async () => {},
       innerText: async () => (assignRefreshed ? `承辦 ${nextAssignee}` : "承辦 待安排"),
     };
   }
@@ -4261,6 +4273,12 @@ test("UC-19.return scopes work-items waits by role and awaits post-recuse and po
   assert.ok(assignCheck && assignCheck.passed === true);
   assert.deepEqual(assignCheck.expected, { revision: 4, assignee_id: probe.nextAssignee });
   assert.deepEqual(assignCheck.actual, { revision: 4, assignee_id: probe.nextAssignee });
+});
+
+test("UC-19.return never treats a missing reassigned row as blocked for the original assignee", async () => {
+  const probe = peopleReturnFixture({ hideReassignedRow: true });
+  await assert.rejects(() => dispatchItem(probe.ctx), /reassigned work row is not on screen/);
+  assert.equal(probe.item.assertions.some(a => a.check === "uc19_original_assignee_cannot_process"), false);
 });
 
 test("UC-19.return rejects wrong-role analyst-signer work-items response during research-supervisor visit", async () => {

@@ -106,6 +106,10 @@ def _sample_value_for_id_key(key: str) -> object:
         return "no_match"
     if key == "matching_reason":
         return "suitability_denied"
+    if key == "reassigned_staff_id":
+        return "00000000-0000-4000-8000-0000000000f1"
+    if key == "cross_tenant_id":
+        return ro.SECOND_TENANT_ID
     if key == "recuse_evidence_id":
         return "00000000-0000-4000-8000-0000000000e1"
     if key == "assign_evidence_id":
@@ -324,14 +328,14 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "sales_economics_visible": "三條服務鏈的收入與成本",
         "flow_control_payment": str(original_ids.get("payment_id")),
         "flow_control_economics": "三條服務鏈的收入與成本",
-        "flow_control_refund": str(original_ids.get("journal_id")),
+        "flow_control_refund": f"{original_ids.get('journal_id')} {original_ids.get('recognition_id')}",
         "flow_control_commission_trace": "原獎金批次與退款調整",
         "flow_control_aml_case": f"案件 {original_ids.get('aml_case_id')}",
         "flow_control_audit_independent_review": f"獨立複核 {original_ids.get('evidence_pack_sha256')}",
         "x3_assessment_visible": "適合度詳情 不適合",
         "x3_no_match_reason_visible": "適合度未通過，停止推薦",
         "x3_matching_assessment_visible": str(original_ids.get("assessment_id")),
-        "F19_review_due_visible": "複核期限 2027/1/26 下午7:44:32",
+        "F19_review_due_visible": "複核期限 2027/1/26 上午8:00:00",
         "F19_reassignment_effect_visible": str(original_ids.get("reassigned_staff_id")),
         "flow_control_sales_neutral_aml": "申請檢核狀態",
         "flow_control_material_visible": "v2",
@@ -392,11 +396,11 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "x6_kpi_denied": "目前身分無權查看此資料。",
         "x6_reviewer_sees_pending": str(original_ids.get("signature_id")),
         "x7_delivery_visible": str(original_ids.get("model_delivery")),
-        "x8_pending_unknown": "外部結果未知，待查原單",
+        "x8_pending_unknown": f"退款 {original_ids.get('pending_refund_id')} 外部結果未知，待查原單",
         "x8_confirmed_single_journal": str(original_ids.get("journal_id")),
         "x8_single_submission_after_replay": str(original_ids.get("receipt_id")),
-        "x9_officer_sees_case": str(original_ids.get("aml_case_id")),
-        "x9_supervisor_sees_case": str(original_ids.get("aml_case_id")),
+        "x9_officer_sees_case": f"案件 {original_ids.get('aml_case_id')} 目前階段：已解除（版本 {original_ids.get('case_version')}）",
+        "x9_supervisor_sees_case": f"案件 {original_ids.get('aml_case_id')} 目前階段：已解除（版本 {original_ids.get('case_version')}）",
         "x9_sales_denied_aml_case": "無權限檢視此資料",
         "x9_sales_neutral_panel": "申請檢核狀態",
         "uc16_service_line_visible": f"{original_ids.get('invoice_line_id')} 34285.71 TWD",
@@ -874,7 +878,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         http_responses.append(dict(http_responses[0]))
 
     if item_id == "flow-control":
-        original_ids.update(commission_recipient_id="person-1", reversal_currency="TWD")
+        original_ids.update(commission_recipient_id="person-1", reversal_currency="TWD", audit_plan_version=8)
     if item_id == "X9":
         original_ids.update(cross_tenant_id=ro.SECOND_TENANT_ID)
     if item_id == "UC-19.return":
@@ -1129,11 +1133,11 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
             ]
             leg_http = [
                 {"method": "GET", "path": "/api/v1/member/catalog/portfolios", "status": 200},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200},
+                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "product_verified"}, "if_match": '"1"'},
+                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "research_verified"}, "if_match": '"2"'},
+                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "compliance_approved"}, "if_match": '"3"'},
                 {"method": "GET", "path": "/api/v1/member/catalog/portfolios", "status": 200},
-                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200},
+                {"method": "POST", "path": "/api/v1/catalog/portfolios/cat-v4/reviews", "status": 200, "request_body": {"action": "pause"}, "if_match": '"4"'},
                 {"method": "GET", "path": "/api/v1/member/catalog/portfolios", "status": 200},
             ]
             leg_assertions = [
@@ -1197,8 +1201,10 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
                 rule_version="v1",
                 cohorts_count=1,
                 mature_cohorts_count=1,
+                mature_sample=2,
                 mature_denominator=2,
                 observation_window_days=30,
+                mature_cohort={"offer": "offer", "month": "2026-12", "segment": "新客", "campaign": "批"},
             )
             leg_ui = [{"type": "click", "target": "S02"}, {"type": "click", "target": "S01"}]
             leg_http = [
@@ -3391,19 +3397,28 @@ class RemainingReceiptTests(unittest.TestCase):
             folder = Path(tmp)
             ops, _, _ = _build_bundle(folder, scope="remaining-all")
 
-            def _check_rejected(label: str, mutate) -> None:
+            fff = "00000000-0000-4000-8000-000000000fff"
+
+            def _validate_copy(mutate) -> None:
                 cand = deepcopy(ops)
                 mutate(cand)
-                with self.assertRaises(ValueError, msg=f"expected rejection for {label}"):
-                    ro.validate_operations_data(
-                        cand,
-                        expected_ids=ro.SCOPES["remaining-all"],
-                        candidate_sha=ro.EXPECTED_TOOL_SHA,
-                        product_sha=ro.EXPECTED_PRODUCT_SHA,
-                        uat_pr=ro.EXPECTED_UAT_PR,
-                        runner_sha=RUNNER_SHA,
-                        folder=folder,
-                    )
+                ro.validate_operations_data(
+                    cand,
+                    expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=ro.EXPECTED_UAT_PR,
+                    runner_sha=RUNNER_SHA,
+                    folder=folder,
+                )
+
+            def _check_accepted(label: str, mutate) -> None:
+                with self.subTest(label):
+                    _validate_copy(mutate)
+
+            def _check_rejected(label: str, mutate) -> None:
+                with self.subTest(label), self.assertRaises(ValueError, msg=f"expected rejection for {label}"):
+                    _validate_copy(mutate)
 
             # Finding 4: F11 unrelated withdrawn publication / mismatched corrected_publication_id
             _check_rejected("F11_unrelated_withdrawn", lambda o: next(x for x in o["items"] if x["id"] == "F11")["original_ids"].update(corrected_publication_id="00000000-0000-4000-8000-000000000fff"))
@@ -3427,6 +3442,70 @@ class RemainingReceiptTests(unittest.TestCase):
                     "journal_count_after": 1,
                 }
             _check_rejected("X8_submit_count_2", _mut_x8)
+            def _x8_not_run(o, **changes):
+                it = next(x for x in o["items"] if x["id"] == "X8")
+                ids = it["original_ids"]
+                it.update(status="not_run", not_run_reason="重放 submit_count=1，無重放入口", missing_prerequisites=["重放入口"])
+                it["http_responses"] = [r for r in it["http_responses"] if r["method"] != "POST" or "/operations/recovery/" in r["path"]]
+                ids["synthetic_webhook_replay"] = {
+                    "available": True, "refund_id": ids["confirmed_refund_id"], "journal_id": ids["journal_id"],
+                    "before_journal_id": ids["journal_id"], "after_journal_id": ids["journal_id"],
+                    "before_refund_version": ids["refund_version"], "after_refund_version": ids["refund_version"],
+                    "receipt_id": ids["receipt_id"], "duplicate_status": "duplicate",
+                    "quarantined_status": "quarantined", "submit_count": 1, "journal_count_after": 1, **changes,
+                }
+                return ids
+
+            _check_accepted("X8_complete_handoff", _x8_not_run)
+            _check_rejected("X8_replay_changed_version", lambda o: _x8_not_run(o, after_refund_version=99))
+            _check_rejected("X8_replay_other_receipt", lambda o: _x8_not_run(o, receipt_id="other"))
+            _check_rejected("X8_claims_replay_without_evidence", lambda o: _x8_not_run(o).pop("synthetic_webhook_replay"))
+            _check_rejected("X8_other_pending_refund", lambda o: _x8_not_run(o).update(pending_refund_id=fff))
+
+            def _f11_not_run(o, **changes):
+                it = next(x for x in o["items"] if x["id"] == "F11")
+                ids = it["original_ids"]
+                it.update(status="not_run", not_run_reason="corrected 與 withdrawn 互斥", missing_prerequisites=["同筆撤回"])
+                correction_pub = "00000000-0000-4000-8000-000000000c0f"
+                ids.update(
+                    publication_state="corrected", corrected_publication_id=ids["publication_id"],
+                    correction_publication_id=correction_pub, separate_withdrawn_publication_id=fff, **changes,
+                )
+                for a in it["assertions"]:
+                    if a["check"] == "F11_revoked":
+                        a.update(expected="狀態：corrected", actual="狀態：corrected")
+                    if a["check"] == "F11_replacement_id":
+                        a.update(actual=f"{correction_pub} 交付 {ids['correction_id']}")
+                return ids
+
+            _check_accepted("F11_complete_handoff", _f11_not_run)
+
+            # PR #710 originals predate the correction and replay fields and must stay readable.
+            def _legacy_not_run(o):
+                f11 = _f11_not_run(o)
+                for key in ("corrected_publication_id", "correction_publication_id", "separate_withdrawn_publication_id"):
+                    del f11[key]
+                f11["publication_state"] = "published"
+                _x8_not_run(o).pop("synthetic_webhook_replay")
+                next(x for x in o["items"] if x["id"] == "X8")["not_run_reason"] = "管理端無重放 PSP 退款回調入口"
+
+            _check_accepted("legacy_710_not_run", _legacy_not_run)
+            _check_rejected("F11_handoff_without_original", lambda o: _f11_not_run(o).pop("corrected_publication_id"))
+            _check_rejected("F11_handoff_unrelated_withdrawn", lambda o: _f11_not_run(o).update(corrected_publication_id=fff))
+            _check_rejected("F11_handoff_other_correction", lambda o: _f11_not_run(o).update(correction_publication_id=fff))
+            _check_rejected("F11_handoff_other_unknown", lambda o: _f11_not_run(o).update(unknown_delivery=fff))
+
+            for iid, changes in (
+                ("flow-control", {"recognition_id": fff}),
+                ("flow-control", {"material_id": fff}),
+                ("flow-control", {"audit_plan_version": 99}),
+                ("UC-19.return", {"original_assignee_id": fff}),
+                ("UC-19.return", {"original_assignee_id": _sample_value_for_id_key("reassigned_staff_id")}),
+                ("F19", {"review_due_at": "2027-01-27T00:00:00+00:00"}),
+                ("X9", {"case_version": 99}),
+                ("X9", {"cross_tenant_id": None}),
+            ):
+                _check_rejected(f"{iid}_{changes}", lambda o, iid=iid, changes=changes: next(x for x in o["items"] if x["id"] == iid)["original_ids"].update(changes))
             # Finding 5: UC-19.exception mutated report_version_id
             _check_rejected("UC-19.exception_report_version_mismatch", lambda o: next(x for x in o["items"] if x["id"] == "UC-19.exception")["original_ids"].update(report_version_id="00000000-0000-4000-8000-000000000fff"))
             # Finding 5: UC-19.return deleted POST evidence_id
@@ -3493,31 +3572,6 @@ class RemainingReceiptTests(unittest.TestCase):
         self.assertNotIn(ro.SECOND_TENANT_KEY, ro.VALID_SYNTHETIC_ROLES)
         self.assertNotEqual(ro.SECOND_TENANT_ID, "3e624789-e990-5c6b-bf39-82de2afce2c8")
 
-        # Resolve canonical repo root cleanly even inside an isolated git worktree.
-        common_dir = subprocess.check_output(
-            ["git", "rev-parse", "--git-common-dir"],
-            cwd=Path(__file__).resolve().parent,
-            text=True,
-        ).strip()
-        common_path = Path(common_dir)
-        if not common_path.is_absolute():
-            common_path = (Path(__file__).resolve().parent / common_path).resolve()
-        canonical_root = common_path.parent
-        audit_json = canonical_root / ".artifacts" / "ux4-uat-acceptance-audit-7253c900" / "reconcile-390.json"
-        if not audit_json.is_file():
-            self.skipTest(f"canonical audit artifact not present on this host: {audit_json}")
-        doc = json.loads(audit_json.read_text(encoding="utf-8"))
-        self.assertEqual(doc["total"], 390)
-        self.assertEqual(doc["missing"], 0)
-        self.assertEqual(doc["passed"], 119)
-        self.assertEqual(doc["failed"], 6)
-        self.assertEqual(doc["not_run"], 265)
-        self.assertFalse(doc["operational_acceptance_eligible"])
-        self.assertEqual(doc["acceptance"], "pending")
-        ids = [row["id"] for row in doc["items"]]
-        self.assertEqual(len(ids), 390)
-        self.assertEqual(len(set(ids)), 390)
-
         # Reject duplicate item ID in validate_operations_data and wrong runner_sha / product_sha.
         with tempfile.TemporaryDirectory(prefix="ux4-dev10-neg-") as tmp:
             folder = Path(tmp)
@@ -3559,6 +3613,32 @@ class RemainingReceiptTests(unittest.TestCase):
                     runner_sha=RUNNER_SHA,
                     folder=folder,
                 )
+
+    def test_dev10_canonical_audit_baseline(self) -> None:
+        # Resolve canonical repo root cleanly even inside an isolated git worktree.
+        common_dir = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+        ).strip()
+        common_path = Path(common_dir)
+        if not common_path.is_absolute():
+            common_path = (Path(__file__).resolve().parent / common_path).resolve()
+        canonical_root = common_path.parent
+        audit_json = canonical_root / ".artifacts" / "ux4-uat-acceptance-audit-7253c900" / "reconcile-390.json"
+        if not audit_json.is_file():
+            self.skipTest(f"canonical audit artifact not present on this host: {audit_json}")
+        doc = json.loads(audit_json.read_text(encoding="utf-8"))
+        self.assertEqual(doc["total"], 390)
+        self.assertEqual(doc["missing"], 0)
+        self.assertEqual(doc["passed"], 119)
+        self.assertEqual(doc["failed"], 6)
+        self.assertEqual(doc["not_run"], 265)
+        self.assertFalse(doc["operational_acceptance_eligible"])
+        self.assertEqual(doc["acceptance"], "pending")
+        ids = [row["id"] for row in doc["items"]]
+        self.assertEqual(len(ids), 390)
+        self.assertEqual(len(set(ids)), 390)
 
     def test_dev10_second_tenant_authenticator_wrapper(self) -> None:
         from types import SimpleNamespace

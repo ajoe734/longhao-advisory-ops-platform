@@ -499,6 +499,14 @@ export function validateDev10PassedItem(item) {
     if (countHttp(resps, "POST", `/api/v1/catalog/portfolios/${ids.catalog_id}/reviews`) < 4) {
       errors.push("UC-02.recovered: expected >= 4 POST review 200 calls");
     }
+    const reviews = resps.filter(r => r?.method === "POST" && r?.path === `/api/v1/catalog/portfolios/${ids.catalog_id}/reviews`);
+    const steps = ["product_verified", "research_verified", "compliance_approved", "pause"];
+    if (
+      reviews.length !== steps.length
+      || reviews.some((r, step) => r.request_body?.action !== steps[step] || r.if_match !== `"${ids.version - 4 + step}"`)
+    ) {
+      errors.push("UC-02.recovered: reviews must verify, approve and pause the candidate in order up to its version");
+    }
     if (countHttp(resps, "GET", "/api/v1/member/catalog/portfolios") < 3) {
       errors.push("UC-02.recovered: expected >= 3 GET /api/v1/member/catalog/portfolios 200 calls");
     }
@@ -622,6 +630,14 @@ export function validateDev10PassedItem(item) {
       if (denomAssert.actual.denominator !== ids.mature_denominator || !isPositiveInt(denomAssert.actual.denominator)) {
         errors.push(`UC-12.normal: s01_mature_denominator_visible_after_roundtrip denominator mismatch`);
       }
+      if (
+        !isPositiveInt(ids.mature_sample)
+        || denomAssert.actual.sample !== ids.mature_sample
+        || !String(denomAssert.actual.cell ?? "").startsWith(`${ids.mature_sample}／${ids.mature_denominator}`)
+        || ids.mature_cohorts_count > ids.cohorts_count
+      ) {
+        errors.push("UC-12.normal: mature_sample must match the visible cohort cell");
+      }
     } else if (typeof denomAssert.actual !== "string" || !denomAssert.actual.includes(`／${ids.mature_denominator}`)) {
       errors.push(`UC-12.normal: s01_mature_denominator_visible_after_roundtrip actual must confirm ／${ids.mature_denominator}`);
     }
@@ -631,6 +647,14 @@ export function validateDev10PassedItem(item) {
     } else if (rwAssert.actual && typeof rwAssert.actual === "object") {
       if (rwAssert.actual.rule_version !== ids.rule_version || rwAssert.actual.observation_window_days !== ids.observation_window_days) {
         errors.push("UC-12.normal: s01_rule_and_window_visible_after_roundtrip mismatch");
+      }
+      const cohort = ids.mature_cohort ?? {};
+      if (
+        !["offer", "month", "segment", "campaign"].every(key => nonEmptyString(cohort[key]))
+        || rwAssert.actual.heading !== `${cohort.offer}・${ids.rule_version}・${cohort.month}`
+        || rwAssert.actual.meta !== `${cohort.segment}／${cohort.campaign}・${ids.observation_window_days} 天觀察期`
+      ) {
+        errors.push("UC-12.normal: mature_cohort must match the visible cohort heading");
       }
     } else {
       const rwStr = String(rwAssert.actual ?? "");

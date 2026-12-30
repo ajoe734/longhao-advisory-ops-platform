@@ -4609,6 +4609,9 @@ async function runCross(ctx) {
           && x8Replay.journal_id === targetJournalId
           && x8Replay.before_journal_id === targetJournalId
           && x8Replay.after_journal_id === targetJournalId
+          && Number.isInteger(x8Replay.before_refund_version)
+          && x8Replay.before_refund_version === x8Replay.after_refund_version
+          && x8Replay.after_refund_version === impact?.refund?.version
           && x8Replay.receipt_id === targetReceiptId
           && x8Replay.duplicate_status === "duplicate"
           && x8Replay.quarantined_status === "quarantined"
@@ -6924,13 +6927,16 @@ async function runUc19(ctx) {
       );
       let origDomBlocked = true;
       if (origRow) {
+        // A returned row must be on screen. A missing section never counts as blocked.
         const origSection = uc19Target(ctx.page, origRow);
-        if ((await origSection.count()) > 0) {
-          origDomBlocked = (
-            (await origSection.getByRole("link", { name: "開啟簽署" }).count()) === 0
-            && (await origSection.getByRole("button", { name: "迴避此件" }).count()) === 0
-          );
-        }
+        await origSection.waitFor({ state: "visible" });
+        await origSection.scrollIntoViewIfNeeded();
+        const origText = normalizeText(await origSection.innerText());
+        origDomBlocked = (
+          containsField(origText, nextAssignee)
+          && (await origSection.getByRole("link", { name: "開啟簽署" }).count()) === 0
+          && (await origSection.getByRole("button", { name: "迴避此件" }).count()) === 0
+        );
       }
       const allowedActions = Array.isArray(origRow?.allowed_actions) ? origRow.allowed_actions : [];
       ctx.check(

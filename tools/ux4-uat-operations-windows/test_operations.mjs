@@ -105,11 +105,11 @@ function applyDev10Defaults(item) {
     ];
     item.http_responses = [
       { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "product_verified" }, if_match: '"1"' },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "research_verified" }, if_match: '"2"' },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "compliance_approved" }, if_match: '"3"' },
       { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "pause" }, if_match: '"4"' },
       { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
     ];
     item.original_ids = {
@@ -1267,6 +1267,8 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
   // UC-02.recovered, UC-04.exception, UC-07.return forged passed rejected
   for (const [badId, mutate] of [
     ["UC-02.recovered", it => { it.original_ids.paused_published_listing_version = 2; }],
+    ["UC-02.recovered", it => { it.original_ids.version = 9; }],
+    ["UC-02.recovered", it => { it.http_responses.filter(r => r.method === "POST").at(-1).request_body.action = "compliance_approved"; }],
     ["UC-04.exception", it => { it.original_ids.legendflow_state = "acknowledged"; }],
     ["UC-07.return", it => { it.original_ids.publications_for_version = 1; }],
   ]) {
