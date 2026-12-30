@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪見 [#737 的 UAT 失敗與複驗](#pr737-uat)。保留 [#737 新分支複驗](#pr737-recheck)、[#686 歷史紀錄](#pr686-recheck)、[#654 合併後退修與 S02.1 驗證](#post654)、[§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪見 [#737 合併後的停售與審查摘要退修](#post737)。保留 [#737 的 UAT 失敗與複驗](#pr737-uat)、[#737 新分支複驗](#pr737-recheck)、[#686 歷史紀錄](#pr686-recheck)、[#654 合併後退修與 S02.1 驗證](#post654)、[§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -29,9 +29,9 @@
 | B-3 核定新版及處理方式 | S02.2 | 需修改 | 有受影響對象時必須有處理方案與最新影響摘要（G09） | SF `b_e02_g09_...`；QA5 `uc02_b_material_change_...` |
 | B-4 生效並交重評 | S02.1 | 缺 | M05 轉送核定批次，M03 到期才對該次指定的有效服務或待簽申辦重評，不沿用舊受眾（G06） | SF `b_n01_g06_...`、QA5 `composed_material_change_reassesses_only_linked_customers_at_effective_time`、`composed_reassessment_boundary` |
 | B 例外 1 只改名稱或文字 | S02.2 | 已符合 | 補後端分類，仍不產生客戶工作 | QA5 `composed_catalog_relay_preserves_intake_and_does_not_reassess_copy`、UI `UC-02-B-E01` |
-| B 例外 2 處理方案未決 | S02.1／S02.2 | 需修改 | 不能核定；可先限制新推薦，既有服務另行評估 | UI `UC-02-B-E02`；SF `b_e02_...` 兩項 |
+| B 例外 2 處理方案未決 | S02.1／S02.2 | 需修改 | 處理未決時不能核定。從最新核定版停售，待審草稿仍可退修及預覽 | UI `UC-02-B-E02`、SF `b_e02_...` 兩項與 [錯版回歸](#post737) |
 | C-1 評估暫停影響 | S02.1 | 需修改 | 依當次職務與明確授權列出申辦、有效服務、待交付與已終止項目（G10、G13） | QA5 `service_impact_lists_only_the_selected_model`、`composed_scopes_and_people_revocation`、UI `UC-02-C-N01` |
-| C-2 分別指定新訂閱與既有服務 | S02.2 | 缺 | 兩者分欄；影響未查證時須明示緊急限制（G10） | SF `c_n01_g10_...`；UI `UC-02-C-N01`、`access` |
+| C-2 分別指定新訂閱與既有服務 | S02.2 | 缺 | 兩者分欄。緊急限制仍查核版本，首次核定前僅暫停審查（G10、[錯版回歸](#post737)） | SF `c_n01_g10_...`；UI `UC-02-C-N01`、`access` |
 | C-3 限制生效並保留歷史 | S02.1 | 需修改 | 列限制範圍與責任人。選配、交接、建單、修訂、送簽、承接及續期均核對可售版本。保留歷史及有效權益 | UI `UC-02-C-N01`、[退修①③與多選、重送、退補正反例](#sales-integrated) |
 | C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11） | SF `c_n01_g11_...`；UI `UC-02-C-E01`；QA5 `uc02_c_resume_...` |
 | C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 排程到期前維持原限制。到期後依範圍與排除名單恢復，不補發過時訊號，另查回執（G12） | SF `c_e01_g12_...`、`scheduled_direct_resume`、QA5 `composed_resume` |
@@ -48,8 +48,8 @@
 | S02.1 | 暫停新訂閱 | 缺 | 新訂閱與既有服務分列，歷史仍可查。排程恢復前篩選仍顯示暫停版 | UI `UC-02-B-E02`、`UC-02-C-N01`、`scheduled direct resume` |
 | S02.2 | 可核定 | 需修改 | 顯示差異、影響與生效範圍後才可決定 | UI `approvable`、`UC-02-B-N01` |
 | S02.2 | 來源改變 | 缺 | 顯示「送審後來源已變更」，不能核定 | UI `source changed` |
-| S02.2 | 權限不足 | 缺 | 只顯示審查摘要與待決角色 | UI `UC-02-A-N01`、`access` |
-| S02.2 | 同步未知 | 缺 | 說明核定已保存，只查原筆同步 | UI `UC-02-A-N01` |
+| S02.2 | 權限不足 | 缺 | 送審後及重開僅有唯讀差異、待決角色及取消鍵 | UI `S02.2 denied summary`、`UC-02-A-N01`、`access` |
+| S02.2 | 同步未知 | 缺 | 共用原筆同步查詢，收到回執後回到原審查摘要 | UI `S02.2 sync unknown`、`UC-02-A-N01` |
 
 共用狀態沿用 UX5-FOUNDATION 的 `StatePanel` 與 `useDraft`：載入、空、失敗、必填錯誤、權限、版本衝突、結果未知、退回與恢復完成。結果未知時保留原鍵與原內容，見 UI `unknown result` 三項。
 
@@ -1616,3 +1616,97 @@ python3 tests/e2e/ux5_uat/receipt.py "$RUNNER_TEMP/catalog" --product-sha "$old"
 | #737 新候選 | [PR 本文](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/737) 綁完整 SHA、同版重跑與快檢。Antigravity2 重審後由 GitHub bus 跑同版完整 CI。前述舊版畫面不得移作本版通過證據 |
 | `operational_acceptance_sha` | 尚無新合併 SHA。待同候選獨審、完整 CI、合併後以實際合併版重跑三條流程、六例外、跨模組停售及恢復，再登錄合併 SHA |
 | `ux_v5_acceptance_report` | 待合併版報告逐項連結原圖、TAP、拒權、未知查原筆與恢復 0 → 1，附獨立核驗。Windows workflow 與 `run_catalog.py` 仍固定 #654（`313f3a1f`），需由工具維護者對應新合併版。PG16 留給 hosted，外部同步、正式授權與資料新鮮度政策未驗 |
+
+<a id="post737"></a>
+
+## §0.7 PR #737 合併後退修（2026-12-30）
+
+Antigravity2 依接受審查請求 `281be4d436404513ac8b1bf9c59d6f0a` 退回 [#737](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/737)。
+原候選 `e1d83282887890442ad5bc97aaf5a68ebb2d73d1`，合併及本次基準 `4b74bc8795006fa30c5393fb1d1f9123e09cd70b`。
+指定分支從已關閉的 #686 保留原歷史。同步提交 `5472a12478aa72ed64359f66e99f0f28e08f8d23` 與基準的 Git tree 同為
+`205d0da4216459419a66ea5ed3c44c0e218dfb25`。下列修正版為 `77ad0c73edb9376fddf3eea08def4c7c566bbd65`，最終交審 SHA 與快檢另見本輪 PR。
+
+### 觸發條件、決定與查證
+
+| 退修項／驗收項 | 正式入口及修正邊界 | 原版觀察 → 本輪驗證 | 待驗 |
+| --- | --- | --- | --- |
+| B-E02、C-1～5，A1 可見而 A2 待審 | `listing.can_restrict` 以同租戶、同模型的 `latest_approval` 紀錄 ID 選版。`service.review` 在角色、狀態及版本檢查後、`atomic` 內再次判斷。`_staff_response → _allowed_actions` 套用同一規則 | 待產品、研究、法遵及同快照說明稿均可錯停 200 → 4 種草稿都回 409 `catalog_not_controlling_revision`，狀態、版本、冪等收據、稽核與 outbox 不變。草稿仍可退修或查影響。首次核定前僅暫停審查，保留恢復到原步驟 | PG16 寫入及鎖競爭留給 hosted |
+| C-2～5，A2 已核定未獲回執或已接收，對 A1 緊急停售 | `preview_service_impact` 區分待審、目前生效與已核定排程版。舊核定版退回也會宣稱停售，故與 pause 同樣檢查。沿用 `paused_holder`、`customer_record`、`service_restriction` | 舊版預覽 412 後無摘要仍回 200 → 有無摘要均無法錯停。新核定版可緊急停售，恢復條件 200，過期回執 412，兩版都不可售。A1 生效、A2 排程、A3 待審時，只能從 A2 停售，生效日仍停售 | 真實外部回執未驗 |
+| C-3 會員已選配後建單 | `test_ux5_catalog_sales.py::test_wrong_revision_pause_cannot_claim_to_stop_checkout` 走組裝服務。M05 `blocked_for_sale` → M03 `subscription_input` → M02 `_terms` | 舊版已查證影響並送 stop，但會員申辦仍回 201 → 錯版被拒，改由 A1 送 stop 只發一筆對應 A1 的暫停事件。申辦立即回 409 `match_handoff_unavailable`，其他模型仍可選，產品越權核准仍回 403 | 合併後重驗 |
+| S02.1／S02.2 錯版入口 | `CatalogWorkbench` 的清單、詳情與 `CatalogReviewConfirmation` 依伺服器操作清單，`modelStatus.pauseGuidance` 只指向同租戶同模型的可操作核定版。`ReviewDecisionFields` 分開說明首次上架前與核定後效果 | 草稿、待回執舊版及已同步舊版都能開限制 → 三個入口均無法錯停。清單載入後才換版時，`CatalogSession.refused` 顯示未生效並重讀正確版次，沒有自動重送或發出事件 | Windows 畫面待驗 |
+| S02.2 權限不足及合成主機 | `CatalogReviewConfirmation` 的拒權模式只保留差異及轉交提示。明確授權的退回、首次核定前暫停、來源變更及重新核對保留原入口。`catalog-host.mjs` 依 `app.readiness` 及 `App.tsx` 的欄位建構單模組回應 | 送審後與「查看上架審查」原可點退回及限制 → 摘要無表單、輸入欄及送出鍵，只能取消，只有一筆送審。主機由 undefined/14 改為 1/14 已載入・本機降級模式 | Windows 畫面待驗 |
+| S02.2 同步未知 | `ListingOverview.SyncField` 供詳情、審查摘要共用。`CatalogSession.checkSync → FetchCatalogApi.checkSync → check_external_sync` 綁原紀錄及版本 | 原摘要沒有查詢入口 → 從詳情查無回執後，摘要可再查原筆。三次查詢同一路徑及 If-Match v4，會員可見 0 → 1，原核定事件仍一筆，未另送 reviews。拒收與未知分開顯示 | 真實 LegendFlow 未驗 |
+| `operational_acceptance_sha` | 同候選獨審、完整 CI、合併後，依新 merge SHA 複驗 [三流程及六例外](#子流程步驟)、選配、申辦、恢復與異模型隔離 | 尚未產生新合併版 | 不以本機或前輪合併版代填 |
+| `ux_v5_acceptance_report` | `catalog-layout.test.mjs` 增加 1440×900 zh-TW 拒權兩入口、錯版限制、`S02.2-sync-unknown` 和 `S02.2-sync-confirmed`，保留 S02.1 篩選及逐件恢復 | 本 VM 不啟動瀏覽器及服務。待 Windows 新合併版原圖、TAP、獨立核驗 | Windows workflow 與 `run_catalog.py` 仍固定 #654。`tools/ux5-catalog-windows/catalog.mjs` 第 92、222–227 行仍要求拒權摘要可進退回與暫停，需工具維護者同步更新舊斷言及收據 |
+
+`PortfolioCatalogReviewRequest` 仍使用現有 enum、pause_scope 與選填摘要，錯版沿用 409 Problem。沒有變更 OpenAPI、RBAC、事件、資料表或 migration。
+`catalog.portfolio_listing_review` 既有 action、details 與 `postgres_repository.atomic` 的租戶鎖適用。歷史審查不回寫。
+測試使用合成身分、記憶體儲存、服務關聯及外部回執替身。實際權利、資料新鮮度門檻及供應商測試仍待核定。每次對客建議仍須有資格的分析師確認。
+
+### 可重現命令與執行版本
+
+Python 3.12.3、Node 22.23.5。舊版紅燈可在暫存副本重跑，無須移動工作分支。
+`92aaf2d6d688c5e35ef8bd2dc796e0b0fddf4820` 只有新增 Python 測試，與基準的產品程式相同。
+在該版執行下方第一個 pytest，6 個錯版 200 加上 1 個會員建單 201，7 敗、退出 1。
+另以原 #737 候選套入本輪測試，含排程和畫面換版的兩組各 7 敗、退出 1。
+
+```bash
+export PYTHONPATH="$PWD:$PWD/apps/api/src" LONGHAO_DECISION_SQLITE_PATH=:memory:
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+python3 -m pytest -q -p no:cacheprovider --tb=short tests/modules/catalog/test_ux5_catalog_{subflow_behavior,sales}.py -k wrong_revision_pause
+
+OUT="$(mktemp -d)"
+red="$OUT/old"
+mkdir -p "$red"
+git archive e1d83282887890442ad5bc97aaf5a68ebb2d73d1 apps/admin apps/api tests/modules/catalog qa api events config mocks project/module-manifest.json | tar -x -C "$red"
+git archive 77ad0c73edb9376fddf3eea08def4c7c566bbd65 apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/test_ux5_catalog_subflow_behavior.py | tar -x -C "$red"
+ln -s "$PWD/apps/admin/node_modules" "$red/apps/admin/node_modules"
+PYTHONPATH="$red:$red/apps/api/src" python3 -m pytest -q -p no:cacheprovider --tb=short "$red/tests/modules/catalog/test_ux5_catalog_subflow_behavior.py" -k 'wrong_revision_pause or scheduled_pause_target'
+PYTHONPATH="$red:$red/apps/api/src" node --test --test-reporter=tap --test-name-pattern='S02.2 (host|denied|sync unknown|wrong revision|stale emergency)' "$red/apps/admin/tests/catalog-subflows.test.mjs"
+```
+
+### 修正版回歸
+
+下列命令沿用上方環境，從本輪版本的根目錄執行。分組執行避免不同模組的 conftest 互相覆蓋。驗收文件以外的最終差異可用
+`git diff --stat 4b74bc8795006fa30c5393fb1d1f9123e09cd70b 77ad0c73edb9376fddf3eea08def4c7c566bbd65` 核對。
+
+```bash
+catalog_tests() { python3 -m pytest -q -p no:cacheprovider --tb=short -rs "$@"; }
+catalog_tests qa/test_ux_v4_catalog.py
+catalog_tests qa/test_ux_v5_catalog.py -k 'composed_material_change or composed_reassessment_boundary'
+catalog_tests qa/test_ux_v5_catalog.py -k 'not (composed_material_change or composed_reassessment_boundary)'
+catalog_tests tests/modules/catalog/test_ux5_catalog_sales.py
+catalog_tests tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_catalog_sales.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_host.py --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
+node --check apps/admin/tests/catalog-layout.test.mjs
+node --check apps/admin/tests/catalog-host.mjs
+(cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --tsBuildInfoFile "$OUT/app.tsbuildinfo" &&
+  node_modules/.bin/tsc -p tsconfig.node.json --tsBuildInfoFile "$OUT/node.tsbuildinfo" &&
+  node_modules/.bin/vite build --outDir "$OUT/dist")
+# Foundation 在新工作樹的 apps/admin/dist 讀取此次建置
+cp -r "$OUT/dist" apps/admin/dist
+node --test --test-reporter=tap --test-name-pattern='catalog' apps/admin/tests/foundation.test.mjs
+node --test --test-concurrency=2 --test-reporter=tap apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_sql.py
+python3 scripts/validate_docs.py
+catalog_tests tests/e2e/ux5_uat/test_catalog.py
+catalog_tests tests/modules/report_signature/test_m07_uat.py::test_uat_m07_001_missing_review_blocks_freeze_and_sign \
+  tests/modules/report_signature/test_m07_uat.py::test_uat_m07_003_unqualified_signer_is_denied_without_provider_request
+catalog_tests tests/modules/publication/test_uat.py::test_uat_m08_002_unsigned_draft_never_appears_in_publications \
+  tests/modules/publication/test_uat.py::test_non_analyst_cannot_create_series
+catalog_tests qa/test_ux_v4_crm.py qa/test_ux_v4_compliance.py \
+  qa/test_ux_v4_research.py::test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle
+```
+
+| 組別 | 執行及退出碼 |
+| --- | --- |
+| 型錄 QA4、QA5、銷售、其餘模組 | 9、13、22、15、371 過，合計 430 過、0 略過，各退出 0。兩份 PG 專用檔排除，其餘 3 個 PG 案例未選。含 SF 三流程六例外、同快照新版、B-E01 零重評、B-E02 未決限制、C-E01 重查及 C-E02 排除 |
+| 型錄 App、元件及 Foundation | 語法、TypeScript 及 Vite 建置退出 0，建置有檔案大小警告。App／元件 147 過、Foundation 3 過，各 0 略過、退出 0。含 S02.1 可新訂閱、暫停與僅既有服務回歸。JSDOM 只驗互動，未量測像素 |
+| 相容性及周邊 | 契約 358 operations、702 schemas、82 events，產生器一致、14 份 SQL 語法及文件檢查均退出 0。離線收據 75 過、M07 與 M08 各 2 過、CRM／法遵與研究 22 過，各退出 0 |
+
+中間結果分列。排程測試初稿缺合成有效服務，無重評事件可讀，退出 1。補服務後通過，該次錯誤不算產品重現。
+首輪 Python 428 過、2 敗，App 146 過、1 敗，各退出 1。兩個恢復測試向新程式寫入錯版暫停，現在先驗證拒絕且不寫入，再由隔離的正式審查流程產生同形歷史列，載入合成讀取模型，保留舊資料不得恢復的斷言。
+`ux5-review-inflight.test.mjs` 將驗證「立即生效」的取消測試改用已核定版，未核定稿另驗暫停審查文案。
+Foundation 首次因暫存建置尚未放到 `apps/admin/dist` 造成 3 個 ENOENT、退出 1，放回同一建置後重跑通過。
