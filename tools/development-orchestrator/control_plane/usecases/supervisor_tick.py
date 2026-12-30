@@ -186,7 +186,10 @@ class SupervisorTickRunner:
         try:
             return self._run(config, options)
         except Exception as exc:
-            self._record_failure(config, exc)
+            # Without a heartbeat this tick has written nothing, and an unreadable
+            # board must leave the state as it was; the activity log has the error.
+            if self._heartbeat is not None:
+                self._record_failure(config, exc)
             raise
 
     def _run(

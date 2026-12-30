@@ -493,6 +493,15 @@ class SlowHousekeepingTests(TickOnDisk):
         tick = self.persisted()["supervisor"]["tick"]
         self.assertGreater(tick["completed_at"], tick["last_failure"]["at"])
 
+    def test_tick_that_cannot_read_the_board_leaves_the_state_as_it_was(self) -> None:
+        self.tick()
+        before = (self.root / "state.json").read_bytes()
+        self.clock += timedelta(seconds=10)
+        (self.root / "ai-status.json").write_text("{")
+        with self.assertRaises(ValueError):
+            self.tick()
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
     def test_nothing_is_launched_when_the_lifecycle_cannot_be_saved(self) -> None:
         self.tick()
         with patch.object(runtime, "save_runtime_state", side_effect=OSError("disk full")), \
