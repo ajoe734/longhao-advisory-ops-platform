@@ -774,7 +774,7 @@ def test_f_e04_decline_is_not_a_termination_and_service_expires_normally(s, monk
     failures = [f for f in s.world.failures if f.get("event_id") == event_id]
     assert not failures, failures
     deliveries = [(d.target, d.status) for d in s.world.deliveries if d.event_id == event_id]
-    assert sorted(deliveries) == [("M10", "applied"), ("M14", "applied")]
+    assert sorted(deliveries) == [("M10", "applied"), ("M11", "applied"), ("M14", "applied")]
     after = finance.snapshot()
     notice = after.renewal_notices[s.world.tenant_id, event_id]
     assert (notice.contract_id, notice.customer_id, notice.decision) == (cid, customer, "declined")
