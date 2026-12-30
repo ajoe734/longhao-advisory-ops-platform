@@ -218,3 +218,4 @@ python3 -B tools/ux4-uat-operations-uc08-14/run_operations.py \
   - Findings 1–3：`verify_bundle` 強制校驗 40-hex `runner_sha`（不再硬鎖舊 `b3dd6ad6` 放行混版）；共用驗證器強制 `UC-12.normal` 綁定角色、操作、HTTP 路徑、`rule_version === "v" + rule_number`、`observation_window_days` 與 `mature_cohorts_count > 0`。
   - **已解除原 scope blocker 並完成實測**：新增授權 `tools/ux4-uat-operations-uc08-14/operations.mjs` 後，已重寫 `runUc12Normal`（匯出 `parseSampleDenominatorCell`、`matchMatureCohortInDom`、`readDomCohortDetails`），改僅依切回 S01 後之實際 `cohorts` 回應與當前 DOM 逐項核對成熟分母、規則與觀察窗，刪除切換前回應與預設值；Run `52683251130`/1 實測 `UC-12.normal` 通過、`UC-08.return` 確定性通過（`32/1/2`，0 `operation` 失敗）。
   - 變異負例實測：將真實 `a5830441` 原件 `UC-12.normal` `rule_version` 篡改為 `"v999"`，驗證器拒絕（`exit=1`）。
+- **`a5830441` 之後的修正**：分支 `claude/ux4-uat-dev-10` 收緊了共用驗證器，並調整 DEV-9 收證動作。逐項重現、尚未取得的同版 Edge 原件與離線結果見 [DEV-9 README 第五節](../ux4-uat-remaining-windows/README.md)。
