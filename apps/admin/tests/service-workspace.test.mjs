@@ -32,6 +32,8 @@ const [CASE, CUSTOMER, CONTRACT, ADVISER, PUBLICATION, OLDER, ACTIVITY] = [1, 2,
 const AT = "2026-12-22T02:00:00.000000Z";
 const SLOT = "2026-12-24T02:00:00.000000Z";
 const RAW_TIME = /\d{4}-\d\d-\d\dT\d/;
+// A stored code such as service_provided or web, as staff would see it. IDs, times and LINE are not codes.
+const CODE = /[a-z]+_[a-z]+|\b(?:web|line|phone|onsite|email|sms|access|technical|contract|application|refund|complaint|other|high|urgent|triaged|resolved|closed|reopened|blocked|sent|unknown|cancelled|expired|pending|open|unscheduled|scheduled|rescheduled|exceeded|unassigned|unqualified|unavailable|complete|ended|incomplete|declined|completed|support|compliance|finance|analyst|billing|normal|new|assigned|internal|inbound|outbound|drafted|approve|reject|accepted|delivered|queued|failed)\b/;
 const AGENT = { key: "service-agent", label: "客服", roles: ["service_agent"] };
 const page = (items, extra = {}) => ({ items, next_cursor: null, as_of: AT, total_estimate: items.length, ...extra });
 
@@ -133,6 +135,7 @@ test("S14.1 a due duty shows its source, original due date and bookable times, t
   assert.match(ui.host.textContent, /契約年度回顧/);
   await click(ui.host, "義務 …000005");
   const text = ui.host.textContent;
+  assert.doesNotMatch(text, CODE);
   assert.match(text, /obligation-000005/);
   assert.match(text, /改期不會改寫/);
   assert.match(text, /缺少正式研究引用，不假設已知持倉/);
@@ -266,7 +269,7 @@ test("S14.2 withdrawn research is named and never cited, and new advice goes to 
   const ui = caseScreen(item);
   const host = await mount(t, ui.element);
   assert.match(host.textContent, /研究已撤回，不能用於新的回覆/);
-  assert.match(host.textContent, /source_data_error/);
+  assert.match(host.textContent, /撤回原因 來源資料錯誤/);
   assert.equal(host.querySelector('[data-draft="draft_service_response"] [name="publication"]').value, "");
   const ask = host.querySelector('[data-draft="request_case_research"]');
   await put(ask, "question", "是否調整持股比重");
@@ -283,13 +286,49 @@ test("S14.2 a question outside the contract is answered with its boundary before
   assert.match(text, /不以升級作為處理原問題的條件/);
 });
 
-test("S14.2 a restricted matter shows only a neutral status", async t => {
-  const ui = caseScreen(serviceCase({}, { events: [event("started"),
-    event("escalated", { target_queue: "compliance", restricted: true, reason_code: null })] }));
-  const text = (await mount(t, ui.element)).textContent;
-  assert.match(text, /此事項由專責人員處理中/);
-  assert.match(text, /請勿向客戶說明原因/);
-  assert.doesNotMatch(text, /理由/);
+test("S14.2 a restricted matter shows only a neutral status, also after ordinary work on the case", async t => {
+  const handoff = event("escalated", { target_queue: "compliance", restricted: true, reason_code: null });
+  for (const events of [[event("started"), handoff], [event("started"), handoff, event("progress", { note: "已回覆客戶處理進度" })]]) {
+    const text = (await mount(t, caseScreen(serviceCase({ state: "waiting_internal", handoff_queue: "compliance" }, { events })).element)).textContent;
+    assert.match(text, /此事項由專責人員處理中/);
+    assert.match(text, /請勿向客戶說明原因/);
+    assert.match(text, /交接佇列 專責處理中/);
+    assert.match(text, /轉交・專責處理中/);
+    assert.doesNotMatch(text, /理由|法遵/);
+  }
+  // A complaint sent for independent review is ordinary work, and so is a later hand-over to finance.
+  const review = event("escalated", { target_queue: "compliance", reason_code: "申訴需獨立檢視" });
+  const complaint = await mount(t, caseScreen(serviceCase({ category: "complaint", handoff_queue: "compliance" }, { events: [review] })).element);
+  assert.match(complaint.textContent, /交接佇列 獨立法遵／申訴/);
+  assert.match(complaint.textContent, /轉交至獨立法遵／申訴・理由 申訴需獨立檢視/);
+  const finance = event("escalated", { target_queue: "finance", reason_code: "查原付款" });
+  const later = await mount(t, caseScreen(serviceCase({ handoff_queue: "finance" }, { events: [handoff, finance] })).element);
+  assert.match(later.textContent, /交接佇列 財會/);
+  assert.doesNotMatch(later.textContent, /此事項由專責人員處理中|法遵/);
+});
+
+test("S14.2 every fixed reason in the history is worded, and a typed reason is shown as written", async t => {
+  const events = [
+    event("returned", { reason_code: "missing_evidence" }), event("joined", { reason_code: "same_problem_confirmed" }),
+    event("research_requested", { reason_code: "new_advice_requested" }), event("met", { reason_code: "service_provided" }),
+    event("breached", { reason_code: "customer_no_response" }), event("reopened", { reason_code: "same_problem_recurred" }),
+    event("escalated", { target_queue: "service_supervisor", reason_code: "needs_supervisor" }), event("assigned", { reason_code: "客戶指定原承辦" }),
+  ];
+  const text = (await mount(t, caseScreen(serviceCase({}, { events })).element)).textContent;
+  assert.doesNotMatch(text, CODE);
+  for (const line of ["退回補正・理由 缺少證據", "併入原案・理由 已核對為同一問題", "送研究確認・理由 客戶提出新的個別建議需求", "結案・理由 已提供服務",
+    "逾期結案・理由 已送達，客戶無回覆（滿意度未知）", "重開・理由 同一問題再次發生", "轉交至客服主管・理由 需客服主管處理", "指派・理由 客戶指定原承辦"])
+    assert.ok(text.includes(line), line);
+});
+
+test("S14.2 handoff and assignment preserve staff wording, including identifiers", async t => {
+  const events = [
+    event("assigned", { reason_code: "保留原承辦 A_team" }),
+    event("escalated", { target_queue: "technical", reason_code: "查 login_provider_check" }),
+  ];
+  const host = await mount(t, caseScreen(serviceCase({ handoff_queue: "technical" }, { events })).element);
+  assert.match(host.textContent, /指派・理由 保留原承辦 A_team/);
+  assert.match(host.textContent, /轉交至資訊・理由 查 login_provider_check/);
 });
 
 test("S14.2 a possible duplicate is only joined after staff confirm the person and the problem", async t => {
@@ -315,9 +354,11 @@ test("S14.2 a case whose history did not load cannot be worked on from memory", 
   assert.ok(button(other, "重新整理"));
 });
 
-test("S14.2 the queue and the case history give every time in Taipei time", async t => {
+test("S14.2 the queue and the case history are worded in Chinese, with every time in Taipei time", async t => {
   const list = await mount(t, queue(server({ get: { "/service-cases": page([serviceCase()]) } }).fetcher));
   assert.ok(list.querySelector("table").textContent.includes(taipei(AT)));
+  assert.doesNotMatch(list.textContent, CODE);
+  assert.deepEqual([...list.querySelectorAll("tbody td")].slice(1, 5).map(cell => cell.textContent), ["網站", `客戶 …${CUSTOMER.slice(-6)}`, "帳務", "一般"]);
   assert.doesNotMatch(list.textContent, RAW_TIME);
 
   const base = `/service-cases/${CASE}`;
@@ -330,8 +371,10 @@ test("S14.2 the queue and the case history give every time in Taipei time", asyn
     ]),
   } }).element);
   await click(host, "案件歷程");
+  assert.doesNotMatch(host.textContent, CODE);
   const text = host.textContent;
-  for (const line of [`web · internal · ${taipei(AT)}`, `${taipei(AT)} · 回覆草稿`, `${taipei(AT)} · 草稿核定`, `${taipei(AT)} · email 回覆`,
+  for (const line of [`${CASE} · 已指派 · 優先 一般`, `網站 · 內部筆記 · ${taipei(AT)}`, `${taipei(AT)} · 回覆草稿`, "狀態：已起草，待覆核", `${taipei(AT)} · 草稿核定`,
+    "核准 · 人工覆核", `${taipei(AT)} · 電子郵件回覆`, "送達狀態：已送達", "分類：帳務 · 優先：一般", "草稿狀態：已起草，待覆核", "已確認送達",
     `已送出 ${taipei(AT)}；已送達 ${taipei(SLOT)}`, `資料快照：${taipei(AT)}`]) assert.ok(text.includes(line), line);
   assert.doesNotMatch(text, RAW_TIME);
 });
@@ -366,6 +409,7 @@ test("S14.3 each unfinished item names its owner and keeps closing disabled", as
     const host = await mount(t, caseScreen(base, { get: {
       [`/service-cases/${CASE}`]: () => Response.json(base, { headers: { ETag: '"3"', "X-Service-Closure-Block": block } }) } }).element);
     assert.match(host.textContent, words);
+    assert.doesNotMatch(host.textContent, CODE);
     assert.ok(host.querySelector(".m13-resolution").disabled);
   }
 });
@@ -506,6 +550,8 @@ test("S14.3 an unsettled activity is shown as an estimate, never as the actual c
   const host = await mount(t, caseScreen(serviceCase(), { get: { [`/service-cases/${CASE}/costs`]: costs } }).element);
   await click(host, "查看成本明細");
   const text = host.querySelector('[aria-label="原案成本"]').textContent;
+  assert.doesNotMatch(text, CODE);
+  assert.match(text, /分攤方式 加權最大餘數法/);
   assert.match(text, /暫估成本 1160 TWD（費用未結，非實際成本）/);
   assert.match(text, /預算 900・含人工暫估 1160・\s*實際 未結/);
   assert.doesNotMatch(text, /實際成本 /);
@@ -537,4 +583,82 @@ test("UC-14-E attendance and willingness are recorded apart, and unknown is neve
   await click(panel, "登錄本次紀錄");
   assert.deepEqual([api.posts[0].path, api.posts[0].etag, api.posts[0].body], [`/service-activities/${ACTIVITY}/attendance`, '"2"', {
     customer_id: CUSTOMER, attendance: "attended", follow_up: "granted", evidence_asset_id: id(31), reason: "依現場簽到", contact_consent_id: id(30) }]);
+});
+
+test("UC-14-E follow-up opens only for a consenting attendee and replays the same intake", async t => {
+  const person = { customer_id: CUSTOMER, contract_id: CONTRACT, attendance: "attended", follow_up: "granted", contact_consent_id: id(30), revisions: [] };
+  const activity = { id: ACTIVITY, version: 2, allowed_actions: [], state: "planned", title: "會員說明會", scheduled_at: AT,
+    publication_id: PUBLICATION, budget: { amount: "3000", currency: "TWD" }, participants: [person] };
+  async function open(row, identity = AGENT) {
+    const api = server({ get: { "/service-cases": page([]), "/service-activities": page([row]) },
+      post: (_, n) => {
+        if (n === 1) throw new TypeError("lost");
+        return Response.json(serviceCase(), { status: 201, headers: { ETag: '"1"' } });
+      } });
+    const host = await mount(t, queue(api.fetcher, identity));
+    await click(host, "會員活動");
+    await click(host, row.title);
+    return { host, posts: api.posts };
+  }
+  const label = "受理活動後聯絡";
+  for (const diff of [{ attendance: "unknown" }, { attendance: "absent" }, { follow_up: "declined" }, { contact_consent_id: null }]) {
+    assert.equal(button((await open({ ...activity, participants: [{ ...person, ...diff }] })).host, label), undefined);
+  }
+  assert.equal(button((await open({ ...activity, state: "cancelled" })).host, label), undefined);
+  assert.equal(button((await open(activity, { roles: ["service_supervisor"] })).host, label), undefined);
+  const { host, posts } = await open(activity);
+  await click(host, label);
+  assert.equal(posts.length, 0);
+  const form = host.querySelector('[aria-label="選中活動"] details[open] form');
+  await put(form, "subject", "諮詢活動");
+  await put(form, "description", "希望補充說明");
+  await click(form, "建立案件");
+  assert.equal(posts[0].path, "/service-cases");
+  const { customer_id, activity_id, contact_consent_id, service_origin } = posts[0].body;
+  assert.deepEqual([customer_id, activity_id, contact_consent_id, service_origin], [CUSTOMER, ACTIVITY, id(30), "consented_event_followup"]);
+  assert.ok(posts[0].key);
+  await click(form, "重送原請求");
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.equal(window.location.hash, "#/support/" + CASE);
+});
+
+for (const [code, reason] of Object.entries({
+  contract_reference_mismatch: "契約不屬於本案客戶", payment_reference_mismatch: "付款不屬於本案客戶",
+  original_case_ended: "原案已結案", original_case_mismatch: "原案與本案", maker_checker_violation: "獨立覆核",
+  approval_expired: "核准已過期", approval_mismatch: "核准內容", channel_binding_not_verified: "通路尚未驗證",
+  new_investment_judgment_blocked: "新的投資判斷", research_already_requested: "已提出研究需求",
+  work_time_already_recorded: "工時已登錄", refund_outcome_pending: "退款結果尚未確認",
+  case_assignee_not_eligible: "承辦顧問資格不符", evidence_not_found: "找不到這份證據",
+  publication_not_usable: "研究已撤回、更正", future_code: "作業遭拒",
+})) test("S14.2 refusal " + code, async t => {
+  let withdrawn = false;
+  const dispatch = code === "publication_not_usable";
+  const item = () => serviceCase({ linked_publication_id: PUBLICATION,
+    allowed_actions: [dispatch ? "send_service_response" : "save_case_progress"] }, { research: {
+    publication_id: PUBLICATION, state: withdrawn ? "withdrawn" : "published", title: "合成研究", report_version_id: id(14) } });
+  const approval = { id: id(35), draft_id: id(36), decision: "approve", draft_content_sha256: "a".repeat(64),
+    approval_mode: "human_reviewed", template_version: "manual", valid_until: "2099-12-31T00:00:00Z" };
+  const status = ["maker_checker_violation", "new_investment_judgment_blocked", "case_assignee_not_eligible"].includes(code)
+    ? 403 : ["channel_binding_not_verified", "evidence_not_found"].includes(code) ? 422 : 409;
+  const ui = caseScreen(item, {
+    get: dispatch ? { [`/service-cases/${CASE}/responses`]: page([{ id: approval.id, record_type: "approval", approval }]) } : {},
+    post: () => { withdrawn = true; return problem(status, code); },
+  });
+  const host = await mount(t, ui.element);
+  if (dispatch) {
+    await put(host, "binding", id(37));
+    await click(host, "排程已核准回覆");
+    assert.equal(ui.posts[0].path, `/service-cases/${CASE}/responses`);
+    assert.deepEqual(ui.posts[0].body.publication_reference_ids, [PUBLICATION]);
+  } else {
+    const form = host.querySelector('[data-draft="save_case_progress"]');
+    await put(form, "note", "核對原始資料");
+    await put(form, "next", "等待回覆");
+    await click(form, "儲存處理");
+  }
+  assert.ok(host.textContent.includes(reason), reason);
+  assert.doesNotMatch(host.textContent, /請重試|synthetic detail/);
+  if (code === "publication_not_usable") {
+    assert.ok(host.querySelector('[data-state="research-unusable"]').textContent.includes(PUBLICATION));
+  }
 });

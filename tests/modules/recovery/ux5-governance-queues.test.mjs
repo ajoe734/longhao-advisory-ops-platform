@@ -147,6 +147,13 @@ test("1440 · S21.2 and S21.3 tabs open real queues, and an unauthorized person 
   await ui.click("返回恢復清單");
   await ui.click("資安事件");
   await ui.see("此身分沒有可查的資安事件清單");
+  assert.equal(ui.button("查閱受限調查"), undefined);
+  await ui.click("返回恢復清單");
+  await ui.click("個資請求");
+  await ui.see("此區內容需要授權角色");
+  await ui.see("PRIVACY_ACCESS_DENIED");
+  assert.equal(ui.document.querySelector("#privacy-id, .screen .recovery-link"), null);
+  assert.equal(ui.button("受理原案"), undefined);
   assert.deepEqual(ui.posts, []);
 });
 
