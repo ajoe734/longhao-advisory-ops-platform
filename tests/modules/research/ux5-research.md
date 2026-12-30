@@ -1616,3 +1616,44 @@ git apply --include='apps/admin/*' "$p"/05-team.patch
 node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec apps/admin/tests/research-prepare-freeze.mjs apps/admin/tests/research-uc06.mjs tests/modules/research/ux5-research-screens.test.mjs
 cd apps/admin && node_modules/.bin/tsc -b)
 ```
+
+### #681 快檢 52634136426 與兼任角色（UC-06.entry，未交審）
+
+起點 ec2934739fd930d1e94875ca85c56f77b6799cee，dev 287bdc8b1a5fb90ffef316f8f27e7a5f00068a04，共同基底 eae02b94f4511613b7f58ab04f462a0bb86a3b3a。未改 RBAC 表、公開契約、事件、migration 或外部專案。以下沿用上節 Python 3.12 與 Node 22.23.5。
+
+| 觸發 | 舊版與修正位置 | 驗證與限制 |
+| --- | --- | --- |
+| [快檢唯一失敗](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52634136426/job/162879712841) | ec293473 的 M06 159 過 1 敗。test_uat.py 的 test_uc06_entry_assignment_and_tenant_precede_pagination 以第一租戶的 consumer 建立外租戶案件，postgres_repository.py 的 _check_tenant 正確拒絕。bc26acd4282e18a1978e86aa2270d23d3aaa79ac 在 tests/modules/agora_review/ 的 conftest.py、test_uat.py、test_ux5_postgres_recovery.py 讓記憶體共用儲存，PG 用同庫分租戶的 _app，補齊 _seed_tenant 的候選 4–6。 | 原斷言及 PG 重放均保留。修正後記憶體 UAT 14 過。下列 b200e67b 正式 repository 與一次性 PG 單例 1 過 60 未選。 |
+| 兼任角色列舉同事案件 | 依 config/rbac-matrix.csv 的 list_review_cases 與 longhao_platform/work_items.py 的未篩選查詢，採只有 analyst_reviewer 可跨承辦人列舉的解讀。bc26acd4 加 b200e67b 測試後，M06Controller 兼主管看到同事第 4 案，1 敗 13 未選，exit 1。b200e67b97e271362845f1a835b9ba2c3a3c40b8 的 apps/api/src/modules/agora_review/service.py list_review_cases 在截頁前限制範圍。 | 同例 1 過 13 未選。兼簽署、主管、法遵只見本人及未指派，兼覆核員可列全租戶，四者選本人均只見本人。未調整單案、指派、簽署權限。工作清單 13 過。 |
+| 畫面仍待單寫移交 | b200e67b 的隔離副本依前節接 05 後，加下版三組角色，兼主管與法遵兩子例未送 assigned_to_me=true，Node exit 1，24 過 3 敗含父例。 | cc31a4c7cc796063507c404dc98d050d5af15892 的 tests/modules/research/uc06-freeze.patch 整合原提案、05 的畫面及測試、04 的畫面角色條件與三組兼任測試。乾淨副本單套此檔後 Node 35 過，tsc 過。jsdom + 模擬 HTTP。分支正式畫面仍未套用。**取代前節兩次套用指令，移交後只套這份，勿再套 02、04、05。** |
+
+分開執行以下命令。把 M06 與 qa 放同一 pytest 時 conftest 同名造成 5 個收集錯誤，分開後正常。第 1–6 條在 b200e67b，畫面副本在 cc31a4c7。
+
+```bash
+run_research_tests tests/modules/agora_review/test_uat.py -k uc06_entry
+run_research_tests tests/modules/agora_review/test_ux5_postgres_recovery.py -k uc06_entry
+run_research_tests tests/modules/agora_review --ignore=tests/modules/agora_review/test_ux5_postgres_recovery.py --ignore=tests/modules/agora_review/test_ux5_review_postgres_store.py
+run_research_tests qa/test_ux_v5_workbench_assignment.py
+run_research_tests -p tests.modules.research.lock_trace qa/test_ux_v5_research.py -k 'test_review_early or test_review_evidence or test_review_transport or test_review_batch or signature_key_reservation or query_during_creation or late_signer_conflict or uc07_b_e01'
+run_research_tests tests/modules/agora_review/test_ux5_postgres_recovery.py tests/modules/agora_review/test_ux5_review_postgres_store.py
+(
+set -e
+d=$(mktemp -d)
+echo "$d"
+git archive HEAD apps/admin tests/modules/research/ux5-research-screens.test.mjs | tar -x -C "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+patchfile="$PWD/tests/modules/research/uc06-freeze.patch"
+cd "$d"
+git apply "$patchfile"
+set -o pipefail
+node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec apps/admin/tests/research-prepare-freeze.mjs apps/admin/tests/research-uc06.mjs tests/modules/research/ux5-research-screens.test.mjs |tail -10
+cd apps/admin && node_modules/.bin/tsc -b && echo typecheck-pass
+)
+```
+
+| 項目 | 結果與未驗範圍 |
+| --- | --- |
+| M06 | 89 過（含 host 測試）及 PG 兩檔 71 過，共 160 過。上述分組均 exit 0，先前單例不重計。 |
+| 退修 1、2、4、5 | 23 過、193 未選，exit 0。97 組鎖序未見循環，未排除前表全組風險。M06 第一組、工作清單與簽署各 2 個棄用警告。 |
+| 退修 3 | 同前，query.patch 摘要未變，git apply --check 過。待 Supervisor 加入 apps/api/src/modules/recovery/sources.py，只套 query.patch。交錯恢復 9 敗仍未在分支修復。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 待畫面移交、退修 3、整合回歸、同版獨審、CI、合併、營運與 1440×900 繁中驗收。未驗正式供應商、簽署方法及覆核政策。 |
