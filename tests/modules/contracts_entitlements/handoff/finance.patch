@@ -43,7 +43,7 @@ index 307aa7ab6a21bb124ca8075971a7b2aff4d2c83e..75b85b05a52beb459e1d55d5833d85c6
      commission_adjustment_receipts: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
      automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
 diff --git a/apps/api/src/modules/finance_control/service.py b/apps/api/src/modules/finance_control/service.py
-index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..d6d88227c4094209c5dadcb8c763a9d9c0d693f7 100644
+index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..e897fca55493982e0bda23894e76af5ce5d259e6 100644
 --- a/apps/api/src/modules/finance_control/service.py
 +++ b/apps/api/src/modules/finance_control/service.py
 @@ -5,10 +5,15 @@ from longhao_platform.event_ordering import is_sequence_gap
@@ -170,7 +170,7 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..d6d88227c4094209c5dadcb8c763a9d9
 +                    and version <= latest.aggregate_version):
 +                raise ConflictError("renewal contract version did not advance", code="renewal_version_conflict")
 +
-+            if expected_type in (_RENEWAL_EVENT, "contract.effective", "contract.terminated"):
++            if expected_type in (_RENEWAL_EVENT, "contract.effective", "contract.terminated", "contract.service_ended"):
 +                contract_id = require_uuid(payload["contract_id"], "contract_id")
 +                customer_id = require_uuid(payload["customer_id"], "customer_id")
 +                if any(prior.customer_id != customer_id for (tenant, _), prior in state.renewal_notices.items()
@@ -184,10 +184,10 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..d6d88227c4094209c5dadcb8c763a9d9
 
          return self.repository.for_tenant(tenant_id).atomic(mutate)
 diff --git a/tests/modules/finance_control/test_m14_contract_worker_http.py b/tests/modules/finance_control/test_m14_contract_worker_http.py
-index d3300ba9a43d8954cc11ea38df31741a9eba1842..be7ff8ab151c676f6f8a305a1b8a05fda2e9b96d 100644
+index d3300ba9a43d8954cc11ea38df31741a9eba1842..dd6905b552de98c967047bf122ea00572ec82bfd 100644
 --- a/tests/modules/finance_control/test_m14_contract_worker_http.py
 +++ b/tests/modules/finance_control/test_m14_contract_worker_http.py
-@@ -501,6 +501,148 @@ def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m14):
+@@ -501,6 +501,173 @@ def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m14):
      assert state.contracts[(TENANT, contract_id)].terminated_at is not None
 
 
@@ -220,6 +220,31 @@ index d3300ba9a43d8954cc11ea38df31741a9eba1842..be7ff8ab151c676f6f8a305a1b8a05fd
 +    correct = _incoming(kind, "M02", "contract", contract, 2, payload)
 +    assert consumer.consume(correct).status == "applied"
 +    assert consumer.consume(correct).status == "duplicate"
++
++
++def test_renewal_customer_binds_service_end_on_separate_stream(m14):
++    consumer = M14EventConsumer(m14["service"])
++    event = _renewal_instruction()
++    assert consumer.consume(event).status == "applied"
++    before = m14["repository"].snapshot()
++    contract = event["aggregate_id"]
++    service = event["payload"]["contract_service_ids"][0]
++
++    def ended(customer):
++        return _incoming("contract.service_ended", "M02", "contract_service", service, 1, {
++            "contract_id": contract, "contract_service_id": service,
++            "customer_id": customer, "ended_at": wire_time(NOW),
++        })
++
++    with pytest.raises(ConflictError) as exc:
++        consumer.consume(ended(str(uuid4())))
++    assert exc.value.code == "renewal_customer_mismatch"
++    assert m14["repository"].snapshot() == before
++    correct = ended(event["payload"]["customer_id"])
++    assert consumer.consume(correct).status == "applied"
++    assert consumer.consume(correct).status == "duplicate"
++    snapshot = m14["repository"].snapshot().contracts[(TENANT, contract)]
++    assert snapshot.ended_services == {service: NOW}
 +
 +
 +def test_renewal_instruction_before_effective_then_declined_and_terminated(m14):
