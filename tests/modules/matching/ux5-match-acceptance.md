@@ -2,6 +2,40 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
+**續做規則（2026-12-31 起）：** 本卡若再退回，一律從當時最新的 `origin/dev` 另開乾淨分支續做，不回到 `claude/ux5-match`。該分支含獨審者 Antigravity2 於 12/24 的舊提交，會使其無法獨審。舊分支只供追溯。
+
+## 2026-12-31 乾淨分支重整
+
+現行交審為 [PR #756](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/756)，分支 `claude/ux5-match-clean`，基準 `dev@5a0b7bcb048a9f1f015ceb3748c8b2c59d013e5e`。[#734](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/734) 依使用者 2026-12-30 的決定關閉，原因是分支歷史，不是審查退修，也不是 CI 失敗。#734 的快檢不沿用。
+
+從 #734 的 `955eded1c7ff86a619aa566c3993a0d6848e1c3a` 搬入相對 dev 的 6 檔，成為產品及測試版 `dd3271ae429873baa1d87170c9dc1e8855866ddf`。之後的提交只更新本檔，最終候選 SHA 見 PR 與交審紀錄。實作者為 Claude 與 Codex。搬入時 6 檔與來源逐位元相同，其餘檔案的差異與 `b9898150..5a0b7bcb` 的 dev 新進內容一致，`matching-context.test.mjs` 的修改已由 #733 進入 dev。
+
+| 在 `dd3271ae` 執行的檢查 | 通過 | 失敗 | 略過 | exit |
+|---|---|---|---|---|
+| 前端匹配整組，含 `MATCHING_CHECK_TYPES=1` 及套用隔離宿主補丁的 18 例 | 232 | 0 | 0 | 0 |
+| **正式宿主，`MATCHING_LIVE_HOST=1`** | **1** | **17** | 0 | **1** |
+| `matching-context` 以 412、413 前綴各跑一次 | 各 21 | 0 | 0 | 各 0 |
+| 訂閱前端 `subscription*.test.mjs`，dev 新版 `onboarding.tsx` 引用匹配元件 | 127 | 0 | 2，需 hosted Chrome | 0 |
+| 離線收據、KYC、M02 服務範圍 | 66、38、7 | 0 | 0 | 各 0 |
+| `tests/modules/matching` | 382 | 0 | 13，需 hosted PG16 多連線 | 0 |
+| QA 匹配、殼層及工作台，另加 `qa/test_ux_v5_subscriptions.py` | 39、21 | 0 | 0 | 各 0 |
+
+TypeScript、`git archive` 副本的管理台建置、UAT 腳本語法、宿主補丁 `git apply --check`、產生器一致性、契約、文件、模組載入及 `git diff --check` 各 exit 0。環境為 Node 22.23.5、Python 3.12.3，前端為 1440×900 繁中 JSDOM 與合成 HTTP。命令見[下節](#2026-12-30-名冊複核失敗時撤下原案)、[412 前綴](#2026-12-30-w05-412-測試等待條件)與 [`run_matching_suite`](#本輪重現及檢查)，訂閱兩組如下。
+
+```bash
+node --test --test-concurrency=4 apps/admin/tests/subscription*.test.mjs
+run_matching_suite --import-mode=importlib --rootdir=. qa/test_ux_v5_subscriptions.py
+```
+
+| 未結事項 | 現況 |
+|---|---|
+| 正式宿主與[補丁](handoff/revocation-host.patch)的驗收歸屬 | **待獨審判定。** 17 敗都停在同一斷言：拒絕後外層適合度摘要仍在畫面上。補丁在新基準仍可套用，本卡未修改 `apps/admin/src/screens/` |
+| 同版完整 CI | 獨審核准後對同一 SHA 執行 |
+| PG16 多連線、Windows Chrome／Edge 繁中 1440×900 原件 | 未完成 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 均未登錄，待合併後重驗 |
+
+以下各節為歷次紀錄，其中的 SHA、PR 及分支指當時版本。
+
 ## 2026-12-30 名冊複核失敗時撤下原案
 
 Codex 額度用盡後由 Claude 接手，`claude/ux5-match` 從 `6eb8d2b2` 快轉到 `codex/ux5-match` 的 `29fa12d3`，保留全部歷史。以下各項都由接手者在 `29fa12d3` 重跑，沒有沿用前手的結果。API、事件、RBAC、migration 與正式政策皆未改。
