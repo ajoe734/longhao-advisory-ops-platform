@@ -57,6 +57,154 @@ function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+function applyDev10Defaults(item) {
+  const custId = "00000000-0000-0000-0000-000000000001";
+  const shaA = "a".repeat(64);
+  if (item.id === "UC-01.recovered") {
+    item.role = "cms-operator";
+    item.roles_used = ["cms-operator"];
+    item.ui_interactions = [
+      { type: "fill", target: "姓名", detail: "合成客戶" },
+      { type: "click", target: "搜尋" },
+    ];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/customers", status: 200 },
+      { method: "GET", path: `/api/v1/customers/${custId}`, status: 200 },
+      { method: "GET", path: "/api/v1/legendflow/registrations/reg-0", status: 200 },
+    ];
+    item.original_ids = {
+      customer_id: custId,
+      registration_id: "reg-0",
+      before_customer_id: custId,
+      after_customer_id: custId,
+      answers_version: 2,
+      answer_sha256: shaA,
+      replay_status: 202,
+      replay_outcome: "duplicate",
+      replay_event_id: "ev-replay-0",
+      event_version: 2,
+    };
+    item.assertions = [
+      { check: "replay_receipt_get_200", passed: true, expected: 200, actual: 200 },
+      {
+        check: "replay_preserves_customer_and_answers",
+        passed: true,
+        expected: "1 customer / unchanged answers",
+        actual: { searchRows: 1, customer: custId, answersVersion: 2, reasons: [] },
+      },
+    ];
+  } else if (item.id === "UC-02.recovered") {
+    item.role = "product-operator";
+    item.roles_used = ["member-a", "product-operator", "research-supervisor", "compliance-reviewer"];
+    item.ui_interactions = [
+      { type: "dialog", target: "window.prompt", detail: "product-operator: uc02_dev10_product" },
+      { type: "click", target: "產品核對完成 (v4 product-operator)" },
+      { type: "click", target: "研究核對完成 (v4 research-supervisor)" },
+      { type: "click", target: "法遵核准上架 (v4 compliance-reviewer)" },
+      { type: "click", target: "暫停上架 (v4 product-operator)" },
+    ];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
+      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
+      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200 },
+      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
+    ];
+    item.original_ids = {
+      catalog_id: "cat-v4",
+      catalog_id_v1: "cat-v1",
+      catalog_id_v2: "cat-v2",
+      prior_approved_catalog_id: "cat-v3",
+      prior_approved_snapshot_version: 3,
+      portfolio_ref: "pantheon-model-portfolio-dev10",
+      snapshot_version: 4,
+      approved_published_listing_version: 4,
+      paused_published_listing_version: null,
+      member_visible_before_approve: ["cat-v3"],
+      member_visible_after_approve: ["cat-v4"],
+      member_visible_after_pause: [],
+      version: 5,
+    };
+    item.assertions = [
+      { check: "member_visible_before_approve", passed: true, expected: ["cat-v3"], actual: ["cat-v3"] },
+      { check: "member_visible_after_approve", passed: true, expected: ["cat-v4"], actual: ["cat-v4"] },
+      { check: "member_hidden_after_pause", passed: true, expected: [], actual: [] },
+      {
+        check: "v3_paused_no_rollback",
+        passed: true,
+        expected: "paused / 尚未上架 / no rollback",
+        actual: { rowText: "快照 v4 已暫停 尚未上架", reasons: [] },
+      },
+    ];
+  } else if (item.id === "UC-04.exception") {
+    item.role = "member-a";
+    item.roles_used = ["member-a"];
+    item.ui_interactions = [
+      { type: "fill", target: "訂閱申辦 ID", detail: "app-delayed" },
+      { type: "click", target: "查詢延遲申辦" },
+    ];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/subscriptions/applications/app-delayed", status: 200 },
+    ];
+    item.original_ids = {
+      application_id: "app-delayed",
+      application_version: 2,
+      evaluation_version: 3,
+      contract_id: "contract-delayed",
+      legendflow_state: "unknown",
+      receipt_ref: null,
+    };
+    item.assertions = [
+      { check: "delayed_progress_get_200", passed: true, expected: 200, actual: 200 },
+      {
+        check: "delayed_sync_not_completed",
+        passed: true,
+        expected: "unknown without receipt",
+        actual: { state: "unknown", dom: "同步結果未知，待確認", reasons: [] },
+      },
+    ];
+  } else if (item.id === "UC-07.return") {
+    item.role = "analyst-signer";
+    item.roles_used = ["analyst-signer", "service-agent"];
+    item.ui_interactions = [{ type: "click", target: "簽署與受眾快照" }];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/report-versions/rv-unsigned", status: 200 },
+      { method: "GET", path: "/api/v1/publications", status: 200 },
+    ];
+    item.original_ids = {
+      report_version_id: "rv-unsigned",
+      signature_request_id: "sig-req-1",
+      model_report_version_id: "rv-model-signed",
+      model_signature_id: "sig-model-1",
+      callback_status: "failed",
+      callback_receipt_status: "accepted",
+      callback_receipt_id: "rcpt-1",
+      callback_event_id: "ev-cb-1",
+      callback_audit_reason: "provider_verification_failed",
+      publications_for_version: 0,
+      version: 2,
+      version_number: 1,
+    };
+    item.assertions = [
+      { check: "failed_sig_version_get_200", passed: true, expected: 200, actual: 200 },
+      { check: "failed_version_visible", passed: true, expected: "rv-unsigned（v1）", actual: "rv-unsigned（v1）" },
+      { check: "publications_get_200", passed: true, expected: 200, actual: 200 },
+      {
+        check: "signed_control_visible",
+        passed: true,
+        expected: "rv-model-signed / sig-model-1",
+        actual: "報告版本 rv-model-signed 簽署 sig-model-1",
+      },
+      { check: "failed_sig_creates_no_publication", passed: true, expected: "unsigned / 0 publications", actual: { ok: true, publicationsForVersion: 0 } },
+    ];
+  } else {
+    item.original_ids = { customer_id: custId, version: 1 };
+  }
+  return item;
+}
+
 function makePassedItem(id, images, dir) {
   const beforeName = `${id}-before.png`;
   const afterName = `${id}-after.png`;
@@ -70,7 +218,7 @@ function makePassedItem(id, images, dir) {
     writeFileSync(join(dir, beforeName), pngBefore);
     writeFileSync(join(dir, afterName), pngAfter);
   }
-  return {
+  return applyDev10Defaults({
     id,
     frame: "F13",
     role: "cms-operator",
@@ -82,15 +230,7 @@ function makePassedItem(id, images, dir) {
     ui_interactions: [{ type: "click", target: "搜尋" }],
     assertions: [{ check: "dom_ok", passed: true, expected: "ok", actual: "ok" }],
     http_responses: [{ method: "GET", path: "/api/v1/customers", status: 200 }],
-    original_ids: id === "UC-01.recovered"
-      ? { registration_id: "reg-0", before_customer_id: "00000000-0000-0000-0000-000000000001", after_customer_id: "00000000-0000-0000-0000-000000000001", answers_version: 2, version: 1 }
-      : id === "UC-02.recovered"
-        ? { catalog_id: "cat-v3", snapshot_version: 3, paused_published_listing_version: null, version: 5 }
-        : id === "UC-04.exception"
-          ? { application_id: "app-delayed", legendflow_state: "unknown", version: 1 }
-          : id === "UC-07.return"
-            ? { report_version_id: "rv-unsigned", callback_status: "failed", publications_for_version: 0, version: 1 }
-            : { customer_id: "00000000-0000-0000-0000-000000000001", version: 1 },
+    original_ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: 1 },
     screenshots: {
       before: { file: beforeName, sha256: beforeHash },
       after: { file: afterName, sha256: afterHash },
@@ -104,7 +244,7 @@ function makePassedItem(id, images, dir) {
     product_card: null,
     product_file: null,
     dev_fix_commit: null,
-  };
+  });
 }
 
 function buildBundle(dir, scope, mutator) {
@@ -919,9 +1059,22 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
       afterAnswersVersion: "questionnaire-v2",
       beforeAnswerSha: "a".repeat(64),
       afterAnswerSha: "a".repeat(64),
-      replayMeta: { replay_status: 202, customer_id: "cust-1" },
+      replayMeta: { replay_status: 202, replay_outcome: "duplicate", replay_event_id: "ev-1", customer_id: "cust-1" },
     }).ok,
     true,
+  );
+  assert.equal(
+    verifyUc01ReplayReadback({
+      beforeCustomerId: "cust-1",
+      afterCustomerId: "cust-1",
+      searchRowCount: 1,
+      beforeAnswersVersion: "questionnaire-v2",
+      afterAnswersVersion: "questionnaire-v2",
+      beforeAnswerSha: "a".repeat(64),
+      afterAnswerSha: "a".repeat(64),
+      replayMeta: { replay_status: 202, replay_outcome: "quarantined", replay_event_id: "ev-1", customer_id: "cust-1" },
+    }).ok,
+    false,
   );
   assert.equal(
     verifyUc01ReplayReadback({
@@ -938,21 +1091,30 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
 
   assert.equal(
     verifyUc02PausedNoFallback({
-      snapshotVersion: 3,
+      snapshotVersion: 4,
+      priorApprovedVersion: 3,
+      priorApprovedRef: "cat-v3",
       listingState: "paused",
       publishedListingVersion: null,
-      memberVisibleRefs: [],
-      pausedRef: "cat-v3",
+      memberVisibleBeforeApproveRefs: ["cat-v3"],
+      memberVisibleAfterApproveRefs: ["cat-v4"],
+      memberVisibleAfterPauseRefs: [],
+      pausedRef: "cat-v4",
     }).ok,
     true,
   );
+  // Codex #738 Finding 3 repro: older approved v2 left visible after pausing v3 MUST fail!
   assert.equal(
     verifyUc02PausedNoFallback({
       snapshotVersion: 3,
+      priorApprovedVersion: 2,
+      priorApprovedRef: "cat-v2",
       listingState: "paused",
-      publishedListingVersion: 2,
-      memberVisibleRefs: ["cat-v3"],
-      pausedRef: "cat-v3",
+      publishedListingVersion: null,
+      memberVisibleBeforeApproveRefs: ["v2"],
+      memberVisibleAfterApproveRefs: ["v3"],
+      memberVisibleAfterPauseRefs: ["v2"],
+      pausedRef: "v3",
     }).ok,
     false,
   );
@@ -970,6 +1132,11 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
     verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "同步結果未知" }).ok,
     true,
   );
+  // Codex #738 Finding 2 repro: completed wording MUST fail delayed readback!
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "已完成" }).ok,
+    false,
+  );
   assert.equal(
     verifyUc04DelayedReadback({
       legendflowState: "acknowledged",
@@ -984,9 +1151,20 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
       reportVersionId: "rv-1",
       signatureId: null,
       callbackStatus: "failed",
+      callbackReceiptStatus: "accepted",
       publications: [{ report_version_id: "rv-other" }],
     }).ok,
     true,
+  );
+  assert.equal(
+    verifyUc07FailedSigNoPublication({
+      reportVersionId: "rv-1",
+      signatureId: null,
+      callbackStatus: "failed",
+      callbackReceiptStatus: "quarantined",
+      publications: [{ report_version_id: "rv-other" }],
+    }).ok,
+    false,
   );
   assert.equal(
     verifyUc07FailedSigNoPublication({
@@ -1004,13 +1182,7 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
   withTemp(dir => {
     const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
       const target = ops.items.find(i => i.id === "UC-01.recovered");
-      target.original_ids = {
-        registration_id: "reg-1",
-        before_customer_id: "cust-1",
-        after_customer_id: "cust-2",
-        answers_version: 2,
-        event_version: 2,
-      };
+      target.original_ids.after_customer_id = "cust-2";
     });
     assert.ok(validateEvidenceBundle(ops, "uc01", SCOPES).some(e => e.includes("UC-01.recovered")));
     const res = runVerify(dir, receiptHash, "uc01");
@@ -1019,16 +1191,7 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
 
   // UC-01.recovered valid passed
   withTemp(dir => {
-    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
-      const target = ops.items.find(i => i.id === "UC-01.recovered");
-      target.original_ids = {
-        registration_id: "reg-1",
-        before_customer_id: "cust-1",
-        after_customer_id: "cust-1",
-        answers_version: 2,
-        event_version: 2,
-      };
-    });
+    const { ops, receiptHash } = buildBundle(dir, "uc01");
     assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
     const res = runVerify(dir, receiptHash, "uc01");
     assert.equal(res.status, 0, res.stderr || res.stdout);
@@ -1050,37 +1213,81 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
     assert.equal(res.status, 0, res.stderr || res.stdout);
   });
 
+  // Codex #738 Finding 2: replacing UI/HTTP/assertions with unrelated click + GET /unrelated + unrelated=true MUST fail!
+  for (const targetId of ["UC-01.recovered", "UC-02.recovered", "UC-04.exception", "UC-07.return"]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+        const it = ops.items.find(i => i.id === targetId);
+        it.ui_interactions = [{ type: "click", target: "unrelated button" }];
+        it.http_responses = [{ method: "GET", path: "/unrelated", status: 200 }];
+        it.assertions = [{ check: "unrelated", passed: true, expected: true, actual: true }];
+        if (targetId === "UC-01.recovered") {
+          delete it.original_ids.replay_status;
+          delete it.original_ids.event_version;
+          delete it.original_ids.answer_sha256;
+        } else if (targetId === "UC-02.recovered") {
+          delete it.original_ids.catalog_id_v1;
+          delete it.original_ids.catalog_id_v2;
+        } else if (targetId === "UC-04.exception") {
+          it.original_ids.receipt_ref = "completed";
+        } else if (targetId === "UC-07.return") {
+          delete it.original_ids.signature_request_id;
+          delete it.original_ids.model_report_version_id;
+          delete it.original_ids.model_signature_id;
+        }
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes(targetId)), `${targetId} should be rejected by JS`);
+      const res = runVerify(dir, receiptHash, "uc01-uc07");
+      assert.notEqual(res.status, 0, `${targetId} should be rejected by Python`);
+    });
+  }
+
+  // UC-07.return quarantined receipt status MUST fail even with HTTP 202
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+      ops.items.find(i => i.id === "UC-07.return").original_ids.callback_receipt_status = "quarantined";
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes("UC-07.return")));
+    assert.notEqual(runVerify(dir, receiptHash, "uc01-uc07").status, 0);
+  });
+
   // UC-02.recovered, UC-04.exception, UC-07.return forged passed rejected
-  for (const [badId, badIds] of [
-    ["UC-02.recovered", { catalog_id: "c3", snapshot_version: 3, paused_published_listing_version: 2, version: 5 }],
-    ["UC-04.exception", { application_id: "a1", legendflow_state: "acknowledged", application_version: 2 }],
-    ["UC-07.return", { report_version_id: "rv1", callback_status: "failed", publications_for_version: 1, version: 2 }],
+  for (const [badId, mutate] of [
+    ["UC-02.recovered", it => { it.original_ids.paused_published_listing_version = 2; }],
+    ["UC-04.exception", it => { it.original_ids.legendflow_state = "acknowledged"; }],
+    ["UC-07.return", it => { it.original_ids.publications_for_version = 1; }],
   ]) {
     withTemp(dir => {
       const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
-        for (const it of ops.items) {
-          if (it.id === "UC-01.recovered") {
-            it.original_ids = { registration_id: "r1", before_customer_id: "c1", after_customer_id: "c1", answers_version: 1, event_version: 1 };
-          } else if (it.id === "UC-02.recovered") {
-            it.original_ids = { catalog_id: "c3", snapshot_version: 3, paused_published_listing_version: null, version: 5 };
-          } else if (it.id === "UC-04.exception") {
-            it.original_ids = { application_id: "a1", legendflow_state: "unknown", application_version: 2 };
-          } else if (it.id === "UC-07.return") {
-            it.original_ids = { report_version_id: "rv1", callback_status: "failed", publications_for_version: 0, version: 2 };
-          }
-        }
-        ops.items.find(i => i.id === badId).original_ids = badIds;
+        mutate(ops.items.find(i => i.id === badId));
       });
       assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes(badId)));
       const res = runVerify(dir, receiptHash, "uc01-uc07");
       assert.notEqual(res.status, 0);
     });
   }
+
+  // Codex #738 Finding 1: --verify --allow-item-failures rejects wrong --runner-sha B
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ receipt }) => {
+      receipt.runner_sha = "1".repeat(40);
+    });
+    const wrongRunner = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures", "--runner-sha", "2".repeat(40)]);
+    assert.notEqual(wrongRunner.status, 0);
+    assert.match(wrongRunner.stderr, /runner_sha mismatch/i);
+    const rightRunner = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures", "--runner-sha", "1".repeat(40)]);
+    assert.equal(rightRunner.status, 0, rightRunner.stderr || rightRunner.stdout);
+  });
 });
 
 test("UC-07.return needs a complete negative result and the signed model control", () => {
-  const failed = { report_version_id: "unsigned", report_id: "report", signature_request_id: "request",
-    callback_http_status: 202, callback_status: "failed", publications_for_version: 0, version: 8, version_number: 1 };
+  const failed = {
+    report_version_id: "unsigned", report_id: "report", signature_request_id: "request",
+    callback_http_status: 202, callback_status: "failed",
+    callback_receipt_status: "accepted", callback_receipt_id: "rcpt-1",
+    callback_event_id: "ev-cb-1", callback_audit_reason: "provider_verification_failed",
+    publications_for_version: 0, version: 8, version_number: 1,
+  };
   const version = { id: "unsigned", report_id: "report", version: 8, version_number: 1,
     signature_id: null, state: "ready_to_sign" };
   const model = { version: "signed", signature: "existing", publication: "publication" };
@@ -1099,7 +1306,7 @@ test("UC-07.return needs a complete negative result and the signed model control
     { items: [row, { ...row, id: "new", report_version_id: "unsigned" }], total_estimate: 2 }]) {
     assert.throws(() => verify({}, p));
   }
-  for (const f of [{ callback_http_status: 200 }, { callback_status: "verified" }, { signature_request_id: "" }]) {
+  for (const f of [{ callback_http_status: 200 }, { callback_status: "verified" }, { callback_receipt_status: "quarantined" }, { callback_audit_reason: "signature_payload_mismatch" }, { signature_request_id: "" }]) {
     assert.throws(() => verify({}, {}, f));
   }
 });

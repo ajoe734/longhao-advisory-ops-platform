@@ -480,6 +480,10 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py --render-screen-sta
 
 ## 四批 390 項全矩陣對帳指令
 
+> **混版防護**：`--reconcile-matrix` 自本輪起要求顯式綁定 `--runner-sha`（DEV-9），並以 `--ops-runner-sha`（預設等於 `--runner-sha`）綁定 DEV-7／DEV-8、以 `--prototype-runner-sha`（預設 `45050e6e6b992fed6f193c5e8b098b81ffcfdcc4`）綁定原型批次。省略或跨版混拼、誤傳批次 SHA、或將凍結 `M=7253c900` 六項產品失敗（含 `F13` / `UX4-PROFILE`）偽裝為 `passed`／`not_run` 一律 fail closed。
+
+**一、重現 PR `#710` 歷史 390 項基準（`119 passed / 6 failed / 34 非原型 not_run + 231 原型 not_run = 390`）**
+
 ```sh
 # 下載下列四批 Actions 原件，各自解壓至 $OUT 的 dev7、dev8、rem、proto 子目錄。
 # OUT 指向解壓根目錄，各子目錄下保留 evidence/。
@@ -490,12 +494,30 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py --render-screen-sta
 python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
   --reconcile-matrix --require-complete-390 \
   --runner-sha 45050e6e6b992fed6f193c5e8b098b81ffcfdcc4 \
+  --ops-runner-sha b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a \
+  --prototype-runner-sha 45050e6e6b992fed6f193c5e8b098b81ffcfdcc4 \
   --batch "$OUT/dev7/evidence"=28788a2f533604ad202432e4693ab598c4ddeb10bc961ac25a0352e571724551 \
   --batch "$OUT/dev8/evidence"=f1cf4a81386c440c39518eb579b43e3c8fe8268889546113bac0b9bb51781065 \
   --batch "$OUT/rem/evidence"=a61ae4b12bf66cca30930b40ce639577bd1f20844393ff9903225b96339624e6 \
   --batch "$OUT/proto/evidence"=9626d1f1995acf7cf2376b2e6134f533f053aae991a573a656e41db807b1058d \
   --report-json "$OUT"/reconcile-390.json \
   --report-md "$OUT"/reconcile-390.md
+```
+
+**二、新同版三批次＋原型 390 項正式對帳指令（`--ops-runner-sha` 預設等於 `--runner-sha`，強制三組同版）**
+
+```sh
+# 將 SAME_COMMIT_A_SHA 與三組新跑完之收據 SHA-256 填入後執行；原型沿用 52384395403/1（runner_sha=45050e6e）。
+python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
+  --reconcile-matrix --require-complete-390 \
+  --runner-sha "$SAME_COMMIT_A_SHA" \
+  --prototype-runner-sha 45050e6e6b992fed6f193c5e8b098b81ffcfdcc4 \
+  --batch "$OUT/dev7/evidence"="$DEV7_RECEIPT_SHA256" \
+  --batch "$OUT/dev8/evidence"="$DEV8_RECEIPT_SHA256" \
+  --batch "$OUT/rem/evidence"="$REM_RECEIPT_SHA256" \
+  --batch "$OUT/proto/evidence"=9626d1f1995acf7cf2376b2e6134f533f053aae991a573a656e41db807b1058d \
+  --report-json "$OUT"/reconcile-390-new.json \
+  --report-md "$OUT"/reconcile-390-new.md
 ```
 
 ## 390 項全矩陣對帳結果（Commit A `c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8` 三組原件＋231 原型，不重不漏）
@@ -627,45 +649,47 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 
 | 原始 ID | 類型 | 原批次 | 工具端入口與接回位置 | 處置結果與最小移交差異 |
 | --- | --- | --- | --- | --- |
-| `UC-01.recovered` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`prepare_dev10_operations_fixture` / `verifyUc01ReplayReadback`) | 工具端補齊正式 webhook v2 重送與客戶／答案雜湊讀回；強制因果欄位檢核 |
-| `UC-02.recovered` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc02_v3` / `verifyUc02PausedNoFallback`) | 工具端補齊合成快照 v3 匯入、三段核准上架與暫停不回退舊版斷言 |
-| `UC-04.exception` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc04_delayed` / `verifyUc04DelayedReadback`) | 工具端補齊 `legendflow_subscriptions.mode="unknown"` 延遲申辦與 DOM 禁顯示完成回執檢查 |
-| `X8` | 合成事件 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`x8_replay`) | 工具端以 `POST /webhooks/refunds` 重放同鍵（`duplicate`）與異鍵（`quarantined`）並核對單次出款／分錄，寫入 `original_ids.synthetic_webhook_replay`；**產品 UI 缺口**：`RefundDraft.tsx`／退款頁無回調重放按鈕，故瀏覽器維持誠實 `not_run` |
-| `UC-03.exception` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc03_no_match` / `verifyUc03NoMatchReadback` / `recordUc03NoMatch`) | 工具端改以 `_create_real_no_match_customer` 建立真實 M03 `not_suitable` 評估（HTTP 200 讀回，無 `_nm_read` monkeypatch），以 `matchUc03Current` 核對當前 GET 與 DOM；**F10 防誤通過與共用種子移交**：JS 與 Python 兩端收據檢查一律拒絕缺同會員 F10 操作之 `passed`（含缺旗標／`false`／`true`／`--allow-item-failures`），保留誠實 `not_run` 與移交缺件 |
-| `X3` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.no_match`) | 工具端改以 `_create_real_no_match_customer` 建立真實 M03 `not_suitable` `SuitabilityAssessment`（HTTP 200 讀回，無 `_nm_read` monkeypatch），並由 `operations.mjs` `X3` 優先綁定查詢（缺前置仍退回 `not_run`） |
-| `UC-07.return` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc07_failed_sig` / `checkUc07Readback` / `verifyUc07FailedSigNoPublication`) | 工具端改建共用 `model` 案件並以 `signature-adapter` 送出真實 `verification_result="failed"` 回調，驗證 `analyst-signer` HTTP 200、`checkUc07Readback` 完整分頁（`next_cursor === null`）＋已簽模型正例對照、無簽章與 0 筆發布 |
+| `UC-01.recovered` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`prepare_dev10_operations_fixture` / `verifyUc01ReplayReadback`) | 透過正式 webhook v2 重送並記錄 `replay_event_id`／`replay_outcome`（拒收 `quarantined`／`rejected`）；JS/Python 雙端 `_validate_dev10_passed_causal_fields`／`validateDev10PassedItem` 逐案強制綁角色、UI 動作、HTTP 路徑、重放結果與前後客戶／答案雜湊一致 |
+| `UC-02.recovered` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc02_v3` / `verifyUc02PausedNoFallback`) | 改建獨立型錄系譜 `pantheon-model-portfolio-dev10`（不干擾原 `001` 案）：先匯入並三段核准上架較舊 `v3`、再匯入待審 `v4`，以 `member-a` 瀏覽器 `fetch` 實查 `GET /api/v1/member/catalog/portfolios` 完成核准前／核准後／暫停後三點會員可見清單讀回（移除 `?? 3`／`?? null` 預填，拒收 `['v2']` 等退修／隔離版混入） |
+| `UC-04.exception` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc04_delayed` / `verifyUc04DelayedReadback`) | 透過 `prepare_catalog` wrapper 先建延遲申請並暫切 `legendflow_subscriptions.mode="unknown"`；`verifyUc04DelayedReadback` 與雙端檢核嚴格拒收「已完成」／`completed` 字樣與假回執，確認 `delayed_app != upgrade.application_id` |
+| `X8` | 合成事件 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`x8_replay`) | 瀏覽器與 `dev10.x8_replay` 強制綁定**同一筆退款 ID**，先後檢核 `POST /webhooks/refunds` 重放（`duplicate`／`quarantined`）、`submit_count == 1` 與重放前後單一分錄／`impact`；重放不變量失敗直接拋錯（區分模擬失敗與 UI 缺件），拒將 `submit_count=2` 記為普通 `not_run`；**產品 UI 缺口**：退款頁無重放按鈕，僅在模擬全數通過且入口缺席時維持誠實 `not_run` |
+| `UC-03.exception` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc03_no_match` / `verifyUc03NoMatchReadback` / `recordUc03NoMatch`) | 以 `_create_real_no_match_customer` 建立真實 M03 `not_suitable` 評估（HTTP 200 讀回，無 `_nm_read` monkeypatch）；**F10 防誤通過與共用種子移交**：JS 與 Python 兩端收據檢查一律拒絕缺同會員 F10 操作之 `passed`（含缺旗標／`false`／`true`／`--allow-item-failures`），保留誠實 `not_run` 與移交缺件 |
+| `X3` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.no_match`) | 觀察 `GET /api/v1/suitability-assessments/{id}` 並綁定當前同戶 `assessmentDoc.state == "not_suitable"`、`matching.reason == "suitability_denied"`、DOM 同時含「適合度詳情」「不適合」「適合度未通過，停止推薦」及評估 ID，拒收將「適合」誤當不適合 |
+| `UC-07.return` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc07_failed_sig` / `checkUc07Readback` / `verifyUc07FailedSigNoPublication`) | 對齊凍結 `M=7253c900` `report_signature/service.py:672-700`（隔離與有效失敗皆回 `202` 且重開）：強制核對回調 `status == 202`、`body["status"] == "accepted"`（拒收 `"quarantined"`）、`event_id`／`receipt_id`、M07 稽核事件 `reason_code == "provider_verification_failed"`、`state == "ready_to_sign"`、完整分頁（`next_cursor === null`）及 0 筆發布 |
 | `F05` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/operations.mjs` (`runScreen` `F05`) | 維持既有防偽規則：編修草稿與既簽模型包嚴格分離。**產品／合規邊界**：依 `AGENTS.md`，自動化工具不得行使專業人員簽署權，且 `research.tsx:freeze` 仍於 `origin/dev` 帶空 `required_review_ids`（屬 `UX5-RESEARCH`） |
-| `UC-12.normal` | 資料前置 | `DEV-8` | `tools/ux4-uat-operations-windows/run_operations.py` (`uc12_mature_s01`) | 工具端補 2 筆 `now - 45d` 合成 `SourceSignal` 並回撥 `m10._clock`（`finally` 還原）產生 S01 成熟分母（`denominator=2 > 0`），同時因 `sample=2 < minimum_sample=3` 保留 `UC-12.exception` 之 `insufficient_sample` / `success_rate=None` |
-| `F07` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.crm_mature`) | 工具端回撥 `m10._clock` 補齊 3 筆 `now - 45d` 之 S01 成熟 cohort（`denominator > 0`） |
+| `UC-12.normal` | 資料前置 | `DEV-8` | `tools/ux4-uat-operations-windows/run_operations.py` (`uc12_mature_s01`) + `tools/ux4-uat-operations-uc08-14/operations.mjs` (`runUc12Normal`) | 夾具端補 2 筆 `now - 45d` 合成 `SourceSignal` 並回撥 `m10._clock`（`finally` 還原）產生 S01 成熟分母（`denominator=2 > 0`）並保留 `UC-12.exception` `insufficient_sample`／`success_rate=None`；雙端收據檢核已強制綁 `mature_cohorts_count > 0`。**待 Supervisor 擴大 scope**：`tools/ux4-uat-operations-uc08-14/operations.mjs` (`runUc12Normal` L1513) 尚未在 `write_scopes` 內，待授權補切回後 S01 成熟分母 DOM、規則與觀察窗讀回 |
+| `F07` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.crm_mature`) | 回撥 `m10._clock` 補齊 3 筆 `now - 45d` 之 S01 成熟 cohort（`denominator > 0`） |
 | `flow-sales` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.crm_mature`) | 工具端已補 S01 成熟 cohort；**移交缺件**：`same_source_upgrade_rate`、`renewal_rate` 與 `service-economics` 成熟分母依賴 M02 到期與 M14 跨期間 `CostStatement`（追 `UX5-KPI-DEV-29`／`UX5-ATTRIBUTION`），未滿觀察期不得補零 |
-| `X10` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.crm_mature.x10_handoff_reason`) | **時鐘移交**：X10 的 v2 規則由瀏覽器當下以未來 `effective_from` 建立並異人核准，需核准後推進 M10 時鐘再生成才具雙版成熟分母，保留 `not_run` 與移交說明 |
-| `F06` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.f06_unassigned`) | **產品 API 移交**：實查 `apps/api/src/modules/crm/ux_sources.py:405-417` `generate_source` 永遠以 `_choose(available, ...)` 指派承辦人，無公開 API 可產生「未指派且連結 S01 商機」之待認領待辦 |
-| `F11` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.f11_correction`) | 實查 M08 `apps/api/src/modules/publication/service.py:53,292,375,472`：`GET /publications/{id}` 須用 `service-agent`，且 `corrected` 與 `withdrawn` 為互斥終態（對 `corrected` 呼叫撤回回 `409 publication_terminal`）。工具端改以獨立已簽模型發布建立送達回執＋更正連結（`replaces_delivery_id`、`state=corrected`），另建一筆獨立已簽模型發布執行撤回（`withdrawn_publication_id`、`state=withdrawn`），不碰 `records.model` 也不弱化 `F11` 撤回斷言 |
-| `X1` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.x1_multi_model`) | **共用種子移交**：`manual_workbench` 僅 `member-a` 訂模型、`member-b` 保留給親帶（F12/X2）；需於 `synthetic_identities.py` 增第三位模型訂戶 persona 才可在同一 `manual_workbench` 驗證同版多戶逐戶回執 |
-| `X7` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.x1_multi_model`) | 同 `X1` 缺第三位模型訂戶 persona，且**產品 UI 缺口**：管理端 `/deliveries`（`DeliveryMonitor.tsx`／`RedriveReconciliation.tsx`）無同版發布後撤除單戶權益之操作按鈕，故保留誠實 `not_run` |
-| `UC-19.exception` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.uc19_people`) | 依 `qa/test_ux_v4_people.py:210-235` 預置 `ready_to_sign` 研究版次（`2330`）指派予 `analyst-signer`，供 `UC-19.normal` 申報 `TWSE:2330` 後立即觸發 `PEOPLE_INSTRUMENT_CONFLICT` 拒簽 |
-| `UC-19.return` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.uc19_people` / `uc19Recusable` / `uc19Target` / `uc19Evidence` / `uc19Receipt`) | 預置第二位合資格改派簽署人 `analyst-2`（含 `QualifiedCredential` 與專屬 `grant`），並嚴格綁定 `dev10.uc19_people.report_version_id`、精確 `h4` 標題、目標列 scoped `input[name='evidence_id']` 等待及 `recuse`/`assign` 雙動作版本／證據／指派人回執驗證 |
-| `F19` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.uc19_people`) | 連動 `UC-19.return` 完成迴避改派後查原人員與交易申報 |
-| `flow-control` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.flow_control_earned_refund`) | 工具端以 `getattr(finance_qa, "earned_refund_window", nullcontext)()` 相容凍結 `M=7253c900`，建立並確認 500 TWD 已認列退款並串接原獎金批次負向沖回，加上 `commission_adjustments_approved` 與 `available` 強制斷言 |
-| `X9` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`install_second_tenant_persona`) | 工具端在測試宿主注入 `tenant-2-aml-officer`（租戶 `5e74a901-8c2b-5d3e-9a14-2b4f7c8e9012`，經 `people/service.py:74` 安全通過），實測跨租戶 `GET /api/v1/aml/cases/{id}` 回 `404` |
+| `X10` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.crm_mature.x10_handoff_reason`) | 保留實測 `v1_mature_denominator`（移除 `?? 0` 補零），缺值 `v2_mature_denominator` 保持 `null`；補齊四參 helper 測試。**時鐘移交**：v2 以未來 `effective_from` 當下建立並核准，需推進 M10 時鐘才具雙版成熟分母，保留 `not_run` |
+| `F06` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.f06_unassigned`) | 實查 `apps/api/src/modules/crm/ux_sources.py:405-417` `generate_source` 永遠以 `_choose(available, ...)` 指派承辦人，無公開 API 可產生未指派待認領待辦；`F06` 補齊非空查詢結果與缺前置對照 `original_ids` 後維持誠實 `not_run` |
+| `F11` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.f11_correction`) | 嚴格檢查同一原發布 `f11Pub`（絕不以無關 `withdrawn_publication_id` 替代），並要求 `corrected_publication_id` 與原件綁定。因 M08 `publication/service.py` 之 `corrected` 與 `withdrawn` 為互斥終態（對 `corrected` 撤回回 `409 publication_terminal`），維持誠實 `not_run` 與移交說明 |
+| `X1` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.x1_multi_model`) | 移除接回分支中舊 `model.*`／`member-b` 引用，改以第三位獨立模型訂戶 persona 缺席與 `x1_multi_model` 具體移交中繼資料說明；待 `synthetic_identities.py` 增設第三位模型訂戶 persona |
+| `X7` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.x1_multi_model`) | 依 `qa/test_ux_v4_delivery.py:30-45` 對齊會員端 `/api/v1/member/feed` 與 `/api/v1/member/reports/{rvId}/access`（不再誤用管理端 `/api/v1/deliveries`），並保留第三位訂戶 persona 及單戶撤權 UI 缺件移交 |
+| `UC-19.exception` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.uc19_people`) | 嚴格綁定 `dev10.uc19_people.report_version_id` 與 `PEOPLE_INSTRUMENT_CONFLICT` 拒簽（不得隨取首筆 `blocked`） |
+| `UC-19.return` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.uc19_people` / `uc19Recusable` / `uc19Target` / `uc19Evidence` / `uc19Receipt`) | 檢核 `recuse`／`assign` 刷新後內容、雙筆 POST `evidence_id` 與 `work_version`；轉派後切回 `analyst-signer` 重訪 `/admin/access` 驗證原承辦已無法迴避或簽署（`uc19_original_assignee_cannot_process`），並更新兩端 `SCREEN_STATE_COVERAGE` |
+| `F19` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.uc19_people`) | 新增前置狀態檢查（`UC-19.exception`／`UC-19.return`／`UC-19.recovered` 皆須 `passed`），並於 DOM 驗證資格期限（`F19_review_due_visible`、`F19_qual_valid_until_visible`）與改派生效（`F19_reassignment_effect_visible`） |
+| `flow-control` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.flow_control_earned_refund`) | 透過 `HANDOFF_LINKS` 綁定 `forms.payment_id`、`UC-17.recovered`／`F16` 原款與 AML 案件（`flow_control_aml_case` 禁「案件 0 筆」）、`UC-20.recovered` 證據包 SHA-256，並新增 `audit-reviewer` 獨立覆核（`flow_control_audit_independent_review`） |
+| `X9` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`install_second_tenant_persona`) | 雙端嚴格鎖定 `SECOND_TENANT_KEY = "tenant-2-aml-officer"` 與租戶 `5e74a901-8c2b-5d3e-9a14-2b4f7c8e9012`，拒收 `tenant-3-sales` 等未配置身分冒充跨租戶 `404` |
 
-### 二、13 筆非原型產品缺口與 `origin/dev=287bdc8b` 現況歸屬（不重寫 KPI 實作）
+### 二、13 筆非原型產品缺口與 `origin/dev=b9898150` 現況歸屬（不重寫 KPI 實作）
 
-| 原始 ID | 類型 | `origin/dev` 現況與責任檔 | 對應既有開發卡 |
+基準為 `origin/dev=b989815019f4606d9bb993c9b1b41913a5886f5d`（與前版 `287bdc8b` 不同之處已逐檔重核，保留凍結 `M=7253c900` 六敗與母卡 `pending`）。
+
+| 原始 ID | 類型 | `origin/dev=b9898150` 責任檔、行號與實際差異 | 既有卡／接回驗法 |
 | --- | --- | --- | --- |
-| `KPI-eligible_match_rate` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:2861`、`apps/admin/src/features/analytics/AnalyticsWorkbench.tsx:453-456`（`source.link` 來源回跳連結） | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-recommendation_acceptance_rate` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:2861,2868`、`AnalyticsWorkbench.tsx:453-456` | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-signal_processing_time` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:2872`、`AnalyticsWorkbench.tsx:453-456` | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-research_basis_completeness` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:2872,2889`、`AnalyticsWorkbench.tsx:453-456` | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-same_source_upgrade_rate` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:131,3080,3297,3368`、`AnalyticsWorkbench.tsx:453-456` | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-rule_conversion_rate` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:132,3080,3297`、`AnalyticsWorkbench.tsx:453-456` | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-renewal_rate` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:2895`（另需授權成熟到期來源） | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-unknown_resolution_time` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:3093`、`AnalyticsWorkbench.tsx:453-456` | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `KPI-audit_evidence_time` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:3091`、`AnalyticsWorkbench.tsx:453-456` | `UX5-KPI-DEV-29` / `UX5-KPI` |
-| `receipts` | 產品缺口 | `apps/admin/src/features/audit/`（全目錄搜尋 `outbox` 為 0 筆，管理端未掛載 outbox 檢視畫面）；後端已有 `apps/api/src/longhao_platform/http.py:155` `/internal/platform/outbox` | 待指派（audit / ops） |
-| `UC-03.recovered` | 產品缺口 | `apps/api/src/modules/matching/service.py:837`（`_update` 僅在來源決策改變時建新版）及 `apps/admin/src/features/matching/MatchingScreen.tsx`（無輸入變更入口） | `UX5-MATCH` / `UX5-MATCH-DEV-24` |
-| `UC-10.recovered` | 產品缺口 | `apps/api/src/modules/decision/member_portfolio.py` 與 `apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx:1012`（`private.decision` 尚未關聯至 F12 `decisions` 清單） | `UX5-MEMBER` / `UX5-RESEARCH` |
-| `UC-11.return` | 產品缺口 | `origin/dev` 之 `apps/admin/src/features/crm/SourceCasePanel.tsx:10,20,205-213` 已補 `withdrawn` 撤回結果欄位；但 `apps/api/src/longhao_platform/synthetic_seed.py` 仍無 `contact_consent_revoked` 預置候選 | `UX5-OPPORTUNITY` |
+| `KPI-eligible_match_rate` | 產品缺口 | `apps/api/src/modules/analytics/portfolio.py:18,47,52,94,101-102,107` 建構 `Evidence(...)` 未傳 `link`／`link_roles`（預設 `None`／空集合）；`apps/api/src/modules/analytics/domain.py:265-267`（`Evidence.view`）僅於 `self.link_roles & roles` 有交集時輸出 `link`；`apps/admin/src/features/analytics/AnalyticsWorkbench.tsx:451-459`（`SourceRef`）僅在 `source.link` 為真時渲染回跳連結 | `UX5-KPI-DEV-29` / `UX5-KPI`；補角色授權 `link` 後以瀏覽器 F21 drill-down 實測回跳 |
+| `KPI-recommendation_acceptance_rate` | 產品缺口 | 同上：`portfolio.py:18,47,52,94,101-102,107` 未填 `link`／`link_roles`，非僅前端 `SourceRef` 問題；`domain.py:265-267` 依角色輸出、`AnalyticsWorkbench.tsx:451-459` 依 `source.link` 渲染 | `UX5-KPI-DEV-29` / `UX5-KPI`；同上 |
+| `KPI-signal_processing_time` | 產品缺口 | 同上：`portfolio.py:18,47,52,94,101-102,107` 未填 `link`／`link_roles`；`domain.py:265-267` 與 `AnalyticsWorkbench.tsx:451-459` 按授權 `link` 渲染 | `UX5-KPI-DEV-29` / `UX5-KPI`；同上 |
+| `KPI-research_basis_completeness` | 產品缺口 | 同上：`portfolio.py:18,47,52,94,101-102,107` 未填 `link`／`link_roles`；`domain.py:265-267` 與 `AnalyticsWorkbench.tsx:451-459` 按授權 `link` 渲染 | `UX5-KPI-DEV-29` / `UX5-KPI`；同上 |
+| `KPI-same_source_upgrade_rate` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:3297-3299,3368,3391-3406` **已**對 `source_assignment`（L3393）與 `opportunity`（L3299）設定 `link=f"/crm/opportunities/{key}"` 及 `link_roles=frozenset({"sales_supervisor"})`；但 `domain.py:267` 對非 `sales_supervisor` 角色（如 `compliance-reviewer`）隱去 `link`，且同組 `source_generation`（L3391）與 `approved_conversion`（L3406）仍為 `link=None` | `UX5-KPI-DEV-29` / `UX5-KPI`；以 `sales-supervisor` 實測已含連結之明細，並由 KPI 卡決定其餘證據與授權角色是否補連結 |
+| `KPI-rule_conversion_rate` | 產品缺口 | 同上：`module_facts.py:3297-3299,3368,3391-3406` 已給 `sales_supervisor` 商機連結，`domain.py:267` 按角色過濾；`source_generation`（L3391）與 `approved_conversion`（L3406）無連結 | `UX5-KPI-DEV-29` / `UX5-KPI`；同上 |
+| `KPI-renewal_rate` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:2895-2906,4527`（`_retention`）缺授權成熟到期權益來源且未附角色授權 `link` | `UX5-KPI-DEV-29` / `UX5-KPI`；待成熟續約樣本與來源連結齊備後重跑 F21 |
+| `KPI-audit_evidence_time` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:3091,3097-3115`（`_audit`，L3113 建構 `Evidence("M14", PLAN, ...)` 未帶 `link`／`link_roles`） | `UX5-KPI-DEV-29` / `UX5-KPI`；補稽核計畫回跳連結並由 `internal-auditor` 實測 F21 |
+| `KPI-unknown_resolution_time` | 產品缺口 | `apps/api/src/modules/analytics/module_facts.py:3093,4642-4660`（`_recovery` 檢查 `READ_ROLES` 並建構無回跳連結之證據） | `UX5-KPI-DEV-29` / `UX5-KPI`；補跨角色授權回跳連結並由 `finance-operator` 實測 F21 |
+| `receipts` | 產品缺口 | `b9898150` 上 `apps/admin/src/` 搜尋 `outbox` 仍為 `0` 筆，管理端未掛載 outbox 檢視畫面；後端已有 `apps/api/src/longhao_platform/http.py:155-167`（`/internal/platform/outbox`） | 待指派（audit / ops）；接回驗證：`tests/e2e/ux4_uat/test_bound_receipts.py` ＋ 管理端稽核 outbox 畫面實測 |
+| `UC-03.recovered` | 產品缺口 | `apps/api/src/modules/matching/service.py:837-843`（`_update` 在決策未變時回 `False` 不建新版）；`apps/admin/src/features/matching/MatchingScreen.tsx` 無變更適合度／型錄輸入之操作入口 | `UX5-MATCH` / `UX5-MATCH-DEV-24`；補輸入變更入口後於 F03 驗證新版保留舊規則及釐清原因 |
+| `UC-10.recovered` | 產品缺口 | `apps/api/src/modules/decision/member_portfolio.py:34-53` 與 `apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx:999-1013`（`private.decision` 尚未關聯至 F12 `data.decisions` 清單） | `UX5-MEMBER` / `UX5-RESEARCH`；補關聯後於 F12 驗證退修／決定歷程 |
+| `UC-11.return` | 產品缺口 | `apps/admin/src/features/crm/SourceCasePanel.tsx:10,20,201-213` 的 `close_failed`／`outcome="withdrawn"` 是**關閉商機**，並**不等同**撤回行銷聯絡同意；真正的行銷同意撤回入口為 `POST /customers/{id}/consents`（`purpose="marketing", granted=False`）→ 回 `409 outreach_suppressed` 與 `allowed_actions == ["close_failed"]`（見 `qa/test_ux_v4_crm.py:484-504` `test_revoked_consent_blocks_outreach_on_existing_assignment`）。F06 缺撤回行銷同意 UI 入口，且 `synthetic_seed.py` 缺 `contact_consent_revoked` 預置候選 | `UX5-OPPORTUNITY`；接回驗證：`qa/test_ux_v4_crm.py:484-504` ＋ F06 補撤回同意操作後實測阻擋外撥 |
 
 ### 三、DEV-10 §0.7 驗證證據與限制
 
@@ -683,3 +707,18 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | 原型工具回歸 | `.venv/bin/python -B -m unittest tools/ux4-uat-prototype-windows/test_receipt.py` | 8/8 OK，exit 0 | 無登入探測負例；231 項原型導覽仍待授權 Edge CDP |
 | In-process FastAPI 夾具實測（凍結 `M=7253c900` + `C=6d0f8743`） | `.venv/bin/python` 執行 `serve_operations_scenario` 與 `serve_policy_scenario`（替換 `serve_fixture` 為 `build_fixture("manual")`，無 socket） | 全數通過，exit 0 | DEV-7：`upgrade_unchanged=true`、`delayed_app_distinct=true`、`delayed_state="unknown"`、真實 `uc03_no_match` HTTP 200、`f10_available=false`、`uc07` `analyst-signer` 200 / `signature_id=null` / `pubs=0`、`uc12` `sample=2, denom=2, insufficient_sample, success_rate=null`。DEV-9：真實 `no_match` HTTP 200、`flow_control` `available=true, adj_count=2, approved=true, -15`、`x8_replay` `duplicate`/`quarantined`/`submit_count=1`、`uc19_people` `available=true, ready_to_sign_count=1`、`uc21_recoverable` `state="unknown"`、`x9` 第二租戶資訊就緒 |
 | 原件完整性核對與差異空白檢查 | `parse_readme_evidence_record` ＋ `git diff --check` | 通過，exit 0 | DEV-7 既有紀錄表 `35/25/4/6`、DEV-9 `89/63/1/25` 未異動；未追蹤 `apps/admin/node_modules` 絕對 symlink 為預存環境檔，未 stage；本 VM 未執行 Windows Edge、Playwright 或 Docker Compose |
+
+### 四、PR `#738`（`d64b6a25` / Commit A `c2ee3738`）Codex 獨審退修 §0.7 逐項追蹤
+
+| 編號 | 退修問題摘要與舊版重現 | 本輪修正與離線驗證結果（`write_scopes` 12 檔內） | 剩餘待辦 |
+| --- | --- | --- | --- |
+| 1（P1） | 正式 390 對帳混版：`reconcile_matrix` 拒 `A`、`D7`/`D8` 硬鎖 `b3dd6ad6`、`D7` `--verify` 誤傳 `runner_sha`、缺第 6 項 `F13` 失敗與 `parents[4]` 靜默略過 | `KNOWN_PRODUCT_FAILURES_AT_M` 補齊 `F13`（`UX4-PROFILE`）；`reconcile_matrix`／`run_operations.py` 補 `--ops-runner-sha` 與 `--prototype-runner-sha` 嚴格拒混版與錯批次；D7 `verify_bundle` 強制比對 `runner_sha`；`test_receipt.py` 改用 `git rev-parse --git-common-dir` 並補四批正反例 | 待新同版 Commit A Windows Edge 原件後實跑新 390 指令 |
+| 2（P1） | 缺操作誤過：將 `UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return`、`UC-12.normal` UI/HTTP/斷言換成無關點擊仍通過；`UC-07` 接受 `quarantined` | D7 JS/Python 雙端新增 `_validate_dev10_passed_causal_fields`／`validateDev10PassedItem` 綁定角色、實際操作、HTTP 路徑與因果欄位；`UC-04` 拒收「已完成」字樣；`UC-07.return` 對齊 `report_signature/service.py:672-700` 強制驗 `accepted` 與 `provider_verification_failed`（拒 `quarantined`） | 待重跑 Commit A Windows Edge |
+| 3（P1） | 會員與分母：`UC-02.recovered` 傳 `memberVisibleRefs=[]` 與預填 `3`/`null`；`D8` `runUc12Normal:1513` 用切換前 API 且未核對切回後成熟分母 DOM | `UC-02.recovered` 改獨立 `v3`/`v4` 系譜並由 `member-a` 瀏覽器實查 3 點會員目錄清單（無 `?? 3`／`?? null`），負例拒 `['v2']`；雙端收據強制 `UC-12.normal` `mature_cohorts_count > 0` | **scope blocker**：`tools/ux4-uat-operations-uc08-14/operations.mjs`（`runUc12Normal` L1513）不在現行 `write_scopes`，已申請 Supervisor 擴權後補完 |
+| 4（P1） | `F11` 誤拿無關撤回 `0d7ab440` 當原發布；`X8` 跨筆退款未驗 `submit_count=1`／`duplicate`／`quarantined` | `F11` 僅查原 `f11Pub` 並要求 `corrected_publication_id`，M08 互斥終態下誠實維持 `not_run`；`X8` 綁同筆退款重放前後讀回、拒 `submit_count=2`、區分模擬失敗與缺少按鈕 | 待重跑 Commit A Windows Edge |
+| 5（P1） | `UC-19.return` 未驗刷新內容與原承辦拒絕、`F19` 未驗資格期與迴避效果；兩端 `SCREEN_STATE_COVERAGE` 與 `18/17` 舊版不符 | `UC-19.exception` 綁 `dev10.uc19_people.report_version_id`；`UC-19.return` 驗兩筆 POST `evidence_id`、刷新內容及切回 `analyst-signer` 不可處理（`uc19_original_assignee_cannot_process`）；`F19` 補前置 `passed` 門檻與資格期／改派生效 DOM；更新兩端 `SCREEN_STATE_COVERAGE` | 待重跑 Commit A Windows Edge |
+| 6（P1） | `X3`／`flow-control`／`X9` 變異未拒收（「適合」、「案件 0 筆」、`tenant-3-sales`） | 雙端收據驗證嚴格綁 `X3` `not_suitable`/`suitability_denied`、`flow-control` `forms.payment_id`／AML 案件／`audit-reviewer` 獨立覆核及 `X9` `tenant-2-aml-officer` | 待重跑 Commit A Windows Edge |
+| 7（P2） | `X10` 缺值補零、單參測試、`X1`/`X7` 舊 `model.*`/`member-b`/管理端 `/deliveries`、`F06` 空 `original_ids` | `X10` 保留實測 `v1` 分母、缺 `v2` 維持 `null` 並補四參測試；`X7` 對齊 `qa/test_ux_v4_delivery.py` 會員 feed/access 與第三位訂戶移交；`F06` 補查詢 `original_ids` | 待重跑 Commit A Windows Edge |
+| 8（P2） | 13 筆產品缺口仍引 `287bdc8b` 行號且誤將 `close_failed`/`withdrawn` 等同撤回行銷同意 | 上表第二節已逐案改核對 `origin/dev=b9898150`，補齊 `portfolio.py`／`domain.py:267`／`module_facts.py:3393` 角色授權差異與 `qa/test_ux_v4_crm.py:484-504` 行銷同意撤回對照 | 已完成文件核實 |
+
+- 本機離線回歸結果：`DEV-7 node` **`38/38`**、`DEV-8 node` **`17/17`**、`DEV-9 node` **`81/81`**、canonical `.venv` `DEV-9 test_receipt.py` **`46 ran, OK (skipped=1)`**（含 `test_dev10_codex738_mutation_rejections` 與 `test_dev10_second_tenant_authenticator_wrapper` 全過）。

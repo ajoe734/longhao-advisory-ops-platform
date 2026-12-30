@@ -193,6 +193,15 @@ export function verifyUc01ReplayReadback({
     if (replayMeta.replay_status !== 200 && replayMeta.replay_status !== 202) {
       reasons.push(`unexpected replay HTTP status: ${replayMeta.replay_status}`);
     }
+    if (
+      !nonEmptyString(replayMeta.replay_outcome) ||
+      ["quarantined", "rejected", "failed"].includes(replayMeta.replay_outcome.toLowerCase())
+    ) {
+      reasons.push(`invalid replay_outcome: ${String(replayMeta.replay_outcome)}`);
+    }
+    if (!nonEmptyString(replayMeta.replay_event_id)) {
+      reasons.push("missing replay_event_id");
+    }
     if (replayMeta.customer_id && replayMeta.customer_id !== beforeCustomerId) {
       reasons.push("replayMeta.customer_id mismatch");
     }
@@ -202,14 +211,27 @@ export function verifyUc01ReplayReadback({
 
 export function verifyUc02PausedNoFallback({
   snapshotVersion,
+  priorApprovedVersion,
+  priorApprovedRef,
   listingState,
   publishedListingVersion,
-  memberVisibleRefs = [],
+  memberVisibleBeforeApproveRefs,
+  memberVisibleAfterApproveRefs,
+  memberVisibleAfterPauseRefs,
   pausedRef = null,
 } = {}) {
   const reasons = [];
   if (!Number.isInteger(snapshotVersion) || snapshotVersion < 3) {
     reasons.push(`expected snapshotVersion >= 3, got ${snapshotVersion}`);
+  }
+  if (!nonEmptyString(pausedRef)) {
+    reasons.push("missing pausedRef");
+  }
+  if (!nonEmptyString(priorApprovedRef) || priorApprovedRef === pausedRef) {
+    reasons.push("priorApprovedRef must be non-empty and distinct from pausedRef");
+  }
+  if (!Number.isInteger(priorApprovedVersion) || priorApprovedVersion < 1 || priorApprovedVersion >= snapshotVersion) {
+    reasons.push(`expected 1 <= priorApprovedVersion < ${snapshotVersion}, got ${String(priorApprovedVersion)}`);
   }
   if (listingState !== "paused") {
     reasons.push(`expected listingState 'paused', got ${String(listingState)}`);
@@ -217,8 +239,14 @@ export function verifyUc02PausedNoFallback({
   if (publishedListingVersion !== null) {
     reasons.push(`expected publishedListingVersion null after pause (no rollback), got ${String(publishedListingVersion)}`);
   }
-  if (pausedRef && Array.isArray(memberVisibleRefs) && memberVisibleRefs.includes(pausedRef)) {
-    reasons.push(`paused ref ${pausedRef} must not remain visible to member`);
+  if (!Array.isArray(memberVisibleBeforeApproveRefs) || !memberVisibleBeforeApproveRefs.includes(priorApprovedRef) || memberVisibleBeforeApproveRefs.includes(pausedRef)) {
+    reasons.push("member catalog before approval must include priorApprovedRef and exclude pausedRef");
+  }
+  if (!Array.isArray(memberVisibleAfterApproveRefs) || !memberVisibleAfterApproveRefs.includes(pausedRef) || memberVisibleAfterApproveRefs.includes(priorApprovedRef)) {
+    reasons.push("member catalog after approval must replace priorApprovedRef with pausedRef");
+  }
+  if (!Array.isArray(memberVisibleAfterPauseRefs) || memberVisibleAfterPauseRefs.length !== 0 || memberVisibleAfterPauseRefs.includes(pausedRef) || memberVisibleAfterPauseRefs.includes(priorApprovedRef)) {
+    reasons.push(`member catalog after pause must be empty with no rollback, got ${JSON.stringify(memberVisibleAfterPauseRefs)}`);
   }
   return { ok: reasons.length === 0, reasons };
 }
@@ -285,6 +313,9 @@ export function recordUc03NoMatch(ctx, evidence) {
   );
 }
 
+const DELAYED_COMPLETED_RE = /已完成|已同步|acknowledged|completed|已收到合成回執|synthetic-legendflow:/i;
+const DELAYED_PENDING_RE = /未知|待確認|延遲|待同步|尚未|unknown|pending/i;
+
 export function verifyUc04DelayedReadback({
   legendflowState,
   receiptRef,
@@ -300,9 +331,13 @@ export function verifyUc04DelayedReadback({
   const text = normalizeText(domSyncText);
   if (!text) {
     reasons.push("empty LegendFlow sync DOM text");
-  }
-  if (text.includes("已收到合成回執") || text.includes("synthetic-legendflow:")) {
-    reasons.push(`delayed item must not display completed receipt in DOM: ${text}`);
+  } else {
+    if (DELAYED_COMPLETED_RE.test(text)) {
+      reasons.push(`delayed item must not display completed receipt in DOM: ${text}`);
+    }
+    if (!DELAYED_PENDING_RE.test(text)) {
+      reasons.push(`delayed item DOM must indicate unknown/pending state: ${text}`);
+    }
   }
   return { ok: reasons.length === 0, reasons };
 }
@@ -312,6 +347,10 @@ export function checkUc07Readback(failed, version, model, page) {
   assert.ok(nonEmptyString(failed?.report_version_id) && nonEmptyString(failed.signature_request_id));
   assert.equal(failed.callback_http_status, 202);
   assert.equal(failed.callback_status, "failed");
+  assert.equal(failed.callback_receipt_status, "accepted", "quarantined callback must not pass UC-07.return");
+  assert.ok(nonEmptyString(failed.callback_receipt_id), "missing callback_receipt_id");
+  assert.ok(nonEmptyString(failed.callback_event_id), "missing callback_event_id");
+  assert.equal(failed.callback_audit_reason, "provider_verification_failed");
   assert.equal(failed.publications_for_version, 0);
   assert.equal(version.id, failed.report_version_id);
   assert.equal(version.report_id, failed.report_id);
@@ -333,7 +372,9 @@ export function checkUc07Readback(failed, version, model, page) {
   assert.equal(control[0].state, "published");
   const result = verifyUc07FailedSigNoPublication({
     reportVersionId: version.id, signatureId: version.signature_id,
-    callbackStatus: failed.callback_status, publications: page.items,
+    callbackStatus: failed.callback_status,
+    callbackReceiptStatus: failed.callback_receipt_status,
+    publications: page.items,
   });
   assert.ok(result.ok, result.reasons.join(", "));
   return result;
@@ -343,6 +384,7 @@ export function verifyUc07FailedSigNoPublication({
   reportVersionId,
   signatureId,
   callbackStatus,
+  callbackReceiptStatus = "accepted",
   publications = [],
 } = {}) {
   const reasons = [];
@@ -355,6 +397,9 @@ export function verifyUc07FailedSigNoPublication({
   if (callbackStatus !== "failed") {
     reasons.push(`expected callbackStatus 'failed', got ${String(callbackStatus)}`);
   }
+  if (callbackReceiptStatus !== "accepted") {
+    reasons.push(`expected callbackReceiptStatus 'accepted' (reject quarantined), got ${String(callbackReceiptStatus)}`);
+  }
   const matched = Array.isArray(publications)
     ? publications.filter(p => p && p.report_version_id === reportVersionId)
     : [];
@@ -364,38 +409,210 @@ export function verifyUc07FailedSigNoPublication({
   return { ok: reasons.length === 0, reasons, publicationsForVersion: matched.length };
 }
 
+const isPositiveInt = value => Number.isInteger(value) && value >= 1;
+const hasHttp = (resps, method, path, statuses = [200]) =>
+  Array.isArray(resps) && resps.some(r => r && r.method === method && r.path === path && statuses.includes(r.status));
+const countHttp = (resps, method, path, statuses = [200]) =>
+  Array.isArray(resps) ? resps.filter(r => r && r.method === method && r.path === path && statuses.includes(r.status)).length : 0;
+const hasUi = (steps, type, substr) =>
+  Array.isArray(steps) && steps.some(s => s && s.type === type && typeof s.target === "string" && s.target.includes(substr));
+const findPassingAssertion = (assertions, check) =>
+  Array.isArray(assertions) ? assertions.find(a => a && a.check === check && a.passed === true) : undefined;
+
 export function validateDev10PassedItem(item) {
   const errors = [];
   if (!item || item.status !== "passed") return errors;
   const ids = item.original_ids || {};
+  const roles = Array.isArray(item.roles_used) ? item.roles_used : [];
+  const ui = Array.isArray(item.ui_interactions) ? item.ui_interactions : [];
+  const resps = Array.isArray(item.http_responses) ? item.http_responses : [];
+  const assertions = Array.isArray(item.assertions) ? item.assertions : [];
+
   if (item.id === "UC-01.recovered") {
     if (!nonEmptyString(ids.registration_id)) errors.push("UC-01.recovered: missing registration_id");
-    if (!nonEmptyString(ids.before_customer_id) || ids.before_customer_id !== ids.after_customer_id) {
-      errors.push("UC-01.recovered: before_customer_id must equal after_customer_id");
+    if (!nonEmptyString(ids.customer_id) || !nonEmptyString(ids.before_customer_id) || ids.before_customer_id !== ids.after_customer_id || ids.before_customer_id !== ids.customer_id) {
+      errors.push("UC-01.recovered: before_customer_id must equal after_customer_id and customer_id");
     }
-    const validAnsVer =
-      (typeof ids.answers_version === "string" && ids.answers_version.trim().length > 0) ||
-      (Number.isInteger(ids.answers_version) && ids.answers_version >= 1);
-    if (!validAnsVer) {
-      errors.push("UC-01.recovered: answers_version must be non-empty string or positive int");
+    const validAnsVer = nonEmptyString(ids.answers_version) || isPositiveInt(ids.answers_version);
+    if (!validAnsVer) errors.push("UC-01.recovered: answers_version must be non-empty string or positive int");
+    if (!nonEmptyString(ids.answer_sha256) || !/^[0-9a-f]{64}$/.test(ids.answer_sha256)) {
+      errors.push("UC-01.recovered: answer_sha256 must be 64-hex");
+    }
+    if (![200, 202].includes(ids.replay_status)) errors.push("UC-01.recovered: replay_status must be 200 or 202");
+    if (!nonEmptyString(ids.replay_outcome) || ["quarantined", "rejected", "failed"].includes(ids.replay_outcome.toLowerCase())) {
+      errors.push("UC-01.recovered: invalid replay_outcome");
+    }
+    if (!nonEmptyString(ids.replay_event_id)) errors.push("UC-01.recovered: missing replay_event_id");
+    if (!isPositiveInt(ids.event_version)) errors.push("UC-01.recovered: event_version must be positive int");
+    if (!roles.includes("cms-operator")) errors.push("UC-01.recovered: missing role cms-operator");
+    if (!hasHttp(resps, "GET", "/api/v1/customers") || !hasHttp(resps, "GET", `/api/v1/customers/${ids.before_customer_id}`) || !hasHttp(resps, "GET", `/api/v1/legendflow/registrations/${ids.registration_id}`)) {
+      errors.push("UC-01.recovered: missing required customer/registration readback HTTP calls");
+    }
+    if (!hasUi(ui, "fill", "姓名") && !hasUi(ui, "fill", "客戶") && !hasUi(ui, "click", "搜尋")) {
+      errors.push("UC-01.recovered: missing customer search/open UI interaction");
+    }
+    if (!findPassingAssertion(assertions, "replay_receipt_get_200")) {
+      errors.push("UC-01.recovered: missing replay_receipt_get_200 assertion");
+    }
+    const pres = findPassingAssertion(assertions, "replay_preserves_customer_and_answers");
+    if (!pres || !pres.actual || pres.actual.searchRows !== 1 || pres.actual.customer !== ids.before_customer_id || String(pres.actual.answersVersion) !== String(ids.answers_version) || !Array.isArray(pres.actual.reasons) || pres.actual.reasons.length !== 0) {
+      errors.push("UC-01.recovered: replay_preserves_customer_and_answers actual mismatch");
     }
   } else if (item.id === "UC-02.recovered") {
-    if (!nonEmptyString(ids.catalog_id)) errors.push("UC-02.recovered: missing catalog_id");
+    const idList = [ids.catalog_id, ids.catalog_id_v1, ids.catalog_id_v2, ids.prior_approved_catalog_id];
+    if (!idList.every(nonEmptyString) || new Set(idList).size !== 4) {
+      errors.push("UC-02.recovered: catalog IDs (v1, v2, prior_approved, candidate) must be distinct non-empty strings");
+    }
+    if (!nonEmptyString(ids.portfolio_ref)) errors.push("UC-02.recovered: missing portfolio_ref");
     if (!Number.isInteger(ids.snapshot_version) || ids.snapshot_version < 3) {
       errors.push("UC-02.recovered: snapshot_version must be >= 3");
     }
+    if (!Number.isInteger(ids.prior_approved_snapshot_version) || ids.prior_approved_snapshot_version < 1 || ids.prior_approved_snapshot_version >= ids.snapshot_version) {
+      errors.push("UC-02.recovered: invalid prior_approved_snapshot_version");
+    }
+    if (ids.approved_published_listing_version !== ids.snapshot_version) {
+      errors.push("UC-02.recovered: approved_published_listing_version must equal snapshot_version");
+    }
     if (!Object.hasOwn(ids, "paused_published_listing_version") || ids.paused_published_listing_version !== null) {
       errors.push("UC-02.recovered: paused_published_listing_version must be null");
+    }
+    const pauseCheck = verifyUc02PausedNoFallback({
+      snapshotVersion: ids.snapshot_version,
+      priorApprovedVersion: ids.prior_approved_snapshot_version,
+      priorApprovedRef: ids.prior_approved_catalog_id,
+      listingState: "paused",
+      publishedListingVersion: ids.paused_published_listing_version,
+      memberVisibleBeforeApproveRefs: ids.member_visible_before_approve,
+      memberVisibleAfterApproveRefs: ids.member_visible_after_approve,
+      memberVisibleAfterPauseRefs: ids.member_visible_after_pause,
+      pausedRef: ids.catalog_id,
+    });
+    if (!pauseCheck.ok) errors.push(`UC-02.recovered: ${pauseCheck.reasons.join("; ")}`);
+    if (!isPositiveInt(ids.version)) errors.push("UC-02.recovered: version must be positive int");
+    for (const r of ["product-operator", "research-supervisor", "compliance-reviewer", "member-a"]) {
+      if (!roles.includes(r)) errors.push(`UC-02.recovered: missing role ${r}`);
+    }
+    for (const btn of ["產品核對完成", "研究核對完成", "法遵核准上架", "暫停上架"]) {
+      if (!hasUi(ui, "click", btn)) errors.push(`UC-02.recovered: missing UI click ${btn}`);
+    }
+    if (!hasUi(ui, "dialog", "window.prompt")) errors.push("UC-02.recovered: missing dialog interaction");
+    if (countHttp(resps, "POST", `/api/v1/catalog/portfolios/${ids.catalog_id}/reviews`) < 4) {
+      errors.push("UC-02.recovered: expected >= 4 POST review 200 calls");
+    }
+    if (countHttp(resps, "GET", "/api/v1/member/catalog/portfolios") < 3) {
+      errors.push("UC-02.recovered: expected >= 3 GET /api/v1/member/catalog/portfolios 200 calls");
+    }
+    for (const chk of ["member_visible_before_approve", "member_visible_after_approve", "member_hidden_after_pause"]) {
+      if (!findPassingAssertion(assertions, chk)) errors.push(`UC-02.recovered: missing assertion ${chk}`);
+    }
+    const pAssert = findPassingAssertion(assertions, "v3_paused_no_rollback");
+    const rowText = typeof pAssert?.actual?.rowText === "string" ? pAssert.actual.rowText : "";
+    if (!pAssert || !Array.isArray(pAssert.actual?.reasons) || pAssert.actual.reasons.length !== 0 || !rowText.includes("已暫停") || !rowText.includes("尚未上架")) {
+      errors.push("UC-02.recovered: v3_paused_no_rollback actual missing paused/unpublished DOM proof");
     }
   } else if (item.id === "UC-03.exception") {
     errors.push("UC-03.exception: this collector does not capture same-member F10 checkout evidence");
   } else if (item.id === "UC-04.exception") {
     if (!nonEmptyString(ids.application_id)) errors.push("UC-04.exception: missing application_id");
+    if (!nonEmptyString(ids.contract_id)) errors.push("UC-04.exception: missing contract_id");
+    if (!isPositiveInt(ids.application_version)) errors.push("UC-04.exception: application_version must be positive int");
+    if (!isPositiveInt(ids.evaluation_version)) errors.push("UC-04.exception: evaluation_version must be positive int");
     if (ids.legendflow_state !== "unknown") errors.push("UC-04.exception: legendflow_state must be 'unknown'");
+    if (!Object.hasOwn(ids, "receipt_ref") || ids.receipt_ref !== null) {
+      errors.push("UC-04.exception: receipt_ref must be explicitly null while delayed");
+    }
+    if (!roles.includes("member-a")) errors.push("UC-04.exception: missing role member-a");
+    if (!hasUi(ui, "fill", "訂閱申辦 ID") || !hasUi(ui, "click", "查詢延遲申辦")) {
+      errors.push("UC-04.exception: missing delayed lookup UI interactions");
+    }
+    if (!hasHttp(resps, "GET", `/api/v1/subscriptions/applications/${ids.application_id}`)) {
+      errors.push("UC-04.exception: missing GET delayed application 200");
+    }
+    if (!findPassingAssertion(assertions, "delayed_progress_get_200")) {
+      errors.push("UC-04.exception: missing delayed_progress_get_200 assertion");
+    }
+    const dAssert = findPassingAssertion(assertions, "delayed_sync_not_completed");
+    const domText = typeof dAssert?.actual?.dom === "string" ? dAssert.actual.dom : "";
+    const delayedRes = verifyUc04DelayedReadback({
+      legendflowState: dAssert?.actual?.state,
+      receiptRef: ids.receipt_ref,
+      domSyncText: domText,
+    });
+    if (!dAssert || !delayedRes.ok) {
+      errors.push(`UC-04.exception: delayed_sync_not_completed invalid (${delayedRes.reasons.join("; ")})`);
+    }
   } else if (item.id === "UC-07.return") {
     if (!nonEmptyString(ids.report_version_id)) errors.push("UC-07.return: missing report_version_id");
+    if (!nonEmptyString(ids.signature_request_id)) errors.push("UC-07.return: missing signature_request_id");
+    if (!nonEmptyString(ids.model_report_version_id)) errors.push("UC-07.return: missing model_report_version_id");
+    if (!nonEmptyString(ids.model_signature_id)) errors.push("UC-07.return: missing model_signature_id");
+    if (ids.report_version_id === ids.model_report_version_id) {
+      errors.push("UC-07.return: unsigned version must differ from signed model control");
+    }
     if (ids.callback_status !== "failed") errors.push("UC-07.return: callback_status must be 'failed'");
+    if (ids.callback_receipt_status !== "accepted") errors.push("UC-07.return: callback_receipt_status must be 'accepted'");
+    if (!nonEmptyString(ids.callback_receipt_id)) errors.push("UC-07.return: missing callback_receipt_id");
+    if (!nonEmptyString(ids.callback_event_id)) errors.push("UC-07.return: missing callback_event_id");
+    if (ids.callback_audit_reason !== "provider_verification_failed") {
+      errors.push("UC-07.return: callback_audit_reason must be 'provider_verification_failed'");
+    }
     if (ids.publications_for_version !== 0) errors.push("UC-07.return: publications_for_version must be 0");
+    if (!isPositiveInt(ids.version)) errors.push("UC-07.return: version must be positive int");
+    if (!isPositiveInt(ids.version_number)) errors.push("UC-07.return: version_number must be positive int");
+    for (const r of ["analyst-signer", "service-agent"]) {
+      if (!roles.includes(r)) errors.push(`UC-07.return: missing role ${r}`);
+    }
+    if (!hasUi(ui, "click", "簽署與受眾快照")) errors.push("UC-07.return: missing click 簽署與受眾快照");
+    if (!hasHttp(resps, "GET", `/api/v1/report-versions/${ids.report_version_id}`) || !hasHttp(resps, "GET", "/api/v1/publications")) {
+      errors.push("UC-07.return: missing required report-version/publications GET 200 calls");
+    }
+    const fv = findPassingAssertion(assertions, "failed_version_visible");
+    if (!fv || fv.actual !== `${ids.report_version_id}（v${ids.version_number}）`) {
+      errors.push("UC-07.return: failed_version_visible mismatch");
+    }
+    const ctrl = findPassingAssertion(assertions, "signed_control_visible");
+    const ctrlTxt = String(ctrl?.actual ?? "");
+    if (!ctrl || !ctrlTxt.includes(ids.model_report_version_id) || !ctrlTxt.includes(ids.model_signature_id)) {
+      errors.push("UC-07.return: signed_control_visible missing control version/signature");
+    }
+    if (!findPassingAssertion(assertions, "failed_sig_creates_no_publication")) {
+      errors.push("UC-07.return: missing failed_sig_creates_no_publication assertion");
+    }
+  } else if (item.id === "UC-12.normal") {
+    if (ids.source !== "S01") errors.push("UC-12.normal: source must be S01");
+    if (!isPositiveInt(ids.rule_number)) errors.push("UC-12.normal: rule_number must be positive int");
+    if (!nonEmptyString(ids.rule_version)) errors.push("UC-12.normal: missing rule_version");
+    if (!isPositiveInt(ids.cohorts_count)) errors.push("UC-12.normal: cohorts_count must be positive int");
+    if (!isPositiveInt(ids.mature_cohorts_count)) errors.push("UC-12.normal: mature_cohorts_count must be >= 1");
+    if (!isPositiveInt(ids.mature_denominator)) errors.push("UC-12.normal: mature_denominator must be >= 1");
+    if (!isPositiveInt(ids.observation_window_days)) errors.push("UC-12.normal: observation_window_days must be >= 1");
+    if (!roles.includes("sales-supervisor")) errors.push("UC-12.normal: missing role sales-supervisor");
+    if (!hasUi(ui, "click", "S02") || !hasUi(ui, "click", "S01")) {
+      errors.push("UC-12.normal: missing S02 -> S01 tab switch UI interactions");
+    }
+    const s01P = "/api/v1/crm/sources/S01/cohorts";
+    const s02P = "/api/v1/crm/sources/S02/cohorts";
+    let stage = 0;
+    let hasRoundtrip = false;
+    for (const r of resps) {
+      if (r?.method !== "GET" || r?.status !== 200) continue;
+      if (stage === 0 && r.path === s01P) stage = 1;
+      else if (stage === 1 && r.path === s02P) stage = 2;
+      else if (stage === 2 && r.path === s01P) {
+        hasRoundtrip = true;
+        break;
+      }
+    }
+    if (!hasRoundtrip) errors.push("UC-12.normal: missing ordered S01 -> S02 -> S01 cohorts GET roundtrip");
+    for (const chk of [
+      "s01_cohorts_200",
+      "s02_cohorts_200",
+      "s01_return_cohorts_200",
+      "s01_mature_denominator_visible_after_roundtrip",
+      "s01_rule_and_window_visible_after_roundtrip",
+    ]) {
+      if (!findPassingAssertion(assertions, chk)) errors.push(`UC-12.normal: missing assertion ${chk}`);
+    }
   }
   return errors;
 }
@@ -2259,6 +2476,10 @@ async function runUc01To07(session) {
           model_report_version_id: modelInfo.version,
           model_signature_id: modelInfo.signature,
           callback_status: failedSig.callback_status,
+          callback_receipt_status: failedSig.callback_receipt_status,
+          callback_receipt_id: failedSig.callback_receipt_id,
+          callback_event_id: failedSig.callback_event_id,
+          callback_audit_reason: failedSig.callback_audit_reason,
           publications_for_version: sigCheck.publicationsForVersion,
           version: rvBody.version,
           version_number: rvBody.version_number,
@@ -2359,6 +2580,11 @@ async function runUc01To07(session) {
       await searchAndOpenCustomer(ctx, reg0.customer);
       const { status, body } = await openRegistrationReceipt(ctx, reg0.registration);
       ctx.check("replay_receipt_get_200", status === 200, 200, status);
+      assert.equal(replay.registration_id, reg0.registration);
+      assert.equal(body.registration_id, reg0.registration);
+      assert.equal(body.customer_id, replay.before_customer_id);
+      assert.equal(String(body.answers_version), String(replay.answers_version));
+      assert.equal(body.answer_sha256, replay.answer_sha256);
       const section = ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"]');
       const dl = await readDefinitionList(section.locator(".m01-detail-list"));
       const replayCheck = verifyUc01ReplayReadback({
@@ -2385,6 +2611,8 @@ async function runUc01To07(session) {
         answers_version: replay.answers_version,
         answer_sha256: replay.answer_sha256,
         replay_status: replay.replay_status,
+        replay_outcome: replay.replay_outcome,
+        replay_event_id: replay.replay_event_id,
         event_version: body.event_version,
       };
       await ensureVisibleInViewport(section, "UC-01.recovered receipt", "start");
@@ -2453,64 +2681,119 @@ async function runUc01To07(session) {
       });
 
       await runItem("UC-02.recovered", async ctx => {
-        const v3 = records.dev10?.uc02_v3;
-        if (!v3?.id) {
+        const cand = records.dev10?.uc02_v3;
+        if (!cand?.id || !cand?.prior_approved_id || !cand?.portfolio_ref) {
           ctx.item.original_ids = {
             catalog_id_v1: records.catalog[0].id,
             catalog_id_v2: records.catalog[1].id,
           };
           ctx.setNotRun(
-            "同一合成環境僅預置 v1（quarantined）與 v2（已於 UC-02.return 退修），管理端 F02 無 Pantheon 新版 snapshot intake 介面可建立 v3 再核上架，亦無前版已上架 v1 可驗證暫停不回舊版。",
+            "同一合成環境僅預置 v1（quarantined）與 v2（已於 UC-02.return 退修），管理端 F02 無 Pantheon 新版 snapshot intake 介面可建立同系舊版核准與新版再核上架，亦無前版已上架對照可驗證暫停不回舊版。",
             [
-              "Pantheon 新版 snapshot（v3）與已核准基準版（gap: 來源限合成 intake，非 Pantheon 實接）",
+              "Pantheon 同系已核准舊版與新版 snapshot（gap: 來源限合成 intake，非 Pantheon 實接）",
             ],
           );
           return;
         }
-        const catalogRowV3 = ctxPage => ctxPage.locator("table.data tbody tr").filter({ hasText: "快照 v3" });
-        const reviewV3 = async (role, buttonLabel, reasonCode) => {
+        const readMemberCatalog = async label => {
+          await ctx.visit("member-a", "/applications");
+          const [catRes] = await Promise.all([
+            ctx.page.waitForResponse(matchAuth("/api/v1/member/catalog/portfolios", "GET")),
+            ctx.page.evaluate(async () => {
+              await fetch("/api/v1/member/catalog/portfolios", {
+                headers: { Authorization: "Bearer synthetic-member-a" },
+                credentials: "same-origin",
+              });
+            }),
+          ]);
+          ctx.check(`member_catalog_${label}_200`, catRes.status() === 200, 200, catRes.status());
+          const body = await catRes.json();
+          return (body.items || []).filter(item => item.portfolio_ref === cand.portfolio_ref).map(item => item.id);
+        };
+
+        const candVer = cand.snapshot_version;
+        const catalogRowCand = ctxPage => ctxPage.locator("table.data tbody tr").filter({ hasText: `快照 v${candVer}` });
+        const reviewCand = async (role, buttonLabel, reasonCode) => {
           await ctx.visit(role, "/catalog");
           await ctx.page.locator("#portfolio-catalog-title").waitFor();
-          const row = catalogRowV3(ctx.page).first();
+          const row = catalogRowCand(ctx.page).first();
           await row.waitFor();
           ctx.page.once("dialog", async dialog => {
             ctx.interact("dialog", "window.prompt", `${role}: ${reasonCode}`);
             await dialog.accept(reasonCode);
           });
           const [reviewRes] = await Promise.all([
-            ctx.page.waitForResponse(matchAuth(`/api/v1/catalog/portfolios/${v3.id}/reviews`, "POST")),
+            ctx.page.waitForResponse(matchAuth(`/api/v1/catalog/portfolios/${cand.id}/reviews`, "POST")),
             row.getByRole("button", { name: buttonLabel, exact: true }).click(),
           ]);
-          ctx.interact("click", `${buttonLabel} (v3 ${role})`);
-          ctx.check(`catalog_v3_${role}_200`, reviewRes.status() === 200, 200, reviewRes.status());
+          ctx.interact("click", `${buttonLabel} (v${candVer} ${role})`);
+          ctx.check(`catalog_v${candVer}_${role}_200`, reviewRes.status() === 200, 200, reviewRes.status());
           return reviewRes.json();
         };
+
+        const memberBefore = await readMemberCatalog("before_approve");
+        ctx.check(
+          "member_visible_before_approve",
+          memberBefore.includes(cand.prior_approved_id) && !memberBefore.includes(cand.id),
+          [cand.prior_approved_id],
+          memberBefore,
+        );
+
         await ctx.visit("product-operator", "/catalog");
         await ctx.page.locator("#portfolio-catalog-title").waitFor();
         await ctx.before();
-        await reviewV3("product-operator", "產品核對完成", "uc02_v3_product");
-        await reviewV3("research-supervisor", "研究核對完成", "uc02_v3_research");
-        const approvedV3 = await reviewV3("compliance-reviewer", "法遵核准上架", "uc02_v3_approved");
-        const pausedV3 = await reviewV3("product-operator", "暫停上架", "uc02_v3_paused");
-        const rowText = normalizeText(await catalogRowV3(ctx.page).first().innerText());
+        await reviewCand("product-operator", "產品核對完成", "uc02_dev10_product");
+        await reviewCand("research-supervisor", "研究核對完成", "uc02_dev10_research");
+        const approvedCand = await reviewCand("compliance-reviewer", "法遵核准上架", "uc02_dev10_approved");
+        const memberAfterApprove = await readMemberCatalog("after_approve");
+        ctx.check(
+          "member_visible_after_approve",
+          memberAfterApprove.includes(cand.id) && !memberAfterApprove.includes(cand.prior_approved_id),
+          [cand.id],
+          memberAfterApprove,
+        );
+
+        const pausedCand = await reviewCand("product-operator", "暫停上架", "uc02_dev10_paused");
+        const rowText = normalizeText(await catalogRowCand(ctx.page).first().innerText());
+        await ensureVisibleInViewport(catalogRowCand(ctx.page).first(), `UC-02.recovered v${candVer} paused`, "center");
+        await ctx.after();
+
+        const memberAfterPause = await readMemberCatalog("after_pause");
+        ctx.check(
+          "member_hidden_after_pause",
+          memberAfterPause.length === 0,
+          [],
+          memberAfterPause,
+        );
+
+        const hasNullPublished = Object.hasOwn(pausedCand, "published_listing_version") && pausedCand.published_listing_version === null;
         const pauseCheck = verifyUc02PausedNoFallback({
-          snapshotVersion: approvedV3.snapshot_version ?? 3,
-          listingState: pausedV3.listing_state,
-          publishedListingVersion: pausedV3.published_listing_version ?? null,
-          memberVisibleRefs: [],
-          pausedRef: v3.id,
+          snapshotVersion: approvedCand.snapshot_version,
+          priorApprovedVersion: cand.prior_approved_snapshot_version,
+          priorApprovedRef: cand.prior_approved_id,
+          listingState: pausedCand.listing_state,
+          publishedListingVersion: hasNullPublished ? null : pausedCand.published_listing_version,
+          memberVisibleBeforeApproveRefs: memberBefore,
+          memberVisibleAfterApproveRefs: memberAfterApprove,
+          memberVisibleAfterPauseRefs: memberAfterPause,
+          pausedRef: cand.id,
         });
         ctx.check("v3_paused_no_rollback", pauseCheck.ok && rowText.includes("已暫停") && rowText.includes("尚未上架"), "paused / 尚未上架 / no rollback", { rowText, reasons: pauseCheck.reasons });
         ctx.item.original_ids = {
-          catalog_id: v3.id,
+          catalog_id: cand.id,
           catalog_id_v1: records.catalog[0].id,
           catalog_id_v2: records.catalog[1].id,
-          snapshot_version: approvedV3.snapshot_version ?? 3,
-          paused_published_listing_version: pausedV3.published_listing_version ?? null,
-          version: pausedV3.version,
+          prior_approved_catalog_id: cand.prior_approved_id,
+          prior_approved_snapshot_version: cand.prior_approved_snapshot_version,
+          portfolio_ref: cand.portfolio_ref,
+          snapshot_version: approvedCand.snapshot_version,
+          approved_published_listing_version: approvedCand.published_listing_version,
+          paused_published_listing_version: hasNullPublished ? null : pausedCand.published_listing_version,
+          member_visible_before_approve: memberBefore,
+          member_visible_after_approve: memberAfterApprove,
+          member_visible_after_pause: memberAfterPause,
+          version: pausedCand.version,
         };
-        await ensureVisibleInViewport(catalogRowV3(ctx.page).first(), "UC-02.recovered v3 paused", "center");
-        await ctx.after();
       });
 
       // --- UC-03 return / recovered ---

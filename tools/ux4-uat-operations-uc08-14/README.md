@@ -212,4 +212,7 @@ python3 -B tools/ux4-uat-operations-uc08-14/run_operations.py \
 
 - 本批 `DEV-8` `run_operations.py` 與共用 `DEV-7`／`DEV-9` 已統一三批次 `sibling_readme_rel_paths`，要求 Commit A 為 Commit B 直接父提交、非 README 變更不得略過、觸發批次 README 缺一不得略過、各組須綁定同一 Commit A 且收據摘要不得與前一版相同或跨組重複。
 - Commit B 的綠燈僅代表僅 README 變更而略過重複收證（不算通過），實測結果以 Commit A（`c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8`）原件為準：`DEV-7` `29/4/2`、`DEV-8` `32/1/2`、`DEV-9` `71/1/17`（合計 `132 passed / 6 failed / 21 非原型 not_run / 231 原型 not_run`，共 390 列不重不漏）。母卡 `UX4-UAT` 兩項驗收鍵未登錄，維持 `acceptance: "pending"`。
-- `DEV-8 node` 離線測試：`16/16` 通過（0 fail / 0 skipped）。
+- `DEV-8 node` 離線測試：`17/17` 通過（0 fail / 0 skipped；含 PR `#738` `--verify --runner-sha` 與 `UC-12.normal` 缺操作／零分母反例）。
+- **PR `#738`（`d64b6a25` / Commit A `c2ee3738`）Codex 獨審 §0.7 退修（DEV-8 範圍）**：
+  - Findings 1–3：`verify_bundle` 強制校驗 40-hex `runner_sha`（不再硬鎖舊 `b3dd6ad6` 放行混版）；共用驗證器強制 `UC-12.normal` 綁定角色、操作、HTTP 路徑與 `mature_cohorts_count > 0`。
+  - **待解卡點（scope blocker）**：Finding 3 要求修正本目錄 `tools/ux4-uat-operations-uc08-14/operations.mjs` 之 `runUc12Normal`（L1513，切回 S01 後改讀回應與成熟分母／規則／觀察窗 DOM，而非沿用切換前 API）；因該檔目前不在 `UX4-UAT-DEV-10` `write_scopes`，待 Supervisor 擴大 scope 後補完，再重跑新同版 Commit A Windows Edge 原件與 390 對帳。

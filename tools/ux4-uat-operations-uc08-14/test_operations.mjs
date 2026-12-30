@@ -69,7 +69,7 @@ function makePassedItem(id, images, dir) {
     writeFileSync(join(dir, beforeName), pngBefore);
     writeFileSync(join(dir, afterName), pngAfter);
   }
-  return {
+  const item = {
     id,
     frame: "F11",
     role: "service-agent",
@@ -100,6 +100,37 @@ function makePassedItem(id, images, dir) {
     product_file: null,
     dev_fix_commit: null,
   };
+  if (id === "UC-12.normal") {
+    item.frame = "F07";
+    item.role = "sales-supervisor";
+    item.roles_used = ["sales-supervisor"];
+    item.ui_interactions = [
+      { type: "click", target: "切換 S02 來源" },
+      { type: "click", target: "切回 S01 來源" },
+    ];
+    item.http_responses = [
+      { method: "GET", path: "/api/v1/crm/sources/S01/cohorts", status: 200 },
+      { method: "GET", path: "/api/v1/crm/sources/S02/cohorts", status: 200 },
+      { method: "GET", path: "/api/v1/crm/sources/S01/cohorts", status: 200 },
+    ];
+    item.original_ids = {
+      source: "S01",
+      rule_number: 1,
+      rule_version: "v1",
+      cohorts_count: 1,
+      mature_cohorts_count: 1,
+      mature_denominator: 2,
+      observation_window_days: 30,
+    };
+    item.assertions = [
+      { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s02_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_return_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_mature_denominator_visible_after_roundtrip", passed: true, expected: "2", actual: "2／2" },
+      { check: "s01_rule_and_window_visible_after_roundtrip", passed: true, expected: "v1 · 30d", actual: "v1 · 觀察窗 30 天" },
+    ];
+  }
+  return item;
 }
 
 function buildBundle(dir, scope, mutator) {
@@ -1001,5 +1032,49 @@ test("UC-08.recovered product defect (UX5-DELIVERY, HTTP 403) passes allow-item-
     const strict = runVerify(dir, receiptHash, "uc08-uc14");
     assert.notEqual(strict.status, 0);
     assert.match(strict.stderr, /1 failed item/);
+  });
+});
+
+test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --runner-sha", () => {
+  // Codex #738 Finding 2: unrelated click + GET /unrelated + mature_cohorts_count=0 MUST fail
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
+      const it = ops.items.find(i => i.id === "UC-12.normal");
+      it.ui_interactions = [{ type: "click", target: "unrelated" }];
+      it.http_responses = [{ method: "GET", path: "/unrelated", status: 200 }];
+      it.assertions = [{ check: "unrelated", passed: true, expected: true, actual: true }];
+      it.original_ids.mature_cohorts_count = 0;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.normal")));
+    const res = runVerify(dir, receiptHash, "uc08-uc14");
+    assert.notEqual(res.status, 0);
+  });
+
+  // Historical not_run UC-12.normal stays accepted
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops, receipt }) => {
+      const it = ops.items.find(i => i.id === "UC-12.normal");
+      it.status = "not_run";
+      it.not_run_reason = "historical immature cohort";
+      it.missing_prerequisites = ["mature S01 cohort"];
+      receipt.item_statuses["UC-12.normal"] = "not_run";
+      receipt.summary.passed -= 1;
+      receipt.summary.not_run += 1;
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc08-uc14", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc08-uc14");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+
+  // Wrong --runner-sha rejected even with --allow-item-failures
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc08-uc14", ({ receipt }) => {
+      receipt.runner_sha = "1".repeat(40);
+    });
+    const wrong = runVerify(dir, receiptHash, "uc08-uc14", ["--allow-item-failures", "--runner-sha", "2".repeat(40)]);
+    assert.notEqual(wrong.status, 0);
+    assert.match(wrong.stderr, /runner_sha mismatch/i);
+    const right = runVerify(dir, receiptHash, "uc08-uc14", ["--allow-item-failures", "--runner-sha", "1".repeat(40)]);
+    assert.equal(right.status, 0, right.stderr || right.stdout);
   });
 });
