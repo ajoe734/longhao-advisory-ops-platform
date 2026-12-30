@@ -43,7 +43,7 @@ index 307aa7ab6a21bb124ca8075971a7b2aff4d2c83e..75b85b05a52beb459e1d55d5833d85c6
      commission_adjustment_receipts: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
      automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
 diff --git a/apps/api/src/modules/finance_control/service.py b/apps/api/src/modules/finance_control/service.py
-index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c13168b99 100644
+index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..d6d88227c4094209c5dadcb8c763a9d9c0d693f7 100644
 --- a/apps/api/src/modules/finance_control/service.py
 +++ b/apps/api/src/modules/finance_control/service.py
 @@ -5,10 +5,15 @@ from longhao_platform.event_ordering import is_sequence_gap
@@ -77,7 +77,7 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c
  @dataclass(frozen=True)
  class ServiceResponse:
      data: dict[str, Any]
-@@ -2624,6 +2637,47 @@ class FinanceControlService:
+@@ -2624,6 +2637,44 @@ class FinanceControlService:
      def apply_contract_effective(self, envelope: dict[str, Any]) -> dict[str, Any]:
          return self._apply_event(envelope, "contract.effective", self._project_contract_effective)
 
@@ -115,9 +115,6 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c
 +            snapshot = state.contracts.get((tenant_id, contract_id))
 +            if snapshot and snapshot.customer_id and snapshot.customer_id != notice.customer_id:
 +                raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
-+            if any(prior.customer_id != notice.customer_id for (tenant, _), prior in state.renewal_notices.items()
-+                   if tenant == tenant_id and prior.contract_id == contract_id):
-+                raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
 +            state.renewal_notices[tenant_id, event_id] = notice
 +
 +        return self._apply_event({**envelope, "aggregate_id": contract_id}, _RENEWAL_EVENT, project)
@@ -125,7 +122,7 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c
      def apply_contract_terminated(self, envelope: dict[str, Any]) -> dict[str, Any]:
          return self._apply_event(envelope, "contract.terminated", self._project_contract_terminated)
 
-@@ -2659,6 +2713,11 @@ class FinanceControlService:
+@@ -2659,6 +2710,11 @@ class FinanceControlService:
 
          aggregate_id = str(envelope["aggregate_id"])
          sequence_no = int(envelope["sequence_no"])
@@ -137,7 +134,7 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c
 
          def mutate(state: StoreState) -> dict[str, Any]:
              key = (tenant_id, "M14", producer, event_id)
-@@ -2666,25 +2725,34 @@ class FinanceControlService:
+@@ -2666,25 +2722,41 @@ class FinanceControlService:
              if previous is not None:
                  if previous.payload_sha256 != payload_sha256:
                      raise ConflictError("inbox payload conflict for a previously applied event", code="inbox_payload_conflict")
@@ -172,6 +169,13 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c
 +            if (expected_type == _RENEWAL_EVENT and latest and latest.aggregate_version is not None
 +                    and version <= latest.aggregate_version):
 +                raise ConflictError("renewal contract version did not advance", code="renewal_version_conflict")
++
++            if expected_type in (_RENEWAL_EVENT, "contract.effective", "contract.terminated"):
++                contract_id = require_uuid(payload["contract_id"], "contract_id")
++                customer_id = require_uuid(payload["customer_id"], "customer_id")
++                if any(prior.customer_id != customer_id for (tenant, _), prior in state.renewal_notices.items()
++                       if tenant == tenant_id and prior.contract_id == contract_id):
++                    raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
 
              project(state, tenant_id, payload, now)
 -            state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "applied", "applied", now)
@@ -180,10 +184,10 @@ index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c
 
          return self.repository.for_tenant(tenant_id).atomic(mutate)
 diff --git a/tests/modules/finance_control/test_m14_contract_worker_http.py b/tests/modules/finance_control/test_m14_contract_worker_http.py
-index d3300ba9a43d8954cc11ea38df31741a9eba1842..f7e6c353704dc48bd2b2cc9e9f7fc0b14d9100c5 100644
+index d3300ba9a43d8954cc11ea38df31741a9eba1842..be7ff8ab151c676f6f8a305a1b8a05fda2e9b96d 100644
 --- a/tests/modules/finance_control/test_m14_contract_worker_http.py
 +++ b/tests/modules/finance_control/test_m14_contract_worker_http.py
-@@ -501,6 +501,126 @@ def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m14):
+@@ -501,6 +501,148 @@ def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m14):
      assert state.contracts[(TENANT, contract_id)].terminated_at is not None
 
 
@@ -194,6 +198,28 @@ index d3300ba9a43d8954cc11ea38df31741a9eba1842..f7e6c353704dc48bd2b2cc9e9f7fc0b1
 +        "recorded_at": wire_time(NOW), "service_ends_at": wire_time(NOW + timedelta(days=365)),
 +    }
 +    return _incoming("contract.renewal_instruction_recorded", "M02", "contract", payload["contract_id"], 1, payload)
++
++
++@pytest.mark.parametrize("kind", ["contract.effective", "contract.terminated"])
++def test_renewal_customer_binds_subsequent_contract_events(m14, kind):
++    consumer = M14EventConsumer(m14["service"])
++    event = _renewal_instruction()
++    assert consumer.consume(event).status == "applied"
++    before = m14["repository"].snapshot()
++    contract = event["aggregate_id"]
++    fields = ({"effective_at": wire_time(NOW), "service_starts_at": wire_time(NOW),
++               "service_ends_at": event["payload"]["service_ends_at"]} if kind == "contract.effective"
++              else {"terminated_at": wire_time(NOW), "refund_evaluation_required": True})
++    payload = {**fields, "contract_id": contract, "customer_id": str(uuid4())}
++    wrong = _incoming(kind, "M02", "contract", contract, 2, payload)
++    with pytest.raises(ConflictError) as exc:
++        consumer.consume(wrong)
++    assert exc.value.code == "renewal_customer_mismatch"
++    assert m14["repository"].snapshot() == before
++    payload["customer_id"] = event["payload"]["customer_id"]
++    correct = _incoming(kind, "M02", "contract", contract, 2, payload)
++    assert consumer.consume(correct).status == "applied"
++    assert consumer.consume(correct).status == "duplicate"
 +
 +
 +def test_renewal_instruction_before_effective_then_declined_and_terminated(m14):
