@@ -2,7 +2,7 @@
 
 > **範圍**：本文件只記錄 `DEV-FIX-DB0EC92C33C82A0F` 的回環開發預覽。預覽使用 `development` 模式、合成身分與假供應者。它不代表 `UX5-UAT` 的正式驗收、7 條 E2E、89 條子流程、60 個畫面、完整 CI 或真實外部整合通過。
 >
-> **目前狀態（2026-12-30T22:21Z）**：`http://127.0.0.1:8181/admin/` 可連線，版本為 `ba92e17602bb4f66f6f757eb70810345b0fa29fb`，來源、成品、入口、健康端點與合成 API 已核對。**驗收 3 尚未通過**：缺真實瀏覽器的 Network 與 Console 原件（§4）。**驗收 4 待 `Codex`** 在本 worker 退出後獨立重連（§7）。
+> **目前狀態（2026-12-30T23:37Z）**：`http://127.0.0.1:8181/admin/` 可連線，版本為 `ba92e17602bb4f66f6f757eb70810345b0fa29fb`，來源、成品、入口、健康端點與合成 API 已核對。驗收 1、2、4 經 `Codex` 第三輪獨審核實。驗收 5 的恢復檢查缺口已修正，待複審（§6.1）。**驗收 3 尚未通過**：缺真實瀏覽器的 HAR、Console 與截圖，只能由操作端收件（§4）。
 
 ## 1. 任務與目前部署
 
@@ -88,34 +88,48 @@
 
 本 worker 無法補件：本 VM 沒有 Chrome、Edge 或 Firefox，派工也禁止在此執行 Playwright。GitHub 代管 runner 連不到本 VM 的 `127.0.0.1:8181`，在 runner 內另啟的服務不是這個預覽。
 
+**到件狀態**：2026-12-30T23:30Z 後在主庫 `.artifacts/`（不含 worktree、release 與預覽目錄）查 21:00Z 之後的 HAR、Console 匯出與圖片，結果為 0 件。
+
 **操作端收件步驟**：在 Windows 經 SSH 轉送開啟 Edge 或 Chrome，DevTools 勾選 Preserve log 與 Disable cache。每個畫面用新分頁直接開下列網址，不要在頁面內切換身分，以免出現上述 `403`。
 
 | 畫面 | 起始網址（接在 `http://127.0.0.1:8181/admin/` 後） | 操作 | 應到達與應有請求 | 原始碼（`apps/admin/src/`） |
 | --- | --- | --- | --- | --- |
-| S00.2 客戶 360 | `?as=cms-operator#/customers` | 按合成客戶甲列的「開啟」 | `#/customers/<甲>`，`GET /api/v1/customers/<甲>/360` | `features/customer_identity_application/CustomerSearch.tsx:46`、`screens/onboarding.tsx` `Customer360Screen` |
-| S05.1 決策收件 | `?as=analyst#/research/candidates` | 按「投資決策事件佇列」 | `#/research/candidates/decision-inbox`，`GET /api/v1/decision-cases?…`，2 筆 | `screens/research.tsx` `CandidateQueueScreen`、`features/decision/view.ts:8` |
-| S14.1 履約日程 | `?as=service-agent#/support` | 按「履約日程」 | `GET /api/v1/service-schedule?…view=unscheduled`，空清單 | `screens/serviceWorkspace.tsx` `ServiceWorkspaceQueueScreen`、`features/service/ServiceSchedule.tsx` |
+| S00.2 客戶 360 | `?as=cms-operator#/customers` | 按合成客戶**甲**列的「開啟」 | `#/customers/<甲>`，`GET /api/v1/customers/<甲>/360` | `features/customer_identity_application/CustomerSearch.tsx:46`、`screens/onboarding.tsx:69–78` |
+| S05.1 決策收件 | `?as=analyst#/research/candidates` | 按「投資決策事件佇列」 | `#/research/candidates/decision-inbox`，`GET /api/v1/decision-cases?…`，2 筆 | `screens/research.tsx:122–134`、`features/decision/api.ts:219–225` |
+| S14.1 履約日程 | `?as=service-agent#/support` | 按「履約日程」 | 網址不變，`GET /api/v1/service-schedule?limit=25&view=unscheduled`，顯示「目前沒有待安排的到期義務」 | `screens/serviceWorkspace.tsx:24–37`、`features/service/ServiceSchedule.tsx:25–45,63–74` |
 
-每個畫面各存三份原件：HAR（選 sanitized，不含授權標頭）、Console 匯出、到達後的截圖。通過條件：
+每個畫面各存三份原件：HAR（選 sanitized，不含授權標頭）、Console 匯出、到達後的截圖（含網址列）。放到主庫的本機交付區 `.artifacts/ux5-dev-preview-browser-ba92e176/`，檔名為 `S00.2`、`S05.1`、`S14.1` 加 `.har`、`.console.txt`、`.png`。原件不提交到 Git。
+
+通過條件：
 
 1. HAR 內的 JS 是 `index-DkeVC8xu.js`、CSS 是 `index-C_h7sKW3.css`。
-2. 上表的請求為 `200`，該次載入沒有失敗的資源或 `4xx`、`5xx`。
-3. Console 沒有未捕捉的例外或 `error`。有訊息時照實列出並判斷是否阻斷使用。
+2. 上表的請求為 `200`，該次載入沒有失敗的必要資源或 API `4xx`、`5xx`。
+3. Console 沒有未捕捉的例外或阻斷使用的 `error`。有訊息時照實列出並判讀。
 
-原件檔名、SHA-256、瀏覽器版本與時間補進本節後，驗收 3 才能判定。
+**`/favicon.ico` 分列**：直接 `GET` 為 `404`，`index.html` 也沒有宣告圖示，瀏覽器可能會自行請求。若 HAR 或 Console 出現這一筆，另列一行，不與上述資源或 API 錯誤混算。目前沒有瀏覽器原件可確認是否真的發生。
+
+**原件索引**（到件後填寫，缺任一欄就不能判定通過）：
+
+| 畫面 | 原件與 SHA-256 | 時間與瀏覽器版本 | 載入資產 | 實際請求與狀態碼 | 畫面狀態 | 錯誤判讀 |
+| --- | --- | --- | --- | --- | --- | --- |
+| S00.2 | 未到件 | — | — | — | — | — |
+| S05.1 | 未到件 | — | — | — | — | — |
+| S14.1 | 未到件 | — | — | — | — | — |
 
 ## 5. 退修項目與驗收對照
 
 | 項目 | 舊版重現 → 目前結果 | 證據 | 未驗項與限制 |
 | --- | --- | --- | --- |
-| 退修 1：無法瀏覽、版本無從核實 | `8180` 目錄被回收，`/admin/` `500`、資產 `404`（連續兩輪）→ `8181` 改用不受回收的發布目錄，入口與資產 `200` 且摘要相符 | §2、§3 | 待 `Codex` 獨立重連 |
-| 退修 2：切換與恢復程序的缺口 | 固定摘要未比對、停止失敗被忽略、端點漏查 → 由附錄 A 單一工具處理，任一步不符即停 | §6 | 停止與恢復未在運行中的服務上演練，見 §8 |
-| 退修 3：缺真實瀏覽器證據 | 只有 `jsdom` 與劇本 → 有操作端回報，仍無原件 | §4 | **未通過** |
+| 第一、二輪退修：無法瀏覽、版本無從核實 | `8180` 目錄被回收，`/admin/` `500`、資產 `404`（連續兩輪）→ `8181` 改用不受回收的發布目錄，入口與資產 `200` 且摘要相符 | §2、§3 | 無，`Codex` 已於第三輪重連核實 |
+| 第二輪退修：切換與恢復程序的缺口 | 固定摘要未比對、停止失敗被忽略、端點漏查 → 由附錄 A 單一工具處理，任一步不符即停 | §6 | 停止與恢復未在運行中的服務上演練，見 §8 |
+| 第三輪退修 2a：埠檢查只認 `127.0.0.1` | `38f6821a` 遇 `0.0.0.0`、`*`、`[::]`、`[::1]` 占用 `8181` 仍放行啟動，停止後也誤報已釋放 → 全部拒絕 | §6.1，附錄 A `listeners`、`identity` | 隔離測試，未動運行中的服務 |
+| 第三輪退修 2b：恢復可驗甲包、啟動乙包 | `38f6821a` 的 `start --package` 指向內容相同的另一目錄時放行，卻從固定目錄啟動 → `start` 不再接受 `--package`、`--sha`，只驗並啟動固定包 | §6.1，附錄 A `start`、`main` | 同上 |
+| 第二、三輪退修：缺真實瀏覽器證據 | 只有 `jsdom` 與劇本 → 有操作端回報，仍無原件 | §4 | **未通過** |
 | 驗收 1：最新 `dev` SHA、同版建置與啟動 | 936 檔與 Git 相同，成品可由同一 SHA 重建，服務的 OpenAPI 與來源相同 | §2、§3 | 無 |
 | 驗收 2：未占用埠、可瀏覽入口、合成 API | `8181` 專用，入口 `200`，API 正反例符合預期 | §3 | 瀏覽器內的呈現屬驗收 3 |
 | 驗收 3：實測 UX5 畫面 | 未取得 Network、Console 原件 | §4 | **未通過** |
-| 驗收 4：啟動者結束後獨立重連 | 本輪 owner 在啟動命令結束後重連成功 | §3 | **待 `Codex`**，owner 的重連不能代替 |
-| 驗收 5：SHA、網址、埠、目錄、存活、停止與恢復 | 皆已列出 | §1、§3、§6 | 無 |
+| 驗收 4：啟動者結束後獨立重連 | `Codex` 於 2026-12-30 23:19:37–23:20:02Z，在 owner 工作樹已移除後從獨立連線核實，`verify`、`live`、`stop` 檢查模式皆退出碼 0 | 本卡第三輪審查紀錄、§3 | 無 |
+| 驗收 5：SHA、網址、埠、目錄、存活、停止與恢復 | 皆已列出，恢復檢查缺口已修正 | §1、§3、§6、§6.1 | 待 `Codex` 複審修正 |
 
 ## 6. 核對、停止與恢復
 
@@ -134,7 +148,7 @@ python3 -B /tmp/preview.py verify --doc "$DOC" --inventory-sha256 "$INV"
 python3 -B /tmp/preview.py live   --doc "$DOC" --inventory-sha256 "$INV"
 ```
 
-**停止**（只停 `8181` 這個預覽）：不加 `--execute` 時只檢查。InvocationID、PID、埠、目錄或命令列任一不符就拒絕。停止後會確認 `8181` 已釋放，且 `5173`、`8080`、`8180` 的 PID 不變。
+**停止**（只停 `8181` 這個預覽）：不加 `--execute` 時只檢查。InvocationID、PID、埠、目錄或命令列任一不符就拒絕，`8181` 必須只由本服務在 `127.0.0.1` 監聽。停止後會確認任何位址（含 `0.0.0.0`、`*`、`[::]`）都沒有監聽 `8181`，且 `5173`、`8080`、`8180` 的監聽位址與 PID 不變。
 
 ```bash
 python3 -B /tmp/preview.py stop --invocation-id a52e7ee50c304b20b9ff7eddf63b6157 --pid 282785
@@ -143,7 +157,7 @@ python3 -B /tmp/preview.py stop --invocation-id a52e7ee50c304b20b9ff7eddf63b6157
 
 服務若曾自動重啟，PID 會改變。先用 `systemctl --user show longhao-ux5-dev-preview-ba92e176.service -p InvocationID,MainPID` 查明原因，再填新值。
 
-**恢復同一版本**：先核對發布包，並要求 unit 不存在、`8181` 未占用、狀態目錄是新的。不加 `--execute` 時只印出命令。
+**恢復同一版本**：只驗證並啟動 §1 的固定發布包與版本，不接受 `--package` 或 `--sha`。同時要求 unit 不存在、`8181` 在任何位址都未占用、狀態目錄是新的（名稱格式 `state-2`，固定放在執行期目錄下）。不加 `--execute` 時只印出命令。
 
 ```bash
 python3 -B /tmp/preview.py start --doc "$DOC" --inventory-sha256 "$INV" --state-name state-2
@@ -161,42 +175,68 @@ python3 -B /tmp/preview.py build --sha <origin/dev 完整 SHA> --package <新目
 
 ### 6.1 工具的檢查結果
 
-以下為真實資料的唯讀執行，沒有停止或啟動服務：
+**運行中服務的唯讀執行**（2026-12-30T23:36–23:37Z，修正後的工具，沒有停止或啟動服務）：
 
 | 案例 | 退出碼 | 結果 |
 | --- | ---: | --- |
-| `verify`、`live`、`stop`（正確識別，不加 `--execute`） | 0 | 通過 |
-| `stop`：PID 或 InvocationID 填成舊 `8180` 的值 | 1 | 拒絕 |
+| `verify`、`live`、`stop`（正確識別，不加 `--execute`） | 0 | 通過，PID、InvocationID、`NRestarts=0` 不變 |
 | `start`：服務仍在運行 | 1 | 拒絕 |
-| `verify`：錯誤的清單摘要、改用舊 SHA `8bba80d0` | 1 | 拒絕 |
-| `verify`：內容不同的另一份建置、缺 CSS、含 symlink | 1 | 拒絕 |
-| `build`：目標已存在、SHA 不是最新 `dev` | 1 | 拒絕，沒有建立目錄 |
 
-以下用假的 `stop`、`systemd-run` 與埠狀態測試執行路徑，**不是實機演練**：
+`verify` 對錯誤清單摘要與舊 SHA `8bba80d0` 的拒絕，在 23:34Z 用只差 `--state-name` 格式的前一份修正稿執行，皆為退出碼 1。`stop` 填舊 `8180` 識別、`verify` 遇缺 CSS 或 symlink、`build` 遇目標已存在或非最新 SHA 的拒絕，是 `38f6821a` 的結果，本輪沒有重跑。
 
-| 案例 | 退出碼 | 結果 |
-| --- | ---: | --- |
-| `stop --execute`：正常 | 0 | 確認埠已釋放、其他服務不變 |
-| `stop --execute`：命令失敗、埠仍占用、其他服務 PID 改變 | 1 | 拒絕 |
-| `start --execute`：埠已占用、狀態目錄已存在 | 1 | 拒絕，沒有呼叫 `systemd-run` |
-| `start` 印出的程式命令 | 0 | 與運行中服務的 `ExecStart` 相同 |
+**隔離正反例**（舊版為 `38f6821a` 的附錄 A）：
 
-另在單一行程內以同一個 M05 資料庫連續播種兩次（不開埠），兩次都是 94 個請求、0 失敗、2 筆決策案件。
+- `stop`：對象是測試自建的假預覽（埠 `28181`）與兩個假鄰居程序。搜尋路徑中沒有真的 `systemctl`，假的那支只會終止測試的子程序。`ss` 用真實輸出，再加上注入的監聽行。
+- `start`：使用真實清單與發布包（唯讀），`ss`、`systemctl`、`systemd-run` 都是假的。`systemd-run` 從未被呼叫。
+- 這些**不是**對 `8181` 的實機演練。
+
+| 案例 | 預期 | 舊版 | 修正版 |
+| --- | --- | --- | --- |
+| `start`：`127.0.0.1:8181` 已占用 | 拒絕 | 拒絕 | 拒絕 |
+| `start`：`0.0.0.0`、`*`、`[::]`、`[::1]` 的 `8181` 已占用 | 拒絕 | **4 例皆放行** | 拒絕 |
+| `start`：無占用；只有 `18181`、`81` 與受保護埠被占用 | 放行 | 放行 | 放行 |
+| `start`：`ss` 輸出無法解讀 | 拒絕 | **放行** | 拒絕 |
+| `start`：`--package` 指向舊版包，或 `--sha` 指向舊版 | 拒絕 | 拒絕 | 拒絕（退出碼 2，不接受該參數） |
+| `start`：`--package` 指向內容相同的另一目錄 | 拒絕 | **放行** | 拒絕（退出碼 2） |
+| `start`：狀態目錄已存在 | 拒絕 | 拒絕 | 拒絕 |
+| `start`：`--state-name ../escape` | 拒絕 | **放行** | 拒絕 |
+| `start --execute`：`0.0.0.0:8181` 已占用 | 拒絕 | 未測，會建立目錄 | 拒絕 |
+| `stop`：檢查模式、正常停止、`18181` 被占用 | 放行 | 放行 | 放行 |
+| `stop`：PID 或 InvocationID 錯誤、停止命令失敗 | 拒絕 | 拒絕 | 拒絕 |
+| `stop`：停止後 `127.0.0.1` 仍占用該埠 | 拒絕 | 拒絕 | 拒絕 |
+| `stop`：停止後 `0.0.0.0`、`*`、`[::]`、`[::1]` 仍占用該埠 | 拒絕 | **4 例皆誤報已釋放** | 拒絕 |
+| `stop`：受保護埠消失 | 拒絕 | 拒絕 | 拒絕 |
+| `stop`：受保護埠多出通配監聽 | 拒絕 | **放行** | 拒絕 |
+
+舊版共 12 例不符，修正版 0 例（`start` 14 例、`stop` 13 例）。探針與輸出在主庫 `.artifacts/ux5-dev-preview-recheck-ba92e176/`：
+
+| 檔案 | SHA-256 |
+| --- | --- |
+| `stop_probe.py` | `b21a8868b2c30593c2d6f867238b6fa38dfac536c8ba4a3afa2968583956850e` |
+| `start_probe.sh` | `45aed30649fb347d1481eb1af576d4caaa20f3d3cfc0c524874f5fd6edf26b62` |
+| `preview-38f6821a.py`（舊版附錄 A） | `d718df5b3e94026e93b3f6a060dd57ec35b57ac218c9aa66715d7cb97269600d` |
+| `preview-new.py`（本版附錄 A） | `f79240775b7a27b9ea87f88215328c1ab8ea07788839821ef76800cb2e381104` |
+| `stop-38f6821a.txt`／`stop-new.txt` | `e181da2f652b046127b8df94d1cd66299de952e0981260ac7181f849be82abb6`／`a6d302cf44518484e1ae0ae24ca5d677608d2447b2b024703d10f2ff8249d356` |
+| `start-38f6821a.txt`／`start-new.txt` | `25ee115c5dc0ea9b882afe640ea64a5a3745b12e917390cfdfa824b2b0a581d3`／`ab6ec70da4810afbe7897df291d39f350a119541b92774f50935cadd3dcea4b7` |
+
+重跑方式：在該目錄執行 `python3 -B stop_probe.py "$PWD/preview-new.py"` 與 `bash start_probe.sh "$PWD/preview-new.py" <本文件絕對路徑> new`，末行應為 `mismatches: 0`。
+
+**沿用 `38f6821a` 的結果，本輪沒有重跑**：`start` 印出的程式命令與運行中服務的 `ExecStart` 相同（這段程式碼未改）。另在單一行程內以同一個 M05 資料庫連續播種兩次（不開埠），兩次都是 94 個請求、0 失敗、2 筆決策案件。
 
 ## 7. `Codex` 核對清單
 
-1. 確認 PR 只改 `evidence/ux5-dev-preview.md`，並依 §6 取出工具。
+1. 確認 PR 只改 `evidence/ux5-dev-preview.md`，並依 §6 取出工具，SHA-256 應等於 §6.1 的 `preview-new.py`。
 2. 執行 `verify`，預期 `source=936 dist=4 referenced=2 symlinks=0`。
-3. 本 worker 退出後，從自己的連線執行 `live`，預期退出碼 0。比對 InvocationID、PID 與 `NRestarts` 是否仍為 §1 的值。
-4. 執行不加 `--execute` 的 `stop`，核對停止對象只有本預覽。
-5. 核對 §4 的原件。原件未到時，驗收 3 維持未通過。
+3. 執行 `live` 與不加 `--execute` 的 `stop`，預期退出碼 0，且 InvocationID、PID、`NRestarts` 仍為 §1 的值。
+4. 以第三輪的最小重現或 §6.1 的探針重驗通配監聽、無占用、受保護埠與異包。
+5. 核對 §4 的原件與索引。原件未到時，驗收 3 維持未通過。
 
 ## 8. 未完成事項
 
 | 項目 | 需要誰 | 說明 |
 | --- | --- | --- |
-| S00.2、S05.1、S14.1 的 HAR、Console、截圖 | 有 Windows 瀏覽器與 SSH 轉送的操作端 | 依 §4 收件，放入主庫 `.artifacts/` 並把摘要補進 §4 |
-| 退出後獨立重連 | `Codex` | 依 §7 |
+| S00.2、S05.1、S14.1 的 HAR、Console、截圖 | 有 Windows 瀏覽器與 SSH 轉送的操作端 | **目前唯一的阻擋項**。依 §4 收件並放入 `.artifacts/ux5-dev-preview-browser-ba92e176/`，再由 owner 核對並填入 §4 的原件索引 |
+| 複審恢復檢查的修正 | `Codex` | 依 §7，與瀏覽器原件同一輪送審 |
 | 停止與恢復的實機演練 | 使用者或操作端決定 | 未執行。驗收 5 要求交付方式，沒有要求演練；第二輪退修曾要求保存停止與恢復前後收據，2026-12-30T22:07Z 的派工已明示不自行把演練加為結案條件。演練會中斷服務，合成資料的 ID 也會改變 |
 | 舊 `8180` 是否停用 | 使用者 | 本卡不處置 |
 
@@ -589,12 +629,15 @@ def verify(args):
 
 
 def listeners():
+    """各埠的全部監聽者（位址, PID...），含 0.0.0.0、*、[::] 等任何位址；讀不懂的輸出就拒絕。"""
     ports = {}
     for line in run("ss", "-tlnp").splitlines():
-        found = re.search(r"127\.0\.0\.1:(\d+)\s", line)
-        if found:
-            ports[found[1]] = sorted(set(re.findall(r"pid=(\d+)", line)))
-    return ports
+        if line.startswith("State"):
+            continue
+        found = re.match(r"LISTEN\s+\d+\s+\d+\s+(\S+):(\d+)\s", line)
+        need(found, f"cannot parse ss output: {line}")
+        ports.setdefault(found[2], set()).add((found[1], *sorted(set(re.findall(r"pid=(\d+)", line)))))
+    return {port: sorted(owners) for port, owners in ports.items()}
 
 
 def unit():
@@ -607,7 +650,7 @@ def identity():
     state, ports = unit(), listeners()
     pid = state["MainPID"]
     need((state["ActiveState"], state["SubState"]) == ("active", "running") and pid != "0", f"unit not running: {state}")
-    need(ports.get(PORT) == [pid], f"port {PORT} is not owned by unit PID {pid}: {ports.get(PORT)}")
+    need(ports.get(PORT) == [("127.0.0.1", pid)], f"port {PORT} is not held only by unit PID {pid} on 127.0.0.1: {ports.get(PORT)}")
     for name, want in (("cwd", RELEASE), ("fd/1", LOG)):
         got = os.readlink(f"/proc/{pid}/{name}")
         need(got == str(want), f"{name} is {got}")
@@ -691,8 +734,9 @@ def stop(args):
 
 
 def start(args):
-    """以同一發布包恢復同一版本。每次用新的狀態目錄，舊狀態保留不覆寫。"""
-    verify(args)
+    """只驗證並啟動固定的 RELEASE／SHA，不接受其他發布包。每次用新的狀態目錄，舊狀態保留不覆寫。"""
+    need(re.fullmatch(r"state(-\w+)?", args.state_name), "state name must look like state-2")
+    verify(argparse.Namespace(package=RELEASE, sha=SHA, doc=args.doc, inventory_sha256=args.inventory_sha256))
     need(unit()["LoadState"] == "not-found", f"{UNIT} still exists")
     before = listeners()
     need(PORT not in before, f"port {PORT} is in use by {before.get(PORT)}")
@@ -754,7 +798,7 @@ def main():
         if action in (verify, live, start):
             p.add_argument("--doc", required=True)
             p.add_argument("--inventory-sha256", required=True)
-        if action in (verify, start, build):
+        if action in (verify, build):
             p.add_argument("--sha", default=SHA, required=action is build)
             p.add_argument("--package", default=str(RELEASE), required=action is build)
         if action in (stop, start):
