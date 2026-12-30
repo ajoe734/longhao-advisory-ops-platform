@@ -1219,7 +1219,7 @@ def collect(
             )
             report["stage"] = "fixture"
             write_json(receipt_path, report)
-            fixture_stderr_path = work / "fixture-stderr.log"
+            fixture_stderr_path = Path(work) / "fixture-stderr.log"
             fixture_stderr_fh = fixture_stderr_path.open("wb")
             try:
                 server = subprocess.Popen(

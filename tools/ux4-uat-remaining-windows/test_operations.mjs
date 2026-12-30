@@ -4275,4 +4275,5 @@ test("F19 reads 複核期限 from 有效職務 line inside staffPanel and reject
   assert.ok(opsSrc.includes('const staffPanel = ctx.page.locator("#main section.panel").filter({ hasText: `人員 ID ${staff.staff_id}` }).first();'));
   assert.ok(opsSrc.includes('const roleDueText = normalizeText(await staffPanel.locator("p").filter({ hasText: /^有效職務 / }).first().innerText());'));
   assert.ok(!opsSrc.includes('ctx.page.locator("p").filter({ hasText: /^複核期限 / })'));
+  assert.ok(opsSrc.includes("return { staff, change, body: { staff, history } };"));
 });

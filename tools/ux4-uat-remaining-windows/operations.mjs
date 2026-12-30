@@ -6474,7 +6474,7 @@ async function readTrade(ctx, role, state) {
   assert.equal(change.kind, "trade_declaration", "UC-19 trade kind");
   assert.equal(change.state, state, "UC-19 trade state");
   assert.ok(Number.isSafeInteger(change.revision) && change.revision > 0, "UC-19 trade revision");
-  return { staff, change };
+  return { staff, change, body: { staff, history } };
 }
 
 function tradeRecord(ctx) {
