@@ -1,6 +1,5 @@
 """UC-11-F / UC-15-A / UC-16-B. Real HTTP commands, synthetic identities and PSP notices."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from threading import Barrier
@@ -13,10 +12,12 @@ import pytest
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import EventCatalog, PlatformConfig
 from longhao_platform.http import create_app
+from longhao_platform.synthetic_seed import Result, SeedError
 from longhao_platform.synthetic_world import existing_world
 from modules.finance_control import plugin
+from tests.diagnostics import test_ux5_opportunity_subflow_exceptions as crm_setup
 from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (
-    enrol, originals, payment_intent, payment_result, renewal_invoice, s,  # noqa: F401 (synthetic application fixture)
+    enrol, historical_checkout, originals, payment_intent, payment_result, renewal_invoice, s,  # noqa: F401 (fixture)
 )
 from tests.modules.finance_control.test_ux5_postgres_persistence import (
     API, APPLICATION, ASSET, CONTRACT_ID, CUSTOMER, MAKER, OTHER, SERVICE, TENANT,
@@ -197,25 +198,10 @@ def test_simultaneous_checkouts_and_replay(billing, same_key):
     assert list(billing.state.payments) == [(TENANT, uid)]
 
 
-def historical_checkout(billing, original, amount="24000"):
-    """Only the second pre-existing intent is seeded. Both captures must go through HTTP."""
-    uid, ref = str(uuid4()), str(uuid4())
-
-    def seed(state):
-        payment = state.payments[TENANT, original]
-        state.payments[TENANT, uid] = replace(
-            payment, id=uid, amount=Decimal(amount), provider_transaction_id=ref,
-            checkout_url=f"https://payments.example.invalid/checkout/{ref}")
-        state.payment_provider_index[TENANT, payment.provider, ref] = uid
-
-    billing.store.atomic(seed)
-    return uid
-
-
 @pytest.mark.parametrize("first_amount,kind", [("24000", "duplicate"), ("12000", "amount_mismatch")])
 def test_late_capture_keeps_the_cash_and_one_owned_difference(billing, first_amount, kind):
     first = billing.open(first_amount)
-    late = historical_checkout(billing, first)
+    late = historical_checkout(billing.store, TENANT, first, "24000")["id"]
     assert billing.notify(first) == "accepted"
     blocked = billing.intent()
     assert blocked.status_code == 409 and late in blocked.json()["detail"]
@@ -241,7 +227,7 @@ def test_late_capture_keeps_the_cash_and_one_owned_difference(billing, first_amo
 @pytest.mark.parametrize("amount,kind", [("24000", "duplicate"), ("18000", "amount_mismatch")])
 def test_late_capture_cannot_be_matched_to_an_equal_earlier_payment(billing, amount, kind):
     first = billing.open(amount)
-    late = historical_checkout(billing, first, amount)
+    late = historical_checkout(billing.store, TENANT, first, amount)["id"]
     assert billing.notify(first) == "accepted"
     assert billing.notify(late) == "accepted"
     [item] = billing.client.get(ITEMS, headers=headers("checker")).json()["items"]
@@ -272,7 +258,7 @@ def test_late_capture_cannot_be_matched_to_an_equal_earlier_payment(billing, amo
 
 def test_held_third_party_receipt_blocks_checkout_and_uses_the_same_capture_guard(billing):
     first = billing.open("12000")
-    held = historical_checkout(billing, first)
+    held = historical_checkout(billing.store, TENANT, first, "24000")["id"]
     assert billing.notify(held, payer_ref="synthetic-other") == "quarantined"
     assert billing.notify(first) == "accepted"
     billing.restart()
@@ -306,3 +292,67 @@ def test_failure_leaves_existing_contract_and_entitlements_unchanged(s, monkeypa
     assert originals(s, member) == before
     [event] = [row for row in s.world.events if row["event_type"] == "finance.payment_failed"]
     assert event["payload"]["payment_id"] == intent["id"] and event["payload"]["retry_allowed"] is False
+
+
+@pytest.fixture
+def renewal(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    return member, renewal_invoice(s, member, originals(s, member)[0])
+
+
+def stored_payments(s):
+    return s.world.modules["M14"].repository.snapshot().payments
+
+
+# payment_intent seeds old data for the CRM cases. These keep it from hiding a product answer.
+
+
+@pytest.mark.parametrize("status", ["pending", "authorized"])
+def test_setup_adds_an_old_checkout_only_beside_the_unresolved_one(s, renewal, status):
+    first = payment_intent(s, *renewal, "12000.00")
+    if status == "authorized":
+        assert payment_result(s, first, status, "12000.00")["status"] == "accepted"
+    before = stored_payments(s)
+    second = payment_intent(s, *renewal, "12000.00")
+    after = stored_payments(s)
+    old, new = (after[s.world.tenant_id, row["id"]] for row in (first, second))
+    assert len(after) == len(before) + 1 and before.items() <= after.items()
+    assert (old.status, new.status, new.invoice_id, new.amount) == (status, "pending", old.invoice_id, 12000)
+    assert new.created_at > old.created_at and new.provider_transaction_id != old.provider_transaction_id
+    assert [payment_result(s, row, "paid", "12000.00")["status"] for row in (first, second)] == ["accepted"] * 2
+
+
+def test_setup_fails_on_every_other_refusal(s, renewal):
+    member, invoice = renewal
+    first = payment_intent(s, member, invoice, "12000.00")
+    # Still unresolved, but this amount could never be collected on the invoice.
+    with pytest.raises(AssertionError, match="invoice_payment_unresolved"):
+        payment_intent(s, member, invoice, "24000.01")
+    payment_result(s, first, "paid", "12000.00")
+    with pytest.raises(AssertionError, match="payment_exceeds_invoice_balance"):
+        payment_intent(s, member, invoice)
+    last = payment_intent(s, member, invoice, "12000.00")
+    payment_result(s, last, "paid", "12000.00")
+    with pytest.raises(AssertionError, match="invoice_not_payable"):
+        payment_intent(s, member, invoice, "12000.00")
+    with pytest.raises(SeedError, match="-> 404"):
+        payment_intent(s, member, {"id": str(uuid4())})
+    assert {uid for _, uid in stored_payments(s)} >= {first["id"], last["id"]}
+    assert len([p for p in stored_payments(s).values() if p.invoice_id == invoice["id"]]) == 2
+
+
+@pytest.mark.parametrize("named", ["nothing", "unknown", "another invoice", "already failed", "two payments"])
+def test_setup_fails_when_the_refusal_names_the_wrong_payment(s, renewal, monkeypatch, named):
+    member, invoice = renewal
+    failed = payment_intent(s, member, invoice)
+    payment_result(s, failed, "failed")
+    first = payment_intent(s, member, invoice)
+    other = next(p.id for p in stored_payments(s).values() if p.invoice_id != invoice["id"])
+    detail = {"nothing": "", "unknown": str(uuid4()), "another invoice": other, "already failed": failed["id"],
+              "two payments": f"{first['id']} {failed['id']}"}[named]
+    before = stored_payments(s)
+    monkeypatch.setattr(crm_setup, "request_payment_intent", lambda *args, **kwargs: Result(
+        409, {"code": "invoice_payment_unresolved", "detail": f"check unresolved payment {detail}"}, ""))
+    with pytest.raises(AssertionError, match="invoice_payment_unresolved"):
+        payment_intent(s, member, invoice)
+    assert stored_payments(s) == before

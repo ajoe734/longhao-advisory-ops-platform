@@ -13,7 +13,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
+import re
 import sys
 from uuid import uuid4
 
@@ -558,11 +560,58 @@ def renewal_invoice(s, member, contract):
     }).body
 
 
-def payment_intent(s, member, invoice, amount="24000.00", *, expect=(201,)):
+def request_payment_intent(s, member, invoice, amount="24000.00", *, expect=(201,)):
+    """POST one payment intent and return the product's own answer. Refusals must be asserted on this."""
     return call(s, "finance-operator", "POST", "/finance/payment-intents", {
         "application_id": member["application_id"], "invoice_id": invoice["id"],
         "amount": {"amount": amount, "currency": "TWD"}, "method": "card", "return_route": "application_progress",
-    }, expect=expect).body
+    }, expect=expect)
+
+
+def historical_checkout(store, tenant, original, amount=None):
+    """Seed one more pending checkout beside ``original``, as left from before one invoice allowed only one.
+
+    Only the payment and its provider index are written. Every capture still goes through the HTTP callback.
+    """
+    uid, ref = str(uuid4()), str(uuid4())
+
+    def add(state):
+        row = state.payments[tenant, original]
+        # M10 sorts by creation time, then ID, so the seeded checkout is always the latest.
+        created = timedelta(microseconds=1) + max(
+            p.created_at for p in state.payments.values() if (p.tenant_id, p.invoice_id) == (tenant, row.invoice_id))
+        state.payments[tenant, uid] = replace(
+            row, id=uid, amount=row.amount if amount is None else Decimal(amount), status="pending", version=1,
+            created_at=created, updated_at=created, provider_transaction_id=ref, paid_at=None,
+            payment_method_ref=None, capture_evidence_asset_id=None,
+            checkout_url=f"https://payments.example.invalid/checkout/{ref}")
+        state.payment_provider_index[tenant, row.provider, ref] = uid
+        return state.payments[tenant, uid].to_intent_api([])
+
+    return store.atomic(add)
+
+
+def payment_intent(s, member, invoice, amount="24000.00"):
+    """Open a checkout over HTTP, or reproduce a second one that predates the one-open-checkout rule.
+
+    A service without the rule answers 201 and nothing is seeded. With the rule, the only refusal accepted here
+    names the invoice's unresolved payment, as stored. This is old data for CRM and finance to work through, not
+    something the product still allows. To test the refusal itself, use ``request_payment_intent``.
+    """
+    answer = request_payment_intent(s, member, invoice, amount, expect=(201, 409))
+    if answer.status == 201:
+        return answer.body
+    assert answer.body["code"] == "invoice_payment_unresolved", answer.body
+    store, tenant = s.world.modules["M14"].repository, s.world.tenant_id
+    state = store.snapshot()
+    named = re.findall(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", answer.body["detail"])
+    assert len(named) == 1 and (tenant, named[0]) in state.payments, answer.body
+    original, bill = state.payments[tenant, named[0]], state.invoices[tenant, invoice["id"]]
+    assert (original.invoice_id, original.application_id) == (bill.id, member["application_id"]), answer.body
+    assert original.status in {"pending", "authorized"}, (original.status, answer.body)
+    # The product reports the unresolved payment first, so an excess amount would otherwise pass unseen.
+    assert Decimal(amount) <= bill.total_amount - bill.paid_amount, (amount, answer.body)
+    return historical_checkout(store, tenant, original.id, amount)
 
 
 def payment_result(s, intent, status, amount="24000.00"):
@@ -585,7 +634,7 @@ def test_ok_f_e01_an_unknown_payment_blocks_another_checkout(s, monkeypatch):
     finance = s.world.modules["M14"].repository
     before_attempt = finance.snapshot()
     assert before_attempt.payments[s.world.tenant_id, first["id"]].status == "pending"
-    denied = payment_intent(s, member, invoice, expect=(409,))
+    denied = request_payment_intent(s, member, invoice, expect=(409,)).body
     assert denied["code"] == "invoice_payment_unresolved" and first["id"] in denied["detail"]
     after = finance.snapshot()
     assert after.payments == before_attempt.payments and after.invoices == before_attempt.invoices

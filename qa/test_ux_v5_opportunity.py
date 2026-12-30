@@ -746,21 +746,7 @@ def test_h1_open_case_stays_blocked_after_payment(s, contract, monkeypatch):
 @pytest.mark.parametrize("paid_index", [0, 1])
 def test_h2_unresolved_then_paid_outranks_failure(s, contract, monkeypatch, paid_index):
     member, signal, invoice = paid_s05_setup(s, monkeypatch)
-    first = payment_intent(s, member, invoice)
-
-    def historical_checkout(state):
-        """Seed only the second pending checkout that predates the invoice guard."""
-        row = state.payments[s.world.tenant_id, first["id"]]
-        uid, ref = str(uuid4()), str(uuid4())
-        # M10 sorts by creation time, then UUID. Exercise both orders deterministically.
-        created = row.created_at + timedelta(microseconds=1)
-        state.payments[row.tenant_id, uid] = replace(
-            row, id=uid, created_at=created, updated_at=created, provider_transaction_id=ref,
-            checkout_url=f"https://payments.example.invalid/checkout/{ref}")
-        state.payment_provider_index[row.tenant_id, row.provider, ref] = uid
-        return state.payments[row.tenant_id, uid].to_intent_api([])
-
-    attempts = [first, s.world.modules["M14"].repository.atomic(historical_checkout)]
+    attempts = [payment_intent(s, member, invoice) for _ in range(2)]
     paid, other = attempts[paid_index], attempts[1 - paid_index]
     payment_result(s, paid, "paid")
     pending = one(s, contract, "S05", signal.customer_id)
