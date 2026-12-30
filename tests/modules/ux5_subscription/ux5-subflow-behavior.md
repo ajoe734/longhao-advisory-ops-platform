@@ -3393,7 +3393,8 @@ dev 基準 `42933338a2adff7d7d14cc52aeb3ff2252daabf8`，候選 `96e7a15cdbe424dc
 提案 SHA256 為 `1be03b23d4754db1097896864736e1875c8bf537baee3e0516c887f35f536480`。git apply --check 與重套後對照受測檔案的 cmp 均退出 0。
 
 ```bash
-p="$PWD/tests/modules/contracts_entitlements/handoff/automatic-renewal-baseline.patch"
+p=$(mktemp)
+git show c31849b3f6fb7801f76f9682f696b1ad3330f558:tests/modules/contracts_entitlements/handoff/automatic-renewal-baseline.patch > "$p" || exit 1
 d=$(mktemp -d)
 git archive 96e7a15cdbe424dc9f0fa393dfee5c30b5fd89bf | tar -xC "$d"
 cd "$d" || exit 1
