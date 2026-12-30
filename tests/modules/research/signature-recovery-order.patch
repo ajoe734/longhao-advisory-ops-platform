@@ -1,0 +1,23 @@
+--- a/apps/api/src/modules/recovery/service.py
++++ b/apps/api/src/modules/recovery/service.py
+@@ -200,7 +200,19 @@
+             command_actor = principal
+             if role == SIGNING_ROLE and role not in principal.roles:
+                 command_actor = replace(principal, roles=frozenset({ORIGINAL_SIGNER}))
+-            result = self.runtime.commands.execute(command, command_actor)
++            inbox = getattr(self.runtime, "decision_inbox", None)
++            if kind == "signature" and inbox is not None:
++                # Synthetic member checks read the platform store under M07,
++                # M06 and the decision inbox. Take those locks before execute
++                # enters the store, including on handoff and receipt replay.
++                def execute_locked():
++                    return inbox.repository.read(
++                        lambda _: self.runtime.commands.execute(command, command_actor)
++                    )
++
++                result = inbox.research_state.hold(execute_locked)
++            else:
++                result = self.runtime.commands.execute(command, command_actor)
+             if result.replayed:
+                 # The store may have waited for a writer before reading the receipt.
+                 _, current_role = self._command_target(principal, kind, original_id, self._clock(), action)
