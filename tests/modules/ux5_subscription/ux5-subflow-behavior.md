@@ -3379,3 +3379,31 @@ node --test apps/admin/tests/subscription-layout.test.mjs | tee "$SUBSCRIPTION_S
 53911c22 以上回歸各組退出 0。訂閱、UC-04、QA 與開通持久化合跑 163 過。財務與持久化 219 過，含新增案件與重啟驗證。部分 Python 組別有 TestClient 棄用警告。舊版 df59897a 拆組重跑亦退出 0，申辦 163 過、財務 215 過。以新增本節後的 PR head 另跑同版回歸與 quick，結果附 #688，不以文件提交之前的結果代替。
 
 **operational_acceptance_sha** 等候同版工程及操作原件後獨立驗收，本輪未登錄。**ux_v5_acceptance_report** 以本節和 §11.51 為對照底稿，尚缺同版畫面原件、獨審、完整 CI、合併及正式驗收。未更動正式環境或外部專案。
+
+### 11.81 PR #688 完整 CI 的自動續約基準錯置
+
+dev 基準 `42933338a2adff7d7d14cc52aeb3ff2252daabf8`，候選 `96e7a15cdbe424dc9f0fa393dfee5c30b5fd89bf`。[完整檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52762916449/job/163307971716) 的 QA 648 過、1 失敗。以下提案只驗證於候選副本。原任務範圍缺少 qa/test_ux_v5_opportunity.py，待 Supervisor 協調。正式分支尚未套用。
+
+|項目|依據與修正邊界|舊版與提案結果|驗證及限制|
+|---|---|---|---|
+|UC-11-F 一般自動續約，付款後轉客服|qa/test_ux_v5_opportunity.py 的 test_f_n01 先呼叫 tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py 的 originals 透過 GET 讀取契約，再把所有服務改為自動續約。apps/api/src/modules/contracts_entitlements/service.py 的 _contract_detail 如實回傳 auto_renew，故第 366 行比較到 False 與 True。|原版單案退出 1。提案只設定 tenant_id 和 contract_service_id 指定的既有合成服務，設定後才讀取基準並核對服務與旗標。保留付款待查、入帳、取消、無商機、完整契約與權益比對。副本單案 1 過，相關 9 過、94 未選，均退出 0。|下列 Python 3.12.3、pytest 9.2.0 命令。TestClient 有 httpx 棄用警告。合成上游與付款，未測新授權指令。無產品、API、migration、畫面或正式設定變更。|
+|operational_acceptance_sha|沿用 §11.80|待驗|尚缺修正版候選、獨審與完整 CI。|
+|ux_v5_acceptance_report|沿用 §11.80 的差異與畫面核對|待驗|本機未啟動服務或瀏覽器，待授權環境提供同版 1440×900 畫面與操作證據。|
+
+提案 SHA256 為 `1be03b23d4754db1097896864736e1875c8bf537baee3e0516c887f35f536480`。git apply --check 與重套後對照受測檔案的 cmp 均退出 0。
+
+```bash
+p="$PWD/tests/modules/contracts_entitlements/handoff/automatic-renewal-baseline.patch"
+d=$(mktemp -d)
+git archive 96e7a15cdbe424dc9f0fa393dfee5c30b5fd89bf | tar -xC "$d"
+cd "$d" || exit 1
+export PYTHONPATH=apps/api/src:. LONGHAO_DECISION_SQLITE_PATH=:memory:
+one=qa/test_ux_v5_opportunity.py::test_f_n01_an_ordinary_automatic_renewal_never_reaches_sales
+python3 -m pytest -q "$one" --tb=short  # 預期退出 1
+git apply --check "$p" && git apply "$p" || exit 1
+run_renewal_cases() {
+  python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short "$@"
+}
+run_renewal_cases "$one"
+run_renewal_cases qa/test_ux_v5_opportunity.py -k 'test_f_ or renewal'
+```
