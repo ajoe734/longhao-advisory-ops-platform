@@ -5403,6 +5403,98 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.assertEqual(self.resumed, ["MIDDLE", "MIDDLE"])
         self.assertNotIn("Not applied", str(self.posted))
 
+    def test_the_commands_of_one_batch_keep_the_candidate_they_were_read_for(self):
+        """The replies between two commands take time, so the owner may hand off again behind the first one."""
+        for source, first in (("MIDDLE", "/recheck LAST"), ("MIDDLE", "/status LAST"), ("FIRST", "/recheck LAST"),
+                              ("MIDDLE", "/approve"), ("MIDDLE", "/deny"), ("MIDDLE", "/retry")):
+            for second in ("/approve MIDDLE", "/deny MIDDLE", "/retry MIDDLE"):
+                for new_sha in (True, False) if first == "/recheck LAST" else (True,):
+                    with self.subTest(source=source, first=first, second=second, new_sha=new_sha):
+                        self.build()
+                        self.hand_off_all(middle_status="review")
+                        self.assertIsNone(self.round())
+                        self.comment(source, 80, first)
+                        self.comment("MIDDLE", 81, second)
+                        hub, before, resumed = self.hubs["MIDDLE"], [], []
+
+                        def replace():
+                            if new_sha:
+                                hub.pr["headRefOid"] = self.commit()
+                                hub.quick_run()
+                            hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+                            self.handoff("MIDDLE")
+                            before.extend(self.kept())
+                            resumed.extend(self.resumed)
+
+                        self.when((f"issue comment {self.hubs[source].number}", replace, 1))
+                        for _ in range(2):
+                            self.assertIsNone(self.round())
+                            self.assertEqual(self.kept(), before)
+                        self.assertEqual((before[0], self.resumed), ("review", resumed))
+                        self.assertIn("Not applied to `MIDDLE`", self.posted[1][1])
+                        self.assert_other_cards_were_served()
+                        # A command that is sent for the new handoff works as usual.
+                        self.comment("MIDDLE", 82, second)
+                        self.assertIsNone(self.round())
+                        self.assertEqual(
+                            self.card("MIDDLE")["status"], "integrating" if "approve" in second else "in_progress")
+
+    def test_the_commands_of_one_batch_mean_what_they_did_when_it_was_read(self):
+        """An answer to the card that was read is not turned into another one by the command before it."""
+        cases = (
+            ("review", "/approve", "/deny", ["candidate_approved", "reopen"], "in_progress"),
+            ("review", "/approve", "/retry", ["candidate_approved", "reopen"], "in_progress"),
+            ("review", "/approve", "/approve", ["candidate_approved", "github_board_update_refused"], "integrating"),
+            ("review", "/deny", "/deny", ["reopen", "reopen"], "in_progress"),
+            ("review", "/deny", "/approve", ["reopen", "github_board_update_refused"], "in_progress"),
+            ("integrating", "/deny", "/retry", ["note", "reopen"], "in_progress"),
+            ("integrating", "/retry", "/deny", ["reopen", "note"], "in_progress"),
+        )
+        for status, first, second, expected, after in cases:
+            for source in ("MIDDLE", "FIRST"):
+                with self.subTest(status=status, first=first, second=second, source=source):
+                    self.build()
+                    self.hand_off_all(middle_status=status)
+                    self.assertIsNone(self.round())
+                    self.hubs["MIDDLE"].add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+                    # A green candidate would be merged before its commands are read.
+                    self.config["github_bus"]["auto_merge"]["enabled"] = False
+                    sha, types = self.card("MIDDLE")["candidate_sha"], set(sum((case[3] for case in cases), []))
+                    known = len(self.events(*types))
+                    self.comment(source, 80, f"{first} MIDDLE")
+                    self.comment("MIDDLE", 81, second)
+                    self.assertIsNone(self.round())
+                    self.assertEqual([row["type"] for row in self.events(*types)[known:]], expected)
+                    self.assertEqual(self.card("MIDDLE")["status"], after)
+                    self.assertEqual(self.card("MIDDLE").get("reviewed_sha"), sha if after == "integrating" else None)
+                    self.assertEqual(self.resumed, ["MIDDLE"] if "/retry" in (first, second) else [])
+                    self.config["github_bus"]["auto_merge"]["enabled"] = True
+                    self.assertIsNone(self.round())
+                    self.assertEqual("MIDDLE" in self.merged(), after == "integrating")
+
+    def test_a_handoff_right_after_a_reopen_is_not_taken_for_what_that_reopen_left(self):
+        for kind in ("reviews", "commands"):
+            with self.subTest(kind):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.assertIsNone(self.round())
+                for number in (80, 81):
+                    if kind == "reviews":
+                        self.review("MIDDLE", number, "CHANGES_REQUESTED")
+                    else:
+                        self.comment("MIDDLE", number, "/deny")
+                real, before = github_bus.run_ai_status, []
+
+                def handed_off(config, command, *args, **kwargs):
+                    real(config, command, *args, **kwargs)
+                    if command == "reopen" and not before:
+                        self.handoff("MIDDLE")
+                        before.extend(self.kept())
+
+                with mock.patch.object(github_bus, "run_ai_status", side_effect=handed_off):
+                    self.assertIsNone(self.round())
+                self.assertEqual((self.kept(), before[0]), (before, "review"))
+
     def test_resuming_picks_the_next_card_when_the_first_is_not_on_its_branch(self):
         for moment in ("before", "/issues/6/comments", "pr merge 5"):
             for other in (True, False):

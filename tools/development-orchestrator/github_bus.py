@@ -853,6 +853,11 @@ def current_card(config: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]
     return next((row for row in load_status(config).get("tasks", []) if row.get("id") == task.get("id")), task)
 
 
+def reopened_card(config: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    """The card as our own reopen left it, without a candidate: one that is there by now came from a new handoff."""
+    return {**current_card(config, task), "candidate_sha": ""}
+
+
 def known_candidate_pr(bus_state: dict[str, Any], task: dict[str, Any]) -> int | None:
     """The PR bound to this handoff, or the one found for it before; never a PR of an earlier candidate."""
     branch, sha = str(task.get("candidate_branch") or "").strip(), str(task.get("candidate_sha") or "").strip()
@@ -2715,7 +2720,14 @@ def apply_bus_command(
     *,
     task: dict[str, Any] | None = None,
     issue_number: int | None = None,
+    reopened: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
+    """Apply one command to the cards in `status`, as they were when its batch was read.
+
+    `reopened` has the cards that earlier commands of the batch reopened: they
+    are expected to be like that, while any other change is a new handoff.
+    """
+    reopened = {} if reopened is None else reopened
     task_id, target_task = resolve_task(status, command.target or (task or {}).get("id"), fallback_task=task)
     changed = False
     reply = ""
@@ -2723,7 +2735,7 @@ def apply_bus_command(
     reviewer = str((target_task or task or {}).get("reviewer") or "").strip() or None
 
     changes_card = command.verb in {"approve", "deny", "retry"} and target_task
-    if changes_card and not still_on_its_branch(config, bus_state, repo, target_task):
+    if changes_card and not still_on_its_branch(config, bus_state, repo, reopened.get(str(task_id), target_task)):
         return False, (
             f"Not applied to `{task_id}`: it was handed off again just now, or its PR is not confirmed to be on the "
             "branch that its handoff names. The card stays as it is; check it, then send the command again."
@@ -2747,6 +2759,7 @@ def apply_bus_command(
                 f"GitHub approval bus approved via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}; resuming work.",
                 actor=owner or reviewer,
             )
+            reopened[str(task_id)] = reopened_card(config, target_task)
         reply = f"Applied `/approve` to `{task_id}`."
         changed = True
     elif command.verb == "deny" and target_task:
@@ -2758,6 +2771,7 @@ def apply_bus_command(
                 f"GitHub approval bus denied via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}; returning to implementation.",
                 actor=reviewer or owner,
             )
+            reopened[str(task_id)] = reopened_card(config, target_task)
         else:
             run_ai_status(
                 config,
@@ -2776,11 +2790,12 @@ def apply_bus_command(
             f"GitHub retry requested via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}.",
             actor=owner or reviewer,
         )
+        reopened[str(task_id)] = reopened_card(config, target_task)
         queue_resume_for_task(config, target_task)
         reply = f"Queued retry for `{task_id}`."
         changed = True
     elif command.verb == "resume" and command.target:
-        changed = queue_resume_for_agent(config, bus_state, status, repo, command.target)
+        changed = queue_resume_for_agent(config, bus_state, status, repo, command.target, reopened)
         reply = f"Queued resume for `{command.target}`." if changed else f"No resumable task found for `{command.target}`."
     elif command.verb == "recheck" and target_task:
         entry = task_bus_entry(bus_state, task_id)
@@ -2815,6 +2830,7 @@ def process_issue_command(
     task: dict[str, Any],
     command: GitHubCommand,
     actor: str,
+    reopened: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     try:
         changed, reply_text = apply_bus_command(
@@ -2826,6 +2842,7 @@ def process_issue_command(
             actor,
             task=task,
             issue_number=issue_number,
+            reopened=reopened,
         )
     except TaskBoardRejected as exc:
         # The person who sent the command decides whether to send it again.
@@ -2899,7 +2916,14 @@ def queue_resume_for_task(config: dict[str, Any], task: dict[str, Any]) -> bool:
     return True
 
 
-def queue_resume_for_agent(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, agent_name: str) -> bool:
+def queue_resume_for_agent(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+    agent_name: str,
+    reopened: dict[str, dict[str, Any]],
+) -> bool:
     target = agent_name.strip().title()
     candidates = [
         task
@@ -2908,7 +2932,10 @@ def queue_resume_for_agent(config: dict[str, Any], bus_state: dict[str, Any], st
     ]
     prioritized = sorted(candidates, key=lambda task: (task.get("status") != "in_progress", task.get("last_update") or ""), reverse=False)
     # A card that is not on its branch needs a new handoff, not a resumed worker.
-    chosen = next((task for task in prioritized if still_on_its_branch(config, bus_state, repo, task)), None)
+    chosen = next((
+        task for task in prioritized
+        if still_on_its_branch(config, bus_state, repo, reopened.get(str(task.get("id")), task))
+    ), None)
     return bool(chosen) and queue_resume_for_task(config, chosen)
 
 
@@ -2944,6 +2971,7 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
     seen = set(bus_state.get("processed_comment_ids", []))
     since = comment_poll_since(bus_state)
     since_query = f"&since={since}" if since else ""
+    reopened: dict[str, dict[str, Any]] = {}
     for task in status.get("tasks", []):
         # Issue commands (approve, reopen, note, resume) all act on a task that
         # is still open; a done task's issue thread is history.
@@ -2977,9 +3005,7 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if not command:
                 seen.add(key)
                 continue
-            if process_issue_command(config, bus_state, status, repo, int(number), task, command, actor):
-                # The next command of this batch starts from what this one did.
-                status = load_status(config)
+            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor, reopened)
             seen.add(key)
             # Kept when a later command finds GitHub offline, so none is applied twice.
             bus_state["processed_comment_ids"] = list(seen)
@@ -3081,9 +3107,9 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             seen.add(key)
             # Kept when a later card finds GitHub offline, so no review is applied twice.
             bus_state["processed_review_ids"] = list(seen)
-            if acts:
+            if state_value == "CHANGES_REQUESTED":
                 # The next review of this PR starts from what this one did to the card.
-                task = current_card(config, task)
+                task = reopened_card(config, task)
         if settled and reviews_read is not None:
             reviews_read[task["id"]] = handoff
     bus_state["processed_review_ids"] = list(seen)
