@@ -167,9 +167,9 @@ and activity log unchanged, when:
   list counts, whatever its own status says. Workers, pauses and approvals belong to every
   task named by the record, its worker, that worker's request snapshot or the receipt of
   the run. A receipt counts by its run ID and its `lease_id`, also when the record of a
-  running worker names another task. One that names no task counts as this task's, unless it is a chair, planning or
-  coordination run without a task's write scopes. So does an approval whose run may have
-  been dropped from the runtime state;
+  running worker names another task. One that names no task counts as this task's, unless it
+  is a chair, planning or coordination run without a task's write scopes. So does an
+  approval whose run may have been dropped from the runtime state;
 - the runtime state or approval queue is missing or cannot be read, the runtime state lost
   a section or a worker it had, or `ORCH_STATE_FILE` or `ORCH_APPROVAL_QUEUE_FILE` is
   empty or names another file than the configuration;
@@ -259,9 +259,9 @@ keeps its candidate, merge and evidence on every route:
   or the reviewer who approved the candidate or decided its acceptance review the owner.
   Whoever gives up the owner seat is added to `previous_owners` and counts as an earlier
   owner at once, also when both seats change in one command. This holds for every merged
-  delivery, transferred or not. For a transferred one `assign` also
-  cannot change the status, candidate, merge, evidence, required acceptance or the acceptance
-  text, whether they come from `TASK_ACCEPTANCE` or from the metadata.
+  delivery, transferred or not. For a transferred one, `assign` also cannot change the
+  status, candidate, merge, evidence, required acceptance or the acceptance text, whether
+  they come from `TASK_ACCEPTANCE` or from the metadata.
 
 A long collection keeps the approval of the reviewer it was submitted to, and of the one in
 that seat now, when older worker receipts are dropped, also while it is blocked.
