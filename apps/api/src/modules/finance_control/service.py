@@ -2697,14 +2697,10 @@ class FinanceControlService:
 
         def project(state: StoreState, tenant_id: str, _payload: dict[str, Any], _now: datetime) -> None:
             # M02 may record this before contract.effective. Never create or activate a contract here.
-            snapshot = state.contracts.get((tenant_id, contract_id))
-            if snapshot and snapshot.customer_id and snapshot.customer_id != notice.customer_id:
-                raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
-            # M02 records the entire service period. A later decision may reorder its IDs.
+            # M02 records the entire period. Reordering the same services is valid.
             for (tenant, _), prior in state.renewal_notices.items():
                 if (tenant == tenant_id and prior.contract_id == contract_id
-                        and prior.service_ends_at == notice.service_ends_at
-                        and set(prior.contract_service_ids) != set(service_ids)):
+                        and prior.service_ends_at == ends and set(prior.contract_service_ids) != set(service_ids)):
                     raise ConflictError("renewal service mismatch", code="renewal_service_mismatch")
             state.renewal_notices[tenant_id, event_id] = notice
 
@@ -2764,6 +2760,9 @@ class FinanceControlService:
                 if previous.status != "retry":
                     return {"status": "duplicate"}
 
+            if expected_type in (_RENEWAL_EVENT, "contract.effective", "contract.terminated", "contract.service_ended"):
+                self._validate_contract_binding(state, tenant_id, expected_type, aggregate_id, payload)
+
             latest = max(
                 (
                     row for row in state.inbox.values()
@@ -2783,18 +2782,41 @@ class FinanceControlService:
                     and version <= latest.aggregate_version):
                 raise ConflictError("renewal contract version did not advance", code="renewal_version_conflict")
 
-            if expected_type in (_RENEWAL_EVENT, "contract.effective", "contract.terminated", "contract.service_ended"):
-                contract_id = require_uuid(payload["contract_id"], "contract_id")
-                customer_id = require_uuid(payload["customer_id"], "customer_id")
-                if any(prior.customer_id != customer_id for (tenant, _), prior in state.renewal_notices.items()
-                       if tenant == tenant_id and prior.contract_id == contract_id):
-                    raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
-
             project(state, tenant_id, payload, now)
             state.inbox[key] = receipt("applied", "applied")
             return {"status": "applied", "result_code": "applied"}
 
         return self.repository.for_tenant(tenant_id).atomic(mutate)
+
+    @staticmethod
+    def _validate_contract_binding(state: StoreState, tenant_id: str, kind: str, aggregate_id: str,
+                                   payload: dict[str, Any]) -> None:
+        contract = require_uuid(payload["contract_id"], "contract_id")
+        customer = require_uuid(payload["customer_id"], "customer_id")
+        snapshot = state.contracts.get((tenant_id, contract))
+        if snapshot and snapshot.customer_id and snapshot.customer_id != customer:
+            raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
+
+        # Service-end events have their own sequence and may arrive before activation.
+        services = set()
+        if kind == "contract.service_ended":
+            service = require_uuid(payload["contract_service_id"], "contract_service_id")
+            if aggregate_id != service:
+                raise ConflictError("service stream mismatch", code="renewal_service_mismatch")
+            services.add(service)
+        elif kind == _RENEWAL_EVENT:
+            services.update(require_uuid(value, "contract_service_ids") for value in payload["contract_service_ids"])
+        for (tenant, _), prior in state.renewal_notices.items():
+            if tenant != tenant_id:
+                continue
+            if prior.contract_id == contract:
+                if prior.customer_id != customer:
+                    raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
+            elif not services.isdisjoint(prior.contract_service_ids):
+                raise ConflictError("renewal service mismatch", code="renewal_service_mismatch")
+        if services and any(tenant == tenant_id and other != contract and not services.isdisjoint(row.ended_services)
+                            for (tenant, other), row in state.contracts.items()):
+            raise ConflictError("renewal service mismatch", code="renewal_service_mismatch")
 
     @staticmethod
     def _project_company_decided(state: StoreState, tenant_id: str, payload: dict[str, Any], now: datetime) -> None:

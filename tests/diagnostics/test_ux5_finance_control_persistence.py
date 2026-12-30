@@ -272,7 +272,7 @@ def scenario():
         "service_starts_at": "2025-12-31T16:00:00Z", "service_ends_at": "2026-12-31T16:00:00Z"}, aggregate=CONTRACT_ID)
     s.event("apply_contract_service_ended", "contract.service_ended", "M02", "contract_service", {
         "contract_service_id": SERVICE, "contract_id": CONTRACT_ID, "customer_id": CUSTOMER,
-        "ended_at": "2026-12-31T16:00:00Z"})
+        "ended_at": "2026-12-31T16:00:00Z"}, aggregate=SERVICE)
     run, adjustment = str(uuid4()), str(uuid4())
     s.event("apply_commission_run_approved", "commission.run_approved", "M12", "commission_run", {
         "run_id": run, "policy_id": str(uuid4()), "approval_id": str(uuid4()), "ledger_manifest_sha256": "a" * 64}, aggregate=run)

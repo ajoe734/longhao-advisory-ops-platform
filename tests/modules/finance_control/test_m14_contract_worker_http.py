@@ -787,3 +787,27 @@ def test_renewal_period_binds_complete_service_set(m14):
     correct = decline(services[::-1])
     assert consumer.consume(correct).status == "applied"
     assert consumer.consume(correct).status == "duplicate"
+
+
+@pytest.mark.parametrize("kind", ["renewal", "foreign_contract", "wrong_aggregate"])
+def test_renewal_service_cannot_move_to_another_contract_or_stream(m14, kind):
+    consumer = M14EventConsumer(m14["service"])
+    first = _renewal_instruction()
+    assert consumer.consume(first).status == "applied"
+    before = m14["repository"].snapshot()
+    payload = first["payload"]
+    service = payload["contract_service_ids"][0]
+    foreign = str(uuid4())
+    if kind == "renewal":
+        wrong = _incoming(first["event_type"], "M02", "contract", foreign, 1,
+                          {**payload, "contract_id": foreign})
+    else:
+        wrong = _incoming("contract.service_ended", "M02", "contract_service",
+                          service if kind == "foreign_contract" else str(uuid4()), 1, {
+            "contract_id": foreign if kind == "foreign_contract" else payload["contract_id"],
+            "contract_service_id": service, "customer_id": payload["customer_id"], "ended_at": wire_time(NOW),
+        })
+    with pytest.raises(ConflictError) as error:
+        consumer.consume(wrong)
+    assert error.value.code == "renewal_service_mismatch"
+    assert m14["repository"].snapshot() == before
