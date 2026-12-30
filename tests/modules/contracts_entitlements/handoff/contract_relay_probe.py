@@ -4,6 +4,30 @@ from datetime import datetime
 import pytest
 
 
+def check_finance(before, after, events):
+    end = events[4]
+    tenant, contract = end["tenant_id"], end["aggregate_id"]
+    assert after.invoices == before.invoices
+    assert after.payments == before.payments
+    assert after.refunds == before.refunds
+    notices = {key: notice for key, notice in after.renewal_notices.items()
+               if key[0] == tenant and notice.contract_id == contract}
+    assert set(notices) == {(tenant, events[i]["event_id"]) for i in (1, 3)}
+    for sequence, decision in ((1, "authorized"), (3, "declined")):
+        event = events[sequence]
+        payload = event["payload"]
+        notice = notices[tenant, event["event_id"]]
+        assert notice.decision == payload["decision"] == decision
+        assert notice.customer_id == payload["customer_id"]
+        assert notice.contract_service_ids == tuple(payload["contract_service_ids"])
+        assert notice.aggregate_version == event["aggregate_version"]
+        assert notice.recorded_at == datetime.fromisoformat(payload["recorded_at"])
+        assert notice.service_ends_at == datetime.fromisoformat(payload["service_ends_at"])
+    snapshot = after.contracts[tenant, contract]
+    assert snapshot.terminated_at == datetime.fromisoformat(end["payload"]["terminated_at"])
+    assert snapshot.refund_evaluation_required is True
+
+
 class ReverseDelivery:
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_call(self, item):
@@ -17,6 +41,9 @@ class ReverseDelivery:
         events = {r.sequence_no: r.envelope() for r in rows if r.aggregate_type == "contract"}
         assert sorted(events) == [1, 2, 3, 4]
         ids = {event["event_id"]: sequence for sequence, event in events.items()}
+        finance = world.modules["M14"].repository
+        self.before = finance.snapshot()
+        self.events = events
         self.histories = {}
         for target in ("M10", "M14", "M11"):
             for sequence in (4, 3, 2, 1):
@@ -29,6 +56,8 @@ class ReverseDelivery:
                        if d.event_id in ids and d.target == target]
             print(target, history)
             self.histories[target] = history
+            if target == "M14":
+                self.applied = finance.snapshot()
             for sequence, status, _ in history:
                 if status == "applied":
                     event = events[sequence]
@@ -39,6 +68,7 @@ class ReverseDelivery:
                     ), receipt
 
         self.failures = [f for f in world.failures if f["event_id"] in ids]
+        self.replayed = finance.snapshot()
 
         end = events[4]
         state = world.modules["M11"].repository.snapshot()
@@ -59,6 +89,8 @@ if __name__ == "__main__":
         assert history[:3] == [(i, "retry", "sequence_gap") for i in (4, 3, 2)], (target, history)
         assert [i for i, status, _ in history if status == "applied"] == [1, 2, 3, 4], (target, history)
     assert probe.terminated
+    check_finance(probe.before, probe.applied, probe.events)
+    check_finance(probe.before, probe.replayed, probe.events)
     assert probe.audits == [f"m11.consume.contract.{name}" for name in (
         "renewal_instruction_recorded", "effective", "renewal_instruction_recorded", "terminated"
     )], probe.audits
