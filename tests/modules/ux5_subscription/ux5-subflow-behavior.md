@@ -3308,3 +3308,18 @@ M02 service.py 的兩處 contract.service_ended 分別處理終止與到期，ag
 - git apply --check "$h/finance.patch" 和 git diff --check HEAD^ HEAD 於 f32f2c6d 均退出 0。另解包 f32f2c6d，依 §11.76 套用 finance.patch、ledger-inbox.diff、ledger-renewal.diff。cmp 確認服務與測試同上。run_cases -rs tests/modules/finance_control tests/diagnostics/test_ux5_finance_control_persistence.py 退出 0，183 過，1 則 TestClient 棄用警告（full.log）。check_relay 退出 0，1 過、29 未選，M10、M11、M14 逆序缺序後均依次套用 1–4（relay.log）。
 
 本輪副本未併 #745 或 dev 4b74bc8795006fa30c5393fb1d1f9123e09cd70b。#745 c79bbed87b5b3eec46e51759c4c1412ce4641b07 已獨審，仍待整合。沿用 §11.75–77 四檔交接要求。正式樹 git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 退出 1，api/schema-index.json:1 和 qa/test-catalog.json:2 仍不合。未驗正式 PG、外部服務、1440×900 繁中瀏覽器，未交審，尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、operational_acceptance_sha 和 ux_v5_acceptance_report。
+
+### 11.79 合併 #745 後核對拒絕續約的三端投遞
+
+草稿 #688 前版 24e1d668bfd8d8ee1ba7de7b7c6441b4ee79f59a 的 quick 52718110218/job/163156903341 退出 1，僅 audit 失敗（358 過、23 略過、1 敗，test_isolated_host 無法套用轉介補丁）。M10 PG16 52718110393/job/163156767100 通過。#745 已合併至 dev 42933338a2adff7d7d14cc52aeb3ff2252daabf8。普通合併得 49be97b9cdc3ae174ca86d519e65daa8d8d5bcf1，唯一手動衝突在下列商機診斷的檔頭，保留 M14 付款測試索引與目前唯一的 M01 gap。63ab982add4008af609740f8c6212e627ba2bdcf 補上 M11 applied 斷言。
+
+沿用 §11.58 的環境、h 和 run_cases，p=tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py。以下紀錄在 .artifacts/ux5-63ab982a/，可由 63ab982a 的 git archive 副本重建。依 §11.76 順序套 finance.patch、ledger-inbox.diff、ledger-renewal.diff。依 §11.75 在副本更新轉介補丁兩組計數及 payload 字典檢查，git apply --check 通過，保持補丁未套用供測試自行解包。副本 git init 後加入全部解包檔案（排除 apps/admin/node_modules 依賴連結）並建立本地測試 HEAD，樹 c0da66acab9477e89579f18461085cd756df2d34。
+
+|情境|正式分支證據|隔離副本與限制|
+|---|---|---|
+|UC-04-D 拒絕續約|49be97b9 run_cases "$p" -k f_e04 退出 1，1 過、1 敗、20 未選。test_f_e04_decline_is_not_a_termination_and_service_expires_normally 第 775 行，workers/tasks/finance_control/consumer.py 的 M14EventConsumer._validate_envelope 拒收 contract.renewal_instruction_recorded。M11 ownership_pool/consumer.py 已訂閱且處理，原兩端清單少了 M11。|§11.73 check_relay 退出 0，來源 1 過、29 未選，M10、M11、M14 均依序處理 1–4 且重送去重，relay.log。|
+|S04.1–3|63ab982a 執行 node --test apps/admin/tests/subscription-{states,change}.test.mjs tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs 退出 0，148 過、無略過，dom.log。git diff --check origin/dev HEAD 退出 0。|JSDOM 合成回應，尚未驗 1440×900 繁中瀏覽器。|
+|商機與財務持久化|正式分支未套財務提案。ledger 的 scenario 直接呼叫 apply_renewal_instruction_recorded，須與服務及消費端一起接合。|run_cases "$p" 退出 0，22 過（含 M01 test_gap，代表重現缺口），opp.log。run_cases -rs tests/modules/finance_control tests/diagnostics/test_ux5_finance_control_persistence.py 退出 0，214 過，finance.log。|
+|稽核轉介|63ab982a 執行 git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 退出 1，api/schema-index.json:1、qa/test-catalog.json:2。|run_cases -rs -s tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host 退出 0，外層 1 過，內層 45 過、1 項多連線 PostgreSQL 限授權 hosted runner 略過，audit.log。三組 Python 回歸均有 TestClient 棄用警告。|
+
+待 Supervisor 增補上述轉介補丁、apps/api/src/modules/finance_control/service.py、workers/tasks/finance_control/consumer.py、tests/modules/finance_control/test_m14_contract_worker_http.py。正式分支本輪除合併外只改商機診斷與本節，無新增公開契約或 migration。未驗正式 PG、外部供應商與實際瀏覽器。尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、operational_acceptance_sha 及 ux_v5_acceptance_report。
