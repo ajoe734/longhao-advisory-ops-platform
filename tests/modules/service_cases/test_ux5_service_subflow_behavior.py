@@ -29,7 +29,7 @@ from modules.service_cases.http import M13Controller
 from modules.service_cases.ports import ActivityCost, AllocationWeight, FinanceCosts, LaborRate
 from qa.test_ux_v4_crm import generate
 from qa.test_ux_v4_finance import confirmed_callback, refund_body, send_callback
-from qa.test_ux_v4_service import AGENT, ANALYST, MEMBER, REVIEWER, SUPERVISOR, detail, handoff, open_case, scenario, service_seeder  # noqa: F401
+from qa.test_ux_v4_service import AGENT, ANALYST, MEMBER, REVIEWER, SUPERVISOR, attended_activity, detail, handoff, open_case, scenario, service_seeder  # noqa: F401
 from tests.modules.service_cases.test_ux5_annual_review import Availability, completion
 from tests.modules.service_cases.test_ux5_cost_composition import staff_context
 from tests.modules.service_cases.test_ux5_crm_annual_lifecycle import diagnostic  # noqa: F401
@@ -799,7 +799,9 @@ def test_e_n01_activity_service_cost_and_consented_follow_up_stay_separate():
         assert sales_effects(s) == sales  # Attending is neither an opportunity nor a conversion.
 
         consent = _consent(s, willing["customer_id"], "marketing", "synthetic activity follow-up")
-        allowed = s.call(AGENT, "POST", "/service-cases", follow_up(s, willing["customer_id"], consent), expect=(201,))
+        activity_id = attended_activity(s, willing, research["publication_id"], consent)
+        allowed = s.call(AGENT, "POST", "/service-cases",
+                         {**follow_up(s, willing["customer_id"], consent), "activity_id": activity_id}, expect=(201,))
         assert allowed.body["work_queue"] == "advisory"
         follow_up_needs_consent(s, silent["customer_id"], consent)
         assert [row.customer_id for row in m13(s).cases.values()].count(silent["customer_id"]) == 1

@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { M13ApiError } from "../service_cases/api";
+import { problemText } from "../service_cases/labels";
 import type { ServiceWorkspaceApi } from "./api";
 
 type Request = Readonly<{ label: string; path: string; body: object; etag?: string; key: string; sent: string }>;
@@ -21,6 +22,7 @@ const REFUSED: Record<string, string> = {
   dependency_unavailable: "來源暫時無法連線，尚未記錄。",
   activity_participant_not_entitled: "名單中有人當日沒有有效契約服務，請補正名單。",
   activity_participant_unknown: "這位會員不在活動名單。",
+  activity_attendance_unconfirmed: "請核對會員活動，確認出席後再建立聯絡案。",
   activity_not_started: "活動尚未開始，不能登錄出席或缺席。",
   activity_already_attended: "已有會員出席，不能取消活動。",
   activity_cancelled: "活動已取消。",
@@ -28,12 +30,22 @@ const REFUSED: Record<string, string> = {
   service_contact_consent_required: "缺少這位會員目前有效的聯絡同意。",
   contract_reference_mismatch: "這份契約不屬於本案客戶，或本案已連結其他契約。",
   payment_reference_mismatch: "這筆付款不屬於本案客戶，或本案已連結其他付款。",
+  original_case_ended: "原案已結案，請先重開原案再合併。",
+  original_case_mismatch: "原案與本案必須是同一位客戶的同一問題，請核對原案。",
+  maker_checker_violation: "請由草擬人以外的合資格人員獨立覆核。",
+  approval_expired: "核准已過期，請重新送審。",
+  approval_mismatch: "核准內容與回覆或研究依據不符，請核對版本並重新送審。",
+  channel_binding_not_verified: "聯絡通路尚未驗證，請核對客戶與通路綁定。",
+  new_investment_judgment_blocked: "回覆包含新的投資判斷，請先提出研究需求。",
+  research_already_requested: "本案已提出研究需求，請查閱原需求進度。",
+  work_time_already_recorded: "這筆工時已登錄，請查閱原紀錄並視需要校正。",
+  refund_outcome_pending: "退款結果尚未確認，請待財會核實後再結案。",
   evidence_not_found: "找不到這份證據，請核對證據 ID。",
 };
 
 export function refusal(error: M13ApiError) {
   if (error.problem.status === 412) return "資料已由他人更新，請重讀後核對再送出。";
-  return REFUSED[error.problem.code] ?? error.problem.detail;
+  return REFUSED[error.problem.code] ?? problemText(error.problem, "作業遭拒，請核對資料與權限。");
 }
 
 /** One command at a time. An unanswered request can only be repeated unchanged, never replaced by a new one. */

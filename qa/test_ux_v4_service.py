@@ -96,6 +96,21 @@ def handoff(s, case, version, queue, evidence, *, target=None, **kwargs):
     }, etag=version, **kwargs)
 
 
+def attended_activity(s, profile, publication_id, consent_id):
+    customer = profile["customer_id"]
+    activity = s.call(AGENT, "POST", "/service-activities", {
+        "title": "合成會員說明會", "scheduled_at": iso(datetime.now(timezone.utc)), "publication_id": publication_id,
+        "budget": {"amount": "3000", "currency": "TWD"},
+        "participants": [{"customer_id": customer, "contract_id": profile["contract_id"]}],
+    })
+    activity_id = activity.body["id"]
+    s.call(AGENT, "POST", f"/service-activities/{activity_id}/attendance", {
+        "customer_id": customer, "attendance": "attended", "follow_up": "granted",
+        "contact_consent_id": consent_id, "evidence_asset_id": s.asset("合成簽到").asset_id, "reason": "現場簽到及書面意願",
+    }, etag=activity.etag)
+    return activity_id
+
+
 def test_dual_queue_keeps_contract_and_contact_consent_bound(seeder, schemas, monkeypatch):
     from longhao_platform import synthetic_seed
     from modules.crm.synthetic_sources import OFFERS
@@ -110,9 +125,9 @@ def test_dual_queue_keeps_contract_and_contact_consent_bound(seeder, schemas, mo
     contractual = open_case(s, customer, "contract", service_origin="contract_service", contract_id=contract)
     question = open_case(s, customer, "research_question", persona=MEMBER)
     consent_id = _consent(s, customer, "marketing", "synthetic event follow-up consent")
-    source = s.asset("synthetic eligible event attendance proof")
+    activity_id = attended_activity(s, profile, publish_research(s)["publication_id"], consent_id)
     event_case = open_case(s, customer, "other", service_origin="consented_event_followup",
-                           contact_consent_id=consent_id, original_content_asset_id=source.asset_id)
+                           contact_consent_id=consent_id, activity_id=activity_id)
 
     # Read both pages at the same time as the S06 delivery.
     inputs = s.service("M10", "service").source_inputs
@@ -148,7 +163,7 @@ def test_dual_queue_keeps_contract_and_contact_consent_bound(seeder, schemas, mo
     }, etag=owner.etag)
     s.call(AGENT, "POST", "/service-cases", {
         "customer_id": customer, "intake_channel": "web", "category": "other", "service_origin": "consented_event_followup",
-        "contact_consent_id": consent_id, "original_content_asset_id": source.asset_id,
+        "contact_consent_id": consent_id, "activity_id": activity_id,
         "subject": "合成已撤回同意", "description": "測試拒絕", "priority": "normal",
     }, expect=(409,))
     assert not s.world.failures

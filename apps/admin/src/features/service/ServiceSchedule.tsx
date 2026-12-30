@@ -145,7 +145,7 @@ function ScheduleDetail({ api, item, canArrange, onChanged }: {
     <h4>約定與客戶回覆</h4>
     {review === null ? <p role="status">正在載入歷程…</p> : review === "failed" ? <p role="alert">歷程載入失敗，請重新選取。</p>
       : review.history.length === 0 ? <p>尚無約定紀錄。</p> : <ol>{review.history.map((step, index) => <li key={index}>
-        {STEP[step.action] ?? step.action}・{taipeiTime(step.recorded_at)}{step.appointment_at && `・時段 ${taipeiTime(step.appointment_at)}`}
+        {STEP[step.action] ?? "日程異動"}・{taipeiTime(step.recorded_at)}{step.appointment_at && `・時段 ${taipeiTime(step.appointment_at)}`}
         {step.reason && `・原因：${step.reason}`}
       </li>)}</ol>}
     {blocked && !ended && <p role="alert">{blocked}</p>}
