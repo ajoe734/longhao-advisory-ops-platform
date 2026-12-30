@@ -234,6 +234,26 @@ test("origin guard preserves the first safe diagnostic and blocks even same-item
   }
 });
 
+test("the guard keeps each API response body for the request that received it", async () => {
+  const origin = "http://127.0.0.1:8080";
+  const guard = browserGuard(origin);
+  const send = async (path, body) => {
+    const request = { url: () => origin + path };
+    const order = [];
+    await guard.route({
+      request: () => request, abort: async () => assert.fail("aborted"),
+      fetch: async () => ({ status: () => 200, body: async () => { order.push("body"); return Buffer.from(body); } }),
+      fulfill: async () => { order.push("fulfill"); },
+    });
+    return [guard.body(request)?.toString(), order];
+  };
+  // The body is read before the page receives the response, so a navigation cannot lose it.
+  assert.deepEqual(await send("/api/v1/publications", "first"), ["first", ["body", "fulfill"]]);
+  assert.deepEqual(await send("/api/v1/publications", "second"), ["second", ["body", "fulfill"]]);
+  assert.deepEqual(await send("/admin/index.html", "page"), [undefined, ["fulfill"]]);
+  guard.assertHealthy();
+});
+
 test("stop after the first unhealthy page instead of attributing its failure to later IDs", async () => {
   const called = [];
   const session = {
@@ -1454,8 +1474,8 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       }
       if (info.route === `/finance/refunds/${refund}`) {
         return { text: refundPage, responses: [{ url: `/api/v1/finance/refunds/${refund}/impact`, status: 200, body: {
-          allocation_snapshot_id: "snapshot", journal: { source_id: refund }, provider_receipt_asset_id: "receipt",
-          refund: { version: 1, id: refund, original_payment_id: payment, confirmed_at: "2026-12-10T00:00:00Z",
+          allocation_snapshot_id: "snapshot", journal: { id: journal, source_id: refund }, provider_receipt_asset_id: "receipt",
+          refund: { version: 1, id: refund, state: "accounting_adjusted", original_payment_id: payment, confirmed_at: "2026-12-10T00:00:00Z",
             allocations: [{ recognition_id: recognition, earned_reversal_amount: { amount: "500", currency: "TWD" } }] },
         } }] };
       }
@@ -3748,7 +3768,7 @@ test("R3 formal caller tests: F11 reads the correction and the separate withdraw
   const [original, correction, withdrawn] = [1, 5, 6].map(uid);
   const make = ({ originalState = "corrected", withdrawnState = "withdrawn", available = true, replacementPublication = correction } = {}) => {
     const rows = [
-      { id: delivered, state: "delivered", publication_id: original }, { id: accepted, state: "accepted", publication_id: uid(7) },
+      { id: delivered, state: "delivered", publication_id: original, receipts: [{ id: uid(13), event_id: uid(14), state: "delivered", applied: true }] }, { id: accepted, state: "accepted", publication_id: uid(7) },
       { id: unknown, state: "unknown", publication_id: uid(8) },
       { id: replacement, state: "accepted", publication_id: replacementPublication, replaces_delivery_id: delivered },
     ].map(r => ({ version: 3, entitlement_id: uid(9), entitlement_version: 2, customer_id: uid(12), ...r }));

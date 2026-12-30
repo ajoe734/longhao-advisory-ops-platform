@@ -1920,6 +1920,7 @@ test("only the fields a screen reads are kept, and only from a successful respon
   assert.deepEqual(keep("/analytics/metrics", { mode: "module_data", metrics: [{ id: "renewal_rate", groups: [] }, { id: "valid_delivery_rate" }] }).metrics.map(m => m.id), ["renewal_rate"]);
   assert.equal(keep("/publications", { detail: "denied" }, 403), undefined);
   assert.equal(projectResponse("/api/v1/publications", 200, undefined), undefined);
+  for (const text of ["", "not json", "null"]) assert.equal(projectResponse("/api/v1/publications", 200, Buffer.from(text)), undefined, text);
   assert.equal(keep("/customers", { items: [{ name: "x" }] }), undefined);
 });
 

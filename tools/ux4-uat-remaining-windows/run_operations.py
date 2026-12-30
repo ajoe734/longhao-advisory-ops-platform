@@ -4395,6 +4395,39 @@ def _validate_readbacks(
         rows = [r for r in read("/deliveries", "delivery-operator")[-1]["items"] if r["publication_id"] == ids["model_publication"]]
         same("model delivery", [[r["id"], r["version"]] for r in rows if r["id"] == ids["model_delivery"]], [[ids["model_delivery"], ids["version"]]])
         same("recipient_count", ids["recipient_count"], len({r["customer_id"] for r in rows}))
+    elif item_id == "F11":
+        rows = {r["id"]: r for r in read("/deliveries", "delivery-operator")[-1]["items"]}
+        for key, state, publication in (("model_delivery", "delivered", ids["publication_id"]), ("private_delivery", "accepted", None),
+                                        ("unknown_delivery", "unknown", None), ("correction_id", "accepted", ids["correction_publication_id"])):
+            row = rows.get(ids[key], {})
+            same(key, [row.get("state"), publication and row.get("publication_id")], [state, publication])
+        original = rows[ids["model_delivery"]]
+        same("model delivery", fields(original, "version", "entitlement_id", "entitlement_version"),
+             fields(ids, "delivery_version", "entitlement_id", "entitlement_version"))
+        require([ids["receipt_id"], ids["event_id"]] in [fields(r, "id", "event_id") for r in original["receipts"] or []],
+                "F11: the receipt does not belong to the model delivery")
+        same("correction", rows[ids["correction_id"]]["replaces_delivery_id"], ids["model_delivery"])
+        for key, state in (("publication_id", "publication_state"), ("withdrawn_publication_id", "withdrawn_state")):
+            same(key, fields(read(f"/publications/{ids[key]}", "service-agent")[-1], "id", "state"), [ids[key], ids[state]])
+    elif item_id == "X3":
+        same("assessment", fields(read(f"/suitability-assessments/{ids['assessment_id']}")[-1], "id", "customer_id", "state"),
+             fields(ids, "assessment_id", "customer_id", "assessment_state"))
+        same("matching", fields(read(f"/customers/{ids['customer_id']}/portfolio-matching")[-1], "state", "reason", "assessment_ref", "candidates"),
+             [ids["matching_state"], ids["matching_reason"], ids["assessment_id"], []])
+    elif item_id in ("UC-19.exception", "F19"):
+        blocked = item_id == "UC-19.exception"
+        rows = [r for r in read("/people/work-items", "analyst-signer" if blocked else "research-supervisor")[-1]["items"]
+                if r["report_version_id"] == ids["report_version_id"]]
+        same("work item", [fields(r, "revision", "assignee_id") for r in rows],
+             [[ids["work_version"], ids["staff_id" if blocked else "reassigned_staff_id"]]])
+        if blocked:
+            same("signing_block", rows[0]["signing_block"], ids["signing_block"])
+    elif item_id == "flow-control":
+        impact = read(f"/finance/refunds/{ids['refund_id']}/impact", "finance-operator")[-1]
+        same("refund", [impact["refund"], impact["journal"]], [
+            {"id": ids["refund_id"], "version": ids["refund_version"], "state": "accounting_adjusted"},
+            {"id": ids["journal_id"], "source_id": ids["refund_id"]},
+        ])
     elif item_id == "F05":
         [draft] = read(f"/report-versions/{ids['uploaded_version_id']}", "analyst-signer")
         same("uploaded revision", fields(draft, "id", "version_number", "state", "signature_id", "signed_file_sha256"),

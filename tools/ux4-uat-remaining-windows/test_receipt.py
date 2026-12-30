@@ -955,6 +955,32 @@ def _with_responses(item: dict[str, object], **options) -> dict[str, object]:
             for n, r in enumerate(rows, 1):
                 put(f"x1_recipient_{n}_state", f"重驅與收件對帳 {publication} 目前狀態：{r['state']}・已嘗試 1 次・上次 provider ref：{r['provider_message_ref']} "
                     f"會員 {r['customer_id']} · 交付 {r['id']} 權益 {r['entitlement_id']} · 快照版本 2", f"includes 目前狀態：{r['state']}")
+    elif item_id == "F11":
+        def delivery(key: str, state: str, publication: object, **fields: object) -> dict[str, object]:
+            return {"id": ids[key], "publication_id": publication, "state": state, "version": 1, "entitlement_id": uid, "entitlement_version": 1,
+                    "replaces_delivery_id": None, "receipts": [], **fields}
+
+        respond("/deliveries", {"items": [
+            delivery("model_delivery", "delivered", ids["publication_id"], receipts=[{"id": ids["receipt_id"], "event_id": ids["event_id"]}]),
+            delivery("private_delivery", "accepted", uid), delivery("unknown_delivery", "unknown", uid),
+            delivery("correction_id", "accepted", ids["correction_publication_id"], replaces_delivery_id=ids["model_delivery"]),
+        ]})
+        respond(f"/publications/{ids['publication_id']}", {"id": ids["publication_id"], "state": "corrected"})
+        respond(f"/publications/{ids['withdrawn_publication_id']}", {"id": ids["withdrawn_publication_id"], "state": "withdrawn"})
+    elif item_id == "X3":
+        respond(f"/suitability-assessments/{ids['assessment_id']}", {"id": ids["assessment_id"], "customer_id": ids["customer_id"], "state": "not_suitable"})
+        respond(f"/customers/{ids['customer_id']}/portfolio-matching", {
+            "state": "no_match", "reason": "suitability_denied", "assessment_ref": ids["assessment_id"], "candidates": []})
+    elif item_id in ("UC-19.exception", "F19"):
+        respond("/people/work-items", {"items": [{
+            "report_version_id": ids["report_version_id"], "revision": ids["work_version"], "state": "ready_to_sign",
+            "assignee_id": ids["staff_id" if item_id == "UC-19.exception" else "reassigned_staff_id"], "signing_block": ids.get("signing_block"),
+        }]})
+    elif item_id == "flow-control":
+        respond(f"/finance/refunds/{ids['refund_id']}/impact", {
+            "refund": {"id": ids["refund_id"], "version": ids["refund_version"], "state": "accounting_adjusted"},
+            "journal": {"id": ids["journal_id"], "source_id": ids["refund_id"]},
+        })
     elif item_id == "F05":
         def version(**fields: object) -> dict[str, object]:
             return {"id": None, "version_number": 1, "state": None, "signature_id": None, "signed_file_sha256": None, **fields}
@@ -4567,6 +4593,18 @@ class RemainingReceiptTests(unittest.TestCase):
             rejected(f"X8 {key} is the receipt", one("X8", lambda row, key=key: row["original_ids"]["synthetic_webhook_replay"].update(
                 {key: row["original_ids"]["receipt_id"]})), "X8: (?:callback events|callback does not belong)")
         rejected("X8 exchange of another refund", one("X8", lambda row: row["original_ids"]["synthetic_webhook_replay"]["exchanges"][0]["request"].update(refund_id=other)), "X8: callback exchanges")
+        # The remaining cases of this card read their own record too.
+        for iid, path, change, pattern in (
+            ("F11", "/deliveries", lambda b: b["items"][0].update(receipts=[]), "receipt does not belong"),
+            ("F11", "/deliveries", lambda b: b["items"][2].update(state="accepted"), "F11: unknown_delivery"),
+            ("F11", "/deliveries", lambda b: b["items"][3].update(replaces_delivery_id=None), "F11: correction"),
+            ("X3", "/portfolio-matching", lambda b: b.update(candidates=[{}]), "X3: matching"),
+            ("X3", "-000000000001", lambda b: b.update(customer_id=other), "X3: assessment"),
+            ("UC-19.exception", "/people/work-items", lambda b: b["items"][0].update(signing_block=None), "UC-19.exception: signing_block"),
+            ("F19", "/people/work-items", lambda b: b["items"][0].update(assignee_id=other), "F19: work item"),
+            ("flow-control", "/impact", lambda b: b["journal"].update(id=other), "flow-control: refund"),
+        ):
+            rejected(f"{iid} {path} read another state", one(iid, lambda row, path=path, change=change: change(bodies(row, path)[0])), pattern)
         rejected("no response kept", one("F07", lambda row: [r.pop("response_body", None) for r in row["http_responses"]]), "kept no response fields")
 
     def test_pinned_710_originals_reconcile_without_the_later_fields(self) -> None:

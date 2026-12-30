@@ -103,10 +103,15 @@ const RESPONSE_READBACKS = [
   })],
 ];
 
+/** Undefined when there is nothing to keep. The request itself stays on record and the validators reject the gap. */
 export function projectResponse(path, status, raw) {
   if (status < 200 || status >= 300 || raw == null) return undefined;
   const read = RESPONSE_READBACKS.find(([pattern]) => pattern.test(path.replace(/^\/api\/v1/, "")))?.[1];
-  return read ? read(JSON.parse(raw.toString("utf8"))) : undefined;
+  try {
+    return read?.(JSON.parse(raw.toString("utf8")));
+  } catch {
+    return undefined;
+  }
 }
 
 const TEXT = "text", UUID = "uuid", TIME = "time", HASH = "hex64", COUNT = "int0", POSITIVE = "int1", LIST = "list", IDS = "uuids";
