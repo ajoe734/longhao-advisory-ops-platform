@@ -168,3 +168,13 @@ Claude 已核對工具 `9cda85cf4d984c42a63332b3b3b1926bc9f08480` 的 [四包原
 用 `gh run download 52618189944 --name ux5-match-chrome-52618189944-1 --dir <ROOT>` 取回原件。JS 對副本的 `receipt.json` 各階段呼叫 `checkShots(manifest, phase, "full", read)`，其中清單來自 Python 的 `manifest()`，read 從 evidence 讀圖。Python 改列時連檔名一起更改，每例先以 `compute_rows` 重算列，再計算副本收據 SHA256 並按上方 `verify` 核對。兩版的例外分別記為拒收。舊輪四包 `verify-round` 複驗退出 0，僅用作相容性檢查。
 
 正式畫面依據為 `MatchingScreen.tsx` 的原案提示、換客戶警示及原鍵重播，以及 `ContractImpactPanel.tsx` 主畫面的「既有服務待決」。本次 Node 離線 10 過，Python unittest 加 `-k misfiled -k positive_full -k pilot -k failed_phase` 共 4 過，皆退出 0。完整離線、快檢、四包的提交與結果見 [#733](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/733)。獨審仍須核對實際圖像與請求。
+
+### 12/30 補件後未送達的釐清與 412 比較
+
+Claude 已核對 `e2dc67ef2d182c4b6743072f4d9417936274130d` 的 [148 張原圖與四包](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52667756426)。該版[完整 CI 的 DOM 組](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52680032895/job/163031636322) 3,779 過、1 敗、0 略過。`matching-context.test.mjs:631–632` 在重播後搜尋整個面板的「412」。`shell/runtime.ts` 產生的原鍵若含這三字，`MatchingScreen` 尚在顯示未知結果時就會符合，測試隨即點選尚未出現的「重新整理」。
+
+沿用 [#673](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/673) 的回歸探針。Node 22.23.5、正式 App 與 JSDOM，僅固定合成 UUID 前綴及模擬 HTTP。以下指令在舊版重現同一行 `undefined.click`，退出 1。正常合入 `dev@52625bea487c6f1760f3245864fd912f9da55f18` 後，`004052be5bf303145295209fdb62aeaf399a6c49` 的 `versionConflict` 在兩處均等到明確衝突警示和可用按鈕。同一指令 1 過，移除名稱篩選後 21 過、0 略過，均退出 0。原案比較與兩筆原鍵斷言保留。固定產品與型錄 M 不變，新工具的快檢、四包及獨審須依 [#733](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/733) 新候選核對。
+
+```sh
+node --import="data:text/javascript,import c from 'node:crypto';let n=0;c.randomUUID=()=>'41200000-0000-4000-8000-'+String(++n).padStart(12,'0')" --test --test-name-pattern='缺 Profile 的釐清未送達' apps/admin/tests/matching-context.test.mjs
+```
