@@ -297,8 +297,14 @@ test("UC-07-D only the original company can confirm an absent batch", async t =>
   await click(button("確認簽署"));
   await server.close();
   server.closed = true;
+  server.outcome = null;
   await server.open();
   assert.ok(button("查詢原批次").disabled);
+  await server.close();
+  server.outcome = () => outcome(main);
+  await server.open();
+  await click(button("查詢原批次"));
+  assert.match(page(), /原批次仍待查/);
   await server.close();
   server.closed = false;
   server.row = { ...main, tenant_id: id(12) };
