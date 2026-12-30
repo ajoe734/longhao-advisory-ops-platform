@@ -102,24 +102,23 @@ function makePassedItem(id, images, dir) {
     product_file: null,
     dev_fix_commit: null,
   };
+  const s01Roundtrip = {
+    role: "sales-supervisor",
+    roles_used: ["sales-supervisor"],
+    ui_interactions: ["來源頁籤 S02", "來源頁籤 S01"].map(target => ({ type: "click", target })),
+    http_responses: ["S01", "S02", "S01"].map(source => ({
+      method: "GET", path: `/api/v1/crm/sources/${source}/cohorts`, status: 200,
+    })),
+  };
   if (id === "UC-12.entry") {
+    Object.assign(item, s01Roundtrip);
     item.original_ids.after_cohorts = [
       { offer: "offer", ruleVersion: "v1", month: "2026-12", segment: "新客", campaign: "批", maturityDays: 30 },
     ];
   }
   if (id === "UC-12.normal") {
     item.frame = "F07";
-    item.role = "sales-supervisor";
-    item.roles_used = ["sales-supervisor"];
-    item.ui_interactions = [
-      { type: "click", target: "切換 S02 來源" },
-      { type: "click", target: "切回 S01 來源" },
-    ];
-    item.http_responses = [
-      { method: "GET", path: "/api/v1/crm/sources/S01/cohorts", status: 200 },
-      { method: "GET", path: "/api/v1/crm/sources/S02/cohorts", status: 200 },
-      { method: "GET", path: "/api/v1/crm/sources/S01/cohorts", status: 200 },
-    ];
+    Object.assign(item, s01Roundtrip);
     item.original_ids = {
       source: "S01",
       rule_number: 1,
@@ -1102,6 +1101,16 @@ test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --run
       const a = it.assertions.find(x => x.check === "s01_rule_and_window_visible_after_roundtrip");
       a.actual = { rule_version: "v1", observation_window_days: 7 };
     }],
+    ["cell_prefix_only", it => {
+      it.assertions.find(x => x.check === "s01_mature_denominator_visible_after_roundtrip").actual.cell = "2／20・樣本不足（至少 3）";
+    }],
+    ["keeps_missing_prerequisites", it => { it.missing_prerequisites = ["mature cohort"]; }],
+    ["hidden_5xx", it => { it.http_responses.push({ method: "GET", path: "/api/v1/crm/funnel-metrics", status: 503 }); }],
+    ["wrong_status_value", it => { it.assertions[0].actual = 500; }],
+    ["unrelated_click", it => { it.ui_interactions = [{ type: "click", target: "無關" }]; }],
+    ["s01_never_reopened", it => { it.http_responses.pop(); }],
+    ["entry_unrelated_click", (_it, entry) => { entry.ui_interactions = [{ type: "click", target: "無關" }]; }],
+    ["entry_unrelated_get", (_it, entry) => { entry.http_responses = [{ method: "GET", path: "/api/v1/unrelated", status: 200 }]; }],
     ["other_sample", it => { it.original_ids.mature_sample = 7; }],
     ["other_cohort_month", it => { it.original_ids.mature_cohort.month = "2026-11"; }],
     ["other_cohort_segment", it => { it.original_ids.mature_cohort.segment = "舊客"; }],
@@ -1119,7 +1128,7 @@ test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --run
       const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
         mutate(ops.items.find(i => i.id === "UC-12.normal"), ops.items.find(i => i.id === "UC-12.entry"));
       });
-      assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.normal")), `JS should reject ${label}`);
+      assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.")), `JS should reject ${label}`);
       const res = runVerify(dir, receiptHash, "uc08-uc14");
       assert.notEqual(res.status, 0, `Python should reject ${label}`);
     });

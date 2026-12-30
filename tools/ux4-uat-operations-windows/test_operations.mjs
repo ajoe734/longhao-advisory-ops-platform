@@ -57,21 +57,47 @@ function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+const okGet = path => ({ method: "GET", path, status: 200 });
+const passing = (check, actual, expected = actual) => ({ check, passed: true, expected, actual });
+
+function customerReceiptOperation(custId) {
+  return {
+    ui_interactions: [
+      { type: "fill", target: "客戶編號", detail: custId },
+      { type: "click", target: "搜尋" },
+      { type: "click", target: "開啟" },
+      { type: "fill", target: "LegendFlow 註冊收件 ID", detail: "reg-0" },
+      { type: "click", target: "開啟收件" },
+    ],
+    http_responses: [
+      "/api/v1/customers", "/api/v1/customers", `/api/v1/customers/${custId}/360`, "/api/v1/legendflow/registrations/reg-0",
+    ].map(okGet),
+  };
+}
+
+function catalogReviews(id, reasons) {
+  return ["product_verified", "research_verified", "compliance_approved", "pause"].slice(0, reasons.length).map((action, i) => ({
+    method: "POST", path: `/api/v1/catalog/portfolios/${id}/reviews`, status: 200,
+    request_body: { action, reason_code: reasons[i] }, if_match: `"${i + 1}"`,
+  }));
+}
+
+const REVIEW_BUTTONS = [
+  ["product-operator", "產品核對完成"], ["research-supervisor", "研究核對完成"],
+  ["compliance-reviewer", "法遵核准上架"], ["product-operator", "暫停上架"],
+];
+const reviewSteps = (reasons, label) => reasons.flatMap((reason, i) => [
+  { type: "dialog", target: "window.prompt", detail: `${REVIEW_BUTTONS[i][0]}: ${reason}` },
+  { type: "click", target: `${REVIEW_BUTTONS[i][1]} (${label}${REVIEW_BUTTONS[i][0]})` },
+]);
+
 function applyDev10Defaults(item) {
   const custId = "00000000-0000-0000-0000-000000000001";
   const shaA = "a".repeat(64);
   if (item.id === "UC-01.recovered") {
     item.role = "cms-operator";
     item.roles_used = ["cms-operator"];
-    item.ui_interactions = [
-      { type: "fill", target: "姓名", detail: "合成客戶" },
-      { type: "click", target: "搜尋" },
-    ];
-    item.http_responses = [
-      { method: "GET", path: "/api/v1/customers", status: 200 },
-      { method: "GET", path: `/api/v1/customers/${custId}/360`, status: 200 },
-      { method: "GET", path: "/api/v1/legendflow/registrations/reg-0", status: 200 },
-    ];
+    Object.assign(item, customerReceiptOperation(custId));
     item.original_ids = {
       customer_id: custId,
       registration_id: "reg-0",
@@ -96,21 +122,13 @@ function applyDev10Defaults(item) {
   } else if (item.id === "UC-02.recovered") {
     item.role = "product-operator";
     item.roles_used = ["member-a", "product-operator", "research-supervisor", "compliance-reviewer"];
-    item.ui_interactions = [
-      { type: "dialog", target: "window.prompt", detail: "product-operator: uc02_dev10_product" },
-      { type: "click", target: "產品核對完成 (v4 product-operator)" },
-      { type: "click", target: "研究核對完成 (v4 research-supervisor)" },
-      { type: "click", target: "法遵核准上架 (v4 compliance-reviewer)" },
-      { type: "click", target: "暫停上架 (v4 product-operator)" },
-    ];
+    const reasons = ["product", "research", "approved", "paused"].map(step => `uc02_dev10_${step}`);
+    const reviews = catalogReviews("cat-v4", reasons);
+    const member = okGet("/api/v1/member/catalog/portfolios");
+    item.ui_interactions = reviewSteps(reasons, "v4 ");
     item.http_responses = [
-      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "product_verified" }, if_match: '"1"' },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "research_verified" }, if_match: '"2"' },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "compliance_approved" }, if_match: '"3"' },
-      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
-      { method: "POST", path: "/api/v1/catalog/portfolios/cat-v4/reviews", status: 200, request_body: { action: "pause" }, if_match: '"4"' },
-      { method: "GET", path: "/api/v1/member/catalog/portfolios", status: 200 },
+      okGet("/api/v1/subscriptions/plans"), member, okGet("/api/v1/catalog/portfolios"),
+      ...reviews.slice(0, 3), member, reviews[3], member,
     ];
     item.original_ids = {
       catalog_id: "cat-v4",
@@ -128,14 +146,21 @@ function applyDev10Defaults(item) {
       version: 5,
     };
     item.assertions = [
-      { check: "member_visible_before_approve", passed: true, expected: ["cat-v3"], actual: ["cat-v3"] },
-      { check: "member_visible_after_approve", passed: true, expected: ["cat-v4"], actual: ["cat-v4"] },
-      { check: "member_hidden_after_pause", passed: true, expected: [], actual: [] },
+      passing("member_catalog_before_approve_200", 200),
+      passing("member_visible_before_approve", ["cat-v3"]),
+      passing("catalog_v4_product-operator_200", 200),
+      passing("catalog_v4_research-supervisor_200", 200),
+      passing("catalog_v4_compliance-reviewer_200", 200),
+      passing("member_catalog_after_approve_200", 200),
+      passing("member_visible_after_approve", ["cat-v4"]),
+      passing("catalog_v4_product-operator_200", 200),
+      passing("member_catalog_after_pause_200", 200),
+      passing("member_hidden_after_pause", []),
       {
         check: "v3_paused_no_rollback",
         passed: true,
         expected: "paused / 尚未上架 / no rollback",
-        actual: { rowText: "快照 v4 已暫停 尚未上架", reasons: [] },
+        actual: { rowText: "平衡模型 · 快照 v4 已驗證 已暫停 尚未上架", reasons: [] },
       },
     ];
   } else if (item.id === "UC-04.exception") {
@@ -162,7 +187,7 @@ function applyDev10Defaults(item) {
         check: "delayed_sync_not_completed",
         passed: true,
         expected: "unknown without receipt",
-        actual: { state: "unknown", dom: "同步結果未知，待確認", reasons: [] },
+        actual: { state: "unknown", dom: "待查原回執", reasons: [] },
       },
     ];
   } else if (item.id === "UC-07.return") {
@@ -195,19 +220,36 @@ function applyDev10Defaults(item) {
         check: "signed_control_visible",
         passed: true,
         expected: "rv-model-signed / sig-model-1",
-        actual: "報告版本 rv-model-signed 簽署 sig-model-1",
+        actual: "簽署與受眾快照 報告版本 rv-model-signed 簽署 sig-model-1 快照 snapshot-1",
       },
-      { check: "failed_sig_creates_no_publication", passed: true, expected: "unsigned / 0 publications", actual: { ok: true, publicationsForVersion: 0 } },
+      { check: "failed_sig_creates_no_publication", passed: true, expected: "unsigned / 0 publications", actual: { ok: true, reasons: [], publicationsForVersion: 0 } },
     ];
   } else {
     item.original_ids = { customer_id: custId, version: 1 };
     if (item.id === "UC-01.entry") {
       Object.assign(item.original_ids, { registration_id: "reg-0", answers_version: 2, answer_sha256: shaA, event_version: 2 });
-      item.assertions.push({ check: "state_and_version_visible", passed: true, expected: "附件無法讀取 · 來源版次 2", actual: "附件無法讀取 · 來源版次 2" });
+      Object.assign(item, customerReceiptOperation(custId));
+      item.assertions.push(passing("state_and_version_visible", "附件無法讀取 · 來源版次 2"));
     }
-    if (item.id === "UC-02.exception") item.original_ids.catalog_id = "cat-v1";
-    if (item.id === "UC-02.normal") item.original_ids.catalog_id = "cat-v2";
-    if (item.id === "UC-04.normal") Object.assign(item.original_ids, { application_id: "app-synced", contract_id: "contract-synced" });
+    if (item.id === "UC-02.exception") {
+      item.original_ids.catalog_id = "cat-v1";
+      item.roles_used = ["product-operator"];
+      item.ui_interactions = ["重新載入", "核對來源、績效與對客說明 (快照 v1)"].map(target => ({ type: "click", target }));
+      item.http_responses = [okGet("/api/v1/catalog/portfolios"), okGet("/api/v1/catalog/portfolios")];
+    }
+    if (item.id === "UC-02.normal") {
+      const reasons = ["uc02_product_verified", "uc02_research_verified", "uc02_compliance_approved"];
+      item.original_ids.catalog_id = "cat-v2";
+      item.roles_used = ["product-operator", "research-supervisor", "compliance-reviewer"];
+      item.ui_interactions = reviewSteps(reasons, "");
+      item.http_responses = catalogReviews("cat-v2", reasons);
+    }
+    if (item.id === "UC-04.normal") {
+      Object.assign(item.original_ids, { application_id: "app-synced", contract_id: "contract-synced" });
+      item.roles_used = ["member-a"];
+      item.ui_interactions = [{ type: "fill", target: "訂閱申辦 ID", detail: "app-synced" }, { type: "click", target: "查詢申辦" }];
+      item.http_responses = [okGet("/api/v1/subscriptions/applications/app-synced")];
+    }
   }
   return item;
 }
@@ -254,15 +296,57 @@ function makePassedItem(id, images, dir) {
   });
 }
 
+/** A not_run UC-03.exception with every F03 readback its reason claims. */
+function uc03Handoff() {
+  const id = n => `00000000-0000-4000-8000-00000000000${n}`;
+  const matching = customer => okGet(`/api/v1/customers/${customer}/portfolio-matching`);
+  return {
+    status: "not_run",
+    not_run_reason: "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。",
+    missing_prerequisites: ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"],
+    roles_used: ["suitability-reviewer"],
+    original_ids: {
+      customer_id: id(1), assessment_ref: id(2), current_evaluation_version: 11,
+      historical_no_match_evaluation_version: 9, historical_no_match_reason: "no_eligible_listing",
+      historical_no_match_reason_label: "目前沒有可推薦的組合",
+      historical_no_match_candidates_count: 0, historical_no_match_dom_rows: 0,
+      no_match_customer_id: id(3), no_match_application_id: id(4), no_match_assessment_ref: id(5),
+      no_match_evaluation_version: 1, current_no_match_state: "no_match", current_no_match_dom_rows: 0,
+      rule_version: "synthetic-match-v1",
+    },
+    ui_interactions: [
+      { type: "fill", target: "客戶 ID", detail: id(1) },
+      { type: "click", target: "查詢" },
+      { type: "click", target: "歷次評估 無匹配" },
+      { type: "click", target: "回目前版本" },
+      { type: "fill", target: "客戶 ID (no_match)", detail: id(3) },
+      { type: "click", target: "查詢 (no_match)" },
+    ],
+    http_responses: [
+      okGet(`/api/v1/suitability-assessments/${id(2)}`), matching(id(1)), okGet("/api/v1/portfolio-matching/metrics"), matching(id(1)),
+      okGet(`/api/v1/suitability-assessments/${id(5)}`), matching(id(3)),
+    ],
+    assertions: [
+      passing("matching_get_200", 200),
+      passing("single_cross_border_excluded", "跨境模型 US／低 已排除 · 市場受限制 —"),
+      passing("historical_no_match_get_200", 200),
+      passing("historical_no_match_state_in_dom", "無匹配"),
+      passing("historical_no_match_reason_visible", "目前沒有可推薦的組合"),
+      passing("current_assessment_get_200", 200),
+      passing("current_assessment_owner", true),
+      passing("current_no_match_get_200", 200),
+      passing("current_no_match_verified", [], "same customer and current denied assessment"),
+    ],
+  };
+}
+
 function buildBundle(dir, scope, mutator) {
   const images = {};
   const ids = SCOPES[scope];
   const items = ids.map(id => makePassedItem(id, images, dir));
   const blocked = items.find(item => item.id === "UC-03.exception");
   if (blocked) {
-    blocked.status = "not_run";
-    blocked.not_run_reason = "F10 same-member checkout not exercised";
-    blocked.missing_prerequisites = ["same-member F10 checkout evidence"];
+    Object.assign(blocked, uc03Handoff());
   }
   const ops = {
     schema: SCHEMA,
@@ -994,7 +1078,7 @@ test("rejects unexpected 4xx HTTP response on passed item while permitting expec
 
   withTemp(dir => {
     const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
-      ops.items[0].http_responses.push({
+      ops.items[1].http_responses.push({
         method: "POST",
         path: "/api/v1/customers",
         status: 422,
@@ -1300,9 +1384,7 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
     ["UC-02.recovered", "UC-02.recovered", { catalog_id_v2: "cat-other" }],
     ["UC-02.recovered", "UC-02.recovered", { catalog_id_v1: "cat-v2", catalog_id_v2: "cat-v1" }],
     ["UC-02.recovered", "UC-02.recovered", { portfolio_ref: "pantheon-model-portfolio-001" }],
-    ["UC-02.recovered", "UC-02.normal", { catalog_id: "cat-other" }],
     ["UC-04.exception", "UC-04.exception", { contract_id: "contract-synced" }],
-    ["UC-04.exception", "UC-04.normal", { application_id: "app-delayed" }],
   ]) {
     withTemp(dir => {
       const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
@@ -1344,6 +1426,85 @@ test("DEV-10 verifier rejects forged passed causal fields while allowing histori
     const rightRunner = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures", "--runner-sha", "1".repeat(40)]);
     assert.equal(rightRunner.status, 0, rightRunner.stderr || rightRunner.stdout);
   });
+});
+
+test("DEV-10 items need the recorded operation, not only passed flags", () => {
+  const byCheck = (item, check) => item.assertions.find(a => a.check === check);
+  const swap = (item, make) => {
+    item.http_responses = make(item.http_responses);
+  };
+  const memberRead = r => r.path === "/api/v1/member/catalog/portfolios";
+  const normalApp = "app-synced";
+  for (const [id, label, mutate] of [
+    ["UC-01.recovered", "only the search click", it => { it.ui_interactions = [{ type: "click", target: "搜尋" }]; }],
+    ["UC-01.recovered", "another customer searched", it => { it.ui_interactions[0].detail = "00000000-0000-0000-0000-000000000009"; }],
+    ["UC-01.recovered", "receipt read returned 500", it => { byCheck(it, "replay_receipt_get_200").actual = 500; }],
+    ["UC-01.recovered", "receipt opened before the customer", it => swap(it, rows => [rows[0], rows[1], rows[3], rows[2]])],
+    ["UC-02.recovered", "all member reads before approval", it => swap(it, rows => [
+      ...rows.filter(memberRead), ...rows.filter(r => !memberRead(r)),
+    ])],
+    ["UC-02.recovered", "member still saw the old version", it => { byCheck(it, "member_hidden_after_pause").actual = ["cat-v3"]; }],
+    ["UC-02.recovered", "snapshot 88 against a v4 screen", it => {
+      Object.assign(it.original_ids, { snapshot_version: 88, approved_published_listing_version: 88, prior_approved_snapshot_version: 87 });
+    }],
+    ["UC-02.recovered", "snapshot 88 everywhere except the row", it => {
+      Object.assign(it.original_ids, { snapshot_version: 88, approved_published_listing_version: 88, prior_approved_snapshot_version: 87 });
+      for (const step of it.ui_interactions) step.target = step.target.replace("(v4 ", "(v88 ");
+      for (const a of it.assertions) a.check = a.check.replace("catalog_v4_", "catalog_v88_");
+    }],
+    ["UC-02.recovered", "unrelated review reasons", it => { it.http_responses.find(r => r.method === "POST").request_body.reason_code = "other"; }],
+    ["UC-04.exception", "looked up the normal application", it => { it.ui_interactions[0].detail = normalApp; }],
+    ["UC-04.exception", "another state on screen", it => { byCheck(it, "delayed_sync_not_completed").actual.dom = "待確認其他申辦"; }],
+    ["UC-07.return", "publication exists", it => {
+      byCheck(it, "failed_sig_creates_no_publication").actual = { ok: false, publicationsForVersion: 1, reasons: ["published"] };
+    }],
+    ["UC-07.return", "control row is the failed version", it => {
+      byCheck(it, "signed_control_visible").actual += " 報告版本 rv-unsigned";
+    }],
+    ...["UC-01.recovered", "UC-02.recovered", "UC-04.exception", "UC-07.return"].flatMap(target => [
+      [target, "keeps missing prerequisites", it => { it.missing_prerequisites = ["still missing"]; }],
+      [target, "keeps a skip reason", it => { it.not_run_reason = "not exercised"; }],
+      [target, "hides a 5xx", it => { it.http_responses.push({ method: "GET", path: "/api/v1/catalog/portfolios", status: 503 }); }],
+      [target, "adds an unrelated click", it => { it.ui_interactions.push({ type: "click", target: "無關" }); }],
+    ]),
+    // The control items must have performed their own reads too.
+    ...["UC-01.entry", "UC-02.exception", "UC-02.normal", "UC-04.normal"].flatMap(control => [
+      [control, "control has an unrelated click", it => { it.ui_interactions = [{ type: "click", target: "無關" }]; }],
+      [control, "control has an unrelated GET", it => { it.http_responses = [okGet("/api/v1/unrelated")]; }],
+    ]),
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+        mutate(ops.items.find(i => i.id === id));
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07").some(e => e.startsWith(`${id}:`)), `JS should reject ${id} ${label}`);
+      const res = runVerify(dir, receiptHash, "uc01-uc07", ["--allow-item-failures"]);
+      assert.equal(res.status, 1, `Python should reject ${id} ${label}`);
+      assert.match(res.stderr, new RegExp(id.replace(".", "\\.")), label);
+    });
+  }
+});
+
+test("UC-03.exception handoff keeps the F03 readbacks its reason claims", () => {
+  for (const [label, mutate] of [
+    ["no original IDs", it => { it.original_ids = {}; }],
+    ["no denied customer", it => { delete it.original_ids.no_match_customer_id; }],
+    ["blank zero counts", it => { it.original_ids.current_no_match_dom_rows = null; }],
+    ["no screen readbacks", it => { it.assertions = []; }],
+    ["no lookups", it => { it.ui_interactions = []; }],
+    ["no reads", it => { it.http_responses = []; }],
+    ["another reason", it => { it.not_run_reason = "未執行"; }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+        mutate(ops.items.find(i => i.id === "UC-03.exception"));
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07").some(e => e.startsWith("UC-03.exception:")), `JS should reject ${label}`);
+      const res = runVerify(dir, receiptHash, "uc01-uc07");
+      assert.equal(res.status, 1, `Python should reject ${label}`);
+      assert.match(res.stderr, /UC-03\.exception/, label);
+    });
+  }
 });
 
 test("UC-07.return needs a complete negative result and the signed model control", () => {
@@ -1410,22 +1571,28 @@ test("DEV-10 UC-03 keeps the upgrade assessment tied to its own application", ()
 });
 
 
+const DENIED = {
+  customer: "00000000-0000-4000-8000-000000000003",
+  application: "00000000-0000-4000-8000-000000000004",
+  assessment: "00000000-0000-4000-8000-000000000005",
+};
+
 function uc03Evidence() {
   const fixture = {
-    customer_id: "dedicated", application_id: "application", assessment_ref: "assessment",
+    customer_id: DENIED.customer, application_id: DENIED.application, assessment_ref: DENIED.assessment,
     state: "no_match", reason: "suitability_denied", candidates_count: 0,
     evaluation_version: 2, rule_version: "rule-v1",
   };
   const assessment = {
-    customer_id: "dedicated", application_id: "application", id: "assessment", state: "not_suitable",
+    customer_id: DENIED.customer, application_id: DENIED.application, id: DENIED.assessment, state: "not_suitable",
   };
   const matching = {
-    assessment_ref: "assessment", state: "no_match", reason: "suitability_denied",
+    assessment_ref: DENIED.assessment, state: "no_match", reason: "suitability_denied",
     evaluation_version: 2, rule_version: "rule-v1", stale: false, candidates: [],
   };
   const dom = {
-    customerId: "dedicated", heading: "無匹配", reason: "適合度未通過，停止推薦",
-    assessmentText: "適合度評估 assessment · Profile 版本 1",
+    customerId: DENIED.customer, heading: "無匹配", reason: "適合度未通過，停止推薦",
+    assessmentText: `適合度評估 ${DENIED.assessment} · Profile 版本 1`,
     versionText: "評估 2 · 合成時間 · rule-v1", current: true, rowCount: 0,
   };
   return { fixture, assessment, matching, dom };
@@ -1433,7 +1600,7 @@ function uc03Evidence() {
 
 test("UC-03 accepts only an authenticated current GET for the exact customer", () => {
   const origin = "https://fixture.invalid";
-  const path = "/api/v1/customers/dedicated/portfolio-matching";
+  const path = `/api/v1/customers/${DENIED.customer}/portfolio-matching`;
   const match = matchUc03Current(origin, path);
   const current = new URL(path, origin);
   const historical = new URL(current);
@@ -1443,7 +1610,7 @@ test("UC-03 accepts only an authenticated current GET for the exact customer", (
   });
   assert.equal(match(response(current)), true);
   for (const wrong of [response(historical), response(current, "POST"), response(current, "GET", false),
-    response(new URL(path.replace("dedicated", "other"), origin)), response(new URL(path, "https://other.invalid"))]) {
+    response(new URL(path.replace(DENIED.customer, "other"), origin)), response(new URL(path, "https://other.invalid"))]) {
     assert.equal(match(wrong), false);
   }
 });
@@ -1510,10 +1677,13 @@ function withUc03Receipt(status, flag, check, omitPrerequisite = false) {
     const { ops, receiptHash } = buildBundle(dir, scope, ({ ops, receipt }) => {
       const item = ops.items.find(row => row.id === "UC-03.exception");
       const evidence = uc03Evidence();
-      item.roles_used = ["suitability-reviewer"];
+      item.assertions.pop(); // Recorded again below from the readback itself.
       recordUc03NoMatch({
         item,
-        check(name, ok) { assert.ok(ok, name); },
+        check(name, ok, expected, actual) {
+          assert.ok(ok, name);
+          item.assertions.push({ check: name, passed: true, expected, actual });
+        },
         setNotRun(reason, missing) {
           item.status = "not_run";
           item.not_run_reason = reason;

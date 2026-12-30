@@ -78,8 +78,15 @@ PNG_HEADER = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\xa0\0\0\x03\x84"
 PNG_FOOTER = b"\0\0\0\0IEND\xaeB\x60\x82"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+ANY = object()
 DEV10_PORTFOLIO_REF = "pantheon-model-portfolio-dev10"
+# Receipts published by PR #710 (runs 51960658094/1 and 51960658096/1), before the DEV-10 operation contracts.
+PR710_RECEIPTS = frozenset((
+    "28788a2f533604ad202432e4693ab598c4ddeb10bc961ac25a0352e571724551",
+    "f1cf4a81386c440c39518eb579b43e3c8fe8268889546113bac0b9bb51781065",
+))
 
 
 @dataclass(frozen=True)
@@ -267,16 +274,6 @@ def _check_screenshot_ref(
     return name
 
 
-_DELAYED_COMPLETED_RE = re.compile(
-    r"已完成|已同步|acknowledged|completed|已收到合成回執|synthetic-legendflow:",
-    re.IGNORECASE,
-)
-_DELAYED_PENDING_RE = re.compile(
-    r"未知|待確認|延遲|待同步|尚未|待查原回執|unknown|pending",
-    re.IGNORECASE,
-)
-
-
 def _find_assertion(assertions: list[dict[str, object]], check: str) -> dict[str, object] | None:
     for row in assertions:
         if row.get("check") == check and row.get("passed") is True:
@@ -284,44 +281,187 @@ def _find_assertion(assertions: list[dict[str, object]], check: str) -> dict[str
     return None
 
 
-def _has_http(
-    http_responses: list[dict[str, object]],
-    method: str,
-    path: str,
-    statuses: tuple[int, ...] = (200,),
-) -> bool:
-    return any(
-        r.get("method") == method and r.get("path") == path and r.get("status") in statuses
-        for r in http_responses
-    )
-
-
-def _count_http(
-    http_responses: list[dict[str, object]],
-    method: str,
-    path: str,
-    statuses: tuple[int, ...] = (200,),
-) -> int:
-    return sum(
-        1
-        for r in http_responses
-        if r.get("method") == method and r.get("path") == path and r.get("status") in statuses
-    )
-
-
-def _has_ui(
-    ui_interactions: list[dict[str, object]],
-    step_type: str,
-    target_substr: str,
-) -> bool:
-    return any(
-        s.get("type") == step_type and target_substr in str(s.get("target") or "")
-        for s in ui_interactions
-    )
-
-
 def _is_positive_int(val: object) -> bool:
     return type(val) is int and val >= 1
+
+
+HTTP_STATUS_SUFFIX_RE = re.compile(r"_([1-5]\d\d)$")
+SAMPLE_CELL_RE = re.compile(r"([0-9]+)／([0-9]+)(?:・樣本不足（至少 ([0-9]+)）)?")
+
+
+def _check_status_assertion(item_id: str, check: dict[str, object]) -> None:
+    """A passed `*_200` style check must have observed the status in its own name."""
+    match = HTTP_STATUS_SUFFIX_RE.search(str(check["check"]))
+    if match is None:
+        return
+    expected, actual = check["expected"], check["actual"]
+    allowed = [int(v) for v in expected.split("/")] if isinstance(expected, str) and re.fullmatch(r"\d{3}(?:/\d{3})*", expected) else [expected]
+    require(
+        type(actual) is int and actual in allowed and int(match[1]) in allowed,
+        f"{item_id}: {check['check']} expected {expected!r}, observed {actual!r}",
+    )
+
+
+def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] | None:
+    """Exact steps, business requests and observed values of a DEV-10 item or the control read beside it.
+
+    `ui` lists every (type, target, detail). `http` lists every (method, path) in order, except the
+    page-load reads named in `ambient`. `checks` lists every assertion in order with its actual value;
+    ANY marks a value matched separately against the screen text.
+    """
+    def get(*paths: object) -> list[tuple[str, str]]:
+        return [("GET", str(path)) for path in paths]
+
+    if item_id in ("UC-01.entry", "UC-01.recovered"):
+        customer, registration = ids.get("customer_id"), ids.get("registration_id")
+        operation: dict[str, object] = {
+            "roles": ["cms-operator"],
+            "ui": [
+                ("fill", "客戶編號", customer),
+                ("click", "搜尋", None),
+                ("click", "開啟", None),
+                ("fill", "LegendFlow 註冊收件 ID", registration),
+                ("click", "開啟收件", None),
+            ],
+            "http": get("/api/v1/customers", "/api/v1/customers", f"/api/v1/customers/{customer}/360",
+                        f"/api/v1/legendflow/registrations/{registration}"),
+        }
+        if item_id == "UC-01.recovered":
+            operation["checks"] = [
+                ("replay_receipt_get_200", 200),
+                ("replay_preserves_customer_and_answers", {
+                    "searchRows": 1, "customer": customer,
+                    "answersVersion": ids.get("answers_version"), "reasons": [],
+                }),
+            ]
+        return operation
+    if item_id == "UC-02.exception":
+        return {
+            "roles": ["product-operator"],
+            "ui": [("click", "重新載入", None), ("click", "核對來源、績效與對客說明 (快照 v1)", None)],
+            "http": get("/api/v1/catalog/portfolios", "/api/v1/catalog/portfolios"),
+        }
+    if item_id in ("UC-02.normal", "UC-02.recovered"):
+        path = f"/api/v1/catalog/portfolios/{ids.get('catalog_id')}/reviews"
+        steps = [
+            ("product-operator", "產品核對完成", "product"),
+            ("research-supervisor", "研究核對完成", "research"),
+            ("compliance-reviewer", "法遵核准上架", "approved"),
+        ]
+        ui: list[tuple[str, str, object]] = []
+        if item_id == "UC-02.normal":
+            reasons = {"product": "uc02_product_verified", "research": "uc02_research_verified",
+                       "approved": "uc02_compliance_approved"}
+            for role, button, step in steps:
+                ui += [("dialog", "window.prompt", f"{role}: {reasons[step]}"), ("click", f"{button} ({role})", None)]
+            return {
+                "roles": [role for role, _, _ in steps],
+                "ui": ui,
+                "http": [("POST", path)] * 3,
+                "ambient": ("/api/v1/catalog/portfolios",),
+            }
+        version = ids.get("snapshot_version")
+        for role, button, step in (*steps, ("product-operator", "暫停上架", "paused")):
+            ui += [("dialog", "window.prompt", f"{role}: uc02_dev10_{step}"),
+                   ("click", f"{button} (v{version} {role})", None)]
+        member = ("GET", "/api/v1/member/catalog/portfolios")
+        prior, candidate = ids.get("prior_approved_catalog_id"), ids.get("catalog_id")
+        return {
+            "roles": ["member-a", "product-operator", "research-supervisor", "compliance-reviewer"],
+            "ui": ui,
+            # The member reads the catalogue before the first review, between approval and pause, and after pause.
+            "http": [member, *[("POST", path)] * 3, member, ("POST", path), member],
+            "ambient": ("/api/v1/catalog/portfolios", "/api/v1/subscriptions/plans"),
+            "checks": [
+                ("member_catalog_before_approve_200", 200),
+                ("member_visible_before_approve", [prior]),
+                (f"catalog_v{version}_product-operator_200", 200),
+                (f"catalog_v{version}_research-supervisor_200", 200),
+                (f"catalog_v{version}_compliance-reviewer_200", 200),
+                ("member_catalog_after_approve_200", 200),
+                ("member_visible_after_approve", [candidate]),
+                (f"catalog_v{version}_product-operator_200", 200),
+                ("member_catalog_after_pause_200", 200),
+                ("member_hidden_after_pause", []),
+                ("v3_paused_no_rollback", ANY),
+            ],
+        }
+    if item_id in ("UC-04.normal", "UC-04.exception"):
+        application = ids.get("application_id")
+        delayed = item_id == "UC-04.exception"
+        operation = {
+            "roles": ["member-a"],
+            "ui": [("fill", "訂閱申辦 ID", application), ("click", "查詢延遲申辦" if delayed else "查詢申辦", None)],
+            "http": get(f"/api/v1/subscriptions/applications/{application}"),
+            "ambient": ("/api/v1/subscriptions/plans",),
+        }
+        if delayed:
+            operation["checks"] = [
+                ("delayed_progress_get_200", 200),
+                ("delayed_sync_not_completed", {"state": "unknown", "dom": "待查原回執", "reasons": []}),
+            ]
+        return operation
+    if item_id == "UC-07.return":
+        version = ids.get("report_version_id")
+        return {
+            "roles": ["analyst-signer", "service-agent"],
+            "ui": [("click", "簽署與受眾快照", None)],
+            "http": get(f"/api/v1/report-versions/{version}", "/api/v1/publications"),
+            "checks": [
+                ("failed_sig_version_get_200", 200),
+                ("failed_version_visible", f"{version}（v{ids.get('version_number')}）"),
+                ("publications_get_200", 200),
+                ("signed_control_visible", ANY),
+                ("failed_sig_creates_no_publication", {"ok": True, "reasons": [], "publicationsForVersion": 0}),
+            ],
+        }
+    if item_id in ("UC-12.entry", "UC-12.normal"):
+        cohorts = "/api/v1/crm/sources/{}/cohorts"
+        operation = {
+            "roles": ["sales-supervisor"],
+            "ui": [("click", "來源頁籤 S02", None), ("click", "來源頁籤 S01", None)],
+            "http": get(*(cohorts.format(source) for source in ("S01", "S02", "S01"))),
+            "ambient": ("/api/v1/crm/funnel-metrics", "/api/v1/analytics/metrics"),
+        }
+        if item_id == "UC-12.normal":
+            operation["checks"] = [
+                ("s01_cohorts_200", 200),
+                ("s02_cohorts_200", 200),
+                ("s01_return_cohorts_200", 200),
+                ("s01_mature_denominator_visible_after_roundtrip", ANY),
+                ("s01_rule_and_window_visible_after_roundtrip", ANY),
+            ]
+        return operation
+    return None
+
+
+def _validate_dev10_operation(item: dict[str, object]) -> None:
+    """Require the recorded steps, requests and values themselves; `passed` alone proves nothing."""
+    item_id = str(item["id"])
+    operation = _dev10_operation(item_id, item["original_ids"])
+    if operation is None:
+        return
+    require(item["roles_used"] == operation["roles"], f"{item_id}: roles {item['roles_used']!r} != {operation['roles']!r}")
+    ui = [(step["type"], step["target"], step.get("detail")) for step in item["ui_interactions"]]
+    require(ui == operation["ui"], f"{item_id}: UI steps {ui!r} do not match the required operation {operation['ui']!r}")
+    ambient = operation.get("ambient", ())
+    calls = [r for r in item["http_responses"] if r["method"] != "GET" or r["path"] not in ambient]
+    require(all(r["status"] == 200 for r in item["http_responses"]), f"{item_id}: operation has a non-200 response")
+    trace = [(r["method"], r["path"]) for r in calls]
+    require(trace == operation["http"], f"{item_id}: request order {trace!r} != {operation['http']!r}")
+    if "checks" not in operation:
+        return
+    checks = item["assertions"]
+    require(
+        [row["check"] for row in checks] == [name for name, _ in operation["checks"]],
+        f"{item_id}: assertions do not match the required operation",
+    )
+    for row, (name, value) in zip(checks, operation["checks"], strict=True):
+        if value is not ANY:
+            require(
+                json.dumps(row["actual"], sort_keys=True) == json.dumps(value, sort_keys=True),
+                f"{item_id}: {name} observed {row['actual']!r}, expected {value!r}",
+            )
 
 
 def _validate_dev10_passed_causal_fields(
@@ -329,9 +469,8 @@ def _validate_dev10_passed_causal_fields(
     original_ids: dict[str, object],
     item: dict[str, object],
 ) -> None:
-    """Enforce DEV-10 causal readback, roles, UI, HTTP, and assertions only when status=passed."""
-    roles_used = item.get("roles_used") if isinstance(item.get("roles_used"), list) else []
-    ui_interactions = item.get("ui_interactions") if isinstance(item.get("ui_interactions"), list) else []
+    """Match a passed DEV-10 item, or its control read, with the recorded operation and screen values."""
+    _validate_dev10_operation(item)
     http_responses = item.get("http_responses") if isinstance(item.get("http_responses"), list) else []
     assertions = item.get("assertions") if isinstance(item.get("assertions"), list) else []
 
@@ -371,32 +510,6 @@ def _validate_dev10_passed_causal_fields(
             _is_positive_int(original_ids.get("event_version")),
             f"{item_id}: event_version must be positive int, got {original_ids.get('event_version')!r}",
         )
-        require("cms-operator" in roles_used, f"{item_id}: missing required role cms-operator")
-        require(
-            _has_http(http_responses, "GET", "/api/v1/customers", (200,))
-            and _has_http(http_responses, "GET", f"/api/v1/customers/{before_cid}/360", (200,))
-            and _has_http(http_responses, "GET", f"/api/v1/legendflow/registrations/{reg_id}", (200,)),
-            f"{item_id}: missing required customer/registration readback HTTP calls",
-        )
-        require(
-            _has_ui(ui_interactions, "fill", "姓名") or _has_ui(ui_interactions, "fill", "客戶") or _has_ui(ui_interactions, "click", "搜尋"),
-            f"{item_id}: missing customer search/open UI interaction",
-        )
-        require(
-            _find_assertion(assertions, "replay_receipt_get_200") is not None,
-            f"{item_id}: missing passing replay_receipt_get_200 assertion",
-        )
-        pres_assert = _find_assertion(assertions, "replay_preserves_customer_and_answers")
-        require(pres_assert is not None, f"{item_id}: missing passing replay_preserves_customer_and_answers assertion")
-        actual = pres_assert.get("actual")
-        require(
-            isinstance(actual, dict)
-            and actual.get("searchRows") == 1
-            and actual.get("customer") == before_cid
-            and str(actual.get("answersVersion")) == str(ans_ver)
-            and actual.get("reasons") == [],
-            f"{item_id}: replay_preserves_customer_and_answers actual mismatch: {actual!r}",
-        )
     elif item_id == "UC-02.recovered":
         cat_id = _check_non_empty_str(original_ids.get("catalog_id"), f"{item_id}.original_ids.catalog_id")
         cat_v1 = _check_non_empty_str(original_ids.get("catalog_id_v1"), f"{item_id}.original_ids.catalog_id_v1")
@@ -419,8 +532,8 @@ def _validate_dev10_passed_causal_fields(
             f"{item_id}: snapshot_version must be >= 3, got {snap_ver!r}",
         )
         require(
-            type(prior_ver) is int and 1 <= prior_ver < snap_ver,
-            f"{item_id}: prior_approved_snapshot_version must satisfy 1 <= prior < {snap_ver}, got {prior_ver!r}",
+            type(prior_ver) is int and prior_ver == snap_ver - 1,
+            f"{item_id}: prior_approved_snapshot_version must be the snapshot before {snap_ver}, got {prior_ver!r}",
         )
         require(
             original_ids.get("approved_published_listing_version") == snap_ver,
@@ -431,31 +544,13 @@ def _validate_dev10_passed_causal_fields(
             and original_ids["paused_published_listing_version"] is None,
             f"{item_id}: paused_published_listing_version must be null (no rollback to older approved version)",
         )
-        before_vis = original_ids.get("member_visible_before_approve")
-        after_app_vis = original_ids.get("member_visible_after_approve")
-        after_pause_vis = original_ids.get("member_visible_after_pause")
-        require(
-            isinstance(before_vis, list) and prior_id in before_vis and cat_id not in before_vis,
-            f"{item_id}: member_visible_before_approve must contain prior approved {prior_id} and exclude {cat_id}",
-        )
-        require(
-            isinstance(after_app_vis, list) and cat_id in after_app_vis and prior_id not in after_app_vis,
-            f"{item_id}: member_visible_after_approve must contain {cat_id} and replace {prior_id}",
-        )
-        require(
-            isinstance(after_pause_vis, list) and prior_id not in after_pause_vis and cat_id not in after_pause_vis and len(after_pause_vis) == 0,
-            f"{item_id}: member_visible_after_pause must be empty (no fallback to older approved version), got {after_pause_vis!r}",
-        )
+        for key, visible in (
+            ("member_visible_before_approve", [prior_id]),
+            ("member_visible_after_approve", [cat_id]),
+            ("member_visible_after_pause", []),
+        ):
+            require(original_ids.get(key) == visible, f"{item_id}: {key} must be {visible!r}, got {original_ids.get(key)!r}")
         require(_is_positive_int(original_ids.get("version")), f"{item_id}: version must be positive int")
-        for req_role in ("product-operator", "research-supervisor", "compliance-reviewer", "member-a"):
-            require(req_role in roles_used, f"{item_id}: missing required role {req_role}")
-        for btn in ("產品核對完成", "研究核對完成", "法遵核准上架", "暫停上架"):
-            require(_has_ui(ui_interactions, "click", btn), f"{item_id}: missing UI click {btn!r}")
-        require(_has_ui(ui_interactions, "dialog", "window.prompt"), f"{item_id}: missing review reason dialog interaction")
-        require(
-            _count_http(http_responses, "POST", f"/api/v1/catalog/portfolios/{cat_id}/reviews", (200,)) >= 4,
-            f"{item_id}: expected >= 4 POST review 200 calls for {cat_id}",
-        )
         reviews = [
             r for r in http_responses
             if r.get("method") == "POST" and r.get("path") == f"/api/v1/catalog/portfolios/{cat_id}/reviews"
@@ -464,20 +559,11 @@ def _validate_dev10_passed_causal_fields(
             [(r.get("request_body") or {}).get("action") for r in reviews]
             == ["product_verified", "research_verified", "compliance_approved", "pause"]
             and [r.get("if_match") for r in reviews]
-            == [f'"{original_ids["version"] - 4 + step}"' for step in range(4)],
+            == [f'"{original_ids["version"] - 4 + step}"' for step in range(4)]
+            and [(r.get("request_body") or {}).get("reason_code") for r in reviews]
+            == [f"uc02_dev10_{step}" for step in ("product", "research", "approved", "paused")],
             f"{item_id}: reviews must verify, approve and pause {cat_id} in order up to version {original_ids['version']}",
         )
-        require(
-            _count_http(http_responses, "GET", "/api/v1/member/catalog/portfolios", (200,)) >= 3,
-            f"{item_id}: expected >= 3 GET /api/v1/member/catalog/portfolios 200 calls (before approve, after approve, after pause)",
-        )
-        for req_chk in (
-            "member_visible_before_approve",
-            "member_visible_after_approve",
-            "member_hidden_after_pause",
-            "v3_paused_no_rollback",
-        ):
-            require(_find_assertion(assertions, req_chk) is not None, f"{item_id}: missing passing assertion {req_chk}")
         pause_assert = _find_assertion(assertions, "v3_paused_no_rollback")
         assert pause_assert is not None
         p_actual = pause_assert.get("actual")
@@ -485,8 +571,8 @@ def _validate_dev10_passed_causal_fields(
         require(
             isinstance(p_actual, dict)
             and p_actual.get("reasons") == []
-            and "已暫停" in row_text
-            and "尚未上架" in row_text,
+            and re.search(rf"・? 快照 v{snap_ver} ", row_text) is not None
+            and row_text.endswith(" 已暫停 尚未上架"),
             f"{item_id}: v3_paused_no_rollback actual missing paused/unpublished DOM proof: {p_actual!r}",
         )
     elif item_id == "UC-03.exception":
@@ -510,32 +596,6 @@ def _validate_dev10_passed_causal_fields(
         require(
             "receipt_ref" in original_ids and original_ids["receipt_ref"] is None,
             f"{item_id}: receipt_ref must be explicitly null while delayed, got {original_ids.get('receipt_ref')!r}",
-        )
-        require("member-a" in roles_used, f"{item_id}: missing required role member-a")
-        require(
-            _has_ui(ui_interactions, "fill", "訂閱申辦 ID") and _has_ui(ui_interactions, "click", "查詢延遲申辦"),
-            f"{item_id}: missing delayed application lookup UI interactions",
-        )
-        require(
-            _has_http(http_responses, "GET", f"/api/v1/subscriptions/applications/{app_id}", (200,)),
-            f"{item_id}: missing GET /api/v1/subscriptions/applications/{app_id} 200",
-        )
-        require(
-            _find_assertion(assertions, "delayed_progress_get_200") is not None,
-            f"{item_id}: missing passing delayed_progress_get_200 assertion",
-        )
-        delayed_assert = _find_assertion(assertions, "delayed_sync_not_completed")
-        require(delayed_assert is not None, f"{item_id}: missing passing delayed_sync_not_completed assertion")
-        d_actual = delayed_assert.get("actual")
-        dom_text = str(d_actual.get("dom") or "") if isinstance(d_actual, dict) else ""
-        require(
-            isinstance(d_actual, dict)
-            and d_actual.get("state") == "unknown"
-            and d_actual.get("reasons") == []
-            and dom_text.strip() != ""
-            and _DELAYED_COMPLETED_RE.search(dom_text) is None
-            and _DELAYED_PENDING_RE.search(dom_text) is not None,
-            f"{item_id}: delayed_sync_not_completed DOM text invalid (must show unknown/pending, never completed): {d_actual!r}",
         )
     elif item_id == "UC-07.return":
         rv_id = _check_non_empty_str(
@@ -571,29 +631,12 @@ def _validate_dev10_passed_causal_fields(
         require(_is_positive_int(original_ids.get("version")), f"{item_id}: version must be positive int")
         ver_num = original_ids.get("version_number")
         require(_is_positive_int(ver_num), f"{item_id}: version_number must be positive int")
-        for req_role in ("analyst-signer", "service-agent"):
-            require(req_role in roles_used, f"{item_id}: missing required role {req_role}")
-        require(_has_ui(ui_interactions, "click", "簽署與受眾快照"), f"{item_id}: missing UI click 簽署與受眾快照")
-        require(
-            _has_http(http_responses, "GET", f"/api/v1/report-versions/{rv_id}", (200,))
-            and _has_http(http_responses, "GET", "/api/v1/publications", (200,)),
-            f"{item_id}: missing required report-version/publications GET 200 calls",
-        )
-        fv_assert = _find_assertion(assertions, "failed_version_visible")
-        require(
-            fv_assert is not None and fv_assert.get("actual") == f"{rv_id}（v{ver_num}）",
-            f"{item_id}: failed_version_visible assertion mismatch",
-        )
         ctrl_assert = _find_assertion(assertions, "signed_control_visible")
         require(
             ctrl_assert is not None
-            and model_rv_id in str(ctrl_assert.get("actual") or "")
-            and model_sig_id in str(ctrl_assert.get("actual") or ""),
+            and f" 報告版本 {model_rv_id} 簽署 {model_sig_id} " in str(ctrl_assert.get("actual") or "")
+            and rv_id not in str(ctrl_assert.get("actual") or ""),
             f"{item_id}: signed_control_visible assertion must confirm control {model_rv_id} / {model_sig_id}",
-        )
-        require(
-            _find_assertion(assertions, "failed_sig_creates_no_publication") is not None,
-            f"{item_id}: missing passing failed_sig_creates_no_publication assertion",
         )
     elif item_id == "UC-12.normal":
         require(original_ids.get("source") == "S01", f"{item_id}: source must be 'S01'")
@@ -623,80 +666,100 @@ def _validate_dev10_passed_causal_fields(
             _is_positive_int(obs_days),
             f"{item_id}: observation_window_days must be >= 1, got {obs_days!r}",
         )
-        require("sales-supervisor" in roles_used, f"{item_id}: missing required role sales-supervisor")
-        require(
-            _has_ui(ui_interactions, "click", "S02") and _has_ui(ui_interactions, "click", "S01"),
-            f"{item_id}: missing S02 -> S01 tab switch UI interactions",
-        )
-        # Verify S01 -> S02 -> S01 GET sequence in order.
-        cohort_paths = [
-            r.get("path")
-            for r in http_responses
-            if r.get("method") == "GET"
-            and r.get("status") == 200
-            and r.get("path") in ("/api/v1/crm/sources/S01/cohorts", "/api/v1/crm/sources/S02/cohorts")
-        ]
-        s01_p, s02_p = "/api/v1/crm/sources/S01/cohorts", "/api/v1/crm/sources/S02/cohorts"
-        has_roundtrip = False
-        stage = 0
-        for p in cohort_paths:
-            if stage == 0 and p == s01_p:
-                stage = 1
-            elif stage == 1 and p == s02_p:
-                stage = 2
-            elif stage == 2 and p == s01_p:
-                has_roundtrip = True
-                break
-        require(has_roundtrip, f"{item_id}: missing ordered S01 -> S02 -> S01 cohorts GET roundtrip")
-        for req_chk in (
-            "s01_cohorts_200",
-            "s02_cohorts_200",
-            "s01_return_cohorts_200",
-        ):
-            require(_find_assertion(assertions, req_chk) is not None, f"{item_id}: missing passing assertion {req_chk}")
         denom_assert = _find_assertion(assertions, "s01_mature_denominator_visible_after_roundtrip")
         require(denom_assert is not None, f"{item_id}: missing passing assertion s01_mature_denominator_visible_after_roundtrip")
+        sample = original_ids.get("mature_sample")
         d_act = denom_assert.get("actual")
-        if isinstance(d_act, dict):
-            require(
-                d_act.get("denominator") == mature_denom and _is_positive_int(d_act.get("denominator")),
-                f"{item_id}: s01_mature_denominator_visible_after_roundtrip denominator mismatch: expected {mature_denom!r}, got {d_act!r}",
-            )
-            sample = original_ids.get("mature_sample")
-            require(
-                _is_positive_int(sample)
-                and d_act.get("sample") == sample
-                and str(d_act.get("cell") or "").startswith(f"{sample}／{mature_denom}")
-                and original_ids["mature_cohorts_count"] <= original_ids["cohorts_count"],
-                f"{item_id}: mature_sample {sample!r} must match the visible cohort cell, got {d_act!r}",
-            )
-        else:
-            require(
-                isinstance(d_act, str) and f"／{mature_denom}" in d_act,
-                f"{item_id}: s01_mature_denominator_visible_after_roundtrip actual must confirm ／{mature_denom}, got {d_act!r}",
-            )
+        require(
+            _is_positive_int(sample)
+            and original_ids["mature_cohorts_count"] <= original_ids["cohorts_count"]
+            and isinstance(d_act, dict)
+            and d_act.get("sample") == sample
+            and d_act.get("denominator") == mature_denom,
+            f"{item_id}: mature sample and denominator must match the visible cohort, got {d_act!r}",
+        )
+        cell = SAMPLE_CELL_RE.fullmatch(str(d_act.get("cell")))
+        require(
+            cell is not None
+            and [int(cell[1]), int(cell[2])] == [sample, mature_denom]
+            and (cell[3] is None or int(cell[3]) > sample),
+            f"{item_id}: cohort cell must read exactly {sample}／{mature_denom}, got {d_act.get('cell')!r}",
+        )
         rw_assert = _find_assertion(assertions, "s01_rule_and_window_visible_after_roundtrip")
         require(rw_assert is not None, f"{item_id}: missing passing assertion s01_rule_and_window_visible_after_roundtrip")
-        rw_act = rw_assert.get("actual")
-        if isinstance(rw_act, dict):
-            require(
-                rw_act.get("rule_version") == rule_ver and rw_act.get("observation_window_days") == obs_days,
-                f"{item_id}: s01_rule_and_window_visible_after_roundtrip mismatch: expected {rule_ver}/{obs_days}, got {rw_act!r}",
-            )
-            cohort = original_ids.get("mature_cohort")
-            require(
-                isinstance(cohort, dict)
-                and all(isinstance(cohort.get(key), str) and cohort[key] for key in ("offer", "month", "segment", "campaign"))
-                and rw_act.get("heading") == f"{cohort['offer']}・{rule_ver}・{cohort['month']}"
-                and rw_act.get("meta") == f"{cohort['segment']}／{cohort['campaign']}・{obs_days} 天觀察期",
-                f"{item_id}: mature_cohort {cohort!r} must match the visible cohort heading, got {rw_act!r}",
-            )
-        else:
-            rw_str = str(rw_act or "")
-            require(
-                rule_ver in rw_str and f"{obs_days} 天觀察期" in rw_str,
-                f"{item_id}: s01_rule_and_window_visible_after_roundtrip actual must confirm {rule_ver} and {obs_days} 天觀察期, got {rw_act!r}",
-            )
+        cohort = original_ids.get("mature_cohort")
+        require(
+            isinstance(cohort, dict)
+            and all(isinstance(cohort.get(key), str) and cohort[key] for key in ("offer", "month", "segment", "campaign"))
+            and rw_assert.get("actual") == {
+                "rule_version": rule_ver,
+                "observation_window_days": obs_days,
+                "heading": f"{cohort['offer']}・{rule_ver}・{cohort['month']}",
+                "meta": f"{cohort['segment']}／{cohort['campaign']}・{obs_days} 天觀察期",
+            },
+            f"{item_id}: mature_cohort {cohort!r} must match the visible cohort, got {rw_assert.get('actual')!r}",
+        )
+
+
+UC03_HANDOFF_REASON = "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。"
+
+
+def _validate_uc03_handoff(item: dict[str, object]) -> None:
+    """A not_run UC-03.exception claims F03 readbacks, so it must carry those readbacks and their IDs."""
+    ids, item_id = item["original_ids"], "UC-03.exception"
+    require(item["not_run_reason"] == UC03_HANDOFF_REASON, f"{item_id}: unknown handoff reason {item['not_run_reason']!r}")
+    standard, denied = ids.get("customer_id"), ids.get("no_match_customer_id")
+    for key in ("customer_id", "assessment_ref", "no_match_customer_id", "no_match_application_id", "no_match_assessment_ref"):
+        require(UUID_RE.fullmatch(str(ids.get(key))) is not None, f"{item_id}: missing original ID {key}")
+    require(
+        standard != denied
+        and ids["assessment_ref"] != ids["no_match_assessment_ref"]
+        and all(_is_positive_int(ids.get(key)) for key in (
+            "current_evaluation_version", "historical_no_match_evaluation_version", "no_match_evaluation_version"))
+        and ids["historical_no_match_evaluation_version"] < ids["current_evaluation_version"]
+        and ids.get("current_no_match_state") == "no_match"
+        and all(type(ids.get(key)) is int and ids[key] == 0 for key in (
+            "historical_no_match_candidates_count", "historical_no_match_dom_rows", "current_no_match_dom_rows"))
+        and isinstance(ids.get("rule_version"), str) and ids["rule_version"].strip() != "",
+        f"{item_id}: current and historical no-match readbacks are incomplete: {ids!r}",
+    )
+    require(
+        [(s["type"], s["target"], s.get("detail")) for s in item["ui_interactions"]] == [
+            ("fill", "客戶 ID", standard),
+            ("click", "查詢", None),
+            ("click", "歷次評估 無匹配", None),
+            ("click", "回目前版本", None),
+            ("fill", "客戶 ID (no_match)", denied),
+            ("click", "查詢 (no_match)", None),
+        ],
+        f"{item_id}: handoff is missing the F03 lookups",
+    )
+    matching = "/api/v1/customers/{}/portfolio-matching"
+    require(
+        [(r["method"], r["path"], r["status"]) for r in item["http_responses"]
+         if r["path"] != "/api/v1/portfolio-matching/metrics"] == [
+            ("GET", f"/api/v1/suitability-assessments/{ids['assessment_ref']}", 200),
+            ("GET", matching.format(standard), 200),
+            ("GET", matching.format(standard), 200),
+            ("GET", f"/api/v1/suitability-assessments/{ids['no_match_assessment_ref']}", 200),
+            ("GET", matching.format(denied), 200),
+        ],
+        f"{item_id}: handoff is missing the F03 reads",
+    )
+    seen = {a["check"]: a["actual"] for a in item["assertions"] if a["passed"] is True}
+    require(
+        len(seen) == len(item["assertions"])
+        and seen.get("matching_get_200") == 200
+        and str(seen.get("single_cross_border_excluded")).endswith("已排除 · 市場受限制 —")
+        and seen.get("historical_no_match_get_200") == 200
+        and seen.get("historical_no_match_state_in_dom") == "無匹配"
+        and seen.get("historical_no_match_reason_visible") == ids.get("historical_no_match_reason_label")
+        and seen.get("current_assessment_get_200") == 200
+        and seen.get("current_assessment_owner") is True
+        and seen.get("current_no_match_get_200") == 200
+        and seen.get("current_no_match_verified") == [],
+        f"{item_id}: handoff is missing the F03 screen readbacks",
+    )
 
 
 def _validate_item(
@@ -704,6 +767,7 @@ def _validate_item(
     expected_ids: set[str],
     images: dict[str, str],
     folder: Path | None,
+    published_710: bool = False,
 ) -> tuple[str, str]:
     require(isinstance(item, dict), "item must be an object")
     item_id = _check_non_empty_str(item.get("id"), "item.id")
@@ -772,6 +836,16 @@ def _validate_item(
         require(len(ui_interactions) >= 1, f"{item_id}: passed item requires real UI interaction")
         require(len(assertions) >= 1, f"{item_id}: passed item requires at least one assertion")
         require(all(a["passed"] is True for a in assertions), f"{item_id}: passed item has failing assertion")
+        for check in assertions:
+            _check_status_assertion(item_id, check)
+        require(
+            item.get("missing_prerequisites") == [] and item.get("not_run_reason") is None
+            and item.get("first_failure_assertion") is None and item.get("defect_classification") is None
+            and screenshots.get("failure") is None,
+            f"{item_id}: passed item retains skip or failure evidence",
+        )
+        server_5xx = [r for r in http_responses if r["status"] >= 500]
+        require(not server_5xx, f"{item_id}: passed item has 5xx HTTP response: {server_5xx[:1]!r}")
         require(len(http_responses) >= 1, f"{item_id}: passed item requires observed HTTP status")
         unexpected_4xx = [
             r for r in http_responses
@@ -810,6 +884,8 @@ def _validate_item(
             isinstance(missing, list) and len(missing) >= 1 and all(isinstance(m, str) and m.strip() for m in missing),
             f"{item_id}.missing_prerequisites must be a non-empty list of strings",
         )
+        if item_id == "UC-03.exception" and not published_710:
+            _validate_uc03_handoff(item)
 
     return item_id, status
 
@@ -884,6 +960,7 @@ def validate_operations_data(
     product_sha: str,
     uat_pr: int,
     folder: Path | None = None,
+    published_710: bool = False,
 ) -> dict[str, object]:
     require(isinstance(ops, dict), "operations.json must be an object")
     require(ops.get("schema") == SCHEMA, f"unexpected operations schema: {ops.get('schema')!r}")
@@ -926,7 +1003,7 @@ def validate_operations_data(
     expected_set = set(expected_ids)
     seen: dict[str, str] = {}
     for entry in items:
-        item_id, status = _validate_item(entry, expected_set, images, folder)
+        item_id, status = _validate_item(entry, expected_set, images, folder, published_710)
         require(item_id not in seen, f"duplicate item id: {item_id}")
         seen[item_id] = status
 
@@ -1082,6 +1159,7 @@ def verify_bundle(
         product_sha=product_sha,
         uat_pr=uat_pr,
         folder=folder,
+        published_710=receipt_sha256 in PR710_RECEIPTS,
     )
     require(ops["origin"] == receipt["origin"], "origin mismatch between receipt and operations")
     require(ops["records_sha256"] == receipt["records_sha256"], "records_sha256 mismatch")
