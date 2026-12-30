@@ -15,22 +15,22 @@
 ## 執行紀錄（Commit A 正式收證）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
-> - **Commit A（`b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a`）**：因應 `UX4-UAT-DEV-8`（PR `#594`）共用重構 `tools/ux4-uat-operations-windows/{operations.mjs,run_operations.py,test_operations.mjs}` 與第 2 輪修復，於代管 Windows Edge 重新完整執行 UC-01 至 UC-07 共 35 項（Run `51960658094`／attempt 1）。結果與 DEV-7 基準（`ff055e5a` / Run `51824306556`、`b9e3e118` / Run `51887142393`、`d397fcad` / Run `51958178273`）完全一致，工具回歸 `0` 項；因受測固定產品版 `7253c900` 的 4 項已知產品缺陷 `failed`，Commit A 的收證工作維持 **失敗／紅燈（`collect` 退出碼 `1`）** 並上傳完整原件（68 張 PNG）。
-> - **Commit B（本雙批次 README-only 紀錄提交）**：僅修改 `tools/ux4-uat-operations-windows/README.md` 與 `tools/ux4-uat-operations-uc08-14/README.md`（符合 `sibling_readme_rel_paths` 雙批次規則），記錄 Commit A 的完整 SHA、run、attempt、收據摘要、records／operations 摘要、產物資訊、35 項結果與 DEV-7 歷史對照。workflow 先以 PR head 完整歷史核對「A 為 head 祖先」且「`A..head` 差異僅含核准批次 README（必含本檔）」，兩者都成立才略過重複收證並在執行摘要明示 Commit A 失敗結果；**這是略過重複收證，略過不算通過**。
+> - **Commit A（`c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8`）**：`UX4-UAT-DEV-10`（PR `#738`）補齊隔離合成事件與前置資料並統一三批次姊妹 README skip 規則與回歸測試後，於代管 Windows Edge 同版重新完整執行 `UC-01` 至 `UC-07` 共 35 項（Run `52653033856`／attempt 1）。`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return` 轉為 `passed`；`UC-03.exception` 因缺同一會員 F10 操作入口維持誠實 `not_run`；因受測固定產品版 `7253c900` 的 4 項已知產品缺陷仍為 `failed`，Commit A 的收證工作維持 **失敗／紅燈（`collect` 退出碼 `1`）** 並上傳完整原件（77 張 PNG，58 個相異雜湊）。
+> - **Commit B（本三批次 README-only 紀錄提交）**：僅修改 `tools/ux4-uat-operations-windows/README.md`、`tools/ux4-uat-operations-uc08-14/README.md` 與 `tools/ux4-uat-remaining-windows/README.md`（符合統一三批次 `sibling_readme_rel_paths` 規則），記錄同一 Commit A（`c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8`）的三組 run、attempt、收據摘要、records／operations 摘要、產物資訊與逐組通過／失敗／未執行數，並保留 DEV-7、DEV-8、DEV-9 歷史紀錄。workflow 先以 PR head 完整歷史核對「A 為 head 直接父提交」、「`A..head` 差異僅含核准三批次 README」、「各組紀錄均綁定 A 且收據摘要與前一版不同且互不重複」，成立才略過重複收證並在執行摘要明示 Commit A 失敗結果；**Commit B 的綠燈僅代表僅 README 變更而略過重複收證，略過不算通過，實測結果以 Commit A 原件為準（其中 6 項凍結 `M` 產品缺陷仍失敗）。**
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a` |
-| Run／attempt | [51960658094](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51960658094)／1 |
-| 主控台 Operations Receipt SHA-256 | `28788a2f533604ad202432e4693ab598c4ddeb10bc961ac25a0352e571724551` |
-| `records.json` SHA-256 | `a30f33e6f20d49943db726a61a045c47a15f61ea5fa4b3938374618ff978ff70` |
-| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`eb8feb9bb70d4cbf7c4c0bf3c69f396dbb4ccf5399ac80a0a59cbd24a9312548` |
-| 產物 | `ux4-uat-operations-windows-51960658094-1`（ID `17916857906`，大小 `4739867` bytes，保留至 `2027-03-26T14:23:18Z`，壓縮檔 SHA-256 `9b9e23f82415ebb9bc8e07fff3ba43a29236f91fe1e7aee6dfb37d753bfeb240`，共 68 張 PNG；原件已放置於唯讀 `/tmp/ux4-dev7-round2-51960658094/evidence`） |
-| 35 項結果統計 | **`passed: 25`、`failed: 4`、`not_run: 6`** |
-| 離線核驗（代管與本機） | `--verify --allow-item-failures` 退出 `0`；不加旗標嚴格 `--verify` 退出 `1`；`images_verified: 68`、`visual_review_required: true`、`acceptance: "pending"` |
+| 收證提交（Commit A） | `c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8` |
+| Run／attempt | [52653033856](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52653033856)／1 |
+| 主控台 Operations Receipt SHA-256 | `7bf114e12d9d0c277db67c6accde0c9fed9fba4e8a078b958e6cfaad78865061` |
+| `records.json` SHA-256 | `40680ca7ba35dc4e717182b43024e27eef8490fc3e93851bd8663b3651024244` |
+| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`e7910a84ca8c1f92ba2d6301316a8fdae4024a757ba516d1fc06aedcf27e7b32` |
+| 產物 | `ux4-uat-operations-windows-52653033856-1`（ID `18200077177`，大小 `5431075` bytes，保留至 `2027-03-30T01:16:05Z`，GitHub artifact digest `sha256:ed8bf074359cc8b6d2f83b84a2e745e06e65ed21c33d9f0f39602daa27a546f8`，共 77 張 PNG／58 個相異雜湊） |
+| 35 項結果統計 | **`passed: 29`、`failed: 4`、`not_run: 2`** |
+| 離線核驗（代管與本機） | `--verify --allow-item-failures` 退出 `0`；不加旗標嚴格 `--verify` 退出 `1`；`images_verified: 77`、`visual_review_required: true`、`acceptance: "pending"` |
 | `collect` 退出碼 | `1`（因 4 項產品缺陷 `failed`，依規工作失敗但仍上傳全部原件並續跑不受影響項目） |
 
-> DEV-7 歷史對照：PR `#582` 合併版 `f0afa814c3c126582f1f51cd5dd8f828d31e45b4`（Commit A `ff055e5a3573f5cf0f85d899da61beb8a3ca6118` / Run [`51824306556`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51824306556)／1，收據 `f9330dc2fb9d4d63f28f53781a0c0b9fb74b7649a1ac99b0ba8ae34ecf98e472`，`25/4/6`）；第 1 輪共用重構重跑 `b9e3e118` / Run [`51887142393`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51887142393)／1（收據 `9337ce0b84717b79416d5e85e8e23e96ec70b0a417d2b3b0cca4688f724ed397`，`25/4/6`）；第 2 輪前次 `d397fcad` / Run [`51958178273`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51958178273)／1（收據 `c5d70ddbbf2de916126d31ab50d3dad434c496dfc879b60aa8e67e15dbfc9987`，`25/4/6`）。與本輪 `b3dd6ad6` / Run `51960658094` 逐項比對：35 項狀態差異 `0` 項、缺陷分類／產品卡差異 `0` 項、工具回歸 `0` 項。
+> DEV-7 歷史對照：DEV-7/DEV-8 共用重構 `b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a` / Run [`51960658094`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51960658094)／1（收據 `28788a2f533604ad202432e4693ab598c4ddeb10bc961ac25a0352e571724551`，`records` `a30f33e6f20d49943db726a61a045c47a15f61ea5fa4b3938374618ff978ff70`，`operations` `eb8feb9bb70d4cbf7c4c0bf3c69f396dbb4ccf5399ac80a0a59cbd24a9312548`，產物 `17916857906`／`4739867` bytes／`68` PNGs，`25/4/6`）；PR `#582` 合併版 `f0afa814c3c126582f1f51cd5dd8f828d31e45b4`（`ff055e5a3573f5cf0f85d899da61beb8a3ca6118` / Run [`51824306556`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51824306556)／1，收據 `f9330dc2fb9d4d63f28f53781a0c0b9fb74b7649a1ac99b0ba8ae34ecf98e472`，`25/4/6`）；第 1 輪共用重構重跑 `b9e3e118` / Run [`51887142393`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51887142393)／1（收據 `9337ce0b84717b79416d5e85e8e23e96ec70b0a417d2b3b0cca4688f724ed397`，`25/4/6`）；第 2 輪前次 `d397fcad` / Run [`51958178273`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51958178273)／1（收據 `c5d70ddbbf2de916126d31ab50d3dad434c496dfc879b60aa8e67e15dbfc9987`，`25/4/6`）。本輪 `c2ee3738` / Run `52653033856` 新增 4 項 `passed`（`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return`），原有 4 項產品缺陷分類與產品卡差異 `0` 項、工具回歸 `0` 項。
 
 > 前序基準：上一輪 Commit A（`58f66970` / Run [`51796869132`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51796869132)／1，收據 `7ecd51ac4aa4023404ab698bf76e09d8d04b037bd770a9454ce97960d6aad74e`）已由獨審確認 F1–F6 全數消除，僅退回 G1／G2。DEV-7 之 `ff055e5a`（Run `51824306556`）修改 `operations.mjs` 後重新完整執行 35 項，未拼接舊收據；本輪 `b9e3e118`（Run `51887142393`）亦重新完整執行 35 項，未拼接舊收據。
 
@@ -64,20 +64,20 @@
 | `UC-01.normal` | `passed` | `cms-operator` | `GET 200` | `UC-01.normal-before.png`, `UC-01.normal-search.png`, `UC-01.normal-after.png` | 客戶搜尋唯一歸戶（狀態 `prospect`），收件 ID 一致 |
 | `UC-01.exception` | `passed` | `cms-operator` | `GET 200` | `UC-01.exception-before.png`, `UC-01.exception-after.png` | 重複聯絡未自動併戶，建立異人覆核且 `核准合併` 停用 |
 | `UC-01.return` | `failed` | `cms-operator` | `GET 200, POST 202` | `UC-01.return-before.png`, `UC-01.return-after.png` | **產品缺陷（`UX4-PROFILE`）**：詳見下節 |
-| `UC-01.recovered` | `not_run` | `cms-operator` | — | — | 管理端 F13 無 LegendFlow 註冊事件重送（webhook replay）操作介面；`POST /webhooks/legendflow/registrations` 為外部 `legendflow-adapter` 入口 |
+| `UC-01.recovered` | `passed` | `cms-operator` | `GET 200` | `UC-01.recovered-before.png`, `UC-01.recovered-after.png` | DEV-10 隔離夾具重送 v2 註冊事件後讀回確認客戶數=1、前後 `customer_id`／`answers_version`／`answer_sha256` 一致 |
 | `UC-02.entry` | `passed` | `product-operator` | `GET 200` | `UC-02.entry-before.png`, `UC-02.entry-after.png` | 展開快照 v2 來源、風險、已驗證績效、揭露版次與來源引用 |
 | `UC-02.normal` | `passed` | `product-operator, research-supervisor, compliance-reviewer` | `GET 200, POST 200` | `UC-02.normal-before.png`, `UC-02.normal-after.png` | 依序產品、研究、法遵三段核准，中間維持 `尚未上架`，終態 `已核准上架 v2` |
 | `UC-02.exception` | `passed` | `product-operator` | `GET 200` | `UC-02.exception-before.png`, `UC-02.exception-after.png` | 快照 v1 為 `來源／績效隔離`、`performance_not_verified`、`尚未上架`、無操作鈕 |
 | `UC-02.return` | `failed` | `compliance-reviewer` | `GET 200, POST 200` | `UC-02.return-before.png`, `UC-02.return-after.png` | **產品缺陷（`UX4-CATALOG`）**：詳見下節 |
-| `UC-02.recovered` | `not_run` | `product-operator` | — | — | 同一合成環境僅預置 v1（隔離）與 v2（已退修），F02 無 Pantheon 新版 snapshot（v3）intake 入口，亦無前版已上架基準驗證暫停不回舊版 |
+| `UC-02.recovered` | `passed` | `product-operator, research-supervisor, compliance-reviewer` | `GET 200, POST 200` | `UC-02.recovered-before.png`, `UC-02.recovered-after.png` | DEV-10 匯入已驗證合成快照 v3 並依序三段核准上架後暫停，驗證未回退至較舊已核准版本 |
 | `UC-03.entry` | `passed` | `suitability-reviewer` | `GET 200` | `UC-03.entry-before.png`, `UC-03.entry-after.png` | 評估為 `適合`，畫面 `適合度評估 <id> ·` 等於 `start_ref` `records.upgrade.assessment`（`85683e2b-69ac-4de1-8613-7ecc83240597`，含 `evaluation_version`、`rule_version`） |
 | `UC-03.normal` | `passed` | `suitability-reviewer, member-a` | `GET 200` | `UC-03.normal-before.png`, `UC-03.normal-reviewer-compare.png`, `UC-03.normal-after.png` | F03 兩筆合格模型無勾選框；F10 由 `member-a` 勾選兩筆合計 `2400.00 TWD` |
-| `UC-03.exception` | `not_run` | `suitability-reviewer` | `GET 200` | `UC-03.exception-before.png`, `UC-03.exception-after.png` | 已核對目前第 7 次跨境排除與歷次評估第 5 次「無匹配」（`no_eligible_listing`／「目前沒有可推薦的組合」，0 候選列）；但該會員當前第 7 次為「符合資格」，F10 僅讀當前匹配狀態，同環境無當前 `no_match / suitability_denied` 會員可驗「全拒時不得申辦」 |
+| `UC-03.exception` | `not_run` | `suitability-reviewer` | `GET 200` | `UC-03.exception-before.png`, `UC-03.exception-after.png`, `UC-03.exception-historical-no-match.png` | 已於 F03 核對真實 M03 `not_suitable` 評估之當前無匹配與零候選（歷史無匹配截圖另存 `extra`）；因缺第三位獨立會員於 F10 實測全拒禁申辦，JS/Python 雙端維持誠實 `not_run` |
 | `UC-03.return` | `passed` | `suitability-reviewer` | `GET 200, POST 200` | `UC-03.return-before.png`, `UC-03.return-after.png` | 請求釐清後顯示 `已登記釐清，補齊來源後可重新評估。`、按鈕停用，並核對表格 `需釐清 · 固定方案或上架版本待確認` 原因文字 |
 | `UC-03.recovered` | `not_run` | `suitability-reviewer` | — | — | 管理端 F03／型錄無變更 `SyntheticMatchingInputs` 之入口；`matching/service.py _update` 在決策未變時維持冪等不建新 `evaluation_version`（無法產生 `> 7` 之新版），無法於畫面驗證「新版保留舊規則及釐清原因」 |
 | `UC-04.entry` | `passed` | `member-a` | `GET 200` | `UC-04.entry-before.png`, `UC-04.entry-after.png` | 選擇兩項合資格模型合計 `2400.00 TWD`（含 `evaluation_version`、`matching_version`、`rule_version`、`offer_versions`） |
 | `UC-04.normal` | `passed` | `member-a` | `GET 200` | `UC-04.normal-before.png`, `UC-04.normal-after.png` | 分查客簽已驗證、KYC/適合度/AML 通過、承接/生效/付款/權益分列（含 `application_version`、`evaluation_version`） |
-| `UC-04.exception` | `not_run` | `member-a` | — | — | 同一合成環境 `upgrade` 已同步完成（`acknowledged`），管理端無注入同步延遲控制入口 |
+| `UC-04.exception` | `passed` | `member-a` | `GET 200` | `UC-04.exception-before.png`, `UC-04.exception-after.png` | DEV-10 獨立延遲申請案以 `mode="unknown"` 執行付款，讀回確認 `legendflow.state == "unknown"`、`receipt == null` 且未覆寫原升級評估 |
 | `UC-04.return` | `passed` | `member-a, contract-operator` | `GET 200, POST 200, POST 201, POST 422` | `UC-04.return-before.png`, `UC-04.return-withdrawn.png`, `UC-04.return-after.png` | 無效原契約 UUID 獲 422 提示保值；改正建草稿並撤回（`已放棄`／`已關閉`）；原契約維持 `effective`（含草稿與原契約版本） |
 | `UC-04.recovered` | `passed` | `member-a` | `GET 200` | `UC-04.recovered-before.png`, `UC-04.recovered-after.png` | 重新查詢確認畫面 `synthetic-legendflow:<app_id>` 合成回執與 `ul[aria-label="申辦的模型"]` 恰 2 筆（`MODEL-SYN-01`、`model-b`）；註：`ProgressPanel.tsx` 未渲染 `legendflow.receipt.portfolio_refs` 與 `handoff_id`，該兩欄於收據 `api_only_*` 斷言比對畫面原選擇與預期 `handoff`（做法同 `UC-07.recovered`） |
 | `UC-05.entry` | `passed` | `analyst` | `GET 200` | `UC-05.entry-before.png`, `UC-05.entry-after.png` | 展開前後持倉快照，核對事件 ID 與 payload SHA-256（含 `event_version`、`version`） |
@@ -93,7 +93,7 @@
 | `UC-07.entry` | `passed` | `analyst` | `GET 200` | `UC-07.entry-before.png`, `UC-07.entry-after.png` | 預覽 `model.version` 精確雜湊與決策事件，已簽不可重簽 |
 | `UC-07.normal` | `passed` | `service-agent, analyst-reviewer, delivery-operator` | `GET 200, GET 403` | `UC-07.normal-before.png`, `UC-07.normal-sign.png`, `UC-07.normal-after.png` | `/deliveries?publication=...` 與會員 ID 篩選後恰 1 列且 `已送達`（未知 0／失敗 0／停止 0），核對簽署頁內容與訊息包雜湊及停用簽署鈕 |
 | `UC-07.exception` | `passed` | `compliance-reviewer, analyst-reviewer` | `GET 200, GET 404, POST 404` | `UC-07.exception-before.png`, `UC-07.exception-after.png` | **最後執行**：X6 查詢原簽一次撤權回 `404` 無殘留、重讀版本 `404`，分析覆核員歷史仍在 |
-| `UC-07.return` | `not_run` | `analyst-signer` | — | — | 本合成環境未預置未簽版之取消簽署／簽署失敗案件（依規不得推定通過） |
+| `UC-07.return` | `passed` | `analyst-signer, service-agent` | `GET 200` | `UC-07.return-before.png`, `UC-07.return-after.png` | DEV-10 建立共用 `model` 案件並送出 `verification_result="failed"` 合成簽章回調，`analyst-signer` 讀回 HTTP 200 且完整分頁核對 0 筆發布 |
 | `UC-07.recovered` | `passed` | `analyst-reviewer` | `GET 200` | `UC-07.recovered-before.png`, `UC-07.recovered-after.png` | 畫面核對簽署頁版號/內容雜湊/包摘要與版本列表目標列 `v2` `signed`（`aria-current="step"`）；註：`signature_id` 與 `signed_file_sha256` 畫面未渲染，僅於收據 `api_only_*` 斷言補充核對 |
 
 ## 固定受測版（`7253c900`）產品缺陷回報
@@ -190,7 +190,15 @@ python3 -B tools/ux4-uat-operations-windows/run_operations.py \
 
 ### DEV-10 §0.7 離線與 in-process 驗證紀錄
 
-- 執行環境限制：本 VM 禁啟產品伺服器、瀏覽器、Playwright 與 Docker Compose，故未在本機執行代管 Windows Edge `collect`；所有修改以離線 Node 單元／CLI 核驗、Python unittest 與凍結 `M=7253c900` / `C=6d0f8743` in-process FastAPI `TestClient`（無 socket）驗證。
+- **Commit A（`c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8`）代管 Windows Edge 三組同版原件**：
+  - `DEV-7` Run [`52653033856`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52653033856)／1（收據 `7bf114e12d9d0c277db67c6accde0c9fed9fba4e8a078b958e6cfaad78865061`，artifact `18200077177`）：`35 total / 29 passed / 4 failed / 2 not_run`（`77` PNGs，`collect` exit `1`，`--verify --allow-item-failures` exit `0`，嚴格 `--verify` exit `1`）。
+  - `DEV-8` Run [`52653033886`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52653033886)／2（收據 `c3efd2527b8168e12c2227792efdf433d87ac0830adffc3d5afba9f06e383e9b`，artifact `18201142542`）：`35 total / 32 passed / 1 failed / 2 not_run`（`81` PNGs，`collect` exit `1`）。
+  - `DEV-9` Run [`52653033875`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52653033875)／1（收據 `1ea52d30103ff798b5f70cfd3edd2928e3f3b93e1db6216466e0bb8f61249439`，artifact `18200935904`）：`89 total / 71 passed / 1 failed / 17 not_run`（`302` PNGs，`collect` exit `1`）。
+  - 390 列對帳合計：`132 passed / 6 failed / 21 非原型 not_run / 231 原型 not_run`（0 重複、0 缺漏；`acceptance: "pending"`）。
+- **統一三批次 README-only skip 規則與回歸**：三組 `run_operations.py` 互相列入彼此 README，要求 Commit A 為 Commit B 直接父提交（`git rev-list --parents`）、非 README 變更不得略過、觸發批次 README 缺一不得略過、各組須綁定同一 Commit A 且收據摘要不得與前一版相同或跨組重複、並支援 `--receipt-sha256` 校驗。Commit B 綠燈僅代表 README-only 略過收證（不算通過），實測結果以 Commit A 原件為準。
+- **離線與公開庫檢查**：`DEV-7 node` `38/38`、`DEV-8 node` `16/16`、`DEV-9 node` `81/81`、`DEV-9 python` `45 ran, OK (skipped=1)`（env-gated `UX4_R4_OPERATIONS_ZIP`），`git diff --check` 乾淨；預存未追蹤軟連結 `apps/admin/node_modules` 未更動且未 stage。
+- **原件核驗指令**：`python3 -B tools/ux4-uat-operations-windows/run_operations.py --verify <DEV-7 evidence> --sha256 7bf114e12d9d0c277db67c6accde0c9fed9fba4e8a078b958e6cfaad78865061 --candidate-sha 6d0f8743eeb086827dec7559f3f8f829a19edeec --product-sha 7253c90065bbc2c5591360c4e25bb14255fe3efa --uat-pr 120 --scope uc01-uc07 --allow-item-failures`
+- 執行環境限制：本 VM 禁啟產品伺服器、瀏覽器、Playwright 與 Docker Compose，故未在本機執行代管 Windows Edge `collect`。
 - PR #738 `860d2cbc` 退修與 F03/F10 收據防護整合：依序套用回收七檔 `seven.patch`（SHA-256 `548c1524...cf3f7`）、`combined-uat/target-checks.patch`（UC-07 完整分頁與正例對照、UC-19 指定工作與回執綁定）、`uc03combo/ordering.patch` 與 `ownership-test.patch`（於 `prepare_catalog` 先完成延遲案申請與審查，不覆寫原升級評估 ID）、`order-guard`（DEV-7 JS F03/F10 查回與防誤通過）與 `receipt-guard`（DEV-7 Python `_validate_dev10_passed_causal_fields` 三行防護）；並將 `UC-03 Python` 4 項收據防護測試常態化加入 `test_operations.mjs`（移除 `UC03_PHASE` 環境變數分支）。
 - `node --check` 與 `python3 -B -m py_compile`：涵蓋 DEV-7 / DEV-8 / DEV-9 工具與測試檔，全數通過，exit 0。
 - PR #738 `535df3f4` Windows Edge 回歸修正：`ux4-uat-operations-windows`（Run `52644148046`）驗證 `UC-01.recovered`、`UC-02.recovered`、`UC-03.entry`、`UC-03.normal`、`UC-04.exception`、`UC-07.return` 均通過，`ux4-uat-operations-uc08-14-windows`（Run `52644148124`）達 `32 passed / 1 failed (UC-08.recovered) / 2 not_run (UC-10.recovered, UC-11.return)`；唯一操作回歸為 `UC-03.exception` 因歷史無匹配與當前無匹配兩段皆呼叫 `ctx.after()` 觸發 `EEXIST`。本輪改以 `hasNoMatchFixture` 分流將歷史無匹配存為 `ctx.extra("historical-no-match")`，僅保留一次 `ctx.after()` 並補結構與收據核驗測試。

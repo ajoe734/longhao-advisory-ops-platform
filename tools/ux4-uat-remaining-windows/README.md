@@ -90,24 +90,26 @@ UX4_R4_OPERATIONS_ZIP="$R4_ZIP" python3 -B -m unittest discover -s tools/ux4-uat
 
 ## 本輪正式執行紀錄（Commit A 正式收證與 Commit B README-only 紀錄）
 
-[PR #710](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/710) 承接 #625。**產品操作有 1 項失敗，25 項未執行**。固定 M 的 F13 客戶 360 訊號摘要為 14 筆，詳情顯示 15 列，歸屬 `UX4-PROFILE`。保留失敗退出碼與原件。無授權工作階段的[原型批次](../ux4-uat-prototype-windows/README.md)另有 231 項未執行。
+`UX4-UAT-DEV-10`（[PR #738](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/738)）接續 #710。**固定產品版 `M=7253c900` 仍有 1 項產品失敗（`F13`：`Customer 360 signals: summary has 17 records but the detail renders 18 rows`，歸屬 `UX4-PROFILE`），17 項非原型未執行。** 保留失敗退出碼與原件。無授權工作階段的[原型批次](../ux4-uat-prototype-windows/README.md)另有 231 項未執行。
 
-Windows Edge `159.0.4402.55`、`1440x900`、`zh-TW`，Windows `10.0.26100`、Python `3.12.10`、Node `v24.24.0`。兩批均由同一提交重收，`stage=closed`。後續 Commit B 僅更新兩份 README，略過重複收證不計入通過。
+Windows Edge `159.0.4402.55`、`1440x900`、`zh-TW`，Windows `10.0.26100`、Python `3.12.10`、Node `v24.24.0`。Commit B 僅更新三組批次 README（符合統一三批次 `sibling_readme_rel_paths` 規則），**Commit B 的綠燈僅代表僅 README 變更而略過重複收證，略過不算通過；實測結果以 Commit A 原件為準（其中 6 項凍結 `M` 產品缺陷仍失敗）。**
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `45050e6e6b992fed6f193c5e8b098b81ffcfdcc4` |
-| Run／attempt | [52384395374](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52384395374)／1 |
-| `run_id` | `c4fc6f43-0f06-4619-a746-dbbb56174195` |
-| 執行視窗 | `2026-12-28T21:00:37.095190+00:00` → `2026-12-28T21:04:06.636228+00:00`（job `2026-12-28T20:59:32Z`–`2026-12-28T21:04:17Z`） |
-| 主控台 Operations Receipt SHA-256 | `a61ae4b12bf66cca30930b40ce639577bd1f20844393ff9903225b96339624e6` |
-| `records.json` SHA-256 | `520bd653799c4f41ad75e777b1a3c447ffb0df91b087e5238569edb5fa622f4f` |
+| 收證提交（Commit A） | `c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8` |
+| Run／attempt | [52653033875](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52653033875)／1 |
+| `run_id` | `c461ebf2-1442-404d-97a1-bfd4edeb1057` |
+| 執行視窗 | `2026-12-30T01:18:23.320141+00:00` → `2026-12-30T01:21:18.245761+00:00` |
+| 主控台 Operations Receipt SHA-256 | `1ea52d30103ff798b5f70cfd3edd2928e3f3b93e1db6216466e0bb8f61249439` |
+| `records.json` SHA-256 | `2068ae786f09ad55eb21952e9f2ef476598c49cc3772a3374355450e6446851c` |
 | `matrix_sha256`／`coverage.json` SHA-256 | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497` |
-| `operations.json` SHA-256 | `187323ce9f6e797920fc26bbd1795e6128329e87975b1a405546241a2dd0a585` |
-| 產物 | `ux4-uat-remaining-windows-52384395374-1`（ID `18088305553`，大小 `21640114` bytes，ZIP SHA-256 `91fc7b871f9d45b9dd207e1885da70ec765c0c4b7d1e153da1fce41b44d9867c`）。`301` 個 PNG 檔名，`244` 個相異雜湊，`770/770` 筆 HTTP 帶 `role`。 |
-| 89 項結果統計 | **`passed: 63`、`failed: 1`、`not_run: 25`** |
-| 離線核驗 | `--verify "$OUT/rem/evidence" --sha256 a61ae4b12bf66cca30930b40ce639577bd1f20844393ff9903225b96339624e6 --runner-sha 45050e6e6b992fed6f193c5e8b098b81ffcfdcc4 --allow-item-failures` 退出 `0`。移除 `--allow-item-failures` 或加上 `--reject-not-run` 均退出 `1`。`integrity_only=true`、`browser_pass=false`、`acceptance=pending`。 |
+| `operations.json` SHA-256 | `2781d6f592b5dca3c768db955753e9d6dcbb6e670b6ddf6dc110cd17f82a5579` |
+| 產物 | `ux4-uat-remaining-windows-52653033875-1`（ID `18200935904`，大小 `21742294` bytes，保留至 `2027-03-30T01:16:05Z`，GitHub artifact digest `sha256:31ff4e4d9da06fbdeab954d3f733e62457dc3e6a28170b24bc33a91591109f12`）。`302` 個 PNG 檔名，`245` 個相異雜湊，`775/775` 筆 HTTP 帶 `role`。 |
+| 89 項結果統計 | **`passed: 71`、`failed: 1`、`not_run: 17`** |
+| 離線核驗 | `--verify "$OUT/rem/evidence" --sha256 1ea52d30103ff798b5f70cfd3edd2928e3f3b93e1db6216466e0bb8f61249439 --runner-sha c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8 --allow-item-failures` 退出 `0`。移除 `--allow-item-failures` 或加上 `--reject-not-run` 均退出 `1`。`integrity_only=true`、`browser_pass=false`、`acceptance=pending`。 |
 | `collect` 退出碼 | `1`（產品失敗 `F13` 保留原件） |
+
+> **DEV-9 歷史紀錄保留（PR `#710`）**：前版 Commit A `45050e6e6b992fed6f193c5e8b098b81ffcfdcc4`／Run [`52384395374`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52384395374)／1（`run_id` `c4fc6f43-0f06-4619-a746-dbbb56174195`，執行視窗 `2026-12-28T21:00:37.095190+00:00` → `2026-12-28T21:04:06.636228+00:00`，收據 `a61ae4b12bf66cca30930b40ce639577bd1f20844393ff9903225b96339624e6`，`records` `520bd653799c4f41ad75e777b1a3c447ffb0df91b087e5238569edb5fa622f4f`，`operations` `187323ce9f6e797920fc26bbd1795e6128329e87975b1a405546241a2dd0a585`，產物 `ux4-uat-remaining-windows-52384395374-1`／ID `18088305553`／`21640114` bytes／ZIP SHA-256 `91fc7b871f9d45b9dd207e1885da70ec765c0c4b7d1e153da1fce41b44d9867c`／`301` PNGs／`244` unique／`770/770` HTTP 帶 `role`，89 項為 `63 passed / 1 failed (F13: 14 vs 15) / 25 not_run`，同版原型 `52384395403/1` 收據 `9626d1f1995acf7cf2376b2e6134f533f053aae991a573a656e41db807b1058d`，原 390 列基準為 `119 passed / 6 failed / 34 非原型 not_run + 231 原型 not_run`）。
 
 ### §0.7 承接 #625 與回歸結果
 
@@ -496,26 +498,28 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
   --report-md "$OUT"/reconcile-390.md
 ```
 
-## 390 項全矩陣對帳結果（`--require-complete-390`，退出碼 `0`）
+## 390 項全矩陣對帳結果（Commit A `c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8` 三組原件＋231 原型，不重不漏）
 
 | 類別 | 總數 | passed | failed | not_run | missing |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `cross` | 10 | 4 | 0 | 6 | 0 |
-| `flows` | 5 | 3 | 0 | 2 | 0 |
+| `cross` | 10 | 6 | 0 | 4 | 0 |
+| `flows` | 5 | 4 | 0 | 1 | 0 |
 | `interactions` | 5 | 4 | 0 | 1 | 0 |
 | `kpi` | 13 | 4 | 0 | 9 | 0 |
 | `prototype` | 231 | 0 | 0 | 231 | 0 |
-| `screens` | 21 | 15 | 1 | 5 | 0 |
-| `uc01-uc14` | 70 | 56 | 5 | 9 | 0 |
-| `uc15-uc21` | 35 | 33 | 0 | 2 | 0 |
-| **合計** | **390** | **119** | **6** | **265** | **0** |
+| `screens` | 21 | 18 | 1 | 2 | 0 |
+| `uc01-uc14` | 70 | 61 | 5 | 4 | 0 |
+| `uc15-uc21` | 35 | 35 | 0 | 0 | 0 |
+| **合計** | **390** | **132** | **6** | **252**（非原型 **21** ＋ 原型 **231**） | **0** |
 
+- 逐組統計（Commit A `c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8`）：`DEV-7` (`52653033856`/1) `29/4/2`、`DEV-8` (`52653033886`/2) `32/1/2`、`DEV-9` (`52653033875`/1) `71/1/17`；`21` 筆非原型未執行與 `231` 項原型未執行分開列示（`132 + 6 + 21 + 231 = 390`，0 重複、0 缺漏）。
+- 原 PR `#710` 基準（`45050e6e`）：`119 passed / 6 failed / 34 非原型 not_run + 231 原型 not_run = 390`（`missing=0`）。
 - `operational_acceptance_eligible`: **`false`**
 - `visual_review_required`: **`true`**
-- `acceptance`: **`pending`**（母卡 `UX4-UAT` 之 `operational_acceptance_sha` 與 `ux_v4_acceptance_report` 均維持 `pending`）
+- `acceptance`: **`pending`**（母卡 `UX4-UAT` 之 `operational_acceptance_sha` 與 `ux_v4_acceptance_report` 均維持 `pending`，本卡不登錄）
 - 6 項保留 `failed`：5 項歷史固定 `M` 產品失敗（`UC-01.return`, `UC-02.return`, `UC-06.entry`, `UC-06.recovered`, `UC-08.recovered`）＋ `F13`（`UX4-PROFILE`）。
 
-## 89 項逐 ID 原件索引（`remaining-all`，run `52384395374`）
+## 89 項逐 ID 原件索引（`remaining-all`，run `52653033875`）
 
 | ID | 狀態 | 畫面 | 角色 | before / after 截圖 | 說明／略過原因 |
 | --- | --- | --- | --- | --- | --- |
@@ -541,37 +545,37 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | `flow-standard` | `passed` | `F13` | `cms-operator,analyst-signer,service-supervisor` | `flow-standard-before.png` / `flow-standard-after.png` (+`flow-standard-f14.png`, `flow-standard-period.png`) | - |
 | `flow-private` | `passed` | `F12` | `member-portfolio-advisor,member-portfolio-supervisor,member-b,member-a,analyst,delivery-operator` | `flow-private-before.png` / `flow-private-after.png` | - |
 | `flow-sales` | `not_run` | `F06` | `sales-supervisor,sales,finance-operator` | `flow-sales-before.png` / `flow-sales-after.png` | 已完成 S01–S07 來源規則與轉換機會檢視；惟當前合成資料尚缺：S01 成熟 cohort 分母、成熟同源升級分母 (same_source_upgrade_rate)、成熟續約分母 (renewal_rate)、完整服務收入貢獻 (service-economics contribution) |
-| `flow-control` | `not_run` | `F08` | `finance-operator,aml-officer,sales,compliance-reviewer,internal-auditor,compliance-supervisor,finance-checker` | `flow-control-before.png` / `flow-control-after.png` | 合成環境該筆已確認退款無關聯原獎金明細，無法驗證獎金沖回（另驗 qa/test_ux_v4_finance.py） |
+| `flow-control` | `passed` | `F08` | `finance-operator,aml-officer,sales,compliance-reviewer,internal-auditor,compliance-supervisor,finance-checker` | `flow-control-before.png` / `flow-control-after.png` | - |
 | `F01` | `passed` | `F01` | `service-agent,service-agent-2,service-supervisor` | `F01-before.png` / `F01-after.png` (+`F01-return.png`, `F01-focus.png`, `F01-returned.png`) | - |
 | `F02` | `passed` | `F02` | `research-supervisor,product-operator,compliance-reviewer` | `F02-before.png` / `F02-after.png` (+`F02-snapshot-1.png`, `F02-snapshot-2.png`, `F02-pending_research.png`, `F02-pending_compliance.png`, `F02-approved.png`, `F02-paused.png`) | - |
 | `F03` | `passed` | `F03` | `suitability-reviewer` | `F03-before.png` / `F03-after.png` | - |
 | `F04` | `passed` | `F04` | `research-supervisor` | `F04-before.png` / `F04-after.png` | - |
 | `F05` | `not_run` | `F05` | `analyst,analyst-reviewer,compliance-reviewer,analyst-signer` | `F05-before.png` / `F05-after.png` (+`F05-draft-preview.png`) | 已分查本輪異人覆核草稿與合成已簽模型包。草稿缺同版合資格模擬簽署回執 |
 | `F06` | `not_run` | `F06` | `sales` | `F06-before.png` / `F06-after.png` | 無具同意證據、連結 S01 商機且允許認領的未指派待辦 |
-| `F07` | `not_run` | `F07` | `sales-supervisor` | `F07-before.png` / `F07-after.png` | 缺可切回的 S01 成熟群組 |
+| `F07` | `passed` | `F07` | `sales-supervisor` | `F07-before.png` / `F07-after.png` | - |
 | `F08` | `passed` | `F08` | `finance-operator,finance-checker` | `F08-before.png` / `F08-after.png` (+`F08-trace-recognition.png`, `F08-check-resolution.png`) | - |
 | `F09` | `passed` | `F09` | `sales,member-a` | `F09-before.png` / `F09-after.png` | - |
 | `F10` | `passed` | `F10` | `member-a,contract-operator` | `F10-before.png` / `F10-after.png` (+`F10-rejected-and-original.png`) | - |
-| `F11` | `not_run` | `F11` | `delivery-operator,service-agent` | `F11-before.png` / `F11-after.png` (+`F11-delivered.png`, `F11-accepted.png`) | 已分查送達、受理及未知原件，尚缺同筆更正與撤回依據 |
+| `F11` | `passed` | `F11` | `delivery-operator,service-agent` | `F11-before.png` / `F11-after.png` (+`F11-delivered.png`, `F11-accepted.png`, `F11-correction.png`) | - |
 | `F12` | `passed` | `F12` | `member-portfolio-advisor,member-b,member-a` | `F12-before.png` / `F12-after.png` (+`F12-member-b.png`) | - |
-| `F13` | `failed` | `F13` | `cms-operator,member-b` | `F13-before.png` / `F13-after.png` (+`F13-contracts.png`, `F13-profile.png`, `F13-portfolios.png`, `F13-signals.png`, `F13-opportunities.png`, `F13-services.png`) | 產品缺陷（`UX4-PROFILE`）：Customer 360 signals: summary has 14 records but the detail renders 15 rows |
+| `F13` | `failed` | `F13` | `cms-operator,member-b` | `F13-before.png` / `F13-after.png` (+`F13-contracts.png`, `F13-profile.png`, `F13-portfolios.png`, `F13-signals.png`, `F13-opportunities.png`, `F13-services.png`) | 產品缺陷（`UX4-PROFILE`）：Customer 360 signals: summary has 17 records but the detail renders 18 rows |
 | `F14` | `passed` | `F14` | `service-agent,service-supervisor` | `F14-before.png` / `F14-after.png` (+`F14-draft.png`, `F14-timeline.png`) | - |
 | `F15` | `passed` | `F15` | `finance-operator` | `F15-before.png` / `F15-after.png` (+`F15-preview.png`, `F15-pending.png`) | - |
 | `F16` | `passed` | `F16` | `aml-officer,aml-supervisor,sales` | `F16-before.png` / `F16-after.png` (+`F16-restricted.png`) | - |
 | `F17` | `passed` | `F17` | `compliance-reviewer` | `F17-before.png` / `F17-after.png` | - |
 | `F18` | `passed` | `F18` | `internal-auditor,audit-reviewer,audit-finance-owner` | `F18-before.png` / `F18-after.png` (+`F18-report.png`, `F18-owner.png`) | - |
-| `F19` | `not_run` | `F19` | `hr-operator` | `F19-before.png` / `F19-after.png` | 本輪未完成迴避改派，已查原人員與交易申報 |
+| `F19` | `passed` | `F19` | `hr-operator` | `F19-before.png` / `F19-after.png` | - |
 | `F20` | `passed` | `F20` | `delivery-operator,member-a` | `F20-before.png` / `F20-after.png` (+`F20-handoff.png`) | - |
 | `F21` | `passed` | `F21` | `finance-operator,compliance-reviewer` | `F21-before.png` / `F21-after.png` (+`F21-period.png`, `F21-summary.png`, `F21-cohort-0-0.png`, `F21-source-id.png`, `F21-destination.png`, `F21-returned.png`, `F21-unavailable.png`, `F21-midnight-after.png`) | - |
 | `X1` | `not_run` | `F04` | `service-agent,delivery-operator` | `X1-before.png` / `X1-after.png` | manual_workbench 合成環境 model.publication 僅預置 1 位有效模型訂戶，無法於同版驗證多名訂戶逐戶回執（另跑 A） |
 | `X2` | `passed` | `F12` | `member-a,member-b,member-portfolio-advisor,member-portfolio-supervisor` | `X2-before.png` / `X2-after.png` (+`X2-withdrawn.png`) | - |
-| `X3` | `not_run` | `F03` | `suitability-reviewer` | `X3-before.png` / `X3-after.png` | 當前合成會員甲狀態仍符合資格，缺乏當前 no_match / suitability_denied 會員以驗證全拒禁止申辦（另跑 matching） |
+| `X3` | `passed` | `F03` | `suitability-reviewer` | `X3-before.png` / `X3-after.png` | - |
 | `X4` | `passed` | `F10` | `member-a,contract-operator` | `X4-before.png` / `X4-after.png` | - |
 | `X5` | `passed` | `F05` | `analyst,analyst-reviewer,service-agent,delivery-operator` | `X5-before.png` / `X5-after.png` (+`X5-freeze.png`, `X5-publications.png`) | - |
 | `X6` | `passed` | `F20` | `compliance-reviewer,analyst-reviewer` | `X6-before.png` / `X6-after.png` (+`X6-revoked.png`) | - |
 | `X7` | `not_run` | `F11` | `delivery-operator` | `X7-before.png` / `X7-after.png` | 本輪 model.publication 僅 1 戶且管理端無同版發布後撤除單戶權益之操作入口（另跑 delivery） |
 | `X8` | `not_run` | `F15` | `finance-operator` | `X8-before.png` / `X8-after.png` | 已完成 pending 同鍵查原、禁重送與原案單一分錄核對；惟管理端無重放 PSP 退款回調入口（同鍵回調重放另驗 qa/test_ux_v4_finance.py） |
-| `X9` | `not_run` | `F16` | `aml-officer,aml-supervisor,sales` | `X9-before.png` / `X9-after.png` | 已完成 AML 專責／主管覆核與業務 403/404 拒讀及中性視圖驗證；惟管理端合成工作階段僅具單一租戶身分，無法於瀏覽器驗證跨租戶查無（另驗 qa/test_ux_v4_aml.py） |
+| `X9` | `passed` | `F16` | `aml-officer,aml-supervisor,sales,tenant-2-aml-officer` | `X9-before.png` / `X9-after.png` | - |
 | `X10` | `not_run` | `F07` | `sales-supervisor,sales-supervisor-2,marketing` | `X10-before.png` / `X10-after.png` | 已完成 S01 v2 草稿、模擬、異人核准、v1 歷史保留與行銷隱私隔離；惟缺乏 v1 與 v2 雙版成熟分母比較資料（另驗 qa/test_ux_v4_crm.py） |
 | `UC-15.entry` | `passed` | `F08` | `finance-operator,contract-operator` | `UC-15.entry-before.png` / `UC-15.entry-after.png` (+`UC-15.entry-finance-denied.png`) | - |
 | `UC-15.normal` | `passed` | `F08` | `finance-operator` | `UC-15.normal-before.png` / `UC-15.normal-after.png` | - |
@@ -595,8 +599,8 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | `UC-18.recovered` | `passed` | `F17` | `marketing,compliance-reviewer` | `UC-18.recovered-before.png` / `UC-18.recovered-after.png` (+`UC-18.recovered-replay.png`) | - |
 | `UC-19.entry` | `passed` | `F19` | `hr-operator` | `UC-19.entry-before.png` / `UC-19.entry-after.png` | - |
 | `UC-19.normal` | `passed` | `F19` | `analyst-signer` | `UC-19.normal-before.png` / `UC-19.normal-after.png` | - |
-| `UC-19.exception` | `not_run` | `F19` | `hr-operator,analyst-signer` | `UC-19.exception-before.png` / `UC-19.exception-after.png` | 本人無法自核申報，仍缺可驗證利衝或資格到期拒簽的待簽件 |
-| `UC-19.return` | `not_run` | `F19` | `analyst-signer,research-supervisor` | `UC-19.return-before.png` / `UC-19.return-after.png` | 合成環境尚無 ready_to_sign 且具第二位合資格改派承辦人之待簽研究工作項，無法完成迴避後改派（另驗 qa/test_ux_v4_people.py） |
+| `UC-19.exception` | `passed` | `F19` | `hr-operator,analyst-signer` | `UC-19.exception-before.png` / `UC-19.exception-after.png` | - |
+| `UC-19.return` | `passed` | `F19` | `analyst-signer,research-supervisor` | `UC-19.return-before.png` / `UC-19.return-after.png` | - |
 | `UC-19.recovered` | `passed` | `F19` | `compliance-supervisor,hr-supervisor` | `UC-19.recovered-before.png` / `UC-19.recovered-after.png` | - |
 | `UC-20.entry` | `passed` | `F18` | `internal-auditor` | `UC-20.entry-before.png` / `UC-20.entry-after.png` | - |
 | `UC-20.normal` | `passed` | `F18` | `internal-auditor` | `UC-20.normal-before.png` / `UC-20.normal-after.png` | - |
@@ -670,10 +674,12 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | PR #738 `860d2cbc` Windows Edge 退修與 F03/F10 防護（固定 `M=7253c900`，runs `52631658754` / `52631658769` / `52631658768`） | `UC-03.{entry,normal,exception}` / `UC-07.return` / `UC-12.exception` / `UC-21.recovered` / `X3` / `UC-19.return` / `F19` / `flow-control` / `X8` | 已整合修正待 Windows 重跑 | 套用回收七檔 `seven.patch`＋`combined-uat/target-checks.patch`＋`uc03combo/{ordering,ownership-test}.patch`＋`order-guard`＋`receipt-guard`：`UC-03` 保留原升級評估與申請歸屬不覆寫且 JS/Python 兩端阻擋缺 F10 同會員證據之 `passed`；`UC-07.return` 驗證共用 `model` 線 `analyst-signer` 200、完整分頁與正例對照；`UC-12` 補 2 筆保 `insufficient_sample`；`UC-21.recovered` 由 `scroll_with_dev10` 先跑 `prepare_dev10_remaining_fixture` 再執行 `manual_scenarios.scroll` 並斷言 `state == "unknown"`；`X3` 改真實 `not_suitable` 評估；`UC-19.return`/`F19` 嚴格綁定目標工作、證據欄位與雙動作回執；`flow-control`/`X8` 以 `nullcontext` 相容凍結 `M=7253c900` |
 | PR #738 `535df3f4` Windows Edge 回歸修正（Run `52644148046` / `52644148124` / `52644148118`） | `UC-03.exception`（DEV-7）與 `UC-19.return` / `UC-19.recovered`（DEV-9） | 已修待重跑 | `535df3f4` 實測 DEV-8 `32/1/2` 無操作回歸；DEV-9 有 69 項通過（`F07`/`F11`/`X3`/`UC-19.exception`/`flow-control`/`X9`/`UC-21.recovered` 全過，`F13` 保留固定 `M=7253c900` 產品失敗），唯一操作回歸為 `UC-19.return` 未等 `recuse`／`assign` 背景刷新且未綁角色查詢 `/api/v1/people/work-items`，誤配切頁前被銷毀的 `analyst-signer` 回應拋 `Protocol error` 並波及 `UC-19.recovered` 角色驗證與 `F19`。本輪全部 work-items 觀察均顯式帶入角色，並於 `recuse` 與 `assign` 後等齊同角色刷新與畫面渲染 |
 | 語法檢查 | `node --check` 與 `python3 -B -m py_compile`（DEV-7/8/9 工具與測試檔） | 通過，exit 0 | 離線靜態語法核對 |
-| DEV-7 工具回歸 | `node --test tools/ux4-uat-operations-windows/test_operations.mjs` | 37/37 通過，exit 0 | 0 fail / 0 skipped；含 `UC-03.exception` `historical-no-match` 分流與收據核驗回歸、常態化 4 項 `UC-03 Python` F10 收據防護測試、UC-07 完整負例與正例對照 |
-| DEV-8 工具回歸 | `node --test tools/ux4-uat-operations-uc08-14/test_operations.mjs` | 15/15 通過，exit 0 | 0 fail / 0 skipped；離線共用相容回歸 |
-| DEV-9 工具回歸 | `node --test tools/ux4-uat-remaining-windows/test_operations.mjs` | 81/81 通過，exit 0 | 0 fail / 0 skipped；含 `UC-19.return` 角色綁定、切頁競態與 `recuse`/`assign` 刷新同步正反例、UC-19 綁定／scoped `evidence_id`／雙動作回執、X1/X7/X8/X9/X10/flow-control/flow-sales 與 F11 反例 |
-| DEV-9 收據與 390 對帳回歸 | `PYTHONPATH=".:apps/api/src:tests/e2e/ux4_uat/windows" .venv/bin/python -B -m unittest tools/ux4-uat-remaining-windows/test_receipt.py` | 44 ran, OK (skipped=1)，exit 0 | `_build_legacy_bundle` 同步將 `UC-03.exception` 設為誠實 `not_run`（配合 F10 Python 防護），對帳斷言更新為 390/153/5/232/0；1 項既有 env-gated `UX4_R4_OPERATIONS_ZIP` skip |
+| Commit A `c2ee3738cff9b35e8ff79f2e1a4e73cae431d0a8` 代管 Windows Edge 三組同版原件 | `DEV-7` Run `52653033856`/1、`DEV-8` Run `52653033886`/2、`DEV-9` Run `52653033875`/1 | 全部通過完整性核驗（exit `0`）；嚴格 verify exit `1` | `DEV-7`: `29/4/2`（`77` PNGs，`collect` exit `1`）；`DEV-8`: `32/1/2`（`81` PNGs，`collect` exit `1`；attempt 1 有兩筆暫態操作失敗 `30/3/2`，已由同 SHA attempt 2 取代）；`DEV-9`: `71/1/17`（`302` PNGs／`245` unique，`collect` exit `1`，`--reject-not-run` exit `1`）。合計 390 列：`132 passed / 6 failed / 21 非原型 not_run / 231 原型 not_run`（0 重複、0 缺漏） |
+| 統一三批次 README-only skip 規則與回歸 | 三組 `run_operations.py --check-skip` ＋ 三組測試檔新增回歸 | 通過，exit `0` | 互相列入彼此 README，強制直接父提交、非 README 拒略過、缺任一組拒略過、收據摘要與前一版不同且跨組不重複、支援 `--receipt-sha256`；Windows `test_receipt.py` 測試夾具強制 `newline="\n"`。Commit B 綠燈僅代表 README-only 略過收證，不算通過，實測結果以 Commit A 原件為準 |
+| DEV-7 工具回歸 | `node --test tools/ux4-uat-operations-windows/test_operations.mjs` | 38/38 通過，exit 0 | 0 fail / 0 skipped；含三批次 skip 回歸、雙批次無效姊妹 README 拒收與 `UC-03.exception` F10 防護 |
+| DEV-8 工具回歸 | `node --test tools/ux4-uat-operations-uc08-14/test_operations.mjs` | 16/16 通過，exit 0 | 0 fail / 0 skipped；含三批次與雙批次 skip 回歸 |
+| DEV-9 工具回歸 | `node --test tools/ux4-uat-remaining-windows/test_operations.mjs` | 81/81 通過，exit 0 | 0 fail / 0 skipped；含 `UC-19.return` 角色綁定、競態與刷新同步正反例 |
+| DEV-9 收據與 390 對帳回歸 | `PYTHONPATH=".:apps/api/src:tests/e2e/ux4_uat/windows" <venv>/python -B -m unittest tools/ux4-uat-remaining-windows/test_receipt.py` | 45 ran, OK (skipped=1)，exit 0 | 含三批次 skip 回歸（`newline="\n"` LF 相容 Windows）；1 項既有 env-gated `UX4_R4_OPERATIONS_ZIP` skip |
 | 原型工具回歸 | `.venv/bin/python -B -m unittest tools/ux4-uat-prototype-windows/test_receipt.py` | 8/8 OK，exit 0 | 無登入探測負例；231 項原型導覽仍待授權 Edge CDP |
 | In-process FastAPI 夾具實測（凍結 `M=7253c900` + `C=6d0f8743`） | `.venv/bin/python` 執行 `serve_operations_scenario` 與 `serve_policy_scenario`（替換 `serve_fixture` 為 `build_fixture("manual")`，無 socket） | 全數通過，exit 0 | DEV-7：`upgrade_unchanged=true`、`delayed_app_distinct=true`、`delayed_state="unknown"`、真實 `uc03_no_match` HTTP 200、`f10_available=false`、`uc07` `analyst-signer` 200 / `signature_id=null` / `pubs=0`、`uc12` `sample=2, denom=2, insufficient_sample, success_rate=null`。DEV-9：真實 `no_match` HTTP 200、`flow_control` `available=true, adj_count=2, approved=true, -15`、`x8_replay` `duplicate`/`quarantined`/`submit_count=1`、`uc19_people` `available=true, ready_to_sign_count=1`、`uc21_recoverable` `state="unknown"`、`x9` 第二租戶資訊就緒 |
 | 原件完整性核對與差異空白檢查 | `parse_readme_evidence_record` ＋ `git diff --check` | 通過，exit 0 | DEV-7 既有紀錄表 `35/25/4/6`、DEV-9 `89/63/1/25` 未異動；未追蹤 `apps/admin/node_modules` 絕對 symlink 為預存環境檔，未 stage；本 VM 未執行 Windows Edge、Playwright 或 Docker Compose |
