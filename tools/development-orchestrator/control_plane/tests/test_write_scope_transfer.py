@@ -12986,7 +12986,16 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 )
                 case._r5_tick(cfg)
                 lease = case._r4_disk_workers().get("run-a")
+                if status == "retry_backoff":
+                    # Its end is taken as it is reported; no retry has to come first.
+                    self.assertIn((lease or {}).get("status"), {None, *runtime_repo.TERMINAL_WORKER_STATUSES})
                 if lease is None or lease["status"] in runtime_repo.TERMINAL_WORKER_STATUSES:
+                    if case.read_task(a)["status"] == "in_progress":
+                        # The run still had its lease, so its report took the card up. That is for the card to undo.
+                        self.assertIn("in status 'in_progress'", case.transfer(transfer_id="r24-owed").error)
+                        board = case.read_board()
+                        next(task for task in board["tasks"] if task["id"] == a)["status"] = "backlog"
+                        case.write_board(board)
                     res = case.transfer(transfer_id="r24-owed")
                     self.assertTrue(res.ok, res.error)
 
