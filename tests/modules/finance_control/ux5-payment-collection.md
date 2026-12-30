@@ -162,6 +162,25 @@ python3 -m pytest -q -p no:cacheprovider --tb=short \
 
 [PG 寫入](../../../apps/api/src/modules/finance_control/postgres_repository.py) 的 `_flush_settlements` 依 `source_line` 區分銀行匯入與付款通知。保留匯入明細配對及第三人查驗的原路徑，未配對的銀行明細仍可由異人覆核連回付款。未改公開契約、事件、資料表、畫面或退款核決。此處只驗證 API，畫面欄位由讀碼核對。分支最終版本、回歸及尚未接回的共用測資見 PR。
 
+### Claude2 接手複驗（2026-12-30）
+
+由 `codex/ux5-refund-dev-6` 的 `6c81f652b773ec62077f8b7bc5b0e1f0e6ca6d83` 直系承接到 `claude2/ux5-refund-dev-6`，再以 `17bf69a12c466e13cf3b184044d1e9c13dfec9af` 普通 merge dev `b9898150`，帶入 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735)。產品碼與測試沒有再改。Python 3.12.3、pytest 9.2.0、Node 22.23.5，均為本機執行。
+
+| 版本與選取 | 退出碼 | 通過 | 失敗 | 略過 |
+| --- | ---: | ---: | ---: | ---: |
+| `6c81f652`，收款全檔（含 PG）、recovery 指定案例、F-E01/F-E02、H2 | 0 | 28 | 0 | 0 |
+| dev `287bdc8b` 原服務，換入同一份收款（只選記憶體）、recovery、H2 測試 | 1 | 4 | 10 | 0 |
+| `6c81f652`，QA 全 42 檔 | 1 | 629 | 1 | 0 |
+| `17bf69a1`，第一列選取加 `qa/test_ux_v4_crm.py` 全檔 | 0 | 36 | 0 | 0 |
+| `6c81f652` 匯出副本，兩例 S11.2，未套第四段 | 1 | 0 | 2 | 0 |
+| 同一副本套第四段，兩例 S11.2 | 0 | 2 | 0 | 0 |
+| 同一副本套第四段，`tests/modules/crm/` 整組 | 0 | 235 | 0 | 0 |
+
+- 原服務通過的 4 例是同鍵重播、recovery 與兩例 H2，這些行為本來就成立，也證明歷史資料佈置在修正前後都能通過。
+- QA 唯一失敗是 `test_rule_simulation_independent_approval_and_historic_cohorts` 的跨年分組，合入 #735 後該檔通過。QA 全套未在 `17bf69a1` 重跑。
+- 對 dev `287bdc8b` 以 AST 比較 `assert` 與 `required(...)`，QA 227、退款 175、recovery 70 項均無移除。
+- 尚缺第四段。`apps/admin/tests/opportunity_bridge.py` 由 UX5-MATCH 持有，不在本卡範圍，接回前快檢的 CRM 組會失敗。
+
 ### 原卡與驗收界線
 
 - 請 Supervisor 將本表 F-E01、F-E02、G12 及第三人待查結果接回 UX5-BONUS 範圍內的 `tests/modules/finance/ux5-ledger-difference.md`。合入後重訂 UX5-LEDGER 與 DEV-11 的收證版本，通知 UX5-OPPORTUNITY 重驗 UC-11-F。舊 `6cedab03` 的收證不涵蓋這次修改。
