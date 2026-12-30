@@ -154,10 +154,11 @@ test("work tab reads current cost and original finance evidence on demand", asyn
   await click("查看成本明細");
   assert.deepEqual(costs.map(row => row.path), [`/api/v1/service-cases/${caseId}/costs`]);
   const text = panel().textContent;
+  assert.ok(!text.includes(actual.method));
   for (const value of ["當前版本", "實際成本", actual.total, actual.currency, "財會版本 7", actual.revision,
     item.fulfillment_id, item.performed_by, item.contract_service_id, item.entitlement_id, "30 分鐘", item.labor,
     item.rate.source_id, item.rate.per_minute, taipei(item.rate.valid_from), taipei(item.rate.valid_until), "1 / 3",
-    item.contract_id, taipei(item.occurred_at), taipei(item.recorded_at), "版本 2", "版本 3", actual.method,
+    item.contract_id, taipei(item.occurred_at), taipei(item.recorded_at), "版本 2", "版本 3", "分攤方式 加權最大餘數法",
     "synthetic-activity", "synthetic-expense", "basis-v5", "30.030003", "10.010001", "c".repeat(64)]) {
     assert.ok(text.includes(value), `Missing ${value}`);
   }

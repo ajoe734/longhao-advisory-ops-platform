@@ -34,7 +34,7 @@ jobs:
       run:
         shell: bash
     env:
-      PRODUCT_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
+      PRODUCT_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       SCOPE: ${{ inputs.scope || 'full' }}
       PYTHONUTF8: "1"
@@ -67,6 +67,7 @@ jobs:
           actual_product=$(git -C product rev-parse HEAD)
           echo "tool_sha=$actual_tool expected=$TOOL_SHA"
           echo "product_sha=$actual_product expected=$PRODUCT_SHA"
+          echo "run=ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT product=$PRODUCT_SHA tool=$actual_tool"
           test "$actual_tool" = "$TOOL_SHA"
           test "$actual_product" = "$PRODUCT_SHA"
           test "$actual_tool" != "$actual_product"
@@ -234,7 +235,7 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     env:
-      PRODUCT_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
+      PRODUCT_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LONGHAO_TEST_DATABASE_URL: postgresql://postgres:ci-disposable-only@localhost:5432/longhao_test
       PYTHONUTF8: "1"
@@ -260,6 +261,7 @@ jobs:
           set -euo pipefail
           actual_tool=$(git -C tool rev-parse HEAD)
           actual_product=$(git -C product rev-parse HEAD)
+          echo "run=ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT product=$PRODUCT_SHA tool=$actual_tool"
           test "$actual_tool" = "$TOOL_SHA"
           test "$actual_product" = "$PRODUCT_SHA"
           test "$actual_tool" != "$actual_product"
@@ -401,8 +403,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      PRODUCT_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
-      CATALOG_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
+      PRODUCT_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
+      CATALOG_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PYTHONUTF8: "1"
     steps:
@@ -427,9 +429,11 @@ jobs:
           set -euo pipefail
           actual_tool=$(git -C tool rev-parse HEAD)
           actual_catalog=$(git -C catalog_product rev-parse HEAD)
+          echo "run=ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT product=$PRODUCT_SHA tool=$actual_tool"
           test "$actual_tool" = "$TOOL_SHA"
           test "$actual_catalog" = "$CATALOG_SHA"
           test "$actual_tool" != "$actual_catalog"
+          echo "catalog=$actual_catalog"
           test -z "$(git -C catalog_product status --porcelain)"
           test "$PRODUCT_SHA" = "$CATALOG_SHA"
 

@@ -10,8 +10,9 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
+DENIALS = ["此身分沒有原業務的恢復權限", "此身分沒有可查的資安事件清單", "此區內容需要授權角色"]
 CASES = {
-    "denied": (1, []),
+    "denied": (len(DENIALS), []),
     "delivery": (3, ["query_original", "close"]),
     "vendor": (4, ["submit", "approve", "begin_exit", "check_exit"]),
     "incident": (2, ["assess", "contain", "preserve"]),
@@ -28,6 +29,8 @@ def verify(folder, product, tool):
             raise ValueError(name)
     if set(receipt["cases"]) != set(CASES):
         raise ValueError("incomplete inventory")
+    if [step["label"] for step in receipt["cases"]["denied"]["steps"]] != DENIALS:
+        raise ValueError("denial coverage")
     delivery = receipt["cases"]["delivery"]
     if delivery.get("provider") != {"original_lookups": 1, "sends": 0, "reference": "synthetic-ops-original"}:
         raise ValueError("delivery provider evidence")

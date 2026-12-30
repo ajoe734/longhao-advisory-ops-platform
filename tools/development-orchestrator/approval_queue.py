@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from contextlib import contextmanager
@@ -19,14 +18,17 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from common import load_config, new_runtime_id, utc_now, write_activity_log
-from control_plane.domain.worker_lifecycle import worker_supports_approval_resume
+from common import config_path, load_config, new_runtime_id, utc_now, write_activity_log
+from control_plane.domain.dispatch_policy import card_of_lease
+from control_plane.domain.task_records import task_index_from_status
+from control_plane.domain.worker_lifecycle import is_terminal_worker, worker_supports_approval_resume
 from control_plane.infra.approval_repo import (
     approval_transaction,
     load_approval_state,
     save_approval_state,
 )
-from control_plane.infra.runtime_repo import load_runtime_state
+from control_plane.infra.runtime_repo import delivery_receipt, load_runtime_state, names_of_run, session_named_in, worker_pid_alive_or_unknown
+from control_plane.infra.task_board_repo import read_task_board
 
 
 @contextmanager
@@ -58,42 +60,59 @@ def _is_stale_pending(item: dict[str, Any], *, now: datetime, stale_after_second
     return (now - created_at).total_seconds() >= stale_after_seconds
 
 
-def _pid_is_alive(pid: Any) -> bool:
-    try:
-        value = int(pid)
-    except (TypeError, ValueError):
-        return False
-    stat_path = f"/proc/{value}/stat"
-    if not os.path.exists(stat_path):
-        return False
-    try:
-        with open(stat_path, "r", encoding="utf-8", errors="ignore") as handle:
-            parts = handle.read().split()
-    except OSError:
-        return False
-    if len(parts) >= 3 and parts[2] == "Z":
-        return False
-    return True
-
-
-def _orphaned_worker_note(item: dict[str, Any], workers: dict[str, Any]) -> str | None:
-    run_id = item.get("worker_run_id")
+def _orphaned_worker_note(item: dict[str, Any], workers: list[tuple[str, dict[str, Any]]], tasks: dict[str, Any]) -> str | None:
+    run_id = str(item.get("worker_run_id") or "").strip()
     if not run_id:
         return None
-    worker = workers.get(run_id)
-    if worker is None:
+    # A run asks under its own name or under that of its reservation, and its record is on file under one of them.
+    named = [(key, worker) for key, worker in workers if run_id in {key, *names_of_run(worker)}]
+    if not named:
+        card = str(item.get("task_id") or "").strip()
+        if any(
+            worker.get("delivery_phase") == "delivering" and (not card or card_of_lease(worker) in {"", card})
+            for _, worker in workers
+        ):
+            return None  # The launch of this one has not told its name yet.
         return "Auto-pruned orphaned approval after its worker state disappeared."
+    notes = [_exited_worker_note(key, worker, tasks.get(card_of_lease(worker))) for key, worker in named]
+    return None if None in notes else notes[0]
+
+
+def _exited_worker_note(key: str, worker: dict[str, Any], task: dict[str, Any] | None) -> str | None:
+    if worker.get("delivery_phase") == "delivering":
+        return None  # Its process is not on file yet, so a missing PID does not say that it exited.
+    if worker_pid_alive_or_unknown(worker):
+        return None  # Its final session record may still be on the way.
     if (
-        worker.get("status") in {"waiting_approval", "suspended_approval"}
-        and worker_supports_approval_resume(worker)
+        not is_terminal_worker(worker) and worker_supports_approval_resume(_with_session(worker))
+        and delivery_receipt(key, worker, task) is None
     ):
         # Claude and its aliases (e.g. claude2) can resume from session state
         # after approval even if the original worker process exited, so keep
-        # the approval entry live.
+        # the approval entry live. The process can have asked and exited since
+        # the last poll; the next one finds that and suspends the run. One that
+        # has reported its end is not resumed any more.
         return None
-    if not _pid_is_alive(worker.get("pid")):
-        return "Auto-pruned approval because the worker exited before approval could be applied."
-    return None
+    return "Auto-pruned approval because the worker exited before approval could be applied."
+
+
+def _with_session(worker: dict[str, Any]) -> dict[str, Any]:
+    """The run with the session its log names, as the next poll puts it on record."""
+    if worker.get("session_id") or not worker.get("log_path"):
+        return worker
+    try:
+        log = Path(str(worker["log_path"])).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return worker
+    return {**worker, "session_id": session_named_in(log)}
+
+
+def _cards_on_board(config: dict[str, Any]) -> dict[str, Any]:
+    """The cards with the receipts of their runs; none if nobody can tell now, and then no run counts as ended."""
+    try:
+        return task_index_from_status(config, read_task_board(config_path(config, "status_file"), config.get("schema")))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return {}
 
 
 def _pruned_pending_item(item: dict[str, Any], *, note: str) -> dict[str, Any]:
@@ -117,10 +136,14 @@ def prune_stale_approvals(config: dict[str, Any]) -> list[dict[str, Any]]:
     with approval_lock(config):
         state = load_approval_state(config)
         runtime_state = load_runtime_state(config)
-        workers = runtime_state.get("workers", {})
+        workers = [
+            *runtime_state.get("workers", {}).items(),
+            *runtime_state.get("maintenance", {}).get("pruned_worker_evidence", {}).items(),
+        ]
+        tasks = _cards_on_board(config) if state.get("pending") else {}
         keep: list[dict[str, Any]] = []
         for item in state.get("pending", []):
-            orphaned_note = _orphaned_worker_note(item, workers)
+            orphaned_note = _orphaned_worker_note(item, workers, tasks)
             if orphaned_note:
                 pruned.append(_pruned_pending_item(item, note=orphaned_note))
                 continue
