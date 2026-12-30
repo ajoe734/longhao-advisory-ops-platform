@@ -130,6 +130,11 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
   async function refused(failure: CatalogApiError, record: PortfolioCatalogRecord, draft?: Command["draft"]): Promise<void | "refresh"> {
     const { status, correlation_id } = failure.problem;
     if ([401, 403, 404].includes(status)) return replace({ kind: "denied", correlationId: correlation_id });
+    if (status === 409 && ["catalog_not_controlling_revision", "catalog_newer_revision_scheduled"].includes(failure.problem.code)) {
+      refresh({ open: { id: record.id, view: "details" } });
+      setError("本次限制未生效。請重新核對最新核定版及目前限制。" + describe(failure));
+      return;
+    }
     const recheck = failure.problem.code === "catalog_resume_conditions_unmet" && draft?.action === "compliance_approved";
     if (status === 409 && (recheck || failure.problem.code === "catalog_snapshot_quarantined")) {
       // A pause or a new source can invalidate the offer without changing this draft's version.
@@ -182,13 +187,13 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
   });
 
   // A lookup of the original delivery. Asking again is always safe, so nothing is held.
-  async function checkSync(record: PortfolioCatalogRecord) {
+  async function checkSync(record: PortfolioCatalogRecord, view: OpenRequest["view"]) {
     setSyncing(record.id);
     setError(null);
     try {
       const { value } = await api.checkSync(record, idempotencyKey("check_portfolio_catalog_sync"));
       if (value.sync_check.result === "unknown") setSync({ id: record.id, at: new Date().toISOString(), ...value.sync_check });
-      else refresh({ open: { id: record.id, view: "details" } });
+      else refresh({ open: { id: record.id, view } });
     } catch (failure) {
       if (isSettled(failure, false)) await refused(failure, record);
       else setSync({ id: record.id, at: new Date().toISOString(), result: "unknown", reason: "unavailable" });
@@ -219,7 +224,7 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
     {unknown.map(sent => <UnconfirmedCommand key={sent.key} command={sent} find={id => api.get(id)}
       resend={async command => { await deliver(command, { isCurrent: () => true }, true); }} />)}
     <CatalogWorkbench state={state} roles={roles} opened={opened} unconfirmed={api.unconfirmed} sync={sync} syncing={syncing}
-      onReview={review} onRevise={revise} onConfirmRisk={confirmRisk} onCheckSync={record => void checkSync(record)}
+      onReview={review} onRevise={revise} onConfirmRisk={confirmRisk} onCheckSync={checkSync}
       takeDraft={takeDraft} onReload={() => refresh()} />
   </>;
 }

@@ -3,7 +3,7 @@ import { StatePanel } from "../../shell/states";
 import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
 import { DescriptionRevision } from "./DescriptionRevision";
 import { ListingOverview, type SyncAnswer } from "./ListingOverview";
-import { catalogViews, evidenceGaps, filterRows, noFilter, riskLabels, rowKey, unanswered, type CatalogView } from "./modelStatus";
+import { catalogViews, evidenceGaps, filterRows, noFilter, pauseGuidance, riskLabels, rowKey, unanswered, type CatalogView } from "./modelStatus";
 import { actionLabel, formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, sourceGaps } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
 import { CatalogResumePanel, failedResume } from "./CatalogResumePanel";
@@ -103,7 +103,7 @@ export function CatalogWorkbench({
   onRevise?: (record: PortfolioCatalogRecord, draft: DescriptionDraft, isCurrent: () => boolean,
     saved: () => void) => Promise<void | "refresh">;
   onConfirmRisk?: (record: PortfolioCatalogRecord, body: RiskConfirmation, isCurrent: () => boolean) => Promise<void | "refresh">;
-  onCheckSync?: (record: PortfolioCatalogRecord) => void;
+  onCheckSync?: (record: PortfolioCatalogRecord, view: OpenRequest["view"]) => void;
   onReload: () => void;
 }) {
   // Claim the row synchronously, before React commits disabled.
@@ -267,7 +267,8 @@ export function CatalogWorkbench({
     const closed = [
       !submit ? "送出上架審查限產品營運，且版本須待產品核對" : incomplete && "送出上架審查須先補齊來源、風險、揭露與授權",
       !revise && "建立說明新版限產品營運，且來源未遭隔離",
-      !isOffered(record, "pause") && "評估暫停影響限產品或法遵角色，且版本尚未暫停或退修",
+      !isOffered(record, "pause") && (pauseGuidance(record, records) ??
+        "評估暫停影響限產品或法遵角色，請核對最新核定版及目前限制"),
     ].filter(Boolean);
     return <footer className="catalog-detail-actions" aria-label="型錄操作">
       <button type="button" className="primary" disabled={held || !submit || incomplete}
@@ -305,6 +306,14 @@ export function CatalogWorkbench({
       {status?.kind === "unconfirmed" && status.version === record.version && (!status.action || actions.includes(status.action)) &&
         <span role="alert">無法確認審查結果，請重新載入核對。</span>}
     </div>;
+  }
+
+  function syncProps(record: CatalogListRow, view: OpenRequest["view"]) {
+    return {
+      sync: sync?.id === record.id ? sync : undefined,
+      syncing: syncing === record.id,
+      onCheckSync: onCheckSync && !unanswered(unconfirmed, record) ? () => onCheckSync(record, view) : undefined,
+    };
   }
 
   const selected = state.kind === "ready" && picked?.records === state.value
@@ -354,9 +363,7 @@ export function CatalogWorkbench({
     <SourceRevisionComparison records={state.value} />
     {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)}>
       <ListingOverview key={`${rowKey(selected)}:${selected.version}`} record={selected} records={state.value}
-        sync={sync?.id === selected.id ? sync : undefined} syncing={syncing === selected.id}
-        isCurrent={() => state.value.includes(selected)}
-        onCheckSync={onCheckSync && !unanswered(unconfirmed, selected) ? () => onCheckSync(selected) : undefined} />
+        isCurrent={() => state.value.includes(selected)} {...syncProps(selected, "details")} />
       {detailActions(selected, state.value)}
     </PortfolioSourceDetails>}
     {revising && revisingRow && <DescriptionRevision key={revising.sequence} record={revisingRow}
@@ -368,6 +375,7 @@ export function CatalogWorkbench({
         void hold(revisingRow, undefined, () => onRevise(revisingRow, draft, () => generation === sequence.current, saved));
       }} />}
     {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
+      {...syncProps(reviewing, "review")}
       records={state.value} baseline={state.value.find(row => row.id === reviewing.baseline?.record_id)}
       initialDraft={choice.initialDraft} isCurrent={() => checkSelection(choice)}
       onChoose={action => choose(reviewing, state.value, action, choice.trigger)}

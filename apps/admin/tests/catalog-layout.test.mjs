@@ -77,6 +77,7 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
 
   // A — after submission the same operator cannot approve. An unknown receipt only permits lookup.
   await open("product");
+  await page.getByText("1/14 已載入・本機降級模式", { exact: true }).waitFor();
   const [model, source, times] = await row("model-a").evaluate(tr =>
     Array.from(tr.cells).slice(0, 3).map(cell => cell.innerText));
   assert.match(model, /^平衡模型\nbalanced · TW · model-a$/);
@@ -89,9 +90,20 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
   await click(review, "確認送出上架審查");
   await read(review, "只顯示審查摘要");
   assert.equal(await button(review, "確認核定此版本").count(), 0);
+  assert.equal(await review.locator("form,input,select,textarea").count(), 0);
+  assert.deepEqual(await review.getByRole("button").allInnerTexts(), ["取消"]);
   await capture("S02.2-denied", review);
+  await click(review, "取消");
+  await click(details, "查看上架審查");
+  await read(review, "只顯示審查摘要");
+  assert.deepEqual(await review.getByRole("button").allInnerTexts(), ["取消"]);
+  assert.equal(server.posts("/reviews").length, 1);
 
   const risk = row("model-b", 2);
+  assert.equal(await button(risk, "評估暫停影響").count(), 0);
+  await click(risk, "核對詳情");
+  await read(details, "最新核定版 v1");
+  assert.ok(await button(details, "評估暫停影響").isDisabled());
   await decide(risk, "送出上架審查", "待研究核對");
   await open("research");
   await decide(row("model-a"), "研究核對完成", "待法遵核准");
@@ -105,10 +117,19 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
   await click(details, "查原目錄同步");
   await read(details, "結果未知，對外目錄尚無回執");
   await capture("S02.1-sync-unknown", details);
+  await click(details, "查看上架審查");
+  await read(review, "同步未知");
+  await read(review, "結果未知，對外目錄尚無回執");
+  await capture("S02.2-sync-unknown", review);
+  const reviewsBeforeReceipt = server.posts("/reviews").length;
+  assert.deepEqual(await server.run("result = public()"), []);
   await server.run('h.sync.result = "accepted"');
-  await click(details, "查原目錄同步");
+  await click(review, "查原目錄同步");
+  await read(review, "對外目錄已接收；會員可見");
+  await capture("S02.2-sync-confirmed", review);
   await read(details, "對外目錄已接收；會員可見");
   assert.equal(server.posts("/sync-checks").length, 2);
+  assert.equal(server.posts("/reviews").length, reviewsBeforeReceipt);
   assert.deepEqual(await server.run("result = public()"), [["model-a", 1, "description-v1"]]);
 
   // B — the affected audience and the required treatment plan belong to this revision alone.
