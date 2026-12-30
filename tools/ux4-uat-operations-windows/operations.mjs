@@ -701,7 +701,7 @@ export function validateDev10PassedItem(item) {
     }
     const pAssert = findPassingAssertion(assertions, "v3_paused_no_rollback");
     const rowText = typeof pAssert?.actual?.rowText === "string" ? pAssert.actual.rowText : "";
-    if (!pAssert || !Array.isArray(pAssert.actual?.reasons) || pAssert.actual.reasons.length !== 0 
+    if (!pAssert || !Array.isArray(pAssert.actual?.reasons) || pAssert.actual.reasons.length !== 0
       || !rowText.includes(` 快照 v${ids.snapshot_version} `) || !rowText.endsWith(" 已暫停 尚未上架")) {
       errors.push("UC-02.recovered: v3_paused_no_rollback actual missing paused/unpublished DOM proof");
     }
