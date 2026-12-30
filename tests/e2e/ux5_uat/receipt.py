@@ -599,7 +599,7 @@ def matching_evidence(folder, context, trace, code, evidence):
     staff = f"/api/v1/customers/{subject['customer_id']}/portfolio-matching"
     entry = trace["entry"].replace(":id", subject["id"])
     opened = dict(actor=reviewer, method="GET", path=assessment, status=200, etag='"1"', assessment=subject,
-                  entry=entry, lookup="")
+                  entry=entry, lookup=subject["customer_id"])
     disabled = dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。")
     display = dict(profile=f"Profile 版本 {view['profile_version']} · 評估 2",
                    fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": "3",
