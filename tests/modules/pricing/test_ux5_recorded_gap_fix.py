@@ -33,7 +33,7 @@ from test_ux5_pricing_subflow_behavior import (
 )
 from test_ux5_quote_commands import (
     ACCEPT, ADAPTER, CHECKER as REVIEWER, CREATE, OPS as OPERATOR, QUOTE, REVIEW, REVISE, SALES as MAKER, TENANT,
-    command,
+    check_accepted_terms_stay, command, uc04,
 )
 
 
@@ -170,11 +170,12 @@ def test_an_accepted_quote_keeps_the_answer_and_shows_the_plan_is_blocked(host, 
             status, code, detail = set_plan(state, sale.originals, host.world.tenant_id)
             reply = acceptance()
             if status == 409:
-                assert ok(reply) == {**plain, "accepted": False, "blocked": detail}
+                assert ok(reply) == {**plain, "accepted": True, "status": "accepted", "blocked": detail,
+                                     "application_conditions": ["application"], "contract_impact": "no_application"}
             else:
                 assert (reply.status_code, reply.json()["code"], reply.json()["detail"]) == (status, code, detail)
         sale.originals.service_plan, sale.originals.availability = plan_for(host.world.tenant_id), {}
-        assert ok(acceptance()) == {**plain, "accepted": True, "application_conditions": ["application"],
+        assert ok(acceptance()) == {**plain, "accepted": True, "status": "accepted", "application_conditions": ["application"],
                                     "contract_impact": "no_application"}
         assert sale.stored() == stored and sale.read()["receipts"] == ["accepted"]
 
@@ -426,7 +427,7 @@ def database(monkeypatch):
 def service(request, tmp_path, original, database):
     repository = (SQLiteQuoteRepository(tmp_path / "quotes.sqlite3") if request.param == "sqlite"
                   else PostgresQuoteRepository("dbname=synthetic", audit_chain=SyntheticChain()))
-    return QuoteCommands(repository, original, clock=lambda: original.now)
+    return QuoteCommands(repository, original, clock=lambda: original.now, application_progress=uc04(original))
 
 
 def create(original, **changes):
@@ -469,6 +470,7 @@ def test_both_repositories_refuse_and_continue_alike(service, original):
     suspend(original)
     assert refused(service.accepted_for_application, OPERATOR, QUOTE, expected_version=3) == (*BLOCKED, "suspended")
     assert refused(service.preview, OPERATOR, QUOTE)[:2] == (409, "QUOTE_PREVIEW_UNAVAILABLE")
+    check_accepted_terms_stay(service, original)
     assert refused(service.execute, REVISE, MAKER) == (*BLOCKED, "suspended")
     assert service.execute(ACCEPT, ADAPTER).replayed and service.get(MAKER, QUOTE) == quote
 

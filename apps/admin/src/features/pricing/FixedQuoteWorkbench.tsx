@@ -1,8 +1,8 @@
-import { useId, useRef, useState, useSyncExternalStore } from "react";
-import { idempotencyKey } from "../../shell/runtime";
+import { Fragment, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, publicDocument, planActions, planStates, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  changeBlocks, checkAcceptance, contractImpacts, costKinds, publicDocument, planActions, planBlocks, planDetails, planGap, planStates, planRequest, termLabel, type PlanRelease, type PlanSource, type PlanAction, type PlanReview, validTarget, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
   validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
@@ -11,6 +11,7 @@ import {
 // An authorized host must supply the case, grants and originals. GET /quotes does not return a policy,
 // a document for review, a verified decision, an adapter receipt or an application link.
 export interface QuoteSource {
+  customer_id?: string;
   scope: string; // opaque tenant + actor + assignment boundary, stable for this session
   quote_id: string;
   actor_type: "human" | "service";
@@ -23,14 +24,16 @@ export interface QuoteSource {
 export interface FixedQuoteWorkbenchProps {
   fetcher: typeof fetch;
   source?: QuoteSource;
+  // When the server last issued this source. A newer one lifts a definite refusal, never an unknown write.
+  confirmed?: string;
   onLocateOriginal?: (quoteId: string) => void;
-  onViewApplication?: (quoteId: string) => void;
+  onViewApplication?: (applicationId: string) => void;
 }
 
-const outcomeText: Record<Outcome, string> = {
+export const outcomeText: Record<Outcome, string> = {
   sent: "已送出", delivered: "已送達", read: "已讀", unknown: "回執未知", accepted: "接受回執", rejected: "拒絕回執",
 };
-const statusText: Record<QuoteStatus, string> = {
+export const statusText: Record<QuoteStatus, string> = {
   delivery_requested: "已登記送出，待核對原回執", pending_approval: "待核准", scheduled: "核准後尚未到報價起始日", awaiting_customer: "待客戶決定",
   internal_simulation: "政策未核定，僅供內部試算", policy_unavailable: "政策已失效，請重新確認核定版本",
   returned: "已退回，請修訂新版本", withdrawn: "報價已撤回", expired: "報價已過期",
@@ -47,7 +50,7 @@ function label(work: QuoteWork) {
   }
 }
 
-function Terms({ doc }: { doc: QuoteDocument }) {
+export function Terms({ doc }: { doc: QuoteDocument }) {
   const interval = { month: "每月", year: "每年", one_time: "一次性" }[doc.billing_interval];
   const relationship = { parallel: "並行", replace: "取代", next_term: "下期切換" }[doc.relationship];
   return <dl>
@@ -91,17 +94,17 @@ function History({ read, archived }: { read: QuoteRead; archived: boolean }) {
       {" · 有效期與現行政策須另行核對"}</p>
     {!archived && read.status && <p>{statusText[read.status]}</p>}
     {read.delivery_requested && !read.receipts.length && <p>送出結果待查，請勿重送。</p>}
-    {!!read.changes?.length && <p>修訂欄位 · {read.changes.join("、")}</p>}
-    {read.diff?.map(item => <p key={item.field}>{item.field} · {item.before} → {item.after}</p>)}
+    {!!read.changes?.length && <p>修訂欄位 · {read.changes.map(termLabel).join("、")}</p>}
+    {read.diff?.map(item => <p key={item.field}>{termLabel(item.field)} · {item.before} → {item.after}</p>)}
     {read.period_conflict && <p>原約期間{read.period_conflict.status === "overlap" ? "重疊" :
       read.period_conflict.status === "break" ? "空窗" : "待查"} {Number.isInteger(read.period_conflict.affected_days)
         ? read.period_conflict.affected_days + " 天" : ""}，費用影響待核定。</p>}
     {read.clarifications?.map(item => <p key={item.evidence_id}>舊版同意待澄清 · 狀態版 {item.version} · 原件 {item.evidence_id}，不可移用。</p>)}
     <Conditions items={read.application_conditions} />
-    {read.contract_impact && <p>{read.contract_impact === "contract_review" ? "已有契約，請核對撤回影響" :
-      read.contract_impact === "no_application" ? "尚無申辦" : "撤回前請查原申辦與契約"}，撤回不終止原約。</p>}
+    {read.contract_impact && <p>{contractImpacts[read.contract_impact]}。撤回報價不終止原約。</p>}
     {read.receipts.includes("rejected") && <p>客戶拒絕理由：{read.customer_reason ?? "未提供"}</p>}
     {read.reason && <p>內部核決理由：{read.reason}</p>}
+    {!!read.returned_fields?.length && <p>退回須修改 · {read.returned_fields.map(termLabel).join("、")}</p>}
     {read.receipts.length > 0 && <p>回執順序：{read.receipts.map(r => outcomeText[r]).join(" → ")}</p>}
   </section>;
 }
@@ -122,6 +125,9 @@ function uncertainWrite(error: QuoteError) {
 function message(error: QuoteError) {
   if (error.status === 401 || error.status === 403) return "身分失效或無權操作，請由授權人員核對原件。";
   if (error.status === 404) return "查無報價或此版本不可見，請核對原案件。";
+  const known = error.detail && (planBlocks[error.detail] ?? changeBlocks[error.detail]);
+  if (known) return known + "。";
+  if (error.code === "QUOTE_TERMS_MISMATCH") return "固定條件原件不屬於此案的客戶、契約或服務，已拒用，請由原機會重新確認。";
   if (error.status === 409 || error.status === 412) return "版本、有效期或原件衝突，請重新檢視最新報價與核定條件。";
   if (error.code === "QUOTE_ORIGINAL_CHANGED") return "原件、固定條件或核決理由已變更，請重新取得原件並核對。";
   if (error.code === "QUOTE_AUTHORITY_UNAVAILABLE") return "權威來源目前無法使用，請稍後查原報價。";
@@ -131,7 +137,12 @@ function message(error: QuoteError) {
   return "無法確認報價，請核對原件與版本。";
 }
 
-type Attempt = { command: QuoteRequest; sent: string } & (
+// The server answered and stored nothing. After a newer reading of the case the person may decide again.
+function refusedWrite(error: QuoteError) {
+  return error.status >= 400 && !uncertainWrite(error);
+}
+
+type Attempt = { command: QuoteRequest; sent: string; confirmed?: string } & (
   | { kind: "pending" }
   | { kind: "result"; result: QuoteResult }
   | { kind: "error"; error: QuoteError }
@@ -143,7 +154,7 @@ let nextSlot = 0;
 function createSlot() {
   const listeners = new Set<() => void>();
   const submittedReceipts = new Set<string>();
-  let value: { last?: Attempt; readDenial?: QuoteError } = {};
+  let value: { last?: Attempt; readDenial?: { error: QuoteError; confirmed?: string } } = {};
   function update(next: typeof value) {
     value = next;
     listeners.forEach(listener => listener());
@@ -158,7 +169,7 @@ function createSlot() {
       }
       update({ ...value, last });
     },
-    setReadDenial(readDenial?: QuoteError) { update({ ...value, readDenial }); },
+    setReadDenial(readDenial?: typeof value.readDenial) { update({ ...value, readDenial }); },
     subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }
@@ -189,11 +200,12 @@ type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot; r
 
 type QueryResult =
   | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
-  | { kind: "preview"; doc: QuoteDocument }
-  | { kind: "acceptance"; accepted: boolean; conditions: string[]; blocked: string };
+  | { kind: "preview"; doc: QuoteDocument; recipient: string }
+  | { kind: "absent" }
+  | ({ kind: "acceptance" } & Awaited<ReturnType<typeof checkAcceptance>>);
 type View = QueryResult | { kind: "failed"; query?: QueryResult["kind"]; error: QuoteError; previous?: string };
 
-function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewApplication }: CaseProps) {
+function Case({ fetcher, source, slot, renderedSource, confirmed, onLocateOriginal, onViewApplication }: CaseProps) {
   const { current, quote_id: id, work, allowed_actions: grants } = source;
   const human = source.actor_type === "human";
   const canRead = human && grants.includes("read_quote");
@@ -212,7 +224,9 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
   const field = useId();
   const reading = useRef(false);
   const highest = useRef(pinned?.version ?? 0);
-  const { last, readDenial } = snapshot;
+  const { last } = snapshot;
+  const readDenial = snapshot.readDenial?.confirmed === confirmed ? snapshot.readDenial?.error : undefined;
+  const settled = last?.kind === "error" && refusedWrite(last.error) && last.confirmed !== confirmed;
   const pending = last?.kind === "pending";
   const busy = loading || pending;
   const allowed = work && grants.includes(work.operation) && (human
@@ -225,7 +239,7 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
   const nextReceipt = receipt && !submitted && pinned && last?.kind === "result" && !last.result.replayed
     && last.result.version === last.command.version && ["awaiting_customer", "accepted", "rejected"].includes(last.result.status)
     && matchesTerms(last.command, receipt, pinned);
-  const attempt = last && !nextReceipt && (pending || last.command.version >= (pinned?.version ?? 0)) ? last : undefined;
+  const attempt = last && !nextReceipt && !settled && (pending || last.command.version >= (pinned?.version ?? 0)) ? last : undefined;
   const visible = attempt && grants.includes(attempt.command.operation);
   const result = visible && attempt.kind === "result" ? attempt.result : undefined;
   const failure = visible && attempt.kind === "error" ? attempt.error : undefined;
@@ -244,7 +258,9 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     && view.error.status === 409 && view.error.code === "QUOTE_PREVIEW_UNAVAILABLE";
   const conflict = error && !previewUnavailable && [409, 412].includes(error.status);
   const uncertain = failure && uncertainWrite(failure);
-  const unknown = uncertain || (latest ? observation(latest) === "unknown" : result?.status === "unknown");
+  // The reply to an expired version stays in its history. It no longer stops a new version.
+  const unknown = uncertain || (latest ? observation(latest) === "unknown" && latest.status !== "expired"
+    : result?.status === "unknown");
 
   async function query(kind: QueryResult["kind"], load: () => Promise<QueryResult>) {
     if (reading.current || slot.get().last?.kind === "pending") return;
@@ -260,8 +276,14 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
       setView(next);
     } catch (cause) {
       const error = errorOf(cause);
+      // The server offered to create it, so nothing being there yet is the expected answer.
+      if (kind === "read" && !pinned && valid && work.operation === "create_quote"
+        && error.status === 404 && error.code === "QUOTE_NOT_FOUND" && slot.get() === snapshot) {
+        setView({ kind: "absent" });
+        return;
+      }
       if (canRead && accessDenied(error)) {
-        slot.setReadDenial(error);
+        slot.setReadDenial({ error, confirmed });
         return;
       }
       if (slot.get() !== snapshot) return;
@@ -297,17 +319,19 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     if (!work) return "尚未提供可執行的條件或核決、回執原件。";
     if (!allowed) return "此身分無權執行這項報價操作。";
     if (!valid) return "缺少有效的固定條件、核決理由或同版原件，請核對權威來源。";
+    if (work.operation === "decide_quote" && work.hold) return changeBlocks[work.hold] + "。";
     if (!locate) return "缺少原報價查詢入口，請由授權人員接回。";
     if (submitted || (attempt && !retry) || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
     if (view?.kind === "read" && view.archived) return "歷史版本不能執行命令。";
     if (work.operation === "send_quote") {
-      if (view?.kind !== "preview" || !current ||
+      if (view?.kind !== "preview" || !current || view.recipient !== source.customer_id ||
           JSON.stringify(publicDocument(work.document)) !== JSON.stringify(view.doc)) {
         return "請先核對同版對客預覽。";
       }
       return null;
     }
     if (human && current && !latest) return "請先讀取最新報價，核對狀態版與條件版。";
+    if (work.operation === "revise_quote" && latest?.status === "accepted") return changeBlocks.accepted_open + "。";
     if (work.operation === "create_quote" && latest) return "已有報價，請重新檢視版本。";
     if (work.operation === "decide_quote" && latest?.status &&
         ["expired", "conflict", "rejected", "withdrawn", "returned"].includes(latest.status)) {
@@ -333,11 +357,11 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     const consequence = work.operation === "receive_quote_receipt" ? "由服務查驗原回執，不代客決定。"
       : work.operation === "send_quote" ? "將此版提交對客傳送，結果未知時請查原件。"
       : "只登錄此版原件，不改原約、不扣款。";
-    if (!confirmImpact({ subject: id + " · " + doc.service_scope,
+    if (!confirmImpact({ subject: (work.operation === "send_quote" ? "收件人 · " + source.customer_id + " · " : "") + id + " · " + doc.service_scope,
       version: "狀態版 " + command.version + " · 條件版 " + command.number,
       amount: doc.fixed_price.amount + " " + doc.fixed_price.currency, effective: doc.valid_from,
       consequence: label(work) + "。" + consequence })) return;
-    const request = { command, sent: new Date().toISOString() };
+    const request = { command, sent: new Date().toISOString(), confirmed };
     slot.set({ ...request, kind: "pending" });
     setView();
     try {
@@ -374,12 +398,13 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     {error && !loading && (accessDenied(error) && error.status !== 404
       ? <StatePanel kind="denied" title={message(error)} reference={error.reference} />
       : <p className="panel error" role="alert">
-        {previewUnavailable ? "目前無法預覽，只有待客戶決定的報價可供預覽。" : message(error)} 參考代碼：{error.reference}
+        {previewUnavailable && !error.detail ? "目前無法預覽，只有待客戶決定的報價可供預覽。" : message(error)} 參考代碼：{error.reference}
       </p>)}
     {view?.kind === "failed" && view.previous && <p className="notice">舊資料 · {view.previous}</p>}
     {mismatch && <StatePanel kind="changed" viewed={version(compared)} current={version(latest)}
       differences={<p>原條件摘要 {compared.digest} · 最新摘要 {latest.digest}。請從原機會重新取得授權與原件。</p>} />}
     {view?.kind === "read" && <History read={view.read} archived={view.archived} />}
+    {view?.kind === "absent" && <p role="status">此案尚未建立報價，可核對下列原件後建立。</p>}
     {result && !denied && <section className="panel" role="status">
       <h3>{result.replayed ? "原命令重播 · 非當前狀態" : "命令回應"}</h3>
       <p>{version(result)} · {statusText[result.status]}</p>
@@ -391,20 +416,25 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
       <button type="button" onClick={locate}>查詢原筆</button>}
     {canCheck && <div className="lookup">
       {grants.includes("preview_quote") && <button type="button" disabled={busy}
-        onClick={() => query("preview", async () => ({ kind: "preview", doc: await previewQuote(fetcher, pinned) }))}>預覽對客報價</button>}
+        onClick={() => query("preview", async () => ({ kind: "preview", ...await previewQuote(fetcher, pinned) }))}>預覽對客報價</button>}
       {grants.includes("check_accepted_quote") && <button type="button" disabled={busy}
         onClick={() => query("acceptance", async () => ({ kind: "acceptance", ...await checkAcceptance(fetcher, pinned) }))}>重查接受證據</button>}
     </div>}
     {view?.kind === "preview" && <section className="work-item" aria-label="對客報價預覽">
-      <h3>對客報價預覽</h3><Terms doc={view.doc} />
+      <h3>對客報價預覽</h3><p>收件人 · {view.recipient}</p>
+      {source.customer_id && view.recipient !== source.customer_id && <p role="alert">收件人與原案不符，請重查原件。</p>}
+      <Terms doc={view.doc} />
     </section>}
     {view?.kind === "acceptance" && <section className="panel" role="status">
-      <h3>{view.accepted ? "同版接受證據有效，待 UC-04 重驗" : "目前沒有有效的同版接受證據"}</h3>
+      <h3>{view.accepted ? "同版接受證據有效，待 UC-04 重驗" : "目前沒有有效的同版接受證據 · " + statusText[view.status]}</h3>
+      {view.status === "unknown" && <p>回執未知不等於拒絕。請查原報價的交付與同意事件，勿重送。</p>}
       <Conditions items={view.conditions} />
-      {view.blocked && <p>方案暫不可承接，請查容量與停售狀態。</p>}
+      {view.blocked && <p>客戶已同意，但目前無法承接 · {planBlocks[view.blocked] ?? "請查容量與停售狀態"}。</p>}
+      {view.accepted && !view.application && !view.conditions.includes("application") &&
+        <p>尚未核對到條件相符的申辦，不提供連結。同意仍保留，請由營運查原申辦。</p>}
       <p>此查詢不會建立申辦。契約生效、付款與權益狀態請查原案。</p>
-      {view.accepted && onViewApplication &&
-        <button type="button" onClick={() => onViewApplication(id)}>查看申辦</button>}
+      {view.application && onViewApplication &&
+        <button type="button" onClick={() => onViewApplication(view.application!)}>查看申辦</button>}
     </section>}
     {showWork && <section className="work-item" aria-label="待核對原件">
       <h3>{label(work)} · 待伺服器查驗</h3>
@@ -412,6 +442,7 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
       {work.operation === "create_quote" && <p>原機會 {work.opportunity_id}</p>}
       <Terms doc={work.document} />
       {work.operation === "decide_quote" && work.reason && <p>原件理由：{work.reason}</p>}
+      {work.operation === "decide_quote" && !!work.fields?.length && <p>須修改 · {work.fields.map(termLabel).join("、")}</p>}
     </section>}
     {(!pinned && !canRead && work?.operation !== "create_quote") &&
       <p role="status">缺少可核對的狀態版與條件版，請回原機會查詢。</p>}
@@ -420,9 +451,23 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
   </section>;
 }
 
-type PlanProps = { fetcher: typeof fetch; source: PlanSource };
+const planGuidance: Record<string, string> = {
+  draft: "草案不能對客採用，可繼續修改與試算成本。",
+  pending_approval: "等待核決，核准前業務不可選用。",
+  returned: "請依退回理由建立修訂版，既有契約不變。",
+  scheduled: "已核准，生效前業務不可選用。",
+  effective: "業務可選用。已核准內容不可直接修改，變更請建立修訂版。",
+  suspended: "已停止新承接，既有契約繼續履行。",
+  capacity_insufficient: "已停止新承接，不強制變更既有契約。",
+  expired: "舊報價依有效期與撤銷政策判斷，已簽契約不會因方案下架自動終止。",
+  superseded: "舊報價依有效期與撤銷政策判斷，已簽契約不會因方案下架自動終止。",
+  source_unavailable: "無法確認有效價格與容量，不可提出新報價，請重取原版本。",
+};
 
-type PlanSession = { id: number; attempted: Map<string, {key: string; sent: string}> };
+type PlanProps = { fetcher: typeof fetch; source: PlanSource; confirmed?: string };
+
+type PlanAttempt = {key: string; sent: string; confirmed?: string; refused?: boolean};
+type PlanSession = { id: number; attempted: Map<string, PlanAttempt> };
 const planSessions = new WeakMap<typeof fetch, PlanSession>();
 
 export function ServicePlanWorkbench(props: PlanProps) {
@@ -434,28 +479,71 @@ export function ServicePlanWorkbench(props: PlanProps) {
   return <ServicePlan key={session.id + JSON.stringify(source)} {...props} session={session} />;
 }
 
-function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSession}) {
+function Reviewed({ review, returned }: { review: PlanReview; returned: boolean }) {
+  return <p>{returned ? "退回人" : "核定人"} {review.actor_id} · {review.decided_at}{review.reason && " · " + review.reason}</p>;
+}
+
+/** One version with its own conditions, unit and numbers. asOf is the server time of the reading. */
+function PlanVersion({ title, release, asOf, children }: {
+  title: string; release: PlanRelease; asOf?: string; children?: ReactNode;
+}) {
+  const { terms, status, capacity } = release;
+  const [lapsed, lapse] = useState(false);
+  // Without a live reading nobody knows that this version can still take business.
+  const state = lapsed && ["effective", "capacity_insufficient"].includes(status) ? "source_unavailable" : status;
+  const life = capacity && asOf ? Date.parse(capacity.valid_until) - Date.parse(asOf) : undefined;
+  useEffect(() => {
+    if (life === undefined) return;
+    const timer = setTimeout(() => lapse(true), Math.min(life, 2 ** 31 - 1));
+    return () => clearTimeout(timer);
+  }, [life]);
+  return <section className="panel" aria-label={title}>
+    <h3>{title} · {terms.name} · 第 {release.number} 版 · {planStates[state] ?? "待確認"}</h3>
+    <p>{planGuidance[state]}</p>
+    {release.review && <Reviewed review={release.review} returned={status === "returned"} />}
+    {children}
+    <dl>
+      <dt>服務與頻率</dt><dd>{terms.service_scope} · {terms.frequency ?? "未定"}</dd>
+      <dt>固定價格</dt><dd>{terms.amount ?? "未定"} {terms.currency}</dd>
+      <dt>承接上限</dt><dd>{terms.capacity_limit ?? "未定"} {terms.capacity_unit} · {terms.capacity_source_ref}</dd>
+      <dt>已承接</dt><dd>{!capacity ? "無此版的有效讀值" : lapsed ? "讀值已失效，請重新查詢"
+        : <>{capacity.committed} {terms.capacity_unit}{capacity.overloaded && " · 服務超負荷"}
+          {" "}· 可承接日期 {capacity.next_available_on ?? "待確認"} · 讀值 {taipeiTime(capacity.observed_at)}，
+          有效至 {taipeiTime(capacity.valid_until)}</>}</dd>
+      {(Object.keys(planDetails) as (keyof typeof planDetails)[]).map(name =>
+        <Fragment key={name}><dt>{planDetails[name]}</dt><dd>{terms[name] ?? "未定"}</dd></Fragment>)}
+      <dt>生效期間</dt><dd>{terms.effective_from ?? "未定"} 至 {terms.valid_until ?? "未定"}</dd>
+      <dt>成本假設</dt><dd>{terms.costs?.map(cost => <p key={cost.source_ref}>{cost.category && costKinds[cost.category]}
+        {" "}{cost.amount} {cost.currency} · {cost.source_ref}{cost.allocation_ref && " · 分攤依據 " + cost.allocation_ref}</p>)}</dd>
+    </dl>
+  </section>;
+}
+
+function ServicePlan({ fetcher, source, confirmed, session }: PlanProps & {session: PlanSession}) {
   const [record, show] = useState<Awaited<ReturnType<typeof planRequest>>>();
   const [message, report] = useState("");
   const [busy, pending] = useState(false);
   const [failure, fail] = useState<"failed" | "denied" | "changed" | "unknown">();
   const [readAt, timestamp] = useState("");
   const running = useRef(false);
-  const { operation, version } = source;
+  const { operation, version, target } = source;
   const token = JSON.stringify([source.scope, source.id, version]);
   const creating = operation === "create_service_plan" && version === 0;
-  const ready = !failure && !busy && !session.attempted.has(token) && operation
+  const attempted = session.attempted.get(token);
+  const locked = attempted && !(attempted.refused && attempted.confirmed !== confirmed);
+  const ready = !failure && !busy && !locked && operation && validTarget(target)
     && Object.hasOwn(planActions, operation) && (creating ? !record : record?.version === version);
-  const terms = record?.terms;
+  const current = record?.selling;
   async function request(write: boolean) {
-    if (running.current || (write && (!ready || session.attempted.has(token)))) return;
+    if (running.current || (write && !ready)) return;
     if (write) {
-      if (!operation) return;
-      if (!confirmImpact({subject: source.id + " · " + source.summary, version,
-        amount: terms?.amount ? terms.amount + " " + terms.currency : "依方案原件",
-        effective: terms?.effective_from ?? "依方案原件",
+      if (!operation || !target) return;
+      // A decision can be about the version on sale while a newer draft is open. Confirm the one it names.
+      if (!confirmImpact({subject: source.id + " · " + source.summary,
+        version: `狀態版 ${version} · 第 ${target.number} 版（${target.offer_version ?? "版本未定"}）`,
+        amount: target.amount ? target.amount + " " + target.currency : "未定", effective: target.effective_from ?? "未定",
         consequence: planActions[operation] + "，不變更現有契約。"})) return;
-      session.attempted.set(token, {key: idempotencyKey(operation), sent: new Date().toISOString()});
+      session.attempted.set(token, {key: idempotencyKey(operation), sent: new Date().toISOString(), confirmed});
     }
     running.current = true;
     pending(true);
@@ -463,7 +551,7 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
     report("");
     try {
       const result = await planRequest(fetcher, source, write ? session.attempted.get(token)!.key : undefined);
-      if (write) report("已登記，請查閱最新方案");
+      if (write) report(`已登記，請查閱最新方案 · 第 ${result.number} 版 · ${planStates[result.status]}`);
       else {
         show(result);
         timestamp(new Date().toISOString());
@@ -471,6 +559,7 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
       }
     } catch (error) {
       const status = error instanceof QuoteError ? error.status : 0;
+      if (write && error instanceof QuoteError && refusedWrite(error)) session.attempted.get(token)!.refused = true;
       if (!write && status === 404 && creating && error instanceof QuoteError && error.code === "PLAN_NOT_FOUND") {
         show(undefined);
         report("尚未建立此方案");
@@ -492,27 +581,24 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
     {busy && <StatePanel kind="loading" title="正在核對方案原件" />}
     {failure === "denied" && <StatePanel kind="denied" reference="S13.1" />}
     {failure === "failed" && <StatePanel kind="failed" title="方案查詢失敗" reference="S13.1" retry={() => request(false)} />}
+    {failure === "failed" && <p role="status">無法確認有效價格與容量，取得原版本前不可提出新報價。</p>}
     {failure === "changed" && <StatePanel kind="changed" viewed={String(version)}
       current={record && record.version !== version ? String(record.version) : "待重查"} differences={source.summary} />}
     {failure === "unknown" && <StatePanel kind="unknown" owner="原承辦人" request={source.id}
       sent={session.attempted.get(token)?.sent ?? "待核對"} last={readAt || "尚未查詢"} guidance="請查詢原件，勿重送" />}
     {message && <p role="status">{message}</p>}
     {record && <p>上次查詢 · {readAt}</p>}
-    {record && terms && <section className="panel">
-      <h3>{terms.name} · 第 {record.number} 版 · {planStates[record.status] ?? "待確認"}</h3>
-      <dl>
-        <dt>服務與頻率</dt><dd>{terms.service_scope} · {terms.frequency ?? "未定"}</dd>
-        <dt>固定價格</dt><dd>{terms.amount ?? "未定"} {terms.currency}</dd>
-        <dt>承接上限</dt><dd>{terms.capacity_limit ?? "未定"} {terms.capacity_unit} · {terms.capacity_source_ref}</dd>
-        <dt>生效期間</dt><dd>{terms.effective_from ?? "未定"} 至 {terms.valid_until ?? "未定"}</dd>
-        <dt>成本假設</dt><dd>{terms.costs?.map((cost: {amount: string; currency: string; source_ref: string}) =>
-          <p key={cost.source_ref}>{cost.amount} {cost.currency} · {cost.source_ref}</p>)}</dd>
-      </dl>
-      <p>變更欄位 · {record.changes?.join("、") || "無"}</p>
+    {record && <PlanVersion key={readAt + "latest"} title={current ? "修訂中版本" : "方案版本"} release={record} asOf={record.as_of}>
+      {!!record.gaps?.length && <p>尚缺 · {record.gaps.map(planGap).join("、")}</p>}
+      <p>變更欄位 · {record.changes?.map(planGap).join("、") || "無"}</p>
+    </PlanVersion>}
+    {current && <PlanVersion key={readAt + "selling"} title="現行銷售版本" release={current} asOf={record?.as_of} />}
+    {record && <section className="panel" aria-label="方案紀錄"><h3>方案紀錄</h3>
       <ol>{record.history.map((item: {aggregate_version: number; evidence_id?: string; operation: PlanAction}) =>
         <li key={item.aggregate_version}>{item.aggregate_version} · {planActions[item.operation]} · {item.evidence_id}</li>)}</ol>
     </section>}
-    {ready && <p>待核對原件 · {source.summary} · 狀態版 {version}</p>}
+    {ready && target && <p>待核對原件 · {source.summary} · 狀態版 {version} · 對象第 {target.number} 版 · {target.name} ·{" "}
+      {target.amount ?? "費用未定"} {target.currency} · 生效 {target.effective_from ?? "未定"}</p>}
     <ActionBar primary={ready && operation ? {label: planActions[operation], run: () => request(true)} : undefined}
       condition="請核對最新方案與授權，原操作不會重送。" />
   </section>;
