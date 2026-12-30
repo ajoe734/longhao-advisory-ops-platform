@@ -2,7 +2,7 @@
 
 > **任務邊界聲明**：本文件僅記錄 `DEV-FIX-DB0EC92C33C82A0F`（同版本管理介面與 API 的持續回環開發預覽）之第一輪失敗保存、`a5737db3` 缺陷修正、**離線發布包建置與實跑收據**、分離後之離線／受限操作程序與仍保留之外部／運行環境驗收缺口。本預覽僅使用 `development` 模式、合成身分與 fake/synthetic providers，**不代表** `UX5-UAT` 之正式驗收、7 條 E2E、89 條子流程、60 個畫面、完整 CI 或真實外部整合通過。
 >
-> **當前狀態（2026-12-30 16:37 UTC / 2026-12-31 00:37 CST）**：**已完成同版離線發布包建置、摘要清單、Python 來源／`contracts.ROOT` 定位、無監聽埠 `--check` 與正常維護週期後複核；但預覽服務尚未恢復、不得宣稱已可瀏覽或結案。** 第一輪候選 `be80cb2843e2ccbe2d7032539c941d18c0466517`（PR `#751`）已遭 `Codex` 退修，checkpoint `a5737db32683b602b243a9e8762284d57966f83c` 之舊 §6.3/§6.4 缺陷已於本輪移除修正。目前 `127.0.0.1:8180/admin/` 仍為 `500` 故障狀態，真實瀏覽器驗證與服務重部署／重連／停止恢復演練仍保留待有權管道執行（見 §8）。
+> **當前狀態（2026-12-30 17:01 UTC / 2026-12-31 01:01 CST）**：**已完成同版離線發布包建置、摘要清單與 §6.1/§6.3–§6.5/§7.2/§8 程序加固及隔離假輸入拒絕路徑驗證（見 §6.6）；但預覽服務尚未恢復、不得宣稱已可瀏覽或結案。** 第一輪候選 `be80cb2843e2ccbe2d7032539c941d18c0466517` 與第二輪候選 `931dcaa8f5c3f818112e5d300b999907f45dc2c4`（PR `#751`）均已遭 `Codex` 退修（第二輪獨審結論 `2026-12-30T16:46:45Z`）。本輪保留離線發布包原件不建副本、不啟停 VM 服務，修正後**保留待線上證據狀態**，不因離線檢查轉綠反覆送完整驗收。目前 `127.0.0.1:8180/admin/` 仍為 `500` 故障狀態，真實瀏覽器驗證與服務重部署／重連／停止恢復演練仍保留待有權管道執行（見 §8）。
 
 ## 1. 任務識別、母卡接回與重查確認
 
@@ -201,9 +201,10 @@
 | Log 檔案（第一輪） | `/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/worktrees/auto/antigravity2-dev-fix-db0ec92c33c82a0f/ux5-dev-preview.log`（**現已 `(deleted)`**） |
 | 顯式環境變數（第一輪） | `LONGHAO_ENV=development`、`LONGHAO_SYNTHETIC_PROVIDERS=true`、`LONGHAO_BIND_HOST=127.0.0.1`、`LONGHAO_PORT=8180`、`LONGHAO_ADMIN_ROOT=<auto 工作樹>/apps/admin/dist`、`LONGHAO_MODULE_MANIFEST=<auto 工作樹>/project/module-manifest.json`、`LONGHAO_EVENT_REGISTRY=<auto 工作樹>/events/registry.json`、`PYTHONPATH=<auto 工作樹>/apps/api/src`、`PYTHONUNBUFFERED=1` |
 
-### 3.1 第一輪獨審退修失敗保存（`Finding #1`：阻斷可瀏覽性及版本核實）
+### 3.1 獨審退修失敗保存（`Finding #1`：連續兩輪阻斷可瀏覽性及版本核實）
 
-- **Codex 獨立重連時間**：`2026-12-30 16:19–16:21 UTC`；**Owner 唯讀覆核時間**：`2026-12-30 16:22–16:26 UTC`（`2026-12-31 00:22–00:26 CST`）。
+- **第一輪 Codex 獨立重連**：`2026-12-30 16:19–16:21 UTC`（`16:22:07Z` 退修）；**Owner 唯讀覆核**：`2026-12-30 16:22–16:26 UTC`（`2026-12-31 00:22–00:26 CST`）。
+- **第二輪 Codex 獨立重連（候選 `931dcaa8f5c3f818112e5d300b999907f45dc2c4`）**：`2026-12-30 16:43–16:45 UTC`（`16:46:45Z` 退修，`codex-20261230T164218Z-b2bcea2d`）。`systemctl --user show longhao-ux5-dev-preview.service` 仍為舊 `InvocationID 19cbc9ca9ce6413d97423f692074b1e9`、`active/running`、`MainPID=2721536`、`NRestarts=0`；`readlink /proc/2721536/cwd` 與 `/proc/2721536/fd/1` 均指向第一輪 auto 工作樹 `(deleted)`。`16:44:33Z` `GET /admin` 為 `307`、`/admin/` 與 `/admin/index.html` 為 `500`、`/admin/assets/` 下 `index-uFNxmsBV.js`、`.map`、`index-DD5yjbf8.css` 均 `404`（HTTP 200 與 SHA-256 比對 `5/5` 失敗，exit `1`）；`16:45:54Z` `curl` 重查 `/admin/` 再得 `500`。舊服務 `/health/live`、`/health/ready` 仍 `200`（`14/14`、`82` events），合成身分 `GET` 正向 `200`、`sales` 讀 `modules` `403`，**僅證明舊記憶體 API 存活，不證明可瀏覽性或新發布包已載入**。
 - **程序存活但底層目錄已遭刪除**：
   - `readlink /proc/2721536/cwd` → `/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/worktrees/auto/antigravity2-dev-fix-db0ec92c33c82a0f (deleted)`
   - `readlink /proc/2721536/fd/1` → `/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/worktrees/auto/antigravity2-dev-fix-db0ec92c33c82a0f/ux5-dev-preview.log (deleted)`
@@ -235,21 +236,21 @@
 
 ## 4. 靜態資源、UX5 畫面與合成 API 實測（區分歷史紀錄與失敗現況）
 
-### 4.1 入口與靜態資源檢查（第一輪成功 vs 退修後失敗現況）
+### 4.1 入口與靜態資源檢查（第一輪成功 vs 退修後連續兩輪失敗現況）
 
-| 路徑 | 第一輪啟動當下（23:58 CST） | Codex 獨審（16:19–16:21 UTC） | Owner 唯讀覆核（16:22–16:26 UTC） | 說明 |
-| --- | ---: | ---: | ---: | --- |
-| `GET /health/live` | `200` | `200` | `200` | 僅反映程序存活 |
-| `GET /health/ready` | `200` | `200` | `200` | `app.py:226-249` 未檢查磁碟資產，故仍顯示 `14/14`、`82` events |
-| `GET /admin` | `307` | `307`（轉向失敗 `/admin/`） | `307` | 導向 `/admin/` 後同樣 `500` |
-| `GET /admin/` | `200`（SHA-256 `MATCH`） | `500` | `500` | `admin_shell` 讀不到已刪除 `dist/index.html` |
-| `GET /admin/index.html` | `200` | `500` | `500` | 同上 |
-| `GET /admin/assets/index-uFNxmsBV.js` | `200`（SHA-256 `MATCH`） | `404` | `404` | `StaticFiles` 讀不到已刪除 `dist/assets` |
-| `GET /admin/assets/index-DD5yjbf8.css` | `200`（SHA-256 `MATCH`） | `404` | `404` | 同上 |
-| `GET /admin/assets/index-uFNxmsBV.js.map` | `200` | `404` | `404` | 同上 |
-| `GET /internal/platform/dev-identities` | `200`（`64` 個合成身分） | 未重複列數 | 未重打（保留 Codex 已驗結果） | `tenant_id=3e624789-e990-5c6b-bf39-82de2afce2c8` |
+| 路徑 | 第一輪啟動當下（23:58 CST） | Codex 第一輪獨審（16:19–16:21 UTC） | Owner 唯讀覆核（16:22–16:26 UTC） | Codex 第二輪獨審（16:43–16:45 UTC） | 說明 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `GET /health/live` | `200` | `200` | `200` | `200` | 僅反映程序存活 |
+| `GET /health/ready` | `200` | `200` | `200` | `200` | `app.py:226-249` 未檢查磁碟資產，故仍顯示 `14/14`、`82` events |
+| `GET /admin` | `307` | `307`（轉向失敗 `/admin/`） | `307` | `307` | 導向 `/admin/` 後同樣 `500` |
+| `GET /admin/` | `200`（SHA-256 `MATCH`） | `500` | `500` | `500`（`16:44:33Z` & `16:45:54Z`） | `admin_shell` 讀不到已刪除 `dist/index.html` |
+| `GET /admin/index.html` | `200` | `500` | `500` | `500` | 同上 |
+| `GET /admin/assets/index-uFNxmsBV.js` | `200`（SHA-256 `MATCH`） | `404` | `404` | `404` | `StaticFiles` 讀不到已刪除 `dist/assets` |
+| `GET /admin/assets/index-DD5yjbf8.css` | `200`（SHA-256 `MATCH`） | `404` | `404` | `404` | 同上 |
+| `GET /admin/assets/index-uFNxmsBV.js.map` | `200` | `404` | `404` | `404` | 同上 |
+| `GET /internal/platform/dev-identities` | `200`（`64` 個合成身分） | 未重複列數 | 未重打（保留 Codex 已驗結果） | 正向 API 已核對 | `tenant_id=3e624789-e990-5c6b-bf39-82de2afce2c8` |
 
-- 第一輪 §2 資產 hash 探測在 Codex 獨立重連時 **5/5 失敗（exit `1`）**。本輪離線作業未重打服務。
+- 第一輪 §2 資產 hash 探測在 Codex 兩輪獨立重連時均為 **5/5 失敗（exit `1`）**。本輪離線作業未重打服務。
 
 ### 4.2 UX5 畫面標註更正與真實瀏覽器驗證清單（Finding #3）
 
@@ -263,16 +264,16 @@
 | UX5 畫面（`docs/ux-v5/coverage.md`） | 修正前錯誤標註 | 正確元件、路徑與觸發操作 | 實際來源碼依據 | 對應合成 API |
 | --- | --- | --- | --- | --- |
 | `UI-01`（非 `S00.2`）客戶搜尋入口 | 第一輪誤標為 `S00.2 / UI-01` | `#/customers`（`CustomerSearchScreen`）是客戶搜尋與總覽入口，不可代替 `S00.2` | `apps/admin/src/screens/onboarding.tsx:39-64` | `GET /api/v1/customers?limit=50` |
-| **`S00.2`** 客戶 360：同一客戶的工作上下文 | 第一輪混列 `UI-01` 與 `UI-02` | **`UI-02`** 客戶 360：`#/customers/<customer_id>`（由 `#/customers` 點選客戶進入） | `apps/admin/src/screens/onboarding.tsx:66-100`（`Customer360Screen`） | `GET /api/v1/customers/:id/360` |
-| **`S05.1`** 決策收件與事件工作頁 | 第一輪誤以 `UI-11` 研究候選清單代替 | 先進 `#/research/candidates`（`UI-11` `CandidateQueueScreen`），**點擊連結「投資決策事件佇列」**進入 `#/research/candidates/decision-inbox`（`DecisionInbox`） | `apps/admin/src/screens/research.tsx:108-127,129-136`；`apps/admin/src/features/decision/view.ts:8-9`（`INBOX_PATH`） | `GET /api/v1/decision-cases?...`（`apps/admin/src/features/decision/api.ts:224`） |
-| **`S14.1`** 履約日程與待安排工作 | 第一輪誤以預設客服案件佇列代替 | 先進 `#/support`（`ServiceWorkspaceQueueScreen`，預設 `area="cases"` 僅讀取 `/service-cases`），**點擊按鈕「履約日程」**切換為 `area="schedule"` 掛載 `<ServiceSchedule>` | `apps/admin/src/screens/serviceWorkspace.tsx:24-39`；`apps/admin/src/features/service/ServiceSchedule.tsx:24-45` | `GET /api/v1/service-schedule?limit=25&view=unscheduled`（`ServiceWorkspaceApi.schedule` 於 `apps/admin/src/features/service/api.ts`） |
+| **`S00.2`** 客戶 360：同一客戶的工作上下文 | 第一輪混列 `UI-01` 與 `UI-02` | **`UI-02`** 客戶 360：`#/customers/<customer_id>`（由 `#/customers` 點擊合成客戶甲列的「**開啟**」按鈕進入） | `apps/admin/src/features/customer_identity_application/CustomerSearch.tsx:46`、`apps/admin/src/screens/onboarding.tsx:65-74`（`Customer360Screen`） | `GET /api/v1/customers/:id/360` |
+| **`S05.1`** 決策收件與事件工作頁 | 第一輪誤以 `UI-11` 研究候選清單代替 | 先進 `#/research/candidates`（`UI-11` `CandidateQueueScreen`），**點擊連結「投資決策事件佇列」**進入 `#/research/candidates/decision-inbox`（`DecisionInbox`） | `apps/admin/src/screens/research.tsx:108-135`；`apps/admin/src/features/decision/view.ts:8-9`（`INBOX_PATH`） | `GET /api/v1/decision-cases?...`（`apps/admin/src/features/decision/api.ts:224`） |
+| **`S14.1`** 履約日程與待安排工作 | 第一輪誤以預設客服案件佇列代替 | 先進 `#/support`（`ServiceWorkspaceQueueScreen`，預設 `area="cases"` 僅讀取 `/service-cases`），**點擊按鈕「履約日程」**切換為 `area="schedule"` 掛載 `<ServiceSchedule>` | `apps/admin/src/screens/serviceWorkspace.tsx:24-37`；`apps/admin/src/features/service/ServiceSchedule.tsx:25-45` | `GET /api/v1/service-schedule?limit=25&view=unscheduled`（`ServiceWorkspaceApi.schedule` 於 `apps/admin/src/features/service/api.ts`） |
 
 #### 待於授權真實瀏覽器執行之可重現驗證劇本（至少 3 個實際 UX5 畫面）
 
 待 §8 解除（有權管道依 §6.4 啟動 `8180` 預覽並於授權 Chrome/Edge 經 `ssh -N -L 8180:127.0.0.1:8180` 或授權瀏覽器主機連線）後，逐項執行並記錄 DevTools Network（HTML/JS/CSS/API 狀態與大小）與 Console（`console.error`／`pageerror`／failed requests）：
 
 1. **`S00.2`（`UI-02` 客戶 360）**：
-   - 開啟 `http://127.0.0.1:8180/admin/?as=cms-operator#/customers`（`UI-01` 搜尋入口，確認 `/admin/` HTML、主 JS/CSS 皆 `200` 且 `GET /api/v1/customers?limit=50` 為 `200`）→ 點選「合成客戶甲」導覽至 `#/customers/<新 seed customer_id>`。
+   - 開啟 `http://127.0.0.1:8180/admin/?as=cms-operator#/customers`（`UI-01` 搜尋入口，確認 `/admin/` HTML、主 JS/CSS 皆 `200` 且 `GET /api/v1/customers?limit=50` 為 `200`）→ 點擊「合成客戶甲」列之「**開啟**」按鈕（`CustomerSearch.tsx:46`）導覽至 `#/customers/<新 seed customer_id>`。
    - 預期結果：畫面渲染 `UI-02・M01 :: Customer 360`；觸發 `GET /api/v1/customers/<customer_id>/360` (`200`)；顯示契約／權益區塊且無資源 `4xx/5xx` 或未捕捉錯誤。
 2. **`S05.1`（決策收件與事件工作頁）**：
    - 開啟 `http://127.0.0.1:8180/admin/?as=analyst#/research/candidates`（確認 `GET /api/v1/research-candidates?limit=50` 為 `200`）→ **點擊「投資決策事件佇列」連結**導覽至 `#/research/candidates/decision-inbox`。
@@ -322,70 +323,114 @@ Codex 於 `2026-12-30 16:19–16:21 UTC` 以正式開發身分重新核對 `127.
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 本輪結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| **Finding #1**：阻斷可瀏覽性及版本核實（`be80cb28...` 退出後 `/admin/` `500`、資產 `404`） | `apps/api/src/longhao_platform/http.py:209-220`、`app.py:226-249`；`evidence/ux5-dev-preview.md` §2–§4.1、§6 | 第一輪重現 `cwd`/`fd/1` `(deleted)`、`/admin/` `500`、hash 5/5 fail → **本輪已完成**不受 worktree 回收影響之 `git archive` 離線發布包並通過正常維護週期覆核（§2.2–§2.4） | `git archive`、`npm run build` (`BUILD_RC=0`)、`927/927` 交叉比對 (`exit 0`)、`T0=16:34:37Z` → `T1=16:36:53Z` 後 `932/932` 一致 (`exit 0`)；`DEPLOY_SHA=8bba80d0...` | **保留未驗**：尚未啟停或切換 live `127.0.0.1:8180`（無獲准部署管道），目前線上 `/admin/` 仍為 `500` |
-| **Finding #2**：舊 §6.3 `git worktree add` 與 `main.ROOT`、舊 §6.4 `git HEAD` 驗版錯誤 | `worktree_maintenance.py`（`respect_retention=False` 列舉全部 worktree）；`apps/api/src/longhao_platform/contracts.py:15`（`ROOT`）；`modules/decision/synthetic.py:32-39`（`LONGHAO_DECISION_SQLITE_PATH`）；`evidence/ux5-dev-preview.md` §6、§7 | `a5737db3` 使用 `worktree add`／`main.ROOT`／`git HEAD` → 本輪全數移除，改用 `git archive`（無 `.git`）、`contracts.ROOT`、`RELEASE_MANIFEST.json` 驗版，並將離線準備與受限啟動分離，外置 M05 SQLite | Python 定位探針 (`PROBE_EXIT=0`)、乾淨離線 `longhao_platform.main --check` (`CHECK_EXIT=0`, `14/14`, `82` events, `0` extra)、`git worktree list` 無該目錄 | **保留未驗**：未在主機執行 §6.3–§6.5 啟動、重連驗版與停止／恢復演練 |
-| **Finding #3**：§4.2 缺真實瀏覽器載入與導覽證據，且 `S00.2`／`S05.1`／`S14.1` 標註有誤 | `docs/ux-v5/coverage.md`；`onboarding.tsx`、`research.tsx`、`decision/view.ts`、`decision/api.ts`、`serviceWorkspace.tsx`、`ServiceSchedule.tsx` | 舊 §4.2 標註錯誤 → 已更正並保留歷史 `jsdom` 勘誤與真實瀏覽器可重現操作劇本 | 靜態核對上述檔案與 `coverage.md`；本 VM 無 Chrome/Chromium/Edge | **保留未驗**：缺授權真實瀏覽器對同版 `S00.2`／`S05.1`／`S14.1` 之載入與導覽收據 |
-| 驗收 1：固定最新 `origin/dev` 完整 SHA 並同版建置管理介面與啟動 API | `evidence/ux5-dev-preview.md` §2、§6.1、§6.4 | `origin/dev` = `8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32`；**已完成**同版離線發布包、前端 `dist`、逐檔摘要與離線 `--check` | `RELEASE_MANIFEST.json`（`b04e4b93...`）、`BUILD_RC=0`、`PROBE_EXIT=0`、`CHECK_EXIT=0` | **部分完成（不宣稱整項通過）**：API 實機啟動仍受服務禁令與無獲准部署管道約束 |
-| 驗收 2：在未占用回環埠提供可瀏覽 `/admin/` 且合成資料經正常 API 讀取 | `127.0.0.1:8180`、`longhao-ux5-dev-preview.service` | 僅留第一輪 API 層 18 項 `200`／負向 `403`（`Codex` 已驗）；現況 `/admin/` `500`、資產 `404` | §4.1 失敗紀錄；未重啟服務 | **等外部條件**：缺有權部署管道啟動及 HTTP／合成 API 實測 |
-| 驗收 3：實測具體 UX5 畫面載入及導覽，無阻斷錯誤 | `evidence/ux5-dev-preview.md` §4.2 | 僅有標註更正與劇本，無真實瀏覽器收據 | 無 | **等外部條件**：缺授權真實瀏覽器 `S00.2`／`S05.1`／`S14.1` 實測（`jsdom` 不替代） |
-| 驗收 4：執行者結束後獨立審查者重連確認存活並核對實際版本 | `evidence/ux5-dev-preview.md` §3、§7.2 | 第一輪 `Codex` 重連確認目錄已刪除、`/admin/` `500`、hash 5/5 失敗 | `Codex` 退修紀錄（`2026-12-30T16:22:07Z`） | **等外部條件**：待有權啟動後由 `Codex` 依 §7.2 獨立重連（存活與 health/ready `200` 不足以通過） |
-| 驗收 5：交付完整 SHA、網址、埠、隔離目錄、存活證據及停止／恢復方式 | `evidence/ux5-dev-preview.md` §1–§8 | 已交付完整 SHA、實際離線發布包路徑、摘要清單、`RELEASE_MANIFEST.json` 驗版及分離後停止／恢復程序 | §2.2–§2.4、`validate_docs.py`、`validate_contracts.py`、`git diff --check` | **部分完成**：存活證據與停止／恢復實演保留待實測 |
+| **Finding #1**：阻斷可瀏覽性及版本核實（`be80cb28...`、`931dcaa8...` 連續兩輪退出後 `/admin/` `500`、資產 `404`） | `apps/api/src/longhao_platform/http.py:209-220`、`app.py:226-249`；`evidence/ux5-dev-preview.md` §2–§4.1、§6 | 兩輪均重現 `cwd`/`fd/1` `(deleted)`、`/admin/` `500`、hash `5/5` fail → 離線發布包已存在且 `932/932` 一致；本輪已完成 §6.1/§6.3–§6.5 程序加固與 §6.6 隔離拒絕驗證，**未切換 live 服務** | `Codex` 第二輪 `16:43–16:45Z` 重現 `/admin/` `500`；離線發布包 `RELEASE_MANIFEST.json` (`b04e4b93...`) 與 §6.6 假輸入測試（見下文） | **保留未驗（阻斷）**：尚未啟停或切換 live `127.0.0.1:8180`（無獲准部署管道），目前線上 `/admin/` 仍為 `500`；舊 API `200` 與離線 `932/932` 不得代替可瀏覽性 |
+| **Finding #2**：程序缺口（`a5737db3` 錯誤路徑；`931dcaa8` §6.1 僅印摘要、§6.4 忽略 stop 失敗且缺歸屬／埠釋放檢查、§6.5 漏端點與 API） | `worktree_maintenance.py`；`contracts.py:15`；`modules/decision/synthetic.py:32-39`；`evidence/ux5-dev-preview.md` §6.1、§6.3–§6.6、§7.2、§8 | `931dcaa8` 僅印 manifest 摘要、用 `2>/dev/null \|\| true` 忽略 stop 失敗、§6.5 漏 `/admin` `307`/`index.html`/`/health/live`/API → **本輪已全數修正並統一檢查清單**，以不觸及 VM 服務之假輸入驗證全部拒絕路徑均停機拒絕 | 本輪重跑真實發布包 §6.1 (`exit 0`) 與 §6.6 隔離假輸入正反例矩陣（全部預期 exit `1`/`0`，詳見 §6.6） | **保留未驗**：未在實機執行 §6.3–§6.5 啟動、重連驗版與停止／恢復實演 |
+| **Finding #3**：§4.2 缺真實瀏覽器載入與導覽證據（`S00.2`／`S05.1`／`S14.1`） | `docs/ux-v5/coverage.md`；`CustomerSearch.tsx:46`、`onboarding.tsx:65-74`、`research.tsx:108-135`、`decision/view.ts:8-9`、`decision/api.ts:224`、`serviceWorkspace.tsx:24-37`、`ServiceSchedule.tsx:25-45` | `931dcaa8` 已改正路由，本輪再補齊 `S00.2`「開啟」按鈕定位引用 | 靜態核對上述檔案；本 VM 無 Chrome/Chromium/Edge | **保留未驗**：缺授權真實瀏覽器對同版 `S00.2`／`S05.1`／`S14.1` 之載入、導覽、Network 與 Console 原件（`jsdom` 不替代） |
+| 驗收 1：固定最新 `origin/dev` 完整 SHA 並同版建置管理介面與啟動 API | `evidence/ux5-dev-preview.md` §2、§6.1、§6.4 | `origin/dev` = `8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32`；離線發布包、固定摘要比較與 §6.4 啟動前重核 `origin/dev` 門檻已補齊 | `RELEASE_MANIFEST.json`（`b04e4b93...`）、更新後 §6.1 實跑 `exit 0`（`14/14`、`82` events） | **等外部條件**：缺獲准服務啟動與實際載入版本收據（禁止本輪啟停 VM 服務） |
+| 驗收 2：在未占用回環埠提供可瀏覽 `/admin/` 且合成資料經正常 API 讀取 | `127.0.0.1:8180`、`longhao-ux5-dev-preview.service` | 僅留舊服務 API 層 `200`/`403`；現況 `/admin/` `500`、資產 `404` | §4.1 兩輪失敗紀錄；§6.5 已統一完整檢查清單與腳本 | **等外部條件**：缺獲准切換後的實際 HTTP（`307`/`200`/逐檔摘要）與合成 API 正反例證據 |
+| 驗收 3：實測具體 UX5 畫面載入及導覽，無阻斷錯誤 | `evidence/ux5-dev-preview.md` §4.2 | 僅有更正後對照與操作劇本，無真實瀏覽器收據 | 無 | **等外部條件**：缺同一 VM 入口授權真實瀏覽器操作及 Network／Console 原件 |
+| 驗收 4：執行者結束後獨立審查者重連確認存活並核對實際版本 | `evidence/ux5-dev-preview.md` §3、§7.2 | 兩輪 `Codex` 重連均確認目錄已刪除、`/admin/` `500`、hash `5/5` 失敗 | `Codex` 第二輪退修紀錄（`2026-12-30T16:46:45Z`） | **等外部條件**：缺啟動者退出後由 `Codex` 依 §7.2 獨立重連的同版收據 |
+| 驗收 5：交付完整 SHA、網址、埠、隔離目錄、存活證據及停止／恢復方式 | `evidence/ux5-dev-preview.md` §1–§8 | **程序與定位已補齊**：完整 SHA、入口、埠、隔離目錄、固定摘要比較、歸屬檢查、停止失敗即停、埠釋放及統一端點清單已完成並通過 §6.6 假輸入驗證 | §2.2–§2.4、§6.1–§6.6、`validate_docs.py`、`validate_contracts.py`、公開庫檢查、`git diff --check` | **部分完成（不宣稱該項驗收通過）**：線上存活證據及停止／恢復實演明確未取得，保留待實測 |
 
-## 6. 離線發布包驗證與受限服務操作程序（完全分離）
+## 6. 離線發布包驗證與受限服務操作程序（完全分離、Fail-Closed）
 
 > [!WARNING]
-> **已作廢（不得再使用）**：
+> **已作廢並移除（不得再使用）**：
 > 1. 第一輪 §6 沿用 `.artifacts/worktrees/auto/...` 的啟動方式（會遭 worker 結束回收）。
-> 2. 前次 checkpoint `a5737db3` §6.3 的 `git worktree add` 與 `longhao_platform.main.ROOT`、§6.4 的 `git HEAD` 驗版與 `PREVIEW_MANIFEST.json`（會被現役 `worktree_maintenance.py` 列舉回收，且 `main` 無 `ROOT` 屬性）。
+> 2. 前次 checkpoint `a5737db3` §6.3 的 `git worktree add` 與 `longhao_platform.main.ROOT`、§6.4 的 `git HEAD` 驗版與 `PREVIEW_MANIFEST.json`。
+> 3. 第二輪候選 `931dcaa8` §6.1 僅列印 `manifest_sha256` 未與 §1 固定值比對、§6.4 以 `2>/dev/null || true` 忽略 `stop`/`reset-failed` 失敗且缺服務歸屬與 `8180` 釋放確認、§6.5 遺漏 `/admin` `307`／`/admin/index.html`／`/health/live`／合成 API 正反例之舊路徑。
 
-### 6.1 離線發布包完整性驗證（不啟停服務，可隨時重驗）
+### 6.1 離線發布包完整性驗證（不啟停服務，固定摘要比較與缺資產拒絕）
 
-本輪已由上述 §2.2 步驟建立發布包；任何審查者或操作者可於離線狀態直接重驗（不含 `.git`、不依賴 `git HEAD` 或 `node_modules`）：
+本輪已由 §2.2 步驟建立發布包；任何審查者或操作者可於離線狀態直接重驗（不含 `.git`、不依賴 `git HEAD` 或 `node_modules`）。`EXPECTED_MANIFEST_SHA256` 預設固定為 §1 所記之摘要；**不符立即停止**。
 
 ```bash
 set -euo pipefail
-REPO=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform
-DEPLOY_SHA=8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32
-RELEASE_DIR="$REPO/.artifacts/previews/ux5-${DEPLOY_SHA}"
-VENV_PY="$REPO/.venv/bin/python3"
+REPO="${REPO:-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform}"
+DEPLOY_SHA="${DEPLOY_SHA:-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32}"
+EXPECTED_MANIFEST_SHA256="${EXPECTED_MANIFEST_SHA256:-b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04}"
+RELEASE_DIR="${RELEASE_DIR:-$REPO/.artifacts/previews/ux5-${DEPLOY_SHA}}"
+VENV_PY="${VENV_PY:-$REPO/.venv/bin/python3}"
+GIT_BIN="${GIT_BIN:-git}"
+
+# 0. 必須提供 64 字元十六進位固定摘要，不接受空值
+case "$EXPECTED_MANIFEST_SHA256" in
+  [0-9a-f][0-9a-f]*) test "${#EXPECTED_MANIFEST_SHA256}" -eq 64 ;;
+  *) echo "FAIL: invalid EXPECTED_MANIFEST_SHA256" >&2; exit 1 ;;
+esac
 
 # 1. 目錄存在、無 .git、未註冊為 worktree、不在 auto 目錄、0 symlink、0 .pyc
 test -d "$RELEASE_DIR"
 test ! -e "$RELEASE_DIR/.git"
-if git -C "$REPO" worktree list --porcelain | grep -F "$RELEASE_DIR"; then
-  echo "FAIL: found in git worktree list"; exit 1
+if "$GIT_BIN" -C "$REPO" worktree list --porcelain | grep -F "$RELEASE_DIR"; then
+  echo "FAIL: found in git worktree list" >&2; exit 1
 fi
-case "$RELEASE_DIR" in *"/.artifacts/worktrees/auto/"*) echo "FAIL: inside auto worktrees"; exit 1;; esac
+case "$RELEASE_DIR" in *"/.artifacts/worktrees/auto/"*) echo "FAIL: inside auto worktrees" >&2; exit 1;; esac
 test -z "$(find "$RELEASE_DIR" -type l)"
 test -z "$(find "$RELEASE_DIR" \( -name "*.pyc" -o -name "__pycache__" \))"
 
-# 2. 逐檔核對 RELEASE_MANIFEST.json（含 source_files 與 dist_files，並與 git archive 交叉比對）
-REPO="$REPO" DEPLOY_SHA="$DEPLOY_SHA" RELEASE_DIR="$RELEASE_DIR" "$VENV_PY" -B - <<'PY'
-import hashlib, io, json, os, pathlib, subprocess, tarfile
+# 2. 先核對 RELEASE_MANIFEST.json 固定摘要，再逐檔比對 source_files、dist_files、HTML 引用資產與 git archive
+REPO="$REPO" DEPLOY_SHA="$DEPLOY_SHA" EXPECTED_MANIFEST_SHA256="$EXPECTED_MANIFEST_SHA256" RELEASE_DIR="$RELEASE_DIR" GIT_BIN="$GIT_BIN" "$VENV_PY" -B - <<'PY'
+import hashlib, io, json, os, pathlib, re, subprocess, tarfile
 
 repo = pathlib.Path(os.environ["REPO"])
 sha = os.environ["DEPLOY_SHA"]
+expected_manifest_sha = os.environ["EXPECTED_MANIFEST_SHA256"]
 d = pathlib.Path(os.environ["RELEASE_DIR"])
+git_bin = os.environ["GIT_BIN"]
+
 mp = d / "RELEASE_MANIFEST.json"
-m = json.loads(mp.read_text(encoding="utf-8"))
-assert m["product_sha"] == sha, m["product_sha"]
-assert m["release_dir"] == str(d), m["release_dir"]
-assert m["build"]["exit_code"] == 0
+if not mp.is_file():
+    raise SystemExit("FAIL: RELEASE_MANIFEST.json missing")
+raw_manifest = mp.read_bytes()
+actual_manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
+if actual_manifest_sha != expected_manifest_sha:
+    raise SystemExit(
+        f"FAIL: RELEASE_MANIFEST.json sha256 mismatch: actual={actual_manifest_sha} expected={expected_manifest_sha}"
+    )
+
+m = json.loads(raw_manifest.decode("utf-8"))
+assert m["product_sha"] == sha, f"product_sha mismatch: {m['product_sha']} != {sha}"
+assert m["release_dir"] == str(d), f"release_dir mismatch: {m['release_dir']} != {d}"
+assert m["build"]["exit_code"] == 0, f"build exit_code={m['build']['exit_code']}"
 assert m["build"]["build_time_node_modules_symlink_removed"] is True
 
 expected = {e["path"]: e for e in m["source_files"]}
-expected.update({e["path"]: e for e in m["dist_files"]})
+dist_entries = {e["path"]: e for e in m["dist_files"]}
+expected.update(dist_entries)
 expected["RELEASE_MANIFEST.json"] = None
+
+index_rel = "apps/admin/dist/index.html"
+if index_rel not in dist_entries or not (d / index_rel).is_file():
+    raise SystemExit(f"FAIL: missing required asset {index_rel}")
+
 actual_paths = {p.relative_to(d).as_posix() for p in d.rglob("*") if p.is_file()}
-assert actual_paths == set(expected), f"extra={sorted(actual_paths-set(expected))} missing={sorted(set(expected)-actual_paths)}"
+if actual_paths != set(expected):
+    raise SystemExit(
+        f"FAIL: file inventory mismatch extra={sorted(actual_paths - set(expected))} missing={sorted(set(expected) - actual_paths)}"
+    )
+
 for rel, entry in expected.items():
     if entry is None:
         continue
     data = (d / rel).read_bytes()
-    assert len(data) == entry["bytes"], f"bytes mismatch: {rel}"
-    assert hashlib.sha256(data).hexdigest() == entry["sha256"], f"sha256 mismatch: {rel}"
+    if len(data) != entry["bytes"]:
+        raise SystemExit(f"FAIL: bytes mismatch: {rel} actual={len(data)} expected={entry['bytes']}")
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != entry["sha256"]:
+        raise SystemExit(f"FAIL: sha256 mismatch: {rel} actual={digest} expected={entry['sha256']}")
 
-raw_tar = subprocess.check_output(["git", "-C", str(repo), "archive", "--format=tar", sha, "--", *m["archive_paths"]])
+# 確認 index.html 引用的每一項 /admin/assets/* 資產同時存在於 dist_files 與磁碟
+html = (d / index_rel).read_text(encoding="utf-8")
+refs = sorted(set(re.findall(r'/admin/assets/[^"\'\s>]+', html)))
+if not refs:
+    raise SystemExit("FAIL: no /admin/assets/ references found in index.html")
+for ref in refs:
+    rel = "apps/admin/dist/" + ref.removeprefix("/admin/")
+    if rel not in dist_entries or not (d / rel).is_file():
+        raise SystemExit(f"FAIL: referenced asset missing from dist/manifest: {ref} -> {rel}")
+
+raw_tar = subprocess.check_output([git_bin, "-C", str(repo), "archive", "--format=tar", sha, "--", *m["archive_paths"]])
 archive_entries = []
 with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
     for member in tf.getmembers():
@@ -393,11 +438,17 @@ with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
             data = tf.extractfile(member).read()
             archive_entries.append({"path": member.name.lstrip("./"), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
 archive_entries.sort(key=lambda e: e["path"])
-assert archive_entries == m["source_files"], "source_files differ from git archive"
-print("PASS manifest & git archive:", len(m["source_files"]), "source,", len(m["dist_files"]), "dist,", "manifest_sha256=", hashlib.sha256(mp.read_bytes()).hexdigest())
+if archive_entries != m["source_files"]:
+    raise SystemExit("FAIL: source_files differ from git archive")
+
+print(
+    f"PASS manifest & git archive: {len(m['source_files'])} source, {len(m['dist_files'])} dist, "
+    f"{len(refs)} referenced assets, manifest_sha256={actual_manifest_sha}"
+)
 PY
 
-# 3. 驗證 Python 來源與 longhao_platform.contracts.ROOT 定位，並執行無監聽埠 --check（狀態導向暫存目錄，不污染發布包）
+# 3. 驗證 Python 來源與 longhao_platform.contracts.ROOT 定位，並執行唯讀無監聽埠 --check
+DECISION_SQLITE="${LONGHAO_DECISION_SQLITE_PATH:-:memory:}"
 TMP_STATE=$(mktemp -d)
 trap 'rm -rf "$TMP_STATE"' EXIT
 cd "$RELEASE_DIR"
@@ -431,7 +482,7 @@ LONGHAO_SYNTHETIC_PROVIDERS=true \
 LONGHAO_MODULE_MANIFEST="$RELEASE_DIR/project/module-manifest.json" \
 LONGHAO_EVENT_REGISTRY="$RELEASE_DIR/events/registry.json" \
 LONGHAO_ADMIN_ROOT="$RELEASE_DIR/apps/admin/dist" \
-LONGHAO_DECISION_SQLITE_PATH="$TMP_STATE/m05-decision-inbox.sqlite" \
+LONGHAO_DECISION_SQLITE_PATH="$DECISION_SQLITE" \
 XDG_STATE_HOME="$TMP_STATE/state" \
 "$VENV_PY" -B -m longhao_platform.main --check
 ```
@@ -450,37 +501,247 @@ curl -fsS http://127.0.0.1:8180/health/ready
 curl -sS -o /dev/null -w "admin/:%{http_code}\n" http://127.0.0.1:8180/admin/
 ```
 
-### 6.3 僅停止本預覽（**未執行；須由正式獲准部署管道操作**）
+### 6.3 僅停止本預覽（**未執行；須由正式獲准部署管道操作，Fail-Closed**）
 
-```bash
-systemctl --user stop longhao-ux5-dev-preview.service
-systemctl --user reset-failed longhao-ux5-dev-preview.service 2>/dev/null || true
-# 確認 8180 已釋放，且 5173 / 8080 PID 未變：
-ss -tlnp | grep -E ':(5173|8080|8180)\b'
-```
-
-### 6.4 從已建置之離線發布包受限啟動（**未執行；須由正式獲准部署管道操作**）
-
-> 此程序直接使用 §2.2 已建置完成之離線發布包，**不執行** `git worktree add`、`npm run build` 或依賴任何 `node_modules`；並將可寫執行期狀態／日誌置於發布包外的專用目錄（以免寫入不可變發布包，也不會寫入會被回收的 auto 目錄）。
+> 任何停止動作前**必須**先核對 `unit`、`InvocationID`、`MainPID`、監聽埠 `8180` 擁有者、`/proc/$PID/cwd`、`/proc/$PID/fd/1`（日誌歸屬）、`cmdline` 與 `environ`；**任何一項不符立即拒絕停止**。停止命令**不得忽略失敗**，且停止後必須確認 unit 非運行、`MainPID=0`、`8180` 已釋放、`5173`/`8080` PID 未變。
+>
+> - 退役第一輪舊暫態故障服務（`PID 2721536`）時，必須明確指定其已記錄的 `InvocationID=19cbc9ca9ce6413d97423f692074b1e9`、第一輪 auto 目錄與 log 路徑，並顯式設定 `ALLOW_DELETED_LEGACY=1`。
+> - 停止新發布包預覽時，`ALLOW_DELETED_LEGACY` 維持預設 `0`，任何 `(deleted)` 來源或日誌歸屬皆直接拒絕。
 
 ```bash
 set -euo pipefail
-REPO=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform
-DEPLOY_SHA=8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32
-RELEASE_DIR="$REPO/.artifacts/previews/ux5-${DEPLOY_SHA}"
-RUNTIME_DIR="$REPO/.artifacts/previews/ux5-${DEPLOY_SHA}-runtime"
-VENV_PY="$REPO/.venv/bin/python3"
+SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
+SS_BIN="${SS_BIN:-ss}"
+PROC_ROOT="${PROC_ROOT:-/proc}"
+PREVIEW_UNIT="${PREVIEW_UNIT:-longhao-ux5-dev-preview.service}"
+PREVIEW_PORT="${PREVIEW_PORT:-8180}"
+EXPECTED_UNIT="${EXPECTED_UNIT:-$PREVIEW_UNIT}"
+EXPECTED_INVOCATION_ID="${EXPECTED_INVOCATION_ID:?must set EXPECTED_INVOCATION_ID}"
+EXPECTED_MAIN_PID="${EXPECTED_MAIN_PID:?must set EXPECTED_MAIN_PID}"
+EXPECTED_SOURCE_PATH="${EXPECTED_SOURCE_PATH:?must set EXPECTED_SOURCE_PATH}"
+EXPECTED_LOG_PATH="${EXPECTED_LOG_PATH:?must set EXPECTED_LOG_PATH}"
+ALLOW_DELETED_LEGACY="${ALLOW_DELETED_LEGACY:-0}"
+PROTECTED_PORTS="${PROTECTED_PORTS:-5173 8080}"
 
-# 1. 記錄切換前 5173/8080 PID，並先通過 §6.1 離線發布包完整性與 --check 檢查
-ss -tlnp | grep -E ':(5173|8080|8180)\b' || true
+# 1. 停止前核對 unit / InvocationID / MainPID / 埠擁有者 / 來源與日誌歸屬
+BASELINE_FILE=$(mktemp)
+trap 'rm -f "$BASELINE_FILE"' EXIT
+
+SYSTEMCTL_BIN="$SYSTEMCTL_BIN" SS_BIN="$SS_BIN" PROC_ROOT="$PROC_ROOT" \
+PREVIEW_UNIT="$PREVIEW_UNIT" PREVIEW_PORT="$PREVIEW_PORT" \
+EXPECTED_UNIT="$EXPECTED_UNIT" EXPECTED_INVOCATION_ID="$EXPECTED_INVOCATION_ID" \
+EXPECTED_MAIN_PID="$EXPECTED_MAIN_PID" EXPECTED_SOURCE_PATH="$EXPECTED_SOURCE_PATH" \
+EXPECTED_LOG_PATH="$EXPECTED_LOG_PATH" ALLOW_DELETED_LEGACY="$ALLOW_DELETED_LEGACY" \
+PROTECTED_PORTS="$PROTECTED_PORTS" BASELINE_FILE="$BASELINE_FILE" \
+python3 -B - <<'PY'
+import json, os, pathlib, re, subprocess
+
+def parse_listeners(ss_bin):
+    out = subprocess.check_output([ss_bin, "-tlnp"], text=True)
+    ports = {}
+    for line in out.splitlines():
+        m_port = re.search(r"127\.0\.0\.1:(\d+)\b", line)
+        if not m_port:
+            continue
+        port = m_port.group(1)
+        pids = sorted({int(p) for p in re.findall(r"pid=(\d+)", line)})
+        ports.setdefault(port, set()).update(pids)
+    return {k: sorted(v) for k, v in ports.items()}
+
+def show_unit(systemctl_bin, unit):
+    out = subprocess.check_output([
+        systemctl_bin, "--user", "show", unit,
+        "-p", "Id", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+        "-p", "MainPID", "-p", "InvocationID", "-p", "WorkingDirectory",
+    ], text=True)
+    props = {}
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k] = v
+    return props
+
+unit = os.environ["PREVIEW_UNIT"]
+exp_unit = os.environ["EXPECTED_UNIT"]
+exp_inv = os.environ["EXPECTED_INVOCATION_ID"]
+exp_pid = os.environ["EXPECTED_MAIN_PID"]
+exp_src = os.environ["EXPECTED_SOURCE_PATH"]
+exp_log = os.environ["EXPECTED_LOG_PATH"]
+allow_del = os.environ["ALLOW_DELETED_LEGACY"] == "1"
+preview_port = os.environ["PREVIEW_PORT"]
+protected_ports = os.environ["PROTECTED_PORTS"].split()
+proc_root = pathlib.Path(os.environ["PROC_ROOT"])
+
+if not exp_pid.isdigit() or int(exp_pid) <= 0:
+    raise SystemExit(f"FAIL: invalid EXPECTED_MAIN_PID={exp_pid!r}")
+
+listeners = parse_listeners(os.environ["SS_BIN"])
+protected_before = {p: listeners.get(p, []) for p in protected_ports}
+pathlib.Path(os.environ["BASELINE_FILE"]).write_text(json.dumps(protected_before), encoding="utf-8")
+
+props = show_unit(os.environ["SYSTEMCTL_BIN"], unit)
+if props.get("Id") != exp_unit:
+    raise SystemExit(f"FAIL: unit Id mismatch: actual={props.get('Id')!r} expected={exp_unit!r}")
+if props.get("InvocationID") != exp_inv:
+    raise SystemExit(f"FAIL: InvocationID mismatch: actual={props.get('InvocationID')!r} expected={exp_inv!r}")
+if props.get("MainPID") != exp_pid:
+    raise SystemExit(f"FAIL: MainPID mismatch: actual={props.get('MainPID')!r} expected={exp_pid!r}")
+
+pid_int = int(exp_pid)
+for pp, pids in protected_before.items():
+    if pid_int in pids:
+        raise SystemExit(f"FAIL: MainPID {pid_int} belongs to protected port {pp}")
+
+port_pids = listeners.get(preview_port, [])
+if port_pids and port_pids != [pid_int]:
+    raise SystemExit(f"FAIL: port {preview_port} owned by unexpected PID(s): {port_pids} != [{pid_int}]")
+
+pdir = proc_root / exp_pid
+if not pdir.is_dir():
+    raise SystemExit(f"FAIL: proc dir missing: {pdir}")
+
+def check_link(name, expected):
+    val = os.readlink(pdir / name)
+    allowed = {expected}
+    if allow_del:
+        allowed.add(expected + " (deleted)")
+    if val not in allowed:
+        raise SystemExit(f"FAIL: {name} attribution mismatch: actual={val!r} allowed={sorted(allowed)!r}")
+    if (not allow_del) and "(deleted)" in val:
+        raise SystemExit(f"FAIL: deleted {name}: {val!r}")
+
+check_link("cwd", exp_src)
+check_link("fd/1", exp_log)
+
+cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="replace").split("\0")
+if "longhao_platform.main" not in cmdline:
+    raise SystemExit(f"FAIL: cmdline missing longhao_platform.main: {cmdline!r}")
+if not ("--port" in cmdline and preview_port in cmdline):
+    raise SystemExit(f"FAIL: cmdline missing --port {preview_port}: {cmdline!r}")
+
+env = {}
+for item in (pdir / "environ").read_bytes().decode("utf-8", errors="replace").split("\0"):
+    if "=" in item:
+        k, v = item.split("=", 1)
+        env[k] = v
+if env.get("LONGHAO_PORT") != preview_port or env.get("LONGHAO_BIND_HOST") != "127.0.0.1":
+    raise SystemExit(f"FAIL: environ bind/port mismatch: host={env.get('LONGHAO_BIND_HOST')!r} port={env.get('LONGHAO_PORT')!r}")
+for key in ("PYTHONPATH", "LONGHAO_ADMIN_ROOT"):
+    val = env.get(key, "")
+    if not val.startswith(exp_src):
+        raise SystemExit(f"FAIL: environ {key} mismatch: actual={val!r} expected_prefix={exp_src!r}")
+
+print(f"PASS pre-stop attribution: unit={exp_unit} InvocationID={exp_inv} MainPID={exp_pid} protected={protected_before}")
+PY
+
+# 2. 停止服務（禁止忽略失敗）
+if ! "$SYSTEMCTL_BIN" --user stop "$PREVIEW_UNIT"; then
+  echo "FAIL: systemctl --user stop failed for $PREVIEW_UNIT" >&2
+  exit 1
+fi
+
+# 3. 停止後確認 unit 非運行、MainPID=0、8180 已釋放、受保護埠 PID 未變
+SYSTEMCTL_BIN="$SYSTEMCTL_BIN" SS_BIN="$SS_BIN" PREVIEW_UNIT="$PREVIEW_UNIT" \
+PREVIEW_PORT="$PREVIEW_PORT" BASELINE_FILE="$BASELINE_FILE" \
+python3 -B - <<'PY'
+import json, os, pathlib, re, subprocess
+
+def parse_listeners(ss_bin):
+    out = subprocess.check_output([ss_bin, "-tlnp"], text=True)
+    ports = {}
+    for line in out.splitlines():
+        m_port = re.search(r"127\.0\.0\.1:(\d+)\b", line)
+        if not m_port:
+            continue
+        port = m_port.group(1)
+        pids = sorted({int(p) for p in re.findall(r"pid=(\d+)", line)})
+        ports.setdefault(port, set()).update(pids)
+    return {k: sorted(v) for k, v in ports.items()}
+
+out = subprocess.check_output([
+    os.environ["SYSTEMCTL_BIN"], "--user", "show", os.environ["PREVIEW_UNIT"],
+    "-p", "Id", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", "-p", "MainPID",
+], text=True)
+props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+active = props.get("ActiveState", "")
+load = props.get("LoadState", "")
+main_pid = props.get("MainPID", "")
+if not (load == "not-found" or active == "inactive"):
+    raise SystemExit(f"FAIL: unit not inactive after stop: LoadState={load!r} ActiveState={active!r}")
+if main_pid not in ("", "0"):
+    raise SystemExit(f"FAIL: unit MainPID non-zero after stop: MainPID={main_pid!r}")
+
+listeners = parse_listeners(os.environ["SS_BIN"])
+preview_port = os.environ["PREVIEW_PORT"]
+if listeners.get(preview_port):
+    raise SystemExit(f"FAIL: port {preview_port} still occupied after stop: {listeners[preview_port]}")
+
+protected_before = json.loads(pathlib.Path(os.environ["BASELINE_FILE"]).read_text(encoding="utf-8"))
+for pp, pids_before in protected_before.items():
+    pids_after = listeners.get(pp, [])
+    if pids_after != pids_before:
+        raise SystemExit(f"FAIL: protected port {pp} changed: before={pids_before} after={pids_after}")
+
+print(f"PASS post-stop verification: unit={os.environ['PREVIEW_UNIT']} inactive, port {preview_port} released, protected={protected_before}")
+PY
+```
+
+### 6.4 從已建置之離線發布包受限切換與啟動（**未執行；須由正式獲准部署管道操作，Fail-Closed**）
+
+> 此程序直接使用 §2.2 已建置完成之離線發布包，**不執行** `git worktree add`、`npm run build` 或依賴任何 `node_modules`；並移除所有忽略錯誤路徑（無 `2>/dev/null || true`、無 `ss ... || true`）。啟動前依序執行：(0) 重核最新合併 `origin/dev`、(1) 執行 §6.1（含固定 `RELEASE_MANIFEST.json` 摘要比較）、(2) 若既有預覽仍在執行則必跑 §6.3 歸屬核對與停止、(3) 確認 `127.0.0.1:8180` 確實空出後才呼叫 `systemd-run`。任何一步失敗**立即停止且不得啟動**。
+
+```bash
+set -euo pipefail
+REPO="${REPO:-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform}"
+DEPLOY_SHA="${DEPLOY_SHA:-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32}"
+EXPECTED_MANIFEST_SHA256="${EXPECTED_MANIFEST_SHA256:-b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04}"
+RELEASE_DIR="${RELEASE_DIR:-$REPO/.artifacts/previews/ux5-${DEPLOY_SHA}}"
+RUNTIME_DIR="${RUNTIME_DIR:-$REPO/.artifacts/previews/ux5-${DEPLOY_SHA}-runtime}"
+VENV_PY="${VENV_PY:-$REPO/.venv/bin/python3}"
+GIT_BIN="${GIT_BIN:-git}"
+SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
+SYSTEMD_RUN_BIN="${SYSTEMD_RUN_BIN:-systemd-run}"
+SS_BIN="${SS_BIN:-ss}"
+PROC_ROOT="${PROC_ROOT:-/proc}"
+PREVIEW_UNIT="${PREVIEW_UNIT:-longhao-ux5-dev-preview.service}"
+PREVIEW_PORT="${PREVIEW_PORT:-8180}"
+
+# 0. 重核最新合併 origin/dev SHA；若已前進，立即停止，須同版重建並更新清單與固定摘要
+"$GIT_BIN" -C "$REPO" fetch origin dev
+LATEST_DEV_SHA=$("$GIT_BIN" -C "$REPO" rev-parse origin/dev)
+if [ "$LATEST_DEV_SHA" != "$DEPLOY_SHA" ]; then
+  echo "FAIL: origin/dev advanced ($LATEST_DEV_SHA != $DEPLOY_SHA); rebuild same-SHA bundle and update EXPECTED_MANIFEST_SHA256 first" >&2
+  exit 1
+fi
+
+# 1. 必先通過 §6.1（含固定摘要比較、缺資產檢查、git archive 比對與唯讀 --check）
+bash "${SECTION_6_1_SCRIPT:?set SECTION_6_1_SCRIPT to the §6.1 script path}"
+
+# 2. 檢查既有預覽 unit 狀態；若仍運行，必執行 §6.3（歸屬核對 + 不忽略錯誤停止 + 埠釋放檢查）
+UNIT_PROPS=$("$SYSTEMCTL_BIN" --user show "$PREVIEW_UNIT" -p LoadState -p ActiveState -p MainPID)
+ACTIVE_STATE=$(printf '%s\n' "$UNIT_PROPS" | awk -F= '$1=="ActiveState"{print $2}')
+LOAD_STATE=$(printf '%s\n' "$UNIT_PROPS" | awk -F= '$1=="LoadState"{print $2}')
+OLD_MAIN_PID=$(printf '%s\n' "$UNIT_PROPS" | awk -F= '$1=="MainPID"{print $2}')
+if [ "$LOAD_STATE" != "not-found" ] && { [ "$ACTIVE_STATE" != "inactive" ] || { [ -n "$OLD_MAIN_PID" ] && [ "$OLD_MAIN_PID" != "0" ]; }; }; then
+  bash "${SECTION_6_3_SCRIPT:?set SECTION_6_3_SCRIPT to the §6.3 script path}"
+fi
+
+# 3. 即使 unit 為 inactive，啟動前仍須明確確認 127.0.0.1:8180 已完全釋放
+SS_BIN="$SS_BIN" PREVIEW_PORT="$PREVIEW_PORT" python3 -B - <<'PY'
+import os, re, subprocess
+out = subprocess.check_output([os.environ["SS_BIN"], "-tlnp"], text=True)
+port = os.environ["PREVIEW_PORT"]
+for line in out.splitlines():
+    if re.search(rf"127\.0\.0\.1:{re.escape(port)}\b", line):
+        raise SystemExit(f"FAIL: port {port} is still occupied; refusing to start: {line}")
+print(f"PASS port-free gate: 127.0.0.1:{port} is free")
+PY
+
+# 4. 建立發布包外執行期日誌／狀態目錄並啟動單一預覽（沿用同 unit 與 127.0.0.1:8180）
 mkdir -p "$RUNTIME_DIR/logs" "$RUNTIME_DIR/state"
-
-# 2. 停止舊暫態預覽並切換至已驗證之離線發布包（沿用同 unit 與 127.0.0.1:8180）
-systemctl --user stop longhao-ux5-dev-preview.service 2>/dev/null || true
-systemctl --user reset-failed longhao-ux5-dev-preview.service 2>/dev/null || true
-systemd-run --user \
+"$SYSTEMD_RUN_BIN" --user \
   --unit=longhao-ux5-dev-preview \
-  --description="Longhao UX5 dev preview (127.0.0.1:8180, SHA ${DEPLOY_SHA})" \
+  --description="Longhao UX5 dev preview (127.0.0.1:${PREVIEW_PORT}, SHA ${DEPLOY_SHA})" \
   --working-directory="$RELEASE_DIR" \
   --property=Restart=on-failure \
   --property=RestartSec=3 \
@@ -491,100 +752,320 @@ systemd-run --user \
   --setenv=LONGHAO_ENV=development \
   --setenv=LONGHAO_SYNTHETIC_PROVIDERS=true \
   --setenv=LONGHAO_BIND_HOST=127.0.0.1 \
-  --setenv=LONGHAO_PORT=8180 \
+  --setenv=LONGHAO_PORT="${PREVIEW_PORT}" \
   --setenv=LONGHAO_ADMIN_ROOT="${RELEASE_DIR}/apps/admin/dist" \
   --setenv=LONGHAO_MODULE_MANIFEST="${RELEASE_DIR}/project/module-manifest.json" \
   --setenv=LONGHAO_EVENT_REGISTRY="${RELEASE_DIR}/events/registry.json" \
   --setenv=LONGHAO_DECISION_SQLITE_PATH="${RUNTIME_DIR}/state/m05-decision-inbox.sqlite" \
   --setenv=XDG_STATE_HOME="${RUNTIME_DIR}/state" \
   --setenv=PYTHONUNBUFFERED=1 \
-  "$VENV_PY" -B -m longhao_platform.main --port 8180 --seed demo
+  "$VENV_PY" -B -m longhao_platform.main --port "${PREVIEW_PORT}" --seed demo
 ```
 
-### 6.5 啟動後以 `RELEASE_MANIFEST.json` 驗版（**未執行；無 `git HEAD` 依賴**）
+### 6.5 統一端點與歸屬檢查清單及啟動後驗版（§6.5、§7.2、§8 共用，**未於實機執行**）
+
+本表為 §6.5（操作者切換後自驗）、§7.2（`Codex` 退出後獨立重連）與 §8（保留待線上驗收清單）共用之**單一完整檢查清單**：
+
+| 類別 | 必查項目 | 通過條件 |
+| --- | --- | --- |
+| 1. Systemd 與埠歸屬 | `longhao-ux5-dev-preview.service`、`127.0.0.1:8180`、`5173`/`8080` | `ActiveState=active`、`SubState=running`、`NRestarts=0`、`MainPID > 0`；`8180` 監聽 PID 等於 `MainPID`；無第二套預覽；`5173`/`8080` PID 與切換前一致 |
+| 2. 來源與日誌歸屬 | `/proc/$PID/cwd`、`/proc/$PID/fd/1`、`/proc/$PID/environ` | `cwd == $RELEASE_DIR`、`fd/1 == $RUNTIME_DIR/logs/ux5-dev-preview.log`（實體檔存在）；皆不含 `(deleted)` 與 `.artifacts/worktrees/auto/`；`PYTHONPATH`、`LONGHAO_ADMIN_ROOT`、`LONGHAO_MODULE_MANIFEST`、`LONGHAO_EVENT_REGISTRY`、`LONGHAO_DECISION_SQLITE_PATH`、`XDG_STATE_HOME` 均吻合且無 `(deleted)` |
+| 3. 清單固定摘要 | `$RELEASE_DIR/RELEASE_MANIFEST.json` | 檔案 SHA-256 等於固定值 `EXPECTED_MANIFEST_SHA256`（`b04e4b93...`），`product_sha == DEPLOY_SHA` |
+| 4. `/admin` 入口與靜態資產 | `GET /admin`（禁止自動跟隨轉向）、`GET /admin/`、`GET /admin/index.html`、所有 `index.html` 引用 `/admin/assets/*` | `/admin` → **`307`** 且 `Location` 結尾為 `/admin/`；`/admin/` → **`200`** 且 SHA-256 相符；`/admin/index.html` → **`200`** 且 SHA-256 相符；引用資產非空且**逐檔 `200` 與 SHA-256 相符** |
+| 5. 健康端點 | `GET /health/live`、`GET /health/ready` | `/health/live` → **`200`**（`status == "alive"`）；`/health/ready` → **`200`**（`status == "ready"`、`development`/`synthetic`、`loaded_modules == 14`、`event_contracts == 82`、`release_gate_passed == true`） |
+| 6. 合成 API 正反例 | `dev-identities` + 正向 `200` + 負向 `403`/`401` | `GET /internal/platform/dev-identities` `200`（依 `key` 取授權標頭）；正向 `200`：`customers?limit=50`（`cms-operator` 含 `合成客戶甲`）、`customers/<id>/360`（`cms-operator`）、`research-candidates?limit=50`（`analyst`）、`decision-cases`（`analyst`）、`service-cases?limit=25&queue=support`（`service-agent`）、`service-schedule?limit=25&view=unscheduled`（`service-agent`）、`internal/platform/modules`（`platform-admin`、`14/14`、`82`）；負向：`internal/platform/modules`（`sales`）→ **`403`**、未認證 `customers?limit=50` → **`401`** |
 
 ```bash
 set -euo pipefail
-DEPLOY_SHA=8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32
-RELEASE_DIR="/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-${DEPLOY_SHA}"
-RUNTIME_DIR="/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-${DEPLOY_SHA}-runtime"
-PID=$(systemctl --user show longhao-ux5-dev-preview.service -p MainPID --value)
-test -n "$PID" && test "$PID" != "0"
+DEPLOY_SHA="${DEPLOY_SHA:-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32}"
+EXPECTED_MANIFEST_SHA256="${EXPECTED_MANIFEST_SHA256:-b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04}"
+RELEASE_DIR="${RELEASE_DIR:-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-${DEPLOY_SHA}}"
+RUNTIME_DIR="${RUNTIME_DIR:-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-${DEPLOY_SHA}-runtime}"
+SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
+SS_BIN="${SS_BIN:-ss}"
+PROC_ROOT="${PROC_ROOT:-/proc}"
+PREVIEW_UNIT="${PREVIEW_UNIT:-longhao-ux5-dev-preview.service}"
+PREVIEW_PORT="${PREVIEW_PORT:-8180}"
+BASE_URL="${BASE_URL:-http://127.0.0.1:${PREVIEW_PORT}}"
+BASELINE_5173_PID="${BASELINE_5173_PID:-}"
+BASELINE_8080_PID="${BASELINE_8080_PID:-}"
+PREVIEW_HTTP_FIXTURE_JSON="${PREVIEW_HTTP_FIXTURE_JSON:-}"
 
-# 1. 實際 cwd 與 log fd 不得為 (deleted)，且須位於指定目錄
-CWD=$(readlink "/proc/$PID/cwd")
-FD1=$(readlink "/proc/$PID/fd/1")
-case "$CWD" in *"(deleted)"*) echo "FAIL deleted cwd: $CWD"; exit 1;; esac
-case "$FD1" in *"(deleted)"*) echo "FAIL deleted fd1: $FD1"; exit 1;; esac
-test "$CWD" = "$RELEASE_DIR"
-test "$FD1" = "${RUNTIME_DIR}/logs/ux5-dev-preview.log"
-test -f "$FD1"
+SYSTEMCTL_BIN="$SYSTEMCTL_BIN" SS_BIN="$SS_BIN" PROC_ROOT="$PROC_ROOT" \
+PREVIEW_UNIT="$PREVIEW_UNIT" PREVIEW_PORT="$PREVIEW_PORT" BASE_URL="$BASE_URL" \
+DEPLOY_SHA="$DEPLOY_SHA" EXPECTED_MANIFEST_SHA256="$EXPECTED_MANIFEST_SHA256" \
+RELEASE_DIR="$RELEASE_DIR" RUNTIME_DIR="$RUNTIME_DIR" \
+BASELINE_5173_PID="$BASELINE_5173_PID" BASELINE_8080_PID="$BASELINE_8080_PID" \
+PREVIEW_HTTP_FIXTURE_JSON="$PREVIEW_HTTP_FIXTURE_JSON" \
+python3 -B - <<'PY'
+import base64, hashlib, json, os, pathlib, re, subprocess, urllib.error, urllib.request
 
-# 2. 驗證即時 HTTP 回應並與 RELEASE_MANIFEST.json 逐檔比對 SHA-256（不依賴 git HEAD）
-DEPLOY_SHA="$DEPLOY_SHA" RELEASE_DIR="$RELEASE_DIR" python3 -B - <<'PY'
-import hashlib, json, os, pathlib, re, urllib.request
+release_dir = pathlib.Path(os.environ["RELEASE_DIR"])
+runtime_dir = pathlib.Path(os.environ["RUNTIME_DIR"])
+proc_root = pathlib.Path(os.environ["PROC_ROOT"])
+preview_unit = os.environ["PREVIEW_UNIT"]
+preview_port = os.environ["PREVIEW_PORT"]
+base_url = os.environ["BASE_URL"].rstrip("/")
+deploy_sha = os.environ["DEPLOY_SHA"]
+expected_manifest_sha = os.environ["EXPECTED_MANIFEST_SHA256"]
 
-d = pathlib.Path(os.environ["RELEASE_DIR"])
-manifest = json.loads((d / "RELEASE_MANIFEST.json").read_text(encoding="utf-8"))
-assert manifest["product_sha"] == os.environ["DEPLOY_SHA"], "manifest product_sha mismatch"
+# 1. Systemd 狀態與埠歸屬
+show_out = subprocess.check_output([
+    os.environ["SYSTEMCTL_BIN"], "--user", "show", preview_unit,
+    "-p", "Id", "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", "-p", "NRestarts", "-p", "InvocationID",
+], text=True)
+props = dict(line.split("=", 1) for line in show_out.splitlines() if "=" in line)
+if props.get("Id") != preview_unit or props.get("ActiveState") != "active" or props.get("SubState") != "running":
+    raise SystemExit(f"FAIL: unit not active/running: {props}")
+if props.get("NRestarts") != "0":
+    raise SystemExit(f"FAIL: unit NRestarts != 0: {props.get('NRestarts')!r}")
+pid = props.get("MainPID", "")
+if not pid.isdigit() or int(pid) <= 0:
+    raise SystemExit(f"FAIL: invalid MainPID: {pid!r}")
+
+ss_out = subprocess.check_output([os.environ["SS_BIN"], "-tlnp"], text=True)
+listeners = {}
+for line in ss_out.splitlines():
+    m_port = re.search(r"127\.0\.0\.1:(\d+)\b", line)
+    if m_port:
+        listeners.setdefault(m_port.group(1), set()).update(re.findall(r"pid=(\d+)", line))
+if sorted(listeners.get(preview_port, set())) != [pid]:
+    raise SystemExit(f"FAIL: port {preview_port} listener PIDs mismatch: {sorted(listeners.get(preview_port, set()))} != [{pid}]")
+for bp, env_key in (("5173", "BASELINE_5173_PID"), ("8080", "BASELINE_8080_PID")):
+    expected_bp = os.environ[env_key].strip()
+    if expected_bp and sorted(listeners.get(bp, set())) != [expected_bp]:
+        raise SystemExit(f"FAIL: protected port {bp} PID changed: {sorted(listeners.get(bp, set()))} != [{expected_bp}]")
+
+# 2. 來源與日誌歸屬（拒絕任何 (deleted) 或 auto worktree）
+pdir = proc_root / pid
+cwd = os.readlink(pdir / "cwd")
+fd1 = os.readlink(pdir / "fd/1")
+expected_log = str(runtime_dir / "logs" / "ux5-dev-preview.log")
+for label, val, want in (("cwd", cwd, str(release_dir)), ("fd/1", fd1, expected_log)):
+    if "(deleted)" in val or ".artifacts/worktrees/auto/" in val or val != want:
+        raise SystemExit(f"FAIL: invalid {label}: actual={val!r} expected={want!r}")
+if not pathlib.Path(fd1).is_file():
+    raise SystemExit(f"FAIL: log file missing: {fd1}")
+
+env = {}
+for item in (pdir / "environ").read_bytes().decode("utf-8", errors="replace").split("\0"):
+    if "=" in item:
+        k, v = item.split("=", 1)
+        env[k] = v
+expected_env = {
+    "PYTHONPATH": str(release_dir / "apps/api/src"),
+    "LONGHAO_ADMIN_ROOT": str(release_dir / "apps/admin/dist"),
+    "LONGHAO_MODULE_MANIFEST": str(release_dir / "project/module-manifest.json"),
+    "LONGHAO_EVENT_REGISTRY": str(release_dir / "events/registry.json"),
+    "LONGHAO_DECISION_SQLITE_PATH": str(runtime_dir / "state/m05-decision-inbox.sqlite"),
+    "XDG_STATE_HOME": str(runtime_dir / "state"),
+}
+for k, want in expected_env.items():
+    got = env.get(k, "")
+    if got != want or "(deleted)" in got or ".artifacts/worktrees/auto/" in got:
+        raise SystemExit(f"FAIL: environ {k} mismatch: actual={got!r} expected={want!r}")
+
+# 3. 固定 manifest 摘要核對
+raw_manifest = (release_dir / "RELEASE_MANIFEST.json").read_bytes()
+actual_manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
+if actual_manifest_sha != expected_manifest_sha:
+    raise SystemExit(f"FAIL: manifest sha256 mismatch: actual={actual_manifest_sha} expected={expected_manifest_sha}")
+manifest = json.loads(raw_manifest.decode("utf-8"))
+if manifest["product_sha"] != deploy_sha:
+    raise SystemExit(f"FAIL: manifest product_sha mismatch: {manifest['product_sha']} != {deploy_sha}")
 dist_map = {e["path"]: e["sha256"] for e in manifest["dist_files"]}
 
-def fetch(url):
-    with urllib.request.urlopen(url, timeout=10) as r:
-        return r.status, r.read()
+# HTTP client（停用自動轉向以實測 /admin 307；支援 PREVIEW_HTTP_FIXTURE_JSON 供離線假輸入驗證）
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
-status, html_bytes = fetch("http://127.0.0.1:8180/admin/")
-assert status == 200, f"/admin/ status={status}"
-html_sha = hashlib.sha256(html_bytes).hexdigest()
-assert html_sha == dist_map["apps/admin/dist/index.html"], "index.html SHA mismatch"
+fixture_path = os.environ["PREVIEW_HTTP_FIXTURE_JSON"].strip()
+fixture_map = json.loads(pathlib.Path(fixture_path).read_text(encoding="utf-8")) if fixture_path else None
+opener = urllib.request.build_opener(NoRedirect())
 
-html = html_bytes.decode("utf-8")
-refs = sorted(set(re.findall(r'/admin/assets/[^"\'\s>]+', html)))
-assert refs, "no asset refs found in index.html"
+def fetch(path, auth=None):
+    if fixture_map is not None:
+        key = f"GET {path} | auth={auth or ''}"
+        if key not in fixture_map:
+            raise SystemExit(f"FAIL: missing fixture response for {key}")
+        entry = fixture_map[key]
+        body = base64.b64decode(entry["body_b64"]) if "body_b64" in entry else entry.get("body_text", "").encode("utf-8")
+        return int(entry["status"]), {k.lower(): v for k, v in entry.get("headers", {}).items()}, body
+    headers = {"Authorization": auth} if auth else {}
+    req = urllib.request.Request(base_url + path, headers=headers, method="GET")
+    try:
+        with opener.open(req, timeout=10) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+# 4. /admin 307、/admin/ 200、/admin/index.html 200、所有引用資產 200 與逐檔摘要
+st, hdrs, _ = fetch("/admin")
+if st != 307 or not hdrs.get("location", "").rstrip("?").endswith("/admin/"):
+    raise SystemExit(f"FAIL: GET /admin expected 307 -> /admin/, got {st} location={hdrs.get('location')!r}")
+
+for entry_path in ("/admin/", "/admin/index.html"):
+    st, _, body = fetch(entry_path)
+    if st != 200:
+        raise SystemExit(f"FAIL: GET {entry_path} status={st}")
+    sha = hashlib.sha256(body).hexdigest()
+    if sha != dist_map["apps/admin/dist/index.html"]:
+        raise SystemExit(f"FAIL: GET {entry_path} sha256 mismatch: {sha} != {dist_map['apps/admin/dist/index.html']}")
+    if entry_path == "/admin/":
+        html_text = body.decode("utf-8")
+
+refs = sorted(set(re.findall(r'/admin/assets/[^"\'\s>]+', html_text)))
+if not refs:
+    raise SystemExit("FAIL: no /admin/assets/ references found in /admin/")
 for ref in refs:
     rel = "apps/admin/dist/" + ref.removeprefix("/admin/")
-    st, data = fetch("http://127.0.0.1:8180" + ref)
-    assert st == 200, f"{ref} status={st}"
+    if rel not in dist_map:
+        raise SystemExit(f"FAIL: referenced asset missing from manifest dist_files: {ref}")
+    st, _, data = fetch(ref)
+    if st != 200:
+        raise SystemExit(f"FAIL: GET {ref} status={st}")
     got = hashlib.sha256(data).hexdigest()
-    assert got == dist_map[rel], f"{ref} sha mismatch: {got} != {dist_map[rel]}"
-    print("OK asset:", ref, st, got)
+    if got != dist_map[rel]:
+        raise SystemExit(f"FAIL: GET {ref} sha256 mismatch: {got} != {dist_map[rel]}")
 
-st, ready_bytes = fetch("http://127.0.0.1:8180/health/ready")
-ready = json.loads(ready_bytes)
-assert st == 200 and ready["environment"] == "development" and ready["provider_mode"] == "synthetic"
-assert ready["loaded_modules"] == 14 and ready["event_contracts"] == 82
-print("OK ready & html:", html_sha)
+# 5. 健康端點 /health/live 與 /health/ready
+st, _, live_body = fetch("/health/live")
+live = json.loads(live_body) if st == 200 else {}
+if st != 200 or live.get("status") != "alive":
+    raise SystemExit(f"FAIL: GET /health/live status={st} body={live_body!r}")
+
+st, _, ready_body = fetch("/health/ready")
+ready = json.loads(ready_body) if st == 200 else {}
+if not (
+    st == 200
+    and ready.get("status") == "ready"
+    and ready.get("environment") == "development"
+    and ready.get("provider_mode") == "synthetic"
+    and ready.get("loaded_modules") == 14
+    and ready.get("event_contracts") == 82
+    and ready.get("release_gate_passed") is True
+):
+    raise SystemExit(f"FAIL: GET /health/ready status={st} body={ready_body!r}")
+
+# 6. 合成 API 正向 200 與負向 403/401
+st, _, ids_body = fetch("/internal/platform/dev-identities")
+if st != 200:
+    raise SystemExit(f"FAIL: GET /internal/platform/dev-identities status={st}")
+id_map = {item["key"]: item["authorization"] for item in json.loads(ids_body)["items"]}
+for k in ("cms-operator", "analyst", "service-agent", "platform-admin", "sales"):
+    if k not in id_map:
+        raise SystemExit(f"FAIL: missing synthetic persona {k!r}")
+
+st, _, cust_body = fetch("/api/v1/customers?limit=50", id_map["cms-operator"])
+if st != 200:
+    raise SystemExit(f"FAIL: GET /api/v1/customers?limit=50 status={st}")
+cust_items = json.loads(cust_body).get("items", [])
+cust_a = next((c["id"] for c in cust_items if c.get("display_name") == "合成客戶甲"), None)
+if not cust_a:
+    raise SystemExit("FAIL: synthetic customer 甲 not found in /api/v1/customers")
+
+for path, persona in (
+    (f"/api/v1/customers/{cust_a}/360", "cms-operator"),
+    ("/api/v1/research-candidates?limit=50", "analyst"),
+    ("/api/v1/decision-cases", "analyst"),
+    ("/api/v1/service-cases?limit=25&queue=support", "service-agent"),
+    ("/api/v1/service-schedule?limit=25&view=unscheduled", "service-agent"),
+):
+    st, _, _ = fetch(path, id_map[persona])
+    if st != 200:
+        raise SystemExit(f"FAIL: positive API GET {path} as {persona} got status={st}")
+
+st, _, mod_body = fetch("/internal/platform/modules", id_map["platform-admin"])
+mods = json.loads(mod_body) if st == 200 else {}
+if st != 200 or mods.get("loaded_modules") != 14 or mods.get("event_contracts") != 82:
+    raise SystemExit(f"FAIL: GET /internal/platform/modules as platform-admin status={st} body={mod_body!r}")
+
+st, _, _ = fetch("/internal/platform/modules", id_map["sales"])
+if st != 403:
+    raise SystemExit(f"FAIL: negative auth GET /internal/platform/modules as sales expected 403, got {st}")
+
+st, _, _ = fetch("/api/v1/customers?limit=50", None)
+if st != 401:
+    raise SystemExit(f"FAIL: unauthenticated GET /api/v1/customers?limit=50 expected 401, got {st}")
+
+print(f"PASS unified checklist: pid={pid} manifest={actual_manifest_sha} assets={len(refs)} customer_a={cust_a}")
 PY
-
-# 3. 確認 5173/8080 PID 與切換前相同，僅 8180 為本預覽程序
-ss -tlnp | grep -E ':(5173|8080|8180)\b'
 ```
+
+### 6.6 隔離假輸入拒絕路徑驗證與真實發布包 §6.1 重驗紀錄（`2026-12-30T17:04–17:05Z`）
+
+> **驗證範圍聲明**：以下隔離案例直接從本文件 §6.1、§6.3、§6.4、§6.5 抽出 ` ```bash ` 腳本原碼，在暫存目錄（`mktemp -d`，結束即刪除）以假 `git`／`systemctl`／`ss`／`systemd-run`／`fake-python3` shims、迷你假 Git repo（**未複製**真實發布包）、假 `proc` 目錄與行程內假 HTTP 回應執行；**零實機服務命令、零監聽埠開啟、零發布包副本**。本節僅證明程序拒絕條件與檢查清單一致性，**不代表**線上預覽已啟動、已可瀏覽或已通過運行／瀏覽器驗收。
+
+1. **真實離線發布包唯讀重驗（§6.1 抽出腳本原碼，`LONGHAO_DECISION_SQLITE_PATH=:memory:`）**：
+   - 命令：`LONGHAO_DECISION_SQLITE_PATH=:memory: bash "$TMP/s61.sh"`（直接以本文件 §6.1 預設之固定 `EXPECTED_MANIFEST_SHA256=b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04` 執行）
+   - 結果：`REAL_6_1_RC=0`
+   - 實際輸出：
+     - `PASS manifest & git archive: 927 source, 4 dist, 2 referenced assets, manifest_sha256=b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04`
+     - `OK python source: .../ux5-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32/apps/api/src/longhao_platform/__init__.py contracts.ROOT: .../ux5-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32`
+     - `longhao_platform.main --check`：`status="ready"`、`environment="development"`、`provider_mode="synthetic"`、`14/14` 模組、`82` events、`release_gate_passed=true`。
+
+2. **隔離假輸入正反例矩陣（23/23 通過，exit `0`）**：
+   - 除驗證退出碼與預期錯誤訊息子字串外，同時檢查 shim 呼叫紀錄（`$TMP/calls.log`）：`C1`/`C3`/`C4`/`C4b`/`C7` 的 §6.4 **皆未呼叫 `systemd-run`**；`C2a`/`C2b` 的 §6.3 **皆未呼叫 `systemctl --user stop`**。
+
+| 案例 | 目標節 | 預期 RC | 實際 RC | 呼叫約束 | 實際輸出摘要 |
+| --- | --- | ---: | ---: | --- | --- |
+| `C1` 錯摘要 | §6.1 | `1` | `1` | — | `FAIL: RELEASE_MANIFEST.json sha256 mismatch: actual=eb02dfe7... expected=00000000...` |
+| `C1` 錯摘要 | §6.4 | `1` | `1` | 未呼叫 `systemd-run` | `FAIL: RELEASE_MANIFEST.json sha256 mismatch: actual=eb02dfe7... expected=00000000...` |
+| `C2a` 錯 `MainPID` | §6.3 | `1` | `1` | 未呼叫 `systemctl --user stop` | `FAIL: MainPID mismatch: actual='9001' expected='9999'` |
+| `C2b` 錯 `InvocationID` | §6.3 | `1` | `1` | 未呼叫 `systemctl --user stop` | `FAIL: InvocationID mismatch: actual='inv-aaa' expected='inv-wrong'` |
+| `C3` 停止失敗（`stop_rc=1`） | §6.3 | `1` | `1` | 已呼叫 `systemctl --user stop` | `FAIL: systemctl --user stop failed for longhao-ux5-dev-preview.service` |
+| `C3` 停止失敗（`stop_rc=1`） | §6.4 | `1` | `1` | 已呼叫 `stop`、未呼叫 `systemd-run` | `FAIL: systemctl --user stop failed for longhao-ux5-dev-preview.service` |
+| `C4` 埠 `8180` 仍占用 | §6.3 | `1` | `1` | 已呼叫 `systemctl --user stop` | `FAIL: port 8180 still occupied after stop: [9001]` |
+| `C4` 埠 `8180` 仍占用 | §6.4 | `1` | `1` | 未呼叫 `systemd-run` | `FAIL: port 8180 still occupied after stop: [9001]` |
+| `C4b` unit `inactive` 但埠仍占用 | §6.4 | `1` | `1` | 未呼叫 `systemd-run` | `FAIL: port 8180 is still occupied; refusing to start: LISTEN ... 127.0.0.1:8180 ... pid=7777` |
+| `C5a` `(deleted)` `cwd` | §6.5 | `1` | `1` | — | `FAIL: invalid cwd: actual='.../rel-good (deleted)' expected='.../rel-good'` |
+| `C5b` `(deleted)` `fd/1` | §6.5 | `1` | `1` | — | `FAIL: invalid fd/1: actual='.../ux5-dev-preview.log (deleted)' expected='.../ux5-dev-preview.log'` |
+| `C6a` 缺引用資產（離線） | §6.1 | `1` | `1` | — | `FAIL: referenced asset missing from dist/manifest: /admin/assets/missing-deadbeef.js` |
+| `C6b` 引用資產 `404` | §6.5 | `1` | `1` | — | `FAIL: GET /admin/assets/app.js status=404` |
+| `C6c` `/admin/index.html` `500` | §6.5 | `1` | `1` | — | `FAIL: GET /admin/index.html status=500` |
+| `C6d` `/admin` `200` 非 `307` | §6.5 | `1` | `1` | — | `FAIL: GET /admin expected 307 -> /admin/, got 200 location=None` |
+| `C6e` `/health/live` `503` | §6.5 | `1` | `1` | — | `FAIL: GET /health/live status=503 body=b'{}'` |
+| `C6f` `sales` 讀 `modules` `200` 非 `403` | §6.5 | `1` | `1` | — | `FAIL: negative auth GET /internal/platform/modules as sales expected 403, got 200` |
+| `C6g` 未認證讀 `customers` `200` 非 `401` | §6.5 | `1` | `1` | — | `FAIL: unauthenticated GET /api/v1/customers?limit=50 expected 401, got 200` |
+| `C7` `origin/dev` 已前進 | §6.4 | `1` | `1` | 未呼叫 `systemd-run` | `FAIL: origin/dev advanced (ffff... != 55d23ad7...); rebuild same-SHA bundle and update EXPECTED_MANIFEST_SHA256 first` |
+| `CTRL+` 正向對照 | §6.1 | `0` | `0` | — | `{"status": "ready", "loaded_modules": 14, "event_contracts": 82, "release_gate_passed": true}` |
+| `CTRL+` 正向對照 | §6.3 | `0` | `0` | 已呼叫 `systemctl --user stop` | `PASS post-stop verification: unit=longhao-ux5-dev-preview.service inactive, port 8180 released, protected={'5173': [4698], '8080': [4672]}` |
+| `CTRL+` 正向對照 | §6.4 | `0` | `0` | 已呼叫 `systemd-run` | `PASS port-free gate: 127.0.0.1:8180 is free` |
+| `CTRL+` 正向對照 | §6.5 | `0` | `0` | — | `PASS unified checklist: pid=9001 manifest=eb02dfe7... assets=2 customer_a=cust-a-1` |
+
+   - 測試前後真實發布包與 VM 服務唯讀覆核：`RELEASE_MANIFEST.json` 仍為 `b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04`（`932` 檔、`0` symlink）；`longhao-ux5-dev-preview.service` 仍為 `MainPID=2721536`、`InvocationID=19cbc9ca9ce6413d97423f692074b1e9`、`5173`（PID `4698`）與 `8080`（PID `4672`）完全未動。
+   - 註：前兩次測試執行分別捕獲了測試框架自身缺陷（共用 `proc-9001` 目錄與共用 `http-fixture.json` 檔名造成狀態覆蓋），修正為獨立目錄與獨立 fixture 檔名並加入預期錯誤子字串斷言後，以上 `23/23` 全數通過。
 
 ## 7. 獨立審查者（`Codex`）核對清單
 
-### 7.1 本輪可立即執行之離線發布包獨審
+### 7.1 本輪可立即執行之離線發布包與程序獨審
 
-1. 確認發布包 `/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 存在、無 `.git`、未出現在 `git worktree list --porcelain`、非 `.artifacts/worktrees/auto/` 子目錄、`0` symlink、`0` `.pyc`/`__pycache__`。
-2. 執行 §6.1 腳本，獨立核對 `RELEASE_MANIFEST.json` SHA-256（`b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04`）、`927` 來源檔與 `git archive 8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 100% 吻合、`4` 個 `dist` 檔逐檔 SHA-256 一致。
-3. 核對 Python 來源定位（`longhao_platform.__file__`、`longhao_platform.contracts.ROOT`、`modules.customer_identity_application.plugin.__file__`）與離線 `--check`（`14/14`、`82` events、`development`/`synthetic`、`exit 0`、無監聽埠）。
-4. 核對本輪 PR `#751` 僅修改 `evidence/ux5-dev-preview.md`，並已移除舊 `git worktree add`／`main.ROOT`／`git HEAD` 段落、區分離線準備與受限啟動、保存第一輪失敗與未取得部署管道結論，且**未**宣稱預覽已恢復或結案。
+1. 確認發布包 `/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 存在、無 `.git`、未出現在 `git worktree list --porcelain`、非 `.artifacts/worktrees/auto/` 子目錄、`0` symlink、`0` `.pyc`/`__pycache__`，且未建立第二份副本。
+2. 執行 §6.1 腳本，核對固定 `EXPECTED_MANIFEST_SHA256` 比較（`b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04`）、`927` 來源檔與 `git archive 8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 100% 吻合、`4` 個 `dist` 檔及全部 HTML 引用資產完整存在與逐檔 SHA-256 一致、Python 來源／`contracts.ROOT` 定位及唯讀 `--check`（`14/14`、`82` events、`development`/`synthetic`、`exit 0`）。
+3. 核對 §6.3–§6.5 已移除所有忽略錯誤路徑（無 `2>/dev/null || true`），並獨立重驗 §6.6 的隔離假輸入拒絕案例（錯摘要、錯 PID、錯 InvocationID、停止失敗、埠仍占用、deleted 來源、缺資產／HTTP 失敗均拒絕繼續）。
+4. 核對本輪 PR `#751` 僅修改 `evidence/ux5-dev-preview.md`，並確認保持待線上證據狀態、未宣稱預覽已恢復或結案。
 
-### 7.2 未來服務啟動後之獨立重連核對（保留待實測）
+### 7.2 未來服務啟動後之獨立重連核對（與 §6.5 統一檢查清單 1-to-1 對齊，保留待實測）
 
-1. 確認 `longhao-ux5-dev-preview.service` 為 `active (running)`、`NRestarts=0`、監聽 `127.0.0.1:8180`，`5173`（`4698`）／`8080`（`4672`）未異動、無第二套預覽程序。
-2. 核對 `/proc/<MainPID>/cwd` 與 `/proc/<MainPID>/fd/1` 不含 `(deleted)` 且指向 `$RELEASE_DIR`／`$RUNTIME_DIR/logs/ux5-dev-preview.log`；核對 `/proc/<MainPID>/environ` 中的 `PYTHONPATH`、`LONGHAO_ADMIN_ROOT`、`LONGHAO_MODULE_MANIFEST`、`LONGHAO_EVENT_REGISTRY`、`LONGHAO_DECISION_SQLITE_PATH`、`XDG_STATE_HOME`。
-3. 執行 §6.5 確認 `GET /admin` (`307`)、`GET /admin/` (`200`)、實際引用 JS/CSS 全部 `200` 且 SHA-256 與 `RELEASE_MANIFEST.json` 一致；確認 `/health/live` 與 `/health/ready` (`200`)。
-4. 核對各合成身分 API 正向 `200`（含 `service-schedule`、`decision-cases`、`customers/:id/360` 等）及負向授權 `sales` 讀 `/internal/platform/modules` → `403`。
-5. 核對授權真實瀏覽器對 `S00.2`、`S05.1`、`S14.1` 之實際載入、導覽、資源 `200`、API 狀態與 `0` 阻斷錯誤收據。
+1. **Systemd 與埠歸屬**：`longhao-ux5-dev-preview.service` 為 `active (running)`、`NRestarts=0`、`MainPID > 0`，`127.0.0.1:8180` 監聽 PID 等於 `MainPID`，`5173`（`4698`）／`8080`（`4672`）未異動，無第二套預覽程序。
+2. **來源與日誌歸屬**：`/proc/<MainPID>/cwd` 與 `/proc/<MainPID>/fd/1` 不含 `(deleted)` 或 `.artifacts/worktrees/auto/`，且分別等於 `$RELEASE_DIR` 與 `$RUNTIME_DIR/logs/ux5-dev-preview.log`；`/proc/<MainPID>/environ` 中 `PYTHONPATH`、`LONGHAO_ADMIN_ROOT`、`LONGHAO_MODULE_MANIFEST`、`LONGHAO_EVENT_REGISTRY`、`LONGHAO_DECISION_SQLITE_PATH`、`XDG_STATE_HOME` 全數吻合且無 `(deleted)`。
+3. **清單固定摘要與最新 `origin/dev` 確認**：啟動時已重核當時最新合併 `origin/dev`（若前進須同版重建）；`$RELEASE_DIR/RELEASE_MANIFEST.json` SHA-256 等於當時固定值，`product_sha == DEPLOY_SHA`。
+4. **完整 `/admin` 入口與資產檢查**：執行 §6.5 確認 `GET /admin` (`307` → `/admin/`)、`GET /admin/` (`200` + SHA-256)、`GET /admin/index.html` (`200` + SHA-256)、所有引用 `/admin/assets/*` 逐檔 `200` + SHA-256。
+5. **健康端點**：`GET /health/live` (`200`, `alive`) 與 `GET /health/ready` (`200`, `ready`, `development`/`synthetic`, `14/14`, `82` events, `release_gate_passed=true`)。
+6. **合成 API 正反例**：`GET /internal/platform/dev-identities` (`200`)；正向 `200`（`customers?limit=50` 含 `合成客戶甲`、`customers/<id>/360`、`research-candidates?limit=50`、`decision-cases`、`service-cases?limit=25&queue=support`、`service-schedule?limit=25&view=unscheduled`、`internal/platform/modules` as `platform-admin`）；負向 `sales` 讀 `/internal/platform/modules` → `403`、未認證讀 `/api/v1/customers?limit=50` → `401`。
+7. **真實瀏覽器與退出後存活／復原**：核對授權真實瀏覽器對 `S00.2`（「開啟」按鈕 → `360`）、`S05.1`（「投資決策事件佇列」→ `decision-inbox`／`decision-cases`）、`S14.1`（「履約日程」→ `service-schedule`）之 Network、Console 原件與導覽結果；並確認啟動命令與 worker 退出後服務仍存活、§6.3/§6.4 停止與恢復演練前後收據完整。
 
 ## 8. 保留驗收缺口與交付方式
 
-> **本輪僅完成離線發布包，預覽尚未恢復、任務未結案。** 下列項目須待正式獲准部署管道及授權真實瀏覽器取得真實收據後再逐項驗收：
+> **本輪僅完成離線發布包驗證與 §6.1/§6.3–§6.5/§7.2/§8 程序加固（含 §6.6 隔離假輸入拒絕驗證），預覽尚未恢復、任務未結案，且不因離線檢查轉綠反覆送完整驗收。** 不得以舊服務 API `200` 或離線 `932/932` 代替可瀏覽性；亦不得將程序文件完成算成驗收 5 通過。
 
-1. **有權管道啟停與切換服務**：停止仍指向 `(deleted)` 目錄的 PID `2721536`，並由 §6.4 啟動已建置之離線發布包至 `127.0.0.1:8180`（不動 `5173`/`8080`）。
-2. **`8180` HTTP 與合成 API 實測**：以 §6.5 實測 `/admin/`、`index.html`、引用 JS/CSS SHA-256 與 §7.2 合成 API 正向／負向授權。
-3. **真實瀏覽器實測（`S00.2`、`S05.1`、`S14.1`）**：於授權 Chrome/Edge（例如透過 `ssh -N -L 8180:127.0.0.1:8180 <user>@hsinping-system-dev` 或授權瀏覽器主機）依 §4.2 實測並附 Network／Console 收據（`jsdom` 不替代）。
-4. **執行者退出後獨立重連**：由 `Codex` 依 §7.2 重新連線確認服務存活並核對實際版本、`/proc/<PID>`、資產 SHA-256 與 API。
-5. **停止／恢復演練**：於有權環境實演 §6.3 停止與 §6.4–§6.5 恢復，保存退出碼與前後 `5173`/`8080` PID 未變收據。
+取得獲准啟動管道與授權瀏覽器環境後，依序執行：
 
-**離線發布包交付方式**：直接引用主機絕對路徑 `/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 與摘要檔 `RELEASE_MANIFEST.json`（SHA-256 `b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04`），並以 §6.1 命令重驗。
+1. **重核當時最新合併 `origin/dev` SHA**：若已前進於 `8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32`，先以最新合併 SHA 同版重建發布包、重產 `RELEASE_MANIFEST.json` 並更新 §1 與固定 `EXPECTED_MANIFEST_SHA256`。
+2. **依 §6.1 → §6.3 → §6.4 切換單一預覽**：通過固定摘要與完整性檢查、以 §6.3 歸屬核對停止舊 `PID 2721536`（無忽略錯誤、確認 `8180` 釋放且 `5173`/`8080` 未變）、再由 §6.4 啟動至 `127.0.0.1:8180`（保存 `--seed demo` 摘要、新 `InvocationID`/`MainPID` 與來源／日誌定位）。
+3. **執行 §6.5 統一端點與歸屬檢查清單**：完整保存 `/admin` (`307`)、`/admin/` (`200`)、`/admin/index.html` (`200`)、全部引用資產 `200` 與逐檔 SHA-256、`/health/live`、`/health/ready` 及合成 API 正反例（`200`/`403`/`401`）收據。
+4. **授權真實瀏覽器實測（`S00.2`、`S05.1`、`S14.1`）**：於授權 Chrome/Edge（例如透過 `ssh -N -L 8180:127.0.0.1:8180 <user>@hsinping-system-dev` 或授權瀏覽器主機）依 §4.2 操作並保存 Network、Console 原件（`jsdom` 不替代）。
+5. **worker 退出後存活、停止／恢復實演與新候選獨審**：實演 §6.3 停止與 §6.4–§6.5 恢復並保存退出碼與前後 `5173`/`8080` PID 未變收據；啟動者與 worker 退出後，再交 `Codex` 對正式新候選、完整 CI 及 §7.2 全部項目（含實際 `S00.2`／`S05.1`／`S14.1` 導覽、Network、Console、存活與安全復原）逐項獨審。
+
+**離線發布包交付定位（原件保留，無副本）**：`/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/previews/ux5-8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32`；摘要清單 `RELEASE_MANIFEST.json`（SHA-256 `b04e4b936cd2395cd03defaa26780028448587b61f3c66dfd9cf7fbb5df6fd04`），以 §6.1 命令重驗。
