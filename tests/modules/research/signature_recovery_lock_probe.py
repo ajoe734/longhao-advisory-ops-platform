@@ -34,14 +34,20 @@ def test_bound_member_signature_recovery_lock_order(delivery_host, monkeypatch):
     _, _, event = bound_event(seed, monkeypatch)
     desk = Desk(client, world)
     held, edges = local(), set()
-    for name, owner in (("store", runtime.store), ("M07", world.modules["M07"].repository)):
+    for name, owner in (
+        ("store", runtime.store),
+        ("M07", world.modules["M07"].repository),
+        ("M06", world.modules["M06"].repository),
+        ("inbox", runtime.decision_inbox.repository),
+    ):
         monkeypatch.setattr(owner, "_lock", ObservedLock(owner._lock, name, held, edges))
 
     _, assigned = handed_off(client, world, event)
     _, version = desk.ready(assigned.json())
     request = desk.sign(version)
     assert request.status_code == 202, request.text
-    assert ("M07", "store") in edges
+    # A static demo portfolio would skip the M02 binding read.
+    assert all((name, "store") in edges for name in ("M07", "M06", "inbox"))
     edges.clear()
 
     actor = "analyst-signer"
@@ -50,5 +56,10 @@ def test_bound_member_signature_recovery_lock_order(delivery_host, monkeypatch):
     result = act(client, "signature", pending, actor, key="bound-original")
     assert result.status_code == 200, result.text
     assert result.json()["last_lookup"]["state"] == "waiting"
+    replay = act(client, "signature", pending, actor, key="bound-original")
+    assert replay.headers["idempotency-replayed"] == "true" and replay.json() == result.json()
+    handoff = act(client, "signature", result, actor, "handoff", reason="callback_evidence_required")
+    assert handoff.status_code == 200, handoff.text
+    assert [step["action"] for step in handoff.json()["timeline"]] == ["query_original", "handoff"]
     assert desk.count() == (1, 0, 0)
-    assert ("store", "M07") not in edges
+    assert not {after for before, after in edges if before == "store"}
