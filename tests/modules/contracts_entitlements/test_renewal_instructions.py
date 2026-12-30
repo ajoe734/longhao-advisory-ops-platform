@@ -35,13 +35,13 @@ def setup_contract(m02, *, two=False):
     return contract_id
 
 
-def instruction(m02, cid, decision="declined", *, at=None, **overrides):
+def instruction(m02, cid, decision="declined", *, at=None, evidence_id=None, **overrides):
     state = m02["repository"].snapshot()
     contract = state.contracts[TENANT, cid]
     services = sorted(state.contract_services.values(), key=lambda row: row.id)
     now = at or m02["clock"]()
     body = {"decision": decision, "contract_service_ids": [row.id for row in services],
-            "customer_request_evidence_id": new_id(), "requested_at": wire_time(now)}
+            "customer_request_evidence_id": evidence_id or new_id(), "requested_at": wire_time(now)}
     material = {
         "purpose": "renewal_instruction", "tenant_id": TENANT, "contract_id": cid,
         "customer_id": contract.customer_id, "contract_version": contract.version,
@@ -517,3 +517,25 @@ def test_renewal_routed_before_effect_to_ownership_pool(m02):
     assert not world.failures
     assert snapshot().contracts[TENANT, cid].customer_id == CUSTOMER_ACTOR
     assert not snapshot().current_assignment  # No active ownership policy in this world.
+
+
+def test_consumed_renewal_evidence_cannot_be_rebound_to_another_decision(m02):
+    cid = setup_contract(m02)
+    grant = instruction(m02, cid, "authorized")
+    send(m02, cid, grant)
+    assert send(m02, cid, grant).idempotency_replayed
+    before = m02["repository"].snapshot()
+    # Even if the evidence provider reassigns the original ID to a matching new document.
+    reused = instruction(m02, cid, evidence_id=grant["customer_request_evidence_id"])
+    with pytest.raises(ValidationError) as error:
+        send(m02, cid, reused, 2, "withdraw-reused")
+    assert error.value.code == "renewal_notice_mismatch"
+    rejected = m02["repository"].snapshot()
+    assert rejected.audit_events[-1].reason_code == "renewal_notice_mismatch"
+    assert replace(rejected, audit_events=rejected.audit_events[:-1]) == before
+    fresh = instruction(m02, cid)
+    send(m02, cid, fresh, 2, "withdraw-fresh")
+    assert send(m02, cid, fresh, 2, "withdraw-fresh").idempotency_replayed
+    after = m02["repository"].snapshot()
+    assert len(after.renewal_instructions) == 2
+    assert len(after.outbox) == len(before.outbox) + 1
