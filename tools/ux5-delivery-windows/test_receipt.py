@@ -355,9 +355,21 @@ def case_row(source, name, meta, variant="", prefix="::", fixed=False):
                     if item.get("state") == "accepted":
                         item.update(provider_message_ref="synthetic-" + row["effects"][-1]["key"])
                 item["receipts"] = list(received.get(item["id"], {}).values())
+        if case.startswith("B-") and r["path"].endswith("/redrive"):
+            delivery = {"B-N01": 7, "B-E01": 25, "B-E02": 15}[case]
+            row["dispatch"] = dict(id=r["path"].split("/")[-2], message_id=uid(delivery), version=1,
+                                   dead_letter_event_id=None if case == "B-E02" else uid(3010))
+            r["expected_event_id"] = uid(3010)
+            if r["status"] == 202:
+                answer.pop("state", None)
+                answer.update(status="accepted", event_id=uid(3010), receipt_id=uid(3011))
         if case == "B-N01" and line in (552, 554, 590, 603, 642):
             for item in answer.get("items", [answer]):
                 count = {uid(3): 1, uid(5): {552: 5, 554: 5, 590: 6, 603: 7, 642: 7}[line], uid(7): 6 if line == 642 else 5}
+                if item["id"] == uid(3) or item["id"] == uid(7) and line == 642:
+                    item["provider_message_ref"] = "synthetic-" + row["facts"]["delivered" if item["id"] == uid(3) else "failed"][0]
+                if item["id"] == uid(5) and line >= 603:
+                    item["provider_message_ref"] = "provider-ref-b-orig"
                 item.update(attempt_count=count[item["id"]], content_sha256="c" * 64,
                             allowed_actions=[] if item["state"] == "delivered" else ["reconcile_delivery"])
     return row
@@ -1638,6 +1650,33 @@ class Integrity(unittest.TestCase):
         self.assertIsNone(d.originals(dict(key="key-a")))
         self.assertIsNone(d.originals(dict(original=member("a"))))
 
+    def test_exception_members_and_redrive_originals(self):
+        for row in uc_rows(self.meta):
+            case = d.case_of(row["node"])
+            if case not in ("A-E01", "B-E01", "B-E02", "B-N01"):
+                continue
+            self.assertIsNone(self.run_of(row, "test_uc08.py"))
+            def reject(change):
+                self.assertIsNotNone(self.run_of(changed(row, change), "test_uc08.py"), case)
+            if case in ("A-E01", "B-E01"):
+                def wrong(r):
+                    key = r["effects"][0]["key"].split(":")[0] + ":" + uid(5000) + ":legendflow"
+                    for e in r["effects"] + r["traffic"]:
+                        if e["key"].startswith(key.split(":")[0]):
+                            e["key"] = key
+                reject(wrong)
+            if case == "A-E01":
+                reject(lambda r: r["locals"]["messages_before"][uid(5)].update(recipient_id=uid(4000)))
+                continue
+            for field in ("id", "message_id", "dead_letter_event_id"):
+                reject(lambda r: r["dispatch"].update({field: uid(6000)}))
+            if case != "B-E02":
+                reject(lambda r: [q.update(expected_event_id=uid(6000)) for q in r["requests"] if q["path"].endswith("/redrive")])
+            if case == "B-N01":
+                for field in ("event_id", "receipt_id"):
+                    reject(lambda r: [q["response"].pop(field) for q in r["requests"] if q["line"] in (624, 627)])
+                reject(lambda r: r["requests"][-1]["response"]["items"][1].update(provider_message_ref="other"))
+
     def test_member_identity_and_attempts_at_every_reading(self):
         full = next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"])
         for row in (full, self.red_row("_b_n01_", 555), self.red_row("_b_n01_", 643)):
@@ -2139,7 +2178,7 @@ class Integrity(unittest.TestCase):
         kept.mkdir()
         self.addCleanup(shutil.rmtree, kept)
         jobs = windows_round(kept, meta)
-        red = ended_with([dict(name=n, status="not_run") for n in d.NO_ENTRY])
+        red = ended_with([dict(name=n, status="not_run") for n in d.NO_ENTRY], kept)
         good, stopped = SimpleNamespace(returncode=1, stdout=red, stderr=""), SimpleNamespace(returncode=2, stdout="", stderr="reader stopped")
 
         def replay(directory, _, running):
@@ -2172,7 +2211,7 @@ class Integrity(unittest.TestCase):
         meta = {**self.meta, "lane": "chrome"}
         windows_round(self.dir, meta)
         red = ["S08.1-權益不符-檢查時點", "S08.2-修訂待簽", "S08.2-舊連結權益不足"]
-        whole = json.loads(ended_with([dict(name=n, status="not_run") for n in red]))
+        whole = json.loads(ended_with([dict(name=n, status="not_run") for n in red], self.dir))
         for code, out, trusted in [(1, whole, True), (1, "", False), (1, {}, False), (2, "", False), (0, whole, False), (1, dict(whole, red=red[:1]), False),
                                    (0, dict(whole, red=[]), False), (-9, whole, False), (1, dict(red=red), False), (1, dict(whole, more=1), False),
                                    (1, dict(whole, pictures="0" * 64), False), (1, dict(whole, pictures=None), False)]:
@@ -2198,6 +2237,7 @@ class Integrity(unittest.TestCase):
         code, out, err = judge(record)
         self.assertEqual((code, "UNTRUSTED" in err), (1, False), err)
         self.assertEqual(re.findall(r"\| browser:(\S*) \| not_run \|", out), list(d.NO_ENTRY))
+        ended = ended_with(record["rows"], self.dir)
         shots = record["rows"][0]["shots"]
         self.assertEqual([s.get("same") for s in shots], [None, shots[0]["file"], None])
         unmarked, copied = copy.deepcopy(record), copy.deepcopy(record)
@@ -2205,7 +2245,6 @@ class Integrity(unittest.TestCase):
         copied["rows"][0]["shots"][2].update(digest=shots[0]["digest"], same=shots[0]["file"], taken=dict(shots[2]["taken"], digest=shots[0]["digest"]))
         self.assertIn("its earlier picture", judge(unmarked)[2])
         # The collector has to have ended by itself, with the list that the reader finds again.
-        ended = ended_with(record["rows"])
 
         def end(body=ended, code=1, change=lambda data, jobs: None):
             data = copy.deepcopy(record)
@@ -2225,10 +2264,13 @@ class Integrity(unittest.TestCase):
             data["rows"][0]["shots"][0]["digest"] = "0" * 64
         self.assertEqual(end()[0], 1)
         self.assertEqual(end(ended + "\n")[0], 1)
+        for change in (lambda data, jobs: data["samples"][0].update(client=data["samples"][0]["client"] - 1),
+                       lambda data, jobs: data["rows"][0]["shots"][0].update(visible="changed")):
+            self.assertEqual(end(change=change)[0], 2)
         # Whatever is written into the record later, the log still has the pictures that were taken.
         forged = copy.deepcopy(record)
         forged["rows"][0]["shots"][0].update(taken=dict(forged["rows"][0]["shots"][0]["taken"], digest="0" * 64))
-        for body in [ended_with(forged["rows"]), ended.replace('"pictures"', '"album"'), json.dumps(dict(red=json.loads(ended)["red"])), "", '{"red":[]}', "Error: collector stopped", ended + "\nError: collector stopped", "Error: x\n" + ended, ended * 2,
+        for body in [ended_with(forged["rows"], self.dir), ended.replace('"pictures"', '"album"'), json.dumps(dict(red=json.loads(ended)["red"])), "", '{"red":[]}', "Error: collector stopped", ended + "\nError: collector stopped", "Error: x\n" + ended, ended * 2,
                      ended.replace("修訂待簽", "撤回完成"), json.dumps(dict(red=list(d.NO_ENTRY)[:2])), '["red"]', "null"]:
             code, _, err = end(body)
             self.assertEqual((code, "browser evidence" in err), (2, True), body)
@@ -2251,11 +2293,12 @@ class Integrity(unittest.TestCase):
         self.assertIn("list has no 交付", err)
 
 
-def ended_with(rows):
+def ended_with(rows, directory):
     """What delivery.mjs prints last: its red rows, and the digest over the origins of all pictures."""
     origins = [shot.get("taken") for r in rows for shot in r.get("shots", [])]
     pictures = hashlib.sha256(json.dumps(origins, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-    return json.dumps(dict(red=[r["name"] for r in rows if r["status"] != "passed"], pictures=pictures), ensure_ascii=False)
+    return json.dumps(dict(red=[r["name"] for r in rows if r["status"] != "passed"], pictures=pictures,
+                           record=hashlib.sha256((directory / "browser.json").read_bytes()).hexdigest()), ensure_ascii=False)
 
 
 def windows_round(directory, meta, record=None):
@@ -2265,7 +2308,7 @@ def windows_round(directory, meta, record=None):
                     left=40 if n == "long" else 0, reason=c, query=c) for c in (False, True) for n in d.SAMPLES]
     d.write(directory / "browser.json", record or dict(identity=meta, rows=rows, samples=samples))
     jobs = {g: dict(exit=1, command=[g]) for g in d.GROUPS[meta["lane"]]}
-    log(directory, meta, "browser", ended_with((record or dict(rows=rows))["rows"]))
+    log(directory, meta, "browser", ended_with((record or dict(rows=rows))["rows"], directory))
     for group, names in TAPS.items():
         if group in jobs:
             log(directory, meta, group, tap(names, dict(zip(names, STOPS[group]))))
@@ -2777,17 +2820,20 @@ def hosted(tool, run, attempt, evidence, older):
     def request(row, line):
         return next(x for x in row["requests"] if x["line"] == line and d.is_step(x))
 
-    def probe(label, change=None, group="M09", part="_b_n01_"):
+    def probe(label, change=None, group="M09", part="_b_n01_", lane="linux"):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for lane in ("chrome", "msedge"):
-                (root / lane).symlink_to(evidence / lane)
-            directory = root / "linux"
-            shutil.copytree(evidence / "linux", directory)
+            for other in set(d.LANES) - {lane}:
+                (root / other).symlink_to(evidence / other)
+            directory = root / lane
+            shutil.copytree(evidence / lane, directory)
             if change:
                 path = directory / (group + ".json")
                 data = d.read(path)
-                change(next(x for x in data["samples"] if part in x["node"]))
+                target = next(x for x in data["samples"] if part in x["node"]) if lane == "linux" else data
+                before = copy.deepcopy(target)
+                change(target)
+                assert target != before, label
                 d.write(path, data)
                 receipt = d.read(directory / "receipt.json")
                 receipt["report"] = d.build_report(directory, receipt["identity"], receipt["jobs"])
@@ -2816,8 +2862,50 @@ def hosted(tool, run, attempt, evidence, older):
         b["provider_idempotency_key"] = a["provider_idempotency_key"]
 
     probe("terminated", terminated, part="_a_e01_")
-    probe("member_b", borrow)
     probe("control")
+
+    def send_wrong(row):
+        held = row["locals"]
+        key = held["messages_before"][held["member_a"]["customer_id"]]["provider_idempotency_key"]
+        row["effects"][0]["key"] = row["traffic"][0]["key"] = key
+
+    def expired(row):
+        recipient = sample(older, "M09", "_b_e01_")["effects"][0]["key"].split(":")[1]
+        for event in row["effects"][:5] + row["traffic"][:5]:
+            event["key"] = event["key"].replace(row["locals"]["message"]["recipient_id"], recipient)
+
+    probe("terminated-send", send_wrong, part="_a_e01_")
+    probe("expired-send", expired, part="_b_e01_")
+    prior = sample(older, "M09", "_b_n01_")
+    probe("redrive-missing", lambda r: [request(r, n)["response"].pop("receipt_id") for n in (624, 627)])
+    probe("redrive-old", lambda r: [request(r, n).update(response=request(prior, n)["response"]) for n in (624, 627)])
+
+    def wrong_ref(row):
+        refs = {i["id"]: i for i in request(row, 642)["response"]["items"]}
+        refs[row["facts"]["unknown"][1]]["provider_message_ref"] = refs[row["facts"]["failed"][1]]["provider_message_ref"]
+
+    probe("wrong-ref", wrong_ref)
+    probe("expired-post", lambda r: request(r, 686).update(request(sample(older, "M09", "_b_e01_"), 686)), part="_b_e01_")
+    probe("denied-get", lambda r: request(r, 570).update(request(prior, 570)))
+    for group, part in (("M08", "test_pg16_outbox_takeover"), ("M09", "test_routed_two_members_recover_original_without_resend"),
+                        ("M09", "_d_n01_"), ("gaps", "_g8_")):
+        old = sample(older, group, part)
+        fields = ("traffic",) if part.startswith("test_") else ("requests", "effects", "traffic", "locals", "contents")
+        probe(part, lambda r: r.update({k: old[k] for k in fields if k in old}), group, part)
+
+    for lane in ("chrome", "msedge"):
+        previous = d.read(older / lane / "browser.json")
+
+        def replace_key(data):
+            def key(row):
+                return re.search(r"reconcile_delivery:[0-9a-f-]{36}", json.dumps(row))[0]
+            row = data["rows"][1]
+            row.update(json.loads(json.dumps(row).replace(key(row), key(previous["rows"][1]))))
+
+        probe(lane + "-key", replace_key, "browser", lane=lane)
+        probe(lane + "-short", lambda data: data["samples"][1].update(requests=previous["samples"][1]["requests"]), "browser", lane=lane)
+
+    probe("member_b", borrow)
 
     def swap(row):
         left, right = row["facts"]["unknown"], row["facts"]["failed"]

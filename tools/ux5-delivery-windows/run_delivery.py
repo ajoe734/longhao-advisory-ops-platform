@@ -335,6 +335,9 @@ def observe(row, code, port, personas):
         if "reply" in names and "original" in names and code.co_name.startswith("test_g18_"):
             row["recovery"] = {k: [v.id, v.provider_idempotency_key, v.provider_message_ref]
                                for k in ("original", "restored") if (v := names.get(k)) is not None}
+        job = names.get("failed_job") or names.get("job")
+        if job is not None and "dispatch" not in row and code.co_name.startswith("test_uc08_b_"):
+            row["dispatch"] = {k: getattr(job, k) for k in ("id", "message_id", "version", "dead_letter_event_id")}
         found = originals(names)
         if found:
             row["facts"] = found
@@ -362,6 +365,11 @@ def observe(row, code, port, personas):
             key=req.headers.get("idempotency-key"), version=req.headers.get("if-match"),
             replay=response.headers.get("idempotency-replayed"), response=brief(response), line=line, seq=next(order)))
 
+        if req.url.path.endswith("/redrive"):
+            exchange = row["requests"][-1]
+            exchange["expected_event_id"] = json.loads(req.content).get("expected_event_id")
+            if response.status_code == 202:
+                exchange["response"]["event_id"] = response.json().get("event_id")
         if req.url.path == WEBHOOK and response.status_code == 202:
             payload = json.loads(req.content)
             exchange = row["requests"][-1]
@@ -580,35 +588,16 @@ WEBHOOK = "/api/v1/webhooks/message-receipts"
 
 
 def observation(rows):
-    """Independent pytest log witness for synthetic originals that vary across runs."""
-    anchors = []
-    for row in rows:
-        case = case_of(row["node"])
-        if not case:
-            continue
-        hooks = [r for r in row["requests"] or [] if r["path"] == WEBHOOK]
-        if case.startswith("g18["):
-            data = [row.get(k) for k in ("facts", "recovery", "effects", "traffic")]
-        elif case == "B-N01":
-            # The common prefix through the first receipt also exists at the legitimate 555 stop.
-            initial = [x for x in row["effects"] or [] if x["line"] == 541]
-            data = [row.get("locals"), hooks, initial, row["traffic"][:len(initial)]]
-        elif hooks:
-            data = hooks
-        else:
-            continue
-        anchors.append([row["identity"], row["node"], data])
-    if anchors:
-        return "delivery-observation " + hashlib.sha256(json.dumps(anchors, sort_keys=True).encode()).hexdigest()
+    """Commit every result as seen at session finish, including skipped and partial rows."""
+    return "delivery-observation " + hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
 
 
 def pytest_sessionfinish(session, exitstatus):
     merge_traffic(Path(os.environ["TRAFFIC"]), samples)
     rows = [dict(node=node, **s) for node, s in samples.items()]
-    if witness := observation(rows):
-        reporter = session.config.pluginmanager.getplugin("terminalreporter")
-        reporter.ensure_newline()
-        reporter.write_line(witness)
+    reporter = session.config.pluginmanager.getplugin("terminalreporter")
+    reporter.ensure_newline()
+    reporter.write_line(observation(rows))
     write(Path(os.environ["RESULT"]), dict(identity=json.loads(os.environ["META"]),
           exit=int(exitstatus), collection=collection, samples=rows))
 
@@ -2195,6 +2184,8 @@ def check_exception_members(row, case, stop):
     name = "messages_before" if terminated else "message"
     if name not in held and stop <= (389 if terminated else 672):
         return
+    for field in (name, "research", "member_a") + (("member_b",) if terminated else ()):
+        require(field in held, field + " not observed")
     publication = held["research"]["publication_id"]
     a = held["member_a"]["customer_id"]
     messages = held[name] if terminated else {a: held[name]}
@@ -2267,6 +2258,12 @@ def check_members(row, stop):
             customer, role, digest = owners[item["id"]]
             require((item["customer_id"], item["publication_id"], item["content_sha256"]) == (customer, publication, digest),
                     f"line {line}: delivery owner or content contradicts the assertion")
+            ref = None
+            if role == "delivered" or role == "failed" and line == 642:
+                ref = "synthetic-" + facts[role][0]
+            elif role == "unknown" and line >= 603:
+                ref = "provider-ref-b-orig"
+            require(item.get("provider_message_ref") == ref, f"line {line}: original provider reference")
             count = {"delivered": 1, "failed": 6 if line == 642 else 5,
                      "unknown": 5 if line < 590 else 6 if line == 590 else 7}[role]
             actions = [] if role == "delivered" and line != 552 else ["reconcile_delivery"]
@@ -2297,6 +2294,47 @@ def check_members(row, stop):
                 f"before line {stop}: {role} send/lookup order")
 
 
+# Run 52666348212 predates complete log witnesses. Its three receipts were published
+# in the reviewed README at 5f7bb4a8. Only those exact inventories can use its format.
+ARCHIVE = {
+    "linux": "94418d7e442ae11a97f4df6baee9ae79fa8c3d80942ed04ec118561f09ff6c7d",
+    "chrome": "250a3123b7970b593a848befa7a3acfd4fb2cfac3de56989935fc36442767cae",
+    "msedge": "189d2a81cb06292aed6d1c3552b8aa56a104fc9e17a408064ce085e1b2e0c242",
+}
+
+
+def archived(meta):
+    return meta == identity("052981415dcb1bbc6047cf0a7d41f19c5477b9f7", "52666348212", "1", meta.get("lane", "linux"))
+
+
+def check_redrive(row, case):
+    for request in row["requests"]:
+        if not request["path"].endswith("/redrive"):
+            continue
+        body = request["response"]
+        if request["status"] == 202:
+            require(UUID.fullmatch(str(body.get("receipt_id"))) and body.get("status") == "accepted", "redrive receipt")
+        else:
+            require(not {"event_id", "receipt_id"} & body.keys(), "refused redrive receipt")
+        if archived(row["identity"]):
+            continue
+        job, event = row["dispatch"], request["expected_event_id"]
+        require(UUID.fullmatch(job["id"]) and request["path"] == f'/api/v1/dead-letters/{job["id"]}/redrive'
+                and request["version"] == f'"{job["version"]}"' and UUID.fullmatch(event), "redrive job")
+        if case == "B-N01":
+            require(row["facts"]["job"] == [job["id"]], "failed job")
+            delivery = row["facts"]["failed"][1]
+        elif case == "B-E01":
+            delivery = row["locals"]["message"]["id"]
+        else:
+            delivery = next(r for r in row["requests"] if r["line"] == 732)["response"]["items"][0]["id"]
+        require(job["message_id"] == delivery and
+                (job["dead_letter_event_id"] is None if case == "B-E02" else job["dead_letter_event_id"] == event),
+                "redrive original")
+        if request["status"] == 202:
+            require(body["event_id"] == event, "redrive event")
+
+
 def check_links(row):
     case = case_of(row["node"])
     stop = next((x["stop"] for x in row["errors"] if x["phase"] == "call"), float("inf"))
@@ -2304,6 +2342,8 @@ def check_links(row):
         check_members(row, stop)
     if case in ("A-E01", "B-E01"):
         check_exception_members(row, case, stop)
+    if case in ("B-N01", "B-E01", "B-E02"):
+        check_redrive(row, case)
     if case.startswith("g18["):
         check_restore(row, case, stop)
     check_receipts(row)
@@ -2379,6 +2419,9 @@ def check_run(row, source):
     red = outcome(row) != "passed"
     if not red and (problem := step_problem(row)):
         require(case_of(row["node"]).partition("[")[0] not in FACTS, f"{row['node']}: {problem}")
+        case = case_of(row["node"])
+        if case in ("A-E01", "B-E01"):
+            check_exception_members(row, case, float("inf"))
         check_receipts(row)
         check_answers(row)
         return  # matrix reports this one as an error
@@ -2931,8 +2974,8 @@ def validate_linux(directory, meta, report, jobs):
             check_phases(r, ended)
         text = log_body(directory, name)
         check_log(name, text, rows, group["exit"], group["collection"])
-        if witness := observation(rows):
-            require(re.findall(r"^delivery-observation .*", text, re.M) == [witness], name + ": originals disagree with pytest")
+        if not archived(meta):
+            require(re.findall(r"^delivery-observation .*", text, re.M) == [observation(rows)], name + ": originals disagree with pytest")
         # Without a collection error every pinned case has its row, whatever became of it.
         if not group["collection"]:
             for key, nodes in [(name, [r["node"] for r in rows]), (name + ":pg", [r["node"] for r in rows if r["pg"]])]:
@@ -2955,13 +2998,15 @@ def build_report(directory, meta, jobs):
     return (linux_report if meta["lane"] == "linux" else windows_report)(directory, meta, jobs)
 
 
-def browser_end(text, code):
+def browser_end(text, code, legacy=False):
     """The red rows and the digest of all pictures with which delivery.mjs ended. Any other end, or anything beside them, is a stop."""
     try:
         result = json.loads(text)
     except ValueError:
         result = None
-    require(isinstance(result, dict) and list(result) == ["red", "pictures"] and isinstance(result["red"], list)
+    fields = ["red", "pictures"] if legacy else ["red", "pictures", "record"]
+    require(isinstance(result, dict) and list(result) == fields and isinstance(result["red"], list)
+            and (legacy or SHA256.fullmatch(str(result["record"])))
             and SHA256.fullmatch(str(result["pictures"])) and type(code) is int and code == int(bool(result["red"])),
             f"browser evidence: stopped with exit {code}: {text[:1000]}")
     return result
@@ -3012,6 +3057,9 @@ def verify(directory, meta):
     require(read(directory / "preflight.json") == meta, "preflight")
     require({k: receipt.get(k) for k in CLAIMS} == CLAIMS, "receipt claims another source, acceptance or missing part")
     require(receipt["files"] == inventory(directory), "artifact digest")
+    if archived(meta):
+        require(hashlib.sha256((directory / "receipt.json").read_bytes()).hexdigest() == ARCHIVE[meta["lane"]],
+                "archived receipt changed")
     lane = meta["lane"]
     jobs = receipt["jobs"]
     check_groups(directory, lane, jobs)
@@ -3029,11 +3077,14 @@ def verify(directory, meta):
         validate_linux(directory, meta, receipt["report"], jobs)
     else:
         # What the collector itself ended with, and what its pictures and records show when read again.
-        ended = browser_end(log_body(directory, "browser"), jobs["browser"]["exit"])
+        ended = browser_end(log_body(directory, "browser"), jobs["browser"]["exit"], archived(meta))
         result = subprocess.run(["node", HERE / "delivery.mjs", "verify", directory, json.dumps(meta)],
                                 capture_output=True, text=True, encoding="utf8")
         again = browser_end(result.stdout + result.stderr, result.returncode)
-        require(ended == again, "browser evidence: rows or pictures disagree")
+        if archived(meta):
+            ended["record"] = receipt["files"]["browser.json"]
+        require(ended == again and again["record"] == receipt["files"]["browser.json"],
+                "browser evidence: rows or pictures disagree")
     return receipt["report"]["items"]
 
 

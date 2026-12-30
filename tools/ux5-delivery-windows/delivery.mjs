@@ -739,8 +739,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const identity = JSON.parse(raw), file = join(dir, "browser.json");
     if (mode === "collect") await collect(file, identity, dir);
-    const record = JSON.parse(readFileSync(file)), red = validate(record, identity, dir);
-    console.log(JSON.stringify({ red, pictures: album(record) }));
+    const bytes = readFileSync(file), record = JSON.parse(bytes), red = validate(record, identity, dir);
+    console.log(JSON.stringify({ red, pictures: album(record), record: sha(bytes) }));
     process.exitCode = red.length ? 1 : 0;
   } catch (error) {
     console.error(error);

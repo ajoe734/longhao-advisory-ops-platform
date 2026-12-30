@@ -626,7 +626,7 @@ PR #695 的分支為 `codex2/ux5-delivery-dev-20`，共同基準 `64064990356993
 
 ### 收證紀錄
 
-<!-- evidence linux 7bde4322b0894042cbf074fc95b6d2d00fc91ea357ec81f1f4f853476c6da087 -->
+<!-- archived-7 linux 7bde4322b0894042cbf074fc95b6d2d00fc91ea357ec81f1f4f853476c6da087 -->
 #### linux
 
 | 欄位 | 值 |
@@ -684,9 +684,9 @@ PR #695 的分支為 `codex2/ux5-delivery-dev-20`，共同基準 `64064990356993
 | `M09` | 0 | 230 | 189 | 0 | 0 | 0 | 338 | 257 | 62 | 6 | 12 |
 | `M09:pg` | 0 | 97 | 65 | 0 | 0 | 0 | 82 | 72 | 55 | 6 | 12 |
 
-<!-- /evidence linux -->
+<!-- /archived-7 linux -->
 
-<!-- evidence chrome 73f0449b69b201bd9527763e1e9e872c1a365999f01b0fda0b878ef05cabb309 -->
+<!-- archived-7 chrome 73f0449b69b201bd9527763e1e9e872c1a365999f01b0fda0b878ef05cabb309 -->
 #### chrome
 
 | 欄位 | 值 |
@@ -730,9 +730,9 @@ PR #695 的分支為 `codex2/ux5-delivery-dev-20`，共同基準 `64064990356993
 | `long` | 補齊 | 1386 | 1122 | 40 | 有 | 有 |
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
-<!-- /evidence chrome -->
+<!-- /archived-7 chrome -->
 
-<!-- evidence msedge 4325067042e27b74312d58c538ddbd187df758348930d580552b4775d05bd6c8 -->
+<!-- archived-7 msedge 4325067042e27b74312d58c538ddbd187df758348930d580552b4775d05bd6c8 -->
 #### msedge
 
 | 欄位 | 值 |
@@ -780,7 +780,7 @@ PR #695 的分支為 `codex2/ux5-delivery-dev-20`，共同基準 `64064990356993
 | `long` | 補齊 | 1393 | 1122 | 40 | 有 | 有 |
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
-<!-- /evidence msedge -->
+<!-- /archived-7 msedge -->
 
 ### 第七輪獨審退修核對表
 
@@ -789,6 +789,10 @@ Codex 獨審 PR #695，前後候選 d6cfc980399487f9444f1d41577f922fb85579ac →
 | 驗收 | Finding 與依據 | 舊版重現 | 修正與對照 |
 |---|---|---|---|
 | 3、6、7 | F4 test_uc08.py:389–404、672–715 | 本機只把 messages_before[b] 的鍵換成 a，verify 1、record 0 有區塊，測試退出 1。其餘前輪十四例均 2、2 | check_exception_members 對照會員、原件、送出與清單。原件兩列可讀，換送出鍵拒收 |
-| 3、6–8 | F4/F5 service.py:950–965、1046、1683 | 獨審兩次重驅漏回執或借回應、換參照或過期拒絕仍收 | 待驗事件、工作與回執 |
-| 3、5–7 | F5 pytest_sessionfinish、validate_linux | 獨審 M08、M09、G8 等換輪仍收 | 待驗完整日誌摘要 |
-| 4、6、7 | F3/F5 delivery.mjs、verify | 獨審 Chrome 換鍵及 Edge 換 requests 仍收 | 待驗兩瀏覽器 |
+| 3、6–8 | F4/F5 service.py:950–965、1046、1683 | 獨審兩次重驅漏回執或借回應、換參照或過期拒絕仍收 | check_redrive 對照工作、交付、版本、事件與成功回執。拒絕不含回執。check_members 逐次對照本人原參照 |
+| 3、5–7 | F5 pytest_sessionfinish、validate_linux | 獨審 M08、M09、G8 等換輪仍收 | pytest_sessionfinish 對完整 samples 計算摘要，含早停、未跑、PG、請求、回應、送查與判定。validate_linux 逐組重算 |
+| 4、6、7 | F3/F5 delivery.mjs、verify | 獨審 Chrome 換鍵及 Edge 換 requests 仍收 | delivery.mjs 在 browser.log 留下 browser.json 原始位元組摘要，涵蓋所有請求、文字、控制、量測與可見斷言。verify 同時核對圖片、重讀結果及清單 |
+
+重驅只新增合成 job 的 id、message_id、version、dead_letter_event_id，請求 expected_event_id 與成功回應 event_id。未保存簽章、網址或完整本文。舊格式僅接受上表第七次收證 52666348212/1 的三份原收據 SHA-256，仍逐檔核對 inventory、原件語意及圖檔。其他輪次一律要求新日誌摘要。日誌與整套原件同時重造不在離線校驗範圍，來源仍由獨審對照 Actions。
+
+反例命令沿用第六輪，新增兩平台各自換鍵及換 short 請求、兩個會員例外、重驅、拒絕、PG 與完整 D-N01、G8 跨輪副本。每次都重算 report 及 inventory，未修改日誌或圖。對照預期 verify 1、record 0，變造預期兩者皆 2 且無紀錄。
