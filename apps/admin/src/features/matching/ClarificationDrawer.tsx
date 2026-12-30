@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import {
-  ClarificationCase, correctionText, judgementText, timeText, useClarification, type JudgementDraft,
+  ClarificationCase, correctionText, judgementText, sameEvaluation, timeText, useClarification, type JudgementDraft,
 } from "./ClarificationCase";
 import { CustomerProfileFacts, RequirementFacts } from "./CustomerProfileFacts";
 import type { Judgement } from "./judgements";
@@ -55,7 +55,7 @@ export function marketRisk({ market, risk_level }: Candidate) {
 }
 
 // Guard positive display only. Command authorization still uses the server state.
-function supportsEligibility(view: MatchingView, row: Candidate) {
+export function supportsEligibility(view: MatchingView, row: Candidate) {
   return Boolean(row.state === "eligible" && row.reason === "meets_versioned_rules"
     && view.evaluation_version && view.rule_version?.trim() && view.profile_version?.trim()
     && view.assessment_ref?.trim() && view.evaluated_at && Number.isFinite(Date.parse(view.evaluated_at))
@@ -117,8 +117,11 @@ interface DrawerProps {
 export function ClarificationDrawer({ view, subject, historical, needsReview, pending, fetcher, endpoint,
   draft, onDraft, onJudge, onDenied, children }: DrawerProps) {
   const [open, setOpen] = useState(false);
-  const record = useClarification({ open, fetcher, endpoint, subject, onDenied,
+  const response = useClarification({ open, fetcher, endpoint, subject, onDenied,
     run: historical ? view.evaluation_version : null });
+  const changed = response.kind === "ready" && !sameEvaluation(response.data, view, historical);
+  // Never label another run's answers or saved judgements as the open evaluation.
+  const record = changed ? { kind: "changed" as const } : response;
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -155,16 +158,17 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
         onClose={() => setOpen(false)} onCancel={event => { event.preventDefault(); setOpen(false); }}>
         {/* The portal is outside .app-shell and its shared focus-ring selector. */}
         <style>{`
-          .matching-clarification {
+          .work-item.matching-clarification {
             margin: 0 0 0 auto; width: min(100%, 48rem); max-width: 100%; height: 100%; max-height: 100%;
             color: var(--text-primary); box-shadow: var(--shadow-overlay); overflow-wrap: anywhere;
-            overscroll-behavior: contain;
+            overscroll-behavior: contain; padding-top: 0;
           }
           .matching-clarification :focus-visible {
             outline: var(--focus-width) solid var(--focus-color); outline-offset: var(--focus-width);
           }
           .matching-clarification > header {
-            position: sticky; top: 0; background: var(--surface); padding-block: var(--space-1);
+            position: sticky; top: 0; z-index: 1; background: var(--surface);
+            padding-block: calc(var(--space-4) + var(--space-1)) var(--space-1);
           }
         `}</style>
         <header>
@@ -215,7 +219,7 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
         {pending && <p role="status">{pending === "unknown" ? "原請求結果未知" : "版本衝突"}，請關閉後核對原請求。</p>}
         <ClarificationCase state={record} version={view.version} readOnly={readOnly} draft={draft} onDraft={onDraft}
           onSubmit={onJudge} />
-        {!readOnly && <footer className="lookup">{children}</footer>}
+        {!readOnly && record.kind === "ready" && <footer className="lookup">{children}</footer>}
       </dialog>, document.body)}
   </div>;
 }

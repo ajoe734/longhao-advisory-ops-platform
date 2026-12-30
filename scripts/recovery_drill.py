@@ -43,6 +43,7 @@ PEOPLE_EVIDENCE = "governance.json"
 SOURCES = {
     "m10": (DATABASE, EVIDENCE), "people": (PEOPLE_DATABASE, PEOPLE_EVIDENCE),
     "governance": ("governance.dump", "controls.json"),
+    "finance": ("finance.dump", "balances.json"),
 }
 FORMAT_VERSION = 1
 FAULTS = ("corrupt-db", "missing-db", "missing-evidence", "corrupt-evidence", "incompatible-version")
@@ -447,8 +448,11 @@ def _elapsed_ms(start: float) -> float:
 def run_drill(fault: str | None = None, *, source: str = "m10") -> dict:
     """No environment-configured database, import directory or external provider."""
     _require(source in SOURCES, "invalid_source")
-    _require(fault is None or fault in FAULTS or (source == "governance" and fault == "restore-failed"),
+    _require(fault is None or fault in FAULTS or (source in ("governance", "finance") and fault == "restore-failed"),
              "invalid_fault")
+    if source == "finance":
+        from scripts.recovery_finance_drill import run_finance
+        return run_finance(fault)
     if source == "governance":
         from scripts.recovery_governance_drill import run_governance
         return run_governance(fault)
@@ -496,12 +500,12 @@ def run_drill(fault: str | None = None, *, source: str = "m10") -> dict:
 
 def main(args: list[str]) -> int:
     usage = (f"python3 scripts/recovery_drill.py [--source {'|'.join(SOURCES)}] [--fault {'|'.join(FAULTS)}]"
-             "\nHosted, proposal-only: --source governance also supports --fault restore-failed")
+             "\n--fault restore-failed also supported for governance (hosted only) and finance")
     if args == ["--help"]:
         print(usage)
         return 0
     options = dict(zip(args[::2], args[1::2]))
-    faults = (*FAULTS, "restore-failed") if options.get("--source") == "governance" else FAULTS
+    faults = (*FAULTS, "restore-failed") if options.get("--source") in ("governance", "finance") else FAULTS
     choices = {"--source": SOURCES, "--fault": faults}
     if len(options) * 2 != len(args) or any(value not in choices.get(key, ()) for key, value in options.items()):
         print(usage, file=sys.stderr)

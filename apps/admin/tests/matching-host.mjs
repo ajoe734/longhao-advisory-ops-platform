@@ -68,7 +68,7 @@ async function until(check) {
 const button = (root, label) => [...root.querySelectorAll("button")].find(node =>
   typeof label === "string" ? node.textContent === label : label.test(node.textContent));
 
-async function mount(t, respond, { as = "reviewer", hash = "/suitability/assessments/synthetic-id" } = {}) {
+export function startMatching(t, respond, { as = "reviewer", hash = "/suitability/assessments/synthetic-id" } = {}) {
   const window = matchingWindow(t, `https://example.invalid/admin/?as=${as}#${hash}`);
   const { document } = window;
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -81,7 +81,7 @@ async function mount(t, respond, { as = "reviewer", hash = "/suitability/assessm
   const requests = [];
   window.fetch = async (url, init) => {
     if (url === "/health/ready") {
-      return Response.json({ modules: ["M01", "M03"].map(module_id => ({ module_id, status: "loaded" })) });
+      return Response.json({ modules: ["M01", "M02", "M03"].map(module_id => ({ module_id, status: "loaded" })) });
     }
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
@@ -99,12 +99,6 @@ async function mount(t, respond, { as = "reviewer", hash = "/suitability/assessm
   const panel = () => document.querySelector('[aria-labelledby="matching-title"]');
   const dialog = () => document.querySelector("dialog[open]");
   const ui = { window, document, requests, panel, dialog, fill, posts: () => requests.filter(row => row.method === "POST") };
-  if (as !== "reviewer") return ui;
-  await until(panel);
-  fill(panel().querySelector("input"), customer);
-  button(panel(), "查詢").click();
-  // A refused record may already have replaced the result.
-  await until(() => button(panel(), "重新整理") || panel().querySelector('[data-state="denied"]'));
   ui.open = async () => {
     button(panel(), /^檢視(需釐清事項|評估依據)$/).click();
     await until(() => dialog() && !dialog().querySelector('[data-state="loading"]'));
@@ -117,6 +111,18 @@ async function mount(t, respond, { as = "reviewer", hash = "/suitability/assessm
     await until(() => !drawer.querySelector('button[type="submit"]').disabled);
     return drawer.querySelector('button[type="submit"]');
   };
+  return ui;
+}
+
+async function mount(t, respond, options) {
+  const ui = startMatching(t, respond, options);
+  const { panel, fill } = ui;
+  if ((options?.as ?? "reviewer") !== "reviewer") return ui;
+  await until(panel);
+  fill(panel().querySelector("input"), customer);
+  button(panel(), "查詢").click();
+  // A refused record may already have replaced the result.
+  await until(() => button(panel(), "重新整理") || panel().querySelector('[data-state="denied"]'));
   return ui;
 }
 

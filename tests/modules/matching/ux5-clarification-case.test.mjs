@@ -205,7 +205,7 @@ test("available services are filtered on request, and the member still decides",
   const offer = { offer_version: "fixed-1", service_name: "合成方案", term_months: 12, amount: "100.00",
     currency: "TWD", billing_interval: "year" };
   const eligible = { ...candidate, portfolio_ref: "synthetic-c", name: "合成模型丙", state: "eligible",
-    reason: "meets_versioned_rules", offer };
+    reason: "meets_versioned_rules", sale_status: "available", offer };
   const ui = await mount(t, () => Response.json({ ...view, state: "eligible", reason: "eligible_listings",
     candidates: [eligible, ...view.candidates] }));
   const names = () => [...ui.panel().querySelectorAll("tbody strong")].map(node => node.textContent);
@@ -214,6 +214,42 @@ test("available services are filtered on request, and the member still decides",
   await until(() => names().length === 1);
   assert.deepEqual(names(), ["合成模型丙"]);
   assert.match(ui.panel().textContent, /最終選擇由會員在網站決定，選擇時會再次驗證/);
+});
+
+test("a pause, unknown sale and missing sale data preserve the assessment but cannot be offered", async t => {
+  const offer = { offer_version: "fixed-1", service_name: "合成方案", term_months: 12, amount: "100.00",
+    currency: "TWD", billing_interval: "year" };
+  const eligible = { ...candidate, state: "eligible", reason: "meets_versioned_rules", offer };
+  const paused = { ...eligible, sale_status: "unavailable" };
+  const other = { ...eligible, portfolio_ref: "synthetic-c", name: "合成模型丙", sale_status: "available" };
+  const current = { ...view, state: "eligible", reason: "eligible_listings" };
+  const mountRows = candidates => mount(t, ({ url }) => Response.json(
+    url.endsWith("/clarification") ? record : { ...current, candidates }));
+  const ui = await mountRows([paused, other]);
+  const table = () => ui.panel().querySelector("table").textContent;
+  const all = table();
+  assert.match(all, /合成模型甲.*符合資格.*目前不可訂閱.*合成模型丙/);
+  button(ui.panel(), "查看可申辦服務").click();
+  await until(() => !table().includes("合成模型甲"));
+  assert.match(table(), /合成模型丙/);
+  const filtered = table();
+  const drawer = await ui.open();
+  assert.match(drawer.querySelector("table").textContent, /合成模型甲.*合成模型丙/);
+  assert.ok(button(drawer, "重新評估").disabled);
+  button(drawer, "關閉").click();
+  await until(() => !ui.dialog());
+  assert.equal(table(), filtered);
+  button(ui.panel(), "顯示全部組合").click();
+  await until(() => button(ui.panel(), "查看可申辦服務"));
+  assert.equal(table(), all);
+  for (const row of [paused, { ...eligible, sale_status: "unknown" }, eligible]) {
+    const single = await mountRows([row]);
+    assert.equal(single.panel().querySelector("h4[aria-live]").textContent, "符合資格");
+    assert.match(single.panel().querySelector("table").textContent, row === paused ? /目前不可訂閱/ : /可售狀態待確認/);
+    assert.equal(button(single.panel(), "查看可申辦服務"), undefined);
+    assert.equal(single.posts().length, 0);
+  }
+  assert.equal(ui.posts().length, 0);
 });
 
 test("a handling is proposed for one contract and does not change it", async t => {
@@ -263,3 +299,68 @@ test("sales reads the available services without a reason, and has no command", 
   assert.doesNotMatch(section().textContent, /合成模型丙/);
   assert.equal(ui.posts().length, 0);
 });
+
+test("an unchanged confirmed No Match explains the disabled action on both surfaces and sends nothing", async t => {
+  const confirmed = { ...record, progress: "no_match_confirmed", judgements: [{ ...saved, action: "confirm_no_match" }] };
+  const ui = await mount(t, ({ url }) => Response.json(url.endsWith("/clarification") ? confirmed : noMatch));
+  const check = root => {
+    const action = button(root, "重新評估");
+    assert.ok(action.disabled);
+    const reason = root.querySelector("#" + action.getAttribute("aria-describedby"));
+    assert.match(reason.textContent, /尚無新資料、新規則或核定重評事件/);
+    action.click();
+  };
+  check(ui.panel());
+  check(await ui.open());
+  assert.equal(ui.posts().length, 0);
+});
+
+const originalRun = (evaluation_version, state) => ({
+  evaluation_version, state, rule_version: view.rule_version, evaluated_at: view.evaluated_at,
+});
+
+test("an ongoing outage cannot be retried as a withdrawn No Match from an earlier evaluation", async t => {
+  let current = { ...view, reason: "source_unavailable", candidates: [],
+    history: [originalRun(4, "needs_review"), originalRun(3, "no_match")] };
+  const ui = await mount(t, ({ url, method }) => method === "POST" ? receipt({ ...noMatch, version: 12 })
+    : Response.json(url.endsWith("/clarification") ? record : current));
+  const check = root => {
+    const action = button(root, "重新評估");
+    assert.ok(action.disabled);
+    assert.match(root.querySelector("#" + action.getAttribute("aria-describedby")).textContent, /來源恢復後.*重新整理/);
+    action.click();
+  };
+  check(ui.panel());
+  check(await ui.open());
+  button(ui.dialog(), "關閉").click();
+  await until(() => !ui.dialog());
+  assert.equal(ui.posts().length, 0);
+  current = { ...current, stale: true, reason: "evaluation_stale" };
+  button(ui.panel(), "重新整理").click();
+  await until(() => ui.panel().textContent.includes("結果已過期"));
+  button(ui.panel(), "重新評估").click();
+  await until(() => ui.panel().textContent.includes("目前無可提供的合適組合"));
+  assert.equal(ui.posts().length, 1);
+  assert.deepEqual(JSON.parse(ui.posts()[0].body), { action: "evaluate" });
+});
+
+for (const [trigger, change] of [
+  ["first evaluation", { evaluation_version: null, evaluated_at: null, reason: "evaluation_pending", candidates: [] }],
+  ["new inputs", { stale: true, reason: "evaluation_stale" }],
+  ["withdrawn evidence", { reason: "source_unavailable", stale: false, candidates: [], history: [originalRun(4, "no_match")] }],
+]) {
+  test(trigger + " enables a single evaluation until new facts arrive", async t => {
+    const ui = await mount(t, ({ url, method }) => method === "POST" ? receipt({ ...noMatch, version: 12 })
+      : Response.json(url.endsWith("/clarification") ? record : { ...view, ...change }));
+    const action = button(ui.panel(), "重新評估");
+    assert.equal(action.disabled, false);
+    action.click();
+    await until(() => ui.panel().textContent.includes("目前無可提供的合適組合"));
+    const again = button(ui.panel(), "重新評估");
+    assert.ok(again.disabled);
+    again.click();
+    assert.equal(ui.posts().length, 1);
+    assert.deepEqual(JSON.parse(ui.posts()[0].body), { action: "evaluate" });
+    assert.equal(ui.posts()[0].headers.get("If-Match"), '"11"');
+  });
+}

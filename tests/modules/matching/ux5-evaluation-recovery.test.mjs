@@ -12,6 +12,7 @@ const view = {
   rule_version: "rule-1", profile_version: "profile-1", assessment_ref: customer,
   cohort: null, declined: false, handoff_id: null, candidates: [], history: [],
 };
+const stale = { ...view, stale: true, reason: "evaluation_stale" };
 const run = { evaluated_at: view.evaluated_at, evaluation_version: 1, rule_version: "history-1", state: "no_match" };
 const problem = status => new Response(null, { status, headers: { "X-Correlation-Id": "request-" + status } });
 
@@ -124,7 +125,7 @@ test("unknown clarification survives failed reads, denied access, customer and h
 });
 
 test("unreadable success and unrelated version increments cannot prove a new evaluation", async t => {
-  let current = view;
+  let current = stale;
   const { button, posts, text } = await mount(t, ({ method }) =>
     method === "POST" ? new Response("{") : Response.json(current));
   await until(() => button("重新評估"));
@@ -142,7 +143,7 @@ test("unreadable success and unrelated version increments cannot prove a new eva
 });
 
 test("412 retains the rejected version through read failures and requires comparison and a fresh intent", async t => {
-  let current = view;
+  let current = stale;
   const { button, find, posts, text, requests } = await mount(t, request => {
     if (request.method === "GET") return current ? Response.json(current) : problem(502);
     if (request.headers.get("If-Match") === '"4"') return problem(412);
@@ -251,11 +252,11 @@ test("a late POST cannot replace another customer or an open historical evaluati
   const late = Promise.withResolvers();
   const { button, lookup, posts, text, requests } = await mount(t, ({ url, method }) => {
     if (method === "POST") return late.promise;
-    if (url === path(other)) return Response.json({ ...view, history: [run], profile_version: "other-profile" });
+    if (url === path(other)) return Response.json({ ...stale, history: [run], profile_version: "other-profile" });
     if (url.includes("?evaluation_version=1")) return Response.json({
       ...view, ...run, profile_version: "other-history", history: [run],
     });
-    return Response.json(view);
+    return Response.json(stale);
   });
   await until(() => button("重新評估"));
   const evaluate = button("重新評估");
@@ -288,7 +289,7 @@ test("late historical and current GETs cannot replace a later lookup even when t
   const { button, requests, text, lookup } = await mount(t, ({ url }) => {
     if (url.includes("?evaluation_version=")) return history.promise;
     if (url === path(other)) return pending.promise;
-    return Response.json({ ...view, history: [run] });
+    return Response.json({ ...stale, history: [run] });
   });
   await until(() => button(/^第 1 次/));
   button(/^第 1 次/).click();
@@ -307,7 +308,7 @@ test("late historical and current GETs cannot replace a later lookup even when t
 
 test("returning through UI-08 keeps an unresolved attempt for the same sign-in", async t => {
   const { window, panel, button, posts, text, lookup } = await mount(t, ({ method }) =>
-    method === "POST" ? problem(500) : Response.json(view));
+    method === "POST" ? problem(500) : Response.json(stale));
   await until(() => button("重新評估"));
   button("重新評估").click();
   await until(() => button("查詢原筆"));

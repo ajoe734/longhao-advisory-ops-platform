@@ -132,8 +132,9 @@ test("retry keeps the selected historical version read-only", async t => {
 });
 
 test("invalid 200 receipt and replay preflight preserve the original command until explicit replay", async t => {
+  const stale = { ...valid, state: "needs_review", reason: "evaluation_stale", stale: true };
   const invalid = { ...valid, history: [null] };
-  const replies = [valid, invalid, valid, invalid, valid, valid].map(data => Response.json(data));
+  const replies = [stale, invalid, valid, invalid, valid, valid].map(data => Response.json(data));
   replies.push(Response.json(valid, { headers: { "Idempotency-Replayed": "true" } }), Response.json(valid));
   const { button, posts, requests } = await mount(t, () => replies.shift());
   await until(() => button("重新評估"));
@@ -162,7 +163,8 @@ test("invalid 200 receipt and replay preflight preserve the original command unt
 });
 
 test("412 survives malformed reload until version comparison", async t => {
-  const replies = [Response.json(valid), problem(412), Response.json({ ...valid, history: [null] }),
+  const stale = { ...valid, state: "needs_review", reason: "evaluation_stale", stale: true };
+  const replies = [Response.json(stale), problem(412), Response.json({ ...valid, history: [null] }),
     Response.json({ ...valid, version: 5 })];
   const { button, text, posts } = await mount(t, () => replies.shift());
   await until(() => button("重新評估"));

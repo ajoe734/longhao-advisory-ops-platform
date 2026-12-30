@@ -2,8 +2,8 @@
 """Regression tests for DEV-FIX-6AB09F75249C24E2 pre-merge scratch isolation.
 
 Ensures:
-1. Unreadable same-user sshd/sshd-session processes are NEVER exempted by name,
-   title, cgroup, or ancestry — Sweep must keep failing closed.
+1. An open SSH login does not stop the sweep, but only when root's own sshd
+   processes vouch for it. Any other unreadable process still fails closed.
 2. Five-way falsifiable controls distinguish valid board references, readable
    live processes, exited processes, unreadable processes, and pre-delete
    state/status mutations.
@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import getpass
 import importlib.util
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -167,83 +169,428 @@ class PremergeScratchIsolationTests(unittest.TestCase):
         )
         return sw.run(), sw
 
-    def test_sshd_session_with_unreadable_proc_is_never_exempted_even_with_valid_ancestry_and_cgroup(self) -> None:
+    def _ssh_login(self, comm="sshd", *, session=None, parent=None, listener=None, sockets=""):
+        """A fake login: root's listener 776, root's [priv] 800, the user's half 900."""
         uid = os.getuid()
-        real_iterdir = Path.iterdir
-        real_lstat = Path.lstat
+        scope = f"/user.slice/user-{uid}.slice/session-958.scope"
+        spec = {
+            "776": dict(name="sshd", ppid=1, uid=0, cgroup="/system.slice/ssh.service",
+                        cmd="sshd: /usr/sbin/sshd -D [listener]"),
+            "800": dict(name=comm, ppid=776, uid=0, cgroup=scope, cmd=f"{comm}: alice [priv]"),
+            "900": dict(name=comm, ppid=800, uid=uid, cgroup=scope, cmd=f"{comm}: alice@notty"),
+        }
+        for pid, change in (("776", listener), ("800", parent), ("900", session)):
+            spec[pid].update(change or {})
+        for pid, row in spec.items():
+            entry = self.proc / pid
+            (entry / "fd").mkdir(parents=True)
+            (entry / "cmdline").write_bytes(row["cmd"].encode() + b"\0")
+            uids = "\t".join(str(value) for value in row.get("uids", [row["uid"]] * 4))
+            (entry / "status").write_text(
+                f"Name:\t{row['name']}\nState:\t{row.get('state', 'S (sleeping)')}\n"
+                f"PPid:\t{row['ppid']}\nUid:\t{uids}\n",
+                encoding="utf-8",
+            )
+            (entry / "cgroup").write_text(f"0::{row['cgroup']}\n", encoding="utf-8")
+        if sockets is not None:
+            (self.proc / "net").mkdir()
+            (self.proc / "net" / "unix").write_text(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n" + sockets, encoding="utf-8"
+            )
+        return {pid: row["uid"] for pid, row in spec.items()}
 
-        class _RootStat:
-            def __init__(self, wrapped):
-                self._wrapped = wrapped
-                self.st_uid = 0
+    def _sweep_with_login(self, owners, *, denied=("900",), owner_override=None, provider=None):
+        """Sweep while `denied` refuse inspection and /proc shows `owners`."""
+        owners = {**owners, **(owner_override or {})}
+        real_iterdir, real_lstat = Path.iterdir, Path.lstat
+        proc = self.proc
+
+        class Owned:
+            def __init__(self, wrapped, uid):
+                self._wrapped, self.st_uid = wrapped, uid
 
             def __getattr__(self, name):
                 return getattr(self._wrapped, name)
 
-        for comm, title in (
-            ("sshd", "sshd: alice@notty"),
-            ("sshd", "sshd: alice@pts/0"),
-            ("sshd-session", "sshd-session: alice@notty"),
-            ("sshd-session", "sshd-session: alice@pts/3"),
-        ):
-            with self.subTest(comm=comm, title=title):
-                target = self._entry(f"sshd-target-{comm}-{abs(hash(title)) % 10000}")
-                grandparent = self.proc / "776"
-                parent = self.proc / "2874895"
-                session = self.proc / "2874980"
-                for d in (grandparent, parent, session / "fd"):
-                    d.mkdir(parents=True, exist_ok=True)
-                (grandparent / "cmdline").write_bytes(b"sshd: /usr/sbin/sshd -D [listener]\x00")
-                (grandparent / "status").write_text(
-                    f"Name:\t{comm}\nState:\tS (sleeping)\nPPid:\t1\nUid:\t0\t0\t0\t0\n",
-                    encoding="utf-8",
-                )
-                (grandparent / "cgroup").write_text("0::/system.slice/ssh.service\n", encoding="utf-8")
-                (parent / "cmdline").write_bytes(f"{comm}: alice [priv]\x00".encode("utf-8"))
-                (parent / "status").write_text(
-                    f"Name:\t{comm}\nState:\tS (sleeping)\nPPid:\t776\nUid:\t0\t0\t0\t0\n",
-                    encoding="utf-8",
-                )
-                (parent / "cgroup").write_text(
-                    f"0::/user.slice/user-{uid}.slice/session-958.scope\n", encoding="utf-8"
-                )
-                (session / "cmdline").write_bytes(title.encode("utf-8") + b"\x00")
-                (session / "status").write_text(
-                    f"Name:\t{comm}\nState:\tS (sleeping)\nPPid:\t2874895\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
-                    encoding="utf-8",
-                )
-                (session / "cgroup").write_text(
-                    f"0::/user.slice/user-{uid}.slice/session-958.scope\n", encoding="utf-8"
-                )
+        def iterdir(path):
+            if path.name == "fd" and path.parent.parent == proc and path.parent.name in denied:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_iterdir(path)
 
-                def _fake_iterdir(path_self: Path):
-                    if path_self == session / "fd":
-                        raise PermissionError(errno.EACCES, "Permission denied", str(path_self))
-                    return real_iterdir(path_self)
+        def lstat(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            return Owned(info, owners[path.name]) if path.parent == proc and path.name in owners else info
 
-                def _fake_lstat(path_self: Path, *args, **kwargs):
-                    st = real_lstat(path_self, *args, **kwargs)
-                    if path_self in (grandparent, parent):
-                        return _RootStat(st)
-                    return st
+        with mock.patch.object(Path, "iterdir", iterdir), mock.patch.object(Path, "lstat", lstat):
+            return self._sweep(hours=999, proc_entry_provider=provider)
 
-                with (
-                    mock.patch.object(Path, "iterdir", _fake_iterdir),
-                    mock.patch.object(Path, "lstat", _fake_lstat),
-                ):
-                    report, sw = self._sweep(hours=999)
+    def _reset_proc(self) -> None:
+        scratch.Sweep._remove(self.proc)
+        self.proc.mkdir()
 
-                self.assertEqual(report["removed"], 0)
-                self.assertEqual(report["errors"], [])
-                self.assertEqual(report["kept"], {"in_use": 1})
+    def test_an_open_ssh_login_does_not_stop_the_sweep(self) -> None:
+        for comm in ("sshd", "sshd-session"):
+            with self.subTest(comm=comm):
+                litter = self._entry(f"litter-{comm}")
+                report, sw = self._sweep_with_login(self._ssh_login(comm))
+                self.assertEqual((report["removed"], report["kept"], report["errors"]), (1, {}, []))
+                self.assertFalse(sw._busy_unreadable)
+                self.assertFalse(litter.exists())
+                self._reset_proc()
+
+    def test_anything_short_of_a_verified_ssh_login_still_stops_the_sweep(self) -> None:
+        uid = os.getuid()
+        other = "/user.slice/user-{0}.slice/session-7.scope".format(uid)
+        cases = {
+            "child of the login, e.g. internal-sftp": dict(session={"ppid": 901}),
+            "parent belongs to the user": dict(owner_override={"800": uid}),
+            "parent has one non-root uid": dict(parent={"uids": [0, uid, 0, 0]}),
+            "listener has one non-root uid": dict(listener={"uids": [0, 0, uid, 0]}),
+            "session has one foreign uid": dict(session={"uids": [uid, uid, uid, uid + 1]}),
+            "listener is another root program": dict(listener={"name": "cron"}),
+            "parent is another root program": dict(parent={"name": "sudo", "cmd": "sudo -u alice x"}),
+            "parent is init": dict(session={"ppid": 1}),
+            "parent has exited": dict(parent={"state": "Z (zombie)"}),
+            "parent may have exited": dict(parent={"state": ""}),
+            "listener has exited": dict(listener={"state": "X (dead)"}),
+            "listener may have exited": dict(listener={"state": ""}),
+            "session may have exited": dict(session={"state": ""}),
+            "parent in another session": dict(parent={"cgroup": other}),
+            "listener belongs to the user": dict(owner_override={"776": uid}),
+            "listener outside the ssh service": dict(listener={"cgroup": "/user.slice/x.scope"}),
+            "listener not started by init": dict(listener={"ppid": 4242}),
+            "process outside a login session": dict(
+                session={"cgroup": f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/a.service"}),
+            "another program": dict(session={"name": "python3", "cmd": "python3: alice@notty"}),
+            "another title": dict(session={"cmd": "/usr/bin/python3"}),
+            "title names a run directory": dict(session={"cmd": "sshd: orch-0123456789"}),
+            "bound sockets cannot be listed": dict(sockets=None),
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                override = change.pop("owner_override", None)
+                litter = self._entry("litter")
+                report, sw = self._sweep_with_login(self._ssh_login(**change), owner_override=override)
+                self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
                 self.assertTrue(sw._busy_unreadable)
-                self.assertTrue(
-                    any(r["pid"] == "2874980" and r["entry"] == "fd" for r in sw.unreadable_procs)
-                )
-                self.assertTrue(target.exists())
-                for d in (session, parent, grandparent):
-                    scratch.Sweep._remove(d)
-                scratch.Sweep._remove(target)
+                self.assertTrue(litter.exists())
+                scratch.Sweep._remove(litter)
+                self._reset_proc()
+
+    def test_a_login_whose_title_names_the_root_still_stops_the_sweep(self) -> None:
+        self._short_root()
+        self._entry("litter")
+        report, sw = self._sweep_with_login(self._ssh_login(session={"cmd": f"sshd: {self.root}/x"}))
+        self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+        self.assertTrue(sw._busy_unreadable)
+
+    def test_an_unreadable_process_beside_a_login_still_stops_the_sweep(self) -> None:
+        litter = self._entry("litter")
+        owners = self._ssh_login()
+        stranger = self.proc / "901"
+        (stranger / "fd").mkdir(parents=True)
+        uid = os.getuid()
+        (stranger / "cmdline").write_bytes(b"sshd: alice@internal-sftp\0")
+        (stranger / "status").write_text(
+            f"Name:\tsshd\nState:\tS (sleeping)\nPPid:\t900\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+            encoding="utf-8",
+        )
+        (stranger / "cgroup").write_text((self.proc / "900" / "cgroup").read_text(), encoding="utf-8")
+        report, sw = self._sweep_with_login(owners, denied=("900", "901"))
+        self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+        self.assertEqual({row["pid"] for row in sw.unreadable_procs}, {"901"})
+        self.assertTrue(litter.exists())
+
+    def test_sockets_bound_by_a_login_keep_their_directory(self) -> None:
+        agent, litter = self._entry("forwarded-Ab12"), self._entry("litter")
+        line = "0000000000000000: 00000002 00000000 00010000 0001 01 4242 {0}\n"
+        sockets = line.format(f"{agent}/agent.900") + line.format("@abstract") + line.format("/run/x.sock")
+        report, _ = self._sweep_with_login(self._ssh_login(sockets=sockets))
+        self.assertEqual((report["removed"], report["kept"]), (1, {"in_use": 1}))
+        self.assertTrue(agent.exists())
+        self.assertFalse(litter.exists())
+
+    def _bind(self, address: str, *, cwd: Path | None = None) -> str:
+        """Bind a real socket for the rest of the test; the kernel's line for it."""
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        before = os.getcwd()
+        os.chdir(cwd or before)
+        try:
+            listener.bind(address)
+        finally:
+            os.chdir(before)
+        table = Path("/proc/net/unix").read_text(encoding="utf-8", errors="surrogateescape")
+        return next(line for line in table.splitlines() if line.endswith(f" {address}")) + "\n"
+
+    def _short_root(self) -> None:
+        """A root that fits a socket address and, unlike a worker's TMPDIR, has no `orch-`."""
+        base = TemporaryDirectory(dir="/tmp", prefix="premerge-")
+        self.addCleanup(base.cleanup)
+        self.root = Path(base.name).resolve() / "scratch"
+        self.root.mkdir()
+        self.config["supervisor"]["scratch_cleanup"]["root"] = str(self.root)
+
+    def test_a_bound_socket_keeps_its_directory_however_its_path_is_spelled(self) -> None:
+        spellings = {
+            "plain": "{root}/active/s",
+            "double slash": "{root}//active/s",
+            "dot": "{root}/./active/s",
+            "dot dot": "{root}/active/../active/s",
+            "symlink": "{root}/../alias/active/s",
+            "relative": "s",
+            "looks abstract": "@s",
+        }
+        for label, spelling in spellings.items():
+            with self.subTest(label):
+                self._short_root()
+                self._reset_proc()
+                (self.root.parent / "alias").symlink_to(self.root)
+                address = spelling.format(root=self.root)
+                active, litter = self._entry("active"), self._entry("litter")
+                owners = self._ssh_login(sockets=self._bind(address, cwd=active))
+                report, sw = self._sweep_with_login(owners)
+                self.assertEqual((report["removed"], report["kept"]), (1, {"in_use": 1}))
+                self.assertFalse(sw._busy_unreadable)
+                self.assertTrue(active.exists())
+                self.assertFalse(litter.exists())
+
+    def test_a_bound_socket_keeps_a_directory_renamed_since(self) -> None:
+        self._short_root()
+        line = self._bind(f"{self._entry('before')}/s")
+        (self.root / "before").rename(self.root / "after")
+        litter = self._entry("litter")
+        report, _ = self._sweep_with_login(self._ssh_login(sockets=line))
+        self.assertEqual((report["removed"], report["kept"]), (1, {"in_use": 1}))
+        self.assertTrue((self.root / "after").exists())
+        self.assertFalse(litter.exists())
+
+    def test_a_bound_socket_keeps_its_pytest_run(self) -> None:
+        base = f"pytest-of-{getpass.getuser()}"
+        for unlinked in (False, True):
+            with self.subTest(unlinked=unlinked):
+                self._short_root()
+                self._reset_proc()
+                runs = [self._entry(f"{base}/pytest-{number}") for number in range(1, 6)]
+                line = self._bind(f"{runs[0]}/s")
+                if unlinked:  # Only the kernel's list still names the run.
+                    (runs[0] / "s").unlink()
+                report, sw = self._sweep_with_login(self._ssh_login(sockets=line))
+                self.assertEqual((report["removed"], report["kept"]), (1, {"in_use": 1}))
+                self.assertEqual([entry["name"] for entry in sw.entries], [f"{base}/pytest-2"])
+                self.assertEqual([run.exists() for run in runs], [True, False, True, True, True])
+
+    def test_a_login_that_stops_checking_out_mid_sweep_keeps_everything(self) -> None:
+        """Spoil each read of the login's identity in turn, up to the last before removal."""
+        real_read = Path.read_text
+        watched = [(pid, entry) for pid in ("900", "800", "776") for entry in ("status", "cgroup")]
+        reads: list[tuple[str, str]] = []
+
+        def run(spoil_at: int | None, spoil) -> tuple[dict, scratch.Sweep]:
+            reads.clear()
+
+            def read_text(path, *args, **kwargs):
+                key = (path.parent.name, path.name)
+                if path.parent.parent != self.proc or key not in watched:
+                    return real_read(path, *args, **kwargs)
+                reads.append(key)
+                text = real_read(path, *args, **kwargs)
+                return spoil(path, text) if len(reads) - 1 == spoil_at else text
+
+            scratch.Sweep._remove(self.root)
+            self._entry("litter")
+            with mock.patch.object(Path, "read_text", read_text):
+                # Only the login is inspected, so every read of its ancestors is evidence.
+                return self._sweep_with_login(owners, provider=lambda proc: [proc / "900"])
+
+        def refuse(path, _text):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+        def vanish(path, _text):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+
+        def change(path, text):
+            return text.replace("sshd", "cron") if path.name == "status" else "0::/other.scope\n"
+
+        # A process that cannot be inspected may show root as its owner in /proc.
+        owners = {**self._ssh_login(), "900": 0}
+        report, _ = run(None, None)
+        self.assertEqual(report["removed"], 1)
+        self.assertEqual(set(reads), set(watched))
+        for index in range(len(reads)):
+            for spoil in (refuse, vanish, change):
+                with self.subTest(read=index, spoil=spoil.__name__):
+                    report, sw = run(index, spoil)
+                    self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+                    self.assertTrue(sw._busy_unreadable)
+                    self.assertEqual({row["pid"] for row in sw.unreadable_procs}, {"900"})
+
+    def test_an_ancestor_seen_exiting_keeps_everything(self) -> None:
+        """The ancestor turns zombie as it is read; only then is its child adopted by init."""
+        real_read = Path.read_text
+        for ancestor, child in (("800", "900"), ("776", "800")):
+            for exit_at in (0, 1, 2, 3):
+                with self.subTest(ancestor=ancestor, read=exit_at):
+                    self._reset_proc()
+                    owners = {**self._ssh_login(), "900": 0}
+                    litter = self._entry("litter")
+                    exiting, adopted = self.proc / ancestor / "status", self.proc / child / "status"
+                    reads = 0
+
+                    def read_text(path, *args, **kwargs):
+                        nonlocal reads
+                        if path == exiting:
+                            if reads == exit_at:
+                                text = real_read(path).replace("S (sleeping)", "Z (zombie)")
+                                path.write_text(text, encoding="utf-8")
+                                text = real_read(adopted).replace(f"PPid:\t{ancestor}", "PPid:\t1")
+                                adopted.write_text(text, encoding="utf-8")
+                            reads += 1
+                        return real_read(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "read_text", read_text):
+                        report, sw = self._sweep_with_login(owners, provider=lambda proc: [proc / "900"])
+                    self.assertGreater(reads, exit_at)
+                    self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+                    self.assertTrue(sw._busy_unreadable)
+                    scratch.Sweep._remove(litter)
+
+    def test_a_login_is_judged_by_the_title_it_has_now(self) -> None:
+        """The title changes after a scan has read it but before that scan is refused."""
+        self._short_root()
+        real_read = Path.read_bytes
+        refused = PermissionError(errno.EACCES, "Permission denied")
+        titles = {
+            "names the root": (f"sshd: {self.root}/active/file\0".encode(), False),
+            "empty": (b"", False),
+            "refused": (refused, False),
+            "another login title": (b"sshd: alice@pts/3\0", True),
+        }
+        for label, (title, removable) in titles.items():
+            for change_at in (0, 1):
+                with self.subTest(label, scan=change_at):
+                    self._reset_proc()
+                    owners = {**self._ssh_login(), "900": 0}
+                    active = self._entry("active")
+                    scans = 0
+
+                    def read_bytes(path):
+                        nonlocal scans
+                        if path == self.proc / "900" / "environ":
+                            scans += 1
+                        if path == self.proc / "900" / "cmdline" and scans > change_at:
+                            if title is refused:
+                                raise refused
+                            return title
+                        return real_read(path)
+
+                    with mock.patch.object(Path, "read_bytes", read_bytes):
+                        report, sw = self._sweep_with_login(owners)
+                    self.assertGreater(scans, change_at)
+                    self.assertEqual(
+                        (report["removed"], report["kept"]), (1, {}) if removable else (0, {"in_use": 1})
+                    )
+                    self.assertEqual(sw._busy_unreadable, not removable)
+                    self.assertEqual(active.exists(), not removable)
+                    if active.exists():
+                        scratch.Sweep._remove(active)
+
+    def test_a_title_that_was_unusable_when_scanned_is_not_excused_later(self) -> None:
+        self._short_root()
+        real_read = Path.read_bytes
+        refused = PermissionError(errno.EACCES, "Permission denied")
+        for first in (f"sshd: {self.root}/gone/file\0".encode(), b"", refused):
+            with self.subTest(first=first):
+                self._reset_proc()
+                owners = self._ssh_login()
+                litter = self._entry("litter")
+                scanned = False
+
+                def read_bytes(path):
+                    nonlocal scanned
+                    if path == self.proc / "900" / "environ":
+                        scanned = True
+                    if path != self.proc / "900" / "cmdline" or scanned:
+                        return real_read(path)
+                    if first is refused:
+                        raise refused
+                    return first
+
+                with mock.patch.object(Path, "read_bytes", read_bytes):
+                    report, sw = self._sweep_with_login(owners)
+                self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+                self.assertTrue(sw._busy_unreadable)
+                scratch.Sweep._remove(litter)
+
+    def test_a_socket_list_without_its_header_keeps_everything(self) -> None:
+        real_read = Path.read_text
+        line = "0000000000000000: 00000002 00000000 00010000 0001 01 4242 /run/x.sock\n"
+        for table in ("", "\n", line):
+            for lost_at in (0, 1):
+                with self.subTest(table=table, read=lost_at):
+                    self._reset_proc()
+                    owners = self._ssh_login()
+                    litter = self._entry("litter")
+                    reads = 0
+
+                    def read_text(path, *args, **kwargs):
+                        nonlocal reads
+                        if path != self.proc / "net" / "unix":
+                            return real_read(path, *args, **kwargs)
+                        reads += 1
+                        return table if reads > lost_at else real_read(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "read_text", read_text):
+                        report, sw = self._sweep_with_login(owners)
+                    self.assertGreater(reads, lost_at)
+                    self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+                    self.assertEqual([row["entry"] for row in sw.unreadable_procs], ["net/unix"])
+                    scratch.Sweep._remove(litter)
+
+    def test_a_login_that_ends_mid_sweep_stops_it_only_while_its_process_lives(self) -> None:
+        real_read = Path.read_text
+        for gone, expected in (("900", (1, {}, [])), ("800", (0, {"in_use": 1}, []))):
+            with self.subTest(gone=gone):
+                self._reset_proc()
+                scratch.Sweep._remove(self.root)
+                litter = self._entry("litter")
+                owners = self._ssh_login()
+                tables = []
+
+                def read_text(path, *args, **kwargs):
+                    # Read once every process has been judged; the second is the last before removal.
+                    if path == self.proc / "net" / "unix":
+                        tables.append(path)
+                        if len(tables) == 2:
+                            scratch.Sweep._remove(self.proc / gone)
+                    return real_read(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "read_text", read_text):
+                    report, sw = self._sweep_with_login(owners)
+                self.assertEqual((report["removed"], report["kept"], report["errors"]), expected)
+                self.assertEqual(len(tables), 2)
+                self.assertEqual(sw._busy_unreadable, gone == "800")
+                self.assertEqual(litter.exists(), gone == "800")
+
+    def test_a_socket_bound_between_the_two_checks_keeps_its_directory(self) -> None:
+        self._short_root()
+        active, litter = self._entry("active"), self._entry("litter")
+        owners = self._ssh_login()
+        real_inspect = scratch.Sweep.inspect
+        table = self.proc / "net" / "unix"
+
+        def inspect(sweep, path, cutoff):
+            found = real_inspect(sweep, path, cutoff)
+            if path == active and not (active / "s").exists():
+                with table.open("a", encoding="utf-8") as handle:
+                    handle.write(self._bind("s", cwd=active))
+            return found
+
+        with mock.patch.object(scratch.Sweep, "inspect", inspect):
+            report, _ = self._sweep_with_login(owners)
+        self.assertEqual((report["removed"], report["kept"]), (1, {"in_use": 1}))
+        self.assertTrue(active.exists())
+        self.assertFalse(litter.exists())
 
     def test_falsifiable_controls_board_readable_exited_unreadable_and_pre_delete_mutation(self) -> None:
         orch_dir = self.repo / ".orchestrator"

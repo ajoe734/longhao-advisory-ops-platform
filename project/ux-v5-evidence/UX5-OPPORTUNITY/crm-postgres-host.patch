@@ -1,0 +1,1002 @@
+diff --git a/apps/api/src/modules/crm/domain.py b/apps/api/src/modules/crm/domain.py
+index 9fe3db25eb359955b31051923aa66e7b3c306e43..28b62396f64b227f8dece479bba7acd0a5030c2b 100644
+--- a/apps/api/src/modules/crm/domain.py
++++ b/apps/api/src/modules/crm/domain.py
+@@ -389,6 +389,8 @@ class Conversion:
+     policy_version: str = "m10-conversion-policy-v1"
+     original_decision: dict | None = None
+     refund_id: str | None = None
++    # Approved subset, distinct from all activities ever cited by claimants.
++    qualifying_activity_ids: tuple[str, ...] = ()
+
+     def api_state(self) -> str:
+         if self.decision_status == "proposed" and len(self.claim_history) > 1:
+diff --git a/apps/api/src/modules/crm/plugin.py b/apps/api/src/modules/crm/plugin.py
+index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..eb760f6840d1afcde83523b49ccae41380363a04 100644
+--- a/apps/api/src/modules/crm/plugin.py
++++ b/apps/api/src/modules/crm/plugin.py
+@@ -1,6 +1,6 @@
+ """``longhao_platform.app.PlatformRuntime.discover_modules()`` registration hook.
+
+-Wires this module's InMemory repository and its own fake/synthetic adapters
++Wires one tenant's configured repository and the module's synthetic adapters
+ (the same composition used by tests/modules/crm). The service's own
+ environment guard rejects fake ports outside local/development/test, so in
+ production module discovery reports M10 as broken instead of silently
+@@ -13,6 +13,7 @@ exposed to the world's cross-module projections.
+ """
+ from __future__ import annotations
+
++from copy import copy
+ from dataclasses import fields
+ import os
+ from pathlib import Path
+@@ -21,7 +22,7 @@ from typing import Any
+ from longhao_platform.synthetic_world import world_for
+ from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
+
+-from .domain import ActorContext, utc_now
++from .domain import ActorContext, DependencyUnavailableError, require_uuid, utc_now
+ from .http import create_fastapi_router
+ from .ports import FakeEvidencePort
+ from .repository import InMemoryRepository, SqliteRepository
+@@ -31,7 +32,7 @@ from .ux_sources import SourceCrmService
+ MODULE_ID = "M10"
+
+
+-def _context_resolver(runtime: Any):
++def _context_resolver(runtime: Any, tenant: str | None = None):
+     names = {f.name for f in fields(ActorContext)}
+     world = world_for(runtime)
+
+@@ -39,6 +40,8 @@ def _context_resolver(runtime: Any):
+         principal: Principal = runtime.authenticator.authenticate(
+             PlatformRequest(request.method, request.url.path, dict(request.headers))
+         )
++        if tenant is not None and (not principal.enabled or str(principal.tenant_id) != tenant):
++            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED")
+         if principal.actor_type == "service":
+             principal_type = "service"
+         elif principal.actor_type == "customer":
+@@ -65,20 +68,102 @@ def _context_resolver(runtime: Any):
+     return resolve
+
+
+-def register(runtime: Any) -> None:
+-    env = runtime.config.environment
++def _resolve_repository(runtime: Any, world):
++    """One authority per host. Explicit configuration errors always stop registration."""
++    configured = getattr(runtime, "m10_repository", None)
++    dsn = getattr(runtime, "m10_database_url", None)
+     durable_state_path = os.environ.get("LONGHAO_M10_STATE_PATH")
++    if sum((configured is not None, dsn is not None, bool(durable_state_path))) > 1:
++        raise RuntimeError("conflicting M10 persistence settings")
++    if dsn is not None or configured is not None:
++        from .postgres_repository import PostgresRepository, TenantRepository
++
++        repository = PostgresRepository(dsn) if dsn is not None else configured
++        tenant = getattr(runtime, "m10_tenant_id", world.tenant_id if world else None)
++        if isinstance(repository, TenantRepository):
++            tenant = tenant if tenant is not None else repository.tenant
++        else:
++            repository = repository.for_tenant(tenant)
++        if not isinstance(repository, TenantRepository) or repository.tenant != tenant or (
++                world is not None and tenant != world.tenant_id):
++            raise RuntimeError("M10 repository tenant mismatch")
++        return repository
+     if durable_state_path:
+-        if env not in {"development", "test"}:
++        if runtime.config.environment not in {"development", "test"}:
+             raise PlatformError(500, "M10_DURABLE_STATE_PATH_FORBIDDEN")
+-        repository = SqliteRepository(Path(durable_state_path))
+-    else:
+-        repository = InMemoryRepository()
+-    evidence = FakeEvidencePort()
++        return SqliteRepository(Path(durable_state_path))
++    return InMemoryRepository()
++
++
++class _DecisionInputs:
++    """Record the authoritative close returned to this command, without a second provider read."""
++
++    def __init__(self, inputs):
++        self.inputs = inputs
++        self.closed_at = None
++
++    def __getattr__(self, name):
++        return getattr(self.inputs, name)
++
++    def transaction_at(self, *args):
++        self.closed_at = self.inputs.transaction_at(*args)
++        return self.closed_at
++
++
++class PostgresCrmService(SourceCrmService):
++    """Retain v1 decision evidence until the shared service exposes qualifying_ids directly."""
++
++    def decide_conversion(self, context, conversion_id, body, **kwargs):
++        command = copy(self)
++        if self.source_inputs:
++            command.source_inputs = _DecisionInputs(self.source_inputs)
++        return super(PostgresCrmService, command).decide_conversion(context, conversion_id, body, **kwargs)
++
++    def _run_command(self, context, operation, key, request, correlation_id, mutate):
++        if operation != "decide_conversion" or request["decision"] != "approve":
++            return super()._run_command(context, operation, key, request, correlation_id, mutate)
++
++        def retain_selection(state):
++            tenant = context.tenant_id
++            conversion = self._stored_conversion(state, tenant, request["conversion_id"])
++            requested = request.get("qualifying_activity_ids") or conversion.evidence_activity_ids
++            outcome = mutate(state)  # authorization, CAS and approval remain with CrmService
++            if not conversion.sales_actor_id:
++                return outcome
++            opportunity = state.opportunities[tenant, conversion.opportunity_id]
++            closed = self._earliest_confirmed_transaction_at(
++                state, tenant, opportunity.customer_id, opportunity.created_at)
++            if (tenant, opportunity.id) not in state.source_assignments:
++                confirmed = self.source_inputs.closed_at
++                closed = min(confirmed, closed) if closed else confirmed
++            boundary = min(conversion.created_at, closed) if closed else conversion.created_at
++            # Mirror only the v1 evidence filter on the original candidate list.
++            # The public response contains the union with all historical claims.
++            candidates = dict.fromkeys(require_uuid(i, "qualifying_activity_ids") for i in requested)
++            selected = tuple(i for i in candidates
++                             if (a := state.activities.get((tenant, i))) is not None
++                             and a.opportunity_id == opportunity.id and a.qualifies_for_claim
++                             and a.actor_id == conversion.sales_actor_id and a.owner_since is not None
++                             and opportunity.created_at <= a.owner_since <= a.occurred_at <= a.created_at
++                             and a.occurred_at < boundary
++                             and (closed is None or a.created_at <= closed or a.late_entry_approved_at is not None))
++            if not selected or conversion.policy_version != "m10-conversion-policy-v1":
++                raise DependencyUnavailableError("Missing M10 approval evidence", code="persistence_inconsistent")
++            conversion.qualifying_activity_ids = selected
++            return outcome
++
++        return super()._run_command(context, operation, key, request, correlation_id, retain_selection)
++
++
++def register(runtime: Any) -> None:
++    env = runtime.config.environment
+     world = world_for(runtime)
++    repository = _resolve_repository(runtime, world)
++    evidence = FakeEvidencePort()
+     inputs = SyntheticSourceInputs(world, utc_now()) if world is not None else None
+-    service = SourceCrmService(repository, evidence, environment=env, source_inputs=inputs)
+-    router = create_fastapi_router(service, _context_resolver(runtime))
++    service_type = SourceCrmService if repository.is_fake else PostgresCrmService
++    service = service_type(repository, evidence, environment=env, source_inputs=inputs)
++    router = create_fastapi_router(service, _context_resolver(runtime, getattr(repository, "tenant", None)))
+
+     if world is not None:
+         from workers.tasks.crm.consumer import M10EventConsumer
+diff --git a/apps/api/src/modules/crm/postgres_repository.py b/apps/api/src/modules/crm/postgres_repository.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b92d87f283d9c8f281ea772eb8c7f586b24befeb
+--- /dev/null
++++ b/apps/api/src/modules/crm/postgres_repository.py
+@@ -0,0 +1,545 @@
++"""M10 relational unit of work. The host binds each service and worker to one tenant."""
++from __future__ import annotations
++
++from contextlib import contextmanager
++from copy import deepcopy
++from dataclasses import dataclass, fields
++from datetime import datetime, timezone
++import json
++from typing import Callable
++from uuid import UUID, uuid4
++
++import psycopg
++from psycopg import sql
++from psycopg.rows import dict_row
++from psycopg.types.json import Json, Jsonb
++
++from . import automation, domain as d, source_policy as p
++from .repository import StoreState, T
++from .storage_codec import VERSION, check_version, decode, encode, require, validate
++from .ux_sources import SourceCrmService
++
++_ENTITIES = {
++    "marketing_attributions": ("crm.marketing_attribution", d.MarketingAttribution),
++    "opportunities": ("crm.opportunity", d.Opportunity),
++    "activities": ("crm.activity", d.SalesActivity),
++    "conversions": ("crm.conversion", d.Conversion),
++    "work_items": ("crm.work_item", d.CrmWorkItem),
++    "suppressions": ("crm.suppression", d.Suppression),
++}
++_PROJECTIONS = {
++    "applications": (d.ApplicationProjection, "application_id"),
++    "contracts": (d.ContractProjection, "contract_id"),
++    "entitlements": (d.EntitlementProjection, "entitlement_id"),
++    "ownership": (d.OwnershipProjection, "customer_id"),
++    "support_cases": (d.SupportCaseProjection, "case_id"),
++    "payments": (d.PaymentProjection, "application_id"),
++    "consents": (dict, None), "kyc_refresh_due": (object, None),
++    "contract_service_to_contract": (str, None),
++    "automation_runs": (automation.AutomationRun, "id"),
++    "automation_reviews": (automation.AutomationReview, "id"),
++}
++_COLLECTIONS = {
++    *_ENTITIES, *_PROJECTIONS, "conversion_by_contract_service", "work_item_by_dedupe",
++    "source_rules", "source_decisions", "source_signal_receipts", "source_generations",
++    "source_assignments", "audit_events", "outbox", "inbox", "idempotency",
++}
++_MUTABLE = (
++    "crm.opportunity", "crm.conversion", "crm.work_item", "crm.suppression",
++    "crm.source_rule_version", "crm.source_signal_receipt", "crm.source_decision",
++    "crm.source_assignment", "crm.runtime_projection", "core.outbox", "core.inbox",
++)
++_TABLES = (*_MUTABLE, "crm.marketing_attribution", "crm.activity", "crm.source_generation",
++           "crm.source_contact", "crm.command_response", "core.idempotency_record", "core.audit_event")
++
++
++class PostgresRepository:
++    is_fake = False
++
++    def __init__(self, dsn: str):
++        if not isinstance(dsn, str) or not dsn.strip():
++            raise RuntimeError("M10 PostgreSQL DSN is required")
++        self._dsn = dsn
++        try:
++            with self.connection(write=False) as db:
++                db.execute("""
++                    SELECT o.business_updated_at, r.hypothesis, a.transfers, c.contact_no, v.qualifying_activity_ids,
++                           g.source_event_ids, d.annual_receipt, s.finalized, p.codec_version
++                    FROM crm.opportunity o, crm.conversion v, crm.source_rule_version r, crm.source_assignment a,
++                         crm.source_contact c, crm.source_generation g, crm.source_decision d,
++                         crm.source_signal_receipt s, crm.runtime_projection p LIMIT 0
++                """)
++        except d.DomainError:
++            raise RuntimeError("M10 PostgreSQL connection, role or schema unavailable") from None
++
++    def for_tenant(self, tenant_id: str) -> TenantRepository:
++        return TenantRepository(self, d.require_uuid(tenant_id, "tenant_id"))
++
++    @contextmanager
++    def connection(self, *, write):
++        try:
++            with psycopg.connect(self._dsn, row_factory=dict_row, connect_timeout=5) as db:
++                db.execute("SET TRANSACTION ISOLATION LEVEL " + (
++                    "READ COMMITTED" if write else "REPEATABLE READ READ ONLY"))
++                db.execute("SET LOCAL search_path = pg_catalog")
++                db.execute("SET LOCAL TIME ZONE 'UTC'")
++                db.execute("SET LOCAL lock_timeout = '10s'")
++                require(db.execute("""
++                    SELECT NOT rolsuper AND NOT rolbypassrls AND pg_has_role(session_user,'longhao_m10','MEMBER') AS ok
++                    FROM pg_roles WHERE rolname=session_user
++                """).fetchone()["ok"])
++                db.execute("SET LOCAL ROLE longhao_m10")
++                require(db.execute("""
++                    SELECT bool_and(row_security_active(c.oid) AND c.relforcerowsecurity
++                        AND has_table_privilege(c.oid,'INSERT')
++                        AND (t.name='core.audit_event' OR has_table_privilege(c.oid,'SELECT'))
++                        AND (t.name<>ALL(%s::text[]) OR has_table_privilege(c.oid,'UPDATE'))
++                        AND EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid AND polname='tenant_isolation'
++                                    AND polpermissive AND polcmd='*'
++                                    AND pg_get_expr(polqual,polrelid)='(tenant_id = core.current_tenant_id())'
++                                    AND pg_get_expr(polwithcheck,polrelid)='(tenant_id = core.current_tenant_id())')
++                        AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid AND polpermissive
++                                        AND polname <> 'tenant_isolation'))
++                        AND EXISTS (SELECT FROM pg_policy WHERE polrelid='core.audit_event'::regclass
++                                    AND polname='m10_own_audit' AND NOT polpermissive) AS ok
++                    FROM unnest(%s::text[]) t(name) JOIN pg_class c ON c.oid=t.name::regclass
++                """, (list(_MUTABLE), list(_TABLES))).fetchone()["ok"])
++                yield db
++        except psycopg.errors.UniqueViolation:
++            raise d.ConflictError("M10 identity already exists", code="concurrent_write_conflict") from None
++        except (psycopg.Error, OSError):
++            raise d.DependencyUnavailableError("M10 persistence unavailable", code="persistence_unavailable") from None
++
++
++@dataclass(frozen=True)
++class TenantRepository:
++    repository: PostgresRepository
++    tenant: str
++    is_fake = False
++
++    @contextmanager
++    def _unit(self, write):
++        with self.repository.connection(write=write) as db:
++            db.execute("SELECT set_config('app.tenant_id', %s, true)", (self.tenant,))
++            if write:
++                # READ COMMITTED takes a fresh snapshot *after* the previous writer commits.
++                db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,10))", ("m10:" + self.tenant,))
++            yield _Unit(db, self.tenant)
++
++    def atomic(self, callback: Callable[[StoreState], T]) -> T:
++        with self._unit(True) as unit:
++            state = unit.load()
++            before = deepcopy(state)
++            # A sweep can update the same deduplicated item repeatedly. Retain
++            # proof of each in-place step, never infer a batch from a final version.
++            tracked = {key: _SweepItem(**vars(item)) for key, item in state.work_items.items()}
++            state.work_items.update(tracked)
++            result = callback(state)
++            for key, item in tracked.items():
++                if state.work_items.get(key) is item:
++                    require(vars(item).keys() == vars(before.work_items[key]).keys())
++                    state.work_items[key] = d.CrmWorkItem(**vars(item))
++                    unit.swept[key] = item.version
++            unit.flush(before, state)
++        return result
++
++    def read(self, callback: Callable[[StoreState], T]) -> T:
++        with self._unit(False) as unit:
++            return callback(unit.load())
++
++    def snapshot(self):
++        return self.read(lambda state: state)
++
++
++class _SweepItem(d.CrmWorkItem):
++    """Transaction-only guard for work items, which have no per-update outbox."""
++
++    def __setattr__(self, name, value):
++        if name == "version" and hasattr(self, name) and value != self.version + 1:
++            raise d.StaleVersionError("M10 work item version gap", current_version=self.version)
++        super().__setattr__(name, value)
++
++
++def _scalar(value):
++    if isinstance(value, UUID):
++        return str(value)
++    if isinstance(value, list):
++        return [_scalar(v) for v in value]
++    return value
++
++
++def _record(cls, row, **override):
++    return cls(**{f.name: override[f.name] if f.name in override else row[f.name] for f in fields(cls)})
++
++
++def _same(left, right):
++    # Python equality conflates bool, int and float, including inside nested values.
++    return json.dumps(encode(left), sort_keys=True) == json.dumps(encode(right), sort_keys=True)
++
++
++def _changes(old, new):
++    require(old.keys() <= new.keys())
++    for key, value in new.items():
++        if key not in old or not _same(value, old[key]):
++            yield key, old.get(key), value
++
++
++def _json(value):
++    return Jsonb(encode(value)) if value is not None else None
++
++
++def _identity(row):
++    return {name: getattr(row, name) for name in ("tenant_id", "id")}
++
++
++def _check(state, tenant):
++    require(vars(state).keys() == _COLLECTIONS)
++    validate(state, tenant)
++    for name in _ENTITIES:
++        require(all(key == (tenant, obj.id) for key, obj in getattr(state, name).items()))
++    for name, (cls, attr) in _PROJECTIONS.items():
++        for (_, identifier), obj in getattr(state, name).items():
++            require(isinstance(obj, cls) and (attr is None or getattr(obj, attr) == identifier))
++    for row in state.conversions.values():
++        selected = row.qualifying_activity_ids
++        require(bool(row.sales_actor_id) == bool(selected))
++        require(len(selected) == len(set(selected)))
++        for identifier in selected:
++            activity = state.activities.get((tenant, identifier))
++            require(row.decision_status in {"approved", "reversed"} and identifier in row.evidence_activity_ids
++                    and activity and activity.opportunity_id == row.opportunity_id
++                    and activity.actor_id == row.sales_actor_id and activity.qualifies_for_claim)
++    require(state.conversion_by_contract_service == {
++        (tenant, row.contract_service_id): row.id for row in state.conversions.values()})
++    require(state.work_item_by_dedupe == {(tenant, row.dedupe_key): row.id for row in state.work_items.values()})
++    require(state.source_signal_receipts == {
++        (tenant, row.signal.source, row.signal.id): row.generation_id
++        for row in state.source_decisions.values() if not row.retry_annual})
++    for key, rule in state.source_rules.items():
++        require(key == (tenant, rule.source, rule.number))
++    for key, generation in state.source_generations.items():
++        require(key == (tenant, generation.id))
++    for key, decision in state.source_decisions.items():
++        require(key == (tenant, decision.signal.id))
++        generation = state.source_generations.get((tenant, decision.generation_id))
++        require(generation and generation.source == decision.signal.source and key[1] in generation.source_event_ids)
++    for key, assignment in state.source_assignments.items():
++        decision = state.source_decisions.get((tenant, assignment.signal.id))
++        require(decision and decision.opportunity_id == key[1] and _same(decision.offer, assignment.offer)
++                and _same(decision.signal, assignment.signal) and decision.rule_number == assignment.rule_number
++                and assignment.source == assignment.signal.source)
++    for key, event in state.outbox.items():
++        require(key == (tenant, event.event_id))
++    for key, receipt in state.inbox.items():
++        require(key == (tenant, "M10", receipt.producer, receipt.event_id) and receipt.consumer == "M10")
++    for key, receipt in state.idempotency.items():
++        require(key == (tenant, receipt.actor_id, receipt.operation, receipt.key))
++
++
++class _Unit:
++    def __init__(self, db, tenant):
++        self.db, self.tenant = db, tenant
++        self.swept = {}
++
++    def rows(self, query, *params):
++        for row in self.db.execute(query, (self.tenant, *params)):
++            yield {k: _scalar(v) for k, v in row.items()}
++
++    def table(self, table):
++        return self.rows(sql.SQL("SELECT * FROM {} WHERE tenant_id=%s").format(sql.Identifier(*table.split("."))))
++
++    def save(self, table, key, values, *, update=False, cas=None):
++        """Table and column names only come from the mappings below."""
++        key = {"tenant_id": self.tenant, **key}
++        require(key["tenant_id"] == self.tenant)
++        values = {k: v for k, v in values.items() if k not in key}
++        name = sql.Identifier(*table.split("."))
++        if not update:
++            data = {**key, **values}
++            stmt = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
++                name, sql.SQL(",").join(map(sql.Identifier, data)),
++                sql.SQL(",").join([sql.Placeholder()] * len(data)))
++            self.db.execute(stmt, tuple(data.values()))
++            return
++        require(table in _MUTABLE)
++        if cas is not None:
++            key["version"] = cas
++
++        def clauses(names, sep):
++            return sql.SQL(sep).join(sql.SQL("{}=%s").format(sql.Identifier(k)) for k in names)
++        stmt = sql.SQL("UPDATE {} SET {} WHERE {}").format(name, clauses(values, ","), clauses(key, " AND "))
++        if self.db.execute(stmt, (*values.values(), *key.values())).rowcount != 1:
++            raise d.StaleVersionError("M10 record changed")
++
++    def load(self):
++        state = StoreState()
++        for name, (table, cls) in _ENTITIES.items():
++            for row in self.table(table):
++                if row.get("business_updated_at") is not None:
++                    row["updated_at"] = row["business_updated_at"]
++                if cls is d.Opportunity and row["source_contract_id"]:
++                    require(row["contract_service_id"] is None)
++                    row["contract_service_id"] = row["source_contract_id"]
++                if cls is d.Conversion:
++                    row["claim_history"] = tuple(decode(row["claim_history"]))
++                    row["original_decision"] = decode(row["original_decision"])
++                    row["evidence_activity_ids"] = tuple(row["evidence_activity_ids"])
++                    selected = row["qualifying_activity_ids"] = tuple(row["qualifying_activity_ids"])
++                    require(row["qualifying_activity_id"] == (selected[0] if selected else None))
++                    state.conversion_by_contract_service[self.tenant, row["contract_service_id"]] = row["id"]
++                if cls is d.CrmWorkItem:
++                    row["reason_codes"] = tuple(row["reason_codes"])
++                    row["evidence_refs"] = tuple(row["evidence_refs"])
++                    state.work_item_by_dedupe[self.tenant, row["dedupe_key"]] = row["id"]
++                getattr(state, name)[self.tenant, row["id"]] = _record(cls, row)
++        for row in self.table("crm.runtime_projection"):
++            check_version(row["codec_version"])
++            require(row["collection"] in _PROJECTIONS)
++            getattr(state, row["collection"])[self.tenant, row["object_id"]] = decode(row["value"])
++        self._load_sources(state)
++        self._load_metadata(state)
++        _check(state, self.tenant)
++        return state
++
++    def _load_sources(self, state):
++        t = self.tenant
++        for row in self.table("crm.source_rule_version"):
++            key = t, row["source_code"], row["rule_number"]
++            require(row["id"] == SourceCrmService._source_rule_id(*key))
++            state.source_rules[key] = _record(
++                p.SourceRule, row, source=key[1], number=key[2], revision=row["version"],
++                status=row["lifecycle_state"], settings=decode(row["settings"]), simulation=decode(row["simulation"]),
++                sample_review=decode(row["sample_review"]), data_fields=tuple(row["data_fields"]), stop=decode(row["stop"]))
++        for row in self.table("crm.source_generation"):
++            require(row["source_event_ids"] is not None and row["source_event_count"] == len(row["source_event_ids"]))
++            require(row["rule_id"] == SourceCrmService._source_rule_id(t, row["source_code"], row["rule_number"]))
++            state.source_generations[t, row["id"]] = _record(
++                p.SourceGeneration, row, source=row["source_code"], source_event_ids=tuple(row["source_event_ids"]))
++        signals = {}
++        for row in self.table("crm.source_signal_receipt"):
++            signal = decode(row["signal_snapshot"])
++            require(type(signal) is p.SourceSignal and signal.id == row["id"] == row["source_event_id"])
++            require(signal.source == row["source_code"] and signal.customer_id == row["customer_id"]
++                    and signal.condition == row["condition_code"] and signal.occurred_at == row["occurred_at"]
++                    and signal.consent_granted == row["consent_granted"]
++                    and signal.consent_purpose == row["consent_purpose"]
++                    and signal.consent_evidence_id == row["consent_evidence_id"])
++            signals[signal.id] = signal, row["generation_id"]
++            if row["finalized"]:
++                state.source_signal_receipts[t, signal.source, signal.id] = row["generation_id"]
++        for row in self.table("crm.source_decision"):
++            require(row["id"] == row["source_receipt_id"] and row["id"] in signals)
++            signal, generation = signals.pop(row["id"])
++            require(row["generation_id"] == generation and row["rule_id"] == SourceCrmService._source_rule_id(
++                t, signal.source, row["rule_number"]))
++            state.source_decisions[t, signal.id] = _record(
++                p.SourceDecision, row, signal=signal, reason=row["decision_reason"], offer=decode(row["offer_snapshot"]),
++                checks=tuple(decode(row["checks"])), facts=decode(row["facts"]), history=tuple(decode(row["history"])),
++                annual_receipt=decode(row["annual_receipt"]))
++        require(not signals)
++        contacts = {}
++        for row in self.rows("SELECT * FROM crm.source_contact WHERE tenant_id=%s ORDER BY opportunity_id,contact_no"):
++            records = contacts.setdefault(row["opportunity_id"], [])
++            require(row["contact_no"] == len(records) + 1)
++            records.append(_record(p.ContactRecord, row))
++        for row in self.table("crm.source_assignment"):
++            decision = state.source_decisions[t, row["decision_id"]]
++            correction = None
++            if row["reclassification"]:
++                correction = p.Reclassification(row["reclassification"], row["reclassification_reason"],
++                                                row["reclassified_by"], row["reclassified_at"], row["service_case_id"])
++            state.source_assignments[t, row["opportunity_id"]] = _record(
++                p.SourceAssignment, row, source=decision.signal.source, rule_number=decision.rule_number,
++                signal=decision.signal, offer=decision.offer, owner_id=row["owner_actor_id"],
++                contacts=tuple(contacts.pop(row["opportunity_id"], [])), outcome=row["contact_outcome"],
++                corrections=tuple(decode(row["date_corrections"])), transfers=tuple(decode(row["transfers"])),
++                reclassified=correction)
++        require(not contacts)
++
++    def _load_metadata(self, state):
++        t = self.tenant
++        for row in self.rows("SELECT * FROM core.outbox WHERE tenant_id=%s AND producer='M10' ORDER BY emitted_at,sequence_no,id"):
++            event = _record(d.OutboxEvent, row, next_attempt_at=row["available_at"])
++            require(event.payload_sha256 == row["payload_sha256"] and row["schema_version"] == "1.0.0")
++            state.outbox[t, event.event_id] = event
++        for row in self.rows("SELECT * FROM core.inbox WHERE tenant_id=%s AND consumer='M10'"):
++            require(row["schema_version"] == "1.0.0")
++            state.inbox[t, "M10", row["producer"], row["event_id"]] = _record(d.InboxReceipt, row)
++        for row in self.rows("""
++            SELECT tenant_id,id,actor_id,action,resource_type,resource_id,correlation_id,redacted_changes,
++                   occurred_at,event_hash FROM core.audit_event WHERE tenant_id=%s
++            ORDER BY (redacted_changes->>'position')::bigint
++        """):
++            meta = row["redacted_changes"]
++            require(set(meta) == {"module", "version", "position", "purpose", "aggregate_id",
++                                  "aggregate_version", "result", "reason_code"})
++            check_version(meta["version"])
++            require(meta["module"] == "M10" and meta["position"] == len(state.audit_events))
++            event = _record(d.AuditEvent, {**row, **meta}, aggregate_type=row["resource_type"], recorded_at=row["occurred_at"])
++            require(row["event_hash"] == d.canonical_hash(encode(event)))
++            state.audit_events.append(event)
++        for row in self.rows("""
++            SELECT i.tenant_id,i.actor_id,i.operation,i.idempotency_key,i.request_sha256,i.response_status,
++                   i.completed_at,r.aggregate_version,r.response,r.error,r.codec_version
++            FROM core.idempotency_record i LEFT JOIN crm.command_response r
++              ON (i.tenant_id,i.id)=(r.tenant_id,r.receipt_id)
++            WHERE i.tenant_id=%s AND starts_with(i.operation,'m10.')
++        """):
++            check_version(row["codec_version"])
++            operation = row["operation"][4:]
++            receipt = _record(d.IdempotencyReceipt, row, operation=operation, key=row["idempotency_key"],
++                              response_value=decode(row["response"]), error=decode(row["error"]))
++            state.idempotency[t, receipt.actor_id, operation, receipt.key] = receipt
++
++    def _advance(self, table, key, old, obj, before, state):
++        steps = obj.version - old.version
++        if steps == 1:
++            return
++        valid = False
++        if steps > 1 and type(obj) is d.CrmWorkItem:
++            valid = self.swept.get(key) == obj.version
++        if steps > 1 and type(obj) is d.Opportunity:
++            versions = sorted(e.aggregate_version for k, e in state.outbox.items()
++                              if k not in before.outbox and e.event_type == "crm.opportunity_changed"
++                              and e.aggregate_type == "opportunity" and e.aggregate_id == obj.id)
++            valid = len(versions) == steps and all(v == old.version + i for i, v in enumerate(versions, 1))
++        if not valid:
++            raise d.StaleVersionError("M10 version gap", current_version=old.version)
++        # core.touch_version advances exactly once per UPDATE. Each step and
++        # the final business values share the transaction and their own CAS.
++        for version in range(old.version, obj.version - 1):
++            self.save(table, _identity(obj), {"version": version + 1}, update=True, cas=version)
++
++    def flush(self, before, state):
++        _check(state, self.tenant)
++        for name, (table, cls) in _ENTITIES.items():
++            for key, old, obj in _changes(getattr(before, name), getattr(state, name)):
++                data = vars(obj).copy()
++                if table in _MUTABLE:
++                    data["business_updated_at"] = obj.updated_at
++                if old:
++                    require(old.created_at == obj.created_at)
++                    self._advance(table, key, old, obj, before, state)
++                if cls is d.Opportunity and key in state.source_assignments:
++                    # _assign copies the parent contract id from a signal, not a service id.
++                    data["source_contract_id"] = data["contract_service_id"]
++                    data["contract_service_id"] = None
++                if cls is d.CrmWorkItem:
++                    data.update(reason_code=obj.reason_code, reason_codes=list(obj.reason_codes),
++                                evidence_refs=list(obj.evidence_refs), explanation=Jsonb({"origin": obj.suggestion_origin}))
++                if cls is d.Conversion:
++                    data.update(claim_history=_json(list(obj.claim_history)), original_decision=_json(obj.original_decision),
++                                evidence_activity_ids=list(obj.evidence_activity_ids),
++                                conversion_type="sales_assisted" if obj.sales_actor_id else "self_service",
++                                converted_at=obj.decision_at or obj.created_at)
++                    selected = obj.qualifying_activity_ids
++                    if old and old.decision_status in {"approved", "reversed"}:
++                        require(selected == old.qualifying_activity_ids and obj.sales_actor_id == old.sales_actor_id)
++                    data.update(qualifying_activity_ids=list(selected),
++                                qualifying_activity_id=selected[0] if selected else None)
++                self.save(table, _identity(obj), data, update=old is not None, cas=obj.version - 1 if old else None)
++        for name in _PROJECTIONS:
++            prior = getattr(before, name)
++            for key, _, obj in _changes(prior, getattr(state, name)):
++                self.save("crm.runtime_projection", {"collection": name, "object_id": key[1]},
++                          {"codec_version": VERSION, "value": Jsonb(encode(obj))}, update=key in prior)
++        self._save_sources(before, state)
++        self._save_metadata(before, state)
++
++    def _save_sources(self, before, state):
++        t = self.tenant
++        for key, old, rule in _changes(before.source_rules, state.source_rules):
++            if old and rule.revision != old.revision + 1:
++                raise d.StaleVersionError("M10 rule revision changed", current_version=old.revision)
++            self.save("crm.source_rule_version", {"id": SourceCrmService._source_rule_id(*key)}, dict(
++                source_code=rule.source, rule_number=rule.number, version=rule.revision, settings=_json(rule.settings),
++                lifecycle_state=rule.status, effective_from=rule.effective_from, maker_id=rule.maker_id,
++                checker_id=rule.checker_id, simulation=_json(rule.simulation), data_fields=Jsonb(list(rule.data_fields)),
++                sample_review=_json(rule.sample_review), return_reason=rule.return_reason,
++                hypothesis=rule.hypothesis, stop=_json(rule.stop)), update=old is not None, cas=old.revision if old else None)
++        for _, old, run in _changes(before.source_generations, state.source_generations):
++            require(old is None)
++            self.save("crm.source_generation", _identity(run), dict(
++                source_code=run.source, rule_id=SourceCrmService._source_rule_id(t, run.source, run.rule_number),
++                rule_number=run.rule_number, rule_revision=run.rule_revision, generated_at=run.generated_at,
++                source_event_ids=list(run.source_event_ids), source_event_count=len(run.source_event_ids),
++                assigned_count=run.assigned_count, excluded_count=run.excluded_count))
++        for _, old, row in _changes(before.source_decisions, state.source_decisions):
++            signal = row.signal
++            self.save("crm.source_signal_receipt", {"id": signal.id}, dict(
++                source_code=signal.source, source_event_id=signal.id, customer_id=signal.customer_id,
++                occurred_at=signal.occurred_at, condition_code=signal.condition, consent_purpose=signal.consent_purpose,
++                consent_evidence_id=signal.consent_evidence_id, consent_granted=signal.consent_granted,
++                signal_snapshot=_json(signal), generation_id=row.generation_id, finalized=not row.retry_annual),
++                update=old is not None)
++            self.save("crm.source_decision", {"id": signal.id}, dict(
++                source_receipt_id=signal.id, generation_id=row.generation_id,
++                rule_id=SourceCrmService._source_rule_id(t, signal.source, row.rule_number), rule_number=row.rule_number,
++                evaluated_at=row.evaluated_at, decision_reason=row.reason, offer_snapshot=_json(row.offer),
++                opportunity_id=row.opportunity_id, linked_opportunity_id=row.linked_opportunity_id,
++                prior_opportunity_id=row.prior_opportunity_id, annual_receipt=_json(row.annual_receipt),
++                checks=_json(list(row.checks)), facts=_json(row.facts), history=_json(list(row.history))), update=old is not None)
++        for (_, oid), old, row in _changes(before.source_assignments, state.source_assignments):
++            change = row.reclassified
++            self.save("crm.source_assignment", {"opportunity_id": oid}, dict(
++                decision_id=row.signal.id, owner_actor_id=row.owner_id, assigned_at=row.assigned_at,
++                maturity_days=row.maturity_days, maintenance_owner_id=row.maintenance_owner_id,
++                recommended_at=row.recommended_at, failed_at=row.failed_at, failure_reason=row.failure_reason,
++                contact_outcome=row.outcome, next_step=row.next_step, next_step_due_at=row.next_step_due_at,
++                need_summary=row.need_summary, need_confirmed_at=row.need_confirmed_at,
++                assessment_requested_at=row.assessment_requested_at, withdrawn_at=row.withdrawn_at,
++                date_corrections=_json(list(row.corrections)), transfers=_json(list(row.transfers)),
++                reclassification=change and change.classification, reclassification_reason=change and change.reason,
++                reclassified_by=change and change.actor_id, reclassified_at=change and change.recorded_at,
++                service_case_id=change and change.service_case_id), update=old is not None)
++            prior = old.contacts if old else ()
++            require(_same(row.contacts[:len(prior)], prior))
++            for index, contact in enumerate(row.contacts[len(prior):], len(prior) + 1):
++                self.save("crm.source_contact", {"opportunity_id": oid, "contact_no": index}, vars(contact))
++
++    def _save_metadata(self, before, state):
++        prior = len(before.audit_events)
++        require(_same(state.audit_events[:prior], before.audit_events))
++        for pos, event in enumerate(state.audit_events[prior:], prior):
++            require(event.action.startswith("m10."))
++            try:
++                resource = UUID(event.aggregate_id or event.id)
++            except ValueError:
++                # Source rules and generations can name a source code instead of a UUID.
++                resource = event.id
++            meta = {name: getattr(event, name) for name in (
++                "purpose", "aggregate_id", "aggregate_version", "result", "reason_code")}
++            self.save("core.audit_event", _identity(event), dict(
++                actor_id=event.actor_id, action=event.action, resource_type=event.aggregate_type,
++                resource_id=resource, correlation_id=event.correlation_id, classification="personal",
++                occurred_at=event.recorded_at, outcome="denied" if event.reason_code else "success",
++                redacted_changes=Jsonb(dict(meta, module="M10", version=VERSION, position=pos)),
++                event_hash=d.canonical_hash(encode(event))))
++        for _, old, row in _changes(before.outbox, state.outbox):
++            data = vars(row).copy()
++            data.update(producer="M10", available_at=data.pop("next_attempt_at"),
++                        payload=Jsonb(row.payload), payload_sha256=row.payload_sha256)
++            self.save("core.outbox", {"producer": "M10", "event_id": row.event_id}, data, update=old is not None)
++        for _, old, row in _changes(before.inbox, state.inbox):
++            key = dict(consumer="M10", producer=row.producer, event_id=row.event_id)
++            data = vars(row).copy()
++            if old is None:
++                # Do not infer the original aggregate_version from the consumer sequence.
++                source = next(self.rows("""
++                    SELECT schema_version,aggregate_type,aggregate_version,event_type,aggregate_id,sequence_no,payload_sha256
++                    FROM core.outbox WHERE tenant_id=%s AND producer=%s AND event_id=%s
++                """, row.producer, row.event_id), None)
++                require(source and source["schema_version"] == "1.0.0" and all(
++                    source[k] == data[k] for k in ("event_type", "aggregate_id", "sequence_no", "payload_sha256")))
++                data.update(source, received_at=datetime.now(timezone.utc))
++            self.save("core.inbox", key, data, update=old is not None)
++        for _, old, row in _changes(before.idempotency, state.idempotency):
++            require(old is None)
++            uid = uuid4()
++            self.save("core.idempotency_record", {"id": uid}, dict(
++                actor_id=row.actor_id, operation="m10." + row.operation, idempotency_key=row.key,
++                request_sha256=row.request_sha256, response_status=row.response_status,
++                completed_at=row.completed_at, expires_at="infinity"))
++            self.save("crm.command_response", {"receipt_id": uid}, dict(
++                codec_version=VERSION, aggregate_version=row.aggregate_version,
++                response=Json(encode(row.response_value)), error=_json(row.error)))
+diff --git a/apps/api/src/modules/crm/storage_codec.py b/apps/api/src/modules/crm/storage_codec.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5965e176b249c76ea32e4a96173ec08ac52d563a
+--- /dev/null
++++ b/apps/api/src/modules/crm/storage_codec.py
+@@ -0,0 +1,155 @@
++"""Closed, versioned JSON vocabulary for M10's structured PostgreSQL columns."""
++from __future__ import annotations
++
++from dataclasses import fields
++from datetime import date, datetime, timezone
++from functools import cache
++import math
++from types import UnionType
++from typing import Any, get_args, get_origin, get_type_hints
++
++from . import automation, domain, source_policy as policy
++from .repository import StoreState
++
++VERSION = 1
++_RECORDS = {cls.__name__: cls for cls in (
++    domain.MarketingAttribution, domain.Opportunity, domain.SalesActivity, domain.ClaimRecord,
++    domain.Conversion, domain.CrmWorkItem, domain.Suppression, domain.ApplicationProjection,
++    domain.ContractProjection, domain.EntitlementProjection, domain.OwnershipProjection,
++    domain.SupportCaseProjection, domain.PaymentProjection, domain.AuditEvent, domain.OutboxEvent,
++    domain.InboxReceipt, domain.IdempotencyReceipt,
++    policy.RuleSettings, policy.SourceRule, policy.FixedOffer, policy.SourceSignal,
++    policy.AnnualObligation, policy.DemandEvidence, policy.SourceGeneration, policy.SourceDecision,
++    policy.ContactRecord, policy.DateCorrection, policy.Reclassification, policy.SourceAssignment,
++    automation.AutomationRun, automation.AutomationReview, automation.ContactDraft,
++)}
++_ERRORS = {cls.__name__: cls for cls in (
++    domain.DomainError, domain.ValidationError, domain.UnauthorizedError, domain.ForbiddenError,
++    domain.NotFoundError, domain.ConflictError, domain.StaleVersionError,
++    domain.PreconditionRequiredError, domain.DependencyUnavailableError,
++)}
++_TAG = "$m10"
++
++
++def require(ok):
++    if not ok:
++        raise domain.DependencyUnavailableError("Invalid M10 storage record", code="persistence_inconsistent")
++
++
++def check_version(version):
++    require(type(version) is int and version == VERSION)
++
++
++@cache
++def _schema(cls):
++    hints = get_type_hints(cls)
++    require(set(hints) == {field.name for field in fields(cls)})
++    return hints
++
++
++def _matches(value, expected):
++    origin, args = get_origin(expected), get_args(expected)
++    if expected is Any:
++        return True
++    if origin is UnionType:
++        return any(_matches(value, option) for option in args)
++    if origin is tuple and type(value) is tuple:
++        if len(args) == 2 and args[1] is Ellipsis:
++            return all(_matches(item, args[0]) for item in value)
++        return len(value) == len(args) and all(_matches(item, arg) for item, arg in zip(value, args))
++    if origin is list and type(value) is list:
++        return all(_matches(item, args[0]) for item in value)
++    if origin is dict and type(value) is dict:
++        return all(_matches(k, args[0]) and _matches(v, args[1]) for k, v in value.items())
++    if expected is domain.DomainError:
++        return type(value) in _ERRORS.values()
++    return type(value) is expected
++
++
++def validate(value, tenant):
++    """Validate even unchanged keys, arbitrary JSON, and nested annual obligation tenants."""
++    if type(value) is StoreState or type(value) in _RECORDS.values():
++        schema = _schema(type(value))
++        require(vars(value).keys() == schema.keys())
++        require(getattr(value, "tenant_id", tenant) == tenant)
++        for name, hint in schema.items():
++            item = getattr(value, name)
++            require(_matches(item, hint))
++            if type(value) is StoreState and isinstance(item, dict):
++                require(all(key[0] == tenant for key in item))
++            validate(item, tenant)
++    elif type(value) is dict:
++        require(value.get("tenant_id", tenant) == tenant)
++        for item in value.values():
++            validate(item, tenant)
++    elif type(value) in (tuple, list):
++        for item in value:
++            validate(item, tenant)
++    else:
++        encode(value)
++
++
++def encode(value):
++    """Plain JSON stays plain. Type tags never resolve arbitrary Python symbols."""
++    cls = type(value)
++    if value is None or cls in (bool, int, str):
++        return value
++    if cls is float:
++        require(math.isfinite(value))
++        return value
++    if cls is dict:
++        require(_TAG not in value and all(type(k) is str for k in value))
++        return {k: encode(v) for k, v in value.items()}
++    if cls is list:
++        return [encode(v) for v in value]
++    if cls in (date, datetime):
++        require(cls is date or value.utcoffset() is not None)
++        data = value.astimezone(timezone.utc).isoformat() if cls is datetime else value.isoformat()
++    elif cls is tuple:
++        data = [encode(v) for v in value]
++    elif cls in _RECORDS.values():
++        require(vars(value).keys() == _schema(cls).keys())
++        data = encode(vars(value))
++    elif cls in _ERRORS.values():
++        require(set(vars(value)) == {"detail", "code", "current_version", "field_name"})
++        data = encode(vars(value))
++    else:
++        require(False)
++    return {_TAG: cls.__name__, "version": VERSION, "data": data}
++
++
++def decode(value):
++    if type(value) is list:
++        return [decode(v) for v in value]
++    if type(value) is not dict:
++        require(value is None or type(value) in (bool, int, float, str))
++        return encode(value)
++    if _TAG not in value:
++        return {k: decode(v) for k, v in value.items()}
++    require(set(value) == {_TAG, "version", "data"})
++    check_version(value["version"])
++    tag, data = value[_TAG], value["data"]
++    require(type(tag) is str)
++    if tag == "tuple":
++        require(type(data) is list)
++        return tuple(decode(v) for v in data)
++    if tag in ("date", "datetime"):
++        require(type(data) is str)
++        try:
++            result = (date if tag == "date" else datetime).fromisoformat(data)
++        except ValueError:
++            require(False)
++        require(tag == "date" or result.utcoffset() is not None)
++        return result
++    require(type(data) is dict)
++    if tag in _ERRORS:
++        require(set(data) == {"detail", "code", "current_version", "field_name"})
++        require(type(data["detail"]) is str and type(data["code"]) is str)
++        require(_matches(data["current_version"], int | None) and _matches(data["field_name"], str | None))
++        return _ERRORS[tag](**data)
++    require(tag in _RECORDS)
++    schema = _schema(_RECORDS[tag])
++    require(data.keys() == schema.keys())
++    values = decode(data)
++    require(all(_matches(values[k], hint) for k, hint in schema.items()))
++    return _RECORDS[tag](**values)
+diff --git a/workers/tasks/crm/tasks.py b/workers/tasks/crm/tasks.py
+index d9e49671e9b1afd38c4fa647f085ac5abdbf5f15..524b5fc6b65fa4f90c0d11515fa661ac88f73cd1 100644
+--- a/workers/tasks/crm/tasks.py
++++ b/workers/tasks/crm/tasks.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from datetime import timedelta
+ from typing import Any, Protocol
++from uuid import uuid4
+
+ from modules.crm.domain import ConflictError, utc_now
+ from modules.crm.repository import InMemoryRepository, StoreState
+@@ -74,49 +75,68 @@ class OutboxPublisher:
+         self.max_attempts = max_attempts
+
+     def run_once(self, worker_id: str, limit: int = 50) -> OutboxWorkerResult:
+-        leased = self._lease(worker_id, limit)
++        # A restarted process may have the same worker_id. Fence each acquisition
++        # separately so the previous holder cannot complete or fail its replacement.
++        owner = f"{worker_id}:{uuid4()}"
++        leased = self._lease(owner, limit)
+         processed = retried = dead = 0
+-        for tenant_id, event_id in leased:
++        for (tenant_id, event_id), reconcile in leased:
+             event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
++            if not self._owns(event, owner):
++                continue
+             try:
+-                result = self.publisher.publish(event.envelope())
++                if reconcile:
++                    known = self.publisher.lookup(event_id)
++                    if known == "accepted":
++                        self._complete(tenant_id, event_id, owner)
++                        processed += 1
++                        continue
++                    if known != "not_found":
++                        raise RetryableTaskError("publisher_unknown")
++                if not self._owns(event, owner):
++                    continue
++                try:
++                    result = self.publisher.publish(event.envelope())
++                except UnknownExternalResult:
++                    result = self.publisher.lookup(event_id)
++                    if result != "accepted":
++                        raise RetryableTaskError("publisher_unknown")
+                 if result != "accepted":
+                     raise RetryableTaskError("publisher_not_accepted")
+-                self._complete(tenant_id, event_id, worker_id)
++                self._complete(tenant_id, event_id, owner)
+                 processed += 1
+-            except UnknownExternalResult:
+-                if self.publisher.lookup(event.event_id) == "accepted":
+-                    self._complete(tenant_id, event_id, worker_id)
+-                    processed += 1
+-                else:
+-                    is_dead = self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
+-                    dead += int(is_dead)
+-                    retried += int(not is_dead)
+-            except RetryableTaskError as exc:
+-                is_dead = self._fail(tenant_id, event_id, worker_id, exc.code)
++            except (RetryableTaskError, UnknownExternalResult) as exc:
++                code = exc.code if isinstance(exc, RetryableTaskError) else "publisher_unknown"
++                is_dead = self._fail(tenant_id, event_id, owner, code)
+                 dead += int(is_dead)
+                 retried += int(not is_dead)
+         return OutboxWorkerResult(processed, retried, dead)
+
+-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
++    @staticmethod
++    def _owns(event, owner: str) -> bool:
++        return (event.status == "leased" and event.lease_owner == owner
++                and event.lease_until is not None and event.lease_until > utc_now())
++
++    def _lease(self, worker_id: str, limit: int) -> list[tuple[tuple[str, str], bool]]:
+         now = utc_now()
+
+-        def lease(state: StoreState) -> list[tuple[str, str]]:
++        def lease(state: StoreState) -> list[tuple[tuple[str, str], bool]]:
+             candidates = sorted(
+                 (
+                     (key, event) for key, event in state.outbox.items()
+-                    if event.status in {"pending", "retry"}
++                    if (event.status in {"pending", "retry"}
++                        or (event.status == "leased" and event.lease_until is not None))
+                     and (event.next_attempt_at is None or event.next_attempt_at <= now)
+                     and (event.lease_until is None or event.lease_until <= now)
+                 ),
+                 key=lambda item: (item[1].emitted_at, item[1].sequence_no),
+             )[:limit]
+-            keys: list[tuple[str, str]] = []
++            keys = []
+             for key, event in candidates:
++                keys.append((key, event.status != "pending"))
+                 event.status = "leased"
+                 event.lease_owner = worker_id
+                 event.lease_until = now + timedelta(seconds=30)
+-                keys.append(key)
+             return keys
+
+         return self.repository.atomic(lease)
+@@ -124,7 +144,7 @@ class OutboxPublisher:
+     def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
+         def complete(state: StoreState) -> None:
+             event = state.outbox[(tenant_id, event_id)]
+-            if event.lease_owner != worker_id or event.status != "leased":
++            if not self._owns(event, worker_id):
+                 raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+             event.status = "published"
+             event.lease_owner = None
+@@ -138,7 +158,7 @@ class OutboxPublisher:
+
+         def fail(state: StoreState) -> bool:
+             event = state.outbox[(tenant_id, event_id)]
+-            if event.lease_owner != worker_id or event.status != "leased":
++            if not self._owns(event, worker_id):
+                 raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+             event.attempt_count += 1
+             event.last_error_code = code

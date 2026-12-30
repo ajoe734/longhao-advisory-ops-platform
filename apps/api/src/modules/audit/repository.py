@@ -41,6 +41,8 @@ class AuditConfig(PlatformConfig):
 
     synthetic_providers: bool = False
     audit_providers: AuditProviders = field(repr=False)
+    # Trusted M13 constructor inputs. Both modules use the one service bound by M13 discovery.
+    service_case_adapters: dict | None = field(default=None, repr=False)
 
 
 class SyntheticPlans:
