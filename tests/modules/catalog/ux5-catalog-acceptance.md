@@ -1559,17 +1559,35 @@ export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
 python3 -m pytest -v -p no:cacheprovider --tb=short -rs qa/test_ux_v5_catalog.py qa/test_ux_v4_catalog.py tests/modules/catalog/ \
   --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
   --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
+python3 -m pytest -v -p no:cacheprovider --tb=short -rs \
+  tests/modules/report_signature/test_m07_uat.py::test_uat_m07_001_missing_review_blocks_freeze_and_sign \
+  tests/modules/report_signature/test_m07_uat.py::test_uat_m07_003_unqualified_signer_is_denied_without_provider_request
+python3 -m pytest -v -p no:cacheprovider --tb=short -rs \
+  tests/modules/publication/test_uat.py::test_uat_m08_002_unsigned_draft_never_appears_in_publications \
+  tests/modules/publication/test_uat.py::test_non_analyst_cannot_create_series
+python3 -m pytest -v -p no:cacheprovider --tb=short -rs tests/e2e/ux5_uat/test_catalog.py
 python3 -m pytest -v -p no:cacheprovider --tb=short -rs qa/test_ux_v4_crm.py qa/test_ux_v4_compliance.py \
- tests/e2e/ux5_uat/test_catalog.py \
- tests/modules/report_signature/test_m07_uat.py::test_uat_m07_003_unqualified_signer_is_denied_without_provider_request \
- tests/modules/publication/test_uat.py::test_uat_m08_002_unsigned_draft_never_appears_in_publications \
- tests/modules/publication/test_uat.py::test_non_analyst_cannot_create_series \
- qa/test_ux_v4_research.py::test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle
+  qa/test_ux_v4_research.py::test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle
 node --check apps/admin/tests/catalog-layout.test.mjs
 node --test --test-name-pattern='catalog' apps/admin/tests/foundation.test.mjs
 node --test --test-concurrency=2 apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
 node --test --test-concurrency=2 apps/admin/tests/matching-{context,desktop}.test.mjs tests/modules/matching/ux5-*.test.mjs
 ```
+
+### 同步後的執行紀錄
+
+在 `87d915189095b136e93e58857458c2a4528a5b2e` 執行。首輪把 M07、M08 放進同一個 pytest 行程，
+兩者都從各自的 `conftest` 匯入常數，M07 收集時誤讀 M08 的同名檔，缺 `CANDIDATE_ID`，退出 1。
+上方已依模組分開，未修改測試或產品。分組結果如下，全部退出 0。
+
+| 組別 | 執行結果 |
+| --- | --- |
+| 型錄 | 型錄模組收集 419 例。排除專用 PG 檔與其餘 3 個 PG 案例後 378 過，另 QA5 35 過、QA4 9 過，合計 422 過、0 略過 |
+| 產品治理與研究授權 | M07 缺審查、無資格簽署 2 過。M08 未簽稿、非分析師 2 過。CRM、法遵、研究覆核至自動發布分別 8、13、1 過。離線 S02.1 收據 75 過 |
+| 管理端 | 建置與語法通過。合成 412 鍵 21 過，普通鍵匹配組 210 過（含該 21 例），型錄 140 過、Foundation 3 過、分析交接 19 過，均 0 略過 |
+| [#737 本文](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/737) 的三個篩選探針 | 3 過。開放 A2、D1，暫停和僅既有服務都只有 B1。排程前、到期未收回執、已確認的畫面／會員筆數為 0/0、0/0、1/1。同快照的兩版說明按待同步、未知、已確認依序列 copy-1、copy-1、copy-2，每次與會員清單及可售查詢一致，均零重評 |
+
+以上是交審前的版本。最終交審 SHA、快檢與同版測試結果請見 PR 本文。
 
 ### 畫面原件與驗收範圍
 
