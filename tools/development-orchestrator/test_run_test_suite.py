@@ -12,8 +12,6 @@ SCRIPT = Path(__file__).resolve().parent / "bin" / "run_test_suite.py"
 
 
 class RunTestSuiteTests(unittest.TestCase):
-    """What shares the tests out must never pass a run in which one of them failed or is missing."""
-
     def run_suite(self, files: dict[str, str]) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory(prefix="suite-") as tmp:
             for name, body in files.items():
@@ -33,7 +31,7 @@ class RunTestSuiteTests(unittest.TestCase):
 
     def test_every_test_runs_once_including_those_of_packages(self) -> None:
         done = self.run_suite({
-            "test_many.py": self.module(*["pass"] * 20),
+            "test_many.py": self.module(*["open(self.id(), 'x').close()"] * 20),
             "package/__init__.py": "",
             "package/tests/__init__.py": "",
             "package/tests/test_inner.py": self.module("pass", "pass"),
@@ -90,7 +88,3 @@ class RunTestSuiteTests(unittest.TestCase):
                 )
                 self.assertEqual(allowed, expected, detail)
                 self.assertRegex(detail, r"^Ran 1 tests in " if expected else "broken here|FAILED")
-
-
-if __name__ == "__main__":
-    unittest.main()

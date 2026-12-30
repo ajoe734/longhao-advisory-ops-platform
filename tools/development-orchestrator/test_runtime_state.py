@@ -181,15 +181,13 @@ class RuntimeStateMigrationTests(unittest.TestCase):
 class PrunedEvidenceLimitTests(unittest.TestCase):
     """The worktrees of a record are read from the disk; doing so for all of them at each eviction took minutes."""
 
-    LIMIT = 5
-
     def bounded(self, *records: tuple[str, str, bool]) -> tuple[list[str], int]:
         """Each record: when it ended, the worktree it holds, whether something of it is still owed."""
         evidence = {
             f"r{number}": {"run_id": f"r{number}", "completed_at": at, "held": place, "owed": owed}
             for number, (at, place, owed) in enumerate(records)
         }
-        with mock.patch.object(runtime_state, "_PRUNED_WORKER_EVIDENCE_LIMIT", self.LIMIT), \
+        with mock.patch.object(runtime_state, "_PRUNED_WORKER_EVIDENCE_LIMIT", 5), \
              mock.patch.object(runtime_state, "_is_pinned_pruned_evidence", side_effect=lambda _, rec: rec["owed"]) as pinned, \
              mock.patch.object(runtime_state, "_held_worktrees",
                                side_effect=lambda rec: {("CARD", rec["held"])} if rec["held"] else set()) as looked_up:

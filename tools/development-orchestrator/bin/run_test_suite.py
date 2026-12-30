@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Run every orchestrator test, several processes at a time.
-
-One process needs far longer than the pre-merge check and a release activation
-may take. This finds the same tests as ``python3 -m unittest discover -s . -p
-"test_*.py"``, shares them out, and fails unless each of them ran exactly once.
-"""
+"""Run every discovered orchestrator test exactly once in bounded parallel groups."""
 from __future__ import annotations
 
 import argparse
@@ -20,7 +15,6 @@ from pathlib import Path
 
 # Small enough that one slow group does not decide how long the whole run takes.
 GROUP_SIZE = 8
-PATTERN = "test_*.py"
 
 
 def discover(root: Path) -> list[str]:
@@ -28,13 +22,15 @@ def discover(root: Path) -> list[str]:
         for item in suite:
             if isinstance(item, unittest.TestSuite):
                 yield from walk(item)
-            elif type(item).__module__ == "unittest.loader":
-                raise SystemExit(f"cannot load {item.id()}:\n{getattr(item, '_exception', '')}")
             else:
                 yield item.id()
 
     os.chdir(root)
-    return list(walk(unittest.TestLoader().discover(".", pattern=PATTERN)))
+    loader = unittest.TestLoader()
+    suite = loader.discover(".", pattern="test_*.py")
+    if loader.errors:
+        raise SystemExit("\n".join(loader.errors))
+    return list(walk(suite))
 
 
 def groups(ids: list[str], size: int = GROUP_SIZE) -> list[list[str]]:
@@ -56,8 +52,8 @@ def run_selected(tests: list[str]) -> int:
 
     suite = unittest.TestLoader().loadTestsFromNames(tests)
     result = unittest.TextTestRunner(resultclass=Result).run(suite)
-    if seen != tests:
-        print(f"Expected {tests}, ran {seen}", file=sys.stderr)
+    if seen != tests or result.skipped:
+        print(f"Expected {tests}, ran {seen}, skipped {result.skipped}", file=sys.stderr)
     print(f"\nGROUP {result.testsRun} {len(result.skipped)}", file=sys.stderr)
     return int(seen != tests or not result.wasSuccessful() or bool(result.skipped))
 
@@ -87,6 +83,8 @@ def main() -> int:
     if not ids or len(ids) != len(set(ids)):
         raise SystemExit(f"found {len(ids)} tests, {len(set(ids))} different ones")
     batches = groups(ids)
+    if list(itertools.chain.from_iterable(batches)) != ids:
+        raise SystemExit("test groups differ from discovery")
     ran, skipped, failed = 0, 0, []
     with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs)) as pool:
         results = pool.map(lambda tests: run_group(root, tests), batches)

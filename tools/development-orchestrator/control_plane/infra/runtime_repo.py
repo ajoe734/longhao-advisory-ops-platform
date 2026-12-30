@@ -1618,10 +1618,7 @@ def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: di
 
 
 def _bounded_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
-    """Evict only settled evidence that no worktree depends on, oldest first, once past the limit.
-
-    Which worktrees a record holds is read from the disk, so it is only looked up for the records in question.
-    """
+    """Evict only settled evidence that no worktree depends on, oldest first, once past the limit."""
     surplus = len(evidence) - _PRUNED_WORKER_EVIDENCE_LIMIT
     if surplus <= 0:
         return evidence
