@@ -286,7 +286,11 @@ def brief(response):
         allowed = {"type", "title", "status", "code", "detail", "correlation_id", "retryable"}
         asked = ACCESS.fullmatch(response.request.url.path)
         refused = {k: body[k] for k in ("code", "status") if k in body}
-        if set(body) - allowed or (asked and asked[1] in json.dumps(body)):
+        # Both module adapters add a correlation URN and empty diagnostics on denial.
+        allowed.update(("instance", "field_errors", "current_version"))
+        invalid = (body.get("field_errors", []) != [] or body.get("current_version") is not None
+                   or "instance" in body and body["instance"] != "urn:longhao:correlation:" + str(body.get("correlation_id")))
+        if invalid or set(body) - allowed or (asked and asked[1] in json.dumps(body)):
             # Preserve the violation without storing a leaked URL, private content or signature.
             refused["protected"] = True
         return dict(refused, digest=hashlib.sha256(response.content).hexdigest())

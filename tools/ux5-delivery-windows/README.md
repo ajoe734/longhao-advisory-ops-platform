@@ -589,3 +589,7 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 - 回執三例涵蓋刪 ID、舊輪整筆與同輪 B-E02 回應。按 service.py:654、757、803，check_receipts 將合成事件、交付、回執與後續清單相連。只摘取 delivery_id、event_id、provider_status，不保存 webhook 本文、簽章或網址。重複通知沿用同一回執。
 - G18 四例逐變體替換舊 facts。依 test_g18.py:45–76，check_restore 核對固定原鍵、復原前後的交付、參照與每次 fake 回覆，包含 reset 後的第二查。pytest 日誌 delivery-observation 另存輪次、案名與原件摘要，供 validate_linux 比對。這不能代替 Actions 原件的來源核對。
 - G8 三例逐一在 :190、195、201 拒絕回應加入版本。check_answers 對每筆回應檢查，:202 的已知斷言失敗仍由 replay 與 known_stop 判讀。依 longhao_platform/http.py 的問題回應欄位，403 額外資料只記違規旗標。D-E02 在拒絕檢查中斷也同樣拒收洩漏。
+
+#### 收集器誤拒的修正
+
+第一次提交 a6dfbe8ab3e5d175420ee0c8e0ce6a0b4484ff84（run 52665151370/1）不作交付原件。本機以 TestClient 實跑 G1、2、3、8、9，五項合法 403 被額外標記 protected。原因是 brief 只讀共用錯誤格式，漏了固定版 modules/legendflow_delivery/http.py:68–85 與 modules/publication/http.py:62–81 的三個欄位。補合成對照時舊版退出 1。修正只容許與 correlation_id 相符的 instance、空 field_errors 及 null current_version。錯參照、帶內容或版本仍拒收，不保留其值。上一輪檔案不併入重收結果。

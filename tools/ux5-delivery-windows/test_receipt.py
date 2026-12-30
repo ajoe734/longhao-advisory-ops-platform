@@ -1672,6 +1672,16 @@ class Integrity(unittest.TestCase):
                         receipt["id"] = uid(999)
                         self.assertIsNotNone(self.run_of(row, source))
                         receipt["id"] = value
+        # modules/{publication,legendflow_delivery}/http.py add these fields to the platform error.
+        problem = dict(type="https://problems.example.invalid/m09/forbidden", title="Forbidden", status=403,
+                       detail="denied", code="forbidden", correlation_id=uid(7), retryable=False,
+                       instance="urn:longhao:correlation:" + uid(7), field_errors=[], current_version=None)
+        req = SimpleNamespace(url=SimpleNamespace(path="/api/v1/deliveries"))
+        def project(**extra):
+            return d.brief(SimpleNamespace(status_code=403, content=json.dumps({**problem, **extra}).encode(), request=req))
+        self.assertEqual(set(project()), {"status", "code", "digest"})
+        for extra in (dict(field_errors=[{"report_version_id": uid(1)}]), dict(current_version=7), dict(instance=uid(99))):
+            self.assertTrue(project(**extra)["protected"])
         for extra in (dict(download_url="private"), dict(detail=uid(99)), dict(nested=dict(content_sha256="private"))):
             response = SimpleNamespace(status_code=403, content=json.dumps(dict(extra, status=403, code="denied")).encode(),
                                        request=SimpleNamespace(url=SimpleNamespace(path=f"/api/v1/member/reports/{uid(99)}/access")))
