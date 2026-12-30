@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from common import activity_log_archive_dir
+from common import activity_log_archive_dir, normalize_agent_id
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_HOLD_FIELDS,
     TASK_DISPATCH_HOLD_FIELDS,
@@ -93,6 +93,10 @@ CONFLICTING_INPUTS = (
 )
 
 
+# The board's own reading of an agent name. Records of earlier work keep the alias they were written with.
+Canonical = Callable[[str], str]
+
+
 def claim_snapshot(task: Any) -> str | None:
     """Bind a decision to the whole task record, in any status.
 
@@ -124,26 +128,36 @@ def approvals_of_candidate(task: Mapping[str, Any]) -> set[str]:
     return {run for run in found if run}
 
 
-def _reviewers_on_record(task: Mapping[str, Any]) -> set[str]:
+def _agents(names: Iterable[Any], canonical: Canonical) -> set[str]:
+    """Who these names stand for, whatever alias or case each of them was recorded in."""
+    return {canonical(name).casefold() for name in names if isinstance(name, str) and name.strip()}
+
+
+def _reviewers_on_record(task: Mapping[str, Any], canonical: Canonical) -> set[str]:
     """Whose approval, and whose decision of an acceptance review, cover the candidate, whoever has the seat now."""
     names = [_candidate_review_authority(task)]
     request = task.get("acceptance_review_request")
     if isinstance(request, Mapping) and request.get("candidate_generation") == task.get("candidate_generation"):
         names.append(request.get("resolved_by"))
-    return {name.strip().casefold() for name in names if isinstance(name, str)}
+    return _agents(names, canonical)
 
 
-def reviewed_by(task: Mapping[str, Any], agent: str) -> bool:
-    return agent.strip().casefold() in _reviewers_on_record(task)
+def reviewed_by(task: Mapping[str, Any], agent: str, canonical: Canonical) -> bool:
+    return bool(_agents([agent], canonical) & _reviewers_on_record(task, canonical))
 
 
-def former_owners(task: Mapping[str, Any]) -> set[str]:
+def former_owners(task: Mapping[str, Any], canonical: Canonical) -> set[str]:
     """Who worked on this delivery before its present owner, by every record of it, and who submitted it."""
     handoff, moves = task.get("candidate_review_handoff"), task.get("seat_fallbacks")
     names = [*(task.get("previous_owners") or []), handoff.get("owner") if isinstance(handoff, Mapping) else None]
     names += [move.get("previous") for move in (moves if isinstance(moves, list) else []) if isinstance(move, Mapping)
               and move.get("seat") == "owner" and move.get("candidate_sha") == task.get("candidate_sha")]
-    return {name.strip().casefold() for name in names if isinstance(name, str) and name.strip()}
+    return _agents(names, canonical)
+
+
+def worked_on_it(task: Mapping[str, Any], agent: str, canonical: Canonical) -> bool:
+    """This agent had the delivery, before its present owner or as that one, and cannot review it."""
+    return bool(_agents([agent], canonical) & (former_owners(task, canonical) | _agents([task.get("owner")], canonical)))
 
 
 def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> str | None:
@@ -152,11 +166,12 @@ def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> s
                  if key in evidence and str(evidence[key] or "").strip() != merge_sha), None)
 
 
-def _reviewer_moves(task: Mapping[str, Any], since: datetime) -> list[Mapping[str, Any]] | None:
+def _reviewer_moves(task: Mapping[str, Any], since: datetime | None = None) -> list[Mapping[str, Any]] | None:
     """The recorded changes of the reviewer seat of this candidate, or None if the record does not say.
 
     The records are only ever appended and stay when a new candidate comes. Those of
-    earlier ones stand in front, and are older than anything asked about this one.
+    earlier ones stand in front, by Supervisor and in order, and are older than the first
+    change for this one and than anything asked about it, which was at ``since``.
     """
     records = task.get("seat_fallbacks")
     if records is None:
@@ -164,12 +179,22 @@ def _reviewer_moves(task: Mapping[str, Any], since: datetime) -> list[Mapping[st
     if not isinstance(records, list) or any(
             not isinstance(row, Mapping) or row.get("seat") not in ("owner", "waiting_for", "reviewer") for row in records):
         return None
-    moves = [row for row in records if row["seat"] == "reviewer"]
+    moves, last = [row for row in records if row["seat"] == "reviewer"], None
     while moves and moves[0].get("candidate_sha") != task.get("candidate_sha"):
-        at = _parse_aware_timestamp(moves.pop(0).get("at"))
-        if at is None or at > since:
+        move = moves.pop(0)
+        at = _parse_aware_timestamp(move.get("at"))
+        if at is None or move.get("by") != "Supervisor" or last and at < last or since and at > since:
             return None
-    return moves
+        last = at
+    first = _parse_aware_timestamp(moves[0].get("at")) if moves else None
+    return None if moves and last and (first is None or first < last) else moves
+
+
+def _review_covers_merge(task: Mapping[str, Any]) -> bool:
+    """The rule for the current merge, on the seat changes of this candidate alone."""
+    moves = _reviewer_moves(task) if task.get("reviewer") != _candidate_review_authority(task) else []
+    return moves is not None and review_allows_current_merge(
+        {**task, "seat_fallbacks": moves}, allow_reviewer_seat_chain=True)
 
 
 def _was_reviewer(task: Mapping[str, Any], agent: str, since: datetime, until: datetime) -> bool:
@@ -232,7 +257,7 @@ def _holds(task: Mapping[str, Any]) -> list[str]:
     return held
 
 
-def acceptance_transfer_block(task: Any) -> str | None:
+def acceptance_transfer_block(task: Any, canonical: Canonical) -> str | None:
     """Why this record alone rules out an owner transfer, or None."""
     if not isinstance(task, Mapping):
         return "there is no task record"
@@ -258,7 +283,7 @@ def acceptance_transfer_block(task: Any) -> str | None:
         return "it has no recorded candidate branch"
     if collection_branch(task) is None:
         return "its recorded branch cannot be continued; the dispatcher would start another one"
-    if not review_allows_current_merge(task, allow_reviewer_seat_chain=True):
+    if not _review_covers_merge(task):
         return "its review does not cover the merged candidate"
     # The seat may have moved since, but the approval belongs to the reviewer of this handoff.
     approver = _candidate_review_authority(task)
@@ -267,9 +292,9 @@ def acceptance_transfer_block(task: Any) -> str | None:
     previous = task.get("previous_owners") or []
     if not isinstance(previous, list) or any(not isinstance(name, str) for name in previous):
         return "its previous_owners record is malformed"
-    if {task["reviewer"].strip().casefold(), *_reviewers_on_record(task)} & former_owners(task):
+    if (_agents([task["reviewer"]], canonical) | _reviewers_on_record(task, canonical)) & former_owners(task, canonical):
         return "its reviewer is a previous implementation owner"
-    if reviewed_by(task, task["owner"]):
+    if reviewed_by(task, task["owner"], canonical):
         return f"its owner {task['owner']} reviewed this candidate, and a previous owner cannot be its reviewer"
     required = task.get("required_acceptance")
     evidence = task.get("acceptance_evidence") or {}
@@ -283,10 +308,6 @@ def acceptance_transfer_block(task: Any) -> str | None:
     if held:
         return f"it is held by {', '.join(held)}"
     return None
-
-
-def transferable_acceptance(task: Any) -> bool:
-    return acceptance_transfer_block(task) is None
 
 
 def collection_branch(task: Mapping[str, Any]) -> str | None:
@@ -314,6 +335,38 @@ def _named_tasks(record: Mapping[str, Any], runs: Mapping[str, list[Mapping[str,
 def _was_dispatched(receipt: Any) -> bool:
     """The run had this card. One that only looks after the board can leave a receipt too, without such a role."""
     return not isinstance(receipt, Mapping) or receipt.get("role") in ("owner", "reviewer")
+
+
+def _all_names(run_id: str, worker: Mapping[str, Any]) -> set[str]:
+    return {run_id.strip(), *names_of_run(worker)} - {""}
+
+
+def _receipts_by_name(
+    outcomes: Mapping[str, Any], workers: Iterable[tuple[str, Mapping[str, Any]]],
+) -> dict[str, frozenset[str]]:
+    """Which receipts of the task a run has, by every name it goes by.
+
+    A receipt says whose card the run had, whatever its record says and also after that is
+    gone. It has the run ID and the lease ID. An approval or a pause can have any other
+    name of the same run, which only its records tell.
+    """
+    groups = [{key.strip(), str(receipt.get("lease_id") or "").strip() if isinstance(receipt, Mapping) else ""} - {""}
+              for key, receipt in outcomes.items()]
+    found: dict[str, frozenset[str]] = {}
+    for key, names in zip(outcomes, groups):
+        for name in names:
+            found[name] = found.get(name, frozenset()) | {key}
+    groups += [_all_names(run_id, worker) for run_id, worker in workers]
+    # Two records can be about one run, each with names that the other does not have.
+    spreading = True
+    while spreading:
+        spreading = False
+        for names in groups:
+            keys = frozenset().union(*(found.get(name, ()) for name in names))
+            for name in names:
+                if keys - found.get(name, frozenset()):
+                    found[name], spreading = keys, True
+    return found
 
 
 def _may_still_act(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any], *, tracked: bool) -> str | None:
@@ -374,23 +427,18 @@ def guard_idle_runtime(
         raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has {found}")
 
     cards = {row.get("id"): row for row in state.get("tasks") or [] if isinstance(row, Mapping)}
-    # The receipt of a run says whose card it had, whatever its record says and also after that is gone.
-    receipts: dict[str, list[Any]] = {}
     outcomes = task.get("worker_outcomes")
-    for run_id, receipt in (outcomes.items() if isinstance(outcomes, Mapping) else ()):
-        lease_id = receipt.get("lease_id") if isinstance(receipt, Mapping) else None
-        for name in {run_id.strip(), str(lease_id or "").strip()} - {""}:
-            receipts.setdefault(name, []).append(receipt)
+    receipts = _receipts_by_name(outcomes if isinstance(outcomes, Mapping) else {}, (*workers.items(), *pruned.items()))
     runs: dict[str, list[Mapping[str, Any]]] = {name: [{"task_id": task_id}] for name in receipts}
     own, others = [], []
     for records, tracked in ((workers, True), (pruned, False)):
         for run_id, worker in records.items():
-            names = {run_id.strip(), *names_of_run(worker)}
+            names = _all_names(run_id, worker)
             for name in names:
                 runs.setdefault(name, []).append(worker)
             named = _named_tasks(worker, {})
             if named is not None and any(
-                    named or _was_dispatched(receipt) for name in names for receipt in receipts.get(name, ())):
+                    named or _was_dispatched(outcomes[key]) for name in names for key in receipts.get(name, ())):
                 named = named | {task_id}
             if named is None or task_id in named:
                 own.append(worker)
@@ -495,7 +543,7 @@ def _unfinished_operation(git_dir: Path, branch: str) -> bool:
     return False
 
 
-def branch_block(branch: str, root: Path, worktree_root: Path) -> str | None:
+def branch_block(branch: str, owner: str, task_id: str, root: Path, worktree_root: Path) -> str | None:
     """Why the dispatcher would not go on with this branch in a worktree that the new owner has alone, or None.
 
     It continues in a worktree that lies in a directory under its own root, outside the
@@ -525,6 +573,27 @@ def branch_block(branch: str, root: Path, worktree_root: Path) -> str | None:
     taken = next((name for name in heads if name.startswith(f"{ref}/") or ref.startswith(f"{name}/")), None)
     if taken:
         return f"its branch {branch} cannot be created beside {taken.removeprefix('refs/heads/')}"
+    return new_worktree_block(owner, task_id, branch, root, worktree_root)
+
+
+def new_worktree_block(owner: str, task_id: str, branch: str, root: Path, worktree_root: Path) -> str | None:
+    """Why the dispatcher could not start this owner in a worktree of its own, or None. For a branch without one.
+
+    It takes the first free directory name, or the first directory that has the branch
+    checked out. As the branch is in no worktree of this repository, that would be a clone
+    or a link, and it starts nobody there. It gives a taken name a number up to 19, and
+    after that a name that is always new.
+    """
+    slug = re.sub(r"[^a-z0-9._-]+", "-", f"{normalize_agent_id(owner)}-{task_id.lower()}").strip("-")
+    registered = {registered_place(Path(entry["worktree"])) for entry in _worktrees(root)}
+    for name in (slug, *(f"{slug}-{number}" for number in range(2, 20))):
+        place = worktree_root / name
+        if not place.exists():
+            if place.is_symlink() or place in registered:
+                return f"Git cannot make the worktree of {owner} at {place}, a broken link or a missing worktree"
+            return None
+        if os.fsdecode(_run_git(place, "branch", "--show-current").stdout).strip() == branch:
+            return f"{owner} would be sent to {place}, which has its branch {branch} but is no worktree of this repository"
     return None
 
 
@@ -585,7 +654,7 @@ def _workspace_block(path: Path, task: Mapping[str, Any], branches: set[str], ro
 
 
 def worktree_block(
-    state: Mapping[str, Any], task: Mapping[str, Any], runs: RuntimeRuns, root: Path, worktree_root: Path,
+    state: Mapping[str, Any], task: Mapping[str, Any], owner: str, runs: RuntimeRuns, root: Path, worktree_root: Path,
 ) -> str | None:
     """Work on this task that the new owner could not see, or a place it could not have alone. None if neither."""
     task_id, branch = task["id"], collection_branch(task)
@@ -640,7 +709,7 @@ def worktree_block(
                        if registration in registered or any(_same_or_inside(path, place) for path in used)), None)
         if shared:
             return f"worker {run_id} of other work may still use its worktree {shared}"
-    return branch_block(branch, root, worktree_root)
+    return branch_block(branch, owner, task_id, root, worktree_root)
 
 
 @dataclass(frozen=True)
@@ -931,7 +1000,7 @@ def finish_interrupted_transfer(
 
 
 def prepare_owner_transfer(
-    state: Mapping[str, Any], task: Mapping[str, Any], *,
+    state: Mapping[str, Any], task: Mapping[str, Any], owner: str, *,
     log_entry: dict[str, Any], append_log: Callable[[], None], status_file: Path, root: Path, worktree_root: Path,
 ) -> OwnerTransfer:
     """Refuse a task somebody still works on. ``state`` and ``task`` must stay as they were observed."""
@@ -939,7 +1008,7 @@ def prepare_owner_transfer(
 
     def verify() -> None:
         runs = guard_idle_runtime(state, task, state_file, approval_file, status_file)
-        reason = worktree_block(state, task, runs, root, worktree_root)
+        reason = worktree_block(state, task, owner, runs, root, worktree_root)
         if reason:
             raise SystemExit(f"Cannot transfer acceptance of {task['id']}: {reason}")
 
@@ -955,6 +1024,7 @@ def guard_acceptance_transfer(
     reviewer: str,
     merge_status: str,
     root: Path,
+    canonical: Canonical,
 ) -> None:
     """Refuse unless only the owner of a fully merged collection changes."""
     task_id = task["id"]
@@ -969,7 +1039,7 @@ def guard_acceptance_transfer(
     conflicting = [name for name in CONFLICTING_INPUTS if os.environ.get(name, "").strip()]
     if conflicting:
         refuse(f"{', '.join(conflicting)} cannot be combined with it")
-    reason = acceptance_transfer_block(task)
+    reason = acceptance_transfer_block(task, canonical)
     if reason:
         refuse(reason)
     if reviewer != task["reviewer"]:
@@ -979,7 +1049,7 @@ def guard_acceptance_transfer(
     if not task_is_dispatch_eligible_for_agent({**task, "owner": owner}, owner, "owner"):
         refuse(f"{owner} is outside task eligibility")
     # The new owner becomes a previous one at the next transfer, which needs the same review.
-    if reviewed_by(task, owner):
+    if reviewed_by(task, owner, canonical):
         refuse(f"{owner} reviewed this candidate, and a previous owner cannot be its reviewer")
     if any(isinstance(row, Mapping) and row.get("task_id") == task_id
            and row.get("status") not in CLOSED_BLOCKER_STATUSES for row in state.get("blockers") or []):

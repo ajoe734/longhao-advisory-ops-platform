@@ -19,8 +19,11 @@ from unittest import mock
 
 import approval_queue
 import common
+import test_ai_status
 import watch_events
-from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, current_approval_id, resolve_dispatch_target
+from control_plane.domain.dispatch_policy import (
+    ReadyDispatchPolicy, current_approval_id, resolve_dispatch_target, review_allows_current_merge,
+)
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES, TERMINAL_WORKER_STATUSES
 from control_plane.infra import runtime_repo
 from control_plane.runtime import supervisor_runtime
@@ -283,6 +286,18 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         # The queue's own writer, under its own lock. Its log goes elsewhere.
         config = {"paths": {**self.config["paths"], "activity_log": str(self.root.parent / "approvals.jsonl")}}
         return approval_queue.create_approval(config, {"task_id": TASK, "worker_run_id": "w", "tool_name": "test", **item})
+
+    def runs_with_two_names(self):
+        """Records of the run whose receipt has the name codex-1. Each says OTHER, and has the name lease as well."""
+        run = {"agent_id": REVIEWER.lower(), "task_id": "OTHER", "status": "completed"}
+        for records in (
+                [{"run_id": "codex-1", "reservation_id": "lease"}], [{"run_id": "codex-1", "launched_run_id": "lease"}],
+                [{"run_id": "lease", "reservation_id": "codex-1"}],
+                # Two records of one run.
+                [{"run_id": "codex-1", "reservation_id": "middle"}, {"run_id": "middle", "launched_run_id": "lease"}]):
+            workers = {record["run_id"]: {**run, **record} for record in records}
+            yield {"workers": workers}
+            yield {"maintenance": {"pruned_worker_evidence": workers, "ended_runs": []}}
 
     def failing_close(self, after=lambda: None):
         """Every close of the activity log takes effect and then reports an I/O error."""
@@ -968,6 +983,28 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assertTrue(result.ok, result.error)
         self.assertEqual((len(self.state()["handoffs"]), self.log_bytes().count(b"\n")), (1, 1))
 
+    def test_what_comes_before_the_save_under_another_name_refuses_the_transfer(self):
+        item = {"worker_run_id": "lease", "task_id": None}
+        for sections in self.runs_with_two_names():
+            for error, add in (("pending approval", lambda: self.request_approval(**item)),
+                               ("dispatch pause", lambda: self.set_runtime(**sections, dispatch_pauses=[item]))):
+                with self.subTest(sections=sections, error=error):
+                    self.set_runtime(**sections)
+                    with self.before_save(add):
+                        self.assert_refused(self.transfer, error)
+                    self.approvals.write_text(json.dumps({"pending": []}))
+
+    def test_a_clone_that_appears_before_the_save_refuses_the_transfer(self):
+        self.git("worktree", "remove", str(self.worktree))
+        place = self.auto / "claude2-ci-collect-1"
+        with self.before_save(lambda: self.git(
+                "clone", "-q", "-b", BRANCH, str(self.root.parent / "origin.git"), str(place))):
+            self.assert_refused(self.transfer, "no worktree of this repository")
+        shutil.rmtree(place)
+        result = self.transfer()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.dispatch(NEW), (place, BRANCH, "created_worktree"))
+
     def test_what_comes_during_the_save_waits_for_it(self):
         save, started, seen = self.api.save_state, [], []
 
@@ -1244,6 +1281,49 @@ class ManagementTests(AcceptanceCollectionBoard):
                 self.manage()
                 self.assert_transferred(before)
 
+    def test_rejects_what_waits_under_another_name_of_a_run(self):
+        original = self.task()
+        for sections in self.runs_with_two_names():
+            for item in ({"worker_run_id": "lease", "task_id": None}, {"worker_run_id": "lease", "task_id": "OTHER"}):
+                with self.subTest(sections=sections, item=item):
+                    self.set_runtime(**sections, dispatch_pauses=[item])
+                    self.assert_rejected(self.manage)
+                    self.set_runtime(**sections)
+                    self.request_approval(**item)
+                    self.assert_rejected(self.manage)
+                    self.approvals.write_text(json.dumps({"pending": []}))
+        # Another run of the other task has nothing to do with this one.
+        run = {"agent_id": REVIEWER.lower(), "task_id": "OTHER", "status": "completed"}
+        self.set_runtime(workers={"codex-1": {**run, "run_id": "codex-1", "reservation_id": "lease"},
+                                  "another": {**run, "run_id": "another", "reservation_id": "another-lease"}},
+                         dispatch_pauses=[{"worker_run_id": "another-lease", "task_id": None}])
+        self.request_approval(worker_run_id="another-lease", task_id=None)
+        self.manage()
+        self.assert_transferred(original)
+
+    def test_rejects_a_reviewer_who_owned_it_under_another_name(self):
+        original = self.task()
+        handoff, move = original["candidate_review_handoff"], {
+            "at": "2026-12-28T10:01:00Z", "by": "Supervisor", "seat": "owner", "current": OLD, "cause": "quota",
+            "candidate_sha": self.candidate}
+        for name in ("Codex (legacy alias)", "codex (LEGACY ALIAS)", " codex ", REVIEWER):
+            for changes in ({"previous_owners": [name]}, {"seat_fallbacks": [{**move, "previous": name}]}):
+                with self.subTest(changes=changes):
+                    self.write({**original, **changes})
+                    self.assert_rejected(self.manage)
+                    self.assertIs(self.api.transferable_acceptance(self.task()), False)
+        self.write({**original, "reviewer": "Claude2", "candidate_review_handoff": {**handoff, "reviewer": "Claude2"},
+                    "previous_owners": ["claude 2"], "worker_outcomes": {
+                        "run": {**original["worker_outcomes"]["codex-1"], "agent": "Claude2"}}})
+        self.assert_rejected(lambda: self.manage("Claude", "Claude2"))
+        # Somebody else stays independent, and the record keeps the names it has.
+        for name in ("Codex2 (legacy alias)", "codex 2", "agy"):
+            with self.subTest(name=name):
+                self.write({**original, "previous_owners": [name]})
+                before = self.task()
+                self.manage()
+                self.assert_transferred(before)
+
     def test_rejects_a_place_where_the_dispatcher_would_not_continue(self):
         stage = self.root.parent / "stage"
         self.git("worktree", "move", str(self.worktree), str(stage))
@@ -1260,6 +1340,56 @@ class ManagementTests(AcceptanceCollectionBoard):
         self.assert_transferred(before)
         self.assertEqual(self.dispatch(NEW), (self.auto / "other", BRANCH, "existing_worktree"))
         self.assertEqual(self.git("worktree", "list", "--porcelain").count(f"branch refs/heads/{BRANCH}"), 1)
+
+    def test_rejects_a_directory_where_the_dispatcher_would_start_nobody(self):
+        original = self.task()
+        self.git("worktree", "remove", str(self.worktree))
+        first, second = (self.auto / f"claude2-ci-collect-1{end}" for end in ("", "-2"))
+        away = self.root.parent / "clone"
+
+        def clone(place, branch=BRANCH):
+            self.git("clone", "-q", "-b", branch, str(self.root.parent / "origin.git"), str(place))
+
+        def rejected():
+            chosen = supervisor_runtime._candidate_worktree_path(self.auto, NEW, TASK, BRANCH)
+            self.assert_rejected(self.manage)
+            return chosen
+
+        clone(first)
+        self.assertEqual(rejected(), first)
+        self.set_runtime(workers={"w": {"run_id": "w", "task_id": TASK, "agent_id": OLD.lower(), "status": "completed",
+                                        "workspace_root": str(first), "task_branch": BRANCH}})
+        self.assertEqual(rejected(), first)
+        self.set_runtime()
+        first.rename(second)
+        first.mkdir()
+        self.assertEqual(rejected(), second)
+        second.rename(away)
+        second.symlink_to(away)
+        self.assertEqual(rejected(), second)
+        second.unlink()
+        # Git makes no worktree in place of a broken link, or of a missing worktree, here one of another task.
+        second.symlink_to(self.root.parent / "nowhere")
+        self.assertEqual(rejected(), second)
+        second.unlink()
+        self.write(original, {**original, "id": f"{TASK}-2", "status": "backlog"})
+        self.git("worktree", "add", "-q", "-b", "claude2/ci-collect-1-2", str(second), "dev")
+        shutil.rmtree(second)
+        self.assertEqual(rejected(), second)
+        self.git("worktree", "prune")
+        self.write(original)
+        # A clone that nobody would be sent to is no obstacle, nor is one beside the worktree that has the branch.
+        first.rmdir()
+        clone(first, "dev")
+        self.manage()
+        self.assert_transferred(dict(original))
+        self.assertEqual(self.dispatch(NEW), (second, BRANCH, "created_worktree"))
+        self.git("worktree", "move", str(second), str(self.worktree))
+        self.git("checkout", "-q", BRANCH, cwd=first)
+        self.write(original)
+        self.manage()
+        self.assert_transferred(dict(original))
+        self.assertEqual(self.dispatch(NEW), (self.worktree, BRANCH, "existing_worktree"))
 
     def test_rejects_a_branch_that_the_dispatcher_cannot_check_out(self):
         original = self.task()
@@ -1476,6 +1606,49 @@ class ManagementTests(AcceptanceCollectionBoard):
                 before = self.task()
                 self.manage()
                 self.assert_transferred(before)
+
+    def test_seat_changes_of_an_earlier_candidate_do_not_break_the_chain(self):
+        def moved(previous, current, minute, **changes):
+            return {"at": f"2026-12-28T10:{minute:02}:00Z", "by": "Supervisor", "seat": "reviewer", "previous": previous,
+                    "current": current, "cause": "quota", "candidate_sha": self.candidate, **changes}
+
+        decided = {
+            "request_id": "request-1", "task_id": TASK, "candidate_sha": self.candidate, "reviewed_sha": self.candidate,
+            "candidate_generation": "generation-1", "merge_sha": self.merge, "reviewer": "Claude", "requested_by": OLD,
+            "reason": "check", "evidence_ref": "docs/x.md", "state": "declined", "resolved_by": "Claude",
+            "resolution": "No repair", "requested_at": "2026-12-28T10:05:00Z", "resolved_at": "2026-12-28T10:05:00Z"}
+        former = self.git("rev-parse", "dev^")
+        original = {**self.task(), "reviewer": "Gemini"}
+        own = moved(REVIEWER, "Claude", 4), moved("Claude", "Gemini", 6)
+        old = moved("Gemini", "Claude", 1, candidate_sha=former)
+        older = moved("Claude", "Gemini", 0, candidate_sha=None)
+        for request in (decided, None):
+            task = {**original, **({"acceptance_review_request": request} if request else {})}
+            for name, moves in {
+                    "a link is missing": [old, own[1]], "the last link is missing": [old, own[0]],
+                    "only earlier ones": [old, moved(REVIEWER, "Gemini", 2, candidate_sha=former)],
+                    "reverse order": [old, own[1], own[0]], "the earlier ones are out of order": [old, older, *own],
+                    "an earlier one is later": [{**old, "at": "2026-12-28T10:04:30Z"}, *own],
+                    "an earlier one has no time": [{**old, "at": None}, *own],
+                    "an earlier one is not by Supervisor": [{**old, "by": "Claude"}, *own],
+                    "one in between": [own[0], old, own[1]], "one at the end": [*own, old],
+                    "a link of the earlier candidate": [old, {**own[0], "candidate_sha": former}, own[1]],
+                    "a link that is not by Supervisor": [old, own[0], {**own[1], "by": "Claude"}],
+                    "a link without a time": [old, {**own[0], "at": None}, own[1]],
+                    "an unknown seat": [old, *own, {**old, "seat": None}]}.items():
+                with self.subTest(name=name, request=bool(request)):
+                    self.write({**task, "seat_fallbacks": moves})
+                    self.assertIs(self.api.transferable_acceptance(self.task()), False)
+                    self.assert_rejected(lambda: self.manage(NEW, "Gemini"))
+            for moves in ([*own], [old, *own], [older, old, *own], [older, moved(OLD, NEW, 0, seat="owner", candidate_sha=former), old, *own]):
+                with self.subTest(moves=len(moves), request=bool(request)):
+                    self.write({**task, "seat_fallbacks": moves})
+                    before = self.task()
+                    self.manage(NEW, "Gemini")
+                    self.assert_transferred(before)
+        # Everybody else still reads the whole record.
+        self.write({**original, "seat_fallbacks": [old, *own]})
+        self.assertFalse(review_allows_current_merge(self.task(), allow_reviewer_seat_chain=True))
 
     def test_an_observation_stays_used_after_a_round_trip_within_one_second(self):
         now = "2026-12-28T16:00:00Z"
@@ -1709,6 +1882,44 @@ class OtherCommandTests(AcceptanceCollectionBoard):
                 self.assert_refused(lambda: self.transfer(REVIEWER, "Gemini"), "reviewed this candidate")
                 result = self.transfer("Codex2", "Gemini")
                 self.assertTrue(result.ok, result.error)
+
+    def test_a_former_owner_takes_no_reviewer_seat_under_another_name(self):
+        def assign(reviewer):
+            moves = [{"at": "2026-12-28T10:01:00Z", "by": "Supervisor", "seat": "reviewer", "previous": REVIEWER,
+                      "current": self.api.canonical_agent_name(reviewer), "cause": "quota", "candidate_sha": self.candidate}]
+            return self.command("assign", [TASK, "Gemini", reviewer], TASK_METADATA_JSON=json.dumps({"seat_fallbacks": moves}))
+
+        original = self.task()
+        for name in ("Claude 2", "claude2 (legacy alias)", "Claude2"):
+            with self.subTest(name=name):
+                self.write({**original, "previous_owners": [name]})
+                self.assertTrue(self.transfer("Gemini").ok)
+                self.assertTrue(self.as_owner("blocker", [TASK, "waiting", REVIEWER]).ok)
+                for reviewer in ("Claude2", "claude 2"):
+                    self.assert_refused(lambda: assign(reviewer), "cannot review it")
+                self.assertTrue(assign("Claude").ok)
+                self.assertEqual(self.task()["previous_owners"], [name, OLD])
+                self.assertTrue(self.resume_acceptance().ok)
+                self.assertTrue(self.api.transferable_acceptance(self.task()))
+
+    def test_a_former_owner_takes_no_seat_after_failed_evidence_under_another_name(self):
+        for name, refused in (("Codex2 (legacy alias)", True), ("codex 2", True), ("Claude 2", False)):
+            with self.subTest(name=name):
+                state, task, snapshot = test_ai_status.CandidateLifecycleTest()._declined_failed_evidence_task("in_progress")
+                task["previous_owners"] = [name]
+                env = {"AI_NAME": "Supervisor", "ORCH_STATE_FILE": "", "ORCH_APPROVAL_QUEUE_FILE": "",
+                       "TASK_EXPECTED_OWNER": "Codex", "TASK_EXPECTED_REVIEWER": "Claude", "TASK_HANDOFF_FROM": "Claude",
+                       "TASK_HANDOFF_TO": "Gemini", "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(snapshot)}
+                before = deepcopy(state)
+                with mock.patch.dict(os.environ, env), mock.patch.object(self.api, "append_log"):
+                    change = [task["id"], "Gemini", "Codex2", "Hand off"]
+                    if refused:
+                        with self.assertRaisesRegex(SystemExit, "previous implementation owner"):
+                            self.api.command_reassign(state, change)
+                        self.assertEqual(state, before)
+                    else:
+                        self.api.command_reassign(state, change)
+                        self.assertEqual((task["reviewer"], task["previous_owners"]), ("Codex2", [name, "Codex"]))
 
     def test_an_owner_change_that_only_the_seat_changes_show_counts(self):
         move = {"at": "2026-12-28T13:30:00Z", "by": "Supervisor", "cause": "quota", "candidate_sha": self.candidate}

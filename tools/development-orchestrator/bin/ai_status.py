@@ -58,17 +58,17 @@ from control_plane.domain.dispatch_policy import (
 from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
+    acceptance_transfer_block,
     append_log_entry,
     claim_snapshot,
     collection_branch,
     collection_was_transferred,
     delivery_is_merged,
     evidence_of_another_commit,
-    former_owners,
     guard_acceptance_transfer,
     prepare_owner_transfer,
     reviewed_by,
-    transferable_acceptance,  # noqa: F401 - management preflight
+    worked_on_it,
 )
 from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
 from control_plane.usecases.write_scope_transfer import _jsonl_text  # noqa: E402
@@ -849,6 +849,11 @@ def canonical_agent_name(name: str | None) -> str:
     if alias_target:
         return alias_target
     return trimmed
+
+
+def transferable_acceptance(task: Any) -> bool:
+    """Management asks this under the board lock before it reassigns the owner of a collection."""
+    return acceptance_transfer_block(task, canonical_agent_name) is None
 
 
 def current_actor(default: str = "Codex") -> str:
@@ -2120,9 +2125,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             if changed:
                 raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
         merged = seat_changed and delivery_is_merged(task)
-        if merged and reviewer.casefold() in former_owners(task) | {old_owner.casefold()}:
+        if merged and worked_on_it(task, reviewer, canonical_agent_name):
             raise SystemExit(f"{reviewer} worked on this delivery and cannot review it")
-        if merged and reviewed_by(task, owner):
+        if merged and reviewed_by(task, owner, canonical_agent_name):
             raise SystemExit(f"{owner} reviewed this candidate and cannot collect its evidence")
         task["owner"] = owner
         task["reviewer"] = reviewer
@@ -2408,7 +2413,7 @@ def _validate_failed_evidence_continuation(
         raise SystemExit("Malformed previous_owners")
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
-    excluded_reviewers = {str(v).strip().casefold() for v in previous_owners}
+    excluded_reviewers = {canonical_agent_name(v).casefold() for v in previous_owners}
     if owner_changed and old_owner:
         excluded_reviewers.add(old_owner.strip().casefold())
     if reviewer.strip().casefold() in excluded_reviewers:
@@ -2483,11 +2488,11 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit("An acceptance transfer can only be saved by the board transaction")
         guard_acceptance_transfer(
             state, task, owner=owner, reviewer=reviewer,
-            merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT,
+            merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT, canonical=canonical_agent_name,
         )
         transfer_entry: dict[str, Any] = {}
         transfer = prepare_owner_transfer(
-            deepcopy(dict(state)), deepcopy(task), log_entry=transfer_entry,
+            deepcopy(dict(state)), deepcopy(task), owner, log_entry=transfer_entry,
             append_log=lambda: append_log(transfer_entry),
             status_file=STATUS_FILE, root=ROOT, worktree_root=_worker_worktree_root(),
         )

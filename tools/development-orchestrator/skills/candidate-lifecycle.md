@@ -143,7 +143,9 @@ and activity log unchanged, when:
   Merging the candidate into that commit's first parent must give the same tree, which
   holds for a squash merge and for a merge commit;
 - the new owner is outside `eligible_agents`, or the reviewer is a previous owner or the
-  owner who submitted the candidate;
+  owner who submitted the candidate. Names are compared as the board reads them, so an alias
+  such as `Codex (legacy alias)` or `claude 2` in an earlier record is the same agent. The
+  record keeps the name it has;
 - the current or the new owner is the reviewer who approved this candidate or decided its
   recorded acceptance review, also when another agent has that seat now. As a previous owner
   it could no longer be the independent reviewer, and the collection could not change hands
@@ -155,7 +157,9 @@ and activity log unchanged, when:
   the reviewer of the handoff to the current one, recorded by Supervisor, in order. This
   holds as well when the reviewer of the handoff is back in the seat. Without any recorded
   change of that seat they had it all the time. Changes for an earlier candidate do not
-  count if they stand in front and are older than the request;
+  count, here and for the review of the merge, if they stand in front, are recorded by
+  Supervisor in order, and are older than the first change for this candidate and than the
+  request. Resuming a blocked task and dependency receipts still read the whole record;
 - a hold, any human, credential, production, deployment or external data gate,
   `requires_human_approval`, a pending `gate_status`, a completion track in
   `external_wait`, `waiting_for` or an open blocker exists;
@@ -167,9 +171,10 @@ and activity log unchanged, when:
   list counts, whatever its own status says. Workers, pauses and approvals belong to every
   task named by the record, its worker, that worker's request snapshot or the receipt of
   the run. A receipt counts by its run ID and its `lease_id`, also when the record of a
-  running worker names another task. One that names no task counts as this task's, unless it
-  is a chair, planning or coordination run without a task's write scopes. So does an
-  approval whose run may have been dropped from the runtime state;
+  running worker names another task, and for every other name that the records of that run
+  have: `run_id`, `launched_run_id` and `reservation_id`. One that names no task counts as
+  this task's, unless it is a chair, planning or coordination run without a task's write
+  scopes. So does an approval whose run may have been dropped from the runtime state;
 - the runtime state or approval queue is missing or cannot be read, the runtime state lost
   a section or a worker it had, or `ORCH_STATE_FILE` or `ORCH_APPROVAL_QUEUE_FILE` is
   empty or names another file than the configuration;
@@ -198,6 +203,10 @@ and activity log unchanged, when:
   root or at that root itself, in the reviewers' directory, in more than one worktree, or at
   a path that it misreads, with a blank at the end or a line break. It would otherwise add a
   second writable checkout or not find the directory;
+- the branch is in no worktree, and the dispatcher could not make one for the new owner. The
+  first directory name of that owner and task that is free, or has the branch checked out,
+  holds a clone or a link with the branch, where it would start nobody, or is a broken link
+  or a missing worktree that is still registered. A clone on another branch is no obstacle;
 - another unfinished task has a `dependency-track` on this delivery. That receipt names
   the implementation owner, so a transfer would stop the dependent work.
 
