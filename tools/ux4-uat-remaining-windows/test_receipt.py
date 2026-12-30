@@ -1090,7 +1090,7 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
             leg_ui = [{"type": "fill", "target": "姓名"}, {"type": "click", "target": "搜尋"}]
             leg_http = [
                 {"method": "GET", "path": "/api/v1/customers", "status": 200},
-                {"method": "GET", "path": f"/api/v1/customers/{cid}", "status": 200},
+                {"method": "GET", "path": f"/api/v1/customers/{cid}/360", "status": 200},
                 {"method": "GET", "path": "/api/v1/legendflow/registrations/reg-0", "status": 200},
             ]
             leg_assertions = [
