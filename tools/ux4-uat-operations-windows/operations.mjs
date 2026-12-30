@@ -314,7 +314,7 @@ export function recordUc03NoMatch(ctx, evidence) {
 }
 
 const DELAYED_COMPLETED_RE = /已完成|已同步|acknowledged|completed|已收到合成回執|synthetic-legendflow:/i;
-const DELAYED_PENDING_RE = /未知|待確認|延遲|待同步|尚未|unknown|pending/i;
+const DELAYED_PENDING_RE = /未知|待確認|延遲|待同步|尚未|待查原回執|unknown|pending/i;
 
 export function verifyUc04DelayedReadback({
   legendflowState,
@@ -2606,7 +2606,7 @@ async function runUc01To07(session) {
       const { status, body } = await openRegistrationReceipt(ctx, reg0.registration);
       ctx.check("replay_receipt_get_200", status === 200, 200, status);
       assert.equal(replay.registration_id, reg0.registration);
-      assert.equal(body.registration_id, reg0.registration);
+      assert.equal(body.id, reg0.registration);
       assert.equal(body.customer_id, replay.before_customer_id);
       assert.equal(String(body.answers_version), String(replay.answers_version));
       assert.equal(body.answer_sha256, replay.answer_sha256);
@@ -2722,17 +2722,30 @@ async function runUc01To07(session) {
         }
         const readMemberCatalog = async label => {
           await ctx.visit("member-a", "/applications");
-          const [catRes] = await Promise.all([
-            ctx.page.waitForResponse(matchAuth("/api/v1/member/catalog/portfolios", "GET")),
+          const [catRes, fetched] = await Promise.all([
+            ctx.page.waitForResponse(
+              matchAuth("/api/v1/member/catalog/portfolios", "GET"),
+              { timeout: 15000 },
+            ),
             ctx.page.evaluate(async () => {
-              await fetch("/api/v1/member/catalog/portfolios", {
-                headers: { Authorization: "Bearer synthetic-member-a" },
-                credentials: "same-origin",
-              });
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 10000);
+              try {
+                const resp = await fetch("/api/v1/member/catalog/portfolios", {
+                  headers: { Authorization: "Bearer synthetic-member-a" },
+                  credentials: "same-origin",
+                  signal: controller.signal,
+                });
+                const text = await resp.text();
+                return { status: resp.status, text };
+              } finally {
+                clearTimeout(timer);
+              }
             }),
           ]);
-          ctx.check(`member_catalog_${label}_200`, catRes.status() === 200, 200, catRes.status());
-          const body = await catRes.json();
+          assert.equal(fetched.status, 200);
+          ctx.check(`member_catalog_${label}_200`, catRes.status() === 200 && fetched.status === 200, 200, catRes.status());
+          const body = JSON.parse(fetched.text);
           return (body.items || []).filter(item => item.portfolio_ref === cand.portfolio_ref).map(item => item.id);
         };
 
@@ -2743,13 +2756,15 @@ async function runUc01To07(session) {
           await ctx.page.locator("#portfolio-catalog-title").waitFor();
           const row = catalogRowCand(ctx.page).first();
           await row.waitFor();
+          const btn = row.getByRole("button", { name: buttonLabel, exact: true });
+          await btn.waitFor();
           ctx.page.once("dialog", async dialog => {
             ctx.interact("dialog", "window.prompt", `${role}: ${reasonCode}`);
             await dialog.accept(reasonCode);
           });
           const [reviewRes] = await Promise.all([
             ctx.page.waitForResponse(matchAuth(`/api/v1/catalog/portfolios/${cand.id}/reviews`, "POST")),
-            row.getByRole("button", { name: buttonLabel, exact: true }).click(),
+            btn.click(),
           ]);
           ctx.interact("click", `${buttonLabel} (v${candVer} ${role})`);
           ctx.check(`catalog_v${candVer}_${role}_200`, reviewRes.status() === 200, 200, reviewRes.status());
@@ -2779,6 +2794,7 @@ async function runUc01To07(session) {
         );
 
         const pausedCand = await reviewCand("product-operator", "暫停上架", "uc02_dev10_paused");
+        await catalogRowCand(ctx.page).filter({ hasText: "已暫停" }).first().waitFor({ timeout: 15000 });
         const rowText = normalizeText(await catalogRowCand(ctx.page).first().innerText());
         await ensureVisibleInViewport(catalogRowCand(ctx.page).first(), `UC-02.recovered v${candVer} paused`, "center");
         await ctx.after();

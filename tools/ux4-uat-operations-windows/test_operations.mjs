@@ -1132,6 +1132,19 @@ test("DEV-10 pure readback helpers accept valid causal evidence and reject misma
     verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "同步結果未知" }).ok,
     true,
   );
+  // Real DOM text rendered by frozen M for delayed LegendFlow sync.
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "待查原回執" }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "待查原回執（已完成）" }).ok,
+    false,
+  );
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "待查原回執 已收到合成回執" }).ok,
+    false,
+  );
   // Codex #738 Finding 2 repro: completed wording MUST fail delayed readback!
   assert.equal(
     verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "已完成" }).ok,

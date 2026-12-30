@@ -271,7 +271,7 @@ _DELAYED_COMPLETED_RE = re.compile(
     re.IGNORECASE,
 )
 _DELAYED_PENDING_RE = re.compile(
-    r"未知|待確認|延遲|待同步|尚未|unknown|pending",
+    r"未知|待確認|延遲|待同步|尚未|待查原回執|unknown|pending",
     re.IGNORECASE,
 )
 
