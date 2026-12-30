@@ -1,5 +1,5 @@
 import { StatePanel } from "../shell/states";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   CatalogApiError, CatalogWorkbench, FetchCatalogApi, failedState, isSettled, rowKey, unanswered, UnconfirmedCommand,
 } from "../features/catalog";
@@ -42,7 +42,8 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
   const [draft, setDraft] = useState<{ target: PortfolioCatalogRecord; action: ReviewAction; value: ReviewDraft }>();
   const [opened, setOpened] = useState<OpenRequest>();
   const [sync, setSync] = useState<{ id: string } & SyncAnswer>();
-  const [syncing, setSyncing] = useState<string>();
+  const [syncing, setSyncing] = useState<{ id: string; isCurrent: () => boolean }>();
+  const syncSequence = useRef(0);
   // Commands on the wire. Only those left without an answer are shown as unknown.
   const [sending, setSending] = useState<ReadonlySet<string>>(() => new Set());
   const [state, reload, replace] = useViewState<ViewState<CatalogListRow[]>>(
@@ -121,13 +122,14 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
       if (!isSettled(failure, resent)) return "refresh";
       api.unconfirmed.delete(row);
       if (!isCurrent()) return "refresh";
-      return refused(failure, sent.record, command.draft);
+      return refused(failure, sent.record, isCurrent, command.draft);
     } finally {
       track(sent.key, false);
     }
   }
 
-  async function refused(failure: CatalogApiError, record: PortfolioCatalogRecord, draft?: Command["draft"]): Promise<void | "refresh"> {
+  async function refused(failure: CatalogApiError, record: PortfolioCatalogRecord, isCurrent: () => boolean,
+    draft?: Command["draft"]): Promise<void | "refresh"> {
     const { status, correlation_id } = failure.problem;
     if ([401, 403, 404].includes(status)) return replace({ kind: "denied", correlationId: correlation_id });
     if (status === 409 && ["catalog_not_controlling_revision", "catalog_newer_revision_scheduled"].includes(failure.problem.code)) {
@@ -150,6 +152,7 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
     }
     try {
       const { value } = await api.get(record.id);
+      if (!isCurrent()) return "refresh";
       if (!samePortfolio(record, value) || !Number.isSafeInteger(value.version)) throw new Error("無法核對原筆新版");
       if (value.version <= record.version) {
         setError("來源或服務影響已變更，請重新載入後再核對。" + describe(failure));
@@ -159,6 +162,7 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
         // A verification belongs to the version it was made on. Only a correction may be carried over.
         correction: draft?.action === "request_changes" && value.allowed_actions.includes(draft.action) ? draft.value : undefined });
     } catch (readError) {
+      if (!isCurrent()) return "refresh";
       replace(failedState(readError));
     }
   }
@@ -187,18 +191,23 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
   });
 
   // A lookup of the original delivery. Asking again is always safe, so nothing is held.
-  async function checkSync(record: PortfolioCatalogRecord, view: OpenRequest["view"]) {
-    setSyncing(record.id);
+  async function checkSync(record: PortfolioCatalogRecord, view: OpenRequest["view"], isCurrent: () => boolean) {
+    if (!isCurrent()) return;
+    const request = ++syncSequence.current;
+    const current = () => request === syncSequence.current && isCurrent();
+    setSyncing({ id: record.id, isCurrent: current });
     setError(null);
     try {
       const { value } = await api.checkSync(record, idempotencyKey("check_portfolio_catalog_sync"));
+      if (!current()) return;
       if (value.sync_check.result === "unknown") setSync({ id: record.id, at: new Date().toISOString(), ...value.sync_check });
       else refresh({ open: { id: record.id, view } });
     } catch (failure) {
-      if (isSettled(failure, false)) await refused(failure, record);
+      if (!current()) return;
+      if (isSettled(failure, false)) await refused(failure, record, current);
       else setSync({ id: record.id, at: new Date().toISOString(), result: "unknown", reason: "unavailable" });
     } finally {
-      setSyncing(undefined);
+      if (request === syncSequence.current) setSyncing(undefined);
     }
   }
 
