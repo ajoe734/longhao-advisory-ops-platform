@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -215,9 +215,12 @@ def _hold_jsonl_lock(path: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
     finally:
-        if fcntl is not None:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+        # What was written stays written. Failing here would report otherwise.
+        with suppress(OSError):
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        with suppress(OSError):
+            handle.close()
 
 
 def _take_back_append(path: Path, start: int, written: bytes) -> bool:
@@ -227,17 +230,12 @@ def _take_back_append(path: Path, start: int, written: bytes) -> bool:
     except OSError:
         return False
     taken_back = False
-    try:
+    with suppress(OSError):
         if os.fstat(fd).st_size == start + len(written) and os.pread(fd, len(written), start) == written:
             os.ftruncate(fd, start)
             taken_back = True
-    except OSError:
-        pass
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    with suppress(OSError):
+        os.close(fd)
     return taken_back
 
 

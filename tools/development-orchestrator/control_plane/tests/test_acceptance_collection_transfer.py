@@ -8,12 +8,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
+import approval_queue
 import watch_events
 from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, resolve_dispatch_target
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES, TERMINAL_WORKER_STATUSES
@@ -129,6 +131,26 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
                 **run, "ORCH_DISPATCH_ROLE": "owner", "ORCH_DISPATCH_TASK_ID": TASK, "ORCH_DISPATCH_AGENT": agent,
                 "ORCH_DISPATCH_CANDIDATE_GENERATION": self.task()["candidate_generation"], **env})
 
+    def shell(self):
+        """The installed script in its own process, with the configuration it finds on disk."""
+        settings = self.root / ".orchestrator" / "config.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps(self.config))
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "AI_NAME": "Supervisor",
+               "ORCH_STATUS_ROOT": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"}
+        script = str(TASK_BOARD_SCRIPT.with_name("ai-status.sh"))
+
+        def run(*args, **extra):
+            return subprocess.run(["bash", script, *args], env={**env, **extra}, capture_output=True, text=True)
+
+        return run
+
+    def request_of(self, task_id, **metadata):
+        """The dispatcher's own record of a request."""
+        return supervisor_runtime.request_snapshot(supervisor_runtime.DeliveryRequest(
+            agent_id="codex", provider="codex", delivery_mode="test", message="wake", task_id=task_id,
+            reason="test", metadata=metadata))
+
     def git(self, *args, cwd=None):
         return subprocess.run(["git", *args], cwd=cwd or self.root, check=True, capture_output=True, text=True,
                               env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}).stdout.strip()
@@ -237,6 +259,41 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         workspace = Path(given["workspace_root"])
         return workspace, self.git("branch", "--show-current", cwd=workspace), given["workspace_source"]
 
+    @contextmanager
+    def before_save(self, action):
+        """Something that happens after the checks of the command and before it saves the board."""
+        prepare = self.api.sync_canonical_document_metadata
+        done = []
+
+        def once(state):
+            # load_state calls it too, before the command has checked anything.
+            if any(row.get("owner") == NEW for row in state.get("tasks", [])) and not done:
+                done.append(True)
+                action()
+            return prepare(state)
+
+        with mock.patch.object(self.api, "sync_canonical_document_metadata", once):
+            yield
+        self.assertEqual(done, [True])
+
+    def request_approval(self, **item):
+        # The queue's own writer, under its own lock. Its log goes elsewhere.
+        config = {"paths": {**self.config["paths"], "activity_log": str(self.root.parent / "approvals.jsonl")}}
+        return approval_queue.create_approval(config, {"task_id": TASK, "worker_run_id": "w", "tool_name": "test", **item})
+
+    def failing_close(self, after=lambda: None):
+        """Every close of the activity log takes effect and then reports an I/O error."""
+        close, log = os.close, self.log
+
+        def late_error(fd):
+            is_log = log.exists() and os.path.samestat(os.fstat(fd), log.stat())
+            close(fd)
+            if is_log:
+                after()
+                raise OSError(5, "close EIO")
+
+        return mock.patch.object(os, "close", late_error)
+
     def adopt_dispatcher(self):
         self.runtime, self.config = self.dispatcher
 
@@ -281,20 +338,6 @@ class TransferTests(AcceptanceCollectionBoard):
                               ACCEPTANCE_REVIEW_REQUEST_ID=request)
         self.assertTrue(result.ok, result.error)
         self.assertEqual((self.task()["status"], self.task()["owner"]), ("in_progress", NEW))
-
-    def shell(self):
-        """The installed script in its own process, with the configuration it finds on disk."""
-        settings = self.root / ".orchestrator" / "config.json"
-        settings.parent.mkdir()
-        settings.write_text(json.dumps(self.config))
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "AI_NAME": "Supervisor",
-               "ORCH_STATUS_ROOT": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"}
-        script = str(TASK_BOARD_SCRIPT.with_name("ai-status.sh"))
-
-        def run(*args, **extra):
-            return subprocess.run(["bash", script, *args], env={**env, **extra}, capture_output=True, text=True)
-
-        return run
 
     def test_shell_entry_point_binds_the_shown_snapshot(self):
         before, run = self.task(), self.shell()
@@ -341,7 +384,17 @@ class TransferTests(AcceptanceCollectionBoard):
         self.approvals.write_text(json.dumps({"pending": []}))
         self.write({**original, "manual_hold": True})
         refuse("manual_hold")
+        self.write({**original, "acceptance_evidence": {"operational_acceptance_sha": self.candidate}})
+        refuse("does not match its merge")
         self.write(original)
+        self.set_runtime(workers={"w": {"task_id": "OTHER", "status": "running", "workspace_root": str(self.worktree)}})
+        refuse("of other work may still use")
+        self.set_runtime()
+        self.worktree.rename(self.root.parent / "away")
+        self.worktree.mkdir()
+        refuse("something else is in its place")
+        self.worktree.rmdir()
+        (self.root.parent / "away").rename(self.worktree)
         snapshot = json.dumps(self.api.review_request_snapshot(original, None))
         self.assertTrue(self.command("request-acceptance-review", [TASK, "check", "docs/x.md"], OLD,
                                      ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
@@ -425,6 +478,126 @@ class TransferTests(AcceptanceCollectionBoard):
         with mock.patch.object(os, "write", interleaved):
             self.assertFalse(self.transfer().ok)
         self.assertTrue(self.log_bytes().endswith(other))
+
+    def test_what_comes_before_the_save_refuses_the_transfer(self):
+        def set_runtime(**sections):
+            def write():
+                with runtime_repo.runtime_state_lock(self.runtime):
+                    self.set_runtime(**sections)
+            return write
+
+        def summary():
+            # It also says when it was written.
+            return re.sub(r"\d{4}-\d\d-\d\dT[\d:]+Z", "", (self.root / "current-work.md").read_text())
+
+        idle, queue, before = self.runtime.read_bytes(), self.approvals.read_bytes(), summary()
+        for name, action, error in (
+                ("approval", self.request_approval, "pending approval"),
+                ("pause", set_runtime(dispatch_pauses=[{"task_id": TASK}]), "dispatch pause"),
+                ("worker", set_runtime(workers={"w": {"task_id": TASK, "status": "running"}}), "active worker lease"),
+                ("shared worktree", set_runtime(workers={"w": {
+                    "task_id": "OTHER", "status": "running", "workspace_root": str(self.worktree)}}), "may still use"),
+                ("draft", lambda: (self.worktree / "draft.md").write_text("draft"), "uncommitted changes")):
+            with self.subTest(name=name):
+                with self.before_save(action):
+                    self.assert_refused(self.transfer, error)
+                self.assertEqual(summary(), before)
+                self.runtime.write_bytes(idle)
+                self.approvals.write_bytes(queue)
+        (self.worktree / "draft.md").unlink()
+        # Something about other work changes nothing.
+        with self.before_save(lambda: self.request_approval(task_id="OTHER", worker_run_id=None)):
+            result = self.transfer()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual((len(self.state()["handoffs"]), self.log_bytes().count(b"\n")), (1, 1))
+
+    def test_what_comes_during_the_save_waits_for_it(self):
+        save, started, seen = self.api.save_state, [], []
+
+        def approve():
+            self.request_approval()
+            seen.append(("approval", self.task()["owner"], self.log_bytes().count(b"\n")))
+
+        def pause():
+            with runtime_repo.runtime_state_lock(self.runtime):
+                seen.append(("pause", self.task()["owner"], self.log_bytes().count(b"\n")))
+
+        def save_while_others_try(state):
+            for action in (approve, pause):
+                started.append(threading.Thread(target=action, daemon=True))
+                started[-1].start()
+            for thread in started:
+                thread.join(0.3)
+            self.assertEqual(seen, [])
+            save(state)
+
+        with mock.patch.object(self.api, "save_state", save_while_others_try):
+            result = self.transfer()
+        for thread in started:
+            thread.join(10)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(sorted(seen), [("approval", NEW, 1), ("pause", NEW, 1)])
+
+    def test_a_late_error_of_the_log_leaves_nothing_and_the_retry_counts_once(self):
+        self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
+        before, log, binding = self.path.read_bytes(), self.log_bytes(), self.binding()
+        with self.failing_close():
+            result = self.transfer(**binding)
+        self.assertFalse(result.ok)
+        self.assertIn("close EIO", result.error)
+        self.assertEqual((self.path.read_bytes(), self.log_bytes()), (before, log))
+        self.assertEqual(self.state()["handoffs"], [])
+        result = self.transfer(**binding)
+        self.assertTrue(result.ok, result.error)
+        entries = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([entry["type"] for entry in entries], ["note", "reassign"])
+        self.assertEqual((entries[1]["owner_transfer_id"], entries[1]["claim_snapshot"]),
+                         (self.task()["owner_transfer_id"], binding["TASK_CLAIM_SNAPSHOT"]))
+        self.assertEqual(len(self.state()["handoffs"]), 1)
+        self.assert_refused(lambda: self.transfer(**binding), "owner changed")
+
+    def test_an_entry_that_cannot_be_taken_back_is_a_transfer_that_happened(self):
+        """Another writer without the lock is behind it already, and its record must stay."""
+        other = b'{"ts":"2026-12-28T13:00:00Z","type":"other"}\n'
+        written = []
+
+        def interleave():
+            if not written:
+                written.append(True)
+                with self.log.open("ab") as unlocked:
+                    unlocked.write(other)
+
+        binding = self.binding()
+        with self.failing_close(interleave):
+            result = self.transfer(**binding)
+        self.assertTrue(result.ok, result.error)
+        entries = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([entry["type"] for entry in entries], ["reassign", "other"])
+        self.assertEqual((self.task()["owner"], self.task()["owner_transfer_id"]), (NEW, entries[0]["owner_transfer_id"]))
+        self.assertEqual(len(self.state()["handoffs"]), 1)
+        self.assert_refused(lambda: self.transfer(**binding), "owner changed")
+
+    def test_a_late_error_of_an_ordinary_command_leaves_nothing_either(self):
+        before = self.path.read_bytes()
+        with self.failing_close():
+            self.assertFalse(self.command("note", [TASK, "Entry"], OLD).ok)
+        self.assertEqual((self.path.read_bytes(), self.log_bytes()), (before, b""))
+        self.assertTrue(self.command("note", [TASK, "Entry"], OLD).ok)
+        self.assertEqual((self.task()["next"], self.log_bytes().count(b"\n")), ("Entry", 1))
+
+    def test_a_board_that_cannot_be_saved_writes_no_entry(self):
+        before, save, calls = self.state(), self.api.save_state, []
+
+        def fails_late(state):
+            save(state)
+            calls.append(state)
+            if len(calls) == 1:
+                raise OSError(5, "late error")
+
+        with mock.patch.object(self.api, "save_state", fails_late):
+            self.assertFalse(self.transfer().ok)
+        self.assertEqual((self.state(), self.log_bytes()), (before, b""))
+        self.assertTrue(self.transfer().ok)
 
     def test_dispatch_continues_the_same_branch_in_the_same_worktree(self):
         self.assertNotIn("execution_branch", self.task())
@@ -571,6 +744,23 @@ class ManagementTests(AcceptanceCollectionBoard):
             with self.subTest(wait=wait):
                 self.write({**original, **wait})
                 self.assert_rejected(self.manage)
+        self.write(original)
+        self.manage()
+        self.assert_transferred(original)
+
+    def test_rejects_what_only_git_or_the_evidence_can_show(self):
+        original = self.task()
+        self.set_runtime(workers={"other": {"run_id": "other", "task_id": "OTHER", "status": "running",
+                                            "agent_id": "claude", "workspace_root": str(self.worktree)}})
+        self.assert_rejected(self.manage)
+        self.set_runtime()
+        self.worktree.rename(self.root.parent / "away")
+        self.worktree.mkdir()
+        self.assert_rejected(self.manage)
+        self.worktree.rmdir()
+        (self.root.parent / "away").rename(self.worktree)
+        self.write({**original, "acceptance_evidence": {"operational_acceptance_sha": self.candidate}})
+        self.assert_rejected(self.manage)
         self.write(original)
         self.manage()
         self.assert_transferred(original)
@@ -768,6 +958,172 @@ class OtherCommandTests(AcceptanceCollectionBoard):
                 else:
                     self.assertTrue(self.transfer(reviewer=reviewer).ok)
 
+    def fixed_facts(self):
+        return {key: value for key, value in self.task().items() if key.startswith(("candidate_", "ci_", "full_check_")) or key in (
+            "reviewer", "reviewed_sha", "merge_sha", "owner_transfer_id", "acceptance", "required_acceptance",
+            "acceptance_evidence", "write_scopes")}
+
+    def test_no_route_reopens_a_transferred_collection_from_the_shell(self):
+        run = self.shell()
+        binding = {"TASK_EXPECTED_OWNER": OLD, "TASK_EXPECTED_REVIEWER": REVIEWER,
+                   "TASK_CLAIM_SNAPSHOT": run("show", TASK, "--claim-snapshot").stdout.strip()}
+        candidate = {"CANDIDATE_SHA": self.candidate, "CANDIDATE_BRANCH": BRANCH}
+
+        def accept(*args, **env):
+            result = run(*args, **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def refuse(error, *args, **env):
+            board, log = self.path.read_bytes(), self.log_bytes()
+            result = run(*args, **env)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn(error, result.stderr)
+            self.assertEqual((self.path.read_bytes(), self.log_bytes()), (board, log))
+
+        accept("reassign", TASK, NEW, REVIEWER, MESSAGE, **binding)
+        facts = self.fixed_facts()
+        accept("blocker", TASK, "Waiting", REVIEWER, AI_NAME=NEW)
+        for status in ("backlog", "todo", "in_progress"):
+            refuse("transferred acceptance collection", "resume-blocked", TASK, status, "continue")
+        refuse("already merged", "handoff", TASK, REVIEWER, "again", AI_NAME=NEW, **candidate)
+        refuse("Cannot start", "start", TASK, "again", AI_NAME=NEW)
+        refuse("Only the reviewer", "reopen", TASK, "again", AI_NAME=NEW)
+        accept("progress", TASK, "Still waiting", AI_NAME=NEW)
+        self.assertEqual((self.fixed_facts(), self.task()["status"]), (facts, "blocked"))
+
+        state, task = self.state(), self.task()
+        accept("resume-blocked", TASK, "acceptance", "continue",
+               TASK_RESUME_BASIS=self.api.MERGED_RUNTIME_ACCEPTANCE_READY,
+               TASK_RESUME_ACCEPTANCE_IDENTITY_JSON=json.dumps(self.api.merged_acceptance_resume_identity(task)),
+               TASK_RESUME_DEPENDS_ON_JSON="[]", TASK_RESUME_DEPENDENCY_DONE_STATUSES='["done"]',
+               TASK_RESUME_BLOCKER_FINGERPRINT=self.api.open_blocker_fingerprint(state["blockers"], TASK)[0])
+        accept("progress", TASK, "Collecting", AI_NAME=NEW)
+        self.assertEqual((self.fixed_facts(), self.task()["status"]), (facts, "acceptance"))
+        refuse("already merged", "handoff", TASK, REVIEWER, "again", AI_NAME=NEW, **candidate)
+
+    def test_a_transferred_collection_only_ends_with_its_evidence_or_its_reviewer(self):
+        self.assertTrue(self.transfer().ok)
+        self.assertTrue(self.as_owner("blocker", [TASK, "Waiting", REVIEWER]).ok)
+        facts, blocked, blockers = self.fixed_facts(), self.task(), self.state()["blockers"]
+        for status in ("backlog", "todo", "in_progress"):
+            self.assert_refused(lambda: self.command("resume-blocked", [TASK, status, "continue"]), "transferred")
+        # Even if something else changed the status, the owner cannot start over.
+        for status in ("todo", "in_progress", "integrating"):
+            with self.subTest(status=status):
+                self.write({**blocked, "status": status})
+                self.assert_refused(lambda: self.as_owner("handoff", [TASK, REVIEWER, "again"], CANDIDATE_SHA=self.candidate,
+                                                          CANDIDATE_BRANCH=BRANCH), "already merged")
+                self.assert_refused(lambda: self.as_owner("start", [TASK, "again"]), "Cannot start")
+                self.assert_refused(lambda: self.as_owner("reopen", [TASK, "again"]), "Only the reviewer")
+                self.assertTrue(self.as_owner("progress", [TASK, "again"]).ok)
+                self.assertEqual(self.fixed_facts(), facts)
+        self.write(blocked, blockers=blockers)
+        result = self.resume_acceptance()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual((self.fixed_facts(), self.task()["status"]), (facts, "acceptance"))
+        self.write(blocked, blockers=blockers)
+        result = self.command("reopen", [TASK, "repair"], REVIEWER)
+        self.assertTrue(result.ok, result.error)
+        task = self.task()
+        self.assertEqual((task["status"], task["owner"], task["execution_branch"]), ("in_progress", NEW, BRANCH))
+        self.assertFalse({"merge_sha", "owner_transfer_id"} & task.keys())
+
+    def test_a_finished_helper_leaves_a_transferred_collection_blocked(self):
+        self.assertTrue(self.transfer().ok)
+        self.assertTrue(self.as_owner("blocker", [TASK, "Waiting", REVIEWER]).ok)
+        parent, blockers = self.task(), self.state()["blockers"]
+        helper = {"id": "HELPER", "title": "Helper", "phase": "test", "owner": "Claude", "reviewer": REVIEWER,
+                  "status": "acceptance", "task_class": "unblock", "helper_parent": TASK, "depends_on": [],
+                  "artifacts": [], "required_acceptance": ["proof"], "last_update": "2026-12-28T13:00:00Z"}
+
+        def finish(**env):
+            self.write(parent, helper, blockers=blockers)
+            result = self.command("record-acceptance", ["HELPER", "finished"], "Claude",
+                                  ACCEPTANCE_EVIDENCE_JSON='{"proof": "docs/x.md"}', **env)
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(self.state()["tasks"][1]["status"], "done")
+
+        for status in ("backlog", "todo", "in_progress"):
+            with self.subTest(status=status):
+                finish(PARENT_STATUS=status)
+                self.assertEqual(self.task(), parent)
+        self.assertTrue(self.as_owner("progress", [TASK, "again"]).ok)
+        self.assertEqual((self.task()["status"], self.task()["merge_sha"]), ("blocked", self.merge))
+        self.assertTrue(self.resume_acceptance().ok)
+        # What it still waits for can be recorded. An ordinary parent goes on as before.
+        finish(PARENT_STATUS="blocked", PARENT_NEXT="Wait for the host", PARENT_WAITING_FOR=REVIEWER)
+        self.assertEqual((self.task()["status"], self.task()["next"], self.task()["merge_sha"]),
+                         ("blocked", "Wait for the host", self.merge))
+        parent = {key: value for key, value in parent.items() if key != "owner_transfer_id"}
+        finish()
+        self.assertEqual(self.task()["status"], "todo")
+
+    def test_later_pull_request_observations_keep_a_transferred_collection(self):
+        self.assertTrue(self.transfer().ok)
+        for status in ("acceptance", "blocked"):
+            self.edit(status=status)
+            before = self.path.read_bytes(), self.log_bytes()
+            for observed in ({"CANDIDATE_HEAD_SHA": self.merge}, {"CANDIDATE_CI_STATUS": "closed"},
+                             {"CANDIDATE_CI_STATUS": "failure", "CANDIDATE_HEAD_SHA": self.candidate},
+                             {"MERGE_SHA": self.git("rev-parse", "dev^")}):
+                with self.subTest(status=status, observed=observed):
+                    task = self.task()
+                    self.assertTrue(self.command("reconcile-candidate", [TASK], **observed).ok)
+                    self.assertEqual((self.task(), self.log_bytes()), (task, before[1]))
+
+    def test_assign_cannot_rewrite_a_transferred_collection(self):
+        self.assertTrue(self.transfer().ok)
+        self.assertTrue(self.as_owner("blocker", [TASK, "Waiting", REVIEWER]).ok)
+        for metadata in ({"status": "in_progress"}, {"merge_sha": None}, {"acceptance_evidence": {}},
+                         {"required_acceptance": ["cards"]}, {"owner_transfer_id": None}, {"candidate_branch": "other"}):
+            with self.subTest(metadata=metadata):
+                self.assert_refused(lambda: self.command(
+                    "assign", [TASK, NEW, REVIEWER], TASK_METADATA_JSON=json.dumps(metadata)), "assign cannot change")
+        self.assert_refused(lambda: self.command("assign", [TASK, "Claude", OLD]), "cannot review it")
+        # An independent seat and other metadata can still be changed.
+        facts = {**self.fixed_facts(), "reviewer": "Gemini"}
+        result = self.command("assign", [TASK, "Claude", "Gemini"], TASK_METADATA_JSON='{"priority": "P1"}')
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual((self.fixed_facts(), self.task()["priority"]), (facts, "P1"))
+
+    def test_the_last_evidence_waits_for_a_pending_review(self):
+        self.assertTrue(self.transfer().ok)
+        decision = self.request_review(NEW)
+        request = self.task()["acceptance_review_request"]
+        evidence = {"ACCEPTANCE_EVIDENCE_JSON": json.dumps({"operational_acceptance_sha": self.merge})}
+        for record in (lambda: self.as_owner("record-acceptance", [TASK, "collected"], **evidence),
+                       lambda: self.command("record-acceptance", [TASK, "collected"], **evidence),
+                       lambda: self.command("record-acceptance", [TASK, "collected"], REVIEWER, **evidence)):
+            self.assert_refused(record, "must settle the pending acceptance review")
+        # Evidence that does not end the task can still be collected.
+        self.assertTrue(self.as_owner("record-acceptance", [TASK, "cards"],
+                                      ACCEPTANCE_EVIDENCE_JSON='{"cards": "docs/new-cards.md"}').ok)
+        self.assertEqual((self.task()["status"], self.task()["acceptance_review_request"]), ("acceptance", request))
+        result = self.command("decline-acceptance-review", [TASK, request["request_id"], "No repair"], REVIEWER, **decision)
+        self.assertTrue(result.ok, result.error)
+        self.assertTrue(self.as_owner("record-acceptance", [TASK, "collected"], **evidence).ok)
+        self.assertEqual((self.task()["status"], self.task()["acceptance_review_request"]["state"]), ("done", "declined"))
+        # The reviewer keeps the right to reopen a finished task.
+        self.assertTrue(self.command("reopen", [TASK, "repair"], REVIEWER).ok)
+
+    def test_the_last_evidence_waits_for_a_review_in_the_shell(self):
+        run = self.shell()
+        binding = {"TASK_EXPECTED_OWNER": OLD, "TASK_EXPECTED_REVIEWER": REVIEWER,
+                   "TASK_CLAIM_SNAPSHOT": run("show", TASK, "--claim-snapshot").stdout.strip()}
+        self.assertEqual(run("reassign", TASK, NEW, REVIEWER, MESSAGE, **binding).returncode, 0)
+        decision = {"ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(self.api.review_request_snapshot(self.task(), None))}
+        self.assertEqual(run("request-acceptance-review", TASK, "check", "docs/x.md", AI_NAME=NEW, **decision).returncode, 0)
+        request_id = self.task()["acceptance_review_request"]["request_id"]
+        evidence = {"ACCEPTANCE_EVIDENCE_JSON": json.dumps({"operational_acceptance_sha": self.merge})}
+        board, log = self.path.read_bytes(), self.log_bytes()
+        result = run("record-acceptance", TASK, "collected", AI_NAME=NEW, **evidence)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must settle the pending acceptance review", result.stderr)
+        self.assertEqual((self.path.read_bytes(), self.log_bytes()), (board, log))
+        self.assertEqual(run("decline-acceptance-review", TASK, request_id, "No repair", AI_NAME=REVIEWER, **decision).returncode, 0)
+        self.assertEqual(run("record-acceptance", TASK, "collected", AI_NAME=NEW, **evidence).returncode, 0)
+        self.assertEqual(self.task()["status"], "done")
+
     def test_reviewer_reopen_restores_development(self):
         self.assertTrue(self.transfer().ok)
         decision = self.request_review(NEW)
@@ -831,6 +1187,21 @@ class RefusalTests(AcceptanceCollectionBoard):
         for value in (None, [], "row", {}):
             self.assertIs(self.api.transferable_acceptance(value), False)
             self.assertIsNone(self.api.claim_snapshot(value))
+
+    def test_recorded_evidence_must_name_the_merge(self):
+        original = self.task()
+        for evidence in ({"operational_acceptance_sha": self.candidate}, {"operational_acceptance_sha": ""},
+                         {"dev_deploy_sha": self.candidate}, {"dev_deploy_sha": "c" * 40, "operational_acceptance_sha": self.merge}):
+            with self.subTest(evidence=evidence):
+                self.write({**original, "acceptance_evidence": evidence})
+                self.assertIs(self.api.transferable_acceptance(self.task()), False)
+                self.assert_refused(self.transfer, "does not match its merge")
+        self.write({**original, "acceptance_evidence": {"operational_acceptance_sha": self.merge}})
+        self.assertIs(self.api.transferable_acceptance(self.task()), True)
+        self.assertTrue(self.transfer().ok)
+        self.assertTrue(self.as_worker(NEW, "record-acceptance", [TASK, "cards"],
+                                       ACCEPTANCE_EVIDENCE_JSON='{"cards": "docs/cards.md"}').ok)
+        self.assertEqual(self.task()["status"], "done")
 
     def test_split_checks_need_a_recorded_full_check(self):
         original = self.task()
@@ -1108,12 +1479,6 @@ class RefusalTests(AcceptanceCollectionBoard):
                 self.runtime.write_text(content)
                 self.assert_refused(self.transfer, "Cannot verify")
 
-    def request_of(self, task_id, **metadata):
-        """The dispatcher's own record of a request."""
-        return supervisor_runtime.request_snapshot(supervisor_runtime.DeliveryRequest(
-            agent_id="codex", provider="codex", delivery_mode="test", message="wake", task_id=task_id,
-            reason="test", metadata=metadata))
-
     def test_records_are_attributed_by_every_task_they_name(self):
         def runtime(worker, pauses=(), pending=()):
             self.set_runtime(workers={"w": worker}, dispatch_pauses=list(pauses))
@@ -1237,6 +1602,99 @@ class RefusalTests(AcceptanceCollectionBoard):
         (self.root.parent / "away").rename(self.worktree)
         self.assertEqual(checkouts(), 1)
         self.assertTrue(self.transfer().ok)
+
+    def test_a_worktree_whose_place_was_taken_is_not_a_clean_one(self):
+        (self.worktree / "draft.md").write_text("draft")
+        away = self.root.parent / "away"
+        self.worktree.rename(away)
+        # Git answers for the repository around an empty directory, and that one is clean.
+        self.worktree.mkdir()
+        self.assert_refused(self.transfer, "something else is in its place")
+        self.worktree.rmdir()
+        self.worktree.symlink_to(away)
+        self.assert_refused(self.transfer, "something else is in its place")
+        self.worktree.unlink()
+        away.rename(self.worktree)
+        self.assert_refused(self.transfer, "uncommitted changes")
+        (self.worktree / "draft.md").unlink()
+        self.assertTrue(self.transfer().ok)
+
+    def test_a_moved_worktree_stays_with_the_run_that_had_it(self):
+        self.git("checkout", "-q", "--detach", cwd=self.worktree)
+        (self.worktree / "draft.md").write_text("draft")
+        registration = self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree)
+        run = {"task_id": TASK, "status": "completed", "workspace_root": str(self.worktree), "task_branch": BRANCH,
+               "workspace_git_dir": registration, "workspace_registered_at": runtime_repo.worktree_registered_at(registration)}
+        archive = self.auto / "archive"
+        self.git("worktree", "move", str(self.worktree), str(archive))
+        for sections in ({"workers": {"w": run}}, {"maintenance": {"ended_runs": [], "pruned_worker_evidence": {"w": run}}},
+                         {"workers": {"w": {**run, "task_id": None}}}):
+            with self.subTest(sections=sections):
+                self.set_runtime(**sections)
+                self.assert_refused(self.transfer, "uncommitted changes")
+        # The same worktree of another task's run is not this task's.
+        self.set_runtime(workers={"w": {**run, "task_id": "OTHER", "task_branch": "claude/other"}})
+        self.assertTrue(self.transfer().ok)
+        self.edit(owner=OLD, previous_owners=None, owner_transfer_id=None)
+        self.set_runtime(workers={"w": run})
+        (archive / "draft.md").unlink()
+        self.assertTrue(self.transfer().ok)
+
+    def test_a_detached_review_worktree_of_the_task_is_checked(self):
+        for agent in (REVIEWER, "Gemini"):
+            with self.subTest(agent=agent):
+                place = supervisor_runtime._candidate_reviewer_worktree_path(
+                    self.auto / "review", agent, TASK, self.candidate)
+                self.git("worktree", "add", "-q", "--detach", str(place), self.candidate)
+                (place / "findings.md").write_text("draft")
+                self.assert_refused(self.transfer, "uncommitted changes")
+                (place / "findings.md").unlink()
+        self.assertTrue(self.transfer().ok)
+
+    def test_worktrees_of_other_tasks_do_not_hold_this_one(self):
+        # Names that contain this one, or that this one could have with a number.
+        others = {"PRE-CI-COLLECT-1": "claude-pre-ci-collect-1", "CI-COLLECT-1-2": "codex-ci-collect-1-2", "CI-COLLECT-10": "claude-ci-collect-10"}
+        rows = [{"id": name, "title": name, "phase": "test", "owner": "Claude", "reviewer": REVIEWER, "status": "in_progress",
+                 "depends_on": [], "artifacts": [], "last_update": "2026-12-28T13:00:00Z"} for name in others]
+        self.write(self.task(), *rows)
+        for name in (*others.values(), "scratch"):
+            self.git("worktree", "add", "-q", "--detach", str(self.auto / name), "dev")
+            (self.auto / name / "draft.md").write_text("draft")
+        self.set_runtime(workers={name: {
+            "run_id": name, "task_id": name, "status": "running", "workspace_root": str(self.auto / place),
+            "task_branch": f"claude/{name.lower()}"} for name, place in others.items()})
+        result = self.transfer()
+        self.assertTrue(result.ok, result.error)
+
+    def test_other_work_in_the_same_worktree(self):
+        registration = self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree)
+        other = {"run_id": "other", "task_id": "OTHER", "status": "running", "agent_id": "claude"}
+        (self.root.parent / "link").symlink_to(self.worktree)
+        for places in ({"workspace_root": str(self.worktree), "task_branch": BRANCH}, {"cwd": str(self.worktree / "docs")},
+                       {"workspace_root": str(self.root.parent / "link")}, {"command": ["codex", "-C", str(self.worktree)]},
+                       {"workspace_root": str(self.auto / "former"), "workspace_git_dir": registration},
+                       {"workspace_root": str(self.auto / "elsewhere"), "task_branch": BRANCH},
+                       {"request_snapshot": self.request_of("OTHER", workspace_root=str(self.worktree))}):
+            with self.subTest(places=places):
+                self.set_runtime(workers={"other": {**other, **places}})
+                self.assert_refused(self.transfer, "of other work may still use")
+        used = {**other, "workspace_root": str(self.worktree)}
+        for worker in ({**used, "status": "completed", "pid": os.getpid()}, {**used, "status": "superseded", "mode": "file_inbox"},
+                       {**used, "status": "surprise"}):
+            with self.subTest(worker=worker):
+                self.set_runtime(workers={"other": worker})
+                self.assert_refused(self.transfer, "of other work may still use")
+                if worker["status"] != "surprise":
+                    self.set_runtime(maintenance={"ended_runs": [], "pruned_worker_evidence": {"other": worker}})
+                    self.assert_refused(self.transfer, "of other work may still use")
+        # Finished there, or at work somewhere else.
+        for worker in ({**used, "status": "completed"}, {**other, "workspace_root": str(self.auto / "other"), "task_branch": "claude/other"},
+                       {**other, "workspace_root": str(self.root)}):
+            with self.subTest(worker=worker):
+                self.edit(owner=OLD, previous_owners=None, owner_transfer_id=None)
+                self.set_runtime(workers={"other": worker})
+                result = self.transfer()
+                self.assertTrue(result.ok, result.error)
 
     def test_unreadable_worktree_is_not_a_clean_one(self):
         (self.worktree / ".git").write_text("gitdir: /nonexistent\n")

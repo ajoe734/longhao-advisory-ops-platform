@@ -103,6 +103,9 @@ leaves the task as it is, and later pull request observations are ignored. The a
 reviewer can still decide from `blocked` with the exact snapshot and request ID. After a
 decline, Supervisor restores `acceptance` through the ordinary checked resume. The
 dispatcher does not wake a reviewer for a blocked task, so Supervisor has to ask for it.
+While a request is pending, `record-acceptance` refuses the evidence that would complete
+the task, because a `done` task has no request left to decide. Other evidence can still be
+recorded. After a decline the last evidence completes the task as usual.
 Requests and decisions are recorded in the existing append-only activity log.
 `done` reopen permissions and all review/CI/merge/acceptance gates stay intact.
 
@@ -123,13 +126,18 @@ TASK_EXPECTED_OWNER="$OWNER" TASK_EXPECTED_REVIEWER="$REVIEWER" TASK_CLAIM_SNAPS
   "$STATUS_CLI" reassign "$TASK_ID" "$NEW_OWNER" "$REVIEWER" "$REASON"
 ```
 
-One board transaction checks everything before it writes. It refuses, and leaves the
-board and activity log unchanged, when:
+One board transaction checks everything before it writes. Right before the save it checks
+the runtime state, the approval queue and the worktrees again. It holds the locks of the
+approval queue and the runtime state, in this order and after the board lock, until the
+board and the log entry are written. An approval, pause or lease that was there first
+refuses the transfer, and a later one waits. The transaction refuses, and leaves the board
+and activity log unchanged, when:
 
 - a binding is missing or the task changed since the snapshot, even by a note;
 - review, CI and merge do not cover the same candidate, or no required acceptance is
   outstanding. Review needs the independent reviewer's `approve` receipt for this
   generation. A task with any quick or full check field needs `full_check_status=success`;
+- a recorded `operational_acceptance_sha` or `dev_deploy_sha` is not the `merge_sha`;
 - `merge_sha` is not on the integration trunk, or is not the merge of this candidate.
   Merging the candidate into that commit's first parent must give the same tree, which
   holds for a squash merge and for a merge commit;
@@ -155,11 +163,14 @@ board and activity log unchanged, when:
   empty or names another file than the configuration;
 - a worktree of this task has uncommitted or untracked files, or a task branch has
   commits that were never pushed. This includes the dispatcher's numbered directories,
-  detached worktrees and the worktrees of earlier owners;
+  detached worktrees, review worktrees, the worktrees of earlier owners, and every worktree
+  that a recorded run of this task had, wherever it was moved;
+- a registered worktree of this task is missing, or something else is in its place;
+- a run of other work that may still act uses the same branch or one of these worktrees;
 - the branch name cannot be used by the dispatcher;
 - the branch is checked out where the dispatcher would not continue: outside its worktree
-  root, in the reviewers' directory, in more than one worktree, or in a registered
-  worktree whose directory is missing. It would otherwise add a second writable checkout;
+  root, in the reviewers' directory, or in more than one worktree. It would otherwise add a
+  second writable checkout;
 - another unfinished task has a `dependency-track` on this delivery. That receipt names
   the implementation owner, so a transfer would stop the dependent work.
 
@@ -168,13 +179,25 @@ The transfer adds the old owner to `previous_owners` and records a new
 branch field before and after the command and rejects any change, so
 `candidate_generation` and `execution_branch` stay as they were. The dispatcher sends the
 owner of a transferred collection to its `execution_branch`, or to its `candidate_branch`
-when none is set. The activity log entry is written after the board is saved. A failed
-transfer or a failed append leaves no entry and no part of one.
+when none is set. The activity log entry is written after the board is saved. If saving,
+writing or closing the log fails, the board is restored and the log keeps no entry and no
+part of one, so the same command can be repeated. Records of other writers are never cut.
+If one of them is already behind a complete entry, the entry stays and the transfer counts.
 
-The new owner collects evidence only. While the merged delivery is in `acceptance` or
-`done`, or is blocked, its owner cannot use `start`, `reopen` or `handoff` for new
-development. The reviewer's `reopen` starts it. That records the same branch as `execution_branch`,
-because it clears the candidate.
+The new owner collects evidence only. Until the reviewer reopens it, a transferred delivery
+keeps its candidate, merge and evidence on every route:
+
+- its owner cannot use `start`, `reopen` or `handoff`, and `progress` only updates the message;
+- `resume-blocked` restores only `acceptance`, through the checked merged-acceptance resume;
+- a finished unblock helper leaves it blocked, and Supervisor then restores `acceptance`.
+  A helper that records `resolved_parent_status: blocked` still updates what it waits for;
+- later pull request observations through `reconcile-candidate` are ignored;
+- while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer,
+  and it cannot change the status, candidate, merge, evidence or required acceptance.
+
+The reviewer's `reopen` starts development again. It records the same branch as
+`execution_branch`, because it clears the candidate, and ends the transfer, so the next
+candidate follows the ordinary lifecycle.
 
 After a transfer, `candidate_review_handoff` still names the owner who submitted the
 candidate, and `previous_owners` includes them. For this reason a new development

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import subprocess
 import tempfile
@@ -16,6 +17,8 @@ from control_plane.domain.dispatch_policy import (
     resolve_dispatch_target,
 )
 
+from control_plane.infra.runtime_repo import runtime_state_lock_path
+from control_plane.usecases.acceptance_collection_transfer import OwnerTransfer
 from control_plane.usecases.task_board_commands import (
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
@@ -95,6 +98,111 @@ class TaskBoardCommandExecutorTests(DispatchEnvironmentIsolation, unittest.TestC
         TaskBoardCommandExecutor(runtime).execute("show", [])
 
         self.assertEqual(calls, ["show:1"])
+
+
+def save_state(_payload: dict) -> None:
+    raise AssertionError("each test puts its own save here")
+
+
+def sync_all(state: dict) -> None:
+    """Like the one of the board command, it finds save_state in its module."""
+    state["events"].append(f"sync {state['owner']}")
+    save_state(state)
+
+
+class OwnerTransferCommitTests(DispatchEnvironmentIsolation, unittest.TestCase):
+    """The board, the log entry and the last check of a transfer are one step."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(temp_dir.name)
+        self.status_file = root / "ai-status.json"
+        self.status_file.write_text('{"owner": "old"}', encoding="utf-8")
+        self.state_file, self.approval_file = root / "state.json", root / "approvals.json"
+        self.events: list[str] = []
+
+    def is_locked(self) -> bool:
+        """Whether another process would have to wait for the approval queue and for the runtime state."""
+        held = []
+        for path in (self.approval_file.with_suffix(".lock"), runtime_state_lock_path(self.state_file)):
+            with path.open("a+") as handle:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+        self.assertEqual(held[0], held[1])
+        return held[0]
+
+    def record(self, name: str, error: BaseException | None = None) -> None:
+        self.events.append(f"{name}:{'locked' if self.is_locked() else 'free'}")
+        if error is not None:
+            raise error
+
+    def execute(self, *, stage: bool = True, refused: BaseException | None = None,
+                append_error: BaseException | None = None) -> None:
+        class State(dict):
+            owner_transfer = None
+
+        def load() -> State:
+            return State(json.loads(self.status_file.read_text(encoding="utf-8")), events=self.events)
+
+        def save(payload: dict) -> None:
+            self.record(f"save {payload['owner']}")
+            self.status_file.write_text(json.dumps({"owner": payload["owner"]}), encoding="utf-8")
+
+        def change(state: State, _args: list[str]) -> None:
+            state["owner"] = "new"
+            state.owner_transfer = OwnerTransfer(
+                {}, lambda: self.record("append", append_error), self.state_file, self.approval_file,
+                lambda: self.record("verify", refused))
+
+        found = save if stage else save_state
+        with mock.patch.dict(globals(), save_state=found):
+            runtime = TaskBoardCommandRuntime(
+                status_file=self.status_file, load_state=load, save_state=save,
+                sync_all=sync_all if stage else save, read_only_commands={}, mutation_commands={"change": change})
+            try:
+                TaskBoardCommandExecutor(runtime).execute("change", [])
+            finally:
+                self.assertIs(globals()["save_state"], found)
+                self.assertFalse(self.is_locked())
+
+    def owner(self) -> str:
+        return json.loads(self.status_file.read_text(encoding="utf-8"))["owner"]
+
+    def test_checks_saves_and_logs_under_the_same_locks(self) -> None:
+        self.execute()
+        self.assertEqual(self.events, ["sync new", "verify:locked", "save new:locked", "append:locked"])
+        self.assertEqual(self.owner(), "new")
+
+    def test_a_runtime_whose_save_cannot_be_held_back_syncs_under_the_locks(self) -> None:
+        self.execute(stage=False)
+        self.assertEqual(self.events, ["verify:locked", "save new:locked", "append:locked"])
+        self.assertEqual(self.owner(), "new")
+
+    def test_a_refused_check_saves_nothing(self) -> None:
+        before = self.status_file.read_bytes()
+        for stage in (True, False):
+            with self.subTest(stage=stage):
+                self.events.clear()
+                with self.assertRaisesRegex(SystemExit, "pending approval"):
+                    self.execute(stage=stage, refused=SystemExit("pending approval"))
+                self.assertEqual([event for event in self.events if event.startswith(("save", "append"))], [])
+                self.assertEqual(self.status_file.read_bytes(), before)
+
+    def test_a_failed_log_entry_restores_the_board_before_the_locks_are_released(self) -> None:
+        for error in (OSError("disk full"), KeyboardInterrupt()):
+            for stage in (True, False):
+                with self.subTest(error=error, stage=stage):
+                    self.events.clear()
+                    with self.assertRaises(type(error)):
+                        self.execute(stage=stage, append_error=error)
+                    self.assertEqual([event for event in self.events if event.startswith(("save", "append"))],
+                                     ["save new:locked", "append:locked", "save old:locked"])
+                    self.assertEqual(self.owner(), "old")
 
 
 class TaskBoardGatewayTests(unittest.TestCase):
