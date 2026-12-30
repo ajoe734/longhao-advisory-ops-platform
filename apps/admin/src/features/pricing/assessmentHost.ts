@@ -60,13 +60,14 @@ export function createAssessmentHostRead(fetcher: typeof fetch): Read {
       method: "GET", cache: "no-store", redirect: "error", credentials: "same-origin",
       headers: { "If-Match": `"${scope.revision}"` }, signal,
     });
+    // Read every reply to the end, refusals too. The browser keeps a request open while its body is unread.
+    const value = await response.json().catch(() => null);
     if (!response.ok) {
-      if (response.status === 403 && (await response.json().catch(() => null))?.code === "ASSESSMENT_PURPOSE_RESTRICTED") {
+      if (response.status === 403 && value?.code === "ASSESSMENT_PURPOSE_RESTRICTED") {
         return { kind: "restricted" };
       }
       return { kind: DENIED_STATUSES.has(response.status) ? "denied" : "failed" };
     }
-    const value = await response.json().catch(() => null);
     return envelope(value, response.headers.get("ETag"), scope.revision);
   };
 }
@@ -79,10 +80,10 @@ export function createAssessmentSave(fetcher: typeof fetch): NonNullable<Assessm
       headers: { "If-Match": `"${scope.revision}"`, "Idempotency-Key": key, "Content-Type": "application/json" },
       body: JSON.stringify({ choice, version: String(version) }),
     });
+    const result = await response.json().catch(() => null);
     if (!response.ok) throw Object.assign(Error("assessment unavailable"), {status: response.status});
-    const result = await response.json();
     if (response.status !== 200 || !["true", "false"].includes(response.headers.get("Idempotency-Replayed") ?? "")
-      || result.version !== version + 1 || result.choice !== choice) throw Error("invalid assessment receipt");
+      || result?.version !== version + 1 || result.choice !== choice) throw Error("invalid assessment receipt");
     return result.version;
   };
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from dataclasses import replace
+from datetime import timedelta, timezone
 
 import pytest
 
@@ -17,6 +18,7 @@ from modules.contracts_entitlements.domain import (
     new_id,
     wire_time,
 )
+from workers.tasks.contracts_entitlements.tasks import DueStartWorker, DueTerminationWorker
 
 from conftest import (
     APPLICATION_A,
@@ -117,6 +119,20 @@ def test_uat_m02_004_rejecting_an_already_paid_application_queues_refund_not_pay
     assert len(jobs) == 1
     assert jobs[0].payload["application_id"] == APPLICATION_A
 
+    # M01 has not consumed the rejection yet. Even with all gates now clear,
+    # a new command must not create a contract beside the refund review.
+    gates = dict(kyc_id=new_id(), suitability_id=new_id(), clearance_id=new_id())
+    set_gates(m02, APPLICATION_A, **gates)
+    before = m02["repository"].snapshot()
+    with pytest.raises(ConflictError) as excinfo:
+        accept_application(m02, APPLICATION_A, package, signature_id, **gates)
+    assert excinfo.value.code == "application_terminal"
+    after = m02["repository"].snapshot()
+    assert after.contracts == {}
+    assert after.acceptance_decisions == before.acceptance_decisions
+    assert after.jobs == before.jobs
+    assert after.outbox == before.outbox
+
 
 def test_uat_m02_005_parallel_contracts_keep_independent_entitlements(m02):
     package, package_sha256 = create_approved_package(m02)
@@ -215,7 +231,8 @@ def test_uat_m02_008_callback_result_failed_is_not_verification(m02):
     assert "application.customer_signed" not in outbox_types
 
 
-def test_uat_m02_009_amendment_does_not_grant_early_access(m02):
+@pytest.fixture
+def renewed_monthly_contract(m02):
     package, package_sha256 = create_approved_package(m02)
     register_application(m02, APPLICATION_A, CUSTOMER_ACTOR, package["id"], selections=[service_selection(billing_interval="month")])
     _, _, signature_id = sign_application(m02, APPLICATION_A, package, package_sha256)
@@ -231,11 +248,209 @@ def test_uat_m02_009_amendment_does_not_grant_early_access(m02):
         expected_version=2, idempotency_key="amend-0001",
     )
     assert amendment.data["state"] == "draft"
+    return contract_id
 
+
+def test_change_receipt_lookup_is_scoped_to_the_authorized_writer(m02, renewed_monthly_contract):
+    def read(actor):
+        return m02["controller"].handle("get_contract", actor, path={"contract_id": renewed_monthly_contract},
+                                       headers={"X-Contract-Change-Operation": "create_contract_amendment",
+                                                "X-Contract-Change-Key": "amend-0001"})
+
+    writer = operator_ctx()
+    assert read(writer).body["change_receipt"]["contract_version"] == 3
+    colleague = read(ActorContext(TENANT, new_id(), writer.roles))
+    assert colleague.status == 200 and "change_receipt" not in colleague.body
+    assert read(ActorContext(TENANT, writer.actor_id, frozenset())).status == 403
+    assert read(ActorContext(new_id(), writer.actor_id, writer.roles)).status == 404
+    assert read(None).status == 401
+
+
+def test_uat_m02_009_amendment_does_not_grant_early_access(m02, renewed_monthly_contract):
+    contract_id = renewed_monthly_contract
     m02["service"].evaluate_entitlements(entitlement_service_ctx(), contract_id, {"cause_event_id": new_id(), "policy_version": "v1"}, expected_version=3, idempotency_key="eval-post-amend")
     items = m02["service"].list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR).data["items"]
     states = sorted(row["state"] for row in items)
     assert states == ["active", "eligible"]
+
+
+def test_renewal_window_includes_next_period_without_rewriting_signed_terms(m02, renewed_monthly_contract):
+    cid = renewed_monthly_contract
+    contract = m02["service"].get_contract(customer_ctx(CUSTOMER_ACTOR), cid).data
+    assert contract["service_ends_at"] == contract["services"][-1]["service_period_end"] == wire_time(NOW + timedelta(days=60))
+    original = m02["repository"].snapshot().contracts[TENANT, cid].terms_snapshot["service_windows"]
+    assert original == [{"starts_at": wire_time(NOW), "ends_at": wire_time(NOW + timedelta(days=30))}]
+
+
+def test_renewal_window_at_expiry_precedes_worker_and_cannot_be_suspended(m02, renewed_monthly_contract):
+    service = m02["service"]
+    def active():
+        return service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR, state_filter="active", as_of=NOW).data["items"]
+
+    m02["clock"].advance(days=30, microseconds=-1)
+    row, = active()
+    m02["clock"].advance(microseconds=1)
+    assert not active()
+    result = service.get_contract(operator_ctx(), renewed_monthly_contract).data
+    assert [s["status"] for s in result["services"]] == ["expired", "locked"]
+    evidence_id = new_id()
+    m02["evidence"].add(TENANT, evidence_id)
+    with pytest.raises(ConflictError, match="terminal"):
+        service.suspend_entitlement(supervisor_ctx(), row["id"], {"reason_code": "hold", "evidence_ref": evidence_id},
+                                    expected_version=row["version"], idempotency_key="suspend-expired")
+    stored = m02["repository"].snapshot().entitlements[TENANT, row["id"]]
+    assert stored.status == "active" and stored.version == row["version"]
+
+
+@pytest.fixture
+def held_monthly_period(m02, renewed_monthly_contract):
+    service = m02["service"]
+    active, = service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR, state_filter="active").data["items"]
+    evidence = new_id()
+    m02["evidence"].add(TENANT, evidence)
+    body = {"reason_code": "manual_review_hold", "evidence_ref": evidence}
+    held = service.suspend_entitlement(supervisor_ctx(), active["id"], body,
+                                       expected_version=active["version"], idempotency_key="manual-hold")
+    assert held.data["state"] == "suspended" and held.data["version"] == active["version"] + 1
+    return active, body, held
+
+
+def test_manual_hold_new_key_requires_current_version_and_keeps_the_same_decision(m02, held_monthly_period):
+    active, body, held = held_monthly_period
+    service, repository = m02["service"], m02["repository"]
+    with pytest.raises(StaleVersionError):
+        service.suspend_entitlement(supervisor_ctx(), active["id"], body,
+                                    expected_version=active["version"], idempotency_key="stale-manual-hold")
+    with pytest.raises(ConflictError) as conflict:
+        service.suspend_entitlement(supervisor_ctx(), active["id"], {**body, "reason_code": "other_hold"},
+                                    expected_version=held.data["version"], idempotency_key="manual-hold")
+    assert conflict.value.code == "idempotency_conflict"
+
+    before = repository.snapshot()
+    repeated = service.suspend_entitlement(supervisor_ctx(), active["id"], body,
+                                           expected_version=held.data["version"], idempotency_key="same-reason-new-key")
+    assert repeated == held and not repeated.idempotency_replayed
+    after = repository.snapshot()
+    # The new request earns an audit and receipt, with no second decision or change event.
+    assert len(after.audit_events) == len(before.audit_events) + 1
+    assert len(after.idempotency) == len(before.idempotency) + 1
+    assert after == replace(before, audit_events=after.audit_events, idempotency=after.idempotency)
+
+
+@pytest.mark.parametrize(("days", "terminal"), [(30, "expired"), (12, "revoked")])
+def test_manual_hold_ends_at_cutoff_even_before_worker_and_only_original_receipt_replays(
+    m02, held_monthly_period, days, terminal,
+):
+    active, body, held = held_monthly_period
+    service, repository = m02["service"], m02["repository"]
+    cid, eid = active["contract_id"], active["id"]
+    if terminal == "revoked":
+        notice = dict(requested_at=wire_time(NOW), effective_at=wire_time(NOW + timedelta(days=days)),
+                      reason_code="customer_request", refund_evaluation_required=False)
+        evidence = new_id()
+        m02["evidence"].add(TENANT, evidence, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(
+            {"purpose": "contract_termination", "contract_id": cid, **notice}))
+        service.terminate_contract(operator_ctx(), cid, {**notice, "customer_request_evidence_id": evidence},
+                                   expected_version=3, idempotency_key="scheduled-end")
+        worker = DueTerminationWorker(repository, service)
+    else:
+        worker = DueStartWorker(repository, service)
+
+    def current(state):
+        return service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR,
+                                                   state_filter=state, as_of=NOW).data["items"]
+
+    m02["clock"].advance(days=days, microseconds=-1)
+    assert [row["id"] for row in current("suspended")] == [eid]
+    assert worker.run_once().processed == 0
+    m02["clock"].advance(microseconds=1)
+
+    def check_receipts(key):
+        assert not current("suspended")
+        assert eid in [row["id"] for row in current(terminal)]
+        assert service.get_contract(operator_ctx(), cid).data["services"][0]["status"] == terminal
+        before = repository.snapshot()
+        replay = service.suspend_entitlement(supervisor_ctx(), eid, body,
+                                             expected_version=active["version"], idempotency_key="manual-hold")
+        assert replay.idempotency_replayed and replay.data == held.data and replay.status == held.status
+        assert repository.snapshot() == before
+        with pytest.raises(ConflictError) as denied:
+            service.suspend_entitlement(supervisor_ctx(), eid, body,
+                                        expected_version=before.entitlements[TENANT, eid].version, idempotency_key=key)
+        assert denied.value.code == "entitlement_terminal"
+        after = repository.snapshot()
+        assert len(after.audit_events) == len(before.audit_events) + 1
+        assert after.audit_events[-1].reason_code == "entitlement_terminal"
+        assert after == replace(before, audit_events=after.audit_events)
+
+    assert repository.snapshot().entitlements[TENANT, eid].status == "suspended"
+    check_receipts("new-hold-before-worker")
+    assert worker.run_once().processed == 1
+    assert worker.run_once().processed == 0
+    assert repository.snapshot().entitlements[TENANT, eid].status == terminal
+    check_receipts("new-hold-after-worker")
+
+
+@pytest.mark.parametrize("on_hold", [False, True])
+def test_renewal_window_worker_ends_first_period_even_without_next_payment(m02, renewed_monthly_contract, on_hold):
+    service = m02["service"]
+    repository = m02["repository"]
+    worker = DueStartWorker(repository, service)
+    first, renewal = service.get_contract(operator_ctx(), renewed_monthly_contract).data["services"]
+    active, = service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR, state_filter="active").data["items"]
+    if on_hold:
+        evidence = new_id()
+        m02["evidence"].add(TENANT, evidence)
+        service.suspend_entitlement(supervisor_ctx(), active["id"], {"reason_code": "hold", "evidence_ref": evidence},
+                                    expected_version=active["version"], idempotency_key="hold-before-end")
+    m02["clock"].advance(days=30, microseconds=-1)
+    assert worker.run_once().processed == 0
+    m02["clock"].advance(microseconds=1)
+    assert worker.run_once().processed == 1
+    assert worker.run_once().processed == 0
+    state = repository.snapshot()
+    assert state.entitlements[TENANT, active["id"]].status == "expired"
+    assert all(row.status != "active" for row in state.entitlements.values())
+    assert [(e.aggregate_id, e.payload["ended_at"]) for e in state.outbox.values()
+            if e.event_type == "contract.service_ended"] == [(first["contract_service_id"], first["service_period_end"])]
+
+    # The unpaid period must also close if the next run is late. Neither one may be sold as active.
+    m02["clock"].advance(days=31)
+    assert worker.run_once().processed == 1
+    assert worker.run_once().processed == 0
+    state = repository.snapshot()
+    assert {row.status for row in state.entitlements.values()} == {"expired"}
+    assert [(e.aggregate_id, e.payload["ended_at"]) for e in state.outbox.values()
+            if e.event_type == "contract.service_ended"] == [
+        (first["contract_service_id"], first["service_period_end"]),
+        (renewal["contract_service_id"], renewal["service_period_end"]),
+    ]
+
+
+def test_renewal_window_delayed_evaluation_and_termination_keep_one_end_per_service(m02, renewed_monthly_contract):
+    cid = renewed_monthly_contract
+    service = m02["service"]
+    contract = service.get_contract(operator_ctx(), cid).data
+    first, next_period = contract["services"]
+    m02["payments"].set_period(TENANT, next_period["contract_service_id"], "paid-second-period")
+    m02["clock"].advance(days=31)
+    service.evaluate_entitlements(entitlement_service_ctx(), cid, {"cause_event_id": new_id(), "policy_version": "v1"},
+                                  expected_version=3, idempotency_key="evaluate-next-period")
+    m02["clock"].advance(days=5)
+    end = wire_time(m02["clock"]())
+    terms = dict(requested_at=end, effective_at=end, reason_code="customer_request", refund_evaluation_required=False)
+    evidence = new_id()
+    m02["evidence"].add(TENANT, evidence, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(
+        {"purpose": "contract_termination", "contract_id": cid, **terms}))
+    result = service.terminate_contract(operator_ctx(), cid, {**terms, "customer_request_evidence_id": evidence},
+                                        expected_version=3, idempotency_key="end-renewed-contract")
+    ended = [e for e in m02["repository"].snapshot().outbox.values() if e.event_type == "contract.service_ended"]
+    assert [(e.aggregate_id, e.payload["ended_at"]) for e in ended] == [
+        (first["contract_service_id"], first["service_period_end"]), (next_period["contract_service_id"], end),
+    ]
+    assert ended[0].occurred_at == NOW + timedelta(days=31)
+    assert result.data["service_ends_at"] == next_period["service_period_end"]
+    assert result.data["terminated_at"] == end
 
 
 def test_uat_m02_010_segregation_of_duties_blocks_self_acceptance(m02):
@@ -307,14 +522,30 @@ def test_uat_m02_012_termination_preserves_contract_and_signature_evidence(m02):
     m02["service"].evaluate_entitlements(entitlement_service_ctx(), contract_id, {"cause_event_id": new_id(), "policy_version": "v1"}, expected_version=1, idempotency_key="eval-before-terminate")
 
     evidence_id = "60000000-0000-0000-0000-000000000088"
-    m02["evidence"].add(TENANT, evidence_id)
+    terms = {"requested_at": wire_time(NOW), "effective_at": wire_time(NOW),
+             "reason_code": "customer_withdrawal", "refund_evaluation_required": True}
+    notice = {"purpose": "contract_termination", "contract_id": contract_id, **terms}
+    request = {**terms, "customer_request_evidence_id": evidence_id}
+    # Matching document and customer, but only registered in another tenant.
+    m02["evidence"].add(new_id(), evidence_id, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(notice))
+    before = m02["repository"].snapshot()
+    with pytest.raises(ValidationError) as failure:
+        m02["service"].terminate_contract(operator_ctx(), contract_id, request, expected_version=2, idempotency_key="terminate-0001")
+    assert failure.value.code == "evidence_not_found"
+    after = m02["repository"].snapshot()
+    assert after.audit_events[-1].reason_code == "evidence_not_found"
+    assert len(after.audit_events) == len(before.audit_events) + 1
+    after.audit_events.pop()
+    assert after == before
+
+    m02["evidence"].add(TENANT, evidence_id, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(notice))
     terminate_resp = m02["service"].terminate_contract(
-        operator_ctx(), contract_id,
-        {"requested_at": wire_time(NOW), "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal",
-         "customer_request_evidence_id": evidence_id, "refund_evaluation_required": True},
+        operator_ctx(), contract_id, request,
         expected_version=2, idempotency_key="terminate-0001",
     )
     assert terminate_resp.data["state"] == "terminated"
+    stored = m02["repository"].snapshot().contracts[TENANT, contract_id]
+    assert (stored.termination_evidence_id, stored.termination_document_sha256) == (evidence_id, canonical_hash(notice))
 
     entitlement = next(row for row in m02["repository"].snapshot().entitlements.values() if row.contract_id == contract_id)
     assert entitlement.status == "revoked"
@@ -540,13 +771,24 @@ def test_regression_f4_terminate_contract_records_entitlement_decision(m02):
     )
 
     evidence_id = "60000000-0000-0000-0000-000000000091"
-    m02["evidence"].add(TENANT, evidence_id)
-    m02["service"].terminate_contract(
-        operator_ctx(), contract_id,
-        {"requested_at": wire_time(NOW), "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal",
-         "customer_request_evidence_id": evidence_id, "refund_evaluation_required": False},
+    received = NOW.replace(microsecond=123456) - timedelta(seconds=1)
+    notice = {"purpose": "contract_termination", "contract_id": contract_id, "requested_at": wire_time(received),
+              "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal", "refund_evaluation_required": False}
+    m02["evidence"].add(TENANT, evidence_id, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(notice))
+    request = {"requested_at": received.astimezone(timezone(timedelta(hours=8))).isoformat(), "effective_at": wire_time(NOW),
+               "reason_code": "customer_withdrawal", "customer_request_evidence_id": evidence_id, "refund_evaluation_required": False}
+    for mismatch in ({"requested_at": wire_time(received + timedelta(microseconds=1))}, {"refund_evaluation_required": True}):
+        with pytest.raises(ValidationError) as failure:
+            m02["service"].terminate_contract(
+                operator_ctx(), contract_id, {**request, **mismatch}, expected_version=2, idempotency_key="terminate-f4-term",
+            )
+        assert failure.value.code == "termination_notice_mismatch"
+    response = m02["service"].terminate_contract(
+        operator_ctx(), contract_id, request,
         expected_version=2, idempotency_key="terminate-f4-term",
     )
+    assert response.data["termination_requested_at"] == wire_time(received)
+    assert not any(job.kind == "refund_review" for job in m02["repository"].snapshot().jobs.values())
     entitlement = next(row for row in m02["repository"].snapshot().entitlements.values() if row.contract_id == contract_id)
     assert entitlement.status == "revoked"
     assert entitlement.last_decision_id is not None

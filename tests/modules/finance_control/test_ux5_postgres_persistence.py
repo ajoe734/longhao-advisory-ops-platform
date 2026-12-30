@@ -32,7 +32,7 @@ from longhao_platform.http import create_app
 from longhao_platform.types import PlatformError, Principal
 from modules.finance_control.automation import LocalReconciliationAssistant, ReconciliationNarrationService
 from modules.finance_control.domain import (
-    ConflictError, DependencyUnavailableError, Job, NotFoundError, StaleVersionError, ValidationError, canonical_hash,
+    ConflictError, DependencyUnavailableError, Job, NotFoundError, StaleVersionError, ValidationError, canonical_hash, wire_time,
 )
 from modules.finance_control.plugin import M14Host
 from modules.finance_control.ports import (
@@ -802,3 +802,35 @@ def test_an_incomplete_host_is_not_served(desk):
     assert start(complete, environment="test", authenticator=SyntheticAuthenticator())[1] == "broken"
     assert start(None)[1] == "broken"  # production without a host never uses the in-memory fakes
     assert start(complete, environment="test")[1] == "loaded"
+
+
+def test_renewal_notice_survives_restart_before_contract_activation(desk):
+    def instruction(sequence, decision, customer=CUSTOMER):
+        payload = {"contract_id": CONTRACT_ID, "customer_id": customer, "contract_service_ids": [SERVICE],
+                   "decision": decision, "recorded_at": wire_time(NOW),
+                   "service_ends_at": wire_time(NOW + timedelta(days=30))}
+        event, apply = desk.event("apply_renewal_instruction_recorded", "contract.renewal_instruction_recorded",
+                                  "M02", "contract", payload, aggregate=CONTRACT_ID, sequence=sequence, stored=False)
+        event.update(classification="customer_confidential", causation_id=None)
+        desk.publish(event)
+        event.update(payload_sha256=canonical_hash(payload), occurred_at=wire_time(NOW), emitted_at=wire_time(NOW))
+        return event["event_id"], apply
+
+    first, authorize = instruction(1, "authorized")
+    assert authorize()["status"] == "applied"
+    desk.restart()
+    assert authorize()["status"] == "duplicate"
+    second, decline = instruction(2, "declined")
+    assert decline()["status"] == "applied"
+    state = desk.restart().state
+    assert state.renewal_notices[TENANT, first].decision == "authorized"
+    notice = state.renewal_notices[TENANT, second]
+    assert (notice.decision, notice.contract_service_ids, notice.aggregate_version) == ("declined", (SERVICE,), 2)
+    assert (TENANT, CONTRACT_ID) not in state.contracts
+    wrong, apply = instruction(3, "authorized", str(uuid4()))
+    with pytest.raises(ConflictError) as error:
+        apply()
+    assert error.value.code == "renewal_customer_mismatch"
+    restored = desk.restart().state
+    assert (TENANT, "M14", "M02", wrong) not in restored.inbox
+    assert restored.renewal_notices == state.renewal_notices

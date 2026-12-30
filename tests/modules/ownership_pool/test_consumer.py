@@ -184,3 +184,32 @@ def test_self_consumed_employee_departed_is_a_defensive_noop(m11):
     result = m11["consumer"].consume(envelope)
     assert result.status == "applied"
     assert result.result_code == "self_departure_confirmation_noop"
+
+
+def test_renewal_fills_gap_without_changing_ownership(m11):
+    consume = m11["consumer"].consume
+    snapshot = m11["repository"].snapshot
+    end = NOW + timedelta(days=365)
+    effective = contract_effective_envelope(CUSTOMER, CONTRACT, starts_at=NOW, ends_at=end)
+    renewal = _envelope(
+        event_type="contract.renewal_instruction_recorded", producer="M02", aggregate_type="contract",
+        aggregate_id=CONTRACT, aggregate_version=2, sequence_no=2,
+        payload={"contract_id": CONTRACT, "customer_id": CUSTOMER, "decision": "declined",
+                 "contract_service_ids": ["70000000-0000-0000-0000-0000000000a1"],
+                 "service_ends_at": wire_time(end), "recorded_at": wire_time(NOW)},
+    )
+    terminated = contract_terminated_envelope(CUSTOMER, CONTRACT, terminated_at=end, sequence_no=3)
+    assert consume(terminated).status == consume(renewal).status == "retry"
+    assert consume(effective).status == "applied"
+    before = snapshot()
+    assert consume(dict(renewal, tenant_id=SALES_A)).status == "retry"
+    with pytest.raises(ConflictError):
+        consume(dict(renewal, sequence_no=3))
+    assert consume(renewal).result_code == "renewal_instruction_observed"
+    assert consume(renewal).status == "duplicate"
+    after = snapshot()
+    assert after.contracts == before.contracts
+    assert after.current_assignment == before.current_assignment
+    assert after.outbox == before.outbox
+    assert consume(terminated).status == "applied"
+    assert snapshot().contracts[TENANT, CONTRACT].terminated_at == end

@@ -20,6 +20,7 @@ from modules.finance_control.ports import RefundProviderResult
 from modules.legendflow_delivery.ports import IntegrationKey, SendOutcome
 from modules.recovery.service import RECOVERY_AGGREGATE
 from qa.test_ux_v4_recovery import QUEUE, auth
+from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
 from test_ux5_remaining_gap_fix import (
     Case, HANDOFF, OUTSIDER, SUPERSEDED, delivery, platform, refund, signature,
 )
@@ -363,7 +364,9 @@ def test_a_closed_payment_keeps_its_closure_when_it_is_refunded(bill):
 
 
 def test_two_collections_on_one_invoice_block_closure_until_one_is_refunded(bill):
-    first, second = bill.intent(), bill.intent()
+    first = bill.intent()
+    # A second checkout already existed when duplicate collection was blocked.
+    second = historical_checkout(bill.world.modules["M14"].repository, str(TENANT), first)["id"]
     case = bill.case(first)
     for uid in (first, second):
         bill.callback(uid, "paid")

@@ -186,7 +186,9 @@ test("an absent snapshot is a versioned unknown, without any inferred values", a
   assert.equal(response.status, 200);
   assert.deepEqual(body, { kind: "unknown" });
   assert.deepEqual(reply, body);
-  assert.equal(node.textContent, "內部價值評估來源未知，無可用試算。");
+  assert.equal(node.querySelector('[role="status"]').textContent, "內部價值評估來源未知，無可用試算。");
+  assert.equal(node.querySelector("p:not([role])").textContent, "請依客戶主動需求與既有核定方案評估，不推估獲利。");
+  assert.equal(node.querySelectorAll("p").length, 2);
   assert.equal(node.querySelector("button,dl"), null);
 });
 

@@ -157,8 +157,11 @@ def verify_release(target: Path, repo_root: Path, integration_ref: str) -> tuple
     tests_dir = target / "tools" / "development-orchestrator"
     if not tests_dir.is_dir():
         return False, f"release has no orchestrator tree at {tests_dir}"
+    suite = tests_dir / "bin" / "run_test_suite.py"
     proc = subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
+        # A release from before this file existed runs the same tests in one process.
+        [sys.executable, str(suite)] if suite.is_file()
+        else [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
         cwd=tests_dir, capture_output=True, text=True,
     )
     if proc.returncode != 0:

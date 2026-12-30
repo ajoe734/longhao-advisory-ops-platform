@@ -330,3 +330,45 @@ test("App: return via the applications workspace, reopen the same case and switc
   assert.deepEqual(unexpected, []);
   checkReads(calls);
 });
+
+for (const [kind, response] of [
+  ["missing checks", () => Response.json({ ...draft, checks: null })],
+  ["truncated JSON", () => new Response("{")],
+  ["invalid portfolio", () => Response.json({ ...draft, application_version: 4, portfolios: [null] })],
+  ["invalid correction items", () => Response.json({ ...draft, application_version: 4, waiting_on: "correction", company_decision: { correction_items: "contract_terms" } })],
+  ["invalid entitlement IDs", () => Response.json({ ...draft, application_version: 4, entitlement: { state: "locked", active_ids: [null] } })],
+  ["invalid revision flag", () => Response.json({ ...draft, application_version: 4, can_revise: "false" })],
+  ["invalid parallel contract", () => Response.json({ ...draft, application_version: 4, other_contracts: [{ contract_id: uuid(7) }] })],
+]) {
+  test("refresh with " + kind + " cannot reset the accepted version", async t => {
+    const { document, calls, retry } = page(t, true, n => {
+      if (n === 2) return response();
+      return Response.json(n === 1 ? progress : n === 3 ? draft : { ...progress, application_version: 4 });
+    });
+    await until(() => document.querySelector("dl"));
+    retry().click();
+    await until(() => calls.length === 2 && retry());
+    const failed = document.body.textContent;
+    noCommands(document.body);
+    retry().click();
+    await until(() => calls.length === 3 && retry());
+    noCommands(document.body);
+    assert.match(failed, /最後成功載入.*申辦版本.*3/);
+    assert.match(document.body.textContent, /查得的申辦版本較舊.*最後成功載入.*申辦版本.*3/);
+    retry().click();
+    await until(() => document.querySelector("dl"));
+    assert.match(document.body.textContent, /申辦版本\s*4/);
+    noCommands(document.body);
+  });
+}
+
+test("refresh with a non-JSON denial clears the previous summary", async t => {
+  const { document, calls, retry } = page(t, true, n => n === 1
+    ? Response.json(progress) : new Response("Forbidden", { status: 403 }));
+  await until(() => document.querySelector("dl"));
+  retry().click();
+  await until(() => calls.length === 2 && !document.querySelector('[aria-busy="true"]'));
+  assert.ok(document.querySelector('[data-state="denied"]'));
+  assert.ok(!document.querySelector("dl, a, time"));
+  noCommands(document.body);
+});

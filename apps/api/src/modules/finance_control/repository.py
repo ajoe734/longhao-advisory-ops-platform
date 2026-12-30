@@ -45,6 +45,19 @@ class ContractSnapshot:
     ended_services: dict[str, datetime] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class RenewalInstructionNotice:
+    """M02 notice for pre-payment review. It has no effect on billing or paid service."""
+
+    contract_id: str
+    customer_id: str
+    contract_service_ids: tuple[str, ...]
+    decision: str
+    service_ends_at: datetime
+    recorded_at: datetime
+    aggregate_version: int
+
+
 @dataclass
 class StoreState:
     invoices: dict[tuple[str, str], Invoice] = field(default_factory=dict)
@@ -81,6 +94,7 @@ class StoreState:
     idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
     jobs: dict[tuple[str, str], Job] = field(default_factory=dict)
     contracts: dict[tuple[str, str], ContractSnapshot] = field(default_factory=dict)
+    renewal_notices: dict[tuple[str, str], RenewalInstructionNotice] = field(default_factory=dict)  # tenant, M02 event
     approved_commission_runs: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     commission_adjustment_receipts: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)

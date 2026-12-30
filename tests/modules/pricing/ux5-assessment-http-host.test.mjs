@@ -156,6 +156,19 @@ test("access denial, hidden grant, superseded revision and missing identity all 
   }
 });
 
+// Chrome keeps a request open until its body is read. A refusal left unread never finishes.
+for (const status of [401, 403, 404, 409, 412, 503]) {
+  test("a refused read or save is read to the end, status " + status, async () => {
+    const replies = [];
+    const refuse = async () => { replies.push(problem(status, "blocked")); return replies.at(-1); };
+    const scope = { caseId: CASE_A, identityScope: SCOPE_A, revision: REV_1 };
+    const read = await createAssessmentHostRead(refuse)(scope, new AbortController().signal);
+    assert.equal(read.kind, [409, 503].includes(status) ? "failed" : "denied");
+    await assert.rejects(load("host").createAssessmentSave(refuse)(scope, "trial", "key-1", 0), { status });
+    assert.deepEqual(replies.map(reply => reply.bodyUsed), [true, true]);
+  });
+}
+
 test("unknown source renders distinctly from a denial or a transient failure, but only when its ETag matches the requested revision", async t => {
   {
     const fetcher = fetcherOf(() => jsonResponse({ kind: "unknown" }, { etag: '"' + REV_1 + '"' }));

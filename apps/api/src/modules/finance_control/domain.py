@@ -1027,6 +1027,7 @@ class InboxReceipt:
     status: str
     result_code: str
     applied_at: datetime | None
+    aggregate_version: int | None = None
 
 
 @dataclass

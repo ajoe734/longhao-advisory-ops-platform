@@ -1,6 +1,7 @@
 """M11 inbound event consumer.
 
-M11 is a registered consumer (events/registry.json) of ``contract.effective`` /
+M11 processes the complete contract stream, including renewal instructions,
+``contract.effective`` /
 ``contract.terminated`` / ``contract.service_ended`` and keeps a local read-model
 of paid-service windows fed by them (``StoreState.contracts`` /
 ``service_ends``) — this is exactly the "M11需重新查全部付費服務" guidance on
@@ -21,6 +22,8 @@ redevelopment, with no sales assignment and therefore no sales award.
 """
 from __future__ import annotations
 
+from longhao_platform.contracts import EventCatalog, ROOT
+from longhao_platform.types import PlatformError
 from longhao_platform.event_ordering import is_sequence_gap
 
 from dataclasses import dataclass
@@ -39,7 +42,6 @@ from modules.ownership_pool.domain import (
     ValidationError,
     canonical_hash,
     new_id,
-    require_uuid,
     select_effective_policy,
     utc_now,
     wire_time,
@@ -48,28 +50,10 @@ from modules.ownership_pool.ports import RestrictionPort, evaluate_restriction
 from modules.ownership_pool.repository import InMemoryRepository, StoreState
 
 
-_CONTRACTS: dict[str, tuple[str, str, set[str], str]] = {
-    "contract.effective": (
-        "M02", "contract",
-        {"contract_id", "customer_id", "effective_at", "service_starts_at", "service_ends_at"},
-        "customer_confidential",
-    ),
-    "contract.terminated": (
-        "M02", "contract",
-        {"contract_id", "customer_id", "terminated_at", "refund_evaluation_required"},
-        "customer_confidential",
-    ),
-    "contract.service_ended": (
-        "M02", "contract_service",
-        {"contract_service_id", "contract_id", "customer_id", "ended_at"},
-        "customer_confidential",
-    ),
-    "ownership.employee_departed": (
-        "M11", "employee",
-        {"employee_id", "departure_id", "effective_at"},
-        "internal",
-    ),
-}
+_SUBSCRIPTIONS = frozenset({
+    "contract.effective", "contract.renewal_instruction_recorded", "contract.terminated",
+    "contract.service_ended", "ownership.employee_departed",
+})
 
 
 @dataclass(frozen=True)
@@ -79,7 +63,9 @@ class ConsumeResult:
 
 
 class M11EventConsumer:
-    def __init__(self, repository: InMemoryRepository, restriction: RestrictionPort, *, clock=utc_now) -> None:
+    def __init__(self, repository: InMemoryRepository, restriction: RestrictionPort, *, clock=utc_now, verify_termination=None) -> None:
+        self._verify_termination = verify_termination
+        self._catalog = EventCatalog.load(ROOT / "events/registry.json")
         self.repository = repository
         self.restriction = restriction
         self._clock = clock
@@ -87,13 +73,18 @@ class M11EventConsumer:
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if getattr(self.repository, "tenant_id", tenant_id) != tenant_id:
+            raise ValidationError("event tenant mismatch", code="event_schema_invalid")
         event_id = envelope["event_id"]
         key = (tenant_id, "M11", envelope["producer"], event_id)
 
         def transaction(state: StoreState) -> ConsumeResult:
             existing = state.inbox.get(key)
             if existing:
-                if existing.payload_sha256 != envelope["payload_sha256"]:
+                if (existing.payload_sha256 != envelope["payload_sha256"]
+                        or existing.sequence_no != envelope["sequence_no"]
+                        or existing.event_type != envelope["event_type"]
+                        or existing.aggregate_id != envelope["aggregate_id"]):
                     raise ConflictError("event_id was replayed with a different payload", code="inbox_payload_mismatch")
                 if existing.status != "retry":
                     return ConsumeResult("duplicate", existing.result_code)
@@ -109,7 +100,11 @@ class M11EventConsumer:
                 ),
                 default=0,
             )
-            if is_sequence_gap("M11", envelope, last_sequence):
+            # A missing renewal must never let termination overtake activation,
+            # even during a rolling upgrade of the routing registry.
+            gap = (envelope["sequence_no"] > last_sequence + 1 if envelope["aggregate_type"] == "contract"
+                   else is_sequence_gap("M11", envelope, last_sequence))
+            if gap:
                 state.inbox[key] = self._receipt(envelope, "retry", "sequence_gap", None)
                 return ConsumeResult("retry", "sequence_gap")
             if envelope["sequence_no"] <= last_sequence:
@@ -143,6 +138,10 @@ class M11EventConsumer:
         event_type = envelope["event_type"]
         payload = envelope["payload"]
         tenant_id = envelope["tenant_id"]
+        if envelope["aggregate_type"] == "contract":
+            previous = state.contracts.get((tenant_id, payload["contract_id"]))
+            if previous and previous.customer_id != payload["customer_id"]:
+                raise ValidationError("contract customer mismatch", code="event_schema_invalid")
         if event_type == "contract.effective":
             contract_id = payload["contract_id"]
             window = ContractWindow(
@@ -152,7 +151,6 @@ class M11EventConsumer:
                 service_starts_at=self._time(payload["service_starts_at"]),
                 service_ends_at=self._time(payload["service_ends_at"]),
             )
-            previous = state.contracts.get((tenant_id, contract_id))
             if previous is not None:
                 window.terminated_at = previous.terminated_at
                 window.service_ended_ats = dict(previous.service_ended_ats)
@@ -162,11 +160,14 @@ class M11EventConsumer:
                 correlation_id=envelope["correlation_id"], causation_id=envelope["event_id"],
             )
             return "contract_window_recorded"
+        if event_type == "contract.renewal_instruction_recorded":
+            return "renewal_instruction_observed"
         if event_type == "contract.terminated":
-            window = state.contracts.get((tenant_id, payload["contract_id"]))
-            if not window:
+            if not previous:
+                if self._verify_termination and self._verify_termination(envelope) is True:
+                    return "termination_before_effect"
                 raise NotFoundError("contract referenced by event was not found")
-            window.terminated_at = self._time(payload["terminated_at"])
+            previous.terminated_at = self._time(payload["terminated_at"])
             return "contract_termination_recorded"
         if event_type == "contract.service_ended":
             ended_at = self._time(payload["ended_at"])
@@ -269,41 +270,25 @@ class M11EventConsumer:
         )
         state.outbox[(tenant_id, event.event_id)] = event
 
-    @staticmethod
-    def _validate_envelope(envelope: dict[str, Any]) -> None:
-        required = {
-            "event_id", "event_type", "schema_version", "tenant_id", "producer", "aggregate_type",
-            "aggregate_id", "aggregate_version", "sequence_no", "occurred_at", "emitted_at", "correlation_id",
-            "causation_id", "idempotency_key", "classification", "payload_sha256", "payload",
-        }
-        if set(envelope) != required:
-            raise ValidationError("event envelope fields do not match schema", code="event_schema_invalid")
-        contract = _CONTRACTS.get(envelope["event_type"])
-        if not contract:
+    def _validate_envelope(self, envelope: dict[str, Any]) -> None:
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("event_type"), str):
+            raise ValidationError("invalid event envelope", code="event_schema_invalid")
+        if envelope["event_type"] not in _SUBSCRIPTIONS:
             raise ValidationError("event type is not consumed by M11", code="unsupported_event_type")
-        producer, aggregate_type, payload_fields, classification = contract
-        if (
-            envelope["schema_version"] != "1.0.0"
-            or envelope["producer"] != producer
-            or envelope["aggregate_type"] != aggregate_type
-            or envelope["classification"] != classification
-        ):
-            raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
         try:
-            require_uuid(envelope["event_id"], "event_id")
-            require_uuid(envelope["tenant_id"], "tenant_id")
-            require_uuid(envelope["aggregate_id"], "aggregate_id")
-            require_uuid(envelope["correlation_id"], "correlation_id")
-            if envelope["causation_id"] is not None:
-                require_uuid(envelope["causation_id"], "causation_id")
-        except ValidationError as exc:
-            raise ValidationError("event envelope identifiers must be UUIDs", code="event_schema_invalid", field_name=exc.field_name) from exc
-        if set(envelope["payload"]) != payload_fields:
-            raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
-        if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
+            self._catalog.validate(envelope)
+        except PlatformError as exc:
+            raise ValidationError("invalid event envelope", code="event_schema_invalid") from exc
+        payload = envelope["payload"]
+        if canonical_hash(payload) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
-        if not isinstance(envelope["sequence_no"], int) or envelope["sequence_no"] < 1:
-            raise ValidationError("sequence_no must be positive", field_name="sequence_no")
+        if envelope["aggregate_type"] == "contract" and envelope["aggregate_id"] != payload["contract_id"]:
+            raise ValidationError("contract mismatch", code="event_schema_invalid")
+        if envelope["event_type"] == "contract.renewal_instruction_recorded":
+            services = payload["contract_service_ids"]
+            if (len({value.lower() for value in services}) != len(services)
+                    or self._time(payload["recorded_at"]) >= self._time(payload["service_ends_at"])):
+                raise ValidationError("inconsistent renewal instruction", code="event_schema_invalid")
 
     @staticmethod
     def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> InboxReceipt:

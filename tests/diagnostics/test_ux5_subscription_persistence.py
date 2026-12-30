@@ -37,11 +37,12 @@ from psycopg.errors import (
 )
 import pytest
 
-from modules.contracts_entitlements.domain import wire_time
+from modules.contracts_entitlements.domain import ActorContext, wire_time
 from modules.matching.domain import Listing, Offer
 from modules.matching.rules import Candidate, Decision
 from modules.matching.service import Handoff, Run
-from modules.subscriptions.service import PLANS, RECHECK_INTERVAL, Selection, Subscriptions, SyntheticLegendFlow
+from modules.subscriptions.postgres_repository import PostgresActivationRepository
+from modules.subscriptions.service import PLANS, RECHECK_INTERVAL, Selection, Subscriptions, SyntheticLegendFlow, activation_retry_digest
 
 REPO = Path(__file__).resolve().parents[2]
 DB = REPO / "database"
@@ -1691,7 +1692,7 @@ class _LiveSync(Subscriptions):
         self.audits.append((result, reason))
 
     def retry(self, key: str) -> bool:
-        context = SimpleNamespace(tenant_id=self.key[0], actor_id=ACTOR)
+        context = ActorContext(self.key[0], ACTOR, frozenset({"contract_operator"}))
         return self.retry_activation(context, self.key[1], reason="provider_confirmed_not_executed", key=key, correlation="c")
 
 
@@ -1740,7 +1741,7 @@ def _reserve_sync(db, tenant, app_id, entitlement_id, at: datetime, *, submitted
 
 
 def _retry_digest(app_id) -> str:
-    return sha256(json.dumps({"application_id": str(app_id)}, separators=(",", ":")).encode()).hexdigest()
+    return activation_retry_digest(str(app_id), "provider_confirmed_not_executed", None)
 
 
 def _insert_retry(db, tenant, actor_id, app_id, *, key: str, evidence: str | None, at: datetime, result: str = "resent", scope: str | None = None) -> None:
@@ -1775,74 +1776,34 @@ def _resend(db, tenant, actor_id, app_id, *, key: str, evidence: str, at: dateti
     _replan(db, tenant, app_id, at)
 
 
+def _repository(pg_env, owner="a"):
+    return PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]), str(pg_env[owner]["tenant_id"]))
+
+
 def _store(db, tenant, app_id, sync: dict) -> None:
-    """Write one in-memory sync entry: insert it when new, otherwise its plan first and then its receipt."""
-    entitlements, portfolios = sync["command"]
-    stored = db.execute(
-        "SELECT sync_idempotency_key FROM contract.subscription_activation_sync "
+    """Use the same connection as the retry fixture, including its uncommitted rows."""
+    rights = sync["command"][0]
+    prior = db.execute(
+        "SELECT version FROM contract.subscription_activation_sync "
         "WHERE tenant_id = %s AND application_id = %s AND entitlement_ids = %s::jsonb",
-        (tenant, app_id, json.dumps(entitlements)),
+        (tenant, app_id, json.dumps(rights)),
     ).fetchone()
-    receipt = sync.get("receipt")
-    saved_receipt = (receipt["receipt_ref"], receipt["received_at"], receipt["adapter"], json.dumps(receipt)) if receipt else (None,) * 4
-    if stored is None:
-        db.execute(
-            """
-            INSERT INTO contract.subscription_activation_sync
-              (tenant_id, application_id, sync_idempotency_key, state, entitlement_ids, portfolio_refs, submission_count,
-               first_submitted_at, last_checked_at, next_check_at, escalation_required_at, backfilled_at,
-               receipt_ref, receipt_received_at, adapter_name, receipt_payload)
-            VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-            """,
-            (tenant, app_id, f"sync-{uuid4().hex}", sync["state"], json.dumps(entitlements), json.dumps(portfolios),
-             int("submitted_at" in sync), sync.get("submitted_at"), sync["last_checked_at"], sync["next_check_at"],
-             sync.get("escalation_required_at"), sync.get("backfilled_at"), *saved_receipt),
-        )
-        return
-    db.execute(
-        """
-        UPDATE contract.subscription_activation_sync
-           SET last_checked_at = %s, next_check_at = %s, escalation_required_at = %s, lookup_count = lookup_count + 1
-         WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
-        """,
-        (sync["last_checked_at"], sync["next_check_at"], sync.get("escalation_required_at"), tenant, app_id, stored[0]),
+    PostgresActivationRepository.save_in_transaction(
+        db, (str(tenant), str(app_id), rights), sync, prior[0] if prior else 0,
     )
-    if receipt:
-        db.execute(
-            """
-            UPDATE contract.subscription_activation_sync
-               SET state = 'acknowledged', backfilled_at = %s,
-                   receipt_ref = %s, receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb
-             WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
-            """,
-            (sync.get("backfilled_at"), *saved_receipt, tenant, app_id, stored[0]),
-        )
 
 
 def _load(pg_env, tenant, app_id, active=None) -> dict:
-    """Rebuild the in-memory entry on a new connection. Keys without a value are left out."""
-    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-        row = db.execute(
-            """
-            SELECT s.state, s.entitlement_ids, s.portfolio_refs, s.first_submitted_at, s.last_checked_at, s.next_check_at,
-                   s.escalation_required_at, s.backfilled_at, s.receipt_payload, r.retried_at, r.not_executed_ref
-              FROM contract.subscription_activation_sync s
-              LEFT JOIN LATERAL (
-                   SELECT x.retried_at, x.not_executed_ref
-                     FROM contract.subscription_activation_retry x
-                    WHERE x.tenant_id = s.tenant_id AND x.application_id = s.application_id
-                      AND x.sync_idempotency_key = s.sync_idempotency_key AND x.result = 'resent'
-                    ORDER BY x.retried_at DESC, x.created_at DESC
-                    LIMIT 1) r ON true
-             WHERE s.tenant_id = %s AND s.application_id = %s
-               AND s.entitlement_ids = COALESCE(%s::jsonb, s.entitlement_ids)
-            """,
-            (tenant, app_id, json.dumps(active) if active else None),
-        ).fetchone()
-    names = ("submitted_at", "last_checked_at", "next_check_at", "escalation_required_at", "backfilled_at",
-             "receipt", "retried_at", "not_executed_ref")
-    loaded = {"state": row[0], "command": (tuple(row[1]), tuple(row[2])), **dict(zip(names, row[3:], strict=True))}
-    return {name: value for name, value in loaded.items() if value is not None}
+    if active is None:
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            (rights,) = db.execute(
+                "SELECT entitlement_ids FROM contract.subscription_activation_sync "
+                "WHERE tenant_id = %s AND application_id = %s", (tenant, app_id),
+            ).fetchall()
+            active = tuple(rights[0])
+    version, result = _repository(pg_env).load((str(tenant), str(app_id), active))
+    assert version > 0
+    return result
 
 
 def _in_memory(service: _LiveSync) -> dict:
@@ -1857,9 +1818,7 @@ def test_lookup_schedule_and_escalation_survive_reconnect_and_cannot_be_rewritte
     service.legendflow.mode = "unknown"
 
     def check():
-        service.sync_active()
-        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-            _store(db, tenant, app_id, service.sync[service.key])
+        service.sync_active(repository=_repository(pg_env))
         assert _load(pg_env, tenant, app_id) == _in_memory(service)
         return dict(service.sync[service.key])
 
@@ -1934,9 +1893,7 @@ def test_backfilled_receipt_is_kept_apart_from_one_returned_by_the_submission(pg
         return _LiveSync(tenant, fa["customer_1"], app_id, entitlement_id), app_id, (entitlement_id,)
 
     def poll(service, app_id):
-        service.sync_active()
-        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-            _store(db, tenant, app_id, service.sync[service.key])
+        service.sync_active(repository=_repository(pg_env))
         loaded = _load(pg_env, tenant, app_id)
         assert loaded == _in_memory(service)
         return loaded
@@ -1996,9 +1953,7 @@ def test_resend_history_survives_reconnect_and_cannot_be_rewritten(pg_env, clock
     app_id, entitlement_id, _ = _bound_application(pg_env)
     service = _LiveSync(tenant, fa["customer_1"], app_id, entitlement_id)
     service.legendflow.mode = "unknown"
-    service.sync_active()
-    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-        _store(db, tenant, app_id, service.sync[service.key])
+    service.sync_active(repository=_repository(pg_env))
     submitted_at = service.sync[service.key]["submitted_at"]
 
     def resend(evidence: str, mode: str):
@@ -2050,9 +2005,7 @@ def test_retry_that_finds_the_receipt_is_stored_as_backfill_without_resend_evide
     app_id, entitlement_id, _ = _bound_application(pg_env)
     service = _LiveSync(tenant, fa["customer_1"], app_id, entitlement_id)
     service.legendflow.mode = "unknown"
-    service.sync_active()
-    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-        _store(db, tenant, app_id, service.sync[service.key])
+    service.sync_active(repository=_repository(pg_env))
     service.legendflow.acknowledge(*service.key, (entitlement_id,), MODEL_REFS)
     clock.at += timedelta(minutes=5)
     key = f"retry-{uuid4().hex}"
@@ -2453,3 +2406,179 @@ def test_period_receipts_and_retries_are_isolated_across_reconnect(pg_env, clock
     assert _load(pg_env, tenant, app, (original,)) == old
     assert _load(pg_env, tenant, app, service.active) == _in_memory(service)
     assert _in_memory(service)["receipt"]["entitlement_ids"] == [str(entitlement)]
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+def test_initial_lookup_outage_keeps_pending_plan_until_answer(pg_env, clock, monkeypatch, backfill):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app_id, entitlement, _ = _bound_application(pg_env)
+    service = _LiveSync(tenant, fa["customer_1"], app_id, entitlement)
+    provider = service.legendflow
+    provider.mode = "unknown"
+
+    def unavailable(*_):
+        raise ConnectionError("synthetic outage")
+
+    def check():
+        service.sync_active(repository=_repository(pg_env))
+        saved = _load(pg_env, tenant, app_id)
+        assert saved == _in_memory(service)
+        return saved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "lookup", unavailable)
+        first = check()
+        assert first["state"] == "pending" and "last_checked_at" not in first
+        clock.at = first["next_check_at"]
+        due = check()
+        assert due["escalation_required_at"] == clock.at and due["next_check_at"] > clock.at
+        assert not provider.submissions
+        with pytest.raises(CheckViolation), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            _insert_retry(db, tenant, fa["actor_id"], app_id, key="premature-retry", evidence="early", at=clock.at)
+
+    clock.at += timedelta(minutes=1)
+    if backfill:
+        provider.acknowledge(*service.key, service.active, MODEL_REFS)
+    answered = check()
+    assert answered["state"] == ("acknowledged" if backfill else "unknown")
+    assert answered["escalation_required_at"] == due["escalation_required_at"]
+    assert len(provider.submissions) == int(not backfill)
+    with pytest.raises(CheckViolation), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        db.execute("UPDATE contract.subscription_activation_sync SET state='pending', last_checked_at=NULL "
+                   "WHERE tenant_id=%s AND application_id=%s", (tenant, app_id))
+    with pytest.raises(CheckViolation), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        db.execute("UPDATE contract.subscription_activation_sync SET first_submitted_at=clock_timestamp() "
+                   "WHERE tenant_id=%s AND application_id=%s", (tenant, app_id))
+
+
+def test_pending_first_send_rechecks_contract_after_outage(pg_env, clock):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app_id, entitlement, contract = _bound_application(pg_env)
+    pending = {"state": "pending", "command": ((entitlement,), MODEL_REFS),
+               "next_check_at": clock.at + RECHECK_INTERVAL}
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _store(db, tenant, app_id, pending)
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        admin.execute("UPDATE contract.contract SET status='terminated' WHERE tenant_id=%s AND id=%s", (tenant, contract))
+    with pytest.raises(CheckViolation, match="effective same-tenant contract"), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _store(db, tenant, app_id, dict(pending, state="unknown", submitted_at=clock.at, last_checked_at=clock.at))
+    assert _load(pg_env, tenant, app_id) == pending
+
+
+def test_worker_repository_reserves_before_send_and_recovers_across_instances(pg_env, clock):
+    from longhao_platform.types import PlatformError
+
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app_id, right, _ = _bound_application(pg_env)
+    scope = str(tenant), str(app_id), (right,)
+
+    def instance():
+        return _LiveSync(tenant, fa["customer_1"], app_id, right)
+
+    first, second = instance(), instance()
+    first.legendflow.mode = "unknown"
+    sends = []
+
+    def lost_response(*args):
+        version, saved = _repository(pg_env).load(scope)
+        assert version == 1 and saved["state"] == "unknown"
+        sends.append(args)
+        raise TimeoutError
+
+    first.legendflow.submit = lost_response
+    first.sync_active(repository=_repository(pg_env))
+    assert len(sends) == 1
+    version, unanswered = _repository(pg_env).load(scope)
+    assert unanswered == _in_memory(first)
+    foreign = str(pg_env["b"]["tenant_id"]), *scope[1:]
+    assert _repository(pg_env, "b").load(foreign) == (0, {})
+    with pytest.raises(PlatformError, match="subscription_access_denied"):
+        _repository(pg_env).load(foreign)
+    with pytest.raises(PlatformError, match="subscription_access_denied"):
+        _repository(pg_env).save(foreign, unanswered, version)
+    second.legendflow.acknowledge(*sends[0])
+    second.sync_active(repository=_repository(pg_env))
+    assert not second.legendflow.submissions
+    assert _in_memory(second)["state"] == "acknowledged"
+    for stale in (0, version):
+        with pytest.raises(PlatformError) as conflict:
+            _repository(pg_env).save(scope, unanswered, stale)
+        assert conflict.value.code == "activation_version_conflict"
+    first.sync_active(repository=_repository(pg_env))
+    assert _in_memory(first) == _in_memory(second) == _repository(pg_env).load(scope)[1]
+    assert len(sends) == 1
+
+
+def test_competing_activation_workers_only_one_can_submit(pg_env, clock):
+    from longhao_platform.types import PlatformError
+
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app, right, _ = _bound_application(pg_env)
+    gate = Barrier(2)
+    sends = []
+
+    def lookup(*scope):
+        gate.wait(timeout=10)
+
+    def poll():
+        service = _LiveSync(tenant, fa["customer_1"], app, right)
+        service.legendflow.lookup = lookup
+        service.legendflow.submit = lambda *args: sends.append(args)
+        repository = _repository(pg_env)
+        try:
+            service.sync_active(repository=repository)
+        except PlatformError as error:
+            return error.code
+        return service.sync[service.key]["state"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(poll) for _ in range(2)]
+        assert sorted(job.result() for job in results) == ["activation_version_conflict", "unknown"]
+    assert len(sends) == 1
+
+
+@pytest.mark.parametrize("was_effective", [False, True])
+def test_termination_source_requires_exact_m02_outbox_and_no_effect(pg_env, was_effective):
+    from modules.contracts_entitlements.domain import OutboxEvent
+    from modules.contracts_entitlements.termination_evidence import PostgresTerminationEvidence
+
+    fixture = pg_env["a"]
+    tenant = str(fixture["tenant_id"])
+    now = datetime.now(timezone.utc)
+    with psycopg.connect(pg_env["admin_dsn"]) as db:
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        app = _create_application(db, fixture, selections=[MODEL_SELECTION_1])
+        made = _make_effective_contract_and_entitlement(
+            db, fixture, app, contract_status="effective" if was_effective else "accepted", entitlement_status="locked",
+        )
+        contract = str(made["contract_id"])
+        version = db.execute(
+            "UPDATE contract.contract SET status = 'terminated', effective_at = CASE WHEN %s THEN effective_at END "
+            "WHERE tenant_id = %s AND id = %s RETURNING version", (was_effective, tenant, contract),
+        ).fetchone()[0]
+        event = OutboxEvent(
+            str(uuid4()), "contract.terminated", tenant, "contract", contract, version, 1, str(uuid4()), None,
+            f"terminated:{contract}", "customer_confidential",
+            {"customer_id": str(fixture["customer_1"]), "contract_id": contract, "terminated_at": wire_time(now),
+             "refund_evaluation_required": False}, now, now,
+        ).envelope()
+        db.execute("""
+            INSERT INTO core.outbox (tenant_id, event_id, event_type, producer, aggregate_type, aggregate_id,
+                aggregate_version, sequence_no, correlation_id, idempotency_key, classification, payload,
+                payload_sha256, occurred_at, emitted_at)
+            VALUES (%(tenant_id)s, %(event_id)s, %(event_type)s, %(producer)s, %(aggregate_type)s, %(aggregate_id)s,
+                %(aggregate_version)s, %(sequence_no)s, %(correlation_id)s, %(idempotency_key)s, %(classification)s,
+                %(payload)s::jsonb, %(payload_sha256)s, %(occurred_at)s, %(emitted_at)s)
+        """, dict(event, payload=json.dumps(event["payload"])))
+
+    source = PostgresTerminationEvidence(lambda: psycopg.connect(pg_env["worker_dsn"]), tenant)
+    assert source.verify_termination(event) is (not was_effective)
+    for change in ({"tenant_id": str(pg_env["b"]["tenant_id"])}, {"event_id": str(uuid4())},
+                   {"aggregate_id": str(uuid4())}, {"aggregate_version": version + 1}, {"sequence_no": True},
+                   {"payload": dict(event["payload"], customer_id=str(uuid4()))}):
+        assert not source.verify_termination(dict(event, **change))

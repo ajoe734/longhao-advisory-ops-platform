@@ -43,12 +43,12 @@
 | 現行欄位 | 儲存欄位 | 不變條件／資料庫保護 |
 |---|---|---|
 | 鍵 `(tenant_id, application_id, entitlement_ids)` | 唯一鍵同左，權益 UUID 一律小寫遞增 | 每筆申辦每組權益至多一列；兩個 worker 同時保留送出權時只有一筆成功 |
-| `state` | `state` | `unknown` 或 `acknowledged`；`pending` 以沒有列表示。`stopped` 是 `_activation` 依權益狀態算出的顯示值，不儲存 |
+| `state` | `state` | `pending`（首次查詢無回應）、`unknown` 或 `acknowledged`。`stopped` 是 `_activation` 依權益狀態算出的顯示值，不儲存 |
 | `command[0]`（送出的權益） | `entitlement_ids` | 不重複、屬該生效契約且為 `active`，筆數等於 `service_selections`（同 `_active_ids`，部分啟用不得送出）；寫入後不可變 |
 | `command[1]`（送出的組合） | `portfolio_refs` | `model_signal` 須等於綁定組合依碼位排序的結果；`standard_member` 恰一筆共用模型；`dedicated_member` 為 `[]`；寫入後不可變 |
 | `submitted_at` | `first_submitted_at`、`submission_count` | 首次送出時間，寫入後不可變，重送也不改。先查到回執、從未送出時為空，且 `submission_count = 0`；回執內容不符時停在 `unknown`，同樣保留這個狀態 |
-| `last_checked_at` | `last_checked_at` | 必填。來源最近一次有回應的時間；查詢失敗時不更新 |
-| `next_check_at` | `next_check_at` | 必填，不可往回。只有兩種情況可往後移：到期查詢（資料庫時鐘已過原定時間）並已升級，或同一交易內有重送列。提早查詢不得延後計畫 |
+| `last_checked_at` | `last_checked_at` | 僅 `pending` 為空。來源最近一次有回應的時間；查詢失敗時不更新 |
+| `next_check_at` | `next_check_at` | 必填，不可往回。可往後移的情況包括首次送出保留、到期查詢（資料庫時鐘已過原定時間）並已升級，或同一交易內有重送列。提早查詢不得延後計畫 |
 | `escalation_required_at` | `escalation_required_at` | 首次到期仍未確認時寫入，不得早於原定查詢時間，並須同時排定下次查詢；寫入後不可清除或改寫，重送後仍保留 |
 | `backfilled_at` | `backfilled_at` | 只能隨回執轉為 `acknowledged` 時寫入，之後不可改寫。空值表示回執由送出或重送直接取得；從未送出的列必須有值 |
 | `retried_at`、`not_executed_ref` | `subscription_activation_retry` 最近一筆 `resent` 的同名欄位 | 兩者必同時存在。現行字典在第二次重送時覆蓋前一次，資料表每次新增一列，前一次證據不會遺失 |
@@ -60,7 +60,7 @@
 | `receipt.received_at` | `receipt_received_at`、`receipt_payload` | 同一時刻且須帶時區 |
 | `receipt.adapter` | `adapter_name`、`receipt_payload` | 兩者相等 |
 
-回執缺任一鍵即拒絕；`unknown` 列不得帶任何回執欄位。`sync_idempotency_key`、`submission_count` 與 `lookup_count` 是持久化新增欄位，現行字典沒有對應值。查詢間隔 `RECHECK_INTERVAL`（合成值 15 分鐘）由服務計算後寫入，資料庫沒有預設值；正式間隔仍為 TBD。
+回執缺任一鍵即拒絕；`pending` 和 `unknown` 列不得帶任何回執欄位。`sync_idempotency_key`、`submission_count` 與 `lookup_count` 是持久化新增欄位，現行字典沒有對應值。查詢間隔 `RECHECK_INTERVAL`（合成值 15 分鐘）由服務計算後寫入，資料庫沒有預設值；正式間隔仍為 TBD。
 
 `_active_ids` 的其他條件仍由服務在寫入前判斷，資料庫不重複實作：付款條件為最新、權益在有效期間內、M02 各項把關通過，以及公司已核准該服務啟用。
 
@@ -113,7 +113,9 @@
 
 本表故意**不使用** `core.touch_version()`（該共用觸發器要求 `NEW.id`，本表以複合主鍵 `(tenant_id, application_id, sync_idempotency_key)` 識別），改用專屬 `contract.guard_subscription_activation_sync_update()`：
 
-1. **第一次處理**：先以 `lookup()` 查原事件。來源沒有回應時不寫任何列，等下次處理，因為直接送出可能重複先前的請求。
+1. **第一次處理**：先以 `lookup()` 查原事件。來源沒有回應時保存 `pending`、完整事件範圍、原鍵及下次查詢時間。送出與已答查詢次數均為零，首次送出和最近回答時間留空。到期未答按步驟 2 升級，不可人工重送。
+   - **首次取得回答**：已有 `pending` 列時，下列三種結果都使用完整主鍵、`state = 'pending'` 與 `version = $expected` 條件更新原列。異動前觸發器再次核對生效契約與當期權益。沒有更新到一列時須重讀，不得送出。保留既有升級時間，不得退回 `pending`。
+   - **首次送出保留**：僅從 `pending` 轉為 `unknown` 且查無回執時填入 `first_submitted_at`，觸發器將 `submission_count` 設為 1。交易提交後才可送出，並由首次送出時間計算下一次查詢。
    - **已有相符回執**：以 `submission_count = 0`、`backfilled_at = now` 直接寫入 `acknowledged` 列，不送出。
    - **已有回執但內容不符**：以 `submission_count = 0` 寫入 `unknown` 列並排定下次查詢，不送出，由到期升級交人員查明。
    - **沒有回執**：在交易 A 以 `state = 'unknown'`、`submission_count = 1`、`first_submitted_at = now`、`next_check_at` 與租戶內唯一且不可變之 `sync_idempotency_key` 寫入，commit 成功後才呼叫外部 `submit()`。`INSERT` 收到 `23505` 的 worker 沒有送出權，只能查詢。
@@ -124,7 +126,7 @@
    - 未到 `next_check_at`：不動 `next_check_at`。
    - 已到 `next_check_at` 仍未確認（含來源失敗）：同一次 `UPDATE` 寫入下次時間，`escalation_required_at` 為空時一併寫入。資料庫以自己的時鐘判斷是否到期；應用時鐘較快時會收到 `23514`，下一輪再處理即可。
    - 合成來源以 `(tenant_id, application_id, entitlement_ids)` 查詢、送出、確認未執行。事件編號由 `activation_ref` 以申辦及排序後權益摘要產生。正式 adapter 的冪等鍵仍待外部契約確認。續約時保留舊列與原回執，舊期未知也不重送。只將當期同步列投影至 `self.sync` 供既有讀者使用。
-   - `sync_idempotency_key`、`submission_count`、`entitlement_ids`、`portfolio_refs`、`first_submitted_at` 不可變：`longhao_m02` 沒有欄位級 `UPDATE`（`42501`），具完整更新權限之主體亦由觸發器拒絕（`23514`）。
+   - `sync_idempotency_key`、`submission_count`、`entitlement_ids`、`portfolio_refs` 不可變：`longhao_m02` 沒有欄位級 `UPDATE`（`42501`），具完整更新權限之主體亦由觸發器拒絕（`23514`）。離開 `pending` 後，觸發器禁止改寫 `first_submitted_at`。
 3. **收到回執轉終態（交易 B）**：
    - 核驗回執符合 `application_id`、`receipt_ref`、`adapter`、`entitlement_ids`、`portfolio_refs`、`received_at`（`CHECK` 與觸發器亦驗證鍵值與陣列順序完全一致，缺鍵即拒）後，以 CAS 更新為 `state = 'acknowledged'`。
    - 回執由 `submit()` 直接回傳時 `backfilled_at` 留空；由 `lookup()` 查回時必須填入查回時間。資料庫只能在從未送出時強制這一點，已送出的列由 repository 負責填對。
@@ -132,9 +134,9 @@
 
 ### 2.3 人員恢復開通（`retry_activation`）
 
-`request_sha256` 為 `{"application_id": "<uuid>"}` 緊湊 JSON 的 SHA-256。與現行程式相同，原因碼不在摘要內：同鍵、同申辦、不同原因仍是重播。
+依 OpenAPI 的 IdempotencyKey 規則，`activation_retry_digest` 將路徑的 `application_id`、命令的 `reason_code` 與 `event_ref`（省略時用 JSON null）組成物件。依鍵名排序、緊湊 JSON、UTF-8、不轉義非 ASCII 字元計算 SHA-256，將小寫十六進位結果存入 `request_sha256`。追蹤用的 correlation ID 不參與摘要。
 
-1. 先以 `(tenant_id, actor_id, idempotency_key)` 查 `contract.subscription_activation_retry`。同一申辦回 `replayed = true`；不同申辦回 `409 idempotency_conflict`。
+1. 先核對員工與契約作業員權限，再以 `(tenant_id, actor_id, idempotency_key)` 查 `contract.subscription_activation_retry`。摘要相同才回 `replayed = true`。摘要不同或舊紀錄無法核對時回 `409 idempotency_conflict`，保留原紀錄，禁止再次送出。合成 SQLite v2 可讀 v1，舊保留紀錄沒有原命令摘要，須查詢原開通結果。寫入 v2 後，舊讀取端不支援此格式。
 2. 契約或權益失效回 `activation_not_recoverable`。依當期完整權益集合核對，沒有同步列回 `activation_not_submitted`，相符回執已確認回 `activation_already_confirmed`。
 3. 在交易外呼叫 `lookup()` 與 `not_executed_ref()`。來源失敗回 `503`，不寫任何資料。
    - 沒有回執也沒有證據：回 `409 activation_result_unknown`。只更新 `last_checked_at` 與 `lookup_count` 並先 commit，不留收據或重送列，原鍵之後仍可使用。
@@ -146,7 +148,7 @@
    - 同鍵並行：收據唯一鍵只讓一筆成立。不同鍵並行：`UNIQUE (tenant_id, application_id, not_executed_ref)` 讓同一份證據只能重送一次。落敗者收到 `23505`，**不得**呼叫 `submit()`，應另開交易從步驟 1 重讀。
    - `resent` 列若沒有在同一交易把 `next_check_at` 排到 `retried_at` 之後，`COMMIT` 時由延遲觸發器拒絕。否則下一輪查詢會以舊請求的到期時間誤升級。
 5. **重送保留後、送出前中斷**：與首次送出相同，重送列已成立但外部可能沒收到。原證據已用過，須取得來源新的未執行證據才能再送。
-6. **比現行程式嚴格之處**：現行合成來源可重複提出相同字串的證據；資料庫要求每次未執行的證據編號不同。正式來源是否提供逐次唯一的編號，待外部契約確認（TBD）；未確認前不得以固定字串代替。
+6. 合成服務及資料庫都要求同一申辦每次未執行的證據編號不同。正式來源是否提供逐次唯一的編號，待外部契約確認（TBD）；未確認前不得以固定字串代替。
 
 ### 2.4 租戶隔離與最小權限
 
@@ -154,7 +156,7 @@
 
 - 六張表皆啟用（`subscription_terms` 檢視以呼叫者權限執行，沿用同一政策） `ENABLE ROW LEVEL SECURITY` 與 `FORCE ROW LEVEL SECURITY`，政策比對 `tenant_id = core.current_tenant_id()`（`USING` 與 `WITH CHECK`）。未設定 `app.tenant_id` 時 `SELECT` 固定 0 列、`INSERT` 固定遭 `42501` 拒絕。
 - `REVOKE ALL ... FROM PUBLIC`。
-- `longhao_m02`：綁定、改版、交接、請求與重送五張表僅 `SELECT, INSERT`；`subscription_activation_sync` 僅 `SELECT, INSERT` 與白名單欄位級 `UPDATE (version, state, lookup_count, last_checked_at, next_check_at, escalation_required_at, backfilled_at, receipt_ref, receipt_received_at, adapter_name, receipt_payload, updated_at)`；五張表均**無 DELETE**。
+- `longhao_m02`：綁定、改版、交接、請求與重送五張表僅 `SELECT, INSERT`；`subscription_activation_sync` 僅 `SELECT, INSERT` 與白名單欄位級 `UPDATE (version, state, lookup_count, first_submitted_at, last_checked_at, next_check_at, escalation_required_at, backfilled_at, receipt_ref, receipt_received_at, adapter_name, receipt_payload, updated_at)`；五張表均**無 DELETE**。
 - `longhao_audit`：六張表與檢視僅 `SELECT`。
 
 ## 3. UX5-PRICING 報價接受與申辦的交接欄位及後續寫入順序

@@ -42,8 +42,16 @@ op('M02','get','/applications/{application_id}/customer-signature','get_customer
 op('M02','post','/webhooks/customer-signatures','receive_customer_signature','CustomerSignatureCallback','CallbackReceipt','驗證客戶簽署完成回呼','signature_adapter','integration',202)
 op('M02','get','/applications/{application_id}/company-acceptance','get_company_acceptance_review',None,'CompanyAcceptanceReview','讀取承接決定所依據的申辦版本、簽署、審查與收款引用','company_acceptor,contract_operator')
 op('M02','post','/applications/{application_id}/company-acceptance','decide_company_acceptance','CompanyAcceptanceRequest','CompanyAcceptance','KYC、適合度與 AML clearance 完成後記錄公司承諾','company_acceptor',cas=True)
-op('M02','get','/contracts/{contract_id}','get_contract',None,'Contract','查看契約成立、生效與服務期間','contract_operator','customer')
+contract_changes=('create_contract_amendment','terminate_contract','record_renewal_instruction')
+change_key={'type':'string','minLength':8,'maxLength':128,'pattern':'^[A-Za-z0-9._:-]+$'}
+op('M02','get','/contracts/{contract_id}','get_contract',None,'Contract','查看契約成立、生效與服務期間','contract_operator','customer',
+   extra_params=[
+    {'in':'header','name':'X-Contract-Change-Operation','required':False,'schema':{'type':'string','enum':list(contract_changes)},'description':'契約營運查詢本人原操作時，與 X-Contract-Change-Key 一併提供。'},
+    {'in':'header','name':'X-Contract-Change-Key','required':False,'schema':dict(change_key),'description':'原操作的 Idempotency-Key，須同時指定操作。查無回執時仍須保留待查。'}])
 op('M02','post','/contracts/{contract_id}/amendments','create_contract_amendment','AmendmentRequest','Application','升級或變更形成新申辦與明確差額','contract_operator','customer',201,True)
+op('M02','post','/contracts/{contract_id}/renewal-instructions','record_renewal_instruction','RenewalInstructionRequest','Contract',
+   '依客戶原件登記本期的自動續訂授權或不續約','contract_operator',cas=True,event='contract.renewal_instruction_recorded',
+   description='依契約版本核對同一期完整服務及本人原件。明示不續約時停止本期提案，保留已付權益至期末。結果未知時以原操作與原鍵查詢 get_contract。')
 op('M02','post','/contracts/{contract_id}/termination','terminate_contract','TerminationRequest','Contract','記錄契約終止及退款評估','contract_operator',cas=True)
 op('M02','get','/customers/{customer_id}/entitlements','list_customer_entitlements',None,'EntitlementPage','列示服務權限及有效區間','contract_operator','customer')
 op('M02','post','/contracts/{contract_id}/entitlement-evaluations','evaluate_entitlements','EntitlementEvaluationRequest','EntitlementDecision','授權系統重算條件而非任意開通','entitlement_service','service',202,True)
@@ -357,6 +365,12 @@ add('CompanyAcceptanceReview',{'id':U,'tenant_id':U,'version':POS,'customer_id':
     'registration_items只提供給公司承接人。')
 resource('Contract',{'customer_id':U,'application_id':U,'package_version_id':U,'state':enum('pending_company_acceptance','accepted','effective','suspended','expired','terminated'),'customer_signed_at':T,'company_accepted_at':nullable(T),'effective_at':nullable(T),'service_starts_at':nullable(T),'service_ends_at':nullable(T),'terminated_at':nullable(T),'termination_requested_at':nullable(T),'termination_effective_at':nullable(T),'service_selections':arr(ref('ServiceSelection'),1,10),'preceding_contract_id':nullable(U)})
 add('AmendmentRequest',{'amendment_type':enum('upgrade','renewal','scope_change'),'new_package_version_id':U,'service_selections':arr(ref('ServiceSelection'),1,10),'effective_at':T,'opportunity_id':nullable(U),'customer_consent_evidence_id':U},['amendment_type','new_package_version_id','service_selections','effective_at'])
+renewal_decisions=('declined','authorized')
+renewal_services={**arr(U,1,20),'uniqueItems':True}
+add('RenewalInstructionRequest',{
+    'decision':enum(*renewal_decisions),'contract_service_ids':renewal_services,
+    'requested_at':T,'customer_request_evidence_id':U,
+},d='原件載明的 UTC 請求時間及指定契約同一期的全部服務。授權須在該期付款前取得。登記意願不執行扣款、增訂或終止。')
 add('TerminationRequest',{'requested_at':T,'effective_at':T,'reason_code':string(maxlen=80),'customer_request_evidence_id':U,'refund_evaluation_required':B})
 resource('Entitlement',{'customer_id':U,'contract_id':U,'service_code':string(maxlen=80),'state':enum('locked','eligible','active','suspended','expired','revoked'),'valid_from':T,'valid_until':T,'last_decision_id':U,'restriction_codes':arr(string(maxlen=80),0,20)})
 add('EntitlementEvaluationRequest',{'cause_event_id':U,'policy_version':string(maxlen=80),'evaluation_at':T},['cause_event_id','policy_version'])
@@ -830,7 +844,15 @@ for name, discriminator, success in [('CustomerSignatureCallback','result','sign
 # discard the read APIs those tasks already merged into api/openapi.yaml.
 # GAP-M02-CONTRACT-SERVICES
 add('ContractServiceRead',{'contract_service_id':U,'service_code':string(maxlen=80),'service_period_start':T,'service_period_end':T,'untaxed_service_amount':ref('Money'),'status':enum('locked','eligible','active','suspended','expired','revoked')},d='M02 contract.contract_service 的可開立發票讀取投影；status 為相應 entitlement 的目前安全狀態。')
+S['ContractServiceRead']['properties'].update({
+    'auto_renew':{**B,'description':'客戶是否已授權該期自動續訂。單憑關閉狀態不能推定客戶拒絕續約。'},
+    'can_authorize_renewal':{**B,'description':'契約營運可憑原件登記該期付款前授權時才為真。全組服務均須符合。'},
+    'renewal_instruction':{**nullable(enum(*renewal_decisions)),'description':'declined 表示客戶明示不續約，authorized 表示已授權。未登記時為空。'},
+})
 S['Contract']['properties']['services']={'type':'array','description':'此契約下所有服務期；`contract_service_id` 可直接用於 M14 InvoiceLineCreate。','items':ref('ContractServiceRead'),'minItems':1,'maxItems':200}
+S['Contract']['properties']['change_receipt']=obj({
+    'operation':enum(*contract_changes),'key':change_key,'actor_id':U,'contract_version':POS,'request_sha256':SHA,
+},desc='僅限 get_contract 查得本人於指定契約的成功回執。版本為原操作寫入後的契約版本，摘要涵蓋 contract_id 與原請求本文。')
 # GAP-M03-SUITABILITY-READ
 add('SuitabilityAssessmentList',{'items':{'type':'array','items':ref('SuitabilityAssessment')}})
 op('M03','get','/applications/{application_id}/suitability-assessments','list_suitability_assessments',None,'SuitabilityAssessmentList','依申請列出適合度評估歷史','suitability_reviewer',
@@ -993,7 +1015,8 @@ subscription_plan = enum('model_signal','standard_member','dedicated_member')
 subscription_check = enum('pending','passed','failed')
 add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
 add('SubscriptionRevision',{'plan_id':subscription_plan,'handoff_id':nullable(U)},['plan_id'])
-add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80)})
+add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80),
+    'event_ref':{**string('申辦進度所示的原開通事件。若與目前權益不符，回傳 409 並要求重新查詢。',128),'minLength':1}},['reason_code'])
 add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxlen=120)),'service_scope':nullable(string(maxlen=300)),
     'fixed_price':nullable(ref('Money')),'billing_interval':nullable(enum('month','year','one_time')),'capacity':nullable(POS),'package_version_id':nullable(U),
     'shared_model_ref':nullable(string(maxlen=160)),'policy_status':enum('TBD'),'pricing_mode':enum('fixed'),'simulation':B,
@@ -2387,6 +2410,10 @@ evt('application.revised','M01','M02','application',{'application_id':U,'custome
 evt('application.customer_signed','M02','M01,M03,M04,M10','application',{'application_id':U,'customer_signature_id':U,'package_version_id':U,'document_sha256':SHA,'customer_signed_at':T},'customer_confidential')
 evt('application.company_decided','M02','M01,M10,M14','application',{'application_id':U,'acceptance_id':U,'decision':enum('accept','reject','request_changes'),'contract_id':nullable(U)},'customer_confidential')
 evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')
+evt('contract.renewal_instruction_recorded','M02','M10,M11,M14','contract',{
+    'contract_id':U,'customer_id':U,'contract_service_ids':renewal_services,'decision':enum(*renewal_decisions),
+    'service_ends_at':T,'recorded_at':T,
+},'customer_confidential','更新該契約指定服務期的續約意願。消費端核對最新版本，保留已付權益，不據此直接收款。')
 evt('member_portfolio.changed','M02','M02','member_portfolio_workspace',{'contract_id':U,'change':enum('authorization','portfolio','adoption')},'customer_confidential','親帶工作區的最小變更引用；接收端重查會員授權、Profile 與權益。')
 evt('contract.terminated','M02','M09,M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'terminated_at':T,'refund_evaluation_required':B},'customer_confidential')
 evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,'customer_id':U,'contract_id':U,'state':enum('locked','eligible','active','suspended','expired','revoked'),'decision_id':U,'valid_until':T},'customer_confidential')

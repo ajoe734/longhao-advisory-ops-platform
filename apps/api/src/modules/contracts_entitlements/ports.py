@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from .domain import (
     ApplicationSnapshot,
@@ -142,7 +142,8 @@ class WebhookVerifierPort(Protocol):
 class FakeApplicationSource:
     is_fake = True
 
-    def __init__(self) -> None:
+    def __init__(self, current: Callable[[str, str], ApplicationSnapshot | None] | None = None) -> None:
+        self._current = current
         self._rows: dict[tuple[str, str], ApplicationSnapshot] = {}
 
     def register(self, snapshot: ApplicationSnapshot) -> None:
@@ -162,6 +163,8 @@ class FakeApplicationSource:
 
     def get(self, tenant_id: str, application_id: str) -> ApplicationSnapshot:
         row = self._rows.get((tenant_id, application_id))
+        if row is not None and self._current is not None:
+            row = self._current(tenant_id, application_id)
         if row is None:
             raise NotFoundError("application was not found")
         return row

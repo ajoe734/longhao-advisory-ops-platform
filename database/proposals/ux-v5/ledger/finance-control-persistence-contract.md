@@ -48,7 +48,10 @@ UX5-LEDGER-DEV-9 交付，接回 [UX5-LEDGER](../../../../project/ux-v5-workpack
 | 集合 | 狀態 | 資料表 | 說明 |
 | --- | --- | --- | --- |
 | `webhook_receipts` | 補充 | `finance.provider_callback_receipt` | `core.inbox` 必填 schema 版本、aggregate 版本與序號，供應商回呼沒有這些值。 |
-| `inbox` | 沿用 | `core.inbox` | `InboxReceipt` 缺少的 `schema_version`、`aggregate_type`、`aggregate_version` 取自同租戶 `core.outbox` 的原事件。 |
+| `inbox` | 沿用 | `core.inbox` | 從同租戶原事件補齊 schema 與聚合類型，核對聚合版本。 |
+| `period_closes` | 補充 | `finance.period_close` | 按期別追加核准版本，保留原控制摘要與揭露。 |
+| `period_corrections` | 補充 | `finance.period_correction` | 以原關帳版本及認列為依據，依版本更新更正申請。 |
+| `renewal_notices` | 補充 | `finance.renewal_notice` | 每筆已套用的 M02 意願與收件紀錄一起追加。允許先於契約生效，不觸發扣款。缺件或契約版本不符時阻擋讀取，既有收件須先依原事件補齊。 |
 | `outbox` | 沿用 | `core.outbox` | `next_attempt_at` 對應 `available_at`。 |
 | `idempotency` | 沿用＋補充 | `core.idempotency_record`、`finance.command_response` | 共用表所有模組都可讀，只存定位資訊與狀態碼。原回應與原錯誤存 M14 私有表，用 `json` 保留欄位順序。`expires_at` 必填，保存期限待核定。 |
 | `audit_events` | 沿用 | `core.audit_event` | M14 只能新增，不能讀取。`failed` 對應 `error`。分級對應待核定。 |

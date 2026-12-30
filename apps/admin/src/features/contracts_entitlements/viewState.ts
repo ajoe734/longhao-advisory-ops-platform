@@ -23,7 +23,3 @@ export function failedState<T>(error: unknown, previous?: T): ViewState<T> {
 export function isAllowed(allowedActions: string[], operationId: string): boolean {
   return allowedActions.includes(operationId);
 }
-
-export function newIdempotencyKey(prefix: string): string {
-  return `${prefix}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-}

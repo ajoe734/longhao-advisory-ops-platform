@@ -161,6 +161,22 @@ class QuoteVersion:
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), default=lambda d: d.isoformat())
         return sha256(payload.encode()).hexdigest()
 
+    def document(self) -> dict:
+        """The conditions a customer may see. Policy, opportunity and contract references stay inside."""
+        return customer_terms(self.quote_id, self.number, self.terms)
+
+
+def customer_terms(quote_id: str, number: int, t: FixedTerms) -> dict:
+    return {
+        "quote_id": quote_id, "version": number,
+        "service_code": t.service_code, "service_scope": t.service_scope,
+        "fixed_price": {"amount": t.amount, "currency": t.currency},
+        "billing_interval": t.billing_interval, "relationship": t.relationship,
+        "service_start": t.service_start.isoformat(), "service_end": t.service_end.isoformat(),
+        "start_condition": t.start_condition, "withdrawal_condition": t.withdrawal_condition,
+        "valid_from": t.valid_from.isoformat(), "valid_until": t.valid_until.isoformat(),
+    }
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VerifiedReview:
@@ -173,9 +189,14 @@ class VerifiedReview:
     action: Literal["approve", "return", "withdraw"]
     decided_at: datetime
     reason: str | None = None
+    fields: tuple[str, ...] = ()  # The terms a return asks to change. Empty when only the reason says so.
 
     def __post_init__(self) -> None:
         _labels(self.quote_digest, self.evidence_id, self.actor_id, self.authority_ref, self.action)
+        if (type(self.fields) is not tuple or len(set(self.fields)) != len(self.fields)
+                or any(name not in FixedTerms.__dataclass_fields__ for name in self.fields)
+                or (self.fields and self.action != "return")):
+            raise ValueError("invalid returned fields")
         _normalize_times(self, "decided_at")
         if self.action not in ("approve", "return", "withdraw"):
             raise ValueError("invalid review decision")
@@ -366,6 +387,8 @@ class Quote:
     changes: tuple[str, ...] = ()
     plan: PlanEvidence | None = None  # None only for rows stored before the plan was checked
     period_conflict: PeriodConflict | None = None  # None for parallel or rows stored before period check
+    # The assessed need and source these terms rest on. None rests on the recorded need and the approved plan alone.
+    assessment: str | None = None
 
     def __post_init__(self) -> None:
         q = self.snapshot
@@ -377,6 +400,8 @@ class Quote:
         if (type(self.delivery_requested) is not bool or type(self.changes) is not tuple
                 or any(name not in FixedTerms.__dataclass_fields__ for name in self.changes)):
             raise ValueError("invalid delivery or revision history")
+        if self.assessment is not None:
+            _labels(self.assessment)
         created, updated = q.created_at, self.updated_at
         if updated < created or type(self.receipts) is not tuple or type(self.plan) not in (PlanEvidence, type(None)):
             raise ValueError("invalid quote history")
@@ -429,7 +454,23 @@ class Quote:
         changes = tuple(k for k, value in asdict(terms).items() if getattr(self.snapshot.terms, k) != value)
         if self.review and self.review.action == "return" and not changes:
             raise ValueError("returned terms require a change")
+        if self.review and not set(self.review.fields) <= set(changes):
+            raise ValueError("a returned field is unchanged")
         return Quote(snapshot=q, version=self.version + 1, updated_at=now, changes=changes)
+
+    @property
+    def consented(self) -> bool:
+        return any(r.outcome == "accepted" for r in self.receipts)
+
+    def answerable(self, now: datetime) -> bool:
+        """The customer's answer to this version still counts. Withdrawal, refusal and expiry end that."""
+        return (self.withdrawal is None and all(r.outcome != "rejected" for r in self.receipts)
+                and _instant(now) < self.snapshot.terms.valid_until)
+
+    def reply_unknown(self, now: datetime) -> bool:
+        """An open lookup on a version the customer could still have accepted. Expiry closes it."""
+        decision = self._decision()
+        return decision is not None and decision.outcome == "unknown" and self.answerable(now)
 
     def _decision(self) -> VerifiedReceipt | None:
         # Do not count a read or delivery as consent. An unresolved lookup blocks
@@ -484,16 +525,7 @@ class Quote:
     def customer_preview(self, *, now: datetime, policy: VerifiedPolicy | None) -> dict:
         if self.status(now=now, policy=policy) != "awaiting_customer":
             raise ValueError("quote is not available for presentation")
-        q, t = self.snapshot, self.snapshot.terms
-        return {
-            "quote_id": q.quote_id, "version": q.number,
-            "service_code": t.service_code, "service_scope": t.service_scope,
-            "fixed_price": {"amount": t.amount, "currency": t.currency},
-            "billing_interval": t.billing_interval, "relationship": t.relationship,
-            "service_start": t.service_start.isoformat(), "service_end": t.service_end.isoformat(),
-            "start_condition": t.start_condition, "withdrawal_condition": t.withdrawal_condition,
-            "valid_from": t.valid_from.isoformat(), "valid_until": t.valid_until.isoformat(),
-        }
+        return self.snapshot.document()
 
     def receive(self, receipt: VerifiedReceipt, *, expected_version: int, now: datetime,
                 policy: VerifiedPolicy | None) -> Quote:

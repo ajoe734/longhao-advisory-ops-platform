@@ -1,5 +1,7 @@
 # UX5-CATALOG 差異表與驗收對照（UC-02、S02.1、S02.2）
 
+最新證據見 [#748 關閉後的乾淨分支複驗](#post748)。
+
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
 本輪見 [#737 合併後的停售與審查摘要退修](#post737)。保留 [#737 的 UAT 失敗與複驗](#pr737-uat)、[#737 新分支複驗](#pr737-recheck)、[#686 歷史紀錄](#pr686-recheck)、[#654 合併後退修與 S02.1 驗證](#post654)、[§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
@@ -1710,3 +1712,50 @@ catalog_tests qa/test_ux_v4_crm.py qa/test_ux_v4_compliance.py \
 首輪 Python 428 過、2 敗，App 146 過、1 敗，各退出 1。兩個恢復測試向新程式寫入錯版暫停，現在先驗證拒絕且不寫入，再由隔離的正式審查流程產生同形歷史列，載入合成讀取模型，保留舊資料不得恢復的斷言。
 `ux5-review-inflight.test.mjs` 將驗證「立即生效」的取消測試改用已核定版，未核定稿另驗暫停審查文案。
 Foundation 首次因暫存建置尚未放到 `apps/admin/dist` 造成 3 個 ENOENT、退出 1，放回同一建置後重跑通過。
+
+<a id="post748"></a>
+
+## §0.7 接續 #748 的獨審與行為複驗（2026-12-30）
+
+依 [#748 關閉說明](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/748#issuecomment-8225768838) 保留原分支。
+#748 從 `4b74bc8795006fa30c5393fb1d1f9123e09cd70b` 到 `629c2123a4a32d0f3e8dead2946a7f94bf2c9330` 的 17 檔差異由 Codex 實作。
+原分支相對 dev 共 138 筆提交，含 Antigravity2 在先前工作撰寫的 7 筆。這次從 `8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32` 另開 `codex/ux5-catalog-review`。
+移植提交 `51ad7671ca8ddd647afa5a15cad13838c3b0d411` 的 17 檔逐一與來源比對相同，保留 dev 後續三個 PR 的所有變更。
+Supervisor release `63f3b9f6` 的 `_source_independent` 唯讀預檢對指定審查者由 False 變為 True。正式獨審另由 Antigravity2 對交接 SHA 執行。
+
+沿用 [#737 退修逐項定位、修正與完整命令](#post737) 及[子流程步驟](#子流程步驟)。將同三份測試套到本輪 dev 基準，在行程內用合成身分、記憶體儲存及替身供應者重現，然後在移植提交執行相同測試。Python 3.12.3、Node 22.23.5。
+
+| 觸發情境 | 正式路徑 | dev 加測試 → 移植版 |
+| --- | --- | --- |
+| B-E02、C-2～5，已有核定版卻從待產品、研究、法遵、說明稿或待回執／已同步的前版停售 | `PortfolioCatalogService.review`、`listing.can_restrict`、`_staff_response` | 6 例錯版回 200 → 全回 409 且未寫入。最新核定版停售後可查恢復條件 |
+| A-4、C-1～3，A1 生效、A2 排程、A3 待審。會員另有已選模型的申辦交接 | `preview_service_impact`、`blocked_for_sale`、M03 選配與 M02 建單 | 多一個可停售的草稿 → 只允許 A2。原錯版停售後申辦回 201 → 拒絕錯版，正確停售後申辦回 409，無關模型保留 |
+| S02.1／S02.2，錯版操作與開窗後換版 | `CatalogWorkbench`、`CatalogSession.refused` | 三個錯版入口情境及一個緊急限制競態共 4 敗 → 4 過，重讀最新核定版且未自動重送 |
+| S02.2，產品送審、重開、查原同步回執及主機狀態 | `CatalogReviewConfirmation`、`SyncField`、`catalog-host.mjs` | 拒權仍可編輯、無查詢入口、undefined/14 共 3 敗 → 3 過。唯讀摘要僅能取消，查原筆後可見 0 → 1，核定事件仍一筆，合成主機顯示 1/14 |
+| `operational_acceptance_sha` | 合併後從新的 merge SHA 重跑 UC-02-A／B／C、六例外、選配、申辦與恢復 | 待同版獨審、完整 CI 和合併。既有 API、RBAC、事件與 migration 均未變更 |
+| `ux_v5_acceptance_report` | 合併後依同版 Windows 1440×900 繁中原圖、TAP 與收據驗證 | 待驗。Windows 收證工具仍鎖 #654 且要求拒權表單可編輯，需維護者更新。VM 未執行瀏覽器或 PG16，實際外部供應者未驗 |
+
+重現命令從乾淨的交審分支根目錄執行，管理端需已安裝相依套件。兩組在基準分別 8 敗和 7 敗，均退出 1。移植版分別 8 過和 7 過，均退出 0。
+另跑 QA4 9 過、Foundation 3 過、型別、建置、JS 語法及契約檢查退出 0。Vite 提醒主檔超過 500 kB。
+首次執行時暫存工作樹消失，Python 與 App 均退出 1。從已推送提交還原後，複製的相依目錄多一層連結，載入兩份 React，App 7 敗、Foundation 3 敗。移除測試副本的巢狀連結，重建並核對只載入一份 React 後重跑。兩次環境問題均排除於產品重現計數。
+最終提交只補本文件。新 PR 本文列交審完整 SHA、回歸結果與同版快檢連結，舊版 CI 不沿用。
+
+```bash
+base=8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32
+src=629c2123a4a32d0f3e8dead2946a7f94bf2c9330
+patch=51ad7671ca8ddd647afa5a15cad13838c3b0d411
+git diff --exit-code "$src" "$patch" -- $(git diff --name-only "$base" "$patch")
+git diff --exit-code "$patch" HEAD -- . ':!tests/modules/catalog/ux5-catalog-acceptance.md'
+red="$(mktemp -d)"
+git archive "$base" apps/admin apps/api tests/modules tests/e2e qa api events config mocks project/module-manifest.json workers | tar -x -C "$red"
+git archive "$patch" apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/test_ux5_catalog_{subflow_behavior,sales}.py | tar -x -C "$red"
+ln -s "$PWD/apps/admin/node_modules" "$red/apps/admin/node_modules"
+export LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+for root in "$red" "$PWD"; do
+  (
+    cd "$root" || exit 2
+    export PYTHONPATH=.:apps/api/src
+    python3 -m pytest -q -p no:cacheprovider --tb=short tests/modules/catalog/test_ux5_catalog_{subflow_behavior,sales}.py -k 'wrong_revision_pause or scheduled_pause_target'
+    node --test --test-reporter=tap --test-name-pattern='S02.2 (host|denied|sync unknown|wrong revision|stale emergency)' apps/admin/tests/catalog-subflows.test.mjs
+  )
+done
+```
