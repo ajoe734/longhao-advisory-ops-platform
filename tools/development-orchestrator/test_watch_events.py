@@ -407,5 +407,239 @@ class RenderWakeupMessageTests(unittest.TestCase):
             self.assertEqual(watch_events.build_branch_protocol_block(**kwargs), "")
 
 
+class WriteScopeSnapshotAndQueueGuardTests(unittest.TestCase):
+    def test_build_snapshot_preserves_write_scopes_and_version(self) -> None:
+        config = {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+                "handoffs_path": "handoffs",
+            },
+            "events": {"pending_handoff_statuses": ["pending"]},
+        }
+        scopes = ["apps/api/src/modules/commissions/"]
+        status = {
+            "tasks": [
+                {
+                    "id": "UX5-ATTRIBUTION",
+                    "status": "backlog",
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "write_scopes": scopes,
+                    "write_scope_version": 3,
+                }
+            ],
+            "handoffs": [],
+        }
+        snap = watch_events.build_snapshot(config, status)
+        task_snap = snap["tasks"]["UX5-ATTRIBUTION"]
+        self.assertEqual(task_snap["write_scopes"], scopes)
+        self.assertEqual(task_snap["write_scope_version"], 3)
+        # Shallow copy isolation.
+        scopes.append("mutated/")
+        self.assertEqual(task_snap["write_scopes"], ["apps/api/src/modules/commissions/"])
+
+    def test_queue_delivery_event_rejects_drifted_write_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            status_path = tmp / "ai-status.json"
+            event_queue_path = tmp / "event-queue.jsonl"
+            status_path.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "id": "UX5-ATTRIBUTION",
+                                "status": "backlog",
+                                "owner": "Claude2",
+                                "reviewer": "Claude",
+                                "write_scopes": ["apps/api/src/modules/crm/"],
+                                "write_scope_version": 2,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = {
+                "schema": {
+                    "tasks_path": "tasks",
+                    "task_id_field": "id",
+                    "status_field": "status",
+                    "assignee_field": "owner",
+                    "reviewer_field": "reviewer",
+                    "handoffs_path": "handoffs",
+                },
+                "paths": {
+                    "status_file": str(status_path),
+                    "event_queue": str(event_queue_path),
+                    "activity_log": str(tmp / "activity.jsonl"),
+                    "task_briefs_dir": str(tmp / "task-briefs"),
+                },
+                "agents": {
+                    "claude2": {
+                        "id": "claude2",
+                        "display_name": "Claude2",
+                        "provider": "claude2",
+                        "adapter": "codex",
+                    }
+                },
+                "providers": {"claude2": {"delivery_mode": "codex"}},
+            }
+            stale_event = {
+                "key": "UX5-ATTRIBUTION:owner:Claude2:backlog",
+                "task_id": "UX5-ATTRIBUTION",
+                "target_agent": "Claude2",
+                "reason": "assignee_changed",
+                "task": {
+                    "id": "UX5-ATTRIBUTION",
+                    "status": "backlog",
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "write_scopes": ["apps/api/src/modules/commissions/"],
+                    "write_scope_version": 1,
+                },
+            }
+            self.assertFalse(watch_events.queue_delivery_event(config, stale_event))
+            self.assertFalse(event_queue_path.exists())
+
+            fresh_event = {
+                **stale_event,
+                "task": {
+                    **stale_event["task"],
+                    "write_scopes": ["apps/api/src/modules/crm/"],
+                    "write_scope_version": 2,
+                },
+            }
+            self.assertTrue(watch_events.queue_delivery_event(config, fresh_event))
+            queued = [json.loads(l) for l in event_queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["metadata"]["task"]["write_scope_version"], 2)
+
+    def test_run_scan_merges_watcher_fields_without_clobbering_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            status_path = tmp / "ai-status.json"
+            state_path = tmp / "state.json"
+            status_path.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "id": "T-1",
+                                "status": "backlog",
+                                "owner": "Claude",
+                                "reviewer": "Codex",
+                            }
+                        ],
+                        "handoffs": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "version": 6,
+                        "workers": {"w-live": {"run_id": "w-live", "task_id": "T-1", "status": "running"}},
+                        "seen_event_keys": {"existing": "2026-12-28T00:00:00Z"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = {
+                "schema": {
+                    "tasks_path": "tasks",
+                    "task_id_field": "id",
+                    "status_field": "status",
+                    "assignee_field": "owner",
+                    "reviewer_field": "reviewer",
+                    "handoffs_path": "handoffs",
+                },
+                "paths": {
+                    "status_file": str(status_path),
+                    "state_file": str(state_path),
+                    "event_queue": str(tmp / "event-queue.jsonl"),
+                    "activity_log": str(tmp / "activity.jsonl"),
+                },
+                "events": {"enqueue_runtime_events": False},
+                "watcher": {"max_seen_events": 2000, "replay_on_start": False},
+            }
+            stale_state = {"workers": {}, "pending_handoff_keys": [], "seen_event_keys": {}}
+            watch_events.run_scan(config, stale_state, replay=False)
+            disk_first = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn("w-live", disk_first["workers"])
+            self.assertIn("T-1", disk_first["watcher"]["task_snapshots"])
+
+            stale_state["workers"] = {}
+            watch_events.run_scan(config, stale_state, replay=False)
+            disk_second = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn("w-live", disk_second["workers"])
+
+    def test_compute_events_and_queue_skip_closed_task_assignee_changed(self) -> None:
+        config = {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+                "handoffs_path": "handoffs",
+            },
+            "events": {
+                "enqueue_runtime_events": True,
+                "watch_assignee_changes": True,
+                "watch_reviewer_changes": True,
+                "review_statuses": ["review"],
+                "pending_handoff_statuses": ["pending"],
+            },
+        }
+        previous = {
+            "watcher": {
+                "task_snapshots": {
+                    "DONE-1": {"id": "DONE-1", "status": "done", "owner": "Codex", "reviewer": "Codex2"}
+                }
+            },
+            "pending_handoff_keys": [],
+        }
+        current = {
+            "tasks": {
+                "DONE-1": {"id": "DONE-1", "status": "done", "owner": "Claude", "reviewer": "Claude2"}
+            },
+            "pending_handoffs": [],
+        }
+        self.assertEqual(watch_events.compute_events(previous, current, config), [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            status_path = tmp / "ai-status.json"
+            event_queue_path = tmp / "event-queue.jsonl"
+            status_path.write_text(
+                json.dumps({"tasks": [{"id": "DONE-1", "status": "done", "owner": "Claude", "reviewer": "Codex2"}]}),
+                encoding="utf-8",
+            )
+            qcfg = {
+                **config,
+                "paths": {
+                    "status_file": str(status_path),
+                    "event_queue": str(event_queue_path),
+                    "activity_log": str(tmp / "activity.jsonl"),
+                },
+                "agents": {"claude": {"id": "claude", "display_name": "Claude", "provider": "claude", "adapter": "codex"}},
+            }
+            ev = {
+                "key": "DONE-1:owner:Claude:done",
+                "task_id": "DONE-1",
+                "target_agent": "Claude",
+                "reason": "assignee_changed",
+                "task": {"id": "DONE-1", "status": "done", "owner": "Claude", "reviewer": "Codex2"},
+            }
+            self.assertFalse(watch_events.queue_delivery_event(qcfg, ev))
+            self.assertFalse(event_queue_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
