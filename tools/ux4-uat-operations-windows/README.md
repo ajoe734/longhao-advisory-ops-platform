@@ -15,20 +15,22 @@
 ## 執行紀錄（Commit A 正式收證）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
-> - **Commit A（`3bf6e2173cba6fcb6f503ec60a9a6a607f22145c`）**：分支 `claude2/ux4-uat-dev-10`（PR `#749`）僅移除 `operations.mjs:704` 行尾空白（修正 `quick-checks` Run `52793479992` `whitespace exit=2`），在代管 Windows Edge 重跑 `UC-01` 至 `UC-07` 共 35 項（Run `52810448418`）。`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return` 通過。`UC-03.exception` 與 `UC-03.recovered` 缺操作入口，維持未執行。受測版 `7253c900` 的 4 項已知產品缺陷仍失敗，收證工作以退出碼 `1` 結束並上傳完整原件。
+> - **Commit A（`f39033d3f00b79e6431fbd8ed4f19b24c2ee57c9`）**：分支 `antigravity2/ux4-uat-dev-10`（PR `#738`，接續 `9557b0a765ec1da93678a232404746c38104f819` 與 PR `#749` 退修）一次修完 `#749` 六組誤收退修（來源關聯、認領動作、成熟群組 ID、必要 HTTP 讀回、`UC-03.exception` 與 D7/D8 JS/Python 統一判決），在代管 Windows Edge 重跑 `UC-01` 至 `UC-07` 共 35 項（Run `52833891109`）。`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return` 通過。`UC-03.exception` 與 `UC-03.recovered` 缺操作入口，維持未執行。受測版 `7253c900` 的 4 項已知產品缺陷仍失敗，收證工作以退出碼 `1` 結束並上傳完整原件。
 > - **Commit B（README-only 紀錄提交）**：直接接在 Commit A 之後，只改三份批次 README。符合略過條件時，工作流不重跑收證。**略過不算通過，實測結果以 Commit A 原件為準，其中 6 項凍結 `M` 產品缺陷仍失敗。**
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `3bf6e2173cba6fcb6f503ec60a9a6a607f22145c` |
-| Run／attempt | [52810448418](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52810448418)／1 |
-| 主控台 Operations Receipt SHA-256 | `c6c738d5bfc5e8a5954d29d2431b8fcffe9ca1e815b42f7e5dfe5e1ec3695b0a` |
-| `records.json` SHA-256 | `33d2ad569baecf81737d5638b51de6aa56ba6ad81c7a6180b142411cfdb0b73c` |
-| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`6605919a1f46e2cea1210d740b11c99ef19c953b642d44c80c8ffb712a2aa919` |
-| 產物 | artifact ID `18264458820`，原始 ZIP `5518012` bytes，SHA-256 `cec1b66b274f75f0f70a1703a5ace59d31b8e11ab40f284ada858e60b2538919`。`77` 張 PNG，`58` 個相異雜湊。attempt 取自派工紀錄，原件沒有這個欄位 |
+| 收證提交（Commit A） | `f39033d3f00b79e6431fbd8ed4f19b24c2ee57c9` |
+| Run／attempt | [52833891109](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52833891109)／1 |
+| 主控台 Operations Receipt SHA-256 | `0fd6a8392075d768536e8c42eee74e653a0bd892d357fcd24ccdfac66552d9dd` |
+| `records.json` SHA-256 | `950f6d18187045836082136ce635caa9d0fd4b8518c31cbdae2b253d6b7578cc` |
+| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`2f3d0b18ded5ee54e5fc9dfd936b506548987e2b4101eb823a7a997e3f05547e` |
+| 產物 | artifact ID `18275398413`，原始 ZIP `5531996` bytes，SHA-256 `b36f7ffbb385a613947798271eece78fa482729bcce34a9d708cdf8a977485f2`。`77` 張 PNG，`58` 個相異雜湊。attempt 取自派工紀錄，原件沒有這個欄位 |
 | 35 項結果統計 | **`passed: 29`、`failed: 4`、`not_run: 2`** |
-| 離線核驗（本機） | `--verify --runner-sha 3bf6e2173cba6fcb6f503ec60a9a6a607f22145c --allow-item-failures` 退出 `0`；不加旗標（嚴格驗證）退出 `1`（`bundle contains 4 failed item(s)`）。`images_verified: 77`、`visual_review_required: true`、`acceptance: "pending"` |
+| 離線核驗（本機） | `--verify --runner-sha f39033d3f00b79e6431fbd8ed4f19b24c2ee57c9 --allow-item-failures` 退出 `0`；不加旗標（嚴格驗證）退出 `1`（`bundle contains 4 failed item(s)`）；錯版 `--runner-sha` 退出 `1`。`images_verified: 77`、`visual_review_required: true`、`acceptance: "pending"` |
 | `collect` 退出碼 | `1`（因 4 項產品缺陷 `failed`，依規工作失敗但仍上傳全部原件並續跑不受影響項目） |
+
+> DEV-7 前版 Commit A `3bf6e2173cba6fcb6f503ec60a9a6a607f22145c`／Run [`52810448418`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52810448418)／1：收據 `c6c738d5bfc5e8a5954d29d2431b8fcffe9ca1e815b42f7e5dfe5e1ec3695b0a`，`records` `33d2ad569baecf81737d5638b51de6aa56ba6ad81c7a6180b142411cfdb0b73c`，`operations` `6605919a1f46e2cea1210d740b11c99ef19c953b642d44c80c8ffb712a2aa919`，產物 `18264458820`／`5518012` bytes／ZIP SHA-256 `cec1b66b274f75f0f70a1703a5ace59d31b8e11ab40f284ada858e60b2538919`／`77` PNGs／`58` unique，`29/4/2`。
 
 > DEV-7 前版 Commit A `df149b911be8a314fcf194d8984156d2eb3030c9`／Run [`52785023808`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52785023808)／1：收據 `89bf2bb5c56c426f7f00f6c71c4e2a0309bd94a357b9671a501627b3add55cac`，`records` `03182ca6958fcaee0ab49b8bfd883d2a6875cf847f96c03538a7f2e84633db77`，`operations` `b7b2dde04b0ab63f7cd9f8fdfd8cf1705a4efa467bacf016d9e5a145848904ad`，產物 `18255821237`／`5492734` bytes／ZIP SHA-256 `384dde250ac1ae3c667be67c561d65b9314dd16f59558554d8c8c8996e3ffd22`／`77` PNGs，`29/4/2`。
 
@@ -225,4 +227,5 @@ python3 -B tools/ux4-uat-operations-windows/run_operations.py \
 - **`bd73acb5` 同版原件（前版紀錄）**：DEV-7 `29/4/2`、DEV-8 `32/1/2`、DEV-9 `70/1/18`，三份 ZIP 與收據摘要均已核對。上方 `a5830441` 條目是更早的前版紀錄。21 筆逐案結果、圖像核對限制與 390 列對帳見 [DEV-9 README 第七節](../ux4-uat-remaining-windows/README.md)。
 - **PR `#749` 退修（`6fb02c90` → `df149b91`）**：`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return` 及對照案 `UC-01.entry`、`UC-02.exception`、`UC-02.normal`、`UC-04.normal`，JS 與 Python 兩端都核對完整步驟、請求順序、輸入與實測值。留有缺件說明、含 5xx 或實測狀態碼不符的項目不得通過。`UC-03.exception` 維持未執行時，須保留 F03 兩位客戶的原始 ID、查詢步驟與畫面讀回。`bd73acb5` 的 DEV-7 原件仍通過新驗證器。新版同版原件結果見下一條與 [DEV-9 README 第八、九節](../ux4-uat-remaining-windows/README.md)。
 - **`df149b91` 同版原件（前版紀錄）**：Run `52785023808`／1、artifact `18255821237`（ZIP SHA-256 `384dde250ac1ae3c667be67c561d65b9314dd16f59558554d8c8c8996e3ffd22`、收據 `89bf2bb5c56c426f7f00f6c71c4e2a0309bd94a357b9671a501627b3add55cac`），`29/4/2`，嚴格驗證退出 `1`、完整性驗證退出 `0`；54 項實件反例、雙向混版反例與 Node `40/40` 詳見 [DEV-9 README 第九節](../ux4-uat-remaining-windows/README.md)。
-- **`3bf6e217` 同版原件（目前正式紀錄）**：僅移除 `operations.mjs:704` 行尾空白（修正 `quick-checks` Run `52793479992` `whitespace exit=2`）。Run `52810448418`／1、artifact `18264458820`（ZIP `5518012` bytes、SHA-256 `cec1b66b274f75f0f70a1703a5ace59d31b8e11ab40f284ada858e60b2538919`、收據 `c6c738d5bfc5e8a5954d29d2431b8fcffe9ca1e815b42f7e5dfe5e1ec3695b0a`），`29/4/2`，`77` PNG（`58` unique），嚴格驗證退出 `1`、完整性驗證退出 `0`。詳見 [DEV-9 README 第十節](../ux4-uat-remaining-windows/README.md)。
+- **`f39033d3` 同版原件（目前正式紀錄）**：修正 `#749` 六組退修（`manual_matrix.json` metadata 綁定、`UC-07.return` 雙控制項綁定與拒借 `UC-07.exception`、UUID 兩兩相異、`UC-02` `evidence_ref` 與動作序列、`UC-01.entry`/`UC-02.exception`/`UC-02.normal`/`UC-04.normal`/`UC-07.entry`/`UC-07.normal` 完整斷言、`UC-03.exception` JS/Python 統一判決含角色／截圖／metrics 200／reason label）。Run `52833891109`／1、artifact `18275398413`（ZIP `5531996` bytes、SHA-256 `b36f7ffbb385a613947798271eece78fa482729bcce34a9d708cdf8a977485f2`、收據 `0fd6a8392075d768536e8c42eee74e653a0bd892d357fcd24ccdfac66552d9dd`），`29/4/2`，`77` PNG（`58` unique），嚴格驗證退出 `1`、完整性驗證退出 `0`、錯版 `--runner-sha` 退出 `1`。詳見 [DEV-9 README 第十一節](../ux4-uat-remaining-windows/README.md)。
+- **`3bf6e217` 同版原件（前版紀錄）**：僅移除 `operations.mjs:704` 行尾空白（修正 `quick-checks` Run `52793479992` `whitespace exit=2`）。Run `52810448418`／1、artifact `18264458820`（ZIP `5518012` bytes、SHA-256 `cec1b66b274f75f0f70a1703a5ace59d31b8e11ab40f284ada858e60b2538919`、收據 `c6c738d5bfc5e8a5954d29d2431b8fcffe9ca1e815b42f7e5dfe5e1ec3695b0a`），`29/4/2`，`77` PNG（`58` unique），嚴格驗證退出 `1`、完整性驗證退出 `0`。詳見 [DEV-9 README 第十節](../ux4-uat-remaining-windows/README.md)。
