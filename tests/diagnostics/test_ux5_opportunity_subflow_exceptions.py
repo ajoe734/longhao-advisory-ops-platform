@@ -647,6 +647,21 @@ def test_ok_f_e01_an_unknown_payment_blocks_another_checkout(s, monkeypatch):
     assert not finance.snapshot().reconciliation_items
 
 
+def test_ok_f_e01_two_old_checkouts_that_both_settle_leave_one_owned_difference(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    invoice = renewal_invoice(s, member, originals(s, member)[0])
+    # The second row is seeded history. The case above proves that the product no longer opens it.
+    first, late = [payment_intent(s, member, invoice) for _ in range(2)]
+    assert [payment_result(s, row, "paid")["status"] for row in (first, late)] == ["accepted", "accepted"]
+    state = s.world.modules["M14"].repository.snapshot()
+    billed = state.invoices[s.world.tenant_id, invoice["id"]]
+    assert (billed.total_amount, billed.paid_amount) == (24000, 48000)
+    assert {state.payments[s.world.tenant_id, row["id"]].status for row in (first, late)} == {"paid"}
+    item, = state.reconciliation_items.values()
+    assert (item.payment_id, item.difference_type, item.status) == (late["id"], "duplicate", "open")
+    assert (item.expected_amount, item.actual_amount, item.owner_id) == (0, 24000, s.actor("finance-operator"))
+
+
 def test_ok_f_e02_no_retry_until_policy_approval(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
