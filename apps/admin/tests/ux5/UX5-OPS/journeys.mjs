@@ -40,6 +40,21 @@ export async function exercise(name, page, origin, delivery, capture) {
       assert.equal((await (await denied).json()).code, "RECOVERY_ACCESS_DENIED");
       await see("此身分沒有原業務的恢復權限");
       assert.equal(await root.locator(".recovery-link, .recovery-detail").count(), 0);
+      const incident = page.waitForResponse(r =>
+        new URL(r.url()).pathname === "/api/v1/operations/security-incidents" && r.status() === 403);
+      await button("資安事件").click();
+      const refusal = await (await incident).json();
+      assert.equal(refusal.code, "INCIDENT_ACCESS_DENIED");
+      assert.ok(!("items" in refusal));
+      await see("此身分沒有可查的資安事件清單");
+      assert.equal(await root.locator(".recovery-link").count(), 0);
+      assert.equal(await button("查閱受限調查").count(), 0);
+      await button("返回恢復清單").click();
+      await button("個資請求").click();
+      await see("此區內容需要授權角色");
+      await root.getByText(/PRIVACY_ACCESS_DENIED/).waitFor();
+      assert.equal(await root.locator("#privacy-id, .recovery-link").count(), 0);
+      assert.equal(await button("受理原案").count(), 0);
       break;
     }
     case "delivery": {

@@ -111,7 +111,7 @@ class Desk:
         self.assessment = response.json()["id"]
         return response.json()
 
-    def deny(self, *services):
+    def deny(self, *services, deliver=True):
         """An authorizer denies what the rule allows. No synthetic identity holds both roles, so this calls M03 itself."""
         context = ActorContext(self.world.tenant_id, str(uuid4()), frozenset({"suitability_reviewer", "suitability_authorizer"}))
         version = self.seeder.service("M03", "applications").get_signed_application(
@@ -123,7 +123,8 @@ class Desk:
             "conditions": [], "reason_code": "synthetic_override", "next_review_due_at": iso(self.now + timedelta(days=180)),
         }, expected_version=version, idempotency_key=str(uuid4()))
         self.assessment = saved.data["id"]
-        self.world.tick()
+        if deliver:
+            self.world.tick()
 
     def refresh_kyc(self, *, delivered=True):
         """A scheduled KYC refresh. The worker approves the same submission again; the last assessment falls due."""
@@ -236,7 +237,12 @@ CONCLUSION = ("evaluated_at", "rule_version", "state", "reason", "candidates", "
 def assert_unchanged(desk, *evaluations):
     for old in evaluations:
         again = desk.staff(old["evaluation_version"])
-        assert {name: again[name] for name in CONCLUSION} == {name: old[name] for name in CONCLUSION}
+        # Only the live sale overlay is absent from a historical evaluation.
+        expected = {name: old[name] for name in CONCLUSION}
+        expected["candidates"] = [
+            {key: value for key, value in row.items() if key != "sale_status"} for row in old["candidates"]
+        ]
+        assert {name: again[name] for name in CONCLUSION} == expected
 
 
 def refused(response, status, code):
@@ -267,6 +273,9 @@ def test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old
     evaluated = desk.send(desk.path + "/evaluations", {"action": "evaluate"}, version=stale["version"])
     monkeypatch.undo()
     assert evaluated.status_code == 200 and rows(evaluated.json())["model-a"][0] == "eligible"
+
+    assert {row["portfolio_ref"]: row["sale_status"] for row in evaluated.json()["candidates"]
+            if row["state"] == "eligible"} == {"model-a": "unavailable", "model-b": "available"}
 
     # The result was out of date once it was saved. The next run reads the catalog again.
     current = desk.staff()
@@ -420,6 +429,51 @@ def no_match(desk):
     return view
 
 
+@pytest.mark.parametrize("action", ["evaluate", "request_clarification", "confirm_no_match"])
+def test_original_receipt_after_assessment_change_never_writes_to_new_case(desk, action):
+    first = no_match(desk)
+    version = first["version"]
+    original_run = first["evaluation_version"]
+    key = "portfolio-matching:" + str(uuid4())
+    url = desk.path + ("/clarification" if action == "confirm_no_match" else "/evaluations")
+    body = {"action": action}
+    if action == "confirm_no_match":
+        body["reason"] = "限原評估的合成判斷"
+    if action == "evaluate":
+        # A newer M03 assessment exists, but the worker hasn't refreshed matching yet.
+        desk.deny(RESEARCH, deliver=False)
+        old = desk.staff()
+        assert old["stale"] and old["assessment_ref"] == first["assessment_ref"] and old["version"] == version
+    before, audits, events = desk.saved()
+    issued = desk.send(url, body, version=version, key=key)
+    assert issued.status_code == 200 and issued.headers["Idempotency-Replayed"] == "false"
+    after, written, emitted = desk.saved()
+    assert len(after.receipts) == len(before.receipts) + 1
+    assert len(after.activity) == len(before.activity) + 1
+    assert len(after.runs) == len(before.runs) + (action == "evaluate")
+    assert len(after.clarifications) == len(before.clarifications) + (action == "request_clarification")
+    assert len(after.judgements) == len(before.judgements) + (action == "confirm_no_match")
+    assert len(written) == len(audits) + 1 and len(emitted) == len(events) + 1
+    assert written[-1].correlation_id == emitted[-1].correlation_id == issued.headers["X-Correlation-Id"]
+    if action != "evaluate":
+        desk.deny(RESEARCH)
+    latest = desk.staff()
+    assert latest["assessment_ref"] == desk.assessment != first["assessment_ref"]
+    assert latest["evaluation_version"] == original_run + 1 and latest["version"] > version
+    assert not latest["clarification_requested"]
+    assert_unchanged(desk, first)
+    committed = desk.saved()
+    # A lost response can be checked only by the original reviewer and original command.
+    assert desk.send(url, body, version=version, key=key, actor="sales").status_code == 403
+    replay = desk.send(url, body, version=version, key=key)
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == issued.json()
+    # A command that never arrived has no receipt. Its original version cannot write to B.
+    refused(desk.send(url, body, version=version), 412, "matching_version_conflict")
+    assert desk.saved() == committed and desk.staff() == latest
+    assert_unchanged(desk, first)
+
+
 def test_b_n01_no_match_stays_until_the_facts_change_and_a_correction_is_no_guarantee(desk):
     before = desk.business()
     first = no_match(desk)
@@ -510,8 +564,11 @@ def test_b_e02_a_failed_source_is_not_a_no_match_and_recovery_evaluates_again(de
     desk.world.tick()
     again = desk.staff()
     assert (again["state"], again["reason"]) == ("needs_review", "source_unavailable")
+    assert not again["stale"] and again["history"][0]["evaluation_version"] == again["evaluation_version"]
+    assert [run["state"] for run in again["history"][:2]] == ["needs_review", "no_match"]
 
     desk.offer("model-a", "model-paused")
+    assert desk.staff()["stale"]
     recovered = desk.command({"action": "evaluate"}, key="after-recovery")
     assert recovered.status_code == 200 and recovered.json()["state"] == "eligible"
     assert desk.counts(failed["cohort"]) == (1, 1)
@@ -749,6 +806,8 @@ def test_b_e02_a_no_match_caused_by_a_failed_sync_leaves_the_denominator(desk):
     assert recorded(desk, "report_source_failure", wrong)["progress"] == "source_failed"
     shown, member = desk.staff(), desk.member()
     assert (shown["state"], shown["reason"]) == ("needs_review", "source_unavailable")
+    assert not shown["stale"] and shown["history"][0]["evaluation_version"] == shown["evaluation_version"]
+    assert shown["history"][0]["state"] == "no_match"
     assert (member["state"], member["candidates"]) == ("needs_review", [])
     assert desk.counts(wrong["cohort"]) == (0, 0)
     assert desk.case()["allowed_actions"] == []

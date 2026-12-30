@@ -1,0 +1,1799 @@
+{
+  "task": "UX5-UAT-DEV-26",
+  "parent": "UX5-UAT",
+  "pr": 730,
+  "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+  "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+  "workflow_head_sha": "c435658ea64c19fd5aa11aa530e60ab3eff7d402",
+  "run_url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/attempts/1",
+  "environment": "GitHub hosted Windows / headed msedge / synthetic / memory",
+  "coverage": "PARTIAL",
+  "acceptance": "NOT_RUN",
+  "index": {
+    "path": "project/ux-v5-evidence/UX5-UAT/coverage-index.json",
+    "sha256": "71adf8f9a14799d8b3ad169d83e59f5f700bba2905aeb0f9fd7d21132ed48824",
+    "counts": {
+      "normal": 89,
+      "exception": 199,
+      "screen": 60,
+      "journey": 7,
+      "total": 355
+    },
+    "join": "cases[].case_id → owner_tasks, flow_detail, screen_requirements, journey_detail. Historical observations excluded."
+  },
+  "parent_dependencies": [
+    "UX5-FOUNDATION",
+    "UX5-PROFILE",
+    "UX5-CATALOG",
+    "UX5-MATCH",
+    "UX5-SUBSCRIPTION",
+    "UX5-DECISION",
+    "UX5-RESEARCH",
+    "UX5-DELIVERY",
+    "UX5-MEMBER",
+    "UX5-OPPORTUNITY",
+    "UX5-ATTRIBUTION",
+    "UX5-PRICING",
+    "UX5-SERVICE",
+    "UX5-LEDGER",
+    "UX5-BONUS",
+    "UX5-REFUND",
+    "UX5-AML",
+    "UX5-COMPLIANCE",
+    "UX5-PEOPLE",
+    "UX5-AUDIT",
+    "UX5-OPS",
+    "UX5-KPI",
+    "UX5-UAT-PREP"
+  ],
+  "outstanding": [
+    "operational_acceptance_sha",
+    "ux_v5_acceptance_report"
+  ],
+  "probes": {
+    "S00.2": {
+      "owner": [
+        "UX5-PROFILE"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534446007,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S00.2-52534003890-1",
+      "artifact_id": 18149489178,
+      "archive_digest": "sha256:ec474a325529f5318409adcf5f22bb81a11d3960aab147fcc07941ee9b89919e",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "f148be6f3dbe1111a0153bdc8343112d30fc597a2eeccd867723dc15bf4286b0",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S00.2/evidence\" --case S00.2 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S00-2 --receipt-sha256 f148be6f3dbe1111a0153bdc8343112d30fc597a2eeccd867723dc15bf4286b0",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "profile.mjs::profile",
+      "entry": "/admin/?as=cms-operator#/customers/:id",
+      "scope": "registration_receipt_read",
+      "png_by_width": {
+        "1280": 4,
+        "1440": 4,
+        "1600": 4
+      },
+      "observed": "註冊 v2、附件 v3 與摘要，切財務身分 403 清空。每寬讀 8、寫 0，M01 不變。"
+    },
+    "S02.1": {
+      "owner": [
+        "UX5-CATALOG"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445512,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S02.1-52534003890-1",
+      "artifact_id": 18151050617,
+      "archive_digest": "sha256:8b0db03d602af39454df166c5d24eb1a5419b5fa9438c4704e228a8e2e38dab8",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "e7df553294bd0cd2b67f690a79bc2da028d7d465445d96043d023ba12bd74f9b",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S02.1/evidence\" --case S02.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S02-1 --receipt-sha256 e7df553294bd0cd2b67f690a79bc2da028d7d465445d96043d023ba12bd74f9b",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "catalog.mjs::catalog",
+      "entry": "/admin/?as=product-operator#/catalog",
+      "scope": "catalog_source_read",
+      "png_by_width": {
+        "1280": 6,
+        "1440": 6,
+        "1600": 6
+      },
+      "observed": "Enter 開啟組合與六項來源版本，重載清選擇、業務 403。寫 0，保留拒絕稽核。"
+    },
+    "S03.1": {
+      "owner": [
+        "UX5-MATCH"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445946,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S03.1-52534003890-1",
+      "artifact_id": 18149833171,
+      "archive_digest": "sha256:4e90a8f05f30411d4e3a6372e09a5053774972394f918c150f3ae39850bddfe7",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "a6ab950220b7ef04eabd140eb89f65277feb5a1179bb21d73ede03353faf0770",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S03.1/evidence\" --case S03.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S03-1 --receipt-sha256 a6ab950220b7ef04eabd140eb89f65277feb5a1179bb21d73ede03353faf0770",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "matching.mjs::matching",
+      "entry": "/admin/?as=suitability-reviewer#/suitability/assessments/:id",
+      "scope": "matching_evaluation_reasons",
+      "png_by_width": {
+        "1280": 4,
+        "1440": 4,
+        "1600": 4
+      },
+      "observed": "評估 If-Match 2 → 3，業務讀取 403。寫入依寬度為 1/0/0，整案命令、稽核、事件各新增 1，轉交和澄清各 0。"
+    },
+    "S07.1": {
+      "owner": [
+        "UX5-RESEARCH"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445906,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S07.1-52534003890-1",
+      "artifact_id": 18148879273,
+      "archive_digest": "sha256:ae22cd2ea0b70309d7a83c73d101e176a77109ad309b098a9a505ca12d0879ea",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "d09b01e8517ca630ca6bc8d301614cc23d19751fc02f178bc35b45c9dda6ccf6",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S07.1/evidence\" --case S07.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S07-1 --receipt-sha256 d09b01e8517ca630ca6bc8d301614cc23d19751fc02f178bc35b45c9dda6ccf6",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "research.mjs::research",
+      "entry": "/admin/?as=analyst-signer#/report-versions/:id/sign",
+      "scope": "research_pre_sign_qualification",
+      "png_by_width": {
+        "1280": 2,
+        "1440": 2,
+        "1600": 2
+      },
+      "observed": "讀取待簽 v4，空白或未驗證憑證均禁簽。簽署請求、簽章、發布均 0，未送簽。"
+    },
+    "S08.1": {
+      "owner": [
+        "UX5-DELIVERY"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534446132,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S08.1-52534003890-1",
+      "artifact_id": 18151160972,
+      "archive_digest": "sha256:a55eb96beca8fa2698ff19282d4d2fc68ca441f863e248780992f30ec656d262",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "b19b91f42790ddccf3abb5f3fa9f57feaf9b9d0eac15c2c064b625858105b7b7",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S08.1/evidence\" --case S08.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S08-1 --receipt-sha256 b19b91f42790ddccf3abb5f3fa9f57feaf9b9d0eac15c2c064b625858105b7b7",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "delivery.mjs::delivery",
+      "entry": "/admin/?as=service-agent#/publications/synthetic-id",
+      "scope": "publication_member_receipt_read",
+      "png_by_width": {
+        "1280": 6,
+        "1440": 6,
+        "1600": 6
+      },
+      "observed": "Tab/Enter 查發布、交付與回執，業務 403，GET 中斷後重讀。寫 0，未重發。"
+    },
+    "S09.1": {
+      "owner": [
+        "UX5-MEMBER"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534446243,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S09.1-52534003890-1",
+      "artifact_id": 18148834661,
+      "archive_digest": "sha256:87a7a3ee4c3cc422b916ec97f6814f0bb5cad72d2e84491a428299566f497efc",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "a0ec26274d85e89d30ab91598e69882956f77f5d7e76053335d13e60e4729471",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S09.1/evidence\" --case S09.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S09-1 --receipt-sha256 a0ec26274d85e89d30ab91598e69882956f77f5d7e76053335d13e60e4729471",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "member.mjs::member",
+      "entry": "/admin/?as=member-b#/entitlements",
+      "scope": "member_workspace_read",
+      "png_by_width": {
+        "1280": 4,
+        "1440": 4,
+        "1600": 4
+      },
+      "observed": "Enter 重開契約 v3，切換會員後空清單、明細 404。寫 0，會員及授權快照不變。"
+    },
+    "S14.2": {
+      "owner": [
+        "UX5-SERVICE"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445861,
+      "job_conclusion": "failure",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S14.2-52534003890-1",
+      "artifact_id": 18150815522,
+      "archive_digest": "sha256:63bdb66cc6c9c621d49ee70bee0e03dadb01fef63fd08387e4ff2c485c81bd32",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "01361a8103380eba5cb9884661c38694b1a078125b7d9cb3894e239ba5d390fc",
+      "runner_exit": 2,
+      "hosted_receipt_exit": 2,
+      "offline_receipt_exit": 2,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S14.2/evidence\" --case S14.2 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S14-2 --receipt-sha256 01361a8103380eba5cb9884661c38694b1a078125b7d9cb3894e239ba5d390fc",
+      "result": "BLOCKED",
+      "executed": 0,
+      "skipped": 0,
+      "test_id": "service.mjs::service",
+      "entry": "/admin/?as=service-agent#/support",
+      "scope": "service_case_read",
+      "png_by_width": {
+        "1280": 5,
+        "1440": 10,
+        "1600": 5
+      },
+      "reason": "browser exit mismatch",
+      "classification": "probe_error",
+      "diagnosis": "service.mjs:463 route.fetch getaddrinfo ENOTFOUND review-due.localhost. 三寬查閱寫入均 0，1440 flow.http 為空，無重送或 412 證據。",
+      "retest_owners": [
+        "UX5-UAT",
+        "UX5-SERVICE"
+      ],
+      "png_outside_receipt": {
+        "service-denied-1280.png": "528c49e797176a81abf03ec1b417538b914cd679c09c3d8f779c03ea72b4dffb",
+        "service-denied-1440.png": "f5784439249dd062738cbc61829131f111999828ada4d88e66eec8b1b38b7b73",
+        "service-denied-1600.png": "69c895ab9247553ed8cc747a9a07087da8ca0fe125bcbf4661109c8883516fe6",
+        "service-initial-1280.png": "14462739a6f604ab734b5b34b163683dc240cba75aae52314ef30d0ab2e603d4",
+        "service-initial-1440.png": "4ea92584fbdac1b4683fc520a33532268029e96f5e6fbc57ab28ab080d42a737",
+        "service-initial-1600.png": "9aaea73843620c3e1adfe576405620fafcd422c7bc22492feed0bf1a9059d74d",
+        "service-queue-1280.png": "4af74d594b67a246e9c67c2235e456edfda31d0168005dc544431f841ea4184e",
+        "service-queue-1440.png": "c910fde48f99c4949293f013d3ce4f6d04f41c3de0a1753679c6213c024822e1",
+        "service-queue-1600.png": "d2a2c63931289d53c1a2998f269a2308b9b357d304c787810df62ab49376353f",
+        "service-reload-1280.png": "196be6481e6806250338215cd10b7629621df6048946d0b0c4bf30ae6ac537df",
+        "service-reload-1440.png": "dc726ead8d531b35e1fd56edba0612dccb8d034548c9f0e9fcbd91cdc9cea74b",
+        "service-reload-1600.png": "2f77254ba746cc1a8d7ccafd9bd86680d953670f58cddafcffa73f838771d1bf",
+        "service-schedule-denied-1440.png": "7d5282fd6ef7690c2ea9ba81f3ff5cad7612051922da998bf6bd2f9d1dee0806",
+        "service-schedule-due-1440.png": "d754d07b9351b7bf3af8b4f7969b33c277604301e2a140eeb79b8b8a7933813b",
+        "service-schedule-empty-1440.png": "8b78d2b0f98b29753a6f98a370610ef3e934e0eef4ff1d670e61a81f721ebcc4",
+        "service-schedule-full-1440.png": "ab20d0dc440aaa6f7f5e7ebbd573dba880017b76d207f71ea4ce2ed70c30e322",
+        "service-schedule-outage-1440.png": "19720ba1c7540b8512b84c9e0e1fec42d5a34c1717e76b49b4cb13e30605b22f",
+        "service-switch-1280.png": "5c572f0b11b10e0b92b98fdd1ef23f60dbc5715f378643cea845f51a705ca1ca",
+        "service-switch-1440.png": "a4104ee99c850a3bd81a6c7949cafccc8bf12d9bf222a0168ac30b1fecfa0ead",
+        "service-switch-1600.png": "f35a0e8472891012d57e8fb441b6f3895d9eb86c1a1abb7c38fe2cd6e58b747c"
+      }
+    },
+    "S15.1": {
+      "owner": [
+        "UX5-LEDGER"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534446135,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S15.1-52534003890-1",
+      "artifact_id": 18149498022,
+      "archive_digest": "sha256:aeb733fa1d783caab9c519dde43732a9a1b4d90dfea81ad81e40a2788aed622b",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "d6c1b648fcf19228ea2da15c9209052d1988c48dbfa02abde30a3c0d1140b326",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S15.1/evidence\" --case S15.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S15-1 --receipt-sha256 d6c1b648fcf19228ea2da15c9209052d1988c48dbfa02abde30a3c0d1140b326",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "reconciliation.mjs::reconciliation",
+      "entry": "/admin/?as=finance-operator#/finance/reconciliation",
+      "scope": "reconciliation_source_read",
+      "png_by_width": {
+        "1280": 5,
+        "1440": 5,
+        "1600": 5
+      },
+      "observed": "Tab/Enter 查對帳來源、重載、業務 403、跨租戶 404。每寬讀 8、寫 0，來源與平台計數不變。"
+    },
+    "S15.2": {
+      "owner": [
+        "UX5-LEDGER"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534446314,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S15.2-52534003890-1",
+      "artifact_id": 18150421635,
+      "archive_digest": "sha256:daeb345e998cac26ef6142eef7c9827951c639f1e1fec3557dc064be443f1000",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "9bc73ccb2dec3e4824ff77d7caa2ec8c0b1dfdfe21699968733a034248034c60",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S15.2/evidence\" --case S15.2 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S15-2 --receipt-sha256 9bc73ccb2dec3e4824ff77d7caa2ec8c0b1dfdfe21699968733a034248034c60",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "revenue.mjs::revenue",
+      "entry": "/admin/?as=finance-operator#/finance/revenue",
+      "scope": "revenue_batch_read",
+      "png_by_width": {
+        "1280": 5,
+        "1440": 5,
+        "1600": 5
+      },
+      "observed": "Tab/Enter 查試算、入帳與分錄，手輸批號拒絕、跨租戶 404。帳本與付款寫 0。"
+    },
+    "S17.3": {
+      "owner": [
+        "UX5-AML"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534446030,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S17.3-52534003890-1",
+      "artifact_id": 18150815638,
+      "archive_digest": "sha256:5a5e746ef7a60a9c0a6b5143d78e1d52b02616506ff81ea08cec7c11cb9929af",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "d077b26f808ccf42a6e31e1c423c23dc983d130b6eb0edf9bdffdbd0e140710e",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S17.3/evidence\" --case S17.3 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S17-3 --receipt-sha256 d077b26f808ccf42a6e31e1c423c23dc983d130b6eb0edf9bdffdbd0e140710e",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "aml.mjs::aml",
+      "entry": "/admin/?as=aml-officer#/aml/cases/:id",
+      "scope": "restricted_filing_read",
+      "png_by_width": {
+        "1280": 4,
+        "1440": 4,
+        "1600": 4
+      },
+      "observed": "Enter 返回受限案件，無權 403 並留拒絕稽核。申報與查詢供應商次數均 0。"
+    },
+    "S18.3": {
+      "owner": [
+        "UX5-COMPLIANCE"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445945,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S18.3-52534003890-1",
+      "artifact_id": 18151475198,
+      "archive_digest": "sha256:c92f770dade549e84d4feb379130b02e73371bb219f1f84790023c1fa21e3695",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "e5db902f055127d8057f0d293bba3adec5ed361effa4f0b861a671e8c338f380",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S18.3/evidence\" --case S18.3 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S18-3 --receipt-sha256 e5db902f055127d8057f0d293bba3adec5ed361effa4f0b861a671e8c338f380",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "compliance.mjs::compliance",
+      "entry": "/admin/?as=compliance-reviewer#/compliance",
+      "scope": "policy_version_read",
+      "png_by_width": {
+        "1280": 4,
+        "1440": 4,
+        "1600": 4
+      },
+      "observed": "核材料、制度版本及三份摘要，業務兩次 403。每寬讀 4、寫 0，資產與 outbox 不變。"
+    },
+    "S19.1": {
+      "owner": [
+        "UX5-PEOPLE"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445876,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S19.1-52534003890-1",
+      "artifact_id": 18151365126,
+      "archive_digest": "sha256:6881fb111184869b7121862f9d8ee3e08df36a83dd617b8b50b10107944213de",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "f716666408bacc53cb797178443ce451f93bfe45394a10dead2b003b43b1bbd7",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S19.1/evidence\" --case S19.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S19-1 --receipt-sha256 f716666408bacc53cb797178443ce451f93bfe45394a10dead2b003b43b1bbd7",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "people.mjs::people",
+      "entry": "/admin/?as=hr-supervisor#/admin/access",
+      "scope": "people_qualification_read",
+      "png_by_width": {
+        "1280": 5,
+        "1440": 5,
+        "1600": 5
+      },
+      "observed": "Enter 展開資格和定期覆核，切會員兩次 403。寫 0，既有命令與回執不變。"
+    },
+    "S20.1": {
+      "owner": [
+        "UX5-AUDIT"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445987,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S20.1-52534003890-1",
+      "artifact_id": 18150900682,
+      "archive_digest": "sha256:be2a13d6309e92a47b779c3da05f2044166b0db80a47cdff3115e5b850c644c3",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "03668f6ede547910fd23d4fc2a90909b2f45c1a0441e6dcfc9cde07f4e85b00b",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S20.1/evidence\" --case S20.1 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S20-1 --receipt-sha256 03668f6ede547910fd23d4fc2a90909b2f45c1a0441e6dcfc9cde07f4e85b00b",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "audit.mjs::audit",
+      "entry": "/admin/?as=internal-auditor#/audit/evidence",
+      "scope": "audit_population_lock",
+      "png_by_width": {
+        "1280": 2,
+        "1440": 10,
+        "1600": 2
+      },
+      "observed": "建計畫、核准、母體不足 409、補件、鎖樣與重載。正式收據範圍 3 計畫，每案 5 份來源證明，版本 1 → 6。409 為母體不足。",
+      "supplement": "UC-20-B/C console only, 1440. 底稿遺失回覆後查回 1 筆，同鍵重播仍為 1 筆，改善證據退回再送。",
+      "png_outside_receipt": {
+        "audit-limited-1440.png": "6634a261d317e55c207d52ff52bc1017b306e385c11d6c29404061969ac0b279",
+        "audit-recovered-1440.png": "6b26d80e279604869fe3ea6bbb3cbb845095639c437eb835cd671dc2c3db26ec",
+        "audit-reply-1440.png": "891f270216cd0502d8957eb033d41cddacaabd0c942c248266fe5221a0249420",
+        "audit-resubmit-1440.png": "9fa06155e72ca0b931e5baaa8f900350084d47e71f39a49464946ab926257807",
+        "audit-returned-1440.png": "1bb952104d44c1a298e572c3e1906f5923f475b0670a9ab92b514e239e4b5894",
+        "audit-review-1440.png": "5fdf795d3fde6b37e815b82a26c37af1293600938328c739a8b8f72f907f8109",
+        "audit-supervisor-1440.png": "d18199fa7743774a10e8409d66e0eeeb3f2fc6159ce1e298916ae12b0206efe8",
+        "audit-unknown-1440.png": "4f011656bedc16b1876896f07781d4b95762b499bcc96bc0a73f96589457977f"
+      }
+    },
+    "S21.4": {
+      "owner": [
+        "UX5-KPI"
+      ],
+      "run": 52534003890,
+      "attempt": 1,
+      "job": 162534445921,
+      "job_conclusion": "success",
+      "product_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "tool_sha": "85cef5e973762d90e51454e67bc95c5fff4c9895",
+      "artifact": "ux5-uat-edge-S21.4-52534003890-1",
+      "artifact_id": 18150880657,
+      "archive_digest": "sha256:23a3cf568243e238f41ebe36770b04c111b58623e9a7cf0592833968412f1388",
+      "expires_at": "2027-03-29T13:46:57Z",
+      "console_receipt_sha256": "7c103f96f200d313c1ef982daa6ce7f6ab4299a526af48feee08e35699d21c5a",
+      "runner_exit": 0,
+      "hosted_receipt_exit": 0,
+      "offline_receipt_exit": 0,
+      "recheck": "python3 -B tests/e2e/ux5_uat/receipt.py \"$DIR/S21.4/evidence\" --case S21.4 --channel msedge --product-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --tool-sha 85cef5e973762d90e51454e67bc95c5fff4c9895 --run-id edge-52534003890-1-S21-4 --receipt-sha256 7c103f96f200d313c1ef982daa6ce7f6ab4299a526af48feee08e35699d21c5a",
+      "result": "PASS",
+      "executed": 1,
+      "skipped": 0,
+      "test_id": "analytics.mjs::analytics",
+      "entry": "/admin/?as=finance-operator#/crm/funnel",
+      "scope": "analytics_cost_sources",
+      "png_by_width": {
+        "1280": 5,
+        "1440": 5,
+        "1600": 5
+      },
+      "observed": "Enter 套用期間，核缺資料、模擬對帳和成本。客服明細及業務查詢 403，寫 0，平台計數不變。"
+    }
+  },
+  "not_run": {
+    "flows": {
+      "UC-01-A": {
+        "title": "完整註冊資料到達與必要核對",
+        "owners": [
+          "UX5-PROFILE"
+        ],
+        "exceptions": [
+          "UX5-UC-01-A-E01",
+          "UX5-UC-01-A-E02"
+        ],
+        "normal": "UX5-UC-01-A-N01"
+      },
+      "UC-01-B": {
+        "title": "網站有檔案但後台未同步",
+        "owners": [
+          "UX5-PROFILE"
+        ],
+        "exceptions": [
+          "UX5-UC-01-B-E01",
+          "UX5-UC-01-B-E02"
+        ],
+        "normal": "UX5-UC-01-B-N01"
+      },
+      "UC-01-C": {
+        "title": "資料不一致更正及重審",
+        "owners": [
+          "UX5-PROFILE"
+        ],
+        "exceptions": [
+          "UX5-UC-01-C-E01",
+          "UX5-UC-01-C-E02"
+        ],
+        "normal": "UX5-UC-01-C-N01"
+      },
+      "UC-01-D": {
+        "title": "疑似重複註冊與主檔關聯",
+        "owners": [
+          "UX5-PROFILE"
+        ],
+        "exceptions": [
+          "UX5-UC-01-D-E01",
+          "UX5-UC-01-D-E02"
+        ],
+        "normal": "UX5-UC-01-D-N01"
+      },
+      "UC-02-A": {
+        "title": "新模型資料核對與核定上架",
+        "owners": [
+          "UX5-CATALOG"
+        ],
+        "exceptions": [
+          "UX5-UC-02-A-E01",
+          "UX5-UC-02-A-E02"
+        ],
+        "normal": "UX5-UC-02-A-N01"
+      },
+      "UC-02-B": {
+        "title": "描述更新、風險變動與重新匹配",
+        "owners": [
+          "UX5-CATALOG"
+        ],
+        "exceptions": [
+          "UX5-UC-02-B-E01",
+          "UX5-UC-02-B-E02"
+        ],
+        "normal": "UX5-UC-02-B-N01"
+      },
+      "UC-02-C": {
+        "title": "暫停模型與恢復訂閱",
+        "owners": [
+          "UX5-CATALOG"
+        ],
+        "exceptions": [
+          "UX5-UC-02-C-E01",
+          "UX5-UC-02-C-E02"
+        ],
+        "normal": "UX5-UC-02-C-N01"
+      },
+      "UC-03-A": {
+        "title": "有效資料匹配可訂閱既有組合",
+        "owners": [
+          "UX5-MATCH"
+        ],
+        "exceptions": [
+          "UX5-UC-03-A-E01",
+          "UX5-UC-03-A-E02"
+        ],
+        "normal": "UX5-UC-03-A-N01"
+      },
+      "UC-03-B": {
+        "title": "沒有合適組合與事實錯誤更正",
+        "owners": [
+          "UX5-MATCH"
+        ],
+        "exceptions": [
+          "UX5-UC-03-B-E01",
+          "UX5-UC-03-B-E02"
+        ],
+        "normal": "UX5-UC-03-B-N01"
+      },
+      "UC-03-C": {
+        "title": "風險與需求變動後的重評",
+        "owners": [
+          "UX5-MATCH"
+        ],
+        "exceptions": [
+          "UX5-UC-03-C-E01",
+          "UX5-UC-03-C-E02"
+        ],
+        "normal": "UX5-UC-03-C-N01"
+      },
+      "UC-04-A": {
+        "title": "新申辦成立並於約定日期啟用",
+        "owners": [
+          "UX5-SUBSCRIPTION"
+        ],
+        "exceptions": [
+          "UX5-UC-04-A-E01",
+          "UX5-UC-04-A-E02"
+        ],
+        "normal": "UX5-UC-04-A-N01"
+      },
+      "UC-04-B": {
+        "title": "不承接、補正與已付款處理",
+        "owners": [
+          "UX5-SUBSCRIPTION"
+        ],
+        "exceptions": [
+          "UX5-UC-04-B-E01",
+          "UX5-UC-04-B-E02"
+        ],
+        "normal": "UX5-UC-04-B-N01"
+      },
+      "UC-04-C": {
+        "title": "已具權益但網站開通未知或失敗",
+        "owners": [
+          "UX5-SUBSCRIPTION"
+        ],
+        "exceptions": [
+          "UX5-UC-04-C-E01",
+          "UX5-UC-04-C-E02"
+        ],
+        "normal": "UX5-UC-04-C-N01"
+      },
+      "UC-04-D": {
+        "title": "增購、續約與指定契約終止",
+        "owners": [
+          "UX5-SUBSCRIPTION"
+        ],
+        "exceptions": [
+          "UX5-UC-04-D-E01",
+          "UX5-UC-04-D-E02",
+          "UX5-UC-04-D-E03"
+        ],
+        "normal": "UX5-UC-04-D-N01"
+      },
+      "UC-05-A": {
+        "title": "新模型決策進入分析師待辦",
+        "owners": [
+          "UX5-DECISION"
+        ],
+        "exceptions": [
+          "UX5-UC-05-A-E01"
+        ],
+        "normal": "UX5-UC-05-A-N01"
+      },
+      "UC-05-B": {
+        "title": "重送事件與相同編號內容衝突",
+        "owners": [
+          "UX5-DECISION"
+        ],
+        "exceptions": [
+          "UX5-UC-05-B-E01"
+        ],
+        "normal": "UX5-UC-05-B-N01"
+      },
+      "UC-05-C": {
+        "title": "來源缺證、過期或撤銷",
+        "owners": [
+          "UX5-DECISION"
+        ],
+        "exceptions": [
+          "UX5-UC-05-C-E01"
+        ],
+        "normal": "UX5-UC-05-C-N01"
+      },
+      "UC-05-D": {
+        "title": "重用共通研究而不為每位會員重做報告",
+        "owners": [
+          "UX5-DECISION"
+        ],
+        "exceptions": [
+          "UX5-UC-05-D-E01"
+        ],
+        "normal": "UX5-UC-05-D-N01"
+      },
+      "UC-06-A": {
+        "title": "原稿不修改，完成實質檢視",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-06-A-E01"
+        ],
+        "normal": "UX5-UC-06-A-N01"
+      },
+      "UC-06-B": {
+        "title": "下載、外部工具編修、上傳及差異確認",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-06-B-E01",
+          "UX5-UC-06-B-E02"
+        ],
+        "normal": "UX5-UC-06-B-N01"
+      },
+      "UC-06-C": {
+        "title": "退回補充、再次覆核與不採用",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-06-C-E01",
+          "UX5-UC-06-C-E02"
+        ],
+        "normal": "UX5-UC-06-C-N01"
+      },
+      "UC-06-D": {
+        "title": "審查中出現重大新資訊或資格改變",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-06-D-E01"
+        ],
+        "normal": "UX5-UC-06-D-N01"
+      },
+      "UC-07-A": {
+        "title": "本人確認成功，自動發布後解除交付依賴",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-07-A-E01"
+        ],
+        "normal": "UX5-UC-07-A-N01"
+      },
+      "UC-07-B": {
+        "title": "簽署逾時未知、明確失敗及安全重試",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-07-B-E01"
+        ],
+        "normal": "UX5-UC-07-B-N01"
+      },
+      "UC-07-C": {
+        "title": "簽署成功但報告發布或可讀檢查失敗",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-07-C-E01"
+        ],
+        "normal": "UX5-UC-07-C-N01"
+      },
+      "UC-07-D": {
+        "title": "具體批次確認與部分項目排除",
+        "owners": [
+          "UX5-RESEARCH"
+        ],
+        "exceptions": [
+          "UX5-UC-07-D-E01"
+        ],
+        "normal": "UX5-UC-07-D-N01"
+      },
+      "UC-08-A": {
+        "title": "共用研究發布後，依不同權益交付建議",
+        "owners": [
+          "UX5-DELIVERY"
+        ],
+        "exceptions": [
+          "UX5-UC-08-A-E01",
+          "UX5-UC-08-A-E02"
+        ],
+        "normal": "UX5-UC-08-A-N01"
+      },
+      "UC-08-B": {
+        "title": "部分交付失敗或未知，查原筆後恢復",
+        "owners": [
+          "UX5-DELIVERY"
+        ],
+        "exceptions": [
+          "UX5-UC-08-B-E01",
+          "UX5-UC-08-B-E02"
+        ],
+        "normal": "UX5-UC-08-B-N01"
+      },
+      "UC-08-C": {
+        "title": "已發布內容更正、撤回與受影響通知",
+        "owners": [
+          "UX5-DELIVERY"
+        ],
+        "exceptions": [
+          "UX5-UC-08-C-E01",
+          "UX5-UC-08-C-E02",
+          "UX5-UC-08-C-E03"
+        ],
+        "normal": "UX5-UC-08-C-N01"
+      },
+      "UC-08-D": {
+        "title": "研究下載連結、歷史版本與私密隔離",
+        "owners": [
+          "UX5-DELIVERY"
+        ],
+        "exceptions": [
+          "UX5-UC-08-D-E01",
+          "UX5-UC-08-D-E02"
+        ],
+        "normal": "UX5-UC-08-D-N01"
+      },
+      "UC-09-A": {
+        "title": "有效專屬服務建立資料與 agent 參照",
+        "owners": [
+          "UX5-MEMBER"
+        ],
+        "exceptions": [
+          "UX5-UC-09-A-E01",
+          "UX5-UC-09-A-E02"
+        ],
+        "normal": "UX5-UC-09-A-N01"
+      },
+      "UC-09-B": {
+        "title": "持倉資料過期、矛盾與恢復",
+        "owners": [
+          "UX5-MEMBER"
+        ],
+        "exceptions": [
+          "UX5-UC-09-B-E01",
+          "UX5-UC-09-B-E02"
+        ],
+        "normal": "UX5-UC-09-B-N01"
+      },
+      "UC-09-C": {
+        "title": "撤回資料授權或專屬服務終止",
+        "owners": [
+          "UX5-MEMBER"
+        ],
+        "exceptions": [
+          "UX5-UC-09-C-E01",
+          "UX5-UC-09-C-E02"
+        ],
+        "normal": "UX5-UC-09-C-N01"
+      },
+      "UC-10-A": {
+        "title": "共通研究支撐具體專屬建議",
+        "owners": [
+          "UX5-MEMBER"
+        ],
+        "exceptions": [
+          "UX5-UC-10-A-E01",
+          "UX5-UC-10-A-E02"
+        ],
+        "normal": "UX5-UC-10-A-N01"
+      },
+      "UC-10-B": {
+        "title": "私人交付、會員自主採納與執行回報",
+        "owners": [
+          "UX5-MEMBER"
+        ],
+        "exceptions": [
+          "UX5-UC-10-B-E01",
+          "UX5-UC-10-B-E02",
+          "UX5-UC-10-B-E03"
+        ],
+        "normal": "UX5-UC-10-B-N01"
+      },
+      "UC-10-C": {
+        "title": "實際客戶結果、資料更正與內部價值評估",
+        "owners": [
+          "UX5-MEMBER"
+        ],
+        "exceptions": [
+          "UX5-UC-10-C-E01",
+          "UX5-UC-10-C-E02",
+          "UX5-UC-10-C-E03"
+        ],
+        "normal": "UX5-UC-10-C-N01"
+      },
+      "UC-11-A": {
+        "title": "S01 留資與 S02 活動後聯絡：先確認用途，再建立機會",
+        "owners": [
+          "UX5-OPPORTUNITY"
+        ],
+        "exceptions": [
+          "UX5-UC-11-A-E01",
+          "UX5-UC-11-A-E02"
+        ],
+        "normal": "UX5-UC-11-A-N01"
+      },
+      "UC-11-B": {
+        "title": "S03 線上會員升標準：從實際互動需求建立候選",
+        "owners": [
+          "UX5-OPPORTUNITY"
+        ],
+        "exceptions": [
+          "UX5-UC-11-B-E01",
+          "UX5-UC-11-B-E02",
+          "UX5-UC-11-B-E03"
+        ],
+        "normal": "UX5-UC-11-B-N01"
+      },
+      "UC-11-C": {
+        "title": "S04 標準升親帶：需求、承接能力與適合度一起看",
+        "owners": [
+          "UX5-OPPORTUNITY"
+        ],
+        "exceptions": [
+          "UX5-UC-11-C-E01",
+          "UX5-UC-11-C-E02",
+          "UX5-UC-11-C-E03"
+        ],
+        "normal": "UX5-UC-11-C-N01"
+      },
+      "UC-11-D": {
+        "title": "S05 續約與 S06 年度回顧：同一契約兩種工作目的",
+        "owners": [
+          "UX5-OPPORTUNITY"
+        ],
+        "exceptions": [
+          "UX5-UC-11-D-E01",
+          "UX5-UC-11-D-E02",
+          "UX5-UC-11-D-E03"
+        ],
+        "normal": "UX5-UC-11-D-N01"
+      },
+      "UC-11-E": {
+        "title": "S07 客戶主動要求：服務詢問先分流，再形成商機",
+        "owners": [
+          "UX5-OPPORTUNITY"
+        ],
+        "exceptions": [
+          "UX5-UC-11-E-E01",
+          "UX5-UC-11-E-E02",
+          "UX5-UC-11-E-E03"
+        ],
+        "normal": "UX5-UC-11-E-N01"
+      },
+      "UC-11-F": {
+        "title": "自動續約正常流、扣款障礙排除與留存分流",
+        "owners": [
+          "UX5-OPPORTUNITY"
+        ],
+        "exceptions": [
+          "UX5-UC-11-F-E01",
+          "UX5-UC-11-F-E02",
+          "UX5-UC-11-F-E03",
+          "UX5-UC-11-F-E04"
+        ],
+        "normal": "UX5-UC-11-F-N01"
+      },
+      "UC-12-A": {
+        "title": "同來源分層分派與離職交接",
+        "owners": [
+          "UX5-ATTRIBUTION"
+        ],
+        "exceptions": [
+          "UX5-UC-12-A-E01",
+          "UX5-UC-12-A-E02",
+          "UX5-UC-12-A-E03"
+        ],
+        "normal": "UX5-UC-12-A-N01"
+      },
+      "UC-12-B": {
+        "title": "聯絡結果、暫緩與承諾追蹤",
+        "owners": [
+          "UX5-ATTRIBUTION"
+        ],
+        "exceptions": [
+          "UX5-UC-12-B-E01",
+          "UX5-UC-12-B-E02",
+          "UX5-UC-12-B-E03"
+        ],
+        "normal": "UX5-UC-12-B-N01"
+      },
+      "UC-12-C": {
+        "title": "實際促成歸屬、爭議裁定與退費獎金調整",
+        "owners": [
+          "UX5-ATTRIBUTION"
+        ],
+        "exceptions": [
+          "UX5-UC-12-C-E01",
+          "UX5-UC-12-C-E02",
+          "UX5-UC-12-C-E03"
+        ],
+        "normal": "UX5-UC-12-C-N01"
+      },
+      "UC-12-D": {
+        "title": "整批客戶績效與事前預期比較",
+        "owners": [
+          "UX5-ATTRIBUTION"
+        ],
+        "exceptions": [
+          "UX5-UC-12-D-E01",
+          "UX5-UC-12-D-E02",
+          "UX5-UC-12-D-E03"
+        ],
+        "normal": "UX5-UC-12-D-N01"
+      },
+      "UC-12-E": {
+        "title": "規則品質檢討、試算與受控改版",
+        "owners": [
+          "UX5-ATTRIBUTION"
+        ],
+        "exceptions": [
+          "UX5-UC-12-E-E01",
+          "UX5-UC-12-E-E02",
+          "UX5-UC-12-E-E03"
+        ],
+        "normal": "UX5-UC-12-E-N01"
+      },
+      "UC-12-F": {
+        "title": "公司名單回收、認領與合格再開發",
+        "owners": [
+          "UX5-ATTRIBUTION"
+        ],
+        "exceptions": [
+          "UX5-UC-12-F-E01",
+          "UX5-UC-12-F-E02",
+          "UX5-UC-12-F-E03",
+          "UX5-UC-12-F-E04",
+          "UX5-UC-12-F-E05"
+        ],
+        "normal": "UX5-UC-12-F-N01"
+      },
+      "UC-13-A": {
+        "title": "建立方案、成本驗證與容量核准",
+        "owners": [
+          "UX5-PRICING"
+        ],
+        "exceptions": [
+          "UX5-UC-13-A-E01",
+          "UX5-UC-13-A-E02",
+          "UX5-UC-13-A-E03"
+        ],
+        "normal": "UX5-UC-13-A-N01"
+      },
+      "UC-13-B": {
+        "title": "內部價值評估：同服務下期調價或真實升級",
+        "owners": [
+          "UX5-PRICING"
+        ],
+        "exceptions": [
+          "UX5-UC-13-B-E01",
+          "UX5-UC-13-B-E02",
+          "UX5-UC-13-B-E03"
+        ],
+        "normal": "UX5-UC-13-B-N01"
+      },
+      "UC-13-C": {
+        "title": "固定報價核定、退回與客戶明確同意",
+        "owners": [
+          "UX5-PRICING"
+        ],
+        "exceptions": [
+          "UX5-UC-13-C-E01",
+          "UX5-UC-13-C-E02",
+          "UX5-UC-13-C-E03"
+        ],
+        "normal": "UX5-UC-13-C-N01"
+      },
+      "UC-13-D": {
+        "title": "升級或續約成立：權益、收入、歸屬與成本同步銜接",
+        "owners": [
+          "UX5-PRICING"
+        ],
+        "exceptions": [
+          "UX5-UC-13-D-E01",
+          "UX5-UC-13-D-E02",
+          "UX5-UC-13-D-E03"
+        ],
+        "normal": "UX5-UC-13-D-N01"
+      },
+      "UC-13-E": {
+        "title": "拒絕、過期、撤回與保留原價",
+        "owners": [
+          "UX5-PRICING"
+        ],
+        "exceptions": [
+          "UX5-UC-13-E-E01",
+          "UX5-UC-13-E-E02",
+          "UX5-UC-13-E-E03"
+        ],
+        "normal": "UX5-UC-13-E-N01"
+      },
+      "UC-14-A": {
+        "title": "契約主動服務：年度回顧與約定顧問會議",
+        "owners": [
+          "UX5-SERVICE"
+        ],
+        "exceptions": [
+          "UX5-UC-14-A-E01",
+          "UX5-UC-14-A-E02",
+          "UX5-UC-14-A-E03"
+        ],
+        "normal": "UX5-UC-14-A-N01"
+      },
+      "UC-14-B": {
+        "title": "客戶被動專業提問：原權益履約與新建議分流",
+        "owners": [
+          "UX5-SERVICE"
+        ],
+        "exceptions": [
+          "UX5-UC-14-B-E01",
+          "UX5-UC-14-B-E02",
+          "UX5-UC-14-B-E03"
+        ],
+        "normal": "UX5-UC-14-B-N01"
+      },
+      "UC-14-C": {
+        "title": "行政客服：帳務、登入與交付問題共用原案",
+        "owners": [
+          "UX5-SERVICE"
+        ],
+        "exceptions": [
+          "UX5-UC-14-C-E01",
+          "UX5-UC-14-C-E02",
+          "UX5-UC-14-C-E03"
+        ],
+        "normal": "UX5-UC-14-C-N01"
+      },
+      "UC-14-D": {
+        "title": "申訴、補救、退款與獨立檢視",
+        "owners": [
+          "UX5-SERVICE"
+        ],
+        "exceptions": [
+          "UX5-UC-14-D-E01",
+          "UX5-UC-14-D-E02",
+          "UX5-UC-14-D-E03"
+        ],
+        "normal": "UX5-UC-14-D-N01"
+      },
+      "UC-14-E": {
+        "title": "會員活動履約、後續需求與成本效益",
+        "owners": [
+          "UX5-SERVICE"
+        ],
+        "exceptions": [
+          "UX5-UC-14-E-E01",
+          "UX5-UC-14-E-E02",
+          "UX5-UC-14-E-E03"
+        ],
+        "normal": "UX5-UC-14-E-N01"
+      },
+      "UC-15-A": {
+        "title": "契約應收與金流、銀行三方對帳",
+        "owners": [
+          "UX5-LEDGER"
+        ],
+        "exceptions": [
+          "UX5-UC-15-A-E01",
+          "UX5-UC-15-A-E02"
+        ],
+        "normal": "UX5-UC-15-A-N01"
+      },
+      "UC-15-B": {
+        "title": "按履約期間認列與憑證調整",
+        "owners": [
+          "UX5-LEDGER"
+        ],
+        "exceptions": [
+          "UX5-UC-15-B-E01",
+          "UX5-UC-15-B-E02"
+        ],
+        "normal": "UX5-UC-15-B-N01"
+      },
+      "UC-15-C": {
+        "title": "供應商請款、驗收、應付與出款",
+        "owners": [
+          "UX5-LEDGER"
+        ],
+        "exceptions": [
+          "UX5-UC-15-C-E01",
+          "UX5-UC-15-C-E02"
+        ],
+        "normal": "UX5-UC-15-C-N01"
+      },
+      "UC-15-D": {
+        "title": "獎金試算、獨立核准、發放及追調",
+        "owners": [
+          "UX5-BONUS"
+        ],
+        "exceptions": [
+          "UX5-UC-15-D-E01",
+          "UX5-UC-15-D-E02",
+          "UX5-UC-15-D-E03"
+        ],
+        "normal": "UX5-UC-15-D-N01"
+      },
+      "UC-15-E": {
+        "title": "預算、費用分攤、資產與營業保證金管理",
+        "owners": [
+          "UX5-LEDGER"
+        ],
+        "exceptions": [
+          "UX5-UC-15-E-E01",
+          "UX5-UC-15-E-E02"
+        ],
+        "normal": "UX5-UC-15-E-N01"
+      },
+      "UC-15-F": {
+        "title": "月結、會計匯出及關帳後更正",
+        "owners": [
+          "UX5-LEDGER"
+        ],
+        "exceptions": [
+          "UX5-UC-15-F-E01",
+          "UX5-UC-15-F-E02"
+        ],
+        "normal": "UX5-UC-15-F-N01"
+      },
+      "UC-15-G": {
+        "title": "獎金政策A/B成本試算、補正與獨立核定",
+        "owners": [
+          "UX5-BONUS"
+        ],
+        "exceptions": [
+          "UX5-UC-15-G-E01",
+          "UX5-UC-15-G-E02",
+          "UX5-UC-15-G-E03"
+        ],
+        "normal": "UX5-UC-15-G-N01"
+      },
+      "UC-16-A": {
+        "title": "終止生效、退費核准與款項分開追蹤",
+        "owners": [
+          "UX5-REFUND"
+        ],
+        "exceptions": [
+          "UX5-UC-16-A-E01",
+          "UX5-UC-16-A-E02",
+          "UX5-UC-16-A-E03"
+        ],
+        "normal": "UX5-UC-16-A-N01"
+      },
+      "UC-16-B": {
+        "title": "重複扣款或溢收退回且保留原服務",
+        "owners": [
+          "UX5-REFUND"
+        ],
+        "exceptions": [
+          "UX5-UC-16-B-E01",
+          "UX5-UC-16-B-E02"
+        ],
+        "normal": "UX5-UC-16-B-N01"
+      },
+      "UC-16-C": {
+        "title": "退款結果未知、明確失敗與拒付回覆",
+        "owners": [
+          "UX5-REFUND"
+        ],
+        "exceptions": [
+          "UX5-UC-16-C-E01",
+          "UX5-UC-16-C-E02"
+        ],
+        "normal": "UX5-UC-16-C-N01"
+      },
+      "UC-17-A": {
+        "title": "建立關係與週期／名單更新的自動檢核及例外",
+        "owners": [
+          "UX5-AML"
+        ],
+        "exceptions": [
+          "UX5-UC-17-A-E01",
+          "UX5-UC-17-A-E02"
+        ],
+        "normal": "UX5-UC-17-A-N01"
+      },
+      "UC-17-B": {
+        "title": "第三人付款／異常退款的EDD與分層處置",
+        "owners": [
+          "UX5-AML"
+        ],
+        "exceptions": [
+          "UX5-UC-17-B-E01",
+          "UX5-UC-17-B-E02"
+        ],
+        "normal": "UX5-UC-17-B-N01"
+      },
+      "UC-17-C": {
+        "title": "可疑事項判斷、核決、外部申報及補正",
+        "owners": [
+          "UX5-AML"
+        ],
+        "exceptions": [
+          "UX5-UC-17-C-E01",
+          "UX5-UC-17-C-E02"
+        ],
+        "normal": "UX5-UC-17-C-N01"
+      },
+      "UC-17-D": {
+        "title": "新證據複核、解除限制與證據留存",
+        "owners": [
+          "UX5-AML"
+        ],
+        "exceptions": [
+          "UX5-UC-17-D-E01",
+          "UX5-UC-17-D-E02"
+        ],
+        "normal": "UX5-UC-17-D-N01"
+      },
+      "UC-18-A": {
+        "title": "素材送審、退修與核准版本使用",
+        "owners": [
+          "UX5-COMPLIANCE"
+        ],
+        "exceptions": [
+          "UX5-UC-18-A-E01",
+          "UX5-UC-18-A-E02"
+        ],
+        "normal": "UX5-UC-18-A-N01"
+      },
+      "UC-18-B": {
+        "title": "活動／通路使用證據、申報與撤回",
+        "owners": [
+          "UX5-COMPLIANCE"
+        ],
+        "exceptions": [
+          "UX5-UC-18-B-E01",
+          "UX5-UC-18-B-E02"
+        ],
+        "normal": "UX5-UC-18-B-N01"
+      },
+      "UC-18-C": {
+        "title": "產品或規範改變引發制度與契約改版",
+        "owners": [
+          "UX5-COMPLIANCE"
+        ],
+        "exceptions": [
+          "UX5-UC-18-C-E01",
+          "UX5-UC-18-C-E02"
+        ],
+        "normal": "UX5-UC-18-C-N01"
+      },
+      "UC-19-A": {
+        "title": "到職、異動、資格失效與合格代理",
+        "owners": [
+          "UX5-PEOPLE"
+        ],
+        "exceptions": [
+          "UX5-UC-19-A-E01",
+          "UX5-UC-19-A-E02"
+        ],
+        "normal": "UX5-UC-19-A-N01"
+      },
+      "UC-19-B": {
+        "title": "必要訓練指派、補證與職務缺口",
+        "owners": [
+          "UX5-PEOPLE"
+        ],
+        "exceptions": [
+          "UX5-UC-19-B-E01",
+          "UX5-UC-19-B-E02"
+        ],
+        "normal": "UX5-UC-19-B-N01"
+      },
+      "UC-19-C": {
+        "title": "個人交易申報、利益衝突與研究迴避",
+        "owners": [
+          "UX5-PEOPLE"
+        ],
+        "exceptions": [
+          "UX5-UC-19-C-E01",
+          "UX5-UC-19-C-E02"
+        ],
+        "normal": "UX5-UC-19-C-N01"
+      },
+      "UC-20-A": {
+        "title": "核定計畫、完整母體與獨立抽樣",
+        "owners": [
+          "UX5-AUDIT"
+        ],
+        "exceptions": [
+          "UX5-UC-20-A-E01",
+          "UX5-UC-20-A-E02"
+        ],
+        "normal": "UX5-UC-20-A-N01"
+      },
+      "UC-20-B": {
+        "title": "原證據取用、缺口與查核結論",
+        "owners": [
+          "UX5-AUDIT"
+        ],
+        "exceptions": [
+          "UX5-UC-20-B-E01",
+          "UX5-UC-20-B-E02"
+        ],
+        "normal": "UX5-UC-20-B-N01"
+      },
+      "UC-20-C": {
+        "title": "改善提交、獨立複查、展延與再發",
+        "owners": [
+          "UX5-AUDIT"
+        ],
+        "exceptions": [
+          "UX5-UC-20-C-E01",
+          "UX5-UC-20-C-E02"
+        ],
+        "normal": "UX5-UC-20-C-N01"
+      },
+      "UC-21-A": {
+        "title": "到職、調職、代理授權與定期複核",
+        "owners": [
+          "UX5-PEOPLE"
+        ],
+        "exceptions": [
+          "UX5-UC-21-A-E01",
+          "UX5-UC-21-A-E02"
+        ],
+        "normal": "UX5-UC-21-A-N01"
+      },
+      "UC-21-B": {
+        "title": "離職生效即撤權、會話停用與未完工作交接",
+        "owners": [
+          "UX5-PEOPLE"
+        ],
+        "exceptions": [
+          "UX5-UC-21-B-E01",
+          "UX5-UC-21-B-E02"
+        ],
+        "normal": "UX5-UC-21-B-N01"
+      },
+      "UC-21-C": {
+        "title": "外部結果未知、版本衝突及安全恢復",
+        "owners": [
+          "UX5-OPS"
+        ],
+        "exceptions": [
+          "UX5-UC-21-C-E01",
+          "UX5-UC-21-C-E02"
+        ],
+        "normal": "UX5-UC-21-C-N01"
+      },
+      "UC-21-D": {
+        "title": "資安事件圍堵、保全、通報與恢復",
+        "owners": [
+          "UX5-OPS"
+        ],
+        "exceptions": [
+          "UX5-UC-21-D-E01",
+          "UX5-UC-21-D-E02"
+        ],
+        "normal": "UX5-UC-21-D-N01"
+      },
+      "UC-21-E": {
+        "title": "個資查詢、更正、停止利用或刪除請求",
+        "owners": [
+          "UX5-OPS"
+        ],
+        "exceptions": [
+          "UX5-UC-21-E-E01",
+          "UX5-UC-21-E-E02"
+        ],
+        "normal": "UX5-UC-21-E-N01"
+      },
+      "UC-21-F": {
+        "title": "供應商接入、範圍變更與退出",
+        "owners": [
+          "UX5-OPS"
+        ],
+        "exceptions": [
+          "UX5-UC-21-F-E01",
+          "UX5-UC-21-F-E02"
+        ],
+        "normal": "UX5-UC-21-F-N01"
+      },
+      "UC-21-G": {
+        "title": "備份、隔離復原演練與營運恢復驗證",
+        "owners": [
+          "UX5-OPS"
+        ],
+        "exceptions": [
+          "UX5-UC-21-G-E01",
+          "UX5-UC-21-G-E02"
+        ],
+        "normal": "UX5-UC-21-G-N01"
+      },
+      "UC-21-H": {
+        "title": "同口徑經營分析、來源下鑽與改善驗證",
+        "owners": [
+          "UX5-KPI"
+        ],
+        "exceptions": [
+          "UX5-UC-21-H-E01",
+          "UX5-UC-21-H-E02"
+        ],
+        "normal": "UX5-UC-21-H-N01"
+      }
+    },
+    "journeys": {
+      "E2E-01": {
+        "name": "註冊到可用服務",
+        "missing_nodes": {
+          "E2E-01-N1": "完整註冊提交與同步檢核",
+          "E2E-01-N2": "核對資料與適配",
+          "E2E-01-N3": "契約、承接與付款",
+          "E2E-01-N4": "啟用該契約權益並回執"
+        }
+      },
+      "E2E-02": {
+        "name": "Pantheon 決策到會員研究依據及私密建議",
+        "missing_nodes": {
+          "E2E-02-N1": "決策收件、來源校驗與關聯研究",
+          "E2E-02-N2": "報告實質檢視與可選外部編修",
+          "E2E-02-N3": "本人確認具體範圍、簽署核驗與自動發布",
+          "E2E-02-N4": "按有效受眾交付共用完整研究＋私密建議"
+        }
+      },
+      "E2E-03": {
+        "name": "商業機會到實現貢獻與獎金",
+        "missing_nodes": {
+          "E2E-03-N1": "來源事件、條件用途與服務容量檢核",
+          "E2E-03-N2": "分派、聯絡與實際需求紀錄",
+          "E2E-03-N3": "方案或下期固定報價核准與客戶決定",
+          "E2E-03-N4": "契約成立、收入成本、獎金結算與成熟名單成效"
+        }
+      },
+      "E2E-04": {
+        "name": "顧問履約與客服同案處理及成本",
+        "missing_nodes": {
+          "E2E-04-N1": "契約義務到期／客戶來訊分類原問題",
+          "E2E-04-N2": "專業履約／研究解說與行政子任務分流",
+          "E2E-04-N3": "新的個別投資建議檢視與簽署",
+          "E2E-04-N4": "對客回覆、可核驗解決結果與必要工時歸集"
+        }
+      },
+      "E2E-05": {
+        "name": "終止、退款、拒付與收入獎金追調",
+        "missing_nodes": {
+          "E2E-05-N1": "受理原契約與原款項（區分終止退費／重複收款）",
+          "E2E-05-A1-N1": "軸一：終止生效日與相應權益停用",
+          "E2E-05-A1-N2": "軸一：重複收款維持原有效服務",
+          "E2E-05-A2-N1": "軸二：退費試算、履約會計政策與異人覆核",
+          "E2E-05-A2-N2": "軸二：查原退款／外部出款結果（未知待查不重退）",
+          "E2E-05-A2-N3": "軸二：對帳、憑證與原獎金追調"
+        }
+      },
+      "E2E-06": {
+        "name": "具體例外、限制、恢復與獨立查核",
+        "missing_nodes": {
+          "E2E-06-N1": "自動檢核與具體風險／例外判定",
+          "E2E-06-N2": "專責處置、影響範圍確認與立即撤權",
+          "E2E-06-N3": "獨立抽查、缺失改善與複查關閉"
+        }
+      },
+      "E2E-07": {
+        "name": "未知結果查原、退回修復與安全恢復",
+        "missing_nodes": {
+          "E2E-07-N1": "原動作送出但回覆不明（保留原識別與等待）",
+          "E2E-07-N2": "跨頁／重載／交接查詢原筆結果",
+          "E2E-07-N3": "確定結果分類與安全恢復"
+        }
+      }
+    },
+    "screens": {
+      "S00.1": [
+        "UX5-FOUNDATION"
+      ],
+      "S01.1": [
+        "UX5-PROFILE"
+      ],
+      "S01.2": [
+        "UX5-PROFILE"
+      ],
+      "S02.2": [
+        "UX5-CATALOG"
+      ],
+      "S03.2": [
+        "UX5-MATCH"
+      ],
+      "S04.1": [
+        "UX5-SUBSCRIPTION"
+      ],
+      "S04.2": [
+        "UX5-SUBSCRIPTION"
+      ],
+      "S04.3": [
+        "UX5-SUBSCRIPTION"
+      ],
+      "S05.1": [
+        "UX5-DECISION"
+      ],
+      "S05.2": [
+        "UX5-DECISION"
+      ],
+      "S06.1": [
+        "UX5-RESEARCH"
+      ],
+      "S06.2": [
+        "UX5-RESEARCH"
+      ],
+      "S07.2": [
+        "UX5-RESEARCH"
+      ],
+      "S08.2": [
+        "UX5-DELIVERY"
+      ],
+      "S09.2": [
+        "UX5-MEMBER"
+      ],
+      "S10.1": [
+        "UX5-MEMBER"
+      ],
+      "S10.2": [
+        "UX5-MEMBER"
+      ],
+      "S11.1": [
+        "UX5-OPPORTUNITY"
+      ],
+      "S11.2": [
+        "UX5-OPPORTUNITY"
+      ],
+      "S11.3": [
+        "UX5-OPPORTUNITY"
+      ],
+      "S12.1": [
+        "UX5-ATTRIBUTION"
+      ],
+      "S12.2": [
+        "UX5-ATTRIBUTION"
+      ],
+      "S12.3": [
+        "UX5-ATTRIBUTION"
+      ],
+      "S12.4": [
+        "UX5-ATTRIBUTION"
+      ],
+      "S13.1": [
+        "UX5-PRICING"
+      ],
+      "S13.2": [
+        "UX5-PRICING"
+      ],
+      "S13.3": [
+        "UX5-PRICING"
+      ],
+      "S14.1": [
+        "UX5-SERVICE"
+      ],
+      "S14.3": [
+        "UX5-SERVICE"
+      ],
+      "S15.3": [
+        "UX5-LEDGER"
+      ],
+      "S15.4": [
+        "UX5-BONUS"
+      ],
+      "S15.5": [
+        "UX5-BONUS"
+      ],
+      "S16.1": [
+        "UX5-REFUND"
+      ],
+      "S16.2": [
+        "UX5-REFUND"
+      ],
+      "S16.3": [
+        "UX5-REFUND"
+      ],
+      "S17.1": [
+        "UX5-AML"
+      ],
+      "S17.2": [
+        "UX5-AML"
+      ],
+      "S18.1": [
+        "UX5-COMPLIANCE"
+      ],
+      "S18.2": [
+        "UX5-COMPLIANCE"
+      ],
+      "S19.2": [
+        "UX5-PEOPLE"
+      ],
+      "S19.3": [
+        "UX5-PEOPLE"
+      ],
+      "S20.2": [
+        "UX5-AUDIT"
+      ],
+      "S20.3": [
+        "UX5-AUDIT"
+      ],
+      "S21.1": [
+        "UX5-PEOPLE"
+      ],
+      "S21.2": [
+        "UX5-OPS"
+      ],
+      "S21.3": [
+        "UX5-OPS"
+      ]
+    }
+  },
+  "full_screen_gaps": {
+    "applies_to": "All 60 screens including the 14 probes. No complete cross-product or physical desktop review.",
+    "widths": [
+      1280,
+      1440,
+      1600
+    ],
+    "keyboard": true,
+    "states": [
+      "初次載入",
+      "真正空清單",
+      "載入失敗",
+      "必填／跨欄錯誤",
+      "權限不足",
+      "他人已修改",
+      "外部處理中",
+      "結果未知",
+      "退回補正",
+      "恢復完成",
+      "不採用／撤回／終止"
+    ]
+  },
+  "unverified_duplicate_effects": {
+    "unknown_result": [
+      "signing",
+      "payout",
+      "delivery",
+      "activation"
+    ],
+    "resubmit": [
+      "signing",
+      "payout",
+      "delivery",
+      "activation"
+    ],
+    "version_conflict": [
+      "signing",
+      "payout",
+      "delivery",
+      "activation"
+    ],
+    "insufficient_permission": [
+      "signing",
+      "payout",
+      "delivery",
+      "activation"
+    ]
+  }
+}

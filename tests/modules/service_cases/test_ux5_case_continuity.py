@@ -716,6 +716,17 @@ def briefing(s, profile, research, **extra):
             "participants": [{"customer_id": profile["customer_id"], "contract_id": profile["contract_id"]}], **extra}
 
 
+def test_source_asset_cannot_replace_verified_activity_attendance(scenario):  # noqa: F811
+    s, profile = scenario
+    customer = profile["customer_id"]
+    consent = _consent(s, customer, "marketing", "synthetic activity follow-up")
+    body = {"customer_id": customer, "intake_channel": "web", "category": "other",
+            "service_origin": "consented_event_followup", "contact_consent_id": consent,
+            "original_content_asset_id": s.asset("合成來源附件").asset_id,
+            "subject": "合成活動後聯絡", "description": "缺少活動識別", "priority": "normal"}
+    refused(s, AGENT, "POST", "/service-cases", body, None, 409, "activity_attendance_unconfirmed")
+
+
 def test_attendance_absence_and_willingness_are_three_separate_facts(scenario):  # noqa: F811
     s, profile = scenario
     customer, research, sales = profile["customer_id"], publish_research(s), sales_effects(s)

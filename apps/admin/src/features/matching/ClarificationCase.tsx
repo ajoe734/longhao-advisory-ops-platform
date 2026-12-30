@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import { timestamp } from "./ClarificationDrawer";
-import { denied, isRecord, nullableString, positiveInteger, reference, strings } from "./MatchingScreen";
+import { denied, isRecord, nullableString, positiveInteger, reference, strings, type MatchingView } from "./MatchingScreen";
 import { handlingLabels, judgementLabels, type Handling, type Judgement, type JudgementAction } from "./judgements";
 
 const submitLabels: Record<Exclude<JudgementAction, "propose_service_handling">, string> = {
@@ -47,7 +47,7 @@ export interface Clarification {
   progress: keyof typeof progressLabels | null; website_corrections: Correction[] | null;
   judgements: SavedJudgement[]; allowed_actions: JudgementAction[];
 }
-export type CaseState = { kind: "loading" } | { kind: "failed"; reference: string; retry: () => void }
+export type CaseState = { kind: "loading" } | { kind: "changed" } | { kind: "failed"; reference: string; retry: () => void }
   | { kind: "ready"; data: Clarification };
 
 const known = (labels: object, value: unknown) => typeof value === "string" && Object.hasOwn(labels, value);
@@ -80,7 +80,12 @@ export function validClarification(data: unknown, subject: string): data is Clar
     && Array.isArray(data.allowed_actions) && data.allowed_actions.every(value => known(judgementLabels, value));
 }
 
-// Read once per evaluation on the page and once per opened drawer. The evaluation itself never depends on this result.
+export function sameEvaluation(data: Clarification, view: MatchingView, historical: boolean) {
+  return data.evaluation_version === view.evaluation_version
+    && (historical || (data.version === view.version && data.stale === view.stale));
+}
+
+// Read once per evaluation on the page and once per opened drawer.
 export function useClarification({ open, fetcher, endpoint, subject, run, onDenied }: {
   open: boolean; fetcher: typeof fetch; endpoint: string; subject: string; run: number | null;
   onDenied: (reference: string) => void;
@@ -88,7 +93,10 @@ export function useClarification({ open, fetcher, endpoint, subject, run, onDeni
   const [state, setState] = useState<CaseState>({ kind: "loading" });
   const [reads, setReads] = useState(0);
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setState({ kind: "loading" });
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     const retry = () => setReads(value => value + 1);
@@ -147,6 +155,7 @@ export function ClarificationCase({ state, version, readOnly, draft, onDraft, on
   state: CaseState; version: number; readOnly: boolean; draft: JudgementDraft;
   onDraft: (draft: JudgementDraft) => void; onSubmit?: (judgement: Judgement) => void;
 }) {
+  if (state.kind === "changed") return <p role="alert">匹配資料已更新，請關閉後重新整理，再填寫判斷。</p>;
   if (state.kind === "loading") return <StatePanel kind="loading" title="載入更正案與專業判斷中" />;
   if (state.kind === "failed") {
     return <StatePanel kind="failed" title="暫時無法取得更正案與專業判斷" reference={state.reference} retry={state.retry} />;

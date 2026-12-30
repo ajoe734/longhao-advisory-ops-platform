@@ -189,7 +189,7 @@ def exercise(client, actors, world, width):
             visit("queue-" + phase, row, "queue")
         visit("work-" + phase, row, "work")
         visit(phase, row, "history")
-    visit("denied-work", other, "work", "actor cannot read this service workspace")
+    visit("denied-work", other, "work", "目前身分無權查看此案件，或案件不存在。")
     visit("denied", other, "history", "此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。")
     visit("denied-queue", None, "queue", "此佇列不在你的授權範圍。")
     after = counters()
@@ -293,7 +293,8 @@ def test_missing_service_step(tmp_path, observations, index):
     "product_sha", "tool_sha", "run_id", "world_binding", "entry", "selection", "wrong_width", "missing_width",
     "missing_world", "missing_trace", "missing_png", "reuse_png", "stale_png", "missing_original", "server_time",
     "wrong_digest", "missing_detail", "replay", "actor", "method", "etag", "wrong_case", "version", "fixture",
-    "queue", "route", "work_version", "history_version", "header", "contract", "notes", "dispatch",
+    "queue", "queue_code", "header_code", "note_code", "draft_code", "approval_code", "dispatch_code",
+    "route", "work_version", "history_version", "header", "contract", "notes", "dispatch",
     "mixed_note", "mixed_response", "wrong_approval", "delivered", "allowed", "leak", "controls",
     "write", "external", "outbox", "resolution", "interaction", "notification", "state", "audit", "skip",
 ])
@@ -343,6 +344,19 @@ def test_reject_service_evidence(tmp_path, observations, fault):
         world["cases"][0]["version"] = 1
     elif fault == "queue":
         steps[0]["cells"][0] = steps[3]["cells"][0]
+    # A screen that shows the stored code instead of its wording, as staff saw before.
+    elif fault == "queue_code":
+        steps[0]["cells"][1] = "web"
+    elif fault == "header_code":
+        steps[2]["header"][1] = f'{world["cases"][0]["id"]} · new · normal'
+    elif fault == "note_code":
+        steps[2]["notes"][0] = steps[2]["notes"][0].replace("網站 · 內部筆記", "web · internal")
+    elif fault == "draft_code":
+        steps[5]["responses"][1] = "狀態：drafted"
+    elif fault == "approval_code":
+        steps[5]["responses"][3] = "approve · human_reviewed"
+    elif fault == "dispatch_code":
+        steps[5]["responses"][-1] = "送達狀態：accepted"
     elif fault == "route":
         steps[5]["entry"] = steps[2]["entry"]
     elif fault == "work_version":
@@ -356,7 +370,7 @@ def test_reject_service_evidence(tmp_path, observations, fault):
     elif fault == "notes":
         steps[7]["notes"] = steps[2]["notes"]
     elif fault == "dispatch":
-        steps[5]["responses"][-1] = "送達狀態：delivered"
+        steps[5]["responses"][-1] = "送達狀態：已送達"
     elif fault == "mixed_note":
         steps[2]["http"]["interactions"]["body"]["items"][0]["case_id"] = world["cases"][1]["id"]
     elif fault == "mixed_response":
@@ -555,6 +569,7 @@ FLOW_FAULTS = {
     "due_moved": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(due_kept=False)),
     "second_duty": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["review"].update(cases=2)),
     "counted_as_done": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(fulfillments=1)),
+    "wrong_consent": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["follow"].update(consent_matches=False)),
     "sale": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["activity"].update(sales_unchanged=False)),
     "stale_tab_saved": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["handed"]["progress"].append("不應覆寫")),
     "refund_closed": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["refund"].update(refund="closed")),
@@ -589,6 +604,9 @@ def test_reject_flow_write(tmp_path, observations, index):
         early=early,
         naive=lambda row, *_: row.update(at=datetime.fromisoformat(row["at"]).replace(tzinfo=None).isoformat()),
     )
+    if receipt.SERVICE_WRITES[index][4] is None:
+        faults["target"] = lambda row, *_: row.update(path=row["path"] + "/unexpected-id")
+        faults["version"] = lambda row, *_: row.update(etag='"1"')
     for name, change in faults.items():
         folder = tmp_path / name
         folder.mkdir()

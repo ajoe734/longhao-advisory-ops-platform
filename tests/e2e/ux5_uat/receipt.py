@@ -570,7 +570,11 @@ def matching_views(world):
         for i, (ref, name, state, reason, _, _) in enumerate(MODELS)]
     current = dict(common, **latest, version=3, stale=False, reason="eligible_listings", candidates=candidates,
                    history=[latest, prior], cohort=f"{at[:7]}/{rule}")
-    return stale, current
+    # The immutable command receipt excludes sale status. Only the live response has it.
+    live = dict(current, candidates=[
+        dict(row, sale_status="available") if row["state"] == "eligible" else row for row in candidates
+    ])
+    return stale, current, live
 
 
 def matching_evidence(folder, context, trace, code, evidence):
@@ -583,24 +587,26 @@ def matching_evidence(folder, context, trace, code, evidence):
     if failure:
         return failure
 
-    count = len(WIDTHS)
     before = dict(version=2, runs=1, receipts=0, activity=1, audits=1, outbox=1, handoffs=0, clarifications=0)
-    after = dict(before, version=3, runs=2, receipts=count, activity=count + 1, audits=count + 1, outbox=count + 1)
+    after = dict(before, version=3, runs=2, receipts=1, activity=2, audits=2, outbox=2)
     require(same(world["before"], before) and same(world["counts"], after)
-            and all(isinstance(world[key], list) and len(world[key]) == count for key in ("commands", "audits", "events")),
+            and all(isinstance(world[key], list) and len(world[key]) == 1 for key in ("commands", "audits", "events")),
             "missing or duplicate matching effects")
-    stale, view = matching_views(world)
+    stale, stored, view = matching_views(world)
     subject = world["assessment"]
     reviewer, actor_id = "suitability-reviewer", "3ba11226-c035-595a-a650-055fb80ddeda"
     assessment = f"/api/v1/suitability-assessments/{subject['id']}"
     staff = f"/api/v1/customers/{subject['customer_id']}/portfolio-matching"
     entry = trace["entry"].replace(":id", subject["id"])
     opened = dict(actor=reviewer, method="GET", path=assessment, status=200, etag='"1"', assessment=subject,
-                  entry=entry, lookup="")
+                  entry=entry, lookup=subject["customer_id"])
+    disabled = dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。")
     display = dict(profile=f"Profile 版本 {view['profile_version']} · 評估 2",
                    fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": "3",
                            "Profile 版本": view["profile_version"], "適合度評估引用": subject["id"],
                            "評估版本": "2", "規則版本": view["rule_version"]},
+                   reevaluation=disabled, drawer_reevaluation=disabled,
+                   subscribable=[name for _, name, state, *_ in MODELS if state == "eligible"],
                    visible=[[name, label] for _, name, _, _, label, _ in MODELS],
                    reasons=[[ref, f"{label} · {reason}"] for ref, _, _, _, label, reason in MODELS])
     denied = dict(actor="sales", method="GET", status=403)
@@ -609,27 +615,29 @@ def matching_evidence(folder, context, trace, code, evidence):
     previous = None
     relay_start, relay = world["relay_start"], world["relay"]
     require(type(relay_start) is int and relay_start >= 0 and isinstance(relay, list), "invalid matching relay")
-    keys, correlations = set(), set()
+    command, audit, event = (world[key][0] for key in ("commands", "audits", "events"))
+    key, correlation = command["key_sha256"], audit["correlation"]
+    require(re.fullmatch("[a-f0-9]{64}", key) and str(UUID(correlation)) == correlation, "invalid matching command")
+    require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=stored))
+            and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
+                                 version=3, reason="evaluate", result="succeeded"))
+            and same(event, dict(correlation=correlation, sequence=2, version=3,
+                                 type="portfolio_matching.action_recorded", payload=payload)),
+            "wrong matching original")
+    post = dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
+                if_match='"2"', etag='"3"', replayed="false", key_sha256=key, correlation=correlation, view=view)
+    # Other probes can keep the shared world running after our last viewport.
+    # They must never cause a second relay of the same matching command.
+    matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
+    require(relay.count(matching) == 1, "unexpected matching relay")
+    evaluated_at = datetime.fromisoformat(view["evaluated_at"])
+    previous_end = None
     for i, check in enumerate(trace["checks"]):
-        command, audit, event = (world[key][i] for key in ("commands", "audits", "events"))
-        key, correlation = command["key_sha256"], audit["correlation"]
-        require(re.fullmatch("[a-f0-9]{64}", key) and key not in keys and str(UUID(correlation)) == correlation
-                and correlation not in correlations, "duplicate matching command")
-        keys.add(key)
-        correlations.add(correlation)
-        require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=view))
-                and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
-                                     version=3, reason="evaluate", result="succeeded"))
-                and same(event, dict(correlation=correlation, sequence=i + 2, version=3,
-                                     type="portfolio_matching.action_recorded", payload=payload)),
-                "wrong matching original")
         initial = view if i else stale
         read = dict(actor=reviewer, method="GET", path=staff, status=200)
         expected = [
             opened, dict(read, etag=f'"{initial["version"]}"', view=initial),
-            dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
-                 if_match=f'"{initial["version"]}"', etag='"3"', replayed="false", key_sha256=key,
-                 correlation=correlation, view=view),
+            *([] if i else [post]),
             display, opened, dict(read, etag='"3"', view=view), display,
             dict(denied, path=assessment, code="forbidden", message="此評估不存在或不在你的授權範圍。",
                  matching_requests=0, cleared=True),
@@ -639,23 +647,28 @@ def matching_evidence(folder, context, trace, code, evidence):
         baseline = check["before"]
         committed = check["committed"]
         start, end = baseline["relayed_events"], committed["relayed_events"]
-        require(type(end) is int and relay_start <= start < end <= relay_start + len(relay)
-                and (same(previous, baseline) if i else start == relay_start)
+        require(type(end) is int and relay_start <= start <= end <= relay_start + len(relay)
+                and (same(previous, baseline) and start == end if i else start == relay_start and start < end)
                 and same(committed, dict(baseline, relayed_events=end)) and same(check["after"], committed)
-                and same([check["write_requests"], check["external_requests"]], [1, 0]),
+                and same([check["write_requests"], check["external_requests"]], [0 if i else 1, 0]),
                 "unexpected matching side effect")
         # POST advances the shared synthetic workers. Only independently correlated
         # M09 delivery retries may accompany the one matching event in this interval.
         interval = relay[start - relay_start:end - relay_start]
-        matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
-        require(interval.count(matching) == 1 and all(
+        require(interval.count(matching) == (0 if i else 1) and all(
             row == matching or (row["type"] == "delivery.status_changed" and row["aggregate"] == "delivery"
                                 and str(UUID(row["correlation"])) == row["correlation"] != correlation)
             for row in interval), "unexpected matching relay")
         previous = committed
         start, end = (datetime.fromisoformat(check[key]) for key in ("started", "finished"))
-        require(start <= end and (i or start <= datetime.fromisoformat(view["evaluated_at"]) <= end),
-                "wrong matching evaluation time")
+        require(start.tzinfo is not None and end.tzinfo is not None and start <= end,
+                "invalid matching interval")
+        if previous_end is None:
+            require(evaluated_at.tzinfo is not None and start <= evaluated_at <= end,
+                    "wrong matching evaluation time")
+        else:
+            require(previous_end <= start, "out-of-order matching observations")
+        previous_end = end
     return None
 
 
@@ -1018,12 +1031,13 @@ def taipei_time(at):
 def service_fields(row, tab, http):
     assignee = row["assignee_id"]
     if tab == "queue":
-        return dict(cells=[row["subject"], "web", "客戶 …" + row["customer_id"][-6:], "billing", "normal",
+        return dict(cells=[row["subject"], "網站", "客戶 …" + row["customer_id"][-6:], "帳務", "一般",
                            taipei_time(row["resolution_due_at"]), "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
     version = f'案件版本 v{row["version"]}'
     contract = row["linked_contract_id"]
+    state = "已指派" if assignee else "新受理"
     if tab == "work":
-        header = [row["subject"], "行政客服與申訴・" + ("已指派" if assignee else "新受理"),
+        header = [row["subject"], "行政客服與申訴・" + state,
                   f'承辦人 {assignee or "未指派"}・首次回應期限 {taipei_time(row["first_response_due_at"])}']
         if contract:
             header.append("關聯契約 " + contract)
@@ -1032,13 +1046,13 @@ def service_fields(row, tab, http):
     responses = ["尚無回覆流程紀錄。"]
     if contract:
         note, = http["interactions"]["body"]["items"]
-        notes = [f'web · internal · {taipei_time(note["occurred_at"])}', "內部筆記：核對合成契約期間"]
+        notes = [f'網站 · 內部筆記 · {taipei_time(note["occurred_at"])}', "內部筆記：核對合成契約期間"]
     else:
         draft, approval, dispatch = http["responses"]["body"]["items"]
-        responses = [taipei_time(draft["occurred_at"]) + " · 回覆草稿", "狀態：drafted",
-                     taipei_time(approval["occurred_at"]) + " · 草稿核定", "approve · human_reviewed",
-                     taipei_time(dispatch["occurred_at"]) + " · email 回覆", "送達狀態：accepted"]
-    return dict(header=[row["subject"], f'{row["id"]} · {row["state"]} · normal'], version=version,
+        responses = [taipei_time(draft["occurred_at"]) + " · 回覆草稿", "狀態：已起草，待覆核",
+                     taipei_time(approval["occurred_at"]) + " · 草稿核定", "核准 · 人工覆核",
+                     taipei_time(dispatch["occurred_at"]) + " · 電子郵件回覆", "送達狀態：通路已接受"]
+    return dict(header=[row["subject"], f'{row["id"]} · {state} · 優先 一般'], version=version,
                 refs=["契約：" + (contract or "（未揭露或未連結）"), "研究引用：（未揭露或未連結）",
                       "退款：（尚未由 M14 確認）"], notes=notes, responses=responses,
                 close_disabled=True, reopen_disabled=True)
@@ -1092,13 +1106,13 @@ SERVICE_FLOW = (
     ("case-load-failed", "desk", "service-agent", "handed", ["原案未完整載入，無法確認原問題與前次承諾"],
      ["Failedtofetch", "案件版本", "合成登入問題"], []),
     ("case-waiting", "desk", "service-agent", "handed",
-     ["交接佇列資訊", "轉交至資訊・理由login_provider_check", "仍待技術結果，請資訊人員確認原修復任務"], [], ["結案"]),
+     ["交接佇列資訊", "轉交至資訊・理由查登入服務商紀錄", "仍待技術結果，請資訊人員確認原修復任務"], [], ["結案"]),
     ("case-conflict", "desk", "service-agent", "handed",
      ["案件已更新，請核對新版本後再送出。", "約定下一步：等待修復證據"], ["不應覆寫", "作業已記錄。"], ["結案"]),
     ("case-withdrawn", "desk", "service-agent", "withdrawn",
-     ["研究已撤回，不能用於新的回覆", "撤回原因source_data_error", "原引用會保留"], [], ["結案"]),
-    ("case-restricted", "desk", "service-agent", "restricted", ["此事項由專責人員處理中", "專責處理中"],
-     ["synthetic_sensitive_reason", "合成受限事證"], ["結案"]),
+     ["研究已撤回，不能用於新的回覆", "撤回原因來源資料錯誤", "原引用會保留"], [], ["結案"]),
+    ("case-restricted", "desk", "service-agent", "restricted", ["此事項由專責人員處理中", "交接佇列專責處理中", "轉交・專責處理中"],
+     ["synthetic_sensitive_reason", "合成受限事證", "交接佇列獨立法遵", "轉交至"], ["結案"]),
     ("close-refund", "desk", "compliance-reviewer", "refund", ["退款結果待查，財會查原筆", "仍待退款結果，請財會核對並連結原退款"],
      ["已確認退款"], ["結案"]),
     ("close-time", "desk", "service-agent", "done", ["（來源紀錄）", "與來源不同的理由", "尚無履約紀錄"], [], ["結案"]),
@@ -1110,13 +1124,16 @@ SERVICE_FLOW = (
     ("close-unknown", "desk", "service-agent", "done", ["結果未知", "→目前v5（已結案）", "新版已不提供原操作"], ["沿用原請求重試"], ["結案"]),
     ("closed", "desk", "service-agent", "done", ["本案已結案。", "各次處置結果", "已說明原問題與限制"], ["結果未知"], ["結案", "重開案件"]),
     ("reopened", "desk", "service-agent", "done",
-     ["行政客服與申訴・已重開", "重開・理由same_problem_recurred", "帳單期間再次顯示錯誤", "已說明原問題與限制"], ["本案已結案。"], ["結案"]),
-    ("close-silent", "desk", "service-agent", "silent", ["本案已結案。", "結案・理由customer_no_response", "滿意度未知"], [], ["結案"]),
+     ["行政客服與申訴・已重開", "重開・理由同一問題再次發生", "帳單期間再次顯示錯誤", "結案・理由已提供服務", "已說明原問題與限制"],
+     ["本案已結案。", "same_problem_recurred", "service_provided"], ["結案"]),
+    ("close-silent", "desk", "service-agent", "silent", ["本案已結案。", "結案・理由已送達，客戶無回覆（滿意度未知）"], ["customer_no_response"], ["結案"]),
     ("cost-estimated", "desk", "service-supervisor", "served",
      ["暫估成本1160TWD（費用未結，非實際成本）", "預算900", "實際未結"],
      # The analyst did this work. Someone else reading it is never offered a correction.
      ["實際成本1160", "校正工時"], []),
-    ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["可受理活動後聯絡"], []),
+    ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["受理活動後聯絡"], []),
+    ("activity-intake", "desk", "service-agent", None, ["已出席・同意後續聯絡・已核對簽到及聯絡意願", "受理活動後聯絡", "建立案件"], [], []),
+    ("activity-created", "desk", "service-agent", "follow", ["交流會後續需求", "已同意的活動後聯絡", "會員要求聯絡說明服務內容"], [], []),
 )
 # The whole path of each command. "source" is the stored work entry that a correction replaces.
 SERVICE_PATHS = dict(
@@ -1126,6 +1143,7 @@ SERVICE_PATHS = dict(
     correct_fulfillment_time=SERVICE_BASE + "/{id}/fulfillments/{source}/corrections",
     resolve_service_case=SERVICE_BASE + "/{id}/resolution",
     reopen_service_case=SERVICE_BASE + "/{id}/reopen",
+    create_service_case=SERVICE_BASE,
     record_activity_attendance="/api/v1/service-activities/{id}/attendance",
 )
 # Every write the server received: stage, actor, operation, target, version it was based on, status, replay of the row before it.
@@ -1143,6 +1161,8 @@ SERVICE_WRITES = (
     ("desk", "service-agent", "reopen_service_case", "done", 5, 200, False),
     ("desk", "service-agent", "resolve_service_case", "silent", 2, 200, False),
     ("desk", "service-agent", "record_activity_attendance", "activity", 1, 200, False),
+    ("desk", "service-agent", "record_activity_attendance", "willing", 1, 200, False),
+    ("desk", "service-agent", "create_service_case", "follow", None, 201, False),
 )
 SERVICE_FAULTS = [["lost", "POST", "/annual-review"], ["dropped", "POST", "/progress"],
                   ["dropped", "GET", "/interactions?limit=25"], ["lost", "POST", "/resolution"]]
@@ -1164,6 +1184,8 @@ def service_outcomes():
                    refund=case("assigned", refund="reconciliation_required"),
                    done=case("reopened", resolutions=["service_provided"], minutes=[[15, 18, "扣除等待轉接三分鐘"], [14, 18, "再扣除誤計一分鐘"]]),
                    silent=case("resolved", resolutions=["customer_no_response"]),
+                   follow=dict(state="new", origin="consented_event_followup", attendance="attended",
+                               agreement="granted", customer_matches=True, consent_matches=True),
                    activity=dict(attendance="attended", follow_up="declined", revisions=1, sales_unchanged=True)))
 
 
@@ -1211,7 +1233,7 @@ def service_flow(folder, trace, world, evidence):
         at = datetime.fromisoformat(row["at"])
         require([row[k] for k in ("stage", "actor", "method", "operation", "status")] == [stage, actor, "POST", operation, status]
                 and row["replayed"] is replayed and row["path"] == SERVICE_PATHS[operation].format(id=case, source=source)
-                and row["key"] and row["etag"] == f'"{version}"'
+                and row["key"] and row["etag"] == (None if version is None else f'"{version}"')
                 and at.utcoffset() is not None and earliest <= at <= end, "wrong service flow write")
         earliest = at
         previous = world["http"][i - 1]
@@ -1332,7 +1354,7 @@ def service_evidence(folder, context, trace, code, evidence):
                 visit("queue-" + phase, "queue", row)
             visit("work-" + phase, "work", row)
             visit(phase, "history", row)
-        visit("denied-work", "work", other, "actor cannot read this service workspace")
+        visit("denied-work", "work", other, "目前身分無權查看此案件，或案件不存在。")
         visit("denied", "history", other, "此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。")
         visit("denied-queue", "queue", None, "此佇列不在你的授權範圍。")
         require(not list(steps), "unexpected service assertion")

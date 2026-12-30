@@ -13,7 +13,7 @@ python3 -B tools/ux5-ops-windows/test_receipt.py
 
 上述離線檢查只驗證命令與收據防線。Windows 作業才實際啟動 Edge，
 執行 [七組操作](../../apps/admin/tests/ux5/UX5-OPS/journeys.mjs)，
-包含無權讀取、投遞未知查原與異人結案、供應商退出、資安圍堵與保全、
+無權讀取須依序保留恢復清單、資安事件清單、個資請求三張拒絕畫面。其餘涵蓋投遞未知查原與異人結案、供應商退出、資安圍堵與保全、
 個資補正、演練退回、失敗後改點還原及獨立驗證。
 只在 fake channel 預置已接受的原結果。關閉測試服務後核對原通路與原鍵查詢恰好一次、未重送、原案保存同一參照。核對 receipt.json 的 cases.delivery.provider，缺證或不符均失敗。
 角色、保存期限、備援目標與通報政策仍待核定。
