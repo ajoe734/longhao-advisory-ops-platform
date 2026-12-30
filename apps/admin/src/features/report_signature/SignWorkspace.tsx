@@ -412,7 +412,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     <>
       <RecoveryLink kind="signature" roles={identity?.roles} />
       {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
-      {batch && <BatchResult batch={batch} current={id} reading={batchReading} onReload={sent ? refresh : refreshBatch} />}
+      {batch && <BatchResult api={api} batch={batch} current={id} reading={batchReading} onReload={sent ? refresh : refreshBatch} />}
       {sent ? <>
         {lostBatch && <section className="panel" role="status">
           <p>批次簽署結果待查，請依原批次鍵找回完整清單，不會重新送出簽署。</p>
@@ -456,7 +456,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
 const stateIn = (batch: SigningBatch, id: string) => batch.items.find((row) => row.report_version_id === id)?.state;
 
 /** What became of every item of the batch just confirmed. */
-function BatchResult({ batch, current, reading, onReload }: { batch: SigningBatch; current: string; reading: BatchReading; onReload: () => void }) {
+function BatchResult({ api, batch, current, reading, onReload }: { api: FetchM07Api; batch: SigningBatch; current: string; reading: BatchReading; onReload: () => void }) {
   return <section className="m07-outcome" aria-labelledby="batch-result-title">
     <h2 id="batch-result-title">本次批次（{batch.items.length} 件）</h2>
     {reading !== "current" && <p role={reading === "failed" ? "alert" : "status"}>
@@ -465,8 +465,36 @@ function BatchResult({ batch, current, reading, onReload }: { batch: SigningBatc
     <ul>{batch.items.map((row) => <li key={row.report_version_id}>
       {row.report_version_id === current ? row.title : <a href={`#/report-versions/${row.report_version_id}/sign`}>{row.title}</a>}
       {row.decision_scope && ` · ${row.decision_scope.portfolio_ref}`}：{row.state === "not_sent" ? "本批未送出，請開啟此項查看目前狀態" : signatureStates[row.state]}</li>)}</ul>
-    {batch.exclusions.length > 0 && <p>排除 {batch.exclusions.length} 件，回原研究案處理：
-      {batch.exclusions.map((row) => exclusionLabels[row.reason_code]).join("、")}。</p>}
+    {batch.exclusions.length > 0 && <>
+      <h3>排除 {batch.exclusions.length} 件，回原研究案處理</h3>
+      {batch.exclusions.map(row => <ExcludedResearch key={batch.id + row.report_version_id} api={api} row={row} />)}
+    </>}
     <p>批次編號 {batch.id}。只有列出的項目會在各自簽署成功後發布。</p>
   </section>;
+}
+
+// Exclusions have only a version ID and a reason. Resolve the case under current access
+// on demand, including when the batch was recovered without its original preview.
+function ExcludedResearch({ api, row }: { api: FetchM07Api; row: SigningBatch["exclusions"][number] }) {
+  const [result, setResult] = useState<"idle" | "loading" | "failed" | { id: string; title: string }>("idle");
+  const lookup = async () => {
+    setResult("loading");
+    try {
+      const value = await api.getSigningOutcome(row.report_version_id);
+      if (value.report_version_id !== row.report_version_id || typeof value.review_case_id !== "string" ||
+          !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value.review_case_id) || typeof value.title !== "string") {
+        return setResult("failed");
+      }
+      setResult({ id: value.review_case_id, title: value.title });
+    } catch { setResult("failed"); }
+  };
+  return <p>
+    報告版本 <code>{row.report_version_id}</code>：{exclusionLabels[row.reason_code]}{" "}
+    {typeof result === "object"
+      ? <a href={`#/reviews/${result.id}`}>回原研究案：{result.title}</a>
+      : <button type="button" disabled={result === "loading"} onClick={() => void lookup()}>
+        {result === "loading" ? "查詢中…" : "查詢原研究案"}
+      </button>}
+    {result === "failed" && <span role="alert">無法核對原研究案，請確認權限後重試。</span>}
+  </p>;
 }
