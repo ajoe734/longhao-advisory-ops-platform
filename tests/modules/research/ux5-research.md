@@ -1709,3 +1709,18 @@ git apply tests/modules/research/uc06-freeze.patch
 (cd apps/admin && node_modules/.bin/tsc -b)
 node --experimental-strip-types --test --test-concurrency=1 apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs tests/modules/research/ux5-{research-page,research-screens,upload-recovery}.test.mjs tests/modules/report_signature/ux5-signing-outcome.test.mjs
 ```
+
+#### 退修 1–5 合套回歸與鎖序
+
+A 的獨立 git archive，git init 後無 remote。pack 同前節。query.patch SHA256 `69bfb6d4873bbf947e4b0ba95fae8ad701c3f401595bf69f13c81e8e17e65804`。只在副本執行以下命令。
+
+```bash
+git apply tests/modules/research/uc06-freeze.patch "$pack/research/query.patch"
+PYTHON="$root/.venv/bin/python" bash "$pack/offline.sh" -p tests.modules.research.lock_trace qa/test_ux_v5_research.py qa/test_ux_v4_recovery.py
+```
+
+| 項目 | 結果及限制 |
+| --- | --- |
+| 退修 1、2、4、5 及 3 的原筆查詢 | 合成 TestClient 整組 237 過、0 略過、2 警告，1054.61 秒，退出 0。退修 3 的原 9 敗僅在套用 query.patch 的副本消除。正式分支的 RecoverySources.lookup 仍待移交。 |
+| 鎖序風險 | 133 組中 9 組成環。復原命令 recovery/http.py:135 → recovery/service.py:203 → longhao_platform/store.py:127 → recovery/service.py:220 → recovery/sources.py:206 → report_signature/service.py:1213 先持平台鎖再讀 M07。反向 decision/service.py:591 → decision/research_port.py:36 先持 M07，經 decision/synthetic.py:76 → member_portfolio/service.py:178 讀 store.py:288。另含 M06 與 M05，詳見 decision-decline-contract.md。未觀察到實際死鎖。query.patch 只改 lookup，未解前面的取鎖路徑，需復原模組協調。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 兩項待驗。未修改 API、事件或 migration。未驗 PG 或真實提供者，正式簽署及覆核政策待核定。仍需 research.tsx 單寫移交、recovery/sources.py 擴權、分支整合回歸、同版快檢與獨審、完整 CI、合併及 hosted 1440×900 繁中營運驗收。 |
