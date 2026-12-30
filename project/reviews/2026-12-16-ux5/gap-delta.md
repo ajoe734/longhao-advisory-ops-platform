@@ -1,0 +1,26 @@
+# UX v5｜18項既有缺口的逐項更新
+
+以PR132的UXG-01～UXG-18為同一分母，保留已完成的增量。每列狀態是程式/證據判定，不是現場任務板done狀態。
+
+| 缺口 | 現況 | 已確認進展 | 仍需交付 |
+|---|---|---|---|
+| UXG-01：PR123升級例外在PR121匯出遺漏 | SPEC_FIXED_IMPLEMENTATION_OPEN | PR132已補回UC11-C；該PR已合併。 [#132](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/132) | 規格遺漏已修，但仍須驗無新增服務需求不建升級/調價案。 |
+| UXG-02：客戶核對父流程仍缺命令與權威回執 | PARTIAL_MERGED_DOMAIN_CANDIDATE | #140跨登入原更正要求/通知回執GET已補；#144/#161改善原理由與草稿。#185待核對清單僅領域核心。 [#140](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/140)、[#144](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/144)、[#161](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/161)、[#185](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/185) | 不再重派原通知GET；完成正式清單入口、原件與固定Profile版人工核對結果接下游。 |
+| UXG-03：畫面資格與已閱版本意思確認不完整 | OPEN_RECONFIRMED | current SignScreen仍以非空credentialId顯示qualified，確認時重讀最新hash/etag。後端仍有獨立資格檢查。  | 資格以權威來源顯示，已閱bundle與送簽版本一致，不能宣稱已證實後端繞過。 |
+| UXG-04：原稿直接採用的首版正常入口缺失 | OPEN_RECONFIRMED | ResearchWorkbench仍需既有報告版本才出現ReviewForm；首版建立仍走upload。  | 完成原稿直接採用→實質覆核→固定版本→簽署，不強迫分析師改檔。 |
+| UXG-05：匹配未知／412恢復只是局部PR | PARTIAL_MERGED_CANDIDATE | #173承接#160補跨整頁重載原命令；#183補評估依據抽屜。 [#173](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/173)、[#183](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/183) | 接有效Profile與重大變動重評，全UC03驗收，不能再把跨整頁恢復列完全未做。 |
+| UXG-06：共用研究資格被個別delivery綁住 | CANDIDATE_DIRECTION_GAP | #182已去除原delivery條件；model scope仍需current subscription binding，report service_codes仍限讀。 [#182](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/182) | 建立獨立共用研究閱讀授權；跨方案及未訂閱模型會員可讀共同報告，私人建議保持隔離。 |
+| UXG-07：內部價值到固定報價三模式尚未形成 | OPEN_RECONFIRMED | S13完整內部評估及固定報價三模式仍缺；FixedOffer與Checkout只可重用部分。  | 補服務/成本/容量版、資料目的與完整度、核准固定報價、客戶同意與契約交接。 |
+| UXG-08：年度回顧仍被建為續約商機 | CONFIRMED_DIRECTION_DEFECT | 已直接追到http→generate_source→_assign建立renewal Opportunity，QA亦期待S06與S05商機去重。  | 修事件與測試：年度回顧先履約，新需求另開商機；分母與獎金連動修正。 |
+| UXG-09：支出／成本來源不足以支撐效益核算 | OPEN_RECONFIRMED | analytics成本預設缺失及S15.3完整AP來源未補；#165改善缺值呈現，不等於新增真成本來源。 [#165](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/165) | 正式請款/驗收/出款/對帳/成本statement；來源與分攤可對帳，缺值不補0。 |
+| UXG-10：完整成熟名單與財會沖回鏈未同輪驗完 | EVIDENCE_PARTIAL | 已有合成服務鏈及KPI一致性進展，仍無完整v5固定報價/成熟名單/財務追調同SHA證據。 [#165](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/165) | 保留未聯絡/拒絕/失敗/退款；個人分母是成熟有效指派，規則另看未指派/排除；帳務和佣金調整各一次。 |
+| UXG-11：畫面標籤與流程完整性尚未逐條證實 | PARTIAL_MERGED | #166及後續狀態/焦點改善可沿用；60模式仍非全數可操作證據。 [#166](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/166) | 逐mode正式route、CTA及狀態驗收；不能從導航項數推畫面完成。 |
+| UXG-12：主CI未跑全產品瀏覽器與NodeUI | CANDIDATE_PARTIAL | #149有工具；#181新增CI、Chrome三寬正負例，822Node/DOM及59pytest，仍只一個S00.1 probe。 [#149](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/149)、[#181](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/181) | 整合候選並加各領域瀏覽器/業務副作用，完整89/199/60/7同版驗收。 |
+| UXG-13：部分恢復只在App記憶體或缺權威原筆查詢 | PARTIAL_MERGED | #140/#163/#168/#169/#173補多種跨登入/整頁恢復；CRM/People有局部持久化演練。 [#140](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/140)、[#163](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/163)、[#168](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/168)、[#169](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/169)、[#173](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/173) | 研究上傳、正式跨模組DB、重啟/outbox仍需驗；既有局部不得抹掉，未完成處不得假通過。 |
+| UXG-14：政策核定與真供應商證據須獨立保留 | FORMAL_READINESS_OPEN | M09現行plugin仍fake ports；14核心plugin中13直接memory、CRM可選開發SQLite；內部權威連接主要在SyntheticWorld。  | 本平台正式repository與內部ports為本方工作；外部未開通另列，不可把所有缺口推給LegendFlow/Pantheon。 |
+| UXG-15：現有seed不讀UX5且會漏驗收門檻 | SPEC_FIXED_RUNTIME_UNKNOWN | PR132已補24原生payload及手冊；NOT_IMPORTED是12/15歷史註記。最新live/archive未讀。 [#132](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/132) | Supervisor核對live/archive、連回既有DEV、保留owner/reviewer/candidate；不宣稱尚未匯入或worker未工作。 |
+| UXG-16：AML申報決策／提交／回執模式未完整 | PARTIAL_MERGED_DOMAIN_CANDIDATE | #159/#171補受限證據及原命令；#178新增申報核決/回執核心但HTTP/UI未接。 [#159](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/159)、[#171](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/171)、[#178](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/178) | 接S17.3、正式契約/持久化/核定提交與原回執，普通角色仍中性限制。 |
+| UXG-17：系統治理仍不只三類recovery | PARTIAL_MERGED_DOMAIN_CANDIDATE | #154/#162有合成CRM/人員備份復原；#175個資請求核心候選。 [#146](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/146)、[#154](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/154)、[#162](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/162)、[#175](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/175) | 補個資正式入口、資安事件、供應商退出及應用+DB+事件復原；合成SQLite演練不冒充全平台DR。 |
+| UXG-18：存取管理仍偏分析師簽署用途 | CANDIDATE_CONTRACT_GAP | #155/#169補撤權及交接；#174改為版本化目的/資源/期限，但自述共用OpenAPI新8項0/8相容。 [#155](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/155)、[#169](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/169)、[#174](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/174) | 先由契約steward協調schema/generator/client，完成正式授權核准、使用及到期撤權。 |
+
+直接程式證據見[方向驗證](direction-validation.md)、[領域核讀](source-review.md)及[CI與驗收](uat-and-release-gates.md)。規格修補完成與產品完成分開；不能把18列狀態簡化成完成百分比。

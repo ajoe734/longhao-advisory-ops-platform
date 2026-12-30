@@ -1,0 +1,451 @@
+{
+  "schema_version": "1.1",
+  "artifact_kind": "code_and_evidence_assessment_not_live_board",
+  "tasks": [
+    {
+      "task_id": "UX5-FOUNDATION",
+      "title": "共用外框、13 項主導覽、我的工作與 11 種共用狀態",
+      "status": "PARTIAL_MERGED",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-FOUNDATION.md",
+      "merged_prs": [
+        122,
+        151,
+        156,
+        166
+      ],
+      "candidate_prs": [],
+      "observed_progress": "共用外框、13 導覽與11狀態；候選/交付/目錄/匹配等入口狀態及焦點已有增量。",
+      "remaining_work": "60模式的正式入口、各角色狀態、桌面三寬及鍵盤完整驗收仍未證明。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-PROFILE",
+      "title": "網站資料核對、更正與客戶 360",
+      "status": "PARTIAL_MERGED_DOMAIN_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-PROFILE.md",
+      "merged_prs": [
+        127,
+        140,
+        144,
+        161
+      ],
+      "candidate_prs": [
+        {
+          "number": 185,
+          "head_sha": "230c149d259bce1953b11852c4d98f751484d828",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "跨登入查原更正要求及通知回執已由#140補上；合併覆核與送出草稿保存有進展。#185新增待核對清單領域核心。",
+      "remaining_work": "接#185至正式HTTP、我的工作及客戶360；逐題/原件→固定Profile版人工核對→有效結果供MATCH/SUBSCRIPTION使用；技術同步問題不向客戶重索檔。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-CATALOG",
+      "title": "模型目錄來源核對與上架審查",
+      "status": "PARTIAL_MERGED_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-CATALOG.md",
+      "merged_prs": [
+        137
+      ],
+      "candidate_prs": [
+        {
+          "number": 170,
+          "head_sha": "4d41e90bdd811c82a32269f2b5ed3256855419ce",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "目錄審查防重送已合併；#170補同來源快照比較與過期阻擋候選。",
+      "remaining_work": "上架/暫停影響預覽；一般說明修訂與重大風險重評；可讀來源、舊服務與新訂閱分流，全UC02瀏覽器驗收。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-MATCH",
+      "title": "適合度匹配、釐清與重大變動重評",
+      "status": "PARTIAL_MERGED_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-MATCH.md",
+      "merged_prs": [
+        129,
+        173
+      ],
+      "candidate_prs": [
+        {
+          "number": 183,
+          "head_sha": "9f614dc344052608edcd378f36bab67e59ab42a0",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "#173承接#160補整頁重載原命令及重新授權；#183為原評估依據/逐項阻擋抽屜候選。",
+      "remaining_work": "接正式Profile核對版；重大變動影響哪些有效服務及重評回復；UC03完整流程。舊#160不另重做。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-SUBSCRIPTION",
+      "title": "申辦條件總覽、公司承接與契約變更",
+      "status": "BASELINE_PRESENT_V5_GAPS",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-SUBSCRIPTION.md",
+      "merged_prs": [
+        71
+      ],
+      "candidate_prs": [],
+      "observed_progress": "固定服務、申辦、承接、契約與權益已有基礎；本輪未見涵蓋完整v5的新候選。",
+      "remaining_work": "同一申辦對齊客簽/公司承接/付款/契約生效/有效權益；接核准固定報價及原接受事件；多契約、變更、拒絕及未知結果。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-DECISION",
+      "title": "決策收件、來源衝突與修復",
+      "status": "CANDIDATE_PARTIAL",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-DECISION.md",
+      "merged_prs": [],
+      "candidate_prs": [
+        {
+          "number": 130,
+          "head_sha": "49c625d4089fa1266a8600bf07b1dda96511949a",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "#130仍為來源衝突、失效恢復及原事件核驗候選。",
+      "remaining_work": "合併時保留原Decision Event版/hash；接原稿正式審閱入口，失效來源不可繼續簽署；驗全UC05。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-RESEARCH",
+      "title": "研究檢視、外部編修差異與簽署",
+      "status": "OPEN_RECONFIRMED_GAPS",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-RESEARCH.md",
+      "merged_prs": [
+        128
+      ],
+      "candidate_prs": [],
+      "observed_progress": "外部修訂上傳及版本差異/原筆恢復有基礎；最新research.tsx其他修改沒有修掉簽署資格及已閱版本問題。",
+      "remaining_work": "W01直接採原稿；W03讀權威資格；W04固定已閱bundle，變更必重新檢閱；簽驗成功自動發布；整頁/應用重啟原筆恢復。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-DELIVERY",
+      "title": "逐會員交付工作台與更正撤回",
+      "status": "CANDIDATE_DIRECTION_GAP",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-DELIVERY.md",
+      "merged_prs": [
+        134,
+        168
+      ],
+      "candidate_prs": [
+        {
+          "number": 182,
+          "head_sha": "15df39b71b34648b9e6c36458137ae68f4713997",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "逐會員原交付查詢與恢復已合併；#182解除原delivery門檻。",
+      "remaining_work": "候選仍依模型訂閱與報告service_codes限制共用研究；獨立共同閱讀資格、跨方案/未訂閱模型可讀、私密資料隔離，再接正式ports及全UC08。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-MEMBER",
+      "title": "會員專屬組合、授權與執行結果",
+      "status": "PARTIAL_MERGED_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-MEMBER.md",
+      "merged_prs": [
+        163
+      ],
+      "candidate_prs": [
+        {
+          "number": 179,
+          "head_sha": "cd25e5d277b01a3bc36f7da6ba7ff4dffb3d4df4",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "#163已承接#131授權撤回/未知恢復；#179補確切發布版本、會員資料來源及缺漏/更正的候選。",
+      "remaining_work": "真實授權持倉/交易來源與完整度；會員實績不等於pool或會員自述；專屬研究簽署交付與用途撤回全鏈。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-OPPORTUNITY",
+      "title": "業務機會來源、聯絡結果與入選規則",
+      "status": "CONFIRMED_DIRECTION_DEFECT",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-OPPORTUNITY.md",
+      "merged_prs": [],
+      "candidate_prs": [],
+      "observed_progress": "現有S01–S07規則、來源生成、分派及cohort；S06實際仍建立renewal Opportunity。",
+      "remaining_work": "修W02事件及舊測試；W01只有費用潛力無新增需求時終結本次升級，不自動建調價案；各來源入選/排除、聯絡依據、容量及完整結果。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-ATTRIBUTION",
+      "title": "分派、成交歸屬、來源績效與公司名單",
+      "status": "PARTIAL_MERGED_DOMAIN_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-ATTRIBUTION.md",
+      "merged_prs": [
+        135
+      ],
+      "candidate_prs": [
+        {
+          "number": 177,
+          "head_sha": "666a4ba648d1249465d7b26fc87ff1df1b8f2a02",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "公司名單認領防連點已合併；#177補原命令與未知恢復領域核心。",
+      "remaining_work": "#177接正式API/畫面/持久化；實際促成、維護歸屬、獎金受領人分開；已指派成熟分母與未指派規則品質分開。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-PRICING",
+      "title": "服務方案容量、內部價值評估與固定報價",
+      "status": "OPEN_RECONFIRMED_GAPS",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-PRICING.md",
+      "merged_prs": [],
+      "candidate_prs": [],
+      "observed_progress": "FixedOffer/核定服務推薦可沿用，S13.1/.2/.3仍不足以完成版本化價值評估與報價流程。",
+      "remaining_work": "服務/成本/容量版→可用資料下內部評估→核准固定報價→客戶明示接受→契約；個別固定報價依核定授權帶，不自造禁止或放寬政策。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-SERVICE",
+      "title": "履約日程、同案服務客服與結案成本",
+      "status": "CANDIDATE_PARTIAL",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-SERVICE.md",
+      "merged_prs": [],
+      "candidate_prs": [
+        {
+          "number": 133,
+          "head_sha": "85f90563ff11050bb86ae3ec53de3c625de216dd",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "同案服務/客服已有基礎，#133為結案證據與未完義務候選。",
+      "remaining_work": "履約來源及年度回顧先入服務；日程、未完義務、重開、實際工時/成本、對客摘要與內部筆記，全UC14。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-LEDGER",
+      "title": "收款對帳、收入認列、支出應付與月結",
+      "status": "BASELINE_PRESENT_V5_GAPS",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-LEDGER.md",
+      "merged_prs": [],
+      "candidate_prs": [],
+      "observed_progress": "收款、對帳、認列、退款、會計輸出與月結有既有實作。",
+      "remaining_work": "S15.3完整支出應付/驗收/核決/出款/對帳、預算資產押金、正式成本statement；缺資料不填零；接入正式持久化及收入成本同鏈。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-BONUS",
+      "title": "獎金結算追調與政策試算核定",
+      "status": "BASELINE_PRESENT_V5_GAPS",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-BONUS.md",
+      "merged_prs": [],
+      "candidate_prs": [],
+      "observed_progress": "可沿用既有獎金政策、試算、調整及付款核心；本輪無完整v5新證據。",
+      "remaining_work": "以財會已賺取未稅收入E及實際促成核算；核准/付款/原回執；退款追調不重扣E或重複沖回；全鏈與資料庫驗收。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-REFUND",
+      "title": "終止退費、退款外部結果與拒付",
+      "status": "BASELINE_PRESENT_V5_GAPS",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-REFUND.md",
+      "merged_prs": [],
+      "candidate_prs": [],
+      "observed_progress": "退款核決、狀態及原筆恢復基礎可沿用。",
+      "remaining_work": "終止生效不等待退款；重複扣款退款不終止合法服務；原款項/收入/獎金調整同鏈；跨重啟不重出款。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-AML",
+      "title": "AML 例外比對、EDD 與受限申報",
+      "status": "PARTIAL_MERGED_DOMAIN_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-AML.md",
+      "merged_prs": [
+        159,
+        171
+      ],
+      "candidate_prs": [
+        {
+          "number": 178,
+          "head_sha": "c1548be23a0fc2cd7c3f48a0d2f750e3e01475df",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "受限證據選取、原命令及重送本文保存已合併；#178新增申報核決/回執/補正領域核心。",
+      "remaining_work": "#178尚需正式HTTP契約/受限S17.3操作/持久化/worker；公司政策與真名單/申報接線分列；一般角色只看中性限制。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-COMPLIANCE",
+      "title": "素材審查、實際使用證據與制度改版",
+      "status": "PARTIAL_MERGED_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-COMPLIANCE.md",
+      "merged_prs": [
+        142,
+        157
+      ],
+      "candidate_prs": [
+        {
+          "number": 176,
+          "head_sha": "cbe403b2178821302872bc0747bd42caac8e9998",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "素材/制度命令恢復及撤回前使用證據已有增量；#176顯示合成環境現行版與待審改版。",
+      "remaining_work": "現行政策須追正式權威版本；生效與待審分離、受影響契約/程序/訓練及實際通路使用證據。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-PEOPLE",
+      "title": "人員資格、訓練、利益衝突與存取權限",
+      "status": "CANDIDATE_CONTRACT_GAP",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-PEOPLE.md",
+      "merged_prs": [
+        145,
+        155,
+        169
+      ],
+      "candidate_prs": [
+        {
+          "number": 174,
+          "head_sha": "f4ba69aab5f0d0ee3bf23334d16c5a27b21c4223",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "資格失效/離職撤權與交接、原身分原命令恢復已有增量；#174補版本化授權範圍。",
+      "remaining_work": "#174自己揭露新8筆請求/回應對共用OpenAPI 0/8相容，須由steward修生成器/契約/客戶端；再驗核決、生效、到期、會話及下載撤權。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-AUDIT",
+      "title": "稽核計畫抽樣、查核底稿與缺失改善",
+      "status": "PARTIAL_MERGED_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-AUDIT.md",
+      "merged_prs": [
+        139,
+        152,
+        167,
+        172
+      ],
+      "candidate_prs": [
+        {
+          "number": 180,
+          "head_sha": "58efe0f0a3607adfa14b5414d7576720a8d69ad7",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "遲到回應隔離、證據重讀、原期限/逾期/複查顯示已合併；#180補完整母體與鎖樣。",
+      "remaining_work": "母體權威來源/版本及可重現抽樣；正式持久化；原件到缺失→改善→獨立複查，全角色UI。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-OPS",
+      "title": "整合事故、資安個資、供應商與備援恢復",
+      "status": "PARTIAL_MERGED_DOMAIN_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-OPS.md",
+      "merged_prs": [
+        146,
+        154,
+        162
+      ],
+      "candidate_prs": [
+        {
+          "number": 175,
+          "head_sha": "ca5a71cebbc75071c68c58b7653fdf26ca32c80f",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "原命令/412恢復及合成CRM、人員治理備份演練有進度；#175補個資請求領域核心。",
+      "remaining_work": "個資HTTP/畫面/正式資料處理接線；資安、供應商退出；應用+正式DB+outbox/inbox恢復及control totals，不能將合成快照還原當完整DR。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-KPI",
+      "title": "經營分析與可追溯成效",
+      "status": "PARTIAL_MERGED_DATA_GAPS",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-KPI.md",
+      "merged_prs": [
+        165
+      ],
+      "candidate_prs": [],
+      "observed_progress": "#165已承接#148並修摘要授權、缺成本顯示與微秒快照；舊#148 finding不能原樣列為現行bug。",
+      "remaining_work": "可信會員資料、正式成本/單價/分攤、個人成熟有效已指派分母，與來源全樣本入選/排除/未指派另列；涉及轉換結果的規則比較使用一致成熟窗口、財會/獎金/退款同版對帳與貢獻；舊#148待現場收斂。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-UAT-PREP",
+      "title": "UX v5 E2E 測試準備：同輪測資、瀏覽器 runner、證據與 CI",
+      "status": "PARTIAL_MERGED_CANDIDATE",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-UAT-PREP.md",
+      "merged_prs": [
+        149
+      ],
+      "candidate_prs": [
+        {
+          "number": 181,
+          "head_sha": "f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b",
+          "state_at_snapshot": "open"
+        }
+      ],
+      "observed_progress": "#149有runner/receipt基礎；#181真Chrome158三寬、故意失敗負例、CI安裝順序及Node/DOM實跑。",
+      "remaining_work": "#181未合併；只有S00.1一個probe。將領域案例接實際入口/API/副作用及持久化，保留Windows Edge及完整證據責任。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    },
+    {
+      "task_id": "UX5-UAT",
+      "title": "89 條子流程與 7 條端到端流程整合驗收",
+      "status": "FULL_ACCEPTANCE_NOT_PROVEN",
+      "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-UAT.md",
+      "merged_prs": [],
+      "candidate_prs": [],
+      "observed_progress": "89流程/199例外/60模式/7鏈驗收定義仍完整保留。",
+      "remaining_work": "同一整合SHA逐項執行；把設計分母、runner probe及產品E2E結果分開，不用1/355推整體完成率。",
+      "acceptance_status": "COMPLETE_UX5_ACCEPTANCE_NOT_PROVEN",
+      "runtime_status": "NOT_OBSERVED"
+    }
+  ]
+}

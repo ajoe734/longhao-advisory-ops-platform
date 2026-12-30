@@ -3353,5 +3353,14 @@
     "registry_role": "versioned_definitions_not_live_task_board",
     "runtime_import_status": "NOT_IMPORTED",
     "shared_scope_rule": "write_scopes is allowed scope, not exclusive ownership; packet owned/shared slices require steward coordination"
+  },
+  "latest_progress_review": {
+    "version": "2026-12-16.2",
+    "review_ref": "project/reviews/2026-12-16-ux5/README.md",
+    "task_progress_ref": "project/reviews/2026-12-16-ux5/task-status.json",
+    "next_actions_ref": "project/reviews/2026-12-16-ux5/next-actions.json",
+    "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+    "runtime_status": "NOT_OBSERVED",
+    "note": "execution_review remains the historical 2026-12-15 delivery; latest progress is source/CI assessment, not runtime task state."
   }
 }
