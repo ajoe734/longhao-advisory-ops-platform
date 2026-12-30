@@ -1147,3 +1147,25 @@ test("UC-07-D the original receipt may sort the same required review IDs", async
   assert.deepEqual(batchRows(), ["簽署處理中", "簽署處理中"]);
   assert.equal(window.sessionStorage.length, 0);
 });
+
+test("UC-07-D a recovered exclusion opens only its own case without a candidate preview", async t => {
+  const value = accepted([main], [{ report_version_id: late.id, reason_code: "review_incomplete" }]);
+  const paths = [];
+  const server = await mount(t, { others: [late], find: () => Response.json(value), readBatch: () => Response.json(value),
+    excludedOutcome: path => {
+      paths.push(path);
+      return Response.json(outcome(late, { state: "not_requested", attempts: [] }, {}, { review_case_id: id(72), title: "待覆核研究" }));
+    } });
+  await click(button("查詢本人簽署資格"));
+  await click(consent());
+  await click(button("確認簽署"));
+  await server.close();
+  server.others = [];
+  await server.open();
+  await click(button("查詢原批次"));
+  assert.deepEqual(paths, []);
+  await click(button("查詢原研究案"));
+  assert.deepEqual(paths, ["/report-versions/" + late.id + "/signing-outcome"]);
+  assert.equal(link("回原研究案：待覆核研究"), "#/reviews/" + id(72));
+  onlyBatchPosted(server);
+});
