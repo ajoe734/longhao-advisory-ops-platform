@@ -2710,6 +2710,8 @@ def _same_task_delivery_conflict(
             {**disk_evidence, **evidence},
         ):
             return "dispatch_event_already_delivered"
+        if _reported_end(workers.get(parent_run_id) or {}, task_map.get(request.task_id)) is not None:
+            return "resource_admission:attempt_has_ended"  # It is to be settled with that, not followed.
     elif queue_event_id and any(
         worker.get("queue_event_id") == queue_event_id
         for worker in [
@@ -6501,7 +6503,11 @@ def retry_due_workers(
     *,
     intake_paused: Callable[[], bool] | None = None,
 ) -> bool:
-    """Start what follows each attempt whose backoff is over: a retry, a rotation or an inbox fallback."""
+    """Start what follows each attempt whose backoff is over: a retry, a rotation or an inbox fallback.
+
+    Nothing follows one that has reported its end by then, which can also happen
+    while the worktree is made ready.
+    """
     changed = False
     active_sibling_statuses = {"running", "manual_pending", "waiting_approval", "suspended_approval", "stalled", "fallback"}
     for worker in list(state.get("workers", {}).values()):
@@ -6514,6 +6520,9 @@ def retry_due_workers(
         if undecided:
             # The poll goes on with what it asked for; a retry would leave that behind.
             console_log(f"no retry of {worker.get('run_id')} yet: {undecided}", quiet=SUPERVISOR_LOG_QUIET)
+            continue
+        if _settle_by_reported_end(config, state, worker):
+            changed = True
             continue
         queue_event_id = worker.get("queue_event_id")
         run_id = str(worker.get("run_id") or "")
@@ -6604,6 +6613,8 @@ def retry_due_workers(
                 f"{kind.capitalize()} skipped: this attempt already ended or was already followed." if kind
                 else "Retry skipped: this attempt already ended or was already retried."
             ))
+        elif not _open_request_of(config, worker) and _settle_by_reported_end(config, state, worker):
+            pass  # Whatever refused it: a hand-off, for one, also takes the card out of this phase.
         else:
             # A full lane can be full of this very attempt, or closed for good, so a rotation or a fallback
             # does not wait for room there.
@@ -6995,6 +7006,74 @@ def _account_for_result_file(worker: dict[str, Any], settled_as: str) -> None:
         worker["consumed_report_id"] = outcome_id(str(worker.get("run_id") or ""), reported)
 
 
+def _reported_end(worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The receipt that ends exactly this attempt, or None as long as the board has none."""
+    settled = delivery_receipt(str(worker.get("run_id") or ""), worker, task)
+    if settled is None:
+        return None
+    asked = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
+    if is_failed_evidence_request(asked.get("acceptance_review_request")) and not _failed_review_receipt_matches(
+        worker, task
+    ):
+        return None
+    return settled[1]  # It can be under the name of its reservation.
+
+
+def _settle_by_reported_end(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task_map: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """End an attempt with what it reported as its end, if it has, and say whether it did.
+
+    That outranks a failure in its log and whatever was to follow it. The board is
+    read here unless the caller has just done so.
+    """
+    if task_map is None:
+        board = _load_dispatch_board(config)
+        if board is None:
+            return False
+        task_map = task_index_from_status(config, board)
+    receipt = _reported_end(worker, task_map.get(worker.get("task_id")))
+    if receipt is None:
+        return False
+    _consume_receipt(config, state, worker, receipt, task_map, now=datetime.now(timezone.utc))
+    return True
+
+
+def _consume_receipt(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    receipt: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+    *,
+    now: datetime,
+) -> None:
+    """Complete an attempt with an outcome it committed to the board."""
+    if receipt["outcome"] == "progress":
+        consume_progress_outcome(
+            config, worker, receipt, now=now, state=state, task=task_map.get(worker.get("task_id")), task_map=task_map
+        )
+    else:
+        consume_worker_result(
+            worker, receipt, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
+        )
+    worker.pop("relaunch", None)
+    for key in ("next_retry_at", "deferred_action", "deferred_tool_use"):
+        if worker.get(key):
+            worker[key] = None
+    _account_for_result_file(worker, str(receipt["outcome"]))
+    finalize_queue_event_record(config, state, worker, "completed")
+    clear_lane_failure(state, worker.get("agent_id") or worker.get("provider"))
+    write_activity_log(config, {"type": "worker_completed", "task_id": worker.get("task_id"),
+                               "worker_run_id": worker["run_id"],
+                               "message": "Consumed committed attempt outcome: " + receipt["command"],
+                               "redispatch_after": worker.get("redispatch_after"),
+                               "progress_streak": worker.get("progress_streak")})
+
+
 def finalize_exited_worker(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -7022,29 +7101,14 @@ def finalize_exited_worker(
     failed_review = is_failed_evidence_request((metadata.get("task") or {}).get("acceptance_review_request"))
     requires_receipt = failed_review or bool(metadata.get("dispatch_role"))
     run_id = str(worker.get("run_id") or "")
-    receipt = (fresh_task.get("worker_outcomes") or {}).get(run_id)
-    settled = delivery_receipt(run_id, worker, fresh_task)
-    if settled is not None:
-        receipt = settled[1]  # It can be under the name of its reservation.
-    if failed_review and not _failed_review_receipt_matches(worker, fresh_task):
-        receipt = None
+    receipt = _reported_end(worker, fresh_task)
+    if receipt is None and not failed_review:
+        # It has exited, so what it reported on the way is its last word, if it is its own.
+        receipt = (fresh_task.get("worker_outcomes") or {}).get(run_id)
+        if receipt and delivery_receipt(run_id, worker, {"worker_outcomes": {run_id: {**receipt, "final": True}}}) is None:
+            receipt = None
     if receipt and receipt.get("outcome") in {"advanced", "blocked", "progress"}:
-        if receipt["outcome"] == "progress":
-            consume_progress_outcome(
-                config, worker, receipt, now=now, state=state, task=fresh_task, task_map=fresh_tasks
-            )
-        else:
-            consume_worker_result(
-                worker, receipt, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
-            )
-        _account_for_result_file(worker, str(receipt["outcome"]))
-        finalize_queue_event_record(config, state, worker, "completed")
-        clear_lane_failure(state, worker.get("agent_id") or worker.get("provider"))
-        write_activity_log(config, {"type": "worker_completed", "task_id": worker.get("task_id"),
-                                   "worker_run_id": worker["run_id"],
-                                   "message": "Consumed committed attempt outcome: " + receipt["command"],
-                                   "redispatch_after": worker.get("redispatch_after"),
-                                   "progress_streak": worker.get("progress_streak")})
+        _consume_receipt(config, state, worker, receipt, fresh_tasks, now=now)
         return True
 
     if current_mode in {"planning", "coordination"}:
@@ -8335,6 +8399,13 @@ def poll_workers(
                 changed = True
         if not intact and worker.get("status") in {"waiting_approval", "suspended_approval"}:
             continue
+        if (
+            not alive and worker.get("status") not in {"manual_pending", "fallback"}
+            and not _approvals_of_run(approvals["pending"], worker)
+            and _settle_by_reported_end(config, state, worker, task_map)
+        ):
+            changed = True
+            continue
         last_event_advanced = bool(
             previous_last_event_at
             and worker.get("last_event_at")
@@ -8510,12 +8581,6 @@ def poll_workers(
             continue
         pending = _approvals_of_run(approvals["pending"], worker)
         resolved = _approvals_of_run(approvals["history"], worker)
-        if (
-            not alive and not pending and worker.get("status") in {"waiting_approval", "suspended_approval"}
-            and delivery_receipt(run_id, worker, task) is not None
-        ):
-            # It has reported its end, so there is nothing to go on with, whatever is decided about its operation.
-            worker.update(status="running", deferred_action=None, deferred_tool_use=None)
         stop_processing, approval_changed = handle_worker_approval_state(
             config,
             state,
@@ -8531,7 +8596,8 @@ def poll_workers(
             continue
 
         if alive:
-            live_failure_signal = detect_worker_failure_signal(worker)
+            # One that has reported its end is only on its way out.
+            live_failure_signal = None if _reported_end(worker, task) else detect_worker_failure_signal(worker)
             if live_failure_signal:
                 handled, failure_changed = handle_worker_failure_signal(
                     config,
@@ -8574,6 +8640,9 @@ def poll_workers(
                     and not (before_refresh and _reassignment_due(config, worker, terminal=True))
                 ):
                     terminate_worker_pid(worker.get("pid"))
+                    if _settle_by_reported_end(config, state, worker):
+                        changed = True
+                        continue
                     reason = f"Worker remained stalled for {int(stalled_for_seconds)} seconds and was terminated for redispatch."
                     finalize_terminal_worker_outcome(config, state, worker, reason, provider_report=provider_report)
                     console_log(

@@ -790,10 +790,10 @@ class RelaunchTests(TickOnDisk):
         self.patch("build_adapter", lambda name, **_kwargs: SimpleNamespace(
             deliver=lambda request: self.deliver(name, request)))
         self.patch("ensure_execution_workspace", self.workspace)
-        detect = runtime.detect_worker_failure_signal
+        self.detect = runtime.detect_worker_failure_signal
         self.patch("detect_worker_failure_signal", lambda worker: runtime.WorkerFailureSignal(
             "No capacity available", "antigravity_stream_result_error", True,
-        ) if worker["run_id"] == "R" and worker["pid"] != self.live_pid else detect(worker))
+        ) if worker["run_id"] == "R" and worker["pid"] != self.live_pid else self.detect(worker))
 
     def deliver(self, adapter: str, request: Any) -> DeliveryResult:
         if self.delivery_error:
@@ -842,6 +842,7 @@ class RelaunchTests(TickOnDisk):
             reason="owned_in_progress_dispatch", metadata={"mode": "execution", "task": card})
         parent = {"run_id": "R", "task_id": "U", "agent_id": lane, "provider": lane, "status": "running",
                   "pid": self.exited_pid(), "queue_event_id": "F", "last_event_at": self.now(), "attempt_count": 1,
+                  "reservation_id": "lease-R",
                   "retry_count": 0, "request_snapshot": runtime.request_snapshot(request)}
         if kind == "retry":
             parent.update(status="retry_backoff", next_retry_at="2020-01-01T00:00:00Z", retry_count=1)
@@ -1526,6 +1527,273 @@ class RelaunchTests(TickOnDisk):
             self.assertIsNone(self.tick_blocked_in(
                 "build_provider_capabilities", report_outcome, result=self.codex_report(True)))
         self.assertEqual((self.persisted()["workers"]["R"]["status"], self.reassigned), ("completed", []))
+
+    def leave_rejection_in_log(self) -> None:
+        """From here on the real detector reads the log of R, which ends in a rejection by its provider."""
+        self.patch("detect_worker_failure_signal", self.detect)
+        log = self.root / "R.log"
+        log.write_text(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}) + "\n")
+
+        def change(state: dict[str, Any]) -> None:
+            parent = state["workers"]["R"]
+            parent["log_path"] = str(log)
+            parent["request_snapshot"]["metadata"].update(
+                dispatch_agent=parent["agent_id"].capitalize(),
+                dispatch_role="reviewer" if parent["request_snapshot"]["reason"] == "review_ready_dispatch" else "owner")
+
+        self.edit(change)
+        self.assertIsNotNone(self.detect(self.persisted()["workers"]["R"]))
+
+    ENDINGS = {"progress": ("progress", "in_progress"), "handoff": ("advanced", "review"),
+               "blocker": ("blocked", "blocked"), "approve": ("advanced", "integrating"),
+               "reopen": ("advanced", "in_progress")}
+
+    def report_end(self, command: str, *, run_id: str = "R", **fields: Any) -> None:
+        """What the status command puts on the board when R ends with ``command``."""
+        parent = self.persisted()["workers"]["R"]
+        metadata = parent["request_snapshot"]["metadata"]
+        outcome, status = self.ENDINGS[command]
+        receipt = {"outcome": outcome, "command": command, "agent": metadata["dispatch_agent"],
+                   "role": metadata["dispatch_role"], "summary": "that is all", "at": self.now(),
+                   **({"final": True} if command in ("progress", "reopen") else {}), **fields}
+        if command == "progress" and metadata["dispatch_role"] == "reviewer":
+            status = "review"
+
+        def change(tasks: list[dict[str, Any]]) -> None:
+            tasks[1].update(status=status, worker_outcomes={run_id: receipt})
+            if command == "handoff":
+                tasks[1].update(candidate_sha="a" * 40, candidate_generation="next")
+
+        self.edit_board(change)
+
+    def assert_ended_once(self, command: str) -> None:
+        """The outcome of R was taken as reported, nothing followed it, and later ticks leave it at that."""
+        first = self.persisted()
+        settled = first["workers"]["R"]
+        self.assertEqual((settled["status"], settled["terminal_outcome"]),
+                         ("completed", self.ENDINGS[command][0]), settled.get("last_error"))
+        self.assertEqual("redispatch_after" in settled, command == "progress")
+        self.assertNotIn("relaunch", settled)
+        for _ in range(2):
+            state = self.persisted()
+            # Once settled, its record may be tidied away with its event.
+            self.assertEqual(state["workers"].get("R", settled), settled)
+            self.assertEqual({run for run in state["workers"] if run not in ("W", "R")}, set())
+            self.assertEqual(state["queue"]["events"].get("F", {"status": "completed"})["status"], "completed")
+            self.assertEqual(state["provider_pauses"], first["provider_pauses"])
+            self.assertEqual((self.delivered, getattr(self, "reassigned", [])), ([], []))
+            log = [json.loads(line) for line in (self.root / "activity.jsonl").read_text().splitlines()]
+            self.assertEqual([entry["type"] for entry in log if entry.get("worker_run_id") == "R"
+                              and entry["type"] == "worker_completed"], ["worker_completed"])
+            self.tick()
+
+    def test_end_reported_during_the_refresh_outranks_the_rejection_in_the_log(self) -> None:
+        for role, commands in (("owner", ("progress", "handoff", "blocker")),
+                               ("reviewer", ("progress", "approve", "reopen", "blocker"))):
+            for command in commands:
+                for retry_count in (0, 1):
+                    for lease in (False, True):
+                        with self.subTest(role=role, command=command, retry_count=retry_count, lease=lease):
+                            self.seed_reassignment(retry_count, role)
+                            self.leave_rejection_in_log()
+
+                            def land() -> None:
+                                self.assert_exits_on_disk_undecided()
+                                self.report_end(command)
+                                if lease:
+                                    self.edit(self.take_lease)
+
+                            self.assertIsNone(self.tick_blocked_in(
+                                "build_provider_capabilities", land, result=self.codex_report(True)))
+                            self.assertEqual(self.persisted()["provider_pauses"], {})
+                            self.assert_ended_once(command)
+
+    def test_end_reported_before_the_tick_is_settled_ahead_of_the_refresh(self) -> None:
+        self.seed_reassignment(1)
+        self.leave_rejection_in_log()
+        self.report_end("progress")
+        self.assertIsNone(self.tick_blocked_in(
+            "build_provider_capabilities",
+            lambda: self.assertEqual(self.persisted()["workers"]["R"]["status"], "completed"),
+            result=self.codex_report(True)))
+        self.assert_ended_once("progress")
+
+    def test_end_reported_during_a_slow_step_leaves_nothing_to_follow(self) -> None:
+        for kind in self.KINDS:
+            for lane in ("codex", "claude") if kind != "rotation" else ("gemini",):
+                for step in ("build_provider_capabilities", "ensure_execution_workspace"):
+                    for command in ("progress", "handoff", "blocker"):
+                        with self.subTest(kind=kind, lane=lane, step=step, command=command):
+                            self.seed(kind, lane)
+                            self.leave_rejection_in_log()
+
+                            def land() -> None:
+                                self.assert_waiting(kind)
+                                self.report_end(command)
+
+                            self.write_report(3600)
+                            self.assertIsNone(self.tick_blocked_in(
+                                step, land, result=self.workspace() if step == "ensure_execution_workspace"
+                                else {"providers": {}, "generated_at": self.now()}))
+                            self.assert_ended_once(command)
+
+    # Each is on the board while R waits, and none is the end of R.
+    NOT_THE_END: dict[str, dict[str, Any] | None] = {
+        "none": None, "not final": {"final": False}, "other run": {"run_id": "R0"},
+        "other lease": {"lease_id": "lease-other"}, "other agent": {"agent": "Pi"}, "other role": {"role": "reviewer"}}
+
+    def report_something_else(self, fields: dict[str, Any] | None) -> None:
+        if fields is not None:
+            self.report_end("progress", **fields)
+        state = self.persisted()
+        board = json.loads((self.root / "ai-status.json").read_text())
+        self.assertIsNone(runtime_repo.delivery_receipt("R", state["workers"]["R"], board["tasks"][1]))
+
+    def test_other_receipts_do_not_keep_the_card_from_the_next_lane(self) -> None:
+        for name, fields in self.NOT_THE_END.items():
+            for retry_count in (0, 1):
+                for ready in (True, False):
+                    with self.subTest(receipt=name, retry_count=retry_count, ready=ready):
+                        self.seed_reassignment(retry_count)
+                        self.leave_rejection_in_log()
+                        self.assertIsNone(self.tick_blocked_in(
+                            "build_provider_capabilities", lambda: self.report_something_else(fields),
+                            result=self.codex_report(ready)))
+                        self.assertEqual(self.persisted()["workers"]["R"]["status"], "reassigned" if ready else "failed")
+                        self.tick()
+                        self.assertEqual(self.reassigned, [("Codex", "Gemini")] if ready else [])
+
+    def test_exit_without_a_failure_is_settled_only_by_a_report_of_its_own(self) -> None:
+        for name, fields in self.NOT_THE_END.items():
+            with self.subTest(receipt=name):
+                self.seed_reassignment(0)
+                self.leave_rejection_in_log()
+                (self.root / "R.log").write_text("")
+                self.assertIsNone(self.tick_blocked_in(
+                    "build_provider_capabilities", lambda: self.report_something_else(fields),
+                    result=self.codex_report(True)))
+                worker = self.persisted()["workers"]["R"]
+                if name == "not final":
+                    # Nothing went wrong, so where it got to is its outcome, with the usual wait.
+                    self.assertEqual((worker["status"], worker["terminal_outcome"]), ("completed", "progress"))
+                    self.assertIn("redispatch_after", worker)
+                    self.assertEqual(self.reassigned, [])
+                else:
+                    self.assertEqual((worker["status"], self.reassigned), ("reassigned", [("Codex", "Gemini")]))
+
+    def test_other_receipts_do_not_keep_back_what_follows(self) -> None:
+        for kind in self.KINDS:
+            for step in ("build_provider_capabilities", "ensure_execution_workspace"):
+                for name, fields in self.NOT_THE_END.items():
+                    with self.subTest(kind=kind, step=step, receipt=name):
+                        self.seed(kind)
+                        self.leave_rejection_in_log()
+
+                        def land() -> None:
+                            self.assert_waiting(kind)
+                            self.report_something_else(fields)
+
+                        self.write_report(3600)
+                        self.assertIsNone(self.tick_blocked_in(
+                            step, land, result=self.workspace() if step == "ensure_execution_workspace"
+                            else {"providers": {}, "generated_at": self.now()}))
+                        self.assert_launched(kind)
+                        self.tick()
+                        self.assertEqual(len(self.delivered), 1)
+
+    def test_end_reported_under_a_lease_is_settled_and_the_rest_waits_for_its_expiry(self) -> None:
+        for kind in self.KINDS:
+            for ended in (True, False):
+                with self.subTest(kind=kind, ended=ended):
+                    self.seed(kind)
+                    self.leave_rejection_in_log()
+
+                    def land() -> None:
+                        self.assert_waiting(kind)
+                        self.edit(self.take_lease)
+                        if ended:
+                            self.report_end("progress")
+
+                    self.write_report(3600)
+                    self.assertIsNone(self.tick_blocked_in(
+                        "build_provider_capabilities", land, result={"providers": {}, "generated_at": self.now()}))
+                    self.assertEqual(self.workspace_calls, 0)
+                    if not ended:
+                        self.assert_waiting(kind)
+                    self.clock += timedelta(seconds=90)
+                    self.tick()
+                    if ended:
+                        self.assert_ended_once("progress")
+                    else:
+                        self.assert_launched(kind)
+
+    def test_card_whose_attempt_reported_progress_is_dispatched_once_after_its_wait(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                lane = self.seed(kind)
+                self.leave_rejection_in_log()
+                self.edit_board(lambda tasks: tasks[0].update(status="done"))
+                self.assertIsNone(self.tick_blocked_in(
+                    "ensure_execution_workspace", lambda: self.report_end("progress"), result=self.workspace()))
+                self.config["ready_dispatcher"].update(enabled=True, owned_statuses=["in_progress"])
+                self.assert_ended_once("progress")
+
+                def wait_is_over(state: dict[str, Any]) -> None:
+                    state["workers"]["R"]["redispatch_after"] = "2020-01-01T00:00:00Z"
+                    state["provider_pauses"].clear()  # The first poll holds the lane of a fallback for a while.
+
+                self.edit(wait_is_over)
+                for _ in range(3):
+                    self.tick()
+                self.assertEqual(self.delivered, [(self.ADAPTERS[lane], "U")])
+
+    def test_live_attempt_that_reported_its_end_is_not_taken_for_a_failed_one(self) -> None:
+        for ended in (True, False):
+            with self.subTest(ended=ended):
+                self.seed_reassignment(1)
+                self.leave_rejection_in_log()
+                process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                           stdin=subprocess.PIPE)
+                self.addCleanup(process.wait, 30)
+                self.addCleanup(process.stdin.close)
+                self.edit(lambda state: state["workers"]["R"].update(pid=process.pid))
+                self.assertIsNone(self.tick_blocked_in(
+                    "build_provider_capabilities", lambda: self.report_end("progress") if ended else None,
+                    result=self.codex_report(True)))
+                if ended:
+                    # It is only on its way out; the tick after its exit settles it.
+                    self.assertIsNone(process.poll())
+                    self.assertEqual((self.persisted()["workers"]["R"]["status"], self.reassigned), ("running", []))
+                    process.kill()
+                    process.wait(30)
+                    self.tick()
+                    self.assert_ended_once("progress")
+                else:
+                    self.assertIsNotNone(process.wait(30))
+                    self.assertEqual(self.reassigned, [("Codex", "Gemini")])
+
+    def test_stalled_attempt_that_reported_its_end_is_settled_with_it(self) -> None:
+        for ended in (True, False):
+            with self.subTest(ended=ended):
+                self.seed_reassignment(1)
+                self.leave_rejection_in_log()
+                (self.root / "R.log").unlink()  # New output would mean that it goes on.
+                process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                           stdin=subprocess.PIPE)
+                self.addCleanup(process.wait, 30)
+                self.addCleanup(process.stdin.close)
+                self.edit(lambda state: state["workers"]["R"].update(
+                    pid=process.pid, status="stalled", last_event_at="2020-01-01T00:00:00Z"))
+                if ended:
+                    self.report_end("progress")
+                with patch.object(runtime, "observe_worker_process_activity", return_value=(False, False)):
+                    self.assertIsNone(self.tick_blocked_in(
+                        "build_provider_capabilities", lambda: None, result=self.codex_report(True)))
+                self.assertIsNotNone(process.wait(30))
+                if ended:
+                    self.assert_ended_once("progress")
+                else:
+                    self.assertEqual(self.reassigned, [("Codex", "Gemini")])
 
     def test_pause_written_during_the_refresh_keeps_the_card_from_that_lane(self) -> None:
         self.seed_reassignment(1)
