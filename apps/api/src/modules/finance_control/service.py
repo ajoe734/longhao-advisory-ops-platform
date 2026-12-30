@@ -5,9 +5,14 @@ from longhao_platform.event_ordering import is_sequence_gap
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 import json
 from typing import Any, Callable
 import re
+
+from longhao_platform.contracts import ROOT, EventCatalog
+from longhao_platform.types import PlatformError
+from .repository import RenewalInstructionNotice
 
 from .domain import (
     AccountingExport,
@@ -105,6 +110,14 @@ _CORRECTION_STATES = {"review_pending", "posted", "rejected"}
 # Sub-ledgers that belong in a close but have no source connected to this service.
 _CLOSE_LEDGERS = ("payables", "commission_payouts", "accruals")
 _CONTROL_ACTIONS = {"add_remediation_evidence", "request_closure", "approve_closure", "reject_closure", "reopen"}
+
+
+_RENEWAL_EVENT = "contract.renewal_instruction_recorded"
+
+
+@cache
+def _event_catalog() -> EventCatalog:
+    return EventCatalog.load(ROOT / "events/registry.json")
 
 
 @dataclass(frozen=True)
@@ -2653,6 +2666,44 @@ class FinanceControlService:
     def apply_contract_effective(self, envelope: dict[str, Any]) -> dict[str, Any]:
         return self._apply_event(envelope, "contract.effective", self._project_contract_effective)
 
+    def apply_renewal_instruction_recorded(self, envelope: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(envelope, dict) or envelope.get("event_type") != _RENEWAL_EVENT:
+            raise ValidationError("invalid renewal event", code="event_schema_invalid")
+        try:
+            _event_catalog().validate(envelope)
+        except PlatformError as exc:
+            if exc.code != "EVENT_SCHEMA_VALIDATION_FAILED":
+                raise
+            raise ValidationError("invalid renewal event", code="event_schema_invalid") from exc
+        payload = envelope["payload"]
+        if canonical_hash(payload) != envelope["payload_sha256"]:
+            raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
+        contract_id = require_uuid(payload["contract_id"], "contract_id")
+        service_ids = tuple(require_uuid(value, "contract_service_ids") for value in payload["contract_service_ids"])
+        recorded = parse_time(payload["recorded_at"], "recorded_at")
+        ends = parse_time(payload["service_ends_at"], "service_ends_at")
+        occurred = parse_time(envelope["occurred_at"], "occurred_at")
+        emitted = parse_time(envelope["emitted_at"], "emitted_at")
+        if (require_uuid(envelope["aggregate_id"], "aggregate_id") != contract_id
+                or len(set(service_ids)) != len(service_ids)
+                or any(type(envelope[field]) is not int for field in ("sequence_no", "aggregate_version"))
+                or not (recorded < ends and recorded <= occurred <= emitted)):
+            raise ValidationError("inconsistent renewal event", code="event_schema_invalid")
+        notice = RenewalInstructionNotice(
+            contract_id, require_uuid(payload["customer_id"], "customer_id"), service_ids,
+            payload["decision"], ends, recorded, envelope["aggregate_version"],
+        )
+        event_id = require_uuid(envelope["event_id"], "event_id")
+
+        def project(state: StoreState, tenant_id: str, _payload: dict[str, Any], _now: datetime) -> None:
+            # M02 may record this before contract.effective. Never create or activate a contract here.
+            snapshot = state.contracts.get((tenant_id, contract_id))
+            if snapshot and snapshot.customer_id and snapshot.customer_id != notice.customer_id:
+                raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
+            state.renewal_notices[tenant_id, event_id] = notice
+
+        return self._apply_event({**envelope, "aggregate_id": contract_id}, _RENEWAL_EVENT, project)
+
     def apply_contract_terminated(self, envelope: dict[str, Any]) -> dict[str, Any]:
         return self._apply_event(envelope, "contract.terminated", self._project_contract_terminated)
 
@@ -2688,6 +2739,11 @@ class FinanceControlService:
 
         aggregate_id = str(envelope["aggregate_id"])
         sequence_no = int(envelope["sequence_no"])
+        version = envelope.get("aggregate_version")
+
+        def receipt(status: str, code: str) -> InboxReceipt:
+            return InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256,
+                                aggregate_id, sequence_no, status, code, now if status == "applied" else None, version)
 
         def mutate(state: StoreState) -> dict[str, Any]:
             key = (tenant_id, "M14", producer, event_id)
@@ -2695,25 +2751,41 @@ class FinanceControlService:
             if previous is not None:
                 if previous.payload_sha256 != payload_sha256:
                     raise ConflictError("inbox payload conflict for a previously applied event", code="inbox_payload_conflict")
+                if _RENEWAL_EVENT in (expected_type, previous.event_type) and (
+                    previous.event_type, previous.aggregate_id, previous.sequence_no, previous.aggregate_version
+                ) != (expected_type, aggregate_id, sequence_no, version):
+                    raise ConflictError("inbox event identity changed", code="inbox_event_conflict")
                 if previous.status != "retry":
                     return {"status": "duplicate"}
 
-            last_sequence = max(
+            latest = max(
                 (
-                    receipt.sequence_no for receipt in state.inbox.values()
-                    if receipt.tenant_id == tenant_id and receipt.producer == producer and receipt.aggregate_id == aggregate_id and receipt.status == "applied"
+                    row for row in state.inbox.values()
+                    if row.tenant_id == tenant_id and row.producer == producer and row.aggregate_id == aggregate_id
+                    and row.status == "applied" and row.result_code != "stale_sequence_ignored"
                 ),
-                default=0,
+                key=lambda row: row.sequence_no, default=None,
             )
+            last_sequence = latest.sequence_no if latest else 0
             if is_sequence_gap("M14", envelope, last_sequence):
-                state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "retry", "sequence_gap", None)
+                state.inbox[key] = receipt("retry", "sequence_gap")
                 return {"status": "retry", "result_code": "sequence_gap"}
             if sequence_no <= last_sequence:
-                state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "applied", "stale_sequence_ignored", now)
+                state.inbox[key] = receipt("applied", "stale_sequence_ignored")
                 return {"status": "applied", "result_code": "stale_sequence_ignored"}
+            if (expected_type == _RENEWAL_EVENT and latest and latest.aggregate_version is not None
+                    and version <= latest.aggregate_version):
+                raise ConflictError("renewal contract version did not advance", code="renewal_version_conflict")
+
+            if expected_type in (_RENEWAL_EVENT, "contract.effective", "contract.terminated", "contract.service_ended"):
+                contract_id = require_uuid(payload["contract_id"], "contract_id")
+                customer_id = require_uuid(payload["customer_id"], "customer_id")
+                if any(prior.customer_id != customer_id for (tenant, _), prior in state.renewal_notices.items()
+                       if tenant == tenant_id and prior.contract_id == contract_id):
+                    raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
 
             project(state, tenant_id, payload, now)
-            state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "applied", "applied", now)
+            state.inbox[key] = receipt("applied", "applied")
             return {"status": "applied", "result_code": "applied"}
 
         return self.repository.for_tenant(tenant_id).atomic(mutate)

@@ -501,6 +501,173 @@ def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m14):
     assert state.contracts[(TENANT, contract_id)].terminated_at is not None
 
 
+def _renewal_instruction():
+    payload = {
+        "contract_id": str(uuid4()), "customer_id": str(uuid4()),
+        "contract_service_ids": [str(uuid4()), str(uuid4())], "decision": "authorized",
+        "recorded_at": wire_time(NOW), "service_ends_at": wire_time(NOW + timedelta(days=365)),
+    }
+    return _incoming("contract.renewal_instruction_recorded", "M02", "contract", payload["contract_id"], 1, payload)
+
+
+@pytest.mark.parametrize("kind", ["contract.effective", "contract.terminated"])
+def test_renewal_customer_binds_subsequent_contract_events(m14, kind):
+    consumer = M14EventConsumer(m14["service"])
+    event = _renewal_instruction()
+    assert consumer.consume(event).status == "applied"
+    before = m14["repository"].snapshot()
+    contract = event["aggregate_id"]
+    fields = ({"effective_at": wire_time(NOW), "service_starts_at": wire_time(NOW),
+               "service_ends_at": event["payload"]["service_ends_at"]} if kind == "contract.effective"
+              else {"terminated_at": wire_time(NOW), "refund_evaluation_required": True})
+    payload = {**fields, "contract_id": contract, "customer_id": str(uuid4())}
+    wrong = _incoming(kind, "M02", "contract", contract, 2, payload)
+    with pytest.raises(ConflictError) as exc:
+        consumer.consume(wrong)
+    assert exc.value.code == "renewal_customer_mismatch"
+    assert m14["repository"].snapshot() == before
+    payload["customer_id"] = event["payload"]["customer_id"]
+    correct = _incoming(kind, "M02", "contract", contract, 2, payload)
+    assert consumer.consume(correct).status == "applied"
+    assert consumer.consume(correct).status == "duplicate"
+
+
+def test_renewal_customer_binds_service_end_on_separate_stream(m14):
+    consumer = M14EventConsumer(m14["service"])
+    event = _renewal_instruction()
+    assert consumer.consume(event).status == "applied"
+    before = m14["repository"].snapshot()
+    contract = event["aggregate_id"]
+    service = event["payload"]["contract_service_ids"][0]
+
+    def ended(customer):
+        return _incoming("contract.service_ended", "M02", "contract_service", service, 1, {
+            "contract_id": contract, "contract_service_id": service,
+            "customer_id": customer, "ended_at": wire_time(NOW),
+        })
+
+    with pytest.raises(ConflictError) as exc:
+        consumer.consume(ended(str(uuid4())))
+    assert exc.value.code == "renewal_customer_mismatch"
+    assert m14["repository"].snapshot() == before
+    correct = ended(event["payload"]["customer_id"])
+    assert consumer.consume(correct).status == "applied"
+    assert consumer.consume(correct).status == "duplicate"
+    snapshot = m14["repository"].snapshot().contracts[(TENANT, contract)]
+    assert snapshot.ended_services == {service: NOW}
+
+
+def test_renewal_instruction_before_effective_then_declined_and_terminated(m14):
+    consumer = M14EventConsumer(m14["service"])
+    authorization = _renewal_instruction()
+    contract_id, payload = authorization["aggregate_id"], authorization["payload"]
+    customer = {"contract_id": contract_id, "customer_id": payload["customer_id"]}
+    effective = _incoming("contract.effective", "M02", "contract", contract_id, 2, {
+        **customer, "effective_at": wire_time(NOW), "service_starts_at": wire_time(NOW),
+        "service_ends_at": payload["service_ends_at"],
+    })
+    decline = _incoming(authorization["event_type"], "M02", "contract", contract_id, 3, {**payload, "decision": "declined"})
+    terminated = _incoming("contract.terminated", "M02", "contract", contract_id, 4, {
+        **customer, "terminated_at": wire_time(NOW), "refund_evaluation_required": True,
+    })
+    assert consumer.consume(effective).status == "retry"
+    assert consumer.consume(authorization).status == "applied"
+    assert consumer.consume(authorization).status == "duplicate"
+    state = m14["repository"].snapshot()
+    assert not state.contracts
+    notice = state.renewal_notices[TENANT, authorization["event_id"]]
+    assert (notice.decision, notice.customer_id, notice.contract_id) == ("authorized", payload["customer_id"], contract_id)
+    assert notice.contract_service_ids == tuple(payload["contract_service_ids"])
+    assert notice.service_ends_at == NOW + timedelta(days=365)
+    assert notice.recorded_at == NOW
+    assert consumer.consume(effective).status == "applied"
+    for changes in ({"aggregate_version": 2}, {"payload": {**decline["payload"], "customer_id": str(uuid4())}}):
+        bad = {**decline, **changes}
+        bad["payload_sha256"] = canonical_hash(bad["payload"])
+        with pytest.raises(ConflictError):
+            consumer.consume(bad)
+    assert consumer.consume(terminated).status == "retry"
+    assert consumer.consume(decline).status == "applied"
+    assert consumer.consume({**authorization, "event_id": str(uuid4())}).result_code == "stale_sequence_ignored"
+    assert consumer.consume(terminated).status == "applied"
+    state = m14["repository"].snapshot()
+    assert len(state.renewal_notices) == 2
+    assert state.renewal_notices[TENANT, decline["event_id"]].decision == "declined"
+    snapshot = state.contracts[TENANT, contract_id]
+    assert snapshot.effective_at == snapshot.terminated_at == NOW and snapshot.refund_evaluation_required
+    assert not (state.invoices or state.payments or state.refunds or state.refund_intents or state.journals)
+    assert not (state.service_schedules or state.jobs or state.outbox or state.automation_runs)
+
+
+def test_renewal_instruction_inbox_binds_event_identity_and_tenant(m14):
+    consumer = M14EventConsumer(m14["service"])
+    event = _renewal_instruction()
+    assert consumer.consume(event).status == "applied"
+    assert consumer.consume({**event, "tenant_id": OTHER_TENANT}).status == "applied"
+    state = m14["repository"].snapshot()
+    assert len(state.renewal_notices) == 2
+    changed = {**event["payload"], "decision": "declined"}
+    for edits in ({"sequence_no": 2}, {"aggregate_version": 2}, {"payload": changed, "payload_sha256": canonical_hash(changed)}):
+        with pytest.raises(ConflictError):
+            consumer.consume({**event, **edits})
+    assert m14["repository"].snapshot() == state
+
+
+def test_renewal_instruction_identity_survives_retry_without_a_contract(m14):
+    consumer = M14EventConsumer(m14["service"])
+    event = _renewal_instruction()
+    decision = {**event["payload"], "decision": "declined"}
+    later = _incoming(event["event_type"], "M02", "contract", event["aggregate_id"], 2, decision)
+    assert consumer.consume(later).status == "retry"
+    with pytest.raises(ConflictError):
+        consumer.consume({**later, "sequence_no": 1})
+    assert not m14["repository"].snapshot().renewal_notices
+    assert consumer.consume(event).status == "applied"
+    different_customer = {**decision, "customer_id": str(uuid4())}
+    with pytest.raises(ConflictError) as exc:
+        consumer.consume({**later, "event_id": str(uuid4()), "payload": different_customer,
+                          "payload_sha256": canonical_hash(different_customer)})
+    assert exc.value.code == "renewal_customer_mismatch"
+    assert consumer.consume(later).status == "applied"
+    assert not m14["repository"].snapshot().contracts
+
+
+def test_renewal_instruction_registry_example_is_consumable(m14):
+    example = json.loads((ROOT / "events/examples/contract.renewal_instruction_recorded.v1.json").read_text())
+    assert M14EventConsumer(m14["service"]).consume(example).status == "applied"
+    notice = m14["repository"].snapshot().renewal_notices[example["tenant_id"], example["event_id"]]
+    assert notice.decision == example["payload"]["decision"]
+
+
+@pytest.mark.parametrize("edits", [
+    {"classification": "internal"}, {"producer": "M10"}, {"aggregate_type": "contract_service"},
+    {"aggregate_id": str(uuid4())}, {"aggregate_version": True}, {"sequence_no": True},
+    {"occurred_at": "2026-02-01T00:00:00+00:00"}, {"correlation_id": "invalid"}, {"payload": None},
+    {"payload": {"decision": "accepted"}}, {"payload": {"customer_id": "invalid"}},
+    {"payload": {"customer_request_evidence_id": str(uuid4())}}, {"payload": {"contract_service_ids": []}},
+    {"payload": {"contract_service_ids": [str(uuid4())] * 2}}, {"payload": {"contract_service_ids": ["bad"]}},
+    {"payload": {"contract_service_ids": [str(uuid4()) for _ in range(21)]}},
+    {"payload": {"recorded_at": "2026-02-30T00:00:00Z"}}, {"payload": {"service_ends_at": wire_time(NOW)}},
+])
+def test_renewal_instruction_rejects_invalid_notifications_before_inbox(m14, edits):
+    event = _renewal_instruction()
+    if isinstance(edits.get("payload"), dict):
+        payload = {**event["payload"], **edits["payload"]}
+        edits = {"payload": payload, "payload_sha256": canonical_hash(payload)}
+    with pytest.raises(ValidationError):
+        M14EventConsumer(m14["service"]).consume({**event, **edits})
+    assert not m14["repository"].snapshot().inbox
+
+
+def test_renewal_instruction_checks_digest_even_on_direct_delivery(m14):
+    event = {**_renewal_instruction(), "payload_sha256": "0" * 64}
+    for handle in (M14EventConsumer(m14["service"]).consume, m14["service"].apply_renewal_instruction_recorded):
+        with pytest.raises(ConflictError) as exc:
+            handle(event)
+        assert exc.value.code == "event_payload_hash_invalid"
+    assert not m14["repository"].snapshot().inbox
+
+
 def test_consumer_rejects_wrong_schema_and_isolates_tenant(m14):
     consumer = M14EventConsumer(m14["service"])
     contract_id = str(uuid4())
