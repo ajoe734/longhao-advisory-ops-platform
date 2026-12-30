@@ -903,6 +903,56 @@ def test_uc02_b_e02_risk_increase_can_be_paused_while_pending_preserving_prior_a
     ]
 
 
+@pytest.mark.parametrize("stage", ["product", "research", "compliance", "copy", "pending", "synced"])
+def test_wrong_revision_pause_is_refused_even_in_an_emergency(synced, stage):
+    h = synced
+    first = h.accept(h.approve_through_http(h.ingest(_snapshot()).json()))
+    if stage == "copy":
+        second = h.revise_description(first, {
+            "version": "copy-2", "text": "修訂對客說明", "risk_disclosure_version": first["risk_disclosure_version"],
+        }).json()
+    elif stage in {"pending", "synced"}:
+        second = h.approve_through_http(h.ingest(_snapshot(source_version=2, display_name="更名")).json())
+        if stage == "synced":
+            second = h.accept(second)
+    else:
+        second = h.ingest(_snapshot(source_version=2, risk_level="high")).json()
+        if stage == "research":
+            second = h.review(second["id"], second["version"], PRODUCT, "product_verified").json()
+        if stage == "compliance":
+            second = _ready_for_compliance(h, second)
+    target, wrong = (second, first) if stage in {"pending", "synced"} else (first, second)
+    preview = h.preview_impact(wrong, actor=PRODUCT)
+    assert preview.status_code == (412 if wrong is first else 200)
+    scope = {"pause_scope": {"new_subscriptions": "stop", "existing_services": "keep_active"}}
+    before = h.repository.snapshot()
+    denied = h.review(wrong["id"], wrong["version"], PRODUCT, "pause", extra=scope)
+    assert (denied.status_code, denied.json().get("code")) == (409, "catalog_not_controlling_revision")
+    assert h.repository.snapshot() == before
+    for page in (h.list_staff(), h.history(wrong["id"])):
+        offered = {row["id"] for row in page.json()["items"] if "pause" in row["allowed_actions"]}
+        assert offered == {target["id"]}
+    assert "pause" not in h.get_staff(wrong["id"]).json()["allowed_actions"]
+    if wrong is first:
+        returned = h.review(first["id"], first["version"], PRODUCT, "request_changes")
+        assert returned.status_code == 409 and h.repository.snapshot() == before
+    else:
+        assert "request_changes" in h.get_staff(second["id"]).json()["allowed_actions"]
+
+    # A pending receipt may leave v1 visible, but only the newest approval can withdraw the model.
+    visible, = h.list_public().json()["items"]
+    assert visible["id"] == (second if stage == "synced" else first)["id"]
+    stopped = h.review(target["id"], target["version"], PRODUCT, "pause", extra=scope)
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["service_restriction"]["new_subscriptions"] == "stop"
+    assert h.resume_readiness(stopped.json()).status_code == 200
+    if stage == "pending":
+        assert h.check_sync(second).status_code == 412
+    assert not h.list_public().json()["items"]
+    for version in (1, 2):
+        assert h.service.blocked_for_sale(TENANT_ID, {"model-a": (version, f"description-v{version}")}) == {"model-a"}
+
+
 def test_uc02_b_n01_g06_material_risk_change_approval_emits_affected_member_reevaluation_handoff(
     harness: CatalogHarness,
 ):
