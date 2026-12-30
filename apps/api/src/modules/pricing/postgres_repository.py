@@ -92,6 +92,44 @@ class PostgresQuoteRepository:
                 raise _unavailable() from None
         raise _unavailable()
 
+    def pending_sends(self, tenant_id: UUID) -> list[tuple[UUID, int, UUID]]:
+        reader = Principal(tenant_id, tenant_id, "pricing-delivery", frozenset(), actor_type="service")
+        try:
+            with self._transaction(reader, tenant_id, write=False) as tx:
+                # The receipt of the committed command is the only M02 record that names its sender.
+                waiting = tx.db.execute("""
+                    SELECT q.id, q.version, r.actor_id
+                    FROM contract.quote q
+                    JOIN contract.quote_history h
+                      ON (h.tenant_id,h.quote_id,h.aggregate_version) = (q.tenant_id,q.id,q.version)
+                    JOIN contract.quote_history s
+                      ON (s.tenant_id,s.quote_id,s.digest) = (q.tenant_id,q.id,h.digest) AND s.operation='send_quote'
+                    JOIN core.idempotency_record r
+                      ON r.tenant_id=q.tenant_id AND r.operation=s.operation AND r.completed_at IS NOT NULL
+                     AND r.redacted_response->>'aggregate_id'=q.id::text
+                     AND r.redacted_response->>'version'=s.aggregate_version::text
+                    WHERE q.tenant_id=%s AND h.state->>'withdrawal' IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(h.state->'receipts') o
+                        WHERE o->>'outcome'<>'unknown') AND NOT EXISTS (
+                        SELECT 1 FROM contract.pricing_journal j
+                        WHERE j.tenant_id=q.tenant_id AND j.resource_id=q.id AND j.kind='delivery'
+                          AND j.document::jsonb->>'digest'=h.digest)
+                    ORDER BY s.occurred_at, q.id
+                """, (tenant_id,)).fetchall()
+                handed_over = tx.db.execute("""
+                    SELECT j.resource_id, (j.document::jsonb->>'version')::integer, j.actor_id
+                    FROM contract.pricing_journal j
+                    WHERE j.tenant_id=%s AND j.kind='delivery' AND NOT j.document::jsonb ? 'outcome' AND NOT EXISTS (
+                        SELECT 1 FROM contract.pricing_journal d
+                        WHERE (d.tenant_id,d.resource_id,d.kind) = (j.tenant_id,j.resource_id,j.kind)
+                          AND d.document::jsonb->>'digest'=j.document::jsonb->>'digest'
+                          AND d.document::jsonb ? 'outcome')
+                    ORDER BY j.recorded_at, j.resource_id
+                """, (tenant_id,)).fetchall()
+                return [*waiting, *handed_over]
+        except psycopg.Error:
+            raise _unavailable() from None
+
 
 class _Transaction:
     def __init__(self, db: psycopg.Connection, principal: Principal, quote_id: UUID, audit_chain: AuditChain):
@@ -196,14 +234,14 @@ class _Transaction:
         """, key).fetchone() != (digest,):
             raise PlatformError(409, "QUOTE_EVIDENCE_REUSED")
 
-    def other_refusals(self, customer, service, maker):
+    def refusals(self, customer, service):
         return {row[0] for row in self.db.execute("""
             SELECT DISTINCT r->>'evidence_id'
             FROM contract.quote_history h, jsonb_array_elements(h.state->'receipts') r
-            WHERE h.tenant_id=%s AND h.maker_id<>%s AND h.operation='receive_quote_receipt'
+            WHERE h.tenant_id=%s AND h.operation='receive_quote_receipt'
               AND h.state#>>'{snapshot,customer_id}'=%s
               AND h.state#>>'{snapshot,terms,service_code}'=%s AND r->>'outcome'='rejected'
-        """, (self.tenant, maker, customer, service))}
+        """, (self.tenant, customer, service))}
 
     def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
         snapshot = quote.snapshot

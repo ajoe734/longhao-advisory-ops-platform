@@ -1,5 +1,8 @@
 # UX5-PRICING-DEV-10｜M02 報價與內部評估的宿主組裝
 
+> DEV-20 起，平台由 [host.py](../../../apps/api/src/modules/pricing/host.py) 的 `install_pricing` 呼叫 `compose_pricing`。
+> 接線補丁與現況見 [host-handoff.md](../../../project/ux-v5-evidence/UX5-PRICING/host-handoff.md)。以下保留 DEV-10 紀錄。
+
 接回 [UX5-PRICING](../../../project/ux-v5-workpackets/UX5-PRICING.md) 的 W02（S13.2、UC-13-B）及 W04／W05（S13.3、UC-13-C／E 的報價與同意重查）。本次新增 [composition.py](../../../apps/api/src/modules/pricing/composition.py)、[組裝專測](test_ux5_pricing_composition.py) 與本紀錄。母卡、訂閱草稿、共用 app／plugin、正式設定、畫面、API／事件登錄及 migration 均未改動。
 
 ## 基準與接線位置

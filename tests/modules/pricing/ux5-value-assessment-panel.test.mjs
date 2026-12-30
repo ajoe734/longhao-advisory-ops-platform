@@ -85,6 +85,17 @@ test("assess → read-only scenarios, classified costs and policy boundary", asy
   assert.equal(ui.node.querySelectorAll("button,input,a,form,select,textarea").length, 0);
 });
 
+test("a trial and the terms on file are told apart, whatever their amounts", async t => {
+  const ui = await mount(t, async scope => authorized(scope));
+  const { start, end, currency, fixed_fee: fee } = fixtures.normal.proposal.scenario;
+  await ui.update({ offers: [{ label: "報價條件版 1", amount: "48000.00", currency, start, end },
+    { label: "待送核條件版 2", amount: fee + (fee.includes(".") ? "0" : ".00"), currency, start, end }] });
+  const text = ui.node.querySelector('[aria-label="試算與報價版本"]').textContent;
+  assert.match(text, /只供內部比較，不會改變報價/);
+  assert.match(text, /報價條件版 1 48000\.00 TWD.*與試算提案不同，這份試算不能當作此版本的評估依據/);
+  assert.match(text, /待送核條件版 2.*與試算提案一致/);
+});
+
 test("last decimal digit survives cancellation and explicit zero is known", async t => {
   const ui = await mount(t, async scope => authorized(scope, fixtures[scope.caseId] ?? fixtures.tiny));
   assert.equal(fixtures.tiny.delta, "-0." + "0".repeat(125) + "1");

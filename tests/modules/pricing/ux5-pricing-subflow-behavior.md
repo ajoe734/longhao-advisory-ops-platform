@@ -1,5 +1,7 @@
 # UX5-PRICING-DEV-15　UC-13 五條子流程逐案行為驗證
 
+> DEV-20 的宿主、畫面串接與逐步差異表見 [host-handoff.md](../../../project/ux-v5-evidence/UX5-PRICING/host-handoff.md)。
+
 > DEV-18 的最新逐項結果及實跑版本見本文末節。以下保留歷史基線。
 > **後續更新**：
 > - **DEV-16（`b6e802fe55aaae57e93d9c9aae2c5d161d998947`）** 已修復 **G2**（5 例），詳見 [ux5-recorded-gap-fix.md](ux5-recorded-gap-fix.md)。
@@ -298,3 +300,12 @@ UI 衝突後驗證查詢及比較兩個操作，無提交入口。偽造欄位�
   共用契約檢查 295 操作、555 schemas、74 事件，未把定價提案當作已登錄契約。
 - `git diff --exit-code ff0771ef HEAD -- apps/api apps/admin 'tests/modules/pricing/*.py' 'tests/modules/pricing/*.mjs' 'database/proposals/ux-v5/pricing/*.sql'`
   退出 0。最後只更新文字與 DOM 證據。前端 104 項通過及 TypeScript 結果見工作頁證據。
+
+## DEV-20 兩輪退修後的行為
+
+早期測試數與缺口只記錄當時狀態。兩輪逐項結果、現有邊界與原件核對見 [host-handoff.md](../../../project/ux-v5-evidence/UX5-PRICING/host-handoff.md)。
+
+- 客戶拒絕同一服務後，原業務也須有經核實的新需求才能再報價。機會改綁不能沿用舊報價、申辦或同意。
+- 已有契約時撤回報價回 409 `QUOTE_CHANGE_BLOCKED`。申辦進行中或待查時不能改價，申辦待查也不能撤回。
+- 交付結果未明時，即使條件過期也不能撤回或改價。重啟只查已保留的原摘要。確認交付後另按回執及有效期限判定。
+- 申辦進度須與 M01、M02 的租戶、申辦、客戶、原契約、方案和逐項服務一致，否則標示未知。過期同意不能開新交易，營運仍可唯讀追蹤已綁定且相符的申辦。
