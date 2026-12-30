@@ -633,7 +633,7 @@ function fixture(t) {
   const out = mkdtempSync(join(tmpdir(), "ledger-test-"));
   t.after(() => rmSync(out, { recursive: true, force: true }));
   const context = {
-    product_sha: "6cedab03d3c9bda14ef764d2d8a70116c26b909a",
+    product_sha: "42933338a2adff7d7d14cc52aeb3ff2252daabf8",
     tool_sha: "b".repeat(40),
     lane: "edge",
     run: "123-1",

@@ -10,12 +10,13 @@ import sys
 from uuid import UUID
 import xml.etree.ElementTree as ET
 
-PRODUCT = "6cedab03d3c9bda14ef764d2d8a70116c26b909a"
+PRODUCT = "42933338a2adff7d7d14cc52aeb3ff2252daabf8"
 HERE = Path(__file__).resolve().parent
 # SHA256 of sorted pytest case names (including parameter ids), joined with LF.
 SUITES = {
     "finance/test_ux5_spending_postgres": (46, "2dcd99412bacdeaa22f4e0153228faae367c202f0917b1aa5f886ae06bca8725"),
     "finance_control/test_ux5_postgres_persistence": (27, "e58d9fcd03c89dad3a5b1501d356b19ff28a70af6786f55cc83f34b9c12171dd"),
+    "finance_control/test_ux5_payment_collection": (31, "eefe4dac595496835ea479626f6834762aa37a6857d475c259618cf57716d6cd"),
     "payables/test_payables_migration": (4, "cb89b6eade3463850108a88d79a3f3e45d71672d6152815264ab5bd6276333c3"),
     "payables/test_postgres_proposal": (43, "ef465b7d809b65514e3d6427575cd19ef5fa343a7341266f4d975eb7cc0e83a8"),
     "payables/test_persistent_composition": (19, "56cf75b6a1a91885c83d521e5728fc4029b91f4954285f2176ec4ca0a8399c60"),

@@ -1,9 +1,55 @@
 import hashlib
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
-from run_ledger import PRODUCT, binding, digest, index, junit, verify, write
+import yaml
+
+from run_ledger import HERE, PRODUCT, SUITES, binding, digest, index, junit, verify, write
+
+
+class Workflow(unittest.TestCase):
+    def test_pinned_product_and_same_repo_trigger(self):
+        self.assertEqual(PRODUCT, "42933338a2adff7d7d14cc52aeb3ff2252daabf8")
+        path = ".github/workflows/ux5-ledger-evidence.yml"
+        raw = (HERE.parents[1] / path).read_text(encoding="utf8")
+        workflow = yaml.load(raw, Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["on"], {
+            "workflow_dispatch": "",
+            "pull_request": {"branches": ["dev"], "paths": [path, "tools/ux5-ledger-evidence/**"]},
+        })
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", raw.lower())
+        job = workflow["jobs"]["collect"]
+        self.assertEqual(job["if"], "github.repository == 'ajoe734/longhao-advisory-ops-platform' && "
+                         "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)")
+        self.assertEqual(job["strategy"]["fail-fast"], "false")
+        self.assertEqual(job["strategy"]["max-parallel"], "1")
+        self.assertEqual(job["strategy"]["matrix"]["include"], [
+            {"lane": "pg", "os": "ubuntu-24.04"}, {"lane": "edge", "os": "windows-latest"}])
+        self.assertEqual(job["env"]["TOOL_SHA"], "${{ github.event.pull_request.head.sha || github.sha }}")
+        actions = [s for s in job["steps"] if "uses" in s]
+        for step in actions:
+            self.assertRegex(step["uses"], r"^actions/[a-z-]+@[a-f0-9]{40}$")
+        checkouts = [s["with"] for s in actions if s["uses"].startswith("actions/checkout@")]
+        self.assertEqual([(c["path"], c["ref"], c["persist-credentials"]) for c in checkouts],
+                         [("tool", "${{ env.TOOL_SHA }}", "false"), ("product", PRODUCT, "false")])
+        run = "${{ github.run_id }}-${{ github.run_attempt }}"
+        self.assertIn("python -B tool/tools/ux5-ledger-evidence/run_ledger.py capture evidence "
+                      "${{ matrix.lane }} ${{ env.TOOL_SHA }} " + run, [s.get("run") for s in job["steps"]])
+        upload, = [s for s in actions if s["uses"].startswith("actions/upload-artifact@")]
+        self.assertEqual(upload["if"], "always()")
+        self.assertEqual(upload["with"]["name"], "ledger-${{ matrix.lane }}-${{ env.TOOL_SHA }}-" + run)
+        node = (HERE / "test_ledger.mjs").read_text(encoding="utf8")
+        self.assertEqual(re.findall(r'product_sha: "([a-f0-9]{40})"', node), [PRODUCT])
+        readme = (HERE / "README.md").read_text(encoding="utf8")
+        self.assertEqual(re.findall(r"^M=(.*)$", readme, re.MULTILINE), [PRODUCT])
+
+    def test_suite_inventory(self):
+        self.assertEqual(sum(n for n, _ in SUITES.values()), 173)
+        self.assertEqual(SUITES["finance_control/test_ux5_payment_collection"],
+                         (31, "eefe4dac595496835ea479626f6834762aa37a6857d475c259618cf57716d6cd"))
 
 
 class Ledger(unittest.TestCase):

@@ -1,8 +1,8 @@
-# UX5-LEDGER-DEV-11｜固定合併版收證與交回
+# UX5-LEDGER-DEV-12｜收款修正版的財務收證
 
-本卡交 Claude 獨審工具。母卡 UX5-LEDGER 保留 [PR 665](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665) 與原件。C 為 `24c2c462c7b7e91c04c868c043fe0a3196e3680f`，產品 M 為 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`。工具 [PR #691](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/691) 合併基準為 dev `640649903569935fa3451967f363dddb0c3f2010`（#692）。本輪依 Claude 對 `377ad6cf288b130e7d923c5580951a14fc7dba14` 的 reopen 修正。可執行檔版本 `399fc3460e15ce5895ffa486e1acfc984fc7fada`，交審 head 另含本文件，以 PR、handoff 與同輪 checkout.json 為準。母卡為 acceptance，未列租約，Git 未列母卡專用工作樹，無法核實已移除工作樹的未提交檔案。未動母卡分支、原件及兩項驗收鍵。
+本卡由 Antigravity2 獨審。開發基準為 `973cfcdad14c338f04eb73b5bb8210e2312fa5e4`，沿用 [#691](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/691) 合併版 `df8def9ecc5064ea043826b59e39dea2831af9ca` 的工具。產品固定為 [#745](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/745) 的合併版本，以下命令用 M 表示。母卡 UX5-LEDGER 保留 [PR 665](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665)、獨審紀錄與兩項驗收鍵。
 
-## 盤點與判定
+## DEV-11 退修紀錄（歷史）
 
 對照 [M 差異表](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/6cedab03d3c9bda14ef764d2d8a70116c26b909a/tests/modules/finance/ux5-ledger-difference.md) 及 [設計表](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)。共同入口為 M 的 apps/admin/src/screens/finance.tsx。ledger.mjs 的 bundle 以 Vite 掛載原元件與 styles.css，沿用 expenditure.test.mjs 的 props、ledger_bridge.py、合成身分、TestClient、Desk 和假出款端。Edge 用合成同源攔截，不向銀行或外部網站傳輸。證據限元件與實際 HTTP handler，未測登入或整個 shell。
 
@@ -33,18 +33,19 @@ Edge 計畫 **61 個觀察點**。results.json 的 rows 列出 ID、身分、查
 
 ## PG16
 
-run_ledger.py 的 SUITES 對應 tests/modules 下列六檔。沿用 tests/modules/audit/verify_population_schema.py 的 binaries、診斷 cluster 的無 TCP 私有目錄、numbered_migrations、正式 M14 補件及各檔正式 repository。無共用 DSN。Linux 以非 root 使用 /usr/lib/postgresql/16/bin。原件含 postgres.txt、commands.log、junit.xml。results.json 列各檔全名與總數，拒絕非零失敗、錯誤、略過、重複、漏項與異名。指紋由 pytest --collect-only -q 各檔名稱排序後以 LF 連接，UUID 參數正規化為 UUID，原始名稱留在 XML。
+run_ledger.py 的 SUITES 對應 tests/modules 下列七檔。沿用 tests/modules/audit/verify_population_schema.py 的 binaries、診斷 cluster 的無 TCP 私有目錄、numbered_migrations、正式 M14 補件及各檔正式 repository。無共用 DSN。Linux 以非 root 使用 /usr/lib/postgresql/16/bin。原件含 postgres.txt、commands.log、junit.xml。results.json 列各檔全名與總數，拒絕非零失敗、錯誤、略過、重複、漏項與異名。指紋由 pytest --collect-only -q 各檔名稱排序後以 LF 連接，UUID 參數正規化為 UUID，原始名稱留在 XML。
 
 | 檔案 | 應收 | 核對 |
 | --- | ---: | --- |
 | finance/test_ux5_spending_postgres.py | 46 | 跨租戶及跨模組隔離、崩潰後只查原、C/E/F |
 | finance_control/test_ux5_postgres_persistence.py | 27 | 重啟重播、查原鍵與交易回滾 |
+| finance_control/test_ux5_payment_collection.py | 31 | 正式 HTTP 收款、雙鍵競爭、同鍵重播、遲到實收、重啟 |
 | payables/test_payables_migration.py | 4 | 0009 升級、拒絕重裝與錯權限 |
 | payables/test_postgres_proposal.py | 43 | 租戶、修訂鏈、雙寫競爭 |
 | payables/test_persistent_composition.py | 19 | dual_connection CAS 與同鍵競爭、跨租戶 HTTP 404 |
 | payables/test_postgres_recovery.py | 3 | 記憶體負對照、跨程序重建與重播 |
 
-142 是收集分母，含負對照與離線遷移，實跑看 JUnit。未重跑或合計母卡 361 項。
+173 是收集分母，含負對照與離線遷移，實跑看 JUnit。未重跑或合計母卡 361 項。
 
 ## 離線結果與接回
 
@@ -54,13 +55,13 @@ run_ledger.py 的 SUITES 對應 tests/modules 下列六檔。沿用 tests/module
 D="$PWD/tools/ux5-ledger-evidence"
 python3 -B "$D/test_receipt.py"
 node --test "$D/test_ledger.mjs"
-git diff --check 640649903569935fa3451967f363dddb0c3f2010
+git diff --check 973cfcdad14c338f04eb73b5bb8210e2312fa5e4
 ```
 
 以下從同一工具目錄對固定 M 隔離副本操作。Vite 8.3.8 打包 119 模組，--dom 包含上方 Node 五項及一項整體測試，共 6 過，0 敗、0 略過，退出 0。61 個觀察均經 jsdom 和合成 TestClient 重演，含 option、收合文字排除及原件序列核對。jsdom 不驗排版、實際瀏覽器焦點、原生提示語系或截圖，未啟動服務。TestClient 有一則 Starlette 棄用警告。
 
 ```sh
-M=6cedab03d3c9bda14ef764d2d8a70116c26b909a
+M=42933338a2adff7d7d14cc52aeb3ff2252daabf8
 P=$(mktemp -d)
 git archive "$M" | tar -x -C "$P"
 ln -s "$(realpath apps/admin/node_modules)" "$P/apps/admin/node_modules"
@@ -72,16 +73,15 @@ ln -s "$(realpath apps/admin/node_modules)" "$P/apps/admin/node_modules"
 )
 ```
 
-**退修 8 待 Supervisor 決定。** 本輪未新增 PR 自動收證。工作流僅有 workflow_dispatch，origin/main 未含此檔，僅合入 dev 仍無法手動派送。可由人工升版 main，或經定案後按 dev 與 paths 限定同庫 PR 並使 checkout、tool_sha 及原件名使用 PR head SHA。未代行外部操作。
+同庫 PR 以 dev 為目標，只有本工作流與工具目錄的差異會觸發。保留 workflow_dispatch。同輪 PG16、Windows Edge 依序執行，失敗仍上傳。候選取 PR head 完整 SHA，手動執行取 github.sha。禁止混用不同 attempt。
 
-1. 同候選快檢後獨審，依原生流程完成必要 CI。經審查的 workflow 可供 dispatch 後由母卡安排單次同庫手動執行。兩個矩陣工作依序執行，失敗仍上傳。禁止拼接重跑的 attempt。
 2. 下載同輪 ledger-pg 與 ledger-edge 原件至不同目錄，從可信 Actions 日誌分別取得 receipt SHA256。以同一工具 SHA 及 run_id-run_attempt 驗證，勿從待驗檔案自行取得期望摘要。
 
 ```sh
 python3 -B "$D/run_ledger.py" pair "$TOOL_SHA" "$RUN_ID-$ATTEMPT" "$PG_DIR" "$PG_SHA256" "$EDGE_DIR" "$EDGE_SHA256"
 ```
 
-3. 未參與者第一輪列完所有工具及原件問題，附 run、job、artifact、摘要、分母及缺件。由母卡原負責人接回 operational_acceptance_sha 與 ux_v5_acceptance_report。尚無 hosted 原件，兩鍵均未登錄。工具不變更 API、事件、產品、資料庫或驗收狀態。
+3. 未參與者第一輪列完所有工具及原件問題，附 run、job、artifact、摘要、分母及缺件。由母卡原負責人接回 operational_acceptance_sha 與 ux_v5_acceptance_report。兩鍵由母卡另行驗收。工具不變更 API、事件、產品、資料庫或驗收狀態。
 4. 真實供應商、銀行、金流及會計接收方未驗。核決金額、認列、分攤與獎金政策、付款日程及科目待公司具名核定。
 
 ## 前輪紀錄 · PR #691 同步 #692 後的回歸
