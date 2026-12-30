@@ -14779,6 +14779,43 @@ class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
         self.addCleanup(_cleanup_wt)
         return wt_path
 
+    def _commit_on_unattached_branch(
+        self,
+        branch: str,
+        parent_sha: str,
+        rel_path: str,
+        content: str,
+        message: str,
+    ) -> str:
+        blob_proc = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.root,
+            input=content,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        blob_sha = blob_proc.stdout.strip()
+        with tempfile.TemporaryDirectory() as idx_dir:
+            idx_env = {**os.environ, "GIT_INDEX_FILE": str(Path(idx_dir) / "index")}
+            for cmd in (
+                ["git", "read-tree", parent_sha],
+                ["git", "update-index", "--add", "--cacheinfo", f"100644,{blob_sha},{rel_path}"],
+            ):
+                subprocess.run(cmd, cwd=self.root, env=idx_env, check=True, capture_output=True, text=True)
+            tree_proc = subprocess.run(
+                ["git", "write-tree"],
+                cwd=self.root,
+                env=idx_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            tree_sha = tree_proc.stdout.strip()
+        commit_sha = self._git("commit-tree", tree_sha, "-p", parent_sha, "-m", message)
+        self._git("update-ref", f"refs/heads/{branch}", commit_sha)
+        return commit_sha
+
     def _setup_squash_merged_ancestor_repo(
         self,
         *,
@@ -14993,16 +15030,11 @@ class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
         res_post_cand_wt = self._run_formal_transfer("xfer-reject-post-cand-wt")
         self.assertFalse(res_post_cand_wt.ok)
         self.assertIn("Unmerged local commits", res_post_cand_wt.error)
-        self.assert_board_unchanged(before_bytes, log_count=0)
-
-        before_bytes = self._reset_board_for_case(base_board)
-        res_post_cand_br = self._run_formal_transfer("xfer-reject-post-cand-br")
-        self.assertFalse(res_post_cand_br.ok)
-        self.assertIn("Unmerged local commits", res_post_cand_br.error)
+        self.assertIn("in worktree", res_post_cand_wt.error)
         self.assert_board_unchanged(before_bytes, log_count=0)
         self._git("reset", "--hard", info["candidate_sha"], cwd=wt_cand)
 
-        # Diverged commit on ancestor branch (branched from old_tip_sha, not ancestor of candidate_sha).
+        # Diverged commit on ancestor branch worktree (branched from old_tip_sha, not ancestor of candidate_sha).
         (wt_branch / "diverged.py").write_text("# diverged work\n", encoding="utf-8")
         self._git("add", "diverged.py", cwd=wt_branch)
         self._git("commit", "-m", "diverged from old tip", cwd=wt_branch)
@@ -15023,25 +15055,61 @@ class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
         res_div_wt = self._run_formal_transfer("xfer-reject-diverged-wt")
         self.assertFalse(res_div_wt.ok)
         self.assertIn("Unmerged local commits", res_div_wt.error)
+        self.assertIn("in worktree", res_div_wt.error)
         self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_branch)
 
+        # Remove registered worktrees so branch-only checks are not masked by worktree checks.
+        self._git("worktree", "remove", "--force", str(wt_cand))
+        self._git("worktree", "remove", "--force", str(wt_branch))
+
+        # 1. Post-candidate commit on unattached candidate branch.
+        self._commit_on_unattached_branch(
+            "antigravity2/ux5-attribution",
+            info["candidate_sha"],
+            "extra_after_cand_br.py",
+            "# unmerged after candidate on branch\n",
+            "post candidate branch commit",
+        )
+        before_bytes = self._reset_board_for_case(base_board)
+        res_post_cand_br = self._run_formal_transfer("xfer-reject-post-cand-br")
+        self.assertFalse(res_post_cand_br.ok)
+        self.assertIn("Unmerged local commits", res_post_cand_br.error)
+        self.assertIn("on branch antigravity2/ux5-attribution", res_post_cand_br.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("update-ref", "refs/heads/antigravity2/ux5-attribution", info["candidate_sha"])
+
+        # 2. Diverged commit on unattached ancestor branch (from old_tip_sha).
+        self._commit_on_unattached_branch(
+            "claude/ux5-attribution",
+            info["old_tip_sha"],
+            "diverged_br.py",
+            "# diverged work on branch\n",
+            "diverged from old tip on branch",
+        )
         before_bytes = self._reset_board_for_case(base_board)
         res_div_br = self._run_formal_transfer("xfer-reject-diverged-br")
         self.assertFalse(res_div_br.ok)
         self.assertIn("Unmerged local commits", res_div_br.error)
+        self.assertIn("on branch claude/ux5-attribution", res_div_br.error)
         self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("update-ref", "refs/heads/claude/ux5-attribution", info["old_tip_sha"])
 
-        # Diverged branch from base_sha (not ancestor of candidate_sha).
-        self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_branch)
-        self._git("checkout", "-b", "other/ux5-attribution", info["base_sha"], cwd=wt_branch)
-        (wt_branch / "from_base.py").write_text("# from base\n", encoding="utf-8")
-        self._git("add", "from_base.py", cwd=wt_branch)
-        self._git("commit", "-m", "diverged from base", cwd=wt_branch)
+        # 3. Diverged unattached branch from base_sha (not ancestor of candidate_sha).
+        self._commit_on_unattached_branch(
+            "other/ux5-attribution",
+            info["base_sha"],
+            "from_base_br.py",
+            "# from base on branch\n",
+            "diverged from base on branch",
+        )
         before_bytes = self._reset_board_for_case(base_board)
         res_div_base = self._run_formal_transfer("xfer-reject-diverged-base")
         self.assertFalse(res_div_base.ok)
         self.assertIn("Unmerged local commits", res_div_base.error)
+        self.assertIn("on branch other/ux5-attribution", res_div_base.error)
         self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("update-ref", "-d", "refs/heads/other/ux5-attribution")
 
     def test_rejects_missing_or_invalid_attribution_and_merge_evidence_for_ancestor_refs(self) -> None:
         info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
@@ -15075,18 +15143,32 @@ class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
         self._git("update-ref", "refs/remotes/origin/dev", other_dev_sha)
 
         bad_patches = [
-            ("missing_merge_sha", {"merge_sha": ""}),
-            ("not_applicable_merge_sha", {"merge_sha": "not_applicable"}),
-            ("unmerged_merge_sha", {"merge_sha": unmerged_sha}),
-            ("mismatched_merge_sha", {"merge_sha": other_dev_sha}),
-            ("missing_generation", {"candidate_generation": ""}),
-            ("missing_reviewed_sha", {"reviewed_sha": ""}),
-            ("mismatched_reviewed_sha", {"reviewed_sha": info["old_tip_sha"]}),
-            ("mismatched_ci_sha", {"ci_sha": info["old_tip_sha"]}),
-            ("failed_ci_status", {"ci_status": "failed"}),
-            ("queued_ci_status", {"ci_status": "queued"}),
-            ("same_owner_reviewer", {"reviewer": "Claude2"}),
-            ("pending_acceptance_review", {"acceptance_review_request": {"state": "pending"}}),
+            ("missing_merge_sha", {"merge_sha": ""}, "has unmerged candidate deliverable"),
+            ("not_applicable_merge_sha", {"merge_sha": "not_applicable"}, "has unmerged candidate deliverable"),
+            (
+                "unmerged_merge_sha",
+                {
+                    "merge_sha": unmerged_sha,
+                    "acceptance_evidence": {"operational_acceptance_sha": unmerged_sha},
+                },
+                f"Cannot verify merge_sha {unmerged_sha} for UX5-ATTRIBUTION: not an ancestor of origin/dev",
+            ),
+            (
+                "mismatched_merge_sha",
+                {
+                    "merge_sha": other_dev_sha,
+                    "acceptance_evidence": {"operational_acceptance_sha": other_dev_sha},
+                },
+                f"Cannot prove candidate_sha {info['candidate_sha']} belongs to merge_sha {other_dev_sha} for UX5-ATTRIBUTION",
+            ),
+            ("missing_generation", {"candidate_generation": ""}, "missing candidate_generation"),
+            ("missing_reviewed_sha", {"reviewed_sha": ""}, "reviewed_sha does not match candidate_sha"),
+            ("mismatched_reviewed_sha", {"reviewed_sha": info["old_tip_sha"]}, "reviewed_sha does not match candidate_sha"),
+            ("mismatched_ci_sha", {"ci_sha": info["old_tip_sha"]}, "ci_sha does not match candidate_sha"),
+            ("failed_ci_status", {"ci_status": "failed"}, "ci_status must be 'success'"),
+            ("queued_ci_status", {"ci_status": "queued"}, "ci_status must be 'success'"),
+            ("same_owner_reviewer", {"reviewer": "Claude2"}, "requires distinct owner and reviewer"),
+            ("pending_acceptance_review", {"acceptance_review_request": {"state": "pending"}}, "unresolved acceptance_review_request"),
             (
                 "reopened_same_candidate",
                 {
@@ -15104,16 +15186,22 @@ class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
                         "merge_sha": info["merge_sha"],
                     }
                 },
+                "review_allows_current_merge",
             ),
-            ("mismatched_operational_evidence", {"acceptance_evidence": {"operational_acceptance_sha": info["base_sha"]}}),
+            (
+                "mismatched_operational_evidence",
+                {"acceptance_evidence": {"operational_acceptance_sha": info["base_sha"]}},
+                "acceptance_evidence.operational_acceptance_sha does not match merge_sha",
+            ),
         ]
-        for label, patch in bad_patches:
+        for label, patch, expected_error in bad_patches:
             with self.subTest(case=label):
                 b = deepcopy(base_board)
                 b["tasks"][0].update(patch)
                 before_bytes = self._reset_board_for_case(b, rt_with_wt)
                 res = self._run_formal_transfer(f"xfer-bad-{label}")
                 self.assertFalse(res.ok, f"{label} unexpectedly succeeded")
+                self.assertIn(expected_error, res.error, f"{label} failed for unexpected reason: {res.error}")
                 self.assert_board_unchanged(before_bytes, log_count=0)
 
         # Fail-closed when git merge-base --is-ancestor returns exit code 128 or raises SubprocessError.
@@ -15138,6 +15226,7 @@ class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
                 with mock.patch.object(write_scope_transfer.subprocess, "run", side_effect=_fail_anc):
                     res = self._run_formal_transfer(f"xfer-git-err-{mode}")
                 self.assertFalse(res.ok, f"{mode} unexpectedly succeeded")
+                self.assertIn("Cannot verify ancestry of", res.error)
                 self.assert_board_unchanged(before_bytes, log_count=0)
 
     def test_rejects_dirty_worktree_pending_approval_and_active_worker_on_ancestor_refs(self) -> None:
