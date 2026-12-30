@@ -3705,6 +3705,8 @@ class ModuleFacts:
                     "price_basis": price_basis,
                 }
                 rule_version = f"S05@{number}.{rule.revision}" if rule else f"S05@{number}"
+                if policy.contract_profile == "ux5_extended" and rule and rule.status == "approved" and rule.effective_from <= at:
+                    sample_refs.append(Evidence("M10", "source_rule", f"S05@{number}", rule.effective_from, rule_version))
                 samples.append(Sample(
                     item.id, at, Decimal(int(renewed)), Decimal(1), tuple(dict.fromkeys(sample_refs)), group,
                     minimum_sample=min_sample, outcome=outcome, context=context,
@@ -5142,4 +5144,5 @@ class ModuleFacts:
             frozenset(complete),
             close_state,
             blocked_ledger_chains=frozenset(blocked_chains),
+            statement_version=statement.version if statement else None,
         )

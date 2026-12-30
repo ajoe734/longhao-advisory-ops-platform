@@ -6,7 +6,7 @@ import struct
 import tempfile
 import unittest
 
-from run_ops import CASES, verify
+from run_ops import CASES, DENIALS, verify
 
 
 class Receipt(unittest.TestCase):
@@ -39,11 +39,16 @@ class Receipt(unittest.TestCase):
         # Stub only the PNG header and payload used for dimension and digest checks.
         raw = b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", width, 900) + bytes(1000)
         (self.root / f"{name}-{index}.png").write_bytes(raw)
-        self.rows[name]["steps"][index:index+1] = [{"label": name, "sha256": hashlib.sha256(raw).hexdigest()}]
+        self.rows[name]["steps"][index:index+1] = [{"label": DENIALS[index] if name == "denied" else name,
+                                                      "sha256": hashlib.sha256(raw).hexdigest()}]
 
     def check(self):
         (self.root / "receipt.json").write_text(json.dumps(self.data))
         verify(self.root, "a" * 40, "b" * 40)
+
+    def test_repeated_recovery_denial_cannot_replace_privacy_denial(self):
+        self.rows["denied"]["steps"][-1]["label"] = DENIALS[0]
+        self.assertRaisesRegex(ValueError, "denial coverage", self.check)
 
     def test_binding(self):
         self.check()

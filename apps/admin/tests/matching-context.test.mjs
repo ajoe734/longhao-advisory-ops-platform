@@ -325,6 +325,13 @@ async function originalReplay(ui, key) {
 const commandParts = request => [request.url, request.headers.get("Idempotency-Key"),
   request.headers.get("If-Match"), request.body];
 
+// The unknown state shows the random key, which may itself contain "412".
+async function versionConflict(ui) {
+  await until(() => [...ui.panel().querySelectorAll('[role="alert"]')]
+    .some(node => node.textContent.includes("匹配版本衝突（412）")) &&
+    ui.find("重新整理") && !ui.find("重新整理").disabled);
+}
+
 test("固定歷史 A 的舊鍵與 B 自己的未決判斷並存，B 只核對自己的收據", async t => {
   const posts = [];
   function respond(request) {
@@ -475,7 +482,7 @@ test("原案核對時版本倒退不發送，無重播證明不解鎖，412 明�
     await originalReplay(ui, legacyKey);
   }
   ui.find("以原鍵重播").click();
-  await until(() => ui.panel().textContent.includes("412"));
+  await versionConflict(ui);
   assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "changed");
   ui.find("重新整理").click();
   await until(() => ui.find("比較差異"));
@@ -628,7 +635,7 @@ for (const received of [true, false]) {
     if (received) {
       await until(() => ui.panel().textContent.includes("已核對原命令收據"));
     } else {
-      await until(() => ui.panel().textContent.includes("412"));
+      await versionConflict(ui);
       ui.find("重新整理").click();
       await until(() => ui.find("比較差異"));
       ui.find("比較差異").click();
