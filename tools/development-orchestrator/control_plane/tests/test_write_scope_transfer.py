@@ -29,6 +29,7 @@ from control_plane.infra import runtime_repo
 from control_plane.infra.task_board_repo import task_board_lock_path, task_board_transaction
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.usecases import task_board_commands, write_scope_transfer
+from control_plane.usecases.supervisor_tick import SupervisorTickRunner
 from control_plane.usecases.task_board_commands import (
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
@@ -4189,10 +4190,26 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         runtime_repo.save_runtime_state(cfg, state)
 
     def _r5_tick(self, cfg: dict, state: dict | None = None) -> dict:
+        """The phases of a supervisor tick, in its order, without the dispatch of new work."""
         state = runtime_repo.load_runtime_state(cfg) if state is None else state
-        runtime.poll_workers(cfg, state, {"providers": {}})
-        runtime.reconcile_queue_records(cfg, state)
-        runtime_repo.save_runtime_state(cfg, state)
+        providers = {"providers": {}}
+
+        def settle() -> None:
+            runtime.poll_workers(cfg, state, providers)
+            runtime.reconcile_queue_records(cfg, state)
+            runtime_repo.save_runtime_state(cfg, state)
+
+        settle()
+        # What is due starts only once the ends are on file, and as the lease and pauses there allow by then.
+        runner = SupervisorTickRunner(runtime.supervisor_tick_ports())
+        runner._remember_shared(state)
+
+        def intake_paused() -> bool:
+            return runner._intake_paused(cfg, state)
+
+        if not intake_paused() and runtime.relaunch_due_workers(cfg, state, providers, intake_paused=intake_paused):
+            runtime_repo.save_runtime_state(cfg, state)
+            settle()  # What was just started is polled once more before the tick ends.
         return state
 
     def _r5_command(self, cfg: dict, command: str, args: list[str], **environ: str) -> None:
