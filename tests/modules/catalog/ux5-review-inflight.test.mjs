@@ -492,7 +492,9 @@ test("App manual reload keeps a pending review locked when the same actions retu
 });
 
 test("App cancels before prompts, attachment or command and preserves the existing pause impact check", async t => {
-  const { button, window, screen, requests } = await mountApp(t, ({ url }) => url === listPath ? listResponse(model)
+  const live = { ...model, listing_state: "approved", published_listing_version: model.snapshot_version,
+    allowed_actions: ["request_changes", "pause"] };
+  const { button, window, screen, requests } = await mountApp(t, ({ url }) => url === listPath ? listResponse(live)
     : Response.json({ status: 403, code: "forbidden", correlation_id: "impact-403" }, { status: 403 }));
   const impacts = [];
   let prompts = 0;
