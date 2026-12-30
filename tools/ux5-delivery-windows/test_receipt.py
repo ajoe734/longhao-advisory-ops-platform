@@ -2637,3 +2637,76 @@ class ReadmeOnly(unittest.TestCase):
                 self.assertEqual(d.main("collect"), expected)
             self.assertEqual(self.blocks["linux"] in out.getvalue(), expected == 1)
         self.assertIn("````markdown\n" + self.blocks["linux"], summary.read_text(encoding="utf8"))
+
+
+def hosted(tool, run, attempt, evidence, older):
+    """Replay on independent hosted originals. Never derive these rows from STEPS."""
+    d.FIXED.update(PINNED)
+    evidence, older = Path(evidence).resolve(), Path(older).resolve()
+    failures = []
+
+    def sample(root, group, part):
+        return next(x for x in d.read(root / "linux" / (group + ".json"))["samples"] if part in x["node"])
+
+    def request(row, line):
+        return next(x for x in row["requests"] if x["line"] == line and d.is_step(x))
+
+    def probe(label, change=None, group="M09", part="_b_n01_"):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for lane in ("chrome", "msedge"):
+                (root / lane).symlink_to(evidence / lane)
+            directory = root / "linux"
+            shutil.copytree(evidence / "linux", directory)
+            if change:
+                path = directory / (group + ".json")
+                data = d.read(path)
+                change(next(x for x in data["samples"] if part in x["node"]))
+                d.write(path, data)
+                receipt = d.read(directory / "receipt.json")
+                receipt["report"] = d.build_report(directory, receipt["identity"], receipt["jobs"])
+                receipt["files"] = d.inventory(directory)
+                d.write(directory / "receipt.json", receipt)
+            codes = []
+            for mode in ("verify", "record"):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    codes.append(d.main(mode, tool, run, attempt, root))
+                block = "<!-- evidence " in out.getvalue()
+                if block:
+                    d.parse_readme(out.getvalue())
+                assert not block or mode == "record"
+            print(label, codes, block, flush=True)
+            if (codes, block) != (([2, 2], False) if change else ([1, 0], True)):
+                failures.append(label)
+
+    def borrow(row):
+        held = row["locals"]
+        held["messages"][held["member_b"]["customer_id"]]["provider_idempotency_key"] = row["facts"]["failed"][0]
+
+    probe("member_b", borrow)
+    probe("control")
+
+    def swap(row):
+        left, right = row["facts"]["unknown"], row["facts"]["failed"]
+        keys = {left[0]: right[0], right[0]: left[0]}
+        left[0], right[0] = right[0], left[0]
+        for event in row["effects"] + row["traffic"]:
+            event["key"] = keys.get(event["key"], event["key"])
+
+    probe("swap", swap)
+    probe("count", lambda r: request(r, 590)["response"].pop("attempt_count"))
+    probe("actions", lambda r: request(r, 590)["response"].update(attempt_count=999, allowed_actions=["redrive_delivery_event"]))
+    probe("missing", lambda r: request(r, 553)["response"].pop("receipt_id"))
+    probe("old", lambda r: request(r, 553).update(request(sample(older, "M09", "_b_n01_"), 553)))
+    probe("other", lambda r: request(r, 553).update(response=request(sample(evidence, "M09", "_b_e02_"), 729)["response"]))
+    for variant in ("original", "unknown", "wrong_key", "wrong_reference"):
+        part = f"[{variant}]"
+        probe(variant, lambda r: r.update(facts=sample(older, "restore", part)["facts"]), "restore", part)
+    for line in (190, 195, 201):
+        probe(str(line), lambda r: request(r, line)["response"].update(report_version_id=r["locals"]["pub_info"]["report_version_id"]), "gaps", "_g8_")
+    assert not failures, failures
+
+
+if __name__ == "__main__":
+    hosted(*sys.argv[1:])

@@ -563,3 +563,20 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
 <!-- /evidence msedge -->
+
+### 第六輪退修核對表
+
+基線 d6cfc980399487f9444f1d41577f922fb85579ac。沿用上方六輪紀錄。每列依序列出直接反例、相鄰反例與合法對照。
+
+| 驗收 | Finding 與入口 | 直接 | 相鄰 | 對照 |
+|---|---|---|---|---|
+| 1 | F5 checkout | 同目錄 | 錯 SHA | 工具與固定產品分離 |
+| 2 | F7 checkout | 髒目錄 | 探針變動 | 前後乾淨 |
+| 3 | F4 check_run | member_b 借用失敗鍵 | 交換三角色原件、同輪錯回執 | UC13 與 A-E02 兩變體 |
+| 4 | F1–3、F6 delivery.mjs | 借圖 | 角色、文字或送後 GET 缺漏 | 合法 same 與真實未跑列 |
+| 5 | F4、F5 validate_linux | G18 舊 facts | restored 錯鍵、reset 後漏查、錯 PG | 四變體、PG16 |
+| 6 | F4 test_uc08.py 523–649 | 未知與失敗鍵連送查交換 | 次數、動作、前段錯件 | 未知 5→6→7→7、555 早停 |
+| 7 | F5 verify、record | 跨輪 webhook | 同輪異件、漏 ID、重複列 | 同輪重算 |
+| 8 | F6、F7 check_answers | G8 拒絕帶版本 | 其他拒絕帶資料、收集中斷 | 原 G8 斷言失敗保留 |
+| 9 | F7 workflow | 外庫 PR | 權限或 action 漂移 | 同庫唯讀、失敗仍上傳 |
+| 10 | F8 skip_decision | 假統計 | 非 README 變更 | 原件與三段記錄逐字比對、同版獨審與 CI |
