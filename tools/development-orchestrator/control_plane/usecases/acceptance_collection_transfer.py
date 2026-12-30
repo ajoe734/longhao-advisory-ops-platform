@@ -12,23 +12,28 @@ under that same board lock and passes the snapshot back to ``reassign`` as
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
 import re
 import subprocess
+import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from common import activity_log_archive_dir
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_HOLD_FIELDS,
     TASK_DISPATCH_HOLD_FIELDS,
     CardNotNamed,
     _candidate_review_authority,
     _parse_aware_timestamp,
+    _verified_reviewer_seat_chain,
     acceptance_review_snapshot,
     branch_continued_by_owner,
     cards_of_lease,
@@ -66,7 +71,6 @@ from control_plane.usecases.write_scope_transfer import (
     _resolve_runtime_guard_paths,
     _task_branch_matches,
     _task_worktree_name_re,
-    _without_torn_audit,
     is_registered_worktree,
     registered_place,
 )
@@ -117,9 +121,17 @@ def approvals_of_candidate(task: Mapping[str, Any]) -> set[str]:
     return {run for run in found if run}
 
 
-def approved_by(task: Mapping[str, Any], agent: str) -> bool:
-    """This agent is the independent reviewer whose approval covers the candidate, whoever has the seat now."""
-    return (_candidate_review_authority(task) or "").strip().casefold() == agent.strip().casefold()
+def _reviewers_on_record(task: Mapping[str, Any]) -> set[str]:
+    """Whose approval, and whose decision of an acceptance review, cover the candidate, whoever has the seat now."""
+    names = [_candidate_review_authority(task)]
+    request = task.get("acceptance_review_request")
+    if isinstance(request, Mapping) and request.get("candidate_generation") == task.get("candidate_generation"):
+        names.append(request.get("resolved_by"))
+    return {name.strip().casefold() for name in names if isinstance(name, str)}
+
+
+def reviewed_by(task: Mapping[str, Any], agent: str) -> bool:
+    return agent.strip().casefold() in _reviewers_on_record(task)
 
 
 def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> str | None:
@@ -128,8 +140,25 @@ def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> s
                  if key in evidence and str(evidence[key] or "").strip() != merge_sha), None)
 
 
+def _was_reviewer(task: Mapping[str, Any], agent: str, since: datetime, until: datetime) -> bool:
+    """This agent had the reviewer seat of the candidate all that time, by the recorded seat changes.
+
+    The seat may have moved on since. That takes nothing away from a decision made in it.
+    """
+    holder, current = _candidate_review_authority(task), task.get("reviewer")
+    if holder is None or not _verified_reviewer_seat_chain(task, holder, current):
+        return agent == holder == current
+    start = None
+    for move in (*(row for row in task["seat_fallbacks"] if row["seat"] == "reviewer"), None):
+        end = _parse_aware_timestamp(move["at"]) if move else None
+        if agent == holder and (start is None or start <= since) and (end is None or until <= end):
+            return True
+        holder, start = move["current"] if move else None, end
+    return False
+
+
 def _is_settled_review(task: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
-    """A state name alone proves nothing. Require the assigned reviewer's recorded decision."""
+    """A state name alone proves nothing. Require the recorded decision of the reviewer of that time."""
     if request.get("state") not in ("declined", "reopened") or is_failed_evidence_request(request):
         return False
     if any(not isinstance(request.get(key), str) or not request[key].strip() for key in (
@@ -145,7 +174,7 @@ def _is_settled_review(task: Mapping[str, Any], request: Mapping[str, Any]) -> b
     # The decision is about this delivery or about an earlier one, never a mix.
     same = [request[key] == task.get(key) for key in ("candidate_sha", "candidate_generation", "merge_sha")]
     if any(same):
-        return all(same) and request["reviewer"] in (task.get("reviewer"), _candidate_review_authority(task))
+        return all(same) and _was_reviewer(task, request["reviewer"], requested_at, resolved_at)
     return True
 
 
@@ -199,11 +228,11 @@ def acceptance_transfer_block(task: Any) -> str | None:
         return "its previous_owners record is malformed"
     # A seat may have moved without previous_owners. The handoff still names the author.
     author = (task.get("candidate_review_handoff") or {}).get("owner") or task["owner"]
-    if {task["reviewer"].strip().casefold(), approver.strip().casefold()} & {
+    if {task["reviewer"].strip().casefold(), *_reviewers_on_record(task)} & {
             name.strip().casefold() for name in (*previous, author)}:
         return "its reviewer is a previous implementation owner"
-    if approved_by(task, task["owner"]):
-        return f"its owner {task['owner']} approved this candidate, and a previous owner cannot be its reviewer"
+    if reviewed_by(task, task["owner"]):
+        return f"its owner {task['owner']} reviewed this candidate, and a previous owner cannot be its reviewer"
     required = task.get("required_acceptance")
     evidence = task.get("acceptance_evidence") or {}
     if (not isinstance(required, list) or not isinstance(evidence, Mapping)
@@ -523,66 +552,176 @@ def _former_board_path(status_file: Path) -> Path:
     return status_file.with_name(f".{status_file.name}.before-owner-transfer")
 
 
-def has_open_line(fd: int) -> bool:
-    """Somebody left the last line of the log without its newline. Blanks alone are not a line."""
-    start, line = os.fstat(fd).st_size, b""
-    while start and b"\n" not in line:
-        size = min(start, 65536)
-        start -= size
-        line = os.pread(fd, size, start) + line
+def _unfinished_entry_path(log_path: Path) -> Path:
+    return log_path.with_name(f".{log_path.name}.unfinished")
+
+
+@contextmanager
+def _opened(path: Path, flags: int) -> Iterator[int]:
+    fd = os.open(path, flags, 0o644)
+    try:
+        yield fd
+    finally:
+        # What was written stays written. Failing here would report otherwise.
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _read_log(path: Path) -> bytes:
+    data = b""
+    with suppress(FileNotFoundError), _opened(path, os.O_RDONLY) as fd:
+        while chunk := os.pread(fd, 1 << 26, len(data)):
+            data += chunk
+    return data
+
+
+def _write_at(fd: int, data: bytes, start: int) -> None:
+    while data:
+        written = os.pwrite(fd, data, start)
+        if not written:
+            raise OSError("short write to the activity log")
+        data, start = data[written:], start + written
+
+
+def _has_open_line(fd: int, end: int) -> bool:
+    """The log has something else than blanks between the last newline before ``end`` and ``end``."""
+    line = b""
+    while end and b"\n" not in line:
+        size = min(end, 65536)
+        end -= size
+        line = os.pread(fd, size, end) + line
     return bool(line.rpartition(b"\n")[2].strip())
 
 
-def settle_log_entry(log_path: Path, entry: bytes, *, keep: bool = True) -> bool:
-    """Whether the log holds this entry as a line of its own. Anything else that was written of it is gone then.
+def _end_open_line(fd: int) -> None:
+    if _has_open_line(fd, os.fstat(fd).st_size):
+        os.write(fd, b"\n")
 
-    The log says so itself, whichever call reported an error. Hold its lock. Writers
-    that do not take it can append at any time, so the log is never cut or replaced:
-    blanks go over the bytes of this entry only. JSON allows them in front of the next
-    record, and they need no space on a full disk. Without ``keep`` a whole line goes too.
+
+def _reserve_line(log_path: Path, size: int) -> int:
+    """Append a line of blanks, which every reader skips, and return where it starts.
+
+    Writers that do not take the lock can append at any time, but never inside of it.
     """
+    with _opened(log_path, os.O_RDWR | os.O_APPEND | os.O_CREAT) as fd:
+        while True:
+            _end_open_line(fd)
+            if os.write(fd, b" " * size + b"\n") != size + 1:
+                raise OSError(f"short write while appending {log_path}")
+            start = os.lseek(fd, 0, os.SEEK_CUR) - size - 1
+            # Somebody can leave a line open right in front of it.
+            if not _has_open_line(fd, start):
+                return start
+
+
+def _is_remnant(line: bytes, entry: bytes) -> bool:
+    """This line was reserved for the entry and holds a part of it, whether writing or clearing it stopped.
+
+    A rotation can have moved the line. It puts U+FFFD in place of a character that was cut.
+    """
+    text = line.strip(b" ")
+    return (bool(text) and len(line) >= len(entry) and text.strip("\ufffd".encode()) in entry
+            and not _is_json_object(text))
+
+
+def clear_unfinished_entry(log_path: Path) -> None:
+    """Put blanks over what an earlier call wrote of an entry and could not take back. Hold the lock of the log.
+
+    The kept entry goes only after that, so this can stop anywhere and start again. A
+    whole line stays: whoever wrote it may only have been unable to remove what it kept.
+    """
+    kept = _unfinished_entry_path(log_path)
     try:
-        fd = os.open(log_path, os.O_RDWR)
+        entry = kept.read_bytes()
     except FileNotFoundError:
-        return False
-    try:
-        data = b""
-        while chunk := os.pread(fd, 1 << 26, len(data)):
-            data += chunk
-        rows, start = [], 0
-        for line in data.split(b"\n"):
-            rows.append((start, line, start + len(line) < len(data)))
+        return
+    # A cut one was not kept in time, so nothing of it reached the log.
+    if _is_json_object(entry):
+        start = 0
+        for line in _read_log(log_path).split(b"\n"):
+            if _is_remnant(line, entry):
+                with _opened(log_path, os.O_RDWR) as fd:
+                    _write_at(fd, b" " * len(line), start)
             start += len(line) + 1
-        whole = keep and any(ended and line.strip() == entry for _, line, ended in rows)
-        for start, line, ended in rows:
-            at, size = line.find(entry), len(entry)
-            if at < 0 and not whole and not _is_json_object(line):
-                # A cut entry is the start of a line, behind blanks of an earlier one.
-                text = line.lstrip(b" ")
-                at, size = len(line) - len(text), len(text) - len(_without_torn_audit(text, [entry]))
-            if at < 0 or not size or whole and ended and line.strip() == entry:
-                continue
-            # A line that has nothing else goes with its newline.
-            size += ended and not (line[:at] + line[at + size:]).strip()
-            while size:
-                written = os.pwrite(fd, b" " * size, start + at)
-                if not written:
-                    raise OSError(f"short write while clearing an entry of {log_path}")
-                at, size = at + written, size - written
-        return whole
-    finally:
+    kept.unlink(missing_ok=True)
+
+
+def append_log_entry(log_path: Path, entry: bytes) -> None:
+    """Append one entry as a line of its own, or raise and leave none of it. Hold the lock of the log.
+
+    The space comes first, as a line of blanks at a place that belongs to this call only.
+    Then the entry goes over them. What the log holds at that place decides whether it is
+    written, not the call that failed, and an equal entry elsewhere has no part in it. The
+    log is never cut or replaced. If not even blanks can be written, the entry stays in a
+    file beside the log, and nothing is appended here until that part of it is cleared.
+    """
+    clear_unfinished_entry(log_path)
+    kept = _unfinished_entry_path(log_path)
+    try:
+        kept.write_bytes(entry)
+        start = _reserve_line(log_path, len(entry))
+    except BaseException:
         with suppress(OSError):
-            os.close(fd)
+            kept.unlink(missing_ok=True)
+        raise
+    with _opened(log_path, os.O_RDWR) as fd:
+        try:
+            _write_at(fd, entry, start)
+        except BaseException as exc:
+            written = False
+            if isinstance(exc, Exception):
+                with suppress(OSError):
+                    written = os.pread(fd, len(entry), start) == entry
+            if not written:
+                with suppress(OSError):
+                    _write_at(fd, b" " * len(entry), start)
+                    kept.unlink(missing_ok=True)
+                raise
+    with suppress(OSError):
+        kept.unlink(missing_ok=True)
 
 
 class UnsettledTransfer(SystemExit):
     """Whether a transfer is complete is not known yet. The next command settles it."""
 
 
-def _transfer_is_logged(status_file: Path, entry: Mapping[str, Any]) -> bool:
+def _log_segments(log_path: Path) -> set[str]:
+    """The names of the segments that were rotated out of the log. Raises if they cannot be listed."""
+    try:
+        names = os.listdir(activity_log_archive_dir(log_path))
+    except FileNotFoundError:
+        return set()
+    return {name for name in names if name.startswith(f"{log_path.stem}-") and name.endswith(f"{log_path.suffix}.gz")}
+
+
+def _transfer_is_logged(status_file: Path, transfer_id: str, older_segments: Iterable[str]) -> bool:
+    """Whether a whole line of the log has the entry of this transfer, also after a rotation moved it.
+
+    A segment that was there before the transfer cannot have it. Any other has to be readable.
+    """
     log = _audit_log_path(status_file)
+    needle = _jsonl_text(transfer_id).encode("utf-8")
+
+    def has_entry(lines: Iterable[bytes]) -> bool:
+        for line in lines:
+            if needle in line and _is_json_object(line):
+                entry = json.loads(line)
+                if entry.get("type") == "reassign" and entry.get("owner_transfer_id") == transfer_id:
+                    return True
+        return False
+
+    # Rotation takes this lock too, so an entry cannot move between the two while they are read.
     with _hold_log_lock(log):
-        return settle_log_entry(log, _jsonl_text(entry).encode("utf-8"))
+        if has_entry(_read_log(log).split(b"\n")[:-1]):
+            return True
+        for name in sorted(_log_segments(log) - set(older_segments)):
+            try:
+                with gzip.open(activity_log_archive_dir(log) / name, "rb") as segment:
+                    if has_entry(segment):
+                        return True
+            except (OSError, EOFError, zlib.error) as exc:
+                raise OSError(f"cannot read the archived log {name}: {exc}") from exc
+    return False
 
 
 @contextmanager
@@ -594,14 +733,16 @@ def recoverable_commit(status_file: Path, log_entry: Mapping[str, Any]) -> Itera
     log entry, which carries the ID of the transfer, is kept as well.
 
     Afterwards the log decides, not the error: with the whole entry in it the
-    transfer has happened, and without any of it the old board comes back. If
-    neither can be reached, or this process dies, the kept entry stays and
+    transfer has happened, and otherwise the old board comes back. If neither
+    can be reached, or this process dies, the kept entry stays and
     ``finish_interrupted_transfer`` settles the transfer in the next command.
     """
     pending, former = _pending_transfer_path(status_file), _former_board_path(status_file)
+    transfer_id = log_entry["owner_transfer_id"]
     try:
         former.unlink(missing_ok=True)
-        _atomic_write_sidecar(pending, [dict(log_entry)])
+        segments = _log_segments(_audit_log_path(status_file))
+        _atomic_write_sidecar(pending, [dict(log_entry), {"older_segments": sorted(segments)}])
         os.link(status_file, former, follow_symlinks=False)
     except BaseException:
         _forget_transfer(status_file)
@@ -612,12 +753,12 @@ def recoverable_commit(status_file: Path, log_entry: Mapping[str, Any]) -> Itera
     except BaseException as exc:
         error = exc
     try:
-        logged = _transfer_is_logged(status_file, log_entry)
+        logged = _transfer_is_logged(status_file, transfer_id, segments)
         if not logged:
             os.replace(former, status_file)
     except OSError as exc:
         raise UnsettledTransfer(
-            f"The owner transfer {log_entry.get('owner_transfer_id')} is not settled: {error or exc}. "
+            f"The owner transfer {transfer_id} is not settled: {error or exc}. "
             "The next command that changes the board completes it if it was saved") from exc
     _forget_transfer(status_file)
     if not logged:
@@ -636,25 +777,35 @@ def _forget_transfer(status_file: Path) -> None:
 def finish_interrupted_transfer(
     status_file: Path, state: Mapping[str, Any], append_log: Callable[[dict[str, Any]], None],
 ) -> None:
-    """Complete the log of a saved transfer whose command could not. Call it before the board changes again.
+    """Complete what an earlier command left undone in the log. Call it before the board changes again.
 
-    The kept entry goes only once the board does not have the transfer, or the log has its whole line.
+    Any entry can have left a part of itself behind. The one of a saved transfer is written
+    if neither the log nor a segment rotated out of it since has it. What was kept of
+    either goes only after that.
     """
-    pending = _pending_transfer_path(status_file)
-    if not pending.exists():
+    log, pending = _audit_log_path(status_file), _pending_transfer_path(status_file)
+    transferring, unfinished = pending.exists(), _unfinished_entry_path(log)
+    if not transferring and not unfinished.exists():
         return
     try:
-        (entry,) = json.loads(pending.read_text(encoding="utf-8"))
-        transfer_id = entry["owner_transfer_id"]
-        logged = _transfer_is_logged(status_file, entry)
-        if not logged and any(isinstance(row, Mapping) and row.get("owner_transfer_id") == transfer_id
-                              for row in state.get("tasks") or []):
-            append_log(entry)
-            if not _transfer_is_logged(status_file, entry):
-                raise OSError("the activity log did not keep its entry")
+        with _hold_log_lock(log):
+            clear_unfinished_entry(log)
+            if transferring and log.exists():
+                with _opened(log, os.O_RDWR | os.O_APPEND) as fd:
+                    _end_open_line(fd)
+        if transferring:
+            entry, found = json.loads(pending.read_text(encoding="utf-8"))
+            transfer_id, segments = entry["owner_transfer_id"], found["older_segments"]
+            if (not _transfer_is_logged(status_file, transfer_id, segments)
+                    and any(isinstance(row, Mapping) and row.get("owner_transfer_id") == transfer_id
+                            for row in state.get("tasks") or [])):
+                append_log(entry)
+                if not _transfer_is_logged(status_file, transfer_id, segments):
+                    raise OSError("the activity log did not keep its entry")
+            _forget_transfer(status_file)
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise SystemExit(f"Cannot finish the owner transfer recorded in {pending}: {exc}") from exc
-    _forget_transfer(status_file)
+        what = f"owner transfer recorded in {pending}" if transferring else f"log entry recorded in {unfinished}"
+        raise SystemExit(f"Cannot finish the {what}: {exc}") from exc
 
 
 def prepare_owner_transfer(
@@ -706,8 +857,8 @@ def guard_acceptance_transfer(
     if not task_is_dispatch_eligible_for_agent({**task, "owner": owner}, owner, "owner"):
         refuse(f"{owner} is outside task eligibility")
     # The new owner becomes a previous one at the next transfer, which needs the same review.
-    if approved_by(task, owner):
-        refuse(f"{owner} approved this candidate, and a previous owner cannot be its reviewer")
+    if reviewed_by(task, owner):
+        refuse(f"{owner} reviewed this candidate, and a previous owner cannot be its reviewer")
     if any(isinstance(row, Mapping) and row.get("task_id") == task_id
            and row.get("status") not in CLOSED_BLOCKER_STATUSES for row in state.get("blockers") or []):
         refuse("it has an open blocker")

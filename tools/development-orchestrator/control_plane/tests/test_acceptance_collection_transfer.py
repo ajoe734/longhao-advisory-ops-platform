@@ -1,16 +1,18 @@
 """Owner transfer of an acceptance collection, through the installed board command."""
 from __future__ import annotations
 
+import gzip
 import importlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
 from unittest import mock
@@ -295,20 +297,41 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
 
         return mock.patch.object(os, "close", late_error)
 
-    def log_writes(self, action):
-        """``action(write, fd, data)`` takes the place of every write to the activity log."""
-        write = os.write
+    def log_steps(self, **steps):
+        """``step(write, data)`` takes the place of one step of every append to the activity log.
 
-        def written(fd, data):
-            is_log = self.log.exists() and os.path.samestat(os.fstat(fd), self.log.stat())
-            return action(write, fd, data) if is_log else write(fd, data)
+        ``line`` appends blanks, ``entry`` puts the entry over them, and ``clear`` puts blanks over the entry.
+        """
+        write, pwrite = os.write, os.pwrite
 
-        return mock.patch.object(os, "write", written)
+        def run(name, real, fd, data):
+            replaced = name in steps and self.log.exists() and os.path.samestat(os.fstat(fd), self.log.stat())
+            return steps[name](real, data) if replaced else real(data)
+
+        return mock.patch.multiple(
+            os, write=lambda fd, data: run("line", lambda part: write(fd, part), fd, data),
+            pwrite=lambda fd, data, start: run(
+                "entry" if data.strip() else "clear", lambda part: pwrite(fd, part, start), fd, data))
 
     def append_unlocked(self):
         """One of the writers that do not take the lock of the activity log."""
         entry = {"ts": "2026-12-28T13:00:00Z", "agent": REVIEWER, "type": "other", "message": "Other work"}
-        common.append_jsonl_line_unlocked(self.log, json.dumps(entry))
+        with self.log.open("ab") as log:
+            log.write(json.dumps(entry).encode() + b"\n")
+
+    def append_normally(self, message="a normal follow up"):
+        common.write_activity_log({"paths": {"activity_log": str(self.log)}}, {"type": "other", "message": message})
+
+    def rotate(self, keep):
+        """The next append of the dispatcher moves the log into a segment and keeps its last lines."""
+        with mock.patch.multiple(common, ACTIVITY_LOG_MAX_BYTES=1, ACTIVITY_LOG_KEEP_LINES=keep):
+            self.append_normally("rotated")
+
+    def archived(self):
+        """The whole entries in the segments. A cut one stays there as it was."""
+        lines = [line for path in sorted((self.root / "ai-activity-log-archive").glob("*.gz"))
+                 for line in gzip.decompress(path.read_bytes()).split(b"\n")]
+        return [json.loads(line) for line in lines if line.endswith(b"}") and line.startswith(b"{")]
 
     def logged(self):
         """Every line of the log has to be one entry, or blank."""
@@ -335,7 +358,7 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         self.assertEqual(died.returncode, 76, died.stderr)
 
     def leftovers(self):
-        return [path.name for path in self.root.glob(".ai-status.json.*") if not path.name.endswith(".lock")]
+        return sorted(path.name for path in self.root.glob(".ai-*") if not path.name.endswith(".lock"))
 
     def adopt_dispatcher(self):
         self.runtime, self.config = self.dispatcher
@@ -436,7 +459,7 @@ class TransferTests(AcceptanceCollectionBoard):
             "cause": "quota", "candidate_sha": self.candidate}],
             "candidate_review_handoff": {**original["candidate_review_handoff"], "reviewer": NEW},
             "worker_outcomes": {"approval": {**original["worker_outcomes"]["codex-1"], "agent": NEW}}})
-        refuse("approved this candidate", reviewer="Claude")
+        refuse("reviewed this candidate", reviewer="Claude")
         self.write(original)
         self.set_runtime(workers={"w": {"task_id": "OTHER", "status": "running", "workspace_root": str(self.worktree)}})
         refuse("of other work may still use")
@@ -497,68 +520,63 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assertEqual(len(self.state()["handoffs"]), 1)
 
     def failing_log(self, failing, end, other):
-        """The log takes ``data[:end]`` of the entry and then ``failing`` reports an error.
+        """The log takes ``data[:end]`` of one step and then ``failing`` reports an error.
 
-        Another writer, which does not take the lock, appends once: "behind" the entry, or
-        "late", when what was written of the entry is about to be removed.
+        Another writer, which does not take the lock, appends once: "behind" what was
+        written, or "late", when what was written of the entry is about to be cleared.
         """
-        real = {key: getattr(os, key) for key in ("write", "lseek", "close", "ftruncate", "pwrite")}
         appended, full = [], []
-
-        def is_log(fd):
-            return self.log.exists() and os.path.samestat(os.fstat(fd), self.log.stat())
 
         def append_other():
             if not appended:
                 appended.append("other")
-                with mock.patch.object(os, "write", real["write"]), mock.patch.object(os, "close", real["close"]):
-                    self.append_unlocked()
+                self.append_unlocked()
 
-        def write(fd, data):
-            if not is_log(fd):
-                return real["write"](fd, data)
+        def step(write, data):
             if full or end == 0:
                 raise OSError(28, "No space left on device")
-            written = real["write"](fd, data[:end])
+            written = write(data[:end])
             if other == "behind":
                 append_other()
-            if end is not None:
+            if failing in ("line", "entry"):
                 full.append(True)
-            elif failing == "write":
-                raise OSError(5, "write EIO")
+                if end is None:
+                    raise OSError(5, "write EIO")
             return written
 
-        def fails(fd, *args):
-            wanted = is_log(fd)
-            result = real[failing](fd, *args)
+        def clear(write, data):
+            if other == "late":
+                append_other()
+            return write(data)
+
+        def fails(fd, *args, _real=getattr(os, failing, None)):
+            wanted = self.log.exists() and os.path.samestat(os.fstat(fd), self.log.stat())
+            result = _real(fd, *args)
             if wanted:
                 raise OSError(5, f"{failing} EIO")
             return result
 
-        def removes(key):
-            def call(fd, *args):
-                if other == "late" and is_log(fd):
-                    append_other()
-                return real[key](fd, *args)
-            return call
-
-        patches = {"write": write, "ftruncate": removes("ftruncate"), "pwrite": removes("pwrite")}
-        if failing != "write":
-            patches[failing] = fails
-        return mock.patch.multiple(os, **patches), appended
+        failure = ExitStack()
+        failure.enter_context(self.log_steps(**{failing if failing in ("line", "entry") else "entry": step, "clear": clear}))
+        if hasattr(os, failing):
+            failure.enter_context(mock.patch.object(os, failing, fails))
+        return failure, appended
 
     def test_the_log_decides_whether_a_transfer_whose_write_failed_has_happened(self):
         self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
         original, log = self.path.read_bytes(), self.log_bytes()
-        for name, failing, end in (
-                ("nothing is written", "write", 0), ("the start is written", "write", 5),
-                ("all but the newline is written", "write", -1), ("the write fails late", "write", None),
-                ("the position is not known", "lseek", None), ("closing fails", "close", None)):
+        for name, failing, end, happened in (
+                ("there is no line", "line", 0, False), ("the line is cut", "line", 16, False),
+                ("the line has no newline", "line", -1, False), ("the line fails late", "line", None, False),
+                ("the position is not known", "lseek", None, False),
+                ("nothing is written", "entry", 0, False), ("the start is written", "entry", 5, False),
+                ("all but the last byte is written", "entry", -1, False), ("the write fails late", "entry", None, True),
+                ("closing fails", "close", None, True)):
             for other in (None, "behind", "late"):
                 with self.subTest(name=name, other=other):
                     self.path.write_bytes(original)
                     self.log.write_bytes(log)
-                    binding, happened = self.binding(), end is None
+                    binding = self.binding()
                     failure, others = self.failing_log(failing, end, other)
                     with failure:
                         result = self.transfer(**binding)
@@ -582,22 +600,106 @@ class TransferTests(AcceptanceCollectionBoard):
 
     def test_an_interrupted_command_takes_its_whole_entry_back(self):
         self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
-        original, binding = self.path.read_bytes(), self.binding()
-        for others in ([], ["other"]):
-            with self.subTest(others=others):
-                def interrupted(write, fd, data):
-                    write(fd, data)
-                    if others:
-                        with mock.patch.object(os, "write", write):
+        original, binding, others = self.path.read_bytes(), self.binding(), []
+        for step, end in (("line", None), ("entry", None), ("entry", 40)):
+            for other in (False, True):
+                with self.subTest(step=step, end=end, other=other):
+                    def interrupted(write, data):
+                        write(data[:end])
+                        if other:
+                            others.append("other")
                             self.append_unlocked()
-                    raise KeyboardInterrupt
+                        raise KeyboardInterrupt
 
-                with self.log_writes(interrupted), self.assertRaises(KeyboardInterrupt):
-                    self.transfer(**binding)
-                self.assertEqual((self.path.read_bytes(), self.leftovers()), (original, []))
-                self.assertEqual(self.logged_types(), ["note", *others])
+                    with self.log_steps(**{step: interrupted}), self.assertRaises(KeyboardInterrupt):
+                        self.transfer(**binding)
+                    self.assertEqual((self.path.read_bytes(), self.leftovers()), (original, []))
+                    self.assertEqual(self.logged_types(), ["note", *others])
         self.assertTrue(self.transfer(**binding).ok)
-        self.assertEqual(self.logged_types(), ["note", "other", "reassign"])
+        self.assertEqual(self.logged_types(), ["note", *others, "reassign"])
+
+    def test_an_equal_entry_of_an_earlier_command_is_not_the_one_of_this_command(self):
+        """Commands repeat within a second. Which entry is whose only shows in where it was written."""
+        def cut(write, data):
+            write(data[:16])
+            raise OSError(28, "No space left on device")
+
+        def full(_write, _data):
+            raise OSError(28, "No space left on device")
+
+        def interrupted(write, data):
+            write(data)
+            raise KeyboardInterrupt
+
+        def notes():
+            self.assertEqual(set(self.logged_types()), {"note"})
+            return [entry["message"] for entry in self.logged()]
+
+        with mock.patch.object(self.api, "iso_now", return_value="2026-12-30T10:00:00Z"):
+            for text in "AB":
+                self.assertTrue(self.command("note", [TASK, text], OLD).ok)
+            board, log = self.path.read_bytes(), self.log_bytes()
+            for step in ("line", "entry"):
+                for fault in (full, cut, interrupted):
+                    with self.subTest(step=step, fault=fault.__name__):
+                        self.path.write_bytes(board)
+                        self.log.write_bytes(log)
+                        with self.log_steps(**{step: fault}):
+                            if fault is interrupted:
+                                self.assertRaises(KeyboardInterrupt, self.command, "note", [TASK, "A"], OLD)
+                            else:
+                                self.assertFalse(self.command("note", [TASK, "A"], OLD).ok)
+                        self.assertEqual((self.path.read_bytes(), notes(), self.leftovers()), (board, ["A", "B"], []))
+                        self.assertTrue(self.log_bytes().startswith(log))
+                        with self.failing_close():
+                            self.assertTrue(self.command("note", [TASK, "A"], OLD).ok)
+                        self.assertEqual((self.task()["next"], notes()), ("A", ["A", "B", "A"]))
+
+    def test_what_cannot_be_cleared_now_is_cleared_by_the_next_command(self):
+        self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
+        original, log = self.path.read_bytes(), self.log_bytes()
+        commands = {"reassign": lambda **env: self.transfer(message="驗收資料", **env),
+                    "note": lambda **_env: self.command("note", [TASK, "驗收資料"], OLD)}
+        for kind, run in commands.items():
+            for end in (16, "驗", -1):
+                for cleared in (0, 8):
+                    for other in (None, "behind", "before the next command"):
+                        with self.subTest(kind=kind, end=end, cleared=cleared, other=other):
+                            self.path.write_bytes(original)
+                            self.log.write_bytes(log)
+                            binding, stopped = self.binding(), []
+
+                            def entry(write, data):
+                                if stopped:
+                                    raise OSError(28, "No space left on device")
+                                stopped.append("entry")
+                                written = write(data[:data.index(end.encode()) + 1 if isinstance(end, str) else end])
+                                if other == "behind":
+                                    self.append_unlocked()
+                                return written
+
+                            def clear(write, data):
+                                if "clear" in stopped or not cleared:
+                                    raise OSError(28, "No space left on device")
+                                stopped.append("clear")
+                                return write(data[:cleared])
+
+                            with self.log_steps(entry=entry, clear=clear):
+                                self.assertFalse(run(**binding).ok)
+                                self.assertEqual(self.path.read_bytes(), original)
+                                self.assertEqual(self.leftovers(), [".ai-activity-log.jsonl.unfinished"])
+                                # Nothing else goes into the log, and what is kept stays.
+                                self.assert_refused(lambda: self.command("sync", []), "Cannot finish the log entry")
+                                self.assertEqual(self.leftovers(), [".ai-activity-log.jsonl.unfinished"])
+                            if other == "before the next command":
+                                self.append_normally()
+                            self.assertTrue(self.command("sync", []).ok)
+                            others = ["other"] if other else []
+                            self.assertEqual((self.logged_types(), self.leftovers()), (["note", *others], []))
+                            self.assertTrue(self.log_bytes().startswith(log))
+                            result = run(**binding)
+                            self.assertTrue(result.ok, result.error)
+                            self.assertEqual(self.logged_types(), ["note", *others, kind])
 
     def test_a_log_that_cannot_be_checked_leaves_the_transfer_to_the_next_command(self):
         """Neither taking the transfer back nor calling it logged would be known to be right."""
@@ -609,8 +711,8 @@ class TransferTests(AcceptanceCollectionBoard):
                 self.log.write_bytes(log)
                 binding, written = self.binding(), []
 
-                def fails(write, fd, data):
-                    written.append(write(fd, data[:end]))
+                def fails(write, data):
+                    written.append(write(data[:end]))
                     raise OSError(5, "write EIO")
 
                 def unreadable(fd, *args):
@@ -618,7 +720,7 @@ class TransferTests(AcceptanceCollectionBoard):
                         raise OSError(5, "read EIO")
                     return pread(fd, *args)
 
-                with self.log_writes(fails), mock.patch.object(os, "pread", unreadable):
+                with self.log_steps(entry=fails), mock.patch.object(os, "pread", unreadable):
                     result = self.transfer(**binding)
                     self.assertFalse(result.ok)
                     self.assertIn("The next command", result.error)
@@ -636,7 +738,7 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assertEqual(self.api.load_logs()[0]["message"], message)
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
         # Other writers do not escape them.
-        common.write_activity_log({"paths": {"activity_log": str(self.log)}}, {"type": "other", "message": message})
+        self.append_normally(message)
         self.assertEqual([entry["message"] for entry in self.api.load_logs()], [message, message])
 
     def test_an_entry_does_not_join_a_line_that_somebody_left_open(self):
@@ -644,24 +746,42 @@ class TransferTests(AcceptanceCollectionBoard):
         self.log.write_bytes(self.log_bytes().rstrip(b"\n"))
         opened = self.log_bytes()
 
-        def full_disk(write, fd, data):
+        def full_disk(write, data):
             if len(data) > 1:
-                return write(fd, data[:-1])
+                return write(data[:-1])
             raise OSError(28, "No space left on device")
 
-        with self.log_writes(full_disk):
-            self.assertFalse(self.transfer().ok)
-        self.assertTrue(self.log_bytes().startswith(opened))
-        self.assertEqual(self.logged_types(), ["other"])
+        for step in ("line", "entry"):
+            with self.subTest(step=step):
+                with self.log_steps(**{step: full_disk}):
+                    self.assertFalse(self.transfer().ok)
+                self.assertTrue(self.log_bytes().startswith(opened))
+                self.assertEqual(self.logged_types(), ["other"])
         self.assertTrue(self.transfer().ok)
         self.assertEqual(self.logged_types(), ["other", "reassign"])
+
+    def test_an_entry_does_not_join_a_line_that_is_left_open_meanwhile(self):
+        left_open = []
+
+        def line(write, data):
+            if not left_open and len(data) > 1:
+                left_open.append(True)
+                with self.log.open("ab") as unlocked:
+                    unlocked.write(b'{"ts":"2026-12-28T13:00:00Z","type":"other"}')
+            return write(data)
+
+        self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
+        with self.log_steps(line=line):
+            result = self.transfer()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual((left_open, self.logged_types()), ([True], ["note", "other", "reassign"]))
 
     def test_a_disk_that_stays_full_leaves_nothing_and_the_retry_counts_once(self):
         self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
         before, log, binding = self.path.read_bytes(), self.log_bytes(), self.binding()
         write_text, full = Path.write_text, []
 
-        def no_space(_write, _fd, _data):
+        def no_space(_write, _data):
             full.append(True)
             raise OSError(28, "No space left on device")
 
@@ -670,7 +790,7 @@ class TransferTests(AcceptanceCollectionBoard):
                 raise OSError(28, "No space left on device")
             return write_text(path, *args, **kwargs)
 
-        with self.log_writes(no_space), mock.patch.object(Path, "write_text", written):
+        with self.log_steps(line=no_space), mock.patch.object(Path, "write_text", written):
             result = self.transfer(**binding)
         self.assertIn("No space left", result.error)
         self.assertEqual((self.path.read_bytes(), self.log_bytes(), self.leftovers()), (before, log, []))
@@ -701,48 +821,102 @@ class TransferTests(AcceptanceCollectionBoard):
     def test_the_next_command_completes_the_log_of_an_interrupted_transfer(self):
         self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
         original, log, binding = self.path.read_bytes(), self.log_bytes(), self.binding()
+        segments = self.root / "ai-activity-log-archive"
 
-        def inside(end):
-            return ("append = api._append_jsonl_line; write = os.write\n"
-                    f"def cut(fd, data): write(fd, data[:{end}]); os._exit(76)\n"
-                    "def torn(*args): os.write = cut; append(*args)\n"
-                    "api._append_jsonl_line = torn")
+        def dies(step, end):
+            """The process ends in this step. It only clears after its entry was cut."""
+            return ("real = os.pwrite\n"
+                    "def pwrite(fd, data, start):\n"
+                    f"    if {step!r} == 'entry' or not data.strip(): real(fd, data[:{end}], start); os._exit(76)\n"
+                    "    real(fd, data[:-1], start); raise OSError(5, 'write EIO')\n"
+                    "os.pwrite = pwrite")
 
-        def normal_append():
-            common.write_activity_log({"paths": {"activity_log": str(self.log)}}, {"type": "other", "message": "a normal follow up"})
-
-        for name, stop, saved in (
-                ("before the save", "api.save_state = lambda *_: os._exit(76)", False),
-                ("before the entry", "api.append_log = lambda *_: os._exit(76)", True),
-                ("inside the entry", inside(40), True),
-                ("inside a character", inside("data.index('驗'.encode()) + 1"), True),
-                ("before the newline", inside(-1), True),
+        for name, stop, saved, whole in (
+                ("before the save", "api.save_state = lambda *_: os._exit(76)", False, False),
+                ("before the entry", "api.append_log = lambda *_: os._exit(76)", True, False),
+                ("before anything of the entry", dies("entry", 0), True, False),
+                ("inside the entry", dies("entry", 40), True, False),
+                ("inside a character", dies("entry", "data.index('驗'.encode()) + 1"), True, False),
+                ("before the last byte", dies("entry", -1), True, False),
+                ("clearing the first byte", dies("clear", 1), True, False),
+                ("clearing half of it", dies("clear", "len(data) // 2"), True, False),
+                ("clearing all but the last byte", dies("clear", "-2"), True, False),
                 ("after the entry", "append = api.append_log\n"
                                     "def late(entry): append(entry); os._exit(76)\n"
-                                    "api.append_log = late", True)):
-            for other in (None, "before the next command", "after it"):
+                                    "api.append_log = late", True, True)):
+            for other in (None, "before the next command", "after it", "a rotation", "a rotation that moves it away"):
                 with self.subTest(name=name, other=other):
                     self.path.write_bytes(original)
                     self.log.write_bytes(log)
+                    shutil.rmtree(segments, ignore_errors=True)
                     self.interrupted_transfer(stop, binding, "驗收資料")
                     self.assertEqual(self.task()["owner"], NEW if saved else OLD)
-                    if other == "before the next command":
-                        normal_append()
+                    self.assertIn(".ai-status.json.owner-transfer", self.leftovers())
+                    others, earlier = [], ["note"]
+                    if other and other != "after it":
+                        self.append_normally()
+                        others.append("other")
+                    if other and other.startswith("a rotation"):
+                        self.rotate(keep=1 if other.endswith("away") else 5)
+                        others.append("other")
+                        if other.endswith("away"):
+                            earlier = []
                     self.assertTrue(self.command("sync", []).ok)
                     self.assertEqual(self.leftovers(), [])
                     if other == "after it":
-                        normal_append()
+                        self.append_normally()
+                        others.append("other")
+                    # A rotation that keeps the line has it in both places. Recovery adds none.
+                    moved = whole and not earlier
+                    expected = [*earlier, *others, *(["reassign"] if saved and not moved else [])]
                     for _ in range(2):
                         result = self.command("sync", [])
                         self.assertTrue(result.ok, result.error)
-                        self.assertEqual(sorted(self.logged_types()), sorted(
-                            ["note", *(["other"] if other else []), *(["reassign"] if saved else [])]))
+                        self.assertEqual(sorted(self.logged_types()), sorted(expected))
+                    old = [entry for entry in self.archived() if entry["type"] == "reassign"]
+                    self.assertEqual(len(old), int(whole and bool(other) and other.startswith("a rotation")))
                     if saved:
-                        (entry,) = [entry for entry in self.logged() if entry["type"] == "reassign"]
+                        entry = next(entry for entry in [*self.logged(), *old] if entry["type"] == "reassign")
                         self.assertEqual((entry["owner_transfer_id"], entry["message"]), (self.task()["owner_transfer_id"], "驗收資料"))
+                        self.assertEqual(len(self.state()["handoffs"]), 1)
                         self.assert_refused(lambda: self.transfer(**binding), "owner changed")
                     else:
                         self.assertTrue(self.transfer(**binding).ok)
+
+    def test_an_archive_that_cannot_be_read_settles_nothing(self):
+        self.append_normally()
+        self.rotate(keep=1)
+        (older,) = (self.root / "ai-activity-log-archive").glob("*.gz")
+        older.write_bytes(b"damaged before the transfer, so it cannot have its entry")
+        binding = self.binding()
+        self.interrupted_transfer("append = api.append_log\ndef late(entry): append(entry); os._exit(76)\napi.append_log = late",
+                                  binding)
+        kept, board = self.leftovers(), self.path.read_bytes()
+        self.append_normally()
+        self.rotate(keep=1)
+        (segment,) = set((self.root / "ai-activity-log-archive").glob("*.gz")) - {older}
+        whole = segment.read_bytes()
+        for damaged in (whole[:len(whole) // 2], b"not compressed"):
+            segment.write_bytes(damaged)
+            for command in (lambda: self.command("sync", []), lambda: self.transfer(**binding)):
+                self.assert_refused(command, "Cannot finish the owner transfer")
+                self.assertEqual((self.path.read_bytes(), self.leftovers()), (board, kept))
+        segment.write_bytes(whole)
+        self.assertTrue(self.command("sync", []).ok)
+        older.unlink()
+        self.assertEqual((self.logged_types(), self.leftovers()), (["other", "other"], []))
+        self.assertEqual([entry.get("owner_transfer_id") for entry in self.archived() if entry["type"] == "reassign"],
+                         [self.task()["owner_transfer_id"]])
+        self.assert_refused(lambda: self.transfer(**binding), "owner changed")
+
+    def test_an_entry_without_its_newline_gets_one_and_no_second_entry(self):
+        self.interrupted_transfer("append = api.append_log\ndef late(entry): append(entry); os._exit(76)\napi.append_log = late",
+                                  self.binding())
+        self.log.write_bytes(self.log_bytes().rstrip(b"\n"))
+        self.assertTrue(self.command("sync", []).ok)
+        self.append_normally()
+        self.assertTrue(self.command("sync", []).ok)
+        self.assertEqual((self.logged_types(), self.leftovers()), (["reassign", "other"], []))
 
     def test_a_board_that_cannot_be_put_back_keeps_the_transfer_and_gets_its_entry(self):
         replace = os.replace
@@ -845,13 +1019,15 @@ class TransferTests(AcceptanceCollectionBoard):
     def test_the_log_decides_about_an_ordinary_command_too(self):
         before = self.path.read_bytes()
 
-        def cut(write, fd, data):
-            write(fd, data[:-1])
+        def cut(write, data):
+            write(data[:-1])
             raise OSError(28, "No space left on device")
 
-        with self.log_writes(cut):
-            self.assertFalse(self.command("note", [TASK, "Entry"], OLD).ok)
-        self.assertEqual((self.path.read_bytes(), self.logged_types()), (before, []))
+        for step in ("line", "entry"):
+            with self.subTest(step=step):
+                with self.log_steps(**{step: cut}):
+                    self.assertFalse(self.command("note", [TASK, "Entry"], OLD).ok)
+                self.assertEqual((self.path.read_bytes(), self.logged_types()), (before, []))
         with self.failing_close():
             self.assertTrue(self.command("note", [TASK, "Entry"], OLD).ok)
         self.assertEqual((self.task()["next"], self.logged_types()), ("Entry", ["note"]))
@@ -1088,6 +1264,27 @@ class ManagementTests(AcceptanceCollectionBoard):
         self.assertEqual(self.task()["previous_owners"], [OLD, NEW, "Gemini"])
         self.assertEqual(self.dispatch(NEW), (self.worktree, BRANCH, "existing_worktree"))
 
+    def test_a_decision_of_a_reviewer_between_two_seat_changes_does_not_hold_the_task(self):
+        def moved(previous, current, at):
+            return {"at": at, "by": "Supervisor", "seat": "reviewer", "previous": previous, "current": current,
+                    "cause": "quota", "candidate_sha": self.candidate}
+
+        decided = {
+            "request_id": "request-1", "task_id": TASK, "candidate_sha": self.candidate, "reviewed_sha": self.candidate,
+            "candidate_generation": "generation-1", "merge_sha": self.merge, "reviewer": "Claude", "requested_by": OLD,
+            "reason": "check", "evidence_ref": "docs/x.md", "state": "declined", "resolved_by": "Claude",
+            "resolution": "No repair", "requested_at": "2026-12-28T13:02:00Z", "resolved_at": "2026-12-28T13:03:00Z"}
+        self.edit(reviewer="Gemini", acceptance_review_request=decided, seat_fallbacks=[
+            moved(REVIEWER, "Claude", "2026-12-28T13:01:00Z"), moved("Claude", "Gemini", "2026-12-28T13:04:00Z")])
+        for reviewer in (REVIEWER, "Claude"):
+            self.assert_rejected(lambda: self.manage(reviewer, "Gemini"))
+        for owner in (NEW, OLD):
+            self.manage(owner, "Gemini")
+            self.assertEqual((self.task()["owner"], self.task()["reviewer"]), (owner, "Gemini"))
+            self.assertEqual(self.task()["acceptance_review_request"], decided)
+        self.edit(acceptance_review_request={**decided, "state": "pending"})
+        self.assert_rejected(lambda: self.manage(NEW, "Gemini"))
+
     def test_an_observation_stays_used_after_a_round_trip_within_one_second(self):
         now = "2026-12-28T16:00:00Z"
         self.manage(NEW)
@@ -1280,6 +1477,87 @@ class OtherCommandTests(AcceptanceCollectionBoard):
                     self.assert_refused(lambda: self.transfer(reviewer=reviewer), "previous implementation owner")
                 else:
                     self.assertTrue(self.transfer(reviewer=reviewer).ok)
+
+    def decided_between_two_seat_changes(self, middle="Claude"):
+        """Codex approved, ``middle`` settled an acceptance review, and Gemini has the seat now. A second apart each."""
+        clock, moves = iter(f"2026-12-30T10:00:{second:02}Z" for second in range(60)), []
+
+        def move(previous, current):
+            self.assertTrue(self.as_owner("blocker", [TASK, "Waiting", previous]).ok)
+            moves.append({"at": self.api.iso_now(), "by": "Supervisor", "seat": "reviewer", "previous": previous,
+                          "current": current, "cause": "quota", "candidate_sha": self.candidate})
+            result = self.command("assign", [TASK, self.task()["owner"], current],
+                                  TASK_METADATA_JSON=json.dumps({"seat_fallbacks": moves}))
+            self.assertTrue(result.ok, result.error)
+            result = self.resume_acceptance()
+            self.assertTrue(result.ok, result.error)
+
+        with mock.patch.object(self.api, "iso_now", lambda: next(clock)):
+            move(REVIEWER, middle)
+            decision = self.request_review(self.task()["owner"])
+            self.assert_refused(lambda: self.transfer("Gemini", middle), "review request is outstanding")
+            result = self.command("decline-acceptance-review", [
+                TASK, decision["ACCEPTANCE_REVIEW_REQUEST_ID"], "No repair"], middle, **decision)
+            self.assertTrue(result.ok, result.error)
+            move(middle, "Gemini")
+        return self.task()
+
+    def test_a_decision_stays_valid_after_its_reviewer_left_the_seat(self):
+        self.assertTrue(self.transfer().ok)
+        task = self.decided_between_two_seat_changes()
+        self.assertEqual((task["reviewer"], task["acceptance_review_request"]["resolved_by"]), ("Gemini", "Claude"))
+        self.assertTrue(self.api.transferable_acceptance(task))
+        # As a previous owner, whoever approved or decided could not have been its independent reviewer.
+        for reviewer in (REVIEWER, "Claude"):
+            self.assert_refused(lambda: self.transfer(reviewer, "Gemini"), "reviewed this candidate")
+        result = self.transfer(OLD, "Gemini")
+        self.assertTrue(result.ok, result.error)
+        after = self.task()
+        for key in ("reviewer", "acceptance_review_request", "seat_fallbacks", "candidate_review_handoff", "worker_outcomes"):
+            self.assertEqual(after[key], task[key])
+        self.assertTrue(self.api.transferable_acceptance(after))
+        self.assertTrue(self.as_owner("blocker", [TASK, "Waiting", "Gemini"]).ok)
+        self.assert_refused(lambda: self.command("assign", [TASK, "Claude", "Gemini"]), "reviewed this candidate")
+
+    def test_a_decision_needs_the_seat_at_the_time_it_was_made(self):
+        self.assertTrue(self.transfer().ok)
+        task = self.decided_between_two_seat_changes()
+        first, second = task["seat_fallbacks"]
+        request = task["acceptance_review_request"]
+        early, late = "2026-12-30T09:00:00Z", "2026-12-30T11:00:00Z"
+        for name, moves, changes in (
+                ("the seat came after the request", [{**first, "at": request["resolved_at"]}, second], {}),
+                ("the seat was gone before the decision", [first, {**second, "at": request["requested_at"]}], {}),
+                ("the request is older", [first, second], {"requested_at": early}),
+                ("both are older", [first, second], {"requested_at": early, "resolved_at": early}),
+                ("the decision is later", [first, second], {"resolved_at": late}),
+                ("the current reviewer had no seat yet", [first, second], {"reviewer": "Gemini", "resolved_by": "Gemini"}),
+                ("the approver had left the seat", [first, second], {"reviewer": REVIEWER, "resolved_by": REVIEWER}),
+                ("it never had the seat", [first, second], {"reviewer": "Codex2", "resolved_by": "Codex2"}),
+                ("a move is missing", [second], {}), ("the last move is missing", [first], {}),
+                ("no move is on record", None, {}), ("the order is wrong", [second, first], {}),
+                ("a move is of another candidate", [{**first, "candidate_sha": "d" * 40}, second], {}),
+                ("a move is not by Supervisor", [first, {**second, "by": "Claude"}], {}),
+                ("a move has no time", [{**first, "at": None}, second], {}),
+                ("another person decided", [first, second], {"resolved_by": "Gemini"}),
+                ("the decision is of another merge", [first, second], {"merge_sha": "c" * 40}),
+                ("it is pending", [first, second], {"state": "pending"})):
+            with self.subTest(name=name):
+                self.edit(seat_fallbacks=moves, acceptance_review_request={**request, **changes})
+                self.assertIs(self.api.transferable_acceptance(self.task()), False)
+                self.assert_refused(lambda: self.transfer(OLD, "Gemini"), "Cannot transfer acceptance")
+        self.edit(seat_fallbacks=[first, second], acceptance_review_request=request)
+        self.assertTrue(self.transfer(OLD, "Gemini").ok)
+
+    def test_a_decision_of_an_implementer_does_not_count(self):
+        task = self.decided_between_two_seat_changes()
+        self.assertTrue(self.api.transferable_acceptance(task))
+        for changes in ({"previous_owners": ["Claude"]},
+                        {"candidate_review_handoff": {**task["candidate_review_handoff"], "owner": "Claude"}}):
+            with self.subTest(changes=changes):
+                self.edit(**changes)
+                self.assert_refused(lambda: self.transfer(reviewer="Gemini"), "previous implementation owner")
+                self.write(task)
 
     def test_only_a_reviewer_dispatch_can_reopen_a_merged_delivery(self):
         self.assertTrue(self.transfer().ok)
@@ -1496,7 +1774,7 @@ class OtherCommandTests(AcceptanceCollectionBoard):
             "current": "Claude", "cause": "quota", "candidate_sha": self.candidate}])
         self.assertTrue(self.transfer(reviewer="Claude").ok)
         self.assertTrue(self.as_owner("blocker", [TASK, "Waiting", "Claude"]).ok)
-        self.assert_refused(lambda: self.command("assign", [TASK, REVIEWER, "Claude"]), "approved this candidate")
+        self.assert_refused(lambda: self.command("assign", [TASK, REVIEWER, "Claude"]), "reviewed this candidate")
         result = self.command("assign", [TASK, "Gemini", "Claude"])
         self.assertTrue(result.ok, result.error)
 

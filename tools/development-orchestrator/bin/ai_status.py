@@ -58,16 +58,15 @@ from control_plane.domain.dispatch_policy import (
 from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
-    approved_by,
+    append_log_entry,
     claim_snapshot,
     collection_branch,
     collection_was_transferred,
     delivery_is_merged,
     evidence_of_another_commit,
     guard_acceptance_transfer,
-    has_open_line,
     prepare_owner_transfer,
-    settle_log_entry,
+    reviewed_by,
     transferable_acceptance,  # noqa: F401 - management preflight
 )
 from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
@@ -230,24 +229,9 @@ def _hold_jsonl_lock(path: Path):
 
 
 def _append_jsonl_line(path: Path, line: str) -> None:
-    """Append one entry as a line of its own, or raise and leave none of it.
-
-    What the log holds afterwards decides which, not the call that failed.
-    """
-    entry = line.encode("utf-8")
+    """Append one entry as a line of its own, or raise and leave none of it."""
     with _hold_jsonl_lock(path):
-        try:
-            fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o644)
-            try:
-                payload = (b"\n" if has_open_line(fd) else b"") + entry + b"\n"
-                # In one write, so that no other writer can get in between.
-                if os.write(fd, payload) != len(payload):
-                    raise OSError(f"short write while appending {path}")
-            finally:
-                os.close(fd)
-        except BaseException as exc:
-            if not settle_log_entry(path, entry, keep=isinstance(exc, Exception)):
-                raise
+        append_log_entry(path, line.encode("utf-8"))
 
 
 def _normalize_log_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -2133,8 +2117,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
                 raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
         if collection_was_transferred(task) and reviewer.casefold() in _delivery_authors(task):
             raise SystemExit(f"{reviewer} worked on this delivery and cannot review it")
-        if collection_was_transferred(task) and approved_by(task, owner):
-            raise SystemExit(f"{owner} approved this candidate and cannot collect its evidence")
+        if collection_was_transferred(task) and reviewed_by(task, owner):
+            raise SystemExit(f"{owner} reviewed this candidate and cannot collect its evidence")
         task["owner"] = owner
         task["reviewer"] = reviewer
         if title:

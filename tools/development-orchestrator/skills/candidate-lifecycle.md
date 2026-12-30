@@ -144,11 +144,15 @@ and activity log unchanged, when:
   holds for a squash merge and for a merge commit;
 - the new owner is outside `eligible_agents`, or the reviewer is a previous owner or the
   owner who submitted the candidate;
-- the current or the new owner is the reviewer who approved this candidate, also when
-  another agent has that seat now. As a previous owner it could no longer be the independent
-  reviewer, and the collection could not change hands again;
+- the current or the new owner is the reviewer who approved this candidate or decided its
+  recorded acceptance review, also when another agent has that seat now. As a previous owner
+  it could no longer be the independent reviewer, and the collection could not change hands
+  again;
 - an acceptance review request is outstanding or has no complete reviewer decision. A
-  pending request stays, and the assigned reviewer settles it first;
+  pending request stays, and the assigned reviewer settles it first. A decision counts when
+  its reviewer had the seat from the request to the decision, whoever has it now. After a
+  seat change only a complete chain of `seat_fallbacks` for this candidate shows that: from
+  the reviewer of the handoff to the current one, recorded by Supervisor, in order;
 - a hold, any human, credential, production, deployment or external data gate,
   `requires_human_approval`, a pending `gate_status`, a completion track in
   `external_wait`, `waiting_for` or an open blocker exists;
@@ -194,19 +198,36 @@ saved. If an error is reported, the log decides, not the call that failed:
 
 - the whole entry is there as a line that ends with LF: the transfer has happened and the
   command succeeds, also when closing the log failed;
-- it is not: spaces replace whatever was written of it, the board is restored, and the same
-  command can be repeated. The activity log is never cut or rewritten for this, because a
-  writer without its lock may append at any time. A line of spaces can stay behind, or
-  spaces in front of the next record. Restoring the board only renames a second name of it
-  and needs no space on a full disk. `current-work.md` may name the new owner until the next
-  command writes it again;
-- the log cannot be read or cleared, or the old board cannot be put back: the command fails
-  and says that the transfer is not settled. Do not repeat it. Run `sync` first.
+- it is not: the board is restored, and the same command can be repeated. Restoring the
+  board only renames a second name of it and needs no space on a full disk.
+  `current-work.md` may name the new owner until the next command writes it again;
+- the log or a new archived segment cannot be read, or the old board cannot be put back: the
+  command fails and says that the transfer is not settled. Do not repeat it. Run `sync` first.
 
 In the last case, and when the process dies on the way, the entry is kept in
 `.ai-status.json.owner-transfer`. The next command that changes the board settles it before
-anything else: it writes the entry once if the board has that transfer and the log lacks the
-whole line, and refuses if it cannot. The file goes only after that check.
+anything else. It looks for the `owner_transfer_id` in the log and in every segment that was
+rotated out of it since the transfer began, under the lock of the log. It writes the entry
+only if the board has that transfer and none of them has the whole line, and refuses if one
+of them cannot be read. The file goes only after that check. A rotation itself archives the
+whole log and keeps its last lines, so one entry can be in both places; recovery adds none.
+
+Every board command writes its log entries in the same way:
+
+1. The entry is kept in `.ai-activity-log.jsonl.unfinished`.
+2. A line of blanks of the same length is appended. It needs all the space, and a cut one
+   does no harm, because readers skip blanks.
+3. The entry goes over these blanks. Only that place decides whether it is written. An equal
+   entry of an earlier command does not count and is never touched.
+4. If that fails, blanks go over it again and the command fails. The kept file goes last.
+
+The activity log is never cut or rewritten for this, because a writer without its lock may
+append at any time. Such a writer can only append behind the line, never join it. Lines of
+blanks can stay behind. If the blanks cannot be written either, or the process dies, the
+kept file stays. The next command that changes the board clears the rest first, wherever it
+stopped and also after a rotation, and refuses while it cannot. Until then that one line is
+not valid JSON. An ordinary command that dies between its whole entry and the board leaves
+that entry in the log, as before.
 
 Only LF separates entries of the activity log. Entries escape U+0085, U+2028 and U+2029, and
 readers must not split on them.
@@ -219,9 +240,10 @@ keeps its candidate, merge and evidence on every route:
 - a finished unblock helper leaves it blocked, and Supervisor then restores `acceptance`.
   A helper that records `resolved_parent_status: blocked` still updates what it waits for;
 - later pull request observations through `reconcile-candidate` are ignored;
-- while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer
-  or the reviewer who approved the candidate its owner, and it cannot change the status, candidate, merge, evidence, required acceptance or the
-  acceptance text, whether they come from `TASK_ACCEPTANCE` or from the metadata.
+- while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer,
+  or the reviewer who approved the candidate or decided its acceptance review the owner. It
+  cannot change the status, candidate, merge, evidence, required acceptance or the acceptance
+  text, whether they come from `TASK_ACCEPTANCE` or from the metadata.
 
 A long collection keeps the approval of the reviewer it was submitted to, and of the one in
 that seat now, when older worker receipts are dropped, also while it is blocked.
