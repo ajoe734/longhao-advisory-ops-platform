@@ -13742,6 +13742,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         request = self._r4_request(c, "claude2")
         request.reason, request.delivery_mode = "acceptance_ready_dispatch", "claude_cli"
         with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude2"}),
             mock.patch.object(claude_cli.ClaudeCLIAdapter, "deliver", deliver),
             mock.patch.object(claude_cli, "_claude_cli_path", return_value="/usr/bin/claude"),
             mock.patch.object(claude_cli, "_claude_auth_ready", return_value=True),
@@ -13754,12 +13755,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         return cfg, run_id, command[command.index("-p") + 1], env
 
     def _r26_accept(self, cfg: dict, env: dict) -> None:
+        self.assertEqual(env["AI_NAME"], "Claude2")
         c = "UX5-THIRD"
         self._r5_command(
             cfg, "record-acceptance", [c, "Checked in operation"],
             ACCEPTANCE_EVIDENCE_JSON=json.dumps({"operational_acceptance_sha": self.read_task(c)["merge_sha"]}),
             **{key: env[key] for key in env if key in ("AI_NAME", "ORCH_RUN_ID") or key.startswith("ORCH_DISPATCH_")},
-            **({} if "AI_NAME" in env else {"AI_NAME": "Claude2"}),
         )
         self.assertEqual(self.read_task(c)["status"], "done")
 
