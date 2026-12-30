@@ -1657,3 +1657,29 @@ cd apps/admin && node_modules/.bin/tsc -b && echo typecheck-pass
 | 退修 1、2、4、5 | 23 過、193 未選，exit 0。97 組鎖序未見循環，未排除前表全組風險。M06 第一組、工作清單與簽署各 2 個棄用警告。 |
 | 退修 3 | 同前，query.patch 摘要未變，git apply --check 過。待 Supervisor 加入 apps/api/src/modules/recovery/sources.py，只套 query.patch。交錯恢復 9 敗仍未在分支修復。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 待畫面移交、退修 3、整合回歸、同版獨審、CI、合併、營運與 1440×900 繁中驗收。未驗正式供應商、簽署方法及覆核政策。 |
+
+### 2026-12-30 UC-06 換人時停止舊版本讀取，UC-07-B 隔離回歸
+
+#681 起點 0bda4d8186e723bbef37cfc90e813bc008513c61 快檢成功，origin/dev b989815019f4606d9bb993c9b1b41913a5886f5d，merge base eae02b94f4511613b7f58ab04f462a0bb86a3b3a。保留原分支歷史。A 為起點，B 為 9c188a6dc9fc22597841aba997c213ed5f891b7f，C 為 6862067f86d212bb893aa81bfb926328b6fee3df。Node v22.23.5，Python 3.12.3。
+
+| 情境 | 依據及重現 | 結果及限制 |
+| --- | --- | --- |
+| 凍結前換人 | apps/admin/src/features/report_signature/prepareFreeze.ts 讀完 getReportVersion，先確認嘗試仍有效才讀 getSigningPackage。apps/admin/tests/research-prepare-freeze.mjs 的 C 測試套 A 原函式 exit 1，6 過 1 敗，出現 unexpected package read。 | C 原分支單檔 7 過，六檔 49 過，git diff --check origin/dev...HEAD 過，均 exit 0。正式畫面尚未接此函式。 |
+| ReportVersionsScreen | A 隔離套舊 uc06-freeze.patch，加 B 兩個延遲子例，切換 actor 後版本回來仍發出 GET signing-package，無 POST。Node exit 1，27 過 2 敗含父例。 | B 隔離單套新版 tests/modules/research/uc06-freeze.patch，ScopedReportVersions 傳入 pending 比對，換人後舊版本不讀包，舊包回來不 POST。六檔 72 過、tsc -b 過，各 exit 0。jsdom 模擬 HTTP。待單寫移交後只套新版 SHA256 fb174de1986fc15bc45f96512290ad0fe8003e51a98fd9d2ad4d306210958223。 |
+| 退修 3 | A 隔離套當時畫面提案與前述 query.patch，RecoverySources.lookup 改用 SigningDesk.query_original。對 #670 9142db4b 的 sources.py 及 #681 各 git apply --check 過，僅證明補丁適用。 | 隔離 13 過、224 未選、2 警告，exit 0，101 組鎖序未見循環。合成 TestClient，未排除全組循環。正式分支仍待 Supervisor 加入 apps/api/src/modules/recovery/sources.py，保留原 9 敗。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 退修 1、2、4、5 沿用上節，未改 API、事件或 migration。 | 仍待兩處接回、整合回歸、獨審、同版 CI、合併、營運及 hosted 1440×900 繁中驗收。未驗真實提供者、PG、正式簽署與覆核政策。 |
+
+以下在各版 git archive 的隔離副本執行，apps/admin/node_modules 連到既有依賴。A 的換人重現先以 B 的提案測試取代 A 提案測試，保留 A 畫面與函式。C 原分支直接執行六檔，不套提案。
+
+```bash
+node --experimental-strip-types --test apps/admin/tests/research-prepare-freeze.mjs
+# B 隔離畫面
+git apply tests/modules/research/uc06-freeze.patch
+node --test --test-reporter=spec apps/admin/tests/research-uc06.mjs
+node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs tests/modules/research/ux5-{research-page,research-screens,upload-recovery}.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -b)
+# A 的另一份隔離副本，pack 為主庫相對 ../longhao-follow-1230-32/packet
+git init -q
+git apply tests/modules/research/uc06-freeze.patch "$pack/research/query.patch"
+PYTHON="$root/.venv/bin/python" bash "$pack/offline.sh" -p tests.modules.research.lock_trace qa/test_ux_v5_research.py qa/test_ux_v4_recovery.py -k 'test_review_recovery_lookup or test_signature_transfer_takes_effect_during_lookup or test_signature_recovery_conflict_never_authorizes_replay or test_signature_recovery_does_not_consult_a_different_provider'
+```
