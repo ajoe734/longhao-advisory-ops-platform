@@ -551,6 +551,17 @@ class Integrity(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.meta = d.identity("a" * 40, "99", "2", "linux")
 
+    def test_second_round_header_under_current_dom_header(self):
+        linux_round(self.dir, self.meta)
+        self.assertEqual(self.judge()[0], 0)
+        path = self.dir / "dom.log"
+        current = path.read_bytes().splitlines(keepends=True)[0]
+        log(self.dir, dict(self.meta, run="98"), "dom", tap(DOM))
+        path.write_bytes(current + path.read_bytes())
+        receipt = d.read(self.dir / "receipt.json")
+        d.write(self.dir / "receipt.json", dict(receipt, files=d.inventory(self.dir)))
+        self.assertEqual(self.judge()[0], 2)
+
     def test_checkout_and_raw_files(self):
         meta = self.meta
         d.write(self.dir / "preflight.json", meta)
