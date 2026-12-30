@@ -52,7 +52,7 @@
 |2026-12-28 07:00|12/28 → 12/30|12 月 7|12 月 1|1 passed，退出 0|
 |2026-12-29 17:00|12/30 → 01/01|12 月 6、1 月 1|1 月 1|1 failed，退出 1|
 
-在切換前完整 SHA 的乾淨原生工作樹中依序執行。只固定測試時鐘和 `plugin.register` 建立 `SyntheticSourceInputs` 時的時鐘，列印原呼叫回應，保留真實生成、分群與斷言。Supervisor 先前退出 130 的嘗試未計入。此反例交 CRM 測試負責人處理，可分開驗證月內與跨月期望。本卡不改 QA、比較版本或重觸發 run。
+在切換前完整 SHA 的乾淨原生工作樹中依序執行。只固定測試時鐘和 `plugin.register` 建立 `SyntheticSourceInputs` 時的時鐘，列印原呼叫回應，保留真實生成、分群與斷言。Supervisor 先前退出 130 的嘗試未計入。此反例已由 #735（dev `b989815019f4606d9bb993c9b1b41913a5886f5d`）修正，測試改用固定時鐘，分開驗證月內與跨年期望。固定基底不含該修正，切換前的失敗與 `MISMATCH` 照舊保留。本卡不改 QA、比較版本或重觸發 run。
 
 ```bash
 for stamp in "28 07" "29 17"; do
@@ -89,6 +89,26 @@ done
 - `60dfb90359c194494b6923e6635cff4b941660f9` 將版本與執行身分核對和結論檢查分開。已綁定的失敗工作繼續讀日誌，保留失敗及缺件。正式 verify 退出 1，71/72 相同，無缺件。`report.json` 含工具版本、原件與各組案例摘要，SHA-256 為 `ae9f3968795d4754421e3f2290ea8ca5d6919edb9b561b3ca8ad4e7cd52bb008`。`table.md` 列出 72 組。
 - `python -m pytest -q tests/test_verify_ci_same_base.py --tb=short` 退出 0，原 157 項及新增 1 項全過。模擬原件只供驗證器回歸。未變更產品契約、資料庫、畫面、部署設定或共享工作流程。
 
+## 候選 e5868744 的完整檢查失敗與本次增量
+
+候選 `e586874427dc24adcd49007ed7f6635cbfbb9cc4`（#740）已獲獨審核准，但同版完整檢查 [52642382144](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52642382144) 失敗。六項完整工作中五項成功，只有 [contracts-and-documentation，job 162907142275](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52642382144/job/162907142275) 失敗。
+
+- 34 個模組分組中 33 組退出 0。qa 收集並執行 630 案，629 通過、1 失敗，無 skip 或 xfail。
+- 唯一失敗是 `qa/test_ux_v4_crm.py::test_rule_simulation_independent_approval_and_historic_cohorts` 第 261 行：規則 1 預期分母 7，實際拆成 6 和 1。這與上節同屬跨月分組，沒有其他失敗案例。
+- 模組步驟失敗後，平台自檢、admin build、公開倉庫檢查、派工計畫驗證、空白檢查均略過，該候選沒有這五步的代管結果。
+
+修正方式是在原分支正常合併 dev `b9898150`，合併提交為 `c43d0b149c5d4ad713964f3ba0dfe71685ce99f5`。相對 `e5868744` 只多了 #735 的 `qa/test_ux_v4_crm.py` 和本頁更新，驗證器與其測試沒有變更。與 dev 的差異仍只有本卡三個檔案。
+
+在 `c43d0b149c5d4ad713964f3ba0dfe71685ce99f5` 本機依序執行（Python 3.12.3），輸出存於原件目錄的 `claude-merge-tests.log`：
+
+|檢查|實跑|通過|失敗|略過|退出碼|
+|---|---|---|---|---|---|
+|`tests/test_verify_ci_same_base.py`|158|158|0|0|0|
+|`qa/test_ux_v4_crm.py`，含月內與跨年兩組|8|8|0|0|0|
+|`e5868744` 版的原失敗案例，同一份產品碼，2026-12-30 時鐘|1|0|1|0|1|
+
+以原件重跑 `verify` 仍退出 1，`MISMATCH`，71/72 相同，報告 SHA-256 與上節的 `report.json` 相同。原件沒有重收。
+
 ## 重跑驗證
 
 `before/inventory.json` 與 `after/inventory.json` 已存在，只需執行第二個指令。第一個指令用來重建清單，`--checkout` 必須是該側 SHA 的乾淨工作樹。
@@ -122,7 +142,7 @@ python scripts/verify_ci_same_base.py verify --evidence <原件目錄> --report 
 |瀏覽器矩陣與 PG16 綁定實際版本|`Side.browser_check`、`Side.postgres_group`|兩側均通過綁定檢查|僅適用於上列 run|
 |缺項、錯版、漏跑、失敗不得通過|上述測試|158 passed，退出 0|`ci.yml` 目前沒有工作會執行這個測試檔，本卡不得改 `ci.yml`，須在本機執行|
 |沿用已核實實卡與歷史反證|下節|已沿用，未重收|無|
-|獨立審查與同版必要 CI|候選流程|尚未交審|待同版 PR 快檢、Antigravity2 獨審及核准後完整 CI|
+|獨立審查與同版必要 CI|候選流程、#740|`e5868744` 獨審核准，完整 CI 失敗，該候選作廢|新 SHA 須重新通過快檢、Antigravity2 獨審及核准後完整 CI，結果以看板為準|
 
 ## 沿用的紀錄與保留的不符合項
 
