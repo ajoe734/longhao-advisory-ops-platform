@@ -3024,12 +3024,37 @@ def check_groups(directory, lane, jobs):
 STEPS_BEFORE = {"linux": ["linux-install", "build"], "chrome": ["build"], "msedge": ["build"]}
 
 
-def check_files(directory, lane, jobs):
+# Last reviewed run before per-command seals. As with ARCHIVE, accept only published bytes.
+PRE_SEAL = {
+    "linux": "50042478e95f7b0c4f63d43f767991c7a36c778c925105f13ff6e2619f2784d8",
+    "chrome": "686de1eeec31d9fe5782d472b960feec90052d53b96b144dcef5b1655c96aa4a",
+    "msedge": "e443b0740267daf2283653a487d7fa02dc8e9ca6eea25d4d6d69cbd820f9a86d",
+}
+
+
+def log_digest(directory, meta, name, code):
+    """Bind the exact stream (including command header) at process exit, independently of inventory."""
+    context = json.dumps([meta, name, code], sort_keys=True).encode()
+    return hashlib.sha256(context + b"\0" + (directory / (name + ".log")).read_bytes()).hexdigest()
+
+
+def finish_step(directory, meta, step, code):
+    require(step in STEPS_BEFORE[meta["lane"]], "unknown step")
+    write(directory / (step + ".exit.json"), dict(exit=code, digest=log_digest(directory, meta, step, code)))
+
+
+def unique_header(body):
+    require(not re.search(r'(?m)^\s*\{[^\n]*"identity"\s*:', body), "second log header")
+
+
+def check_files(directory, lane, jobs, legacy=False):
     """Each file is one that this round leaves, and a round that came to its end has them all."""
     found = {p.name for p in directory.iterdir()}
     logs = {step + ".log" for step in STEPS_BEFORE[lane]}
     known = {"preflight.json", "receipt.json"} | logs | {group + ".log" for group in jobs}
     known |= set(SOURCES) | {group + ".json" for group in COUNTED if group in jobs} if lane == "linux" else {"browser.json"}
+    if not legacy:
+        known |= {step + ".exit.json" for step in STEPS_BEFORE[lane] if step + ".log" in found}
     extra = sorted(name for name in found - known if lane == "linux" or not name.endswith(".png"))
     require(not extra, f"files of no job: {extra}")
     # Without the first step no test finds its packages, and without the second no browser and no DOM test starts.
@@ -3040,8 +3065,16 @@ def check_files(directory, lane, jobs):
         require(name in found, name + ": missing")
         header, _, body = (directory / name).read_text(encoding="utf8", errors="replace").partition("\n")
         step = name.removesuffix(".log")
-        require(header.strip() == json.dumps(dict(identity=read(directory / "preflight.json"), step=step)), name + ": log of another round")
-        require(name not in needed or body.rstrip().endswith("\n" + step + " ended"), name + ": this step did not end")
+        meta = read(directory / "preflight.json")
+        unique_header(body)
+        require(header.strip() == json.dumps(dict(identity=meta, step=step)), name + ": log of another round")
+        ended_ok = body.rstrip().endswith("\n" + step + " ended")
+        require(name not in needed or ended_ok, name + ": this step did not end")
+        if not legacy:
+            proof = read(directory / (step + ".exit.json"))
+            code = proof["exit"]
+            require(type(code) is int and (code == 0) == ended_ok and
+                    proof["digest"] == log_digest(directory, meta, step, code), name + ": step exit or digest")
 
 
 def verify(directory, meta):
@@ -3063,11 +3096,19 @@ def verify(directory, meta):
     lane = meta["lane"]
     jobs = receipt["jobs"]
     check_groups(directory, lane, jobs)
-    check_files(directory, lane, jobs)
+    previous = meta == identity("ed483724a0a0909e75f326c5e50a2a37e58a6d0f", "52685916892", "1", lane)
+    if previous:
+        require(hashlib.sha256((directory / "receipt.json").read_bytes()).hexdigest() == PRE_SEAL[lane],
+                "pre-seal receipt changed")
+    legacy = previous or archived(meta)
+    check_files(directory, lane, jobs, legacy)
     for group, job in jobs.items():
         log = (directory / (group + ".log")).read_text(encoding="utf8", errors="replace")
         header, _, body = log.partition("\n")
-        require(json.loads(header) == dict(identity=meta, group=group, command=job["command"]), "log binding")
+        unique_header(body)
+        require(header == json.dumps(dict(identity=meta, group=group, command=job["command"])), "log binding")
+        if not legacy:
+            require(job.get("digest") == log_digest(directory, meta, group, job["exit"]), group + ": log digest")
         # The collector writes at the end of the log why a group has no exit code.
         require(job["exit"] is not None or re.search(UNENDED, body), group + ": stopped without a reason")
         if group in ["layout", "delivery", "dom"]:
@@ -3107,7 +3148,7 @@ def collect(directory, meta):
     lane = meta["lane"]
     jobs = {}
     # Only what the workflow leaves before this step. Anything else is another round.
-    known = {"preflight.json"} | {step + ".log" for step in STEPS_BEFORE[lane]}
+    known = {"preflight.json"} | {step + suffix for step in STEPS_BEFORE[lane] for suffix in (".log", ".exit.json")}
     require({p.name for p in directory.iterdir()} <= known, "reused output")
     receipt = dict(CLAIMS, identity=meta, jobs=jobs)
     try:
@@ -3162,6 +3203,7 @@ def run_groups(directory, meta, jobs):
                     job["exit"] = result.returncode
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     log.write(str(exc).encode())
+            job["digest"] = log_digest(directory, meta, group, job["exit"])
             print(group, job["exit"], flush=True)
 
         node = ["node", "--test", "--test-reporter=tap"]
@@ -3173,6 +3215,7 @@ def run_groups(directory, meta, jobs):
                 jobs["pg16"]["exit"] = None
                 with (directory / "pg16.log").open("a", encoding="utf8") as log:
                     log.write(ANOTHER_SERVER)
+                jobs["pg16"]["digest"] = log_digest(directory, meta, "pg16", None)
                 print("Requires isolated native PG16", flush=True)
             pytest = [sys.executable, "-m", "pytest", "-p", "run_delivery", "-p", "no:cacheprovider",
                       "--rootdir=.", "-v", "-ra", "--tb=short"]
@@ -3582,6 +3625,9 @@ def main(mode, *args):
     directory = Path("evidence").resolve()
     if mode == "collect":
         return collect_round(directory)
+    if mode == "finish":
+        finish_step(directory, read(directory / "preflight.json"), args[0], int(args[1]))
+        return 0
     if mode == "bind":
         # The first line of the log of a step of the workflow, as run_groups writes one for its commands.
         print(json.dumps(dict(identity=read(directory / "preflight.json"), step=args[0])), flush=True)

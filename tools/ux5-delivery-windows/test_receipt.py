@@ -488,6 +488,8 @@ def steps_before(directory, meta):
         (directory / (step + ".log")).write_text(json.dumps(dict(identity=meta, step=step)) + f"\nadded 67 packages\n{step} ended\n",
                                                  encoding="utf8", newline="\n")
 
+        d.finish_step(directory, meta, step, 0)
+
 
 def log(directory, meta, group, body):
     (directory / (group + ".log")).write_text(json.dumps(dict(identity=meta, group=group, command=[group])) + "\n" + body,
@@ -539,8 +541,12 @@ def save(directory, meta, jobs, name, rows):
     log(directory, meta, name, printed(rows))
 
 
+def sealed_jobs(directory, meta, jobs):
+    return {name: dict(job, digest=d.log_digest(directory, meta, name, job["exit"])) for name, job in jobs.items()}
+
+
 def seal(directory, meta, jobs):
-    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=jobs,
+    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=sealed_jobs(directory, meta, jobs),
             report=d.linux_report(directory, meta, jobs), files=d.inventory(directory)))
 
 
@@ -2196,7 +2202,7 @@ class Integrity(unittest.TestCase):
             for path in kept.iterdir():
                 if path.name not in ("receipt.json", "preflight.json"):
                     shutil.copyfile(path, directory / path.name)
-            running.update(copy.deepcopy(jobs))
+            running.update(sealed_jobs(directory, meta, jobs))
         for answers, expected in [([good], 1), ([stopped, good, good], 2), ([OSError("no node"), good, good], 2)]:
             for path in self.dir.iterdir():
                 path.unlink()
@@ -2265,7 +2271,7 @@ class Integrity(unittest.TestCase):
             log(self.dir, meta, "browser", body)
             change(data, jobs)
             d.write(self.dir / "browser.json", data)
-            d.write(self.dir / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=jobs,
+            d.write(self.dir / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=sealed_jobs(self.dir, meta, jobs),
                     report=d.windows_report(self.dir, meta, jobs), files=d.inventory(self.dir)))
             return self.judge(["chrome"])
 
@@ -2325,7 +2331,7 @@ def windows_round(directory, meta, record=None):
             log(directory, meta, group, tap(names, dict(zip(names, STOPS[group]))))
     d.write(directory / "preflight.json", meta)
     steps_before(directory, meta)
-    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=jobs,
+    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=sealed_jobs(directory, meta, jobs),
             report=d.windows_report(directory, meta, jobs), files=d.inventory(directory)))
     return jobs
 

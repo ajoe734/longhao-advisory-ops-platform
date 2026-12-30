@@ -67,6 +67,7 @@ jobs:
       - if: matrix.lane == 'linux' && steps.skip_check.outputs.skip != 'true'
         run: |
           set -eo pipefail
+          trap 'python tool/tools/ux5-delivery-windows/run_delivery.py finish linux-install "$?"' EXIT
           {
             python tool/tools/ux5-delivery-windows/run_delivery.py bind linux-install
             if ! test -x /usr/lib/postgresql/16/bin/postgres; then
@@ -88,6 +89,7 @@ jobs:
         if: steps.skip_check.outputs.skip != 'true'
         run: |
           set -eo pipefail
+          trap 'python tool/tools/ux5-delivery-windows/run_delivery.py finish build "$?"' EXIT
           {
             python tool/tools/ux5-delivery-windows/run_delivery.py bind build
             cd product/apps/admin
