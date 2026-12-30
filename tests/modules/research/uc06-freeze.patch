@@ -1,32 +1,221 @@
 --- a/apps/admin/src/screens/research.tsx
 +++ b/apps/admin/src/screens/research.tsx
-@@ -299,12 +299,19 @@
-       let requiredReviewIds = current.value.required_review_ids;
-       if (!requiredReviewIds.length) {
-         const pkg = await api.getSigningPackage(versionId);
-+        if (pkg.report_version_id !== versionId || pkg.version !== current.value.version) {
-+          setError("報告版本已變更，請重新載入並確認覆核紀錄。");
-+          return;
-+        }
-         const latest = new Map(pkg.reviews.map((row) => [row.review_type, row]));
+@@ -9,7 +9,8 @@
+ import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
+ import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
+ import { M06ApiError, FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
+-import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
++import type { Page as M06Page, ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
++import { prepareFreeze } from "../features/report_signature/prepareFreeze";
+ import { FetchM07Api, ReportWorkbenchView, SignWorkspace, failedState as m07Failed } from "../features/report_signature";
+ import type { ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
+ import { CorrectionWorkspace, FetchM08Api, PublicationMonitor, failedState as m08Failed } from "../features/publication";
+@@ -179,22 +180,34 @@
+ }
+
+ // ------------------------------------------------------------------- M06
+-export function ReviewQueueScreen({ fetcher, identity }: ScreenProps) {
++export function ReviewQueueScreen(props: ScreenProps) {
++  const { identity } = props;
++  return <ScopedReviewQueue key={JSON.stringify([identity?.key, identity?.actor_id, identity?.roles])} {...props} />;
++}
++
++function ScopedReviewQueue({ fetcher, identity }: ScreenProps) {
+   const api = useMemo(() => new FetchM06Api("/api/v1", fetcher), [fetcher]);
+   const [filter, setFilter] = useState("");
+-  const plainAnalyst = Boolean(
+-    identity?.roles.includes("analyst")
+-    && !identity.roles.includes("analyst_reviewer")
+-    && !identity.roles.includes("research_supervisor")
+-    && !identity.roles.includes("compliance_reviewer"),
+-  );
+-  const [state] = useViewState<M06View<ReviewCase[]>>(
+-    () => api.listReviewCases({ state: filter || undefined, limit: 50, assignedToMe: plainAnalyst ? true : undefined }).then((page) => page.items.length
+-      ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "沒有覆核案件。" })
++  const pages = useCursorPagination();
++  const plainAnalyst = Boolean(identity?.roles.includes("analyst") && !identity.roles.includes("analyst_reviewer"));
++  const [state, reload] = useViewState<M06View<ReviewCase[]> & { page?: M06Page<ReviewCase> }>(
++    () => api.listReviewCases({
++      state: filter || undefined, limit: 50, assignedToMe: plainAnalyst ? true : undefined, cursor: pages.cursor, asOf: pages.asOf,
++    }).then((page) => page.items.length
++      ? { kind: "ready" as const, value: page.items, page } : { kind: "empty" as const, message: "沒有覆核案件。" })
+       .catch((failure) => m06Failed<ReviewCase[]>(failure)),
+-    { kind: "loading" }, [api, filter, plainAnalyst],
++    { kind: "loading" }, [api, filter, plainAnalyst, pages.cursor, pages.asOf],
+   );
+-  return <ReviewQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/reviews/${id}`)} />;
++  const page = state.page;
++  return <>
++    <ReviewQueue state={state} onSearch={({ state }) => { setFilter(state); pages.reset(); reload(); }}
++      onOpen={(id) => navigate(`/reviews/${id}`)} />
++    {(page?.next_cursor || pages.canGoPrevious) && state.kind !== "denied" && <nav aria-label="研究覆核分頁">
++      <p role="status">覆核案件第 {pages.pageNumber} 頁</p>
++      <button disabled={!pages.canGoPrevious || state.kind === "loading"} onClick={pages.previous}>上一頁</button>
++      <button disabled={!page?.next_cursor} onClick={() => page?.next_cursor && pages.next(page.next_cursor, page.as_of)}>下一頁</button>
++    </nav>}
++  </>;
+ }
+
+ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: ScreenProps) {
+@@ -278,7 +291,12 @@
+ }
+
+ // ------------------------------------------------------------------- M07
+-export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
++export function ReportVersionsScreen(props: ScreenProps) {
++  const { identity } = props;
++  return <ScopedReportVersions key={JSON.stringify([props.path, identity?.key, identity?.actor_id, identity?.roles])} {...props} />;
++}
++
++function ScopedReportVersions({ path, template, fetcher }: ScreenProps) {
+   const id = routeParam(path, template);
+   const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
+   const [error, setError] = useState<string | null>(null);
+@@ -293,41 +311,44 @@
+       : Promise.resolve({ kind: "empty" as const, message: "請從研究案件或既有深連結開啟報告版本。" }),
+     { kind: "loading" }, [api, id, versionPagination.cursor],
+   );
++  const pending = useRef<symbol | null>(null);
++  useLayoutEffect(() => {
++    setError(null);
++    return () => { pending.current = null; };
++  }, [api, id, versionPagination.cursor]);
+   const freeze = async (versionId: string) => {
++    if (pending.current || state.kind !== "ready" || state.value.report.id !== id) return;
++    const viewed = state.value.versions.find(row => row.id === versionId);
++    if (!viewed?.allowed_actions.includes("freeze_report_version")) return;
++    const attempt = Symbol();
++    pending.current = attempt;
+     try {
+-      const current = await api.getReportVersion(versionId);
+-      let requiredReviewIds = current.value.required_review_ids;
+-      if (!requiredReviewIds.length) {
+-        const pkg = await api.getSigningPackage(versionId);
+-        const latest = new Map(pkg.reviews.map((row) => [row.review_type, row]));
 -        requiredReviewIds = [...latest.values()]
 -          .filter((row) => row.decision === "approve" && typeof row.id === "string" && row.id.length > 0)
 -          .map((row) => row.id as string);
-+        const approvals = [...latest.values()].filter((row) => row.decision === "approve");
-+        if (pkg.missing_reviews.length || approvals.some((row) => !row.id?.trim())) {
-+          setError("必要覆核或核准紀錄不完整，請重新確認此版本。");
-+          return;
-+        }
-+        requiredReviewIds = approvals.flatMap((row) => row.id ? [row.id] : []);
-       }
+-      }
 -      if (!requiredReviewIds.length) {
-+      if (!requiredReviewIds.length || requiredReviewIds.length > 10) {
-         setError("尚未取得核准的必要覆核紀錄，無法凍結此版本。");
-         return;
-       }
+-        setError("尚未取得核准的必要覆核紀錄，無法凍結此版本。");
+-        return;
+-      }
+-      await api.freezeReportVersion(versionId, current.etag, {
+-        report_content_sha256: current.value.report_content_sha256,
+-        bundle_manifest_sha256: current.value.bundle_manifest_sha256,
+-        required_review_ids: requiredReviewIds,
+-        canonicalization: "RFC8785",
+-      }, idempotencyKey("freeze_report_version"));
++      const { etag, body } = await prepareFreeze(api, state.value.report, viewed);
++      if (pending.current !== attempt) return;
++      await api.freezeReportVersion(versionId, etag, body, idempotencyKey("freeze_report_version"));
++      if (pending.current !== attempt) return;
+       setError(null);
+       versionPagination.reset();
+       reload();
+-    } catch (failure) { setError(describe(failure)); }
++    } catch (failure) {
++      if (pending.current === attempt) setError(describe(failure));
++    } finally {
++      if (pending.current === attempt) pending.current = null;
++    }
+   };
+-  return <><ActionError error={error} /><ReportWorkbenchView
+-    state={state}
+-    onReload={reload}
+-    onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)}
+-    onFreeze={freeze}
+-    pageNumber={versionPagination.pageNumber}
+-    onNextPage={versionPagination.next}
+-    onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}
+-  /></>;
++  return <>
++    <ActionError error={error} />
++    {error && <button onClick={() => { setError(null); reload(); }}>重新載入版本並核對</button>}
++    <ReportWorkbenchView
++      state={state}
++      onReload={reload}
++      onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)}
++      onFreeze={freeze}
++      pageNumber={versionPagination.pageNumber}
++      onNextPage={versionPagination.next}
++      onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}
++    />
++  </>;
+ }
+
+ export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
 --- a/apps/admin/tests/research-uc06.mjs
 +++ b/apps/admin/tests/research-uc06.mjs
-@@ -53,6 +53,10 @@
+@@ -26,7 +26,13 @@
+   const app = createRoot(document.querySelector("main"));
+   t.after(() => { act(() => app.unmount()); window.close(); });
+
+-  for (const [roles, expected] of [[["analyst", "analyst_signer"], "true"], [["analyst_reviewer"], null]]) {
++  for (const [roles, expected] of [
++    [["analyst", "analyst_signer"], "true"],
++    [["analyst", "research_supervisor"], "true"],
++    [["analyst", "compliance_reviewer"], "true"],
++    [["analyst", "analyst_reviewer"], null],
++    [["analyst_reviewer"], null],
++  ]) {
+     await t.test(roles.join(", "), async () => {
+       const calls = [];
+       const fetcher = async (url) => {
+@@ -41,9 +47,50 @@
+   }
+
+   const uid = (n) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+-  const report = { id: uid(1), title: "合成報告", current_version_id: uid(2) };
++  await t.test("assignment, snapshot and cursor survive paging but reset on search or actor change", async () => {
++    const queries = [];
++    const snapshot = "2026-12-12T02:00:00Z";
++    const fetcher = async url => {
++      const query = new URL(url, window.location.href).searchParams;
++      queries.push(query);
++      const next = query.has("cursor");
++      return Response.json({
++        items: [{ id: uid(next ? 12 : 11), candidate_id: uid(13), updated_at: snapshot, state: "assigned" }],
++        next_cursor: next ? null : "opaque+cursor", as_of: snapshot,
++      });
++    };
++    const show = actor => act(async () => app.render(createElement(ReviewQueueScreen, {
++      fetcher, identity: { actor_id: uid(actor), roles: ["analyst"] },
++    })));
++    const click = async label => {
++      const button = [...document.querySelectorAll("button")].find(row => row.textContent === label);
++      assert.ok(button && !button.disabled, label);
++      await act(async () => button.click());
++    };
++    await show(14);
++    await click("下一頁");
++    assert.equal(queries.at(-1).get("cursor"), "opaque+cursor");
++    assert.equal(queries.at(-1).get("as_of"), snapshot);
++    assert.ok(document.querySelector("tbody").textContent.includes(uid(12)));
++    await click("上一頁");
++    assert.equal(queries.at(-1).get("cursor"), null);
++    assert.equal(queries.at(-1).get("as_of"), snapshot);
++    await click("下一頁");
++    await click("查詢");
++    assert.equal(queries.at(-1).get("cursor"), null);
++    assert.equal(queries.at(-1).get("as_of"), null);
++    await click("下一頁");
++    const previous = queries.length;
++    await show(15);
++    assert.equal(queries.length, previous + 1);
++    assert.equal(queries.at(-1).get("cursor"), null);
++    assert.equal(queries.at(-1).get("as_of"), null);
++    assert.ok(queries.every(query => query.get("assigned_to_me") === "true"));
++  });
++
++  const report = { id: uid(1), tenant_id: uid(7), review_case_id: uid(8), title: "合成報告", current_version_id: uid(2) };
+   const version = {
+-    id: uid(2), report_id: report.id, version: 7, version_number: 2, state: "in_review",
++    id: uid(2), report_id: report.id, tenant_id: report.tenant_id, version: 7, version_number: 2, state: "in_review",
+     report_content_sha256: "a".repeat(64), bundle_manifest_sha256: "b".repeat(64),
+     allowed_actions: ["freeze_report_version"], required_review_ids: [], channel_texts: [],
+   };
+@@ -53,8 +100,26 @@
    const cases = [
      ["latest approvals", { reviews: [{ ...pro, id: uid(5), decision: "request_changes" }, pro, comp] }],
      ["no approval", { reviews: [pro, { ...pro, id: uid(6), decision: "request_changes" }], missing_reviews: ["professional"] }, /覆核/],
@@ -34,6 +223,50 @@
 +    ["missing ID", { reviews: [pro, { ...comp, id: undefined }] }, /覆核/],
 +    ["different version", { report_version_id: uid(9), reviews: [pro, comp] }, /版本/],
 +    ["changed version", { version: 8, reviews: [pro, comp] }, /版本/],
++    ["ineligible professional", { missing_reviews: ["professional"] }, /專業/],
++    ["unresolved return", { reviews: [pro, { ...comp, decision: "request_changes" }] }, /覆核/],
++    ["duplicate ID", { reviews: [pro, { ...comp, id: pro.id }] }, /覆核/],
++    ["contradictory prior IDs", {}, /版本/, { required_review_ids: [pro.id] }],
++    ["other report", { report_id: uid(10) }, /版本/],
++    ["other case", { review_case_id: uid(11) }, /版本/],
++    ["other edition", { version_number: 3 }, /版本/],
++    ["changed state", { state: "changes_requested" }, /版本/],
++    ["changed source", { blockers: [{ code: "source_changed", detail: "來源已有新版。" }] }, /來源已有新版/],
++    ["changed since viewing", { version: 8 }, /版本/, { version: 8 }],
++    ["changed body", {}, /版本/, { report_content_sha256: "3".repeat(64) }],
++    ["changed manifest", {}, /版本/, { bundle_manifest_sha256: "4".repeat(64) }],
++    ["permission lost", {}, /權限|版本/, { allowed_actions: [] }],
++    ["double click", {}],
    ];
-   for (const [name, overrides, error] of cases) {
+-  for (const [name, overrides, error] of cases) {
++  for (const [name, overrides, error, changes] of cases) {
      await t.test(name, async () => {
+       const posts = [];
+       const fetcher = async (url, init) => {
+@@ -63,18 +128,22 @@
+         const data = {
+           ["/api/v1/reports/" + report.id]: report,
+           ["/api/v1/reports/" + report.id + "/versions"]: { items: [version] },
+-          [base]: version,
+-          [base + "/signing-package"]: { report_version_id: version.id, version: 7, missing_reviews: [], ...overrides },
++          [base]: { ...version, ...changes },
++          [base + "/signing-package"]: {
++            report_version_id: version.id, report_id: report.id, review_case_id: report.review_case_id,
++            version: 7, version_number: version.version_number, state: version.state,
++            reviews: [pro, comp], missing_reviews: [], blockers: [{ code: "not_frozen" }], ...overrides,
++          },
+           [base + "/freeze"]: { ...version, state: "ready_to_sign" },
+         };
+-        return Response.json(data[path], { headers: { ETag: '"7"' } });
++        return Response.json(data[path], { headers: { ETag: `"${changes?.version ?? 7}"` } });
+       };
+       await act(() => app.render(createElement(ReportVersionsScreen, {
+         key: name, fetcher, template: "/reports/:id/versions", path: "/reports/" + report.id + "/versions",
+       })));
+       const freeze = [...document.querySelectorAll("button")].find((b) => b.textContent === "凍結此版本");
+       assert.ok(freeze && !freeze.disabled, document.body.textContent);
+-      await act(() => freeze.click());
++      await act(() => { freeze.click(); if (name === "double click") freeze.click(); });
+       if (error) {
+         assert.equal(posts.length, 0);
+         assert.match(document.querySelector('[role="alert"]')?.textContent ?? "", error);
