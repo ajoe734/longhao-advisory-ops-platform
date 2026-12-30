@@ -1830,3 +1830,28 @@ check_recovery_order qa/test_ux_v4_recovery.py qa/test_ux_v5_research.py -k 'sig
 ```
 
 請 Supervisor 協調 research.tsx 單寫與 recovery/sources.py、recovery/service.py 兩檔範圍。三補丁在分支合併 git apply --check 退出 0。分支退修 3 原 9 敗仍未消除。退修 1、2、4、5 保留整合回歸，不重套 02、04、05 或 cases.patch。
+
+### #681 退修 3，縮小合成簽署查原筆的持鎖範圍
+
+沿用 Codex 對 f2f0e3ba06e10a66000db7e766b2945e27d2a5f0 的退修，基底 eae02b94f4511613b7f58ab04f462a0bb86a3b3a。A 是 f35048d5f363e1860916c49c5e6cdd5129ed4024，B 是 a67f87bf52c3e7e996f6dcba5b43ce1a7774410a，分別與 dev 8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32 做 merge-tree。以下只在獨立副本套用。B 套後樹 0d502940df49f294cb4722b59ed039bbe6f7590b，已用 cmp 核對兩個產品後端檔、畫面與兩個測試檔和實跑副本逐位元相同。
+
+| 情境 | 實測結果 |
+| --- | --- |
+| A 用前節三補丁、原 probe 加 qa/test_ux_v4_recovery.py | 22 過，129 組、0 成環，退出 0。原 probe 未記錄查詢當下持鎖。 |
+| A 改用 B 的 signature_recovery_lock_probe.py，委派原假供應商 lookup | 1 敗，退出 1，117 組、0 成環。RecoveryWorkbench.act 經 WorldResearchState.hold → hold_research，在查詢當下持 relay、M13、M08、M07、M06、inbox、store。這證實持鎖範圍，未量測其他請求延遲。 |
+| B 的 signature-recovery-order.patch 改由 RecoverySources.hold_signature 取 M07 與已裝配的 M06，再由 act 取 inbox、store，未動其他命令 | 同一 probe 1 過，退出 0，117 組、0 成環。原筆查詢只見後四把鎖，重播與交接沒有再查供應商，請求／簽章／發布 1/0/0。仍持鎖呼叫同步假供應商，限 RecoverySources 合成環境，未驗網路 I/O、PG 或繞過 act 的入口。 |
+| B 查原、重播、調職撤權、矛盾回覆、供應商不符 | 23 過，214 未選，102 組、0 成環，退出 0。以上四次各 2 警告。僅涵蓋執行到的路徑。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 仍待兩檔擴權與畫面單寫移交、退修 1–5 分支整合回歸、同版快檢、獨審、完整 CI、合併與 hosted 1440×900 繁中驗收。退修 3 分支原 9 敗保留。未改產品、API、事件、migration，未驗正式服務與法遵設定。 |
+
+B 的 tests/modules/research/signature-original-query.patch 取代主庫外 query.patch，只移除補丁空白上下文行的尾空格。兩者套用結果相同。接回只用下列三檔。重現時在 B 用前節的 check_recovery_order 函式與 root 變數，分別在乾淨副本執行。重現 A 時將第一行的 B 換為 A，改用 A 的鎖序提案，查原補丁可沿用 B；先跑原 probe 加 qa/test_ux_v4_recovery.py，再只換入 B 的 probe 單跑。
+
+```bash
+B=a67f87bf52c3e7e996f6dcba5b43ce1a7774410a
+d=$(mktemp -d)
+git archive "$(git merge-tree --write-tree 8bba80d04d38ecf2d5f1fdff6cbcebfa88542d32 "$B")" | tar -x -C "$d"
+cd "$d"
+git init -q
+git apply tests/modules/research/{uc06-freeze,signature-original-query,signature-recovery-order}.patch
+check_recovery_order tests/modules/research/signature_recovery_lock_probe.py
+check_recovery_order qa/test_ux_v4_recovery.py qa/test_ux_v5_research.py -k 'signature_recovery or review_recovery or signature_transfer or member_research_grant or member_signature or unknown_signature or signature_receipt or recovery_rechecks_original'
+```
