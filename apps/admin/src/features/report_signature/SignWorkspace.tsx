@@ -24,13 +24,13 @@ function batchStore(id: string, actorId?: string) {
   const name = `longhao.admin.m07.batch.v2:${actorId}:${id}`;
   const legacy = `longhao.admin.m07.batch.v1:${id}`;
   return {
-    read() {
+    read(): { key: string; tenant: string | null } | null {
       if (!actorId) return null;
       try {
         const raw = window.sessionStorage.getItem(name);
         if (raw) {
           const row = JSON.parse(raw);
-          if (typeof row?.key === "string" && typeof row.tenant === "string") return { key: String(row.key), tenant: String(row.tenant) };
+          if (typeof row?.key === "string" && typeof row.tenant === "string") return { key: row.key, tenant: row.tenant };
         }
         // Old tabs did not record the signer. Only a positive lookup establishes ownership.
         const key = window.sessionStorage.getItem(legacy);
@@ -258,7 +258,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     }
   };
   /** One confirmation, one frozen list. Nothing is sent when any item differs from what was read. */
-  const signBatch = async (items: ReportVersion[], credential: string, current: number) => {
+  const signBatch = async (items: [ReportVersion, ...ReportVersion[]], credential: string, current: number) => {
     const others = await api.listSigningCandidates(id);
     if (current !== attempt.current) return;
     const latest = new Map(others.map((row) => [row.id, JSON.stringify(row)]));
@@ -305,7 +305,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       : "部分項目在確認後已有變動，整批未送出。請重新檢視變動項目，再查詢資格並確認新的清單。");
   };
   const findBatch = async () => {
-    if (!lostBatch) return;
+    if (!lostBatch || (!reviewed && !outcomeOnly)) return;
     if (lostBatch.tenant && reviewed && lostBatch.tenant !== reviewed.value.tenant_id) {
       return setError("批次所屬公司不同，請切回原公司查詢。");
     }
@@ -326,6 +326,8 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         store.clear(lostBatch);
         setLostBatch(null);
         setError("查無原批次，確認沒有送出任何簽署。請重新查詢資格並確認清單。");
+      } else if (lostBatch.tenant === null && failure instanceof M07ApiError && failure.problem.status === 404) {
+        setError("無法確認舊批次歸屬，請由原簽署人切回原公司查詢。");
       } else setError("原批次仍待查，請稍後再查詢。");
     }
   };
@@ -382,7 +384,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       {sent ? <>
         {lostBatch && <section className="panel" role="status">
           <p>批次簽署結果待查，請依原批次鍵找回完整清單，不會重新送出簽署。</p>
-          <button type="button" disabled={pending} onClick={() => void findBatch()}>查詢原批次</button>
+          <button type="button" disabled={pending || (!reviewed && !outcomeOnly)} onClick={() => void findBatch()}>查詢原批次</button>
         </section>}
         <ActionError error={error} />
         <SigningOutcome api={api} reportVersionId={id} revision={outcomeRevision} onState={setSignature} onRefresh={refresh} onRetry={() => { setOutcome(false); reload(); }} />
@@ -395,7 +397,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
             setCredentialId(event.target.value);
           }} /></label>
           {unknown ? <button type="button" disabled={pending} onClick={recover}>查詢原筆簽署</button>
-            : lostBatch ? <button type="button" disabled={pending} onClick={() => void findBatch()}>查詢原批次</button>
+            : lostBatch ? <button type="button" disabled={pending || (!reviewed && !outcomeOnly)} onClick={() => void findBatch()}>查詢原批次</button>
               : <button type="button" disabled={!signable || !actorId || pending} onClick={query}>
                 {check.kind === "none" ? "查詢本人簽署資格" : "重新查詢簽署資格"}</button>}
           <p>查詢後會核對本人資格並展開整包預覽。</p>

@@ -281,6 +281,7 @@ test("UC-07-D a 404 cannot clear a legacy batch of unknown ownership", async t =
   await server.open();
   await click(button("查詢原批次"));
   assert.equal(window.sessionStorage.getItem(legacy), "previous-request");
+  assert.match(page(), /無法確認舊批次歸屬/);
   assert.ok(button("查詢原批次"));
   server.find = () => Response.json(accepted([main, second]));
   await click(button("查詢原批次"));
@@ -295,6 +296,11 @@ test("UC-07-D only the original company can confirm an absent batch", async t =>
   await click(consent());
   await click(button("確認簽署"));
   await server.close();
+  server.closed = true;
+  await server.open();
+  assert.ok(button("查詢原批次").disabled);
+  await server.close();
+  server.closed = false;
   server.row = { ...main, tenant_id: id(12) };
   let queries = 0;
   server.find = () => { queries++; return problem(404, "resource_not_found"); };
