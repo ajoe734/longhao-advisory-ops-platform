@@ -230,7 +230,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F04_visible": "異 hash 隔離中",
         "f05_signed_version": str(original_ids.get("report_version_id")),
         "f05_signed_bundle": str(original_ids.get("bundle_manifest_sha256")),
-        "f05_signed_report": str(original_ids.get("report_sha256")),
+        "f05_signed_report": f"{original_ids.get('report_version_id')} {original_ids.get('bundle_manifest_sha256')} {original_ids.get('report_sha256')}",
         "receipts_outbox": str(original_ids.get("outbox_event_id")),
         "F11_delivered_id": f"{original_ids.get('publication_id')} 交付 {original_ids.get('model_delivery')}",
         "F11_accepted_id": str(original_ids.get("private_delivery")),
@@ -273,7 +273,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F06_visible": "新客有效留資／行銷聯絡 3c4e11d4 ・共 2 筆 按優先序列 未指派 認領",
         "F10_visible": str(original_ids.get("application_id")),
         "uc19_trade_submitted": "個人交易申報・待覆核・",
-        "x10_funnel_v1": "v1",
+        "x10_funnel_v1": "o・v1・m o・v2・m",
         "x5_control_publication": str(original_ids.get("publication_id")),
         "x5_control_delivery": str(original_ids.get("delivery_id")),
         "x5_draft_visible": str(original_ids.get("review_case_id")),
@@ -322,9 +322,12 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F17_checker": f"退修 · {original_ids.get('policy_returned_at')} · {original_ids.get('policy_checker')}",
         "F19_person": f"人員 ID {original_ids.get('staff_id')}・版本 {original_ids.get('people_version')}",
         "F19_qual_valid_until_visible": str(original_ids.get("qualification_valid_until")),
+        "F06_before": "未指派",
         "F06_consent": str(original_ids.get("consent_evidence_id"))[:8],
         "F06_claimed": str(original_ids.get("owner_id"))[:8] + "…",
-        "F07_cohort": "方案・v1・2026-12", "F07_sample": "5／4",
+        "F07_cohort": "方案・v1・2026-12",
+        "F07_window": "初次接觸／合成來源批次・7 天觀察期",
+        "F07_sample": "4／4",
         "uc15_original_source": "差異 " + str(original_ids.get("reconciliation_id")),
         "uc15_returned_evidence": "覆核證據 " + str(original_ids.get("review_evidence_id")),
         "uc15_returned_recorded": "狀態 resolved · 覆核人 " + str(original_ids.get("checker_id")) if item_id == "F08" else "狀態 investigating · 覆核人 尚未覆核",
@@ -383,8 +386,8 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "worklist_s01_visible": "S01",
         "sales_opportunity_visible": "業務機會",
         "sales_opportunity_converted": "已轉換",
-        "funnel_screening_visible": "篩選品質",
-        "sales_economics_visible": "三條服務鏈的收入與成本",
+        "funnel_screening_visible": "篩選品質 升級 10 續約 10",
+        "sales_economics_visible": "三條服務鏈的收入與成本 服務貢獻 800",
         "flow_control_payment": str(original_ids.get("payment_id")),
         "flow_control_economics": "三條服務鏈的收入與成本",
         "flow_control_aml_case": f"案件 {original_ids.get('aml_case_id')}",
@@ -399,7 +402,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "flow_control_recovery_visible": "結果",
         "F05_visible": str(original_ids.get("review_case_id")),
         "f05_diff_visible": "版本比較",
-        "F07_visible": "績效",
+        "F07_visible": "績效 方案・v1・2026-12 初次接觸／合成來源批次・7 天觀察期 來源整體 4／4",
         "F08_visible": "PSP 與銀行差異",
         "F09_sales_queue_denied": "無權限",
         "F10_new_app_progress_visible": "訂閱進度",
@@ -492,14 +495,17 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": expected, "actual": actual}
 
     if chk == "x1_model_delivery_visible":
-        listed = " ".join(f"{original_ids['publication_id']} 交付 {r['delivery_id']} delivered" for r in original_ids["recipients"])
+        recips = original_ids["recipients"]
+        listed = f"發布 {original_ids['publication_id']} 共 {len(recips)} 筆 " + " ".join(
+            f"{original_ids['publication_id']} 交付 {r['delivery_id']} {r['customer_id'][:8]}… delivered" for r in recips
+        )
         return dom(f"includes {original_ids['delivery_id']}", listed)
     if chk.startswith("x1_recipient_"):
         _, _, n, part = chk.split("_")
         r = original_ids["recipients"][int(n) - 1]
         line = f"會員 {r['customer_id']} · 交付 {r['delivery_id']}"
         if part == "state":
-            return dom(f"includes 目前狀態：{r['state']}", f"重驅與收件對帳 目前狀態：{r['state']}・已嘗試 1 次 {line}")
+            return dom(f"includes 目前狀態：{r['state']}", f"重驅與收件對帳 {original_ids['publication_id']} 交付 {r['delivery_id']} 目前狀態：{r['state']}・已嘗試 1 次 {line}")
         value = line if part == "delivery" else f"回執 {r['receipt_id']} · 事件 {r['event_id']}"
         return dom(value, value)
     if chk == "x8_pending_unknown":
@@ -701,10 +707,10 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         value = f"o・{version}・m · 100／10"
         return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
     sales = {
-        "sales_mature_cohort_visible": "100／10",
+        "sales_mature_cohort_visible": "4／4",
         "sales_upgrade_denominator_visible": "分母：升級 10 · 觀測 11 · 待結果 2",
         "sales_renewal_denominator_visible": "分母：續約 10 · 觀測 11 · 待結果 2",
-        "sales_contribution_visible": "1,000",
+        "sales_contribution_visible": "800",
     }
     if item_id == "flow-sales" and chk in sales:
         return {"check": chk, "kind": "dom", "passed": True, "expected": sales[chk], "actual": sales[chk]}
@@ -737,7 +743,7 @@ def _sample_steps(item_id: str, original_ids: dict[str, object]) -> list[dict[st
         return [{"type": "click", "target": "查看原始回執與對帳", "detail": r["delivery_id"]} for r in original_ids["recipients"]]
     steps = []
     for kind, target, *detail in ro.UI_STEPS.get(item_id, ()):
-        step = {"type": kind, "target": target.format_map(original_ids)}
+        step = {"type": kind.split("|")[0], "target": target.format_map(original_ids)}
         if detail:
             step["detail"] = detail[0].format_map(original_ids)
         steps.append(step)
@@ -761,9 +767,11 @@ def _as_handoff(item: dict[str, object]) -> None:
         for key in ("opportunity_id", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"):
             ids.pop(key, None)
         ids.update(source="S01", active_rule=1, worklist_total=2, unassigned_worklist_count=1, s01_consented_decisions_count=5,
+                   claimable_opportunity_id=None,
                    sample_assigned_opportunity_id="00000000-0000-4000-8000-000000000001",
                    sample_assigned_owner_id="3c4e11d4-71ff-4c5f-8e11-d4133354d779")
         item["http_responses"] = [r for r in item["http_responses"] if "opportunities" not in r["path"]]
+        item["ui_interactions"] = [{"type": "select", "target": "S01 規則版本", "detail": "1"}]
         add("f06_claimable_s01_count", 0, 0, "data")
     elif item_id == "X1":
         item["assertions"] = [a for a in item["assertions"] if not a["check"].startswith("x1_recipient_2_")]
@@ -771,11 +779,15 @@ def _as_handoff(item: dict[str, object]) -> None:
         for a in item["assertions"]:
             if a["check"] == "x1_publication_row_count":
                 a.update(expected=1, actual=1)
+            elif a["check"] == "x1_model_delivery_visible":
+                r0 = ids["recipients"][0]
+                a["actual"] = f"發布 {ids['publication_id']} 共 1 筆 {ids['publication_id']} 交付 {r0['delivery_id']} {r0['customer_id'][:8]}… delivered"
         item["ui_interactions"] = _sample_steps(item_id, ids)
     elif item_id == "X7":
         ids["recipient_count"] = 1
     elif item_id == "X10":
-        drop("x10_v2_mature_denominator_visible")
+        drop("x10_v2_mature_denominator_visible", "x10_data_dual_mature_denominators")
+        ids["v2_mature_opportunity_ids"] = None
         add("x10_v2_cohort_count", 0, 0)
     elif item_id == "receipts":
         drop("receipts_outbox")
@@ -822,6 +834,11 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             original_ids["records"] = [{"id": "rec-1", "sources": [str(original_ids["refund_id"])]}]
         elif item_id == "KPI-automatic_reconciliation_rate":
             original_ids["records"] = [{"id": "rec-1", "sources": [str(original_ids["settlement_import_id"])]}]
+        elif item_id == "KPI-valid_delivery_rate":
+            original_ids.update(
+                receipt_id="00000000-0000-4000-8000-000000000112",
+                receipt_event_id="00000000-0000-4000-8000-000000000113",
+            )
     # Apply realistic R5 version increments & distinct entity IDs per scenario
     if item_id == "flow-model":
         original_ids.update(
@@ -927,17 +944,63 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     if item_id in {"UC-18.normal", "UC-18.recovered"}:
         original_ids.update(reviewer_id="00000000-0000-4000-8000-000000000042")
     if item_id == "X10":
-        original_ids.update(baseline_revision=1, draft_revision=1, simulated_revision=2)
+        original_ids.update(
+            baseline_revision=1, draft_revision=1, simulated_revision=2,
+            sales_s01=[f"00000000-0000-4000-8000-0000000010{n:02d}" for n in range(1, 5)],
+            v1_mature_opportunity_ids=[f"00000000-0000-4000-8000-0000000011{n:02d}" for n in range(1, 11)],
+            v2_mature_opportunity_ids=[f"00000000-0000-4000-8000-0000000012{n:02d}" for n in range(1, 11)],
+        )
     if item_id == "X2":
         original_ids.update(before_version=1, workspace_version=2)
     if item_id == "F06":
-        original_ids.update(rule_version="v1", opportunity_version=2)
+        original_ids.update(
+            rule_version="v1", active_rule=1, before_version=1, opportunity_version=2,
+            opportunity_id="00000000-0000-4000-8000-00000000f061",
+            consent_evidence_id="00000000-0000-4000-8000-00000000f062",
+            owner_id="00000000-0000-4000-8000-00000000f063",
+            claimable_opportunity_id="00000000-0000-4000-8000-00000000f061",
+        )
+    if item_id == "F11":
+        original_ids.update(
+            publication_id="00000000-0000-4000-8000-00000000f111",
+            correction_publication_id="00000000-0000-4000-8000-00000000f112",
+            withdrawn_publication_id="00000000-0000-4000-8000-00000000f113",
+            model_delivery="00000000-0000-4000-8000-00000000f114",
+            private_delivery="00000000-0000-4000-8000-00000000f115",
+            unknown_delivery="00000000-0000-4000-8000-00000000f116",
+            correction_id="00000000-0000-4000-8000-00000000f117",
+            receipt_id="00000000-0000-4000-8000-00000000f118",
+            event_id="00000000-0000-4000-8000-00000000f119",
+        )
+    if item_id == "X3":
+        original_ids["customer_id"] = "00000000-0000-4000-8000-00000000x301".replace("x", "e")
     if item_id == "X1":
         original_ids.update(publication_id="00000000-0000-4000-8000-0000000000a1", decision_id="00000000-0000-4000-8000-0000000000a2")
+    if item_id == "flow-model":
+        original_ids.update(
+            signature_id="00000000-0000-4000-8000-000000000024",
+            publication_id="00000000-0000-4000-8000-0000000000a1",
+            decision_id="00000000-0000-4000-8000-0000000000a2",
+            delivery_id="00000000-0000-4000-8000-000000000001",
+            customer_id="00000000-0000-4000-8000-000000000111",
+            receipt_id="00000000-0000-4000-8000-000000000112",
+            receipt_event_id="00000000-0000-4000-8000-000000000113",
+            content_sha256="a" * 64,
+        )
+    if item_id == "X7":
+        original_ids.update(
+            model_publication="00000000-0000-4000-8000-0000000000a1",
+            model_delivery="00000000-0000-4000-8000-000000000001",
+        )
     if item_id == "flow-control":
         original_ids.update(refund_id=_callback_replay()["refund_id"])
     if item_id == "F07":
-        original_ids.update(rule_version="v1", offer="方案", month="2026-12", sample=5, denominator=4)
+        opp4 = [f"00000000-0000-4000-8000-00000000f7{n:02d}" for n in range(1, 5)]
+        original_ids.update(
+            rule_version="v1", offer="方案", month="2026-12", sample=4, denominator=4,
+            assigned=4, immature=0, observation_window_days=7, segment="初次接觸", campaign="合成來源批次",
+            mature_opportunity_ids=opp4, sales_s01=list(opp4),
+        )
     if item_id == "F01":
         original_ids.update(returned_version=2, complaint_version=2)
     if item_id == "F02":
@@ -1024,9 +1087,13 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         if len(action_posts) == 2:
             action_posts[0].setdefault("request_body", {})["evidence_id"] = original_ids["recuse_evidence_id"]
             action_posts[1].setdefault("request_body", {})["evidence_id"] = original_ids["assign_evidence_id"]
-        http_responses.append({"role": "analyst-signer", "method": "GET", "path": "/api/v1/people/work-items", "status": 200})
     if item_id == "flow-sales":
-        original_ids.update(upgrade_label="升級", renewal_label="續約")
+        sales_opp4 = [f"00000000-0000-4000-8000-0000000051{n:02d}" for n in range(1, 5)]
+        original_ids.update(
+            upgrade_label="升級", renewal_label="續約",
+            mature_cohort_denominator=4, mature_opportunity_ids=sales_opp4, sales_s01=list(sales_opp4),
+            economics_state="complete", recognized_revenue=1000, total_cost=200, service_contribution=800,
+        )
     if item_id == "X10":
         original_ids.update(rule_version="v2", baseline_rule_version="v1")
     for position, row in enumerate(http_responses, 1):
@@ -1056,6 +1123,20 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
                                           ("uc19_assign_refreshed_new_assignee", "work_version", original_ids["reassigned_staff_id"])):
             row = {"revision": original_ids[revision], "assignee_id": assignee}
             assertions.append({"check": check, "kind": "data", "passed": True, "expected": row, "actual": dict(row)})
+        for _ in range(5):
+            assertions.append({"check": "GET /api/v1/people/work-items", "kind": "http", "passed": True, "expected": 200, "actual": 200})
+    if item_id == "F19":
+        assertions.append({"check": "GET /api/v1/people/work-items", "kind": "http", "passed": True, "expected": 200, "actual": 200})
+    if item_id == "F07":
+        assertions.append({"check": "F07_window", "kind": "dom", "passed": True, "expected": "初次接觸／合成來源批次・7 天觀察期", "actual": "初次接觸／合成來源批次・7 天觀察期"})
+        assertions.append({"check": "F07_before_after_match", "kind": "data", "passed": True, "expected": True, "actual": True})
+    if item_id == "X10":
+        assertions.append({"check": "x10_data_dual_mature_denominators", "kind": "data", "passed": True, "expected": ">= 1", "actual": 10})
+    if item_id == "flow-sales":
+        assertions.append({"check": "GET /api/v1/crm/sources/S02/cohorts", "kind": "http", "passed": True, "expected": 200, "actual": 200})
+    if item_id == "flow-control":
+        assertions.append({"check": "GET /api/v1/analytics/metrics", "kind": "http", "passed": True, "expected": 200, "actual": 200})
+        assertions.append({"check": "GET /api/v1/analytics/service-economics", "kind": "http", "passed": True, "expected": 200, "actual": 200})
     if item_id == "X1":
         for n, r in enumerate(original_ids["recipients"], 1):
             assertions.append({"check": f"x1_recipient_{n}_content", "kind": "data", "passed": True, "expected": r["content_sha256"], "actual": r["content_sha256"]})
@@ -1065,8 +1146,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             assertions.append({"check": check, "kind": "data", "passed": True, "expected": value, "actual": value})
     if item_id == "receipts":
         assertions.append({"check": "receipts_audit_pack_sha_valid", "kind": "data", "passed": True, "expected": True, "actual": True})
-    roles_used = sorted(contract["required_roles"])  # type: ignore[arg-type]
-    if item_id == "X9":
+    roles_used = sorted(set(contract["required_roles"]) | {str(r["role"]) for r in http_responses if r.get("role")})  # type: ignore[arg-type]
+    if item_id == "X9" and str(original_ids["cross_tenant_identity"]) not in roles_used:
         roles_used.append(str(original_ids["cross_tenant_identity"]))
 
     item: dict[str, object] = {
@@ -1215,17 +1296,36 @@ def _build_bundle(
 
 
 DEV7 = ro._load_sibling_module("_test_dev7", "tools/ux4-uat-operations-windows/run_operations.py")
+LEGACY_MATRIX = json.loads((REPO_ROOT / "tests/e2e/ux4_uat/windows/manual_matrix.json").read_text(encoding="utf-8"))
 COHORT = {"offer": "offer", "month": "2026-12", "segment": "新客", "campaign": "批"}
+_LEG_SHA_A = "a" * 64
+_LEG_SHA_B = "b" * 64
+_LEG_CUST = "00000000-0000-4000-8000-000000000001"
+_LEG_REG = "00000000-0000-4000-8000-000000000011"
+_LEG_REPLAY_EV = "00000000-0000-4000-8000-000000000012"
+_LEG_APP_D = "00000000-0000-4000-8000-000000000041"
+_LEG_CTR_D = "00000000-0000-4000-8000-000000000042"
+_LEG_APP_S = "00000000-0000-4000-8000-000000000043"
+_LEG_CTR_S = "00000000-0000-4000-8000-000000000044"
+_LEG_RV_U = "00000000-0000-4000-8000-000000000071"
+_LEG_SIG_REQ = "00000000-0000-4000-8000-000000000072"
+_LEG_RV_M = "00000000-0000-4000-8000-000000000073"
+_LEG_SIG_M = "00000000-0000-4000-8000-000000000074"
+_LEG_RCPT = "00000000-0000-4000-8000-000000000075"
+_LEG_CB_EV = "00000000-0000-4000-8000-000000000076"
+_LEG_RPT = "00000000-0000-4000-8000-000000000077"
+_LEG_PUB = "00000000-0000-4000-8000-000000000078"
+_LEG_AUD = "00000000-0000-4000-8000-000000000079"
 # Original IDs of the DEV-7/DEV-8 items whose recorded operation is checked, and their screen-only values.
 OPERATION_IDS: dict[str, dict[str, object]] = {
-    "UC-01.entry": {"customer_id": "cust-0", "registration_id": "reg-0", "answers_version": "questionnaire-v2",
-                    "answer_sha256": "a" * 64, "event_version": 2},
-    "UC-01.recovered": {"customer_id": "cust-0", "registration_id": "reg-0", "answers_version": "questionnaire-v2",
-                        "answer_sha256": "a" * 64, "event_version": 2, "before_customer_id": "cust-0",
-                        "after_customer_id": "cust-0", "replay_status": 202, "replay_outcome": "attachment_unreadable",
-                        "replay_event_id": "ev-replay-0"},
+    "UC-01.entry": {"customer_id": _LEG_CUST, "registration_id": _LEG_REG, "answers_version": "questionnaire-v2",
+                    "answer_sha256": _LEG_SHA_A, "attachment_sha256": _LEG_SHA_B, "event_version": 2},
+    "UC-01.recovered": {"customer_id": _LEG_CUST, "registration_id": _LEG_REG, "answers_version": "questionnaire-v2",
+                        "answer_sha256": _LEG_SHA_A, "event_version": 2, "before_customer_id": _LEG_CUST,
+                        "after_customer_id": _LEG_CUST, "replay_status": 202, "replay_outcome": "attachment_unreadable",
+                        "replay_event_id": _LEG_REPLAY_EV},
     "UC-02.exception": {"catalog_id": "cat-v1"},
-    "UC-02.normal": {"catalog_id": "cat-v2"},
+    "UC-02.normal": {"catalog_id": "cat-v2", "snapshot_version": 2, "version": 4},
     "UC-02.recovered": {
         "catalog_id": "cat-v4", "catalog_id_v1": "cat-v1", "catalog_id_v2": "cat-v2", "prior_approved_catalog_id": "cat-v3",
         "prior_approved_snapshot_version": 3, "portfolio_ref": "pantheon-model-portfolio-dev10", "snapshot_version": 4,
@@ -1233,24 +1333,54 @@ OPERATION_IDS: dict[str, dict[str, object]] = {
         "member_visible_before_approve": ["cat-v3"], "member_visible_after_approve": ["cat-v4"],
         "member_visible_after_pause": [], "version": 5,
     },
-    "UC-04.normal": {"application_id": "app-synced", "contract_id": "contract-synced"},
-    "UC-04.exception": {"application_id": "app-delayed", "application_version": 2, "evaluation_version": 3,
-                        "contract_id": "contract-delayed", "legendflow_state": "unknown", "receipt_ref": None},
+    "UC-04.normal": {"application_id": _LEG_APP_S, "contract_id": _LEG_CTR_S},
+    "UC-04.exception": {"application_id": _LEG_APP_D, "application_version": 2, "evaluation_version": 3,
+                        "contract_id": _LEG_CTR_D, "legendflow_state": "unknown", "receipt_ref": None},
+    "UC-07.entry": {
+        "report_version_id": _LEG_RV_M, "report_id": _LEG_RPT, "signature_id": _LEG_SIG_M,
+        "version_number": 2, "report_content_sha256": _LEG_SHA_A, "bundle_manifest_sha256": _LEG_SHA_B, "version": 2,
+    },
+    "UC-07.normal": {
+        "publication_id": _LEG_PUB, "report_version_id": _LEG_RV_M, "signature_id": _LEG_SIG_M,
+        "audience_snapshot_id": _LEG_AUD, "customer_id": _LEG_CUST, "version": 2,
+    },
     "UC-07.return": {
-        "report_version_id": "rv-unsigned", "signature_request_id": "sig-req-1", "model_report_version_id": "rv-model",
-        "model_signature_id": "sig-model", "callback_status": "failed", "callback_receipt_status": "accepted",
-        "callback_receipt_id": "rcpt-1", "callback_event_id": "ev-cb-1", "callback_audit_reason": "provider_verification_failed",
+        "report_version_id": _LEG_RV_U, "signature_request_id": _LEG_SIG_REQ, "model_report_version_id": _LEG_RV_M,
+        "model_signature_id": _LEG_SIG_M, "callback_status": "failed", "callback_receipt_status": "accepted",
+        "callback_receipt_id": _LEG_RCPT, "callback_event_id": _LEG_CB_EV, "callback_audit_reason": "provider_verification_failed",
         "publications_for_version": 0, "version": 2, "version_number": 1,
     },
     "UC-12.entry": {"after_cohorts": [{**COHORT, "ruleVersion": "v1", "maturityDays": 30}]},
     "UC-12.normal": {
         "source": "S01", "rule_number": 1, "rule_version": "v1", "cohorts_count": 1, "mature_cohorts_count": 1,
-        "mature_sample": 2, "mature_denominator": 2, "observation_window_days": 30, "comparisons_count": 0, "mature_cohort": COHORT,
+        "mature_sample": 2, "mature_denominator": 2, "mature_assigned": 2, "mature_immature": 0, "minimum_sample": 3,
+        "mature_opportunity_ids": ["00000000-0000-4000-8000-000000001201", "00000000-0000-4000-8000-000000001202"],
+        "observation_window_days": 30, "comparisons_count": 0, "mature_cohort": COHORT,
     },
 }
 OPERATION_SCREENS: dict[str, object] = {
+    "attachment_unreadable_and_sha256": f"unreadable {_LEG_SHA_B}",
+    "quarantined_state": "已隔離",
+    "not_published": "尚未上架",
+    "performance_unverified_in_details": "尚未核實",
+    "after_product_not_published": "尚未上架",
+    "after_research_not_published": "尚未上架",
+    "signature_verified": True,
+    "acceptance_effective_entitlement_separate": True,
+    "fixed_total_matches": True,
+    "decision_event_matches": True,
+    "publication_state_and_audience": True,
+    "sign_content_hash_matches": _LEG_SHA_A,
+    "sign_bundle_hash_matches": _LEG_SHA_B,
+    "delivery_summary_unique_delivered": True,
+    "target_row_delivered_in_dom": True,
     "v3_paused_no_rollback": {"rowText": "平衡模型 · 快照 v4 已驗證 已暫停 尚未上架", "reasons": []},
-    "signed_control_visible": "簽署與受眾快照 報告版本 rv-model 簽署 sig-model 快照 snapshot-1",
+    "signed_control_visible": f"簽署與受眾快照 報告版本 {_LEG_RV_M} 簽署 {_LEG_SIG_M} 快照 snapshot-1",
+    "s01_active_status_before": True,
+    "s01_cohort_cards_parsed_before": 1,
+    "s02_active_status_switched": True,
+    "s01_active_status_after": True,
+    "s01_cohort_conditions_unchanged_after_roundtrip": {"diffs": [], "after": [{**COHORT, "ruleVersion": "v1", "maturityDays": 30}]},
     "s01_mature_denominator_visible_after_roundtrip": {"sample": 2, "denominator": 2, "cell": "2／2・樣本不足（至少 3）"},
     "s01_rule_and_window_visible_after_roundtrip": {
         "rule_version": "v1", "observation_window_days": 30, "heading": "offer・v1・2026-12", "meta": "新客／批・30 天觀察期",
@@ -1261,26 +1391,40 @@ OPERATION_SCREENS: dict[str, object] = {
 def _operation_item(item_id: str) -> dict[str, object]:
     ids = {"id": "00000000-0000-4000-8000-000000000001", "version": 1, **deepcopy(OPERATION_IDS[item_id])}
     operation = DEV7._dev10_operation(item_id, ids)
-    reviews = iter(zip(("product_verified", "research_verified", "compliance_approved", "pause"),
-                       ("product", "research", "approved", "paused")))
+    reason_prefix = "uc02" if item_id == "UC-02.normal" else "uc02_dev10"
+    reason_suffixes = (
+        ("product_verified", "research_verified", "compliance_approved")
+        if item_id == "UC-02.normal"
+        else ("product", "research", "approved", "paused")
+    )
+    reviews = iter(zip(("product_verified", "research_verified", "compliance_approved", "pause"), reason_suffixes))
+    http_statuses = operation.get("http_statuses")
     http = []
-    for method, path in operation["http"]:
-        row: dict[str, object] = {"method": method, "path": path, "status": 200}
+    for idx, (method, path) in enumerate(operation["http"]):
+        status_code = http_statuses[idx] if http_statuses is not None else 200
+        row: dict[str, object] = {"method": method, "path": path, "status": status_code}
+        if status_code >= 400:
+            row["expected"] = True
         if method == "POST":
             action, step = next(reviews)
-            row.update(request_body={"action": action, "reason_code": f"uc02_dev10_{step}"},
+            row.update(request_body={"action": action, "reason_code": f"{reason_prefix}_{step}", "evidence_ref": f"ev-{action}-{idx}"},
                        if_match=f'"{sum(r["method"] == "POST" for r in http) + 1}"')
         http.append(row)
     checks = operation.get("checks") or [("dom_ok", "ok")]
-    if item_id == "UC-01.entry":
-        checks = [("state_and_version_visible", "附件無法讀取 · 來源版次 2")]
+    expected_overrides = {
+        "s01_mature_denominator_visible_after_roundtrip": {"sample": 2, "denominator": 2},
+        "s01_rule_and_window_visible_after_roundtrip": {"rule_version": "v1", "observation_window_days": 30},
+    }
     values = [(name, deepcopy(OPERATION_SCREENS[name]) if value is DEV7.ANY else value) for name, value in checks]
     return {
         "roles_used": operation["roles"],
         "ui_interactions": [{"type": kind, "target": target, **({} if detail is None else {"detail": detail})}
                             for kind, target, detail in operation["ui"]],
         "http_responses": http,
-        "assertions": [{"check": name, "passed": True, "expected": value, "actual": value} for name, value in values],
+        "assertions": [
+            {"check": name, "passed": True, "expected": expected_overrides.get(name, value), "actual": value}
+            for name, value in values
+        ],
         "original_ids": ids,
     }
 
@@ -1342,23 +1486,30 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
             "not_run_reason": None,
             "missing_prerequisites": [],
         }
+        extra_shots: list[dict[str, object]] = []
         if is_f10_not_run:
             row.update(_uc03_handoff())
+            e_name = "UC-03.exception-historical-no-match.png"
+            e_png = _png_for("leg-UC-03.exception-E")
+            images[e_name] = _sha(e_png)
+            (folder / e_name).write_bytes(e_png)
+            extra_shots = [{"file": e_name, "sha256": images[e_name]}]
         elif item_id in OPERATION_IDS:
             row.update(_operation_item(item_id))
+        m_entry = LEGACY_MATRIX[item_id]
         items.append({
             "id": item_id,
-            "frame": "F03",
-            "role": row["roles_used"][0],
-            "action": "legacy action",
-            "expected": "legacy expected",
-            "start_ref": "standard.customer_id",
+            "frame": m_entry["frame"],
+            "role": m_entry["role"],
+            "action": m_entry["action"],
+            "expected": m_entry["expected"],
+            "start_ref": m_entry["start_ref"],
             "status": st,
             "screenshots": {
                 "before": {"file": b_name, "sha256": images[b_name]},
                 "after": {"file": a_name, "sha256": images[a_name]},
                 "failure": None,
-                "extra": [],
+                "extra": extra_shots,
             },
             **row,
             "first_failure_assertion": "known M failure" if is_fail else None,
@@ -1841,8 +1992,8 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _run_x9(lambda _it: None)
         _run_x9(lambda it: it["roles_used"].remove(ro.SECOND_TENANT_KEY), expect_error="was not actually used in roles_used")
-        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", "sales"), it["http_responses"].pop(), it["http_responses"][-1].__setitem__("status", 404)), expect_error="cross_tenant_identity must match")
-        _run_x9(lambda it: (it["http_responses"].pop(), it["http_responses"][-1].__setitem__("status", 404)), expect_error="missing second-tenant")
+        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", "sales"), [r for r in it["http_responses"] if r["path"].startswith("/api/v1/aml/cases/")][-1].__setitem__("role", "sales")), expect_error="cross_tenant_identity must match")
+        _run_x9(lambda it: it["http_responses"].pop(), expect_error="missing second-tenant|missing required HTTP contract")
         _run_x9(lambda it: it["http_responses"][3].__setitem__("role", "marketing"), expect_error="unexpected/unapproved 4xx|missing sales 403/404")
         _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", None), it["http_responses"].pop(), it["roles_used"].remove(ro.SECOND_TENANT_KEY)), status="not_run")
         _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", "sales"), it["http_responses"].pop(), it["roles_used"].remove(ro.SECOND_TENANT_KEY)), expect_error="invalid cross_tenant_identity", status="not_run")
@@ -1869,14 +2020,19 @@ class RemainingReceiptTests(unittest.TestCase):
                     ro._validate_item(it, {"UC-15.entry"}, imgs, None, {})
 
         # 3. X10 full dual-control (draft -> simulate -> approve by sales-supervisor-2)
+        def _x10_posts(it):
+            return [r for r in it["http_responses"] if r["method"] == "POST"]
+        def _x10_swap_posts(it):
+            idx = [i for i, r in enumerate(it["http_responses"]) if r["method"] == "POST"]
+            it["http_responses"][idx[1]], it["http_responses"][idx[2]] = it["http_responses"][idx[2]], it["http_responses"][idx[1]]
         x10_cases = [
-            ("missing_draft", lambda it: it["http_responses"].pop(0), "missing sales-supervisor draft POST"),
-            ("missing_simulate", lambda it: it["http_responses"].pop(1), "missing ordered sales-supervisor simulate POST"),
-            ("missing_approve", lambda it: it["http_responses"].pop(2), "missing ordered sales-supervisor-2 approve POST"),
-            ("same_person_approve", lambda it: it["http_responses"][2].__setitem__("role", "sales-supervisor"), "missing ordered sales-supervisor-2 approve POST"),
-            ("wrong_role_approve", lambda it: it["http_responses"][2].__setitem__("role", "marketing"), "missing ordered sales-supervisor-2 approve POST"),
-            ("mismatched_number", lambda it: it["http_responses"][2]["request_body"].__setitem__("number", 3), "missing ordered sales-supervisor-2 approve POST"),
-            ("out_of_order_approve_before_sim", lambda it: it["http_responses"].__setitem__(slice(1, 3), [it["http_responses"][2], it["http_responses"][1]]), "missing ordered sales-supervisor-2 approve POST"),
+            ("missing_draft", lambda it: it["http_responses"].remove(_x10_posts(it)[0]), "missing.*draft POST"),
+            ("missing_simulate", lambda it: it["http_responses"].remove(_x10_posts(it)[1]), "missing.*simulate POST"),
+            ("missing_approve", lambda it: it["http_responses"].remove(_x10_posts(it)[2]), "missing.*approve POST"),
+            ("same_person_approve", lambda it: _x10_posts(it)[2].__setitem__("role", "sales-supervisor"), "missing.*approve POST"),
+            ("wrong_role_approve", lambda it: _x10_posts(it)[2].__setitem__("role", "marketing"), "missing.*approve POST"),
+            ("mismatched_number", lambda it: _x10_posts(it)[2]["request_body"].__setitem__("number", 3), "missing.*approve POST"),
+            ("out_of_order_approve_before_sim", _x10_swap_posts, "missing.*approve POST"),
             ("bogus_v2_approved_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(expected="0", actual="0"), "must verify exact 'v2'"),
         ]
         for label, mut, err in x10_cases:
@@ -1939,11 +2095,17 @@ class RemainingReceiptTests(unittest.TestCase):
     def test_r4_grouped_counts_and_display_formats(self) -> None:
         images = {}
         item = _make_item("flow-sales", images, None)
-        item["original_ids"].update(upgrade_group="S01", upgrade_denominator=1234, service_contribution=-1000.25)
+        item["original_ids"].update(
+            upgrade_group="S01", upgrade_denominator=1234,
+            mature_cohort_denominator=10,
+            mature_opportunity_ids=[f"00000000-0000-4000-8000-0000000052{n:02d}" for n in range(1, 13)],
+            recognized_revenue=0, total_cost=1000.25, service_contribution=-1000.25,
+        )
         values = {
-            "sales_mature_cohort_visible": "12／10・樣本不足（至少 15）",
+            "sales_mature_cohort_visible": "10／10",
             "sales_upgrade_denominator_visible": "S01 · 10% · 分母 1,234",
             "sales_contribution_visible": "-1,000.25",
+            "sales_economics_visible": "三條服務鏈的收入與成本 服務貢獻 -1,000.25",
         }
         for a in item["assertions"]:
             if a["check"] in values:
@@ -4103,6 +4265,147 @@ class RemainingReceiptTests(unittest.TestCase):
             for res in eval_both(repo_m, sha_bm):
                 self.assertFalse(res["skip"])
                 self.assertRegex(str(res["reason"]), r"missing required batch README update|does not include|evidence_sha not found")
+
+    def test_pr749_six_groups_reconcile_matrix_end_to_end(self) -> None:
+        """Exercise the official run_cli --reconcile-matrix --require-complete-390 path across all 6 PR #749 groups."""
+        def _sync_batch(folder: Path, ops: dict[str, object], receipt: dict[str, object]) -> str:
+            items = ops["items"]  # type: ignore[assignment]
+            counts = {"passed": 0, "failed": 0, "not_run": 0}
+            item_statuses = {}
+            for it in items:  # type: ignore[union-attr]
+                counts[it["status"]] += 1
+                item_statuses[it["id"]] = it["status"]
+            receipt["item_statuses"] = item_statuses
+            summary = receipt["summary"]  # type: ignore[assignment]
+            summary.update(counts)  # type: ignore[union-attr]
+            if "screen_state_coverage" in receipt and isinstance(receipt["screen_state_coverage"], dict):
+                cov = receipt["screen_state_coverage"]
+                for it in items:  # type: ignore[union-attr]
+                    if it["id"] in cov:
+                        cov[it["id"]]["status"] = it["status"]
+            raw_ops = json.dumps(ops, ensure_ascii=False, indent=2).encode("utf-8")
+            (folder / "operations.json").write_bytes(raw_ops)
+            receipt["operations_sha256"] = _sha(raw_ops)
+            raw_rec = json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8")
+            (folder / "operations-receipt.json").write_bytes(raw_rec)
+            return _sha(raw_rec)
+
+        def _make_4batch(td: Path, mutator=None) -> tuple[list[str], Path]:
+            dev7_ids = DEV7.SCOPES["uc01-uc07"]
+            dev8_ids = ro._load_sibling_module("_test_dev8_g", "tools/ux4-uat-operations-uc08-14/run_operations.py").SCOPES["uc08-uc14"]
+            d7 = td / "d7"
+            d8 = td / "d8"
+            d9 = td / "d9"
+            dp = td / "dp"
+            for p in (d7, d8, d9, dp):
+                p.mkdir()
+            s7 = _build_legacy_bundle(d7, "uc01-uc07", dev7_ids, runner_sha=RUNNER_SHA)
+            s8 = _build_legacy_bundle(d8, "uc08-uc14", dev8_ids, runner_sha=RUNNER_SHA)
+            _, _, s9 = _build_bundle(d9, "remaining-all", runner_sha=RUNNER_SHA)
+            proto_test = ro._load_sibling_module("_test_proto_helper_g6", "tools/ux4-uat-prototype-windows/test_receipt.py")
+            _, _, sp = proto_test._build_bundle(
+                dp, scope="prototype-all", session_mode="unauthenticated_probe", status="not_run", runner_sha=RUNNER_SHA,
+            )
+            # Load mutable dicts
+            ops_map = {k: json.loads((p / "operations.json").read_text(encoding="utf-8")) for k, p in (("d7", d7), ("d8", d8), ("d9", d9))}
+            rec_map = {k: json.loads((p / "operations-receipt.json").read_text(encoding="utf-8")) for k, p in (("d7", d7), ("d8", d8), ("d9", d9))}
+            # Keep dev7/dev8 schema as operations-windows/2 so reconcile_matrix accepts matching runner_sha
+            if mutator is not None:
+                mutator(ops_map, rec_map)
+                s7 = _sync_batch(d7, ops_map["d7"], rec_map["d7"])
+                s8 = _sync_batch(d8, ops_map["d8"], rec_map["d8"])
+                s9 = _sync_batch(d9, ops_map["d9"], rec_map["d9"])
+            out_json = td / "reconcile.json"
+            out_md = td / "reconcile.md"
+            args = [
+                "--reconcile-matrix",
+                "--require-complete-390",
+                "--runner-sha", RUNNER_SHA,
+                "--ops-runner-sha", RUNNER_SHA,
+                "--prototype-runner-sha", RUNNER_SHA,
+                "--batch", f"{d7}={s7}",
+                "--batch", f"{d8}={s8}",
+                "--batch", f"{d9}={s9}",
+                "--batch", f"{dp}={sp}",
+                "--report-json", str(out_json),
+                "--report-md", str(out_md),
+            ]
+            return args, out_json
+
+        def _by(ops_map, b, iid):
+            return next(it for it in ops_map[b]["items"] if it["id"] == iid)
+
+        def _drop_seqs(it, seqs):
+            it["http_responses"] = [r for r in it["http_responses"] if r.get("sequence") not in seqs]
+            for idx, r in enumerate(it["http_responses"], 1):
+                r["sequence"] = idx
+
+        # Control: valid 390-row 4-batch bundle passes rc=0
+        with tempfile.TemporaryDirectory(prefix="ux4-p749-ok-") as td:
+            args, out_json = _make_4batch(Path(td))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = ro.run_cli(args)
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["total"], 390)
+
+        # All 6 rejection groups must exit non-zero through the official CLI entry
+        cases = [
+            ("G1_x10_filter_unrelated", lambda o, r: _by(o, "d9", "X10")["ui_interactions"][5].__setitem__("detail", "unrelated")),
+            ("G1_flow_sales_missing_retained", lambda o, r: _by(o, "d9", "flow-sales")["assertions"].append(
+                {"check": "sales_upgrade_denominator_missing", "kind": "dom", "passed": True, "expected": "no positive denominator", "actual": "—"}
+            )),
+            ("G2_x1_total_mismatch", lambda o, r: next(
+                a for a in _by(o, "d9", "X1")["assertions"] if a["check"] == "x1_model_delivery_visible"
+            ).__setitem__("actual", "發布 00000000-0000-4000-8000-0000000000a1 共 1 筆")),
+            ("G2_x7_pub_swap", lambda o, r: _by(o, "d9", "X7")["original_ids"].__setitem__("model_publication", "00000000-0000-4000-8000-000000009999")),
+            ("G2_f05_sig_equals_review", lambda o, r: _by(o, "d9", "F05")["original_ids"].__setitem__(
+                "signature_id", _by(o, "d9", "F05")["original_ids"]["review_case_id"]
+            )),
+            ("G3_f06_passed_with_handoff_field", lambda o, r: _by(o, "d9", "F06")["original_ids"].__setitem__(
+                "sample_assigned_opportunity_id", "00000000-0000-4000-8000-000000000001"
+            )),
+            ("G4_f07_dup_sales_s01", lambda o, r: _by(o, "d9", "F07")["original_ids"].__setitem__(
+                "sales_s01", [_by(o, "d9", "F07")["original_ids"]["sales_s01"][0]] * 4
+            )),
+            ("G4_uc12_expected_denom_0", lambda o, r: next(
+                a for a in _by(o, "d8", "UC-12.normal")["assertions"] if a["check"] == "s01_mature_denominator_visible_after_roundtrip"
+            )["expected"].__setitem__("denominator", 0)),
+            ("G5_uc19_del_work_items", lambda o, r: _drop_seqs(_by(o, "d9", "UC-19.return"), {1, 3, 4, 6, 7})),
+            ("G5_f19_del_work_items", lambda o, r: _drop_seqs(_by(o, "d9", "F19"), {2})),
+            ("G5_x8_del_recovery_get", lambda o, r: _drop_seqs(_by(o, "d9", "X8"), {1, 3})),
+            ("G5_x9_del_check_statuses", lambda o, r: _drop_seqs(_by(o, "d9", "X9"), {5})),
+            ("G5_f05_del_artifact_get", lambda o, r: _drop_seqs(_by(o, "d9", "F05"), {2})),
+            ("G5_flow_sales_del_s02_cohorts", lambda o, r: _drop_seqs(_by(o, "d9", "flow-sales"), {12})),
+            ("G5_x10_del_source_rereads", lambda o, r: _drop_seqs(_by(o, "d9", "X10"), {1, 3, 5, 8})),
+            ("G5_flow_control_del_analytics", lambda o, r: _drop_seqs(_by(o, "d9", "flow-control"), {3, 4})),
+            ("G6_uc07_entry_not_run", lambda o, r: _by(o, "d7", "UC-07.entry").update(
+                status="not_run", not_run_reason="cleared", missing_prerequisites=["t"], assertions=[]
+            )),
+            ("G6_uc01_event_missing", lambda o, r: _by(o, "d7", "UC-01.recovered")["original_ids"].__setitem__("replay_event_id", "missing")),
+            ("G6_uc04_contract_eq_app", lambda o, r: _by(o, "d7", "UC-04.exception")["original_ids"].__setitem__(
+                "contract_id", _by(o, "d7", "UC-04.exception")["original_ids"]["application_id"]
+            )),
+            ("G6_uc02_no_evidence_ref", lambda o, r: [
+                resp["request_body"].pop("evidence_ref", None)
+                for resp in _by(o, "d7", "UC-02.recovered")["http_responses"] if resp["method"] == "POST"
+            ]),
+            ("G6_uc03_empty_role_metrics_500", lambda o, r: (
+                _by(o, "d7", "UC-03.exception").__setitem__("roles_used", []),
+                _by(o, "d7", "UC-03.exception")["screenshots"].__setitem__("extra", []),
+            )),
+            ("G6_ctrl_unrelated", lambda o, r: _by(o, "d7", "UC-02.normal").__setitem__(
+                "assertions", [{"check": "unrelated", "passed": True, "expected": True, "actual": True}]
+            )),
+        ]
+        for label, mut in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="ux4-p749-") as td:
+                args, _ = _make_4batch(Path(td), mutator=mut)
+                err_buf = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+                    rc = ro.run_cli(args)
+                self.assertNotEqual(rc, 0, f"{label} should have been rejected")
+                self.assertTrue(err_buf.getvalue().strip(), f"{label} produced empty stderr")
 
 
 if __name__ == "__main__":

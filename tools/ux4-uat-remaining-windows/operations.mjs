@@ -1199,22 +1199,31 @@ export function verifyFlowSalesMetrics({ cohortsDoc, metricsDoc, economicsDoc, e
   const renewal = salesSample(metricsList.find(m => m.id === "renewal_rate"));
   if (upgrade.error || renewal.error) return { outcome: "failed", reason: upgrade.error || renewal.error };
   let contribution = null;
+  let recognizedRevenue = null;
+  let totalCost = null;
   if (economicsDoc?.contribution != null) {
     const recognized = Number(economicsDoc?.consolidated?.recognized_revenue ?? economicsDoc?.consolidated?.recognized ?? economicsDoc?.revenue ?? NaN);
-    const totalCost = Number(economicsDoc?.total_cost ?? NaN);
+    const total = Number(economicsDoc?.total_cost ?? NaN);
     contribution = Number(economicsDoc.contribution);
-    if (![recognized, totalCost, contribution].every(Number.isFinite)
-        || Math.abs((recognized - totalCost) - contribution) > 0.02) {
+    if (![recognized, total, contribution].every(Number.isFinite)
+        || Math.abs((recognized - total) - contribution) > 0.02) {
       return { outcome: "failed", reason: "service contribution mismatch" };
     }
+    recognizedRevenue = recognized;
+    totalCost = total;
   }
   const mature = cohorts.find(c => c.denominator > 0 && c.success_rate != null);
+  const upgradeGroup = typeof upgrade.sample?.key === "string" && upgrade.sample.key.trim() ? upgrade.sample.key : null;
+  const renewalGroup = typeof renewal.sample?.key === "string" && renewal.sample.key.trim() ? renewal.sample.key : null;
   const evidence = {
     matureCohortDenominator: mature?.denominator ?? null,
+    matureOpportunityIds: Array.isArray(mature?.opportunity_ids) ? [...mature.opportunity_ids] : null,
     upgradeDenominator: upgrade.sample ? Number(upgrade.sample.denominator) : null,
     renewalDenominator: renewal.sample ? Number(renewal.sample.denominator) : null,
-    upgradeGroup: upgrade.sample?.key ?? null,
-    renewalGroup: renewal.sample?.key ?? null,
+    upgradeGroup,
+    renewalGroup,
+    recognizedRevenue,
+    totalCost,
     contribution,
   };
   const missing = [];
@@ -2296,12 +2305,15 @@ async function runFlowSales(ctx) {
     currency: econ?.currency ?? null,
     economics_state: econ?.state ?? null,
     mature_cohort_denominator: salesCheck.matureCohortDenominator ?? null,
+    mature_opportunity_ids: salesCheck.matureOpportunityIds ?? null,
     upgrade_denominator: salesCheck.upgradeDenominator ?? null,
     renewal_denominator: salesCheck.renewalDenominator ?? null,
     upgrade_label: metricsDoc.metrics.find(m => m.id === "same_source_upgrade_rate")?.denominator_label ?? null,
     renewal_label: metricsDoc.metrics.find(m => m.id === "renewal_rate")?.denominator_label ?? null,
     upgrade_group: salesCheck.upgradeGroup ?? null,
     renewal_group: salesCheck.renewalGroup ?? null,
+    recognized_revenue: salesCheck.recognizedRevenue ?? null,
+    total_cost: salesCheck.totalCost ?? null,
     service_contribution: salesCheck.contribution ?? null,
   };
   if (salesCheck.outcome === "failed") {
@@ -2979,6 +2991,8 @@ async function runScreen(ctx) {
       const ownerCell = ctx.page.locator("section[aria-labelledby='worklist-table'] tbody tr").nth(claimed).locator("td").nth(5);
       await textEq(ctx, "F06_claimed", ownerCell, owner.slice(0, 8) + "…");
       ctx.item.original_ids = {
+        active_rule: rule,
+        claimable_opportunity_id: id,
         opportunity_id: id, consent_evidence_id: consent, owner_id: owner, rule_version: `v${rule}`,
         before_version: original.etagVersion, opportunity_version: assigned.etagVersion,
       };
@@ -3013,15 +3027,40 @@ async function runScreen(ctx) {
       const cohort = restored.cohorts[i];
       const previous = s01.cohorts.find(row => ["offer", "month", "rule_number", "segment", "campaign"]
         .every(key => row[key] === cohort[key]));
-      assert.equal(previous.sample, cohort.sample);
-      assert.equal(previous.denominator, cohort.denominator);
+      assert.ok(previous, "F07 matching pre-switch S01 cohort missing");
+      assert.equal(cohort.sample, cohort.denominator);
+      assert.equal(cohort.assigned, cohort.sample + cohort.immature);
+      assert.ok(Array.isArray(cohort.opportunity_ids)
+        && new Set(cohort.opportunity_ids).size === cohort.assigned
+        && cohort.opportunity_ids.every(id => UUID_RE.test(String(id))),
+        "F07 mature cohort must carry unique assigned opportunity_ids");
+      const sortedIds = arr => [...arr].sort();
+      const beforeAfterMatch = previous.sample === cohort.sample
+        && previous.denominator === cohort.denominator
+        && previous.assigned === cohort.assigned
+        && previous.immature === cohort.immature
+        && previous.maturity_days === cohort.maturity_days
+        && JSON.stringify(sortedIds(previous.opportunity_ids ?? [])) === JSON.stringify(sortedIds(cohort.opportunity_ids));
+      ctx.check(
+        "F07_before_after_match",
+        beforeAfterMatch,
+        { sample: previous.sample, denominator: previous.denominator, assigned: previous.assigned, immature: previous.immature, opportunity_ids: sortedIds(previous.opportunity_ids ?? []) },
+        { sample: cohort.sample, denominator: cohort.denominator, assigned: cohort.assigned, immature: cohort.immature, opportunity_ids: sortedIds(cohort.opportunity_ids) },
+        "data",
+      );
+      assert.ok(beforeAfterMatch, "F07 mature cohort changed across S01 -> S02 -> S01 switch");
       const panel = perfSection.locator("section.m10-panel").nth(i);
       const heading = cohort.offer + "・v" + cohort.rule_number + "・" + cohort.month;
+      const windowMeta = `${cohort.segment}／${cohort.campaign}・${cohort.maturity_days} 天觀察期`;
       await textEq(ctx, "F07_cohort", panel.locator("h3"), heading);
+      await textEq(ctx, "F07_window", panel.locator("p").first(), windowMeta);
       await textEq(ctx, "F07_sample", panel.locator("tbody tr").first().locator("td").nth(1), cohortCounts(cohort));
       await ctx.after();
       ctx.item.original_ids = {
         sales_s01: sales.S01, rule_version: "v" + cohort.rule_number, offer: cohort.offer, month: cohort.month,
+        segment: cohort.segment, campaign: cohort.campaign, observation_window_days: cohort.maturity_days,
+        assigned: cohort.assigned, immature: cohort.immature,
+        mature_opportunity_ids: [...cohort.opportunity_ids],
         sample: cohort.sample, denominator: cohort.denominator,
       };
       break;
@@ -4337,7 +4376,7 @@ async function runCross(ctx) {
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), model.delivery);
+      await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), `${model.publication} 交付 ${model.delivery}`);
       const samePub = (delivData?.items || []).filter(r => r.publication_id === model.publication);
       const firstRow = samePub.find(r => r.id === model.delivery);
       assert.ok(firstRow, "X7 model delivery missing");
@@ -4648,12 +4687,13 @@ async function runCross(ctx) {
         same(ctx, "x10_" + version + "_mature_denominator_visible", actual, expected);
       }
 
+      let mktNavType = "goto";
       const mktCohorts = await observeJson(
         ctx,
         "/api/v1/crm/sources/S01/cohorts",
-        () => ctx.visit("marketing", "/crm/funnel"),
+        async () => { mktNavType = (await ctx.visit("marketing", "/crm/funnel")) || "goto"; },
       );
-      ctx.interact("click", "行銷檢視 S01 績效");
+      ctx.interact(mktNavType, "行銷檢視 S01 績效", "/crm/funnel");
       await waitNotLoading(ctx.page);
       same(ctx, "x10_marketing_no_drill_link", await ctx.page.getByRole("link", { name: "查看來源規則與候選" }).count(), 0, "dom");
       const x10Res = checkMarketingCohorts(mktCohorts) ?? pair;
@@ -4666,6 +4706,12 @@ async function runCross(ctx) {
         baseline_rule_version: "v1",
         v1_mature_denominator: (pair.outcome === "passed" ? pair.v1MatureDenominator : v1Mature?.denominator) ?? null,
         v2_mature_denominator: x10Res.v2MatureDenominator ?? null,
+        v1_mature_opportunity_ids: Array.isArray(pair.outcome === "passed" ? pair.baseline?.opportunity_ids : v1Mature?.opportunity_ids)
+          ? [...(pair.outcome === "passed" ? pair.baseline.opportunity_ids : v1Mature.opportunity_ids)]
+          : null,
+        v2_mature_opportunity_ids: pair.outcome === "passed" && Array.isArray(pair.current?.opportunity_ids)
+          ? [...pair.current.opportunity_ids]
+          : null,
       };
       if (x10Res.outcome === "failed") {
         throw new Error(`X10 verification failed: ${x10Res.reason}`);
@@ -7813,10 +7859,12 @@ export async function runRemainingSession(args) {
 
     const visitOn = async (targetPage, role, hashPath) => {
       const dest = `${origin}/admin/?as=${encodeURIComponent(role)}#${hashPath}`;
-      if (targetPage.url() === dest) await targetPage.reload();
+      const isReload = targetPage.url() === dest;
+      if (isReload) await targetPage.reload();
       else await targetPage.goto(dest);
       await targetPage.locator(".identity select").waitFor();
       assert.equal(await targetPage.locator(".identity select").inputValue(), role);
+      return isReload ? "reload" : "goto";
     };
 
     const runItem = async (id, fn) => {
@@ -7893,7 +7941,7 @@ export async function runRemainingSession(args) {
         },
         async visit(role, hashPath, targetPage = page) {
           if (!item.roles_used.includes(role)) item.roles_used.push(role);
-          await visitOn(targetPage, role, hashPath);
+          return await visitOn(targetPage, role, hashPath);
         },
         interact(type, target, detail = undefined) {
           const step = { type, target };

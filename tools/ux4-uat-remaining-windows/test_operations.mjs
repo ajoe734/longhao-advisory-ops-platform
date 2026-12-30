@@ -740,6 +740,7 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
       const res = routeHandler("visit", { role, route, count });
       currentMainText = res?.text ?? (textByRoute[`${role}:${route}`] ?? "");
       for (const r of res?.responses || []) emitResponse(r);
+      return "goto";
     },
     interact(type, target, detail) {
       const step = { type, target };
@@ -954,7 +955,7 @@ const DELIVERY_HEADER = "main.m09-stack header.m09-panel";
 function deliveryPage({ rows, revokeControl = 0 }) {
   let opened = null;
   const receiptLine = r => `回執 ${r.receipts[0]?.id} · 事件 ${r.receipts[0]?.event_id}`;
-  const listed = rows.map(r => `${r.publication_id} 交付 ${r.id} ${r.state}`).join(" ");
+  const listed = `發布 ${uid(1)} 共 ${rows.length} 筆 ` + rows.map(r => `${r.publication_id} 交付 ${r.id} ${r.customer_id.slice(0, 8)}… ${r.state}`).join(" ");
   return {
     records: { model: { decision: uid(2), publication: uid(1), delivery: uid(11), content: "a".repeat(64), version: uid(3) } },
     routeHandler(op, info) {
@@ -1016,7 +1017,10 @@ test("R3 formal caller tests: X8 keeps the pending and the replayed refund apart
       const recovery = `/api/v1/operations/recovery/${pending}`;
       if (op === "click" && info.target.startsWith("#recovery-refund-")) return { responses: [{ url: recovery, status: 200, body: { version: 3 } }] };
       if (op === "click" && info.target.endsWith("查詢原始結果")) {
-        return { responses: [{ method: "POST", url: `${recovery}/actions`, status: 200, if_match: '"3"', request_body: { action: "query_original" }, body: {} }] };
+        return { responses: [
+          { method: "POST", url: `${recovery}/actions`, status: 200, if_match: '"3"', request_body: { action: "query_original" }, body: {} },
+          { url: recovery, status: 200, body: { version: 4 } },
+        ] };
       }
       const confirmed = {
         url: `/api/v1/finance/refunds/${uid(81)}/impact`, status: 200,
@@ -1087,7 +1091,7 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
       return { text: salesText, responses: omitSalesResp ? [] : [{ url: `/api/v1/aml/cases/${caseId}`, status: salesStatus, body: {} }] };
     }
     if (op === "visit" && info.role === "sales" && info.route === "/aml/cases") {
-      return { text: queueText, responses: [] };
+      return { text: queueText, responses: [{ url: "/api/v1/aml/check-statuses", status: 200, body: { items: [] } }] };
     }
     if (op === "visit" && info.role === "tenant-2-aml-officer" && info.route === `/aml/cases/${caseId}`) {
       return { text: crossText, responses: omitCrossResp ? [] : [{ url: `/api/v1/aml/cases/${caseId}`, status: crossStatus, body: crossBody }] };
@@ -1157,11 +1161,11 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   const sha = "a".repeat(64);
 
   // X10: healthy API with v1=5, v2=6, DOM omitting v2 denominator must fail
-  const x10Records = { sales: { S01: "s01-id" } };
+  const x10Records = { sales: { S01: [1, 2, 3, 4].map(uid) } };
   const supCohorts = {
     cohorts: [
-      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, sample: 8, denominator: 5, success_rate: 0.4 },
-      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, sample: 8, denominator: 6, success_rate: 0.5 },
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, sample: 5, denominator: 5, assigned: 5, immature: 0, opportunity_ids: [1, 2, 3, 4, 5].map(uid), success_rate: 0.4 },
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, sample: 6, denominator: 6, assigned: 6, immature: 0, opportunity_ids: [11, 12, 13, 14, 15, 16].map(uid), success_rate: 0.5 },
     ],
     comparisons: [{ offer: "o", month: "m", segment: "s", campaign: "c", baseline_number: 1, current_number: 2 }],
   };
@@ -1174,9 +1178,11 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       }
       const panel = /m10-panel:nth\((\d+)\)/.exec(selector);
       if (!panel) return;
-      const [version, , denominator] = (text.split(" / ")[Number(panel[1])] ?? "").split(" ");
+      const parts = (text.split(" / ")[Number(panel[1])] ?? "").split(" ");
+      const version = parts.find(p => /^v\d+$/.test(p));
+      const denominator = parts.at(-1);
       if (selector.endsWith(">>h3")) return "o・" + version + "・m";
-      if (selector.endsWith(">>td:nth(1)")) return "8／" + denominator;
+      if (selector.endsWith(">>td:nth(1)")) return `${denominator}／${denominator}`;
     },
     hasDraftDetails,
     control(loc, selector) {
@@ -1187,28 +1193,37 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       if (op === "click" && target.includes("儲存草稿")) {
         return {
           text: "S01 v2 草稿",
-          responses: [{
-            method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
-            request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft", revision: 1 },
-          }],
+          responses: [
+            {
+              method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
+              request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft", revision: 1 },
+            },
+            { url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }, { number: 2, revision: 1 }] } },
+          ],
         };
       }
       if (op === "click" && target.includes("模擬")) {
         return {
           text: "S01 v2 已模擬",
-          responses: [{
-            method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
-            request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated", revision: 2 },
-          }],
+          responses: [
+            {
+              method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
+              request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated", revision: 2 },
+            },
+            { url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }, { number: 2, revision: 2 }] } },
+          ],
         };
       }
       if (op === "click" && target.includes("核准生效排程")) {
         return {
           text: "S01 v2 已核准",
-          responses: [{
-            method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"',
-            request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved", revision: 3 },
-          }],
+          responses: [
+            {
+              method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"',
+              request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved", revision: 3 },
+            },
+            { url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }, { number: 2, revision: 3 }] } },
+          ],
         };
       }
       if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
@@ -1220,7 +1235,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       return { text: "S01", responses: [{ url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }] } }] };
     },
   });
-  await valid(makeX10("v1 分母 5 / v2 分母 6"));
+  await valid(makeX10("o・v1・m v1 分母 5 / o・v2・m v2 分母 6"));
   const x10NoDraft = makeX10("v1 分母 5 / v2 分母 6", { hasDraftDetails: false });
   await dispatchItem(x10NoDraft.ctx);
   assert.equal(x10NoDraft.isNotRun(), true);
@@ -1236,7 +1251,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   await assert.rejects(() => dispatchItem(makeX10("v1 分母 5").ctx), /x10_v2_mature_denominator_visible/);
 
   // flow-sales: healthy API with upgrade=7, renewal=9, DOM omitting renewal=9 must fail
-  const fsRecords = { standard: { opportunity_id: "opp-1" }, sales: { S01: "s01" }, upgrade: { application_id: "app-1" } };
+  const fsRecords = { standard: { opportunity_id: "opp-1" }, sales: { S01: [1, 2, 3, 4].map(uid) }, upgrade: { application_id: "app-1" } };
   const makeFs = (supText, finText) => makeFakeCtx("flow-sales", {
     records: fsRecords,
     cellText: (selector, text) => {
@@ -1269,7 +1284,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
         return { text: supText, responses: [
           { url: "/api/v1/crm/funnel-metrics", status: 200, body: {} },
           { url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { source: "S01", screening: [],
-            cohorts: [{ offer: "model", rule_number: 1, month: "2026-12", sample: 4, denominator: 4, success_rate: 0.5 }] } },
+            cohorts: [{ offer: "model", rule_number: 1, month: "2026-12", sample: 4, denominator: 4, opportunity_ids: [1, 2, 3, 4].map(uid), success_rate: 0.5 }] } },
           { url: "/api/v1/analytics/metrics", status: 200, body: { mode: "module_data", metrics: [
             { id: "same_source_upgrade_rate", title: "同源升級", denominator_label: "升級", observations: 11, pending: 2, state: "complete", numerator: "1", denominator: "7", value: String(1 / 7) },
             { id: "renewal_rate", title: "續約率", denominator_label: "續約", observations: 11, pending: 2, state: "complete", numerator: "2", denominator: "9", value: String(2 / 9) },
@@ -1287,7 +1302,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       const source = /S0[12]/.exec(String(info.target))?.[0];
       if (op === "click" && source) {
         return { text: supText, responses: [{ url: `/api/v1/crm/sources/${source}/cohorts`, status: 200, body: { source, screening: [],
-          cohorts: [{ offer: "model", rule_number: 1, month: "2026-12", sample: 4, denominator: 4, success_rate: 0.5 }] } }] };
+          cohorts: [{ offer: "model", rule_number: 1, month: "2026-12", sample: 4, denominator: 4, opportunity_ids: [1, 2, 3, 4].map(uid), success_rate: 0.5 }] } }] };
       }
       if (op === "click" && String(info.target).includes("套用")) {
         return {
@@ -1299,12 +1314,12 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
     },
   });
   const salesText = "篩選品質 成熟 4 分母：升級 7 分母：續約 9";
-  const financeText = "三條服務鏈的收入與成本 貢獻 800";
+  const financeText = "三條服務鏈的收入與成本 服務貢獻 800";
   await valid(makeFs(salesText, financeText));
   await invalid("sales swapped", makeFs("篩選品質 成熟 4 分母：升級 9 分母：續約 7", financeText), /sales_upgrade_denominator_visible/);
   await invalid("sales tenfold", makeFs("篩選品質 成熟 4 分母：升級 70 分母：續約 90", financeText), /sales_upgrade_denominator_visible/);
   await invalid("sales renewal tenfold", makeFs(salesText + "0", financeText), /sales_renewal_denominator_visible/);
-  await assert.rejects(() => dispatchItem(makeFs("篩選品質 成熟 4 分母：升級 7", financeText + " 分母：續約 9").ctx), /sales_renewal_denominator_visible/);
+  await assert.rejects(() => dispatchItem(makeFs("篩選品質 成熟 4 分母：升級 7", "三條服務鏈的收入與成本 服務貢獻 800 分母：續約 9").ctx), /sales_renewal_denominator_visible/);
   await assert.rejects(() => dispatchItem(makeFs(salesText, "三條服務鏈的收入與成本").ctx), /sales_contribution_visible/);
 
   // flow-control: two approved reversals of one refund. Dropping or altering either on screen must fail.
@@ -1341,7 +1356,9 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       }
       if (info.route === "/crm/funnel") {
         return { text: "三條服務鏈的收入與成本", responses: [
-          { url: "/api/v1/crm/funnel-metrics", status: 403, body: {} }, { url: "/api/v1/analytics/metrics", status: 200, body: {} },
+          { url: "/api/v1/crm/funnel-metrics", status: 403, body: {} },
+          { url: "/api/v1/analytics/metrics", status: 200, body: {} },
+          { url: "/api/v1/analytics/service-economics", status: 200, body: {} },
         ] };
       }
       if (info.route === `/finance/refunds/${refund}`) {

@@ -105,6 +105,8 @@ VALID_INTERACTION_TYPES = (
     "keyboard",
     "file_upload",
     "dialog",
+    "goto",
+    "reload",
 )
 WRITE_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
 VALID_DEFECT_CLASSES = ("product", "operation", "environment")
@@ -1173,9 +1175,12 @@ def _build_item_contracts(
             _rule("GET", rf"^/api/v1/crm/sources/S0{i}$", (200,), role="sales-supervisor")
             for i in range(1, 8)
         ),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)$", (200,), bind_id_key="opportunity_id", role="sales"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/crm/sources/S02/cohorts$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
     ]
     contracts["flow-sales"]["required_dom_checks"] = (
@@ -1195,6 +1200,9 @@ def _build_item_contracts(
     }
     contracts["flow-control"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/crm/funnel-metrics$", (403,), expected=True, role="finance-operator"),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/commissions/refunds/([^/]+)/trace$", (200,), bind_id_key="refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
@@ -1273,6 +1281,7 @@ def _build_item_contracts(
         ],
         "F05": [
             _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
+            _rule("GET", r"^/api/v1/review-cases/([^/]+)/research-artifacts/[^/]+$", (200,), bind_id_key="review_case_id", role="analyst"),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="upload_version", bind_id_key="review_case_id", role="analyst", body_fields={"filename": "f05-revision.md"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="review_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="analyst-reviewer", body_fields={"review_type": "professional", "disposition": "approve"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="professional_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="compliance-reviewer", body_fields={"review_type": "compliance", "disposition": "approve"}),
@@ -1366,7 +1375,10 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="audit-reviewer"),
             _rule("GET", r"^/api/v1/audit/workspace$", (200,), role="audit-finance-owner"),
         ],
-        "F19": [_rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role=str(manual_matrix["F19"]["role"]))],
+        "F19": [
+            _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role=str(manual_matrix["F19"]["role"])),
+            _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
+        ],
         "F20": [
             _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
             _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), role="delivery-operator", bind_id_key="unknown_delivery"),
@@ -1576,7 +1588,9 @@ def _build_item_contracts(
     )
     contracts["X8"]["required_roles"] = {"finance-operator"}
     contracts["X8"]["required_http"] = [
+        _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="pending_refund_id", role="finance-operator", if_match_from_id_key="before_version", body_fields={"action": "query_original"}),
+        _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="confirmed_refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="confirmed_refund_id", role="finance-operator"),
@@ -1594,6 +1608,7 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), bind_id_key="aml_case_id", role="aml-officer"),
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), bind_id_key="aml_case_id", role="aml-supervisor"),
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403, 404), expected=True, bind_id_key="aml_case_id", role="sales"),
+        _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (404,), expected=True, bind_id_key="aml_case_id", role_from_id_key="cross_tenant_identity"),
     ]
     contracts["X9"]["required_dom_checks"] = (
@@ -1604,9 +1619,14 @@ def _build_item_contracts(
     contracts["X9"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "case_version", "cross_tenant_identity")
     contracts["X10"]["required_roles"] = {"sales-supervisor", "sales-supervisor-2", "marketing"}
     contracts["X10"]["required_http"] = [
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
         _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match_from_id_key="baseline_revision", role="sales-supervisor", body_fields={"action": "draft"}),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
         _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match_from_id_key="draft_revision", role="sales-supervisor", body_fields={"action": "simulate"}),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor-2"),
         _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match_from_id_key="simulated_revision", role="sales-supervisor-2", body_fields={"action": "approve"}),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor-2"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="marketing"),
     ]
@@ -1832,8 +1852,13 @@ def _build_item_contracts(
     contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version", "work_title", "work_version", "report_version_id", "signing_block", "period")
     contracts["UC-19.return"]["required_roles"] = {"analyst-signer", "research-supervisor"}
     contracts["UC-19.return"]["required_http"] = [
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
         _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="before_work_version", bind_id_key="report_version_id", role="analyst-signer", body_fields={"action": "recuse"}),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
         _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="recuse_revision", bind_id_key="report_version_id", role="research-supervisor", body_fields={"action": "assign"}, body_id_keys={"assignee_id": "reassigned_staff_id"}),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
     ]
     contracts["UC-19.return"]["required_dom_checks"] = (
         "uc19_recuse_recorded", "uc19_reassign_recorded", "uc19_reassigned_assignee_visible",
@@ -2142,7 +2167,7 @@ UI_STEPS: dict[str, tuple[tuple[str, ...], ...]] = {
         ("click", "下載原研究文件"), ("file_upload", "上傳修訂版本"), ("click", "送出獨立專業覆核"),
         ("click", "送出獨立法遵覆核"),
     ),
-    "F06": (("select", "S01 規則版本"),),
+    "F06": (("select", "S01 規則版本", "{active_rule}"), ("click", "認領同意聯絡商機", "{opportunity_id}")),
     "F07": (("click", "切換 S02 績效"), ("click", "切回 S01 績效")),
     "F09": (("click", "選擇模型訊號訂閱"), ("click", "返回方案")),
     "F10": (
@@ -2272,7 +2297,7 @@ UI_STEPS: dict[str, tuple[tuple[str, ...], ...]] = {
     ),
     "X10": (
         ("click", "切換 S01 來源規則"), ("click", "展開建立下一版草稿"), ("click", "儲存 v2 草稿"), ("click", "模擬 v2 規則"),
-        ("click", "異人核准 v2 生效排程"), ("select", "篩選規則版本"), ("click", "行銷檢視 S01 績效"),
+        ("click", "異人核准 v2 生效排程"), ("select", "篩選規則版本", "1"), ("goto|reload", "行銷檢視 S01 績效", "/crm/funnel"),
     ),
     "flow-private": (
         ("click", "開啟親帶契約詳情"), ("click", "主管開啟親帶契約詳情"), ("click", "會員乙開啟親帶契約詳情"),
@@ -2308,10 +2333,11 @@ def _validate_ui_steps(item_id: str, item: dict[str, object], *, match_details: 
     ids = item["original_ids"]
     recorded = iter(item["ui_interactions"])
     for kind, target, *detail in UI_STEPS.get(item_id, ()):
+        allowed_kinds = tuple(kind.split("|"))
         wanted = target.format_map(ids)
         value = detail[0].format_map(ids) if detail and match_details else None
         require(
-            any(step["type"] == kind and step["target"] == wanted and (value is None or str(step.get("detail")) == value)
+            any(step["type"] in allowed_kinds and step["target"] == wanted and (value is None or str(step.get("detail")) == value)
                 for step in recorded),
             f"{item_id}: missing required UI step {kind} {wanted!r}" + (f" on {value!r}" if value else ""),
         )
@@ -2361,7 +2387,7 @@ def _check_screenshot_ref(
     return name
 
 
-def _validate_visible_fields(item_id: str, ids: dict, assertions: list, *, allow_missing: bool = False) -> None:
+def _validate_visible_fields(item_id: str, ids: dict, assertions: list, *, allow_missing: bool = False, allow_legacy_710: bool = False) -> None:
     """Check the observed column and complete value independently of passed/expected.
 
     A handoff may leave a sample missing, but only as an explicit null with its own screen readback.
@@ -2398,11 +2424,26 @@ def _validate_visible_fields(item_id: str, ids: dict, assertions: list, *, allow
                 and values == [("includes " + amount.split()[0], page) for amount in amounts],
                 "UC-15.normal: expected one ordered TWD gross, fee and net settlement")
     elif item_id == "X10":
+        def _require_unique_uuids(val: object, label: str, min_len: int = 1) -> list[str]:
+            require(
+                isinstance(val, list) and len(val) >= min_len
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in val)
+                and len(set(val)) == len(val),
+                f"X10: {label} must be >= {min_len} unique UUIDs",
+            )
+            return val  # type: ignore[return-value]
+
+        if "sales_s01" in ids:
+            _require_unique_uuids(ids["sales_s01"], "sales_s01")
         pair = []
         for version, key in (("v1", "baseline_rule_version"), ("v2", "rule_version")):
             if allow_missing and version == "v2":
                 require(ids["v2_mature_denominator"] is None and field("x10_v2_cohort_count") == (0, 0),
                         "X10: the missing v2 sample needs a null denominator and an empty v2 panel")
+                require(ids.get("v2_mature_opportunity_ids") is None,
+                        "X10: not_run v2 must not carry v2_mature_opportunity_ids")
+                require(not any(a["check"] in ("x10_v2_mature_denominator_visible", "x10_data_dual_mature_denominators") for a in assertions),
+                        "X10: not_run v2 must not claim v2 mature denominator assertions")
                 return
             value = exact(f"x10_{version}_mature_denominator_visible")
             rule = str(ids[key]).removeprefix("v")
@@ -2412,33 +2453,96 @@ def _validate_visible_fields(item_id: str, ids: dict, assertions: list, *, allow
             pair.append((match[1], match[3], rule))
         require(pair[0][:2] == pair[1][:2] and pair[0][2] == "1" and pair[1][2] != "1",
                 "X10: mismatched comparison pair")
+        if not allow_missing:
+            require(not any(a["check"] == "x10_v2_cohort_count" for a in assertions),
+                    "X10: passed item must not carry x10_v2_cohort_count=0")
+            dual = [a for a in assertions if a.get("kind") == "data" and a["check"] == "x10_data_dual_mature_denominators"]
+            expected_min = min(ids["v1_mature_denominator"], ids["v2_mature_denominator"])
+            require(len(dual) == 1 and dual[0]["expected"] == ">= 1" and dual[0]["actual"] == expected_min,
+                    "X10: passed item requires matching x10_data_dual_mature_denominators assertion")
+            funnel_page = str(field("x10_funnel_v1")[1])
+            for ver_idx, ver_tag in ((0, "v1"), (1, "v2")):
+                offer_val, month_val, _ = pair[ver_idx]
+                require(f"{offer_val}・{ver_tag}・{month_val}" in funnel_page,
+                        f"X10: x10_funnel_v1 is missing {ver_tag} cohort heading {offer_val}・{ver_tag}・{month_val}")
+            _require_unique_uuids(ids.get("v1_mature_opportunity_ids"), "v1_mature_opportunity_ids", ids["v1_mature_denominator"]) if not allow_legacy_710 else None
+            _require_unique_uuids(ids.get("v2_mature_opportunity_ids"), "v2_mature_opportunity_ids", ids["v2_mature_denominator"]) if not allow_legacy_710 else None
     elif item_id == "flow-sales":
+        if "sales_s01" in ids:
+            s01 = ids["sales_s01"]
+            require(
+                isinstance(s01, list) and len(s01) > 0
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in s01)
+                and len(set(s01)) == len(s01),
+                "flow-sales: sales_s01 must contain unique UUIDs",
+            )
         counts(exact("sales_mature_cohort_visible"), ids["mature_cohort_denominator"])
+        funnel_text = None
+        if not allow_missing and not allow_legacy_710:
+            funnel_rows = [a for a in assertions if a.get("kind") == "dom" and a.get("check") == "funnel_screening_visible"]
+            if len(funnel_rows) == 1 and isinstance(funnel_rows[0].get("actual"), str):
+                funnel_text = funnel_rows[0]["actual"]
         for key in ("upgrade", "renewal"):
             if allow_missing and ids[key + "_denominator"] is None:
                 field(f"sales_{key}_denominator_missing")
+                require(not any(a["check"] == f"sales_{key}_denominator_visible" for a in assertions),
+                        f"flow-sales: cannot have both missing and visible {key} denominator")
                 continue
+            require(not any(a["check"] == f"sales_{key}_denominator_missing" for a in assertions),
+                    f"flow-sales: cannot retain sales_{key}_denominator_missing alongside value")
             value = exact(f"sales_{key}_denominator_visible")
-            denominator = format(ids[key + "_denominator"], ",")
+            den_int = ids[key + "_denominator"]
+            require(type(den_int) is int and den_int > 0, f"flow-sales: {key}_denominator must be a positive integer")
+            denominator = format(den_int, ",")
             group = ids.get(key + "_group")
             if group:
                 pattern = re.escape(str(group)) + r" · [^·]+ · 分母 " + denominator
             else:
                 label = _check_non_empty_str(ids.get(key + "_label"), key + "_label")
                 pattern = "分母：" + re.escape(label) + " " + denominator + r" · 觀測 [0-9]+ · 待結果 [0-9]+"
+                if funnel_text is not None:
+                    require(
+                        f"分母：{label} —" not in funnel_text and f"分母：{label} 0" not in funnel_text,
+                        f"flow-sales: funnel_screening_visible contradicts positive {key}_denominator for {label!r}",
+                    )
             require(re.fullmatch(pattern, value), f"flow-sales: wrong {key} denominator field")
         contribution = ids["service_contribution"]
         if allow_missing and contribution is None:
             require(exact("sales_contribution_missing") == "—" and ids["economics_state"] != "complete",
                     "flow-sales: missing contribution must read — while economics are incomplete")
+            require(not any(a["check"] == "sales_contribution_visible" for a in assertions),
+                    "flow-sales: cannot have both missing and visible contribution")
             return
+        require(ids.get("economics_state") == "complete",
+                f"flow-sales: passed item requires economics_state=='complete', got {ids.get('economics_state')!r}")
+        require(not any(a["check"] == "sales_contribution_missing" for a in assertions),
+                "flow-sales: passed item must not retain sales_contribution_missing")
         require(type(contribution) in (int, float), "flow-sales: invalid contribution")
         try:
             rounded = Decimal(str(contribution)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
         except InvalidOperation as error:
             raise ValueError("flow-sales: invalid contribution") from error
-        require(rounded.is_finite() and exact("sales_contribution_visible") == format(rounded, ",f").rstrip("0").rstrip("."),
+        formatted_contrib = format(rounded, ",f").rstrip("0").rstrip(".")
+        require(rounded.is_finite() and exact("sales_contribution_visible") == formatted_contrib,
                 "flow-sales: wrong contribution")
+        if not allow_missing and not allow_legacy_710:
+            econ_text = str(field("sales_economics_visible")[1])
+            require("服務貢獻 —" not in econ_text and f"服務貢獻 {formatted_contrib}" in econ_text,
+                    "flow-sales: sales_economics_visible does not match complete service contribution")
+            rev, cost = ids.get("recognized_revenue"), ids.get("total_cost")
+            require(
+                type(rev) in (int, float) and type(cost) in (int, float)
+                and Decimal(str(rev)).is_finite() and Decimal(str(cost)).is_finite()
+                and abs((Decimal(str(rev)) - Decimal(str(cost))) - Decimal(str(contribution))) <= Decimal("0.02"),
+                "flow-sales: recognized_revenue - total_cost must match service_contribution",
+            )
+            m_ids = ids.get("mature_opportunity_ids")
+            require(
+                isinstance(m_ids, list) and len(m_ids) >= ids["mature_cohort_denominator"]
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in m_ids)
+                and len(set(m_ids)) == len(m_ids),
+                "flow-sales: mature_opportunity_ids must contain unique UUIDs",
+            )
     elif item_id == "flow-control":
         run, entry = ids["commission_run_id"], ids["commission_entry_id"]
         recipient, code = ids["commission_recipient_id"], ids["reversal_currency"]
@@ -3268,24 +3372,121 @@ def _validate_business_dom_values(
         require_contains("f05_signed_version", str(original_ids["report_version_id"]))
         require_contains("f05_signed_bundle", str(original_ids["bundle_manifest_sha256"]))
         require_contains("f05_signed_report", str(original_ids["report_sha256"]))
+        signed_report_dom = str(get_dom("f05_signed_report")["actual"])
+        require(
+            str(original_ids["report_version_id"]) in signed_report_dom
+            and str(original_ids["bundle_manifest_sha256"]) in signed_report_dom,
+            "F05: f05_signed_report must bind report_version_id and bundle_manifest_sha256",
+        )
+        sig_id = str(original_ids.get("signature_id") or "")
+        require(
+            UUID_RE.fullmatch(sig_id) is not None
+            and sig_id not in {
+                str(original_ids.get("review_case_id")),
+                str(original_ids.get("uploaded_version_id")),
+                str(original_ids.get("report_version_id")),
+            },
+            f"F05: signature_id {sig_id!r} must be a distinct signature UUID",
+        )
         require(original_ids["uploaded_version_id"] != original_ids["report_version_id"],
                 "F05: other report cannot satisfy draft signing")
         preview = str(get_dom("f05_signer_preview_visible")["actual"])
         require(
             f"將簽的精確版本 {original_ids['uploaded_version_id']}（v{original_ids['report_version_number']}）" in preview
-            and str(original_ids["signature_id"]) not in preview and str(original_ids["report_version_id"]) not in preview,
+            and sig_id not in preview and str(original_ids["report_version_id"]) not in preview,
             "F05: signer preview must show the uploaded revision only",
         )
     elif item_id == "F06":
+        opp_id = str(original_ids.get("opportunity_id") or "")
+        consent_id = str(original_ids.get("consent_evidence_id") or "")
+        owner_id = str(original_ids.get("owner_id") or "")
+        require(
+            all(UUID_RE.fullmatch(v) for v in (opp_id, consent_id, owner_id))
+            and len({opp_id, consent_id, owner_id}) == 3,
+            "F06: opportunity_id, consent_evidence_id and owner_id must be 3 distinct UUIDs",
+        )
+        require(
+            type(original_ids.get("active_rule")) is int and original_ids["active_rule"] > 0
+            and original_ids.get("rule_version") == f"v{original_ids['active_rule']}",
+            "F06: rule_version must match positive integer active_rule",
+        )
+        require(
+            original_ids.get("claimable_opportunity_id") == opp_id
+            and "f06_handoff_reason" not in original_ids
+            and "sample_assigned_opportunity_id" not in original_ids,
+            "F06: passed item must not carry handoff/assigned-sample fields",
+        )
+        require(
+            not any(a.get("check") == "f06_claimable_s01_count" and a.get("actual") == 0 for a in assertions),
+            "F06: passed item cannot report f06_claimable_s01_count=0",
+        )
+        require(
+            type(original_ids.get("before_version")) is int and original_ids["before_version"] >= 1
+            and original_ids.get("opportunity_version") == original_ids["before_version"] + 1,
+            "F06: opportunity_version must increment before_version by 1",
+        )
         require_contains("F06_visible", "新客有效留資／行銷聯絡")
-        require_exact_str("F06_consent", str(original_ids["consent_evidence_id"])[:8])
-        require_exact_str("F06_claimed", str(original_ids["owner_id"])[:8] + "…")
+        f06_page = str(get_dom("F06_visible")["actual"])
+        require(" 未指派 " in f06_page, "F06: pre-claim F06_visible must contain an unassigned row")
+        require_exact_str("F06_before", "未指派")
+        require_exact_str("F06_consent", consent_id[:8])
+        require_exact_str("F06_claimed", owner_id[:8] + "…")
     elif item_id == "F07":
         require_contains("F07_visible", "績效")
+        f07_page = str(get_dom("F07_visible")["actual"])
         sample, denominator = original_ids["sample"], original_ids["denominator"]
-        require(all(type(v) is int and v > 0 for v in (sample, denominator)), "F07: invalid mature cohort")
-        require_exact_str("F07_cohort", f"{original_ids['offer']}・{original_ids['rule_version']}・{original_ids['month']}")
+        assigned, immature = original_ids.get("assigned"), original_ids.get("immature")
+        obs_days = original_ids.get("observation_window_days")
+        segment, campaign = original_ids.get("segment"), original_ids.get("campaign")
+        require(
+            all(type(v) is int and v > 0 for v in (sample, denominator)) and sample == denominator,
+            f"F07: sample ({sample!r}) must equal positive denominator ({denominator!r})",
+        )
+        require(
+            type(assigned) is int and assigned >= denominator
+            and type(immature) is int and immature >= 0
+            and assigned == sample + immature,
+            f"F07: assigned ({assigned!r}) must equal sample ({sample}) + immature ({immature!r})",
+        )
+        require(type(obs_days) is int and obs_days > 0, f"F07: invalid observation_window_days {obs_days!r}")
+        require(
+            isinstance(segment, str) and segment.strip() != ""
+            and isinstance(campaign, str) and campaign.strip() != "",
+            "F07: missing segment or campaign",
+        )
+        mature_ids = original_ids.get("mature_opportunity_ids")
+        require(
+            isinstance(mature_ids, list) and len(mature_ids) == assigned
+            and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in mature_ids)
+            and len(set(mature_ids)) == len(mature_ids),
+            f"F07: mature_opportunity_ids must contain {assigned} unique UUIDs",
+        )
+        if "sales_s01" in original_ids:
+            s01 = original_ids["sales_s01"]
+            require(
+                isinstance(s01, list) and len(s01) > 0
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in s01)
+                and len(set(s01)) == len(s01),
+                "F07: sales_s01 must contain unique UUIDs",
+            )
+        heading = f"{original_ids['offer']}・{original_ids['rule_version']}・{original_ids['month']}"
+        window_meta = f"{segment}／{campaign}・{obs_days} 天觀察期"
+        require_exact_str("F07_cohort", heading)
+        require_exact_str("F07_window", window_meta)
         require_exact_str("F07_sample", f"{sample}／{denominator}")
+        bam = [a for a in assertions if a.get("kind") == "data" and a["check"] == "F07_before_after_match"]
+        require(len(bam) == 1 and bam[0].get("passed") is True and bam[0].get("expected") == bam[0].get("actual"),
+                "F07: missing matching F07_before_after_match data assertion")
+        # Bind claimed cohort heading, window and sample/denominator inside the pre-switch DOM slice.
+        pos = f07_page.find(heading)
+        require(pos >= 0, f"F07: F07_visible missing heading {heading!r}")
+        after_heading = f07_page[pos + len(heading):]
+        next_match = re.search(r"[^\s]+・v\d+・\d{4}-\d{2}|規則版本比較", after_heading)
+        cohort_slice = after_heading[:next_match.start()] if next_match else after_heading
+        require(
+            window_meta in cohort_slice and f"來源整體" in cohort_slice and f"{sample}／{denominator}" in cohort_slice,
+            f"F07: F07_visible slice for {heading!r} does not show {window_meta!r} and {sample}／{denominator}",
+        )
     elif item_id == "F08":
         require_contains("F08_visible", "PSP 與銀行差異")
         require_exact_str("F08_trace_recognition_run", str(original_ids["revenue_run_id"]))
@@ -3347,8 +3548,14 @@ def _validate_business_dom_values(
     elif item_id == "X4":
         require_exact_str("x4_decision", str(original_ids["decision_id"]))
     elif item_id == "X7":
-        require_contains("x7_delivery_visible", str(original_ids["model_delivery"]))
-        require_actual_contains("x7_delivery_visible", str(original_ids["model_publication"]))
+        pub_id = str(original_ids["model_publication"])
+        deliv_id = str(original_ids["model_delivery"])
+        x7_row = get_dom("x7_delivery_visible")
+        require(
+            x7_row["expected"] in (f"includes {pub_id} 交付 {deliv_id}", f"includes {deliv_id}")
+            and f"{pub_id} 交付 {deliv_id}" in str(x7_row["actual"]),
+            f"X7: x7_delivery_visible must bind '{pub_id} 交付 {deliv_id}', got {x7_row!r}",
+        )
     elif item_id == "X8":
         _validate_x8_readbacks(original_ids, assertions)
     elif item_id == "X9":
@@ -3799,17 +4006,26 @@ def _validate_x1_recipients(ids: dict[str, object], assertions: list[dict[str, o
     require(all(len(found) == 1 for name, found in rows.items() if name.startswith("x1_")), "X1: ambiguous readback")
     seen = {name: found[0]["actual"] for name, found in rows.items()}
     listed = str(seen.get("x1_model_delivery_visible"))
+    require(f"發布 {ids['publication_id']}" in listed, "X1: missing publication heading in x1_model_delivery_visible")
+    total_counts = [int(m) for m in re.findall(r"共\s+(\d+)\s+筆", listed)]
+    require(
+        len(total_counts) >= 1 and all(c == len(recipients) for c in total_counts),
+        f"X1: x1_model_delivery_visible row totals {total_counts!r} do not match recipient count {len(recipients)}",
+    )
     require(seen.get("x1_publication_row_count") == len(recipients), "X1: the publication lists other deliveries")
     for n, r in enumerate(recipients, 1):
-        require(_contains_field(listed, f"{ids['publication_id']} 交付 {r['delivery_id']}"),
-                f"X1: delivery {r['delivery_id']} is not listed under the publication")
+        row_prefix = f"{ids['publication_id']} 交付 {r['delivery_id']} {r['customer_id'][:8]}…"
+        require(_contains_field(listed, row_prefix),
+                f"X1: delivery row {row_prefix!r} is not listed under the publication")
+        state_txt = str(seen.get(f"x1_recipient_{n}_state"))
         require(
             r["state"] in ("accepted", "sent", "delivered")
             and datetime.fromisoformat(str(r["accepted_at"])).utcoffset() is not None
             and r["content_sha256"] == ids["content_sha256"] == seen.get(f"x1_recipient_{n}_content")
             and seen.get(f"x1_recipient_{n}_delivery") == f"會員 {r['customer_id']} · 交付 {r['delivery_id']}"
-            and f" 目前狀態：{r['state']}・" in str(seen.get(f"x1_recipient_{n}_state"))
-            and str(r["delivery_id"]) in str(seen.get(f"x1_recipient_{n}_state"))
+            and f" 目前狀態：{r['state']}・" in state_txt
+            and str(ids["publication_id"]) in state_txt
+            and str(r["delivery_id"]) in state_txt
             and seen.get(f"x1_recipient_{n}_receipt") == f"回執 {r['receipt_id']} · 事件 {r['event_id']}",
             f"X1: recipient {n} is not backed by its own screen readback",
         )
@@ -3938,6 +4154,12 @@ def _validate_not_run_handoff(item_id: str, item: dict[str, object], contract: d
     require(not absent_checks & shown, f"{item_id}: handoff shows checks it reports as missing: {sorted(absent_checks & shown)}")
     if item_id == "X1":
         _validate_x1_steps(item)
+    elif item_id == "F06":
+        require(
+            [(s["type"], s["target"], s.get("detail")) for s in item["ui_interactions"]]
+            == [("select", "S01 規則版本", str(ids.get("active_rule")))],
+            f"F06: handoff ui_interactions must select active_rule {ids.get('active_rule')!r}",
+        )
     else:
         _validate_ui_steps(item_id, item)
     if item_id == "F06":
@@ -4236,12 +4458,56 @@ def _validate_item(
                 f"UC-15.recovered: uc15_f21_settlement_source_visible must include settlement_import_id: {r_settle!r}",
             )
         if item_id in {"UC-15.normal", "X10", "flow-sales", "flow-control"}:
-            _validate_visible_fields(item_id, original_ids, assertions)
+            _validate_visible_fields(item_id, original_ids, assertions, allow_legacy_710=published_710)
         if item_id == "X10":
             _validate_x10_dual_control(original_ids, http_responses, assertions)
         _validate_business_dom_values(item_id, original_ids, assertions)
+        if item_id == "UC-19.return":
+            wi_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == "GET /api/v1/people/work-items"]
+            require(
+                len(wi_asserts) == 5 and all(str(a.get("actual")) == "200" for a in wi_asserts),
+                f"UC-19.return: expected 5 passing GET /api/v1/people/work-items HTTP assertions, got {len(wi_asserts)}",
+            )
+            rec_data = [a for a in assertions if a.get("kind") == "data" and a.get("check") == "uc19_recuse_refreshed_unassigned"]
+            asg_data = [a for a in assertions if a.get("kind") == "data" and a.get("check") == "uc19_assign_refreshed_new_assignee"]
+            require(
+                len(rec_data) == 1 and rec_data[0].get("actual") == {"revision": original_ids["recuse_revision"], "assignee_id": None},
+                "UC-19.return: missing or mismatched uc19_recuse_refreshed_unassigned assertion",
+            )
+            require(
+                len(asg_data) == 1 and asg_data[0].get("actual") == {"revision": original_ids["work_version"], "assignee_id": original_ids["reassigned_staff_id"]},
+                "UC-19.return: missing or mismatched uc19_assign_refreshed_new_assignee assertion",
+            )
+        elif item_id == "F19":
+            wi_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == "GET /api/v1/people/work-items"]
+            require(
+                len(wi_asserts) >= 1 and all(str(a.get("actual")) == "200" for a in wi_asserts),
+                "F19: missing passing GET /api/v1/people/work-items HTTP assertion",
+            )
+        elif item_id == "X8":
+            rec_check = f"GET /api/v1/operations/recovery/{original_ids['pending_refund_id']}"
+            rec_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == rec_check]
+            require(
+                len(rec_asserts) >= 1 and all(str(a.get("actual")) == "200" for a in rec_asserts),
+                f"X8: missing passing {rec_check} HTTP assertion",
+            )
+        elif item_id == "flow-sales":
+            s02_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == "GET /api/v1/crm/sources/S02/cohorts"]
+            require(
+                len(s02_asserts) >= 1 and all(str(a.get("actual")) == "200" for a in s02_asserts),
+                "flow-sales: missing passing GET /api/v1/crm/sources/S02/cohorts HTTP assertion",
+            )
 
         allowed_roles = set(VALID_SYNTHETIC_ROLES)
+        if item_id == "F06":
+            s01_rules = [r for r in http_responses if r.get("method") == "GET" and r.get("path") == "/api/v1/crm/sources/S01" and r.get("status") == 200 and r.get("role") == "sales"]
+            require(len(s01_rules) >= 1, "F06: missing GET /api/v1/crm/sources/S01 readback")
+            get_opp_idx = next((idx for idx, r in enumerate(http_responses) if r.get("method") == "GET" and r.get("path") == f"/api/v1/crm/opportunities/{original_ids['opportunity_id']}" and r.get("status") == 200 and r.get("role") == "sales"), None)
+            post_idx = next((idx for idx, r in enumerate(http_responses) if r.get("method") == "POST" and r.get("path") == f"/api/v1/crm/opportunities/{original_ids['opportunity_id']}/next-actions" and r.get("status") == 201 and r.get("role") == "sales"), None)
+            require(get_opp_idx is not None and post_idx is not None and get_opp_idx < post_idx,
+                    "F06: GET opportunity must precede POST next-actions")
+            after_wl = [r for r in http_responses[post_idx + 1:] if r.get("method") == "GET" and r.get("path") == "/api/v1/crm/worklists" and r.get("status") == 200 and r.get("role") == "sales"]
+            require(len(after_wl) >= 1, "F06: missing post-claim GET /api/v1/crm/worklists readback")
         if item_id == "X9":
             cross_id = original_ids.get("cross_tenant_identity")
             require(
@@ -5254,6 +5520,95 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
             a, b = observed[source].get(left), observed[target].get(right)
             require(a is not None and _exact_equal(a, b),
                     f"{target}: inconsistent {right} received from {source}.{left}")
+    # Bind flow-model to F05, X7, and X1 even when they remain not_run handoffs.
+    if "flow-model" in observed:
+        fm = observed["flow-model"]
+        if "F05" in by_id:
+            f05 = by_id["F05"]["original_ids"]
+            for left, right in (
+                ("report_version_id", "report_version_id"),
+                ("signature_id", "signature_id"),
+                ("bundle_manifest_sha256", "bundle_manifest_sha256"),
+            ):
+                a, b = fm.get(left), f05.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"F05: inconsistent {right} received from flow-model.{left}")
+        if "X7" in by_id:
+            x7 = by_id["X7"]["original_ids"]
+            for left, right in (
+                ("publication_id", "model_publication"),
+                ("delivery_id", "model_delivery"),
+                ("report_version_id", "report_version_id"),
+            ):
+                a, b = fm.get(left), x7.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"X7: inconsistent {right} received from flow-model.{left}")
+        if "X1" in by_id:
+            x1 = by_id["X1"]["original_ids"]
+            for left, right in (
+                ("decision_id", "decision_id"),
+                ("publication_id", "publication_id"),
+                ("delivery_id", "delivery_id"),
+                ("content_sha256", "content_sha256"),
+            ):
+                a, b = fm.get(left), x1.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"X1: inconsistent {right} received from flow-model.{left}")
+            x1_recips = x1.get("recipients") if isinstance(x1.get("recipients"), list) else []
+            matched_r = [r for r in x1_recips if isinstance(r, dict) and r.get("delivery_id") == fm.get("delivery_id")]
+            require(len(matched_r) == 1, "X1: recipients must contain exactly one flow-model delivery entry")
+            mr = matched_r[0]
+            for left, right in (
+                ("customer_id", "customer_id"),
+                ("receipt_id", "receipt_id"),
+                ("receipt_event_id", "event_id"),
+                ("content_sha256", "content_sha256"),
+            ):
+                a, b = fm.get(left), mr.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"X1: recipient {right} does not match flow-model.{left}")
+    # Reject cross-item ID borrowing into X1 from F11 or X3 (for both passed and not_run).
+    if "X1" in by_id:
+        x1 = by_id["X1"]["original_ids"]
+        x1_recips = x1.get("recipients") if isinstance(x1.get("recipients"), list) else []
+        if "F11" in by_id:
+            f11 = by_id["F11"]["original_ids"]
+            if f11.get("publication_id") != x1.get("publication_id"):
+                f11_foreign_ids = {
+                    f11.get(k) for k in (
+                        "model_delivery", "private_delivery", "unknown_delivery",
+                        "correction_id", "receipt_id", "event_id", "publication_id",
+                        "correction_publication_id", "withdrawn_publication_id",
+                    ) if isinstance(f11.get(k), str)
+                }
+                for r in x1_recips:
+                    if isinstance(r, dict):
+                        for fk in ("delivery_id", "receipt_id", "event_id"):
+                            require(r.get(fk) not in f11_foreign_ids,
+                                    f"X1: recipient {fk} cannot borrow F11 ID {r.get(fk)!r}")
+        if "X3" in by_id:
+            x3_cid = by_id["X3"]["original_ids"].get("customer_id")
+            if isinstance(x3_cid, str):
+                for r in x1_recips:
+                    if isinstance(r, dict):
+                        require(r.get("customer_id") != x3_cid,
+                                f"X1: recipient cannot borrow not_suitable X3 customer_id {x3_cid!r}")
+    # Reject F06 borrowing already-assigned flow-sales opportunity or F11 IDs as consent.
+    if "F06" in observed:
+        f06 = observed["F06"]
+        if "flow-sales" in by_id:
+            require(f06.get("opportunity_id") != by_id["flow-sales"]["original_ids"].get("opportunity_id"),
+                    "F06: opportunity_id cannot reuse flow-sales assigned opportunity")
+        if "F11" in by_id:
+            f11 = by_id["F11"]["original_ids"]
+            f11_ids = {
+                f11.get(k) for k in (
+                    "model_delivery", "private_delivery", "unknown_delivery",
+                    "correction_id", "receipt_id", "event_id", "publication_id",
+                ) if isinstance(f11.get(k), str)
+            }
+            require(f06.get("consent_evidence_id") not in f11_ids,
+                    "F06: consent_evidence_id cannot borrow F11 ID")
     # X8 stays not_run without a replay button, but it still reads the same refund on its own page.
     x8_ids = by_id["X8"]["original_ids"] if "X8" in by_id else {}
     if "flow-control" in observed and "synthetic_webhook_replay" in x8_ids:
@@ -6480,13 +6835,22 @@ def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[
     mature = [c for c in cohorts if (c.get("denominator") or 0) > 0 and c.get("success_rate") is not None]
     dev10["crm_mature"] = {
         "mature_s01_count": len(mature),
+        "mature_opportunity_ids": list(mature[0].get("opportunity_ids") or []) if mature else [],
         "first_mature": (
             {
                 "rule_number": mature[0].get("rule_number"),
+                "offer": mature[0].get("offer"),
                 "month": mature[0].get("month"),
+                "segment": mature[0].get("segment"),
+                "campaign": mature[0].get("campaign"),
+                "maturity_days": mature[0].get("maturity_days"),
+                "assigned": mature[0].get("assigned"),
+                "immature": mature[0].get("immature"),
+                "minimum_sample": mature[0].get("minimum_sample"),
                 "sample": mature[0].get("sample"),
                 "denominator": mature[0].get("denominator"),
                 "success_rate": mature[0].get("success_rate"),
+                "opportunity_ids": list(mature[0].get("opportunity_ids") or []),
             }
             if mature else None
         ),

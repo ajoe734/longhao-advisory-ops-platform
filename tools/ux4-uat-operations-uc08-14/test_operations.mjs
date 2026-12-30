@@ -38,6 +38,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
 const RUN_OPERATIONS = join(HERE, "run_operations.py");
 const MANUAL_MATRIX = join(REPO_ROOT, "tests/e2e/ux4_uat/windows/manual_matrix.json");
+const MATRIX_BY_ID = new Map(Object.entries(JSON.parse(readFileSync(MANUAL_MATRIX, "utf8"))));
 
 const SETUP_COMMANDS = [
   "node", "npm", "product", "archive", "venv",
@@ -71,14 +72,16 @@ function makePassedItem(id, images, dir) {
     writeFileSync(join(dir, beforeName), pngBefore);
     writeFileSync(join(dir, afterName), pngAfter);
   }
+  const m = MATRIX_BY_ID.get(id);
+  assert.ok(m, `missing matrix entry for ${id}`);
   const item = {
     id,
-    frame: "F11",
-    role: "service-agent",
-    roles_used: ["service-agent"],
-    action: "synthetic action",
-    expected: "synthetic expected",
-    start_ref: "model.delivery",
+    frame: m.frame,
+    role: m.role,
+    roles_used: [m.role],
+    action: m.action,
+    expected: m.expected,
+    start_ref: m.start_ref,
     status: "passed",
     ui_interactions: [{ type: "click", target: "簽署與受眾快照" }],
     assertions: [{ check: "dom_ok", passed: true, expected: "ok", actual: "ok" }],
@@ -115,9 +118,18 @@ function makePassedItem(id, images, dir) {
     item.original_ids.after_cohorts = [
       { offer: "offer", ruleVersion: "v1", month: "2026-12", segment: "新客", campaign: "批", maturityDays: 30 },
     ];
+    item.assertions = [
+      { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_active_status_before", passed: true, expected: true, actual: true },
+      { check: "s01_cohort_cards_parsed_before", passed: true, expected: 1, actual: 1 },
+      { check: "s02_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s02_active_status_switched", passed: true, expected: true, actual: true },
+      { check: "s01_return_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_active_status_after", passed: true, expected: true, actual: true },
+      { check: "s01_cohort_conditions_unchanged_after_roundtrip", passed: true, expected: { diffs: [] }, actual: { diffs: [], after: item.original_ids.after_cohorts } },
+    ];
   }
   if (id === "UC-12.normal") {
-    item.frame = "F07";
     Object.assign(item, s01Roundtrip);
     item.original_ids = {
       source: "S01",
@@ -127,6 +139,13 @@ function makePassedItem(id, images, dir) {
       mature_cohorts_count: 1,
       mature_sample: 2,
       mature_denominator: 2,
+      mature_assigned: 2,
+      mature_immature: 0,
+      minimum_sample: 3,
+      mature_opportunity_ids: [
+        "00000000-0000-4000-8000-000000000101",
+        "00000000-0000-4000-8000-000000000102",
+      ],
       observation_window_days: 30,
       comparisons_count: 0,
       mature_cohort: { offer: "offer", month: "2026-12", segment: "新客", campaign: "批" },
@@ -1150,6 +1169,8 @@ test("DEV-10 UC-12.normal pure helpers verify post-roundtrip mature denominator,
   });
   assert.equal(parseSampleDenominatorCell("樣本不足"), null);
 
+  const opp1 = "00000000-0000-4000-8000-000000000201";
+  const opp2 = "00000000-0000-4000-8000-000000000202";
   const apiCohort = {
     offer: "online@offer-2026.11",
     rule_number: 1,
@@ -1157,8 +1178,12 @@ test("DEV-10 UC-12.normal pure helpers verify post-roundtrip mature denominator,
     segment: "初次接觸",
     campaign: "合成來源批次",
     maturity_days: 7,
+    assigned: 2,
+    immature: 0,
+    minimum_sample: 3,
     sample: 2,
     denominator: 2,
+    opportunity_ids: [opp1, opp2],
   };
   const validCard = {
     heading: "online@offer-2026.11・v1・2026-12",
@@ -1174,10 +1199,41 @@ test("DEV-10 UC-12.normal pure helpers verify post-roundtrip mature denominator,
   assert.equal(ok.ruleAndWindowMatched, true);
   assert.deepEqual(ok.reasons, []);
 
+  // M invariant rejections: sample != denominator, assigned != sample + immature, duplicate opportunity_ids
+  assert.equal(matchMatureCohortInDom([{ ...apiCohort, sample: 2, denominator: 3 }], [validCard]).denominatorMatched, false);
+  assert.equal(matchMatureCohortInDom([{ ...apiCohort, assigned: 3, immature: 0 }], [validCard]).denominatorMatched, false);
+  assert.equal(matchMatureCohortInDom([{ ...apiCohort, opportunity_ids: [opp1, opp1] }], [validCard]).denominatorMatched, false);
+
   // Zero-denominator immature response -> hasMature: false
-  const immature = matchMatureCohortInDom([{ ...apiCohort, sample: 0, denominator: 0 }], [validCard]);
+  const immature = matchMatureCohortInDom([{ ...apiCohort, sample: 0, denominator: 0, assigned: 0, immature: 0, opportunity_ids: [] }], [validCard]);
   assert.equal(immature.hasMature, false);
   assert.equal(immature.matureCount, 0);
+
+  // Group 4 bundle negatives: expected.denominator=0 & 2/20 (JS & Python parity)
+  for (const [label, mutate] of [
+    ["expected_denominator_0", it => {
+      it.assertions.find(a => a.check === "s01_mature_denominator_visible_after_roundtrip").expected.denominator = 0;
+    }],
+    ["sample_2_denominator_20", it => {
+      it.original_ids.mature_denominator = 20;
+      const a = it.assertions.find(a => a.check === "s01_mature_denominator_visible_after_roundtrip");
+      a.expected.denominator = 20;
+      a.actual.denominator = 20;
+      a.actual.cell = "2／20・樣本不足（至少 3）";
+    }],
+    ["duplicate_opportunity_ids", it => {
+      it.original_ids.mature_opportunity_ids = [opp1, opp1];
+    }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
+        mutate(ops.items.find(i => i.id === "UC-12.normal"));
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.normal")), `JS should reject ${label}`);
+      const res = runVerify(dir, receiptHash, "uc08-uc14");
+      assert.notEqual(res.status, 0, `Python should reject ${label}`);
+    });
+  }
 
   // Mismatched DOM denominator -> denominatorMatched: false
   const badDenom = matchMatureCohortInDom([apiCohort], [{

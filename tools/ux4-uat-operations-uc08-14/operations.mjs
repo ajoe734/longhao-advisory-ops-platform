@@ -1528,6 +1528,19 @@ export function parseSampleDenominatorCell(text) {
   };
 }
 
+const COHORT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function isUniqueUuidList(value, expectedLength = null) {
+  if (!Array.isArray(value)) return false;
+  if (expectedLength !== null && value.length !== expectedLength) return false;
+  const set = new Set();
+  for (const id of value) {
+    if (typeof id !== "string" || !COHORT_UUID_RE.test(id) || set.has(id)) return false;
+    set.add(id);
+  }
+  return true;
+}
+
 export function matchMatureCohortInDom(apiCohorts, domCards) {
   const list = Array.isArray(apiCohorts) ? apiCohorts : [];
   const matureApi = list.filter(c => c && Number.isInteger(c.denominator) && c.denominator > 0);
@@ -1550,6 +1563,19 @@ export function matchMatureCohortInDom(apiCohorts, domCards) {
   if (!Number.isInteger(apiCohort.maturity_days) || apiCohort.maturity_days < 1) {
     reasons.push(`invalid api maturity_days: ${String(apiCohort.maturity_days)}`);
   }
+  if (apiCohort.sample !== apiCohort.denominator) {
+    reasons.push(`api sample (${String(apiCohort.sample)}) must equal denominator (${String(apiCohort.denominator)})`);
+  }
+  const hasAssignedSplit = Number.isInteger(apiCohort.assigned) && apiCohort.assigned >= apiCohort.denominator
+    && Number.isInteger(apiCohort.immature) && apiCohort.immature >= 0
+    && apiCohort.assigned === apiCohort.sample + apiCohort.immature;
+  if (!hasAssignedSplit) {
+    reasons.push(`invalid api assigned/immature split: assigned=${String(apiCohort.assigned)} sample=${String(apiCohort.sample)} immature=${String(apiCohort.immature)}`);
+  }
+  const hasUniqueIds = hasAssignedSplit && isUniqueUuidList(apiCohort.opportunity_ids, apiCohort.assigned);
+  if (!hasUniqueIds) {
+    reasons.push(`invalid api opportunity_ids: expected ${String(apiCohort.assigned)} unique UUIDs`);
+  }
   const expectedRuleVersion = Number.isInteger(apiCohort.rule_number) ? `v${apiCohort.rule_number}` : null;
   const cards = Array.isArray(domCards) ? domCards : [];
   const domCard = cards.find(card => {
@@ -1567,10 +1593,14 @@ export function matchMatureCohortInDom(apiCohorts, domCards) {
     reasons.push("matching mature cohort card not found in post-roundtrip DOM");
   }
   const denominatorMatched = Boolean(
+    hasAssignedSplit &&
+    hasUniqueIds &&
+    apiCohort.sample === apiCohort.denominator &&
     domCard &&
     domCard.overall &&
     domCard.overall.sample === apiCohort.sample &&
     domCard.overall.denominator === apiCohort.denominator &&
+    domCard.overall.sample === domCard.overall.denominator &&
     domCard.overall.denominator > 0,
   );
   if (!denominatorMatched) {
@@ -1635,9 +1665,12 @@ async function readDomCohortDetails(page, perf, sourceCode) {
 async function runUc12Normal(ctx) {
   const initRes = await openCrmSource(ctx, "sales-supervisor", "/crm/funnel", "S01", true);
   ctx.check("s01_cohorts_200", initRes.status() === 200, 200, initRes.status());
+  const initBody = await initRes.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
   await perf.waitFor();
   await ctx.ensureVisibleInViewport(perf, "UC-12.normal cohort maturity", "start");
+  const beforeSnap = await readDomCohortDetails(ctx.page, perf, "S01");
+  const beforeMatch = matchMatureCohortInDom(initBody.cohorts, beforeSnap.cards);
   await ctx.before();
 
   // Switch away to S02 and verify banner changes before returning to S01.
@@ -1676,6 +1709,21 @@ async function runUc12Normal(ctx) {
   }
 
   const apiC = match.apiCohort;
+  const beforeC = beforeMatch.apiCohort;
+  const sortedIds = arr => Array.isArray(arr) ? [...arr].sort() : [];
+  assert.ok(
+    beforeMatch.hasMature && beforeC &&
+    beforeC.offer === apiC.offer &&
+    beforeC.month === apiC.month &&
+    beforeC.rule_number === apiC.rule_number &&
+    beforeC.maturity_days === apiC.maturity_days &&
+    beforeC.sample === apiC.sample &&
+    beforeC.denominator === apiC.denominator &&
+    beforeC.assigned === apiC.assigned &&
+    beforeC.immature === apiC.immature &&
+    JSON.stringify(sortedIds(beforeC.opportunity_ids)) === JSON.stringify(sortedIds(apiC.opportunity_ids)),
+    "UC-12.normal mature cohort changed across S01 -> S02 -> S01 roundtrip",
+  );
   const expectedRuleVersion = Number.isInteger(apiC.rule_number) ? `v${apiC.rule_number}` : null;
   ctx.check(
     "s01_mature_denominator_visible_after_roundtrip",
@@ -1707,6 +1755,10 @@ async function runUc12Normal(ctx) {
     mature_cohorts_count: match.matureCount,
     mature_sample: apiC.sample ?? null,
     mature_denominator: apiC.denominator ?? null,
+    mature_assigned: apiC.assigned ?? null,
+    mature_immature: apiC.immature ?? null,
+    minimum_sample: apiC.minimum_sample ?? null,
+    mature_opportunity_ids: Array.isArray(apiC.opportunity_ids) ? [...apiC.opportunity_ids] : [],
     observation_window_days: apiC.maturity_days ?? null,
     comparisons_count: backBody.comparisons?.length ?? 0,
     mature_cohort: {
