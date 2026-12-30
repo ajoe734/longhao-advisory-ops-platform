@@ -10,7 +10,7 @@ import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
 import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
-import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
+import { FetchM03Api, KycWorkbench, failedState as m03Failed } from "../features/kyc_suitability";
 import { AvailableServices } from "../features/matching/AvailableServices";
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
 import { MemberPortfolioScreen } from "../features/member_portfolio/MemberPortfolioScreen";
@@ -600,17 +600,4 @@ export function KycScreen({ path, template, fetcher }: ScreenProps) {
     } catch (failure) { setError(describe(failure)); }
   };
   return <><ActionError error={error} /><KycWorkbench state={state} documents={[]} onReload={reload} onDecide={decide} /></>;
-}
-
-export function SuitabilityScreen({ path, template, fetcher }: ScreenProps) {
-  const id = routeParam(path, template);
-  const api = useMemo(() => new FetchM03Api("/api/v1", fetcher), [fetcher]);
-  const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M03View<SuitabilityAssessment>>(
-    () => id ? api.getSuitabilityAssessment(id).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m03Failed<SuitabilityAssessment>(failure))
-      : Promise.resolve({ kind: "empty" as const, message: "請由申請或既有深連結開啟適合度評估。" }),
-    { kind: "loading" }, [api, id],
-  );
-  return <><ActionError error={error} /><SuitabilityDetail state={state} onReload={reload} onReassess={() => setError("重新評估需要原申請的問卷與版本資料；請從申請審查流程重新發起。")} /></>;
 }

@@ -3,11 +3,13 @@ import { useDraft } from "../../shell/drafts";
 import { addDays, idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
 import { M13ApiError } from "../service_cases/api";
-import type { CaseState, InteractionDirection, ServiceResponse } from "../service_cases/types";
+import { CASE_STATE, CHANNELS, DECISION, DELIVERY, DIRECTION, RESPONSE_CHANNELS } from "../service_cases/labels";
+import type { ServiceResponse } from "../service_cases/types";
 import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } from "./api";
-import { CaseContext, citable, type CaseAction } from "./CaseContext";
-import { CHANNELS, SERVICE_ORIGINS } from "./CaseIntake";
+import { CaseContext, citable, queueLabel, restrictedHandoff, type CaseAction } from "./CaseContext";
+import { SERVICE_ORIGINS } from "./CaseIntake";
 import { ServiceCostEvidence } from "./ServiceCostEvidence";
+import { refusal } from "./useCommand";
 
 type Command =
   | { action: "add_case_interaction" | "escalate_service_case" | "assign_service_case" | "record_service_fulfillment" | "draft_service_response" }
@@ -141,20 +143,6 @@ const OUTCOME = {
   follow_up_required: "需後續處理",
 };
 
-const CASE_STATE: Record<CaseState, string> = {
-  new: "新受理", triaged: "已分流", assigned: "已指派", waiting_customer: "待客戶回覆",
-  waiting_internal: "待內部處理", resolved: "已結案", closed: "已關閉", reopened: "已重開",
-};
-
-const DIRECTION: Record<InteractionDirection, string> = {
-  inbound: "客戶來訊", outbound: "對客發送", internal: "內部筆記",
-};
-
-const DELIVERY = {
-  queued: "已排程", accepted: "通路已接受", sent: "已送出", delivered: "已送達",
-  failed: "送出失敗", unknown: "結果待查", cancelled: "已取消", expired: "已過期",
-};
-
 type Edits = Record<string, Record<string, string>>;
 
 // Keep unsent controls above the loading/error branches. Only opted-in forms
@@ -232,6 +220,7 @@ function toUtc(local: string) { return new Date(local).toISOString(); }
 
 function readable(error: unknown, interrupted = "作業失敗，請重試。") {
   if (error instanceof M13ApiError && error.problem.status === 412) return "案件已更新，請核對新版本後再送出。";
+  if (error instanceof M13ApiError) return refusal(error);
   // The browser words a lost connection or a cut-off body in its own language.
   if (error instanceof TypeError || error instanceof SyntaxError) return interrupted;
   return error instanceof Error && error.message ? error.message : interrupted;
@@ -309,7 +298,10 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
         }
         setSnapshot({ observed, caseRow, contacts, workflow, fulfillments });
       }, (error: unknown) => {
-        if (active) setLoadError(readable(error, "原案未完整載入，無法確認原問題與前次承諾。未送出的內容仍會保留。"));
+        if (!active) return;
+        const refused = error instanceof M13ApiError && [403, 404].includes(error.problem.status);
+        setLoadError(refused ? "目前身分無權查看此案件，或案件不存在。"
+          : "原案未完整載入，無法確認原問題與前次承諾。未送出的內容仍會保留。");
       });
     return () => { active = false; };
     // The position objects are stable until their own timeline is changed.
@@ -331,7 +323,8 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
       if (status && status >= 400 && status < 500 && status !== 408) {
         const reload = [401, 403, 404, 412].includes(status);
         if (!retry) {
-          update(undefined, { error: readable(failure), reload });
+          const staleResearch = failure instanceof M13ApiError && failure.problem.code === "publication_not_usable";
+          update(undefined, { error: readable(failure), reload: reload || staleResearch });
           return;
         }
         // A refused retry alone cannot settle the original, possibly committed POST.
@@ -379,7 +372,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
       <p>{item.work_queue === "advisory" ? "顧問服務" : "行政客服與申訴"}・{item.service_origin && `${SERVICE_ORIGINS[item.service_origin]}・`}{CASE_STATE[item.state]}</p>
       <p>承辦人 {item.assignee_id ?? "未指派"}・首次回應期限 {taipeiTime(item.first_response_due_at)}</p>
       {item.linked_contract_id && <p>關聯契約 {item.linked_contract_id}</p>}
-      {item.handoff_queue && <p>交接佇列 {queueLabel(item.handoff_queue)}</p>}
+      {item.handoff_queue && <p>交接佇列 {restrictedHandoff(item) ? "專責處理中" : queueLabel(item.handoff_queue)}</p>}
       {item.handoff_context_asset_id && <p>交接證據 {item.handoff_context_asset_id}</p>}
     </header>
     {result.notice && <p role="status">{result.notice}</p>}
@@ -432,10 +425,6 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
         fetcher={fetcher} onReload={refresh} disabled={!!pending} />
     </fieldset>
   </div>;
-}
-
-function queueLabel(queue: string) {
-  return { analyst: "合資格分析師", finance: "財會", compliance: "獨立法遵／申訴", technical: "資訊", service_supervisor: "客服主管" }[queue] ?? queue;
 }
 
 function InteractionForm({ initial, submit }: { initial?: Record<string, string>; submit: (body: Record<string, unknown>) => void }) {
@@ -669,7 +658,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
           reason_code: reason, publication_reference_ids: cited(draft.id), valid_until: expiry,
         });
       }}>
-        <label>覆核結果<select name="decision"><option value="approve">核准</option><option value="reject">退回</option></select></label>
+        <label>覆核結果<select name="decision">{Object.entries(DECISION).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
         <label>覆核理由<input name="reason" maxLength={80} required /></label>
         <button type="submit">記錄覆核</button>
       </form>}
@@ -687,8 +676,8 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
       run({ action: "send_service_response", approvalVersion: approval.version }, body);
     }}>
       <label>核准紀錄<select name="approval" required>{approvals.map((row) => <option key={row.id} value={row.id}>草稿 {row.draft_id}</option>)}</select></label>
-      <label>通路<select name="channel"><option value="email">電子郵件</option><option value="web">網站</option>
-        <option value="line">LINE</option><option value="sms">簡訊</option></select></label>
+      <label>通路<select name="channel">
+        {Object.entries(RESPONSE_CHANNELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
       <label>已驗證通路綁定 ID<input name="binding" required /></label>
       <button type="submit">排程已核准回覆</button>
     </form>}

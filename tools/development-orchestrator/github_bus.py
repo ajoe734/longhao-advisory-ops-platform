@@ -32,6 +32,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from control_plane.domain.handoff_context import MAX_NEXT_CHARACTERS
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -46,6 +47,10 @@ class GitHubBusError(RuntimeError):
 
 class GitHubBusOffline(GitHubBusError):
     pass
+
+
+class TaskBoardRejected(GitHubBusError):
+    """The board refused one card's transaction. GitHub answered, so no backoff applies."""
 
 
 def _iso_now_dt() -> datetime:
@@ -93,6 +98,8 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
                 entry.get("full_check"),
+                entry.get("candidate_branch_mismatch"),
+                entry.get("board_refusals"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -610,6 +617,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
             observation.get("state") != "OPEN"
             or observation.get("headRefName") != candidate_branch
         ):
+            # reconcile_candidate_lifecycle puts a branch mismatch on the card
+            # later in this same round.
             return False
         # Cache equality is not freshness: observe on every tick, including
         # identical warm entries. Errors propagate to the normal outbound
@@ -806,7 +815,180 @@ def run_ai_status(
         environ=env,
     )
     if not result.ok:
-        raise GitHubBusError(trim_text(result.error, 600))
+        raise TaskBoardRejected(trim_text(result.error, 600))
+
+
+def candidate_identity(task: dict[str, Any]) -> dict[str, str]:
+    return {key: str(task.get(key) or "") for key in ("candidate_sha", "candidate_generation")}
+
+
+def board_refused(entry: dict[str, Any], task: dict[str, Any], operation: str) -> bool:
+    """Whether the board's last answer to this operation on this same candidate was a refusal."""
+    refusal = (entry.get("board_refusals") or {}).get(operation)
+    return bool(refusal) and {key: refusal.get(key) for key in candidate_identity(task)} == candidate_identity(task)
+
+
+def clear_refusals(entry: dict[str, Any], *operations: str) -> None:
+    refusals = entry.get("board_refusals") or {}
+    for operation in operations:
+        refusals.pop(operation, None)
+    if not refusals:
+        entry.pop("board_refusals", None)
+
+
+def held_back(entry: dict[str, Any], task: dict[str, Any], reviews_read: dict[str, Any] | None) -> bool:
+    """Whether this round has yet to read the reviews of this handoff, or the board refused its evidence."""
+    return (reviews_read is not None and reviews_read.get(task["id"]) != candidate_identity(task)) or any(
+        refusal.get("command") == "reconcile-candidate"
+        and operation != "full-check-exhausted"  # Its own retry runs inside request_full_checks.
+        and board_refused(entry, task, operation)
+        for operation, refusal in (entry.get("board_refusals") or {}).items()
+    )
+
+
+def current_card(config: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    """The card as the board has it now: a new handoff may have replaced the loaded row."""
+    if not (config.get("paths") or {}).get("status_file"):
+        return task
+    return next((row for row in load_status(config).get("tasks", []) if row.get("id") == task.get("id")), task)
+
+
+def reopened_card(config: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    """The card as our own reopen left it, without a candidate: one that is there by now came from a new handoff."""
+    return {**current_card(config, task), "candidate_sha": ""}
+
+
+def known_candidate_pr(bus_state: dict[str, Any], task: dict[str, Any]) -> int | None:
+    """The PR bound to this handoff, or the one found for it before; never a PR of an earlier candidate."""
+    branch, sha = str(task.get("candidate_branch") or "").strip(), str(task.get("candidate_sha") or "").strip()
+    if not sha or sha == "not_applicable":
+        return None
+    review_pr = ((bus_state.get("tasks") or {}).get(task.get("id")) or {}).get("review_pr")
+    found = bound_task_pr(task, branch, sha) or (cached_pr_matches_candidate(review_pr, branch, sha) and review_pr)
+    return int(found["number"]) if found else None
+
+
+def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+    """Asked right before a review or command acts on a card.
+
+    The board must still have the handoff that `task` was loaded with, and the
+    PR of that handoff, if any, must be on the branch which it names.
+    """
+    number, pr_branch = known_candidate_pr(bus_state, task), ""
+    if number:
+        try:
+            pr_branch = candidate_pr_observation(repo, number).get("headRefName") or ""
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError:
+            return False
+    card = current_card(config, task)
+    return candidate_identity(card) == candidate_identity(task) and (
+        not number or bool(pr_branch) and pr_branch == card.get("candidate_branch")
+    )
+
+
+def update_card(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    command: str,
+    message: str,
+    *,
+    operation: str,
+    **options: Any,
+) -> bool:
+    """Run one card's board transaction; a refusal stops this card, never the round.
+
+    The refusal is logged once per operation, candidate and reason. Only the
+    board's own answer is contained here: GitHubBusOffline still ends the round.
+    """
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    try:
+        run_ai_status(config, command, str(task["id"]), message, **options)
+    except TaskBoardRejected as exc:
+        refusal = {**candidate_identity(task), "command": command, "error": str(exc)}
+        refusals = entry.setdefault("board_refusals", {})
+        if refusals.get(operation) != refusal:
+            refusals[operation] = refusal
+            write_activity_log(
+                config,
+                {
+                    "type": "github_board_update_refused",
+                    "task_id": task["id"],
+                    "candidate_sha": refusal["candidate_sha"],
+                    "operation": operation,
+                    "message": f"Task board refused `{command}` for {task['id']}: {exc}",
+                },
+            )
+        return False
+    clear_refusals(entry, operation)
+    return True
+
+
+def note_candidate_branch_mismatch(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    number: int,
+    observation: dict[str, Any],
+) -> bool:
+    """Say once per candidate and branch why a same-SHA PR on another branch gets no CI evidence or merge.
+
+    The frozen handoff branch is never replaced by the observed one: only a new
+    handoff changes it. `reconcile-candidate` without CI fields changes nothing
+    but `next`, and the board drops it when the generation has moved on. The
+    marker is saved at once: the reason must not be repeated after a crash.
+    """
+    branch, pr_branch = str(task.get("candidate_branch") or ""), str(observation.get("headRefName") or "")
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    seen = {"candidate_branch": branch, "pr_branch": pr_branch, "pr": number}
+    known, identity = entry.get("candidate_branch_mismatch") or {}, candidate_identity(task)
+    said = known.get("said", []) if {key: known.get(key) for key in identity} == identity else []
+    if seen in said:
+        return False
+    mismatch = {**identity, "said": [*said, seen]}
+    if not branch or not pr_branch:
+        # Nothing to correct on the card: a name is missing, not wrong.
+        if said or board_refused(entry, task, "note-branch-mismatch"):
+            return False
+        entry["candidate_branch_mismatch"] = mismatch
+        write_activity_log(config, {
+            "type": "github_candidate_branch_unknown",
+            "task_id": task["id"],
+            "candidate_sha": task["candidate_sha"],
+            "message": (
+                f"{'GitHub did not report the branch of' if branch else 'The card names no branch for'} PR #{number}; "
+                "no CI result, full check or merge is recorded for this card until both are known and equal."
+            ),
+            "github_pr": number,
+        })
+        persist_bus_state(config, bus_state)
+        return True
+    reason = (
+        f"PR #{number} is on branch {pr_branch}, but the handoff of candidate {task['candidate_sha'][:12]} "
+        f"names {branch}. The SHA is the same, so the candidate itself needs no repair. No CI result, full check "
+        "or merge is recorded for this card until the branch is corrected; its candidate, generation and approval "
+        f"are unchanged. {task.get('owner') or 'The owner'} must hand off the same SHA again with the branch of its PR."
+    )
+    text = str(task.get("next") or "")
+    # Already on the card when a crash came between the board write and the marker.
+    if reason not in text:
+        message = f"{reason}\n\n{text}".strip()
+        if len(message) > MAX_NEXT_CHARACTERS:
+            # A text that was cut before still names the place of the full one.
+            before = re.search(r" \[\.\.\.\] Full text: activity log of \S+, \S+\.$", text)
+            cut = before.group() if before else f" [...] Full text: activity log of {task['id']}, {task.get('last_update')}."
+            message = message[: MAX_NEXT_CHARACTERS - len(cut)] + cut
+        env = {"CANDIDATE_HEAD_SHA": str(task["candidate_sha"])}
+        if task.get("candidate_generation"):
+            env["EXPECTED_CANDIDATE_GENERATION"] = str(task["candidate_generation"])
+        if not update_card(config, bus_state, task, "reconcile-candidate", message,
+                           operation="note-branch-mismatch", actor="Supervisor", extra_env=env):
+            return False
+    entry["candidate_branch_mismatch"] = mismatch
+    persist_bus_state(config, bus_state)
+    return True
 
 
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
@@ -930,6 +1112,13 @@ def _additional_pr_workflow(run: dict[str, Any], workflow: str) -> bool:
     return run.get("event") == "pull_request" and str(run.get("path")).split("@")[0] != workflow
 
 
+def _merged_run_in_scope(run: dict[str, Any], workflow: str, observed_ids: set[int]) -> bool:
+    # Other hosted workflows can run independently on this commit. An
+    # off-rollup dispatch must neither replace a visible run nor veto it.
+    return (run["id"] in observed_ids or run.get("event") == "pull_request"
+            or str(run.get("path")).split("@")[0] == workflow)
+
+
 def _run_pr_number(observation: dict[str, Any], run: dict[str, Any]) -> int:
     source = observation.get("_verified_merged_source")
     if isinstance(source, _MergedRunSource) and run.get("pull_requests") == [] and source.contains(run):
@@ -947,7 +1136,7 @@ def _run_pr_number(observation: dict[str, Any], run: dict[str, Any]) -> int:
     return number
 
 
-def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
+def _workflow_context(run: dict[str, Any], source: _MergedRunSource | None = None) -> tuple[Any, ...]:
     prs = run.get("pull_requests")
     if (type(run.get("workflow_id")) is not int or run["workflow_id"] <= 0
             or not isinstance(run.get("event"), str) or not run["event"]
@@ -955,35 +1144,99 @@ def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
             or not isinstance(prs, list)
             or any(not isinstance(pr, dict) or type(pr.get("number")) is not int for pr in prs)):
         raise ValueError("Incomplete workflow context")
-    return run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs))
+    numbers = tuple(sorted(pr["number"] for pr in prs))
+    if not numbers and isinstance(source, _MergedRunSource) and source.contains(run):
+        # Links can disappear independently between attempts of the same PR workflow.
+        numbers = (source.number,)
+    return run["workflow_id"], run["event"], run["head_branch"], numbers
 
 
-def _successful_run_jobs(repo: str, observation: dict[str, Any], run: dict[str, Any]) -> set[str]:
-    """Match every successful rollup row to a job of this run's latest attempt."""
+def _verified_run_jobs(
+    repo: str, observation: dict[str, Any], run: dict[str, Any], *,
+    require_attempt: bool = False, dispatched: bool = False,
+) -> list[dict[str, Any]]:
+    """Bind completed jobs to this attempt and rollup before judging their conclusions."""
     url = f"https://github.com/{repo}/actions/runs/{run['id']}"
-    if (run.get("html_url") != url
-            or run.get("status") != "completed" or run.get("conclusion") != "success"):
+    if run.get("html_url") != url or run.get("status") != "completed":
         raise ValueError("Unverified workflow run")
-    jobs = workflow_run_jobs(repo, run, observation)
     expected = {}
+    jobs = workflow_run_jobs(repo, run, observation)
     for job in jobs:
         name = job.get("name")
         link = job.get("html_url")
+        result = job.get("conclusion")
         job_url = re.fullmatch(rf"{re.escape(url)}/job/([1-9]\d*)", str(link))
         if (not isinstance(name, str) or not name.strip() or name in expected
-                or job.get("status") != "completed" or job.get("conclusion") != "success"
+                or job.get("status") != "completed" or not isinstance(result, str) or not result
                 or job.get("head_sha") != observation["headRefOid"]
                 or job.get("run_id", run["id"]) != run["id"]
-                or ("run_attempt" in job and job["run_attempt"] != run.get("run_attempt", 1))
+                or type(job.get("run_attempt", 1)) is not int
+                or job.get("run_attempt", 1) != run.get("run_attempt", 1)
+                or ((require_attempt or result != "success") and not {"id", "run_id", "run_attempt"} <= job.keys())
                 or not job_url or ("id" in job and job["id"] != int(job_url[1]))):
             raise ValueError("Unverified workflow job")
-        expected[name] = link
+        expected[name] = (link, result.upper())
+    if not expected or len({link for link, _ in expected.values()}) != len(expected):
+        raise ValueError("Incomplete workflow jobs")
     checks = [c for c in observation["statusCheckRollup"] if isinstance(c, dict) and action_run_id(c) == run["id"]]
-    if (not expected or len(checks) != len(expected) or len(set(expected.values())) != len(expected)
-            or any(c.get("status") != "COMPLETED" or c.get("conclusion") != "SUCCESS" for c in checks)
-            or {c.get("name"): c.get("detailsUrl") for c in checks} != expected):
-        raise ValueError("Rollup does not match successful workflow jobs")
-    return set(expected)
+    # A manual run may be absent from the PR rollup. A partial match is never enough.
+    if (checks or not dispatched) and (
+            len(checks) != len(expected) or any(c.get("status") != "COMPLETED" for c in checks)
+            or {c.get("name"): (c.get("detailsUrl"), c.get("conclusion")) for c in checks} != expected):
+        raise ValueError("Rollup does not match workflow jobs")
+    return jobs
+
+
+def _successful_run_jobs(
+    repo: str, observation: dict[str, Any], run: dict[str, Any], *,
+    skipped: set[str] | None = None, dispatched: bool = False,
+) -> set[str]:
+    jobs = _verified_run_jobs(repo, observation, run, require_attempt=skipped is not None, dispatched=dispatched)
+    if run.get("conclusion") != "success":
+        raise ValueError("Unexpected workflow conclusion")
+    successful = set()
+    for job in jobs:
+        if job["conclusion"] == "success":
+            successful.add(job["name"])
+        elif job["conclusion"] != "skipped" or not skipped or job["name"] not in skipped:
+            raise ValueError("Unexpected workflow job conclusion")
+    return successful
+
+
+def _verified_quick_status(
+    repo: str, observation: dict[str, Any], run: dict[str, Any], policy: dict[str, Any],
+) -> str:
+    # GitHub can report a skipped matrix under its unexpanded base name.
+    required = policy["quick_checks"]
+    inactive = set(policy["full_checks"])
+    inactive.update(name.split(" (", 1)[0] for name in policy["full_checks"])
+    quick_jobs = []
+    for job in _verified_run_jobs(repo, observation, run, require_attempt=True):
+        if job["name"] in required:
+            quick_jobs.append(job)
+        elif job["name"] not in inactive or job["conclusion"] != "skipped":
+            raise ValueError("Unexpected job in a quick-only run")
+    results = {job["conclusion"] for job in quick_jobs}
+    if (len(quick_jobs) != len(required) or run["conclusion"] not in results
+            or not results <= FAILED_CONCLUSIONS | {"success", "cancelled"}):
+        raise ValueError("Unverified quick check")
+    state, _, _ = _quick_jobs_state(run, quick_jobs, required, observation["headRefOid"])
+    return state
+
+
+def _verify_additional_pr_jobs(repo: str, observation: dict[str, Any], run: dict[str, Any]) -> None:
+    """Verify the snapshot. The shared rollup decides which attempt counts."""
+    jobs = _verified_run_jobs(repo, observation, run)
+    results = {job["conclusion"] for job in jobs}
+    conclusion = run["conclusion"]
+    if conclusion == "skipped" and results == {"skipped"}:
+        return
+    if conclusion == "success" and results <= {"success", "skipped"}:
+        return
+    if (conclusion in FAILED_CONCLUSIONS | {"cancelled"} and conclusion in results
+            and results <= FAILED_CONCLUSIONS | {"success", "skipped", "cancelled"}):
+        return
+    raise ValueError("Additional workflow and job conclusions disagree")
 
 
 def _merged_source(
@@ -1004,6 +1257,32 @@ def _merged_source(
     try:
         project, number = _pr_identity(observation)
         sha, branch = observation["headRefOid"], observation["headRefName"]
+        policy = load_ci_check_policy()
+        auto_merged = bool(entry.get("auto_merge_candidate_sha"))
+        missing_rollup = auto_merged and "workflowRuns" not in observation
+        if missing_rollup:
+            # A dispatch may be invisible in the PR rollup. Fetch the head
+            # once and bind it to the recorded URL before trusting any run.
+            observation = dict(observation, _verified_merged_source=None)
+            observation["workflowRuns"] = workflow_runs_for_head(repo, sha)
+        runs = _runs_by_id(observation["workflowRuns"])
+        own_branch = [row for row in runs.values() if row.get("head_branch") == branch]
+        own = [row for row in own_branch if str(row.get("path")).split("@")[0] == policy["workflow"]]
+        recorded_quick = task.get("quick_check_status")
+        expect_quick = recorded_quick in {"success", "failure", "cancelled", "running", "queued"}
+        # Only a single PR run can use the original linked-PR verification.
+        # A changed event must not bypass the recorded full-run binding.
+        single_pr = len(own) == 1 and own[0].get("event") == "pull_request"
+        split = auto_merged and (missing_rollup or not single_pr)
+        if auto_merged and single_pr and own[0].get("pull_requests") and not (
+                own[0].get("html_url") == task.get("full_check_run_url") == task.get("ci_run_url")):
+            return dict(observation, _verified_merged_source=None)
+        if split:
+            # Intact PR links must not let a failed split-run verification fall
+            # back to a different full run and overwrite the retained URLs.
+            observation = dict(observation, _verified_merged_source=None)
+            if not own:
+                return observation
         merge = observation["mergeCommit"]["oid"]
         identity = {key: task[key] for key in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
@@ -1021,46 +1300,81 @@ def _merged_source(
                 or not (branch == task["candidate_branch"] == entry["review_pr"]["branch"])):
             return observation
 
-        policy = load_ci_check_policy()
-        runs = _runs_by_id(observation["workflowRuns"])
-        sources = [row for row in runs.values() if row.get("head_branch") == branch
-                   and (_additional_pr_workflow(row, policy["workflow"])
-                        or (row.get("event") == "pull_request" and row.get("pull_requests") == []))]
-        if not sources or any(row.get("head_sha") != sha for row in runs.values()):
+        sources = [row for row in own_branch if _additional_pr_workflow(row, policy["workflow"])]
+        recover = split or any(row.get("event") == "pull_request" and row.get("pull_requests") == []
+                               for row in own_branch)
+        if not (sources or recover):
+            return observation
+        _, observed_ids = _rollup_sources(observation)
+        relevant = [row for row in runs.values() if _merged_run_in_scope(row, policy["workflow"], observed_ids)]
+        if any(row.get("head_sha") != sha for row in relevant):
             return observation
 
-        # With intact links candidate_check_evidence selects the full check
-        # as usual, including when a dispatch followed a quick PR check.
         full_run = None
-        if any(row.get("pull_requests") == [] for row in sources):
-            own = [row for row in runs.values() if row.get("head_branch") == branch
-                   and str(row.get("path")).split("@")[0] == policy["workflow"]]
-            if len(own) != 1 or entry["auto_merge_candidate_sha"] != sha:
+        quick_runs = []
+        superseded_dispatches = set()
+        if recover:
+            # The recorded URLs identify one run, even when ci.yml ran several times.
+            matches = [row for row in own if row["html_url"] == task["full_check_run_url"] == task["ci_run_url"]]
+            if len(matches) != 1 or entry["auto_merge_candidate_sha"] != sha:
                 return observation
-            full_run = own[0]
-            if (full_run.get("event") != "pull_request" or full_run.get("path") != policy["workflow"]
-                    or not (full_run["html_url"] == task["full_check_run_url"] == task["ci_run_url"])):
+            full_run = matches[0]
+            if full_run["event"] not in ("pull_request", "workflow_dispatch"):
                 return observation
+            for row in own:
+                if row["path"] != policy["workflow"] or row["workflow_id"] != full_run["workflow_id"]:
+                    return observation
+                if row is full_run:
+                    continue
+                if row["event"] == "pull_request":
+                    quick_runs.append(row)
+                elif (row["event"] == full_run["event"] == "workflow_dispatch"
+                      and row["status"] == "completed" and row["conclusion"] in {"cancelled", "failure"}
+                      and _workflow_run_order_key(row) < _workflow_run_order_key(full_run)):
+                    # Keep provenance and timing checks, but never use a prior
+                    # unsuccessful dispatch as evidence for required jobs.
+                    superseded_dispatches.add(row["id"])
+                else:
+                    return observation
+            if expect_quick and full_run["event"] == "workflow_dispatch" and not quick_runs:
+                return observation
+            sources.extend(own)
+            quick_runs.sort(key=_workflow_run_order_key, reverse=True)
 
+        workflow_paths: dict[int, str] = {}
         for row in sources:
+            _workflow_context(row)
+            path = row["path"]
+            if not isinstance(path, str) or not path or workflow_paths.setdefault(row["workflow_id"], path) != path:
+                return observation
             if (row["repository"]["full_name"] != repo or row["head_repository"]["full_name"] != repo
                     or type(row.get("run_attempt")) is not int or row["run_attempt"] < 1
                     or (row.get("pull_requests") != [] and _run_pr_number(observation, row) != number)):
                 return observation
 
-        # Even a completed workflow can have a partial rollup. Check every job
-        # against the API before trusting the commit-wide view.
-        for row in runs.values() if full_run is not None else sources:
-            names = _successful_run_jobs(repo, observation, row)
-            if row is full_run and not set(policy["full_checks"]) <= names:
-                return observation
-        for row in sources:
-            # The retained URLs identify the full check's run, not the attempt of a
-            # rerun. Any other rerun needs every job to name the attempt it belongs to.
-            if row["run_attempt"] != 1 and (row is full_run or any(
-                    job.get("run_attempt") != row["run_attempt"]
-                    for job in workflow_run_jobs(repo, row, observation))):
-                return observation
+        quick = set(policy["quick_checks"])
+        full = set(policy["full_checks"])
+        latest_quick = quick_runs[0] if quick_runs else None
+        pending_quick = latest_quick if recorded_quick in {"running", "queued"} else None
+        for row in relevant if recover else sources:
+            if row is full_run:
+                dispatch = row["event"] == "workflow_dispatch"
+                if not dispatch and row["pull_requests"] == [] and row["run_attempt"] != 1:
+                    return observation
+                allowed_skips = quick if dispatch else (set() if split else None)
+                names = _successful_run_jobs(repo, observation, row, dispatched=dispatch, skipped=allowed_skips)
+                if not full <= names:
+                    return observation
+            elif row in quick_runs:
+                state = _verified_quick_status(repo, observation, row, policy)
+                # Full CI authorized the merge. A nonpassing quick result must
+                # be the recorded one, or finish an already pending check.
+                if row is latest_quick and row is not pending_quick and state not in {"success", recorded_quick}:
+                    return observation
+            elif _additional_pr_workflow(row, policy["workflow"]) and row in sources:
+                _verify_additional_pr_jobs(repo, observation, row)
+            elif row["id"] not in superseded_dispatches:
+                _successful_run_jobs(repo, observation, row)
 
         head = quote(f"{repo.split('/')[0]}:{branch}", safe="")
         page_size = 100
@@ -1097,10 +1411,23 @@ def _merged_source(
         if (pr["html_url"] != observation["url"] or pr["draft"] is not False
                 or pr["merge_commit_sha"] != merge or pr["head"]["sha"] != sha):
             return observation
+        if created >= merged:
+            return observation
         for row in sources:
             started, updated = timestamp(row["created_at"]), timestamp(row["updated_at"])
-            if not created < started < merged or not started <= updated <= merged:
+            attempt_start = timestamp(row.get("run_started_at", row["created_at"]))
+            if ((row["event"] == "pull_request" and started <= created)
+                    or not started <= attempt_start < merged or updated < attempt_start
+                    or (updated > merged and (row is not pending_quick
+                                              or (row["run_attempt"] > 1 and not row.get("run_started_at"))))):
                 return observation
+        # Manual runs can precede PR creation. For a bus-bound dispatch
+        # retain the same clock tolerance used by record_full_check_run.
+        if full_run and full_run["event"] == "workflow_dispatch":
+            for request in entry.get("full_check", {}).get("requests", []):
+                if (request.get("run_id") == full_run["id"]
+                        and timestamp(full_run["created_at"]) < timestamp(request["requested_at"]) - timedelta(minutes=1)):
+                    return observation
         for earlier in history.values():
             old_sha = earlier["head"]["sha"]
             opened, closed = timestamp(earlier["created_at"]), timestamp(earlier["closed_at"])
@@ -1109,7 +1436,8 @@ def _merged_source(
                     or not opened <= closed < created
                     or (old_merge is not None and not opened <= timestamp(old_merge) <= closed)):
                 return observation
-        return dict(observation, _verified_merged_source=_MergedRunSource(tuple(sources), number))
+        pr_runs = tuple(row for row in sources if row["event"] == "pull_request")
+        return dict(observation, _verified_merged_source=_MergedRunSource(pr_runs, number))
     except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):
         # Preserve the normal unknown result on incomplete or unavailable evidence.
         return observation
@@ -1137,17 +1465,21 @@ def _verify_duplicate_pr_runs(
             raise ValueError("Unverified cross-branch workflow run")
 
 
-def latest_workflow_checks(
-    observation: dict[str, Any], *, full: dict[str, Any] | None = None
-) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Keep the latest run per context, excluding only proven duplicate PR successes."""
+def _rollup_sources(observation: dict[str, Any]) -> tuple[list[tuple[int | None, dict[str, Any]]], set[int]]:
     checks = observation.get("statusCheckRollup") or []
     if observation.get("workflowRunLookupFailed") or not isinstance(checks, list):
         raise ValueError("Workflow run provenance unavailable")
     if any(not isinstance(check, dict) for check in checks):
         raise ValueError("Invalid check row")
     sources = [(action_run_id(check), check) for check in checks]
-    observed_ids = {run_id for run_id, _ in sources if run_id is not None}
+    return sources, {run_id for run_id, _ in sources if run_id is not None}
+
+
+def latest_workflow_checks(
+    observation: dict[str, Any], *, full: dict[str, Any] | None = None
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Keep the latest run per context, excluding only proven duplicate PR successes."""
+    sources, observed_ids = _rollup_sources(observation)
     unlinked = [check for run_id, check in sources if run_id is None]
     if unlinked and (observed_ids or observation.get("url")):
         # Losing every link of one or both PRs must not turn required jobs into external checks.
@@ -1157,12 +1489,14 @@ def latest_workflow_checks(
         if any(check.get("workflowName") or check.get("name") in action_names for check in unlinked):
             raise ValueError("Missing workflow check source")
     by_id = _runs_by_id(observation.get("workflowRuns", []))
+    source = None
     if full is not None and observation.get("state") == "MERGED":
         # Only the merge decision has the full check and verified sources.
         # Check the head response before reducing it to the rollup, where a
         # queued or empty workflow has no CheckRun.
         source = observation.get("_verified_merged_source")
         workflow = load_ci_check_policy()["workflow"]
+        by_id = {key: run for key, run in by_id.items() if _merged_run_in_scope(run, workflow, observed_ids)}
         for run in by_id.values():
             if _additional_pr_workflow(run, workflow) and (
                     not isinstance(source, _MergedRunSource) or not source.contains(run)):
@@ -1178,7 +1512,7 @@ def latest_workflow_checks(
         elif run.get("event") == "pull_request" and observation.get("url"):
             if _run_pr_number(observation, run) != _pr_identity(observation)[1]:
                 raise ValueError("Workflow run belongs to another PR")
-        context = _workflow_context(run)
+        context = _workflow_context(run, source)
         previous = latest.get(context)
         order = _workflow_run_order_key(run)
         if previous is None or order > _workflow_run_order_key(previous):
@@ -1191,7 +1525,7 @@ def latest_workflow_checks(
             continue
         if run.get("workflow_id") not in workflow_ids:
             continue
-        context = _workflow_context(run)
+        context = _workflow_context(run, source)
         previous = latest.get(context)
         if previous is not None and _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
@@ -1365,6 +1699,14 @@ def _named_jobs_state(
     return ("incomplete", ", ".join(problems), url) if problems else ("success", "", url)
 
 
+def _quick_jobs_state(
+    run: dict[str, Any], quick_jobs: list[dict[str, Any]], required: list[str], head: str
+) -> tuple[str, str, str]:
+    # The run's own conclusion also covers jobs outside the quick check.
+    conclusion = "cancelled" if run.get("conclusion") == "cancelled" else "success"
+    return _named_jobs_state({**run, "conclusion": conclusion}, quick_jobs, required, head)
+
+
 def candidate_check_evidence(
     repo: str, observation: dict[str, Any], policy: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any], set[int]]:
@@ -1376,7 +1718,8 @@ def candidate_check_evidence(
     """
     head = str(observation.get("headRefOid") or "")
     unknown = {"status": "unknown", "url": "", "detail": "GitHub Actions evidence unavailable"}
-    if not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed"):
+    if (not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed")
+            or ("_verified_merged_source" in observation and observation["_verified_merged_source"] is None)):
         return dict(unknown), dict(unknown), set()
     try:
         rows = observation["workflowRuns"] if "workflowRuns" in observation else workflow_runs_for_head(repo, head)
@@ -1402,10 +1745,7 @@ def candidate_check_evidence(
             if run["event"] == "pull_request":
                 quick_jobs = [job for job in jobs if job.get("name") in policy["quick_checks"]]
                 if quick_jobs and quick["status"] == "not_run":
-                    # The run's own conclusion also covers jobs outside the quick check.
-                    state, detail, url = _named_jobs_state(
-                        {**run, "conclusion": "cancelled" if run.get("conclusion") == "cancelled" else "success"},
-                        quick_jobs, policy["quick_checks"], head)
+                    state, detail, url = _quick_jobs_state(run, quick_jobs, policy["quick_checks"], head)
                     quick = {"status": state, "url": url, "detail": detail}
                 full_jobs_ran = any(
                     job.get("name") in policy["full_checks"] and job.get("conclusion") != "skipped" for job in jobs)
@@ -1627,17 +1967,20 @@ def invalidate_approved_candidate_on_head_change(
     extra_env = {"CANDIDATE_HEAD_SHA": head_sha}
     if candidate_generation:
         extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
-    run_ai_status(
+    if not update_card(
         config,
+        bus_state,
+        task,
         "reconcile-candidate",
-        str(task["id"]),
         (
             f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
             f"to {head_sha[:12]}; previous review and CI evidence were invalidated."
         ),
+        operation="invalidate-candidate",
         actor="Supervisor",
         extra_env=extra_env,
-    )
+    ):
+        return False
     entry = task_bus_entry(bus_state, str(task["id"]))
     entry.pop("candidate_head_mismatch", None)
     entry["review_pr"] = None
@@ -1708,9 +2051,28 @@ def reconcile_candidate_lifecycle(
         # The head matches the handoff again: the drift marker, if any, is stale.
         entry = task_bus_entry(bus_state, str(task["id"]))
         entry.pop("candidate_head_mismatch", None)
+        if observation.get("headRefName") != task.get("candidate_branch"):
+            # The board rightly refuses another branch than the frozen one. A
+            # name missing on either side confirms nothing: wait, do not guess.
+            changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
+            continue
+        clear_refusals(entry, "invalidate-candidate", "note-branch-mismatch")
         observation = _merged_source(config, repo, entry, task, observation)
         checks = candidate_check_status(repo, observation)
+        # A transient lookup failure must not erase evidence of a previous
+        # quick run or turn a dispatch-only merge into a split run.
+        previous_quick = task.get("quick_check_status")
+        if (observation.get("state") == "MERGED" and entry.get("auto_merge_candidate_sha") == candidate_sha
+                and checks["quick"]["status"] == "unknown" and previous_quick
+                and (previous_quick != "not_run" or observation.get("workflowRunLookupFailed")
+                     or not observation.get("statusCheckRollup"))):
+            checks["quick"]["status"] = previous_quick
         ci_status, ci_run_url = checks["ci_status"], checks["ci_run_url"]
+        if (observation.get("state") == "MERGED" and entry.get("auto_merge_candidate_sha") == candidate_sha
+                and ci_status != "success"):
+            # A blocking rollup job is not the full run which authorized the
+            # merge. Keep both recorded URLs for the next verification attempt.
+            ci_run_url = ""
         changed = record_full_check_run(config, entry, task, checks["full"]) or changed
         full_check_status = checks["full"]["status"]
         if full_check_status in RETRYABLE_FULL_CHECKS and open_full_check_request(entry, task):
@@ -1773,19 +2135,30 @@ def reconcile_candidate_lifecycle(
             "merge_sha": merge_sha,
         }
         # An empty value is never written to the board, so it is not a difference.
-        if not newly_unverified and all(
+        # A refused write, or a corrected branch whose reason is still on the
+        # card, needs one more write even when the evidence itself is unchanged.
+        rewrite = (
+            newly_unverified
+            or "candidate_branch_mismatch" in entry
+            or board_refused(entry, task, "reconcile-candidate")
+        )
+        if not rewrite and all(
             str(task.get(field) or "") == value
             for field, value in observed_fields.items() if value
         ):
             continue
-        run_ai_status(
+        if not update_card(
             config,
+            bus_state,
+            task,
             "reconcile-candidate",
-            str(task["id"]),
             message,
+            operation="reconcile-candidate",
             actor="Supervisor",
             extra_env=env,
-        )
+        ):
+            continue
+        entry.pop("candidate_branch_mismatch", None)
         entry["review_pr"] = {
             "number": number,
             "url": observation.get("url"),
@@ -1954,6 +2327,7 @@ def request_full_checks(
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    reviews_read: dict[str, Any] | None = None,
 ) -> bool:
     """Start the full check once for each approved SHA that has none yet.
 
@@ -1984,6 +2358,8 @@ def request_full_checks(
             if _HEAD_INVALIDATION_SEQ != before_invalidation:
                 changed = True
             continue
+        if held_back(task_bus_entry(bus_state, str(task["id"])), task, reviews_read):
+            continue
         log = {"task_id": task.get("id"), "candidate_sha": candidate_sha, "github_pr": number}
         try:
             # The board row is a moment old: decide on what GitHub says now.
@@ -2000,11 +2376,10 @@ def request_full_checks(
             if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
                 changed = True
             continue
-        if (
-            str(observation.get("state") or "").upper() != "OPEN"
-            or not branch
-            or observation.get("headRefName") != branch
-        ):
+        if observation.get("headRefName") != branch:
+            changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
+            continue
+        if str(observation.get("state") or "").upper() != "OPEN" or not branch:
             continue
         checks = candidate_check_status(repo, observation)
         full = checks["full"]
@@ -2070,7 +2445,8 @@ def request_full_checks(
                     f"requests; last: {last['ended_reason']}. This is not a test failure. Resolve the cause, "
                     "then hand off again."
                 )
-                write_activity_log(config, {**log, "type": "candidate_full_check_exhausted", "message": message})
+                if not board_refused(entry, task, "full-check-exhausted"):
+                    write_activity_log(config, {**log, "type": "candidate_full_check_exhausted", "message": message})
                 extra_env = {
                     "CANDIDATE_HEAD_SHA": candidate_sha,
                     "CANDIDATE_BRANCH": branch,
@@ -2080,11 +2456,10 @@ def request_full_checks(
                 candidate_generation = str(task.get("candidate_generation") or "").strip()
                 if candidate_generation:
                     extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
-                run_ai_status(
-                    config, "reconcile-candidate", str(task["id"]), trim_text(message, 1500), actor="Supervisor",
-                    extra_env=extra_env,
-                )
-                changed = True
+                changed = update_card(
+                    config, bus_state, task, "reconcile-candidate", trim_text(message, 1500),
+                    operation="full-check-exhausted", actor="Supervisor", extra_env=extra_env,
+                ) or changed
                 continue
             backoff = settings["retry_backoff_seconds"]
             delay = backoff[min(len(requests), len(backoff)) - 1]
@@ -2149,6 +2524,7 @@ def request_candidate_auto_merge(
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    reviews_read: dict[str, Any] | None = None,
 ) -> bool:
     settings = (config.get("github_bus", {}) or {}).get("auto_merge", {}) or {}
     if not settings.get("enabled", False):
@@ -2167,6 +2543,8 @@ def request_candidate_auto_merge(
         if not number:
             if _HEAD_INVALIDATION_SEQ != before_invalidation:
                 changed = True
+            continue
+        if held_back(task_bus_entry(bus_state, str(task["id"])), task, reviews_read):
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         if entry.get("auto_merge_candidate_sha") == candidate_sha:
@@ -2211,7 +2589,7 @@ def request_candidate_auto_merge(
                 )
                 return False
             if observation.get("headRefName") != task.get("candidate_branch"):
-                defer(f"PR #{number} no longer matches the reviewed branch.")
+                changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
                 return False
             # The board's `success` is a moment old and may predate a rerun. Read
             # the required full check of this SHA again before the merge.
@@ -2342,12 +2720,26 @@ def apply_bus_command(
     *,
     task: dict[str, Any] | None = None,
     issue_number: int | None = None,
+    reopened: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
+    """Apply one command to the cards in `status`, as they were when its batch was read.
+
+    `reopened` has the cards that earlier commands of the batch reopened: they
+    are expected to be like that, while any other change is a new handoff.
+    """
+    reopened = {} if reopened is None else reopened
     task_id, target_task = resolve_task(status, command.target or (task or {}).get("id"), fallback_task=task)
     changed = False
     reply = ""
     owner = str((target_task or task or {}).get("owner") or "").strip() or None
     reviewer = str((target_task or task or {}).get("reviewer") or "").strip() or None
+
+    changes_card = command.verb in {"approve", "deny", "retry"} and target_task
+    if changes_card and not still_on_its_branch(config, bus_state, repo, reopened.get(str(task_id), target_task)):
+        return False, (
+            f"Not applied to `{task_id}`: it was handed off again just now, or its PR is not confirmed to be on the "
+            "branch that its handoff names. The card stays as it is; check it, then send the command again."
+        )
 
     if command.verb == "approve" and target_task:
         if target_task.get("status") == "review":
@@ -2367,6 +2759,7 @@ def apply_bus_command(
                 f"GitHub approval bus approved via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}; resuming work.",
                 actor=owner or reviewer,
             )
+            reopened[str(task_id)] = reopened_card(config, target_task)
         reply = f"Applied `/approve` to `{task_id}`."
         changed = True
     elif command.verb == "deny" and target_task:
@@ -2378,6 +2771,7 @@ def apply_bus_command(
                 f"GitHub approval bus denied via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}; returning to implementation.",
                 actor=reviewer or owner,
             )
+            reopened[str(task_id)] = reopened_card(config, target_task)
         else:
             run_ai_status(
                 config,
@@ -2396,11 +2790,12 @@ def apply_bus_command(
             f"GitHub retry requested via {'issue #' + str(issue_number) if issue_number else 'relay/webhook'} by @{actor}.",
             actor=owner or reviewer,
         )
+        reopened[str(task_id)] = reopened_card(config, target_task)
         queue_resume_for_task(config, target_task)
         reply = f"Queued retry for `{task_id}`."
         changed = True
     elif command.verb == "resume" and command.target:
-        changed = queue_resume_for_agent(config, status, command.target)
+        changed = queue_resume_for_agent(config, bus_state, status, repo, command.target, reopened)
         reply = f"Queued resume for `{command.target}`." if changed else f"No resumable task found for `{command.target}`."
     elif command.verb == "recheck" and target_task:
         entry = task_bus_entry(bus_state, task_id)
@@ -2435,17 +2830,34 @@ def process_issue_command(
     task: dict[str, Any],
     command: GitHubCommand,
     actor: str,
+    reopened: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
-    changed, reply_text = apply_bus_command(
-        config,
-        bus_state,
-        status,
-        repo,
-        command,
-        actor,
-        task=task,
-        issue_number=issue_number,
-    )
+    try:
+        changed, reply_text = apply_bus_command(
+            config,
+            bus_state,
+            status,
+            repo,
+            command,
+            actor,
+            task=task,
+            issue_number=issue_number,
+            reopened=reopened,
+        )
+    except TaskBoardRejected as exc:
+        # The person who sent the command decides whether to send it again.
+        task_id, _ = resolve_task(status, command.target or task.get("id"), fallback_task=task)
+        changed, reply_text = False, f"Not applied to `{task_id}`: `{command.raw}` was refused by the task board. The reason is in the activity log."
+        write_activity_log(
+            config,
+            {
+                "type": "github_board_update_refused",
+                "task_id": task_id,
+                "operation": f"/{command.verb}",
+                "message": f"Task board refused GitHub command `{command.raw}` from @{actor}: {exc}",
+                "github_issue": issue_number,
+            },
+        )
     reply = f"{COMMENT_MARKER}\n{reply_text}"
 
     if reply:
@@ -2504,17 +2916,27 @@ def queue_resume_for_task(config: dict[str, Any], task: dict[str, Any]) -> bool:
     return True
 
 
-def queue_resume_for_agent(config: dict[str, Any], status: dict[str, Any], agent_name: str) -> bool:
+def queue_resume_for_agent(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+    agent_name: str,
+    reopened: dict[str, dict[str, Any]],
+) -> bool:
     target = agent_name.strip().title()
     candidates = [
         task
         for task in status.get("tasks", [])
         if task.get("owner") == target and task.get("status") in {"todo", "in_progress", "review", "blocked"}
     ]
-    if not candidates:
-        return False
     prioritized = sorted(candidates, key=lambda task: (task.get("status") != "in_progress", task.get("last_update") or ""), reverse=False)
-    return queue_resume_for_task(config, prioritized[0])
+    # A card that is not on its branch needs a new handoff, not a resumed worker.
+    chosen = next((
+        task for task in prioritized
+        if still_on_its_branch(config, bus_state, repo, reopened.get(str(task.get("id")), task))
+    ), None)
+    return bool(chosen) and queue_resume_for_task(config, chosen)
 
 
 # A PR review can only move a task that is still inside the candidate
@@ -2549,6 +2971,7 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
     seen = set(bus_state.get("processed_comment_ids", []))
     since = comment_poll_since(bus_state)
     since_query = f"&since={since}" if since else ""
+    reopened: dict[str, dict[str, Any]] = {}
     for task in status.get("tasks", []):
         # Issue commands (approve, reopen, note, resume) all act on a task that
         # is still open; a done task's issue thread is history.
@@ -2582,14 +3005,17 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if not command:
                 seen.add(key)
                 continue
-            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor)
+            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor, reopened)
             seen.add(key)
+            # Kept when a later command finds GitHub offline, so none is applied twice.
+            bus_state["processed_comment_ids"] = list(seen)
             changed = True
     bus_state["processed_comment_ids"] = list(seen)
     return changed
 
 
-def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, reviews_read: dict[str, Any] | None = None) -> bool:
+    """Apply new PR reviews. `reviews_read`, kept for one round only, gets each handoff with none left to apply."""
     changed = False
     seen = set(bus_state.get("processed_review_ids", []))
     for task in status.get("tasks", []):
@@ -2597,12 +3023,15 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             continue
         entry = (bus_state.get("tasks", {}) or {}).get(task["id"]) or {}
         pr_ref = entry.get("review_pr") or {}
-        number = pr_ref.get("number")
-        if not number:
+        if not pr_ref.get("number"):
             continue
+        # Both are taken before the reviews are read, which do not cover a later handoff.
+        candidate_pr, handoff = known_candidate_pr(bus_state, task), candidate_identity(task)
+        number = candidate_pr or pr_ref["number"]
         reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
         if not isinstance(reviews, list):
             continue
+        settled = bool(candidate_pr)
         allowed = allowed_logins(config, task)
         for review in reviews:
             review_id = review.get("id")
@@ -2611,49 +3040,78 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             key = comment_key("review", review_id)
             if key in seen:
                 continue
+            if key in (entry.get("board_refusals") or {}) and not board_refused(entry, task, key):
+                # Refused for an earlier candidate; it says nothing about this one.
+                clear_refusals(entry, key)
+                seen.add(key)
+                bus_state["processed_review_ids"] = list(seen)
+                continue
             actor = ((review.get("user") or {}).get("login") or "").strip()
             if allowed and actor not in allowed:
                 seen.add(key)
                 continue
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
+            acts = state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
+            if acts and not still_on_its_branch(config, bus_state, repo, task):
+                # Unread for this candidate: these reviews come first once the branch is right.
+                settled = False
+                break
             if state_value == "APPROVED":
-                run_ai_status(
+                if not update_card(
                     config,
+                    bus_state,
+                    task,
                     "approve",
-                    task["id"],
                     f"GitHub PR approved via PR #{number} by @{actor}.",
+                    operation=key,
                     actor=str(task.get("reviewer") or "").strip() or None,
                     extra_env={"REVIEWED_SHA": str(review.get("commit_id") or task.get("candidate_sha") or "")},
-                )
+                ):
+                    continue
                 write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
                 changed = True
             elif state_value == "CHANGES_REQUESTED":
                 detail = f"GitHub PR requested changes via PR #{number} by @{actor}."
                 if body:
                     detail += f" {body}"
-                run_ai_status(
+                if not update_card(
                     config,
+                    bus_state,
+                    task,
                     "reopen",
-                    task["id"],
                     detail,
+                    operation=key,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
-                )
+                ):
+                    settled = False
+                    continue
                 write_activity_log(config, {"type": "github_review_changes_requested", "task_id": task["id"], "message": detail, "github_pr": number})
                 changed = True
             elif state_value == "COMMENTED":
                 note = f"GitHub PR comment via PR #{number} by @{actor}."
                 if body:
                     note += f" {body}"
-                run_ai_status(
+                if not update_card(
                     config,
+                    bus_state,
+                    task,
                     "note",
-                    task["id"],
                     note,
+                    operation=key,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
-                )
+                ):
+                    continue
                 changed = True
+            clear_refusals(entry, key)
             seen.add(key)
+            # Kept when a later card finds GitHub offline, so no review is applied twice.
+            bus_state["processed_review_ids"] = list(seen)
+            if state_value == "CHANGES_REQUESTED":
+                # The next review of this PR starts from what this one did to the card.
+                task = reopened_card(config, task)
+        if settled and reviews_read is not None:
+            reviews_read[task["id"]] = handoff
     bus_state["processed_review_ids"] = list(seen)
     return changed
 
@@ -2830,17 +3288,18 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
 
     try:
         changed = False
+        reviews_read: dict[str, Any] = {}
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
         status = load_status(config)
-        changed = poll_pr_reviews(config, bus_state, status, repo) or changed
+        changed = poll_pr_reviews(config, bus_state, status, repo, reviews_read) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
         status = load_status(config)
-        changed = request_full_checks(config, bus_state, status, repo) or changed
+        changed = request_full_checks(config, bus_state, status, repo, reviews_read) or changed
         status = load_status(config)
-        changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
+        changed = request_candidate_auto_merge(config, bus_state, status, repo, reviews_read) or changed
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)

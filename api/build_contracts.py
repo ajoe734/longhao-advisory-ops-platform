@@ -1237,6 +1237,8 @@ matching_rates=nullable({'type':'number','minimum':0,'maximum':1})
 matching_count={'type':'integer','minimum':0}
 add('PortfolioMatchingOffer',{'offer_version':string(maxlen=40),'service_name':string(maxlen=240),'term_months':POS,'billing_interval':enum('month','year','one_time'),'amount':DEC,'currency':{'type':'string','pattern':'^[A-Z]{3}$'}})
 add('PortfolioMatchingCandidate',{'portfolio_ref':string(maxlen=256),'listing_version':POS,'name':string(maxlen=240),'market':string(maxlen=120),'risk_level':string(maxlen=80),'risk_as_of':T,'description_version':string(maxlen=80),'description':string(maxlen=12000),'state':enum('eligible','needs_review','excluded'),'reason':string(maxlen=80),'offer':nullable(ref('PortfolioMatchingOffer'))})
+extend('PortfolioMatchingCandidate',{'sale_status':{**enum('available','unavailable','unknown'),
+    'description':'審查人目前查詢及命令回應依候選版本即時查詢的新售狀態。歷史評次及會員檢視省略。只有 available 且適合度仍有效才可列為可申辦。'}},required=[])
 add('PortfolioMatchingRun',{'evaluation_version':POS,'evaluated_at':T,'state':matching_states,'rule_version':string(maxlen=80)})
 matching_view={'version':POS,'evaluation_version':nullable(POS),'evaluated_at':nullable(T),'rule_version':nullable(string(maxlen=80)),'state':matching_states,'reason':string(maxlen=80),'declined':B,'handoff_id':nullable(U),'candidates':arr(ref('PortfolioMatchingCandidate'),0,5000)}
 add('PortfolioMatchingMemberView',matching_view)

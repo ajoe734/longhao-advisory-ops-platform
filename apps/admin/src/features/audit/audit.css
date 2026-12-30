@@ -65,3 +65,17 @@
   padding-top: 0.75rem;
   margin-top: 0.75rem;
 }
+.audit-referrals {
+  margin-block: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.audit-referrals article {
+  margin-block: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.audit-referrals :is(fieldset, select, textarea, input) {
+  min-width: 0;
+  max-width: 100%;
+}

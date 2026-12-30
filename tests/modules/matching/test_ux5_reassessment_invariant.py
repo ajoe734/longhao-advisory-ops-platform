@@ -143,3 +143,16 @@ def test_re_signed_terms_do_not_lose_the_refresh_of_a_partially_denied_assessmen
     assert missing == {research}
     assert not gate.ready_for_acceptance()
     assert gate.reassessment_due_services == missing
+
+
+def test_p9_unattributed_denial_and_incomplete_coverage_still_block_acceptance():
+    joint = (*SOLD, "unsold")
+    denied, _ = project([(joint, None)])
+    assert denied.denied_services == set(SOLD) and denied.acceptance_status() == "not_suitable"
+    assert not denied.ready_for_acceptance() and not any(denied.allows(code) for code in SOLD)
+    partial, _ = project([((SOLD[0], "unsold"), ("unsold",))])
+    assert partial.unassessed_services == {SOLD[1]} and partial.acceptance_status() == "pending"
+    assert not partial.ready_for_acceptance()
+    due, _ = project([((SOLD[0],), ()), "refresh", (joint, ("unsold",))])
+    assert due.reassessment_due_services == {SOLD[0]} and due.acceptance_status() == "pending"
+    assert not due.ready_for_acceptance()

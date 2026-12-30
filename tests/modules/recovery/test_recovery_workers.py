@@ -340,3 +340,34 @@ def test_withdrawal_lookup_stop_can_be_handed_off_without_resending(platform, co
     assert handed["domain_state"] == reason
     assert_unresolved(client, kind, uid, actor, handed)
     bus.publish.assert_called_once_with(publication_envelope(world, uid))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("tenant_id", str(uuid4())),
+    ("aggregate_version", 2),
+    ("payload", {"changed": True}),
+    ("payload_sha256", "0" * 64),
+])
+def test_mismatched_late_receipt_cannot_publish_or_close(platform, field, value):
+    client, world = platform
+    kind, actor = "publication", "compliance-reviewer"
+    binding = world.modules["M08"]
+    uid = publication(world, "publication.withdrawn")
+    bus = binding.services["publication_lookup"] = LocalEventBus()
+    bus.failure_mode = "timeout"
+    bus.publish = Mock(wraps=bus.publish)
+    clock = [utc_now()]
+    worker = OutboxPublisher(binding.repository, bus, clock=lambda: clock[0])
+    assert worker.run_once("first").retried == 1
+    bus.failure_mode = None
+    expected = publication_envelope(world, uid)
+    bus.envelopes[uid] = {**expected, field: value}
+    handed = investigate(client, kind, uid, actor)
+    assert handed["last_lookup"]["state"] == "unknown"
+    assert handed["last_lookup"]["provider_ref"] is None
+    clock[0] += timedelta(minutes=10)
+    assert worker.run_once("next").dead_lettered == 1
+    event = binding.repository.snapshot().outbox[world.tenant_id, uid]
+    assert event.status == "dead_letter" and event.last_error_code == "lookup_envelope_mismatch"
+    assert_unresolved(client, kind, uid, actor, handed)
+    bus.publish.assert_called_once_with(expected)

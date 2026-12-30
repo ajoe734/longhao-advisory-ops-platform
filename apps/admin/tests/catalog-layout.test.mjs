@@ -228,11 +228,27 @@ h.sync.result = None`);
   await click(details, "查原目錄同步");
   await read(details, "結果未知，對外目錄尚無回執");
   assert.deepEqual(await server.run("result = public()"), []);
+  const filters = page.getByRole("search", { name: "型錄篩選" });
+  const view = filters.getByRole("combobox").first();
+  await view.selectOption("open");
+  await read(filters, "共 0 筆符合");
+  await capture("S02.1-open-unknown", filters);
+  await view.selectOption("all");
   await server.run('h.sync.result = "accepted"');
   await click(details, "查原目錄同步");
   await read(details, "對外目錄已接收；會員可見");
   await capture("S02.1-repaired", details);
   assert.deepEqual(await server.run("result = public()"), [["model-a", 3, "description-v3"]]);
+  await view.selectOption("open");
+  await read(filters, "共 1 筆符合");
+  await row("model-a", 3).waitFor();
+  await capture("S02.1-open-confirmed", filters);
+  for (const restricted of ["paused", "existing"]) {
+    await view.selectOption(restricted);
+    await read(filters, "共 0 筆符合");
+  }
+  await view.selectOption("all");
+  await read(row("model-a", 1).filter({ hasText: "已暫停" }), "已暫停");
 
   await stopAdvice(3);
   for (const round of [1, 2]) {

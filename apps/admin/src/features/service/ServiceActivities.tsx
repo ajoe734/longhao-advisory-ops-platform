@@ -1,3 +1,4 @@
+import { CaseIntake } from "./CaseIntake";
 import { useEffect, useState, type FormEvent } from "react";
 import { StatePanel } from "../../shell/states";
 import { navigate, taipeiTime } from "../../shell/runtime";
@@ -51,7 +52,7 @@ export function ServiceActivities({ api, canManage }: { api: ServiceWorkspaceApi
       <button disabled={pages.length === 1} onClick={() => setPages(pages.slice(0, -1))}>上一頁</button>
       <button disabled={!page.next_cursor} onClick={() => page.next_cursor && setPages([...pages, { cursor: page.next_cursor, asOf: page.as_of }])}>下一頁</button>
     </nav>}
-    {activity && <ActivityDetail key={`${activity.id}:${activity.version}`} api={api} activity={activity} onDone={reload} />}
+    {activity && <ActivityDetail key={`${activity.id}:${activity.version}`} api={api} canManage={canManage} activity={activity} onDone={reload} />}
   </section>;
 }
 
@@ -93,9 +94,13 @@ function ActivityForm({ api, onDone }: { api: ServiceWorkspaceApi; onDone: () =>
   </details>;
 }
 
-function ActivityDetail({ api, activity, onDone }: { api: ServiceWorkspaceApi; activity: ServiceActivity; onDone: () => void }) {
+function ActivityDetail({ api, activity, canManage, onDone }: { canManage: boolean; api: ServiceWorkspaceApi; activity: ServiceActivity; onDone: () => void }) {
   const command = useCommand(api, onDone);
   const [followUp, setFollowUp] = useState("unknown");
+  const [customer, setCustomer] = useState("");
+  const eligible = (row: ServiceActivity["participants"][number]) => canManage && activity.state === "planned"
+    && row.attendance === "attended" && row.follow_up === "granted" && !!row.contact_consent_id;
+  const attendee = activity.participants.find(row => row.customer_id === customer && eligible(row));
   const path = `/service-activities/${activity.id}`;
   const etag = `"${activity.version}"`;
   const canRecord = activity.allowed_actions.includes("record_activity_attendance");
@@ -108,9 +113,13 @@ function ActivityDetail({ api, activity, onDone }: { api: ServiceWorkspaceApi; a
         <td>客戶 …{row.customer_id.slice(-6)}</td><td>{ATTENDANCE[row.attendance]}</td><td>{FOLLOW_UP[row.follow_up]}</td>
         <td>{row.revisions.length === 0 ? "尚未登錄" : <ol>{row.revisions.map((step, index) => <li key={index}>
           {taipeiTime(step.recorded_at)}・{ATTENDANCE[step.attendance]}・{FOLLOW_UP[step.follow_up]}・{step.reason}</li>)}</ol>}</td>
-        <td>{row.attendance === "attended" && row.follow_up === "granted" ? "可受理活動後聯絡" : "僅保存履約成果，不派銷售案"}</td>
+        <td>{eligible(row)
+          ? <button type="button" onClick={() => setCustomer(row.customer_id)}>受理活動後聯絡</button> : "僅保存履約成果，不派銷售案"}</td>
       </tr>)}</tbody>
     </table>
+    {attendee?.contact_consent_id && <CaseIntake key={customer} api={api} followUp={{
+      customer_id: customer, activity_id: activity.id, contact_consent_id: attendee.contact_consent_id,
+    }} />}
     <CommandNotice command={command} />
     {canRecord && <form onSubmit={event => {
       const value = reader(event);

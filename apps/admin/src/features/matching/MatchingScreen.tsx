@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { currentPath } from "../../platform";
+import type { SuitabilityAssessment } from "../kyc_suitability/types";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
-import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
+import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, supportsEligibility, timestamp } from "./ClarificationDrawer";
 import { validClarification } from "./ClarificationCase";
 import { EvaluationFacts } from "./CustomerProfileFacts";
 import { ContractImpactPanel, type HandlingDraft } from "./ContractImpactPanel";
@@ -28,6 +30,7 @@ interface Candidate {
   description: string;
   state: MatchingState;
   reason: string;
+  sale_status?: "available" | "unavailable" | "unknown";
   offer: {
     offer_version: string;
     service_name: string;
@@ -93,11 +96,14 @@ type Attempt = {
   // Only for a professional judgement. The replay must send the exact original body.
   judgement?: Judgement;
 };
-type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
+type Page = { endpoint: string; run: number | null; attempt?: Attempt; recoverRun?: number } & (
   | { kind: "loading" | "sending" | "check" }
   | { kind: "denied"; reference: string }
+  | { kind: "mismatch" }
+  | { kind: "recovery"; scope: string; attempt: Attempt; at: string; view: Pick<MatchingView, "version" | "evaluation_version"> }
   | { kind: "failed"; reference: string; previous?: { at: string; content: string } }
-  | { kind: "ready"; scope: string; view: MatchingView; runLabels: ReadonlyMap<string, string>; at: string; error?: string }
+  | { kind: "ready"; scope: string; view: MatchingView; runLabels: ReadonlyMap<string, string>; at: string;
+      error?: string; earlierRuns?: number[] }
 );
 
 function runKey(run: MatchingRun) {
@@ -157,6 +163,31 @@ function readAttempt(scope: string): Attempt | undefined {
   return row;
 }
 
+// The authorization check is per reviewer and customer. The pending request is
+// narrower: a later assessment for that customer must not inherit a judgement.
+function attemptScope(scope: string, assessmentRef: string | null, evaluation: number | null) {
+  if (assessmentRef !== null) return JSON.stringify([scope, assessmentRef]);
+  // Only the very first evaluation has no run. A missing Profile on a committed
+  // run still has an immutable evaluation number, even without a detail route.
+  return evaluation === null ? scope : `${scope}:evaluation:${evaluation}`;
+}
+
+// The server's history list is capped at 20. Discover only this reviewer's
+// local run numbers. Opening a receipt still requires an authorized history GET.
+function earlierRuns(scope: string, current: MatchingView, legacy?: Attempt) {
+  const prefix = `${scope}:evaluation:`;
+  const runs = new Set<number>();
+  if (legacy && superseded(legacy, current)) runs.add(legacy.evaluation);
+  for (const name of Object.keys(sessionStorage)) {
+    if (!name.startsWith(prefix)) continue;
+    const run = Number(name.slice(prefix.length));
+    if (positiveInteger(run) && run < (current.evaluation_version ?? 0) && name === attemptScope(scope, null, run)) {
+      runs.add(run);
+    }
+  }
+  return [...runs].sort((a, b) => b - a);
+}
+
 function replaceAttempt(scope: string, before?: Attempt, after?: Attempt) {
   if (JSON.stringify(readAttempt(scope)) !== JSON.stringify(before)) throw new Error("MATCHING_CHANGED");
   if (after) sessionStorage.setItem(scope, JSON.stringify(after));
@@ -169,12 +200,19 @@ function minimumVersion(attempt: Attempt) {
 
 // Only authorized current reads advance the floor. Historical views and
 // replay receipts can legitimately be older than the latest workspace.
-function observeCurrent(scope: string, version: number) {
-  const attempt = readAttempt(scope);
-  if (!attempt || version <= minimumVersion(attempt)) return attempt;
+function observeCurrent(attempt: Attempt, version: number) {
+  if (version <= minimumVersion(attempt)) return attempt;
   const updated = { ...attempt, minimumVersion: version };
-  replaceAttempt(scope, attempt, updated);
+  replaceAttempt(attempt.scope, attempt, updated);
   return updated;
+}
+
+// With a strictly older If-Match the service can return the original receipt
+// or reject the command (412), but cannot apply it to the newer assessment.
+function superseded(attempt: Attempt, current: MatchingView): attempt is Attempt & { evaluation: number } {
+  return attempt.evaluation !== null && current.evaluation_version !== null
+    && current.evaluation_version > attempt.evaluation && current.version > attempt.version
+    && current.version >= minimumVersion(attempt);
 }
 
 export function reference(response: Response) {
@@ -225,6 +263,8 @@ function validCandidate(row: unknown): row is Candidate {
     && typeof row.risk_as_of === "string" && typeof row.description_version === "string"
     && typeof row.description === "string" && typeof row.reason === "string"
     && (row.state === "eligible" || row.state === "needs_review" || row.state === "excluded")
+    && (row.sale_status === undefined || row.sale_status === "available"
+      || row.sale_status === "unavailable" || row.sale_status === "unknown")
     && validOffer(row.offer);
 }
 
@@ -249,17 +289,51 @@ function summary(view: MatchingView) {
   return `評估 ${view.evaluation_version ?? "尚未建立"} · ${view.rule_version ?? "尚無規則版"}`;
 }
 
-export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "fetcher"> & {
-  identity?: ScreenProps["identity"];
+function customerEndpoint(id: string) {
+  return `/api/v1/customers/${encodeURIComponent(id)}/portfolio-matching`;
+}
+
+export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<ScreenProps, "fetcher" | "identity" | "path"> & {
+  assessment: Pick<SuitabilityAssessment, "id" | "customer_id" | "version"> | null;
 }) {
-  const [lookup, setLookup] = useState("");
+  const original = assessment?.customer_id.toLowerCase();
+  const [lookup, setLookup] = useState(original ?? "");
+  const input = useRef<HTMLInputElement>(null);
+  const customer = lookup.trim().toLowerCase();
+  const different = !!original && customer !== original;
+  const lookupTarget = customer && !different ? customerEndpoint(customer) : null;
   const [page, setPage] = useState<Page | null>(null);
   // Unsent text survives closing the drawer and a failed command, never a change of customer.
   const [drafts, setDrafts] = useState(noDrafts);
+  const draftRun = useRef<string | null>(null);
+  const [verified, setVerified] = useState<MatchingView | null>(null);
+  function selectRun(data: MatchingView) {
+    const key = JSON.stringify([customer, data.assessment_ref, data.evaluation_version]);
+    if (draftRun.current !== key) setDrafts(noDrafts);
+    draftRun.current = key;
+  }
   const [notice, setNotice] = useState<string | null>(null);
   const [eligibleOnly, setEligibleOnly] = useState(false);
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), [fetcher, identity]);
+  useLayoutEffect(() => () => active.current?.abort(), [fetcher, identity, path]);
+  useEffect(() => {
+    if (original) void load(customerEndpoint(original));
+  }, [original]);
+
+  function editLookup(value: string) {
+    // Invalidate synchronously, including a preflight that hasn't issued the POST yet.
+    active.current?.abort();
+    setLookup(value);
+    setPage(null);
+    setDrafts(noDrafts);
+    setNotice(null);
+    setEligibleOnly(false);
+  }
+
+  function isTarget(endpoint: string) {
+    return endpoint === lookupTarget && input.current?.value.trim().toLowerCase() === customer
+      && currentPath().split("?")[0] === path;
+  }
 
   function begin() {
     active.current?.abort();
@@ -276,28 +350,56 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   }, [view]);
   const requestedRun = page?.run ?? null;
   const attempt = page?.attempt;
-  const status = attempt?.kind === "changed" && view && view.version > attempt.version
-    && view.version >= minimumVersion(attempt) ? "compare" : attempt?.kind;
+  const checked = page?.kind === "ready" || page?.kind === "recovery" ? page : null;
+  const status = attempt?.kind === "changed" && checked && checked.view.version > attempt.version
+    && checked.view.version >= minimumVersion(attempt) ? "compare" : attempt?.kind;
   const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
     && view.evaluation_version === attempt.evaluation && view.clarification_requested;
-  const editable = view && requestedRun === null && !attempt;
-  const eligible = view && !view.stale && requestedRun === null ? view.candidates.filter(row => row.state === "eligible") : [];
+  const aligned = view !== null && page?.endpoint === lookupTarget && requestedRun === null && (!assessment || verified === view);
+  const canReplay = aligned || (page?.kind === "recovery" && page.endpoint === lookupTarget);
+  const editable = aligned && !attempt;
+  const eligible = view && !view.stale && requestedRun === null && view.state === "eligible" && view.reason === "eligible_listings"
+    ? view.candidates.filter(row => row.sale_status === "available" && supportsEligibility(view, row)) : [];
   const needsReview = !!view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
+  // Only a withdrawn No Match can be renewed with unchanged inputs. An
+  // unavailable catalogue also yields source_unavailable, but its run was needs_review.
+  const withdrawnNoMatch = view?.reason === "source_unavailable" && view.history.some(run =>
+    run.evaluation_version === view.evaluation_version && run.state === "no_match");
+  const canReevaluate = view && (view.stale || view.evaluation_version === null || withdrawnNoMatch);
   const allowed = {
-    evaluate: editable,
+    evaluate: editable && canReevaluate,
     // The customer can dispute a No Match too. The clarification itself changes no conclusion.
     request_clarification: editable && (needsReview || view.state === "no_match") && !view.stale
       && view.evaluation_version !== null && !view.clarification_requested,
   };
 
-  async function load(endpoint: string, run: number | null = null, saved: string | null = null) {
+  // The immutable run, not the newest assessment for this customer, identifies
+  // the source of an old command. A failed lookup never releases the lock.
+  async function readOriginal(endpoint: string, evaluation: number, signal: AbortSignal) {
+    const response = await fetcher(endpoint + `?evaluation_version=${evaluation}`, { signal, cache: "no-store" });
+    if (signal.aborted) return;
+    if (denied(response)) {
+      setPage({ endpoint, run: null, kind: "denied", reference: reference(response) });
+      return;
+    }
+    const prior = await readView(response);
+    if (signal.aborted) return;
+    if (prior.evaluation_version !== evaluation || (prior.assessment_ref !== null && !prior.assessment_ref.trim())) {
+      throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+    }
+    return prior;
+  }
+
+  async function load(endpoint: string, run: number | null = null, saved: string | null = null, recoverRun?: number) {
+    if (!isTarget(endpoint)) return;
     const signal = begin();
     setNotice(saved);
     setEligibleOnly(false);
     if (page?.endpoint !== endpoint) setDrafts(noDrafts);
-    const target = { endpoint, run,
-      attempt: page?.endpoint === endpoint && page.run === run && attempt?.kind === "changed" ? attempt : undefined };
-    const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
+    const samePage = page?.endpoint === endpoint && page.run === run && page.recoverRun === recoverRun;
+    const target = { endpoint, run, recoverRun,
+      attempt: samePage && attempt?.kind === "changed" ? attempt : undefined };
+    const previous = !samePage ? undefined
       : page.kind === "ready" ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` }
       : page.kind === "failed" ? page.previous : undefined;
     setPage({ endpoint, run, kind: "loading" });
@@ -318,7 +420,48 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
           return;
         }
-        setPage({ endpoint, run, scope, attempt: run === null ? observeCurrent(scope, data.version) : undefined,
+        let pending: Attempt | undefined;
+        let earlier: number[] | undefined;
+        if (run === null) {
+          // The v1 key can coexist with a later assessment's own request.
+          // Leave the v1 record untouched when it belongs to another assessment.
+          const legacy = readAttempt(scope);
+          let source = data.assessment_ref;
+          if (legacy && legacy.evaluation !== null && legacy.evaluation !== data.evaluation_version) {
+            const prior = await readOriginal(endpoint, legacy.evaluation, signal);
+            if (signal.aborted || prior === undefined) return;
+            source = prior.assessment_ref;
+          }
+          // A null reference from a verified history row belongs to that run,
+          // never to the newly supplied Profile. It has no assessment route.
+          const targetRef = recoverRun !== undefined ? null : assessment?.id ?? data.assessment_ref;
+          const targetScope = attemptScope(scope, targetRef, recoverRun ?? data.evaluation_version);
+          // A first evaluation has no prior run. Keep its lock through the first result.
+          const legacyScope = legacy && attemptScope(scope, source, legacy.evaluation ?? data.evaluation_version);
+          const entry = legacyScope === targetScope ? legacy : readAttempt(targetScope);
+          if (recoverRun !== undefined || (assessment && targetRef !== data.assessment_ref)) {
+            setDrafts(noDrafts);
+            if (!entry || !superseded(entry, data)
+              || (recoverRun !== undefined && (assessment || entry.evaluation !== recoverRun))) {
+              setPage({ endpoint, run, kind: "mismatch" });
+              return;
+            }
+            // Even a case-scoped key must agree with the authorized history.
+            if (entry !== legacy) {
+              const prior = await readOriginal(endpoint, entry.evaluation, signal);
+              if (signal.aborted || prior === undefined) return;
+              if (prior.assessment_ref !== targetRef) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+            }
+            const { version, evaluation_version } = data;
+            setPage({ endpoint, run, scope, recoverRun, kind: "recovery", attempt: observeCurrent(entry, version),
+              view: { version, evaluation_version }, at: new Date().toISOString() });
+            return;
+          }
+          if (!assessment) earlier = earlierRuns(scope, data, source === null ? legacy : undefined);
+          if (entry) pending = observeCurrent(entry, data.version);
+          selectRun(data);
+        }
+        setPage({ endpoint, run, scope, attempt: pending, earlierRuns: earlier,
           kind: "ready", view: data, runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
       }
     } catch {
@@ -328,24 +471,31 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
 
   function lookupCustomer(event: FormEvent) {
     event.preventDefault();
-    const id = lookup.trim().toLowerCase();
-    if (id) void load(`/api/v1/customers/${encodeURIComponent(id)}/portfolio-matching`);
+    if (lookupTarget) void load(lookupTarget);
   }
 
   // Ignore a second click from the same render once begin() replaces its signal.
   const renderedSignal = active.current?.signal;
   async function command(action: Action, replay?: Attempt, judgement?: Judgement) {
-    if (page?.kind !== "ready" || page.run !== null || renderedSignal?.aborted) return;
-    if (replay ? replay !== attempt || replay.kind !== "unknown"
-      : isJudgement(action) ? !editable || !judgement : !allowed[action]) return;
+    if (!checked || renderedSignal?.aborted || !isTarget(checked.endpoint)) return;
+    const { endpoint, scope } = checked;
+    let request: Attempt;
+    if (replay) {
+      if (!canReplay || replay !== attempt || replay.kind !== "unknown") return;
+      request = replay;
+    } else {
+      if (checked.kind !== "ready" || !editable || (isJudgement(action) ? !judgement : !allowed[action])) return;
+      request = {
+        scope: attemptScope(scope, checked.view.assessment_ref, checked.view.evaluation_version), kind: "unknown", action,
+        key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
+        version: checked.view.version, evaluation: checked.view.evaluation_version, ...(judgement && { judgement }),
+      };
+    }
+    const storage = request.scope;
     setNotice(null);
-    const { endpoint, view, scope } = page;
+    setEligibleOnly(false);
     const signal = begin();
-    let request: Attempt = replay ?? {
-      scope, kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
-      version: view.version, evaluation: view.evaluation_version, ...(judgement && { judgement }),
-    };
-    const target = { endpoint, run: null };
+    const target = { endpoint, run: null, recoverRun: checked.recoverRun };
     setPage({ ...target, kind: "sending" });
     try {
       if (replay) {
@@ -358,16 +508,34 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           return;
         }
         const latest = await readView(current);
-        if (latest.version < minimumVersion(replay)) throw new Error("MATCHING_STALE");
+        if (signal.aborted) return;
+        if (checked.kind === "recovery") {
+          if (!superseded(replay, latest) || (assessment ? latest.assessment_ref === assessment.id
+            : checked.recoverRun !== replay.evaluation)) {
+            throw new Error("MATCHING_STALE");
+          }
+          const prior = await readOriginal(endpoint, replay.evaluation, signal);
+          if (signal.aborted || prior === undefined) return;
+          if (prior.assessment_ref !== (assessment?.id ?? null)) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+        } else if (latest.assessment_ref !== checked.view.assessment_ref
+          || (latest.assessment_ref === null && latest.evaluation_version !== checked.view.evaluation_version)) {
+          if (!assessment) return void load(endpoint);
+          setPage({ ...target, kind: "mismatch" });
+          return;
+        }
+        if (latest.version < minimumVersion(replay)
+          || (latest.version === replay.version && latest.evaluation_version !== replay.evaluation)) {
+          throw new Error("MATCHING_STALE");
+        }
         request = { ...replay, minimumVersion: latest.version };
       }
       const verified = await requestScope(identity, endpoint, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || !isTarget(endpoint)) return;
       if (verified !== scope) {
         setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
         return;
       }
-      replaceAttempt(scope, replay, request);
+      replaceAttempt(storage, replay, request);
     } catch {
       if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_RECOVERY" });
       return;
@@ -382,46 +550,60 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       if (signal.aborted) return;
       if (response.status === 412) {
         const changed: Attempt = { ...request, kind: "changed", reference: reference(response) };
-        replaceAttempt(scope, request, changed);
+        replaceAttempt(storage, request, changed);
         setPage({ ...target, kind: "check", attempt: changed });
         return;
       }
       if (denied(response)) {
         if (!replay) {
-          try { replaceAttempt(scope, request); } catch { /* Keep the view denied even if storage is unavailable. */ }
+          try { replaceAttempt(storage, request); } catch { /* Keep the view denied even if storage is unavailable. */ }
         }
         setPage({ ...target, kind: "denied", reference: reference(response) });
         return;
       }
-      if (!replay && [400, 409, 422, 428, 429].includes(response.status)) {
+      if (!replay && checked.kind === "ready" && [400, 409, 422, 428, 429].includes(response.status)) {
         const problem = await response.json().catch(() => null);
         if (signal.aborted) return;
-        replaceAttempt(scope, request);
-        setPage({ ...page, error: problem?.code ? describe({ problem }) : `請核對資料後再操作（${reference(response)}）` });
+        replaceAttempt(storage, request);
+        setPage({ ...checked, error: problem?.code ? describe({ problem }) : `請核對資料後再操作（${reference(response)}）` });
         return;
+      }
+      const replayed = response.headers.get("Idempotency-Replayed");
+      if (checked.kind === "recovery" && replayed !== "true") {
+        throw new Error("MATCHING_RECEIPT");
       }
       if (response.ok && request.judgement) {
         const data: unknown = await response.json();
         if (signal.aborted) return;
         const customer = decodeURIComponent(endpoint.split("/")[4] ?? "");
         if (response.status !== 200 || !validClarification(data, customer) || data.version < request.version
-          || !["true", "false"].includes(response.headers.get("Idempotency-Replayed") ?? "")) throw new Error("MATCHING_RECEIPT");
-        replaceAttempt(scope, request);
+          || (checked.kind === "recovery" && data.evaluation_version !== request.evaluation)
+          || !["true", "false"].includes(replayed ?? "")) throw new Error("MATCHING_RECEIPT");
+        replaceAttempt(storage, request);
         const kind = request.action === "propose_service_handling" ? "handling" : "judgement";
         setDrafts(current => ({ ...current, [kind]: noDrafts[kind] }));
-        await load(endpoint, null, `已保存：${actionLabels[request.action]}。規則結果與契約不變。`);
+        if (checked.kind === "recovery") confirmReceipt(endpoint, request);
+        else await load(endpoint, null, `已保存：${actionLabels[request.action]}。規則結果與契約不變。`);
         return;
       }
       if (response.ok) {
         const data = await readView(response);
         if (signal.aborted) return;
-        if (data.version < request.version || (replay && !["true", "false"].includes(
-          response.headers.get("Idempotency-Replayed") ?? ""))) throw new Error("MATCHING_RECEIPT");
-        replaceAttempt(scope, request);
+        if (data.version < request.version || (replay && !["true", "false"].includes(replayed ?? ""))
+          || (checked.kind === "recovery" && request.action === "request_clarification"
+            && (!data.clarification_requested || data.evaluation_version !== request.evaluation
+              || data.assessment_ref !== (assessment?.id ?? null)))) {
+          throw new Error("MATCHING_RECEIPT");
+        }
+        replaceAttempt(storage, request);
         // A receipt may be older than the currently displayed evaluation.
-        if (replay) await load(endpoint);
-        else setPage({ ...target, scope, kind: "ready", view: data,
-          runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
+        if (checked.kind === "recovery") confirmReceipt(endpoint, request);
+        else if (replay || checked.earlierRuns?.length || (assessment && data.assessment_ref !== assessment.id)) await load(endpoint);
+        else {
+          selectRun(data);
+          setPage({ ...target, scope, kind: "ready", view: data,
+            runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
+        }
         return;
       }
     } catch {
@@ -431,16 +613,33 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
     setPage({ ...target, kind: "check", attempt: request });
   }
 
-  const refresh = () => { if (page) void load(page.endpoint, page.run); };
-  const checking = page?.kind === "check" || page?.kind === "ready";
-  const subject = page?.kind === "ready" ? decodeURIComponent(page.endpoint.split("/")[4] ?? "") : "";
+  function confirmReceipt(endpoint: string, request: Attempt) {
+    const message = `已核對原命令收據（${actionLabels[request.action]}），未再次執行。`;
+    if (!assessment) return void load(endpoint, null, message);
+    setNotice(message);
+    setPage({ endpoint, run: null, kind: "mismatch" });
+  }
+
+  const refresh = () => { if (page) void load(page.endpoint, page.run, null, page.recoverRun); };
+  const checking = page?.kind === "check" || !!checked;
+  const subject = checked ? decodeURIComponent(checked.endpoint.split("/")[4] ?? "") : "";
   return <section className="panel" aria-labelledby="matching-title">
     <h3 id="matching-title">投資屬性與模型組合匹配</h3>
+    {assessment && <p>原案客戶 {original} · 適合度評估 {assessment.id}（版本 {assessment.version}）</p>}
     <form className="lookup" onSubmit={lookupCustomer}>
-      <label>客戶 ID<input required type="text" value={lookup}
-        onChange={(event) => setLookup(event.target.value)} /></label>
-      <button type="submit">查詢</button>
+      <label>客戶 ID<input ref={input} required type="text" value={lookup} aria-invalid={different}
+        onChange={(event) => editLookup(event.target.value)} /></label>
+      <button type="submit" disabled={different}>查詢</button>
+      {different && original && <button type="button" onClick={() => editLookup(original)}>帶回原案客戶</button>}
     </form>
+    {different && <p role="alert">客戶 ID 與原案不符。請帶回原案客戶後重新查詢，或由其他客戶的 360 開啟評估。</p>}
+    {page?.kind === "mismatch" && <p role={notice ? "status" : "alert"}>
+      {notice ?? "目前匹配結果與原案評估不符，無法送出。"}
+      <a href={`#/customers/${customer}`}>回客戶 360 核對評估</a></p>}
+    {page?.kind === "recovery" && <p role="status">目前已有新評估。原案僅可核對第 {page.attempt.evaluation} 次評估的原命令。
+      {assessment ? <a href={`#/customers/${customer}`}>回客戶 360 核對評估</a>
+        : <button onClick={() => void load(page.endpoint)}>回目前版本</button>}</p>}
+    {notice && page?.kind === "ready" && <p role="status">{notice}</p>}
     {page?.kind === "loading" && <StatePanel kind="loading" title="載入評估中" />}
     {page?.kind === "sending" && <p role="status">送出中，請勿重送。</p>}
     {page?.kind === "denied" && <StatePanel kind="denied" title="無權限或找不到評估" reference={page.reference} />}
@@ -448,37 +647,45 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       previous={page.previous} retry={refresh} />}
     {attempt && status === "unknown" && <StatePanel kind="unknown" request={attempt.key}
       sent={timestamp(attempt.sent)} owner="適合度授權人員" query={checking && !clarified ? refresh : undefined}
-      last={page.kind === "ready" ? timestamp(page.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
+      last={checked ? timestamp(checked.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
       guidance={`${actionLabels[attempt.action]}送出時為版本 ${attempt.version}，請查詢目前評估。`} />}
     {attempt && status === "changed" && <p role="alert">
       匹配版本衝突（412），送出版本 {attempt.version}。請重新載入並核對新版。參考代碼 {attempt.reference}
     </p>}
     {checking && (status !== "unknown" || clarified) && <button onClick={refresh}>重新整理</button>}
-    {page?.kind === "ready" && view && <>
-      <ActionError error={page.error ?? null} />
-      {notice && <p role="status">{notice}</p>}
+    {checked && <>
       {attempt && status === "unknown" && <>
         <p role="status">原客戶 {subject}。
-          {(view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
-          目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。</p>
-        <button disabled={view.version < minimumVersion(attempt)}
+          {(checked.view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
+          {checked.kind === "recovery" ? "以送出時的版本核對收據，不會套用到新評估。"
+            : "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。"}</p>
+        <button disabled={!canReplay || checked.view.version < minimumVersion(attempt)}
           onClick={() => void command(attempt.action, attempt)}>以原鍵重播</button>
       </>}
       {attempt && status === "compare" && <StatePanel kind="changed" viewed={String(attempt.version)}
-        current={`${view.version} · 規則版本 ${view.rule_version ?? "尚未取得"}`}
+        current={view ? `${view.version} · 規則版本 ${view.rule_version ?? "尚未取得"}` : String(checked.view.version)}
         differences={<>
           <p>版本衝突（412）· {attempt.reference}
-            原評估 {attempt.evaluation ?? "尚未建立"} → 評估 {view.evaluation_version ?? "尚未建立"} · {view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
+            原評估 {attempt.evaluation ?? "尚未建立"} → 評估 {checked.view.evaluation_version ?? "尚未建立"} · {
+              !view ? "原命令未套用到新評估" : view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
           <button onClick={() => {
             try {
-              replaceAttempt(page.scope, attempt);
+              replaceAttempt(attempt.scope, attempt);
             } catch {
               refresh();
               return;
             }
-            setPage({ ...page, attempt: undefined });
+            if (checked.kind === "recovery" && !assessment) return void load(checked.endpoint);
+            setPage(checked.kind === "ready" ? { ...checked, attempt: undefined }
+              : { endpoint: checked.endpoint, kind: "mismatch", run: null });
           }}>已核對最新版本</button>
         </>} />}
+    </>}
+    {page?.kind === "ready" && view && <>
+      <ActionError error={page.error ?? null} />
+      {page.earlierRuns?.map(run => <button key={run} onClick={() => void load(page.endpoint, null, null, run)}>
+        核對第 {run} 次評估的原命令
+      </button>)}
       <h4 aria-live="polite">{requestedRun !== null ? "歷史評估 · 唯讀" : view.stale ? "結果已過期"
         : view.reason === "source_unavailable" ? `暫時無法評估 · ${reasonText(view.reason)}`
         : view.evaluation_version === null ? "尚未評估"
@@ -488,7 +695,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       {view.clarification_requested && <p role="status">已登記釐清。</p>}
       {view.evaluation_version !== null && <EvaluationFacts key={`facts:${page.scope}:${requestedRun}:${view.version}`}
         view={view} subject={subject} historical={requestedRun !== null} fetcher={fetcher} endpoint={page.endpoint}
-        onDenied={denyView} />}
+        onDenied={denyView} onVerified={assessment ? setVerified : undefined} />}
       <ClarificationDrawer key={`${page.scope}:${requestedRun}:${view.version}`} view={view} subject={subject}
         historical={requestedRun !== null} needsReview={needsReview} pending={attempt?.kind}
         fetcher={fetcher} endpoint={page.endpoint} onDenied={denyView}
@@ -496,7 +703,13 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         onJudge={editable ? judgement => void command(judgement.action, undefined, judgement) : undefined}>
         {requestedRun === null && <>
           <button type="button" className="worklist-reload" disabled={!allowed.evaluate}
+            aria-describedby={editable && !canReevaluate ? "matching-evaluate-reason" : undefined}
             onClick={() => void command("evaluate")}>重新評估</button>
+          {editable && !canReevaluate && <small id="matching-evaluate-reason">
+            {view.reason === "source_unavailable"
+              ? "來源仍無法取得，請在來源恢復後按「重新整理」確認最新資料。"
+              : "尚無新資料、新規則或核定重評事件，暫不需重新評估。"}
+          </small>}
           <button type="button" className="worklist-reload" disabled={!allowed.request_clarification}
             onClick={() => void command("request_clarification")}>請求釐清</button>
         </>}
@@ -508,7 +721,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         onPropose={editable ? judgement => void command(judgement.action, undefined, judgement) : undefined} />
       {eligible.length > 0 && <button type="button" className="worklist-reload" aria-pressed={eligibleOnly}
         onClick={() => setEligibleOnly(value => !value)}>{eligibleOnly ? "顯示全部組合" : "查看可申辦服務"}</button>}
-      {eligibleOnly && <p>僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。</p>}
+      {eligibleOnly && <p>僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。</p>}
       {view.candidates.length > 0 && <table>
         <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
         <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
@@ -516,7 +729,11 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           <td><strong>{row.name}</strong><div>{row.description}</div></td>
           <td>{marketRisk(row)}</td>
           <td>{resultLabel(view, row)}</td>
-          <td>{row.offer ? <>{row.offer.service_name}<div>{row.offer.currency} {row.offer.amount} · {
+          <td>
+            {requestedRun === null && (row.sale_status === "unavailable" || row.reason === "listing_unavailable"
+              ? <strong>目前不可訂閱</strong>
+              : row.state === "eligible" && row.sale_status !== "available" && <strong>可售狀態待確認，暫不可申辦</strong>)}
+            {row.offer ? <><div>{row.offer.service_name}</div><div>{row.offer.currency} {row.offer.amount} · {
             intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月</small></> : "—"}</td>
         </tr>)}</tbody>
       </table>}

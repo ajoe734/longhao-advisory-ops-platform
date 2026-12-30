@@ -164,6 +164,7 @@ export type Plan = PlanSummary & {
 };
 export type DirectoryActor = { id: string; label: string; responsible_unit: keyof typeof units | null };
 export type Workspace = {
+  service_referral_tenant_id?: string;
   evidence_requests?: Array<Pick<Assignment, "plan_id" | "version" | "response_workpaper_id" | "requested_evidence">>;
   access_inbox?: AccessRequestList[];
   plans: PlanSummary[]; assignments: Assignment[]; reviewers: DirectoryActor[]; owners: DirectoryActor[]; next_cursor: string | null;
@@ -189,6 +190,14 @@ const samplingProblems: Record<string, string> = {
   AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE: "找不到核定範圍內的來源事件。請核對主體與期間。",
 };
 const problems: Record<string, string> = {
+  AUDIT_SERVICE_SOURCE_FORBIDDEN: "目前沒有查閱這筆服務事件的權限。",
+  AUDIT_SERVICE_REFERRAL_NOT_FOUND: "查無轉介或已無權查閱。",
+  AUDIT_SERVICE_REFERRAL_SOURCE_NOT_FOUND: "查無原案件事件或已無權查閱。",
+  AUDIT_REFERRAL_STATE_CONFLICT: "轉介已判定，請重讀原紀錄。",
+  AUDIT_REFERRAL_PAYLOAD_CONFLICT: "來源內容與原收件不符，請核對事件。",
+  AUDIT_SERVICE_SOURCE_INVALID: "來源事件資料不完整，請重新查詢。",
+  AUDIT_SERVICE_SOURCE_UNAVAILABLE: "來源事件暫時無法確認，請稍後重查。",
+  AUDIT_REFERRAL_CUTOVER_INCOMPLETE: "歷史事件識別碼仍待核對，暫停收件。",
   AUTHENTICATION_REQUIRED: "請先切換至授權身分。",
   AUTHORIZATION_DENIED: "此作業超出目前身分的權限。",
   STALE_AGGREGATE_VERSION: "資料已更新。請重新載入，核對最新版本後再提交。",
@@ -232,6 +241,30 @@ const remediationHints = new Set([
   recheckHint,
 ]);
 
+export class AuditReadError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+export const referralStates = { pending_triage: "待判定", linked_finding: "已連結缺失", rejected: "不接受" };
+export type ReferralSource = {
+  case_id: string; source_event_id: string; source_event_id_origin: "m13_event_id" | "derived_query_shim";
+  action: "escalated" | "reopened"; reason_code: string | null; occurred_at: string; restricted: boolean;
+  case_version: number | null; observed_case_version: number; evidence_asset_ids: string[];
+};
+export type Referral = {
+  id: string; tenant_id: string; state: keyof typeof referralStates; source: ReferralSource; version: number;
+  visibility: "standard" | "restricted_neutral"; linked_plan_id: string | null; linked_finding_id: string | null;
+  decision: null | { outcome: string; rejection_reason?: string; materiality_rationale?: string };
+  finding_status: null | { finding_state: keyof typeof findingStates | null; effective_due_on?: string };
+  history: { state: keyof typeof referralStates; at: string }[]; policy_status: "TBD";
+};
+export type Inspection = {
+  case_id: string; source_status: "available" | "pending_verification";
+  candidates: ReferralSource[] | null; referrals: Referral[];
+};
+export type ReferralDecision = { plan_id: string; finding_id: string; materiality_rationale: string }
+  | { rejection_reason: string };
+
 async function unpack<T>(response: Response): Promise<T> {
   if (response.ok) return response.json() as Promise<T>;
   const body = await response.json().catch(() => ({})) as { code?: string; detail?: string; correlation_id?: string };
@@ -247,7 +280,7 @@ async function unpack<T>(response: Response): Promise<T> {
       ? `${body.detail}。` : "";
     text = `${samplingProblems[code]}${detail}確認後請按「重新載入」核對計畫。`;
   }
-  throw new Error(body.correlation_id ? `${text}（${body.correlation_id}）` : text);
+  throw new AuditReadError(response.status, body.correlation_id ? `${text}（${body.correlation_id}）` : text);
 }
 
 export class AuditApi {
@@ -257,6 +290,38 @@ export class AuditApi {
 
   get<T>(path: string, signal?: AbortSignal) {
     return this.fetcher(`/api/v1/audit${path}`, { signal }).then(unpack<T>);
+  }
+
+  inspectCase(id: string, signal: AbortSignal) {
+    return this.get<Inspection>(`/service-cases/${encodeURIComponent(id)}/referrals`, signal);
+  }
+
+  referrals(signal: AbortSignal, state = "", caseId = "") {
+    const query = new URLSearchParams();
+    if (state) query.set("state", state);
+    if (caseId) query.set("case_id", caseId);
+    return this.get<{ items: Referral[] }>("/service-referrals" + (query.size ? "?" + query : ""), signal);
+  }
+
+  referral(id: string, signal: AbortSignal) {
+    return this.get<Referral>(`/service-referrals/${encodeURIComponent(id)}`, signal);
+  }
+
+  findingReferrals(plan: string, finding: string, signal: AbortSignal) {
+    return this.get<{ plan_id: string; finding_id: string; referrals: Referral[] }>(
+      `/plans/${plan}/findings/${finding}/service-referrals`, signal);
+  }
+
+  receiveReferral(source: ReferralSource, tenantId: string) {
+    return this.post<Referral>("/service-referrals",
+      { case_id: source.case_id, source_event_id: source.source_event_id },
+      { label: "接收轉介", tenantId, scope: "request" });
+  }
+
+  decideReferral(row: Referral, body: ReferralDecision) {
+    const accept = "plan_id" in body;
+    return this.post<Referral>(`/service-referrals/${row.id}/${accept ? "accept" : "reject"}`, body,
+      { label: accept ? "連結缺失" : "不接受", tenantId: row.tenant_id, scope: "target" }, row.version);
   }
 
   post<T>(path: string, data: Record<string, unknown>, command: CommandIntent, version?: number) {
@@ -301,6 +366,18 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
   tenantId: string | undefined, data: Record<string, unknown>, method: "POST" | "PATCH" = "POST") {
   const [, , planId, segment, findingId, action, extensionId, subAction] = path.split("/");
   const expected = (version ?? 0) + 1;
+  if (path === "/service-referrals" || path.startsWith("/service-referrals/")) {
+    const saved = result as Referral;
+    if (!tenantId || saved?.tenant_id !== tenantId || saved.version !== expected || !saved.id
+      || saved.policy_status !== "TBD" || !saved.source || !Array.isArray(saved.history)) return false;
+    if (!planId) return saved.source.case_id === data.case_id && saved.source.source_event_id === data.source_event_id
+      && saved.state === "pending_triage";
+    if (saved.id !== planId || saved.decision?.outcome !== saved.state) return false;
+    const hidden = saved.visibility === "restricted_neutral" && saved.source.restricted;
+    if (segment === "accept") return saved.state === "linked_finding" && saved.linked_plan_id === data.plan_id
+      && saved.linked_finding_id === data.finding_id && (hidden || saved.decision.materiality_rationale === data.materiality_rationale);
+    return segment === "reject" && saved.state === "rejected" && (hidden || saved.decision.rejection_reason === data.rejection_reason);
+  }
   if (segment === "access-requests" && Boolean(findingId) && action === "decision") {
     const saved = result as AccessRequestList;
     const entry = saved?.access_requests?.find((row) => row.id === findingId);

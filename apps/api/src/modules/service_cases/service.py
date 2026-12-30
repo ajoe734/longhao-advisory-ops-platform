@@ -264,10 +264,11 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
                 self._follow_up_activity(state, context.tenant_id, activity_id, customer_id, contact_consent)
             if origin == "consented_event_followup" and (
                 self.service_evidence is None or not customer_id or not contact_consent
-                or not (original_content_asset_id or activity_id)
                 or not self.service_evidence.contact_consent(context.tenant_id, customer_id, contact_consent)
             ):
-                raise ConflictError("verified current contact consent and event evidence are required", code="service_contact_consent_required")
+                raise ConflictError("verified current contact consent is required", code="service_contact_consent_required")
+            if origin == "consented_event_followup" and not activity_id:
+                raise ConflictError("confirmed attendance is required", code="activity_attendance_unconfirmed")
             delivery = self._original_delivery(context.tenant_id, customer_id, delivery_id, publication_id, category)
             if origin == "annual_review":
                 for (tenant, _), existing in state.cases.items():

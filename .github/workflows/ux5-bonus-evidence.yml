@@ -1,0 +1,61 @@
+name: UX5 bonus isolated diagnostics
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/ux5-bonus-evidence.yml
+      - tools/ux5-bonus-evidence/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    if: >-
+      github.repository == 'ajoe734/longhao-advisory-ops-platform' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'codex2/ux5-bonus-dev-9'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+      - name: Check collector and pinned trees
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          python -m pip install -r requirements-dev.txt -e apps/api time-machine==2.16.0 Pillow==11.3.0
+          python -m pytest -q tools/ux5-bonus-evidence/test_receipt.py
+          node --test tools/ux5-bonus-evidence/test_bonus.mjs
+      - name: Install browser channels and Traditional Chinese fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund
+          apps/admin/node_modules/.bin/playwright install chrome msedge
+          pg_config --version
+      - name: Compare original and patched product in disposable environments
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          python tools/ux5-bonus-evidence/run_bonus.py hosted "$RUNNER_TEMP/bonus" --check-known-defects \
+            --tool "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: bonus-${{ env.HEAD_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bonus/
+          if-no-files-found: error
+          retention-days: 14
