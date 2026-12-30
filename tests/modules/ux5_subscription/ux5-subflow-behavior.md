@@ -3244,3 +3244,39 @@ run_cases -rs tests/modules/audit/test_ux5_service_referral_integration.py
 ce845f29 本機 clone 僅改轉介補丁兩組計數並連結 admin 依賴，重跑上述 test_isolated_host 退出 0。host.log 外層 1 過、1 警告，內層 45 過、1 略過、1 警告。test_ux5_service_referral_postgres.py:65 多連線 PG 需要授權 hosted runner。申辦 run_cases qa/test_ux_v5_subscriptions.py tests/modules/ux5_subscription 退出 0，sub.log 126 過、1 警告、無略過。此組在 f1ad4068 啟動，期間合併 #735 並提交本節 d9f1233f，兩次提交均未修改本組程式或案例，不算鎖版驗收。
 
 保留 §11.71–74 未解項。待 Supervisor 協調 #745 單寫交接、§11.74 所列三檔及 project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 範圍。接合後須依實際樹更新補丁與索引並重跑，現有草稿仍會在轉介套用與 M14 逆序失敗。尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、1440×900 繁中瀏覽器、operational_acceptance_sha 和 ux_v5_acceptance_report。無正式外部整合或部署驗收。
+
+### 11.76 UC-04-D 逆序重送後的財務狀態
+
+草稿 #688 的 dev 基底 b989815019f4606d9bb993c9b1b41913a5886f5d，前版 258c9bead7cb93a8ecca64c81ffdf072e819c47f，探針 aa5588b1a631057d92ebc484e340b56af1267653。沿用 §11.58 的 h、環境及 run_cases、§11.73 的 check_relay。Python 3.12.3、Node 22.23.5。工作樹暫存記錄在 .artifacts/ux5-10ca7b59/。未變更產品、遷移或公開契約。
+
+|項目|依據與重現|結果及限制|
+|---|---|---|
+|#688 轉介整合|258c9bea quick 52660365618/job/162966906400，test_isolated_host 在 api/schema-index.json:1、qa/test-catalog.json:2 套用失敗。|退出 1，358 過、1 敗、23 略過。M10 PG16 成功。下列副本已包含 #673 對 ServiceCaseService 的變更，沿用 §11.75 即可套用。|
+|逆序、重送與退款分流|tests/modules/contracts_entitlements/handoff/contract_relay_probe.py 的 ReverseDelivery 和 check_finance。原探針只核對 M14 回執，現在核對合成世界內 M14 repository 第一次套用後和逐筆重送後兩份快照。要求同租戶同契約僅兩筆意願，原事件、客戶、服務、版本、時間和授權後拒續約順序一致。終止時間與退款待評估旗標須保留，發票、付款、退款各自與投遞前相同。|aa5588b1 check_relay 退出 1，codex2-ux5-subscription.log 記錄 M14EventConsumer 拒收 1、3，2、4 缺序。套用下列財務提案後，轉介補丁前後各退出 0，來源案例各 1 過、29 未選，三端重播及快照均符合。見 check.log、with-referral.log。|
+|S04.1–3 互動與失敗恢復|aa5588b1 執行 node --test apps/admin/tests/subscription-{states,change}.test.mjs tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs|dom.log 退出 0，148 過，無略過。JSDOM 合成回應，未驗 1440×900 瀏覽器。|
+
+#### 可重建的隔離輸入
+
+從 258c9bea 和 #745 a2926d9bf0bfef5fd95fa1ea8e5065757b11913c 執行 git merge-tree --write-tree，退出 1，樹 d017d5af5b14e2208b5e0fb9ea24e61847c20101，唯一衝突是商機測試開頭說明。於獨立副本載入該樹，再套用 git diff --binary b9898150 10ca7b59a19625e9017e0179818c1dff90980d8d 的輸出。依 §11.73 修說明，以下依序重建財務提案，不依賴本機未發佈的 d82b9425。七檔與 d82b9425 比對無差異。
+
+```bash
+p=tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
+for f in finance.patch ledger-inbox.diff ledger-renewal.diff; do git apply "$h/$f" || exit 1; done
+sed -i '/assert sorted(deliveries) == \[("M10", "applied"), ("M14", "applied")\]/s/("M14"/("M11", "applied"), ("M14"/' "$p"
+```
+
+依 §11.75 只調整轉介補丁兩組計數與 payload 字典檢查，git apply --check 成功，將未套轉介的組合存為副本 HEAD，樹 29e4f0b0b811284efff105293fa58368c41b29c6。連結 admin 依賴。探針使用 aa5588b1 的絕對路徑，第一次從副本跑，第二次在另行解包且直接套用轉介補丁的目錄跑。其餘檢查皆從未套轉介的副本分程序執行。
+
+```bash
+run_cases -rs -s tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host
+run_cases -rs tests/modules/ux5_subscription qa/test_ux_v5_subscriptions.py "$p"
+run_cases -rs tests/modules/finance_control tests/diagnostics/test_ux5_finance_control_persistence.py
+run_cases -rs tests/modules/ownership_pool
+run_cases -rs tests/modules/contracts_entitlements tests/modules/subscriptions tests/diagnostics/test_ux5_subscription_persistence.py
+```
+
+host.log 退出 0，外層 1 過，內層 45 過、1 略過。test_ux5_service_referral_postgres.py:65 的多連線測試限 hosted runner。
+
+其餘四組分別為 ux5_subscription.log 148 過（含商機）、finance_control.log 211 過、ownership_pool.log 277 過、contracts_entitlements.log 125 過。各退出 0，各 1 則 TestClient 棄用警告，共 761 過、無略過。test_gap_e_e03_the_member_cannot_withdraw_the_request_themselves 通過表示重現 M01 缺口。這些結果僅適用於隔離樹，未包含後續 dev 6eb2caec8fa13ac4345576ffcc0f17b4c2007bb3 的 #731。
+
+保留 §11.71–75 未解項。#745 尚未交接，§11.75 所列財務三檔與轉介補丁仍待 Supervisor 補範圍。正式接合前須重新核對 dev、#745 及轉介補丁原文。草稿仍會拒收續約與轉介套用失敗。未交審，尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、1440×900 繁中瀏覽器、operational_acceptance_sha 及 ux_v5_acceptance_report。未驗正式外部服務或部署。
