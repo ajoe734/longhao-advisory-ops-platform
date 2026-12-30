@@ -2,6 +2,29 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
+## 2026-12-30 名冊複核失敗時撤下原案
+
+Codex 額度用盡後由 Claude 接手，`claude/ux5-match` 從 `6eb8d2b2` 快轉到 `codex/ux5-match` 的 `29fa12d3`，保留全部歷史。以下各項都由接手者在 `29fa12d3` 重跑，沒有沿用前手的結果。API、事件、RBAC、migration 與正式政策皆未改。
+
+| 觸發／驗收項 | 正式呼叫與修正 | 舊版 → 修正後 | 驗證與限制 |
+|---|---|---|---|
+| 重新查詢、送出釐清前、重播前或查契約影響時，身分名冊回 401、403、503 | [MatchingScreen.requestScope](../../../apps/admin/src/features/matching/MatchingScreen.tsx) 是三處呼叫共用的身分複核。名冊無法取得時視為未確認權限，撤下原案。請求被取消時照舊拋出，不影響較新的畫面 | `4fb355c6` 五例仍留原案 → 全部撤下，只留通用說明、參考代碼和「查詢」 | [撤權回歸](ux5-revocation-boundary.test.mjs)的 7 例，已套用隔離宿主補丁。名冊不存在（404）舊版已正確，留作對照 |
+| 名冊的角色欄位不是陣列 | 同上，角色須為陣列且含 `suitability_reviewer` | 舊版以字串比對通過，多送 1 個合成 POST → 0 POST | 合成名冊，未觀察到正式端點回錯格式 |
+| 重播前複核失敗後復權 | 原鍵留在原分頁。復權先重讀評估與匹配，讀到「已登記釐清」也不解鎖，明示重播收到原收據才清鍵 | 新增案例 | 兩次 POST 的 URL、鍵、If-Match 及內容相同 |
+| 正式宿主外層摘要 | SERVICE 持有 `apps/admin/src/screens/`，本卡只交[補丁](handoff/revocation-host.patch) | `MATCHING_LIVE_HOST=1` 為 **1 過、17 敗**，exit 1 | **未完成**。接回後以同一命令重驗 |
+
+```bash
+node --test --test-name-pattern='無法核實審查員身分' tests/modules/matching/ux5-revocation-boundary.test.mjs
+MATCHING_CHECK_TYPES=1 node --test --test-concurrency=4 apps/admin/tests/matching*.test.mjs tests/modules/matching/*.test.mjs
+MATCHING_LIVE_HOST=1 node --test tests/modules/matching/ux5-revocation-boundary.test.mjs
+```
+
+- 第一行在 `4fb355c6` 的 `git archive` 副本放入新版測試檔執行，1 過 6 敗，exit 1。在 `29fa12d3` 為 7 過，exit 0。
+- 第二行 232 過、0 敗、0 略過，exit 0，含隔離補丁 18 例及其 TypeScript。1440×900 繁中 JSDOM，HTTP 為合成回應。
+- 原宿主 TypeScript、`git archive` 副本的管理台建置、`node --check tests/e2e/ux5_uat/matching.mjs`、`git apply --check` 宿主補丁各 exit 0。
+- Python 以下方 `run_matching_suite` 分程序執行：離線收據 66、KYC 38、matching 382、M02 服務範圍 7、QA 與殼層及工作台 39，合計 532 過、0 敗、13 略過，各 exit 0。13 項均需 hosted PostgreSQL 多連線，本機未執行。
+- 未驗項：正式宿主接回、PG16 多連線、Windows Chrome／Edge 同版原件。`operational_acceptance_sha`、`ux_v5_acceptance_report` 均未登錄。
+
 ## 2026-12-30 W05 原筆收據與正式宿主複驗
 
 基準 `dev@287bdc8b1a5fb90ffef316f8f27e7a5f00068a04`。保留 [#734](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/734) 的 412 等待修正。以下使用原生 `codex/ux5-match` 的產品及測試版 `851bd8550e9ba959719b95eaf39b98eb532ad84b`。API、事件、RBAC、migration 與正式政策皆未改。完整逐項對照見[三流程與六例外](#子流程差異表)、[八態](#畫面狀態差異表)、[欄位和操作](#畫面欄位與操作差異表)與[既有限制](#需要先知道的事)。
@@ -747,7 +770,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | S03.2 既有服務待決 | 缺 | 已補，在契約影響區塊逐件提出建議，契約作業員在「我的工作」收到 |
 | 共用狀態 | 已符合 | 沿用 `StatePanel` 載入、失敗、結果未知、版本比較與明示恢復。原案拒絕另列下兩項 |
 | S03.1／S03.2 原案撤權 | 需修改 | 專屬區塊已修。歷史查詢、重評預查、360 及申請入口拒絕時撤下客戶、評估、查詢欄、草稿與原鍵，復權按查詢重取原件及匹配，明示重播再預查 |
-| UI-08 原案外層摘要 | 缺 | **待 SERVICE 接回**。擴充後原宿主 10 例仍顯示摘要，僅契約拒絕正常。[隔離套用補丁](#service-接回位置)才通過，待固定整合版實機重驗 |
+| UI-08 原案外層摘要 | 缺 | **待 SERVICE 接回**。原宿主 18 例中 17 例仍顯示摘要，僅契約拒絕正常。[隔離套用補丁](#service-接回位置)才通過，待固定整合版實機重驗 |
 | S03.1／S03.2 收據核對 | 需修改 | [核對評次與釐清登記](#重跑原筆收據和接回預演)，不符時維持結果未知，保留原鍵 |
 
 ## 畫面欄位與操作差異表
