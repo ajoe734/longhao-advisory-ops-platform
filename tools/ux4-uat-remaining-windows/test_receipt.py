@@ -3278,7 +3278,7 @@ class RemainingReceiptTests(unittest.TestCase):
         def write_file(repo: Path, rel: str, text: str) -> None:
             p = repo / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
+            p.write_text(text, encoding="utf-8", newline="\n")
 
         def make_repo(name: str) -> tuple[Path, str]:
             repo = self.tmp / name
