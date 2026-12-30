@@ -57,10 +57,12 @@ from control_plane.domain.dispatch_policy import (
 )
 from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
+    OwnerTransfer,
     claim_snapshot,
     collection_branch,
+    evidence_of_another_commit,
     guard_acceptance_transfer,
-    guard_idle_runtime,
+    prepare_owner_transfer,
     transferable_acceptance,  # noqa: F401 - management preflight
 )
 from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
@@ -218,26 +220,50 @@ def _hold_jsonl_lock(path: Path):
         handle.close()
 
 
+def _take_back_append(path: Path, start: int, written: bytes) -> bool:
+    """Remove the bytes of a failed append if they are still the end of the log. Nobody else's are touched."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    taken_back = False
+    try:
+        if os.fstat(fd).st_size == start + len(written) and os.pread(fd, len(written), start) == written:
+            os.ftruncate(fd, start)
+            taken_back = True
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return taken_back
+
+
 def _append_jsonl_line(path: Path, line: str) -> None:
+    """Append one entry, or raise and leave none of it. Returning means that the entry is in the log."""
     payload = (line + "\n").encode("utf-8")
     with _hold_jsonl_lock(path):
         fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+        written = start = 0
         try:
-            written, start = 0, os.fstat(fd).st_size
             try:
+                start = os.fstat(fd).st_size
                 while written < len(payload):
                     chunk = os.write(fd, payload[written:])
                     if chunk == 0:
                         raise OSError(f"short write while appending {path}")
                     written += chunk
-            except BaseException:
-                # Part of a line can already read as a whole entry, and the next
-                # entry would join it. Take back these bytes and nobody else's.
-                if written and os.fstat(fd).st_size == start + written:
-                    os.ftruncate(fd, start)
+            finally:
+                # Closing can be what reports that the write failed.
+                os.close(fd)
+        except BaseException as exc:
+            # Part of a line can already read as a whole entry, and the next
+            # entry would join it.
+            kept = written and not _take_back_append(path, start, payload[:written])
+            if not (kept and payload[:written].strip() == payload.strip() and isinstance(exc, Exception)):
                 raise
-        finally:
-            os.close(fd)
 
 
 def _normalize_log_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -670,8 +696,13 @@ def required_acceptance(task: dict[str, Any]) -> list[str]:
 def delivery_is_merged(task: dict[str, Any]) -> bool:
     """Development of this delivery is over until its reviewer reopens it. A blocker
     keeps the recorded merge, so blocking a collection does not reopen it."""
-    return task.get("status") in {"acceptance", "done"} or (
+    return task.get("status") in {"acceptance", "done"} or collection_was_transferred(task) or (
         task.get("status") == "blocked" and bool(task.get("merge_sha")))
+
+
+def collection_was_transferred(task: dict[str, Any]) -> bool:
+    """Somebody else than its author collects the evidence of this merged delivery."""
+    return bool(task.get("merge_sha") and task.get("owner_transfer_id"))
 
 
 def merged_review_outstanding(task: dict[str, Any]) -> bool:
@@ -682,6 +713,13 @@ def merged_review_outstanding(task: dict[str, Any]) -> bool:
         bool(task.get("merge_sha")) and request is not None and not is_failed_evidence_request(request)
         and not (isinstance(request, dict) and request.get("state") in ("declined", "reopened"))
     )
+
+
+def merged_delivery_is_fixed(task: dict[str, Any]) -> bool:
+    """Only its reviewer can end this merged delivery: with a reopen, or by first settling the review they owe.
+
+    Until then every other route keeps its candidate, merge and evidence, also while it is blocked."""
+    return collection_was_transferred(task) or merged_review_outstanding(task)
 
 
 def acceptance_review_view(task: dict[str, Any]) -> dict[str, Any]:
@@ -722,14 +760,11 @@ def validate_acceptance_evidence(task: dict[str, Any], evidence: dict[str, Any])
         return
     combined_evidence = dict(task.get("acceptance_evidence") or {})
     combined_evidence.update(evidence)
-    for key in ("dev_deploy_sha", "operational_acceptance_sha"):
-        if key not in combined_evidence:
-            continue
-        evidence_sha = str(combined_evidence[key] or "").strip()
-        if evidence_sha != merge_sha:
-            raise SystemExit(
-                f"Acceptance evidence {key} must exactly match merge SHA {merge_sha} for {task.get('id')}"
-            )
+    key = evidence_of_another_commit(merge_sha, combined_evidence)
+    if key:
+        raise SystemExit(
+            f"Acceptance evidence {key} must exactly match merge SHA {merge_sha} for {task.get('id')}"
+        )
 
 
 def candidate_is_locked(task: dict[str, Any]) -> bool:
@@ -780,8 +815,9 @@ def clear_candidate_evidence(task: dict[str, Any], *, preserve_failed_sha: bool 
         task.pop("acceptance_review_request", None)
     if task.get("merge_sha") and task.get("owner_transfer_id"):
         # Development after a transfer stays on the branch of the delivery. Until
-        # now its candidate_branch named it.
+        # now its candidate_branch named it. The transfer was one of that delivery.
         task["execution_branch"] = collection_branch(task)
+        del task["owner_transfer_id"]
     candidate_sha = task.get("candidate_sha") if preserve_failed_sha else None
     for key in (
         "candidate_sha",
@@ -1127,15 +1163,13 @@ def append_log(entry: dict[str, Any]) -> None:
 
 
 class BoardState(dict):
-    """The board of one transaction and the log entries that wait until it is saved.
+    """The board of one transaction, and the owner transfer that has to be saved with it.
 
-    The shared log is append-only, so an entry cannot simply be taken back when
-    the board is restored. Entries of an abandoned transaction go with its state.
+    The transaction saves that one under the locks of its guards and only then
+    writes its log entry, so an abandoned transfer leaves neither.
     """
 
-    def __init__(self, *args: Any) -> None:
-        super().__init__(*args)
-        self.unsaved_logs: list[dict[str, Any]] = []
+    owner_transfer: OwnerTransfer | None = None
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
@@ -1226,6 +1260,13 @@ SUPERVISOR_ONLY_METADATA_FIELDS = frozenset({
     "candidate_generation",
     "candidate_branch",
 })
+
+
+# What a reviewer approved and the bus merged, with the state and the obligations of its acceptance.
+FIXED_DELIVERY_FIELDS = SUPERVISOR_ONLY_METADATA_FIELDS - {"seat_fallbacks"} | {
+    "ci_run_url", "pr_url", "execution_branch", "owner_transfer_id", "previous_owners", "required_acceptance",
+    "mutates_canonical", "task_class",
+}
 
 
 def task_metadata_from_env() -> dict[str, Any]:
@@ -1326,7 +1367,7 @@ def unblock_parent_resolution_fields(
     parent = get_task(state, parent_id)
     if (parent is None or parent.get("status") != "blocked" or parent.get("external_gate")
             or merged_review_outstanding(parent)):
-        return
+        return None
 
     resume_status = (
         os.environ.get("PARENT_STATUS", "").strip().lower()
@@ -1334,6 +1375,9 @@ def unblock_parent_resolution_fields(
     )
     if resume_status not in {"backlog", "todo", "in_progress", "blocked"}:
         raise SystemExit("PARENT_STATUS must be backlog, todo, in_progress, or blocked")
+    if resume_status != "blocked" and collection_was_transferred(parent):
+        # Its wait is over, but there is nothing to develop. Supervisor restores acceptance.
+        return None
     parent_message = (
         os.environ.get("PARENT_NEXT", "").strip()
         or str(task.get("resolved_parent_next") or "").strip()
@@ -1952,11 +1996,9 @@ def sync_all(state: dict[str, Any]) -> None:
     save_state(state)
     sync_task_briefs(state)
     logs = load_logs()
-    unsaved_logs = getattr(state, "unsaved_logs", [])
-    write_current_work(state, logs + unsaved_logs)
+    transfer = getattr(state, "owner_transfer", None)
+    write_current_work(state, logs + ([transfer.log_entry] if transfer else []))
     sync_dashboard()
-    while unsaved_logs:
-        append_log(unsaved_logs.pop(0))
 
 
 def mark_blockers_resolved(state: dict[str, Any], task_id: str) -> None:
@@ -2049,6 +2091,11 @@ def reviewer_eligible(task: dict[str, Any], reviewer: str) -> bool:
             task_is_dispatch_eligible_for_agent(task, reviewer, "reviewer", root=ROOT))
 
 
+def _delivery_authors(task: dict[str, Any]) -> set[str]:
+    handoff = task.get("candidate_review_handoff") or {}
+    return {canonical_agent_name(name).casefold() for name in (*(task.get("previous_owners") or []), handoff.get("owner"))}
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -2101,6 +2148,12 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit("Use reassign to transfer an acceptance collection; its reviewer cannot change")
         if merged_review_outstanding(task) and seat_changed:
             raise SystemExit(f"{old_reviewer} must settle the pending acceptance review before a seat can change")
+        if merged_delivery_is_fixed(task):
+            changed = sorted(key for key in FIXED_DELIVERY_FIELDS & metadata.keys() if metadata[key] != task.get(key))
+            if changed:
+                raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
+        if collection_was_transferred(task) and reviewer.casefold() in _delivery_authors(task):
+            raise SystemExit(f"{reviewer} worked on this delivery and cannot review it")
         task["owner"] = owner
         task["reviewer"] = reviewer
         if title:
@@ -2449,14 +2502,21 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     archived_request: dict[str, Any] | None = None
     previous_generation: str | None = None
     new_generation: str | None = None
+    transfer: OwnerTransfer | None = None
 
     if transferring_acceptance:
+        if not isinstance(state, BoardState):
+            raise SystemExit("An acceptance transfer can only be saved by the board transaction")
         guard_acceptance_transfer(
             state, task, owner=owner, reviewer=reviewer,
             merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT,
-            worktree_root=_worker_worktree_root(),
         )
-        guard_idle_runtime(task, STATUS_FILE)
+        transfer_entry: dict[str, Any] = {}
+        transfer = prepare_owner_transfer(
+            deepcopy(dict(state)), deepcopy(task), log_entry=transfer_entry,
+            append_log=lambda: append_log(transfer_entry),
+            status_file=STATUS_FILE, root=ROOT, worktree_root=_worker_worktree_root(),
+        )
         handoff_from, handoff_to = old_owner, owner
     elif continuing_failed_evidence:
         _, handoff_from, handoff_to = _validate_failed_evidence_continuation(
@@ -2581,16 +2641,16 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             "candidate_sha": task.get("candidate_sha"),
             "candidate_branch": task.get("candidate_branch"),
         })
-    if transferring_acceptance:
+    if transfer:
         log_entry.update({
             "previous_owner": old_owner,
             "claim_snapshot": claim,
             **{key: task[key] for key in ("owner_transfer_id", "candidate_sha", "candidate_generation",
                                           "candidate_branch", "merge_sha")},
         })
-        if isinstance(state, BoardState):
-            state.unsaved_logs.append(log_entry)
-            return
+        transfer.log_entry.update(log_entry)
+        state.owner_transfer = transfer
+        return
     append_log(log_entry)
 
 
@@ -2618,6 +2678,11 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(
             f"{canonical_agent_name(task.get('reviewer'))} must settle the pending acceptance review "
             f"before {task_id} can resume"
+        )
+    if collection_was_transferred(task) and not merged_acceptance:
+        raise SystemExit(
+            f"{task_id} is a transferred acceptance collection; restore acceptance with {MERGED_RUNTIME_ACCEPTANCE_READY}, "
+            "or ask its reviewer to reopen it for code changes"
         )
     if not resume_basis:
         _guard_failed_evidence_review(task)
@@ -2880,7 +2945,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can progress {task_id}")
-    if task.get("status") in {"acceptance", "done"}:
+    if task.get("status") != "blocked" and delivery_is_merged(task):
         # Acceptance workers report verification progress without changing the
         # already merged candidate. Reopening implementation is a separate
         # reviewer action; a status report must never discard its provenance.
@@ -3517,7 +3582,7 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     expected_generation = os.environ.get("EXPECTED_CANDIDATE_GENERATION", "").strip()
     if expected_generation and str(task.get("candidate_generation") or "").strip() != expected_generation:
         return
-    if merged_review_outstanding(task):
+    if merged_delivery_is_fixed(task):
         # What happens to the branch or pull request after the merge cannot
         # settle the reviewer's decision or drop the delivery it is about.
         return
@@ -3947,6 +4012,12 @@ def command_record_acceptance(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit("ACCEPTANCE_EVIDENCE_JSON must include at least one required evidence key")
     validate_acceptance_evidence(task, evidence)
     projected = {**task, "acceptance_evidence": {**(task.get("acceptance_evidence") or {}), **evidence}}
+    if merged_review_outstanding(task) and acceptance_complete(projected):
+        # A finished task has no request left that its reviewer could decide.
+        raise SystemExit(
+            f"{canonical_agent_name(task.get('reviewer'))} must settle the pending acceptance review "
+            f"before the last evidence can complete {task_id}"
+        )
     validate_completion_handoffs(state, projected, message)
     task.setdefault("acceptance_evidence", {}).update(evidence)
     timestamp = iso_now()

@@ -3,7 +3,8 @@
 The candidate is already reviewed, green and merged. Only who collects the
 outstanding evidence changes, so every check here reads the recorded delivery
 and none of them grants it anything. ``reassign`` runs all of them inside its
-own board transaction, before its first mutation.
+own board transaction, before its first mutation. What others can change without
+the board lock is checked once more under their locks, right before the save.
 
 Management calls ``transferable_acceptance(row)`` and ``claim_snapshot(row)``
 under that same board lock and passes the snapshot back to ``reassign`` as
@@ -16,7 +17,9 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +36,9 @@ from control_plane.domain.dispatch_policy import (
     review_allows_current_merge,
     unsettled_failed_evidence_history_entry,
 )
-from control_plane.domain.task_records import _task_branch, task_is_dispatch_eligible_for_agent
+from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
 from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker
+from control_plane.infra.approval_repo import ApprovalRepository
 from control_plane.infra.runtime_repo import (
     delivery_receipt,
     end_is_unknown,
@@ -43,11 +47,22 @@ from control_plane.infra.runtime_repo import (
     read_state_document,
     refuse_incomplete_state,
     run_was_dropped,
+    runtime_state_lock,
     worker_delivery_unverified,
     worker_pid_alive_or_unknown,
+    worker_workspace_paths,
 )
 from control_plane.infra.task_board_repo import parse_single_object
-from control_plane.usecases.write_scope_transfer import _lease_is_for_coordination, _resolve_runtime_guard_paths
+from control_plane.usecases.write_scope_transfer import (
+    _current_places_of_worktrees,
+    _explicit_task_branches,
+    _lease_is_for_coordination,
+    _resolve_runtime_guard_paths,
+    _task_branch_matches,
+    _task_worktree_name_re,
+    is_registered_worktree,
+    registered_place,
+)
 
 
 HOLD_FIELDS = tuple(dict.fromkeys((
@@ -55,6 +70,7 @@ HOLD_FIELDS = tuple(dict.fromkeys((
     "paused", "operator_authorization_required", "requires_human_approval", "waiting_for",
     "human_gate", "credential_gate", "credentials_gate", "production_gate", "deployment_gate", "external_data_gate",
 )))
+MERGE_EVIDENCE = ("dev_deploy_sha", "operational_acceptance_sha")
 CLOSED_BLOCKER_STATUSES = frozenset({"done", "closed", "resolved"})
 # Each of these asks reassign for something other than a plain owner transfer.
 CONFLICTING_INPUTS = (
@@ -73,6 +89,12 @@ def claim_snapshot(task: Any) -> str | None:
         return None
     record = json.dumps(task, sort_keys=True, separators=(",", ":"))
     return "claim-v1:" + hashlib.sha256(record.encode("ascii")).hexdigest()
+
+
+def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> str | None:
+    """The deployment or operational evidence that does not name the merged commit, or None."""
+    return next((key for key in MERGE_EVIDENCE
+                 if key in evidence and str(evidence[key] or "").strip() != merge_sha), None)
 
 
 def _is_settled_review(task: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
@@ -152,6 +174,9 @@ def acceptance_transfer_block(task: Any) -> str | None:
     if (not isinstance(required, list) or not isinstance(evidence, Mapping)
             or not any(str(key).strip() and not str(evidence.get(key) or "").strip() for key in required)):
         return "it has no outstanding required acceptance"
+    mismatched = evidence_of_another_commit(task["merge_sha"], evidence)
+    if mismatched:
+        return f"its acceptance evidence {mismatched} does not match its merge"
     held = _holds(task)
     if held:
         return f"it is held by {', '.join(held)}"
@@ -184,8 +209,8 @@ def _named_tasks(record: Mapping[str, Any], runs: Mapping[str, list[Mapping[str,
         return None
 
 
-def _unfinished_run(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any], *, tracked: bool) -> str | None:
-    """Why this run may still act on the task or has something to report, or None once it is over.
+def _may_still_act(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any], *, tracked: bool) -> str | None:
+    """Why this run may still do something, or None once it is over.
 
     A terminal status alone does not end a delivery that never had a process:
     whoever reads its inbox may still start. Only its receipt on the task does.
@@ -197,19 +222,26 @@ def _unfinished_run(run_id: str, worker: Mapping[str, Any], task: Mapping[str, A
         return f"worker {run_id} whose process may still run"
     if end_is_unknown(worker) and delivery_receipt(run_id, worker, task) is None:
         return f"worker {run_id} whose delivery has no recorded end"
-    if worker_delivery_unverified(run_id, worker):
-        return f"worker {run_id} whose result is not recorded"
     return None
 
 
-def guard_idle_runtime(task: Mapping[str, Any], status_file: Path) -> None:
+@dataclass(frozen=True)
+class RuntimeRuns:
+    """What the dispatcher's records say about who worked, and who may still work, where."""
+
+    own: tuple[Mapping[str, Any], ...]  # Runs of this task, and those that do not say whose they were.
+    others: tuple[tuple[str, Mapping[str, Any]], ...]  # Runs of other work that may still act.
+
+
+def guard_idle_runtime(
+    state: Mapping[str, Any], task: Mapping[str, Any], state_file: Path, approval_file: Path, status_file: Path,
+) -> RuntimeRuns:
     """Refuse unless the dispatcher's own records show that nobody works on this task.
 
     The dispatcher takes the board lock to open a lease and compares the owner
     under it, so none can come up for the old owner before the board is saved.
     """
     task_id = task["id"]
-    state_file, approval_file, _event_queue = _resolve_runtime_guard_paths(status_file, os.environ)
     if not state_file.is_file() or not approval_file.is_file():
         raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is missing")
     try:
@@ -234,16 +266,23 @@ def guard_idle_runtime(task: Mapping[str, Any], status_file: Path) -> None:
             raise SystemExit(f"Cannot verify that {task_id} is idle: {found} names no known task")
         raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has {found}")
 
+    cards = {row.get("id"): row for row in state.get("tasks") or [] if isinstance(row, Mapping)}
     runs: dict[str, list[Mapping[str, Any]]] = {}
+    own, others = [], []
     for records, tracked in ((workers, True), (pruned, False)):
         for run_id, worker in records.items():
             for name in {run_id, *names_of_run(worker)}:
                 runs.setdefault(name, []).append(worker)
             named = _named_tasks(worker, {})
             if named is None or task_id in named:
-                unfinished = _unfinished_run(run_id, worker, task, tracked=tracked)
+                own.append(worker)
+                unfinished = _may_still_act(run_id, worker, task, tracked=tracked)
+                if unfinished is None and worker_delivery_unverified(run_id, worker):
+                    unfinished = f"worker {run_id} whose result is not recorded"
                 if unfinished:
                     refuse(unfinished, named)
+            elif all(_may_still_act(run_id, worker, cards.get(name) or {}, tracked=tracked) for name in named or {""}):
+                others.append((run_id, worker))
     # The receipt of a run says whose card it had, also after its record is gone.
     receipts = task.get("worker_outcomes")
     for run_id, receipt in (receipts.items() if isinstance(receipts, Mapping) else ()):
@@ -259,6 +298,7 @@ def guard_idle_runtime(task: Mapping[str, Any], status_file: Path) -> None:
                 named = None  # Whose card that run had is lost, whatever the entry says.
             if named is None or task_id in named:
                 refuse(kind, named)
+    return RuntimeRuns(tuple(own), tuple(others))
 
 
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -312,20 +352,19 @@ def _has_uncommitted_work(worktree: Path) -> bool:
     return False
 
 
-def _is_task_worktree(name: str, checked_out: str, own_branches: set[str]) -> bool:
-    """Does the dispatcher use this directory name for one of these agents and this task?
+def _is_task_worktree(name: str, checked_out: str, task_id: str, other_tasks: Iterable[str]) -> bool:
+    """Does the dispatcher use this directory name for this task, for any owner or review?
 
-    It appends -2, -3 ... or a runtime id when the plain name is taken. A task
-    whose own id ends that way has its default branch checked out there.
+    It appends -2, -3 ... , the reviewed commit or a runtime id. The names of a
+    task whose own id ends that way, or starts with more, look the same.
     """
-    for branch in own_branches:
-        slug = re.sub(r"[^a-z0-9._-]+", "-", branch.replace("/", "-", 1)).strip("-")
-        if name == slug:
-            return True
-        if re.fullmatch(re.escape(slug) + r"-(\d{1,2}|wt-[0-9a-z]+-[0-9a-f]+)", name, re.IGNORECASE):
-            if checked_out != branch + name[len(slug):]:
-                return True
-    return False
+    name = name.lower()
+    if not _task_worktree_name_re(task_id).fullmatch(name):
+        return False
+    if checked_out and checked_out.lower().replace("/", "-", 1) == name and not _task_branch_matches(
+            checked_out, task_id, frozenset()):
+        return False  # The default branch of that other task.
+    return not any(len(other) > len(task_id) and _task_worktree_name_re(other).fullmatch(name) for other in other_tasks)
 
 
 def _worktrees(root: Path) -> list[dict[str, str]]:
@@ -352,30 +391,96 @@ def second_checkout(branch: str, root: Path, worktree_root: Path) -> str | None:
     return None
 
 
-def unsaved_work(task: Mapping[str, Any], root: Path) -> str | None:
-    """Work on this task that the new owner could not see, or None."""
-    # After an earlier transfer the collection continues in the first owner's worktree.
-    agents = {task["owner"], *(task.get("previous_owners") or [])}
-    agents.add((task.get("candidate_review_handoff") or {}).get("owner") or task["owner"])
-    own_branches = {_task_branch(agent, task["id"]) for agent in agents}
-    branches = {*own_branches, task["candidate_branch"].strip(), collection_branch(task)}
-    tips = []
+def _same_or_inside(path: Path, directory: Path) -> bool:
+    return path == directory or directory in path.parents
+
+
+def worktree_block(
+    state: Mapping[str, Any], task: Mapping[str, Any], runs: RuntimeRuns, root: Path, worktree_root: Path,
+) -> str | None:
+    """Work on this task that the new owner could not see, or a place it could not have alone. None if neither."""
+    task_id, branch = task["id"], collection_branch(task)
+    explicit = _explicit_task_branches(task) | {branch}
+    other_tasks = {str(name) for name in (
+        *(row.get("id") for row in state.get("tasks") or [] if isinstance(row, Mapping)),
+        *(state.get("archived_task_ids") or [])) if name and name != task_id}
+    # A worktree can have been moved, detached and renamed since. Its registration stays with the run that had it.
+    kept = {place for record in runs.own for place in _current_places_of_worktrees(root, record)}
+    places, tips = [], []
     for entry in _worktrees(root):
-        path = Path(entry.get("worktree") or root)
+        path = registered_place(Path(entry["worktree"]))
         checked_out = entry.get("branch", "").removeprefix("refs/heads/")
-        if checked_out not in branches and not _is_task_worktree(path.name, checked_out, own_branches):
+        if not (path in kept or _task_branch_matches(checked_out, task_id, explicit)
+                or _is_task_worktree(path.name, checked_out, task_id, other_tasks)):
             continue
+        if not path.is_dir():
+            return f"the worktree {path} is missing but still registered, so nothing accounts for unsaved work in it"
+        if path != root.resolve() and not is_registered_worktree(root, path):
+            # Git would answer for the repository around it instead.
+            raise SystemExit(f"Cannot verify Git worktree {path} of {task_id}: something else is in its place")
+        if _has_uncommitted_work(path):
+            return f"there are uncommitted changes in {path}"
         if entry.get("HEAD", "").strip("0"):
             tips.append(entry["HEAD"])
-        # A worktree whose directory is gone keeps its registration, but no files.
-        if path.is_dir() and _has_uncommitted_work(path):
-            return f"uncommitted changes in {path}"
-    refs = [f"refs/heads/{name}" for name in sorted(branches)]
-    tips += _git(root, "for-each-ref", "--format=%(objectname)", *refs).split()
+        places.append(path.resolve())
+    refs = [name for name in _git(root, "for-each-ref", "--format=%(refname)", "refs/heads").split()
+            if _task_branch_matches(name.removeprefix("refs/heads/"), task_id, explicit)]
+    if refs:
+        tips += _git(root, "rev-parse", *refs).split()
     # The candidate itself is merged, even after its remote branch was deleted.
     if tips and _git(root, "rev-list", "--max-count=1", *tips, "--not", task["candidate_sha"], "--remotes").strip():
-        return "local commits that were never pushed"
-    return None
+        return "there are local commits that were never pushed"
+    for run_id, worker in runs.others:
+        request = worker.get("request_snapshot")
+        given = request.get("metadata") if isinstance(request, Mapping) else None
+        if any(isinstance(record, Mapping) and record.get("task_branch") == branch for record in (worker, given)):
+            return f"worker {run_id} of other work may still use its branch {branch}"
+        used = {*(path.resolve() for path in worker_workspace_paths(worker)),
+                *(path.resolve() for path in _current_places_of_worktrees(root, worker))}
+        shared = next((place for place in places if any(_same_or_inside(path, place) for path in used)), None)
+        if shared:
+            return f"worker {run_id} of other work may still use its worktree {shared}"
+    return second_checkout(branch, root, worktree_root)
+
+
+@dataclass(frozen=True)
+class OwnerTransfer:
+    """An owner transfer that passed every check and only has to be saved."""
+
+    log_entry: dict[str, Any]
+    append_log: Callable[[], None]
+    state_file: Path
+    approval_file: Path
+    verify: Callable[[], None]
+
+    @contextmanager
+    def commit_guard(self) -> Iterator[None]:
+        """Check again under the locks of everyone who does not need the board lock, and keep them for the save.
+
+        An approval, a pause or a lease that is there first refuses the transfer,
+        a later one waits for it. The order is the one of
+        ``locked_transfer_commit_guards``: the board, approvals, the runtime state.
+        """
+        with ApprovalRepository(self.approval_file).lock(), runtime_state_lock(self.state_file):
+            self.verify()
+            yield
+
+
+def prepare_owner_transfer(
+    state: Mapping[str, Any], task: Mapping[str, Any], *,
+    log_entry: dict[str, Any], append_log: Callable[[], None], status_file: Path, root: Path, worktree_root: Path,
+) -> OwnerTransfer:
+    """Refuse a task somebody still works on. ``state`` and ``task`` must stay as they were observed."""
+    state_file, approval_file, _event_queue = _resolve_runtime_guard_paths(status_file, os.environ)
+
+    def verify() -> None:
+        runs = guard_idle_runtime(state, task, state_file, approval_file, status_file)
+        reason = worktree_block(state, task, runs, root, worktree_root)
+        if reason:
+            raise SystemExit(f"Cannot transfer acceptance of {task['id']}: {reason}")
+
+    verify()
+    return OwnerTransfer(log_entry, append_log, state_file, approval_file, verify)
 
 
 def guard_acceptance_transfer(
@@ -386,9 +491,8 @@ def guard_acceptance_transfer(
     reviewer: str,
     merge_status: str,
     root: Path,
-    worktree_root: Path,
 ) -> None:
-    """Refuse unless only the owner of an idle, fully merged collection changes."""
+    """Refuse unless only the owner of a fully merged collection changes."""
     task_id = task["id"]
 
     def refuse(reason: str) -> None:
@@ -429,9 +533,3 @@ def guard_acceptance_transfer(
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch)
             or _run_git(root, "check-ref-format", "--branch", branch).returncode != 0):
         refuse(f"its branch {branch} cannot be continued")
-    reason = unsaved_work(task, root)
-    if reason:
-        refuse(f"{task['owner']} still has {reason}")
-    reason = second_checkout(branch, root, worktree_root)
-    if reason:
-        refuse(reason)

@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterator, Mapping
 from control_plane.infra.task_board_repo import TaskBoardUnreadable, read_task_board, task_board_transaction
 from control_plane.domain.dispatch_policy import current_approval_id
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
+from control_plane.usecases.acceptance_collection_transfer import OwnerTransfer
 from control_plane.usecases.write_scope_transfer import (
     DELIVERY_FINAL_ENV,
     PENDING_AUDIT_SIDECAR_NAME,
@@ -137,8 +138,11 @@ class TaskBoardCommandExecutor:
                     for entry in buffered_logs:
                         orig_append_log(entry)
             self._record_worker_outcome(state, command, args, status_file=self.runtime.status_file)
+            owner_transfer = getattr(state, "owner_transfer", None)
             if transfer_log_entry is not None:
                 self._commit_transfer(state_before, state, transfer_log_entry)
+            elif owner_transfer is not None:
+                self._commit_owner_transfer(state_before, state, owner_transfer)
             else:
                 try:
                     self.runtime.sync_all(state)
@@ -146,6 +150,44 @@ class TaskBoardCommandExecutor:
                     self.runtime.save_state(state_before)
                     raise
         return result
+
+    def _stage_sync(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        """Bring everything up to date except the board; return the board to save, or None if it cannot be held back."""
+        sync_globals = getattr(self.runtime.sync_all, "__globals__", None)
+        if not isinstance(sync_globals, dict) or sync_globals.get("save_state") is not self.runtime.save_state:
+            return None
+        staged_states: list[dict[str, Any]] = []
+        original_save = sync_globals["save_state"]
+        sync_globals["save_state"] = lambda payload: staged_states.append(deepcopy(payload))
+        try:
+            self.runtime.sync_all(state)
+        finally:
+            sync_globals["save_state"] = original_save
+        return staged_states[-1] if staged_states else deepcopy(state)
+
+    def _commit_owner_transfer(
+        self, state_before: dict[str, Any], state: dict[str, Any], transfer: OwnerTransfer,
+    ) -> None:
+        """Save the transfer and its log entry together, or neither, while its last check still holds."""
+        try:
+            staged = self._stage_sync(state)
+            with transfer.commit_guard():
+                try:
+                    if staged is None:
+                        self.runtime.sync_all(state)
+                    else:
+                        self.runtime.save_state(staged)
+                    transfer.append_log()
+                except BaseException:
+                    self.runtime.save_state(state_before)
+                    raise
+        except BaseException:
+            # The summaries may name the new owner already. The next command writes them again in any case.
+            try:
+                self._stage_sync(state_before)
+            except Exception:
+                pass
+            raise
 
     def _commit_transfer(
         self,
@@ -157,12 +199,8 @@ class TaskBoardCommandExecutor:
         target_id = str(transfer_log_entry.get("target_task_id") or "")
         transfer_id = str(transfer_log_entry.get("transfer_id") or "")
         split_observations = transfer_log_entry.pop("_split_observations", None)
-        sync_globals = getattr(self.runtime.sync_all, "__globals__", None)
-        can_stage = (
-            isinstance(sync_globals, dict)
-            and sync_globals.get("save_state") is self.runtime.save_state
-        )
-        if not can_stage:
+        final_state = self._stage_sync(state)
+        if final_state is None:
             with locked_transfer_commit_guards(
                 self.runtime.status_file,
                 source_id,
@@ -201,19 +239,6 @@ class TaskBoardCommandExecutor:
                 clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
             return
 
-        staged_states: list[dict[str, Any]] = []
-        original_save = sync_globals["save_state"]
-
-        def staged_save(payload: dict[str, Any]) -> None:
-            staged_states.append(deepcopy(payload))
-
-        sync_globals["save_state"] = staged_save
-        try:
-            self.runtime.sync_all(state)
-        finally:
-            sync_globals["save_state"] = original_save
-
-        final_state = staged_states[-1] if staged_states else deepcopy(state)
         with locked_transfer_commit_guards(
             self.runtime.status_file,
             source_id,
