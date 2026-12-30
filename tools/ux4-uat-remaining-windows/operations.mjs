@@ -4635,16 +4635,17 @@ async function runCross(ctx) {
         same(ctx, "x10_v2_cohort_count",
           await panels.locator("h3").filter({ hasText: new RegExp(`・v${v2RuleVersion}・`) }).count(), 0);
       }
-      if (pair.outcome === "passed") {
-        for (const [version, row] of [["v1", pair.baseline], ["v2", pair.current]]) {
-          const panel = panels.nth(supCohorts.cohorts.indexOf(row));
-          const heading = panel.locator("h3");
-          const cell = panel.locator("tbody tr").first().locator("td").nth(1);
-          await ctx.ensureVisibleInViewport(cell, "來源整體樣本／分母");
-          const actual = normalizeText(await heading.innerText()) + " · " + normalizeText(await cell.innerText());
-          const expected = row.offer + "・v" + row.rule_number + "・" + row.month + " · " + cohortCounts(row);
-          same(ctx, "x10_" + version + "_mature_denominator_visible", actual, expected);
-        }
+      // A missing v2 sample must not hide the v1 sample that was read.
+      const v1Mature = supCohorts.cohorts.find(row => row.rule_number === 1 && row.denominator > 0 && row.success_rate != null);
+      const shown = pair.outcome === "passed" ? [["v1", pair.baseline], ["v2", pair.current]] : v1Mature ? [["v1", v1Mature]] : [];
+      for (const [version, row] of shown) {
+        const panel = panels.nth(supCohorts.cohorts.indexOf(row));
+        const heading = panel.locator("h3");
+        const cell = panel.locator("tbody tr").first().locator("td").nth(1);
+        await ctx.ensureVisibleInViewport(cell, "來源整體樣本／分母");
+        const actual = normalizeText(await heading.innerText()) + " · " + normalizeText(await cell.innerText());
+        const expected = row.offer + "・v" + row.rule_number + "・" + row.month + " · " + cohortCounts(row);
+        same(ctx, "x10_" + version + "_mature_denominator_visible", actual, expected);
       }
 
       const mktCohorts = await observeJson(
@@ -4663,7 +4664,7 @@ async function runCross(ctx) {
         simulated_revision: simulated.revision,
         rule_version: `v${v2RuleVersion}`,
         baseline_rule_version: "v1",
-        v1_mature_denominator: x10Res.v1MatureDenominator ?? null,
+        v1_mature_denominator: (pair.outcome === "passed" ? pair.v1MatureDenominator : v1Mature?.denominator) ?? null,
         v2_mature_denominator: x10Res.v2MatureDenominator ?? null,
       };
       if (x10Res.outcome === "failed") {
@@ -5008,6 +5009,7 @@ async function runInteraction(ctx) {
         audit_pack_sha256: auditPackSha,
         recomputed_pack_sha256: recomputedPackSha,
         audit_plan_version: planData?.version ?? null,
+        outbox_event_id: null,
       };
       // Admin UI at M=7253c900 has no outbox view (/internal/platform/outbox is not mounted in admin).
       ctx.setNotRun(
@@ -7393,6 +7395,8 @@ async function runFlowControl(ctx) {
     () => ctx.visit("finance-operator", `/finance/refunds/${fcRefundId}`),
   );
   await waitNotLoading(ctx.page);
+  // The refund page loads its commission rows with a second request.
+  await ctx.page.locator("#main section[aria-label='退款與原獎金明細'] tbody tr").first().waitFor({ state: "visible" });
   await textIncludes(ctx, "flow_control_refund", ctx.page.locator("#main"), fcJournalId);
 
   await ctx.visit("finance-operator", "/commissions");

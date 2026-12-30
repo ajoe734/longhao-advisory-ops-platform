@@ -47,9 +47,8 @@ import {
   verifyFlowSalesMetrics,
   verifyX10DualVersionMatureCohorts,
   verifyNeutralExport,
-  verifyX1MultiRecipientDeliveries,
-  verifyX7PostRevocation,
-  verifyX8SingleSubmissionAndPosting,
+  verifyX1RecipientReceipts,
+  x8ReplayError,
   verifyX9CrossTenantIsolation,
 } from "./operations.mjs";
 import { SCOPES as DEV7_SCOPES } from "../ux4-uat-operations-windows/operations.mjs";
@@ -326,7 +325,7 @@ test("finalizeItemOutcome turns observed errors into failed even when explicitly
   assert.equal(itemClean.status, "not_run");
 
   const itemFailedAssert = mkBase();
-  itemFailedAssert.assertions.push({ check: "x7_revoke_effective", kind: "dom", passed: false, expected: 403, actual: 200 });
+  itemFailedAssert.assertions.push({ check: "x7_no_revoke_control", kind: "dom", passed: false, expected: 403, actual: 200 });
   const rAssert = finalizeItemOutcome(itemFailedAssert, { explicitlyNotRun: true });
   assert.equal(rAssert.failed, true);
   assert.equal(itemFailedAssert.status, "failed");
@@ -425,48 +424,75 @@ test("midnight, cost headings and revenue run parsers validate exact totals", ()
   assert.deepEqual(rev, { id: rid, state: "posted", count: 3, total: "104000", journals: 1 });
 });
 
-test("X8 cannot infer missing submission or posting counts", () => {
-  const impact = { refund: { state: "accounting_adjusted" }, journal: { id: "j1" } };
-  for (const counts of [{}, { submission_count: 1 }, { posting_count: 1 }]) {
-    assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: impact,
-      afterImpact: { ...impact, ...counts }, expectedJournalId: "j1" }).ok, false);
+const uid = n => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+function recipientRow(n, changes = {}) {
+  return {
+    id: uid(n * 10 + 1), customer_id: uid(n * 10 + 2), publication_id: uid(1), content_sha256: "a".repeat(64),
+    state: "delivered", accepted_at: "2026-12-30T00:00:00Z", version: 3,
+    receipts: [{ id: uid(n * 10 + 3), event_id: uid(n * 10 + 4), state: "delivered", applied: true }], ...changes,
+  };
+}
+
+function callbackReplay(changes = {}) {
+  return {
+    available: true, refund_id: uid(81), callback_refund_id: uid(81), callback_event_id: uid(86), quarantined_event_id: uid(87),
+    duplicate_status: "duplicate", quarantined_status: "quarantined", receipt_id: uid(84),
+    journal_ids_before: [uid(83)], journal_ids_after: [uid(83)], submit_count_before: 1, submit_count_after: 1,
+    before_refund_version: 7, after_refund_version: 7, ...changes,
+  };
+}
+
+test("X8 counts every posting and submission of the same callback before and after its replay", () => {
+  assert.equal(x8ReplayError(callbackReplay(), 7), null);
+  for (const changes of [
+    { submit_count_after: 2 }, { submit_count_before: undefined }, { journal_ids_after: [uid(83), uid(88)] },
+    { journal_ids_after: [uid(88)] }, { journal_ids_before: undefined }, { callback_refund_id: uid(82) },
+    { callback_event_id: null }, { quarantined_event_id: uid(86) }, { duplicate_status: "accepted" },
+    { quarantined_status: "accepted" }, { receipt_id: undefined }, { after_refund_version: 8 },
+  ]) {
+    assert.ok(x8ReplayError(callbackReplay(changes), 7), JSON.stringify(changes));
   }
+  assert.ok(x8ReplayError(callbackReplay(), undefined));
 });
 
 test("F2 business verifiers enforce X1, X7, X8, X9, X10, flow-sales and flow-control invariants", () => {
   const h = "a".repeat(64);
-  // X1
-  assert.equal(verifyX1MultiRecipientDeliveries([{ customer_id: "c1" }], "p1", h).outcome, "not_run");
-  assert.equal(verifyX1MultiRecipientDeliveries([
-    { id: "d1", customer_id: "c1", publication_id: "p1", content_sha256: "b".repeat(64), acceptance_id: "a1" },
-    { id: "d2", customer_id: "c2", publication_id: "p1", content_sha256: h, acceptance_id: "a2" },
-  ], "p1", h).outcome, "failed");
-  assert.equal(verifyX1MultiRecipientDeliveries([
-    { id: "d1", customer_id: "c1", publication_id: "p1", content_sha256: h, status: "delivered", receipts: [] },
-    { id: "d2", customer_id: "c2", publication_id: "p1", content_sha256: h },
-  ], "p1", h).outcome, "failed");
-  assert.equal(verifyX1MultiRecipientDeliveries([
-    { id: "d1", customer_id: "c1", publication_id: "p1", content_sha256: h, acceptance_id: "a1", status: "accepted" },
-    { id: "d2", customer_id: "c2", publication_id: "p1", content_sha256: h, acceptance_id: "a2", status: "delivered", receipts: [{ id: "r1" }] },
-  ], "p1", h).outcome, "passed");
-
-  // X7
-  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 200, memberAFeedItems: [], memberBDetailStatus: 200, memberBFeedItems: [{ publication_id: "p1", id: "d2" }], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, false);
-  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 403, memberAFeedItems: [{ publication_id: "p1", id: "d1" }], memberBDetailStatus: 200, memberBFeedItems: [{ publication_id: "p1", id: "d2" }], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, false);
-  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 403, memberAFeedItems: [], memberBDetailStatus: 403, memberBFeedItems: [], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, false);
-  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 403, memberAFeedItems: [], memberBDetailStatus: 200, memberBFeedItems: [{ publication_id: "p1", id: "d2" }], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, true);
-
-  // X8
-  const baseImp = { refund: { state: "accounting_adjusted" }, journal: { id: "j1" } };
-  assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: baseImp, afterImpact: { ...baseImp, submission_count: 2 }, expectedJournalId: "j1" }).ok, false);
-  assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: baseImp, afterImpact: { ...baseImp, journals: [{ id: "j1" }, { id: "j2" }] }, expectedJournalId: "j1" }).ok, false);
-  assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: baseImp, afterImpact: { ...baseImp, submission_count: 1, journals: [{ id: "j1" }] }, expectedJournalId: "j1" }).ok, true);
+  // X1: the frozen M09 list returns state, accepted_at and receipts[].id/event_id, not status or acceptance_id.
+  const x1 = rows => verifyX1RecipientReceipts(rows, uid(1), h);
+  assert.equal(x1([]).outcome, "failed");
+  assert.equal(x1([recipientRow(1)]).outcome, "not_run");
+  const two = x1([recipientRow(1), recipientRow(2)]);
+  assert.equal(two.outcome, "passed");
+  assert.deepEqual(two.recipients.map(r => [r.delivery_id, r.receipt_id, r.event_id, r.state]),
+    [1, 2].map(n => [uid(n * 10 + 1), uid(n * 10 + 3), uid(n * 10 + 4), "delivered"]));
+  for (const changes of [
+    { content_sha256: "b".repeat(64) }, { publication_id: uid(9) }, { id: uid(11) }, { customer_id: uid(12) },
+    { receipts: [] }, { receipts: undefined }, { accepted_at: null }, { state: undefined, status: "delivered" },
+    { receipts: [{ id: uid(13), event_id: uid(24), state: "delivered", applied: true }] },
+    { receipts: [{ id: uid(23), event_id: uid(14), state: "delivered", applied: true }] },
+    { receipts: [{ id: uid(23), event_id: uid(24), state: "accepted", applied: true }] },
+    { receipts: [{ id: uid(23), event_id: uid(24), state: "delivered", applied: false }] },
+    { receipts: undefined, acceptance_id: uid(23), status: "delivered" },
+  ]) {
+    assert.equal(x1([recipientRow(1), recipientRow(2, changes)]).outcome, "failed", JSON.stringify(changes));
+  }
 
   // X9
-  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, crossTenantCaseStatus: 200, crossTenantBody: { id: "c1" }, caseId: "c1" }).ok, false);
-  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, salesAttachmentStatus: 200, crossTenantCaseStatus: 404, caseId: "c1" }).ok, false);
-  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, crossTenantCaseStatus: 404, crossTenantBody: { error: "leaked c1" }, caseId: "c1" }).ok, false);
-  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, salesAttachmentStatus: 403, crossTenantCaseStatus: 404, crossTenantBody: { error: "not_found" }, caseId: "c1" }).ok, true);
+  const x9 = changes => verifyX9CrossTenantIsolation({
+    salesCaseStatus: 403, salesDeniedText: "無權限", salesQueueText: "申請檢核狀態", crossTenantCaseStatus: 404,
+    crossTenantBody: { error: "not_found" }, crossTenantVisibleText: "無權限", restrictedIds: [uid(5), uid(6)], ...changes,
+  }).ok;
+  assert.equal(x9({}), true);
+  for (const id of [uid(5), uid(6)]) {
+    for (const key of ["salesDeniedText", "salesQueueText", "crossTenantBody", "crossTenantVisibleText"]) {
+      assert.equal(x9({ [key]: `無權限 ${id}` }), false, `${key} leaks ${id}`);
+    }
+  }
+  assert.equal(x9({ salesCaseStatus: 200 }), false);
+  assert.equal(x9({ crossTenantCaseStatus: 200 }), false);
+  assert.equal(x9({ salesDeniedText: undefined }), false);
+  assert.equal(x9({ restrictedIds: [uid(5), undefined] }), false);
 
   // X10
   const mktClean = { cohorts: [{ salespeople: [], opportunity_ids: [] }], comparisons: [] };
@@ -560,14 +586,14 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
   assert.match(source, /finalizeItemOutcome\(item,/);
   assert.match(source, /\["S02", "S03", "S04", "S05", "S06", "S07", "S01"\]/);
   assert.doesNotMatch(source, /analytics_visible.*指標口徑/);
-  assert.match(source, /verifyX1MultiRecipientDeliveries\(samePub, x1Pub, x1Content\)/);
+  assert.match(source, /verifyX1RecipientReceipts\(samePub, model\.publication, model\.content\)/);
   assert.doesNotMatch(source, /planData\?\.evidence_pack\?\.sha256 \?\? "SHA-256"/);
   assert.match(source, /if \(await submittedDetails\.count\(\) === 0\)/);
   assert.match(source, /if \(await returnedAssign\.count\(\) === 0\)/);
 });
 
 // Formal caller tests invoking dispatchItem directly (in-memory fake Playwright page/ctx)
-function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByRoute = {}, hasRevokeBtn = true, hasSecondTenant = true, hasReplayBtn = true, hasDraftDetails = false }) {
+function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByRoute = {}, hasSecondTenant = true, hasDraftDetails = false }) {
   let currentRole = null;
   let currentRoute = "/";
   let currentMainText = "";
@@ -652,8 +678,6 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
       },
       count: async () => {
         const s = String(selectorOrText);
-        if (s.includes("撤除單戶權益")) return hasRevokeBtn ? 1 : 0;
-        if (s.includes("重放回調")) return hasReplayBtn ? 1 : 0;
         if (s.includes("建立下一版草稿")) return hasDraftDetails ? 1 : 0;
         if (s.includes("attachments") || s.includes("附件")) return 0;
         if (s.includes("查看來源規則與候選")) return 0;
@@ -917,141 +941,126 @@ test("forms waits for the matching response before choosing controls and correct
   await assert.rejects(run({ receipt: "another" }), /recognition/);
 });
 
-test("R3 formal caller tests: X7 enforces revoke action/entity, member-a denial, member-b detail readability, and missing responses", async () => {
-  const pubId = "pub-1";
-  const rvId = "rv-alt-1";
-  const dA = "deliv-a";
-  const dB = "deliv-b";
-  const records = {
-    model: { delivery: dA, publication: pubId, content: "a".repeat(64), version: rvId },
-    private: { delivery: "priv-1" },
-    dev10: {
-      x1_multi_model: {
-        available: true,
-        publication_id: pubId,
-        primary_delivery_id: dA,
-        report_version_id: rvId,
-        content_sha256: "a".repeat(64),
-        first_member_persona: "member-a",
-        second_member_persona: "member-c",
-      },
+/** Hand the collector's own item to the Python verifier (test_r4_js_fields_round_trip). */
+function exportItem({ item, isNotRun }) {
+  if (process.env.UX4_R4_FIELDS !== "1") return;
+  if (!isNotRun()) item.status = "passed";
+  if (process.env.UX4_R4_EXPORT_FILE) appendFileSync(process.env.UX4_R4_EXPORT_FILE, JSON.stringify(item) + "\n");
+  else console.log("UX4_R4_FIELDS " + JSON.stringify(item));
+}
+
+const DELIVERY_HEADER = "main.m09-stack header.m09-panel";
+
+function deliveryPage({ rows, revokeControl = 0 }) {
+  let opened = null;
+  const receiptLine = r => `回執 ${r.receipts[0]?.id} · 事件 ${r.receipts[0]?.event_id}`;
+  const listed = rows.map(r => `${r.publication_id} 交付 ${r.id} ${r.state}`).join(" ");
+  return {
+    records: { model: { decision: uid(2), publication: uid(1), delivery: uid(11), content: "a".repeat(64), version: uid(3) } },
+    routeHandler(op, info) {
+      if (op === "visit" && info.role === "service-agent") {
+        return { text: uid(1), responses: [{ url: `/api/v1/publications/${uid(1)}`, status: 200, body: { id: uid(1) } }] };
+      }
+      if (op === "visit") return { text: listed, responses: [{ url: "/api/v1/deliveries", status: 200, body: { items: rows } }] };
+      return {};
+    },
+    cellText: selector => {
+      if (!selector.includes(DELIVERY_HEADER) && !selector.startsWith("text:")) return undefined;
+      const r = rows.find(row => row.id === opened);
+      const line = `會員 ${r.customer_id} · 交付 ${r.id}`;
+      if (selector.startsWith("text:回執")) return receiptLine(r);
+      if (selector.startsWith("text:會員")) return line;
+      return `重驅與收件對帳 ${r.publication_id} 目前狀態：${r.state}・已嘗試 1 次 ${line}`;
+    },
+    control(loc, selector) {
+      if (selector === ".m09-table-scroll tbody tr") {
+        loc.count = async () => rows.length;
+        loc.filter = ({ hasText }) => ({ getByRole: () => ({ click: async () => { opened = hasText; } }) });
+      }
+      if (selector.startsWith("role:button:/撤除單戶權益")) loc.count = async () => revokeControl;
     },
   };
-  const makeHandler = ({
-    revokePath = `/api/v1/deliveries/${dA}/revoke`,
-    revokeStatus = 200,
-    revokeText = "已撤除單戶權益",
-    aFeedItems = [],
-    aFeedText = "無交付",
-    aDetailStatus = 403,
-    aDetailText = "無權限檢視此交付",
-    bFeedItems = [{ id: dB, publication_id: pubId, report_version_id: rvId, customer_id: "cust-b" }],
-    bDetailStatus = 200,
-    bDetailText = `交付明細 ${dB}`,
-    omitADetail = false,
-    omitBDetail = false,
-    singleRecipient = false,
-  } = {}) => (op, info) => {
-    if (op === "visit" && info.role === "delivery-operator") {
-      const items = singleRecipient
-        ? [{ id: dA, publication_id: pubId, customer_id: "cust-a" }]
-        : [
-            { id: dA, publication_id: pubId, customer_id: "cust-a" },
-            { id: dB, publication_id: pubId, customer_id: "cust-b" },
-          ];
-      return { text: `交付 ${dA} ${dB}`, responses: [{ url: "/api/v1/deliveries", status: 200, body: { items } }] };
-    }
-    if (op === "click" && String(info.target).includes("撤除單戶權益")) {
-      return { text: revokeText, responses: [{ method: "POST", url: revokePath, status: revokeStatus, body: {} }] };
-    }
-    if (op === "visit" && info.role === "member-a" && info.route === "/entitlements") {
-      return { text: aFeedText, responses: [{ url: "/api/v1/member/feed", status: 200, body: { items: aFeedItems } }] };
-    }
-    if (op === "evaluate" && info.role === "member-a" && info.path === `/api/v1/member/reports/${rvId}/access`) {
-      return { text: aDetailText, responses: omitADetail ? [] : [{ url: `/api/v1/member/reports/${rvId}/access`, status: aDetailStatus, body: { error: aDetailText } }] };
-    }
-    if (op === "visit" && info.role === "member-c" && info.route === "/entitlements") {
-      return { text: `清單 ${dB}`, responses: [{ url: "/api/v1/member/feed", status: 200, body: { items: bFeedItems } }] };
-    }
-    if (op === "evaluate" && info.role === "member-c" && info.path === `/api/v1/member/reports/${rvId}/access`) {
-      return { text: bDetailText, responses: omitBDetail ? [] : [{ url: `/api/v1/member/reports/${rvId}/access`, status: bDetailStatus, body: { id: dB, message: bDetailText } }] };
-    }
-    return { text: "", responses: [] };
-  };
+}
 
-  const makeX7Ctx = (opts = {}) => {
-    const rh = makeHandler(opts);
-    const fc = makeFakeCtx("X7", { records, routeHandler: rh });
-    let evalRole = null;
-    const origVisit = fc.ctx.visit.bind(fc.ctx);
-    fc.ctx.visit = async (role, route) => { evalRole = role; return origVisit(role, route); };
-    fc.ctx.page.evaluate = async (_fn, arg) => {
-      if (typeof arg === "string" && arg.startsWith("/api/v1/member/reports/")) {
-        const res = rh("evaluate", { role: evalRole, path: arg });
-        const first = (res?.responses || [])[0];
-        if (!first) return null;
-        return {
-          url: () => `http://127.0.0.1:45678${first.url}`,
-          status: () => first.status,
-          text: async () => res.text ?? JSON.stringify(first.body ?? {}),
-        };
-      }
-      return undefined;
-    };
-    const origWait = fc.ctx.page.waitForResponse.bind(fc.ctx.page);
-    fc.ctx.page.waitForResponse = async (pred, wopts = {}) => {
-      const probe = rh("evaluate", { role: evalRole, path: `/api/v1/member/reports/${rvId}/access` });
-      const first = (probe?.responses || [])[0];
-      if (first) {
-        const cand = {
-          url: () => `http://127.0.0.1:45678${first.url}`,
-          status: () => first.status,
-          headers: () => ({}),
-          request: () => ({ method: () => "GET", headers: () => ({ authorization: `Bearer synthetic-${evalRole}` }) }),
-          text: async () => probe.text ?? JSON.stringify(first.body ?? {}),
-          json: async () => first.body ?? {},
-        };
-        if (pred(cand)) return cand;
-      }
-      return origWait(pred, wopts);
-    };
-    return fc;
-  };
+test("R3 formal caller tests: X1 opens each recipient's own receipt and X7 records the missing revoke control", async () => {
+  const single = makeFakeCtx("X1", deliveryPage({ rows: [recipientRow(1)] }));
+  await dispatchItem(single.ctx);
+  assert.equal(single.isNotRun(), true);
+  assert.equal(single.item.original_ids.recipients[0].receipt_id, uid(13));
+  exportItem(single);
 
-  // Positive (distinct third persona member-c + /api/v1/member/feed + /api/v1/member/reports/{rvId}/access)
-  const ok = makeX7Ctx();
+  const both = makeFakeCtx("X1", deliveryPage({ rows: [recipientRow(1), recipientRow(2)] }));
+  await dispatchItem(both.ctx);
+  assert.equal(both.isNotRun(), false);
+  assert.deepEqual(both.item.ui_interactions.map(s => s.detail), [uid(11), uid(21)]);
+  exportItem(both);
+
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X1", deliveryPage({
+    rows: [recipientRow(1), recipientRow(2, { receipts: [] })],
+  })).ctx), /X1 verification failed: delivery .* without its own receipt/);
+
+  const x7 = makeFakeCtx("X7", deliveryPage({ rows: [recipientRow(1)] }));
+  await dispatchItem(x7.ctx);
+  assert.equal(x7.isNotRun(), true);
+  assert.equal(x7.item.original_ids.member_b_delivery, null);
+  exportItem(x7);
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X7", deliveryPage({ rows: [recipientRow(1)], revokeControl: 1 })).ctx), /x7_no_revoke_control/);
+});
+
+test("R3 formal caller tests: X8 keeps the pending and the replayed refund apart and never claims a replay on screen", async () => {
+  const pending = uid(82);
+  const lookup = "d".repeat(64);
+  const make = (replay, { journalOnPage = uid(83), replayControl = 0 } = {}) => makeFakeCtx("X8", {
+    records: { finance: { pending }, dev10: { x8_replay: replay } },
+    routeHandler(op, info) {
+      const recovery = `/api/v1/operations/recovery/${pending}`;
+      if (op === "click" && info.target.startsWith("#recovery-refund-")) return { responses: [{ url: recovery, status: 200, body: { version: 3 } }] };
+      if (op === "click" && info.target.endsWith("查詢原始結果")) {
+        return { responses: [{ method: "POST", url: `${recovery}/actions`, status: 200, if_match: '"3"', request_body: { action: "query_original" }, body: {} }] };
+      }
+      const confirmed = {
+        url: `/api/v1/finance/refunds/${uid(81)}/impact`, status: 200,
+        body: { refund: { id: uid(81), state: "accounting_adjusted", version: 7 }, journal: { id: uid(83) }, provider_receipt_asset_id: uid(84) },
+      };
+      if (op === "click") return { responses: [confirmed] };
+      if (info.route === `/finance/refunds/${pending}`) {
+        return { text: `退款 ${pending} 重查進度 目前進度 外部結果未知，待查原單 申請／核准金額`, responses: [{ url: `/api/v1/finance/refunds/${pending}/impact`, status: 200, body: {} }] };
+      }
+      if (info.route === `/finance/refunds/${uid(81)}`) {
+        const text = `退款 ${uid(81)} 重查進度 目前進度 外部成功，已調帳 外退回執 ${uid(84)} 退款分配快照 退款調帳 2026-12-30 · ${journalOnPage} 科目 借方`;
+        return { text, responses: [confirmed] };
+      }
+      return {};
+    },
+    cellText: selector => selector.includes(".recovery-facts") ? lookup : undefined,
+    control(loc, selector) {
+      if (selector.includes("#recovery-refund-")) loc.count = async () => 1;
+      if (selector.startsWith("role:button:/重放回調")) loc.count = async () => replayControl;
+    },
+  });
+  const ok = make(callbackReplay());
   await dispatchItem(ok.ctx);
-  assert.equal(ok.isNotRun(), false);
-  assert.deepEqual(ok.item.roles_used, ["delivery-operator", "member-a", "member-c"]);
-  assert.equal(ok.item.original_ids.member_b_delivery, dB);
-  assert.equal(ok.item.original_ids.second_member_persona, "member-c");
-
-  // Negative cases
-  const badCases = [
-    ["wrong_revoke_action_retry", { revokePath: `/api/v1/deliveries/other/retry` }, /unexpected revocation action path/],
-    ["wrong_revoke_entity", { revokePath: `/api/v1/deliveries/other/revoke` }, /wrong delivery/],
-    ["a_still_readable_detail", { aDetailStatus: 200 }, /member-a could still read/],
-    ["a_still_in_feed", { aFeedItems: [{ id: dA, publication_id: pubId, report_version_id: rvId, customer_id: "cust-a" }] }, /member-a feed still contains/],
-    ["b_lost_access", { bDetailStatus: 403 }, /member-b lost access/],
-    ["b_dom_missing_id", { bDetailText: "空白明細" }, /x7_member_b_still_readable/],
-    ["missing_a_detail_response", { omitADetail: true }, /response missing/],
-    ["missing_b_detail_response", { omitBDetail: true }, /response missing/],
-  ];
-  for (const [label, opts, pattern] of badCases) {
-    const fc = makeX7Ctx(opts);
-    await assert.rejects(() => dispatchItem(fc.ctx), pattern, label);
+  assert.equal(ok.isNotRun(), true);
+  assert.equal(ok.item.original_ids.pending_refund_id, pending);
+  assert.equal(ok.item.original_ids.confirmed_refund_id, uid(81));
+  assert.deepEqual(ok.item.ui_interactions.map(s => s.detail), [pending, pending, uid(81)]);
+  exportItem(ok);
+  for (const [changes, options, pattern] of [
+    [{ submit_count_after: 2 }, {}, /callback replay failed: submissions/],
+    [{ journal_ids_after: [uid(83), uid(88)] }, {}, /callback replay failed: postings/],
+    [{ after_refund_version: 4 }, {}, /callback replay failed: refund version/],
+    [{ available: false }, {}, /fixture unavailable/],
+    [{ refund_id: pending }, {}, /must not be the pending refund/],
+    [{}, { journalOnPage: uid(88) }, /x8_confirmed_single_journal/],
+    [{}, { replayControl: 1 }, /x8_no_replay_control/],
+  ]) {
+    await assert.rejects(() => dispatchItem(make(callbackReplay(changes), options).ctx), pattern, JSON.stringify([changes, options]));
   }
-
-  // Honest not_run when single recipient
-  const nr = makeX7Ctx({ singleRecipient: true });
-  await dispatchItem(nr.ctx);
-  assert.equal(nr.isNotRun(), true);
-  assert.equal(nr.item.status, "not_run");
 });
 
 test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurrently with no 403 fallback", async () => {
-  const caseId = "aml-case-1";
-  const records = { aml: { refer_last: "pay-1" } };
+  const caseId = uid(51);
+  const records = { aml: { refer_last: uid(52) } };
   const makeHandler = ({
     salesStatus = 403,
     omitSalesResp = false,
@@ -1059,6 +1068,8 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
     omitCrossResp = false,
     crossText = "找不到案件",
     crossBody = { error: "not_found" },
+    salesText = "無權限檢視此資料",
+    queueText = "申請檢核狀態",
   } = {}) => (op, info) => {
     if (op === "visit" && info.role === "aml-officer") {
       return { text: caseId, responses: [] };
@@ -1073,10 +1084,10 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
       return { text: `案件 ${caseId} 目前階段：已解除（版本 1）`, responses: [{ url: `/api/v1/aml/cases/${caseId}`, status: 200, body: { id: caseId, version: 1 } }] };
     }
     if (op === "visit" && info.role === "sales" && info.route === `/aml/cases/${caseId}`) {
-      return { text: "無權限檢視此資料", responses: omitSalesResp ? [] : [{ url: `/api/v1/aml/cases/${caseId}`, status: salesStatus, body: {} }] };
+      return { text: salesText, responses: omitSalesResp ? [] : [{ url: `/api/v1/aml/cases/${caseId}`, status: salesStatus, body: {} }] };
     }
     if (op === "visit" && info.role === "sales" && info.route === "/aml/cases") {
-      return { text: "申請檢核狀態", responses: [] };
+      return { text: queueText, responses: [] };
     }
     if (op === "visit" && info.role === "tenant-2-aml-officer" && info.route === `/aml/cases/${caseId}`) {
       return { text: crossText, responses: omitCrossResp ? [] : [{ url: `/api/v1/aml/cases/${caseId}`, status: crossStatus, body: crossBody }] };
@@ -1090,14 +1101,7 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
   assert.equal(ok.isNotRun(), false);
   assert.ok(ok.item.assertions.some(a => a.check === "x9_sales_case_http_denied" && a.kind === "http" && a.actual === 403));
   assert.ok(ok.item.assertions.some(a => a.check === "x9_cross_tenant_not_found" && a.kind === "dom" && !a.actual.includes(caseId)));
-  if (process.env.UX4_R4_FIELDS === "1") {
-    ok.item.status = "passed";
-    if (process.env.UX4_R4_EXPORT_FILE) {
-      appendFileSync(process.env.UX4_R4_EXPORT_FILE, JSON.stringify(ok.item) + "\n");
-    } else {
-      console.log("UX4_R4_FIELDS " + JSON.stringify(ok.item));
-    }
-  }
+  exportItem(ok);
 
   // Negatives (including missing sales response — no ?? 403 fallback!)
   for (const [label, opts, pattern] of [
@@ -1105,7 +1109,10 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
     ["sales_200", { salesStatus: 200 }, /x9_sales_case_http_denied/],
     ["omit_cross_resp", { omitCrossResp: true }, /must return 404/],
     ["cross_200", { crossStatus: 200 }, /must return 404/],
-    ["cross_dom_leaks_case_id", { crossText: `找不到 ${caseId}` }, /leaked caseId/],
+    ["cross_dom_leaks_case_id", { crossText: `找不到 ${caseId}` }, /cross-tenant page leaked/],
+    ["cross_dom_leaks_payment_id", { crossText: `找不到 ${uid(52)}` }, /cross-tenant page leaked/],
+    ["sales_denied_page_leaks_ids", { salesText: `無權限檢視此資料 ${caseId} ${uid(52)}` }, /sales denied page leaked/],
+    ["sales_queue_leaks_payment_id", { queueText: `申請檢核狀態 ${uid(52)}` }, /sales queue leaked/],
     ["cross_blank_dom", { crossText: "   " }, /x9_cross_tenant_not_found/],
   ]) {
     const fc = makeFakeCtx("X9", { records, routeHandler: makeHandler(opts) });
@@ -1123,20 +1130,16 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   async function valid(probe) {
     await dispatchItem(probe.ctx);
     assert.equal(probe.isNotRun(), false);
-    if (process.env.UX4_R4_FIELDS === "1") {
-      probe.item.status = "passed";
-      if (process.env.UX4_R4_EXPORT_FILE) {
-        appendFileSync(process.env.UX4_R4_EXPORT_FILE, JSON.stringify(probe.item) + "\n");
-      } else {
-        console.log("UX4_R4_FIELDS " + JSON.stringify(probe.item));
-      }
-    }
+    exportItem(probe);
   }
   const invalid = (title, probe, check) => t.test(title, () => assert.rejects(() => dispatchItem(probe.ctx), check));
   const correct = "36000 TWD ／ 720 TWD ／ 35280 TWD";
   const makeUc15 = value => makeFakeCtx("UC-15.normal", {
     records: { standard: { payment_id: "pay-1" }, finance: { settlement_import_id: "batch" } },
     cellText: selector => selector.endsWith("::dd[1]") ? value : undefined,
+    control(loc, selector) {
+      if (selector.includes("清算")) loc.count = async () => 1;
+    },
     routeHandler: op => op === "click" ? {
       text: "原付款 36000 TWD 清算總額／費用／淨額 " + value + " 清算附件",
       responses: [{ url: "/api/v1/finance/payments/pay-1/trace", status: 200, body: { payment_id: "pay-1", invoice: { version: 1 } } }],
@@ -1152,27 +1155,6 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   ]) await invalid(title, makeUc15(value), /uc15_(gross|fee|net)/);
 
   const sha = "a".repeat(64);
-  const shaPrefix = sha.slice(0, 12);
-
-  // X1: healthy API with 2 recipients, missing DOM values must fail
-  const x1Records = { model: { decision: "dec-1", publication: "pub-1", delivery: "d1", content: sha, version: 1 } };
-  const x1Items = [
-    { id: "d1", customer_id: "c1", publication_id: "pub-1", content_sha256: sha, acceptance_id: "acc-1", status: "accepted" },
-    { id: "d2", customer_id: "c2", publication_id: "pub-1", content_sha256: sha, acceptance_id: "acc-2", status: "accepted" },
-  ];
-  const makeX1 = (mainText) => makeFakeCtx("X1", {
-    records: x1Records,
-    routeHandler: (op, info) => {
-      if (op === "visit" && info.role === "service-agent") return { text: "pub-1", responses: [{ url: "/api/v1/publications/pub-1", status: 200, body: { id: "pub-1" } }] };
-      if (op === "visit" && info.role === "delivery-operator") return { text: mainText, responses: [{ url: "/api/v1/deliveries", status: 200, body: { items: x1Items } }] };
-      return { text: mainText, responses: [] };
-    },
-  });
-  await dispatchItem(makeX1(`d1 d2 ${shaPrefix} acc-1 acc-2`).ctx);
-  await assert.rejects(() => dispatchItem(makeX1(`d1 ${shaPrefix} acc-1 acc-2`).ctx), /x1_multi_recipient_deliveries_visible/);
-  await assert.rejects(() => dispatchItem(makeX1(`d1 d2 acc-1 acc-2`).ctx), /x1_multi_recipient_content_match/);
-  await assert.rejects(() => dispatchItem(makeX1(`d1 d2 ${shaPrefix} acc-1`).ctx), /x1_distinct_acceptance_ids/);
-  await assert.rejects(() => dispatchItem(makeX1(`d1 d2 ${shaPrefix} acc-1 acc-2 已送達`).ctx), /x1_delivery_not_presumed/);
 
   // X10: healthy API with v1=5, v2=6, DOM omitting v2 denominator must fail
   const x10Records = { sales: { S01: "s01-id" } };
@@ -1183,7 +1165,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
     ],
     comparisons: [{ offer: "o", month: "m", segment: "s", campaign: "c", baseline_number: 1, current_number: 2 }],
   };
-  const makeX10 = (supText, { hasDraftDetails = true } = {}) => makeFakeCtx("X10", {
+  const makeX10 = (supText, { hasDraftDetails = true, cohorts = supCohorts } = {}) => makeFakeCtx("X10", {
     records: x10Records,
     cellText: (selector, text) => {
       if (selector.includes("m10-table-scroll tbody tr")) {
@@ -1197,6 +1179,9 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       if (selector.endsWith(">>td:nth(1)")) return "8／" + denominator;
     },
     hasDraftDetails,
+    control(loc, selector) {
+      if (selector === "label:篩選已處理結果的規則版本") loc.count = async () => 1;
+    },
     routeHandler: (op, info) => {
       const target = String(info.target ?? "");
       if (op === "click" && target.includes("儲存草稿")) {
@@ -1227,7 +1212,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
         };
       }
       if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
-        return { text: supText, responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: supCohorts }] };
+        return { text: supText, responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: cohorts }] };
       }
       if (op === "visit" && info.role === "marketing" && info.route === "/crm/funnel") {
         return { text: "marketing", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { cohorts: [], comparisons: [] } }] };
@@ -1239,6 +1224,12 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   const x10NoDraft = makeX10("v1 分母 5 / v2 分母 6", { hasDraftDetails: false });
   await dispatchItem(x10NoDraft.ctx);
   assert.equal(x10NoDraft.isNotRun(), true);
+  assert.deepEqual([x10NoDraft.item.original_ids.v1_mature_denominator, x10NoDraft.item.original_ids.v2_mature_denominator], [null, null]);
+  const x10Handoff = makeX10("v1 分母 5", { cohorts: { cohorts: supCohorts.cohorts.slice(0, 1), comparisons: [] } });
+  await dispatchItem(x10Handoff.ctx);
+  assert.equal(x10Handoff.isNotRun(), true);
+  assert.equal(x10Handoff.item.original_ids.v2_mature_denominator, null);
+  exportItem(x10Handoff);
   await invalid("X10 swapped", makeX10("v1 分母 6 / v2 分母 5"), /x10_v1_mature_denominator_visible/);
   await invalid("X10 tenfold", makeX10("v1 分母 50 / v2 分母 60"), /x10_v1_mature_denominator_visible/);
   await invalid("X10 wrong version", makeX10("v2 分母 5 / v1 分母 6"), /x10_v1_mature_denominator_visible/);
@@ -1249,6 +1240,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   const makeFs = (supText, finText) => makeFakeCtx("flow-sales", {
     records: fsRecords,
     cellText: (selector, text) => {
+      if (selector.startsWith(".analytics > ") && selector.endsWith(">>td")) return text.match(/分母：\S+ \S+/)?.[0] ?? "不可計算";
       if (selector.endsWith(">>h3")) return "model・v1・2026-12";
       if (selector.endsWith(">>small")) {
         const label = selector.includes("text:同源升級") ? "升級" : "續約";
@@ -1257,6 +1249,9 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       }
       if (selector.endsWith(">>td:nth(1)")) return text.includes("成熟 4") ? "4／4" : "—";
       if (selector.includes(".analytics-economics")) return text.includes("貢獻 800") ? "800" : "—";
+    },
+    control(loc, selector) {
+      if (selector === "role:button:/^S02\\b/") loc.count = async () => 1;
     },
     routeHandler: (op, info) => {
       if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/worklists") {
@@ -1289,6 +1284,11 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
           ] } },
         ] };
       }
+      const source = /S0[12]/.exec(String(info.target))?.[0];
+      if (op === "click" && source) {
+        return { text: supText, responses: [{ url: `/api/v1/crm/sources/${source}/cohorts`, status: 200, body: { source, screening: [],
+          cohorts: [{ offer: "model", rule_number: 1, month: "2026-12", sample: 4, denominator: 4, success_rate: 0.5 }] } }] };
+      }
       if (op === "click" && String(info.target).includes("套用")) {
         return {
           text: finText,
@@ -1307,85 +1307,78 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   await assert.rejects(() => dispatchItem(makeFs("篩選品質 成熟 4 分母：升級 7", financeText + " 分母：續約 9").ctx), /sales_renewal_denominator_visible/);
   await assert.rejects(() => dispatchItem(makeFs(salesText, "三條服務鏈的收入與成本").ctx), /sales_contribution_visible/);
 
-  // flow-control: healthy API with commissionEntryId="comm-1" & -100, DOM omitting ID/amount must fail
-  const planUuid = "00000000-0000-4000-8000-000000000099";
-  const fcRecords = {
-    standard: { payment_id: "pay-1" },
-    finance: { refund_id: "ref-1", journal: "jrn-1" },
-    aml: { refer_last: "pay-1" },
-    material: "mat-1",
-    audit: planUuid,
-  };
-  const makeFc = (commText) => makeFakeCtx("flow-control", {
-    records: fcRecords,
-    cellText: (selector, text) => {
-      if (!selector.includes("退款與原獎金明細")) return;
-      const [run, entry, recipient, amount] = text.split("\n")[0].split(" ").slice(1);
-      if (selector.endsWith(">>td")) return [run, entry].join("\n");
-      if (selector.endsWith(">>td:nth(1)")) return recipient ?? "—";
-      if (selector.endsWith(">>td:nth(3)")) return amount ? "adjustment-1 · approved · " + amount + " TWD" : "—";
+  // flow-control: two approved reversals of one refund. Dropping or altering either on screen must fail.
+  const [planUuid, payment, refund, journal, amlCase, recognition] = [99, 60, 81, 83, 51, 61].map(uid);
+  const reversal = (n, amount) => ({ run: uid(70), entry: uid(70 + n), person: uid(72 + n), adjustment: uid(74 + n), amount });
+  const reversals = [reversal(1, "-15"), reversal(2, "-35")];
+  const ledgerRow = r => `${r.run} ${r.entry} ${r.person} ${r.amount} TWD ${r.adjustment} · approved · ${r.amount} TWD`;
+  const refundPage = `退款 ${refund} 重查進度 目前進度 外部成功，已調帳 原付款 ${payment} 外部退款編號 原認列 ${recognition}`
+    + ` 原付款／狀態 ${payment} · paid · 36000 TWD 退款調帳 2026-12-30 · ${journal} 科目 借方 貸方 ${reversals.map(ledgerRow).join(" ")}`;
+  const makeFc = (shown = reversals, { rowCount = shown.length } = {}) => makeFakeCtx("flow-control", {
+    records: {
+      standard: { payment_id: payment }, finance: { refund_id: refund, journal }, aml: { refer_last: payment }, material: "mat-1", audit: planUuid,
+    },
+    cellText: selector => {
+      if (!selector.includes("退款與原獎金明細")) return undefined;
+      const r = shown.find(row => selector.includes(row.entry));
+      if (selector.endsWith(">>td")) return r ? `${r.run}\n${r.entry}` : "—";
+      if (selector.endsWith(">>td:nth(1)")) return r?.person ?? "—";
+      if (selector.endsWith(">>td:nth(3)")) return r?.amount ? `${r.adjustment} · approved · ${r.amount} TWD` : "—";
+      return undefined;
+    },
+    control(loc, selector) {
+      if (selector !== "section[aria-label='退款與原獎金明細'] tbody tr") return;
+      const filter = loc.filter;
+      // Real rows are told apart by their entry link.
+      loc.filter = opts => filter({ hasText: opts.has.selector });
+      loc.count = async () => rowCount;
     },
     routeHandler: (op, info) => {
-      if (op === "visit" && info.route === "/finance/reconciliation") return { text: "pay-1", responses: [] };
-      if (op === "click" && info.route === "/finance/reconciliation") return { text: "pay-1", responses: [{ url: "/api/v1/finance/payments/pay-1/trace", status: 200, body: {} }] };
-      if (op === "visit" && info.route === "/crm/funnel") {
-        return {
-          text: "三條服務鏈的收入與成本",
-          responses: [
-            { url: "/api/v1/crm/funnel-metrics", status: 403, body: {} },
-            { url: "/api/v1/analytics/metrics", status: 200, body: {} },
-          ],
-        };
+      const audit = { url: `/api/v1/audit/plans/${planUuid}`, status: 200, body: { id: planUuid, version: 1, evidence_pack: { sha256: sha } } };
+      const cases = { url: "/api/v1/aml/cases", status: 200, body: { items: [{ id: amlCase, payment_id: payment }] } };
+      if (info.route === "/finance/reconciliation") {
+        return { text: payment, responses: op === "click" ? [{ url: `/api/v1/finance/payments/${payment}/trace`, status: 200, body: {} }] : [] };
       }
-      if (op === "visit" && info.route === "/finance/refunds/ref-1") return { text: "jrn-1 原認列 earned", responses: [{
-        url: "/api/v1/finance/refunds/ref-1/impact", status: 200, body: {
-          allocation_snapshot_id: "snapshot", journal: { source_id: "ref-1" }, provider_receipt_asset_id: "receipt",
-          refund: { version: 1, id: "ref-1", original_payment_id: "pay-1", confirmed_at: "2026-12-10T00:00:00Z",
-            allocations: [{ recognition_id: "earned", earned_reversal_amount: { amount: "500", currency: "TWD" } }] },
-        },
-      }] };
-      if (op === "visit" && info.route === "/commissions") return { text: "原獎金批次與退款調整", responses: [] };
-      if (op === "click" && info.route === "/commissions") {
-        return {
-          text: commText,
-          responses: [{
-            url: "/api/v1/commissions/refunds/ref-1/trace",
-            status: 200,
-            body: { refund_id: "ref-1", allocation_snapshot_id: "snapshot", items: [{
-              original_entry_id: "comm-1", original_run_id: "run-1", recognition_id: "earned", original_recipient_id: "person-1",
-              proposed_adjustment: { amount: "-100", currency: "TWD" },
-              adjustment: { id: "adjustment-1", state: "approved", original_entry_id: "comm-1",
-                refund_id: "ref-1", original_recipient_id: "person-1", amount: { amount: "-100", currency: "TWD" } },
-            }] },
-          }],
-        };
+      if (info.route === "/crm/funnel") {
+        return { text: "三條服務鏈的收入與成本", responses: [
+          { url: "/api/v1/crm/funnel-metrics", status: 403, body: {} }, { url: "/api/v1/analytics/metrics", status: 200, body: {} },
+        ] };
       }
-      if (op === "visit" && info.role === "aml-officer") return { text: "案件 00000000-0000-4000-8000-000000000fc1", responses: [] };
-      if (op === "click" && info.role === "aml-officer") return { text: "案件 00000000-0000-4000-8000-000000000fc1", responses: [{ url: "/api/v1/aml/cases", status: 200, body: { items: [{ id: "00000000-0000-4000-8000-000000000fc1", payment_id: "pay-1" }] } }] };
-      if (op === "visit" && info.role === "sales") return { text: "申請檢核狀態", responses: [{ url: "/api/v1/aml/check-statuses", status: 200, body: { items: [] } }] };
-      if (op === "visit" && info.role === "compliance-reviewer") return { text: "v2", responses: [{ url: "/api/v1/compliance/materials", status: 200, body: { items: [{ id: "mat-1", version: 2 }] } }] };
-      if (op === "visit" && info.role === "internal-auditor") return { text: `年度／專案稽核 ${sha}`, responses: [] };
-      if (op === "click" && info.role === "internal-auditor") {
-        return { text: `年度／專案稽核 ${sha}`, responses: [{ url: `/api/v1/audit/plans/${planUuid}`, status: 200, body: { id: planUuid, version: 1, evidence_pack: { sha256: sha } } }] };
+      if (info.route === `/finance/refunds/${refund}`) {
+        return { text: refundPage, responses: [{ url: `/api/v1/finance/refunds/${refund}/impact`, status: 200, body: {
+          allocation_snapshot_id: "snapshot", journal: { source_id: refund }, provider_receipt_asset_id: "receipt",
+          refund: { version: 1, id: refund, original_payment_id: payment, confirmed_at: "2026-12-10T00:00:00Z",
+            allocations: [{ recognition_id: recognition, earned_reversal_amount: { amount: "500", currency: "TWD" } }] },
+        } }] };
       }
-      if (op === "visit" && info.role === "audit-reviewer") return { text: `年度／專案稽核 ${sha}`, responses: [] };
-      if (op === "click" && info.role === "audit-reviewer") {
-        return { text: `年度／專案稽核 ${sha}`, responses: [{ url: `/api/v1/audit/plans/${planUuid}`, status: 200, body: { id: planUuid, version: 1, evidence_pack: { sha256: sha } } }] };
+      if (info.route === "/commissions") {
+        const items = reversals.map(r => ({
+          original_entry_id: r.entry, original_run_id: r.run, recognition_id: recognition, original_recipient_id: r.person,
+          proposed_adjustment: { amount: r.amount, currency: "TWD" },
+          adjustment: { id: r.adjustment, state: "approved", original_entry_id: r.entry, refund_id: refund,
+            original_recipient_id: r.person, amount: { amount: r.amount, currency: "TWD" } },
+        }));
+        return { text: `原獎金批次與退款調整 ${shown.map(ledgerRow).join(" ")}`, responses: op === "click" ? [{
+          url: `/api/v1/commissions/refunds/${refund}/trace`, status: 200, body: { refund_id: refund, allocation_snapshot_id: "snapshot", items },
+        }] : [] };
       }
-      if (op === "visit" && info.role === "compliance-supervisor") return { text: "人員資格與權限", responses: [{ url: "/api/v1/people/staff", status: 200, body: { items: [] } }] };
-      if (op === "visit" && info.role === "finance-checker") return { text: "結果", responses: [{ url: "/api/v1/operations/recovery", status: 200, body: {} }] };
+      if (info.role === "aml-officer") return { text: `案件 ${amlCase}`, responses: op === "click" ? [cases] : [] };
+      if (info.role === "sales") return { text: "申請檢核狀態", responses: [{ url: "/api/v1/aml/check-statuses", status: 200, body: { items: [] } }] };
+      if (info.role === "compliance-reviewer") return { text: "v2", responses: [{ url: "/api/v1/compliance/materials", status: 200, body: { items: [{ id: "mat-1", version: 2 }] } }] };
+      if (["internal-auditor", "audit-reviewer"].includes(info.role)) return { text: `年度／專案稽核 ${sha}`, responses: op === "click" ? [audit] : [] };
+      if (info.role === "compliance-supervisor") return { text: "人員資格與權限", responses: [{ url: "/api/v1/people/staff", status: 200, body: { items: [] } }] };
+      if (info.role === "finance-checker") return { text: "結果", responses: [{ url: "/api/v1/operations/recovery", status: 200, body: {} }] };
       return { text: "", responses: [] };
     },
   });
-  const row = "原獎金批次與退款調整 run-1 comm-1 person-1 -100";
-  await valid(makeFc(row));
-  await invalid("control amount tenfold", makeFc(row + "0"), /reversal_amount_visible/);
-  await invalid("control entry prefix", makeFc(row.replace("comm-1", "comm-10")), /reversal_visible/);
-  await invalid("control run prefix", makeFc(row.replace("run-1", "run-10")), /commission_(run|reversal)_visible/);
-  await invalid("control recipient prefix", makeFc(row.replace("person-1", "person-10")), /commission_recipient_visible/);
-  await invalid("control other row", makeFc(row.replace("-100", "-25") + "\nrun-2 comm-2 person-2 -100"), /reversal_amount_visible/);
-  await assert.rejects(() => dispatchItem(makeFc("原獎金批次與退款調整 -100").ctx), /flow_control_commission_reversal_visible/);
-  await assert.rejects(() => dispatchItem(makeFc("原獎金批次與退款調整 run-1 comm-1 person-1").ctx), /flow_control_commission_reversal_amount_visible/);
+  await valid(makeFc());
+  const [first, second] = reversals;
+  await invalid("control amount tenfold", makeFc([{ ...first, amount: "-150" }, second]), /reversal_amount_visible/);
+  await invalid("control another run", makeFc([{ ...first, run: uid(79) }, second]), /commission_(run|reversal)_visible/);
+  await invalid("control another recipient", makeFc([{ ...first, person: uid(79) }, second]), /commission_recipient_visible/);
+  await invalid("control second reversal absent", makeFc([first], { rowCount: 2 }), /reversal_visible_2/);
+  await invalid("control second reversal altered", makeFc([first, { ...second, amount: "-3" }]), /reversal_amount_visible_2/);
+  await invalid("control extra row", makeFc(reversals, { rowCount: 3 }), /commission_row_count/);
 });
 
 test("UC-15 return waits for the same source, authorized form, write and fresh evidence", async () => {
@@ -1602,6 +1595,11 @@ test("control requires a confirmed earned allocation and approved adjustment for
     },
   };
   assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "passed");
+  const other = { ...row, original_entry_id: "e2", adjustment: { ...adjustment, id: "a2", original_entry_id: "e2" } };
+  input.commTrace.items = [row, other];
+  assert.deepEqual(verifyFlowControlCommissionAndAudit(input).reversals.map(r => r.entry_id), ["e", "e2"]);
+  input.commTrace.items = [row, { ...other, adjustment: { ...other.adjustment, state: "proposed" } }];
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "not_run");
   const unassigned = { ...row, original_recipient_id: null, adjustment: { ...adjustment, original_recipient_id: null } };
   input.commTrace.items = [unassigned];
   assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "not_run");
@@ -1707,10 +1705,10 @@ test("unknown refund binds execution ETag, body and impact to one two-phase refu
 });
 
 test("X3 observes the current customer's matching result before admitting a no-match", async () => {
-  const run = async (state, candidates, label = "無匹配") => {
+  const run = async (state, candidates, label = "無匹配", conclusion = "不適合") => {
     const fake = makeFakeCtx("X3", {
       records: { upgrade: { assessment: "assessment" }, standard: { customer_id: "client" } },
-      cellText: (sel, current) => String(sel).includes("h4") ? label : `${label} 適合度未通過，停止推薦 assessment ${current}`,
+      cellText: (sel, current) => sel.startsWith("header.m03-panel") ? (sel.endsWith("h1") ? conclusion : "適合度詳情") : String(sel).includes("h4") ? label : `${label} 適合度未通過，停止推薦 assessment ${current}`,
       routeHandler(event) {
         if (event === "visit") {
           return {
@@ -1734,6 +1732,7 @@ test("X3 observes the current customer's matching result before admitting a no-m
   assert.equal((await run("no_match", [])).item.original_ids.version, 4);
   await assert.rejects(run("no_match", [{}]));
   await assert.rejects(run("no_match", [], "非無匹配"), /x3_no_match_empty_candidates/);
+  await assert.rejects(run("no_match", [], "無匹配", "適合 其他標的：不適合"), /x3_assessment_conclusion/);
 });
 
 test("F06 cannot claim a disabled or unrelated opportunity without linked consent", async () => {
@@ -3582,110 +3581,7 @@ test("PR625-R3 B6 KPIs and A4 F21 fail when bound sources, unavailable label, or
   await assert.rejects(() => runKpiTest("F21", { ...f21Opts, afterTotal: "999" }), /F21_midnight_after_total/);
 });
 
-test("DEV-10 remaining pure verifiers reject wrong tenant, missing event, single recipient, and missing reversal", () => {
-  // X1: single recipient must remain not_run, distinct 2 recipients pass, mismatched content fails
-  const x1One = verifyX1MultiRecipientDeliveries(
-    [{ id: "d1", publication_id: "pub-1", customer_id: "c1", content_sha256: "a".repeat(64), acceptance_id: "acc-1" }],
-    "pub-1",
-    "a".repeat(64),
-  );
-  assert.equal(x1One.outcome, "not_run");
-  const x1Two = verifyX1MultiRecipientDeliveries(
-    [
-      { id: "d1", publication_id: "pub-1", customer_id: "c1", content_sha256: "a".repeat(64), acceptance_id: "acc-1" },
-      { id: "d2", publication_id: "pub-1", customer_id: "c2", content_sha256: "a".repeat(64), acceptance_id: "acc-2" },
-    ],
-    "pub-1",
-    "a".repeat(64),
-  );
-  assert.equal(x1Two.outcome, "passed");
-  assert.equal(x1Two.recipientCount, 2);
-  const x1BadSha = verifyX1MultiRecipientDeliveries(
-    [
-      { id: "d1", publication_id: "pub-1", customer_id: "c1", content_sha256: "a".repeat(64), acceptance_id: "acc-1" },
-      { id: "d2", publication_id: "pub-1", customer_id: "c2", content_sha256: "b".repeat(64), acceptance_id: "acc-2" },
-    ],
-    "pub-1",
-    "a".repeat(64),
-  );
-  assert.equal(x1BadSha.outcome, "failed");
-
-  // X7: post-revocation must deny member A and keep member B readable
-  assert.equal(
-    verifyX7PostRevocation({
-      revokeStatus: 200,
-      revokePath: "/api/v1/entitlements/e1/revoke",
-      memberADetailStatus: 403,
-      memberAFeedItems: [],
-      memberBDetailStatus: 200,
-      memberBFeedItems: [{ id: "d2", publication_id: "pub-1" }],
-      publicationId: "pub-1",
-      memberADeliveryId: "d1",
-      memberBDeliveryId: "d2",
-    }).ok,
-    true,
-  );
-  assert.equal(
-    verifyX7PostRevocation({
-      revokeStatus: 200,
-      revokePath: "/api/v1/entitlements/e1/revoke",
-      memberADetailStatus: 200,
-      memberAFeedItems: [{ id: "d1", publication_id: "pub-1" }],
-      memberBDetailStatus: 200,
-      memberBFeedItems: [{ id: "d2", publication_id: "pub-1" }],
-      publicationId: "pub-1",
-      memberADeliveryId: "d1",
-      memberBDeliveryId: "d2",
-    }).ok,
-    false,
-  );
-
-  // X8: replay must preserve single submission & single posting journal
-  assert.equal(
-    verifyX8SingleSubmissionAndPosting({
-      replayStatus: 202,
-      beforeImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j1" }, journals: [{ id: "j1" }], executions: ["k1"] },
-      afterImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j1" }, journals: [{ id: "j1" }], executions: ["k1"] },
-      expectedJournalId: "j1",
-    }).ok,
-    true,
-  );
-  assert.equal(
-    verifyX8SingleSubmissionAndPosting({
-      replayStatus: 202,
-      beforeImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j1" }, journals: [{ id: "j1" }], executions: ["k1"] },
-      afterImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j2" }, journals: [{ id: "j1" }, { id: "j2" }], executions: ["k1", "k2"] },
-      expectedJournalId: "j1",
-    }).ok,
-    false,
-  );
-
-  // X9: wrong tenant (HTTP 200 or leaked case ID) MUST fail
-  assert.equal(
-    verifyX9CrossTenantIsolation({
-      salesCaseStatus: 403,
-      salesVisibleText: "無權限檢視此資料",
-      restrictedMarkers: ["case-secret-1"],
-      crossTenantCaseStatus: 404,
-      crossTenantBody: '{"code":"not_found"}',
-      crossTenantVisibleText: "找不到資料",
-      caseId: "case-secret-1",
-    }).ok,
-    true,
-  );
-  assert.equal(
-    verifyX9CrossTenantIsolation({
-      salesCaseStatus: 403,
-      salesVisibleText: "無權限檢視此資料",
-      restrictedMarkers: ["case-secret-1"],
-      crossTenantCaseStatus: 200,
-      crossTenantBody: '{"id":"case-secret-1"}',
-      crossTenantVisibleText: "case-secret-1",
-      caseId: "case-secret-1",
-    }).ok,
-    false,
-  );
-
+test("DEV-10 remaining pure verifiers keep missing samples and reversals not_run", () => {
   // X10: missing comparison / immature v2 denominator must stay not_run WITHOUT zero-filling v1 or returning vundefined
   const x10Immature = verifyX10DualVersionMatureCohorts(
     {
@@ -3713,23 +3609,6 @@ test("DEV-10 remaining pure verifiers reject wrong tenant, missing event, single
   assert.equal(x10MissingV2.v1MatureDenominator, 3);
   assert.equal(x10MissingV2.v2MatureDenominator, null);
 
-  // X7: distinct reportVersionId & member feed/access matching
-  assert.equal(
-    verifyX7PostRevocation({
-      revokeStatus: 200,
-      revokePath: "/api/v1/entitlements/ent-x/revoke",
-      memberADetailStatus: 403,
-      memberAFeedItems: [],
-      memberBDetailStatus: 200,
-      memberBFeedItems: [{ publication_id: "pub-alt", report_version_id: "rv-alt", id: "deliv-alt-2" }],
-      publicationId: "pub-alt",
-      reportVersionId: "rv-alt",
-      memberADeliveryId: "deliv-alt-1",
-      memberBDeliveryId: "deliv-alt-2",
-    }).ok,
-    true,
-  );
-
   // flow-control: refund with no commission adjustment must stay not_run
   const fcMissing = verifyFlowControlCommissionAndAudit({
     commTrace: { refund_id: "ref-1", items: [] },
@@ -3756,229 +3635,76 @@ test("DEV-10 remaining pure verifiers reject wrong tenant, missing event, single
   assert.equal(fsMissing.outcome, "not_run");
 });
 
-test("DEV-10 X8 keeps honest not_run when UI lacks replay button and records synthetic replay evidence", async () => {
-  const refundId = "00000000-0000-4000-8000-000000000081";
-  const pendingId = "00000000-0000-4000-8000-000000000082";
-  const journalId = "00000000-0000-4000-8000-000000000083";
-  const receiptId = "00000000-0000-4000-8000-000000000084";
-  const fakeResponse = (path, body, { role = "finance-operator", status = 200, etag = '"1"' } = {}) => ({
-    url: () => `http://127.0.0.1:12345${path}`,
-    status: () => status,
-    headers: () => (etag ? { etag } : {}),
-    request: () => ({ method: () => "GET", headers: () => ({ authorization: `Bearer synthetic-${role}` }) }),
-    json: async () => body,
-    text: async () => JSON.stringify(body),
-  });
-  const simpleLoc = (txt = "", cnt = 1) => ({
-    waitFor: async () => {},
-    click: async () => {},
-    count: async () => cnt,
-    first() { return this; },
-    locator() { return this; },
-    filter() { return this; },
-    getByRole() { return this; },
-    getByText() { return this; },
-    evaluate: async () => "key-sha-1",
-    innerText: async () => txt,
-  });
-  const page = {
-    waitForFunction: async () => {},
-    locator(sel) {
-      if (sel.includes("recovery-facts")) {
-        return {
-          waitFor: async () => {},
-          evaluate: async () => ({ "原查詢鍵指紋": "key-sha-1" }),
-        };
-      }
-      if (sel === "#main") return simpleLoc(`外部結果未知，待查原單 ${journalId}`);
-      return simpleLoc("", sel.includes("recovery-refund-") ? 1 : 0);
-    },
-    getByRole(_role, opts) {
-      if (opts?.name instanceof RegExp && opts.name.test("重放回調")) return simpleLoc("", 0);
-      if (opts?.name === "向 PSP 送出已核准退款") return simpleLoc("", 0);
-      return simpleLoc(opts?.name ?? "", 1);
-    },
-    waitForResponse: async pred => {
-      const candidates = [
-        fakeResponse(`/api/v1/operations/recovery/${pendingId}`, { id: pendingId, version: 1 }),
-        {
-          url: () => `http://127.0.0.1:12345/api/v1/operations/recovery/${pendingId}/actions`,
-          status: () => 200,
-          headers: () => ({ etag: '"2"' }),
-          request: () => ({ method: () => "POST", headers: () => ({ authorization: "Bearer synthetic-finance-operator" }) }),
-          json: async () => ({ id: pendingId, version: 2, state: "unknown" }),
-        },
-        fakeResponse(`/api/v1/finance/refunds/${refundId}/impact`, {
-          refund: { id: refundId, version: 3, state: "accounting_adjusted" },
-          journal: { id: journalId },
-          provider_receipt_asset_id: receiptId,
-        }),
-      ];
-      for (const c of candidates) if (pred(c)) return c;
-      throw new Error("unexpected X8 response predicate");
-    },
+test("R3 formal caller tests: F11 reads the correction and the separate withdrawal without merging them", async () => {
+  const [delivered, accepted, unknown, replacement] = [11, 21, 31, 41].map(uid);
+  const [original, correction, withdrawn] = [1, 5, 6].map(uid);
+  const make = ({ originalState = "corrected", withdrawnState = "withdrawn", available = true, replacementPublication = correction } = {}) => {
+    const rows = [
+      { id: delivered, state: "delivered", publication_id: original }, { id: accepted, state: "accepted", publication_id: uid(7) },
+      { id: unknown, state: "unknown", publication_id: uid(8) },
+      { id: replacement, state: "accepted", publication_id: replacementPublication, replaces_delivery_id: delivered },
+    ].map(r => ({ version: 3, entitlement_id: uid(9), entitlement_version: 2, customer_id: uid(12), ...r }));
+    const states = { [original]: originalState, [withdrawn]: withdrawnState };
+    let opened = delivered;
+    return makeFakeCtx("F11", {
+      records: {
+        model: {}, private: { delivery: accepted }, recovery: { unknown: [unknown] },
+        dev10: { f11_correction: {
+          available, publication_id: original, correction_publication_id: correction, withdrawn_publication_id: withdrawn,
+          delivery_id: delivered, receipt_id: uid(13), receipt_event: uid(14),
+        } },
+      },
+      routeHandler(op, info) {
+        if (op !== "visit") return {};
+        if (info.role === "delivery-operator") {
+          return { text: rows.map(r => `${r.publication_id} 交付 ${r.id}`).join(" "), responses: [{ url: "/api/v1/deliveries", status: 200, body: { items: rows } }] };
+        }
+        const id = info.route.split("/").at(-1);
+        return { text: id, responses: [{ url: `/api/v1/publications/${id}`, status: 200, body: { id, state: states[id] } }] };
+      },
+      cellText: (selector, text) => {
+        const r = rows.find(row => row.id === opened);
+        if (selector.startsWith(DELIVERY_HEADER)) {
+          const line = `權益 ${r.entitlement_id} · 快照版本 ${r.entitlement_version}`;
+          if (selector.endsWith(">>權益 ")) return line;
+          return `重驅與收件對帳 ${r.publication_id} 目前狀態：${r.state}・已嘗試 1 次 會員 ${r.customer_id} · 交付 ${r.id} ${line}`
+            + (r.state === "unknown" ? " 結果未明，僅查詢原交付，不重送。" : "")
+            + (r.replaces_delivery_id ? ` 更正原交付 ${r.replaces_delivery_id}` : "");
+        }
+        if (selector.startsWith("#main h1")) return `原發布 ${text}`;
+        if (selector.startsWith("text:")) return selector.slice(5);
+        return undefined;
+      },
+      control(loc, selector) {
+        if (selector === ".m09-table-scroll tbody tr") {
+          loc.filter = ({ hasText }) => ({ getByRole: () => ({ click: async () => { opened = hasText; } }) });
+        }
+      },
+    });
   };
-  const ctx = makeR2Ctx("X8", {
-    records: {
-      finance: { pending: pendingId, refund_id: refundId, journal: journalId, receipt: receiptId },
-      dev10: {
-        x8_replay: {
-          available: true,
-          refund_id: refundId,
-          journal_id: journalId,
-          before_journal_id: journalId,
-          after_journal_id: journalId,
-          before_refund_version: 3,
-          after_refund_version: 3,
-          receipt_id: receiptId,
-          duplicate_status: "duplicate",
-          quarantined_status: "quarantined",
-          submit_count: 1,
-          journal_count_after: 1,
-          ui_replay_button_missing: true,
-        },
-      },
-    },
-    page,
-  });
-  await dispatchItem(ctx);
-  assert.ok(ctx.notRun && /PSP 退款回調入口/.test(ctx.notRun.reason));
-  assert.equal(ctx.item.original_ids.synthetic_webhook_replay.duplicate_status, "duplicate");
-  assert.equal(ctx.item.original_ids.synthetic_webhook_replay.submit_count, 1);
-
-  // Codex #738 Finding 4: submit_count=2 MUST throw simulation failure, NOT mask as ordinary not_run!
-  const badCtx = makeR2Ctx("X8", {
-    records: {
-      finance: { pending: pendingId, refund_id: refundId, journal: journalId, receipt: receiptId },
-      dev10: {
-        x8_replay: {
-          available: true,
-          refund_id: refundId,
-          journal_id: journalId,
-          before_journal_id: journalId,
-          after_journal_id: journalId,
-          before_refund_version: 3,
-          after_refund_version: 3,
-          receipt_id: receiptId,
-          duplicate_status: "duplicate",
-          quarantined_status: "quarantined",
-          submit_count: 2,
-          journal_count_after: 1,
-          ui_replay_button_missing: true,
-        },
-      },
-    },
-    page,
-  });
-  await assert.rejects(() => dispatchItem(badCtx), /simulation failed/i);
-  badCtx.records.dev10.x8_replay.submit_count = 1;
-  badCtx.records.dev10.x8_replay.after_refund_version = 4;
-  await assert.rejects(() => dispatchItem(badCtx), /simulation failed/i);
+  const ok = make();
+  await dispatchItem(ok.ctx);
+  assert.equal(ok.isNotRun(), true);
+  const ids = ok.item.original_ids;
+  assert.deepEqual([ids.publication_id, ids.publication_state], [original, "corrected"]);
+  assert.deepEqual([ids.withdrawn_publication_id, ids.withdrawn_state], [withdrawn, "withdrawn"]);
+  assert.equal(ids.same_publication_withdrawal, null);
+  assert.equal(ok.item.assertions.find(a => a.check === "F11_publication_state").actual, "狀態：corrected");
+  exportItem(ok);
+  // A withdrawn original, a missing withdrawal or another replacement is a failure, never another reading of the same item.
+  await assert.rejects(() => dispatchItem(make({ originalState: "withdrawn" }).ctx), /F11 publication .* state/);
+  await assert.rejects(() => dispatchItem(make({ withdrawnState: "published" }).ctx), /F11 publication .* state/);
+  await assert.rejects(() => dispatchItem(make({ replacementPublication: uid(99) }).ctx), /F11 replacement delivery/);
+  await assert.rejects(() => dispatchItem(make({ available: false }).ctx), /fixture unavailable/);
 });
 
-test("DEV-10 F11 always checks original publication_id and never substitutes unrelated withdrawn_publication_id", async () => {
-  const f11Pub = "00000000-0000-4000-8000-000000000f11";
-  const f11WithdrawnPub = "00000000-0000-4000-8000-000000000f12";
-  const f11Deliv = "00000000-0000-4000-8000-000000000d11";
-  const corrDeliv = "00000000-0000-4000-8000-000000000d12";
-  const privDeliv = "00000000-0000-4000-8000-000000000d21";
-  const unkDeliv = "00000000-0000-4000-8000-000000000d31";
-  const entId = "00000000-0000-4000-8000-000000000e11";
-  const receiptId = "00000000-0000-4000-8000-000000000a11";
-  const receiptEvent = "00000000-0000-4000-8000-000000000a12";
-
-  const runF11 = async ({ pubState = "corrected", includeCorrection = true, withDev10 = true } = {}) => {
-    const visited = [];
-    const targetPub = f11Pub;
-    const deliveries = [
-      { id: f11Deliv, version: 2, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: null },
-      { id: privDeliv, version: 1, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: null },
-      { id: unkDeliv, version: 1, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: null },
-      ...(includeCorrection ? [{ id: corrDeliv, version: 1, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: f11Deliv }] : []),
-    ];
-    let currentDeliv = f11Deliv;
-    const headerLoc = {
-      waitFor: async () => {},
-      filter: opts => simpleLoc(opts?.hasText ?? currentDeliv),
-      locator: () => ({ filter: () => simpleLoc(`權益 ${entId} · 快照版本 1`) }),
-      innerText: async () => `目前狀態：${currentDeliv === privDeliv ? "accepted" : currentDeliv === unkDeliv ? "unknown" : "delivered"} 結果未明，僅查詢原交付，不重送。 更正原交付 ${f11Deliv}`,
-    };
-    const page = {
-      waitForFunction: async () => {},
-      getByText: txt => simpleLoc(String(txt)),
-      locator: sel => {
-        if (sel === "#main") return simpleLoc(`${f11Deliv} ${targetPub}`);
-        if (sel === "#main h1") return { filter: () => simpleLoc(`原發布 ${targetPub}`) };
-        if (sel === 'article[aria-labelledby="original-heading"]') {
-          return { getByText: txt => simpleLoc(String(txt)) };
-        }
-        if (sel.includes("header.m09-panel")) return { filter: () => headerLoc };
-        if (sel === ".m09-table-scroll tbody tr") {
-          return {
-            filter: opts => {
-              const id = opts?.hasText;
-              return {
-                getByRole: () => ({
-                  click: async () => { currentDeliv = id; },
-                  waitFor: async () => {},
-                }),
-              };
-            },
-          };
-        }
-        return simpleLoc("", { count: 1 });
-      },
-      waitForResponse: async pred => {
-        const dResp = fakeResponse("/api/v1/deliveries", { items: deliveries }, { role: "delivery-operator" });
-        const pResp = fakeResponse(`/api/v1/publications/${targetPub}`, { id: targetPub, state: pubState }, { role: "service-agent" });
-        for (const r of [dResp, pResp]) if (pred(r)) return r;
-        throw new Error("unexpected F11 response predicate");
-      },
-    };
-    const ctx = makeR2Ctx("F11", {
-      records: {
-        model: { publication: f11Pub, delivery: f11Deliv, receipt: receiptId, receipt_event: receiptEvent },
-        private: { delivery: privDeliv },
-        recovery: { unknown: [unkDeliv] },
-        ...(withDev10 ? {
-          dev10: {
-            f11_correction: {
-              available: true,
-              publication_id: f11Pub,
-              corrected_state: "corrected",
-              withdrawn_publication_id: f11WithdrawnPub,
-              withdrawn_state: "withdrawn",
-              delivery_id: f11Deliv,
-              receipt_id: receiptId,
-              receipt_event: receiptEvent,
-            },
-          },
-        } : {}),
-      },
-      page,
-    });
-    ctx.visit = async (_role, path) => { visited.push(path); };
-    await dispatchItem(ctx);
-    return { ctx, visited };
-  };
-
-  // M08 mutually exclusive terminal states: original publication is corrected (not withdrawn),
-  // so F11 stays honest not_run and MUST NOT visit the unrelated withdrawn publication.
-  const correctedOnly = await runF11({ pubState: "corrected" });
-  assert.ok(correctedOnly.ctx.notRun && /互斥終態/.test(correctedOnly.ctx.notRun.reason));
-  assert.equal(correctedOnly.ctx.item.original_ids.publication_id, f11Pub);
-  assert.equal(correctedOnly.ctx.item.original_ids.separate_withdrawn_publication_id, f11WithdrawnPub);
-  assert.ok(correctedOnly.visited.includes(`/publications/${f11Pub}`));
-  assert.ok(!correctedOnly.visited.includes(`/publications/${f11WithdrawnPub}`));
-
-  const samePubWithdrawn = await runF11({ pubState: "withdrawn" });
-  assert.equal(samePubWithdrawn.ctx.notRun, null);
-  assert.equal(samePubWithdrawn.ctx.item.original_ids.publication_id, f11Pub);
-  assert.equal(samePubWithdrawn.ctx.item.original_ids.corrected_publication_id, f11Pub);
-
-  const missingDev10 = await runF11({ withDev10: false, pubState: "published" });
-  assert.ok(missingDev10.ctx.notRun);
-  assert.equal(missingDev10.ctx.item.original_ids.publication_id, f11Pub);
+test("an item waits for its prerequisites and records which one did not pass", async () => {
+  const probe = makeFakeCtx("F19", { records: {}, routeHandler: () => assert.fail("blocked item must not touch the browser") });
+  probe.ctx.itemStatuses = { "UC-19.entry": "passed", "UC-19.exception": "passed", "UC-19.return": "failed", "UC-19.recovered": "not_run" };
+  await dispatchItem(probe.ctx);
+  assert.equal(probe.isNotRun(), true);
+  assert.equal(probe.item.not_run_reason, "前置案例未通過：UC-19.return、UC-19.recovered");
+  assert.deepEqual(probe.item.missing_prerequisites, ["UC-19.return", "UC-19.recovered"]);
 });
 
 test("UC-19.return binds an actionable version without falling back to a different case", () => {
@@ -4039,6 +3765,8 @@ test("UC-19.return requires both exact revisions, original evidence and assignee
 test("DEV-10 PR #738 regressions: UC-19.return prefers dev10 work item and scopes evidence_id wait to target section", () => {
   const opsSrc = readFileSync(new URL("./operations.mjs", import.meta.url), "utf8");
   assert.ok(opsSrc.includes("const preferredWorkId = ctx.records.dev10?.uc19_people?.report_version_id ?? null;"));
+  // UC-19.exception accepts only the DEV-10 conflict case, never the first blocked report.
+  assert.ok(!opsSrc.includes("Object.hasOwn(blocks, row.signing_block)"));
   assert.ok(opsSrc.includes("await uc19Evidence(ctx.page, recuseSection)"));
   assert.ok(opsSrc.includes("await uc19Evidence(ctx.page, assignSection)"));
   assert.ok(!opsSrc.includes('document.querySelector("section.people-work input[name=\'evidence_id\']")'));
@@ -4057,7 +3785,7 @@ test("DEV-10 PR #738 regressions: UC-19.return prefers dev10 work item and scope
   assert.ok(prepIdx > scrollFnIdx && origScrollIdx > prepIdx);
 });
 
-function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorResponse = false, hideReassignedRow = false } = {}) {
+function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorResponse = false, hideReassignedRow = false, omitReassignedRow = false, originalView = {} } = {}) {
   const reportId = "rv-uc19-return";
   const signerId = "staff-signer-1";
   const nextAssignee = "staff-analyst-2";
@@ -4135,6 +3863,7 @@ function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorRe
         if (sel === "details summary") return { filter: () => ({ click: async () => {} }) };
         if (sel === "input[name='reason']") return { fill: async () => {} };
         if (sel === "input[name='evidence_id']") return evidenceInput;
+        if (sel === "p") return { nth: () => simpleLoc(`承辦 ${originalView.shownAssignee ?? nextAssignee}・本人簽署狀態：職務或核准資源範圍不符`) };
         if (sel === "select[name='assignee_id']") return { selectOption: async v => assert.equal(v, nextAssignee) };
         throw new Error(`unexpected section locator: ${sel}`);
       },
@@ -4225,8 +3954,9 @@ function peopleReturnFixture({ emitLateSignerOnSupVisit = true, omitSupervisorRe
   ctx.visit = async targetRole => {
     role = targetRole;
     if (targetRole === "analyst-signer") {
-      const currentRow = assignRefreshed ? assignedWork : initialWork;
-      setImmediate(() => emit("analyst-signer", workListPath, { items: [currentRow] }, null, "GET"));
+      const currentRow = assignRefreshed ? { ...assignedWork, ...originalView.row } : initialWork;
+      const items = assignRefreshed && omitReassignedRow ? [] : [currentRow];
+      setImmediate(() => emit("analyst-signer", workListPath, { items }, null, "GET"));
     } else if (targetRole === "research-supervisor") {
       setImmediate(() => {
         if (emitLateSignerOnSupVisit) {
@@ -4279,6 +4009,14 @@ test("UC-19.return never treats a missing reassigned row as blocked for the orig
   const probe = peopleReturnFixture({ hideReassignedRow: true });
   await assert.rejects(() => dispatchItem(probe.ctx), /reassigned work row is not on screen/);
   assert.equal(probe.item.assertions.some(a => a.check === "uc19_original_assignee_cannot_process"), false);
+  for (const [options, pattern] of [
+    [{ omitReassignedRow: true }, /reassigned row missing/],
+    [{ originalView: { row: { allowed_actions: ["sign"] } } }, /uc19_original_assignee_cannot_process/],
+    [{ originalView: { row: { assignee_id: "unrelated" } } }, /uc19_original_assignee_cannot_process/],
+    [{ originalView: { shownAssignee: "unrelated" } }, /uc19_original_view_new_assignee/],
+  ]) {
+    await assert.rejects(() => dispatchItem(peopleReturnFixture(options).ctx), pattern, JSON.stringify(options));
+  }
 });
 
 test("UC-19.return rejects wrong-role analyst-signer work-items response during research-supervisor visit", async () => {

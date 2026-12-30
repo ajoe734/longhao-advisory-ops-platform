@@ -1810,7 +1810,7 @@ class RemainingReceiptTests(unittest.TestCase):
         )
         self.assertTrue(export_file.is_file(), proc.stdout + proc.stderr)
         emitted = [json.loads(line) for line in export_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        self.assertEqual([f["id"] for f in emitted], ["X9", "UC-15.normal", "X10", "flow-sales", "flow-control"], proc.stderr)
+        self.assertEqual([f["id"] for f in emitted], ["X1", "X1", "X7", "X8", "X9", "UC-15.normal", "X10", "X10", "flow-sales", "flow-control", "F11"], proc.stderr)
         for item in emitted:
             item_id = item["id"]
             item["expected"] = ro.EXPECTED_CLAUSES[item_id]["expected"]
@@ -1819,7 +1819,12 @@ class RemainingReceiptTests(unittest.TestCase):
                 ref = item["screenshots"][slot]
                 images[ref["file"]] = ref["sha256"]
             with self.subTest(item=item_id):
-                self.assertEqual(ro._validate_item(item, {item_id}, images, None, {}), (item_id, "passed"))
+                if item_id in ro.SCREEN_STATE_COVERAGE:
+                    item["screen_state_coverage"] = ro._build_default_screen_state_coverage(item_id, item["status"], item["assertions"])
+                status = "not_run" if item_id in ro.NOT_EXERCISABLE_AT_M or item["not_run_reason"] else "passed"
+                self.assertEqual(ro._validate_item(item, {item_id}, images, None, {}), (item_id, status))
+        self.assertEqual([f["status"] for f in emitted if f["id"] == "X1"], ["not_run", "passed"])
+        self.assertEqual([f["status"] for f in emitted if f["id"] == "X10"], ["passed", "not_run"])
         self.assertEqual(proc.returncode, 0, "JS dispatcher counterexamples failed")
 
     def test_r4_x9_x10_role_and_business_value_negatives(self) -> None:
@@ -1974,13 +1979,17 @@ class RemainingReceiptTests(unittest.TestCase):
             )["summary"]
 
         if path:
-            # R3 lacks the delivery evidence now required before HTTP ordering
-            # is checked. Keep the original bundle intact and rejected.
+            # R3 recorded no request order and lacks the delivery evidence now
+            # required. Keep the original bundle intact and rejected.
+            with self.assertRaisesRegex(ValueError, r"^KPI-eligible_match_rate: reordered HTTP responses"):
+                validate(original)
+            images = original["images"]
+            delivery_rate = next(i for i in original["items"] if i["id"] == "KPI-valid_delivery_rate")
             with self.assertRaisesRegex(
                 ValueError, r"^KPI-valid_delivery_rate: missing required visible DOM assertion.*"
                             r"kpi_bound_source_visible.*kpi_receipt_dom_count",
             ):
-                validate(original)
+                ro._validate_item(delivery_rate, {"KPI-valid_delivery_rate"}, images, None, {})
             # Isolate the settlement page so earlier KPI failures cannot
             # mask the version, sequence or amount checks on UC-15.
             item_ok = deepcopy(next(i for i in original["items"] if i["id"] == "UC-15.normal"))
