@@ -3295,3 +3295,16 @@ host.log 退出 0，外層 1 過，內層 45 過、1 略過。test_ux5_service_r
 - run_cases "$t" "$p" 退出 0，60 過、1 則 TestClient 棄用警告（combo.log）。M01 的 test_gap 仍表示缺口可重現。
 - check_relay 退出 0，1 過、29 未選（relay.log）。三端逆序缺序後依次套用 1–4，逐筆重送均 duplicate，M14 兩次讀回通過。
 - 正式分支仍有 §11.76 的兩項阻擋。git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 退出 1，api/schema-index.json:1 和 qa/test-catalog.json:2 不合。M14 服務、消費端和測試仍待 Supervisor 協調 #745 及補範圍。正式接合須使用本節新版補丁。未驗正式 PG、外部服務、1440×900 繁中瀏覽器。尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、operational_acceptance_sha 和 ux_v5_acceptance_report。
+
+### 11.78 續約後的單項服務結束須核對客戶
+
+共同基底 b989815019f4606d9bb993c9b1b41913a5886f5d，前版 8ab536e0c5937f451c64ff434f874fee5a5be0ee，交接修正版 f32f2c6d2df1cce135ea61226000095128fd7d72。本輪只改 tests/modules/contracts_entitlements/handoff/finance.patch 和本節。正式 M14、API、事件、migration 和畫面均未改動。
+
+M02 service.py 的兩處 contract.service_ended 分別處理終止與到期，aggregate_id 是服務 ID。M14EventConsumer 經 apply_contract_service_ended 進入 FinanceControlService._apply_event，原提案只比對契約序列的客戶，另一客戶可用服務序列第 1 筆寫入該契約的 ended_services。修正沿用交易內的租戶、payload.contract_id 及續約客戶比對，在 _project_contract_service_ended 前拒收。新例 test_renewal_customer_binds_service_end_on_separate_stream 驗證拒收後整份快照不變，正確客戶同序號可套用、重送 duplicate，僅指定服務留下結束時間。
+
+沿用 §11.58 的 h、run_cases 與 §11.73 的 check_relay。各 git archive 副本在工作樹內時須先設 GIT_CEILING_DIRECTORIES 為副本父目錄，避免 git apply 略過路徑。首次未隔離 Git，測試未選到案例（退出 5），不計入重現。紀錄在 .artifacts/ux5-8ab536e0-isolated/。
+
+- 對 8ab536e0 解包套用該版 finance.patch，只加新版測試。t=tests/modules/finance_control/test_m14_contract_worker_http.py，run_cases "$t" -k renewal_customer_binds 退出 1，2 過，服務結束未拋 ConflictError，36 未選（red.log）。加入修正後 run_cases "$t" 退出 0，39 過（green.log）。
+- git apply --check "$h/finance.patch" 和 git diff --check HEAD^ HEAD 於 f32f2c6d 均退出 0。另解包 f32f2c6d，依 §11.76 套用 finance.patch、ledger-inbox.diff、ledger-renewal.diff。cmp 確認服務與測試同上。run_cases -rs tests/modules/finance_control tests/diagnostics/test_ux5_finance_control_persistence.py 退出 0，183 過，1 則 TestClient 棄用警告（full.log）。check_relay 退出 0，1 過、29 未選，M10、M11、M14 逆序缺序後均依次套用 1–4（relay.log）。
+
+本輪副本未併 #745 或 dev 4b74bc8795006fa30c5393fb1d1f9123e09cd70b。#745 c79bbed87b5b3eec46e51759c4c1412ce4641b07 已獨審，仍待整合。沿用 §11.75–77 四檔交接要求。正式樹 git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 退出 1，api/schema-index.json:1 和 qa/test-catalog.json:2 仍不合。未驗正式 PG、外部服務、1440×900 繁中瀏覽器，未交審，尚缺同版 quick、Antigravity2 獨審、完整 CI、合併、operational_acceptance_sha 和 ux_v5_acceptance_report。
