@@ -6281,7 +6281,8 @@ def finalize_terminal_worker_outcome(
         reason,
         terminal=True,
         state=state,
-        provider_report=provider_report,
+        # An empty report knows no lane, so they are looked up as without one.
+        **({"provider_report": provider_report} if provider_report else {}),
     )
     if reassigned_to:
         worker["status"] = "reassigned"
