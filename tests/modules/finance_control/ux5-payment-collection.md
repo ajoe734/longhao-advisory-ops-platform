@@ -179,7 +179,83 @@ python3 -m pytest -q -p no:cacheprovider --tb=short \
 - 原服務通過的 4 例是同鍵重播、recovery 與兩例 H2，這些行為本來就成立，也證明歷史資料佈置在修正前後都能通過。
 - QA 唯一失敗是 `test_rule_simulation_independent_approval_and_historic_cohorts` 的跨年分組，合入 #735 後該檔通過。QA 全套未在 `17bf69a1` 重跑。
 - 對 dev `287bdc8b` 以 AST 比較 `assert` 與 `required(...)`，QA 227、退款 175、recovery 70 項均無移除。
-- 尚缺第四段。`apps/admin/tests/opportunity_bridge.py` 由 UX5-MATCH 持有，不在本卡範圍，接回前快檢的 CRM 組會失敗。
+- 當時尚缺第四段，快檢的 CRM 組會失敗。`0d761b0f` 起已不需要，見下節。
+
+### 交審版複驗（2026-12-30）
+
+程式與測試版為 `a2926d9bf0bfef5fd95fa1ea8e5065757b11913c`，其後只有本文件的提交。產品碼與 `6c81f652` 相同，`service.py` 未再改。以下均為本機執行，Python 3.12.3、pytest 9.2.0、PG 16.2、Node 22.23.5。
+
+**第四段不再需要。** `0d761b0f` 將歷史未決付款的佈置集中到[診斷檔](../../diagnostics/test_ux5_opportunity_subflow_exceptions.py)的 `historical_checkout`，收款、recovery、退款共用。`payment_intent` 先走 HTTP，只有 409 `invoice_payment_unresolved` 正確指回同帳單的未決原付款、且金額未超過剩餘應收時，才佈置第二筆。其他拒絕一律失敗，由 `test_setup_*` 8 例查核。驗證拒絕本身使用不佈置資料的 `request_payment_intent`。因此 `apps/admin/tests/opportunity_bridge.py` 與 `qa/test_ux_v5_opportunity.py` 對 dev 均無差異，S11.2 與 H2 直接通過。上文第一段的 QA 差異和第四段只作歷史紀錄，不必再接。
+
+#### 指定十組加 QA
+
+| 組 | 案例 | 通過 | 失敗 | 略過 | xfail |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| qa | 631 | 631 | 0 | 0 | 0 |
+| matching | 395 | 382 | 0 | 13 | 0 |
+| analytics | 401 | 388 | 0 | 0 | 13 |
+| recovery | 910 | 890 | 0 | 19 | 1 |
+| refund | 41 | 21 | 0 | 0 | 20 |
+| ux5_subscription | 76 | 76 | 0 | 0 | 0 |
+| bonus | 21 | 9 | 0 | 0 | 12 |
+| crm | 235 | 235 | 0 | 0 | 0 |
+| finance，首輪 | 94 | 91 | 3 | 0 | 0 |
+| finance，單獨重跑 | 94 | 94 | 0 | 0 | 0 |
+| ux5_ledger | 49 | 49 | 0 | 0 | 0 |
+| finance_control（收款 31 例，其中 PG 11） | 111 | 111 | 0 | 0 | 0 |
+
+- 首輪整體退出 1，共 2964 例，2883 過、3 敗、32 略過、46 xfail。finance 以重跑計則為 2886 過、0 敗。
+- finance 的 3 項集中在 `test_ux5_spending_postgres.py`。`test_a_stopped_database_is_an_outage_and_not_an_empty_list` 立即停止私有 PG 後重開，`pg_ctl start` 返回失敗，後兩例因資料庫仍在復原而無法佈置。該例首輪 65.7 秒，超過 `pg_ctl` 預設等候的 60 秒，重跑 39.2 秒通過。當時本機同時跑多組，判斷為負載造成的啟動逾時。私有叢集的紀錄已隨測試清除，無法再查。該檔與其叢集程式不在本卡改動內。
+- 略過的 32 例是 matching 與 recovery 的多連線 PG 測試，須由授權的 hosted 工作執行，本機未驗。
+- xfail 都是既有標記，本卡只移除 G12 一項。
+
+#### 修正前服務與反例
+
+兩份 `git archive` 副本使用 `a2926d9b` 的全部測試，只換 `service.py`。「原服務」為 dev `b9898150` 的版本。「移除未決檢查」只刪去 `create_payment_intent` 的未決付款迴圈，其餘修正保留。
+
+| 選取 | 原服務 | 移除未決檢查 | 修正版 |
+| --- | --- | --- | --- |
+| 收款全檔、F-E01/F-E02/F-E04、H2 等 38 例 | 25 敗、13 過 | 13 敗、25 過 | 38 過 |
+| `tests/modules/recovery/test_ux5_resolution.py` | 29 過 | 29 過 | 隨 recovery 組通過 |
+| `tests/modules/refund/test_ux5_refund_subflow_behavior.py` | 1 敗（G12）、15 過、20 xfail | 16 過、20 xfail | 隨 refund 組通過 |
+| S11.2 兩例（node） | 2 過 | 2 過 | 全檔 14 過 |
+
+各格均 0 略過。修正版的診斷全檔另跑 21 過、0 敗、0 略過。
+
+- 原服務的 25 敗都是產品行為不符：再開付款得 201、並行兩筆皆 201、超額得 201、遲到實收沒有差異、`retry_allowed` 為 true。沒有環境或匯入錯誤。
+- 移除未決檢查的 13 敗涵蓋未決、過期未決、並行、遲到實收及第三人待查後再開單，記憶體與 PG 都有，另含診斷 F-E01。
+- H2、recovery、S11.2 及其餘退款斷言在修正前後都通過。G12 是本卡補上的行為，原服務失敗屬預期。
+- 對起點 `64064990` 與 dev `b9898150` 以 AST 比較 `assert` 與 `required(...)`，QA 227、退款 175、recovery 70 項，無移除也無新增。
+
+回歸沿用上方分組指令，改用執行器預設的共享並行數。其餘指令如下，兩份副本在各自目錄執行。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+checks=(python3 -m pytest -q -p no:cacheprovider)
+diag=tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
+"${checks[@]}" tests/modules/finance_control/test_ux5_payment_collection.py "$diag" qa/test_ux_v5_opportunity.py \
+  -k 'test_ux5_payment_collection or f_e0 or h2_unresolved'
+"${checks[@]}" tests/modules/recovery/test_ux5_resolution.py
+"${checks[@]}" tests/modules/refund/test_ux5_refund_subflow_behavior.py
+"${checks[@]}" "$diag"
+node --test --test-name-pattern='S11.2 stops offers' apps/admin/tests/source-opportunity.test.mjs
+```
+
+#### 驗收對照
+
+| 驗收項 | 證據 |
+| --- | --- |
+| 正式 HTTP 重現三例 | 「修正前的正式入口」及上表原服務欄 |
+| 未決再開回 409 並指出原付款 | `test_unanswered_checkout…`、`test_expired_checkout…`、`test_ok_f_e01_an_unknown…` |
+| 不超過剩餘應收，分次可付清 | `test_partial_capture…` |
+| 並行只成功一筆，同鍵重送不新增 | `test_simultaneous_checkouts_and_replay`，記憶體與 PG |
+| 歷史重複付款遲到成功 | `test_late_capture…` 兩組、`test_held_third_party_receipt…`、`test_ok_f_e01_two_old_checkouts…`、G12 |
+| `retry_allowed` 為 false 且不延長權益 | `test_failure_does_not…`、`test_failure_leaves…`、`test_ok_f_e02…` |
+| 契約、事件、資料表不變 | 對 dev 的差異不含 `api/`、`events/`、`database/`、`config/`、前端與 workers |
+| QA 與退款交接差異 | 退款已在本分支接回，QA 不需差異，原斷言比較見上 |
+| 指定模組與 QA 回歸 | 上表 |
+| 不改他卡候選、驗收與持有檔案 | 只改本卡 `write_scopes` 內的檔案，`opportunity_bridge.py` 與 F-E04 未動 |
+| 必要 CI 與 Claude 獨審 | 交審後依同一候選 SHA 記錄，本文件不預填 |
 
 ### 原卡與驗收界線
 
