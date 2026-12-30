@@ -2058,7 +2058,7 @@ class Integrity(unittest.TestCase):
             data.update(exit=2, samples=[], collection=[dict(type="ImportError", message="x", raised="conftest.py:1")])
             jobs["restore"]["exit"] = 2
             d.write(self.dir / "restore.json", data)
-            log(self.dir, self.meta, "restore", INTERRUPTED)
+            log(self.dir, self.meta, "restore", d.observation([]) + "\n" + INTERRUPTED)
 
         def killed():
             jobs["gaps"]["exit"] = -9

@@ -557,7 +557,14 @@ test("the reader ends with 1 only beside its list of red rows", t => {
   const good = run();
   // The digest over the origins of all pictures stands beside the list, so the log of the collector knows its own pictures.
   const album = () => digest(JSON.stringify(record.rows.flatMap(r => r.shots.map(shot => shot.taken))));
-  assert.deepEqual([good.status, JSON.parse(good.stdout)], [1, { red: missing, pictures: album() }]);
+  const original = JSON.parse(good.stdout);
+  assert.deepEqual([good.status, original], [1, { red: missing, pictures: album(), record: digest(JSON.stringify(record)) }]);
+  const changed = structuredClone(record);
+  changed.samples[0].client -= 1;
+  writeFileSync(join(dir, "browser.json"), JSON.stringify(changed));
+  const measured = JSON.parse(run().stdout);
+  assert.equal(measured.pictures, original.pictures);
+  assert.notEqual(measured.record, original.record);
   const [shot] = record.rows[0].shots, image = png(700), first = readFileSync(join(dir, shot.file)), before = shot.digest;
   writeFileSync(join(dir, shot.file), image);
   shot.digest = shot.taken.digest = digest(image);
