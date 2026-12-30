@@ -15,20 +15,22 @@
 ## 執行紀錄（Commit A 正式收證）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
-> - **Commit A（`bd73acb5aaa1f3e06607c5c312b26544da4c3591`）**：分支 `claude2/ux4-uat-dev-10`（PR `#749`）在代管 Windows Edge 重跑 `UC-01` 至 `UC-07` 共 35 項（Run `52740310917`）。`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return` 通過。`UC-03.exception` 與 `UC-03.recovered` 缺操作入口，維持未執行。受測版 `7253c900` 的 4 項已知產品缺陷仍失敗，收證工作以退出碼 `1` 結束並上傳完整原件。
+> - **Commit A（`df149b911be8a314fcf194d8984156d2eb3030c9`）**：分支 `claude2/ux4-uat-dev-10`（PR `#749`）在代管 Windows Edge 重跑 `UC-01` 至 `UC-07` 共 35 項（Run `52785023808`）。`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return` 通過。`UC-03.exception` 與 `UC-03.recovered` 缺操作入口，維持未執行。受測版 `7253c900` 的 4 項已知產品缺陷仍失敗，收證工作以退出碼 `1` 結束並上傳完整原件。
 > - **Commit B（README-only 紀錄提交）**：直接接在 Commit A 之後，只改三份批次 README。符合略過條件時，工作流不重跑收證。**略過不算通過，實測結果以 Commit A 原件為準，其中 6 項凍結 `M` 產品缺陷仍失敗。**
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `bd73acb5aaa1f3e06607c5c312b26544da4c3591` |
-| Run／attempt | [52740310917](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52740310917)／1 |
-| 主控台 Operations Receipt SHA-256 | `ad2195d959fbeb089d994d57a9cdf10077b4bdc1f3b8982ca5a9e1c2224bc164` |
-| `records.json` SHA-256 | `9e6a6854a95aad00aa6b97007e9fff436f26f9832992cc1784d7585387fdc9d9` |
-| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`cd098a33e484c6d96c1a6dae846b0524776200ae0f7c7383030adc7c9cc1aa3e` |
-| 產物 | artifact ID `18236766030`，原始 ZIP `5512387` bytes，SHA-256 `221b0562953fa452637104c9c7ee5783272951919bf4b56e443ab312e6d5a583`。`77` 張 PNG，`58` 個相異雜湊。attempt 取自派工紀錄，原件沒有這個欄位 |
+| 收證提交（Commit A） | `df149b911be8a314fcf194d8984156d2eb3030c9` |
+| Run／attempt | [52785023808](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52785023808)／1 |
+| 主控台 Operations Receipt SHA-256 | `89bf2bb5c56c426f7f00f6c71c4e2a0309bd94a357b9671a501627b3add55cac` |
+| `records.json` SHA-256 | `03182ca6958fcaee0ab49b8bfd883d2a6875cf847f96c03538a7f2e84633db77` |
+| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`b7b2dde04b0ab63f7cd9f8fdfd8cf1705a4efa467bacf016d9e5a145848904ad` |
+| 產物 | artifact ID `18255821237`，原始 ZIP `5492734` bytes，SHA-256 `384dde250ac1ae3c667be67c561d65b9314dd16f59558554d8c8c8996e3ffd22`。`77` 張 PNG，`58` 個相異雜湊。attempt 取自派工紀錄，原件沒有這個欄位 |
 | 35 項結果統計 | **`passed: 29`、`failed: 4`、`not_run: 2`** |
-| 離線核驗（本機） | `--verify --runner-sha bd73acb5aaa1f3e06607c5c312b26544da4c3591 --allow-item-failures` 退出 `0`；不加旗標退出 `1`；錯版 `--runner-sha 6a924d0ecbff75d3c85c7e8be0e3e4b377c8b0a8` 退出 `1`。`images_verified: 77`、`visual_review_required: true`、`acceptance: "pending"` |
+| 離線核驗（本機） | `--verify --runner-sha df149b911be8a314fcf194d8984156d2eb3030c9 --allow-item-failures` 退出 `0`；不加旗標（嚴格驗證）退出 `1`（`bundle contains 4 failed item(s)`）。`images_verified: 77`、`visual_review_required: true`、`acceptance: "pending"` |
 | `collect` 退出碼 | `1`（因 4 項產品缺陷 `failed`，依規工作失敗但仍上傳全部原件並續跑不受影響項目） |
+
+> DEV-7 前版 Commit A `bd73acb5aaa1f3e06607c5c312b26544da4c3591`／Run [`52740310917`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52740310917)／1：收據 `ad2195d959fbeb089d994d57a9cdf10077b4bdc1f3b8982ca5a9e1c2224bc164`，`records` `9e6a6854a95aad00aa6b97007e9fff436f26f9832992cc1784d7585387fdc9d9`，`operations` `cd098a33e484c6d96c1a6dae846b0524776200ae0f7c7383030adc7c9cc1aa3e`，產物 `18236766030`／`5512387` bytes／ZIP SHA-256 `221b0562953fa452637104c9c7ee5783272951919bf4b56e443ab312e6d5a583`／`77` PNGs，`29/4/2`。
 
 > DEV-7 前版 Commit A `a58304411116b9bf8ad1d9b8f643e1a3794b4d20`／Run [`52683251361`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52683251361)／1：收據 `537cc572ea66c95b845720db5702b5aa630024652ae38e63dd524c3a0e16883d`，`records` `b080162606781abac74ece1315e716a43634a6fa8e74781986199580fbad4079`，`operations` `f5e4310345654611e93302f83377165c9579831e826763de2de994c0babad2b4`，產物 `18212542155`／`5493312` bytes／`77` PNGs，`29/4/2`。下一段的「本輪」指這一版。
 
@@ -218,4 +220,6 @@ python3 -B tools/ux4-uat-operations-windows/run_operations.py \
   - 離線驗證：`DEV-7 node --test` **`38/38`**、`DEV-8 node --test` **`18/18`**、`DEV-9 node --test` **`82/82`**、`DEV-9 test_receipt.py` **`46 ran, OK (skipped=1)`**；新同版 Commit A `a5830441` Windows Edge 三組與正式 390 列對帳全數完成（`131 passed / 6 failed / 22 非原型 not_run / 231 原型 not_run`，0 重複、0 缺漏，0 `operation` 失敗）。
   - 中繼除錯記錄保留：`bf4993d7`（`52670459219` `m07.` 稽核前綴）、`af1297f9`（`52673727900` `str / str`）、`3ee397dc`（`52674883880` `state` vs `status`）、`f430c1b8`（`52676490890` `provider_verification_failed` 尾隨 `None`）、`2d737eed`（`52677498639` `UC-01` `body.id`、`UC-04` `待查原回執`、`UC-02` `fetch` body 未消費逾時）、`ab1d319b`（`52681495013` `/360` 驗證路徑、`52681495007` `UC-08.return` `world.tick()` 競態）、`0cfb1731`（`52682467326` `test_receipt.py:1093` 模擬 `/360`）。
 - **`a5830441` 之後的修正**：分支 `claude/ux4-uat-dev-10` 收緊了共用驗證器，並調整 DEV-9 收證動作。逐項重現、尚未取得的同版 Edge 原件與離線結果見 [DEV-9 README 第五節](../ux4-uat-remaining-windows/README.md)。
-- **`bd73acb5` 同版原件（目前正式紀錄）**：DEV-7 `29/4/2`、DEV-8 `32/1/2`、DEV-9 `70/1/18`，三份 ZIP 與收據摘要均已核對。上方 `a5830441` 條目是前版紀錄。21 筆逐案結果、圖像核對限制與 390 列對帳見 [DEV-9 README 第七節](../ux4-uat-remaining-windows/README.md)。
+- **`bd73acb5` 同版原件（前版紀錄）**：DEV-7 `29/4/2`、DEV-8 `32/1/2`、DEV-9 `70/1/18`，三份 ZIP 與收據摘要均已核對。上方 `a5830441` 條目是更早的前版紀錄。21 筆逐案結果、圖像核對限制與 390 列對帳見 [DEV-9 README 第七節](../ux4-uat-remaining-windows/README.md)。
+- **PR `#749` 退修（`6fb02c90` → `df149b91`）**：`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`UC-07.return` 及對照案 `UC-01.entry`、`UC-02.exception`、`UC-02.normal`、`UC-04.normal`，JS 與 Python 兩端都核對完整步驟、請求順序、輸入與實測值。留有缺件說明、含 5xx 或實測狀態碼不符的項目不得通過。`UC-03.exception` 維持未執行時，須保留 F03 兩位客戶的原始 ID、查詢步驟與畫面讀回。`bd73acb5` 的 DEV-7 原件仍通過新驗證器。新版同版原件結果見下一條與 [DEV-9 README 第八、九節](../ux4-uat-remaining-windows/README.md)。
+- **`df149b91` 同版原件（目前正式紀錄）**：Run `52785023808`／1、artifact `18255821237`（ZIP SHA-256 `384dde250ac1ae3c667be67c561d65b9314dd16f59558554d8c8c8996e3ffd22`、收據 `89bf2bb5c56c426f7f00f6c71c4e2a0309bd94a357b9671a501627b3add55cac`），`29/4/2`，嚴格驗證退出 `1`、完整性驗證退出 `0`；54 項實件反例、雙向混版反例與 Node `40/40` 詳見 [DEV-9 README 第九節](../ux4-uat-remaining-windows/README.md)。
