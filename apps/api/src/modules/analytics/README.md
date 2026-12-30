@@ -36,12 +36,12 @@ python3 scripts/check_contract_generator_parity.py
 npm run build --prefix apps/admin
 ```
 
-## UX5-KPI-DEV-26 單一正式分析路徑與政策開關
+## UC-21-H 改善、派補與觀察回讀
 
-在保留既有 `v4_published` 公開契約相容性（`api/openapi.yaml`、`qa/test_ux_v4_analytics.py`、`test_ux5_renewal_cohort_conflicts.py`、`test_ux5_improvement_handoff_http.py`）的前提下，本模組以版本化不可變 `AnalyticsPolicy`（`domain.py`）統一驅動單一分析、改善交接與缺口派工路徑：
+`DEFAULT_POLICY` 保留已發布 v4 的 13 指標與回應形狀。`UX5_EXTENDED_POLICY` 在同一個 AnalyticsService 與 ModuleFacts 啟用四個額外指標、逐案結果、財務子來源與授權工作摘要。最低樣本適用範圍、成本分類、留存母體與觀察期仍待治理核定。擴充設定本身不授予正式寫入權或政策核定。
 
-- **預設（`DEFAULT_POLICY`）即啟用且相容 v4 契約**：`source`/`service`/`rule_version` 讀取前篩選（G5a–c）、指派群組退款前歷史快照重建（G7）、指派紀錄逐案商機連結（G9a）、未分組指標（`research_basis_completeness` → `M06`、`automatic_reconciliation_rate` → `M14`）改善交接（G10a–b）、已確認 `earned_reversal_amount` 自已認列收入扣除且不重複計算（G14）、獨立資料缺口派工 `POST /analytics/data-gaps/dispatch`（G4）與改善觀察期比較 `POST /analytics/improvements/compare`（G13a）。
-- **擴充契約與可配置治理選項（`UX5_EXTENDED_POLICY`，待 steward 整合與治理核定）**：S05 續約 `minimum_sample` 適用範圍（G1）、授權客戶實績 `CustomerResultPort` 隔離模型池（G2）、獨立預測 `ForecastPort`（G3）、紀錄 `outcome` 與 `context`（G6a–c、G9b–c）、直接／共用成本分類與守恆（G8）、M13 品質指標（`complaint_rate`、`first_contact_resolution_rate`、`obligation_completion_rate`）、M13 年度回顧不可還原收件表示驗證來源 `AnnualReviewReceiptPort`（`annual_review_receipt_source`；同 `(tenant, event_id)` 的 `inbox` 與所有成功 `receive_annual_review_due` 冪等收據須嚴格符合 `[0-9a-f]{64}` 且摘要一致；未提供或回 `None` 時非標準表示維持 `unavailable`，僅既有收據可直接確證之標準表示走 `_obligation_digest_matches`；查詢拋錯或證據無效／跨租戶／逾期／超界時間則立即 fail-closed 絕不回退）與 M02 留存率治理閘門（`retention_rate`，預設未核定維持 `unavailable`）（G12a–d），以及 `policy_state`（僅當 `module_data`、政策核定且成本清冊具核定分攤政策時為 `approved`，`mock_reconciliation` 恆為 `TBD`）（G13b）。
-- **契約增量提案**：集中於 [remaining-contracts.md](../../../../../database/proposals/ux-v5/analytics/remaining-contracts.md) 與 `remaining-contracts.patch`。正式外部來源與母卡 `UX5-KPI` 驗收狀態仍待上游模組、共享整合、Windows Edge 與治理核定完成。
+1. 從 S21.4 同一截止點與篩選下鑽。preview 核對所有分頁、逐筆來源、分子與分母，回傳母體摘要及綁定操作者的 fingerprint。續約使用 S05 有效規則修訂與原 generation，保留拒絕與未接觸名單。
+2. submit 與 data-gaps/dispatch 僅經目標模組 lookup、execute。擴充契約要求 `Idempotency-Key` 與強 ETag `If-Match`（`^"(0|[1-9][0-9]{0,17})"$`，須與本文 `expected_version` 一致；缺漏回 428、格式錯或不一致回 422；`preview`/`compare` 不需 `If-Match`）。操作結果未知時以原本文、原鍵、原 `If-Match` 與 `Analytics-Lookup-Only: true` 查回，查無收據仍為未知。承接端須授權並原子記錄工作、版本、冪等收據、稽核與 outbox。缺提供端顯示未接通。
+3. compare 僅接收 work_id 與選填 as_of。從授權原工作讀取基準與觀察期，重查兩期來源。缺原摘要、錯群組、規則改版、來源錯期或取消時不比較。帳務以業務時間核對歸期，憑證時間只須不晚於快照 `as_of`。`CostStatement.version`（`statement_version`）代表跨期成本清冊口徑版，而非各期修訂號；各期識別由 `(tenant, start, end)` 與逐筆 `CostInput.evidence.{id, version}` 表達，口徑版不同時保留 `contribution_delta = null` 並拒絕單位成本跨期比較。未成熟維持觀察。每期分列母體、版本、品質與獲准檢視的全期帳務。已認列收入已扣認列沖回，列示實收與退款時不再扣一次。缺成本、佣金、退款或政策核定時，淨貢獻差額未知。單項達標不代表整體成效。
 
-PR #70 記錄候選 SHA 與執行結果。VM 僅做 in-process TestClient、合約和建置檢查。候選尚需 Antigravity 同 SHA 審查、hosted CI 及正常合併。合併後另以 merge SHA 重驗並填 operational_acceptance_sha、ux_v4_acceptance_report。Windows Edge、OPS 原驗收及真實外部供應端均不由本機測試替代。
+模組不新增資料表。正式宿主與契約尚待唯一寫入者依 [接回提案](../../../../../database/proposals/ux-v5/analytics/remaining-contracts.md) 整合。離線回歸及母卡缺口見 [測試紀錄 §6](../../../../../tests/modules/analytics/ux5-remaining-product-gaps.md)。
