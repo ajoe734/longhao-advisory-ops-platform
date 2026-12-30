@@ -250,6 +250,31 @@ for (const view of ["details", "review"]) {
   }
 }
 
+test("current sync still reports transport, conflict and access failures without a new approval", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  const offline = await deferSync(ui, "details", "offline");
+  await offline();
+  await until(() => text(ui.details()).includes("對外目錄暫時無法查詢"));
+  await ui.click("關閉詳情", ui.details);
+  const conflict = await deferSync(ui, "review", 409);
+  await conflict();
+  await until(() => ui.screen().includes("sync_error"));
+  await ui.server.run('h.accept(h.list_staff().json()["items"][0])');
+  await ui.click("查原目錄同步", ui.review);
+  await until(() => ui.state("changed"));
+  assert.match(text(ui.state("changed")), /v4.*v5/);
+  await ui.click("重新載入並核對新版");
+  await ui.open("model-a");
+  assert.match(text(ui.details()), /對外目錄已接收；會員可見/);
+  await ui.server.run('approved("model-b")');
+  await ui.reload();
+  const denied = await deferSync(ui, "review", 403, "model-b");
+  await denied();
+  await until(() => ui.state("denied"));
+  assert.equal(ui.rows().length, 0);
+  assert.equal(ui.server.posts("/reviews").length, 0);
+});
+
 test("late sync leaves the same model's review summary, correction and description drafts alone", async t => {
   const ui = await mount(t, { prepare: "approved()" });
   const summary = await deferSync(ui, "details", "unknown");

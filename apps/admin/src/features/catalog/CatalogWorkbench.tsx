@@ -315,17 +315,21 @@ export function CatalogWorkbench({
   }
 
   function syncProps(record: CatalogListRow, view: OpenRequest["view"]) {
+    const answer = sync?.id === record.id ? sync : undefined;
     const panel = view === "details" ? picked : choice;
-    const generation = sequence.current;
     const binding = reviewBinding(record);
+    const key = rowKey(record);
+    if (!onCheckSync || !panel || panel !== syncPanel || !binding ||
+        unanswered(unconfirmed, record) || statuses.get(key)?.kind === "pending") return { sync: answer };
+
+    const generation = sequence.current;
     const isCurrent = () => generation === sequence.current && activePanel.current === panel &&
       !!rows?.includes(record) && reviewBinding(record) === binding && !unanswered(unconfirmed, record) &&
-      reviews.current.get(rowKey(record))?.kind !== "pending";
+      reviews.current.get(key)?.kind !== "pending";
     return {
-      sync: sync?.id === record.id ? sync : undefined,
+      sync: answer,
       syncing: syncing?.id === record.id && syncing.isCurrent(),
-      onCheckSync: onCheckSync && panel && panel === syncPanel && binding && !unanswered(unconfirmed, record) &&
-        statuses.get(rowKey(record))?.kind !== "pending" ? () => onCheckSync(record, view, isCurrent) : undefined,
+      onCheckSync: () => onCheckSync(record, view, isCurrent),
     };
   }
 
