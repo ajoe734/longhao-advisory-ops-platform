@@ -3198,3 +3198,45 @@ run_cases -rs tests/modules/ux5_subscription "$p"
 - memory_payments.log 的 run_cases tests/modules/finance_control/test_ux5_payment_collection.py -k 'not postgres' 退出 0，12 過、11 未選。
 
 以上三項僅為隔離結果。保留 §11.71 至 §11.73 未解項。待 #711 交接及 Supervisor 補入 apps/api/src/modules/finance_control/service.py、workers/tasks/finance_control/consumer.py、tests/modules/finance_control/test_m14_contract_worker_http.py 後，按 §11.73 接回七檔、M11 斷言及三檔，重驗實際分支。尚缺同版 CI、Antigravity2 獨審、1440×900 繁中瀏覽器、operational_acceptance_sha 與 ux_v5_acceptance_report。
+
+### 11.75 跨年 cohort、稽核轉介補丁及退款接手版
+
+草稿 #688 前版 f1ad40686cc10fc59176c012f4673ca4b4529813，基底 287bdc8b1a5fb90ffef316f8f27e7a5f00068a04。GitHub quick 52642324978/job/162906941571 實際 checkout f1ad4068，退出 1，只有 audit 組失敗（358 過、23 略過、1 敗）。M10 PG16 52642324921/job/162906940668 成功。普通合併 dev b989815019f4606d9bb993c9b1b41913a5886f5d 得 ce845f29dc949fd18ae674bafeb819f7af95884e，僅帶入 #735 的 qa/test_ux_v4_crm.py。沿用 §11.58 環境與 run_cases，§11.73 的 check_relay。當輪工作樹暫存輸出 .artifacts/ux5-f1ad4068/，以下列出不依賴暫存目錄的重現方式。
+
+|情境|檢查及結果|
+|---|---|
+|CRM 跨年，獨立於 quick 失敗|run_cases qa/test_ux_v4_crm.py 在前版退出 1，6 過、1 敗，test_rule_simulation_independent_approval_and_historic_cohorts 第一批分母 6，舊測試預期 7。合併後退出 0，8 過，兩版各 1 警告。見 crm.log、crm-merged.log。|
+|S04 互動|ce845f29 依 §11.74 node --test 三檔，ui.log 148 過、無略過，退出 0。|
+|UC-04-D|前版 check_relay 退出 1，relay.log 來源 1 過，29 未選。M14EventConsumer._validate_envelope 拒絕第 1、3 筆續約，第 2、4 筆十次重試後缺序。M10、M11 均依序套用。|
+|稽核轉介|quick.log 的 tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host 於 git apply --check 失敗。ce845f29 仍可重現。api/schema-index.json 新增 RenewalInstructionRequest，qa/test-catalog.json 新增 UAT-M02-015，轉介補丁兩個計數與原文不合。|
+
+#### 隔離重現及修正邊界
+
+只在 ce845f29 副本調整下列補丁。未改來源分支的轉介補丁、產品、migration 或公開契約。使用未套補丁的副本跑 test_isolated_host，該測試自行從 HEAD 解包再套用。另用獨立副本直接 git apply 檢查生成結果。
+
+```bash
+p=project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch
+sed -i -e 's/^-  "schema_count": 702,/-  "schema_count": 703,/' \
+  -e 's/^+  "schema_count": 715,/+  "schema_count": 716,/' \
+  -e 's/^-  "module_case_count": 245,/-  "module_case_count": 246,/' \
+  -e 's/^+  "module_case_count": 246,/+  "module_case_count": 247,/' "$p"
+git apply --check "$p"
+run_cases -rs -s tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host
+```
+
+直接套用版 git apply、python3 api/build_contracts.py、cmp 重建前後 api/schema-index.json、python3 scripts/validate_contracts.py、python3 scripts/validate_docs.py 均退出 0。build.log、contracts.log、docs.log 記錄 367 操作、716 schema、85 事件、669 正例、681 負例、261 驗收案例。
+
+退款 UX5-REFUND-DEV-6 已由 #745 承接 #711。git merge-tree --write-tree ce845f29 0d761b0f8b7aa1d2953d541824e0935fb35982be 退出 1，樹 bc738044be2fb3cbe490fdd219386a1b74b2b73f。唯一衝突是商機診斷檔開頭說明。以這棵樹替換 §11.73 的 archive，按 §11.74 設 GIT_CEILING_DIRECTORIES，沿用 §11.73 的 sed、relay.patch 與 finance.patch 三檔。check_relay 退出 0，1 過、29 未選。§11.74 商機篩選退出 0，5 過、16 未選、1 警告。見 combined.log、opportunity.log。
+
+在此組合套用僅調整計數的轉介補丁時，git apply --check 仍退出 1，workers/tasks/finance_control/consumer.py:67 已多了 payload 字典檢查。以下在調整計數後保留這項驗證，兩種轉介通知仍走 validate_notice。僅限整合財務提案後的副本。
+
+```bash
+p=project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch
+sed -i '/^@@ -67,7 +75,9 @@ class M14EventConsumer:/,/^diff --git /s/set(envelope\["payload"\]) != payload_fields/not isinstance(envelope["payload"], dict) or set(envelope["payload"]) != payload_fields/' "$p"
+git apply --check "$p" && git apply "$p"
+check_relay
+run_cases -rs tests/modules/finance_control/test_m14_contract_worker_http.py
+run_cases -rs tests/modules/audit/test_ux5_service_referral_integration.py
+```
+
+副本沿用 admin 依賴連結。套用及逆序退出 0，all_relay.log 1 過、29 未選。財務和稽核首次同程序收集因 conftest.NOW 衝突退出 2，見 all_worker.log。按上述命令分程序跑，各退出 0，test_m14_contract_worker_http.log 36 過，test_ux5_service_referral_integration.log 4 過、1 警告，均無略過。合成供應商，DOM 透過 ASGI，未啟動瀏覽器服務。
