@@ -568,6 +568,36 @@ class Integrity(unittest.TestCase):
         d.write(self.dir / "receipt.json", dict(receipt, files=d.inventory(self.dir)))
         self.assertEqual(self.judge()[0], 2)
 
+    def test_log_bytes_exit_and_identity_are_independent_of_inventory(self):
+        linux_round(self.dir, self.meta)
+        original = d.read(self.dir / "receipt.json")
+        for name in (*d.GROUPS["linux"], *d.STEPS_BEFORE["linux"]):
+            path = self.dir / (name + ".log")
+            raw = path.read_bytes()
+            first, body = raw.split(b"\n", 1)
+            for changed in (raw.replace(b"\n", b"\r\n", 1), first + b"\n" + first + b"\n" + body):
+                path.write_bytes(changed)
+                d.write(self.dir / "receipt.json", dict(original, files=d.inventory(self.dir)))
+                self.assertEqual(self.judge()[0], 2, name)
+            path.write_bytes(raw)
+        for key, value in (("run", "98"), ("lane", "chrome"), ("attempt", "1")):
+            self.assertNotEqual(d.log_digest(self.dir, dict(self.meta, **{key: value}), "dom", 0), original["jobs"]["dom"]["digest"])
+        self.assertNotEqual(d.log_digest(self.dir, self.meta, "dom", 1), original["jobs"]["dom"]["digest"])
+
+    def test_tap_bailout_and_false_green(self):
+        jobs = linux_round(self.dir, self.meta)
+        good = tap(DOM)
+        for text in (good.replace("ok 2 -", "Bail out!\nok 2 -"), good + "TAP version 13\nBail out!\n",
+                     good + "TAP version 13\n", good.replace("ok 2 -", "# TimeoutError: stop\nok 2 -")):
+            log(self.dir, self.meta, "dom", text)
+            seal(self.dir, self.meta, jobs)
+            self.assertEqual(self.judge()[0], 2)
+        names = TAPS["layout"]
+        failed = tap(names, dict(zip(names, STOPS["layout"])))
+        flipped = failed.replace("not ok 2", "ok 2").replace("# pass 0", "# pass 1").replace("# fail 3", "# fail 2")
+        with self.assertRaises(ValueError):
+            d.check_tap("layout", flipped, 1)
+
     def test_checkout_and_raw_files(self):
         meta = self.meta
         d.write(self.dir / "preflight.json", meta)

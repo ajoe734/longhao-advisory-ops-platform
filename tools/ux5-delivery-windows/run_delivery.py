@@ -3054,6 +3054,8 @@ def check_files(directory, lane, jobs, legacy=False):
     known = {"preflight.json", "receipt.json"} | logs | {group + ".log" for group in jobs}
     known |= set(SOURCES) | {group + ".json" for group in COUNTED if group in jobs} if lane == "linux" else {"browser.json"}
     if not legacy:
+        for step in STEPS_BEFORE[lane]:
+            require(step + ".exit.json" not in found or step + ".log" in found, step + ".log: missing")
         known |= {step + ".exit.json" for step in STEPS_BEFORE[lane] if step + ".log" in found}
     extra = sorted(name for name in found - known if lane == "linux" or not name.endswith(".png"))
     require(not extra, f"files of no job: {extra}")
