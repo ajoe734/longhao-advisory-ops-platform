@@ -1881,3 +1881,14 @@ git apply tests/modules/research/{uc06-freeze,signature-original-query,signature
 node --experimental-strip-types --test --test-concurrency=1 tests/modules/report_signature/*.mjs tests/modules/research/*.test.mjs apps/admin/tests/research-{prepare-freeze,revision-validation,uc06}.mjs
 check_recovery_order tests/modules/research/signature_recovery_lock_probe.py qa/test_ux_v4_recovery.py qa/test_ux_v5_research.py
 ```
+
+### #681 同步 dev 後重驗退修 3
+
+PR 原 head 8cac775439c4737da0bb679825c71b233589e0b5 與 dev 5a0b7bcb048a9f1f015ceb3748c8b2c59d013e5e 衝突。合併版 eca0347d2ab68202352c5817427235387ba5d70d 保留雙方 schema 名稱及 UAT ID 聯集，api/schema-index.json 724 個 schema，qa/test-catalog.json 250 個模組案例與 14 個端到端案例。未另改契約或 migration。下列均針對此合併版，使用主庫 .venv。
+
+| 檢查 | 結果 |
+| --- | --- |
+| python scripts/check_contract_generator_parity.py、python scripts/validate_docs.py、python scripts/validate_contracts.py | 通過，373 個操作、83 個事件契約，正向 679、負向 686。 |
+| 正式分支沿用前述 check_recovery_order tests/modules/research/signature_recovery_lock_probe.py | 退出 1，1 敗、2 警告。行 79 的原筆查詢僅持 store，121 組鎖序有 9 組成環，未觀察實際死鎖。原 9 敗仍列未解，本次未跑整組。 |
+| 同版 git archive 乾淨副本，沿用前節 git init 及三補丁 git apply，再跑同一 probe | 退出 0，1 過、2 警告，118 組鎖序無環。只驗證合成提供者與執行路徑。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 均待驗。仍待 Supervisor 確認 research.tsx 單寫移交與 recovery/sources.py、service.py 範圍。補丁未接入分支。退修 1–5 整組、獨審、完整 CI、合併與 hosted 1440×900 繁中驗收待辦。 |
