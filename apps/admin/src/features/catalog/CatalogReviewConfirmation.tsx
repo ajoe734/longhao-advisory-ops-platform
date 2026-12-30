@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, type FormEvent } from "react";
 import { StatePanel } from "../../shell/states";
-import { changedFields, changeLabels, isPending, reviewingRole, revisionLabel, riskLabels, roleLabels, serviceStatus } from "./modelStatus";
+import { changedFields, changeLabels, isPending, pauseGuidance, reviewingRole, revisionLabel, riskLabels, roleLabels, serviceStatus } from "./modelStatus";
 import { actionLabel, formatTime, listingLabel, SourceChangeNotice } from "./PortfolioSourceDetails";
 import { initialFields, needsImpact, readDecision, ReviewDecisionFields, type Subject } from "./ReviewDecision";
 import { ImpactSummary, useServiceImpact } from "./serviceImpact";
@@ -70,6 +70,7 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
   const recheck = record.listing_state === "pending_compliance" && role === "research_supervisor";
   const waiting = role ? roleLabels[role] : undefined;
   const forward = record.allowed_actions.some(item => item !== "request_changes" && item !== "pause");
+  const guidance = !action && pauseGuidance(record, records);
   return <section className="panel worklist-state work-item catalog-review" aria-labelledby="catalog-review-title">
     <h3 id="catalog-review-title" ref={title} tabIndex={-1}>上架審查與服務影響確認</h3>
     <dl>
@@ -86,6 +87,7 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
       <div><dt>生效時間</dt><dd>{record.effective_at ? formatTime(record.effective_at) : "待核定"}</dd></div>
       <div><dt>期限</dt><dd>依核定時限（待核定）</dd></div>
     </dl>
+    {guidance && <p>{guidance}。</p>}
     {record.source_change
       ? <SourceChangeNotice record={record} records={records} />
       : recheck ? <p role="status">暫停後須由研究主管重新核對本版來源、風險與展示權利，法遵才能核定。原限制仍有效。</p>

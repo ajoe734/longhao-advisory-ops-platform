@@ -130,6 +130,11 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
   async function refused(failure: CatalogApiError, record: PortfolioCatalogRecord, draft?: Command["draft"]): Promise<void | "refresh"> {
     const { status, correlation_id } = failure.problem;
     if ([401, 403, 404].includes(status)) return replace({ kind: "denied", correlationId: correlation_id });
+    if (status === 409 && ["catalog_not_controlling_revision", "catalog_newer_revision_scheduled"].includes(failure.problem.code)) {
+      refresh({ open: { id: record.id, view: "details" } });
+      setError("本次限制未生效。請重新核對最新核定版及目前限制。" + describe(failure));
+      return;
+    }
     const recheck = failure.problem.code === "catalog_resume_conditions_unmet" && draft?.action === "compliance_approved";
     if (status === 409 && (recheck || failure.problem.code === "catalog_snapshot_quarantined")) {
       // A pause or a new source can invalidate the offer without changing this draft's version.

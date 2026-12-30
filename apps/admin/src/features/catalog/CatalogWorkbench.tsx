@@ -3,7 +3,7 @@ import { StatePanel } from "../../shell/states";
 import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
 import { DescriptionRevision } from "./DescriptionRevision";
 import { ListingOverview, type SyncAnswer } from "./ListingOverview";
-import { catalogViews, evidenceGaps, filterRows, noFilter, riskLabels, rowKey, unanswered, type CatalogView } from "./modelStatus";
+import { catalogViews, evidenceGaps, filterRows, noFilter, pauseGuidance, riskLabels, rowKey, unanswered, type CatalogView } from "./modelStatus";
 import { actionLabel, formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, sourceGaps } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
 import { CatalogResumePanel, failedResume } from "./CatalogResumePanel";
@@ -267,7 +267,8 @@ export function CatalogWorkbench({
     const closed = [
       !submit ? "送出上架審查限產品營運，且版本須待產品核對" : incomplete && "送出上架審查須先補齊來源、風險、揭露與授權",
       !revise && "建立說明新版限產品營運，且來源未遭隔離",
-      !isOffered(record, "pause") && "評估暫停影響限產品或法遵角色，且版本尚未暫停或退修",
+      !isOffered(record, "pause") && (pauseGuidance(record, records) ??
+        "評估暫停影響限產品或法遵角色，請核對最新核定版及目前限制"),
     ].filter(Boolean);
     return <footer className="catalog-detail-actions" aria-label="型錄操作">
       <button type="button" className="primary" disabled={held || !submit || incomplete}
