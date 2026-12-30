@@ -165,3 +165,19 @@
 
 - `PYTHONPATH=apps/api/src:. python3 -m pytest -q -s tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host` 退出 0。外層 1 過，隔離內層 45 過、1 略過（多連線 PostgreSQL 限授權 hosted runner）。仍須完成 B3 正式接線。
 - 在 `apps/admin` 執行 `node_modules/.bin/tsc -b && node --test tests/service-workspace.test.mjs`，退出 0，46 過。上表整批結果保留原執行版。候選另含本段證據。
+
+### 2026-12-30｜PR #673 完整 CI 退修
+
+[52633699864](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52633699864) 的候選 `fa685e569592d3e55601ef3fdb5d62a2d2153764` 在 QA 629/630、Node 3799/3800。兩個失敗都能單獨重現。本輪不改服務產品、API、事件、權限或 migration。
+
+| 觸發情境／驗收 | 依據與修正 | 重現與驗證 | 限制 |
+| --- | --- | --- | --- |
+| UX5 UAT 缺 Profile 的釐清未送達 | `shell/runtime.ts:idempotencyKey` 的隨機原鍵在 `MatchingScreen.tsx` 未知結果中可見。鍵含 412 即令全頁字串條件提前成立。採用 MATCH `2d2a135098cd1834721aa55affbaef97d6774f4f` 同一測試檔，兩處改等明確衝突警示及可操作的重新整理。 | 舊版在首次請求前令 jsdom 的 crypto.randomUUID 回傳 412 前綴，按重新整理報 undefined.click，exit 1。修正版 `a01be16ee5e0656f26c96c2618764051b6de3d2a` 同探針 21 過，下列固定前綴 21 過、一般鍵含服務組 177 過，均 exit 0、0 略過。 | Node 22.23.5、1440×900 jsdom、合成 HTTP。未執行瀏覽器。 |
+| contracts-and-documentation 跨年分派 | M10 `source_policy.py:cohort_month` 依臺北分派月份分組。12/30 加兩日，規則一分母分成 6 與 1。沿用 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735) 固定來源時鐘及同月、跨年的不同預期。 | 下列 pytest 在舊版 1 敗，exit 1。以 `git show 1c1062628e90481906e0248a60de25ba026bc3fa:qa/test_ux_v4_crm.py` 的暫存副本對 a01be16e 跑同節點，2 過，exit 0，Starlette TestClient 棄用警告 1。 | Python 3.12，合成來源。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | UC-14-A 至 E、S14.1 至 S14.3 與 B2、B3 限制沿用上表。 | 本輪未核發。 | 新候選仍需獨審、完整 CI、合併及授權環境驗收。 |
+
+```sh
+node --import="data:text/javascript,import c from 'node:crypto';let n=0;c.randomUUID=()=>'41200000-0000-4000-8000-'+String(++n).padStart(12,'0')" --test apps/admin/tests/matching-context.test.mjs
+node --test --test-concurrency=2 apps/admin/tests/{matching-context,service-workspace}.test.mjs tests/modules/service_cases/*.test.mjs
+PYTHONPATH=apps/api/src:. python3 -m pytest -q qa/test_ux_v4_crm.py::test_rule_simulation_independent_approval_and_historic_cohorts --tb=short
+```
