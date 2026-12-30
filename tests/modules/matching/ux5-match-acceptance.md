@@ -23,6 +23,7 @@ MATCHING_LIVE_HOST=1 node --test tests/modules/matching/ux5-revocation-boundary.
 - 第二行 232 過、0 敗、0 略過，exit 0，含隔離補丁 18 例及其 TypeScript。1440×900 繁中 JSDOM，HTTP 為合成回應。
 - 原宿主 TypeScript、`git archive` 副本的管理台建置、`node --check tests/e2e/ux5_uat/matching.mjs`、`git apply --check` 宿主補丁各 exit 0。
 - Python 以下方 `run_matching_suite` 分程序執行：離線收據 66、KYC 38、matching 382、M02 服務範圍 7、QA 與殼層及工作台 39，合計 532 過、0 敗、13 略過，各 exit 0。13 項均需 hosted PostgreSQL 多連線，本機未執行。
+- 正常合併 `dev@b9898150`（#735）後為 `cccb282203e0dcb326576accfd23768135319fd3`，相對合併前只多 `qa/test_ux_v4_crm.py`。在該版重跑 CRM 8 過，前端整組 232 過，`matching-context` 以 412、413 前綴各 21 過，均 0 略過、exit 0。上列 Python 五組的輸入未變，沒有在合併後重跑，由完整 CI 覆蓋。
 - 未驗項：正式宿主接回、PG16 多連線、Windows Chrome／Edge 同版原件。`operational_acceptance_sha`、`ux_v5_acceptance_report` 均未登錄。
 
 ## 2026-12-30 W05 原筆收據與正式宿主複驗
