@@ -60,6 +60,8 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     OwnerTransfer,
     claim_snapshot,
     collection_branch,
+    collection_was_transferred,
+    delivery_is_merged,
     evidence_of_another_commit,
     guard_acceptance_transfer,
     prepare_owner_transfer,
@@ -223,16 +225,30 @@ def _hold_jsonl_lock(path: Path):
             handle.close()
 
 
-def _take_back_append(path: Path, start: int, written: bytes) -> bool:
-    """Remove the bytes of a failed append if they are still the end of the log. Nobody else's are touched."""
+def _take_back_append(path: Path, pieces: list[tuple[int, bytes]], *, blank: bool) -> bool:
+    """Remove what a failed append wrote, given as offsets and bytes. Nobody else's bytes are touched.
+
+    A piece at the end of the log is cut off. With ``blank``, spaces replace one that
+    another writer is behind already. JSON allows them in front of that record, and
+    writing over bytes that exist needs no space on a full disk.
+    """
     try:
         fd = os.open(path, os.O_RDWR)
     except OSError:
         return False
     taken_back = False
     with suppress(OSError):
-        if os.fstat(fd).st_size == start + len(written) and os.pread(fd, len(written), start) == written:
-            os.ftruncate(fd, start)
+        for start, written in reversed(pieces):
+            if os.pread(fd, len(written), start) != written:
+                break
+            if os.fstat(fd).st_size == start + len(written):
+                os.ftruncate(fd, start)
+                continue
+            # The newline that ended somebody's cut line stays, or the next record would join it.
+            ended = b"\n" if start == pieces[0][0] and written.startswith(b"\n") else b""
+            if not blank or os.pwrite(fd, ended.ljust(len(written)), start) != len(written):
+                break
+        else:
             taken_back = True
     with suppress(OSError):
         os.close(fd)
@@ -240,27 +256,39 @@ def _take_back_append(path: Path, start: int, written: bytes) -> bool:
 
 
 def _append_jsonl_line(path: Path, line: str) -> None:
-    """Append one entry, or raise and leave none of it. Returning means that the entry is in the log."""
+    """Append one entry as a line of its own, or raise and leave none of it.
+
+    Returning means that the entry is in the log. Other writers may append without the lock.
+    """
     payload = (line + "\n").encode("utf-8")
     with _hold_jsonl_lock(path):
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
-        written = start = 0
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o644)
+        pieces: list[tuple[int, bytes]] = []
+        whole = False
         try:
             try:
-                start = os.fstat(fd).st_size
+                size = os.fstat(fd).st_size
+                if size and os.pread(fd, 1, size - 1) != b"\n":
+                    payload = b"\n" + payload
+                written = 0
                 while written < len(payload):
                     chunk = os.write(fd, payload[written:])
                     if chunk == 0:
                         raise OSError(f"short write while appending {path}")
+                    # Appending moves the offset to where this piece really ended.
+                    pieces.append((os.lseek(fd, 0, os.SEEK_CUR) - chunk, payload[written:written + chunk]))
                     written += chunk
+                if any(start + len(piece) != after for (start, piece), (after, _) in zip(pieces, pieces[1:])):
+                    raise OSError(f"another writer appended to {path} in the middle of this entry")
+                whole = True
             finally:
                 # Closing can be what reports that the write failed.
                 os.close(fd)
         except BaseException as exc:
             # Part of a line can already read as a whole entry, and the next
-            # entry would join it.
-            kept = written and not _take_back_append(path, start, payload[:written])
-            if not (kept and payload[:written].strip() == payload.strip() and isinstance(exc, Exception)):
+            # entry would join it. Only a whole line may stay.
+            taken_back = _take_back_append(path, pieces, blank=not whole)
+            if taken_back or not whole or not isinstance(exc, Exception):
                 raise
 
 
@@ -691,18 +719,6 @@ def required_acceptance(task: dict[str, Any]) -> list[str]:
     return [str(value).strip() for value in values if str(value).strip()]
 
 
-def delivery_is_merged(task: dict[str, Any]) -> bool:
-    """Development of this delivery is over until its reviewer reopens it. A blocker
-    keeps the recorded merge, so blocking a collection does not reopen it."""
-    return task.get("status") in {"acceptance", "done"} or collection_was_transferred(task) or (
-        task.get("status") == "blocked" and bool(task.get("merge_sha")))
-
-
-def collection_was_transferred(task: dict[str, Any]) -> bool:
-    """Somebody else than its author collects the evidence of this merged delivery."""
-    return bool(task.get("merge_sha") and task.get("owner_transfer_id"))
-
-
 def merged_review_outstanding(task: dict[str, Any]) -> bool:
     """The assigned reviewer of a merged delivery still owes a decision. Blocking the
     task does not settle it. Anything but a recorded decision counts as outstanding."""
@@ -1037,8 +1053,13 @@ def load_logs() -> list[dict[str, Any]]:
 def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    tmp_path.write_text(content, encoding="utf-8")
-    tmp_path.replace(path)
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.replace(path)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _retention_keeps() -> dict[str, int]:
@@ -1262,8 +1283,8 @@ SUPERVISOR_ONLY_METADATA_FIELDS = frozenset({
 
 # What a reviewer approved and the bus merged, with the state and the obligations of its acceptance.
 FIXED_DELIVERY_FIELDS = SUPERVISOR_ONLY_METADATA_FIELDS - {"seat_fallbacks"} | {
-    "ci_run_url", "pr_url", "execution_branch", "owner_transfer_id", "previous_owners", "required_acceptance",
-    "mutates_canonical", "task_class",
+    "ci_run_url", "pr_url", "execution_branch", "owner_transfer_id", "previous_owners", "acceptance",
+    "required_acceptance", "mutates_canonical", "task_class",
 }
 
 
@@ -2147,7 +2168,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         if merged_review_outstanding(task) and seat_changed:
             raise SystemExit(f"{old_reviewer} must settle the pending acceptance review before a seat can change")
         if merged_delivery_is_fixed(task):
-            changed = sorted(key for key in FIXED_DELIVERY_FIELDS & metadata.keys() if metadata[key] != task.get(key))
+            given = {**({"acceptance": parse_csv_env("TASK_ACCEPTANCE")} if "TASK_ACCEPTANCE" in os.environ else {}), **metadata}
+            changed = sorted(key for key in FIXED_DELIVERY_FIELDS & given.keys() if given[key] != task.get(key))
             if changed:
                 raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
         if collection_was_transferred(task) and reviewer.casefold() in _delivery_authors(task):
@@ -4269,6 +4291,7 @@ def _command_runtime() -> TaskBoardCommandRuntime:
         "mode": command_mode,
         "sync": command_sync,
         },
+        append_log=append_log,
     )
 
 
@@ -4293,10 +4316,6 @@ class _StatusCommandExecutor(TaskBoardCommandExecutor):
             task = get_task(state, args[0]) or {}
             if is_failed_evidence_request(task.get("acceptance_review_request")):
                 raise SystemExit("This worker was not dispatched for the failed evidence request")
-        if command == "reopen" and args:
-            # A blocker does not relax who may consume a pending acceptance review.
-            state = {**state, "tasks": [
-                acceptance_review_view(task) if task.get("id") == args[0] else task for task in state["tasks"]]}
         TaskBoardCommandExecutor._guard_worker_command(state, command, args)
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -151,7 +152,9 @@ class OwnerTransferCommitTests(DispatchEnvironmentIsolation, unittest.TestCase):
 
         def save(payload: dict) -> None:
             self.record(f"save {payload['owner']}")
-            self.status_file.write_text(json.dumps({"owner": payload["owner"]}), encoding="utf-8")
+            written = self.status_file.with_suffix(".tmp")
+            written.write_text(json.dumps({"owner": payload["owner"]}), encoding="utf-8")
+            written.replace(self.status_file)
 
         def change(state: State, _args: list[str]) -> None:
             state["owner"] = "new"
@@ -194,15 +197,23 @@ class OwnerTransferCommitTests(DispatchEnvironmentIsolation, unittest.TestCase):
                 self.assertEqual(self.status_file.read_bytes(), before)
 
     def test_a_failed_log_entry_restores_the_board_before_the_locks_are_released(self) -> None:
+        replace, before = os.replace, self.status_file.read_bytes()
+
+        def recorded(source, target, **options):
+            if str(source).endswith(".before-owner-transfer"):
+                self.record("restore")
+            replace(source, target, **options)
+
         for error in (OSError("disk full"), KeyboardInterrupt()):
             for stage in (True, False):
                 with self.subTest(error=error, stage=stage):
                     self.events.clear()
-                    with self.assertRaises(type(error)):
+                    with mock.patch.object(os, "replace", recorded), self.assertRaises(type(error)):
                         self.execute(stage=stage, append_error=error)
-                    self.assertEqual([event for event in self.events if event.startswith(("save", "append"))],
-                                     ["save new:locked", "append:locked", "save old:locked"])
-                    self.assertEqual(self.owner(), "old")
+                    self.assertEqual([event for event in self.events if event.startswith(("save", "append", "restore"))],
+                                     ["save new:locked", "append:locked", "restore:locked"])
+                    self.assertEqual(self.status_file.read_bytes(), before)
+                    self.assertEqual(list(self.status_file.parent.glob(".ai-status.json.*owner-transfer")), [])
 
 
 class TaskBoardGatewayTests(unittest.TestCase):

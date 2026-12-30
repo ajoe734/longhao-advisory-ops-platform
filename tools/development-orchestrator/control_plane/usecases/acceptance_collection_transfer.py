@@ -18,7 +18,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,9 +54,14 @@ from control_plane.infra.runtime_repo import (
 )
 from control_plane.infra.task_board_repo import parse_single_object
 from control_plane.usecases.write_scope_transfer import (
+    _atomic_write_sidecar,
+    _audit_log_path,
     _current_places_of_worktrees,
     _explicit_task_branches,
+    _hold_log_lock,
     _lease_is_for_coordination,
+    _records_mentioning,
+    _repair_torn_audit_log,
     _resolve_runtime_guard_paths,
     _task_branch_matches,
     _task_worktree_name_re,
@@ -89,6 +94,25 @@ def claim_snapshot(task: Any) -> str | None:
         return None
     record = json.dumps(task, sort_keys=True, separators=(",", ":"))
     return "claim-v1:" + hashlib.sha256(record.encode("ascii")).hexdigest()
+
+
+def collection_was_transferred(task: Mapping[str, Any]) -> bool:
+    """Somebody else than its author collects the evidence of this merged delivery."""
+    return bool(task.get("merge_sha") and task.get("owner_transfer_id"))
+
+
+def delivery_is_merged(task: Mapping[str, Any]) -> bool:
+    """Development of this delivery is over until its reviewer reopens it. A blocker
+    keeps the recorded merge, so blocking a collection does not reopen it."""
+    return task.get("status") in ("acceptance", "done") or collection_was_transferred(task) or (
+        task.get("status") == "blocked" and bool(task.get("merge_sha")))
+
+
+def approvals_of_candidate(task: Mapping[str, Any]) -> set[str]:
+    """The runs that approved this candidate: of the reviewer it was submitted to, and of the one in that seat now."""
+    found = (current_approval_id({**task, "reviewer": reviewer})
+             for reviewer in (_candidate_review_authority(task), task.get("reviewer")) if reviewer)
+    return {run for run in found if run}
 
 
 def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> str | None:
@@ -393,6 +417,18 @@ def _same_or_inside(path: Path, directory: Path) -> bool:
     return path == directory or directory in path.parents
 
 
+def _launch_records(worker: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The places the dispatcher looks in for the workspace of a run: the run, its request and what its adapter reported.
+
+    The dispatcher takes the first that names one. Here each of them counts.
+    """
+    request = worker.get("request_snapshot")
+    given = request.get("metadata") if isinstance(request, Mapping) else None
+    return [worker, *(
+        {key: record.get(key) for key in ("workspace_root", "task_branch", "workspace_git_dir", "workspace_registered_at")}
+        for record in (given, worker.get("metadata")) if isinstance(record, Mapping))]
+
+
 def worktree_block(
     state: Mapping[str, Any], task: Mapping[str, Any], runs: RuntimeRuns, root: Path, worktree_root: Path,
 ) -> str | None:
@@ -403,8 +439,9 @@ def worktree_block(
         *(row.get("id") for row in state.get("tasks") or [] if isinstance(row, Mapping)),
         *(state.get("archived_task_ids") or [])) if name and name != task_id}
     # A worktree can have been moved, detached and renamed since. Its registration stays with the run that had it.
-    kept = {place for record in runs.own for place in _current_places_of_worktrees(root, record)}
-    places, tips = [], []
+    kept = {place for worker in runs.own for record in _launch_records(worker)
+            for place in _current_places_of_worktrees(root, record)}
+    places, tips = {}, []
     for entry in _worktrees(root):
         path = registered_place(Path(entry["worktree"]))
         checked_out = entry.get("branch", "").removeprefix("refs/heads/")
@@ -420,7 +457,7 @@ def worktree_block(
             return f"there are uncommitted changes in {path}"
         if entry.get("HEAD", "").strip("0"):
             tips.append(entry["HEAD"])
-        places.append(path.resolve())
+        places[_git(path, "rev-parse", "--absolute-git-dir").strip()] = path.resolve()
     refs = [name for name in _git(root, "for-each-ref", "--format=%(refname)", "refs/heads").split()
             if _task_branch_matches(name.removeprefix("refs/heads/"), task_id, explicit)]
     if refs:
@@ -429,13 +466,16 @@ def worktree_block(
     if tips and _git(root, "rev-list", "--max-count=1", *tips, "--not", task["candidate_sha"], "--remotes").strip():
         return "there are local commits that were never pushed"
     for run_id, worker in runs.others:
-        request = worker.get("request_snapshot")
-        given = request.get("metadata") if isinstance(request, Mapping) else None
-        if any(isinstance(record, Mapping) and str(record.get("task_branch") or "") in explicit for record in (worker, given)):
+        records = _launch_records(worker)
+        if any(str(record.get("task_branch") or "").strip() in explicit for record in records):
             return f"worker {run_id} of other work may still use its branch"
-        used = {*(path.resolve() for path in worker_workspace_paths(worker)),
-                *(path.resolve() for path in _current_places_of_worktrees(root, worker))}
-        shared = next((place for place in places if any(_same_or_inside(path, place) for path in used)), None)
+        used = {path.resolve() for record in records
+                for path in (*worker_workspace_paths(record), *_current_places_of_worktrees(root, record))}
+        # The dispatcher compares the registration itself, also one that was made again since.
+        registered = {str(Path(str(record["workspace_git_dir"])).resolve())
+                      for record in records if record.get("workspace_git_dir")}
+        shared = next((place for registration, place in places.items()
+                       if registration in registered or any(_same_or_inside(path, place) for path in used)), None)
         if shared:
             return f"worker {run_id} of other work may still use its worktree {shared}"
     return second_checkout(branch, root, worktree_root)
@@ -462,6 +502,70 @@ class OwnerTransfer:
         with ApprovalRepository(self.approval_file).lock(), runtime_state_lock(self.state_file):
             self.verify()
             yield
+
+
+def _pending_transfer_path(status_file: Path) -> Path:
+    return status_file.with_name(f".{status_file.name}.owner-transfer")
+
+
+def _former_board_path(status_file: Path) -> Path:
+    return status_file.with_name(f".{status_file.name}.before-owner-transfer")
+
+
+@contextmanager
+def recoverable_commit(status_file: Path, log_entry: Mapping[str, Any]) -> Iterator[None]:
+    """Save a board and its log entry together, or neither, also when the disk is full by then.
+
+    Whatever needs space is written before the board changes. The board gets a
+    second name, which only has to be renamed to put it back, byte for byte. The
+    log entry is kept as well: if this process dies in between, or the rename
+    fails, ``finish_interrupted_transfer`` completes the log in the next command.
+    """
+    pending, former = _pending_transfer_path(status_file), _former_board_path(status_file)
+    try:
+        former.unlink(missing_ok=True)
+        _atomic_write_sidecar(pending, [dict(log_entry)])
+        os.link(status_file, former, follow_symlinks=False)
+    except BaseException:
+        _forget_transfer(status_file)
+        raise
+    try:
+        yield
+    except BaseException:
+        os.replace(former, status_file)
+        _forget_transfer(status_file)
+        raise
+    _forget_transfer(status_file)
+
+
+def _forget_transfer(status_file: Path) -> None:
+    # What cannot be removed is harmless. The next command compares it with the board and the log.
+    for path in (_pending_transfer_path(status_file), _former_board_path(status_file)):
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def finish_interrupted_transfer(
+    status_file: Path, state: Mapping[str, Any], append_log: Callable[[dict[str, Any]], None],
+) -> None:
+    """Write the log entry of a saved transfer whose command could not. Call it before the board changes again."""
+    pending = _pending_transfer_path(status_file)
+    if not pending.exists():
+        return
+    try:
+        (entry,) = json.loads(pending.read_text(encoding="utf-8"))
+        transfer_id = entry["owner_transfer_id"]
+        if any(isinstance(row, Mapping) and row.get("owner_transfer_id") == transfer_id for row in state.get("tasks") or []):
+            _repair_torn_audit_log(status_file, [entry])
+            log = _audit_log_path(status_file)
+            with _hold_log_lock(log):
+                lines = log.read_bytes().split(b"\n") if log.exists() else []
+            if not any(record.get("owner_transfer_id") == transfer_id
+                       for record in _records_mentioning(lines, transfer_id.encode())):
+                append_log(entry)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise SystemExit(f"Cannot finish the owner transfer recorded in {pending}: {exc}") from exc
+    _forget_transfer(status_file)
 
 
 def prepare_owner_transfer(

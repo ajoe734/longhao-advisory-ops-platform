@@ -13,9 +13,14 @@ from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping
 
 from control_plane.infra.task_board_repo import TaskBoardUnreadable, read_task_board, task_board_transaction
-from control_plane.domain.dispatch_policy import current_approval_id
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
-from control_plane.usecases.acceptance_collection_transfer import OwnerTransfer
+from control_plane.usecases.acceptance_collection_transfer import (
+    OwnerTransfer,
+    approvals_of_candidate,
+    delivery_is_merged,
+    finish_interrupted_transfer,
+    recoverable_commit,
+)
 from control_plane.usecases.write_scope_transfer import (
     DELIVERY_FINAL_ENV,
     PENDING_AUDIT_SIDECAR_NAME,
@@ -49,6 +54,7 @@ class TaskBoardCommandRuntime:
     sync_all: Callable[[dict[str, Any]], None]
     read_only_commands: Mapping[str, TaskBoardHandler]
     mutation_commands: Mapping[str, TaskBoardHandler]
+    append_log: Callable[[dict[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,8 @@ class TaskBoardCommandExecutor:
             state = self.runtime.load_state()
             if (self.runtime.status_file.resolve().parent / PENDING_AUDIT_SIDECAR_NAME).exists():
                 reconcile_pending_transfer_audits(self.runtime.status_file, state)
+            if self.runtime.append_log is not None:
+                finish_interrupted_transfer(self.runtime.status_file, state, self.runtime.append_log)
             state_before = deepcopy(state)
             self._guard_worker_command(state, command, args)
             only_closes_run = guard_run_lease(state, command, args, status_file=self.runtime.status_file)
@@ -171,16 +179,12 @@ class TaskBoardCommandExecutor:
         """Save the transfer and its log entry together, or neither, while its last check still holds."""
         try:
             staged = self._stage_sync(state)
-            with transfer.commit_guard():
-                try:
-                    if staged is None:
-                        self.runtime.sync_all(state)
-                    else:
-                        self.runtime.save_state(staged)
-                    transfer.append_log()
-                except BaseException:
-                    self.runtime.save_state(state_before)
-                    raise
+            with transfer.commit_guard(), recoverable_commit(self.runtime.status_file, transfer.log_entry):
+                if staged is None:
+                    self.runtime.sync_all(state)
+                else:
+                    self.runtime.save_state(staged)
+                transfer.append_log()
         except BaseException:
             # The summaries may name the new owner already. The next command writes them again in any case.
             try:
@@ -295,20 +299,16 @@ class TaskBoardCommandExecutor:
             task, agent, role, reopening=command == "reopen",
         ):
             raise SystemExit("Worker assignment changed; discard stale attempt")
-        request = task.get("acceptance_review_request")
-        # Match command_reopen's request-consuming path, before it can append
-        # a resolution log or clear the frozen candidate/acceptance evidence.
-        acceptance_review_reopen = (
-            command == "reopen" and task.get("status") == "acceptance" and request is not None
-            and (not isinstance(request, dict) or request.get("state") not in ("declined", "reopened"))
-        )
-        if command in {"request-acceptance-review", "decline-acceptance-review"} or acceptance_review_reopen:
+        # Match command_reopen, before it can append a resolution log or clear the frozen candidate and
+        # its evidence. The name alone does not say who asks: an owner's run can use the reviewer's.
+        merged_reopen = command == "reopen" and delivery_is_merged(task)
+        if command in {"request-acceptance-review", "decline-acceptance-review"} or merged_reopen:
             if os.environ.get("AI_NAME", "") != agent:
                 raise SystemExit("Acceptance review command actor must match the dispatched agent")
             if command == "decline-acceptance-review" and role != "reviewer":
                 raise SystemExit("Only a reviewer dispatch can decline acceptance review")
-            if acceptance_review_reopen and role != "reviewer":
-                raise SystemExit("Only a reviewer dispatch can reopen acceptance review")
+            if merged_reopen and role != "reviewer":
+                raise SystemExit("Only a reviewer dispatch can reopen acceptance review or a merged delivery")
         if command == "system-block":
             actor_env = os.environ.get("AI_NAME", "")
             producer_env = os.environ.get("AI_STATUS_PRODUCER", "")
@@ -372,11 +372,9 @@ class TaskBoardCommandExecutor:
         # A long external wait must not evict the only same-generation
         # approval needed to verify an integrated development dependency.
         if len(receipts) > 32:
-            keep_ids = {run_id}
-            if task.get("status") == "acceptance":
-                approval_id = current_approval_id(task)
-                if approval_id:
-                    keep_ids.add(approval_id)
+            # A transfer needs the approval of the reviewer it was submitted to as well,
+            # also after the seat moved or while a blocker holds the merged task.
+            keep_ids = {run_id} | approvals_of_candidate(task)
             req = task.get("acceptance_review_request")
             if isinstance(req, dict) and req.get("system_block_run_id"):
                 keep_ids.add(str(req["system_block_run_id"]))
