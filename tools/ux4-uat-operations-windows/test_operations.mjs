@@ -31,6 +31,8 @@ import {
   verifyUc07FailedSigNoPublication,
   checkUc07Readback,
 } from "./operations.mjs";
+import { SCOPES as DEV8_SCOPES } from "../ux4-uat-operations-uc08-14/operations.mjs";
+import { SCOPES as DEV9_SCOPES } from "../ux4-uat-remaining-windows/operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUN_OPERATIONS = join(HERE, "run_operations.py");
@@ -865,7 +867,7 @@ test("check-skip allows dual-batch Commit B READMEs when own README is included,
   withTemp(repoDir => {
     const { shaA } = initSkipTestRepo(repoDir);
     writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
-    writeRepoFile(repoDir, SIBLING_README_REL, "# DEV-8 updated\n");
+    writeRepoFile(repoDir, SIBLING_README_REL, makeTriadReadme("DEV-8", DEV8_SCOPES["uc08-uc14"], shaA, "8".repeat(64), "UC-08.recovered", "UX5-DELIVERY"));
     git(repoDir, "add", README_REL, SIBLING_README_REL);
     git(repoDir, "commit", "-m", "Commit B both batch READMEs");
     const shaBoth = git(repoDir, "rev-parse", "HEAD");
@@ -1346,5 +1348,212 @@ test("UC-03.exception captures historical snapshot as extra and avoids duplicate
     assert.deepEqual(validateEvidenceBundle(ops, scope), []);
     const verified = runVerify(dir, receiptHash, scope);
     assert.equal(verified.status, 0, verified.stderr || verified.stdout);
+  });
+});
+
+const TRIAD_DEV7_README = "tools/ux4-uat-operations-windows/README.md";
+const TRIAD_DEV8_README = "tools/ux4-uat-operations-uc08-14/README.md";
+const TRIAD_DEV9_README = "tools/ux4-uat-remaining-windows/README.md";
+const TRIAD_DEV7_PY = join(HERE, "run_operations.py");
+const TRIAD_DEV8_PY = join(HERE, "../ux4-uat-operations-uc08-14/run_operations.py");
+const TRIAD_DEV9_PY = join(HERE, "../ux4-uat-remaining-windows/run_operations.py");
+
+function makeTriadReadme(title, ids, evidenceSha, receiptSha, failedId = null, productCard = "UX4-PROFILE") {
+  const rows = ids.map(id => {
+    if (failedId && id === failedId) {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | 產品缺陷（\`${productCard}\`）：synthetic defect |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  const failed = failedId ? 1 : 0;
+  const passed = ids.length - failed;
+  const collectExit = failed > 0 ? 1 : 0;
+  return [
+    `# ${title}`,
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [52699999999](https://example.invalid/runs/52699999999)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    `| ${ids.length} 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: 0\`** |`,
+    `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
+    "",
+    `## ${ids.length} 項逐項結果`,
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function runRunnerCheckSkip(runnerPy, repoDir, headSha, scope, extraArgs = []) {
+  const res = spawnSync(
+    "python3",
+    [
+      "-B", runnerPy,
+      "--check-skip", repoDir,
+      "--head-sha", headSha,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
+function initTriadRepo(repoDir) {
+  git(repoDir, "init");
+  git(repoDir, "config", "user.name", "Test User");
+  git(repoDir, "config", "user.email", "test@example.invalid");
+  git(repoDir, "config", "core.autocrlf", "false");
+  const prevSha = "1".repeat(40);
+  writeRepoFile(repoDir, "tools/ux4-uat-operations-windows/run_operations.py", "# dev7 v1\n");
+  writeRepoFile(repoDir, "tools/ux4-uat-operations-uc08-14/run_operations.py", "# dev8 v1\n");
+  writeRepoFile(repoDir, "tools/ux4-uat-remaining-windows/run_operations.py", "# dev9 v1\n");
+  writeRepoFile(repoDir, TRIAD_DEV7_README, makeTriadReadme("DEV-7", SCOPES["uc01-uc07"], prevSha, "a".repeat(64), "UC-01.return"));
+  writeRepoFile(repoDir, TRIAD_DEV8_README, makeTriadReadme("DEV-8", DEV8_SCOPES["uc08-uc14"], prevSha, "b".repeat(64), "UC-08.recovered", "UX5-DELIVERY"));
+  writeRepoFile(repoDir, TRIAD_DEV9_README, makeTriadReadme("DEV-9", DEV9_SCOPES["remaining-all"], prevSha, "c".repeat(64), "F13"));
+  git(repoDir, "add", ".");
+  git(repoDir, "commit", "-m", "Commit A");
+  return git(repoDir, "rev-parse", "HEAD");
+}
+
+function writeAllTriadReadmes(repoDir, shaA, { r7 = "d".repeat(64), r8 = "e".repeat(64), r9 = "f".repeat(64), e7 = shaA, e8 = shaA, e9 = shaA } = {}) {
+  writeRepoFile(repoDir, TRIAD_DEV7_README, makeTriadReadme("DEV-7", SCOPES["uc01-uc07"], e7, r7, "UC-01.return"));
+  writeRepoFile(repoDir, TRIAD_DEV8_README, makeTriadReadme("DEV-8", DEV8_SCOPES["uc08-uc14"], e8, r8, "UC-08.recovered", "UX5-DELIVERY"));
+  writeRepoFile(repoDir, TRIAD_DEV9_README, makeTriadReadme("DEV-9", DEV9_SCOPES["remaining-all"], e9, r9, "F13"));
+}
+
+test("tri-batch check-skip allows simultaneous updates of all three READMEs and rejects non-README, non-parent, bad receipt, and missing record", () => {
+  const runners = [
+    ["DEV-7", TRIAD_DEV7_PY, "uc01-uc07"],
+    ["DEV-8", TRIAD_DEV8_PY, "uc08-uc14"],
+    ["DEV-9", TRIAD_DEV9_PY, "remaining-all"],
+  ];
+
+  // (a) Positive: all 3 READMEs updated together citing direct parent Commit A with distinct receipts.
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA);
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B all three READMEs");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, true, `${label}: ${out.reason}`);
+      assert.deepEqual([...out.changed_files].sort(), [TRIAD_DEV7_README, TRIAD_DEV8_README, TRIAD_DEV9_README].sort());
+    }
+  });
+
+  // (b) Negative: all 3 READMEs + 1 non-README file.
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA);
+    writeRepoFile(repoDir, "docs/extra.md", "non-readme\n");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B plus extra file");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /non-README changes/i, label);
+    }
+  });
+
+  // (c) Negative: recorded Commit A is NOT the direct parent of HEAD.
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeRepoFile(repoDir, TRIAD_DEV7_README, makeTriadReadme("DEV-7", SCOPES["uc01-uc07"], shaA, "1".repeat(64), "UC-01.return"));
+    git(repoDir, "add", TRIAD_DEV7_README);
+    git(repoDir, "commit", "-m", "Intermediate commit");
+    writeAllTriadReadmes(repoDir, shaA);
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B citing grandparent");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /not the direct parent/i, label);
+    }
+  });
+
+  // (d) Negative: receipt digest mismatch (expected flag, unchanged from parent, duplicate across batches, malformed).
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA);
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B valid");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope, ["--receipt-sha256", "9".repeat(64)]);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /receipt SHA-256 mismatch/i, label);
+    }
+  });
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA, { r9: "c".repeat(64) });
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B stale DEV-9 receipt");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /unchanged from direct parent/i, label);
+    }
+  });
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA, { r7: "d".repeat(64), r8: "d".repeat(64) });
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B duplicate receipt");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /duplicate receipt SHA-256/i, label);
+    }
+  });
+
+  // (e) Negative: missing any one batch README update or broken sibling record.
+  for (const omit of [TRIAD_DEV7_README, TRIAD_DEV8_README, TRIAD_DEV9_README]) {
+    withTemp(repoDir => {
+      const shaA = initTriadRepo(repoDir);
+      writeAllTriadReadmes(repoDir, shaA);
+      git(repoDir, "checkout", shaA, "--", omit);
+      git(repoDir, "add", ".");
+      git(repoDir, "commit", "-m", `Commit B missing ${omit}`);
+      const shaB = git(repoDir, "rev-parse", "HEAD");
+      for (const [label, py, scope] of runners) {
+        const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+        assert.equal(out.skip, false, `${label} omitting ${omit}`);
+        assert.match(out.reason, /missing required batch README update|does not include|evidence_sha not found/i, `${label} omitting ${omit}`);
+      }
+    });
+  }
+  withTemp(repoDir => {
+    const shaA = initTriadRepo(repoDir);
+    writeAllTriadReadmes(repoDir, shaA, { e8: "2".repeat(40) });
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit B sibling cites wrong SHA");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    for (const [label, py, scope] of runners) {
+      const out = runRunnerCheckSkip(py, repoDir, shaB, scope);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /cites evidence_sha|not the direct parent|evidence_sha not found/i, label);
+    }
   });
 });

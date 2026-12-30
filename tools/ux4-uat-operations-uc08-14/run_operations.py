@@ -60,7 +60,10 @@ DEV8_CONFIG = shared_ops.BatchConfig(
     operations_mjs=Path(__file__).resolve().with_name("operations.mjs"),
     readme_rel_path="tools/ux4-uat-operations-uc08-14/README.md",
     item_id_pattern=r"UC-(?:0[89]|1[0-4])\.(?:entry|normal|exception|return|recovered)",
-    sibling_readme_rel_paths=("tools/ux4-uat-operations-windows/README.md",),
+    sibling_readme_rel_paths=(
+        "tools/ux4-uat-operations-windows/README.md",
+        "tools/ux4-uat-remaining-windows/README.md",
+    ),
 )
 
 

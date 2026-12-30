@@ -39,7 +39,24 @@ TOTAL_MATRIX_ITEMS = 390
 TOTAL_MANUAL_MATRIX_ITEMS = 159
 TOTAL_PROTOTYPE_NAV_ITEMS = 231
 README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
-SIBLING_README_REL_PATHS = ("tools/ux4-uat-prototype-windows/README.md",)
+DEV7_README_REL_PATH = "tools/ux4-uat-operations-windows/README.md"
+DEV8_README_REL_PATH = "tools/ux4-uat-operations-uc08-14/README.md"
+DEV9_README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
+OPERATIONS_TRIAD_READMES = (
+    DEV7_README_REL_PATH,
+    DEV8_README_REL_PATH,
+    DEV9_README_REL_PATH,
+)
+_DEV8_TRIGGER_SHARED_FILES = frozenset((
+    "tools/ux4-uat-operations-windows/run_operations.py",
+    "tools/ux4-uat-operations-windows/operations.mjs",
+    "tools/ux4-uat-operations-windows/test_operations.mjs",
+))
+SIBLING_README_REL_PATHS = (
+    DEV7_README_REL_PATH,
+    DEV8_README_REL_PATH,
+    "tools/ux4-uat-prototype-windows/README.md",
+)
 
 KNOWN_PRODUCT_FAILURES_AT_M: tuple[str, ...] = (
     "UC-01.return",
@@ -6527,6 +6544,46 @@ def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
     }
 
 
+_DEV7_MOD_CACHE: object | None = None
+
+
+def _load_dev7_module():
+    global _DEV7_MOD_CACHE
+    if _DEV7_MOD_CACHE is not None:
+        return _DEV7_MOD_CACHE
+    mod = _load_sibling_module("_ux4_skip_dev7", "tools/ux4-uat-operations-windows/run_operations.py")
+    _DEV7_MOD_CACHE = mod
+    return mod
+
+
+def _parse_triad_readme_record(rel_path: str, readme_text: str) -> dict[str, object]:
+    if rel_path == DEV9_README_REL_PATH:
+        return parse_readme_evidence_record(readme_text)
+    if rel_path == DEV7_README_REL_PATH:
+        dev7 = _load_dev7_module()
+        return dev7.parse_readme_evidence_record(readme_text, config=dev7.DEV7_CONFIG)
+    if rel_path == DEV8_README_REL_PATH:
+        dev7 = _load_dev7_module()
+        return dev7.parse_readme_evidence_record(readme_text, config=dev7._DEV8_SIBLING_CONFIG)
+    raise ValueError(f"unsupported triad README path: {rel_path}")
+
+
+def _affected_triad_readmes(commit_paths: list[str]) -> set[str]:
+    affected: set[str] = set()
+    for p in commit_paths:
+        if p == ".github/workflows/ux4-uat-operations-windows.yml" or p.startswith("tools/ux4-uat-operations-windows/"):
+            affected.add(DEV7_README_REL_PATH)
+        if (
+            p == ".github/workflows/ux4-uat-operations-uc08-14-windows.yml"
+            or p.startswith("tools/ux4-uat-operations-uc08-14/")
+            or p in _DEV8_TRIGGER_SHARED_FILES
+        ):
+            affected.add(DEV8_README_REL_PATH)
+        if p == ".github/workflows/ux4-uat-remaining-windows.yml" or p.startswith("tools/ux4-uat-remaining-windows/"):
+            affected.add(DEV9_README_REL_PATH)
+    return affected
+
+
 def evaluate_readme_only_skip(
     repo_root: Path,
     *,
@@ -6537,6 +6594,7 @@ def evaluate_readme_only_skip(
     scope: str = FULL_SCOPE,
     event_name: str = "pull_request",
     evidence_sha: str | None = None,
+    expected_receipt_sha256: str | None = None,
 ) -> dict[str, object]:
     check_sha_binding(candidate_sha, product_sha, uat_pr)
     require(scope in SCOPES, f"unknown scope: {scope}")
@@ -6566,6 +6624,8 @@ def evaluate_readme_only_skip(
         return _no_skip("checked-out HEAD does not match head_sha")
     if _run_git(repo_root, "cat-file", "-t", head_sha).stdout.strip() != b"commit":
         return _no_skip(f"head_sha is not a commit: {head_sha}")
+    if evidence_sha is not None and HEX40.fullmatch(evidence_sha) is None:
+        return _no_skip(f"invalid evidence_sha format: {evidence_sha!r}", ev_sha=evidence_sha)
 
     show_proc = _run_git(repo_root, "show", f"{head_sha}:{README_REL_PATH}")
     if show_proc.returncode != 0:
@@ -6574,6 +6634,14 @@ def evaluate_readme_only_skip(
         record = parse_readme_evidence_record(show_proc.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         return _no_skip(f"invalid README evidence record: {exc}", ev_sha=evidence_sha)
+
+    if expected_receipt_sha256 is not None:
+        if HEX64.fullmatch(expected_receipt_sha256) is None or record["receipt_sha256"] != expected_receipt_sha256:
+            return _no_skip(
+                f"receipt SHA-256 mismatch: expected {expected_receipt_sha256}, got {record['receipt_sha256']}",
+                ev_sha=evidence_sha if evidence_sha is not None else str(record["evidence_sha"]),
+                record=record,
+            )
 
     target_ev = evidence_sha if evidence_sha is not None else str(record["evidence_sha"])
     if HEX40.fullmatch(target_ev) is None or target_ev == head_sha:
@@ -6596,9 +6664,104 @@ def evaluate_readme_only_skip(
     if README_REL_PATH not in changed_files:
         return _no_skip(f"diff does not include {README_REL_PATH}", ev_sha=target_ev, changed=changed_files, record=record)
 
+    parents_proc = _run_git(repo_root, "rev-list", "--parents", "-n", "1", head_sha)
+    parent_tokens = parents_proc.stdout.decode("utf-8", "replace").strip().split()
+    if (
+        parents_proc.returncode != 0
+        or len(parent_tokens) != 2
+        or parent_tokens[0] != head_sha
+        or parent_tokens[1] != target_ev
+    ):
+        return _no_skip(
+            f"evidence_sha {target_ev} is not the direct parent of head_sha {head_sha} (parents={parent_tokens[1:]})",
+            ev_sha=target_ev,
+            changed=changed_files,
+            record=record,
+        )
+
+    prev_own_proc = _run_git(repo_root, "show", f"{target_ev}:{README_REL_PATH}")
+    if prev_own_proc.returncode == 0:
+        try:
+            prev_own_record = _parse_triad_readme_record(README_REL_PATH, prev_own_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            prev_own_record = None
+        if prev_own_record is not None and prev_own_record["receipt_sha256"] == record["receipt_sha256"]:
+            return _no_skip(
+                f"receipt SHA-256 in {README_REL_PATH} is unchanged from direct parent {target_ev}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+
+    commit_a_proc = _run_git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "-z", target_ev)
+    commit_a_paths = [p for p in commit_a_proc.stdout.decode("utf-8", "replace").split("\x00") if p] if commit_a_proc.returncode == 0 else []
+    required_triad = {p for p in changed_files if p in OPERATIONS_TRIAD_READMES}
+    for affected in _affected_triad_readmes(commit_a_paths):
+        if _run_git(repo_root, "cat-file", "-e", f"{head_sha}:{affected}").returncode == 0:
+            required_triad.add(affected)
+    missing_updates = sorted(p for p in required_triad if p not in changed_files)
+    if missing_updates:
+        return _no_skip(
+            f"missing required batch README update(s) for {target_ev}: {missing_updates}",
+            ev_sha=target_ev,
+            changed=changed_files,
+            record=record,
+        )
+
+    seen_receipts: dict[str, str] = {str(record["receipt_sha256"]): README_REL_PATH}
+    for sib in sorted(required_triad):
+        if sib == README_REL_PATH:
+            continue
+        sib_proc = _run_git(repo_root, "show", f"{head_sha}:{sib}")
+        if sib_proc.returncode != 0:
+            return _no_skip(
+                f"unable to read sibling README {sib} at {head_sha}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        try:
+            sib_record = _parse_triad_readme_record(sib, sib_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return _no_skip(
+                f"invalid sibling README evidence record ({sib}): {exc}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        if str(sib_record["evidence_sha"]) != target_ev:
+            return _no_skip(
+                f"sibling README {sib} cites evidence_sha {sib_record['evidence_sha']}, expected {target_ev}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        prev_sib_proc = _run_git(repo_root, "show", f"{target_ev}:{sib}")
+        if prev_sib_proc.returncode == 0:
+            try:
+                prev_sib_record = _parse_triad_readme_record(sib, prev_sib_proc.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                prev_sib_record = None
+            if prev_sib_record is not None and prev_sib_record["receipt_sha256"] == sib_record["receipt_sha256"]:
+                return _no_skip(
+                    f"receipt SHA-256 in {sib} is unchanged from direct parent {target_ev}",
+                    ev_sha=target_ev,
+                    changed=changed_files,
+                    record=record,
+                )
+        sib_digest = str(sib_record["receipt_sha256"])
+        if sib_digest in seen_receipts:
+            return _no_skip(
+                f"duplicate receipt SHA-256 across batches ({seen_receipts[sib_digest]} and {sib}): {sib_digest}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        seen_receipts[sib_digest] = sib
+
     return {
         "skip": True,
-        "reason": f"evidence_sha {target_ev} is an ancestor of {head_sha} and diff contains only allowed batch README(s): {changed_files}",
+        "reason": f"evidence_sha {target_ev} is the direct parent of {head_sha} and diff contains only allowed batch README(s): {changed_files}",
         "head_sha": head_sha,
         "evidence_sha": target_ev,
         "changed_files": changed_files,
@@ -6670,6 +6833,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--head-sha")
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--evidence-sha")
+    parser.add_argument("--receipt-sha256")
     parser.add_argument("--summary-file", type=Path)
     parser.add_argument("--batch", action="append", type=str, default=[], help="<DIR>=<trusted_receipt_sha256>")
     parser.add_argument("--require-complete-390", action="store_true")
@@ -6744,6 +6908,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 scope=args.scope,
                 event_name=args.event_name,
                 evidence_sha=args.evidence_sha,
+                expected_receipt_sha256=args.receipt_sha256,
             )
             if decision["skip"] is True and args.summary_file is not None:
                 with args.summary_file.open("a", encoding="utf-8") as fh:

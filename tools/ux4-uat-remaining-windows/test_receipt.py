@@ -3233,6 +3233,156 @@ class RemainingReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ro.install_second_tenant_persona(prod_rt)
 
+    def test_dev10_tri_batch_readme_only_skip_rules_and_negatives(self) -> None:
+        dev7 = ro._load_dev7_module()
+        dev7_ids = list(dev7.DEV7_CONFIG.scopes["uc01-uc07"])
+        dev8_ids = list(dev7._DEV8_SIBLING_CONFIG.scopes["uc08-uc14"])
+        dev9_ids = list(ro.SCOPES["remaining-all"])
+
+        def make_readme(title: str, ids: list[str], ev_sha: str, rec_sha: str, failed_id: str | None = None, card: str = "UX4-PROFILE") -> str:
+            rows = []
+            for iid in ids:
+                if failed_id and iid == failed_id:
+                    rows.append(f"| `{iid}` | `failed` | `tester` | `POST 422` | `{iid}.png` | 產品缺陷（`{card}`）：synthetic |")
+                else:
+                    rows.append(f"| `{iid}` | `passed` | `tester` | `GET 200` | `{iid}.png` | synthetic ok |")
+            failed = 1 if failed_id else 0
+            passed = len(ids) - failed
+            exit_code = 1 if failed else 0
+            return "\n".join([
+                f"# {title}",
+                "",
+                "| 項目 | 值 |",
+                "| --- | --- |",
+                f"| 工具基準／PR #120 候選 `C` | `{ro.EXPECTED_TOOL_SHA}`（`refs/pull/120/head`） |",
+                f"| 受測產品合併版 `M` | `{ro.EXPECTED_PRODUCT_SHA}`（PR `#120`） |",
+                "",
+                "## 執行紀錄",
+                "",
+                "| 項目 | 結果 |",
+                "| --- | --- |",
+                f"| 收證提交（Commit A） | `{ev_sha}` |",
+                "| Run／attempt | [52699999999](https://example.invalid/runs/52699999999)／1 |",
+                f"| 主控台 Operations Receipt SHA-256 | `{rec_sha}` |",
+                f"| {len(ids)} 項結果統計 | **`passed: {passed}`、`failed: {failed}`、`not_run: 0`** |",
+                f"| `collect` 退出碼 | `{exit_code}`（synthetic status） |",
+                "",
+                f"## {len(ids)} 項逐項結果",
+                "",
+                "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明 |",
+                "| --- | --- | --- | --- | --- | --- |",
+                *rows,
+                "",
+            ])
+
+        def write_file(repo: Path, rel: str, text: str) -> None:
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+
+        def make_repo(name: str) -> tuple[Path, str]:
+            repo = self.tmp / name
+            repo.mkdir()
+            subprocess.check_call(["git", "init", "-b", "main"], cwd=repo, stdout=subprocess.DEVNULL)
+            subprocess.check_call(["git", "config", "user.email", "test@synthetic.invalid"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.name", "Test"], cwd=repo)
+            subprocess.check_call(["git", "config", "core.autocrlf", "false"], cwd=repo)
+            prev = "1" * 40
+            write_file(repo, "tools/ux4-uat-operations-windows/run_operations.py", "# dev7 v1\n")
+            write_file(repo, "tools/ux4-uat-operations-uc08-14/run_operations.py", "# dev8 v1\n")
+            write_file(repo, "tools/ux4-uat-remaining-windows/run_operations.py", "# dev9 v1\n")
+            write_file(repo, ro.DEV7_README_REL_PATH, make_readme("DEV-7", dev7_ids, prev, "a" * 64, "UC-01.return"))
+            write_file(repo, ro.DEV8_README_REL_PATH, make_readme("DEV-8", dev8_ids, prev, "b" * 64, "UC-08.recovered", "UX5-DELIVERY"))
+            write_file(repo, ro.DEV9_README_REL_PATH, make_readme("DEV-9", dev9_ids, prev, "c" * 64, "F13"))
+            subprocess.check_call(["git", "add", "."], cwd=repo)
+            subprocess.check_call(["git", "commit", "-m", "Commit A"], cwd=repo, stdout=subprocess.DEVNULL)
+            sha_a = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip()
+            return repo, sha_a
+
+        def write_all(repo: Path, sha_a: str, *, r7: str = "d" * 64, r8: str = "e" * 64, r9: str = "f" * 64, e7: str | None = None, e8: str | None = None, e9: str | None = None) -> None:
+            write_file(repo, ro.DEV7_README_REL_PATH, make_readme("DEV-7", dev7_ids, e7 or sha_a, r7, "UC-01.return"))
+            write_file(repo, ro.DEV8_README_REL_PATH, make_readme("DEV-8", dev8_ids, e8 or sha_a, r8, "UC-08.recovered", "UX5-DELIVERY"))
+            write_file(repo, ro.DEV9_README_REL_PATH, make_readme("DEV-9", dev9_ids, e9 or sha_a, r9, "F13"))
+
+        def commit_head(repo: Path, msg: str) -> str:
+            subprocess.check_call(["git", "add", "."], cwd=repo)
+            subprocess.check_call(["git", "commit", "-m", msg], cwd=repo, stdout=subprocess.DEVNULL)
+            return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip()
+
+        def eval_both(repo: Path, head: str, **kwargs):
+            return (
+                ro.evaluate_readme_only_skip(
+                    repo, head_sha=head, candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, **kwargs,
+                ),
+                dev7.evaluate_readme_only_skip(
+                    repo, head_sha=head, candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, config=dev7.DEV7_CONFIG, **kwargs,
+                ),
+                dev7.evaluate_readme_only_skip(
+                    repo, head_sha=head, candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, config=dev7._DEV8_SIBLING_CONFIG, **kwargs,
+                ),
+            )
+
+        # Positive: all 3 READMEs updated together against direct parent Commit A.
+        repo, sha_a = make_repo("triad_ok")
+        write_all(repo, sha_a)
+        sha_b = commit_head(repo, "Commit B all three")
+        for res in eval_both(repo, sha_b):
+            self.assertTrue(res["skip"], res["reason"])
+            self.assertEqual(set(res["changed_files"]), set(ro.OPERATIONS_TRIAD_READMES))
+
+        # Negative: expected receipt SHA-256 mismatch.
+        for res in eval_both(repo, sha_b, expected_receipt_sha256="9" * 64):
+            self.assertFalse(res["skip"])
+            self.assertIn("receipt SHA-256 mismatch", str(res["reason"]))
+
+        # Negative: extra non-README file.
+        repo2, sha_a2 = make_repo("triad_non_readme")
+        write_all(repo2, sha_a2)
+        write_file(repo2, "docs/unrelated.md", "nope\n")
+        sha_b2 = commit_head(repo2, "Commit B with extra file")
+        for res in eval_both(repo2, sha_b2):
+            self.assertFalse(res["skip"])
+            self.assertIn("non-README changes", str(res["reason"]))
+
+        # Negative: recorded Commit A is NOT the direct parent.
+        repo3, sha_a3 = make_repo("triad_not_parent")
+        write_file(repo3, ro.DEV9_README_REL_PATH, make_readme("DEV-9", dev9_ids, sha_a3, "2" * 64, "F13"))
+        commit_head(repo3, "Intermediate commit")
+        write_all(repo3, sha_a3)
+        sha_b3 = commit_head(repo3, "Commit B citing grandparent")
+        for res in eval_both(repo3, sha_b3):
+            self.assertFalse(res["skip"])
+            self.assertIn("not the direct parent", str(res["reason"]))
+
+        # Negative: unchanged receipt digest from direct parent.
+        repo4, sha_a4 = make_repo("triad_stale_receipt")
+        write_all(repo4, sha_a4, r7="a" * 64)
+        sha_b4 = commit_head(repo4, "Commit B stale DEV-7 receipt")
+        for res in eval_both(repo4, sha_b4):
+            self.assertFalse(res["skip"])
+            self.assertIn("unchanged from direct parent", str(res["reason"]))
+
+        # Negative: duplicate receipt digest across batches.
+        repo5, sha_a5 = make_repo("triad_dup_receipt")
+        write_all(repo5, sha_a5, r8="d" * 64, r9="d" * 64)
+        sha_b5 = commit_head(repo5, "Commit B dup receipt")
+        for res in eval_both(repo5, sha_b5):
+            self.assertFalse(res["skip"])
+            self.assertIn("duplicate receipt SHA-256", str(res["reason"]))
+
+        # Negative: missing any one batch README update.
+        for idx, omit in enumerate(ro.OPERATIONS_TRIAD_READMES):
+            repo_m, sha_am = make_repo(f"triad_omit_{idx}")
+            write_all(repo_m, sha_am)
+            subprocess.check_call(["git", "checkout", sha_am, "--", omit], cwd=repo_m, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sha_bm = commit_head(repo_m, f"Commit B omit {omit}")
+            for res in eval_both(repo_m, sha_bm):
+                self.assertFalse(res["skip"])
+                self.assertRegex(str(res["reason"]), r"missing required batch README update|does not include|evidence_sha not found")
+
 
 if __name__ == "__main__":
     unittest.main()

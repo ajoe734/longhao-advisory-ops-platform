@@ -30,6 +30,7 @@ import {
   verifyPublicationMatchesDelivery,
 } from "./operations.mjs";
 import { SCOPES as DEV7_SCOPES } from "../ux4-uat-operations-windows/operations.mjs";
+import { SCOPES as DEV9_SCOPES } from "../ux4-uat-remaining-windows/operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
@@ -557,7 +558,7 @@ function writeRepoFile(repoDir, relPath, content) {
   writeFileSync(full, content, "utf8");
 }
 
-function makeDev8ReadmeFixture({ evidenceSha, failedId = "UC-10.return", collectExit = 1 }) {
+function makeDev8ReadmeFixture({ evidenceSha, receiptSha = "5".repeat(64), failedId = "UC-10.return", collectExit = 1 }) {
   const rows = SCOPES["uc08-uc14"].map(id => {
     if (failedId && id === failedId) {
       return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`UX4-MEMBER\`）**：詳見下節 |`;
@@ -580,7 +581,7 @@ function makeDev8ReadmeFixture({ evidenceSha, failedId = "UC-10.return", collect
     "| --- | --- |",
     `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
     "| Run／attempt | [51900000000](https://example.invalid/runs/51900000000)／1 |",
-    `| 主控台 Operations Receipt SHA-256 | \`${"5".repeat(64)}\` |`,
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
     `| 35 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: 0\`** |`,
     `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
     "",
@@ -780,7 +781,75 @@ test("R8 regression: old some(active) check falsely passes mixed states; new eve
   assert.equal(evaluateEntitlementRows(okRows, 2).passed, true);
 });
 
-test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is included", () => {
+function makeDev7ReadmeFixture({ evidenceSha, receiptSha = "6".repeat(64) }) {
+  const rows = DEV7_SCOPES["uc01-uc07"].map(id => {
+    if (id === "UC-01.return") {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`UX4-PROFILE\`）**：詳見下節 |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  return [
+    "# Fixture DEV-7 README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [51900000001](https://example.invalid/runs/51900000001)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    "| 35 項結果統計 | **`passed: 34`、`failed: 1`、`not_run: 0`** |",
+    "| `collect` 退出碼 | `1`（synthetic status） |",
+    "",
+    "## 35 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function makeDev9ReadmeFixture({ evidenceSha, receiptSha = "7".repeat(64) }) {
+  const rows = DEV9_SCOPES["remaining-all"].map(id => {
+    if (id === "F13") {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | 產品缺陷（\`UX4-PROFILE\`）：synthetic |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  return [
+    "# Fixture DEV-9 README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [51900000002](https://example.invalid/runs/51900000002)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    "| 89 項結果統計 | **`passed: 88`、`failed: 1`、`not_run: 0`** |",
+    "| `collect` 退出碼 | `1`（synthetic status） |",
+    "",
+    "## 89 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is included and both records are valid", () => {
   const SIBLING_README_REL = "tools/ux4-uat-operations-windows/README.md";
   withTemp(repoDir => {
     git(repoDir, "init");
@@ -797,7 +866,7 @@ test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is inc
     const shaA = git(repoDir, "rev-parse", "HEAD");
 
     writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA }));
-    writeRepoFile(repoDir, SIBLING_README_REL, "# dev7 updated\n");
+    writeRepoFile(repoDir, SIBLING_README_REL, makeDev7ReadmeFixture({ evidenceSha: shaA }));
     git(repoDir, "add", README_REL, SIBLING_README_REL);
     git(repoDir, "commit", "-m", "Commit B both READMEs");
     const shaB = git(repoDir, "rev-parse", "HEAD");
@@ -813,6 +882,83 @@ test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is inc
     const bad = runCheckSkip(repoDir, shaSiblingOnly, "uc08-uc14", ["--evidence-sha", shaB]);
     assert.equal(bad.skip, false);
     assert.match(bad.reason, /does not include/i);
+
+    git(repoDir, "reset", "--hard", shaB);
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaB, receiptSha: "8".repeat(64) }));
+    writeRepoFile(repoDir, SIBLING_README_REL, "# dev7 invalid record\n");
+    git(repoDir, "add", README_REL, SIBLING_README_REL);
+    git(repoDir, "commit", "-m", "Both updated but DEV-7 record invalid");
+    const shaInvalidSib = git(repoDir, "rev-parse", "HEAD");
+    const badSib = runCheckSkip(repoDir, shaInvalidSib, "uc08-uc14");
+    assert.equal(badSib.skip, false);
+    assert.match(badSib.reason, /invalid sibling README/i);
+  });
+});
+
+test("DEV-8 check-skip enforces tri-batch completeness, direct parent, distinct receipts, and non-README rejection", () => {
+  const DEV7_REL = "tools/ux4-uat-operations-windows/README.md";
+  const DEV9_REL = "tools/ux4-uat-remaining-windows/README.md";
+  withTemp(repoDir => {
+    git(repoDir, "init");
+    git(repoDir, "config", "user.name", "Test User");
+    git(repoDir, "config", "user.email", "test@example.invalid");
+    git(repoDir, "config", "core.autocrlf", "false");
+    const prevSha = "1".repeat(40);
+    writeRepoFile(repoDir, "tools/ux4-uat-operations-windows/run_operations.py", "# dev7 v1\n");
+    writeRepoFile(repoDir, "tools/ux4-uat-operations-uc08-14/run_operations.py", "# dev8 v1\n");
+    writeRepoFile(repoDir, "tools/ux4-uat-remaining-windows/run_operations.py", "# dev9 v1\n");
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: prevSha, receiptSha: "a".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: prevSha, receiptSha: "b".repeat(64) }));
+    writeRepoFile(repoDir, DEV9_REL, makeDev9ReadmeFixture({ evidenceSha: prevSha, receiptSha: "c".repeat(64) }));
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit A triad");
+    const shaA = git(repoDir, "rev-parse", "HEAD");
+
+    // Missing DEV-9 README update must be rejected.
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "d".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA, receiptSha: "e".repeat(64) }));
+    git(repoDir, "add", DEV7_REL, README_REL);
+    git(repoDir, "commit", "-m", "Missing DEV-9 README");
+    const shaMissing = git(repoDir, "rev-parse", "HEAD");
+    const missingRes = runCheckSkip(repoDir, shaMissing, "uc08-uc14");
+    assert.equal(missingRes.skip, false);
+    assert.match(missingRes.reason, /missing required batch README update/i);
+
+    // Adding DEV-9 with unchanged receipt digest must be rejected.
+    git(repoDir, "reset", "--hard", shaA);
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "d".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA, receiptSha: "e".repeat(64) }));
+    writeRepoFile(repoDir, DEV9_REL, makeDev9ReadmeFixture({ evidenceSha: shaA, receiptSha: "c".repeat(64) }));
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Stale DEV-9 receipt");
+    const shaStale = git(repoDir, "rev-parse", "HEAD");
+    assert.equal(runCheckSkip(repoDir, shaStale, "uc08-uc14").skip, false);
+
+    // All three updated with distinct fresh receipts -> skip=true.
+    git(repoDir, "reset", "--hard", shaA);
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "d".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA, receiptSha: "e".repeat(64) }));
+    writeRepoFile(repoDir, DEV9_REL, makeDev9ReadmeFixture({ evidenceSha: shaA, receiptSha: "f".repeat(64) }));
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Valid triad Commit B");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const ok = runCheckSkip(repoDir, shaB, "uc08-uc14");
+    assert.equal(ok.skip, true, ok.reason);
+    assert.deepEqual([...ok.changed_files].sort(), [DEV7_REL, README_REL, DEV9_REL].sort());
+
+    // Expected receipt SHA mismatch must be rejected.
+    const mismatch = runCheckSkip(repoDir, shaB, "uc08-uc14", ["--receipt-sha256", "9".repeat(64)]);
+    assert.equal(mismatch.skip, false);
+    assert.match(mismatch.reason, /receipt SHA-256 mismatch/i);
+
+    // Non-direct parent must be rejected.
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "2".repeat(64) }));
+    git(repoDir, "add", DEV7_REL);
+    git(repoDir, "commit", "-m", "Extra commit after B");
+    const shaGrandchild = git(repoDir, "rev-parse", "HEAD");
+    const notParent = runCheckSkip(repoDir, shaGrandchild, "uc08-uc14");
+    assert.equal(notParent.skip, false);
+    assert.match(notParent.reason, /not the direct parent/i);
   });
 });
 
