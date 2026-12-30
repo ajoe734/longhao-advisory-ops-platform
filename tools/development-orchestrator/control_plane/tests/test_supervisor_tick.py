@@ -150,10 +150,12 @@ class SupervisorTickRunnerTests(unittest.TestCase):
             "migrate_candidate",
             "poll_workers",
             "refresh_chair",
-            "resume_approved",
             "cleanup_worktrees",
             "github_sync",
             "disk_guard",
+            "expire_pauses",
+            "prune_provider_pauses",
+            "resume_approved",
             "relaunch_workers",
             "queue_chair",
             "dispatch_ready",
@@ -164,7 +166,9 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         commits = [index for index, name in enumerate(calls) if name == "save_runtime_state"]
         self.assertEqual(len(commits), 3)
-        self.assertTrue(calls.index("refresh_chair") < commits[1] < calls.index("resume_approved"))
+        self.assertTrue(calls.index("refresh_chair") < commits[1] < calls.index("cleanup_worktrees"))
+        polls = [index for index, name in enumerate(calls) if name == "poll_workers"]
+        self.assertTrue(calls.index("disk_guard") < polls[1] < calls.index("resume_approved"))
         self.assertTrue(calls.index("process_queue") < commits[2] < calls.index("refresh_summary"))
 
 
@@ -634,11 +638,16 @@ class SlowHousekeepingTests(TickOnDisk):
     def test_lease_written_before_the_poll_saves_an_exit_survives_it(self) -> None:
         self.seed_exited_worker("W")
 
-        def land(*_args: Any) -> list[str]:
-            self.edit(self.take_lease_and_pause)
-            return []
+        poll = runtime.poll_workers
+        landed: list[bool] = []
 
-        with patch.object(runtime, "expire_provider_pauses", land), \
+        def land(*args: Any, **kwargs: Any) -> bool:
+            if not landed:
+                landed.append(True)
+                self.edit(self.take_lease_and_pause)
+            return poll(*args, **kwargs)
+
+        with patch.object(runtime, "poll_workers", land), \
                 patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False), \
                 patch.object(runtime, "process_queue", return_value=False) as deliver:
             self.tick()
@@ -727,7 +736,7 @@ class SlowHousekeepingTests(TickOnDisk):
 
         def pause(lane: str) -> dict[str, Any]:
             return {"kind": "quota", "schema": 3, "scope": "lane", "lane_id": lane,
-                    "resume_at": later}
+                    "paused_at": "2026-01-01T00:00:00Z", "resume_at": later}
 
         def failure(run: str) -> dict[str, Any]:
             return {"task_id": "T", "provider": "codex", "worker_run_id": run,
@@ -740,12 +749,12 @@ class SlowHousekeepingTests(TickOnDisk):
         def operator(state: dict[str, Any]) -> None:
             del state["provider_pauses"]["cleared"]
             state["provider_pauses"]["added"] = pause("added")
-            state["provider_pauses"]["contested"]["reason"] = "operator"
+            state["provider_pauses"]["contested"].update(reason="operator", paused_at="2026-01-01T00:00:01Z")
             state["dispatch_pauses"] = [failure("kept"), failure("added")]
 
         def own_pauses(_config: Any, state: dict[str, Any]) -> bool:
             state["provider_pauses"]["own"] = pause("own")
-            state["provider_pauses"]["contested"]["reason"] = "this tick"
+            state["provider_pauses"]["contested"].update(reason="this tick", paused_at="2026-01-01T00:00:02Z")
             return False
 
         with patch.object(runtime, "cleanup_inactive_worker_worktrees", own_pauses), \
@@ -988,7 +997,6 @@ class RelaunchTests(TickOnDisk):
     def queue_ordinary(self, lane: str, event: str) -> None:
         """One undelivered event for the lane: a card the dispatcher queued, or a job without a card."""
         self.seed("retry", lane)
-        self.patch("prune_unmatched_provider_pauses", lambda *_a, **_k: False)
         self.leave_only_the_card()
         if event == "card":
             with patch.object(runtime, "process_queue", return_value=False):
@@ -1083,7 +1091,6 @@ class RelaunchTests(TickOnDisk):
     def seed_approved(self) -> Path:
         """W has just exited; R stopped at an operation that is allowed now, in a worktree of its own."""
         self.seed("retry", "claude")
-        self.patch("prune_unmatched_provider_pauses", lambda *_a, **_k: False)
         self.git("init", "-q", "-b", "dev")
         self.git("commit", "-q", "--allow-empty", "-m", "base")
         workspace = self.root.resolve() / "worktree"
@@ -1151,12 +1158,18 @@ class RelaunchTests(TickOnDisk):
                 self.assertEqual(len(self.resumed), 1)
                 self.assertEqual((self.delivered, self.workspace_calls), ([], 0))
 
-    def test_approved_session_is_running_on_disk_before_the_slow_steps(self) -> None:
-        self.seed_approved()
-        self.assertIsNone(self.tick_blocked_in(
-            "sync_github_bus",
-            lambda: self.assertEqual(self.persisted()["workers"]["R"]["status"], "running")))
-        self.assertEqual(self.resumed, ["delivering"])
+    def test_approved_session_waits_for_the_slow_steps_with_the_exits_on_disk(self) -> None:
+        for step in self.SLOW_STEPS:
+            with self.subTest(step=step):
+                self.seed_approved()
+
+                def inspect() -> None:
+                    self.assert_approval_unused()
+                    self.assertNotIn(self.persisted()["workers"]["W"]["status"], ACTIVE_WORKER_STATUSES)
+
+                self.assertIsNone(self.tick_blocked_in(step, inspect))
+                self.assertEqual(self.resumed, ["delivering"])
+                self.assertEqual(self.persisted()["workers"]["R"]["status"], "running")
 
     def test_exit_and_approval_during_a_slow_step_are_settled_in_that_order(self) -> None:
         self.seed_approved()
@@ -1193,6 +1206,8 @@ class RelaunchTests(TickOnDisk):
                 workspace = self.seed_approved()
                 seen = self.tick_seen_from_git(change)
                 self.assertNotIn(seen[0]["workers"]["W"]["status"], ACTIVE_WORKER_STATUSES)
+                if name == "denied":
+                    self.tick()  # The next poll ends it.
                 state = self.persisted()
                 self.assertEqual((self.resumed, self.delivered), ([], []))
                 self.assertEqual(state["workers"]["R"]["status"], {
@@ -1204,6 +1219,164 @@ class RelaunchTests(TickOnDisk):
                     self.tick()
                     self.tick()
                     self.assertEqual(self.resumed, ["delivering"])
+
+    def hold(self, reason: str, seconds: int, **identity: str) -> None:
+        """What provider-pause writes for the claude lane, or for the account it names."""
+        self.edit(lambda state: runtime.pause_provider(
+            state, "claude", reason, kind="quota", reset_seconds=seconds, identity=identity or None))
+
+    def assert_held_until_lifted(self, work: str) -> None:
+        """The pause on file keeps U or R waiting; without it, that goes on once."""
+        state = self.persisted()
+        self.assertEqual(len(state["provider_pauses"]), 1)
+        if work == "event":
+            self.assertEqual((self.delivered, state["workers"]), ([], {}))
+            record, = state["queue"]["events"].values()
+            self.assertEqual((record["status"], record["blocked_reason"]),
+                             ("waiting_capacity", "resource_admission:provider_paused"))
+        else:
+            self.assert_approval_unused()
+        self.edit(self.lift_pause)
+        self.assert_goes_on_once(work)
+
+    def assert_approval_unused(self) -> None:
+        worker = self.persisted()["workers"]["R"]
+        self.assertEqual((self.resumed, worker["status"], worker.get("last_approval_id")),
+                         ([], "suspended_approval", None))
+
+    def assert_goes_on_once(self, work: str) -> None:
+        self.tick()
+        self.tick()
+        if work == "event":
+            self.assertEqual(self.delivered, [("claude_cli", "U")])
+        else:
+            self.assertEqual((self.resumed, self.delivered), (["delivering"], []))
+            self.assertEqual(self.persisted()["workers"]["R"]["last_approval_id"], "A")
+
+    def seed_work(self, work: str) -> None:
+        if work == "event":
+            self.queue_ordinary("claude", "card")
+        else:
+            self.seed_approved()
+
+    def test_pause_written_over_one_that_runs_out_keeps_the_lane_held(self) -> None:
+        for work in ("event", "approval"):
+            for old in (-1, None, 3600):
+                for point in ("poll_workers", "expire_provider_pauses"):
+                    with self.subTest(work=work, old=old, point=point):
+                        self.seed_work(work)
+                        if old is not None:
+                            self.hold("old", old)
+                        original, landed = getattr(runtime, point), []
+
+                        def land(*args: Any, **kwargs: Any) -> Any:
+                            # Before the first poll, or once the old one has been dropped in memory only.
+                            result = original(*args, **kwargs) if point == "expire_provider_pauses" else None
+                            if not landed:
+                                landed.append(True)
+                                self.hold("new", 86400)
+                            return original(*args, **kwargs) if point == "poll_workers" else result
+
+                        with patch.object(runtime, point, land):
+                            self.tick()
+                        self.assertEqual(self.persisted()["provider_pauses"]["claude"]["reason"], "new")
+                        self.assert_held_until_lifted(work)
+
+    def test_pause_that_runs_out_lets_the_work_go_on_once(self) -> None:
+        for work in ("event", "approval"):
+            with self.subTest(work=work):
+                self.seed_work(work)
+                self.hold("old", -1)
+                self.assert_goes_on_once(work)
+                self.assertEqual(self.persisted()["provider_pauses"], {})
+
+    def test_pause_changed_on_file_and_in_memory(self) -> None:
+        """An entry this tick only completed is still the one on file; a later pause is another one."""
+        def pause(at: int, **extra: Any) -> dict[str, Any]:
+            return {"kind": "quota", "paused_at": f"2026-01-01T00:00:0{at}Z", **extra}
+
+        completed = pause(1, resume_at=5.0)
+        cases = {
+            "lifted": (completed, None, None),
+            "paused again elsewhere": (completed, pause(2), pause(2)),
+            "paused again here, lifted elsewhere": (pause(2), None, pause(2)),
+            "paused again here, then elsewhere": (pause(2), pause(3), pause(3)),
+            "paused again elsewhere, then here": (pause(3), pause(2), pause(3)),
+            "dropped here": (None, pause(1), None),
+            "dropped here, paused again elsewhere": (None, pause(2), pause(2)),
+        }
+        for name, (here, on_file, expected) in cases.items():
+            with self.subTest(name):
+                self.fresh_root()
+                runtime_repo.save_runtime_state(self.config, {"provider_pauses": {"claude": pause(1)}})
+                runner = SupervisorTickRunner(runtime.supervisor_tick_ports())
+                state = runner._load(self.config)
+
+                def put(registry: dict[str, Any], entry: dict[str, Any] | None) -> None:
+                    registry.pop("claude")
+                    if entry is not None:
+                        registry["claude"] = deepcopy(entry)
+
+                put(state["provider_pauses"], here)
+                self.edit(lambda disk: put(disk["provider_pauses"], on_file))
+                runner._adopt_external_updates(self.config, state)
+                found = state["provider_pauses"].get("claude")
+                self.assertEqual(found and {key: found[key] for key in expected or found}, expected)
+
+    def report(self, fingerprint: str) -> dict[str, Any]:
+        identity = {"fingerprint": fingerprint, "quota_pool": f"claude:{fingerprint}:default"}
+        return {"generated_at": "2020-01-01T00:00:00Z",
+                "providers": {"claude": {"auth_ready": True, "identity": identity}}}
+
+    def test_account_pause_is_judged_by_the_refreshed_report(self) -> None:
+        """The report on file is due for a refresh, which finds the lane on account B."""
+        scopes = {"identity": lambda account: {"fingerprint": account},
+                  "quota_pool": lambda account: {"fingerprint": account, "quota_pool": f"claude:{account}:default"}}
+        for work in ("event", "approval"):
+            for scope, identity in scopes.items():
+                for cached, paused in (("A", "B"), ("B", "B"), ("A", "A"), ("B", "A")):
+                    with self.subTest(work=work, scope=scope, cached=cached, paused=paused):
+                        self.seed_work(work)
+                        (self.root / "provider_capabilities.json").write_text(json.dumps(self.report(cached)))
+                        self.hold("test", 86400, **identity(paused))
+                        key, = self.persisted()["provider_pauses"]
+                        seen: list[Any] = []
+
+                        def refresh(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                            seen.append((set(self.persisted()["provider_pauses"]), list(self.delivered),
+                                         work == "approval" and list(self.resumed)))
+                            return self.report("B")
+
+                        with patch.object(runtime, "build_provider_capabilities", refresh):
+                            self.tick()
+                            # Whatever the old report says, nothing is dropped or started before the new one.
+                            self.assertEqual(seen[0], ({key}, [], work == "approval" and []))
+                            if paused == "B":
+                                self.assert_held_until_lifted(work)
+                            else:
+                                self.assertEqual(self.persisted()["provider_pauses"], {})
+                                self.assert_goes_on_once(work)
+
+    def test_approval_waits_for_the_resources_sampled_in_this_tick(self) -> None:
+        for lease in (False, True):
+            with self.subTest(lease=lease):
+                self.seed_approved()
+                if lease:
+                    self.edit(self.take_lease)
+                pressure = 95.0
+
+                def sample(_config: Any, state: dict[str, Any]) -> bool:
+                    state.setdefault("resource_guard", {})["memory_pressure_some_avg10"] = pressure
+                    return True
+
+                with patch.object(runtime, "maintain_disk_guard", sample):
+                    self.tick()
+                    self.assert_approval_unused()
+                    self.assertNotIn(self.persisted()["workers"]["W"]["status"], ACTIVE_WORKER_STATUSES)
+                    self.tick()
+                    self.assert_approval_unused()
+                    pressure = 0.0
+                    self.assert_goes_on_once("approval")
 
 
 if __name__ == "__main__":

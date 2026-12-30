@@ -164,6 +164,10 @@ def _persisted_state(config: dict[str, Any]) -> dict[str, Any]:
     return state if isinstance(state, dict) else {}
 
 
+def _paused_at(pause: Any) -> str:
+    return str(pause.get("paused_at") or "") if isinstance(pause, dict) else ""
+
+
 class SupervisorTickRunner:
     def __init__(self, ports: SupervisorTickPorts) -> None:
         self.ports = ports
@@ -247,14 +251,11 @@ class SupervisorTickRunner:
         def intake_paused() -> bool:
             return self._intake_paused(config, state)
 
-        # Apply expiry once to the state that will actually be dispatched.
-        changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
-
         status = self.ports.load_status(config)
         changed = self.ports.poll_workers(
             config, state, provider_report, save=save, resume_approved=False
         ) or changed
-        changed = self._reconcile_queue(config, state, status, provider_report, changed)
+        changed = self._reconcile_queue(config, state, status, changed)
         # The chair reads the worker and event settled just above, and a reload
         # prunes both, so all three belong to one commit.
         changed = self.ports.refresh_chair_review_state(
@@ -265,12 +266,29 @@ class SupervisorTickRunner:
         # been started for them yet. If that fails the tick stops, rather than start
         # workers it cannot record.
         self._commit(config, state, focus_mode)
-        self._phase = "approval_resume"
-        changed = self._resume_approved(config, state, focus_mode, provider_report) or changed
         provider_report, changed = self._housekeep(config, state, focus_mode, changed)
 
         status = self.ports.load_status(config)
         focus_mode = self.ports.desired_focus_mode(status)
+        # Only now: the report on file until here can name an account the lane has left.
+        # Expiry applies once, to the state that will actually be dispatched.
+        self._phase = "provider_pauses"
+        changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
+        changed = self._prune_pauses(config, state, status, provider_report, changed)
+        self._complete()
+        # Ahead of new work, which could take the slot, and also under a lease. What
+        # exited during the slow steps is put on file first.
+        self._phase = "approval_resume"
+        changed = self.ports.poll_workers(
+            config, state, provider_report, save=save, resume_approved=False
+        ) or changed
+        if self.ports.resume_approved_workers(
+            config, state, provider_report,
+            sync=lambda: self._adopt_external_updates(config, state),
+        ):
+            changed = True
+            self._complete()
+            save()
         plan = build_tick_plan(focus_mode, draining=draining)
         completed = [TickPhase.RECONCILE]
         for phase in plan.phases[1:]:
@@ -300,15 +318,10 @@ class SupervisorTickRunner:
                 changed = self.ports.process_queue(
                     config, state, provider_report, intake_paused=intake_paused
                 ) or changed
-                changed = self.ports.poll_workers(
-                    config, state, provider_report, save=save, resume_approved=False
-                ) or changed
-                changed = self._resume_approved(
-                    config, state, focus_mode, provider_report
-                ) or changed
             elif phase == TickPhase.FINALIZE:
                 status = self.ports.load_status(config)
-                changed = self._reconcile_queue(config, state, status, provider_report, changed)
+                changed = self._reconcile_queue(config, state, status, changed)
+                changed = self._prune_pauses(config, state, status, provider_report, changed)
             self._complete()
             completed.append(phase)
 
@@ -357,23 +370,6 @@ class SupervisorTickRunner:
             once=options.once,
         )
         return TickResult(changed, True, plan.focus_mode, tuple(completed))
-
-    def _resume_approved(
-        self,
-        config: dict[str, Any],
-        state: dict[str, Any],
-        focus_mode: str,
-        provider_report: dict[str, Any],
-    ) -> bool:
-        """Go on with approved sessions, also under a lease; their worktree check can wait on Git."""
-        if not self.ports.resume_approved_workers(
-            config, state, provider_report,
-            sync=lambda: self._adopt_external_updates(config, state),
-        ):
-            return False
-        self._complete()
-        self._commit(config, state, focus_mode)
-        return True
 
     def _cached_provider_report(self, config: dict[str, Any]) -> dict[str, Any]:
         """Read the last report. Refreshing it runs provider CLIs, so that waits."""
@@ -468,8 +464,13 @@ class SupervisorTickRunner:
         known, found = self._shared["provider_pauses"], disk.get("provider_pauses") or {}
         pauses = state.setdefault("provider_pauses", {})
         for key in known.keys() | found.keys():
-            if found.get(key) == known.get(key) or pauses.get(key) != known.get(key):
-                continue  # Untouched on disk, or this tick decided it later.
+            if found.get(key) == known.get(key):
+                continue
+            # Dropping or completing the entry known here says nothing about what was
+            # written since. Only a pause this tick recorded itself, and no earlier, stays.
+            ours = _paused_at(pauses.get(key))
+            if ours and ours != _paused_at(known.get(key)) and ours >= _paused_at(found.get(key)):
+                continue
             if key in found:
                 pauses[key] = found[key]
             else:
@@ -566,16 +567,24 @@ class SupervisorTickRunner:
         config: dict[str, Any],
         state: dict[str, Any],
         status: dict[str, Any],
-        provider_report: dict[str, Any],
         changed: bool,
     ) -> bool:
         changed = self.ports.reconcile_queue_records(config, state) or changed
         changed = self.ports.prune_event_queue(config, state) or changed
+        return self.ports.prune_failure_streaks(state, status) or changed
+
+    def _prune_pauses(
+        self,
+        config: dict[str, Any],
+        state: dict[str, Any],
+        status: dict[str, Any],
+        provider_report: dict[str, Any],
+        changed: bool,
+    ) -> bool:
+        """Drop pauses without a subject, which takes a report refreshed in this tick."""
         changed = self.ports.prune_completed_dispatch_pauses(
             state, status, config=config, provider_report=provider_report
         ) or changed
-        changed = self.ports.prune_unmatched_provider_pauses(
+        return self.ports.prune_unmatched_provider_pauses(
             config, config, state, provider_report
         ) or changed
-        changed = self.ports.prune_failure_streaks(state, status) or changed
-        return changed
