@@ -23,9 +23,11 @@ from typing import Any
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_HOLD_FIELDS,
     TASK_DISPATCH_HOLD_FIELDS,
+    CardNotNamed,
     _candidate_review_authority,
     _parse_aware_timestamp,
     acceptance_review_snapshot,
+    cards_of_lease,
     current_approval_id,
     is_failed_evidence_request,
     review_allows_current_merge,
@@ -36,14 +38,16 @@ from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_
 from control_plane.infra.runtime_repo import (
     delivery_receipt,
     end_is_unknown,
+    has_forgotten_runs,
     names_of_run,
     read_state_document,
     refuse_incomplete_state,
+    run_was_dropped,
     worker_delivery_unverified,
     worker_pid_alive_or_unknown,
 )
 from control_plane.infra.task_board_repo import parse_single_object
-from control_plane.usecases.chair_review_policy import pending_approval_items
+from control_plane.usecases.write_scope_transfer import _lease_is_for_coordination, _resolve_runtime_guard_paths
 
 
 HOLD_FIELDS = tuple(dict.fromkeys((
@@ -163,31 +167,21 @@ def collection_branch(task: Mapping[str, Any]) -> str:
     return str(task.get("execution_branch") or "").strip() or task["candidate_branch"].strip()
 
 
-def _named_tasks(record: Mapping[str, Any], runs: Mapping[str, list[dict[str, Any]]]) -> set[str] | None:
+def _named_tasks(record: Mapping[str, Any], runs: Mapping[str, list[Mapping[str, Any]]]) -> set[str] | None:
     """Every task a worker, pause or approval belongs to.
 
-    Coordination work has no task and gives an empty set. None means the record
-    does not say, so it may belong to any task.
+    A run that only looks after the board has none and gives an empty set. None
+    means the record does not say, so it may belong to any task.
     """
     run = record.get("worker_run_id")
     if run is not None and not isinstance(run, str):
         return None
-    names, coordination = [], False
-    for source in (record, *runs.get(run, ())):
-        snapshot = source.get("request_snapshot")
-        metadata = snapshot.get("metadata") if isinstance(snapshot, Mapping) else None
-        if (snapshot is not None and not isinstance(snapshot, Mapping)
-                or metadata is not None and not isinstance(metadata, Mapping)):
-            return None
-        snapshot, metadata = snapshot or {}, metadata or {}
-        payload = metadata.get("task")
-        names += [source.get("task_id"), snapshot.get("task_id"), metadata.get("dispatch_task_id"),
-                  payload.get("id") if isinstance(payload, Mapping) else None]
-        coordination |= str(metadata.get("mode") or "").strip().lower() in ("coordination", "planning")
-    if any(name is not None and not isinstance(name, str) for name in names):
+    sources = (record, *runs.get((run or "").strip(), ()))
+    try:
+        tasks = {name for source in sources for name in cards_of_lease(source)}
+        return tasks if tasks or any(_lease_is_for_coordination(source) for source in sources) else None
+    except CardNotNamed:
         return None
-    tasks = {name.strip() for name in names if name and name.strip()}
-    return tasks if tasks or coordination else None
 
 
 def _unfinished_run(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any], *, tracked: bool) -> str | None:
@@ -208,12 +202,15 @@ def _unfinished_run(run_id: str, worker: Mapping[str, Any], task: Mapping[str, A
     return None
 
 
-def guard_idle_runtime(
-    task: Mapping[str, Any], state_file: Path | None, approval_file: Path | None, status_file: Path,
-) -> None:
-    """Refuse unless the dispatcher's own records show that nobody works on this task."""
+def guard_idle_runtime(task: Mapping[str, Any], status_file: Path) -> None:
+    """Refuse unless the dispatcher's own records show that nobody works on this task.
+
+    The dispatcher takes the board lock to open a lease and compares the owner
+    under it, so none can come up for the old owner before the board is saved.
+    """
     task_id = task["id"]
-    if any(path is None or not path.is_file() for path in (state_file, approval_file)):
+    state_file, approval_file, _event_queue = _resolve_runtime_guard_paths(status_file, os.environ)
+    if not state_file.is_file() or not approval_file.is_file():
         raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is missing")
     try:
         runtime = read_state_document(state_file) or {}
@@ -232,11 +229,12 @@ def guard_idle_runtime(
         raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is malformed")
 
     def refuse(kind: str, named: set[str] | None) -> None:
+        found = f"{'an' if kind.startswith('active') else 'a'} {kind}"
         if named is None:
-            raise SystemExit(f"Cannot verify that {task_id} is idle: a {kind} names no known task")
-        raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has a {kind}")
+            raise SystemExit(f"Cannot verify that {task_id} is idle: {found} names no known task")
+        raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has {found}")
 
-    runs: dict[str, list[dict[str, Any]]] = {}
+    runs: dict[str, list[Mapping[str, Any]]] = {}
     for records, tracked in ((workers, True), (pruned, False)):
         for run_id, worker in records.items():
             for name in {run_id, *names_of_run(worker)}:
@@ -246,9 +244,19 @@ def guard_idle_runtime(
                 unfinished = _unfinished_run(run_id, worker, task, tracked=tracked)
                 if unfinished:
                     refuse(unfinished, named)
-    for kind, rows in (("dispatch pause", pauses), ("pending approval", pending_approval_items(approvals))):
+    # The receipt of a run says whose card it had, also after its record is gone.
+    receipts = task.get("worker_outcomes")
+    for run_id, receipt in (receipts.items() if isinstance(receipts, Mapping) else ()):
+        lease_id = receipt.get("lease_id") if isinstance(receipt, Mapping) else None
+        for name in {run_id, str(lease_id or "").strip()} - {""}:
+            runs.setdefault(name, []).append({"task_id": task_id})
+    for kind, rows in (("dispatch pause", pauses), ("pending approval", pending)):
         for row in rows:
             named = _named_tasks(row, runs)
+            run = str(row.get("worker_run_id") or "").strip()
+            if (kind == "pending approval" and run and run not in runs
+                    and (run_was_dropped(runtime, run) or has_forgotten_runs(runtime))):
+                named = None  # Whose card that run had is lost, whatever the entry says.
             if named is None or task_id in named:
                 refuse(kind, named)
 

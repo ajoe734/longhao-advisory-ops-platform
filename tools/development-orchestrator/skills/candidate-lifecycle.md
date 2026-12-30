@@ -144,11 +144,15 @@ board and activity log unchanged, when:
   result that is not recorded. This includes workers that are only left in
   `maintenance.pruned_worker_evidence`. A delivery without a process, such as an inbox
   payload, ends only with its own final receipt on the task, whatever its status says;
-- the task has a dispatch pause or a pending approval. Workers, pauses and approvals
-  belong to every task named by the record, its worker or that worker's request snapshot.
-  One that names no task counts as this task's, unless it is coordination work;
-- the runtime state or approval queue cannot be read, or the runtime state lost a section
-  or a worker it had;
+- the task has a dispatch pause or a pending approval. Every entry in the queue's `pending`
+  list counts, whatever its own status says. Workers, pauses and approvals belong to every
+  task named by the record, its worker, that worker's request snapshot or the receipt of
+  the run. One that names no task counts as this task's, unless it is a chair, planning or
+  coordination run without a task's write scopes. So does an approval whose run may have
+  been dropped from the runtime state;
+- the runtime state or approval queue is missing or cannot be read, the runtime state lost
+  a section or a worker it had, or `ORCH_STATE_FILE` or `ORCH_APPROVAL_QUEUE_FILE` is
+  empty or names another file than the configuration;
 - a worktree of this task has uncommitted or untracked files, or a task branch has
   commits that were never pushed. This includes the dispatcher's numbered directories,
   detached worktrees and the worktrees of earlier owners;

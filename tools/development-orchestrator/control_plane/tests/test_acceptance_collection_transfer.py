@@ -33,7 +33,7 @@ OLD, NEW, REVIEWER = "Antigravity2", "Claude2", "Codex"
 BRANCH = "antigravity2/ci-collect-1"
 MESSAGE = "Continue collecting the remaining evidence"
 
-# What native management (release c243ec7f7d0b, native.py PROTECTED and protected)
+# What native management (release fa82c17f8e0a, native.py PROTECTED and protected)
 # compares before and after a command. Any difference rejects the whole transaction.
 MANAGED = re.compile(
     r"(?:^|_)(?:acceptance|evidence|approval|approved|gate|auth|authorization|proof|human|"
@@ -107,7 +107,7 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
     def set_runtime(self, **sections):
         self.runtime.write_text(json.dumps({
             "workers": {}, "dispatch_pauses": [], "queue": {"events": {}}, "pending_handoff_keys": [],
-            "maintenance": {"pruned_worker_evidence": {}}, **sections}))
+            "maintenance": {"pruned_worker_evidence": {}, "ended_runs": []}, **sections}))
 
     @contextmanager
     def lease(self, agent, run_id="run"):
@@ -280,8 +280,8 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assertTrue(result.ok, result.error)
         self.assertEqual((self.task()["status"], self.task()["owner"]), ("in_progress", NEW))
 
-    def test_shell_entry_point_binds_the_shown_snapshot(self):
-        before = self.task()
+    def shell(self):
+        """The installed script in its own process, with the configuration it finds on disk."""
         settings = self.root / ".orchestrator" / "config.json"
         settings.parent.mkdir()
         settings.write_text(json.dumps(self.config))
@@ -292,6 +292,10 @@ class TransferTests(AcceptanceCollectionBoard):
         def run(*args, **extra):
             return subprocess.run(["bash", script, *args], env={**env, **extra}, capture_output=True, text=True)
 
+        return run
+
+    def test_shell_entry_point_binds_the_shown_snapshot(self):
+        before, run = self.task(), self.shell()
         shown = run("show", TASK, "--claim-snapshot").stdout.strip()
         self.assertEqual(shown, self.api.claim_snapshot(before))
         self.assertEqual(json.loads(run("show", TASK).stdout), before)
@@ -302,6 +306,44 @@ class TransferTests(AcceptanceCollectionBoard):
         board, log = self.path.read_bytes(), self.log_bytes()
         self.assertEqual(run("reassign", TASK, NEW, REVIEWER, MESSAGE, **binding).returncode, 1)
         self.assertEqual((self.path.read_bytes(), self.log_bytes()), (board, log))
+
+    def test_shell_entry_point_refuses_and_leaves_nothing(self):
+        run, original = self.shell(), self.task()
+        idle = self.root.parent / "idle.json"
+        idle.write_bytes(self.runtime.read_bytes())
+
+        def refuse(error, **extra):
+            board, log = self.path.read_bytes(), self.log_bytes()
+            binding = {"TASK_EXPECTED_OWNER": OLD, "TASK_EXPECTED_REVIEWER": REVIEWER,
+                       "TASK_CLAIM_SNAPSHOT": run("show", TASK, "--claim-snapshot").stdout.strip(), **extra}
+            result = run("reassign", TASK, NEW, REVIEWER, MESSAGE, **binding)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn(error, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual((self.path.read_bytes(), self.log_bytes()), (board, log))
+
+        refuse("changed after", TASK_CLAIM_SNAPSHOT="claim-v1:stale")
+        # An idle copy under another path says nothing about the workers of this board.
+        for name in ("ORCH_STATE_FILE", "ORCH_APPROVAL_QUEUE_FILE"):
+            refuse("conflicts with authoritative", **{name: str(idle)})
+            refuse("explicitly empty", **{name: ""})
+        for section in ({"workers": {"w": {"task_id": TASK, "status": "running"}}}, {"maintenance": {
+                "ended_runs": [], "pruned_worker_evidence": {"w": {"task_id": TASK, "status": "superseded", "given_up": True}}}}):
+            self.set_runtime(**section)
+            refuse("Cannot transfer acceptance")
+        self.set_runtime()
+        self.approvals.write_text(json.dumps({"pending": [{"task_id": TASK}]}))
+        refuse("pending approval")
+        self.approvals.unlink()
+        refuse("is missing")
+        self.approvals.write_text(json.dumps({"pending": []}))
+        self.write({**original, "manual_hold": True})
+        refuse("manual_hold")
+        self.write(original)
+        snapshot = json.dumps(self.api.review_request_snapshot(original, None))
+        self.assertTrue(self.command("request-acceptance-review", [TASK, "check", "docs/x.md"], OLD,
+                                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
+        refuse("review request is outstanding")
 
     def test_replay_cannot_hand_over_twice(self):
         binding = self.binding()
@@ -396,6 +438,18 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assertEqual((branch, source), (BRANCH, "created_worktree"))
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=workspace), self.candidate)
         self.assertEqual(self.git("branch", "--format=%(refname:short)").split(), [BRANCH, "dev"])
+
+    def test_a_wake_up_queued_for_the_previous_owner_starts_nobody(self):
+        self.dispatch(OLD)
+        _state_file, config = self.dispatcher
+        event = json.loads((self.root.parent / "events.jsonl").read_text().splitlines()[0])
+        self.assertEqual((event["task_id"], event["target_agent"]), (TASK, OLD.lower()))
+        self.assertTrue(self.transfer().ok)
+        config["paths"]["state_file"] = str(self.runtime)
+        with mock.patch.dict(os.environ, {"ORCH_STATUS_ROOT": str(self.root), "ORCH_CANONICAL_ROOT": str(self.root)}):
+            state = runtime_repo.load_runtime_state(config)
+            supervisor_runtime.process_queue(config, state, {"providers": {}})
+        self.assertEqual(state["workers"], {})
 
     def test_a_recorded_execution_branch_is_kept(self):
         self.git("branch", "antigravity2/follow-up", BRANCH)
@@ -923,8 +977,56 @@ class RefusalTests(AcceptanceCollectionBoard):
             with self.subTest(item=item):
                 self.approvals.write_text(json.dumps({"pending": [item]}))
                 self.assert_refused(self.transfer, "pending approval")
-        self.approvals.write_text(json.dumps({"pending": [{"task_id": "OTHER"}, {"task_id": TASK, "decision": "allow"}]}))
+        # Whatever is in this list can still be decided, no matter what the entry says about itself.
+        for item in ({"task_id": TASK, "decision": "allow"}, {"task_id": TASK, "status": "approved"}):
+            with self.subTest(item=item):
+                self.approvals.write_text(json.dumps({"pending": [item]}))
+                self.assert_refused(self.transfer, "pending approval")
+        self.approvals.write_text(json.dumps({"pending": [{"task_id": "OTHER"}], "history": [{"task_id": TASK}]}))
         self.assertTrue(self.transfer().ok)
+
+    def test_an_approval_of_a_run_that_left_the_state_file(self):
+        def pending(**item):
+            self.approvals.write_text(json.dumps({"pending": [item]}))
+
+        # Its receipt still tells whose card the run had.
+        outcomes = self.task()["worker_outcomes"]
+        self.edit(worker_outcomes={**outcomes, "gone": {
+            "outcome": "blocked", "command": "blocker", "agent": OLD, "role": "owner", "lease_id": "lease-gone"}})
+        for run_id in ("gone", "lease-gone", " gone "):
+            with self.subTest(run_id=run_id):
+                pending(task_id="OTHER", worker_run_id=run_id)
+                self.assert_refused(self.transfer, "pending approval")
+        # Without one, the card named in the entry counts, unless a run is known to be lost.
+        pending(task_id="OTHER", worker_run_id="unknown")
+        for ended in ({"ended_runs": [runtime_repo._run_mark("unknown")]}, {}):
+            with self.subTest(ended=ended):
+                self.set_runtime(maintenance={"pruned_worker_evidence": {}, **ended})
+                self.assert_refused(self.transfer, "pending approval")
+        # A pause outlives its run and names its own task.
+        self.approvals.write_text(json.dumps({"pending": []}))
+        self.set_runtime(dispatch_pauses=[{"task_id": "OTHER", "worker_run_id": "unknown"}], maintenance={})
+        result = self.transfer()
+        self.assertTrue(result.ok, result.error)
+        self.edit(owner=OLD, previous_owners=None)
+        self.set_runtime()
+        pending(task_id="OTHER", worker_run_id="unknown")
+        result = self.transfer()
+        self.assertTrue(result.ok, result.error)
+
+    def test_the_run_that_looks_after_the_board_does_not_hold_the_task(self):
+        """The Supervisor's own chair run is usually the one that asks for the transfer."""
+        chair = {"task_id": None, "status": "running", "role": "chair",
+                 "request_snapshot": self.request_of(None, control_role="chair")}
+        for change in ({"task_id": TASK}, {"request_snapshot": self.request_of(None, task={"id": TASK})},
+                       {"request_snapshot": self.request_of(None, control_role="chair", dispatch_role="owner")},
+                       {"request_snapshot": self.request_of(None, task={"write_scopes": ["docs/"], "mutates_canonical": True})}):
+            with self.subTest(change=change):
+                self.set_runtime(workers={"w": {**chair, **change}})
+                self.assert_refused(self.transfer, "Cannot")
+        self.set_runtime(workers={"w": chair})
+        result = self.transfer()
+        self.assertTrue(result.ok, result.error)
 
     def test_a_terminal_status_does_not_end_a_delivery_or_its_process(self):
         done = {"task_id": TASK, "status": "superseded"}
