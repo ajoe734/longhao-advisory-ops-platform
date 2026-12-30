@@ -177,7 +177,9 @@ const second = { ...version(40, "MODEL-乙"), title: "乙決策", blocked_reason
 const third = { ...version(41, "MODEL-丙"), title: "丙決策", blocked_reason: null };
 const late = { ...version(42, "MODEL-丁", { state: "in_review" }), title: "丁決策", blocked_reason: "review_incomplete" };
 const accepted = (rows, exclusions = []) => ({ id: id(90), signer_id: id(1), confirmed_at: at, exclusions,
-  items: rows.map(row => ({ report_version_id: row.id, title: row.title ?? "主報告", state: "waiting", decision_scope: row.decision_scope })) });
+  items: rows.map(row => ({ report_version_id: row.id, version: row.version,
+    report_content_sha256: row.report_content_sha256, bundle_manifest_sha256: row.bundle_manifest_sha256,
+    required_review_ids: row.required_review_ids, title: row.title ?? "主報告", state: "waiting", decision_scope: row.decision_scope })) });
 
 test("UC-07-D sends exactly the chosen list with a reason for every other item", async t => {
   const server = await mount(t, { others: [second, third, late] });
@@ -1050,6 +1052,9 @@ for (const published of [false, true]) test("S07.2 source replacement requires r
 });
 
 for (const [scenario, respond] of [
+  ...Object.entries({ version: 5, report_content_sha256: "f".repeat(64), bundle_manifest_sha256: "e".repeat(64),
+    required_review_ids: [id(17)] }).map(([field, value]) =>
+    [field, () => Response.json(accepted([main, { ...second, [field]: value }]), { status: 202 })]),
   ["reservation", () => problem(409, "signing_batch_pending")],
   ["legacy receipt", () => problem(409, "signing_batch_receipt_unavailable")],
   ["incomplete receipt", () => Response.json(accepted([main]), { status: 202 })],
@@ -1066,6 +1071,10 @@ for (const [scenario, respond] of [
     await server.close();
     await server.open();
     const paths = [];
+    server.find = path => { paths.push(path); return Response.json(accepted([main, { ...second, version: 5 }])); };
+    await click(button("查詢原批次"));
+    assert.equal(window.sessionStorage.length, 1);
+    assert.match(page(), /原批次仍待查/);
     server.find = path => { paths.push(path); return Response.json(accepted([second])); };
     await click(button("查詢原批次"));
     assert.equal(window.sessionStorage.length, 1);
@@ -1073,14 +1082,15 @@ for (const [scenario, respond] of [
     server.find = path => { paths.push(path); return Response.json(accepted([main, second])); };
     await click(button("查詢原批次"));
     assert.equal(window.sessionStorage.length, 0);
-    assert.deepEqual(paths, Array(2).fill("/signing-batches/by-request/" + encodeURIComponent(server.posts[0].key)));
+    assert.deepEqual(paths, Array(3).fill("/signing-batches/by-request/" + encodeURIComponent(server.posts[0].key)));
     onlyBatchPosted(server);
   });
 }
 
 test("UC-07-D a refresh must match the original batch and item list", async t => {
   const server = await sentBatch(t);
-  for (const reply of [{ ...settledBatch("verified", "failed"), id: id(91) }, accepted([main, third])]) {
+  for (const reply of [{ ...settledBatch("verified", "failed"), id: id(91) }, accepted([main, third]),
+    accepted([main, { ...second, required_review_ids: [] }])]) {
     server.readBatch = () => Response.json(reply);
     await click(button("重新載入批次"));
     assert.match(page(), /批次結果更新失敗，以下是先前的結果/);
