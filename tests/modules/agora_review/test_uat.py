@@ -348,6 +348,14 @@ def test_uc06_entry_assignment_and_tenant_precede_pagination(m06, foreign_m06, a
     assert tail["total_estimate"] == 1 and tail["next_cursor"] is None
     assert [row["id"] for row in page(analyst, assigned_to_me="false")["items"]] == [open_case, first, last]
     assert [row["id"] for row in page(analyst_reviewer)["items"]] == [open_case, first, colleague, last]
+    # Only an M06 reviewer may enumerate colleagues' assignments.
+    for role in ("analyst_signer", "research_supervisor", "compliance_reviewer", "analyst_reviewer"):
+        mixed = replace(analyst, roles=analyst.roles | {role})
+        expected = [open_case, first, colleague, last] if role == "analyst_reviewer" else [open_case, first, last]
+        result = page(mixed, assigned_to_me="false")
+        assert [row["id"] for row in result["items"]] == expected, role
+        assert result["total_estimate"] == len(expected)
+        assert [row["id"] for row in page(mixed, assigned_to_me="true")["items"]] == [first, last]
     assert not page(analyst, assigned_to_me="true", state="queued")["items"]
     assert not page(analyst_reviewer, assigned_to_me="true")["items"]
     assert controller.handle("list_review_cases", supervisor).status == 403
