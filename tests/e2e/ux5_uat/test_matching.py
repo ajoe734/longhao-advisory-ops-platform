@@ -54,7 +54,7 @@ def exercise(client, world, width):
         step.update(etag=response.headers["ETag"])
         if request.url.path == assessment:
             step.update(assessment={k: body[k] for k in receipt.ASSESSMENT_FIELDS},
-                        entry=ENTRY.replace(":id", body["id"]), lookup="")
+                        entry=ENTRY.replace(":id", body["id"]), lookup=body["customer_id"])
         else:
             step.update(view=body)
         if request.method == "POST":
@@ -171,7 +171,7 @@ def test_commands_and_deliberate_reason_failure(matching_observations):
 
 
 @pytest.mark.parametrize("fault", [
-    "product", "tool", "short", "world_run", "world_selection", "world_subject", "entry", "width", "step",
+    "product", "tool", "short", "world_run", "world_selection", "world_subject", "entry", "empty_lookup", "other_lookup", "width", "step",
     "actor", "assessment", "profile", "evaluation", "rule", "candidate", "reason", "mixed_view", "if_match",
     "key", "correlation", "replayed", "action", "reload", "drawer", "leak", "denial", "writes", "external",
     "before", "committed", "after", "duplicate_event", "missing_audit", "extra_run", "missing_command",
@@ -201,6 +201,10 @@ def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fa
         world["assessment"]["customer_id"] = world["assessment"]["id"]
     elif fault == "entry":
         steps[0]["entry"] = "/admin/#/work"
+    elif fault == "empty_lookup":
+        steps[0]["lookup"] = ""
+    elif fault == "other_lookup":
+        steps[3]["lookup"] = world["assessment"]["id"]
     elif fault == "width":
         trace["checks"].pop()
     elif fault == "step":
