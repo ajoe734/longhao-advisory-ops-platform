@@ -404,11 +404,11 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 
 本版沒有整體通過結論。receipt.acceptance 與母卡驗收仍為 not_run，正式驗收留在 UX5-DELIVERY、UX5-RESEARCH、UX5-SUBSCRIPTION。
 
-### 收證紀錄
+### ba48c4d6 歷史收證紀錄
 
 以下三個區塊屬於 ba48c4d6，由原件以 record 重算，與該次工作日誌逐字相同。
 
-<!-- evidence linux 43683498957dfe495fd21944c5f6c2c63ba19eae2e501e41ebbc0efdafbc6c2e -->
+<!-- archived-evidence linux 43683498957dfe495fd21944c5f6c2c63ba19eae2e501e41ebbc0efdafbc6c2e -->
 #### linux
 
 | 欄位 | 值 |
@@ -466,9 +466,9 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 | `M09` | 0 | 230 | 189 | 0 | 0 | 0 | 338 | 257 | 62 | 6 | 12 |
 | `M09:pg` | 0 | 97 | 65 | 0 | 0 | 0 | 82 | 72 | 55 | 6 | 12 |
 
-<!-- /evidence linux -->
+<!-- /archived-evidence linux -->
 
-<!-- evidence chrome da8f01c9b90fce3e9ecc66735d520a481b4d347c78907477c95602ba227bf674 -->
+<!-- archived-evidence chrome da8f01c9b90fce3e9ecc66735d520a481b4d347c78907477c95602ba227bf674 -->
 #### chrome
 
 | 欄位 | 值 |
@@ -512,9 +512,9 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 | `long` | 補齊 | 1388 | 1122 | 40 | 有 | 有 |
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
-<!-- /evidence chrome -->
+<!-- /archived-evidence chrome -->
 
-<!-- evidence msedge 3355978c57df3efd85d334434d96ccb806b83cfa3bf068dd5860ba5f6cd30d4a -->
+<!-- archived-evidence msedge 3355978c57df3efd85d334434d96ccb806b83cfa3bf068dd5860ba5f6cd30d4a -->
 #### msedge
 
 | 欄位 | 值 |
@@ -562,7 +562,7 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 | `long` | 補齊 | 1387 | 1122 | 40 | 有 | 有 |
 | `delivery.mjs` | 補齊 | 1122 | 1122 | 0 | 有 | 有 |
 
-<!-- /evidence msedge -->
+<!-- /archived-evidence msedge -->
 
 ### 第六輪退修核對表
 
@@ -580,3 +580,12 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 | 8 | F6、F7 check_answers | G8 拒絕帶版本 | 其他拒絕帶資料、收集中斷 | 原 G8 斷言失敗保留 |
 | 9 | F7 workflow | 外庫 PR | 權限或 action 漂移 | 同庫唯讀、失敗仍上傳 |
 | 10 | F8 skip_decision | 假統計 | 非 README 變更 | 原件與三段記錄逐字比對、同版獨審與 CI |
+
+#### 第六輪重現與修正邊界
+
+在工具目錄執行 `python3 -B test_receipt.py "$TOOL_SHA" "$RUN_ID" "$ATTEMPT" "$EVIDENCE" "$OLDER"`。最後兩參數是解壓後的同輪三組目錄與前輪目錄。先以 d6cfc980 的讀取器與 run 52628509596/1 原件、52572829126/1 舊件測試。最小重現只改 member_b 的 messages 原鍵為 failed 鍵。這一例與下列其餘十三例，修改副本重算 report、inventory 後，全都誤收為 verify 1、record 0，三段可解析。測試因此退出 1。未改副本同為 1、0。
+
+- B-N01 四例涵蓋最小重現、兩鍵連送查交換、刪除 :590 次數、改 999 並冒用重驅。依固定版 legendflow_delivery/service.py:1113、1749 與 test_uc08.py:523–649，check_members 以會員的訊息記錄取得原交付與 recipient_id，用 publication_id、recipient_id、legendflow 重建整鍵，對照實際 effects、traffic、清單和查詢。早停只檢查已發生的前段。
+- 回執三例涵蓋刪 ID、舊輪整筆與同輪 B-E02 回應。按 service.py:654、757、803，check_receipts 將合成事件、交付、回執與後續清單相連。只摘取 delivery_id、event_id、provider_status，不保存 webhook 本文、簽章或網址。重複通知沿用同一回執。
+- G18 四例逐變體替換舊 facts。依 test_g18.py:45–76，check_restore 核對固定原鍵、復原前後的交付、參照與每次 fake 回覆，包含 reset 後的第二查。pytest 日誌 delivery-observation 另存輪次、案名與原件摘要，供 validate_linux 比對。這不能代替 Actions 原件的來源核對。
+- G8 三例逐一在 :190、195、201 拒絕回應加入版本。check_answers 對每筆回應檢查，:202 的已知斷言失敗仍由 replay 與 known_stop 判讀。依 longhao_platform/http.py 的問題回應欄位，403 額外資料只記違規旗標。D-E02 在拒絕檢查中斷也同樣拒收洩漏。
