@@ -2109,6 +2109,18 @@ def _validate_continuation_seats(task: dict[str, Any]) -> None:
         raise SystemExit("Original owner is outside task eligibility")
 
 
+def _guard_failed_delivery_assignment(task: dict[str, Any], given: dict[str, Any]) -> None:
+    fixed = FAILED_DELIVERY_FIELDS
+    if current_actor() != "Supervisor":
+        fixed = fixed | {*FAILED_EVIDENCE_HOLD_FIELDS, "gate_status", "human_gate", "waiting_for",
+                         "operator_authorization_required", "eligible_agents", "eligibility"}
+    # Keep missing fields distinct from null and booleans distinct from numbers.
+    changed = sorted(key for key in fixed & given.keys()
+                     if key not in task or json.dumps(given[key], sort_keys=True) != json.dumps(task[key], sort_keys=True))
+    if changed:
+        raise SystemExit(f"assign cannot change {', '.join(changed)} of a failed evidence ruling")
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -2167,19 +2179,14 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit("Use reassign to transfer an acceptance collection; its reviewer cannot change")
         if merged_review_outstanding(task) and seat_changed:
             raise SystemExit(f"{old_reviewer} must settle the pending acceptance review before a seat can change")
-        if frozen or merged_delivery_is_fixed(task):
+        if frozen:
+            given = {"acceptance": parse_csv_env("TASK_ACCEPTANCE")} if "TASK_ACCEPTANCE" in os.environ else {}
+            _guard_failed_delivery_assignment(task, {**given, **metadata})
+        elif merged_delivery_is_fixed(task):
             given = {**({"acceptance": parse_csv_env("TASK_ACCEPTANCE")} if "TASK_ACCEPTANCE" in os.environ else {}), **metadata}
-            fixed = FAILED_DELIVERY_FIELDS if frozen else FIXED_DELIVERY_FIELDS
-            if frozen and current_actor() != "Supervisor":
-                fixed = fixed | {*FAILED_EVIDENCE_HOLD_FIELDS, "gate_status", "human_gate", "waiting_for",
-                                 "operator_authorization_required", "eligible_agents", "eligibility"}
-            changed = sorted(key for key in fixed & given.keys() if (
-                (key not in task or json.dumps(given[key], sort_keys=True) != json.dumps(task[key], sort_keys=True))
-                if frozen else given[key] != task.get(key)
-            ))
+            changed = sorted(key for key in FIXED_DELIVERY_FIELDS & given.keys() if given[key] != task.get(key))
             if changed:
-                delivery = "a failed evidence ruling" if frozen else "a merged delivery"
-                raise SystemExit(f"assign cannot change {', '.join(changed)} of {delivery}")
+                raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
         merged = seat_changed and delivery_is_merged(task)
         if merged and worked_on_it(task, reviewer, canonical_agent_name):
             raise SystemExit(f"{reviewer} worked on this delivery and cannot review it")

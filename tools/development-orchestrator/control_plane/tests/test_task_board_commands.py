@@ -680,11 +680,14 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
             original = self.path.read_bytes()
             for change in ({"acceptance_review_request": None}, {"candidate_generation": "other"},
                            {"ci_status": "success"}, {"acceptance_review_history": []},
+                           {"mutates_canonical": 1}, {"merge_sha": None},
                            {"worker_outcomes": {}}, {"required_acceptance": []}, {"previous_owners": []}):
                 with self.subTest(continuing=continuing, change=change):
                     self.path.write_bytes(original)
                     self.assert_unchanged("assign", "Codex", "Codex2", TASK_METADATA_JSON=json.dumps(change))
             self.path.write_bytes(original)
+            self.assert_unchanged("assign", "Codex", "Codex2", TASK_ACCEPTANCE="Different obligation")
+            self.assert_unchanged("assign", "Claude", "Codex2")
             with self.subTest(continuing=continuing, pause=True):
                 self.call("assign", "Codex", "Codex2", actor="Supervisor", TASK_METADATA_JSON='{"manual_hold":true}')
                 self.assertIsNone(self.decision())

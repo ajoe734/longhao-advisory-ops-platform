@@ -317,10 +317,17 @@ the sender from the ruling reviewer and checks the original owner, reviewer
 independence, open blockers, holds, approvals and active workers. A note alone
 cannot authorize work. A replay or a change of either seat is refused.
 
+During a decline or invalidation, ordinary `assign` cannot replace the ruling,
+the submitted candidate, its CI results or either seat. Supervisor can still
+set and clear a manual hold. The original owner must remain eligible under
+the card's role lists or its legacy agent list.
+
 Check live and pruned worker records together. A pause or pending approval
 can identify the task by the run or reservation on its receipt. Removing a
 worker from the live list does not end an outstanding delivery. For example,
 an inbox delivery needs its own ending receipt even after interruption.
+If a pending approval refers to a dropped run whose card can no longer be
+verified, resolve that approval before continuing.
 Use the configured runtime and approval files. An empty path override, a
 conflicting path or a lost lease prevents continuation. Both commands recheck
 holds just before saving and keep the approval queue and runtime state locked
@@ -345,7 +352,8 @@ Verify that the dispatcher actually delivers one development run to the
 original owner. A successful board command or a dispatch policy decision
 alone does not establish delivery. Check the queue, the lease and the owner's
 receipt on the same isolated board. Never turn a declined request back into
-a pending review to make it dispatch.
+a pending review to make it dispatch. An owner worker must retain its run ID
+and role through `start`, `progress` and `handoff`.
 
 Only the owner's formal `handoff` of a different commit to the independent
 reviewer archives the ruling in `acceptance_review_history` and consumes the
