@@ -21,8 +21,10 @@ from control_plane.domain.dispatch_policy import (
 from control_plane.infra.runtime_repo import runtime_state_lock_path
 from control_plane.usecases.acceptance_collection_transfer import OwnerTransfer
 from control_plane.usecases.task_board_commands import (
+    TASK_BOARD_SCRIPT,
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
+    _load_task_board_module,
     run_task_board_command,
 )
 
@@ -838,6 +840,69 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                 approvals.write_text(json.dumps({"pending": pending}))
                 self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(),
                                       TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+
+    def test_continuation_cannot_hide_holds_by_changing_runtime_paths(self):
+        initial = self.path.read_bytes()
+        for env_key, key, hold in (
+            ("ORCH_STATE_FILE", "state_file", {"dispatch_pauses": [{"task_id": "TOOL"}]}),
+            ("ORCH_APPROVAL_QUEUE_FILE", "approval_queue", {"pending": [{"task_id": "TOOL"}]}),
+        ):
+            path = Path(self.config["paths"][key])
+            path.write_text(json.dumps(hold))
+            with self.subTest(env_key=env_key):
+                self.path.write_bytes(initial)
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Continue",
+                                      **self.continue_env(**{env_key: ""}))
+            path.unlink()
+        settings = self.root / ".orchestrator" / "config.json"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text(json.dumps({"paths": {"state_file": "actual-state.json"}}))
+        (self.root / "actual-state.json").write_text(json.dumps({
+            "workers": {"active": {"task_id": "TOOL", "status": "running"}},
+        }))
+        self.path.write_bytes(initial)
+        self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", **self.continue_env())
+
+    def test_continuation_refuses_a_lost_runtime_lease(self):
+        from control_plane.infra.runtime_repo import save_runtime_state
+
+        initial = self.path.read_bytes()
+        path = Path(self.config["paths"]["state_file"])
+        save_runtime_state(self.config, {"workers": {"active": {"task_id": "TOOL", "status": "running"}}})
+        for replacement in (None, {}, {"workers": {}}):
+            with self.subTest(replacement=replacement):
+                self.path.write_bytes(initial)
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_text(json.dumps(replacement))
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", **self.continue_env())
+
+    def test_late_holds_prevent_continuation_before_board_and_log_writes(self):
+        api = _load_task_board_module(self.root, TASK_BOARD_SCRIPT)
+        original = api.recompute_workload
+        for command in ("reassign", "resume-blocked"):
+            if command == "resume-blocked":
+                self.call("blocker", "Waiting", "Codex2")
+            args = ("Codex", "Codex2") if command == "reassign" else ("in_progress",)
+            initial = self.path.read_bytes()
+            for key, hold in (
+                ("state_file", {"dispatch_pauses": [{"task_id": "TOOL"}]}),
+                ("state_file", {"workers": {"active": {"task_id": "TOOL", "status": "running"}}}),
+                ("approval_queue", {"pending": [{"task_id": "TOOL"}]}),
+            ):
+                path = Path(self.config["paths"][key])
+
+                def before_save(state):
+                    original(state)
+                    path.write_text(json.dumps(hold))
+
+                with self.subTest(command=command, hold=hold), mock.patch.object(api, "recompute_workload", before_save):
+                    self.path.write_bytes(initial)
+                    self.assert_unchanged(command, *args, "Continue", **self.continue_env())
+                    self.assertTrue(path.is_file())
+                path.unlink()
+                self.path.write_bytes(initial)
 
     def test_unsettled_delivery_requires_its_own_ending_before_continuation(self):
         state = Path(self.config["paths"]["state_file"])
