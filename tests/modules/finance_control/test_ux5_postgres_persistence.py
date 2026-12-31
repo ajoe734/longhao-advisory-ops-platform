@@ -36,8 +36,8 @@ from modules.finance_control.domain import (
 )
 from modules.finance_control.plugin import M14Host
 from modules.finance_control.ports import (
-    FakeEvidenceAssets, FakeRecognitionPolicies, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
-    RefundProviderResult, SettlementLine,
+    FakeEvidenceAssets, FakeRecognitionPolicies, FakeRefundEligibility, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
+    RefundEligibility, RefundProviderResult, SettlementLine,
 )
 from modules.finance_control.postgres_repository import PostgresRepository, _bind, _Unit
 from modules.finance_control.repository import InMemoryRepository, StoreState
@@ -160,7 +160,8 @@ class Durable(Scenario):
 
     def new_service(self, repository, **changes):
         return FinanceControlService(repository, self.provider, self.statements, self.evidence, self.taxes,
-                                     **{"clock": lambda: NOW, "export_files": self.files, "recognition_policies": HostPolicies(POLICY),
+                                     **{"clock": lambda: NOW, "refund_eligibility": FakeRefundEligibility(),
+                                        "export_files": self.files, "recognition_policies": HostPolicies(POLICY),
                                         **changes})
 
     @property
@@ -722,6 +723,7 @@ class HostAuthenticator:
         "operator": Principal(UUID(MAKER), UUID(TENANT), "operator", frozenset({"finance_operator"})),
         "checker": Principal(UUID(CHECKER), UUID(TENANT), "checker", frozenset({"finance_checker"})),
         "sales": Principal(UUID(OWNER), UUID(TENANT), "sales", frozenset({"sales_agent"})),
+        "payer": Principal(UUID(WORKER), UUID(TENANT), "payer", frozenset({"refund_service"}), actor_type="service"),
         "psp": Principal(UUID(WORKER), UUID(TENANT), "psp", frozenset({"payment_adapter"}), actor_type="service"),
         "disabled": Principal(UUID(MAKER), UUID(TENANT), "operator", frozenset({"finance_operator"}), enabled=False),
         "member": Principal(UUID(int=7), UUID(TENANT), "member", frozenset({"member"}), actor_type="customer"),
@@ -794,7 +796,8 @@ def test_a_restarted_production_host_serves_the_same_records(desk):
 def test_an_incomplete_host_is_not_served(desk):
     complete = host(desk)
     fakes = {"repository": InMemoryRepository(), "refund_provider": FakeRefundProvider(), "settlement_statements": FakeSettlementStatements(),
-             "evidence": FakeEvidenceAssets(), "tax_mappings": FakeTaxMappings(), "export_files": None}
+             "evidence": FakeEvidenceAssets(), "tax_mappings": FakeTaxMappings(), "export_files": None,
+             "refund_eligibility": FakeRefundEligibility()}
     for candidate in (SimpleNamespace(**vars(complete)), *(replace(complete, **{name: fake}) for name, fake in fakes.items())):
         runtime, status = start(candidate)
         assert status == "broken" and not hasattr(runtime, "m14_finance_control")
@@ -834,3 +837,162 @@ def test_renewal_notice_survives_restart_before_contract_activation(desk):
     restored = desk.restart().state
     assert (TENANT, "M14", "M02", wrong) not in restored.inbox
     assert restored.renewal_notices == state.renewal_notices
+
+
+def test_host_refund_uses_a_trusted_source_and_rechecks_after_restart(desk):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-original")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    path = f"{API}/finance/refunds/{refund['id']}"
+    original = payment["id"]
+    key = "provider-guarded"
+    configured = host(desk)
+    provider = configured.refund_provider
+    provider.register(key, RefundProviderResult("confirmed", "psp-guarded", NOW))
+    checks = []
+    decision = NOW - timedelta(days=1)
+
+    class HostEligibility:
+        is_fake = False  # synthetic analogue of a host-vouched adapter
+
+        def refund_payment_eligibility(self, context, original_payment_id):
+            checks.append((context.tenant_id, original_payment_id, context.principal_type))
+            # Simulate the actual reverse lookup through another M14 repository.
+            assert desk.state.payments[TENANT, original_payment_id].paid_at
+            return RefundEligibility(context.tenant_id, original_payment_id, True, decision, decision + timedelta(days=10))
+
+    connected = replace(configured, refund_eligibility=HostEligibility())
+
+    def post(configuration, action, etag, request_key):
+        runtime, status = start(configuration)
+        assert status == "loaded"
+        runtime.m14_finance_control._clock = lambda: now
+        actor, body = ("checker", {"decision": "approve", "reason_code": "ok"}) if action == "approval" else (
+            "payer", {"approval_record_id": refund["id"], "original_payment_id": original,
+                      "provider_idempotency_key": key, "last_provider_status": "not_submitted"})
+        with TestClient(create_app(runtime)) as client:
+            return client.post(f"{path}/{action}", headers={**headers(actor, request_key), "If-Match": etag}, json=body)
+
+    now = NOW
+    assert post(configured, "approval", '"1"', "without-approval-source").status_code == 503
+    approved = post(connected, "approval", '"1"', "first-approval")
+    assert approved.status_code == 200
+    etag = approved.headers["etag"]
+    desk.restart(crash=True)
+    assert post(configured, "execution", etag, "without-payout-source").status_code == 503
+    decision = NOW + timedelta(seconds=1)
+    now = decision + timedelta(seconds=1)
+    for _ in range(2):
+        blocked = post(connected, "execution", etag, "changed-decision")
+        assert blocked.status_code == 409 and blocked.json()["code"] == "refund_reapproval_required"
+    desk.restart()
+    pending = desk.state.refunds[TENANT, refund["id"]]
+    assert (pending.status, pending.version, pending.approved_amount, pending.approved_by) == ("approval_pending", 3, None, None)
+    assert not provider.submit_calls and not desk.state.journals
+    approved = post(connected, "approval", '"3"', "second-approval")
+    assert approved.status_code == 200
+    for _ in range(2):
+        paid = post(connected, "execution", approved.headers["etag"], "pay-reviewed")
+        assert paid.status_code == 202 and paid.json()["state"] == "accounting_adjusted"
+    assert provider.submit_calls == [key] and len(desk.state.journals) == 1
+    assert checks == [(TENANT, original, kind) for kind in ("staff", "service", "staff", "service", "service")]
+
+
+def test_recovered_attempt_is_query_only_across_a_crash_during_eligibility_outage(desk):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-recovered")
+    draft = desk.draft(invoice, payment, [(0, None, "40", "0", "0")])
+    refund = desk.call("request_refund", OPERATOR, draft)
+    approved = desk.call("approve_refund", REVIEWER, refund["id"], {"decision": "approve", "reason_code": "ok"},
+                         expected_version=refund["version"])
+    # Finance has the approval, while the provider has already accepted the original key.
+    key = "provider-recovered"
+    desk.provider.register(key, "timeout")
+    assert desk.provider.submit(key, Decimal("40"), "TWD", payment["id"]).status == "unknown"
+    body = {"approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "last_provider_status": "confirmed_absent", "provider_idempotency_key": key}
+    desk.service.refund_eligibility = None
+    for _ in range(2):
+        with pytest.raises(DependencyUnavailableError) as blocked:
+            desk.call("execute_refund", PAYER, refund["id"], body, expected_version=approved["version"],
+                      key="lookup-during-outage")
+        assert blocked.value.code == "refund_eligibility_unavailable"
+        desk.restart(crash=True)
+    held = desk.state.refunds[TENANT, refund["id"]]
+    assert (held.status, held.provider_idempotency_key) == ("reconciliation_required", key)
+    assert not desk.state.journals
+    with pytest.raises(ConflictError, match=refund["id"]):
+        desk.call("request_refund", OPERATOR, draft)
+    with pytest.raises(ConflictError) as changed:
+        desk.call("execute_refund", PAYER, refund["id"], body | {"provider_idempotency_key": "provider-replacement"},
+                  expected_version=held.version)
+    assert changed.value.code == "provider_idempotency_key_mismatch"
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-late", NOW))
+    settled = desk.call("execute_refund", PAYER, refund["id"], body, expected_version=held.version)
+    assert settled["state"] == "accounting_adjusted" and desk.provider.submit_calls == [key]
+    assert len(desk.restart().state.journals) == 1
+
+
+def test_unknown_result_is_query_only_and_late_receipt_preserves_dispute(desk, monkeypatch):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-disputed")
+    draft = desk.draft(invoice, payment, [(0, None, "40", "0", "0")])
+    requested = desk.call("request_refund", OPERATOR, draft)
+    key = "provider-unknown"
+    unknown = desk.execute(requested, key)
+    desk.restart(crash=True)
+    with pytest.raises(ConflictError, match=requested["id"]):
+        desk.call("request_refund", OPERATOR, draft)
+    queries = []
+
+    def query(provider_key):
+        queries.append(provider_key)
+        return None if len(queries) == 1 else RefundProviderResult("not_submitted", None, None)
+
+    monkeypatch.setattr(desk.provider, "query", query)
+    for _ in range(2):
+        unknown = desk.call("execute_refund", PAYER, requested["id"], {
+            "approval_record_id": requested["id"], "original_payment_id": payment["id"],
+            "last_provider_status": "confirmed_absent", "provider_idempotency_key": key},
+            expected_version=unknown["version"])
+        assert unknown["state"] == "reconciliation_required"
+    assert queries == [key, key] and desk.provider.submit_calls == [key]
+    desk.call("receive_payment_webhook", PSP, {
+        "event_id": str(uuid4()), "provider_transaction_ref": "psp-disputed", "payment_intent_id": payment["id"],
+        "status": "disputed", "amount": invoice["total_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})
+    desk.call("receive_refund_webhook", PSP, {
+        "event_id": str(uuid4()), "refund_id": requested["id"], "provider_refund_ref": "psp-receipt",
+        "status": "confirmed", "amount": requested["requested_amount"], "provider_occurred_at": wire_time(NOW),
+        "evidence_asset_id": ASSET})
+    desk.restart()
+    assert desk.state.payments[TENANT, payment["id"]].status == "disputed"
+    assert len(desk.state.journals) == 1
+
+
+def test_duplicate_after_posting_keeps_the_original_recognition_on_restart(desk):
+    from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
+
+    desk.activate()
+    invoice, first = desk.paid([(1, "100", "5")], "TWD", "psp-first")
+    draft = desk.draft(invoice, first, [(0, None, "100", "0", "5")]) | {"reason_code": "duplicate_charge"}
+    with pytest.raises(ConflictError) as only:
+        desk.call("request_refund", OPERATOR, draft)
+    assert only.value.code == "duplicate_payment_unverified"
+    other = historical_checkout(desk.tenant, TENANT, first["id"])
+    desk.call("receive_payment_webhook", PSP, {
+        "event_id": str(uuid4()), "provider_transaction_ref": "psp-second", "payment_intent_id": other["id"],
+        "status": "paid", "amount": invoice["total_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})
+    assert desk.post(desk.calculate())["state"] == "posted"
+    before = desk.state.revenue_recognitions
+    assert len(before) == 1
+    desk.restart()
+    requested = desk.request(*desk.reserve(draft))
+    pending = desk.execute(requested, "provider-excess")
+    desk.call("receive_refund_webhook", PSP, {
+        "event_id": str(uuid4()), "refund_id": pending["id"], "provider_refund_ref": "psp-excess",
+        "status": "confirmed", "amount": requested["requested_amount"], "provider_occurred_at": wire_time(NOW),
+        "evidence_asset_id": ASSET})
+    desk.restart()
+    state = desk.state
+    assert state.revenue_recognitions == before
+    assert state.payments[TENANT, first["id"]].status == "refunded"
+    assert state.payments[TENANT, other["id"]].status == "paid"
+    lines = state.journals[TENANT, state.journal_source_index[TENANT, "refund", pending["id"]]].lines
+    assert {row.account_code for row in lines} == {"unearned_prepayment_liability", "tax_payable", "cash_refunded"}

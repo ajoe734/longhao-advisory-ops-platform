@@ -29,12 +29,56 @@ def recognition_rows(state: StoreState, tenant_id: str, invoice_id: str):
             yield row, schedule
 
 
+def has_retained_payment(
+    state: StoreState, invoice: Invoice, original: Payment, amount: Decimal, allocations: list[RefundAllocation],
+    *, confirmed: bool = False,
+) -> bool:
+    """A full duplicate capture has its own liability, separate from the billed service."""
+    tenant = invoice.tenant_id
+    if (original.tenant_id != tenant or original.invoice_id != invoice.id or original.customer_id != invoice.customer_id
+            or original.currency != invoice.currency or not original.application_id or not original.provider_transaction_id
+            or original.paid_at is None or original.amount != invoice.total_amount or amount != original.amount
+            or invoice.status != "paid" or invoice.paid_amount < 2 * amount):
+        return False
+
+    # The entire duplicate, with the exact net and tax for each billed line, must go
+    # back as unearned money. A duplicate must never reverse earned revenue.
+    balances = {line.id: (line.untaxed_amount, line.tax_amount) for line in invoice.lines}
+    for row in allocations:
+        if row.invoice_line_ref not in balances or row.currency != invoice.currency or row.earned_reversal_amount:
+            return False
+        net, tax = balances[row.invoice_line_ref]
+        balances[row.invoice_line_ref] = net - row.unearned_amount, tax - row.tax_adjustment_amount
+    if any(net or tax for net, tax in balances.values()):
+        return False
+
+    # A later ordinary refund on the retained payment consumes the service balance
+    # itself. It must not retroactively turn a settled duplicate into another reversal.
+    reserved = {r.original_payment_id for (owner, _), r in state.refunds.items()
+                if owner == tenant and r.status != "rejected"} if not confirmed else set()
+    return any(
+        owner == other.tenant_id == tenant and key == other.id and key != original.id and key not in reserved
+        and other.invoice_id == invoice.id and other.customer_id == original.customer_id
+        and other.application_id == original.application_id and other.currency == invoice.currency
+        and other.amount == amount and other.status == "paid" and other.paid_at is not None
+        and other.provider_transaction_id and other.provider_transaction_id != original.provider_transaction_id
+        for (owner, key), other in state.payments.items()
+    )
+
+
 def invoice_refunds(state: StoreState, invoice: Invoice):
-    paid_ids = {row.id for (tenant, _), row in state.payments.items()
-                if tenant == invoice.tenant_id and row.invoice_id == invoice.id}
+    """Only refunds consuming the billed service, for both allocations and prepayment holds."""
     for (tenant, _), refund in state.refunds.items():
-        if tenant == invoice.tenant_id and refund.original_payment_id in paid_ids and refund.status != "rejected":
-            yield refund
+        if tenant != invoice.tenant_id or refund.status == "rejected":
+            continue
+        payment = state.payments.get((tenant, refund.original_payment_id))
+        if payment is None or payment.invoice_id != invoice.id:
+            continue
+        if refund.reason_code == "duplicate_charge" and has_retained_payment(
+                state, invoice, payment, refund.requested_amount, refund.allocations,
+                confirmed=refund.confirmed_at is not None):
+            continue
+        yield refund
 
 
 def invoice_allocations(state: StoreState, invoice: Invoice, *, confirmed_only: bool = False):
