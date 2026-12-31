@@ -831,8 +831,15 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
             sha2 = self.git("rev-parse", "HEAD")
             self.call("handoff", "Codex2", "Review repair", CANDIDATE_SHA=sha2,
                       CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"], **env)
+            worker = state["workers"]["fix"]
+            submitted = self.task()
+            self.assertIsNotNone(runtime._reported_end(worker, submitted))
+            for field, value in (("agent", "Codex2"), ("role", "reviewer"), ("candidate_sha", self.sha),
+                                 ("candidate_generation", before["candidate_generation"]), ("command", "approve")):
+                with self.subTest(stale_receipt=field), mock.patch.dict(submitted["worker_outcomes"]["fix"], {field: value}):
+                    self.assertIsNone(runtime._reported_end(worker, submitted))
             self.assertTrue(runtime.poll_workers(self.config, state, provider_report={}))
-            self.assertEqual(state["workers"]["fix"]["terminal_outcome"], "advanced")
+            self.assertEqual(worker["terminal_outcome"], "advanced")
         self.assert_fresh_handoff(before, sha2)
 
     def assert_fresh_handoff(self, before, sha):
@@ -1477,7 +1484,8 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         env = {"ORCH_RUN_ID": "old", "ORCH_DISPATCH_ROLE": "owner", "ORCH_DISPATCH_AGENT": "Codex",
                "ORCH_DISPATCH_TASK_ID": "TOOL", "ORCH_DISPATCH_CANDIDATE_SHA": self.sha,
                "ORCH_DISPATCH_CANDIDATE_GENERATION": self.task()["candidate_generation"]}
-        for missing in ("ORCH_DISPATCH_ROLE", "ORCH_RUN_ID"):
+        # Even a complete environment is stale when its lease predates the ruling.
+        for missing in ("ORCH_DISPATCH_ROLE", "ORCH_RUN_ID", None):
             for command, args in (("start", ["Repair"]), ("progress", ["Tests"]),
                                   ("note", ["Stale instructions"]), ("blocker", ["Hold", "Codex2"]),
                                   ("system-block", ["Old worker stopped"]),
