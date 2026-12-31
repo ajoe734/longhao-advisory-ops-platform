@@ -1,4 +1,5 @@
 """UC-16 refund safeguards through the registered M14 and M04 HTTP routes."""
+from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
@@ -7,7 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from modules.aml_cft.domain import ActorContext as ReviewActor
-from modules.finance_control.domain import ConflictError, wire_time
+from modules.finance_control.domain import ConflictError, money_to_api, wire_time
 from modules.finance_control.http import create_fastapi_router
 from modules.finance_control.ports import RefundEligibility, RefundProviderResult
 from tests.diagnostics.test_ux5_finance_control_persistence import (
@@ -133,9 +134,18 @@ def test_recovered_attempt_keeps_its_key_when_release_is_blocked(desk, monkeypat
             gate.setattr(desk.harness.service("M14", "service"), "refund_eligibility", None)
         elif change == "disputed":
             query = desk.provider.query
+            payment = snapshot.payments[desk.world.tenant_id, desk.deal["payment_id"]]
+            adapter = replace(PSP, tenant_id=desk.world.tenant_id, actor_id=desk.harness.actor_id("payment-adapter"))
+            evidence = desk.evidence("dispute")
 
             def dispute_during_lookup(original):
-                assert desk.notify(desk.deal["payment_id"], "disputed")[1].body["status"] == "accepted"
+                receipt = desk.harness.service("M14", "service").receive_payment_webhook(adapter, {
+                    "event_id": str(uuid4()), "payment_intent_id": payment.id, "status": "disputed",
+                    "provider_transaction_ref": payment.provider_transaction_id,
+                    "amount": money_to_api(payment.amount, payment.currency),
+                    "provider_occurred_at": wire_time(desk.now), "evidence_asset_id": evidence,
+                }, idempotency_key="synthetic-dispute")
+                assert receipt.data["status"] == "accepted"
                 return query(original)
 
             gate.setattr(desk.provider, "query", dispute_during_lookup)

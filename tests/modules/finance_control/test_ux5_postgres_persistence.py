@@ -897,6 +897,40 @@ def test_host_refund_uses_a_trusted_source_and_rechecks_after_restart(desk):
     assert checks == [(TENANT, original, kind) for kind in ("staff", "service", "staff", "service", "service")]
 
 
+def test_recovered_attempt_is_query_only_across_a_crash_during_eligibility_outage(desk):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-recovered")
+    draft = desk.draft(invoice, payment, [(0, None, "40", "0", "0")])
+    refund = desk.call("request_refund", OPERATOR, draft)
+    approved = desk.call("approve_refund", REVIEWER, refund["id"], {"decision": "approve", "reason_code": "ok"},
+                         expected_version=refund["version"])
+    # Finance has the approval, while the provider has already accepted the original key.
+    key = "provider-recovered"
+    desk.provider.register(key, "timeout")
+    assert desk.provider.submit(key, Decimal("40"), "TWD", payment["id"]).status == "unknown"
+    body = {"approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "last_provider_status": "confirmed_absent", "provider_idempotency_key": key}
+    desk.service.refund_eligibility = None
+    for _ in range(2):
+        with pytest.raises(DependencyUnavailableError) as blocked:
+            desk.call("execute_refund", PAYER, refund["id"], body, expected_version=approved["version"],
+                      key="lookup-during-outage")
+        assert blocked.value.code == "refund_eligibility_unavailable"
+        desk.restart(crash=True)
+    held = desk.state.refunds[TENANT, refund["id"]]
+    assert (held.status, held.provider_idempotency_key) == ("reconciliation_required", key)
+    assert not desk.state.journals
+    with pytest.raises(ConflictError, match=refund["id"]):
+        desk.call("request_refund", OPERATOR, draft)
+    with pytest.raises(ConflictError) as changed:
+        desk.call("execute_refund", PAYER, refund["id"], body | {"provider_idempotency_key": "provider-replacement"},
+                  expected_version=held.version)
+    assert changed.value.code == "provider_idempotency_key_mismatch"
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-late", NOW))
+    settled = desk.call("execute_refund", PAYER, refund["id"], body, expected_version=held.version)
+    assert settled["state"] == "accounting_adjusted" and desk.provider.submit_calls == [key]
+    assert len(desk.restart().state.journals) == 1
+
+
 def test_unknown_result_is_query_only_and_late_receipt_preserves_dispute(desk, monkeypatch):
     invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-disputed")
     draft = desk.draft(invoice, payment, [(0, None, "40", "0", "0")])
