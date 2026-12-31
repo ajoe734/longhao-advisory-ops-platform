@@ -675,7 +675,7 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | `UC-02.recovered` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc02_v3` / `verifyUc02PausedNoFallback`) | 改建獨立型錄系譜 `pantheon-model-portfolio-dev10`（不干擾原 `001` 案）：先匯入並三段核准上架較舊 `v3`、再匯入待審 `v4`，以 `member-a` 瀏覽器 `fetch` 實查 `GET /api/v1/member/catalog/portfolios` 完成核准前／核准後／暫停後三點會員可見清單讀回（移除 `?? 3`／`?? null` 預填，拒收 `['v2']` 等退修／隔離版混入） |
 | `UC-04.exception` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc04_delayed` / `verifyUc04DelayedReadback`) | 透過 `prepare_catalog` wrapper 先建延遲申請並暫切 `legendflow_subscriptions.mode="unknown"`；`verifyUc04DelayedReadback` 與雙端檢核嚴格拒收「已完成」／`completed` 字樣與假回執，確認 `delayed_app != upgrade.application_id` |
 | `X8` | 合成事件 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`x8_replay`／`x8ReplayError`／`_validate_x8_readbacks`） | 待查退款與重放退款是兩筆不同退款，分列記錄。待查退款只做原鍵查回與禁止重送。另一筆已確認退款在夾具內重放同一 PSP 回調，前後各清點一次同租戶、同來源的分錄與送出次數，都必須是同一筆。**固定 `M` 的管理端沒有重放入口**，所以此項不得通過，只能以完整讀回維持未執行 |
-| `UC-03.exception` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc03_no_match` / `verifyUc03NoMatchReadback` / `recordUc03NoMatch`) | 以 `_create_real_no_match_customer` 建立真實 M03 `not_suitable` 評估（HTTP 200 讀回，無 `_nm_read` monkeypatch）；**F10 防誤通過與共用種子移交**：JS 與 Python 兩端收據檢查一律拒絕缺同會員 F10 操作之 `passed`（含缺旗標／`false`／`true`／`--allow-item-failures`），保留誠實 `not_run` 與移交缺件 |
+| `UC-03.exception` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc03_no_match` / `verifyUc03NoMatchReadback` / `recordUc03NoMatch`) | 以 `_create_real_no_match_customer` 建立真實 M03 `not_suitable` 評估（HTTP 200 讀回，無 `_nm_read` monkeypatch）；**F10 防誤通過與共用種子移交**：JS 與 Python 兩端收據檢查一律拒絕缺同會員 F10 操作之 `passed`（含缺旗標／`false`／`true`／`--allow-item-failures`），保留誠實 `not_run` 與移交缺件。**歸屬更正見第十三節：這是本卡工具缺口，不需改共用種子** |
 | `X3` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.no_match`） | 讀當前同戶的評估與匹配。結論只取適合度詳情的標題欄，必須恰為「不適合」，不再搜尋整頁文字。另驗零候選、停止推薦原因與評估 ID |
 | `UC-07.return` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc07_failed_sig` / `checkUc07Readback` / `verifyUc07FailedSigNoPublication`) | 對齊凍結 `M=7253c900` `report_signature/service.py:672-700`（隔離與有效失敗皆回 `202` 且重開）：強制核對回調 `status == 202`、`body["status"] == "accepted"`（拒收 `"quarantined"`）、`event_id`／`receipt_id`、M07 稽核事件 `reason_code == "provider_verification_failed"`、`state == "ready_to_sign"`、完整分頁（`next_cursor === null`）及 0 筆發布 |
 | `F05` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`runScreen` `F05`） | 修訂稿與已簽模型包分開記錄。收證器自己上傳修訂稿且不代簽，因此此項在固定 `M` 不得通過。未執行時須留下修訂稿的簽署 ID 與簽署檔摘要為空的讀回。`research.tsx:freeze` 送出空 `required_review_ids` 屬 `UX5-RESEARCH` |
@@ -685,8 +685,8 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | `X10` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.crm_mature.x10_handoff_reason`) | 保留實測 `v1_mature_denominator`（移除 `?? 0` 補零），缺值 `v2_mature_denominator` 保持 `null`；補齊四參 helper 測試。**時鐘移交**：v2 以未來 `effective_from` 當下建立並核准，需推進 M10 時鐘才具雙版成熟分母，保留 `not_run` |
 | `F06` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.f06_unassigned`) | 凍結版 `apps/api/src/modules/crm/ux_sources.py:148-205` 的 `generate_source` 一律指派承辦人，沒有人選時回 `no_assignee`（`origin/dev` 對應 `:413` 的 `_choose`；原件理由字串引用的 `405-417` 是 dev 行號），無公開 API 可產生未指派待認領待辦；`F06` 補齊非空查詢結果與缺前置對照 `original_ids` 後維持誠實 `not_run` |
 | `F11` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.f11_correction`） | 原發布讀到 `corrected`，另開一筆發布讀到 `withdrawn`，兩者分列。M08 的更正與撤回是互斥終態，同一筆的對照未驗，因此此項在固定 `M` 不得通過 |
-| `X1` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`verifyX1RecipientReceipts`／`_validate_x1_recipients`） | 依 M09 實際欄位（`state`、`accepted_at`、`receipts[].id`、`receipts[].event_id`）逐戶開啟交付與回執。兩戶以上且交付、會員、回執、事件都相異才可通過。目前只有一位模型訂戶，維持未執行並留下該戶原始 ID。缺第三位模型訂戶，須改 `synthetic_identities.py` |
-| `X7` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`runCross` `X7`） | 固定 `M` 的管理端沒有撤除單戶權益的入口，因此此項不得通過。已移除走不到的會員端後續步驟，不再把 HTTP 內容當成畫面。未執行時須留下同版交付、入口數為零及第二戶為空。日後有入口時，會員端應讀 `/api/v1/member/feed` 與 `/api/v1/member/reports/{id}/access` |
+| `X1` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`verifyX1RecipientReceipts`／`_validate_x1_recipients`） | 依 M09 實際欄位（`state`、`accepted_at`、`receipts[].id`、`receipts[].event_id`）逐戶開啟交付與回執。兩戶以上且交付、會員、回執、事件都相異才可通過。目前只有一位模型訂戶，維持未執行並留下該戶原始 ID。**歸屬更正見第十三節：第二位訂戶可由工具夾具建立，不需改 `synthetic_identities.py`** |
+| `X7` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`runCross` `X7`） | 固定 `M` 的交付頁沒有撤除單戶權益的入口，契約頁有「暫停」鈕但有權的主管讀不到該頁（**第十三節更正**），因此此項不得通過。已移除走不到的會員端後續步驟，不再把 HTTP 內容當成畫面。未執行時須留下同版交付、入口數為零及第二戶為空。日後有入口時，會員端應讀 `/api/v1/member/feed` 與 `/api/v1/member/reports/{id}/access` |
 | `UC-19.exception` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.uc19_people`） | 只接受 `dev10.uc19_people` 指定的研究版次。缺夾具就維持未執行，不改取其他受阻項目。畫面承辦必須是申報交易的同一人 |
 | `UC-19.return` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.uc19_people` / `uc19Recusable` / `uc19Target` / `uc19Evidence` / `uc19Receipt`） | 核對迴避與改派兩次寫入、證據及版次。改派後切回原承辦，畫面必須仍看得到該列、承辦已是新的人，且沒有任何可用動作。看不到該列視為失敗 |
 | `F19` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.uc19_people`） | `UC-19.entry`、`UC-19.exception`、`UC-19.return`、`UC-19.recovered` 都須通過。人員、資格異動、資格起訖與複核期限須與 `UC-19.entry` 同一筆，資格起日也要與畫面相符 |
@@ -1261,3 +1261,174 @@ ID 全部取自本輪 `operations.json`。
 | 三組工具的失敗反例與隔離回歸 | `node --test` DEV-7 `44/44`、DEV-8 `19/19`、DEV-9 `91/91`；DEV-9 `unittest` `54/54`，零略過（以主庫 `.venv` 執行，並提供 `UX4_PR710_ORIGINALS`、`UX4_R5_OPERATIONS_ZIP`）；原型 `8/8`；`node --check`、`git diff --check` 退出 `0` | 通過 |
 
 歷史 ZIP `17941777185` 本輪使用本機既有副本，SHA-256 為 `7b2f0b751da0295614c3cbf4ebef16d34e961701939892c3cde0855be768ae22`，與本文件較早的記錄相同。三份批次 README 的「收證提交」主表仍是 `f39033d3`，等新版原件核對後再由 README-only 提交更新。沒有逐張看圖，`visual_review_required=true` 保留。母卡兩項驗收維持 `pending`。
+
+### 十三、9 筆未執行案的逐案重現、歸屬更正與 `ebfdeac6` 原件狀態
+
+**結論：9 案都有可重跑的重現，其中 3 案先前的歸屬寫錯。`X1`、`UC-03.exception` 是本卡工具夾具的缺口，不是產品或共用種子的前置。`X7` 的產品缺口是有權的主管讀不到契約頁，不是沒有按鈕。`ebfdeac6` 的三份原件還沒取得，驗收項 1、2 尚未完成，本卡不能送審。** 本節只改 README，工具版仍是 `ebfdeac6`。
+
+#### 13.1 版本與原件狀態
+
+| 項目 | 版本 | 狀態 |
+| --- | --- | --- |
+| 工具版 | `ebfdeac64a3ec819045fc790aa693cbb68558d5a` | 三個收證工作流已跑完 |
+| 受測產品版 | `M=7253c90065bbc2c5591360c4e25bb14255fe3efa` | 凍結，未改 |
+| 對照的 dev | `da277b8a2947878acc85a8c4879e8ac943dd64a8` | 只用於本節重現 |
+| 最近一次核驗過的原件 | `423bc564`（第十二節） | 只適用該版，不能移作 `ebfdeac6` 的結果 |
+| `ebfdeac6` 原件 | DEV-7 `52892454120`／`18300251346`、DEV-8 `52892454112`／`18300655020`、DEV-9 `52892454156`／`18299969266` | **未取得。** 單次取件請求於 `2026-12-31T05:45:43Z` 被拒（`apr-20261231T054513Z-6b0fa6db`），裁決要求由派工器的原生收據入口提供。沒有改用其他方式取件 |
+
+唯讀日誌索引顯示 DEV-7 `29/4/2`、DEV-8 `32/1/2`、DEV-9 `70/1/18`，加上原型 231 項合計 `131/6/253`。這是日誌數字，不是原件對帳。21 案中，下表 9 案在日誌為未執行。其餘 12 案（`UC-01.recovered`、`UC-02.recovered`、`UC-04.exception`、`X3`、`UC-07.return`、`UC-12.normal`、`F07`、`UC-19.exception`、`UC-19.return`、`F19`、`flow-control`、`X9`）只能記為「日誌未列失敗或未執行」。
+
+#### 13.2 逐案重現與移交
+
+結果來自 13.3 的腳本，除 `X7` 另有註明外，`M` 與 dev 相同。原始 ID 取自 `423bc564` 原件，完整清單在 12.4 節，`ebfdeac6` 的 ID 待原件核對。行號為 `M`／dev。
+
+| 原始 ID | 原件 ID（`423bc564`） | 重現結果 | 實際缺少的前置 | 責任檔 | 承接 |
+| --- | --- | --- | --- | --- | --- |
+| `UC-03.exception` | 客戶 `c7cde499-2bee-4ee8-8d49-39af2d08e240` | 替無匹配客戶加裝合成會員身分後，F10 讀回 `no_match`、0 候選。選模型回 `409 matching_selection_ineligible`，申辦回 `409 match_handoff_unavailable` | **工具缺口。** 夾具沒有把該客戶的身分放進登入清單，收證器也沒有 F10 步驟。`X9` 已有同樣的加裝做法 | DEV-7 `run_operations.py`、`operations.mjs`；身分安裝函式在 DEV-9 `run_operations.py` | 本卡 |
+| `X1` | 發布 `2441a048-f066-40b9-a453-754cc47f4d96` | 現有發布 1 位收件人。夾具另建第三位合成會員並完成模型訂閱後，新發布有 2 筆 `accepted` 交付，分屬 2 位客戶 | **工具缺口。** 需要第二位模型訂戶及其專用發布。須排在 `scroll` 之後，以免改變捲動樣本 | DEV-9 `run_operations.py`、`operations.mjs` | 本卡 |
+| `X7` | 交付 `33664edf-0042-4e9a-8788-f057a4fda64c` | `contract-operator` 可開契約頁，但沒有暫停動作。`contract-supervisor` 有暫停權，讀契約與權益卻都回 `403`，因此按不到。直接呼叫 API 可暫停，`M` 上甲變 `403`、feed 為空，乙仍為 `200` | **產品缺口。** 主管須能讀取契約與權益。工具端也要先補 `X1` 的第二位訂戶 | `contracts_entitlements/service.py:498,705`／`:831,1367`，`config/rbac-matrix.csv` 的 `get_contract`、`list_customer_entitlements` | 目錄屬於 `UX5-SUBSCRIPTION`、`UX5-REFUND` 的範圍，由 Supervisor 指定 |
+| `F05` | 修訂稿 `c3ae6758-3ed1-4440-ba6d-b345fa7c5062` | 覆核都通過後，讀回的 `required_review_ids` 仍為空。照管理端送出回 `422`，同一請求改帶已核准的覆核 ID 回 `200`、`ready_to_sign` | **產品缺口。** 管理端凍結時須帶已核准的覆核 ID。與 `UC-06.recovered` 同一原因，dev 尚未修正 | `apps/admin/src/screens/research.tsx:155`／`:293` | `UX5-RESEARCH` |
+| `F06` | 商機 `bbf8f52d-5a45-4413-b637-a280dd687fa7` | 6 筆未指派待辦都不是 S01，可認領的 S01 為 0 筆 | **產品前置。** 產生 S01 商機時一律指派承辦人，沒有「待分派」狀態 | `crm/ux_sources.py:148`／`:354`（`generate_source`） | `UX5-ATTRIBUTION`（S12.1 待分派） |
+| `F11` | 發布 `62804759-47bd-4d52-8295-c6196f0b43d9` | 已更正的發布再撤回，回 `409 publication_terminal` | **產品規則。** 更正與撤回互斥，同一筆無法兼有。矩陣只寫「對照更正連結和撤回」，沒有要求同一筆，須由母卡判定兩筆分列是否足夠 | `publication/service.py:290`／`:293` | 規則屬 `UX5-DELIVERY`，判定屬 `UX4-UAT` |
+| `X8` | 退款 `def38797-7597-481d-a4b8-1ed4edd76edb` | 同一回調重放得 `duplicate`，另一事件得 `quarantined`，送出次數前後都是 1 | 管理端沒有重放 PSP 回調的入口。回調由外部發起，是否需要畫面入口須由母卡判定 | `finance_control/http.py:283`／`:320` | 若需要入口則屬 `UX5-REFUND`，判定屬 `UX4-UAT` |
+| `X10` | 首筆 v1 商機 `22fae664-b08f-4ae9-a85f-ce5ce06256d7` | v1 成熟分母 3，版本比較 0 筆。v2 生效日設在 30 天前，回 `422` | **測試時鐘前置，不是產品缺陷。** 規則只能未來生效，且要觀察 7 天。需在畫面核准 v2 後推進 M10 時鐘，尚未證明工具端做得到 | `crm/ux_sources.py:100`／`:194`；時鐘在 DEV-9 `run_operations.py` | 本卡先評估，做不到再移交 |
+| `flow-sales` | 商機 `bbf8f52d-5a45-4413-b637-a280dd687fa7` | 升級只有 1 筆未成熟樣本，門檻是 3 筆。續約分母為 0。服務貢獻缺同期成本、服務戶清冊、完整結算及服務鏈歸屬 | **合成資料前置，沒有證據顯示是產品缺陷。** 需 3 筆成熟的 S03／S04 指派、已到期的可續約契約，以及五類成本 | `analytics/module_facts.py:320,354`／`:3368,3472` | `UX5-KPI`、`UX5-ATTRIBUTION` |
+
+`X7` 在 dev 另有差異，請 `UX5-DELIVERY` 判定。甲有兩筆同服務的模型權益，只暫停該筆交付所屬的權益時，feed 已空，報告存取仍回 `200`。兩筆都暫停才回 `403`。`M` 在第一筆暫停後就回 `403`。相關程式在 `legendflow_delivery/service.py:344`（`_report_eligibility`）。
+
+第二節 13 筆產品缺口的責任檔在 `52625bea` → `da277b8a` 之間沒有異動，歸屬不變。
+
+#### 13.3 重現指令
+
+不開連接埠，不改產品檔。`$TREE` 是待測產品版的完整檔案（例如 `git archive <SHA>` 解出），`$REPO` 是本分支工作區。把下列內容存成 `repro9.py`：
+
+```sh
+cd "$TREE" && LONGHAO_ENV=test LONGHAO_DECISION_SQLITE_PATH="$(mktemp -d)/m05.sqlite" PYTHONDONTWRITEBYTECODE=1 \
+PYTHONPATH="$TREE/apps/api/src:$TREE:$TREE/tests/e2e/ux4_uat/windows" python repro9.py "$REPO"
+```
+
+<details>
+<summary><code>repro9.py</code></summary>
+
+```py
+import json, sys
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+from uuid import UUID
+sys.path.insert(0, str(Path(sys.argv[1]) / "tools/ux4-uat-remaining-windows"))
+import manual_scenarios as ms, run_operations as ro, run_windows
+from longhao_platform import synthetic_identities as si, synthetic_seed as seed
+from qa import test_ux_v4_subscriptions as sub
+
+any_, out, cfg, plat = tuple(range(200, 600)), {}, {}, []
+C = si.SyntheticPersona("dev10-member-c", "合成客戶丙", "客戶", frozenset({"member"}), actor_type="customer")
+NM = si.SyntheticPersona("dev10-no-match", "合成無匹配客戶", "客戶", frozenset({"member"}), actor_type="customer",
+                         actor_id=UUID("8d32b701-4f6a-4c22-9e11-2a5b6c7d8e9f"))
+real = {"scroll": ms.scroll, "extend": ms.extend, "upgrade": ms.upgrade, "conf": seed.seed_configuration}
+
+class ThirdMember(sub.SubscriptionSeeder):  # the QA helpers are written for member-a
+    def call(self, who, method, path, body=None, *, headers=None, **k):
+        if who in ("member-a", C.key):
+            who, headers = None, {"Authorization": C.authorization, **(headers or {})}
+        return super().call(who, method, path, body, headers=headers, **k)
+    def actor(self, who):
+        return str(C.id) if who in ("member-a", C.key) else super().actor(who)
+
+def scroll(s, r):
+    ro.prepare_dev10_remaining_fixture(s, r)
+    real["scroll"](s, r)
+    d, auth = r["dev10"], s.client.app.state.runtime.base_authenticator
+    known = auth.authenticate
+    auth.authenticate = lambda q: next((p.principal() for p in (C, NM) if q.headers.get("authorization") == p.authorization), None) or known(q)
+    get = lambda who, path, **k: s.call(who, "GET", path, expect=any_, **k)
+    code = lambda x: [x.status, x.body.get("code") or x.body.get("state")]
+
+    nm = {"Authorization": NM.authorization}
+    view = get(None, "/member/portfolio-matching", headers=nm)
+    out["UC-03.exception"] = {"F10": [view.status, view.body["state"], len(view.body["candidates"])],
+        "select": code(s.call(None, "POST", "/member/portfolio-matching/selection", {"action": "select", "portfolio_refs": ["model-b"]}, headers=nm, etag=view.etag, expect=any_)),
+        "apply": code(s.call(None, "POST", sub.APPLICATIONS, {"plan_id": "model_signal", "handoff_id": str(NM.id)}, headers=nm, expect=any_))}
+    out["X8"] = {k: d["x8_replay"][k] for k in ("duplicate_status", "quarantined_status", "submit_count_before", "submit_count_after")}
+    work = get("sales", "/crm/worklists").body["items"]
+    out["F06"] = {"unassigned": sum(not w["owner_id"] for w in work), "claimable_s01": d["f06_unassigned"]["available"],
+                  "s01_owned": sum(x["opportunity_id"] is not None for x in get("sales-supervisor", "/crm/sources/S01").body["decisions"])}
+    f = d["f11_correction"]["publication_id"]
+    pub = get("service-agent", f"/publications/{f}")
+    out["F11"] = {"state": pub.body["state"], "withdraw": code(s.call("compliance-supervisor", "POST", f"/publications/{f}/withdrawal", {
+        "reason_code": "superseded_by_correction", "evidence_asset_id": s.asset("repro").asset_id, "notify_recipients": False,
+        "notice_template_version": "withdrawal-notice-v1"}, etag=pub.etag, expect=any_))}
+    src = get("sales-supervisor", "/crm/sources/S01")
+    rule = max(src.body["rules"], key=lambda x: x["number"])
+    late = s.call("sales-supervisor", "POST", "/crm/sources/S01/rules", {"action": "draft", "number": rule["number"] + 1, "settings": rule["settings"],
+        "effective_from": seed.iso(datetime.now(timezone.utc) - timedelta(days=30))}, etag=f'"{rule["revision"]}"', expect=any_)
+    cohorts = get("sales-supervisor", "/crm/sources/S01/cohorts").body
+    out["X10"] = {"maturity_days": rule["settings"]["maturity_days"], "v2 effective 30 days ago": [late.status, late.body.get("code"), late.body.get("detail")],
+                  "mature": {f"v{c['rule_number']}": c["denominator"] for c in cohorts["cohorts"] if c["denominator"]}, "comparisons": len(cohorts["comparisons"])}
+    metrics = {m["id"]: m for m in get("sales-supervisor", "/analytics/metrics").body["metrics"]}
+    econ = get("finance-operator", "/analytics/service-economics").body
+    out["flow-sales"] = {**{k: [[g["gaps"], g["observations"], g["pending"]] for g in metrics[k]["groups"]] or metrics[k]["gaps"] for k in ("same_source_upgrade_rate", "renewal_rate")},
+                         "economics": [econ["state"], econ["gaps"]]}
+
+    class Freeze(Exception): pass
+    send = s.client.request
+    def stop(method, url, **k):
+        if str(url).endswith("/freeze"): raise Freeze(str(url).split("/")[-2], k["json"], k["headers"])
+        return send(method, url, **k)
+    try:
+        with patch.object(s.client, "request", stop): ro._publish_model_signal(s, r, "f05")
+    except Freeze as e: version, body, headers = e.args
+    cur = get("analyst", f"/report-versions/{version}")
+    frozen = lambda ids: code(s.call(None, "POST", f"/report-versions/{version}/freeze", {**body, "required_review_ids": ids}, headers={"Authorization": headers["Authorization"]}, etag=cur.etag, expect=any_))
+    out["F05"] = {"GET required_review_ids": cur.body["required_review_ids"], "admin sends that": frozen(cur.body["required_review_ids"]), "same request with the approved reviews": frozen(body["required_review_ids"])}
+
+    c = ThirdMember(s.client, s.world)
+    who = seed.onboard_customer(c, cfg, C.key, C.label, "+886900000777")
+    listing = sub.catalog
+    model = lambda *a: tuple(tuple(replace(x, portfolio_ref="MODEL-SYN-01") if x.portfolio_ref == "model-a" else x for x in rows) for rows in listing(*a))
+    with patch.object(sub, "catalog", model): first = sub.model_checkout((c, plat[0][1], cfg, who), ["MODEL-SYN-01", "model-b"])
+    contract = sub.check_and_accept(c, who["customer_id"], first); s.world.tick()
+    sub.pay(c, who["customer_id"], contract, first["application_id"], "2400.00")
+    pub = ro._publish_model_signal(s, r, "x1"); rows = pub["deliveries"]
+    out["X1"] = {"existing publication": sum(x["publication_id"] == r["model"]["publication"] for x in get("delivery-operator", "/deliveries").body["items"]),
+                 "with a third synthetic member": [x["state"] for x in rows], "distinct customers": len({x["customer_id"] for x in rows})}
+    mine = next(x for x in rows if x["customer_id"] == r["standard"]["customer_id"])
+    rights = {x["id"]: x for x in get("contract-operator", f"/customers/{mine['customer_id']}/entitlements").body["items"]}
+    right = rights[mine["entitlement_id"]]
+    access = lambda: {k: [x.call(p, "GET", f"/member/reports/{pub['report_version_id']}/access", expect=any_).status,
+                          sum(i["publication_id"] == pub["publication_id"] for i in x.call(p, "GET", "/member/feed").body["items"])] for k, x, p in (("甲", s, "member-a"), ("丙", c, C.key))}
+    suspend = lambda e: s.call("contract-supervisor", "POST", f"/entitlements/{e['id']}/suspension", {"reason_code": "x7", "evidence_ref": s.asset("x7").asset_id}, etag=f'"{e["version"]}"', expect=any_)
+    out["X7"] = {"page reads [contract, entitlements]": {p: [get(p, f"/contracts/{right['contract_id']}").status, get(p, f"/customers/{mine['customer_id']}/entitlements").status] for p in ("contract-operator", "contract-supervisor")},
+                 "operator actions": right["allowed_actions"], "access/feed before": access(), "supervisor API": code(suspend(right))}
+    s.world.tick(); out["X7"]["after"] = access()
+    for e in rights.values():
+        if e["service_code"] == right["service_code"] and e["id"] != right["id"]: suspend(e)
+    s.world.tick(); out["X7"]["after both model rights"] = access()
+
+def extend(s, r):
+    ro.install_second_tenant_persona(s.client.app.state.runtime); real["extend"](s, r)
+with patch.multiple(ms, scroll=scroll, extend=extend, upgrade=lambda p, r: (plat.append(p), real["upgrade"](p, r))), \
+        patch.object(seed, "seed_configuration", lambda s: cfg.update(real["conf"](s)) or cfg):
+    run_windows.build_fixture("manual")
+for k in ("UC-03.exception", "X8", "F05", "F06", "F11", "X1", "X7", "X10", "flow-sales"):
+    print(k, json.dumps(out[k], ensure_ascii=False))
+```
+
+</details>
+
+#### 13.4 接下來的修正範圍
+
+以下都要改工具檔，會產生新的工具版並需重收三批原件，所以先列清單，等 `ebfdeac6` 原件核對後一次修完：
+
+1. `UC-03.exception`：加裝無匹配客戶的登入身分，補 F10 讀回與申辦受阻步驟。兩端驗證器改為綁定同一客戶、評估與受阻畫面，缺任一項仍不得通過。
+2. `X1`：補第二位模型訂戶與專用發布，逐戶核對交付、客戶、回執與事件 ID。
+3. `X7`：改正未執行理由，留下契約頁的角色讀回。產品補好讀取權前維持未執行。
+4. `F06`：移交理由引用的 `405-417` 是舊 dev 行號，改為函式名稱。
+5. `X10`：評估受控時鐘。做不到就維持未執行。
+
+| 驗收項 | 目前證據 | 狀態 |
+| --- | --- | --- |
+| 21 筆逐案實測或移交 | 9 案有 13.2 節的重現。`X1`、`UC-03.exception` 待修工具。12 案待原件 | 未完成 |
+| 390 列不重不漏，拒絕缺操作與混版 | 只有 `423bc564` 的正式對帳。`ebfdeac6` 只有日誌數字 | 未完成 |
+| 三組工具的失敗反例與隔離回歸 | 工具檔未改，沿用 12.6 節的離線結果。新版原件上的反例未跑 | 未完成 |
