@@ -458,7 +458,8 @@ async function collect(out, layoutDir) {
   const meta = JSON.parse(readFileSync(join(out, "run.json"), "utf8"));
   const save = (name, value) => writeFileSync(join(out, name + ".json"), JSON.stringify(value, null, 2) + "\n");
   const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
-  const browser = await chromium.launch({ headless: true, channel: "chrome" });
+  // The page locale does not reach native date fields. They follow the language of the browser itself.
+  const browser = await chromium.launch({ headless: true, channel: "chrome", args: ["--lang=zh-TW"] });
   const layout = (existsSync(layoutDir) ? readdirSync(layoutDir) : []).filter(name => name.endsWith("-1440.png"))
     .map(name => ({ file: basename(layoutDir) + "/" + name, sha256: hash(readFileSync(join(layoutDir, name))) }));
   try {
