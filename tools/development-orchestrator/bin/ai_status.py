@@ -2170,8 +2170,13 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         if frozen or merged_delivery_is_fixed(task):
             given = {**({"acceptance": parse_csv_env("TASK_ACCEPTANCE")} if "TASK_ACCEPTANCE" in os.environ else {}), **metadata}
             fixed = FAILED_DELIVERY_FIELDS if frozen else FIXED_DELIVERY_FIELDS
-            changed = sorted(key for key in fixed & given.keys()
-                             if given[key] != task.get(key) or (frozen and key not in task))
+            if frozen and current_actor() != "Supervisor":
+                fixed = fixed | {*FAILED_EVIDENCE_HOLD_FIELDS, "gate_status", "human_gate", "waiting_for",
+                                 "operator_authorization_required", "eligible_agents", "eligibility"}
+            changed = sorted(key for key in fixed & given.keys() if (
+                (key not in task or json.dumps(given[key], sort_keys=True) != json.dumps(task[key], sort_keys=True))
+                if frozen else given[key] != task.get(key)
+            ))
             if changed:
                 delivery = "a failed evidence ruling" if frozen else "a merged delivery"
                 raise SystemExit(f"assign cannot change {', '.join(changed)} of {delivery}")
@@ -2892,6 +2897,13 @@ def _owner_continuation(state: dict[str, Any], task: dict[str, Any]) -> bool:
                 or unsettled_failed_evidence_history_entry(task) is not None):
             raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff")
         return False
+    # The shared worker guard only runs for a named run with a recognized
+    # role. Partial dispatch metadata must never turn it into a direct command.
+    if any(os.environ.get(key) for key in (
+        "ORCH_RUN_ID", "ORCH_DISPATCH_ROLE", "ORCH_DISPATCH_AGENT", "ORCH_DISPATCH_TASK_ID",
+        "ORCH_DISPATCH_CANDIDATE_SHA", "ORCH_DISPATCH_CANDIDATE_GENERATION", "ORCH_DISPATCH_LEASE_ID",
+    )) and (not os.environ.get("ORCH_RUN_ID", "").strip() or os.environ.get("ORCH_DISPATCH_ROLE") != "owner"):
+        raise SystemExit("Engineering continuation requires a bound owner worker")
     if (not current_engineering_continuation(task)
             or worked_on_it(task, task["reviewer"], canonical_agent_name)
             or any(b.get("task_id") == task["id"] and b.get("status") == "open" for b in state.get("blockers", []))):
