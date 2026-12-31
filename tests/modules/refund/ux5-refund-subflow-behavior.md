@@ -46,6 +46,30 @@ for suite in qa/test_ux_v4_finance.py qa/test_ux_v4_recovery.py tests/diagnostic
 done
 ```
 
+### 驗證結果與版本
+
+使用 Python 3.12.3、pytest 9.2.0 和合成資料。上方指令須分目錄執行。表中各列有重疊，不相加。A 是 `bb48c29d49bc1aef731bf7e9caca52aff53c9c28`，B 是 `d7bcf612a5e55eb73723403cf7e06ecc6f17ad88`。B 恢復了從核准時點的舊備份依原鍵查回已確認結果的行為。C 是 `c5c4b88e929d9aa40c7a9b7ed79eb549bb6bdd86`，與 B 相比只更新本文件。最終 head、整目錄復原重跑與同版快檢結果見本分支 PR 與任務狀態。獨立審查、完整 CI、合併及外部驗收均未在此登錄為通過。
+
+| 範圍 | 版本 | 通過 | xfail | 失敗 | 略過 | 退出碼 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 子流程整檔 `--runxfail`，12 敗均為下列母卡項目 | C | 24 | 0 | 12 | 0 | 1 |
+| 指定八項 `--runxfail` | C | 8 | 0 | 0 | 0 | 0 |
+| refund | A | 29 | 12 | 0 | 0 | 0 |
+| finance_control，含記憶體與 PG16 | B | 218 | 0 | 0 | 0 | 0 |
+| aml_cft | B 的產品程式 | 245 | 0 | 0 | 0 | 0 |
+| recovery 的 `test_ux5_finance_restore_drill.py` | B 的產品程式 | 13 | 1 | 0 | 0 | 0 |
+| ux5_ledger | A | 48 | 0 | 1 | 0 | 1 |
+| ux5_subscription | A | 105 | 0 | 0 | 0 | 0 |
+| bonus | A | 9 | 12 | 0 | 0 | 0 |
+| qa/test_ux_v4_finance.py | B | 11 | 0 | 0 | 0 | 0 |
+| qa/test_ux_v4_recovery.py | B | 16 | 0 | 0 | 0 | 0 |
+| tests/diagnostics/test_ux5_finance_control_persistence.py | B | 76 | 0 | 0 | 0 | 0 |
+
+- 首輪 `submitted` 同額試算回 200。補入同額占用後，`test_ux5_refund_guards.py` 與 `test_m14_uat.py` 當時 41 項通過。B 又增加異租戶、異付款、通路明確未送出與保留款不符等負例。核准、查詢後、提交前都檢查查詢順序與零提交。
+- 復原目錄初跑在舊備份已出款的共用夾具出錯。B 保留查回原回執的路徑，未增加提交。檔內唯一 xfail 是 `test_approved_restore_changed_key_must_never_pay_twice`，核准時點的備份尚無通路鍵，與此次已送出或待查的原鍵規則分列。
+- 帳務目錄以 `-k b_e02_a_refund_after` 重跑，基線 1 過、A 1 敗。另於 B 在獨立程序用原 `desk` 確認 `world.service("M04", "service") is None`，只給該程序的財務服務注入 `FakeRefundEligibility()`，同一測試原斷言全部通過。此為夾具定位，表中仍列原始失敗。不得讓資格來源缺席時自動放行。
+- `python scripts/validate_contracts.py` 退出 0，涵蓋 359 個操作、703 個 schema、83 個事件契約、656 個正例與 669 個負例。這些結果不表示外部整合已通過。
+
 ### 母卡待辦
 
 G2 終止後未結負債、G3 至 G5 公式及覆核與受款證據、G7 和 G8 退回與改版、G9 退較晚款的服務保留、G16 明確失敗後的修正、G19 與 G21 和 G22 拒付期限、處置與裁決仍由 UX5-REFUND 接續。G5 有兩個案例，以上合計 12 個預期失敗。另須處理同申辦另案核准與原付款遭拒的隔離，以及復原到核准備份後換鍵的風險。退費公式、替代受款與拒付政策維持 TBD。
