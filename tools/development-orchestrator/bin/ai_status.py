@@ -2389,9 +2389,6 @@ def _validate_failed_evidence_continuation(
             f"{task_id} has no verifiable reviewer wait blocker or system-block provenance"
         )
 
-    state_file, approval_file, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
-    _guard_runtime_continuation_holds(state, task, state_file, approval_file)
-
     _require_valid_history_list(task)
     history = task.get("acceptance_review_history", [])
     if request["state"] == "invalidated":
@@ -2410,8 +2407,6 @@ def _validate_failed_evidence_continuation(
     elif any(is_failed_evidence_request(entry) and entry.get("request_id") == request["request_id"]
              for entry in history):
         raise SystemExit("This assessment is already archived")
-    if (owner, reviewer) != (old_owner, old_reviewer):
-        raise SystemExit("Engineering continuation requires the original owner and reviewer")
     # A changed head or closed PR clears the live handoff. Check the Git
     # range and seat moves of the submission retained in the ruling.
     handoff = {key: request[key] for key in (
@@ -2420,9 +2415,13 @@ def _validate_failed_evidence_continuation(
     submitted = {**task, **handoff, "candidate_review_handoff": handoff}
     if worked_on_it(submitted, reviewer, canonical_agent_name):
         raise SystemExit("Reviewer conflicts with previous implementation owner")
+    if (owner, reviewer) != (old_owner, old_reviewer):
+        raise SystemExit("Engineering continuation requires the original owner and reviewer")
     if _source_independent(submitted, reviewer, ROOT) is not True:
         raise SystemExit("Engineering continuation requires an independent reviewer")
     validate_task_eligibility({k: v for k, v in task.items() if k != "acceptance_review_request"})
+    state_file, approval_file, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
+    _guard_runtime_continuation_holds(state, task, state_file, approval_file)
     return expected_snapshot, handoff_from, handoff_to, (state_file, approval_file)
 
 
