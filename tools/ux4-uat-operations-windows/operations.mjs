@@ -39,7 +39,7 @@ const REVIEW_VERSIONS = body => ({
 /** The response fields each screen reads. The validators compare them with the screen and the original IDs. */
 const RESPONSE_READBACKS = [
   [/^\/crm\/sources\/S0[1-7]\/cohorts$/, body => ({
-    source: body.source,
+    ...pick(body, "source as_of"),
     cohorts: (body.cohorts ?? []).map(row => ({
       ...pick(row, `offer rule_number month segment campaign maturity_days ${COHORT_COUNTS} opportunity_ids`),
       salespeople: pickAll(row.salespeople, `owner_id ${COHORT_COUNTS}`),
@@ -47,11 +47,14 @@ const RESPONSE_READBACKS = [
     comparisons: pickAll(body.comparisons, "offer month segment campaign baseline_number current_number review_required"),
   })],
   [/^\/crm\/sources\/S0[1-7]$/, body => ({
-    ...pick(body, "source active_rule"),
+    ...pick(body, "source active_rule as_of"),
     rules: pickAll(body.rules, "number revision status effective_from settings"),
     decisions: pickAll(body.decisions, "rule_number customer_id consent_evidence_id opportunity_id owner_id"),
   })],
   [/^\/crm\/sources\/S0[1-7]\/rules$/, body => pick(body, "number revision status effective_from settings maker_id checker_id")],
+  [/^\/crm\/sources\/S0[1-7]\/generations$/, body => ({
+    decisions: pickAll(body.decisions, "rule_number reason customer_id opportunity_id owner_id assigned_at mature_at"),
+  })],
   [/^\/crm\/worklists$/, body => ({ items: pickAll(body.items, WORK_ITEM) })],
   [/^\/crm\/opportunities\/[^/]+$/, body => pick(body, "id customer_id owner_id type state version converted_at")],
   [/^\/crm\/opportunities\/[^/]+\/next-actions$/, body => pick(body, WORK_ITEM)],
@@ -73,6 +76,9 @@ const RESPONSE_READBACKS = [
     ...pick(body, REPORT_VERSION), decision_scope: pick(body.decision_scope, "decision_case_id event_id event_sha256"),
   })],
   [/^\/review-cases\/[^/]+\/(?:research-workbench|research-versions(?:\/[^/]+\/review)?)$/, REVIEW_VERSIONS],
+  [/^\/customers\/[^/]+\/entitlements$/, body => ({
+    items: pickAll(body.items, "id contract_id service_code state version allowed_actions"),
+  })],
   [/^\/contracts\/[^/]+$/, body => pick(body, "id application_id customer_id preceding_contract_id state version")],
   [/^\/subscriptions\/applications\/[^/]+$/, body => ({
     ...pick(body, "application_id application_version evaluation_version package_version_id preceding_contract_id contract_id contract_state effective_at company_acceptance state fixed_total checks"),
@@ -92,8 +98,12 @@ const RESPONSE_READBACKS = [
   [/^\/catalog\/portfolios\/[^/]+\/reviews$/, body => pick(body, LISTING)],
   [/^\/suitability-assessments\/[^/]+$/, body => pick(body, "id customer_id application_id state")],
   [/^\/customers\/[^/]+\/portfolio-matching$/, body => ({
-    ...pick(body, "state reason stale assessment_ref evaluation_version rule_version version"),
+    ...pick(body, "state reason stale assessment_ref evaluation_version evaluated_at rule_version version"),
     candidates: pickAll(body.candidates, "portfolio_ref market state reason"),
+  })],
+  [/^\/member\/portfolio-matching$/, body => ({
+    ...pick(body, "state reason declined handoff_id evaluation_version evaluated_at rule_version version"),
+    candidates: pickAll(body.candidates, "portfolio_ref state"),
   })],
   [/^\/people\/work-items$/, body => ({ items: pickAll(body.items, "report_version_id revision assignee_id state signing_block") })],
   [/^\/people\/work-items\/[^/]+\/actions$/, body => pick(body, "report_version_id revision assignee_id state")],
@@ -143,6 +153,7 @@ export const WRITE_CONTRACTS = {
     { action: "=record_outcome", outcome: "=contacted|unreachable|interested|deferred|applying", next_step: TEXT },
     { action: "=close_failed", outcome: "=declined|unsuitable|application_failed" },
   ],
+  "/crm/sources/*/generations": [{ number: POSITIVE }],
   "/crm/sources/*/rules": [
     { action: "=draft", number: POSITIVE, effective_from: TIME, settings: { maturity_days: POSITIVE, minimum_sample: POSITIVE, minimum_signals: COUNT, "renewal_window_days?": "int1?" } },
     { action: "=simulate|approve|return", number: POSITIVE },
@@ -498,6 +509,25 @@ export function verifyUc03NoMatchReadback({ fixture, assessment, matching, dom }
   return { ok: reasons.length === 0, reasons };
 }
 
+/**
+ * The member sees no assessment ID. The evaluation instant and versions tie the F10 answer to the one the reviewer read.
+ */
+export function verifyUc03CheckoutBlocked({ matching, member, dom } = {}) {
+  const reasons = [];
+  if (!nonEmptyString(matching?.evaluated_at)
+      || !["evaluation_version", "evaluated_at", "rule_version", "version"].every(key => member?.[key] === matching[key])) {
+    reasons.push("the member reads another evaluation");
+  }
+  if (member?.state !== "no_match" || member.handoff_id !== null || member.declined !== false
+      || !Array.isArray(member.candidates) || member.candidates.length !== 0) {
+    reasons.push("expected no selectable model and no confirmed selection");
+  }
+  if (dom?.message !== "目前沒有可申辦的模型。" || dom.checkboxes !== 0 || dom.submitDisabled !== true) {
+    reasons.push("the checkout form can still be submitted");
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
 export function recordUc03NoMatch(ctx, evidence) {
   const result = verifyUc03NoMatchReadback(evidence);
   ctx.check("current_no_match_verified", result.ok, "same customer and current denied assessment", result.reasons);
@@ -507,15 +537,12 @@ export function recordUc03NoMatch(ctx, evidence) {
     no_match_application_id: assessment.application_id,
     no_match_assessment_ref: matching.assessment_ref,
     no_match_evaluation_version: matching.evaluation_version,
+    no_match_evaluated_at: matching.evaluated_at,
     current_no_match_state: matching.state,
     current_no_match_dom_rows: dom.rowCount,
     rule_version: matching.rule_version,
+    version: matching.version,
   });
-  // F03 is a reviewer readback. This collector has no same-member F10 checkout operation.
-  ctx.setNotRun(
-    UC03_HANDOFF_REASON,
-    ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"],
-  );
 }
 
 const DELAYED_COMPLETED_RE = /已完成|已同步|acknowledged|completed|已收到合成回執|synthetic-legendflow:/i;
@@ -636,6 +663,8 @@ function loadManualMatrix() {
 }
 
 const isPositiveInt = value => Number.isInteger(value) && value >= 1;
+// The identity run_operations.py signs in as the customer of the denied assessment.
+const NO_MATCH_MEMBER_KEY = "dev10-no-match-member";
 const findPassingAssertion = (assertions, check) =>
   Array.isArray(assertions) ? assertions.find(a => a && a.check === check && a.passed === true) : undefined;
 
@@ -748,6 +777,40 @@ function dev10Operation(id, ids) {
         ["member_catalog_after_pause_200", 200],
         ["member_hidden_after_pause", []],
         ["v3_paused_no_rollback", ANY],
+      ],
+    };
+  }
+  if (id === "UC-03.exception") {
+    const matching = customer => `/api/v1/customers/${customer}/portfolio-matching`;
+    return {
+      roles: ["suitability-reviewer", NO_MATCH_MEMBER_KEY],
+      ui: [
+        ["fill", "客戶 ID", ids.customer_id],
+        ["click", "查詢"],
+        ["click", "歷次評估 無匹配"],
+        ["click", "回目前版本"],
+        ["fill", "客戶 ID (no_match)", ids.no_match_customer_id],
+        ["click", "查詢 (no_match)"],
+        ["click", "選擇模型訊號訂閱"],
+      ],
+      http: get(
+        `/api/v1/suitability-assessments/${ids.assessment_ref}`, matching(ids.customer_id), matching(ids.customer_id),
+        `/api/v1/suitability-assessments/${ids.no_match_assessment_ref}`, matching(ids.no_match_customer_id),
+        "/api/v1/member/portfolio-matching",
+      ),
+      ambient: ["/api/v1/portfolio-matching/metrics", "/api/v1/subscriptions/plans"],
+      checks: [
+        ["matching_get_200", 200],
+        ["single_cross_border_excluded", textOf("跨境模型.* 已排除 · 市場受限制 —")],
+        ["historical_no_match_get_200", 200],
+        ["historical_no_match_state_in_dom", "無匹配"],
+        ["historical_no_match_reason_visible", ids.historical_no_match_reason_label],
+        ["current_assessment_get_200", 200],
+        ["current_assessment_owner", true],
+        ["current_no_match_get_200", 200],
+        ["current_no_match_verified", []],
+        ["member_matching_get_200", 200],
+        ["f10_checkout_blocked", { message: "目前沒有可申辦的模型。", checkboxes: 0, submitDisabled: true, reasons: [] }],
       ],
     };
   }
@@ -1874,7 +1937,12 @@ function dev10ReadbackErrors(item) {
     });
     matches("denied matching", denied, {
       state: ids.current_no_match_state, reason: "suitability_denied", stale: false, assessment_ref: ids.no_match_assessment_ref,
-      evaluation_version: ids.no_match_evaluation_version, rule_version: ids.rule_version, candidates: [],
+      evaluation_version: ids.no_match_evaluation_version, evaluated_at: ids.no_match_evaluated_at,
+      rule_version: ids.rule_version, version: ids.version, candidates: [],
+    });
+    matches("member matching", read("/member/portfolio-matching")[0], {
+      state: "no_match", evaluation_version: ids.no_match_evaluation_version, evaluated_at: ids.no_match_evaluated_at,
+      rule_version: ids.rule_version, version: ids.version, declined: false, handoff_id: null, candidates: [],
     });
   }
   return errors;
@@ -2056,7 +2124,24 @@ export function validateDev10PassedItem(item) {
       errors.push("UC-02.recovered: v3_paused_no_rollback actual missing paused/unpublished DOM proof");
     }
   } else if (item.id === "UC-03.exception") {
-    errors.push("UC-03.exception: this collector does not capture same-member F10 checkout evidence");
+    for (const key of ["customer_id", "assessment_ref", "no_match_customer_id", "no_match_application_id", "no_match_assessment_ref"]) {
+      if (!isUuid(ids[key])) errors.push(`UC-03.exception: ${key} must be a valid UUID`);
+    }
+    if (
+      ids.customer_id === ids.no_match_customer_id || ids.assessment_ref === ids.no_match_assessment_ref
+      || !["current_evaluation_version", "historical_no_match_evaluation_version", "no_match_evaluation_version", "version"]
+        .every(key => isPositiveInt(ids[key]))
+      || ids.historical_no_match_evaluation_version >= ids.current_evaluation_version
+      || ids.current_no_match_state !== "no_match"
+      || !["historical_no_match_candidates_count", "historical_no_match_dom_rows", "current_no_match_dom_rows"].every(key => ids[key] === 0)
+      || !nonEmptyString(ids.rule_version) || !nonEmptyString(ids.no_match_evaluated_at)
+      || !nonEmptyString(ids.historical_no_match_reason_label)
+      || ids.member_key !== NO_MATCH_MEMBER_KEY
+    ) {
+      errors.push("UC-03.exception: current, historical and member no-match readbacks are incomplete");
+    }
+    const extras = (item.screenshots?.extra ?? []).map(shot => shot?.file);
+    if (!sameJson(extras, UC03_EXTRA_SHOTS)) errors.push(`UC-03.exception: requires ${UC03_EXTRA_SHOTS.join(" and ")}`);
   } else if (item.id === "UC-04.exception") {
     if (!isUuid(ids.application_id)) errors.push("UC-04.exception: application_id must be a valid UUID");
     if (!isUuid(ids.contract_id)) errors.push("UC-04.exception: contract_id must be a valid UUID");
@@ -2162,93 +2247,7 @@ export function validateDev10PassedItem(item) {
   return errors;
 }
 
-const UC03_HANDOFF_REASON = "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。";
-const UC03_EXTRA_SHOT = "UC-03.exception-historical-no-match.png";
-const UC03_REQUIRED_CHECKS = [
-  "matching_get_200",
-  "single_cross_border_excluded",
-  "historical_no_match_get_200",
-  "historical_no_match_state_in_dom",
-  "historical_no_match_reason_visible",
-  "current_assessment_get_200",
-  "current_assessment_owner",
-  "current_no_match_get_200",
-  "current_no_match_verified",
-];
-
-/** A not_run UC-03.exception claims F03 readbacks, so it must carry those readbacks and their IDs. */
-function validateUc03Handoff(item) {
-  const id = "UC-03.exception";
-  const ids = item.original_ids ?? {};
-  const list = value => Array.isArray(value) ? value : [];
-  if (item.not_run_reason !== UC03_HANDOFF_REASON) return [`${id}: unknown handoff reason`];
-  const errors = ["customer_id", "assessment_ref", "no_match_customer_id", "no_match_application_id", "no_match_assessment_ref"]
-    .filter(key => !isUuid(ids[key])).map(key => `${id}: missing original ID ${key}`);
-  if (
-    ids.customer_id === ids.no_match_customer_id || ids.assessment_ref === ids.no_match_assessment_ref
-    || !["current_evaluation_version", "historical_no_match_evaluation_version", "no_match_evaluation_version"]
-      .every(key => isPositiveInt(ids[key]))
-    || ids.historical_no_match_evaluation_version >= ids.current_evaluation_version
-    || ids.current_no_match_state !== "no_match"
-    || !["historical_no_match_candidates_count", "historical_no_match_dom_rows", "current_no_match_dom_rows"]
-      .every(key => ids[key] === 0)
-    || !nonEmptyString(ids.rule_version)
-    || !nonEmptyString(ids.historical_no_match_reason_label)
-  ) {
-    errors.push(`${id}: current and historical no-match readbacks are incomplete`);
-  }
-  if (!sameJson(item.roles_used, ["suitability-reviewer"])) {
-    errors.push(`${id}: roles_used must be ["suitability-reviewer"]`);
-  }
-  const shots = item.screenshots ?? {};
-  const extras = list(shots.extra);
-  if (!shots.before || !shots.after || !extras.some(e => e?.file === UC03_EXTRA_SHOT)) {
-    errors.push(`${id}: handoff requires before, after and ${UC03_EXTRA_SHOT} screenshots`);
-  }
-  if (!sameJson(list(item.ui_interactions).map(s => [s?.type, s?.target, s?.detail ?? null]), [
-    ["fill", "客戶 ID", ids.customer_id],
-    ["click", "查詢", null],
-    ["click", "歷次評估 無匹配", null],
-    ["click", "回目前版本", null],
-    ["fill", "客戶 ID (no_match)", ids.no_match_customer_id],
-    ["click", "查詢 (no_match)", null],
-  ])) {
-    errors.push(`${id}: handoff is missing the F03 lookups`);
-  }
-  const allResponses = list(item.http_responses);
-  if (allResponses.some(r => r?.status !== 200)) {
-    errors.push(`${id}: all F03 HTTP responses including metrics must be 200`);
-  }
-  const matching = customer => `GET /api/v1/customers/${customer}/portfolio-matching 200`;
-  const reads = allResponses.filter(r => r?.path !== "/api/v1/portfolio-matching/metrics")
-    .map(r => `${r?.method} ${r?.path} ${r?.status}`);
-  if (!sameJson(reads, [
-    `GET /api/v1/suitability-assessments/${ids.assessment_ref} 200`,
-    matching(ids.customer_id),
-    matching(ids.customer_id),
-    `GET /api/v1/suitability-assessments/${ids.no_match_assessment_ref} 200`,
-    matching(ids.no_match_customer_id),
-  ])) {
-    errors.push(`${id}: handoff is missing the F03 reads`);
-  }
-  const rows = list(item.assertions);
-  const seen = Object.fromEntries(rows.filter(a => a?.passed === true).map(a => [a.check, a.actual]));
-  if (
-    !sameJson(rows.map(a => a?.check), UC03_REQUIRED_CHECKS)
-    || Object.keys(seen).length !== UC03_REQUIRED_CHECKS.length
-    || !["matching_get_200", "historical_no_match_get_200", "current_assessment_get_200", "current_no_match_get_200"]
-      .every(key => seen[key] === 200)
-    || !String(seen.single_cross_border_excluded).endsWith("已排除 · 市場受限制 —")
-    || seen.historical_no_match_state_in_dom !== "無匹配"
-    || !nonEmptyString(seen.historical_no_match_reason_visible)
-    || seen.historical_no_match_reason_visible !== ids.historical_no_match_reason_label
-    || seen.current_assessment_owner !== true
-    || !sameJson(seen.current_no_match_verified, [])
-  ) {
-    errors.push(`${id}: handoff is missing the F03 screen readbacks`);
-  }
-  return [...errors, ...dev10ReadbackErrors(item)];
-}
+const UC03_EXTRA_SHOTS = ["historical-no-match", "current-no-match"].map(name => `UC-03.exception-${name}.png`);
 
 export function validateItemRecord(item, expectedIds, images) {
   const errors = [];
@@ -2382,7 +2381,8 @@ export function validateItemRecord(item, expectedIds, images) {
     if (!Array.isArray(item.missing_prerequisites) || !item.missing_prerequisites.length) {
       errors.push(`${id}: not_run requires missing_prerequisites`);
     }
-    if (id === "UC-03.exception") errors.push(...validateUc03Handoff(item));
+    // The fixture supplies its member, so nothing is left to hand over.
+    if (id === "UC-03.exception") errors.push(`${id}: the collector performs this operation, it either passes or fails`);
   }
   return errors;
 }
@@ -3354,67 +3354,48 @@ async function runUc01To07(session) {
         await ensureVisibleInViewport(matchingPanel, "UC-03.exception historical no_match", "start");
         await assertInViewport(matchingPanel.locator("h4").first(), "UC-03.exception 無匹配 heading");
         const nmFixture = records.dev10?.uc03_no_match;
-        const hasNoMatchFixture = Boolean(nmFixture?.customer_id && nmFixture?.assessment_ref);
-        if (hasNoMatchFixture) {
-          await ctx.extra("historical-no-match");
-        } else {
-          await ctx.after();
-        }
+        assert.equal(nmFixture?.member_key, NO_MATCH_MEMBER_KEY, "missing the member of the denied assessment");
+        await ctx.extra("historical-no-match");
 
         await matchingPanel.getByRole("button", { name: "回目前版本", exact: true }).click();
         ctx.interact("click", "回目前版本");
-        if (hasNoMatchFixture) {
-          const ref = nmFixture.assessment_ref;
-          const [detailRes] = await Promise.all([
-            ctx.page.waitForResponse(matchUc03Current(ctx.origin, `/api/v1/suitability-assessments/${encodeURIComponent(ref)}`)),
-            ctx.visit(f03Role, `/suitability/assessments/${encodeURIComponent(ref)}`),
-          ]);
-          ctx.check("current_assessment_get_200", detailRes.status() === 200, 200, detailRes.status());
-          const assessment = await detailRes.json();
-          const ownerMatches = uc03OwnsAssessment(nmFixture, assessment);
-          ctx.check("current_assessment_owner", ownerMatches, true, ownerMatches);
-          await ctx.page.locator("header.m03-panel h1").filter({ hasText: /^不適合$/ }).waitFor();
-          const lookup = matchingPanel.getByLabel("客戶 ID");
-          await lookup.fill(assessment.customer_id);
-          ctx.interact("fill", "客戶 ID (no_match)", assessment.customer_id);
-          const path = `/api/v1/customers/${encodeURIComponent(assessment.customer_id)}/portfolio-matching`;
-          const [nmRes] = await Promise.all([
-            ctx.page.waitForResponse(matchUc03Current(ctx.origin, path)),
-            matchingPanel.getByRole("button", { name: "查詢", exact: true }).click(),
-          ]);
-          ctx.interact("click", "查詢 (no_match)");
-          ctx.check("current_no_match_get_200", nmRes.status() === 200, 200, nmRes.status());
-          const nmBody = await nmRes.json();
-          // The old historical panel also says 無匹配. Wait for the new assessment and current-only action.
-          const assessmentLine = matchingPanel.locator("p").filter({ hasText: `適合度評估 ${assessment.id} ·` });
-          const evaluate = matchingPanel.getByRole("button", { name: "重新評估", exact: true });
-          await assessmentLine.waitFor();
-          await evaluate.waitFor();
-          await ensureVisibleInViewport(matchingPanel, "UC-03.exception current no_match", "start");
-          await assertInViewport(assessmentLine, "UC-03.exception current assessment");
-          const dom = {
-            customerId: await lookup.inputValue(),
-            heading: normalizeText(await matchingPanel.locator("h4").first().innerText()),
-            reason: normalizeText(await matchingPanel.locator('p[role="status"]').innerText()),
-            assessmentText: await assessmentLine.innerText(),
-            versionText: await matchingPanel.locator("p").filter({ hasText: /^評估\s/ }).innerText(),
-            current: await evaluate.isEnabled(),
-            rowCount: await matchingPanel.locator("tbody tr").count(),
-          };
-          ctx.item.original_ids = {
-            customer_id: stdCustomerId,
-            assessment_ref: currBody.assessment_ref,
-            current_evaluation_version: currBody.evaluation_version,
-            historical_no_match_evaluation_version: histBody.evaluation_version,
-            historical_no_match_reason: histBody.reason,
-            historical_no_match_reason_label: reasonText,
-            historical_no_match_candidates_count: histBody.candidates?.length ?? 0,
-            historical_no_match_dom_rows: histCandCount,
-          };
-          recordUc03NoMatch(ctx, { fixture: nmFixture, assessment, matching: nmBody, dom });
-          await ctx.after();
-          return;
-        }
+        const ref = nmFixture.assessment_ref;
+        const [detailRes] = await Promise.all([
+          ctx.page.waitForResponse(matchUc03Current(ctx.origin, `/api/v1/suitability-assessments/${encodeURIComponent(ref)}`)),
+          ctx.visit(f03Role, `/suitability/assessments/${encodeURIComponent(ref)}`),
+        ]);
+        ctx.check("current_assessment_get_200", detailRes.status() === 200, 200, detailRes.status());
+        const assessment = await detailRes.json();
+        const ownerMatches = uc03OwnsAssessment(nmFixture, assessment);
+        ctx.check("current_assessment_owner", ownerMatches, true, ownerMatches);
+        await ctx.page.locator("header.m03-panel h1").filter({ hasText: /^不適合$/ }).waitFor();
+        const lookup = matchingPanel.getByLabel("客戶 ID");
+        await lookup.fill(assessment.customer_id);
+        ctx.interact("fill", "客戶 ID (no_match)", assessment.customer_id);
+        const path = `/api/v1/customers/${encodeURIComponent(assessment.customer_id)}/portfolio-matching`;
+        const [nmRes] = await Promise.all([
+          ctx.page.waitForResponse(matchUc03Current(ctx.origin, path)),
+          matchingPanel.getByRole("button", { name: "查詢", exact: true }).click(),
+        ]);
+        ctx.interact("click", "查詢 (no_match)");
+        ctx.check("current_no_match_get_200", nmRes.status() === 200, 200, nmRes.status());
+        const nmBody = await nmRes.json();
+        // The old historical panel also says 無匹配. Wait for the new assessment and current-only action.
+        const assessmentLine = matchingPanel.locator("p").filter({ hasText: `適合度評估 ${assessment.id} ·` });
+        const evaluate = matchingPanel.getByRole("button", { name: "重新評估", exact: true });
+        await assessmentLine.waitFor();
+        await evaluate.waitFor();
+        await ensureVisibleInViewport(matchingPanel, "UC-03.exception current no_match", "start");
+        await assertInViewport(assessmentLine, "UC-03.exception current assessment");
+        const dom = {
+          customerId: await lookup.inputValue(),
+          heading: normalizeText(await matchingPanel.locator("h4").first().innerText()),
+          reason: normalizeText(await matchingPanel.locator('p[role="status"]').innerText()),
+          assessmentText: await assessmentLine.innerText(),
+          versionText: await matchingPanel.locator("p").filter({ hasText: /^評估\s/ }).innerText(),
+          current: await evaluate.isEnabled(),
+          rowCount: await matchingPanel.locator("tbody tr").count(),
+        };
         ctx.item.original_ids = {
           customer_id: stdCustomerId,
           assessment_ref: currBody.assessment_ref,
@@ -3424,14 +3405,37 @@ async function runUc01To07(session) {
           historical_no_match_reason_label: reasonText,
           historical_no_match_candidates_count: histBody.candidates?.length ?? 0,
           historical_no_match_dom_rows: histCandCount,
-          rule_version: histBody.rule_version,
         };
-        ctx.setNotRun(
-          `已於畫面核對目前第 ${currBody.evaluation_version} 次之單筆跨境排除（跨境模型：已排除 · 市場受限制），並開啟歷次評估第 ${histBody.evaluation_version} 次核對「無匹配」（原因：${histBody.reason}／${reasonText}，API candidates=${histBody.candidates?.length ?? 0}，DOM 列數=${histCandCount}）。但第 ${histBody.evaluation_version} 次屬歷史快照，該會員目前第 ${currBody.evaluation_version} 次為「符合資格」，而 F10 /applications 僅讀會員當前匹配狀態，同一合成環境無當前狀態為 no_match / suitability_denied 之會員，無法於 F10 驗證「全拒時不得申辦」。`,
-          [
-            `目前狀態為無匹配（no_match / suitability_denied）之合成會員（現有環境之無匹配僅存在於歷史第 ${histBody.evaluation_version} 次評估，該會員目前第 ${currBody.evaluation_version} 次評估為符合資格，無法於 F10 驗證全拒時不得申辦）`,
-          ],
-        );
+        recordUc03NoMatch(ctx, { fixture: nmFixture, assessment, matching: nmBody, dom });
+        await ctx.extra("current-no-match");
+
+        // The same customer now tries to apply on F10.
+        await ctx.visit(nmFixture.member_key, "/applications");
+        const pickBtn = ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ });
+        await pickBtn.waitFor();
+        const [memberRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth("/api/v1/member/portfolio-matching", "GET")),
+          pickBtn.click(),
+        ]);
+        ctx.interact("click", "選擇模型訊號訂閱");
+        ctx.check("member_matching_get_200", memberRes.status() === 200, 200, memberRes.status());
+        const checkout = ctx.page.locator("form.panel").filter({ hasText: "訂閱申辦" });
+        const emptyNote = checkout.locator("p").filter({ hasText: /^目前沒有可申辦的模型。$/ });
+        const submitBtn = checkout.getByRole("button", { name: "建立申辦", exact: true });
+        await emptyNote.waitFor();
+        // The whole form is disabled while loading, which would hide an enabled submit button.
+        await checkout.locator("fieldset:not([disabled])").waitFor();
+        const checkoutDom = {
+          message: normalizeText(await emptyNote.innerText()),
+          checkboxes: await checkout.locator('input[type="checkbox"]').count(),
+          submitDisabled: await submitBtn.isDisabled(),
+        };
+        const blocked = verifyUc03CheckoutBlocked({ matching: nmBody, member: await memberRes.json(), dom: checkoutDom });
+        ctx.check("f10_checkout_blocked", blocked.ok, "no model to select and 建立申辦 disabled", { ...checkoutDom, reasons: blocked.reasons });
+        ctx.item.original_ids.member_key = nmFixture.member_key;
+        await ensureVisibleInViewport(submitBtn, "UC-03.exception blocked checkout", "center");
+        await assertInViewport(emptyNote, "UC-03.exception no model to apply for");
+        await ctx.after();
       });
 
       // --- UC-04 reads/positive/gap ---

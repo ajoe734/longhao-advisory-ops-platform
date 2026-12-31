@@ -28,6 +28,7 @@ import {
   verifyDomAssessmentMatchesExpected,
   verifyUc01ReplayReadback,
   verifyUc02PausedNoFallback,
+  verifyUc03CheckoutBlocked,
   verifyUc03NoMatchReadback,
   matchUc03Current,
   recordUc03NoMatch,
@@ -548,14 +549,16 @@ function makePassedItem(id, images, dir) {
   });
 }
 
+const EVALUATED_AT = "2026-12-31T07:51:07.123456Z";
+
 // These carry the exact steps of dev10Operation, see applyDev10Defaults.
 const OWN_OPERATION = new Set([
   "UC-01.entry", "UC-01.recovered", "UC-02.exception", "UC-02.normal", "UC-02.recovered",
-  "UC-04.normal", "UC-04.exception", "UC-07.entry", "UC-07.normal", "UC-07.return",
+  "UC-03.exception", "UC-04.normal", "UC-04.exception", "UC-07.entry", "UC-07.normal", "UC-07.return",
 ]);
 
-/** A not_run UC-03.exception with every F03 readback its reason claims. */
-function uc03Handoff() {
+/** UC-03.exception as recorded: the reviewer's F03 readbacks, then the same customer blocked on F10. */
+function uc03Blocked() {
   const id = n => `00000000-0000-4000-8000-00000000000${n}`;
   const matching = (customer, response_body) => ({
     ...okGet(`/api/v1/customers/${customer}/portfolio-matching`),
@@ -563,10 +566,7 @@ function uc03Handoff() {
   });
   const assessment = response_body => ({ ...okGet(`/api/v1/suitability-assessments/${response_body.id}`), response_body });
   return {
-    status: "not_run",
-    not_run_reason: "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。",
-    missing_prerequisites: ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"],
-    roles_used: ["suitability-reviewer"],
+    roles_used: ["suitability-reviewer", "dev10-no-match-member"],
     original_ids: {
       customer_id: id(1), assessment_ref: id(2), current_evaluation_version: 11,
       historical_no_match_evaluation_version: 9, historical_no_match_reason: "no_eligible_listing",
@@ -574,7 +574,8 @@ function uc03Handoff() {
       historical_no_match_candidates_count: 0, historical_no_match_dom_rows: 0,
       no_match_customer_id: id(3), no_match_application_id: id(4), no_match_assessment_ref: id(5),
       no_match_evaluation_version: 1, current_no_match_state: "no_match", current_no_match_dom_rows: 0,
-      rule_version: "synthetic-match-v1",
+      rule_version: "synthetic-match-v1", no_match_evaluated_at: EVALUATED_AT, version: 2,
+      member_key: "dev10-no-match-member",
     },
     ui_interactions: [
       { type: "fill", target: "客戶 ID", detail: id(1) },
@@ -583,6 +584,7 @@ function uc03Handoff() {
       { type: "click", target: "回目前版本" },
       { type: "fill", target: "客戶 ID (no_match)", detail: id(3) },
       { type: "click", target: "查詢 (no_match)" },
+      { type: "click", target: "選擇模型訊號訂閱" },
     ],
     http_responses: [
       assessment({ id: id(2), customer_id: id(1), application_id: id(6), state: "suitable" }),
@@ -591,7 +593,13 @@ function uc03Handoff() {
       okGet("/api/v1/portfolio-matching/metrics"),
       matching(id(1), { state: "no_match", reason: "no_eligible_listing", evaluation_version: 9 }),
       assessment({ id: id(5), customer_id: id(3), application_id: id(4), state: "not_suitable" }),
-      matching(id(3), { state: "no_match", reason: "suitability_denied", evaluation_version: 1, assessment_ref: id(5) }),
+      matching(id(3), { state: "no_match", reason: "suitability_denied", evaluation_version: 1, assessment_ref: id(5),
+        evaluated_at: EVALUATED_AT, version: 2 }),
+      okGet("/api/v1/subscriptions/plans"),
+      { ...okGet("/api/v1/member/portfolio-matching"), response_body: {
+        state: "no_match", reason: "no_eligible_listing", declined: false, handoff_id: null, evaluation_version: 1,
+        evaluated_at: EVALUATED_AT, rule_version: "synthetic-match-v1", version: 2, candidates: [],
+      } },
     ],
     assertions: [
       passing("matching_get_200", 200),
@@ -603,6 +611,10 @@ function uc03Handoff() {
       passing("current_assessment_owner", true),
       passing("current_no_match_get_200", 200),
       passing("current_no_match_verified", [], "same customer and current denied assessment"),
+      passing("member_matching_get_200", 200),
+      passing("f10_checkout_blocked",
+        { message: "目前沒有可申辦的模型。", checkboxes: 0, submitDisabled: true, reasons: [] },
+        "no model to select and 建立申辦 disabled"),
     ],
   };
 }
@@ -613,13 +625,14 @@ function buildBundle(dir, scope, mutator) {
   const items = ids.map(id => makePassedItem(id, images, dir));
   const blocked = items.find(item => item.id === "UC-03.exception");
   if (blocked) {
-    const extraName = "UC-03.exception-historical-no-match.png";
-    const pngExtra = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from("UC03EX"), FAKE_PNG.subarray(46)]);
-    const extraHash = sha256(pngExtra);
-    images[extraName] = extraHash;
-    if (dir) writeFileSync(join(dir, extraName), pngExtra);
-    Object.assign(blocked, uc03Handoff());
-    blocked.screenshots.extra = [{ file: extraName, sha256: extraHash }];
+    Object.assign(blocked, uc03Blocked());
+    blocked.screenshots.extra = ["historical", "current"].map((when, n) => {
+      const file = `UC-03.exception-${when}-no-match.png`;
+      const png = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from(`UC03E${n}`), FAKE_PNG.subarray(46)]);
+      images[file] = sha256(png);
+      if (dir) writeFileSync(join(dir, file), png);
+      return { file, sha256: images[file] };
+    });
   }
   const ops = {
     schema: SCHEMA,
@@ -725,7 +738,7 @@ test("valid uc01 and uc01-uc07 bundles pass offline verification", () => {
       const out = JSON.parse(res.stdout);
       assert.equal(out.schema, SCHEMA);
       const notRun = ops.items.filter(item => item.status === "not_run").length;
-      assert.equal(notRun, scope === "uc01-uc07" ? 6 : 1);
+      assert.equal(notRun, scope === "uc01-uc07" ? 5 : 1);
       assert.equal(out.total, SCOPES[scope].length);
       assert.equal(out.passed, SCOPES[scope].length - notRun);
       assert.equal(out.not_run, notRun);
@@ -1998,7 +2011,10 @@ test("only the fields a screen reads are kept, and only from a successful respon
   assert.equal(keep("/customers", { items: [{ name: "x" }] }), undefined);
 });
 
-test("UC-03.exception handoff keeps the F03 readbacks its reason claims", () => {
+test("UC-03.exception passes only with the F03 readbacks and the same customer's blocked F10 checkout", () => {
+  const last = (it, path) => it.http_responses.findLast(r => r.path === path);
+  const memberRead = it => last(it, "/api/v1/member/portfolio-matching");
+  const checkout = it => it.assertions.find(a => a.check === "f10_checkout_blocked");
   for (const [label, mutate] of [
     ["no original IDs", it => { it.original_ids = {}; }],
     ["no denied customer", it => { delete it.original_ids.no_match_customer_id; }],
@@ -2006,11 +2022,34 @@ test("UC-03.exception handoff keeps the F03 readbacks its reason claims", () => 
     ["no screen readbacks", it => { it.assertions = []; }],
     ["no lookups", it => { it.ui_interactions = []; }],
     ["no reads", it => { it.http_responses = []; }],
-    ["another reason", it => { it.not_run_reason = "未執行"; }],
+    ["reviewer only", it => { it.roles_used.pop(); }],
+    ["another member", it => { it.roles_used[1] = "member-a"; }],
+    ["another member in both places", it => { it.roles_used[1] = it.original_ids.member_key = "member-a"; }],
+    ["F10 never opened", it => { it.ui_interactions.pop(); }],
+    ["no member read", it => { it.http_responses.pop(); }],
+    ["no member response", it => { delete memberRead(it).response_body; }],
+    ["member read failed", it => { memberRead(it).status = 500; }],
+    ["another evaluation instant", it => { memberRead(it).response_body.evaluated_at = "2026-12-31T07:51:08.000000Z"; }],
+    ["another workspace version", it => { memberRead(it).response_body.version = 3; }],
+    ["a model can be selected", it => { memberRead(it).response_body.candidates = [{ portfolio_ref: "model-b", state: "eligible" }]; }],
+    ["a selection is confirmed", it => { memberRead(it).response_body.handoff_id = it.original_ids.customer_id; }],
+    ["the member is eligible", it => { memberRead(it).response_body.state = "eligible"; }],
+    ["no checkout readback", it => { it.assertions.pop(); }],
+    ["submit is enabled", it => { checkout(it).actual.submitDisabled = false; }],
+    ["a checkbox is shown", it => { checkout(it).actual.checkboxes = 1; }],
+    ["another message", it => { checkout(it).actual.message = "可選一個或多個合資格模型。"; }],
+    ["an application was sent", it => {
+      it.http_responses.push({ method: "POST", path: "/api/v1/subscriptions/applications", status: 200, request_body: { plan_id: "model_signal" } });
+    }],
+    ["no F03 screenshot of the denial", it => { it.screenshots.extra.pop(); }],
+    ["not run", it => Object.assign(it, { status: "not_run", not_run_reason: "未執行", missing_prerequisites: ["F10 會員"] })],
   ]) {
     withTemp(dir => {
-      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
-        mutate(ops.items.find(i => i.id === "UC-03.exception"));
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops, receipt }) => {
+        const item = ops.items.find(i => i.id === "UC-03.exception");
+        mutate(item);
+        receipt.item_statuses[item.id] = item.status;
+        for (const key of ["passed", "not_run", "failed"]) receipt.summary[key] = ops.items.filter(row => row.status === key).length;
       });
       assert.ok(validateEvidenceBundle(ops, "uc01-uc07").some(e => e.startsWith("UC-03.exception:")), `JS should reject ${label}`);
       const res = runVerify(dir, receiptHash, "uc01-uc07");
@@ -2054,7 +2093,7 @@ test("UC-07.return needs a complete negative result and the signed model control
 test("DEV-10 PR #738 regression guards in operations run_operations.py", () => {
   const pySrc = readFileSync(RUN_OPERATIONS, "utf8");
   // UC-03.exception uses real M03 not_suitable assessment (no _nm_read monkeypatch)
-  assert.ok(pySrc.includes("def _create_real_no_match_customer("));
+  assert.ok(pySrc.includes("def create_no_match_customer("));
   assert.ok(!pySrc.includes("def _nm_read("));
   // UC-07.return uses shared model lineage so analyst-signer gets HTTP 200
   assert.ok(pySrc.includes('params={"portfolio_kind": "model"}'));
@@ -2101,7 +2140,7 @@ function uc03Evidence() {
   };
   const matching = {
     assessment_ref: DENIED.assessment, state: "no_match", reason: "suitability_denied",
-    evaluation_version: 2, rule_version: "rule-v1", stale: false, candidates: [],
+    evaluation_version: 2, evaluated_at: EVALUATED_AT, rule_version: "rule-v1", version: 3, stale: false, candidates: [],
   };
   const dom = {
     customerId: DENIED.customer, heading: "無匹配", reason: "適合度未通過，停止推薦",
@@ -2148,163 +2187,55 @@ test("UC-03 rejects a mismatched assessment, stale API or stale no-match DOM", (
   }
 });
 
-test("UC-03 reviewer readback and any persona flag leave F10 not_run", () => {
-  for (const flag of [true, false, null, undefined, "true", 1]) {
-    const evidence = uc03Evidence();
-    evidence.fixture.f10_member_persona_available = flag;
-    const item = { original_ids: { customer_id: "standard" } };
-    const ctx = {
-      item,
-      check(name, ok) { assert.ok(ok, name); },
-      setNotRun(reason, missing) {
-        assert.match(reason, /F10/);
-        assert.ok(missing.length);
-        item.status = "not_run";
-      },
-    };
-    recordUc03NoMatch(ctx, evidence);
-    assert.equal(item.status, "not_run");
-    assert.equal(item.original_ids.customer_id, "standard");
-    assert.equal(item.original_ids.no_match_customer_id, evidence.assessment.customer_id);
-    assert.equal(item.original_ids.no_match_assessment_ref, evidence.matching.assessment_ref);
-    assert.equal(verifyUc03NoMatchReadback({
-      state: "no_match", candidatesCount: 0, domRowCount: 0, f10Blocked: flag,
-    }).ok, false);
+test("UC-03 binds the F10 answer to the evaluation the reviewer read", () => {
+  const matching = { evaluation_version: 2, evaluated_at: EVALUATED_AT, rule_version: "rule-v1", version: 3 };
+  const evidence = () => ({
+    matching: { ...matching },
+    member: { ...matching, state: "no_match", handoff_id: null, declined: false, candidates: [] },
+    dom: { message: "目前沒有可申辦的模型。", checkboxes: 0, submitDisabled: true },
+  });
+  assert.deepEqual(verifyUc03CheckoutBlocked(evidence()), { ok: true, reasons: [] });
+  for (const [section, change] of [
+    ["matching", { evaluated_at: undefined }],
+    ...Object.entries({ evaluation_version: 1, evaluated_at: "2026-12-31T07:51:08Z", rule_version: "old", version: 4 })
+      .map(([key, value]) => ["member", { [key]: value }]),
+    ["member", { state: "eligible" }], ["member", { handoff_id: "handoff" }], ["member", { handoff_id: undefined }],
+    ["member", { declined: true }], ["member", { candidates: [{}] }], ["member", { candidates: undefined }],
+    ["dom", { message: "" }], ["dom", { checkboxes: 1 }], ["dom", { submitDisabled: false }], ["dom", { submitDisabled: undefined }],
+  ]) {
+    const changed = evidence();
+    Object.assign(changed[section], change);
+    assert.equal(verifyUc03CheckoutBlocked(changed).ok, false, `${section} ${JSON.stringify(change)}`);
   }
+  assert.equal(verifyUc03CheckoutBlocked().ok, false);
 });
 
-test("UC-03 bundle rejects a passed F10 based on a persona flag", () => {
-  withTemp(dir => {
-    const { ops } = buildBundle(dir, "uc01-uc07");
-    const item = ops.items.find(row => row.id === "UC-03.exception");
-    assert.deepEqual(validateEvidenceBundle(ops, "uc01-uc07"), []);
-    Object.assign(item, { status: "passed", not_run_reason: null, missing_prerequisites: [] });
-    item.original_ids.f10_member_persona_available = true;
-    assert.ok(validateEvidenceBundle(ops, "uc01-uc07").some(error => error.includes("UC-03.exception:") && error.includes("F10")));
-  });
-});
-
-function withUc03Receipt(status, flag, check, omitPrerequisite = false) {
-  withTemp(dir => {
-    const scope = "uc01-uc07";
-    const { ops, receiptHash } = buildBundle(dir, scope, ({ ops, receipt }) => {
-      const item = ops.items.find(row => row.id === "UC-03.exception");
-      const evidence = uc03Evidence();
-      item.assertions.pop(); // Recorded again below from the readback itself.
-      Object.assign(item.http_responses.at(-1).response_body, evidence.matching);
-      recordUc03NoMatch({
-        item,
-        check(name, ok, expected, actual) {
-          assert.ok(ok, name);
-          item.assertions.push({ check: name, passed: true, expected, actual });
-        },
-        setNotRun(reason, missing) {
-          item.status = "not_run";
-          item.not_run_reason = reason;
-          item.missing_prerequisites = missing;
-        },
-      }, evidence);
-      assert.equal(item.status, "not_run");
-      if (flag !== undefined) item.original_ids.f10_member_persona_available = flag;
-      if (status !== "not_run") {
-        item.status = status;
-        item.not_run_reason = null;
-        item.missing_prerequisites = [];
-      }
-      if (omitPrerequisite) item.missing_prerequisites = [];
-      if (status === "failed") {
-        item.first_failure_assertion = "synthetic stale F03 panel";
-        item.defect_classification = "operation";
-      }
-      receipt.item_statuses[item.id] = item.status;
-      for (const key of ["passed", "not_run", "failed"]) {
-        receipt.summary[key] = ops.items.filter(row => row.status === key).length;
-      }
-    });
-    check(validateEvidenceBundle(ops, scope), (...args) => runVerify(dir, receiptHash, scope, args));
-  });
-}
-
-test("UC-03 Python checks unsupported F10 passes with missing, false and true flags", () => {
-  for (const flag of [undefined, false, true]) {
-    withUc03Receipt("passed", flag, (errors, verify) => {
-      assert.ok(errors.some(error => error.includes("UC-03.exception") && error.includes("F10")));
-      const result = verify();
-      assert.equal(result.status, 1);
-      assert.match(result.stderr, /UC-03\.exception: .*same-member F10 checkout evidence/);
-      if (flag === true) {
-        const relaxed = verify("--allow-item-failures");
-        assert.equal(relaxed.status, 1);
-        assert.match(relaxed.stderr, /UC-03\.exception: .*same-member F10 checkout evidence/);
-      }
-    });
-  }
-});
-
-test("UC-03 Python keeps legitimate not_run and the 35-case denominator", () => {
-  withUc03Receipt("not_run", true, (errors, verify) => {
-    assert.deepEqual(errors, []);
-    const result = verify();
-    assert.equal(result.status, 0);
-    const { total, passed, failed, not_run } = JSON.parse(result.stdout);
-    assert.deepEqual([total, passed, failed, not_run], [35, 29, 0, 6]);
-  });
-});
-
-test("UC-03 Python keeps the required prerequisite on not_run", () => {
-  withUc03Receipt("not_run", false, (errors, verify) => {
-    assert.ok(errors.some(error => error.includes("missing_prerequisites")));
-    const result = verify();
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /UC-03\.exception\.missing_prerequisites/);
-  }, true);
+test("UC-03 records the denied customer without overwriting the standard one", () => {
+  const evidence = uc03Evidence();
+  const item = { original_ids: { customer_id: "standard" } };
+  recordUc03NoMatch({ item, check(name, ok) { assert.ok(ok, name); } }, evidence);
+  assert.equal(item.original_ids.customer_id, "standard");
+  assert.equal(item.original_ids.no_match_customer_id, evidence.assessment.customer_id);
+  assert.equal(item.original_ids.no_match_assessment_ref, evidence.matching.assessment_ref);
+  assert.equal(item.original_ids.no_match_evaluated_at, evidence.matching.evaluated_at);
 });
 
 test("UC-03 Python retains failed status under the existing opt-in switch only", () => {
-  withUc03Receipt("failed", undefined, (errors, verify) => {
-    assert.deepEqual(errors, []);
-    const declined = verify();
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops, receipt }) => {
+      const item = ops.items.find(row => row.id === "UC-03.exception");
+      Object.assign(item, { status: "failed", first_failure_assertion: "synthetic stale F03 panel", defect_classification: "operation" });
+      receipt.item_statuses[item.id] = "failed";
+      for (const key of ["passed", "not_run", "failed"]) receipt.summary[key] = ops.items.filter(row => row.status === key).length;
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01-uc07"), []);
+    const declined = runVerify(dir, receiptHash, "uc01-uc07");
     assert.equal(declined.status, 1);
     assert.match(declined.stderr, /bundle contains 1 failed item/);
-    const accepted = verify("--allow-item-failures");
+    const accepted = runVerify(dir, receiptHash, "uc01-uc07", ["--allow-item-failures"]);
     assert.equal(accepted.status, 0);
     const { total, passed, failed, not_run } = JSON.parse(accepted.stdout);
     assert.deepEqual([total, passed, failed, not_run], [35, 29, 1, 5]);
-  });
-});
-
-test("UC-03.exception captures historical snapshot as extra and avoids duplicate ctx.after() EEXIST", () => {
-  const opsSrc = readFileSync(new URL("./operations.mjs", import.meta.url), "utf8");
-  const start = opsSrc.indexOf('await runItem("UC-03.exception", async ctx => {');
-  const end = opsSrc.indexOf("// --- UC-04 reads/positive/gap ---", start);
-  assert.ok(start >= 0 && end > start);
-  const block = opsSrc.slice(start, end);
-  assert.ok(block.includes("const hasNoMatchFixture = Boolean(nmFixture?.customer_id && nmFixture?.assessment_ref);"));
-  assert.ok(block.includes('if (hasNoMatchFixture) {\n          await ctx.extra("historical-no-match");\n        } else {\n          await ctx.after();\n        }'));
-  assert.equal((block.match(/\bctx\.after\(\)/g) || []).length, 2);
-  assert.ok(block.includes("if (hasNoMatchFixture) {"));
-
-  withTemp(dir => {
-    const scope = "uc01-uc07";
-    const { ops, receiptHash } = buildBundle(dir, scope, ({ ops, receipt, dir: outDir }) => {
-      const item = ops.items.find(row => row.id === "UC-03.exception");
-      const extraName = "UC-03.exception-historical-no-match.png";
-      const extraPng = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from("UC-03-HIST"), FAKE_PNG.subarray(50)]);
-      const extraHash = sha256(extraPng);
-      writeFileSync(join(outDir, extraName), extraPng);
-      ops.images[extraName] = extraHash;
-      item.screenshots.extra = [{ file: extraName, sha256: extraHash }];
-      item.status = "not_run";
-      item.not_run_reason = "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。";
-      item.missing_prerequisites = ["同一客戶與評估所屬的 F10 會員原件、實際申辦操作與受阻畫面"];
-      receipt.item_statuses[item.id] = "not_run";
-      for (const key of ["passed", "not_run", "failed"]) {
-        receipt.summary[key] = ops.items.filter(row => row.status === key).length;
-      }
-    });
-    assert.deepEqual(validateEvidenceBundle(ops, scope), []);
-    const verified = runVerify(dir, receiptHash, scope);
-    assert.equal(verified.status, 0, verified.stderr || verified.stdout);
   });
 });
 

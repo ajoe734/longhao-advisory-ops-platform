@@ -83,6 +83,8 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
 ANY = object()  # compared with the response in _validate_dev10_readbacks
 DEV10_PORTFOLIO_REF = "pantheon-model-portfolio-dev10"
+NO_MATCH_MEMBER_KEY = "dev10-no-match-member"  # signs in as the customer of the denied assessment
+UC03_EXTRA_SHOTS = [f"UC-03.exception-{name}.png" for name in ("historical-no-match", "current-no-match")]
 # Receipts published by PR #710 (runs 51960658094/1 and 51960658096/1), before the DEV-10 operation contracts.
 PR710_RECEIPTS = frozenset((
     "28788a2f533604ad202432e4693ab598c4ddeb10bc961ac25a0352e571724551",
@@ -396,6 +398,7 @@ WRITE_CONTRACTS: dict[str, tuple[dict[str, object], ...]] = {
          "next_step": "text"},
         {"action": "=close_failed", "outcome": "=declined|unsuitable|application_failed"},
     ),
+    "/crm/sources/*/generations": ({"number": "int1"},),
     "/crm/sources/*/rules": (
         {"action": "=draft", "number": "int1", "effective_from": "time",
          "settings": {"maturity_days": "int1", "minimum_sample": "int1", "minimum_signals": "int0", "renewal_window_days?": "int1?"}},
@@ -681,6 +684,42 @@ def _dev10_operation(item_id: str, ids: dict[str, object]) -> dict[str, object] 
                 ("member_catalog_after_pause_200", 200),
                 ("member_hidden_after_pause", []),
                 ("v3_paused_no_rollback", ANY),
+            ],
+        }
+    if item_id == "UC-03.exception":
+        standard, denied = ids.get("customer_id"), ids.get("no_match_customer_id")
+        matching = "/api/v1/customers/{}/portfolio-matching"
+        return {
+            "roles": ["suitability-reviewer", NO_MATCH_MEMBER_KEY],
+            "ui": [
+                ("fill", "客戶 ID", standard),
+                ("click", "查詢", None),
+                ("click", "歷次評估 無匹配", None),
+                ("click", "回目前版本", None),
+                ("fill", "客戶 ID (no_match)", denied),
+                ("click", "查詢 (no_match)", None),
+                ("click", "選擇模型訊號訂閱", None),
+            ],
+            "http": get(
+                f"/api/v1/suitability-assessments/{ids.get('assessment_ref')}", matching.format(standard), matching.format(standard),
+                f"/api/v1/suitability-assessments/{ids.get('no_match_assessment_ref')}", matching.format(denied),
+                "/api/v1/member/portfolio-matching",
+            ),
+            "ambient": ("/api/v1/portfolio-matching/metrics", "/api/v1/subscriptions/plans"),
+            "checks": [
+                ("matching_get_200", 200),
+                ("single_cross_border_excluded", text("跨境模型.* 已排除 · 市場受限制 —")),
+                ("historical_no_match_get_200", 200),
+                ("historical_no_match_state_in_dom", "無匹配"),
+                ("historical_no_match_reason_visible", ids.get("historical_no_match_reason_label")),
+                ("current_assessment_get_200", 200),
+                ("current_assessment_owner", True),
+                ("current_no_match_get_200", 200),
+                ("current_no_match_verified", []),
+                ("member_matching_get_200", 200),
+                ("f10_checkout_blocked", {
+                    "message": "目前沒有可申辦的模型。", "checkboxes": 0, "submitDisabled": True, "reasons": [],
+                }),
             ],
         }
     if item_id in ("UC-04.normal", "UC-04.exception"):
@@ -1188,7 +1227,14 @@ def _validate_dev10_readbacks(item: dict[str, object]) -> None:
         matches("denied matching", first(read(f"/customers/{ids.get('no_match_customer_id')}/portfolio-matching")), {
             "state": ids.get("current_no_match_state"), "reason": "suitability_denied", "stale": False,
             "assessment_ref": ids.get("no_match_assessment_ref"), "evaluation_version": ids.get("no_match_evaluation_version"),
-            "rule_version": ids.get("rule_version"), "candidates": [],
+            "evaluated_at": ids.get("no_match_evaluated_at"), "rule_version": ids.get("rule_version"),
+            "version": ids.get("version"), "candidates": [],
+        })
+        # The member sees no assessment ID. The evaluation instant and versions tie the F10 answer to the reviewer's.
+        matches("member matching", first(read("/member/portfolio-matching")), {
+            "state": "no_match", "evaluation_version": ids.get("no_match_evaluation_version"),
+            "evaluated_at": ids.get("no_match_evaluated_at"), "rule_version": ids.get("rule_version"),
+            "version": ids.get("version"), "declined": False, "handoff_id": None, "candidates": [],
         })
 
 
@@ -1199,15 +1245,32 @@ def _validate_dev10_passed_causal_fields(
     published_710: bool = False,
 ) -> None:
     """Match a passed DEV-10 item, or its control read, with the recorded operation and screen values."""
-    if item_id == "UC-03.exception":
-        # F03 reviewer readback cannot prove a same-member checkout restriction.
-        raise ValueError(f"{item_id}: this collector does not capture same-member F10 checkout evidence")
     _validate_dev10_operation(item)
     _validate_passed_operation(item)
     if not published_710:  # The pinned #710 originals predate the recorded response fields.
         _validate_dev10_readbacks(item)
     http_responses = item.get("http_responses") if isinstance(item.get("http_responses"), list) else []
     assertions = item.get("assertions") if isinstance(item.get("assertions"), list) else []
+
+    if item_id == "UC-03.exception":
+        for key in ("customer_id", "assessment_ref", "no_match_customer_id", "no_match_application_id", "no_match_assessment_ref"):
+            require(_is_uuid(original_ids.get(key)), f"{item_id}: {key} must be a valid UUID")
+        require(
+            original_ids["customer_id"] != original_ids["no_match_customer_id"]
+            and original_ids["assessment_ref"] != original_ids["no_match_assessment_ref"]
+            and all(_is_positive_int(original_ids.get(key)) for key in (
+                "current_evaluation_version", "historical_no_match_evaluation_version", "no_match_evaluation_version", "version"))
+            and original_ids["historical_no_match_evaluation_version"] < original_ids["current_evaluation_version"]
+            and original_ids.get("current_no_match_state") == "no_match"
+            and all(type(original_ids.get(key)) is int and original_ids[key] == 0 for key in (
+                "historical_no_match_candidates_count", "historical_no_match_dom_rows", "current_no_match_dom_rows"))
+            and all(isinstance(original_ids.get(key), str) and original_ids[key].strip() for key in (
+                "rule_version", "no_match_evaluated_at", "historical_no_match_reason_label"))
+            and original_ids.get("member_key") == NO_MATCH_MEMBER_KEY,
+            f"{item_id}: current, historical and member no-match readbacks are incomplete: {original_ids!r}",
+        )
+        extras = [shot.get("file") for shot in item["screenshots"].get("extra") or [] if isinstance(shot, dict)]
+        require(extras == UC03_EXTRA_SHOTS, f"{item_id}: requires {' and '.join(UC03_EXTRA_SHOTS)}")
 
     if item_id == "UC-01.entry":
         attach = _find_assertion(assertions, "attachment_unreadable_and_sha256")
@@ -1512,98 +1575,6 @@ def _validate_dev10_passed_causal_fields(
         )
 
 
-UC03_HANDOFF_REASON = "已於 F03 核對當前無匹配及零候選。尚未由同一會員在 F10 實際驗證全拒時不得申辦。"
-UC03_EXTRA_SHOT = "UC-03.exception-historical-no-match.png"
-UC03_REQUIRED_CHECKS = [
-    "matching_get_200",
-    "single_cross_border_excluded",
-    "historical_no_match_get_200",
-    "historical_no_match_state_in_dom",
-    "historical_no_match_reason_visible",
-    "current_assessment_get_200",
-    "current_assessment_owner",
-    "current_no_match_get_200",
-    "current_no_match_verified",
-]
-
-
-def _validate_uc03_handoff(item: dict[str, object]) -> None:
-    """A not_run UC-03.exception claims F03 readbacks, so it must carry those readbacks and their IDs."""
-    ids, item_id = item["original_ids"], "UC-03.exception"
-    require(item["not_run_reason"] == UC03_HANDOFF_REASON, f"{item_id}: unknown handoff reason {item['not_run_reason']!r}")
-    standard, denied = ids.get("customer_id"), ids.get("no_match_customer_id")
-    for key in ("customer_id", "assessment_ref", "no_match_customer_id", "no_match_application_id", "no_match_assessment_ref"):
-        require(_is_uuid(ids.get(key)), f"{item_id}: missing original ID {key}")
-    reason_label = ids.get("historical_no_match_reason_label")
-    require(
-        standard != denied
-        and ids["assessment_ref"] != ids["no_match_assessment_ref"]
-        and all(_is_positive_int(ids.get(key)) for key in (
-            "current_evaluation_version", "historical_no_match_evaluation_version", "no_match_evaluation_version"))
-        and ids["historical_no_match_evaluation_version"] < ids["current_evaluation_version"]
-        and ids.get("current_no_match_state") == "no_match"
-        and all(type(ids.get(key)) is int and ids[key] == 0 for key in (
-            "historical_no_match_candidates_count", "historical_no_match_dom_rows", "current_no_match_dom_rows"))
-        and isinstance(ids.get("rule_version"), str) and ids["rule_version"].strip() != ""
-        and isinstance(reason_label, str) and reason_label.strip() != "",
-        f"{item_id}: current and historical no-match readbacks are incomplete: {ids!r}",
-    )
-    require(
-        item["roles_used"] == ["suitability-reviewer"],
-        f"{item_id}: roles_used must be ['suitability-reviewer'], got {item['roles_used']!r}",
-    )
-    shots = item["screenshots"]
-    extras = shots.get("extra") or []
-    require(
-        shots.get("before") is not None
-        and shots.get("after") is not None
-        and any(isinstance(e, dict) and e.get("file") == UC03_EXTRA_SHOT for e in extras),
-        f"{item_id}: handoff requires before, after and {UC03_EXTRA_SHOT} screenshots",
-    )
-    require(
-        [(s["type"], s["target"], s.get("detail")) for s in item["ui_interactions"]] == [
-            ("fill", "客戶 ID", standard),
-            ("click", "查詢", None),
-            ("click", "歷次評估 無匹配", None),
-            ("click", "回目前版本", None),
-            ("fill", "客戶 ID (no_match)", denied),
-            ("click", "查詢 (no_match)", None),
-        ],
-        f"{item_id}: handoff is missing the F03 lookups",
-    )
-    require(
-        all(r["status"] == 200 for r in item["http_responses"]),
-        f"{item_id}: all F03 HTTP responses including metrics must be 200",
-    )
-    matching = "/api/v1/customers/{}/portfolio-matching"
-    require(
-        [(r["method"], r["path"], r["status"]) for r in item["http_responses"]
-         if r["path"] != "/api/v1/portfolio-matching/metrics"] == [
-            ("GET", f"/api/v1/suitability-assessments/{ids['assessment_ref']}", 200),
-            ("GET", matching.format(standard), 200),
-            ("GET", matching.format(standard), 200),
-            ("GET", f"/api/v1/suitability-assessments/{ids['no_match_assessment_ref']}", 200),
-            ("GET", matching.format(denied), 200),
-        ],
-        f"{item_id}: handoff is missing the F03 reads",
-    )
-    rows = item["assertions"]
-    seen = {a["check"]: a["actual"] for a in rows if a["passed"] is True}
-    require(
-        [a["check"] for a in rows] == UC03_REQUIRED_CHECKS
-        and len(seen) == len(UC03_REQUIRED_CHECKS)
-        and all(type(seen.get(key)) is int and seen[key] == 200 for key in UC03_REQUIRED_CHECKS if key.endswith("_get_200"))
-        and str(seen.get("single_cross_border_excluded")).endswith("已排除 · 市場受限制 —")
-        and seen.get("historical_no_match_state_in_dom") == "無匹配"
-        and isinstance(seen.get("historical_no_match_reason_visible"), str)
-        and seen.get("historical_no_match_reason_visible") == reason_label
-        and seen.get("current_assessment_owner") is True
-        and seen.get("current_no_match_verified") == [],
-        f"{item_id}: handoff is missing the F03 screen readbacks",
-    )
-    _validate_dev10_readbacks(item)
-
-
 def _validate_item(
     item: object,
     expected_ids: set[str],
@@ -1737,8 +1708,9 @@ def _validate_item(
             isinstance(missing, list) and len(missing) >= 1 and all(isinstance(m, str) and m.strip() for m in missing),
             f"{item_id}.missing_prerequisites must be a non-empty list of strings",
         )
-        if item_id == "UC-03.exception" and not published_710:
-            _validate_uc03_handoff(item)
+        # The fixture supplies its member, so nothing is left to hand over.
+        require(item_id != "UC-03.exception" or published_710,
+                f"{item_id}: the collector performs this operation, it either passes or fails")
 
     return item_id, status
 
@@ -2882,41 +2854,40 @@ def format_skip_summary(
     return "\n".join(lines)
 
 
-def _install_no_match_customer_persona(runtime) -> dict[str, str]:
-    """Attach a deterministic test-only customer identity for creating a real M03 not_suitable assessment."""
-    from uuid import UUID
-    from longhao_platform.types import PlatformError, Principal
+def attach_test_identity(runtime, view: dict[str, object], principal) -> None:
+    """Add one test-only identity to the synthetic sign-in list without modifying production auth."""
+    from longhao_platform.types import PlatformError
 
     require(
         runtime.config.environment == "test" and runtime.config.synthetic_providers,
-        "DEV-10 no-match customer persona requires synthetic test environment",
+        f"{view['key']}: an added identity requires the synthetic test environment",
     )
     base_auth = runtime.base_authenticator
-    token = "Bearer synthetic-dev10-no-match-customer"
-    actor_uuid = UUID("8d32b701-4f6a-4c22-9e11-2a5b6c7d8e9f")
-    principal = Principal(
-        actor_uuid,
-        base_auth.tenant_id(),
-        "dev10-nomatch@synthetic.invalid",
-        frozenset({"customer"}),
-        actor_type="customer",
-    )
-    if not getattr(base_auth, "_dev10_no_match_customer_installed", False):
-        orig_auth = base_auth.authenticate
+    if any(row.get("key") == view["key"] for row in base_auth.personas()):
+        return
+    personas, authenticate = base_auth.personas, base_auth.authenticate
 
-        def wrapped_authenticate(request):
-            if request.headers.get("authorization", "") == token:
-                if request.headers.get("x-tenant-id"):
-                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
-                return principal
-            return orig_auth(request)
+    def with_identity(request):
+        if request.headers.get("authorization", "") != view["authorization"]:
+            return authenticate(request)
+        if request.headers.get("x-tenant-id"):
+            raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+        return principal
 
-        base_auth.authenticate = wrapped_authenticate
-        base_auth._dev10_no_match_customer_installed = True
-    return {"actor_id": str(actor_uuid), "authorization": token}
+    base_auth.personas = lambda: [*personas(), dict(view)]
+    base_auth.authenticate = with_identity
 
 
-def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-no-match") -> dict[str, object]:
+def install_member_persona(runtime, key: str, label: str) -> dict[str, str]:
+    """Attach a member that signs in through the same list as member-a and member-b."""
+    from longhao_platform.synthetic_identities import SyntheticPersona
+
+    persona = SyntheticPersona(key, label, "客戶", frozenset({"member"}), actor_type="customer")
+    attach_test_identity(runtime, persona.public_view(), persona.principal())
+    return {"key": key, "actor_id": str(persona.id), "authorization": persona.authorization}
+
+
+def create_no_match_customer(seeder, *, label_prefix: str) -> dict[str, object]:
     """Create a real customer with an actual M03 not_suitable SuitabilityAssessment (no monkeypatch)."""
     from datetime import timedelta
     from uuid import uuid4
@@ -2927,7 +2898,7 @@ def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-no-matc
 
     runtime = seeder.client.app.state.runtime
     world = seeder.world
-    persona = _install_no_match_customer_persona(runtime)
+    persona = install_member_persona(runtime, NO_MATCH_MEMBER_KEY, "合成無匹配客戶")
     nm_token = persona["authorization"]
     nm_actor_id = persona["actor_id"]
     nm_headers = {"Authorization": nm_token}
@@ -3143,6 +3114,7 @@ def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-no-matc
         f"no-match customer unexpected matching view: {nm_view}",
     )
     return {
+        "member_key": persona["key"],
         "customer_id": nm_cid,
         "application_id": nm_app,
         "assessment_id": nm_assess_id,
@@ -3359,7 +3331,7 @@ def prepare_dev10_operations_fixture(
     # 3. UC-03.exception — Dedicated real customer with an actual M03 not_suitable assessment (no monkeypatch).
     from datetime import datetime, timedelta, timezone
 
-    nm_real = _create_real_no_match_customer(seeder, label_prefix="dev10-uc03-nm")
+    nm_real = create_no_match_customer(seeder, label_prefix="dev10-uc03-nm")
     dev10["uc03_no_match"] = {
         "customer_id": nm_real["customer_id"],
         "application_id": nm_real["application_id"],
@@ -3369,11 +3341,7 @@ def prepare_dev10_operations_fixture(
         "candidates_count": nm_real["candidates_count"],
         "evaluation_version": nm_real["evaluation_version"],
         "rule_version": nm_real["rule_version"],
-        "f10_member_persona_available": False,
-        "f10_handoff_reason": (
-            "SyntheticAuthenticator has only member-a (eligible upgrade) and member-b (private workspace/F12/X2); "
-            "no dedicated third member persona exists for F10 checkout block verification."
-        ),
+        "member_key": nm_real["member_key"],
     }
 
     # 4. UC-04.exception — Delayed LegendFlow subscription receipt (state=unknown, receipt=None).

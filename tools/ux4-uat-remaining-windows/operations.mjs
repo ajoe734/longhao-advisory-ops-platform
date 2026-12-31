@@ -710,7 +710,7 @@ assert.equal(SCOPES["remaining-all"].length, 89, "expected 89 remaining product 
 // 6) UC-20 audit -> F18
 // 7) UC-19 people -> F19
 // 8) UC-17 AML referral & clearance (AFTER all delivery checks!) -> F16 -> flow-control -> X9
-// 9) X10 (S01 v2 rule draft/sim/approve)
+// 9) X10 (S01 v2 rule draft/sim/approve, then both batches on the synthetic M10 clock)
 // 10) flow-private (BEFORE X2 revokes member-b authorization!) -> X2
 // 11) F17 after all operations requiring both synthetic company grants
 // 12) X6 (VERY LAST: live compliance grant revocation during lookup)
@@ -910,16 +910,16 @@ export function parseRevenueRunSummary(title, summary, indexes) {
 }
 
 // M09 list_deliveries returns state, accepted_at and receipts[].id/event_id/state for every recipient.
-export function verifyX1RecipientReceipts(samePub, expectedPublicationId, expectedContentSha256) {
+export function verifyX1RecipientReceipts(samePub, { publication, content, members }) {
   const rows = Array.isArray(samePub) ? samePub : [];
   const failed = reason => ({ outcome: "failed", recipientCount: new Set(rows.map(r => r?.customer_id)).size, reason });
   if (!rows.length) return failed("publication has no delivery");
-  if (!HEX64.test(String(expectedContentSha256 || ""))) return failed("invalid expected content_sha256");
+  if (!HEX64.test(String(content || ""))) return failed("invalid expected content_sha256");
   const seen = { delivery: new Set(), customer: new Set(), receipt: new Set(), event: new Set() };
   const recipients = [];
   for (const r of rows) {
-    if (r?.publication_id !== expectedPublicationId) return failed(`publication_id mismatch: ${String(r?.publication_id)}`);
-    if (r.content_sha256 !== expectedContentSha256) return failed(`content_sha256 mismatch for delivery ${String(r.id)}`);
+    if (r?.publication_id !== publication) return failed(`publication_id mismatch: ${String(r?.publication_id)}`);
+    if (r.content_sha256 !== content) return failed(`content_sha256 mismatch for delivery ${String(r.id)}`);
     const receipt = (Array.isArray(r.receipts) ? r.receipts : []).find(row => row?.state === r.state && row.applied === true);
     if (!receipt) return failed(`delivery ${String(r.id)} is ${String(r.state)} without its own receipt`);
     if (typeof r.accepted_at !== "string" || !r.accepted_at) return failed(`delivery ${r.id} was never accepted`);
@@ -932,12 +932,11 @@ export function verifyX1RecipientReceipts(samePub, expectedPublicationId, expect
       receipt_id: receipt.id, event_id: receipt.event_id, content_sha256: r.content_sha256,
     });
   }
-  if (recipients.length < 2) {
-    return {
-      outcome: "not_run", recipientCount: recipients.length, recipients,
-      reason: "本輪發布僅 1 位有效模型訂戶，已核對該戶交付與回執，無法驗證同版多名訂戶逐戶回執",
-      prerequisites: ["同發布多名有效模型訂戶"],
-    };
+  // The same content reached more than one member, and each row is the one the fixture sent to that member.
+  const sent = (members ?? []).map(m => [m.customer, m.delivery, m.receipt, m.receipt_event].join());
+  const read = recipients.map(r => [r.customer_id, r.delivery_id, r.receipt_id, r.event_id].join());
+  if (sent.length < 2 || JSON.stringify(read.sort()) !== JSON.stringify(sent.sort())) {
+    return failed(`expected the deliveries of ${sent.length} members, got ${recipients.length}`);
   }
   return { outcome: "passed", recipientCount: recipients.length, recipients };
 }
@@ -1025,27 +1024,6 @@ function compareMatureCohorts(supCohorts, baselineRuleNumber, currentRuleNumber)
     }
   }
   const comparisons = Array.isArray(supCohorts?.comparisons) ? supCohorts.comparisons : [];
-  const observedDenomFor = ruleNum => {
-    const matches = cohorts.filter(c => c?.rule_number === ruleNum);
-    if (!matches.length) return null;
-    const positive = matches.find(c => {
-      const d = c?.denominator ?? c?.mature_count ?? c?.mature;
-      return typeof d === "number" && d > 0;
-    });
-    if (positive) return positive.denominator ?? positive.mature_count ?? positive.mature;
-    const first = matches[0];
-    const d = first?.denominator ?? first?.mature_count ?? first?.mature;
-    return typeof d === "number" ? d : null;
-  };
-  if (!comparisons.length) {
-    return {
-      outcome: "not_run",
-      v1MatureDenominator: observedDenomFor(baselineRuleNumber),
-      v2MatureDenominator: observedDenomFor(currentRuleNumber),
-      reason: `已完成 S01 v${currentRuleNumber} 草稿、模擬、異人核准、v${baselineRuleNumber} 歷史保留與行銷隱私隔離；惟缺乏 v${baselineRuleNumber} 與 v${currentRuleNumber} 雙版成熟分母比較資料（另驗 qa/test_ux_v4_crm.py）`,
-      prerequisites: [`v${baselineRuleNumber} 與 v${currentRuleNumber} 雙版成熟 cohort 樣本`],
-    };
-  }
   const keyOf = c => `${c.offer}|${c.month}|${c.segment}|${c.campaign}`;
   const matching = comparisons.find(cmp =>
     cmp?.baseline_number === baselineRuleNumber && cmp?.current_number === currentRuleNumber,
@@ -1146,6 +1124,8 @@ async function reviewReconciliation(ctx, approve) {
 // A grouped KPI intentionally has no top-level denominator. Keep each
 // comparison within a single reported cohort, never pool unrelated groups.
 const POSITIVE_DENOMINATOR_RE = /分母(?:：\S+)? [1-9]/;
+
+const cohortId = row => JSON.stringify([row.offer, row.rule_number, row.month, row.segment, row.campaign]);
 
 function cohortCounts(row) {
   const suffix = row.sample < row.minimum_sample ? "・樣本不足（至少 " + row.minimum_sample + "）" : "";
@@ -3940,26 +3920,30 @@ async function runScreen(ctx) {
 // ---------------------------------------------------------------------------
 // 5. Cross-flow checks (X1..X10)
 // ---------------------------------------------------------------------------
+const X7_REASON = "已核對同版發布的兩位會員各自交付。契約頁有逐筆暫停按鈕，但可讀契約的契約作業員不具暫停權，具暫停權的契約主管讀取契約回 403，因此撤權後甲拒讀、乙可讀未驗（對照 qa/test_ux_v4_delivery.py:13-45）";
+
 async function runCross(ctx) {
-  const { standard, upgrade, model, private: priv, finance, draft, sales } = ctx.records;
+  const { standard, upgrade, private: priv, finance, draft, sales } = ctx.records;
   switch (ctx.item.id) {
     case "X1": {
+      const signal = ctx.records.dev10.two_members;
+      const [{ delivery }] = signal.members;
       const pubData = await observeJson(
         ctx,
-        `/api/v1/publications/${model.publication}`,
-        () => ctx.visit("service-agent", `/publications/${model.publication}`),
+        `/api/v1/publications/${signal.publication}`,
+        () => ctx.visit("service-agent", `/publications/${signal.publication}`),
       );
-      assert.equal(pubData.id, model.publication);
+      assert.equal(pubData.id, signal.publication);
       const delivList = await observeJson(
         ctx,
         "/api/v1/deliveries",
-        () => ctx.visit("delivery-operator", `/deliveries?publication=${model.publication}`),
+        () => ctx.visit("delivery-operator", `/deliveries?publication=${signal.publication}`),
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x1_model_delivery_visible", ctx.page.locator("#main"), model.delivery);
-      const samePub = (delivList?.items || []).filter(r => r.publication_id === model.publication);
-      const x1Res = verifyX1RecipientReceipts(samePub, model.publication, model.content);
+      await textIncludes(ctx, "x1_model_delivery_visible", ctx.page.locator("#main"), delivery);
+      const samePub = (delivList?.items || []).filter(r => r.publication_id === signal.publication);
+      const x1Res = verifyX1RecipientReceipts(samePub, signal);
       if (x1Res.outcome === "failed") throw new Error(`X1 verification failed: ${x1Res.reason}`);
       const rows = ctx.page.locator(".m09-table-scroll tbody tr");
       same(ctx, "x1_publication_row_count", await rows.count(), x1Res.recipientCount, "dom");
@@ -3972,19 +3956,18 @@ async function runCross(ctx) {
         await textEq(ctx, `x1_recipient_${i + 1}_delivery`, header.getByText(recipient, { exact: true }), recipient);
         await textIncludes(ctx, `x1_recipient_${i + 1}_state`, header, `目前狀態：${r.state}`);
         await textEq(ctx, `x1_recipient_${i + 1}_receipt`, ctx.page.getByText(receipt, { exact: true }), receipt);
-        same(ctx, `x1_recipient_${i + 1}_content`, r.content_sha256, model.content, "data");
+        same(ctx, `x1_recipient_${i + 1}_content`, r.content_sha256, signal.content, "data");
       }
       ctx.item.original_ids = {
-        decision_id: model.decision,
-        publication_id: model.publication,
-        delivery_id: model.delivery,
+        decision_id: signal.decision,
+        publication_id: signal.publication,
+        delivery_id: delivery,
         recipient_count: x1Res.recipientCount,
         recipients: x1Res.recipients,
-        content_sha256: model.content,
-        version: samePub.find(row => row.id === model.delivery)?.version,
+        content_sha256: signal.content,
+        version: samePub.find(row => row.id === delivery)?.version,
       };
       await ctx.after();
-      if (x1Res.outcome === "not_run") ctx.setNotRun(x1Res.reason, x1Res.prerequisites);
       break;
     }
     case "X2": {
@@ -4402,35 +4385,64 @@ async function runCross(ctx) {
       break;
     }
     case "X7": {
+      const signal = ctx.records.dev10.two_members;
+      const [first, second] = signal.members;
       const delivData = await observeJson(
         ctx,
         "/api/v1/deliveries",
-        () => ctx.visit("delivery-operator", `/deliveries?delivery=${model.delivery}`),
+        () => ctx.visit("delivery-operator", `/deliveries?publication=${signal.publication}`),
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), `${model.publication} 交付 ${model.delivery}`);
-      const samePub = (delivData?.items || []).filter(r => r.publication_id === model.publication);
-      const firstRow = samePub.find(r => r.id === model.delivery);
-      assert.ok(firstRow, "X7 model delivery missing");
-      const second = samePub.find(r => r.customer_id !== firstRow.customer_id);
-      // The pinned admin has no control to revoke one recipient after publication, so X7 cannot be exercised here.
-      // Members would read M09 /member/feed and /member/reports/{version}/access; /deliveries is staff only.
-      same(ctx, "x7_no_revoke_control",
-        await ctx.page.getByRole("button", { name: /撤除單戶權益|撤回單戶|撤銷/ }).count(), 0);
+      const main = ctx.page.locator("#main");
+      await textIncludes(ctx, "x7_first_delivery_visible", main, `${signal.publication} 交付 ${first.delivery}`);
+      await textIncludes(ctx, "x7_second_delivery_visible", main, `${signal.publication} 交付 ${second.delivery}`);
+      const samePub = (delivData?.items || []).filter(r => r.publication_id === signal.publication);
+      const firstRow = samePub.find(r => r.id === first.delivery);
+      assert.ok(firstRow && samePub.some(r => r.id === second.delivery), "X7 deliveries missing");
+
+      // The contract page has a 暫停 button per entitlement. The operator who can read the page may not suspend.
+      const contractPath = `/api/v1/contracts/${signal.contract}`;
+      const entitlementsPath = `/api/v1/customers/${first.customer}/entitlements`;
+      const suspendButtons = ctx.page.getByRole("button", { name: "暫停", exact: true });
+      const entitlementsRead = ctx.page.waitForResponse(matchAuthPath(entitlementsPath));
+      await observeJson(ctx, contractPath, () => ctx.visit("contract-operator", `/contracts/${signal.contract}`));
+      const entitlementsRes = await entitlementsRead;
+      same(ctx, `GET ${entitlementsPath}`, entitlementsRes.status(), 200, "http");
+      const entitlement = (await entitlementsRes.json()).items.find(row => row.id === first.entitlement);
+      await suspendButtons.first().waitFor({ state: "visible" });
+      // Both fields are required before any button is enabled, so fill them first.
+      await ctx.page.getByLabel("原因代碼").fill("x7_single_member");
+      ctx.interact("fill", "原因代碼", "x7_single_member");
+      await ctx.page.getByLabel("證據 ID").fill(ctx.records.support.evidence);
+      ctx.interact("fill", "證據 ID", ctx.records.support.evidence);
+      await textIncludes(ctx, "x7_operator_cannot_suspend", main, "不具暫停權限的原因由伺服器決定，按鈕不可操作。");
+      let enabled = 0;
+      for (const button of await suspendButtons.all()) enabled += await button.isEnabled() ? 1 : 0;
+      same(ctx, "x7_operator_enabled_suspend_buttons", enabled, 0);
+      await ctx.extra("operator-contract");
+
+      // The supervisor may suspend, but M02 refuses to show that role the contract.
+      ctx.expectHttpStatus("GET", contractPath, 403);
+      await observeJson(ctx, contractPath, () => ctx.visit("contract-supervisor", `/contracts/${signal.contract}`), null, 403);
+      await waitNotLoading(ctx.page);
+      await textIncludes(ctx, "x7_supervisor_contract_denied", main, "無權限查看此契約。");
+      same(ctx, "x7_supervisor_suspend_buttons", await suspendButtons.count(), 0);
       ctx.item.original_ids = {
-        model_delivery: model.delivery,
-        model_publication: model.publication,
-        report_version_id: model.version,
+        model_publication: signal.publication,
+        report_version_id: signal.version,
+        model_delivery: first.delivery,
+        member_b_delivery: second.delivery,
         recipient_count: new Set(samePub.map(r => r.customer_id)).size,
-        member_b_delivery: second?.id ?? null,
+        customer_id: first.customer,
+        contract_id: signal.contract,
+        entitlement_id: first.entitlement,
+        entitlement_version: entitlement?.version,
         version: firstRow.version,
+        suspended_entitlement_id: null,
       };
       await ctx.after();
-      ctx.setNotRun(
-        "已核對同版模型交付。管理端沒有發布後撤除單戶權益的操作入口，且本輪同版僅 1 位有效訂戶，撤權後甲拒讀、乙可讀未驗（對照 qa/test_ux_v4_delivery.py:13-45）",
-        ["同版雙戶發布（獨立第三位模型訂戶 persona）及單戶撤權操作入口"],
-      );
+      ctx.setNotRun(X7_REASON, ["契約主管可讀取契約與服務權限，並在契約頁暫停單戶權益"]);
       break;
     }
     case "X8": {
@@ -4611,6 +4623,11 @@ async function runCross(ctx) {
       break;
     }
     case "X10": {
+      const clock = ctx.records.dev10.rule_clock;
+      const before = await observeJson(ctx, "/api/v1/crm/sources/S01/cohorts",
+        () => ctx.visit("sales-supervisor", "/crm/funnel"));
+      const history = before.cohorts.filter(row => row.success_rate != null);
+      assert.ok(history.length === 1 && history[0].rule_number === 1, "X10 needs one mature v1 cohort before the change");
       const baseline = await observeJson(ctx, "/api/v1/crm/sources/S01",
         () => ctx.visit("sales-supervisor", "/crm/worklists"));
       await waitNotLoading(ctx.page);
@@ -4620,34 +4637,12 @@ async function runCross(ctx) {
       ctx.interact("click", "切換 S01 來源規則");
       await waitNotLoading(ctx.page);
       const draftDetails = ctx.page.locator("details").filter({ hasText: "建立下一版草稿" }).first();
-      if (await draftDetails.count() === 0) {
-        ctx.item.original_ids = {
-          sales_s01: sales.S01,
-          baseline_rule_version: "v1",
-          v1_mature_denominator: null,
-          v2_mature_denominator: null,
-        };
-        same(ctx, "x10_no_draft_entry", await draftDetails.count(), 0);
-        await ctx.after();
-        ctx.setNotRun(
-          "S01 目前無可建立下一版草稿並異人核准之入口",
-          ["可建立並異人核准之 S01 規則版本入口"],
-        );
-        break;
-      }
       const baselineRule = baseline.rules.find(rule => rule.number === 1);
       await draftDetails.locator("summary").click();
       ctx.interact("click", "展開建立下一版草稿");
-      const futureTaipei = new Intl.DateTimeFormat("sv-SE", {
-        timeZone: "Asia/Taipei",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      }).format(new Date(Date.now() + 2 * 86400_000)).replace(" ", "T");
-      await draftDetails.locator("input[name='effective_from']").fill(futureTaipei);
+      // The field takes Taipei wall-clock minutes.
+      const effectiveTaipei = new Date(Date.parse(clock.effective_from) + 8 * 3600_000).toISOString().slice(0, 16);
+      await draftDetails.locator("input[name='effective_from']").fill(effectiveTaipei);
       const drafted = await waitApiPost(ctx, "/api/v1/crm/sources/S01/rules", () =>
         draftDetails.getByRole("button", { name: "儲存草稿" }).click(),
       );
@@ -4681,8 +4676,8 @@ async function runCross(ctx) {
       const rowActual = `${ruleVerText} · ${ruleStatusText}`;
       ctx.check(
         "x10_v2_approved_visible",
-        ruleVerText === `v${v2RuleVersion}` && (ruleStatusText === "已核准" || ruleStatusText === "生效中"),
-        `v${v2RuleVersion} · 已核准 or v${v2RuleVersion} · 生效中`,
+        ruleVerText === `v${v2RuleVersion}` && ruleStatusText === "已核准",
+        `v${v2RuleVersion} · 已核准`,
         rowActual,
         "dom",
       );
@@ -4693,80 +4688,97 @@ async function runCross(ctx) {
         ctx.interact("select", "篩選規則版本", "1");
         await waitNotLoading(ctx.page);
       }
-      const supCohorts = await observeJson(
-        ctx,
-        "/api/v1/crm/sources/S01/cohorts",
-        () => ctx.visit("sales-supervisor", "/crm/funnel"),
-      );
-      await waitNotLoading(ctx.page);
-      await textVersionToken(ctx, "x10_funnel_v1", ctx.page.locator("#main"), "v1");
-      // The supervisor's matching panels disappear after switching to marketing.
-      const pair = compareMatureCohorts(supCohorts, 1, v2RuleVersion);
-      const panels = ctx.page.locator("section[aria-label='原型 07 業務績效與篩選品質']").locator("section.m10-panel");
-      if (pair.outcome === "not_run" && pair.v2MatureDenominator === null) {
-        same(ctx, "x10_v2_cohort_count",
-          await panels.locator("h3").filter({ hasText: new RegExp(`・v${v2RuleVersion}・`) }).count(), 0);
-      }
-      // A missing v2 sample must not hide the v1 sample that was read.
-      const v1Mature = supCohorts.cohorts.find(row => row.rule_number === 1 && row.denominator > 0 && row.success_rate != null);
-      const shown = pair.outcome === "passed" ? [["v1", pair.baseline], ["v2", pair.current]] : v1Mature ? [["v1", v1Mature]] : [];
-      for (const [version, row] of shown) {
-        const panel = panels.nth(supCohorts.cohorts.indexOf(row));
-        const heading = panel.locator("h3");
-        const cell = panel.locator("tbody tr").first().locator("td").nth(1);
-        await ctx.ensureVisibleInViewport(cell, "來源整體樣本／分母");
-        const actual = normalizeText(await heading.innerText()) + " · " + normalizeText(await cell.innerText());
-        const expected = row.offer + "・v" + row.rule_number + "・" + row.month + " · " + cohortCounts(row);
-        same(ctx, "x10_" + version + "_mature_denominator_visible", actual, expected);
-      }
+      // The rest runs on the synthetic M10 clock: a v1 batch, v2 taking effect, a v2 batch, then both windows closed.
+      await withRuleClock(ctx.repoDir, async reach => {
+        const batches = {};
+        for (const [stage, number] of [["v1_batch", 1], ["v2_batch", v2RuleVersion]]) {
+          reach(stage);
+          const source = await observeJson(ctx, "/api/v1/crm/sources/S01", () => ctx.visit("sales-supervisor", "/crm/worklists"));
+          await waitNotLoading(ctx.page);
+          same(ctx, `x10_${stage}_clock`, source.as_of, clock[stage], "data");
+          const activeRow = ctx.page.locator(".m10-table-scroll tbody tr").filter({
+            has: ctx.page.locator("td:first-child", { hasText: new RegExp(`^v${number}$`) }),
+          }).first();
+          same(ctx, `x10_${stage}_active_rule`, normalizeText(await activeRow.locator("td").nth(2).innerText()), "生效中");
+          const generated = await waitApiPost(ctx, "/api/v1/crm/sources/S01/generations", () =>
+            ctx.page.getByRole("button", { name: "產生名單並公平分派", exact: true }).click());
+          ctx.interact("click", "產生名單並公平分派", `v${number}`);
+          batches[number] = generated.decisions.filter(row => row.opportunity_id).map(row => row.opportunity_id);
+          await textEq(ctx, `x10_${stage}_receipt`, ctx.page.getByText(/^已處理 \d+ 筆，分派 \d+ 筆。$/),
+            `已處理 ${generated.decisions.length} 筆，分派 ${batches[number].length} 筆。`);
+          await waitNotLoading(ctx.page);
+        }
+        reach("matured");
+        const supCohorts = await observeJson(ctx, "/api/v1/crm/sources/S01/cohorts",
+          () => ctx.visit("sales-supervisor", "/crm/funnel"));
+        await waitNotLoading(ctx.page);
+        same(ctx, "x10_matured_clock", supCohorts.as_of, clock.matured, "data");
+        await textVersionToken(ctx, "x10_funnel_v1", ctx.page.locator("#main"), "v1");
+        const pair = compareMatureCohorts(supCohorts, 1, v2RuleVersion);
+        if (pair.outcome !== "passed") throw new Error(`X10 verification failed: ${pair.reason}`);
+        for (const [number, row] of [[1, pair.baseline], [v2RuleVersion, pair.current]]) {
+          same(ctx, `x10_v${number}_batch_is_the_cohort`, [...row.opportunity_ids].sort().join(" "), batches[number].sort().join(" "), "data");
+        }
+        // The supervisor's matching panels disappear after switching to marketing.
+        const panels = ctx.page.locator("section[aria-label='原型 07 業務績效與篩選品質']").locator("section.m10-panel");
+        const [kept] = history;
+        const after = supCohorts.cohorts.find(row => cohortId(row) === cohortId(kept));
+        for (const [label, row] of [["history", after], ["v1", pair.baseline], ["v2", pair.current]]) {
+          assert.ok(row, `X10 ${label} cohort missing`);
+          const panel = panels.nth(supCohorts.cohorts.indexOf(row));
+          const cell = panel.locator("tbody tr").first().locator("td").nth(1);
+          await ctx.ensureVisibleInViewport(cell, "來源整體樣本／分母");
+          const actual = normalizeText(await panel.locator("h3").innerText()) + " · " + normalizeText(await cell.innerText());
+          // 改規則不改舊分母: the older cohort is compared with what was read before v2 existed.
+          const wanted = label === "history" ? kept : row;
+          same(ctx, `x10_${label}_mature_denominator_visible`, actual,
+            wanted.offer + "・v" + wanted.rule_number + "・" + wanted.month + " · " + cohortCounts(wanted));
+        }
+        await ctx.extra("two-versions");
 
-      let mktNavType = "goto";
-      const mktCohorts = await observeJson(
-        ctx,
-        "/api/v1/crm/sources/S01/cohorts",
-        async () => { mktNavType = (await ctx.visit("marketing", "/crm/funnel")) || "goto"; },
-      );
-      ctx.interact(mktNavType, "行銷檢視 S01 績效", "/crm/funnel");
-      await waitNotLoading(ctx.page);
-      same(ctx, "x10_marketing_no_drill_link", await ctx.page.getByRole("link", { name: "查看來源規則與候選" }).count(), 0, "dom");
-      const x10Res = checkMarketingCohorts(mktCohorts) ?? pair;
-      const baselineCohort = pair.outcome === "passed" ? pair.baseline : v1Mature;
-      ctx.item.original_ids = {
-        sales_s01: sales.S01,
-        baseline_revision: baselineRule.revision,
-        draft_revision: drafted.revision,
-        simulated_revision: simulated.revision,
-        rule_version: `v${v2RuleVersion}`,
-        baseline_rule_version: "v1",
-        draft_effective_from: drafted.effective_from,
-        v1_mature_denominator: baselineCohort?.denominator ?? null,
-        v2_mature_denominator: x10Res.v2MatureDenominator ?? null,
-        v1_mature_opportunity_ids: baselineCohort ? [...baselineCohort.opportunity_ids] : null,
-        v2_mature_opportunity_ids: pair.outcome === "passed" && Array.isArray(pair.current?.opportunity_ids)
-          ? [...pair.current.opportunity_ids]
-          : null,
-        compared_cohort: baselineCohort ? {
-          offer: baselineCohort.offer, month: baselineCohort.month,
-          segment: baselineCohort.segment, campaign: baselineCohort.campaign,
-          observation_window_days: baselineCohort.maturity_days,
-        } : null,
-      };
-      if (x10Res.outcome === "failed") {
-        throw new Error(`X10 verification failed: ${x10Res.reason}`);
-      }
-      if (x10Res.outcome === "not_run") {
+        let mktNavType = "goto";
+        const mktCohorts = await observeJson(
+          ctx,
+          "/api/v1/crm/sources/S01/cohorts",
+          async () => { mktNavType = (await ctx.visit("marketing", "/crm/funnel")) || "goto"; },
+        );
+        ctx.interact(mktNavType, "行銷檢視 S01 績效", "/crm/funnel");
+        await waitNotLoading(ctx.page);
+        same(ctx, "x10_marketing_no_drill_link", await ctx.page.getByRole("link", { name: "查看來源規則與候選" }).count(), 0, "dom");
+        const leak = checkMarketingCohorts(mktCohorts);
+        if (leak) throw new Error(`X10 verification failed: ${leak.reason}`);
+        ctx.item.original_ids = {
+          sales_s01: sales.S01,
+          baseline_revision: baselineRule.revision,
+          draft_revision: drafted.revision,
+          simulated_revision: simulated.revision,
+          approved_revision: approved.revision,
+          rule_version: `v${v2RuleVersion}`,
+          baseline_rule_version: "v1",
+          draft_effective_from: drafted.effective_from,
+          m10_clock: { v1_batch: clock.v1_batch, v2_batch: clock.v2_batch, matured: clock.matured },
+          v1_mature_denominator: pair.v1MatureDenominator,
+          v2_mature_denominator: pair.v2MatureDenominator,
+          v1_mature_opportunity_ids: [...pair.baseline.opportunity_ids],
+          v2_mature_opportunity_ids: [...pair.current.opportunity_ids],
+          compared_cohort: {
+            offer: pair.baseline.offer, month: pair.baseline.month,
+            segment: pair.baseline.segment, campaign: pair.baseline.campaign,
+            observation_window_days: pair.baseline.maturity_days,
+          },
+          history_month: kept.month,
+          history_denominator: kept.denominator,
+          history_opportunity_ids: [...kept.opportunity_ids],
+        };
+        ctx.check(
+          "x10_data_dual_mature_denominators",
+          pair.v1MatureDenominator > 0 && pair.v2MatureDenominator > 0,
+          ">= 1",
+          Math.min(pair.v1MatureDenominator, pair.v2MatureDenominator),
+          "data",
+        );
         await ctx.after();
-        ctx.setNotRun(x10Res.reason, x10Res.prerequisites);
-        break;
-      }
-      ctx.check(
-        "x10_data_dual_mature_denominators",
-        x10Res.v1MatureDenominator > 0 && x10Res.v2MatureDenominator > 0,
-        ">= 1",
-        Math.min(x10Res.v1MatureDenominator, x10Res.v2MatureDenominator),
-        "data",
-      );
-      await ctx.after();
+      });
       break;
     }
     default:
@@ -7618,6 +7630,20 @@ async function runFlowControl(ctx) {
 // ---------------------------------------------------------------------------
 // Dispatch + session runner
 // ---------------------------------------------------------------------------
+/** Move the synthetic M10 clock of install_rule_clock forward one stage at a time, and always give it back. */
+export async function withRuleClock(repoDir, collect) {
+  const reached = [];
+  try {
+    return await collect(stage => {
+      const marker = join(repoDir, `.x10-clock-${stage}`);
+      writeFileSync(marker, stage, { flag: "wx" });
+      reached.push(marker);
+    });
+  } finally {
+    for (const marker of reached.reverse()) rmSync(marker);
+  }
+}
+
 export async function withF17Hold(repoDir, collect) {
   const marker = join(repoDir, ".f17-model-hold");
   writeFileSync(marker, "F17", { flag: "wx" });
