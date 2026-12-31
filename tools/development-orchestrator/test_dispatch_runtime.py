@@ -436,11 +436,43 @@ class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unitte
         self.assertEqual(self.task()["acceptance_review_request"], task["acceptance_review_request"])
         self.restart()
         self.assertFalse(self.dispatch())
+        # Queue maintenance may already have trimmed the terminal worker.
+        self.state["workers"].pop("fix", None)
+        self.restart()
+        self.assertNotIn("fix", self.state["workers"])
+        self.assertFalse(self.dispatch())
         self.assertFalse(supervisor.apply_chair_task_action(self.config, self.state, action, {}))
         self.assertFalse(supervisor.start_worker_for_request(
             self.config, self.state, {}, request, queue_event_id="replay", attempt_count=2, event_id_for_log=None)[0])
         self.assertEqual(len(self.events()), 2)
         self.assertEqual(self.deliver.call_count, 2)
+
+    def test_exit_consumes_only_progress_for_the_same_repair(self):
+        from datetime import datetime, timezone
+
+        self.authorize_repair()
+        env = self.dispatch_env("fix", evidence=False)
+        self.call("progress", "Needs more work", **env)
+        worker = self.state["workers"]["fix"]
+        self.assertIsNone(supervisor._reported_end(worker, self.task()))
+        self.assertTrue(supervisor.finalize_exited_worker(
+            self.config, self.state, worker, current_mode="execution", task_status="in_progress",
+            expected_completion_statuses={"review"}, now=datetime.now(timezone.utc), provider_report={},
+        ))
+        self.assertEqual(worker["terminal_outcome"], "progress")
+        self.restart()
+        self.assertFalse(self.dispatch())
+
+    def test_bound_repair_worker_can_report_a_block_without_settling_the_ruling(self):
+        task = self.authorize_repair()
+        env = self.dispatch_env("fix", evidence=False)
+        self.call("note", "Checking the repair", **env)
+        self.call("blocker", "Waiting for a decision", "Codex2", **env)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.assertEqual(self.state["workers"]["fix"]["terminal_outcome"], "blocked")
+        self.assertEqual(self.task()["acceptance_review_request"], task["acceptance_review_request"])
+        self.assertNotIn("acceptance_review_history", self.task())
+        self.assertFalse(self.dispatch())
 
     def test_no_handoff_never_dispatches_and_explicit_continuation_dispatches_once_through_lifecycle(self):
         # Match UX5-PROFILE-DEV-14: in_progress (no blocker), declined failed_evidence, Supervisor note.
