@@ -300,7 +300,7 @@ def _iter_validated_tasks(state: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return tasks
 
 
-def find_write_scope_conflicts(
+def find_declared_write_scope_conflicts(
     state: Mapping[str, Any],
     task_id: str,
     candidate_scopes: Sequence[str],
@@ -331,6 +331,465 @@ def find_write_scope_conflicts(
             for other_scope in other_scopes:
                 if scopes_overlap(req_scope, other_scope):
                     conflicts.append((other_id or "<unknown>", req_scope, other_scope))
+    return conflicts
+
+
+def find_new_or_expanded_retained_write_scope_conflicts(
+    state_before: Mapping[str, Any],
+    source_id: str,
+    retained_scopes: Sequence[str],
+    *,
+    state_after: Mapping[str, Any] | None = None,
+    exclude_task_ids: AbstractSet[str] = frozenset(),
+) -> list[tuple[str, str, str]]:
+    """Return open-task conflicts on ``retained_scopes`` that are new or expanded vs ``state_before``.
+
+    An overlap between ``source_id`` and another open task that already existed
+    in ``state_before`` and was not expanded by the transfer is not reported.
+    """
+    norm_source_id = str(source_id or "").strip()
+    before_tasks = _iter_validated_tasks(state_before)
+    source_matches = [
+        task for task in before_tasks if str(task.get("id") or "").strip() == norm_source_id
+    ]
+    if not norm_source_id or not source_matches:
+        raise SystemExit(
+            f"Cannot verify retained write_scope conflicts: unknown source task {source_id!r} in pre-transfer state"
+        )
+    if len(source_matches) > 1:
+        raise SystemExit(
+            f"Cannot verify retained write_scope conflicts: duplicate task records for {norm_source_id!r} in pre-transfer state"
+        )
+    source_before = source_matches[0]
+    source_before_status = str(source_before.get("status") or "").strip().lower()
+    raw_source_before_scopes = source_before.get("write_scopes")
+    if source_before_status in CLOSED_TASK_STATUSES or raw_source_before_scopes is None:
+        source_before_scopes: list[str] = []
+    else:
+        source_before_scopes = validate_write_scopes_list(
+            raw_source_before_scopes,
+            allow_empty=True,
+            context=f"{norm_source_id}.write_scopes",
+        )
+
+    target_board = state_before if state_after is None else state_after
+    current_conflicts = find_declared_write_scope_conflicts(
+        target_board,
+        norm_source_id,
+        retained_scopes,
+        exclude_task_ids=exclude_task_ids,
+    )
+    if not current_conflicts:
+        return []
+
+    before_open_scopes_by_id: dict[str, list[str]] = {}
+    seen_before_ids: set[str] = set()
+    ambiguous_before_ids: set[str] = set()
+    for task in before_tasks:
+        tid = str(task.get("id") or "").strip()
+        if not tid:
+            continue
+        if tid in seen_before_ids:
+            ambiguous_before_ids.add(tid)
+            before_open_scopes_by_id.pop(tid, None)
+            continue
+        seen_before_ids.add(tid)
+        if tid == norm_source_id or tid in exclude_task_ids:
+            continue
+        status = str(task.get("status") or "").strip().lower()
+        if status in CLOSED_TASK_STATUSES:
+            continue
+        raw_scopes = task.get("write_scopes")
+        if raw_scopes is None:
+            continue
+        before_open_scopes_by_id[tid] = validate_write_scopes_list(
+            raw_scopes,
+            allow_empty=True,
+            context=f"{tid}.write_scopes",
+        )
+
+    new_or_expanded: list[tuple[str, str, str]] = []
+    for other_id, req_scope, held_scope in current_conflicts:
+        if not other_id or other_id == "<unknown>" or other_id in ambiguous_before_ids:
+            new_or_expanded.append((other_id, req_scope, held_scope))
+            continue
+        other_before_scopes = before_open_scopes_by_id.get(other_id, ())
+        preexisting = any(
+            scope_contains(src_before, req_scope)
+            and scope_contains(other_before, held_scope)
+            and scopes_overlap(src_before, other_before)
+            for src_before in source_before_scopes
+            for other_before in other_before_scopes
+        )
+        if not preexisting:
+            new_or_expanded.append((other_id, req_scope, held_scope))
+    return new_or_expanded
+
+
+def _scope_intersection(transferred: str, other: str) -> str | None:
+    """Return the effective intersection of a transferred scope and another scope, or None."""
+    if not scopes_overlap(transferred, other):
+        return None
+    if scope_contains(other, transferred):
+        return transferred
+    if scope_contains(transferred, other):
+        return other
+    if _scope_parts(transferred)[2] and not _scope_parts(other)[2]:
+        return other
+    return transferred
+
+
+def _parse_transfer_history(task: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Validate and normalize a task's formal write_scope_transfer_history entries."""
+    tid = str(task.get("id") or "").strip()
+    label = tid or "<unknown>"
+    if "write_scope_transfer_history" not in task:
+        return []
+    raw_history = task["write_scope_transfer_history"]
+    if not isinstance(raw_history, list):
+        raise SystemExit(f"Malformed write_scope_transfer_history on {label}: expected list")
+    if not raw_history:
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    seen_transfer_ids: set[str] = set()
+    for idx, entry in enumerate(raw_history):
+        ctx = f"{label}.write_scope_transfer_history[{idx}]"
+        if not isinstance(entry, Mapping):
+            raise SystemExit(f"Malformed {ctx}: expected mapping")
+        direction = entry.get("direction")
+        if not isinstance(direction, str) or direction not in {"in", "out"}:
+            raise SystemExit(f"Malformed {ctx}: invalid direction {direction!r}")
+        transfer_id = entry.get("transfer_id")
+        if not isinstance(transfer_id, str) or not transfer_id.strip() or transfer_id != transfer_id.strip():
+            raise SystemExit(f"Malformed {ctx}: invalid transfer_id {transfer_id!r}")
+        if transfer_id in seen_transfer_ids:
+            raise SystemExit(f"Malformed {ctx}: duplicate transfer_id {transfer_id!r}")
+        seen_transfer_ids.add(transfer_id)
+        source_task_id = entry.get("source_task_id")
+        target_task_id = entry.get("target_task_id")
+        if (
+            not isinstance(source_task_id, str)
+            or not source_task_id.strip()
+            or source_task_id != source_task_id.strip()
+        ):
+            raise SystemExit(f"Malformed {ctx}: invalid source_task_id {source_task_id!r}")
+        if (
+            not isinstance(target_task_id, str)
+            or not target_task_id.strip()
+            or target_task_id != target_task_id.strip()
+        ):
+            raise SystemExit(f"Malformed {ctx}: invalid target_task_id {target_task_id!r}")
+        if source_task_id == target_task_id:
+            raise SystemExit(f"Malformed {ctx}: source_task_id and target_task_id must differ")
+        if direction == "in" and (not tid or target_task_id != tid):
+            raise SystemExit(f"Malformed {ctx}: target_task_id {target_task_id!r} does not match task {label}")
+        if direction == "out" and (not tid or source_task_id != tid):
+            raise SystemExit(f"Malformed {ctx}: source_task_id {source_task_id!r} does not match task {label}")
+
+        entry_scopes = validate_write_scopes_list(
+            entry.get("scopes"),
+            allow_empty=False,
+            context=f"{ctx}.scopes",
+        )
+        if len(set(entry_scopes)) != len(entry_scopes):
+            raise SystemExit(f"Malformed {ctx}: duplicate scopes in transfer entry")
+        for s_idx, left in enumerate(entry_scopes):
+            for right in entry_scopes[s_idx + 1 :]:
+                if scopes_overlap(left, right):
+                    raise SystemExit(f"Malformed {ctx}: overlapping scopes in transfer entry: {left!r} and {right!r}")
+
+        if "remaining_scopes" in entry:
+            raw_remaining = entry["remaining_scopes"]
+            if not isinstance(raw_remaining, Mapping):
+                raise SystemExit(f"Malformed {ctx}: remaining_scopes must be a mapping")
+        else:
+            raw_remaining = {}
+
+        remaining_map: dict[str, list[str]] = {}
+        for raw_key, raw_vals in raw_remaining.items():
+            norm_key = normalize_write_scope(raw_key)
+            if norm_key in remaining_map:
+                raise SystemExit(f"Malformed {ctx}: duplicate normalized key in remaining_scopes: {norm_key!r}")
+            rem_list = validate_write_scopes_list(
+                raw_vals,
+                allow_empty=False,
+                context=f"{ctx}.remaining_scopes[{norm_key}]",
+            )
+            if len(set(rem_list)) != len(rem_list):
+                raise SystemExit(f"Malformed {ctx}: duplicate entries in remaining_scopes[{norm_key}]")
+            for r_idx, left in enumerate(rem_list):
+                for right in rem_list[r_idx + 1 :]:
+                    if scopes_overlap(left, right):
+                        raise SystemExit(
+                            f"Malformed {ctx}: overlapping entries in remaining_scopes[{norm_key}]: "
+                            f"{left!r} and {right!r}"
+                        )
+            if _scope_parts(norm_key)[2]:
+                raise SystemExit(f"Malformed {ctx}: cannot split glob scope {norm_key!r} in remaining_scopes")
+            overlapping_transferred = [t for t in entry_scopes if scopes_overlap(norm_key, t)]
+            if not overlapping_transferred:
+                raise SystemExit(
+                    f"Malformed {ctx}: unused remaining_scopes key {norm_key!r} does not match transferred scopes"
+                )
+            if any(scope_contains(t, norm_key) for t in overlapping_transferred):
+                raise SystemExit(
+                    f"Malformed {ctx}: remaining_scopes specified for fully transferred scope {norm_key!r}"
+                )
+            if not all(scope_contains(norm_key, t) and not scope_contains(t, norm_key) for t in overlapping_transferred):
+                raise SystemExit(
+                    f"Malformed {ctx}: ambiguous partial overlap between remaining_scopes key {norm_key!r} "
+                    f"and transferred scopes {overlapping_transferred!r}"
+                )
+            for rem_scope in rem_list:
+                if not (scope_contains(norm_key, rem_scope) and not scope_contains(rem_scope, norm_key)):
+                    raise SystemExit(
+                        f"Malformed {ctx}: remaining scope {rem_scope!r} must be strictly inside {norm_key!r}"
+                    )
+                for req_scope in entry_scopes:
+                    if scopes_overlap(rem_scope, req_scope):
+                        raise SystemExit(
+                            f"Malformed {ctx}: remaining scope {rem_scope!r} overlaps transferred scope {req_scope!r}"
+                        )
+            remaining_map[norm_key] = rem_list
+
+        parsed.append(
+            {
+                "ctx": ctx,
+                "transfer_id": transfer_id,
+                "direction": direction,
+                "source_task_id": source_task_id,
+                "target_task_id": target_task_id,
+                "scopes": entry_scopes,
+                "remaining_scopes": remaining_map,
+            }
+        )
+    return parsed
+
+
+def _validate_open_transfer_history_consistency(
+    open_histories: Mapping[str, list[dict[str, Any]]],
+) -> None:
+    """Reject contradictory or missing counterpart transfer records among open tasks."""
+    by_transfer_id: dict[str, dict[str, tuple[str, dict[str, Any]]]] = {}
+    for tid, entries in open_histories.items():
+        for entry in entries:
+            xfer_id = entry["transfer_id"]
+            direction = entry["direction"]
+            pair = by_transfer_id.setdefault(xfer_id, {})
+            if direction in pair:
+                other_tid, _ = pair[direction]
+                raise SystemExit(
+                    f"Malformed transfer history: duplicate {direction!r} entry for {xfer_id!r} "
+                    f"on open tasks {other_tid!r} and {tid!r}"
+                )
+            pair[direction] = (tid, entry)
+
+    for xfer_id, pair in by_transfer_id.items():
+        has_out = "out" in pair
+        has_in = "in" in pair
+        if has_out and has_in:
+            out_tid, out_entry = pair["out"]
+            in_tid, in_entry = pair["in"]
+            if (
+                out_entry["source_task_id"] != in_entry["source_task_id"]
+                or out_entry["target_task_id"] != in_entry["target_task_id"]
+                or sorted(out_entry["scopes"]) != sorted(in_entry["scopes"])
+                or set(out_entry["remaining_scopes"]) != set(in_entry["remaining_scopes"])
+                or any(
+                    sorted(out_entry["remaining_scopes"][k]) != sorted(in_entry["remaining_scopes"][k])
+                    for k in out_entry["remaining_scopes"]
+                )
+            ):
+                raise SystemExit(
+                    f"Malformed transfer history: inconsistent records for {xfer_id!r} "
+                    f"between {out_tid!r} and {in_tid!r}"
+                )
+        elif has_out:
+            out_tid, out_entry = pair["out"]
+            target_id = out_entry["target_task_id"]
+            if target_id in open_histories:
+                raise SystemExit(
+                    f"Malformed transfer history: open target {target_id!r} missing 'in' record "
+                    f"for {xfer_id!r} from {out_tid!r}"
+                )
+        elif has_in:
+            in_tid, in_entry = pair["in"]
+            source_id = in_entry["source_task_id"]
+            if source_id in open_histories:
+                raise SystemExit(
+                    f"Malformed transfer history: open source {source_id!r} missing 'out' record "
+                    f"for {xfer_id!r} to {in_tid!r}"
+                )
+
+
+def _replay_transfer_history(
+    parsed_history: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Replay validated transfer history into (acquired_scope, excluded_scopes) slices.
+
+    Each slice equals an incoming scope minus every subsequent outgoing transfer
+    that overlapped it. Missing-split-evidence validation tracks ``intact_cover``
+    independently so legal parent splits and sibling declared scopes neither
+    raise false malformed-history errors nor lose exclusivity.
+    """
+    acquired: list[tuple[str, tuple[str, ...]]] = []
+    intact_cover: list[str] = []
+    for entry in parsed_history:
+        entry_scopes = entry["scopes"]
+        if entry["direction"] == "in":
+            for scope in entry_scopes:
+                item = (scope, ())
+                if item not in acquired:
+                    acquired.append(item)
+                if scope not in intact_cover:
+                    intact_cover.append(scope)
+            continue
+
+        remaining_map = entry["remaining_scopes"]
+        ctx = entry["ctx"]
+
+        next_intact: list[str] = []
+        for covered in intact_cover:
+            if any(scope_contains(out_s, covered) for out_s in entry_scopes):
+                continue
+            covering_rem_keys = [k for k in remaining_map if scope_contains(k, covered)]
+            if covering_rem_keys:
+                for rem_key in covering_rem_keys:
+                    for rem_val in remaining_map[rem_key]:
+                        if rem_val not in next_intact:
+                            next_intact.append(rem_val)
+                continue
+            if any(scopes_overlap(covered, out_s) for out_s in entry_scopes):
+                raise SystemExit(
+                    f"Malformed {ctx}: outgoing split of {covered!r} missing remaining_scopes"
+                )
+            if covered not in next_intact:
+                next_intact.append(covered)
+        intact_cover = next_intact
+
+        next_acquired: list[tuple[str, tuple[str, ...]]] = []
+        for held, excluded in acquired:
+            overlapping_out = [out_s for out_s in entry_scopes if scopes_overlap(held, out_s)]
+            if not overlapping_out:
+                item = (held, excluded)
+                if item not in next_acquired:
+                    next_acquired.append(item)
+                continue
+            if any(scope_contains(out_s, held) for out_s in overlapping_out):
+                continue
+            merged_excluded: list[str] = list(excluded)
+            for out_s in overlapping_out:
+                if any(scope_contains(ex, out_s) for ex in merged_excluded):
+                    continue
+                merged_excluded = [ex for ex in merged_excluded if not scope_contains(out_s, ex)]
+                merged_excluded.append(out_s)
+            item = (held, tuple(merged_excluded))
+            if item not in next_acquired:
+                next_acquired.append(item)
+        acquired = next_acquired
+    return acquired
+
+
+def _slice_overlaps_scope(
+    held_scope: str,
+    excluded_scopes: Sequence[str],
+    candidate_scope: str,
+) -> bool:
+    """Return True iff ``candidate_scope`` overlaps ``held_scope`` outside ``excluded_scopes``."""
+    overlap = _scope_intersection(candidate_scope, held_scope)
+    if overlap is None:
+        return False
+    return not any(scope_contains(ex, overlap) for ex in excluded_scopes)
+
+
+def _held_transferred_write_scopes(
+    task: Mapping[str, Any],
+    current_scopes: Sequence[str],
+    *,
+    parsed_history: Sequence[Mapping[str, Any]] | None = None,
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Replay a task's formal transfer history and intersect with its current write_scopes."""
+    history = _parse_transfer_history(task) if parsed_history is None else parsed_history
+    acquired = _replay_transfer_history(history)
+    if not acquired or not current_scopes:
+        return []
+    held_now: list[tuple[str, tuple[str, ...]]] = []
+    for t_scope, excluded in acquired:
+        for cur_scope in current_scopes:
+            effective = _scope_intersection(t_scope, cur_scope)
+            if effective is None:
+                continue
+            if any(scope_contains(ex, effective) for ex in excluded):
+                continue
+            relevant_excluded = tuple(ex for ex in excluded if scopes_overlap(effective, ex))
+            item = (effective, relevant_excluded)
+            if item not in held_now:
+                held_now.append(item)
+    return held_now
+
+
+def find_write_scope_conflicts(
+    state: Mapping[str, Any],
+    task_id: str,
+    candidate_scopes: Sequence[str],
+    *,
+    exclude_task_ids: AbstractSet[str] = frozenset(),
+) -> list[tuple[str, str, str]]:
+    """Return dispatch-time overlaps against scopes held via formal transfer on open tasks.
+
+    Declared write_scopes alone do not block dispatch; active/unsettled writers
+    are serialized by runtime lease checks. Formally transferred scopes remain
+    exclusive to the receiving open task until closed or transferred away.
+    Malformed write_scopes or write_scope_transfer_history fail closed.
+    """
+    normalized_candidates = [normalize_write_scope(scope) for scope in candidate_scopes]
+    if not normalized_candidates:
+        return []
+
+    open_histories: dict[str, list[dict[str, Any]]] = {}
+    open_tasks: list[tuple[str, Mapping[str, Any], list[str], list[dict[str, Any]]]] = []
+    for other in _iter_validated_tasks(state):
+        other_id = str(other.get("id") or "").strip()
+        if other_id in exclude_task_ids:
+            continue
+        other_status = str(other.get("status") or "").strip().lower()
+        if other_status in CLOSED_TASK_STATUSES:
+            continue
+        if other_id and other_id in open_histories:
+            raise SystemExit(f"Duplicate open task records found for {other_id}")
+        parsed_history = _parse_transfer_history(other)
+        if other_id:
+            open_histories[other_id] = parsed_history
+        if other_id == task_id:
+            _replay_transfer_history(parsed_history)
+            continue
+        raw_other_scopes = other.get("write_scopes")
+        if raw_other_scopes is None:
+            other_scopes: list[str] = []
+        else:
+            other_scopes = validate_write_scopes_list(
+                raw_other_scopes,
+                allow_empty=True,
+                context=f"{other_id or '<unknown>'}.write_scopes",
+            )
+        open_tasks.append((other_id or "<unknown>", other, other_scopes, parsed_history))
+
+    _validate_open_transfer_history_consistency(open_histories)
+
+    conflicts: list[tuple[str, str, str]] = []
+    for other_id, other, other_scopes, parsed_history in open_tasks:
+        held_transferred_scopes = _held_transferred_write_scopes(
+            other,
+            other_scopes,
+            parsed_history=parsed_history,
+        )
+        for req_scope in normalized_candidates:
+            for held_scope, excluded_scopes in held_transferred_scopes:
+                if _slice_overlaps_scope(held_scope, excluded_scopes, req_scope):
+                    conflict = (other_id, req_scope, held_scope)
+                    if conflict not in conflicts:
+                        conflicts.append(conflict)
     return conflicts
 
 
@@ -403,7 +862,7 @@ def guard_task_board_pre_mutation(
                     allow_empty=True,
                     context=f"{task_id}.write_scopes",
                 )
-                conflicts = find_write_scope_conflicts(state, task_id, scopes)
+                conflicts = find_declared_write_scope_conflicts(state, task_id, scopes)
                 if conflicts:
                     detail = ", ".join(
                         f"{other_id} ({req} overlaps {held})"
@@ -455,7 +914,7 @@ def guard_task_board_pre_mutation(
                     allow_empty=True,
                     context=f"{task_id}.write_scopes",
                 )
-                conflicts = find_write_scope_conflicts(state, task_id, eff_scopes)
+                conflicts = find_declared_write_scope_conflicts(state, task_id, eff_scopes)
                 if conflicts:
                     detail = ", ".join(
                         f"{other_id} ({req} overlaps {held})"
@@ -494,7 +953,7 @@ def guard_task_board_pre_mutation(
         )
         if candidate_scopes:
             _assert_task_can_hold_write_scopes(effective_profile, context="assign")
-        conflicts = find_write_scope_conflicts(state, task_id, candidate_scopes)
+        conflicts = find_declared_write_scope_conflicts(state, task_id, candidate_scopes)
         if conflicts:
             detail = ", ".join(
                 f"{other_id} ({req} overlaps {held})"
@@ -555,7 +1014,7 @@ def guard_task_board_pre_mutation(
             f"Cannot remove or shrink write_scopes ({', '.join(removed)}) on {task_id} via assign; "
             f"use {TRANSFER_WRITE_SCOPE_COMMAND} instead."
         )
-    conflicts = find_write_scope_conflicts(state, task_id, candidate_scopes)
+    conflicts = find_declared_write_scope_conflicts(state, task_id, candidate_scopes)
     if conflicts:
         detail = ", ".join(
             f"{other_id} ({req} overlaps {held})"
@@ -653,7 +1112,7 @@ def guard_task_board_post_mutation(
                     allow_empty=True,
                     context=f"{tid}.write_scopes",
                 )
-                conflicts = find_write_scope_conflicts(state_after, tid, scopes)
+                conflicts = find_declared_write_scope_conflicts(state_after, tid, scopes)
                 if conflicts:
                     detail = ", ".join(
                         f"{other_id} ({req} overlaps {held})"
@@ -1052,6 +1511,67 @@ def _verify_task_merged_candidate_attribution(
         _verify_candidate_and_merge_in_git(repo_root, candidate_sha, merge_sha, base_ref, tid)
 
 
+def _tip_covered_by_merged_candidate(
+    repo_dir: Path,
+    tip_ref: str,
+    base_ref: str,
+    task_id: str,
+    task: Mapping[str, Any],
+    *,
+    target_label: str,
+) -> bool:
+    """Return True iff ``tip_ref`` is an ancestor of (or equal to) a verified merged candidate of ``task``."""
+    merge_sha = str(task.get("merge_sha") or "").strip()
+    if merge_sha and merge_sha != "not_applicable" and not _is_valid_full_sha(merge_sha):
+        raise SystemExit(f"Invalid merge_sha {merge_sha!r} on {task_id}")
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    if not (merge_sha and merge_sha != "not_applicable" and _is_valid_full_sha(candidate_sha)):
+        return False
+
+    _verify_task_merged_candidate_attribution(task, repo_dir, require_git_if_repo=False)
+    _verify_candidate_and_merge_in_git(repo_dir, candidate_sha, merge_sha, base_ref, task_id)
+
+    try:
+        tip_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{tip_ref}^{{commit}}"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"Cannot inspect tip of {target_label} for {task_id}: {exc}"
+        ) from exc
+    tip_sha = tip_proc.stdout.strip()
+    if tip_proc.returncode != 0 or not _is_valid_full_sha(tip_sha):
+        raise SystemExit(
+            f"Cannot inspect tip of {target_label} for {task_id}: "
+            f"{(tip_proc.stderr or tip_proc.stdout).strip() or tip_sha!r}"
+        )
+
+    try:
+        anc_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", tip_sha, candidate_sha],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"Cannot verify ancestry of {target_label} ({tip_sha}) against candidate_sha {candidate_sha} for {task_id}: {exc}"
+        ) from exc
+    if anc_proc.returncode == 0:
+        return True
+    if anc_proc.returncode == 1:
+        return False
+    raise SystemExit(
+        f"Cannot verify ancestry of {target_label} ({tip_sha}) against candidate_sha {candidate_sha} for {task_id}: "
+        f"{(anc_proc.stderr or anc_proc.stdout).strip()}"
+    )
+
+
 def _is_provisioned_node_modules_link(worktree_path: Path, relative: str, repo_root: Path) -> bool:
     """A dependency link the supervisor put into the worktree, pointing at the same place in the canonical checkout.
 
@@ -1133,24 +1653,15 @@ def _check_worker_worktree_clean(
             f"Cannot parse unmerged commit count for {task_id} at {worktree_path}: {rev_list.stdout!r}"
         ) from exc
     if ahead > 0:
-        candidate_sha = str(task.get("candidate_sha") or "").strip()
-        if merge_sha and merge_sha != "not_applicable" and _is_valid_full_sha(candidate_sha):
-            _verify_task_merged_candidate_attribution(task, worktree_path, require_git_if_repo=False)
-            _verify_candidate_and_merge_in_git(worktree_path, candidate_sha, merge_sha, base_ref, task_id)
-            try:
-                head_proc = subprocess.run(
-                    ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                    timeout=15,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise SystemExit(
-                    f"Cannot verify HEAD for {task_id} at {worktree_path}: {exc}"
-                ) from exc
-            if head_proc.returncode == 0 and head_proc.stdout.strip() == candidate_sha:
-                return
+        if _tip_covered_by_merged_candidate(
+            worktree_path,
+            "HEAD",
+            base_ref,
+            task_id,
+            task,
+            target_label=f"worktree {worktree_path}",
+        ):
+            return
         raise SystemExit(
             f"Unmerged local commits ({ahead}) exist in worktree for {task_id} at {worktree_path}"
         )
@@ -1456,21 +1967,14 @@ def _guard_task_git_workspaces_and_branches(
                     f"Cannot parse commit count on branch {branch} for {tid}: {rev_list.stdout!r}"
                 ) from exc
             if ahead > 0:
-                try:
-                    tip_proc = subprocess.run(
-                        ["git", "-C", str(repo_root), "rev-parse", f"refs/heads/{branch}"],
-                        text=True,
-                        capture_output=True,
-                        check=False,
-                        timeout=15,
-                    )
-                except (OSError, subprocess.SubprocessError) as exc:
-                    raise SystemExit(
-                        f"Cannot inspect tip of branch {branch} for {tid}: {exc}"
-                    ) from exc
-                candidate_sha = str(task.get("candidate_sha") or "").strip()
-                if tip_proc.returncode == 0 and _is_valid_full_sha(candidate_sha) and tip_proc.stdout.strip() == candidate_sha:
-                    _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
+                if _tip_covered_by_merged_candidate(
+                    repo_root,
+                    f"refs/heads/{branch}",
+                    base_ref,
+                    tid,
+                    task,
+                    target_label=f"branch {branch}",
+                ):
                     continue
                 raise SystemExit(
                     f"Unmerged local commits ({ahead}) exist on branch {branch} for {tid}"
@@ -2342,6 +2846,7 @@ def _guard_runtime_and_approvals(
 
 
 def verify_transfer_single_writer_postconditions(
+    state_before: Mapping[str, Any],
     state_after: Mapping[str, Any],
     source_id: str,
     target_id: str,
@@ -2393,7 +2898,7 @@ def verify_transfer_single_writer_postconditions(
                     f"{source_id} ({s_scope!r}) and {target_id} ({t_scope!r})"
                 )
 
-    target_conflicts = find_write_scope_conflicts(
+    target_conflicts = find_declared_write_scope_conflicts(
         state_after,
         target_id,
         target_scopes,
@@ -2408,11 +2913,12 @@ def verify_transfer_single_writer_postconditions(
             f"Transfer post-condition failed: single-writer violation for {target_id}: {detail}"
         )
 
-    source_conflicts = find_write_scope_conflicts(
-        state_after,
+    source_conflicts = find_new_or_expanded_retained_write_scope_conflicts(
+        state_before,
         source_id,
         source_scopes,
-        exclude_task_ids={source_id},
+        state_after=state_after,
+        exclude_task_ids={source_id, target_id},
     )
     if source_conflicts:
         detail = ", ".join(
@@ -2533,6 +3039,7 @@ def locked_transfer_commit_guards(
         )
         if state_after is not None:
             verify_transfer_single_writer_postconditions(
+                state,
                 state_after,
                 source_id,
                 target_id,
@@ -3046,7 +3553,7 @@ def execute_write_scope_transfer(
                     f"{source_id} ({s_scope!r}) overlaps target scope {t_scope!r} on {target_id}"
                 )
 
-    target_conflicts = find_write_scope_conflicts(
+    target_conflicts = find_declared_write_scope_conflicts(
         state,
         target_id,
         new_target_scopes,
@@ -3061,7 +3568,7 @@ def execute_write_scope_transfer(
             f"Cannot transfer write_scope to {target_id}: conflicts with open task(s): {detail}"
         )
 
-    source_conflicts = find_write_scope_conflicts(
+    source_conflicts = find_new_or_expanded_retained_write_scope_conflicts(
         state,
         source_id,
         new_source_scopes,

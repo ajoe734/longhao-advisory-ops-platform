@@ -7,6 +7,7 @@ import itertools
 import json
 import multiprocessing
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from control_plane.infra import runtime_repo
 from control_plane.infra.task_board_repo import task_board_lock_path, task_board_transaction
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.usecases import task_board_commands, write_scope_transfer
+from control_plane.usecases.supervisor_tick import SupervisorTickRunner
 from control_plane.usecases.task_board_commands import (
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
@@ -4189,10 +4191,26 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         runtime_repo.save_runtime_state(cfg, state)
 
     def _r5_tick(self, cfg: dict, state: dict | None = None) -> dict:
+        """The phases of a supervisor tick, in its order, without the dispatch of new work."""
         state = runtime_repo.load_runtime_state(cfg) if state is None else state
-        runtime.poll_workers(cfg, state, {"providers": {}})
-        runtime.reconcile_queue_records(cfg, state)
-        runtime_repo.save_runtime_state(cfg, state)
+        providers = {"providers": {}}
+
+        def settle() -> None:
+            runtime.poll_workers(cfg, state, providers)
+            runtime.reconcile_queue_records(cfg, state)
+            runtime_repo.save_runtime_state(cfg, state)
+
+        settle()
+        # What is due starts only once the ends are on file, and as the lease and pauses there allow by then.
+        runner = SupervisorTickRunner(runtime.supervisor_tick_ports())
+        runner._remember_shared(state)
+
+        def intake_paused() -> bool:
+            return runner._intake_paused(cfg, state)
+
+        if not intake_paused() and runtime.relaunch_due_workers(cfg, state, providers, intake_paused=intake_paused):
+            runtime_repo.save_runtime_state(cfg, state)
+            settle()  # What was just started is polled once more before the tick ends.
         return state
 
     def _r5_command(self, cfg: dict, command: str, args: list[str], **environ: str) -> None:
@@ -12969,7 +12987,16 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 )
                 case._r5_tick(cfg)
                 lease = case._r4_disk_workers().get("run-a")
+                if status == "retry_backoff":
+                    # Its end is taken as it is reported; no retry has to come first.
+                    self.assertIn((lease or {}).get("status"), {None, *runtime_repo.TERMINAL_WORKER_STATUSES})
                 if lease is None or lease["status"] in runtime_repo.TERMINAL_WORKER_STATUSES:
+                    if case.read_task(a)["status"] == "in_progress":
+                        # The run still had its lease, so its report took the card up. That is for the card to undo.
+                        self.assertIn("in status 'in_progress'", case.transfer(transfer_id="r24-owed").error)
+                        board = case.read_board()
+                        next(task for task in board["tasks"] if task["id"] == a)["status"] = "backlog"
+                        case.write_board(board)
                     res = case.transfer(transfer_id="r24-owed")
                     self.assertTrue(res.ok, res.error)
 
@@ -14716,6 +14743,3048 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
         self.assertIsNotNone(proc.poll())
         self.assertFalse(self.transfer(transfer_id="tx1").ok)
+
+
+class MergedCandidateAncestorTransferTests(IsolatedTransferBoardCase):
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        proc = subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            cwd=cwd or self.root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    def _add_registered_worktree(self, name: str, *git_args: str, detach: bool = False) -> Path:
+        if not hasattr(self, "_wt_parent"):
+            temp_dir = tempfile.TemporaryDirectory()
+            self.addCleanup(temp_dir.cleanup)
+            self._wt_parent = Path(temp_dir.name)
+        wt_path = self._wt_parent / name
+        cmd = ["worktree", "add"]
+        if detach:
+            cmd.append("--detach")
+        cmd.append(str(wt_path))
+        cmd.extend(git_args)
+        self._git(*cmd)
+
+        def _cleanup_wt() -> None:
+            if (self.root / ".git").exists():
+                subprocess.run(
+                    ["git", "-C", str(self.root), "worktree", "remove", "--force", str(wt_path)],
+                    capture_output=True,
+                    check=False,
+                )
+
+        self.addCleanup(_cleanup_wt)
+        return wt_path
+
+    def _commit_on_unattached_branch(
+        self,
+        branch: str,
+        parent_sha: str,
+        rel_path: str,
+        content: str,
+        message: str,
+    ) -> str:
+        blob_proc = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.root,
+            input=content,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        blob_sha = blob_proc.stdout.strip()
+        with tempfile.TemporaryDirectory() as idx_dir:
+            idx_env = {**os.environ, "GIT_INDEX_FILE": str(Path(idx_dir) / "index")}
+            for cmd in (
+                ["git", "read-tree", parent_sha],
+                ["git", "update-index", "--add", "--cacheinfo", f"100644,{blob_sha},{rel_path}"],
+            ):
+                subprocess.run(cmd, cwd=self.root, env=idx_env, check=True, capture_output=True, text=True)
+            tree_proc = subprocess.run(
+                ["git", "write-tree"],
+                cwd=self.root,
+                env=idx_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            tree_sha = tree_proc.stdout.strip()
+        commit_sha = self._git("commit-tree", tree_sha, "-p", parent_sha, "-m", message)
+        self._git("update-ref", f"refs/heads/{branch}", commit_sha)
+        return commit_sha
+
+    def _setup_squash_merged_ancestor_repo(
+        self,
+        *,
+        source_status: str = "acceptance",
+        extra_dev_commit: bool = True,
+    ) -> dict[str, str]:
+        self._git("init", "-b", "dev")
+        (self.root / "README.md").write_text("base\n", encoding="utf-8")
+        comm_dir = self.root / "apps/api/src/modules/commissions"
+        comm_dir.mkdir(parents=True, exist_ok=True)
+        (comm_dir / "payout.py").write_text("def payout(): return 0\n", encoding="utf-8")
+        self._git("add", "README.md", "apps/api/src/modules/commissions/payout.py")
+        self._git("commit", "-m", "base")
+        base_sha = self._git("rev-parse", "HEAD")
+        self._git("update-ref", "refs/remotes/origin/dev", base_sha)
+
+        # Older branch with 5 commits ahead of origin/dev (mirrors ba126fc8 vs 4491bcf4).
+        self._git("checkout", "-b", "claude/ux5-attribution", base_sha)
+        for idx in range(1, 6):
+            (comm_dir / f"old_{idx}.py").write_text(f"# old commit {idx}\n", encoding="utf-8")
+            self._git("add", f"apps/api/src/modules/commissions/old_{idx}.py")
+            self._git("commit", "-m", f"old step {idx}")
+        old_tip_sha = self._git("rev-parse", "HEAD")
+
+        # Intermediate unrelated dev commit so candidate merge is non-linear.
+        mid_dev_sha = base_sha
+        if extra_dev_commit:
+            self._git("checkout", "dev")
+            (self.root / "unrelated.txt").write_text("dev moved forward\n", encoding="utf-8")
+            self._git("add", "unrelated.txt")
+            self._git("commit", "-m", "unrelated dev commit")
+            mid_dev_sha = self._git("rev-parse", "HEAD")
+
+        # Candidate branch built on top of old_tip_sha (and incorporating mid_dev_sha if present).
+        self._git("checkout", "-b", "antigravity2/ux5-attribution", old_tip_sha)
+        if extra_dev_commit:
+            self._git("merge", "--no-ff", mid_dev_sha, "-m", "sync dev")
+        for idx in range(1, 3):
+            (comm_dir / f"cand_{idx}.py").write_text(f"# cand commit {idx}\n", encoding="utf-8")
+            self._git("add", f"apps/api/src/modules/commissions/cand_{idx}.py")
+            self._git("commit", "-m", f"candidate step {idx}")
+        candidate_sha = self._git("rev-parse", "HEAD")
+
+        # Squash-merge candidate into dev (simulates GitHub squash merge).
+        self._git("checkout", "dev")
+        self._git("merge", "--squash", "antigravity2/ux5-attribution")
+        self._git("commit", "-m", "squash merge candidate")
+        merge_sha = self._git("rev-parse", "HEAD")
+        self._git("update-ref", "refs/remotes/origin/dev", merge_sha)
+
+        # Verify fixture matches the real-world ancestor scenario.
+        ahead = int(self._git("rev-list", "--count", "origin/dev..refs/heads/claude/ux5-attribution"))
+        self.assertEqual(ahead, 5)
+        self.assertNotEqual(old_tip_sha, candidate_sha)
+        anc = subprocess.run(
+            ["git", "-C", str(self.root), "merge-base", "--is-ancestor", old_tip_sha, candidate_sha],
+            check=False,
+        )
+        self.assertEqual(anc.returncode, 0)
+
+        board = deepcopy(self.initial_board)
+        board["tasks"][0].update(
+            {
+                "status": source_status,
+                "owner": "Claude2",
+                "reviewer": "Claude",
+                "candidate_sha": candidate_sha,
+                "merge_sha": merge_sha,
+                "reviewed_sha": candidate_sha,
+                "ci_sha": candidate_sha,
+                "ci_status": "success",
+                "candidate_generation": "gen-merged-1",
+                "candidate_branch": "antigravity2/ux5-attribution",
+                "candidate_review_handoff": {
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "candidate_sha": candidate_sha,
+                    "candidate_generation": "gen-merged-1",
+                    "candidate_branch": "antigravity2/ux5-attribution",
+                },
+                "acceptance_evidence": {"operational_acceptance_sha": merge_sha},
+            }
+        )
+        self.write_board(board)
+        return {
+            "base_sha": base_sha,
+            "old_tip_sha": old_tip_sha,
+            "candidate_sha": candidate_sha,
+            "merge_sha": merge_sha,
+        }
+
+    def _run_formal_transfer(self, transfer_id: str, *, scopes: list[str] | None = None):
+        src_ver, tgt_ver = self.versions()
+        payload = {
+            "scopes": COMMISSIONS_SCOPES if scopes is None else scopes,
+            "expected_source_version": src_ver,
+            "expected_target_version": tgt_ver,
+            "transfer_id": transfer_id,
+        }
+        return run_task_board_command(
+            self.config,
+            TRANSFER_WRITE_SCOPE_COMMAND,
+            ["UX5-ATTRIBUTION", "UX5-BONUS", "Transfer after merged candidate covers ancestor"],
+            environ={
+                "AI_NAME": "Supervisor",
+                TRANSFER_PAYLOAD_ENV: json.dumps(payload),
+            },
+        )
+
+    def _reset_board_for_case(self, board: dict, runtime_state: dict | None = None) -> bytes:
+        self.write_board(deepcopy(board))
+        self.write_runtime_state(
+            deepcopy(runtime_state)
+            if runtime_state is not None
+            else {"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}}
+        )
+        self.write_approval_queue({"version": 1, "pending": [], "history": []})
+        if self.log_file.exists():
+            self.log_file.unlink()
+        return self.status_file.read_bytes()
+
+    def test_reproduce_and_allow_equal_and_ancestor_branch_and_registered_worktree(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+
+        # 1. Equal candidate branch only (ancestor branch temporarily absent).
+        self._git("branch", "-D", "claude/ux5-attribution")
+        self._reset_board_for_case(base_board)
+        res_eq = self._run_formal_transfer("xfer-equal-branch")
+        self.assertTrue(res_eq.ok, res_eq.error)
+        self.assertEqual(len(self.read_logs()), 1)
+
+        # Restore ancestor branch at old_tip_sha (5 commits ahead of origin/dev).
+        self._git("branch", "claude/ux5-attribution", info["old_tip_sha"])
+
+        # 2. Ancestor branch alongside candidate branch in status="acceptance" and status="blocked".
+        for status in ("acceptance", "blocked"):
+            with self.subTest(source_status=status):
+                b = deepcopy(base_board)
+                b["tasks"][0]["status"] = status
+                self._reset_board_for_case(b)
+                before_src = deepcopy(self.read_task("UX5-ATTRIBUTION"))
+                res = self._run_formal_transfer(f"xfer-ancestor-branch-{status}")
+                self.assertTrue(res.ok, res.error)
+                after_src = self.read_task("UX5-ATTRIBUTION")
+                self.assertEqual(after_src["write_scopes"], ATTRIBUTION_OWN_SCOPES)
+                self.assertEqual(after_src["write_scope_version"], 1)
+                self.assertEqual(self.read_task("UX5-BONUS")["write_scopes"], BONUS_OWN_SCOPES + COMMISSIONS_SCOPES)
+                self.assertEqual(len(self.read_logs()), 1)
+                for key in (
+                    "status",
+                    "candidate_sha",
+                    "merge_sha",
+                    "reviewed_sha",
+                    "ci_sha",
+                    "ci_status",
+                    "candidate_generation",
+                    "acceptance_evidence",
+                    "required_acceptance",
+                ):
+                    self.assertEqual(after_src[key], before_src[key], f"source.{key} drifted")
+
+        # 3. Registered worktrees: ancestor branch, detached at ancestor, at candidate_sha, and worker workspace_root.
+        wt_old_branch = self._add_registered_worktree("wt-old-branch", "claude/ux5-attribution")
+        wt_old_detached = self._add_registered_worktree("claude-ux5-attribution", info["old_tip_sha"], detach=True)
+        wt_cand = self._add_registered_worktree("wt-cand", "antigravity2/ux5-attribution")
+        self.assertTrue(wt_old_branch.exists() and wt_old_detached.exists() and wt_cand.exists())
+
+        self._reset_board_for_case(
+            base_board,
+            {
+                "workers": {
+                    "w-done-old": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(wt_old_branch),
+                    }
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+            },
+        )
+        res_wt = self._run_formal_transfer("xfer-ancestor-worktrees")
+        self.assertTrue(res_wt.ok, res_wt.error)
+        self.assertEqual(len(self.read_logs()), 1)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scope_version"], 1)
+
+    def test_rejects_post_candidate_and_diverged_commits_on_branch_and_worktree_with_zero_writes(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+        wt_branch = self._add_registered_worktree("wt-ux5-attribution", "claude/ux5-attribution")
+        wt_cand = self._add_registered_worktree("wt-cand-check", "antigravity2/ux5-attribution")
+
+        # Post-candidate commit on candidate branch & worktree.
+        (wt_cand / "extra_after_cand.py").write_text("# unmerged after candidate\n", encoding="utf-8")
+        self._git("add", "extra_after_cand.py", cwd=wt_cand)
+        self._git("commit", "-m", "post candidate commit", cwd=wt_cand)
+        before_bytes = self._reset_board_for_case(
+            base_board,
+            {
+                "workers": {
+                    "w-done-cand": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(wt_cand),
+                    }
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+            },
+        )
+        res_post_cand_wt = self._run_formal_transfer("xfer-reject-post-cand-wt")
+        self.assertFalse(res_post_cand_wt.ok)
+        self.assertIn("Unmerged local commits", res_post_cand_wt.error)
+        self.assertIn("in worktree", res_post_cand_wt.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("reset", "--hard", info["candidate_sha"], cwd=wt_cand)
+
+        # Diverged commit on ancestor branch worktree (branched from old_tip_sha, not ancestor of candidate_sha).
+        (wt_branch / "diverged.py").write_text("# diverged work\n", encoding="utf-8")
+        self._git("add", "diverged.py", cwd=wt_branch)
+        self._git("commit", "-m", "diverged from old tip", cwd=wt_branch)
+        before_bytes = self._reset_board_for_case(
+            base_board,
+            {
+                "workers": {
+                    "w-done-div": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(wt_branch),
+                    }
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+            },
+        )
+        res_div_wt = self._run_formal_transfer("xfer-reject-diverged-wt")
+        self.assertFalse(res_div_wt.ok)
+        self.assertIn("Unmerged local commits", res_div_wt.error)
+        self.assertIn("in worktree", res_div_wt.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_branch)
+
+        # Remove registered worktrees so branch-only checks are not masked by worktree checks.
+        self._git("worktree", "remove", "--force", str(wt_cand))
+        self._git("worktree", "remove", "--force", str(wt_branch))
+
+        # 1. Post-candidate commit on unattached candidate branch.
+        self._commit_on_unattached_branch(
+            "antigravity2/ux5-attribution",
+            info["candidate_sha"],
+            "extra_after_cand_br.py",
+            "# unmerged after candidate on branch\n",
+            "post candidate branch commit",
+        )
+        before_bytes = self._reset_board_for_case(base_board)
+        res_post_cand_br = self._run_formal_transfer("xfer-reject-post-cand-br")
+        self.assertFalse(res_post_cand_br.ok)
+        self.assertIn("Unmerged local commits", res_post_cand_br.error)
+        self.assertIn("on branch antigravity2/ux5-attribution", res_post_cand_br.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("update-ref", "refs/heads/antigravity2/ux5-attribution", info["candidate_sha"])
+
+        # 2. Diverged commit on unattached ancestor branch (from old_tip_sha).
+        self._commit_on_unattached_branch(
+            "claude/ux5-attribution",
+            info["old_tip_sha"],
+            "diverged_br.py",
+            "# diverged work on branch\n",
+            "diverged from old tip on branch",
+        )
+        before_bytes = self._reset_board_for_case(base_board)
+        res_div_br = self._run_formal_transfer("xfer-reject-diverged-br")
+        self.assertFalse(res_div_br.ok)
+        self.assertIn("Unmerged local commits", res_div_br.error)
+        self.assertIn("on branch claude/ux5-attribution", res_div_br.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("update-ref", "refs/heads/claude/ux5-attribution", info["old_tip_sha"])
+
+        # 3. Diverged unattached branch from base_sha (not ancestor of candidate_sha).
+        self._commit_on_unattached_branch(
+            "other/ux5-attribution",
+            info["base_sha"],
+            "from_base_br.py",
+            "# from base on branch\n",
+            "diverged from base on branch",
+        )
+        before_bytes = self._reset_board_for_case(base_board)
+        res_div_base = self._run_formal_transfer("xfer-reject-diverged-base")
+        self.assertFalse(res_div_base.ok)
+        self.assertIn("Unmerged local commits", res_div_base.error)
+        self.assertIn("on branch other/ux5-attribution", res_div_base.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("update-ref", "-d", "refs/heads/other/ux5-attribution")
+
+    def test_rejects_missing_or_invalid_attribution_and_merge_evidence_for_ancestor_refs(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+        wt_old = self._add_registered_worktree("wt-old-evidence", "claude/ux5-attribution")
+        rt_with_wt = {
+            "workers": {
+                "w-old": {
+                    "task_id": "UX5-ATTRIBUTION",
+                    "status": "completed",
+                    "workspace_root": str(wt_old),
+                }
+            },
+            "pending_handoff_keys": [],
+            "queue": {"events": {}},
+        }
+
+        # Create a commit not merged into origin/dev for merge_sha checks.
+        self._git("checkout", "-b", "unmerged-tip", info["base_sha"])
+        (self.root / "unmerged.txt").write_text("not in dev\n", encoding="utf-8")
+        self._git("add", "unmerged.txt")
+        self._git("commit", "-m", "unmerged")
+        unmerged_sha = self._git("rev-parse", "HEAD")
+        self._git("checkout", "dev")
+
+        # Create an unrelated merged commit whose tree/patch does not match candidate_sha.
+        (self.root / "other_merge.txt").write_text("other\n", encoding="utf-8")
+        self._git("add", "other_merge.txt")
+        self._git("commit", "-m", "other commit on dev")
+        other_dev_sha = self._git("rev-parse", "HEAD")
+        self._git("update-ref", "refs/remotes/origin/dev", other_dev_sha)
+
+        bad_patches = [
+            ("missing_merge_sha", {"merge_sha": ""}, "has unmerged candidate deliverable"),
+            ("not_applicable_merge_sha", {"merge_sha": "not_applicable"}, "has unmerged candidate deliverable"),
+            (
+                "unmerged_merge_sha",
+                {
+                    "merge_sha": unmerged_sha,
+                    "acceptance_evidence": {"operational_acceptance_sha": unmerged_sha},
+                },
+                f"Cannot verify merge_sha {unmerged_sha} for UX5-ATTRIBUTION: not an ancestor of origin/dev",
+            ),
+            (
+                "mismatched_merge_sha",
+                {
+                    "merge_sha": other_dev_sha,
+                    "acceptance_evidence": {"operational_acceptance_sha": other_dev_sha},
+                },
+                f"Cannot prove candidate_sha {info['candidate_sha']} belongs to merge_sha {other_dev_sha} for UX5-ATTRIBUTION",
+            ),
+            ("missing_generation", {"candidate_generation": ""}, "missing candidate_generation"),
+            ("missing_reviewed_sha", {"reviewed_sha": ""}, "reviewed_sha does not match candidate_sha"),
+            ("mismatched_reviewed_sha", {"reviewed_sha": info["old_tip_sha"]}, "reviewed_sha does not match candidate_sha"),
+            ("mismatched_ci_sha", {"ci_sha": info["old_tip_sha"]}, "ci_sha does not match candidate_sha"),
+            ("failed_ci_status", {"ci_status": "failed"}, "ci_status must be 'success'"),
+            ("queued_ci_status", {"ci_status": "queued"}, "ci_status must be 'success'"),
+            ("same_owner_reviewer", {"reviewer": "Claude2"}, "requires distinct owner and reviewer"),
+            ("pending_acceptance_review", {"acceptance_review_request": {"state": "pending"}}, "unresolved acceptance_review_request"),
+            (
+                "reopened_same_candidate",
+                {
+                    "acceptance_review_request": {
+                        "state": "reopened",
+                        "task_id": "UX5-ATTRIBUTION",
+                        "reviewer": "Claude",
+                        "resolved_by": "Claude",
+                        "resolved_at": "2026-12-30T00:00:00Z",
+                        "request_id": "req-reopen-same",
+                        "resolution": "reopen same candidate",
+                        "candidate_generation": "gen-merged-1",
+                        "candidate_sha": info["candidate_sha"],
+                        "reviewed_sha": info["candidate_sha"],
+                        "merge_sha": info["merge_sha"],
+                    }
+                },
+                "review_allows_current_merge",
+            ),
+            (
+                "mismatched_operational_evidence",
+                {"acceptance_evidence": {"operational_acceptance_sha": info["base_sha"]}},
+                "acceptance_evidence.operational_acceptance_sha does not match merge_sha",
+            ),
+        ]
+        for label, patch, expected_error in bad_patches:
+            with self.subTest(case=label):
+                b = deepcopy(base_board)
+                b["tasks"][0].update(patch)
+                before_bytes = self._reset_board_for_case(b, rt_with_wt)
+                res = self._run_formal_transfer(f"xfer-bad-{label}")
+                self.assertFalse(res.ok, f"{label} unexpectedly succeeded")
+                self.assertIn(expected_error, res.error, f"{label} failed for unexpected reason: {res.error}")
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # Fail-closed when git merge-base --is-ancestor returns exit code 128 or raises SubprocessError.
+        real_run = subprocess.run
+        for mode in ("exit128", "timeout"):
+            with self.subTest(git_error=mode):
+                before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+
+                def _fail_anc(cmd, *args, **kwargs):
+                    if (
+                        isinstance(cmd, (list, tuple))
+                        and "merge-base" in cmd
+                        and "--is-ancestor" in cmd
+                        and info["old_tip_sha"] in cmd
+                        and info["candidate_sha"] in cmd
+                    ):
+                        if mode == "timeout":
+                            raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+                        return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: bad object")
+                    return real_run(cmd, *args, **kwargs)
+
+                with mock.patch.object(write_scope_transfer.subprocess, "run", side_effect=_fail_anc):
+                    res = self._run_formal_transfer(f"xfer-git-err-{mode}")
+                self.assertFalse(res.ok, f"{mode} unexpectedly succeeded")
+                self.assertIn("Cannot verify ancestry of", res.error)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+    def test_rejects_dirty_worktree_pending_approval_and_active_worker_on_ancestor_refs(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="acceptance")
+        base_board = self.read_board()
+        wt_old = self._add_registered_worktree("wt-old-dirty", "claude/ux5-attribution")
+        rt_with_wt = {
+            "workers": {
+                "w-old": {
+                    "task_id": "UX5-ATTRIBUTION",
+                    "status": "completed",
+                    "workspace_root": str(wt_old),
+                }
+            },
+            "pending_handoff_keys": [],
+            "queue": {"events": {}},
+        }
+
+        # 1. Dirty registered worktree: untracked, modified, staged.
+        (wt_old / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        res_untracked = self._run_formal_transfer("xfer-dirty-untracked")
+        self.assertFalse(res_untracked.ok)
+        self.assertIn("Unsaved uncommitted changes", res_untracked.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        (wt_old / "untracked.txt").unlink()
+
+        target_file = wt_old / "apps/api/src/modules/commissions/old_1.py"
+        orig_text = target_file.read_text(encoding="utf-8")
+        target_file.write_text(orig_text + "# edited\n", encoding="utf-8")
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        res_mod = self._run_formal_transfer("xfer-dirty-mod")
+        self.assertFalse(res_mod.ok)
+        self.assertIn("Unsaved uncommitted changes", res_mod.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        self._git("add", "apps/api/src/modules/commissions/old_1.py", cwd=wt_old)
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        res_staged = self._run_formal_transfer("xfer-dirty-staged")
+        self.assertFalse(res_staged.ok)
+        self.assertIn("Unsaved uncommitted changes", res_staged.error)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+        self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_old)
+
+        # 2. Pending approval in queue, task-level approval fields, pending board handoff.
+        before_bytes = self._reset_board_for_case(base_board, rt_with_wt)
+        self.write_approval_queue(
+            {"version": 1, "pending": [{"approval_id": "apr-1", "task_id": "UX5-ATTRIBUTION", "status": "pending"}]}
+        )
+        res_apr = self._run_formal_transfer("xfer-pending-apr")
+        self.assertFalse(res_apr.ok)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        for patch in (
+            {"pending_approval": True},
+            {"pending_review_decision": True},
+        ):
+            b = deepcopy(base_board)
+            b["tasks"][0].update(patch)
+            before_bytes = self._reset_board_for_case(b, rt_with_wt)
+            res_fld = self._run_formal_transfer(f"xfer-pending-field-{next(iter(patch))}")
+            self.assertFalse(res_fld.ok)
+            self.assert_board_unchanged(before_bytes, log_count=0)
+
+        b_handoff = deepcopy(base_board)
+        b_handoff["handoffs"] = [{"task_id": "UX5-ATTRIBUTION", "from": "Claude", "to": "Claude2", "status": "pending"}]
+        before_bytes = self._reset_board_for_case(b_handoff, rt_with_wt)
+        res_ho = self._run_formal_transfer("xfer-pending-handoff")
+        self.assertFalse(res_ho.ok)
+        self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # 3. Active worker lease, live PID, and registered worktree held by another running worker.
+        for label, workers in (
+            ("running_owner", {"w-run": {"task_id": "UX5-ATTRIBUTION", "status": "running", "workspace_root": str(wt_old)}}),
+            ("live_pid", {"w-pid": {"task_id": "UX5-ATTRIBUTION", "status": "completed", "workspace_root": str(wt_old), "pid": os.getpid()}}),
+            (
+                "held_by_other",
+                {
+                    "w-old": {"task_id": "UX5-ATTRIBUTION", "status": "completed", "workspace_root": str(wt_old)},
+                    "w-other": {"task_id": "UX5-OTHER", "status": "running", "workspace_root": str(wt_old)},
+                },
+            ),
+        ):
+            with self.subTest(worker_case=label):
+                before_bytes = self._reset_board_for_case(
+                    base_board,
+                    {"workers": workers, "pending_handoff_keys": [], "queue": {"events": {}}},
+                )
+                res_w = self._run_formal_transfer(f"xfer-worker-{label}")
+                self.assertFalse(res_w.ok, f"{label} unexpectedly succeeded")
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # 4. Canonical checkout on ancestor branch with unsaved file in transferred scope.
+        self._git("worktree", "remove", "--force", str(wt_old))
+        self._git("checkout", "claude/ux5-attribution")
+        unsaved_in_scope = self.root / "apps/api/src/modules/commissions/dirty_shared.py"
+        unsaved_in_scope.write_text("# unsaved\n", encoding="utf-8")
+        try:
+            before_bytes = self._reset_board_for_case(base_board)
+            res_shared = self._run_formal_transfer("xfer-dirty-shared-checkout")
+            self.assertFalse(res_shared.ok)
+            self.assertIn("Unsaved uncommitted changes", res_shared.error)
+            self.assert_board_unchanged(before_bytes, log_count=0)
+        finally:
+            unsaved_in_scope.unlink(missing_ok=True)
+            self._git("checkout", "dev")
+
+    def test_three_round_formal_entrypoint_regression_zero_writes_on_reject_and_single_transfer(self) -> None:
+        info = self._setup_squash_merged_ancestor_repo(source_status="blocked")
+        base_board = self.read_board()
+        wt_old = self._add_registered_worktree("wt-old-reg", "claude/ux5-attribution")
+        wt_cand = self._add_registered_worktree("wt-cand-reg", "antigravity2/ux5-attribution")
+        clean_rt = {
+            "workers": {
+                "w-old": {
+                    "task_id": "UX5-ATTRIBUTION",
+                    "status": "completed",
+                    "workspace_root": str(wt_old),
+                }
+            },
+            "pending_handoff_keys": [],
+            "queue": {"events": {}},
+        }
+
+        for round_no in (1, 2, 3):
+            with self.subTest(round=round_no):
+                # Reject 1: post-candidate commit.
+                (wt_cand / f"post_r{round_no}.py").write_text("# post\n", encoding="utf-8")
+                self._git("add", f"post_r{round_no}.py", cwd=wt_cand)
+                self._git("commit", "-m", f"post round {round_no}", cwd=wt_cand)
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-post")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+                self._git("reset", "--hard", info["candidate_sha"], cwd=wt_cand)
+
+                # Reject 2: diverged commit on ancestor branch.
+                (wt_old / f"div_r{round_no}.py").write_text("# div\n", encoding="utf-8")
+                self._git("add", f"div_r{round_no}.py", cwd=wt_old)
+                self._git("commit", "-m", f"div round {round_no}", cwd=wt_old)
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-div")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+                self._git("reset", "--hard", info["old_tip_sha"], cwd=wt_old)
+
+                # Reject 3: dirty worktree.
+                (wt_old / f"dirty_r{round_no}.py").write_text("# dirty\n", encoding="utf-8")
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-dirty")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+                (wt_old / f"dirty_r{round_no}.py").unlink()
+
+                # Reject 4: missing merge evidence.
+                b_miss = deepcopy(base_board)
+                b_miss["tasks"][0]["merge_sha"] = ""
+                before_bytes = self._reset_board_for_case(b_miss, clean_rt)
+                res = self._run_formal_transfer(f"r{round_no}-missing-merge")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+                # Reject 5: pending approval.
+                before_bytes = self._reset_board_for_case(base_board, clean_rt)
+                self.write_approval_queue(
+                    {"version": 1, "pending": [{"approval_id": f"apr-r{round_no}", "task_id": "UX5-ATTRIBUTION", "status": "pending"}]}
+                )
+                res = self._run_formal_transfer(f"r{round_no}-pending-apr")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+                # Reject 6: active worker.
+                before_bytes = self._reset_board_for_case(
+                    base_board,
+                    {
+                        "workers": {"w-active": {"task_id": "UX5-ATTRIBUTION", "status": "running"}},
+                        "pending_handoff_keys": [],
+                        "queue": {"events": {}},
+                    },
+                )
+                res = self._run_formal_transfer(f"r{round_no}-active-worker")
+                self.assertFalse(res.ok)
+                self.assert_board_unchanged(before_bytes, log_count=0)
+
+        # Clean valid transfer executes strictly once, replay and stale-version retries write nothing.
+        self._reset_board_for_case(base_board, clean_rt)
+        stale_src_ver, stale_tgt_ver = self.versions()
+        res_ok = self._run_formal_transfer("xfer-single-ok")
+        self.assertTrue(res_ok.ok, res_ok.error)
+        self.assertEqual(len(self.read_logs()), 1)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scope_version"], 1)
+        self.assertEqual(len(self.read_task("UX5-ATTRIBUTION")["write_scope_transfer_history"]), 1)
+        self.assertEqual(len(self.read_task("UX5-BONUS")["write_scope_transfer_history"]), 1)
+        committed_bytes = self.status_file.read_bytes()
+
+        res_replay = self._run_formal_transfer("xfer-single-ok")
+        self.assertFalse(res_replay.ok)
+        self.assertIn("Replay rejected", res_replay.error)
+        self.assert_board_unchanged(committed_bytes, log_count=1)
+
+        res_stale = self.transfer(
+            transfer_id="xfer-stale-retry",
+            expected_source_version=stale_src_ver,
+            expected_target_version=stale_tgt_ver,
+        )
+        self.assertFalse(res_stale.ok)
+        self.assertIn("version mismatch", res_stale.error)
+        self.assert_board_unchanged(committed_bytes, log_count=1)
+
+
+class DeclaredOverlapDispatchSerializationTests(IsolatedTransferBoardCase):
+    SHARED_SCOPES = ["api/openapi.yaml", "apps/admin/src/screens/"]
+
+    def _make_card(
+        self,
+        task_id: str,
+        owner: str,
+        *,
+        reviewer: str = "Codex",
+        status: str = "backlog",
+        write_scopes: list[str] | None = None,
+        extra: dict | None = None,
+    ) -> dict:
+        card = {
+            "id": task_id,
+            "title": task_id,
+            "phase": "UX v5",
+            "owner": owner,
+            "reviewer": reviewer,
+            "status": status,
+            "depends_on": [],
+            "artifacts": list(self.SHARED_SCOPES if write_scopes is None else write_scopes),
+            "acceptance": [f"{task_id} acceptance"],
+            "write_scopes": list(self.SHARED_SCOPES if write_scopes is None else write_scopes),
+            "next": f"{task_id} ready",
+            "last_update": "2026-12-31T00:00:00Z",
+            "candidate_lifecycle_version": 1,
+            "task_class": "implementation",
+            "mutates_canonical": True,
+        }
+        if extra:
+            card.update(extra)
+        return card
+
+    def _merged_acceptance_fields(self, branch: str) -> dict:
+        return {
+            "candidate_sha": "a" * 40,
+            "reviewed_sha": "a" * 40,
+            "ci_sha": "a" * 40,
+            "ci_status": "success",
+            "merge_sha": "b" * 40,
+            "candidate_generation": f"gen-{branch.replace('/', '-')}",
+            "candidate_branch": branch,
+            "required_acceptance": ["operational_acceptance_sha"],
+        }
+
+    def _run_dispatch_cycle(self, rt_state: dict) -> tuple[list[tuple[str, str]], dict]:
+        delivered: list[tuple[str, str]] = []
+
+        def fake_deliver(request):
+            delivered.append((str(request.task_id), str(request.reason)))
+            return DeliveryResult(
+                True,
+                "codex",
+                request.agent_id,
+                request.agent_id,
+                True,
+                False,
+                run_id=f"run-{request.task_id}-{len(delivered)}",
+            )
+
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = fake_deliver
+            runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
+            runtime.process_queue(self.config, rt_state, {"providers": {}})
+        runtime_repo.save_runtime_state(self.config, rt_state)
+        return delivered, rt_state
+
+    def test_three_overlapping_open_cards_take_turns_with_single_active_writer(self) -> None:
+        # Match IsolatedTransferBoardCase.config["agents"] order: claude2, claude, codex, codex2.
+        board = {
+            **deepcopy(self.initial_board),
+            "tasks": [
+                self._make_card("UX5-OVERLAP-1", "Claude2", status="backlog"),
+                self._make_card("UX5-OVERLAP-2", "Claude", status="backlog"),
+                self._make_card("UX5-OVERLAP-3", "Codex2", status="backlog"),
+            ],
+        }
+        self.write_board(board)
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        rt_state = runtime_repo.load_runtime_state(self.config)
+
+        # Round 1: all three overlap by declaration; strictly card 1 starts.
+        delivered, rt_state = self._run_dispatch_cycle(rt_state)
+        self.assertEqual([tid for tid, _ in delivered], ["UX5-OVERLAP-1"])
+        events = runtime.load_event_queue(self.config)
+        statuses_by_task = {
+            e["task_id"]: rt_state["queue"]["events"][e["event_id"]]
+            for e in events
+        }
+        self.assertEqual(statuses_by_task["UX5-OVERLAP-1"]["status"], "started")
+        self.assertEqual(statuses_by_task["UX5-OVERLAP-2"]["status"], "failed")
+        self.assertEqual(statuses_by_task["UX5-OVERLAP-2"]["error"], "dispatch_write_scope_changed")
+        self.assertEqual(statuses_by_task["UX5-OVERLAP-3"]["status"], "failed")
+        self.assertEqual(statuses_by_task["UX5-OVERLAP-3"]["error"], "dispatch_write_scope_changed")
+
+        # While card 1 is still running, neither card 2 nor card 3 may start.
+        delivered_active, rt_state = self._run_dispatch_cycle(rt_state)
+        self.assertEqual(delivered_active, [])
+
+        # Unsettled / unknown / live-PID runs on card 1 continue blocking card 2 and card 3.
+        live_proc = subprocess.Popen(["sleep", "600"])
+        self.addCleanup(live_proc.wait)
+        self.addCleanup(live_proc.kill)
+        card1_snapshot = deepcopy(self.read_task("UX5-OVERLAP-1"))
+        unsettled_cases = [
+            (
+                "manual_pending_inbox",
+                {
+                    "workers": {
+                        "w-c1-inbox": {
+                            "run_id": "w-c1-inbox",
+                            "task_id": "UX5-OVERLAP-1",
+                            "agent_id": "claude2",
+                            "provider": "claude",
+                            "mode": "file_inbox",
+                            "status": "manual_pending",
+                            "request_snapshot": {"task_id": "UX5-OVERLAP-1", "metadata": {"task": card1_snapshot}},
+                        }
+                    },
+                    "maintenance": {"pruned_worker_evidence": {}, "ended_runs": []},
+                },
+            ),
+            (
+                "mystery_state",
+                {
+                    "workers": {
+                        "w-c1-mystery": {
+                            "run_id": "w-c1-mystery",
+                            "task_id": "UX5-OVERLAP-1",
+                            "agent_id": "claude2",
+                            "provider": "claude",
+                            "status": "mystery_state",
+                            "request_snapshot": {"task_id": "UX5-OVERLAP-1", "metadata": {"task": card1_snapshot}},
+                        }
+                    },
+                    "maintenance": {"pruned_worker_evidence": {}, "ended_runs": []},
+                },
+            ),
+            (
+                "completed_with_live_pid",
+                {
+                    "workers": {
+                        "w-c1-live": {
+                            "run_id": "w-c1-live",
+                            "task_id": "UX5-OVERLAP-1",
+                            "agent_id": "claude2",
+                            "provider": "claude",
+                            "status": "completed",
+                            "pid": live_proc.pid,
+                            "request_snapshot": {"task_id": "UX5-OVERLAP-1", "metadata": {"task": card1_snapshot}},
+                        }
+                    },
+                    "maintenance": {"pruned_worker_evidence": {}, "ended_runs": []},
+                },
+            ),
+            (
+                "pruned_evidence_with_live_pid",
+                {
+                    "workers": {},
+                    "maintenance": {
+                        "pruned_worker_evidence": {
+                            "w-c1-pruned": {
+                                "run_id": "w-c1-pruned",
+                                "task_id": "UX5-OVERLAP-1",
+                                "agent_id": "claude2",
+                                "provider": "claude",
+                                "status": "completed",
+                                "pid": live_proc.pid,
+                                "request_snapshot": {"task_id": "UX5-OVERLAP-1", "metadata": {"task": card1_snapshot}},
+                            }
+                        },
+                        "ended_runs": [],
+                    },
+                },
+            ),
+        ]
+        # Move card 1 to review so dispatcher only attempts card 2 and card 3 owners.
+        b_c1_done = self.read_board()
+        b_c1_done["tasks"][0]["status"] = "review"
+        b_c1_done["tasks"][0]["candidate_sha"] = "1" * 40
+        b_c1_done["tasks"][0]["candidate_generation"] = "gen-c1"
+        self.write_board(b_c1_done)
+
+        for label, state_payload in unsettled_cases:
+            with self.subTest(unsettled=label):
+                self.event_queue_file.write_text("", encoding="utf-8")
+                self.write_runtime_state({**state_payload, "pending_handoff_keys": [], "queue": {"events": {}}})
+                cur_state = runtime_repo.load_runtime_state(self.config)
+                blocked_deliv, cur_state = self._run_dispatch_cycle(cur_state)
+                writer_deliv = [pair for pair in blocked_deliv if pair[1] != "review_ready_dispatch"]
+                self.assertEqual(writer_deliv, [])
+                for e in runtime.load_event_queue(self.config):
+                    if e["task_id"] in {"UX5-OVERLAP-2", "UX5-OVERLAP-3"}:
+                        rec = cur_state["queue"]["events"][e["event_id"]]
+                        self.assertEqual(rec["status"], "failed")
+                        self.assertEqual(rec["error"], "dispatch_write_scope_changed")
+
+        # Terminate live process so card 1's execution is genuinely finished.
+        live_proc.kill()
+        live_proc.wait()
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w-c1-live": {
+                        "run_id": "w-c1-live",
+                        "task_id": "UX5-OVERLAP-1",
+                        "agent_id": "claude2",
+                        "provider": "claude",
+                        "status": "completed",
+                        "pid": live_proc.pid,
+                        "request_snapshot": {"task_id": "UX5-OVERLAP-1", "metadata": {"task": card1_snapshot}},
+                    }
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+                "maintenance": {"pruned_worker_evidence": {}, "ended_runs": []},
+            }
+        )
+        rt_after_c1 = runtime_repo.load_runtime_state(self.config)
+        delivered_c2, rt_after_c1 = self._run_dispatch_cycle(rt_after_c1)
+        writer_c2 = [tid for tid, reason in delivered_c2 if reason != "review_ready_dispatch"]
+        self.assertEqual(writer_c2, ["UX5-OVERLAP-2"])
+        c3_events = [
+            rt_after_c1["queue"]["events"][e["event_id"]]
+            for e in runtime.load_event_queue(self.config)
+            if e["task_id"] == "UX5-OVERLAP-3"
+        ]
+        self.assertTrue(c3_events)
+        self.assertEqual(c3_events[-1]["status"], "failed")
+        self.assertEqual(c3_events[-1]["error"], "dispatch_write_scope_changed")
+
+        # Finish card 2 cleanly and transition it to merged acceptance; card 3 now starts.
+        card2_snapshot = deepcopy(self.read_task("UX5-OVERLAP-2"))
+        b_c2_done = self.read_board()
+        b_c2_done["tasks"][1]["status"] = "acceptance"
+        b_c2_done["tasks"][1].update(self._merged_acceptance_fields("claude/ux5-overlap-2"))
+        self.write_board(b_c2_done)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w-c1-live": {
+                        "run_id": "w-c1-live",
+                        "task_id": "UX5-OVERLAP-1",
+                        "agent_id": "claude2",
+                        "provider": "claude",
+                        "status": "completed",
+                        "pid": live_proc.pid,
+                        "request_snapshot": {"task_id": "UX5-OVERLAP-1", "metadata": {"task": card1_snapshot}},
+                    },
+                    "w-c2-done": {
+                        "run_id": "w-c2-done",
+                        "task_id": "UX5-OVERLAP-2",
+                        "agent_id": "claude",
+                        "provider": "claude",
+                        "status": "completed",
+                        "request_snapshot": {"task_id": "UX5-OVERLAP-2", "metadata": {"task": card2_snapshot}},
+                    },
+                },
+                "pending_handoff_keys": [],
+                "queue": {"events": {}},
+                "maintenance": {"pruned_worker_evidence": {}, "ended_runs": []},
+            }
+        )
+        rt_after_c2 = runtime_repo.load_runtime_state(self.config)
+        delivered_c3, _ = self._run_dispatch_cycle(rt_after_c2)
+        writer_c3 = [
+            tid
+            for tid, reason in delivered_c3
+            if reason in {"owned_ready_dispatch", "owned_in_progress_dispatch"}
+        ]
+        self.assertEqual(writer_c3, ["UX5-OVERLAP-3"])
+        self.assertIn(("UX5-OVERLAP-2", "acceptance_ready_dispatch"), delivered_c3)
+
+    def test_declared_overlap_across_open_statuses_does_not_block_dispatch(self) -> None:
+        sibling_cases = [
+            ("backlog", {}),
+            ("todo", {}),
+            ("in_progress", {}),
+            ("blocked", {"waiting_for": "Codex"}),
+            ("review", {"candidate_sha": "c" * 40, "candidate_generation": "gen-rev-1"}),
+            ("integrating", {"candidate_sha": "c" * 40, "reviewed_sha": "c" * 40, "ci_status": "success"}),
+            ("acceptance", self._merged_acceptance_fields("codex2/ux5-sibling")),
+        ]
+        for sib_status, sib_extra in sibling_cases:
+            with self.subTest(sibling_status=sib_status):
+                ready_card = self._make_card("UX5-READY", "Claude2", status="backlog")
+                sibling_card = self._make_card(
+                    "UX5-SIBLING",
+                    "Codex2",
+                    status=sib_status,
+                    extra=sib_extra,
+                )
+                board = {**deepcopy(self.initial_board), "tasks": [ready_card, sibling_card]}
+                self.write_board(board)
+                self.event_queue_file.write_text("", encoding="utf-8")
+                self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+
+                self.assertEqual(
+                    write_scope_transfer.find_write_scope_conflicts(board, "UX5-READY", self.SHARED_SCOPES),
+                    [],
+                )
+                task_map = {t["id"]: t for t in board["tasks"]}
+                wake_event = {
+                    "event_id": f"evt-wake-{sib_status}",
+                    "target_agent": "Claude2",
+                    "task_id": "UX5-READY",
+                    "reason": "status_changed",
+                    "task": ready_card,
+                }
+                self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_event, task_map))
+
+                rt_state = runtime_repo.load_runtime_state(self.config)
+                delivered, _ = self._run_dispatch_cycle(rt_state)
+                self.assertIn(("UX5-READY", "owned_ready_dispatch"), delivered)
+
+    def test_acceptance_owner_evidence_dispatch_not_blocked_by_declared_overlap(self) -> None:
+        acc_card = self._make_card(
+            "UX5-ACC-OWNER",
+            "Claude2",
+            status="acceptance",
+            extra=self._merged_acceptance_fields("claude2/ux5-acc-owner"),
+        )
+        board = {
+            **deepcopy(self.initial_board),
+            "tasks": [
+                acc_card,
+                self._make_card("UX5-OVL-BACKLOG", "Codex2", status="backlog"),
+                self._make_card("UX5-OVL-BLOCKED", "Claude", status="blocked", extra={"waiting_for": "Codex"}),
+                self._make_card(
+                    "UX5-OVL-REVIEW",
+                    "Codex",
+                    reviewer="Codex2",
+                    status="review",
+                    extra={"candidate_sha": "d" * 40, "candidate_generation": "gen-rev-2"},
+                ),
+            ],
+        }
+        self.write_board(board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+
+        rt_state = runtime_repo.load_runtime_state(self.config)
+        delivered, _ = self._run_dispatch_cycle(rt_state)
+        self.assertIn(("UX5-ACC-OWNER", "acceptance_ready_dispatch"), delivered)
+
+        # Legacy watcher wakeup must also pass stale_dispatch_skip_message and start_worker_for_request.
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        task_map = {t["id"]: t for t in board["tasks"]}
+        wake_event = {
+            "event_id": "evt-acc-wake",
+            "target_agent": "Claude2",
+            "task_id": "UX5-ACC-OWNER",
+            "reason": "status_changed",
+            "task": acc_card,
+        }
+        self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_event, task_map))
+
+        req = runtime.DeliveryRequest(
+            agent_id="claude2",
+            provider="claude",
+            delivery_mode="codex",
+            message="Wake acceptance owner",
+            task_id="UX5-ACC-OWNER",
+            reason="status_changed",
+            metadata={"mode": "execution", "task": deepcopy(acc_card)},
+        )
+        fresh_state = runtime_repo.load_runtime_state(self.config)
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.return_value = DeliveryResult(
+                True, "codex", "claude2", "claude2", True, False, run_id="run-acc-wake"
+            )
+            ok, outcome, _ = runtime.start_worker_for_request(
+                self.config,
+                fresh_state,
+                {"providers": {}},
+                req,
+                queue_event_id=None,
+                attempt_count=1,
+                event_id_for_log=None,
+            )
+        self.assertTrue(ok, outcome)
+
+    def test_formal_transfer_keeps_exclusive_dispatch_until_closed_or_retransferred(self) -> None:
+        xfer = self.transfer(transfer_id="xfer-excl-1")
+        self.assertTrue(xfer.ok, xfer.error)
+
+        transferred_path = "apps/api/src/modules/commissions/payout.py"
+        non_transferred_bonus_path = "apps/api/src/modules/finance/"
+        base_board = self.read_board()
+        base_board["tasks"][1]["owner"] = "Codex2"
+        base_board["tasks"][1]["reviewer"] = "Codex"
+        third_card = self._make_card("UX5-THIRD", "Claude", write_scopes=[transferred_path])
+        fourth_card = self._make_card(
+            "UX5-FOURTH", "Codex", reviewer="Codex2", write_scopes=[non_transferred_bonus_path]
+        )
+
+        for holder_status, holder_extra in (
+            ("backlog", {}),
+            ("blocked", {"waiting_for": "Codex"}),
+            ("review", {"candidate_sha": "e" * 40, "candidate_generation": "gen-b-rev"}),
+            ("acceptance", self._merged_acceptance_fields("codex2/ux5-bonus")),
+        ):
+            with self.subTest(holder_status=holder_status):
+                board = deepcopy(base_board)
+                board["tasks"][1]["status"] = holder_status
+                board["tasks"][1].update(holder_extra)
+                board["tasks"].extend([deepcopy(third_card), deepcopy(fourth_card)])
+                self.write_board(board)
+                self.event_queue_file.write_text("", encoding="utf-8")
+                self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+
+                conflicts_third = write_scope_transfer.find_write_scope_conflicts(
+                    board, "UX5-THIRD", [transferred_path]
+                )
+                self.assertTrue(conflicts_third)
+                self.assertTrue(all(cid == "UX5-BONUS" for cid, _, _ in conflicts_third))
+
+                conflicts_fourth = write_scope_transfer.find_write_scope_conflicts(
+                    board, "UX5-FOURTH", [non_transferred_bonus_path]
+                )
+                self.assertEqual(conflicts_fourth, [])
+
+                task_map = {t["id"]: t for t in board["tasks"]}
+                wake_third = {
+                    "event_id": f"evt-third-{holder_status}",
+                    "target_agent": "Claude",
+                    "task_id": "UX5-THIRD",
+                    "reason": "status_changed",
+                    "task": third_card,
+                }
+                skip_msg = runtime.stale_dispatch_skip_message(self.config, wake_third, task_map)
+                self.assertIsNotNone(skip_msg)
+                self.assertIn("write_scopes conflict", skip_msg)
+
+                wake_fourth = {
+                    "event_id": f"evt-fourth-{holder_status}",
+                    "target_agent": "Codex",
+                    "task_id": "UX5-FOURTH",
+                    "reason": "status_changed",
+                    "task": fourth_card,
+                }
+                self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_fourth, task_map))
+
+                rt_state = runtime_repo.load_runtime_state(self.config)
+                delivered, rt_state = self._run_dispatch_cycle(rt_state)
+                delivered_ids = [tid for tid, _ in delivered]
+                self.assertNotIn("UX5-THIRD", delivered_ids)
+                third_events = [
+                    rt_state["queue"]["events"][e["event_id"]]
+                    for e in runtime.load_event_queue(self.config)
+                    if e["task_id"] == "UX5-THIRD"
+                ]
+                self.assertTrue(third_events)
+                self.assertEqual(third_events[-1]["status"], "failed")
+                self.assertEqual(third_events[-1]["error"], "dispatch_write_scope_changed")
+                if holder_status in {"backlog", "blocked", "acceptance"}:
+                    self.assertIn("UX5-FOURTH", delivered_ids)
+                if holder_status == "review":
+                    # Codex is UX5-BONUS's reviewer (higher priority than owned_ready UX5-FOURTH).
+                    self.assertIn(("UX5-BONUS", "review_ready_dispatch"), delivered)
+                    req_fourth = runtime.DeliveryRequest(
+                        agent_id="codex",
+                        provider="codex",
+                        delivery_mode="codex",
+                        message="Wake UX5-FOURTH",
+                        task_id="UX5-FOURTH",
+                        reason="status_changed",
+                        metadata={"mode": "execution", "task": deepcopy(fourth_card)},
+                    )
+                    self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+                    with (
+                        mock.patch.object(
+                            runtime,
+                            "ensure_execution_workspace",
+                            return_value=(self.root, "dev", "dev", "existing_worktree"),
+                        ),
+                        mock.patch.object(runtime, "build_adapter") as adapter,
+                    ):
+                        adapter.return_value.deliver.return_value = DeliveryResult(
+                            True, "codex", "codex", "codex", True, False, run_id="run-fourth-review"
+                        )
+                        ok_fourth, outcome_fourth, _ = runtime.start_worker_for_request(
+                            self.config,
+                            runtime_repo.load_runtime_state(self.config),
+                            {"providers": {}},
+                            req_fourth,
+                            queue_event_id=None,
+                            attempt_count=1,
+                            event_id_for_log=None,
+                        )
+                    self.assertTrue(ok_fourth, outcome_fourth)
+                if holder_status == "backlog":
+                    # Once UX5-FOURTH is not actively writing finance/, UX5-BONUS dispatches cleanly.
+                    bonus_only_board = deepcopy(base_board)
+                    bonus_only_board["tasks"].append(deepcopy(third_card))
+                    self.write_board(bonus_only_board)
+                    self.event_queue_file.write_text("", encoding="utf-8")
+                    self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+                    bonus_deliv, bonus_state = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+                    self.assertIn("UX5-BONUS", [tid for tid, _ in bonus_deliv])
+                    self.assertNotIn("UX5-THIRD", [tid for tid, _ in bonus_deliv])
+                    bonus_third_events = [
+                        bonus_state["queue"]["events"][e["event_id"]]
+                        for e in runtime.load_event_queue(self.config)
+                        if e["task_id"] == "UX5-THIRD"
+                    ]
+                    self.assertTrue(bonus_third_events)
+                    self.assertEqual(bonus_third_events[-1]["status"], "failed")
+                    self.assertEqual(bonus_third_events[-1]["error"], "dispatch_write_scope_changed")
+
+        # Partial split of a formally transferred directory tracks remaining and moved parts separately.
+        dir_scope = "apps/api/src/modules/commissions/"
+        bonus_py = f"{dir_scope}bonus.py"
+        split_py = f"{dir_scope}split.py"
+        policy_py = f"{dir_scope}policy.py"
+        self.create_commissions_files(["bonus.py", "split.py", "policy.py"])
+        split_board = deepcopy(base_board)
+        split_board["tasks"].append(
+            self._make_card("UX5-SPLIT-TARGET", "Claude", write_scopes=["apps/api/src/modules/split_target/"])
+        )
+        self.write_board(split_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+
+        res_split = self.transfer(
+            source_id="UX5-BONUS",
+            target_id="UX5-SPLIT-TARGET",
+            scopes=[bonus_py],
+            remaining_scopes={dir_scope: [split_py, policy_py]},
+            transfer_id="xfer-excl-split-1",
+        )
+        self.assertTrue(res_split.ok, res_split.error)
+        after_split = self.read_board()
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(
+                after_split, "UX5-BONUS", self.read_task("UX5-BONUS")["write_scopes"]
+            ),
+            [],
+        )
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(
+                after_split, "UX5-SPLIT-TARGET", self.read_task("UX5-SPLIT-TARGET")["write_scopes"]
+            ),
+            [],
+        )
+        self.assertEqual(
+            [c[0] for c in write_scope_transfer.find_write_scope_conflicts(after_split, "UX5-PROBE", [split_py])],
+            ["UX5-BONUS"],
+        )
+        self.assertEqual(
+            [c[0] for c in write_scope_transfer.find_write_scope_conflicts(after_split, "UX5-PROBE", [bonus_py])],
+            ["UX5-SPLIT-TARGET"],
+        )
+
+        # Re-transferring split.py moves exclusivity from UX5-BONUS to UX5-SPLIT-TARGET.
+        res_retransfer = self.transfer(
+            source_id="UX5-BONUS",
+            target_id="UX5-SPLIT-TARGET",
+            scopes=[split_py],
+            transfer_id="xfer-excl-split-2",
+        )
+        self.assertTrue(res_retransfer.ok, res_retransfer.error)
+        after_retransfer = self.read_board()
+        self.assertEqual(
+            [c[0] for c in write_scope_transfer.find_write_scope_conflicts(after_retransfer, "UX5-PROBE", [split_py])],
+            ["UX5-SPLIT-TARGET"],
+        )
+        self.assertEqual(
+            [c[0] for c in write_scope_transfer.find_write_scope_conflicts(after_retransfer, "UX5-PROBE", [policy_py])],
+            ["UX5-BONUS"],
+        )
+
+        # Closing the holder releases exclusivity so overlapping cards may dispatch.
+        for closed_status in ("done", "superseded"):
+            with self.subTest(closed_status=closed_status):
+                closed_board = deepcopy(after_retransfer)
+                for t in closed_board["tasks"]:
+                    if t["id"] == "UX5-SPLIT-TARGET":
+                        t["status"] = closed_status
+                closed_board["tasks"].append(
+                    self._make_card("UX5-AFTER-CLOSE", "Claude", write_scopes=[split_py])
+                )
+                self.write_board(closed_board)
+                self.event_queue_file.write_text("", encoding="utf-8")
+                self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+                self.assertEqual(
+                    write_scope_transfer.find_write_scope_conflicts(closed_board, "UX5-AFTER-CLOSE", [split_py]),
+                    [],
+                )
+                rt_state = runtime_repo.load_runtime_state(self.config)
+                delivered, _ = self._run_dispatch_cycle(rt_state)
+                self.assertIn(("UX5-AFTER-CLOSE", "owned_ready_dispatch"), delivered)
+
+    def test_malformed_transfer_history_fails_closed_at_dispatch(self) -> None:
+        base_entry = {
+            "transfer_id": "xfer-bad-1",
+            "direction": "in",
+            "source_task_id": "UX5-SRC",
+            "target_task_id": "UX5-BAD-HIST",
+            "scopes": ["apps/api/src/modules/commissions/"],
+            "remaining_scopes": {},
+        }
+        malformed_histories = [
+            ("not_a_list", "not-a-list"),
+            ("dict_instead_of_list", {"bad": 1}),
+            ("entry_not_mapping", ["not-a-mapping"]),
+            ("invalid_direction", [{**base_entry, "direction": "sideways"}]),
+            ("missing_transfer_id", [{**base_entry, "transfer_id": ""}]),
+            ("mismatched_target_on_in", [{**base_entry, "target_task_id": "UX5-OTHER"}]),
+            ("mismatched_source_on_out", [{**base_entry, "direction": "out", "source_task_id": "UX5-OTHER", "target_task_id": "UX5-DST"}]),
+            ("equal_source_and_target", [{**base_entry, "source_task_id": "UX5-BAD-HIST"}]),
+            ("empty_scopes", [{**base_entry, "scopes": []}]),
+            ("non_mapping_remaining", [{**base_entry, "remaining_scopes": ["apps/api/"]}]),
+            ("empty_remaining_list", [{**base_entry, "remaining_scopes": {"apps/api/src/modules/commissions/": []}}]),
+            (
+                "outgoing_split_missing_remaining",
+                [
+                    base_entry,
+                    {
+                        "transfer_id": "xfer-bad-2",
+                        "direction": "out",
+                        "source_task_id": "UX5-BAD-HIST",
+                        "target_task_id": "UX5-DST",
+                        "scopes": ["apps/api/src/modules/commissions/bonus.py"],
+                        "remaining_scopes": {},
+                    },
+                ],
+            ),
+        ]
+        for label, bad_history in malformed_histories:
+            for holder_scopes in ([], None, ["apps/api/src/modules/unrelated/"]):
+                with self.subTest(case=label, holder_scopes=holder_scopes):
+                    ready_card = self._make_card("UX5-READY", "Claude2", status="backlog")
+                    bad_card = self._make_card(
+                        "UX5-BAD-HIST",
+                        "Codex2",
+                        status="blocked",
+                        write_scopes=[],
+                        extra={"write_scope_transfer_history": bad_history},
+                    )
+                    bad_card["write_scopes"] = holder_scopes
+                    board = {**deepcopy(self.initial_board), "tasks": [ready_card, bad_card]}
+                    self.write_board(board)
+                    self.event_queue_file.write_text("", encoding="utf-8")
+                    self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+
+                    with self.assertRaises(SystemExit):
+                        write_scope_transfer.find_write_scope_conflicts(board, "UX5-READY", self.SHARED_SCOPES)
+
+                    task_map = {t["id"]: t for t in board["tasks"]}
+                    wake_event = {
+                        "event_id": f"evt-bad-{label}",
+                        "target_agent": "Claude2",
+                        "task_id": "UX5-READY",
+                        "reason": "status_changed",
+                        "task": ready_card,
+                    }
+                    skip_msg = runtime.stale_dispatch_skip_message(self.config, wake_event, task_map)
+                    self.assertIsNotNone(skip_msg)
+                    self.assertIn("invalid write_scopes", skip_msg)
+
+                    rt_state = runtime_repo.load_runtime_state(self.config)
+                    delivered, rt_state = self._run_dispatch_cycle(rt_state)
+                    self.assertEqual(delivered, [])
+                    ready_events = [
+                        rt_state["queue"]["events"][e["event_id"]]
+                        for e in runtime.load_event_queue(self.config)
+                        if e["task_id"] == "UX5-READY"
+                    ]
+                    self.assertTrue(ready_events)
+                    self.assertEqual(ready_events[-1]["status"], "failed")
+                    self.assertEqual(ready_events[-1]["error"], "dispatch_write_scope_changed")
+
+        # Self-corrupted transfer history on the requesting card also fails closed.
+        self_bad = self._make_card(
+            "UX5-SELF-BAD",
+            "Claude2",
+            status="backlog",
+            extra={"write_scope_transfer_history": "corrupt"},
+        )
+        self_board = {**deepcopy(self.initial_board), "tasks": [self_bad]}
+        self.write_board(self_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        with self.assertRaises(SystemExit):
+            write_scope_transfer.find_write_scope_conflicts(self_board, "UX5-SELF-BAD", self.SHARED_SCOPES)
+        rt_self = runtime_repo.load_runtime_state(self.config)
+        delivered_self, rt_self = self._run_dispatch_cycle(rt_self)
+        self.assertEqual(delivered_self, [])
+        self.assertTrue(
+            any(rec["error"] == "dispatch_write_scope_changed" for rec in rt_self["queue"]["events"].values())
+        )
+
+    def test_strict_board_mutations_and_transfers_keep_declared_conflict_refusal(self) -> None:
+        shared = ["api/openapi.yaml"]
+        board = {
+            **deepcopy(self.initial_board),
+            "tasks": [
+                self._make_card("UX5-OPEN-A", "Claude2", write_scopes=shared),
+                self._make_card("UX5-OPEN-B", "Codex2", write_scopes=["apps/api/src/modules/finance/"]),
+                self._make_card("UX5-CLOSED-C", "Claude", status="done", write_scopes=shared),
+            ],
+        }
+        self.write_board(board)
+        before_bytes = self.status_file.read_bytes()
+
+        # 1. Creating a new overlapping card via assign is rejected.
+        res_new = run_task_board_command(
+            self.config,
+            "assign",
+            ["UX5-NEW", "Codex", "Codex2", "New overlapping card"],
+            environ={"AI_NAME": "Supervisor", "TASK_METADATA_JSON": json.dumps({"write_scopes": shared})},
+        )
+        self.assertFalse(res_new.ok)
+        self.assertIn("UX5-OPEN-A", res_new.error)
+        self.assert_board_unchanged(before_bytes)
+
+        # 2. Expanding an existing card into an overlapping declared scope is rejected.
+        res_expand = run_task_board_command(
+            self.config,
+            "assign",
+            ["UX5-OPEN-B", "Codex2", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["apps/api/src/modules/finance/", *shared]}),
+            },
+        )
+        self.assertFalse(res_expand.ok)
+        self.assertIn("UX5-OPEN-A", res_expand.error)
+        self.assert_board_unchanged(before_bytes)
+
+        # 3. Reactivating a done card with overlapping declared scope is rejected across entrypoints.
+        for cmd, args, env in (
+            ("reopen", ["UX5-CLOSED-C", "Reopen overlap"], {"AI_NAME": "Supervisor"}),
+            ("start", ["UX5-CLOSED-C", "Start overlap"], {"AI_NAME": "Claude"}),
+            (
+                "assign",
+                ["UX5-CLOSED-C", "Claude", "Codex"],
+                {"AI_NAME": "Supervisor", "TASK_METADATA_JSON": json.dumps({"status": "backlog"})},
+            ),
+        ):
+            with self.subTest(reactivate=cmd):
+                res_re = run_task_board_command(self.config, cmd, args, environ=env)
+                self.assertFalse(res_re.ok)
+                self.assertIn("UX5-OPEN-A", res_re.error)
+                self.assert_board_unchanged(before_bytes)
+
+        # 4. Transfer colliding with a third open card's declared scope is rejected.
+        xfer_board = deepcopy(self.initial_board)
+        xfer_board["tasks"].append(
+            self._make_card("UX5-THIRD-OPEN", "Codex", reviewer="Codex2", status="todo", write_scopes=COMMISSIONS_SCOPES)
+        )
+        self.write_board(xfer_board)
+        res_xfer = self.transfer(transfer_id="xfer-strict-third")
+        self.assertFalse(res_xfer.ok)
+        self.assertIn("UX5-THIRD-OPEN", res_xfer.error)
+
+    def _setup_abc_board(
+        self,
+        a_scopes: list[str],
+        b_scopes: list[str],
+        c_scopes: list[str],
+    ) -> None:
+        board = {
+            **deepcopy(self.initial_board),
+            "tasks": [
+                self._make_card("TASK-A", "Claude2", reviewer="Codex", status="backlog", write_scopes=a_scopes),
+                self._make_card("TASK-B", "Claude", reviewer="Codex", status="backlog", write_scopes=b_scopes),
+                self._make_card("TASK-C", "Codex2", reviewer="Codex", status="backlog", write_scopes=c_scopes),
+            ],
+        }
+        self.write_board(board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+
+    def _add_probe_with_holders_blocked(self, probe_scopes: list[str]) -> tuple[dict, dict]:
+        board = self.read_board()
+        for task in board["tasks"]:
+            task["status"] = "blocked"
+            task["waiting_for"] = "Codex"
+        probe = self._make_card("PROBE", "Codex", reviewer="Codex2", status="backlog", write_scopes=probe_scopes)
+        board["tasks"].append(probe)
+        self.write_board(board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        return board, probe
+
+    def _assert_probe_rejected_both_entries(
+        self,
+        board: dict,
+        probe: dict,
+        *,
+        expected_skip_substring: str,
+    ) -> None:
+        task_map = {t["id"]: t for t in board["tasks"]}
+        wake = {
+            "event_id": "evt-probe",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe,
+        }
+        skip = runtime.stale_dispatch_skip_message(self.config, wake, task_map)
+        self.assertIsNotNone(skip)
+        self.assertIn(expected_skip_substring, skip)
+
+        rt_state = runtime_repo.load_runtime_state(self.config)
+        delivered, rt_state = self._run_dispatch_cycle(rt_state)
+        self.assertEqual(delivered, [])
+        probe_events = [
+            rt_state["queue"]["events"][e["event_id"]]
+            for e in runtime.load_event_queue(self.config)
+            if e["task_id"] == "PROBE"
+        ]
+        self.assertTrue(probe_events)
+        self.assertEqual(probe_events[-1]["status"], "failed")
+        self.assertEqual(probe_events[-1]["error"], "dispatch_write_scope_changed")
+
+    def test_f1_parent_directory_split_emptying_transferred_subdir_allows_dispatch(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/a.py", "b.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f1-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", d_scope]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}a.py"],
+            remaining_scopes={d_scope: [f"{d_scope}b.py"]},
+            transfer_id="f1-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+
+        board = self.read_board()
+        task_map = {t["id"]: t for t in board["tasks"]}
+        for tid in ("TASK-A", "TASK-B", "TASK-C"):
+            card = task_map[tid]
+            self.assertEqual(
+                write_scope_transfer.find_write_scope_conflicts(board, tid, card["write_scopes"]),
+                [],
+            )
+            wake = {
+                "event_id": f"evt-{tid}",
+                "target_agent": card["owner"],
+                "task_id": tid,
+                "reason": "assignee_changed",
+                "task": card,
+            }
+            self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake, task_map))
+
+        delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in delivered), ["TASK-A", "TASK-B", "TASK-C"])
+
+        # History-less control board with the same final scopes produces the same dispatch result.
+        control_board = deepcopy(board)
+        for task in control_board["tasks"]:
+            task.pop("write_scope_transfer_history", None)
+        self.write_board(control_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        control_delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(
+            sorted(tid for tid, _ in control_delivered),
+            sorted(tid for tid, _ in delivered),
+        )
+
+        # C still exclusively holds sub/a.py while B's declared-only b.py does not block PROBE.
+        self.write_board(board)
+        probe_c_board, probe_c = self._add_probe_with_holders_blocked([f"{s_scope}a.py"])
+        self.assertEqual(
+            [c[0] for c in write_scope_transfer.find_write_scope_conflicts(probe_c_board, "PROBE", [f"{s_scope}a.py"])],
+            ["TASK-C"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_c_board,
+            probe_c,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+        self.write_board(board)
+        probe_b_board, probe_b = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(probe_b_board, "PROBE", [f"{d_scope}b.py"]),
+            [],
+        )
+        task_map_b = {t["id"]: t for t in probe_b_board["tasks"]}
+        wake_b = {
+            "event_id": "evt-probe-b",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe_b,
+        }
+        self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_b, task_map_b))
+        deliv_b, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual([(tid, r) for tid, r in deliv_b], [("PROBE", "owned_ready_dispatch")])
+
+        # Genuinely missing remaining_scopes on an outgoing split of S still fails closed.
+        missing_board = deepcopy(board)
+        for task in missing_board["tasks"]:
+            if task["id"] in {"TASK-B", "TASK-C"}:
+                idx = 1 if task["id"] == "TASK-B" else 0
+                task["write_scope_transfer_history"][idx]["remaining_scopes"] = {}
+        with self.assertRaises(SystemExit):
+            write_scope_transfer.find_write_scope_conflicts(missing_board, "TASK-A", ["left-a/"])
+
+    def test_f2_simultaneous_subdir_and_parent_split_merges_retained_intersections(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/a.py", "sub/keep/k.py", "b.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f2-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", s_scope, d_scope]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}a.py"],
+            remaining_scopes={
+                s_scope: [f"{s_scope}keep/k.py"],
+                d_scope: [f"{d_scope}b.py", f"{s_scope}keep/"],
+            },
+            transfer_id="f2-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+
+        base_board = self.read_board()
+        # PROBE targeting sub/keep/future.py must be blocked by TASK-B across both entries.
+        probe_keep_board, probe_keep = self._add_probe_with_holders_blocked([f"{s_scope}keep/future.py"])
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_keep_board,
+                    "PROBE",
+                    [f"{s_scope}keep/future.py"],
+                )
+            ],
+            ["TASK-B"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_keep_board,
+            probe_keep,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+        # Declared-only D/b.py must NOT be locked by the transferred sub/keep/ intersection.
+        self.write_board(base_board)
+        probe_b_board, probe_b = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(probe_b_board, "PROBE", [f"{d_scope}b.py"]),
+            [],
+        )
+        task_map_b = {t["id"]: t for t in probe_b_board["tasks"]}
+        wake_b = {
+            "event_id": "evt-probe-declared-b",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe_b,
+        }
+        self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_b, task_map_b))
+        deliv_b, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual([(tid, r) for tid, r in deliv_b], [("PROBE", "owned_ready_dispatch")])
+
+    def test_f3_rejects_null_cleared_inconsistent_and_invalid_split_history_while_preserving_compat(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        self.create_commissions_files(["a.py", "b.py"])
+
+        tamper_cases = [
+            "null_hist",
+            "empty_hist",
+            "deleted_hist",
+            "unrelated_rem",
+            "overlap_rem",
+            "cross_task_rem_mismatch",
+        ]
+        for case in tamper_cases:
+            with self.subTest(case=case):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[d_scope], transfer_id=f"f3-{case}-1").ok
+                )
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-B",
+                        target_id="TASK-C",
+                        scopes=[f"{d_scope}a.py"],
+                        remaining_scopes={d_scope: [f"{d_scope}b.py"]},
+                        transfer_id=f"f3-{case}-2",
+                    ).ok
+                )
+                board = self.read_board()
+                task_b = next(t for t in board["tasks"] if t["id"] == "TASK-B")
+                if case == "null_hist":
+                    task_b["write_scope_transfer_history"] = None
+                elif case == "empty_hist":
+                    task_b["write_scope_transfer_history"] = []
+                elif case == "deleted_hist":
+                    task_b.pop("write_scope_transfer_history")
+                elif case == "unrelated_rem":
+                    task_b["write_scope_transfer_history"][1]["remaining_scopes"] = {d_scope: ["unrelated/"]}
+                elif case == "overlap_rem":
+                    task_b["write_scope_transfer_history"][1]["remaining_scopes"] = {d_scope: [f"{d_scope}a.py"]}
+                elif case == "cross_task_rem_mismatch":
+                    task_b["write_scope_transfer_history"][1]["remaining_scopes"] = {d_scope: [f"{d_scope}c.py"]}
+                self.write_board(board)
+
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                with self.assertRaises(SystemExit):
+                    write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="invalid write_scopes",
+                )
+
+        # Split-rule violations still fail closed even when counterparts A and C are archived.
+        for standalone_case, bad_rem in (
+            ("unrelated_rem_archived", {d_scope: ["unrelated/"]}),
+            ("overlap_rem_archived", {d_scope: [f"{d_scope}a.py"]}),
+        ):
+            with self.subTest(case=standalone_case):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-A",
+                        target_id="TASK-B",
+                        scopes=[d_scope],
+                        transfer_id=f"f3-{standalone_case}-1",
+                    ).ok
+                )
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-B",
+                        target_id="TASK-C",
+                        scopes=[f"{d_scope}a.py"],
+                        remaining_scopes={d_scope: [f"{d_scope}b.py"]},
+                        transfer_id=f"f3-{standalone_case}-2",
+                    ).ok
+                )
+                board = self.read_board()
+                board["tasks"] = [t for t in board["tasks"] if t["id"] == "TASK-B"]
+                board["tasks"][0]["write_scope_transfer_history"][1]["remaining_scopes"] = bad_rem
+                self.write_board(board)
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                with self.assertRaises(SystemExit):
+                    write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="invalid write_scopes",
+                )
+
+        # Compatibility: transfer-free cards (no key or []) and open card with archived/closed counterpart.
+        compat_board = {
+            **deepcopy(self.initial_board),
+            "tasks": [
+                self._make_card("NO-HIST", "Claude2", status="backlog", write_scopes=["left-n1/"]),
+                self._make_card(
+                    "EMPTY-HIST",
+                    "Claude",
+                    status="backlog",
+                    write_scopes=["left-n2/"],
+                    extra={"write_scope_transfer_history": []},
+                ),
+            ],
+        }
+        self.write_board(compat_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        compat_deliv, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in compat_deliv), ["EMPTY-HIST", "NO-HIST"])
+
+        for counterpart_mode in ("archived", "done"):
+            with self.subTest(counterpart=counterpart_mode):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-A",
+                        target_id="TASK-B",
+                        scopes=[d_scope],
+                        transfer_id=f"f3-compat-{counterpart_mode}",
+                    ).ok
+                )
+                board = self.read_board()
+                if counterpart_mode == "archived":
+                    board["tasks"] = [t for t in board["tasks"] if t["id"] == "TASK-B"]
+                else:
+                    board["tasks"] = [t for t in board["tasks"] if t["id"] in {"TASK-A", "TASK-B"}]
+                    for t in board["tasks"]:
+                        if t["id"] == "TASK-A":
+                            t["status"] = "done"
+                self.write_board(board)
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                self.assertEqual(
+                    [c[0] for c in write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])],
+                    ["TASK-B"],
+                )
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="write_scopes conflict",
+                )
+
+    def test_f4_unhashable_direction_fails_closed_with_system_exit_not_type_error(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        self.create_commissions_files(["a.py", "b.py"])
+        for bad_dir in ([], {}, 123, None):
+            with self.subTest(bad_direction=bad_dir):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-A",
+                        target_id="TASK-B",
+                        scopes=[d_scope],
+                        transfer_id=f"f4-dir-{type(bad_dir).__name__}",
+                    ).ok
+                )
+                board = self.read_board()
+                task_b = next(t for t in board["tasks"] if t["id"] == "TASK-B")
+                task_b["write_scope_transfer_history"][0]["direction"] = bad_dir
+                self.write_board(board)
+
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                with self.assertRaises(SystemExit):
+                    write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="invalid write_scopes",
+                )
+
+    def test_f5_parent_split_non_overlapping_transferred_subdir_then_retransfer_dispatches_cleanly(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/x.py", "a.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f5-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", d_scope]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{d_scope}a.py"],
+            remaining_scopes={d_scope: [f"{s_scope}x.py"]},
+            transfer_id="f5-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+        res_t3 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}x.py"],
+            transfer_id="f5-xfer-3",
+        )
+        self.assertTrue(res_t3.ok, res_t3.error)
+
+        board = self.read_board()
+        task_map = {t["id"]: t for t in board["tasks"]}
+        for tid in ("TASK-A", "TASK-B", "TASK-C"):
+            card = task_map[tid]
+            self.assertEqual(
+                write_scope_transfer.find_write_scope_conflicts(board, tid, card["write_scopes"]),
+                [],
+            )
+            wake = {
+                "event_id": f"evt-f5-{tid}",
+                "target_agent": card["owner"],
+                "task_id": tid,
+                "reason": "assignee_changed",
+                "task": card,
+            }
+            self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake, task_map))
+
+        delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in delivered), ["TASK-A", "TASK-B", "TASK-C"])
+
+        # History-less control board with the exact same final scopes produces the same dispatch result.
+        control_board = deepcopy(board)
+        for task in control_board["tasks"]:
+            task.pop("write_scope_transfer_history", None)
+        self.write_board(control_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        control_delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in control_delivered), ["TASK-A", "TASK-B", "TASK-C"])
+
+        # TASK-C still exclusively holds sub/x.py across all entries.
+        self.write_board(board)
+        probe_board, probe = self._add_probe_with_holders_blocked([f"{s_scope}x.py"])
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_board,
+                    "PROBE",
+                    [f"{s_scope}x.py"],
+                )
+            ],
+            ["TASK-C"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_board,
+            probe,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+    def test_f6_retained_sibling_declared_scope_inside_transferred_dir_keeps_exclusivity(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/a.py", "sub/keep/k.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f6-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", s_scope, f"{s_scope}keep/"]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}a.py"],
+            remaining_scopes={s_scope: [f"{s_scope}keep/k.py"]},
+            transfer_id="f6-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+
+        base_board = self.read_board()
+        # PROBE targeting sub/keep/future.py must stay exclusively blocked by TASK-B.
+        probe_keep_board, probe_keep = self._add_probe_with_holders_blocked([f"{s_scope}keep/future.py"])
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_keep_board,
+                    "PROBE",
+                    [f"{s_scope}keep/future.py"],
+                )
+            ],
+            ["TASK-B"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_keep_board,
+            probe_keep,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+        # Closing TASK-C and re-assigning S to TASK-B must NOT re-lock the already-transferred-out sub/a.py,
+        # while keeping sub/keep/future.py exclusively locked by TASK-B.
+        closed_board = deepcopy(base_board)
+        for task in closed_board["tasks"]:
+            if task["id"] == "TASK-C":
+                task["status"] = "done"
+        self.write_board(closed_board)
+        res_reassign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", s_scope]}),
+            },
+        )
+        self.assertTrue(res_reassign.ok, res_reassign.error)
+
+        probe_a_board, probe_a = self._add_probe_with_holders_blocked([f"{s_scope}a.py"])
+        for task in probe_a_board["tasks"]:
+            if task["id"] == "TASK-C":
+                task["status"] = "done"
+        self.write_board(probe_a_board)
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(probe_a_board, "PROBE", [f"{s_scope}a.py"]),
+            [],
+        )
+        task_map_a = {t["id"]: t for t in probe_a_board["tasks"]}
+        wake_a = {
+            "event_id": "evt-f6-probe-a",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe_a,
+        }
+        self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_a, task_map_a))
+        deliv_a, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(deliv_a, [("PROBE", "owned_ready_dispatch")])
+
+        res_reassign_board = deepcopy(probe_a_board)
+        res_reassign_board["tasks"] = [t for t in res_reassign_board["tasks"] if t["id"] != "PROBE"]
+        self.write_board(res_reassign_board)
+        probe_keep_after_board, probe_keep_after = self._add_probe_with_holders_blocked([f"{s_scope}keep/future.py"])
+        for task in probe_keep_after_board["tasks"]:
+            if task["id"] == "TASK-C":
+                task["status"] = "done"
+        self.write_board(probe_keep_after_board)
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_keep_after_board,
+                    "PROBE",
+                    [f"{s_scope}keep/future.py"],
+                )
+            ],
+            ["TASK-B"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_keep_after_board,
+            probe_keep_after,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+    def test_seeded_random_legal_assign_and_transfer_sequences_match_expected_held_set(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        k_scope = f"{s_scope}keep/"
+        rel_files = ("a.py", "b.py", "sub/x.py", "sub/keep/k.py")
+        all_files = tuple(f"{d_scope}{rel}" for rel in rel_files)
+        file_probes = all_files + (f"{d_scope}future.py", f"{s_scope}future.py", f"{k_scope}future.py")
+        dir_probes = (d_scope, s_scope, k_scope)
+        sentinel_points = {dp: f"{dp}__probe_dir__.py" for dp in dir_probes}
+        all_points = file_probes + tuple(sentinel_points.values())
+        left_by_id = {"TASK-A": "left-a/", "TASK-B": "left-b/", "TASK-C": "left-c/"}
+        candidate_scopes_pool = [d_scope, s_scope, k_scope, *all_files]
+
+        def persisted_oracle(task: dict) -> set[str]:
+            if task.get("status") in write_scope_transfer.CLOSED_TASK_STATUSES:
+                return set()
+            w_scopes = list(task.get("write_scopes") or [])
+            hist = list(task.get("write_scope_transfer_history") or [])
+            held: set[str] = set()
+            for idx, entry in enumerate(hist):
+                if entry["direction"] != "in":
+                    continue
+                for pt in all_points:
+                    if not any(scope_contains(s, pt) for s in entry["scopes"]):
+                        continue
+                    if any(
+                        scope_contains(out_s, pt)
+                        for later in hist[idx + 1 :]
+                        if later["direction"] == "out"
+                        for out_s in later["scopes"]
+                    ):
+                        continue
+                    if any(scope_contains(ws, pt) for ws in w_scopes):
+                        held.add(pt)
+            return held
+
+        def expected_conflict_ids(board: dict, probe: str, live_held: dict[str, set[str]]) -> tuple[set[str], set[str]]:
+            pts = [pt for pt in all_points if scope_contains(probe, pt)]
+            p_ids = {
+                t["id"]
+                for t in board["tasks"]
+                if t["status"] not in write_scope_transfer.CLOSED_TASK_STATUSES
+                and any(pt in persisted_oracle(t) for pt in pts)
+            }
+            l_ids = {
+                t["id"]
+                for t in board["tasks"]
+                if t["status"] not in write_scope_transfer.CLOSED_TASK_STATUSES
+                and any(pt in live_held.get(t["id"], set()) for pt in pts)
+            }
+            return p_ids, l_ids
+
+        def make_random_step(
+            rng: random.Random,
+            board: dict,
+            live_held: dict[str, set[str]],
+            step_idx: int,
+            do_assign,
+            do_transfer,
+            refresh_board,
+        ) -> bool:
+            open_tasks = [
+                t for t in board["tasks"] if t["status"] not in write_scope_transfer.CLOSED_TASK_STATUSES
+            ]
+            if len(open_tasks) < 2:
+                return False
+            op = rng.random()
+            if op < 0.35:
+                task = rng.choice(open_tasks)
+                tid = task["id"]
+                cur = list(task["write_scopes"])
+                extras = rng.sample(candidate_scopes_pool, k=rng.randint(1, 2))
+                new_scopes = list(dict.fromkeys(cur + extras))
+                if new_scopes == cur:
+                    return False
+                ok = do_assign(tid, new_scopes)
+                return ok
+            if op < 0.42 and len(open_tasks) >= 3:
+                # Occasionally close a non-TASK-A card to verify post-close re-assign exactness.
+                closable = [t for t in open_tasks if t["id"] != "TASK-A"]
+                if closable:
+                    chosen = rng.choice(closable)
+                    chosen["status"] = "done"
+                    live_held[chosen["id"]] = set()
+                    return True
+
+            src = rng.choice(open_tasks)
+            tgt = rng.choice([t for t in open_tasks if t["id"] != src["id"]])
+            src_scopes = [s for s in src["write_scopes"] if not s.startswith("left-")]
+            if not src_scopes:
+                return False
+            chosen_scope = rng.choice(src_scopes)
+            if chosen_scope in all_files:
+                xfer_scopes = [chosen_scope]
+            else:
+                inside_files = [f for f in all_files if scope_contains(chosen_scope, f)]
+                pool = [chosen_scope, *inside_files]
+                for sub_dir in dir_probes:
+                    if sub_dir != chosen_scope and scope_contains(chosen_scope, sub_dir):
+                        pool.append(sub_dir)
+                pick = rng.choice(pool)
+                xfer_scopes = [pick]
+
+            remaining: dict[str, list[str]] = {}
+            for s in src["write_scopes"]:
+                overlapping = [t for t in xfer_scopes if scopes_overlap(s, t)]
+                if not overlapping:
+                    continue
+                if any(scope_contains(t, s) for t in overlapping):
+                    continue
+                if not all(scope_contains(s, t) and not scope_contains(t, s) for t in overlapping):
+                    return False
+                uncovered = [
+                    f
+                    for f in all_files
+                    if scope_contains(s, f) and not any(scope_contains(t, f) for t in overlapping)
+                ]
+                if not uncovered:
+                    return False
+                # Choose either exact files or sub-directories covering uncovered files.
+                rem_items: list[str] = []
+                if rng.random() < 0.45:
+                    for sub_dir in (k_scope, s_scope):
+                        if (
+                            scope_contains(s, sub_dir)
+                            and not scope_contains(sub_dir, s)
+                            and not any(scopes_overlap(sub_dir, t) for t in overlapping)
+                            and any(scope_contains(sub_dir, f) for f in uncovered)
+                        ):
+                            rem_items.append(sub_dir)
+                for f in uncovered:
+                    if not any(scope_contains(r, f) for r in rem_items):
+                        rem_items.append(f)
+                # Ensure disjointness inside remaining_scopes[s].
+                dedup_rem: list[str] = []
+                for item in rem_items:
+                    if any(scope_contains(existing, item) for existing in dedup_rem):
+                        continue
+                    dedup_rem = [existing for existing in dedup_rem if not scope_contains(item, existing)]
+                    dedup_rem.append(item)
+                if not dedup_rem:
+                    return False
+                remaining[s] = dedup_rem
+
+            old_src_scopes = list(src["write_scopes"])
+            src_id = src["id"]
+            tgt_id = tgt["id"]
+            ok = do_transfer(src_id, tgt_id, xfer_scopes, remaining or None, f"rnd-{step_idx}")
+            if ok:
+                refreshed = refresh_board()
+                new_src_task = next(t for t in refreshed["tasks"] if t["id"] == src_id)
+                new_src_scopes = list(new_src_task["write_scopes"])
+                # Update step-by-step live oracle L(T).
+                old_src_live = set(live_held[src_id])
+                next_src_live: set[str] = set()
+                new_tgt_live = set(live_held[tgt_id])
+                for pt in all_points:
+                    if any(scope_contains(t, pt) for t in xfer_scopes):
+                        new_tgt_live.add(pt)
+                        continue
+                    if pt in old_src_live:
+                        still_in_untouched = any(
+                            not any(scopes_overlap(old_s, t) for t in xfer_scopes) and scope_contains(old_s, pt)
+                            for old_s in old_src_scopes
+                        )
+                        still_in_remaining = any(
+                            scope_contains(rem_s, pt)
+                            for rem_vals in remaining.values()
+                            for rem_s in rem_vals
+                        )
+                        if (still_in_untouched or still_in_remaining) and any(
+                            scope_contains(ns, pt) for ns in new_src_scopes
+                        ):
+                            next_src_live.add(pt)
+                live_held[src_id] = next_src_live
+                live_held[tgt_id] = new_tgt_live
+            return ok
+
+        def check_board(seq_label: str, board: dict, live_held: dict[str, set[str]]) -> None:
+            for probe in (*file_probes, *dir_probes):
+                conflicts = write_scope_transfer.find_write_scope_conflicts(board, "PROBE", [probe])
+                actual_ids = {cid for cid, _, _ in conflicts}
+                p_ids, l_ids = expected_conflict_ids(board, probe, live_held)
+                self.assertEqual(
+                    actual_ids,
+                    p_ids,
+                    f"{seq_label}: probe={probe} actual={sorted(actual_ids)} persisted={sorted(p_ids)}",
+                )
+                self.assertTrue(
+                    l_ids.issubset(actual_ids),
+                    f"{seq_label}: under-lock probe={probe} live={sorted(l_ids)} actual={sorted(actual_ids)}",
+                )
+
+        # Part A: real disk + formal command path (run_task_board_command / self.transfer).
+        self.create_commissions_files(rel_files)
+        rng_disk = random.Random(20261231)
+        disk_ops = 0
+        for seq_idx in range(25):
+            init_owner = rng_disk.choice(("TASK-A", "TASK-B"))
+            init_scope = rng_disk.choice((d_scope, s_scope))
+            scopes_map = {tid: [left_by_id[tid]] for tid in left_by_id}
+            scopes_map[init_owner].append(init_scope)
+            self._setup_abc_board(scopes_map["TASK-A"], scopes_map["TASK-B"], scopes_map["TASK-C"])
+            live_held = {tid: set() for tid in left_by_id}
+
+            def disk_assign(tid: str, new_scopes: list[str]) -> bool:
+                res = run_task_board_command(
+                    self.config,
+                    "assign",
+                    [tid, self.read_task(tid)["owner"], "Codex"],
+                    environ={"AI_NAME": "Supervisor", "TASK_METADATA_JSON": json.dumps({"write_scopes": new_scopes})},
+                )
+                return res.ok
+
+            def disk_transfer(
+                src_id: str,
+                tgt_id: str,
+                xfer_scopes: list[str],
+                remaining: dict[str, list[str]] | None,
+                tid_suffix: str,
+            ) -> bool:
+                res = self.transfer(
+                    source_id=src_id,
+                    target_id=tgt_id,
+                    scopes=xfer_scopes,
+                    remaining_scopes=remaining,
+                    transfer_id=f"disk-{seq_idx}-{tid_suffix}",
+                )
+                return res.ok
+
+            for step_idx in range(10):
+                board_now = self.read_board()
+                prev_status = {t["id"]: t["status"] for t in board_now["tasks"]}
+                if make_random_step(
+                    rng_disk, board_now, live_held, step_idx, disk_assign, disk_transfer, self.read_board
+                ):
+                    # Sync any close performed in-place on board_now.
+                    updated_board = self.read_board()
+                    for t in board_now["tasks"]:
+                        if prev_status[t["id"]] != t["status"]:
+                            for ut in updated_board["tasks"]:
+                                if ut["id"] == t["id"]:
+                                    ut["status"] = t["status"]
+                            self.write_board(updated_board)
+                    disk_ops += 1
+                    check_board(f"disk-{seq_idx}-{step_idx}", self.read_board(), live_held)
+        self.assertGreater(disk_ops, 0)
+
+        # Part B: fast formal-handler path (500 seeded sequences; patches only runtime/deliverables/fs checks).
+        rng_fast = random.Random(20261231)
+        all_files_set = frozenset(all_files)
+        fake_status_file = self.root / "ai-status.json"
+        supervisor_env = {"AI_NAME": "Supervisor"}
+
+        def fake_lossless_split(
+            _repo_root: Path,
+            dir_scope: str,
+            transferred_in_dir: Sequence[str],
+            remaining_in_dir: Sequence[str],
+            _worker_commits: Sequence[str],
+        ) -> frozenset[str]:
+            partition = list(transferred_in_dir) + list(remaining_in_dir)
+            scoped = {f for f in all_files_set if scope_contains(dir_scope, f)}
+            uncovered = [f for f in scoped if not any(scope_contains(p, f) for p in partition)]
+            if uncovered:
+                raise SystemExit(f"Uncovered files in split of {dir_scope}: {uncovered}")
+            return frozenset(scoped)
+
+        fast_ops = 0
+        with (
+            mock.patch.object(write_scope_transfer, "_guard_runtime_and_approvals", return_value=None),
+            mock.patch.object(write_scope_transfer, "_guard_board_handoffs_and_deliverables", return_value=None),
+            mock.patch.object(write_scope_transfer, "_worker_commits", return_value=[]),
+            mock.patch.object(write_scope_transfer, "_verify_lossless_directory_split", side_effect=fake_lossless_split),
+            mock.patch.object(write_scope_transfer, "_transfer_id_in_audit_log", return_value=False),
+            mock.patch.object(write_scope_transfer, "_transfer_id_archived_in", return_value=None),
+            mock.patch.object(write_scope_transfer, "_transfer_id_in_sidecar", return_value=False),
+        ):
+            for seq_idx in range(500):
+                init_owner = rng_fast.choice(("TASK-A", "TASK-B"))
+                init_scope = rng_fast.choice((d_scope, s_scope))
+                scopes_map = {tid: [left_by_id[tid]] for tid in left_by_id}
+                scopes_map[init_owner].append(init_scope)
+                board = {
+                    "sprint": "random-test",
+                    "tasks": [
+                        self._make_card("TASK-A", "Claude2", reviewer="Codex", status="backlog", write_scopes=scopes_map["TASK-A"]),
+                        self._make_card("TASK-B", "Claude", reviewer="Codex", status="backlog", write_scopes=scopes_map["TASK-B"]),
+                        self._make_card("TASK-C", "Codex2", reviewer="Codex", status="backlog", write_scopes=scopes_map["TASK-C"]),
+                    ],
+                    "handoffs": [],
+                    "blockers": [],
+                }
+                live_held = {tid: set() for tid in left_by_id}
+
+                def fast_assign(tid: str, new_scopes: list[str]) -> bool:
+                    meta_env = {**supervisor_env, "TASK_METADATA_JSON": json.dumps({"write_scopes": new_scopes})}
+                    try:
+                        write_scope_transfer.guard_task_board_pre_mutation(
+                            board,
+                            "assign",
+                            [tid, "Claude", "Codex"],
+                            status_file=fake_status_file,
+                            environ=meta_env,
+                        )
+                    except SystemExit:
+                        return False
+                    for t in board["tasks"]:
+                        if t["id"] == tid:
+                            t["write_scopes"] = list(new_scopes)
+                            break
+                    return True
+
+                def fast_transfer(
+                    src_id: str,
+                    tgt_id: str,
+                    xfer_scopes: list[str],
+                    remaining: dict[str, list[str]] | None,
+                    tid_suffix: str,
+                ) -> bool:
+                    src_t = next(t for t in board["tasks"] if t["id"] == src_id)
+                    tgt_t = next(t for t in board["tasks"] if t["id"] == tgt_id)
+                    payload: dict = {
+                        "scopes": xfer_scopes,
+                        "expected_source_version": task_scope_version(src_t),
+                        "expected_target_version": task_scope_version(tgt_t),
+                        "transfer_id": f"fast-{seq_idx}-{tid_suffix}",
+                    }
+                    if remaining is not None:
+                        payload["remaining_scopes"] = remaining
+                    try:
+                        write_scope_transfer.execute_write_scope_transfer(
+                            board,
+                            [src_id, tgt_id, "Random legal transfer", json.dumps(payload)],
+                            status_file=fake_status_file,
+                            environ=supervisor_env,
+                        )
+                    except SystemExit:
+                        return False
+                    return True
+
+                for step_idx in range(12):
+                    if make_random_step(
+                        rng_fast, board, live_held, step_idx, fast_assign, fast_transfer, lambda: board
+                    ):
+                        fast_ops += 1
+                        check_board(f"fast-{seq_idx}-{step_idx}", board, live_held)
+        self.assertGreater(fast_ops, 0)
+
+
+class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
+    def _make_open_card(
+        self,
+        task_id: str,
+        *,
+        status: str = "backlog",
+        owner: str = "Codex",
+        reviewer: str = "Claude",
+        write_scopes: list[str],
+    ) -> dict:
+        return {
+            "id": task_id,
+            "title": task_id,
+            "phase": "UX v5",
+            "owner": owner,
+            "reviewer": reviewer,
+            "status": status,
+            "depends_on": [],
+            "artifacts": list(write_scopes),
+            "acceptance": [f"{task_id} acceptance"],
+            "write_scopes": list(write_scopes),
+            "next": f"{task_id} waiting",
+            "last_update": "2026-12-31T00:00:00Z",
+            "candidate_lifecycle_version": 1,
+            "task_class": "implementation",
+            "mutates_canonical": True,
+        }
+
+    def test_minimal_third_open_card_on_unchanged_retained_scope_allows_transfer(self) -> None:
+        board_before = self.read_board()
+        board_before["tasks"].append(
+            self._make_open_card("TEST-THIRD", write_scopes=[ATTRIBUTION_OWN_SCOPES[0]])
+        )
+        self.write_board(board_before)
+        before_snapshot = self.read_board()
+
+        res = self.transfer(transfer_id="xfer-retained-preexisting-1")
+        self.assertTrue(res.ok, res.error)
+
+        board_after = self.read_board()
+        src = self.read_task("UX5-ATTRIBUTION")
+        tgt = self.read_task("UX5-BONUS")
+        self.assertEqual(src["write_scopes"], ATTRIBUTION_OWN_SCOPES)
+        self.assertEqual(tgt["write_scopes"], BONUS_OWN_SCOPES + COMMISSIONS_SCOPES)
+        for s_scope in src["write_scopes"]:
+            for t_scope in tgt["write_scopes"]:
+                self.assertFalse(scopes_overlap(s_scope, t_scope))
+        for task in board_after["tasks"]:
+            if task["id"] == "UX5-BONUS":
+                continue
+            for held in task.get("write_scopes", []):
+                for xfer in COMMISSIONS_SCOPES:
+                    self.assertFalse(scopes_overlap(held, xfer), f"{task['id']} unexpectedly overlaps {xfer}")
+        self.assertEqual(len(self.read_logs()), 1)
+
+        write_scope_transfer.verify_transfer_single_writer_postconditions(
+            before_snapshot,
+            board_after,
+            "UX5-ATTRIBUTION",
+            "UX5-BONUS",
+            COMMISSIONS_SCOPES,
+        )
+
+    def test_multiple_third_open_cards_with_unchanged_retained_overlaps_succeed(self) -> None:
+        board = self.read_board()
+        board["tasks"].extend(
+            [
+                self._make_open_card(
+                    "THIRD-CRM-DIR",
+                    status="blocked",
+                    write_scopes=["apps/api/src/modules/crm/"],
+                ),
+                self._make_open_card(
+                    "THIRD-CRM-FILE",
+                    status="todo",
+                    write_scopes=["apps/api/src/modules/crm/lead.py"],
+                ),
+                self._make_open_card(
+                    "THIRD-POOL-GLOB",
+                    status="in_progress",
+                    write_scopes=["apps/api/src/modules/ownership_pool/*.py"],
+                ),
+                self._make_open_card(
+                    "THIRD-LEGACY-STAR",
+                    status="review",
+                    write_scopes=["apps/api/src/modules/commissions_legacy/**"],
+                ),
+            ]
+        )
+        self.write_board(board)
+        before_snapshot = self.read_board()
+
+        res = self.transfer(transfer_id="xfer-multi-third-retained")
+        self.assertTrue(res.ok, res.error)
+
+        board_after = self.read_board()
+        src = self.read_task("UX5-ATTRIBUTION")
+        tgt = self.read_task("UX5-BONUS")
+        self.assertEqual(src["write_scopes"], ATTRIBUTION_OWN_SCOPES)
+        self.assertEqual(tgt["write_scopes"], BONUS_OWN_SCOPES + COMMISSIONS_SCOPES)
+        for task in board_after["tasks"]:
+            if task["id"] == "UX5-BONUS":
+                continue
+            for held in task.get("write_scopes", []):
+                for xfer in COMMISSIONS_SCOPES:
+                    self.assertFalse(scopes_overlap(held, xfer))
+        write_scope_transfer.verify_transfer_single_writer_postconditions(
+            before_snapshot,
+            board_after,
+            "UX5-ATTRIBUTION",
+            "UX5-BONUS",
+            COMMISSIONS_SCOPES,
+        )
+
+    def test_third_card_overlapping_transferred_or_target_scope_still_rejected(self) -> None:
+        # (a) Third card overlaps BOTH a retained scope AND a transferred scope.
+        board_a = deepcopy(self.initial_board)
+        board_a["tasks"].append(
+            self._make_open_card(
+                "THIRD-BOTH",
+                write_scopes=[
+                    ATTRIBUTION_OWN_SCOPES[0],
+                    "apps/api/src/modules/commissions/payout.py",
+                ],
+            )
+        )
+        self.write_board(board_a)
+        snap_a = self.status_file.read_bytes()
+        res_a = self.transfer(transfer_id="xfer-reject-both")
+        self.assertFalse(res_a.ok)
+        self.assertIn("THIRD-BOTH", res_a.error)
+        self.assert_board_unchanged(snap_a)
+
+        # (b) Third card overlaps target's own pre-existing scope (strict full-set target check).
+        board_b = deepcopy(self.initial_board)
+        board_b["tasks"].append(
+            self._make_open_card("THIRD-TARGET-PRE", write_scopes=[BONUS_OWN_SCOPES[0]])
+        )
+        self.write_board(board_b)
+        snap_b = self.status_file.read_bytes()
+        res_b = self.transfer(transfer_id="xfer-reject-target-pre")
+        self.assertFalse(res_b.ok)
+        self.assertIn("THIRD-TARGET-PRE", res_b.error)
+        self.assert_board_unchanged(snap_b)
+
+        # (c) Source and target share a legacy overlap on a non-transferred scope.
+        board_c = deepcopy(self.initial_board)
+        board_c["tasks"][1]["write_scopes"] = BONUS_OWN_SCOPES + [ATTRIBUTION_OWN_SCOPES[0]]
+        self.write_board(board_c)
+        snap_c = self.status_file.read_bytes()
+        res_c = self.transfer(transfer_id="xfer-reject-src-tgt-overlap")
+        self.assertFalse(res_c.ok)
+        self.assertIn("overlap", res_c.error)
+        self.assert_board_unchanged(snap_c)
+
+    def test_shared_helper_and_postconditions_reject_new_or_expanded_retained_overlaps(self) -> None:
+        base_target_scopes = list(BONUS_OWN_SCOPES)
+        cases = [
+            (
+                "narrow-file-expanded-to-dir",
+                ["apps/api/src/modules/crm/a.py", *COMMISSIONS_SCOPES],
+                ["apps/api/src/modules/crm/"],
+                ["apps/api/src/modules/crm/"],
+                ["apps/api/src/modules/crm/"],
+            ),
+            (
+                "narrow-file-added-sibling",
+                ["apps/api/src/modules/crm/a.py", *COMMISSIONS_SCOPES],
+                ["apps/api/src/modules/crm/"],
+                ["apps/api/src/modules/crm/a.py", "apps/api/src/modules/crm/b.py"],
+                ["apps/api/src/modules/crm/"],
+            ),
+            (
+                "exact-file-expanded-to-dir",
+                ["apps/api/src/modules/crm/a.py", *COMMISSIONS_SCOPES],
+                ["apps/api/src/modules/crm/a.py"],
+                ["apps/api/src/modules/crm/"],
+                ["apps/api/src/modules/crm/a.py"],
+            ),
+            (
+                "dir-expanded-to-bare-prefix",
+                ["apps/api/src/modules/crm/", *COMMISSIONS_SCOPES],
+                ["apps/api/src/modules/crm/"],
+                ["apps/api/src/modules/crm"],
+                ["apps/api/src/modules/crm/"],
+            ),
+            (
+                "state-after-third-expanded",
+                ["apps/api/src/modules/crm/", *COMMISSIONS_SCOPES],
+                ["apps/api/src/modules/crm/a.py"],
+                ["apps/api/src/modules/crm/"],
+                ["apps/api/src/modules/crm/"],
+            ),
+        ]
+        for label, src_before, third_before, src_after, third_after in cases:
+            with self.subTest(case=label):
+                board_before = {
+                    "sprint": "isolated-test",
+                    "tasks": [
+                        self._make_open_card("UX5-ATTRIBUTION", write_scopes=src_before),
+                        self._make_open_card("UX5-BONUS", write_scopes=base_target_scopes),
+                        self._make_open_card("TEST-THIRD", write_scopes=third_before),
+                    ],
+                }
+                board_after = {
+                    "sprint": "isolated-test",
+                    "tasks": [
+                        self._make_open_card("UX5-ATTRIBUTION", write_scopes=src_after),
+                        self._make_open_card("UX5-BONUS", write_scopes=base_target_scopes + COMMISSIONS_SCOPES),
+                        self._make_open_card("TEST-THIRD", write_scopes=third_after),
+                    ],
+                }
+                conflicts = write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+                    board_before,
+                    "UX5-ATTRIBUTION",
+                    src_after,
+                    state_after=board_after,
+                    exclude_task_ids={"UX5-ATTRIBUTION", "UX5-BONUS"},
+                )
+                self.assertTrue(conflicts, f"{label}: expected new/expanded conflict")
+                with self.assertRaises(SystemExit) as ctx:
+                    write_scope_transfer.verify_transfer_single_writer_postconditions(
+                        board_before,
+                        board_after,
+                        "UX5-ATTRIBUTION",
+                        "UX5-BONUS",
+                        COMMISSIONS_SCOPES,
+                    )
+                self.assertIn("TEST-THIRD", str(ctx.exception))
+
+        # Previously closed third card reopened in state_after is treated as new conflict.
+        board_closed_before = {
+            "sprint": "isolated-test",
+            "tasks": [
+                self._make_open_card("UX5-ATTRIBUTION", write_scopes=ATTRIBUTION_OWN_SCOPES + COMMISSIONS_SCOPES),
+                self._make_open_card("UX5-BONUS", write_scopes=base_target_scopes),
+                self._make_open_card("TEST-THIRD", status="done", write_scopes=[ATTRIBUTION_OWN_SCOPES[0]]),
+            ],
+        }
+        board_reopened_after = deepcopy(board_closed_before)
+        board_reopened_after["tasks"][0]["write_scopes"] = list(ATTRIBUTION_OWN_SCOPES)
+        board_reopened_after["tasks"][1]["write_scopes"] = base_target_scopes + COMMISSIONS_SCOPES
+        board_reopened_after["tasks"][2]["status"] = "todo"
+        self.assertTrue(
+            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+                board_closed_before,
+                "UX5-ATTRIBUTION",
+                ATTRIBUTION_OWN_SCOPES,
+                state_after=board_reopened_after,
+                exclude_task_ids={"UX5-ATTRIBUTION", "UX5-BONUS"},
+            )
+        )
+        with self.assertRaises(SystemExit) as ctx_reopen:
+            write_scope_transfer.verify_transfer_single_writer_postconditions(
+                board_closed_before,
+                board_reopened_after,
+                "UX5-ATTRIBUTION",
+                "UX5-BONUS",
+                COMMISSIONS_SCOPES,
+            )
+        self.assertIn("TEST-THIRD", str(ctx_reopen.exception))
+
+        # Missing or closed source_before fails closed.
+        board_missing_src = {
+            "sprint": "isolated-test",
+            "tasks": [
+                self._make_open_card("UX5-BONUS", write_scopes=base_target_scopes),
+                self._make_open_card("TEST-THIRD", write_scopes=[ATTRIBUTION_OWN_SCOPES[0]]),
+            ],
+        }
+        with self.assertRaises(SystemExit):
+            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+                board_missing_src,
+                "UX5-ATTRIBUTION",
+                ATTRIBUTION_OWN_SCOPES,
+                state_after=board_reopened_after,
+                exclude_task_ids={"UX5-ATTRIBUTION", "UX5-BONUS"},
+            )
+        board_closed_src = deepcopy(board_closed_before)
+        board_closed_src["tasks"][0]["status"] = "done"
+        board_closed_src["tasks"][2]["status"] = "backlog"
+        self.assertTrue(
+            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+                board_closed_src,
+                "UX5-ATTRIBUTION",
+                ATTRIBUTION_OWN_SCOPES,
+                state_after=board_reopened_after,
+                exclude_task_ids={"UX5-ATTRIBUTION", "UX5-BONUS"},
+            )
+        )
+
+    def test_directory_split_retained_subscope_preexisting_allowed_and_expanded_or_transferred_rejected(self) -> None:
+        self.create_commissions_files(["keep.py", "move.py"])
+        dir_scope = "apps/api/src/modules/commissions/"
+        keep_file = f"{dir_scope}keep.py"
+        move_file = f"{dir_scope}move.py"
+
+        # (a) Positive: third overlaps only retained sub-scope keep.py inside original dir_scope.
+        board_ok = deepcopy(self.initial_board)
+        board_ok["tasks"].append(self._make_open_card("THIRD-KEEP", write_scopes=[keep_file]))
+        self.write_board(board_ok)
+        before_ok = self.read_board()
+        res_ok = self.transfer(
+            scopes=[move_file],
+            remaining_scopes={dir_scope: [keep_file]},
+            transfer_id="xfer-split-retained-ok",
+        )
+        self.assertTrue(res_ok.ok, res_ok.error)
+        after_ok = self.read_board()
+        src = self.read_task("UX5-ATTRIBUTION")
+        tgt = self.read_task("UX5-BONUS")
+        self.assertIn(keep_file, src["write_scopes"])
+        self.assertNotIn(move_file, src["write_scopes"])
+        self.assertIn(move_file, tgt["write_scopes"])
+        for task in after_ok["tasks"]:
+            if task["id"] == "UX5-BONUS":
+                continue
+            for held in task.get("write_scopes", []):
+                self.assertFalse(scopes_overlap(held, move_file))
+        write_scope_transfer.verify_transfer_single_writer_postconditions(
+            before_ok,
+            after_ok,
+            "UX5-ATTRIBUTION",
+            "UX5-BONUS",
+            [move_file],
+            {dir_scope: [keep_file]},
+        )
+
+        # (b) Negative: third touches transferred file directly or via parent directory.
+        for label, third_scopes in (
+            ("direct-move", [move_file]),
+            ("parent-dir", [dir_scope]),
+        ):
+            with self.subTest(case=label):
+                board_bad = deepcopy(self.initial_board)
+                board_bad["tasks"].append(self._make_open_card("THIRD-MOVE", write_scopes=third_scopes))
+                self.write_board(board_bad)
+                snap = self.status_file.read_bytes()
+                res_bad = self.transfer(
+                    scopes=[move_file],
+                    remaining_scopes={dir_scope: [keep_file]},
+                    transfer_id=f"xfer-split-bad-{label}",
+                )
+                self.assertFalse(res_bad.ok)
+                self.assertIn("THIRD-MOVE", res_bad.error)
+                self.assert_board_unchanged(snap, log_count=1)
+
+        # (c) Negative: retained sub-scope outside original source scope is rejected everywhere.
+        sub_a = f"{dir_scope}sub_a/"
+        sub_b = f"{dir_scope}sub_b/"
+        self.create_commissions_files(["sub_a/a.py", "sub_a/move.py", "sub_b/b.py"])
+        board_out = {
+            "sprint": "isolated-test",
+            "tasks": [
+                self._make_open_card("UX5-ATTRIBUTION", write_scopes=[*ATTRIBUTION_OWN_SCOPES, sub_a]),
+                self._make_open_card("UX5-BONUS", write_scopes=list(BONUS_OWN_SCOPES)),
+                self._make_open_card("THIRD-PARENT", write_scopes=[dir_scope]),
+            ],
+        }
+        self.write_board(board_out)
+        snap_out = self.status_file.read_bytes()
+        res_out = self.transfer(
+            scopes=[f"{sub_a}move.py"],
+            remaining_scopes={sub_a: [sub_b]},
+            transfer_id="xfer-split-outside-source",
+        )
+        self.assertFalse(res_out.ok)
+        self.assert_board_unchanged(snap_out, log_count=1)
+
+        board_out_after = deepcopy(board_out)
+        board_out_after["tasks"][0]["write_scopes"] = [*ATTRIBUTION_OWN_SCOPES, sub_b]
+        board_out_after["tasks"][1]["write_scopes"] = [*BONUS_OWN_SCOPES, f"{sub_a}move.py"]
+        self.assertTrue(
+            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+                board_out,
+                "UX5-ATTRIBUTION",
+                board_out_after["tasks"][0]["write_scopes"],
+                state_after=board_out_after,
+                exclude_task_ids={"UX5-ATTRIBUTION", "UX5-BONUS"},
+            )
+        )
+        with self.assertRaises(SystemExit) as ctx_out:
+            write_scope_transfer.verify_transfer_single_writer_postconditions(
+                board_out,
+                board_out_after,
+                "UX5-ATTRIBUTION",
+                "UX5-BONUS",
+                [f"{sub_a}move.py"],
+                {sub_a: [sub_b]},
+            )
+        self.assertIn("THIRD-PARENT", str(ctx_out.exception))
+
+    def test_runtime_lease_approval_worktree_and_replay_guards_preserved_with_retained_overlap(self) -> None:
+        board = deepcopy(self.initial_board)
+        board["tasks"].append(
+            self._make_open_card("TEST-THIRD", write_scopes=[ATTRIBUTION_OWN_SCOPES[0]])
+        )
+        self.write_board(board)
+        snap = self.status_file.read_bytes()
+
+        # Active worker lease on source.
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "run-src-active": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "agent": "Claude2",
+                        "status": "running",
+                        "pid": os.getpid(),
+                    }
+                },
+                "pending_handoff_keys": [],
+            }
+        )
+        res_src_lease = self.transfer(transfer_id="xfer-guard-src-lease")
+        self.assertFalse(res_src_lease.ok)
+        self.assert_board_unchanged(snap)
+
+        # Active worker lease on third card holding overlapping retained scope.
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "run-third-active": {
+                        "task_id": "TEST-THIRD",
+                        "agent": "Codex",
+                        "status": "running",
+                        "pid": os.getpid(),
+                    }
+                },
+                "pending_handoff_keys": [],
+            }
+        )
+        res_third_lease = self.transfer(transfer_id="xfer-guard-third-lease")
+        self.assertFalse(res_third_lease.ok)
+        self.assert_board_unchanged(snap)
+
+        # Pending approval on source.
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": []})
+        self.write_approval_queue(
+            {
+                "version": 1,
+                "pending": [
+                    {
+                        "approval_id": "appr-src",
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "pending",
+                    }
+                ],
+                "history": [],
+            }
+        )
+        res_appr = self.transfer(transfer_id="xfer-guard-approval")
+        self.assertFalse(res_appr.ok)
+        self.assertIn("pending approval", res_appr.error)
+        self.assert_board_unchanged(snap)
+
+        # Dirty git worktree on source.
+        self.write_approval_queue({"version": 1, "pending": [], "history": []})
+        wt, _base_sha = self.make_git_worktree("wt-dirty-retained")
+        (wt / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "run-dirty": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "agent": "Claude2",
+                        "status": "completed",
+                        "workspace": str(wt),
+                    }
+                },
+                "pending_handoff_keys": [],
+            }
+        )
+        res_dirty = self.transfer(transfer_id="xfer-guard-dirty")
+        self.assertFalse(res_dirty.ok)
+        self.assert_board_unchanged(snap)
+
+        # Clean state succeeds once, replay of same transfer_id is rejected.
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": []})
+        src_v, tgt_v = self.versions()
+        res_ok = self.transfer(
+            transfer_id="xfer-guard-replay",
+            expected_source_version=src_v,
+            expected_target_version=tgt_v,
+        )
+        self.assertTrue(res_ok.ok, res_ok.error)
+        after_bytes = self.status_file.read_bytes()
+        res_replay = self.transfer(
+            transfer_id="xfer-guard-replay",
+            expected_source_version=src_v,
+            expected_target_version=tgt_v,
+        )
+        self.assertFalse(res_replay.ok)
+        self.assert_board_unchanged(after_bytes, log_count=1)
+
+    def test_synthetic_ci_full_check_eight_file_transfer_to_d56_with_uat_and_match_overlaps(self) -> None:
+        ci_scopes = [
+            ".github/workflows/ci.yml",
+            "tools/development-orchestrator/github_bus.py",
+            "tools/development-orchestrator/test_github_bus.py",
+            "tools/development-orchestrator/bin/ai_status.py",
+            "tools/development-orchestrator/test_ai_status.py",
+            "tools/development-orchestrator/control_plane/domain/dispatch_policy.py",
+            "tools/development-orchestrator/control_plane/runtime/supervisor_runtime.py",
+            "tools/development-orchestrator/control_plane/tests/test_dispatch_policy.py",
+            "tools/development-orchestrator/control_plane/tests/test_task_board_commands.py",
+            "tools/development-orchestrator/test_supervisor.py",
+            "tools/development-orchestrator/config/config.example.json",
+            "tools/development-orchestrator/config/project.config.json",
+            "tools/development-orchestrator/skills/candidate-lifecycle.md",
+            "AI_COLLABORATION_GUIDE.md",
+            "docs/ops/branch-strategy.md",
+            "config/ci-check-policy.json",
+            "scripts/run_module_tests.py",
+            "scripts/run_quick_checks.py",
+            "tests/test_run_module_tests.py",
+            "tests/test_run_quick_checks.py",
+            "tests/e2e/ux5_uat/test_ci_integration.py",
+            "tests/e2e/ux5_uat/README.md",
+            "tools/development-orchestrator/test_chair_review.py",
+            "tools/development-orchestrator/control_plane/tests/acceptance_review_routing/test_runtime.py",
+            "tools/development-orchestrator/test_handoff_context.py",
+            "tools/development-orchestrator/test_dispatch_runtime.py",
+            "tools/development-orchestrator/test_development_dependencies.py",
+            "tools/development-orchestrator/test_dispatch_contract.py",
+        ]
+        d56_orig_scopes = [
+            "tools/development-orchestrator/bin/ai_status.py",
+            "tools/development-orchestrator/control_plane/domain/dispatch_policy.py",
+            "tools/development-orchestrator/control_plane/tests/test_task_board_commands.py",
+            "tools/development-orchestrator/control_plane/tests/test_dispatch_policy.py",
+            "tools/development-orchestrator/skills/candidate-lifecycle.md",
+        ]
+        transfer_eight = d56_orig_scopes + [
+            "tools/development-orchestrator/control_plane/runtime/supervisor_runtime.py",
+            "tools/development-orchestrator/test_dispatch_runtime.py",
+            "tools/development-orchestrator/test_ai_status.py",
+        ]
+        board = {
+            "sprint": "synthetic-8file",
+            "objective": "Synthetic 8-file CI-FULL-CHECK to D56 transfer",
+            "tasks": [
+                self._make_open_card(
+                    "CI-FULL-CHECK-AFTER-REVIEW-20261227",
+                    status="blocked",
+                    owner="Claude",
+                    reviewer="Codex",
+                    write_scopes=ci_scopes,
+                ),
+                self._make_open_card(
+                    "DEV-FIX-D56A6635A699CB60",
+                    status="in_progress",
+                    owner="Codex",
+                    reviewer="Claude",
+                    write_scopes=d56_orig_scopes,
+                ),
+                self._make_open_card(
+                    "UX4-UAT",
+                    status="blocked",
+                    owner="Antigravity2",
+                    reviewer="Claude2",
+                    write_scopes=["qa/", "tests/e2e/", "apps/admin/tests/", ".github/workflows/ci.yml"],
+                ),
+                self._make_open_card(
+                    "UX5-UAT",
+                    status="backlog",
+                    owner="Codex2",
+                    reviewer="Claude2",
+                    write_scopes=["qa/", "tests/e2e/", "apps/admin/tests/", ".github/workflows/ci.yml"],
+                ),
+                self._make_open_card(
+                    "UX5-MATCH",
+                    status="review",
+                    owner="Claude",
+                    reviewer="Antigravity2",
+                    write_scopes=["tests/e2e/ux5_uat/README.md"],
+                ),
+            ],
+            "handoffs": [],
+            "blockers": [],
+            "agents": [],
+        }
+        self.write_board(board)
+        before_snapshot = self.read_board()
+
+        # Confirm the exact 7 preexisting overlaps exist on the retained scopes before transfer.
+        retained_expected = [s for s in ci_scopes if s not in transfer_eight]
+        preexisting = write_scope_transfer.find_declared_write_scope_conflicts(
+            before_snapshot,
+            "CI-FULL-CHECK-AFTER-REVIEW-20261227",
+            retained_expected,
+            exclude_task_ids={"CI-FULL-CHECK-AFTER-REVIEW-20261227", "DEV-FIX-D56A6635A699CB60"},
+        )
+        self.assertEqual(len(preexisting), 7)
+
+        res = self.transfer(
+            source_id="CI-FULL-CHECK-AFTER-REVIEW-20261227",
+            target_id="DEV-FIX-D56A6635A699CB60",
+            scopes=transfer_eight,
+            transfer_id="xfer-synthetic-8file-d56",
+        )
+        self.assertTrue(res.ok, res.error)
+
+        after_snapshot = self.read_board()
+        ci_after = self.read_task("CI-FULL-CHECK-AFTER-REVIEW-20261227")
+        d56_after = self.read_task("DEV-FIX-D56A6635A699CB60")
+        self.assertEqual(ci_after["write_scopes"], retained_expected)
+        self.assertEqual(len(ci_after["write_scopes"]), 20)
+        self.assertEqual(d56_after["write_scopes"], transfer_eight)
+        self.assertEqual(len(set(d56_after["write_scopes"])), 8)
+        for s_scope in ci_after["write_scopes"]:
+            for t_scope in d56_after["write_scopes"]:
+                self.assertFalse(scopes_overlap(s_scope, t_scope))
+        for task in after_snapshot["tasks"]:
+            if task["id"] == "DEV-FIX-D56A6635A699CB60":
+                continue
+            for held in task.get("write_scopes", []):
+                for xfer in transfer_eight:
+                    self.assertFalse(
+                        scopes_overlap(held, xfer),
+                        f"{task['id']} unexpectedly overlaps transferred file {xfer}",
+                    )
+        write_scope_transfer.verify_transfer_single_writer_postconditions(
+            before_snapshot,
+            after_snapshot,
+            "CI-FULL-CHECK-AFTER-REVIEW-20261227",
+            "DEV-FIX-D56A6635A699CB60",
+            transfer_eight,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

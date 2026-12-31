@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -2710,6 +2710,8 @@ def _same_task_delivery_conflict(
             {**disk_evidence, **evidence},
         ):
             return "dispatch_event_already_delivered"
+        if _reported_end(workers.get(parent_run_id) or {}, task_map.get(request.task_id)) is not None:
+            return "resource_admission:attempt_has_ended"  # It is to be settled with that, not followed.
     elif queue_event_id and any(
         worker.get("queue_event_id") == queue_event_id
         for worker in [
@@ -3144,6 +3146,7 @@ def start_worker_for_request(
     activity_type: str = "worker_started",
     activity_message: str | None = None,
     from_queue: bool = False,
+    intake_paused: Callable[[], bool] | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     agent = agent_config_for(config, request.agent_id)
 
@@ -3345,18 +3348,34 @@ def start_worker_for_request(
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": dispatch_generation})
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
-    if adapter_name == "codex":
+    if adapter_name == "codex" and state.get("provider_pauses") and (
+            codex_quota.dispatch_model(config, agent["id"], request_metadata)
+            != codex_quota.dispatch_model(config, agent["id"])):
+        expire_provider_pauses(config, state, provider_report, request=request)
+
+    def launch_held() -> str | None:
+        """Asked again once the worktree is there: a lease or a pause can come while Git is at work."""
+        if intake_paused is not None and intake_paused():
+            return "resource_admission:release_intake"
         # Queued events and retries can predate the failure, or override the
         # model used by the scheduler. Apply the same admission check to the
-        # request the adapter will actually deliver.
-        lane = agent["id"]
-        if (state.get("provider_pauses") and
-                codex_quota.dispatch_model(config, lane, request_metadata) != codex_quota.dispatch_model(config, lane)):
-            expire_provider_pauses(config, state, provider_report, request=request)
-        if is_agent_dispatch_paused(config, state, lane, provider_report=provider_report or {"providers": {}},
-                                    request_metadata=request_metadata):
-            return False, "resource_admission:provider_paused", None
-    admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
+        # request the adapter will actually deliver. The inbox uses no provider.
+        if (adapter_name != "file_inbox" or due_retry_parent is not None) and is_agent_dispatch_paused(
+                config, state, agent["id"], provider_report=provider_report or {"providers": {}},
+                request_metadata=request_metadata):
+            return "resource_admission:provider_paused"
+        return None
+
+    held = launch_held()
+    if held:
+        return False, held, None
+    admission_state = state
+    if _relaunch_kind(due_retry_parent) == "rotation":
+        # Unlike a retry's parent, a rotated attempt has given its slot up.
+        admission_state = {
+            **state, "workers": {key: item for key, item in state["workers"].items() if item is not due_retry_parent},
+        }
+    admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
         queue_record = queue_status(state, event_id_for_log) if event_id_for_log else {}
@@ -3667,7 +3686,9 @@ def start_worker_for_request(
             def lease_refusal() -> str | None:
                 # Whoever saves the state, or asks for an approval, does not take the board lock, so a run or a
                 # request can have come on file since the check.
-                conflict = _open_request_of(config, followed) if followed is not None else None
+                conflict = launch_held()
+                if conflict is None and followed is not None:
+                    conflict = _open_request_of(config, followed)
                 conflict = conflict or other_run_in_the_way()
                 if conflict is None:
                     _give_up_orphaned_leases(config, state, request.task_id)
@@ -3689,6 +3710,10 @@ def start_worker_for_request(
                 console_log(f"nothing is delivered without a lease: {exc}", quiet=SUPERVISOR_LOG_QUIET)
                 return False, "resource_admission:runtime_state_unreadable", None
             state.setdefault("workers", {})[provisional_run_id] = provisional_worker
+        else:
+            held = launch_held()
+            if held:
+                return False, held, None
 
         adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
         with _launch_identity(provisional_run_id):
@@ -3838,7 +3863,13 @@ def _queue_worker_status(worker: dict[str, Any]) -> str:
     return "manual_pending" if worker["status"] in {"manual_pending", "waiting_approval", "suspended_approval"} else "started"
 
 
-def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
+def process_queue(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    *,
+    intake_paused: Callable[[], bool] | None = None,
+) -> bool:
     changed = False
     status = _load_dispatch_board(config) or {}
     task_map = task_index_from_status(config, status)
@@ -3926,6 +3957,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             attempt_count=next_attempt,
             event_id_for_log=event_id,
             from_queue=True,
+            intake_paused=intake_paused,
         )
         if not ok:
             if outcome == "dispatch_event_already_delivered":
@@ -4516,10 +4548,12 @@ def maybe_rotate_antigravity_lane(
     reason: str,
     *,
     authorized: bool,
+    before_refresh: bool = False,
 ) -> bool:
     """Handle a quota/capacity failure on a rotation-enabled Antigravity lane by
-    cooling the model the worker just used and re-dispatching on the SAME lane so
-    the adapter switches to the other model — instead of pausing the whole lane.
+    cooling the model the worker just used and having retry_due_workers re-dispatch
+    on the SAME lane so the adapter switches to the other model — instead of
+    pausing the whole lane.
 
     The lane is only truly paused when BOTH model pools are cooling. Returns True
     when the failure was handled here (the caller must stop its own
@@ -4537,7 +4571,7 @@ def maybe_rotate_antigravity_lane(
     # spawned 30 identical fallback children off a single queue event (all with
     # attempt_count=2, all parented to the same run) and drove load to 48 on a
     # 12-core box. Once we have redispatched this worker, the rotation is done.
-    if worker.get("rotation_redispatch_run_id"):
+    if worker.get("rotation_redispatch_run_id") or _relaunch_kind(worker) == "rotation":
         return True
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if not agent_id:
@@ -4571,6 +4605,9 @@ def maybe_rotate_antigravity_lane(
     _failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
 
     if other_until > now:
+        if before_refresh and _reassignment_due(config, worker, terminal=True):
+            _leave_undecided(worker, reason)
+            return True
         # Both pools cooling — really pause the lane until the sooner pool frees
         # (so it wakes to retry the moment a model is available again), then fall
         # back to normal terminal handling so the task can reassign to a healthy
@@ -4595,56 +4632,26 @@ def maybe_rotate_antigravity_lane(
             f"antigravity rotation: {agent_id} both pools cooling; lane paused {reset_seconds}s",
             quiet=SUPERVISOR_LOG_QUIET,
         )
-        finalize_terminal_worker_outcome(config, state, worker, failure_summary)
+        finalize_terminal_worker_outcome(config, state, worker, failure_summary, provider_report=provider_report)
         return True
 
     # The other pool is warm: retire this worker cleanly (no lane pause, no
-    # failure-streak penalty, no reassignment away) and re-dispatch on the SAME
-    # lane so the adapter selects the other model.
+    # failure-streak penalty, no reassignment away) once it is re-dispatched on
+    # the SAME lane, where the adapter selects the other model.
     evidence_ref = record_worker_evidence(config, worker, reason)
     worker["last_error"] = failure_summary
     worker["last_error_kind"] = _failure_kind
     worker["last_error_summary"] = failure_summary
     worker["last_evidence_ref"] = evidence_ref
-    worker["status"] = "rotated"
-    worker["last_event_at"] = utc_now()
-    finalize_queue_event_record(config, state, worker, "completed")
-    ok, outcome, _ = start_worker_for_request(
-        config,
-        state,
-        provider_report,
-        request,
-        queue_event_id=worker.get("queue_event_id"),
-        attempt_count=int(worker.get("attempt_count", 0)) + 1,
-        event_id_for_log=worker.get("queue_event_id"),
-        parent_run_id=worker.get("run_id"),
+    _leave_relaunch(
+        worker,
+        "rotation",
+        reason,
         activity_type="antigravity_rotation_redispatch",
         activity_message=(
             f"Antigravity {agent_id} exhausted its {slot} model ({failure_summary}); "
             f"re-dispatched on the same lane to switch to {other}."
         ),
-    )
-    if ok:
-        worker["rotation_redispatch_run_id"] = outcome
-        console_log(
-            f"antigravity rotation: {agent_id} {slot}->{other} redispatch run={outcome}",
-            quiet=SUPERVISOR_LOG_QUIET,
-        )
-        return True
-    if outcome == "dispatch_event_already_delivered":
-        _follow_other_copy(config, worker, "Rotation skipped: this attempt already ended or was already followed.")
-        return True
-
-    # Re-dispatch itself failed — fall back to a bounded capacity pause so the
-    # lane does not spin on an immediate retry.
-    reset_seconds = max(1, cooldown_seconds)
-    pause_provider(state, agent_id, failure_summary, kind="capacity", reset_seconds=reset_seconds)
-    worker["status"] = "failed"
-    worker["last_event_at"] = utc_now()
-    finalize_queue_event_record(config, state, worker, "failed", failure_summary)
-    console_log(
-        f"antigravity rotation: {agent_id} redispatch failed; lane paused {reset_seconds}s",
-        quiet=SUPERVISOR_LOG_QUIET,
     )
     return True
 
@@ -5845,24 +5852,13 @@ def persist_task_reassignment(
     return False
 
 
-def maybe_reassign_task_after_worker_failure(
-    config: dict[str, Any],
-    worker: dict[str, Any],
-    reason: str,
-    *,
-    terminal: bool = False,
-    state: dict[str, Any] | None = None,
-    provider_report: dict[str, Any] | None = None,
-) -> str | None:
+def _reassignment_due(
+    config: dict[str, Any], worker: dict[str, Any], *, terminal: bool,
+) -> tuple[dict[str, Any], str] | None:
+    """The card a failed attempt may lose to another lane, and its role on it, before asking which lanes are fit."""
     settings = worker_reassignment_settings(config)
-    if not settings.get("enabled", True):
+    if not settings.get("enabled", True) or chair_review_settings(config).get("enabled", True):
         return None
-
-    if chair_review_settings(config).get("enabled", True):
-        if state is not None and terminal:
-            register_worker_failure_streak(config, state, worker, reason, terminal=True)
-        return None
-
     attempt_number = int(worker.get("retry_count", 0)) + 1
     if not terminal and attempt_number < int(settings.get("after_attempts", 2)):
         return None
@@ -5884,6 +5880,37 @@ def maybe_reassign_task_after_worker_failure(
     dispatch_settings = ready_dispatch_settings(config)
     review_statuses = {str(value).lower() for value in dispatch_settings.get("review_statuses", ["review"])}
     owned_statuses = {str(value).lower() for value in dispatch_settings.get("owned_statuses", ["in_progress", "todo", "backlog"])}
+    failing_agent = display_name_for(config, str(worker.get("agent_id") or worker.get("provider") or ""))
+    if task_status in review_statuses and str(task.get("reviewer") or "") == failing_agent:
+        return task, "reviewer"
+    if task_status in owned_statuses and str(task.get("owner") or "") == failing_agent:
+        return task, "owner"
+    return None
+
+
+def maybe_reassign_task_after_worker_failure(
+    config: dict[str, Any],
+    worker: dict[str, Any],
+    reason: str,
+    *,
+    terminal: bool = False,
+    state: dict[str, Any] | None = None,
+    provider_report: dict[str, Any] | None = None,
+) -> str | None:
+    settings = worker_reassignment_settings(config)
+    if not settings.get("enabled", True):
+        return None
+
+    if chair_review_settings(config).get("enabled", True):
+        if state is not None and terminal:
+            register_worker_failure_streak(config, state, worker, reason, terminal=True)
+        return None
+
+    due = _reassignment_due(config, worker, terminal=terminal)
+    if due is None:
+        return None
+    task, role = due
+    task_id = str(worker["task_id"])
 
     failing_agent = display_name_for(config, str(worker.get("agent_id") or worker.get("provider") or ""))
     failure_label, failure_summary = summarize_worker_failure(config, worker, reason)
@@ -5891,12 +5918,12 @@ def maybe_reassign_task_after_worker_failure(
     owner = str(task.get("owner") or "")
     reviewer = str(task.get("reviewer") or "")
 
-    if task_status in review_statuses and reviewer == failing_agent:
+    if role == "reviewer":
         candidates = reviewer_candidates_for(config, settings, failing_agent)
         new_reviewer = first_viable_agent(
             config,
             candidates,
-            task=task, role="reviewer" if task_status in review_statuses else "owner",
+            task=task, role=role,
             exclude={owner, reviewer},
             state=state,
             provider_report=provider_report,
@@ -5934,12 +5961,12 @@ def maybe_reassign_task_after_worker_failure(
         )
         return new_reviewer
 
-    if task_status in owned_statuses and owner == failing_agent:
+    if role == "owner":
         candidates = normalized_mapping_values(settings.get("owner_fallbacks", {}), failing_agent)
         new_owner = first_viable_agent(
             config,
             candidates,
-            task=task, role="reviewer" if task_status in review_statuses else "owner",
+            task=task, role=role,
             exclude={owner, reviewer},
             state=state,
             provider_report=provider_report,
@@ -6034,6 +6061,32 @@ def schedule_worker_retry(config: dict[str, Any], worker: dict[str, Any], reason
     worker["last_event_at"] = utc_now()
 
 
+def _leave_relaunch(worker: dict[str, Any], kind: str, reason: str, **details: Any) -> None:
+    """Have ``retry_due_workers`` start what follows this attempt, as a rotation or an inbox fallback.
+
+    Starting it can wait on Git, and by then the end of this attempt has to be on
+    file. Until it is started the attempt keeps its card, as before any retry.
+    """
+    worker["relaunch"] = {"kind": kind, "reason": reason, **details}
+    worker["status"] = "retry_backoff"
+    worker["next_retry_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    worker["last_event_at"] = utc_now()
+
+
+def _leave_undecided(worker: dict[str, Any], reason: str) -> None:
+    """Put the end of a failed attempt on file and leave what follows to the poll after the provider report's refresh.
+
+    It keeps its card until then, and that poll looks at the failure as if it had just been seen.
+    """
+    _leave_relaunch(worker, "undecided", reason)
+    worker["last_error"] = reason
+
+
+def _relaunch_kind(worker: Mapping[str, Any] | None) -> str | None:
+    relaunch = (worker or {}).get("relaunch")
+    return relaunch.get("kind") if isinstance(relaunch, Mapping) else None
+
+
 def existing_file_inbox_fallback_run_id(state: dict[str, Any], queue_event_id: str | None, exclude_run_id: str | None = None) -> str | None:
     if not queue_event_id:
         return None
@@ -6075,7 +6128,9 @@ def maybe_trigger_retry_or_fallback(
     request = request_for_worker(config, worker)
     if request is None:
         return False, False
-    reassigned_to = maybe_reassign_task_after_worker_failure(config, worker, reason, state=state)
+    reassigned_to = maybe_reassign_task_after_worker_failure(
+        config, worker, reason, state=state, provider_report=provider_report,
+    )
     if reassigned_to:
         worker["status"] = "reassigned"
         worker["reassigned_to"] = reassigned_to
@@ -6127,6 +6182,16 @@ def maybe_trigger_retry_or_fallback(
         )
         return True, True
 
+    if retry.get("fallback_mode") != "file_inbox":
+        return False, False
+    existing_fallback = existing_file_inbox_fallback_run_id(
+        state,
+        worker.get("queue_event_id"),
+        exclude_run_id=worker.get("run_id"),
+    )
+    if not existing_fallback and worker.get("fallback_run_id"):
+        return False, False
+    # Without a fallback the caller ends the attempt and records this pause itself.
     if failure.get("kind") == "capacity" and allow_provider_pause:
         agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
         if agent_id:
@@ -6136,47 +6201,20 @@ def maybe_trigger_retry_or_fallback(
             if reset_seconds > 0:
                 pause_provider(state, agent_id, failure_summary, kind="capacity", reset_seconds=reset_seconds)
 
-    if retry.get("fallback_mode") == "file_inbox":
-        existing_fallback = existing_file_inbox_fallback_run_id(
-            state,
-            worker.get("queue_event_id"),
-            exclude_run_id=worker.get("run_id"),
-        )
-        if existing_fallback:
-            worker["status"] = "fallback"
-            worker["fallback_run_id"] = existing_fallback
-            worker["last_event_at"] = utc_now()
-            return True, True
-        if not worker.get("fallback_run_id"):
-            ok, outcome, _ = start_worker_for_request(
-                config,
-                state,
-                provider_report,
-                request,
-                queue_event_id=worker.get("queue_event_id"),
-                attempt_count=int(worker.get("attempt_count", 0)) + 1,
-                event_id_for_log=worker.get("queue_event_id"),
-                parent_run_id=worker["run_id"],
-                delivery_mode_override="file_inbox",
-                activity_type="worker_fallback_started",
-                activity_message=f"Worker fell back to file inbox after transient failures: {reason}",
-            )
-            if ok:
-                worker["status"] = "fallback"
-                worker["fallback_run_id"] = outcome
-                worker["last_event_at"] = utc_now()
-                upsert_worker_dispatch_pause(
-                    state,
-                    worker,
-                    failure_kind=failure_kind,
-                    summary=failure_summary,
-                    raw_ref=evidence_ref,
-                )
-                return True, True
-            if outcome == "dispatch_event_already_delivered":
-                _follow_other_copy(config, worker, "Fallback skipped: this attempt already ended or was already followed.")
-                return True, True
-    return False, False
+    if existing_fallback:
+        worker["status"] = "fallback"
+        worker["fallback_run_id"] = existing_fallback
+        worker["last_event_at"] = utc_now()
+        return True, True
+    _leave_relaunch(
+        worker,
+        "fallback",
+        reason,
+        authorized=allow_provider_pause,
+        activity_type="worker_fallback_started",
+        activity_message=f"Worker fell back to file inbox after transient failures: {reason}",
+    )
+    return True, True
 
 
 def missing_declared_outputs(paths: Any) -> list[str]:
@@ -6218,7 +6256,12 @@ def finalize_terminal_worker_outcome(
     reason: str,
     *,
     allow_provider_pause: bool = False,
+    provider_report: dict[str, Any] | None = None,
+    before_refresh: bool = False,
 ) -> bool:
+    if before_refresh and _reassignment_due(config, worker, terminal=True):
+        _leave_undecided(worker, reason)
+        return False
     reason = resolve_terminal_worker_reason(worker, reason)
     if allow_provider_pause:
         maybe_pause_provider_for_terminal_failure(config, state, worker, reason)
@@ -6240,6 +6283,7 @@ def finalize_terminal_worker_outcome(
         reason,
         terminal=True,
         state=state,
+        provider_report=provider_report,
     )
     if reassigned_to:
         worker["status"] = "reassigned"
@@ -6455,11 +6499,18 @@ def retry_due_workers(
     state: dict[str, Any],
     provider_report: dict[str, Any],
     now: datetime,
+    *,
+    intake_paused: Callable[[], bool] | None = None,
 ) -> bool:
+    """Start what follows each attempt whose backoff is over: a retry, a rotation or an inbox fallback.
+
+    Nothing follows one that has reported its end by then, which can also happen
+    while the worktree is made ready.
+    """
     changed = False
     active_sibling_statuses = {"running", "manual_pending", "waiting_approval", "suspended_approval", "stalled", "fallback"}
     for worker in list(state.get("workers", {}).values()):
-        if worker.get("status") != "retry_backoff":
+        if worker.get("status") != "retry_backoff" or _relaunch_kind(worker) == "undecided":
             continue
         next_retry_at = parse_runtime_timestamp(worker.get("next_retry_at"))
         if next_retry_at is None or next_retry_at > now:
@@ -6468,6 +6519,9 @@ def retry_due_workers(
         if undecided:
             # The poll goes on with what it asked for; a retry would leave that behind.
             console_log(f"no retry of {worker.get('run_id')} yet: {undecided}", quiet=SUPERVISOR_LOG_QUIET)
+            continue
+        if _settle_by_reported_end(config, state, worker):
+            changed = True
             continue
         queue_event_id = worker.get("queue_event_id")
         run_id = str(worker.get("run_id") or "")
@@ -6512,6 +6566,11 @@ def retry_due_workers(
             )
             changed = True
             continue
+        kind = _relaunch_kind(worker)
+        relaunch = worker["relaunch"] if kind else {
+            "activity_type": "worker_retried",
+            "activity_message": f"Worker retry launched after backoff from {worker['run_id']}",
+        }
         ok, outcome, _ = start_worker_for_request(
             config,
             state,
@@ -6521,36 +6580,103 @@ def retry_due_workers(
             attempt_count=int(worker.get("attempt_count", 0)) + 1,
             event_id_for_log=worker.get("queue_event_id"),
             parent_run_id=worker["run_id"],
-            due_retry_parent=worker,
-            retry_count=int(worker.get("retry_count", 0)),
-            activity_type="worker_retried",
-            activity_message=f"Worker retry launched after backoff from {worker['run_id']}",
+            # An inbox fallback does not take the place of its parent in an evidence review.
+            due_retry_parent=None if kind == "fallback" else worker,
+            retry_count=0 if kind else int(worker.get("retry_count", 0)),
+            delivery_mode_override="file_inbox" if kind == "fallback" else None,
+            activity_type=relaunch["activity_type"],
+            activity_message=relaunch["activity_message"],
+            intake_paused=intake_paused,
         )
         if ok:
-            worker["status"] = "retried"
-            worker["superseded_by_run_id"] = outcome
+            worker.pop("relaunch", None)
             worker["last_event_at"] = utc_now()
+            if kind == "rotation":
+                worker["status"] = "rotated"
+                worker["rotation_redispatch_run_id"] = outcome
+            elif kind == "fallback":
+                worker["status"] = "fallback"
+                worker["fallback_run_id"] = outcome
+                upsert_worker_dispatch_pause(
+                    state,
+                    worker,
+                    failure_kind=worker["last_error_kind"],
+                    summary=worker["last_error_summary"],
+                    raw_ref=worker["last_evidence_ref"],
+                )
+            else:
+                worker["status"] = "retried"
+                worker["superseded_by_run_id"] = outcome
         elif outcome == "dispatch_event_already_delivered":
-            _follow_other_copy(config, worker, "Retry skipped: this attempt already ended or was already retried.")
+            _follow_other_copy(config, worker, (
+                f"{kind.capitalize()} skipped: this attempt already ended or was already followed." if kind
+                else "Retry skipped: this attempt already ended or was already retried."
+            ))
+        elif not _open_request_of(config, worker) and _settle_by_reported_end(config, state, worker):
+            pass  # Whatever refused it: a hand-off, for one, also takes the card out of this phase.
         else:
-            if str(outcome or "").startswith("resource_admission:"):
+            # A full lane can be full of this very attempt, or closed for good, so a rotation or a fallback
+            # does not wait for room there.
+            lane_full = bool(kind) and outcome == "resource_admission:lane worker limit reached"
+            if str(outcome or "").startswith("resource_admission:") and not lane_full:
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
                 worker["status"] = "retry_backoff"
                 worker["next_retry_at"] = (
                     datetime.now(timezone.utc) + timedelta(seconds=delay)
                 ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            elif kind == "fallback":
+                worker.pop("relaunch")
+                _settle_failed_worker(
+                    config, state, provider_report, worker, relaunch["reason"], authorized=relaunch["authorized"],
+                )
+            elif kind == "rotation" and not str(outcome or "").startswith("dispatch_"):
+                # The delivery itself failed: a bounded capacity pause, so that the lane does not spin on it.
+                worker.pop("relaunch")
+                pause_provider(
+                    state, str(worker.get("agent_id") or worker.get("provider")), worker["last_error_summary"],
+                    kind="capacity",
+                    reset_seconds=max(1, int(_antigravity_rotation_for_worker(config, worker).get("cooldown_seconds", 900))),
+                )
+                worker["status"] = "failed"
+                worker["last_event_at"] = utc_now()
+                finalize_queue_event_record(config, state, worker, "failed", worker["last_error_summary"])
             else:
+                worker.pop("relaunch", None)
                 worker["status"] = "failed"
                 worker["last_event_at"] = utc_now()
                 worker["last_error"] = outcome
                 # A started queue record would still reserve the task for the
                 # old attempt when the dispatcher next looks for evidence work.
-                if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed",
-                               "dispatch_write_scope_changed", "dispatch_write_scope_missing",
-                               "dispatch_branch_changed", "dispatch_card_not_named",
-                               "acceptance_redispatch_deferred"):
+                if kind or outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed",
+                                       "dispatch_write_scope_changed", "dispatch_write_scope_missing",
+                                       "dispatch_branch_changed", "dispatch_card_not_named",
+                                       "acceptance_redispatch_deferred"):
                     finalize_queue_event_record(config, state, worker, "failed", outcome)
         changed = True
+    return changed
+
+
+def relaunch_due_workers(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    *,
+    intake_paused: Callable[[], bool] | None = None,
+) -> bool:
+    """Start what ``poll_workers`` left to follow an ended attempt, once that end is on file.
+
+    ``intake_paused`` is asked before each start and again after its worktree I/O.
+    """
+    if runtime_state_lost(config, state):
+        return False
+    status = _load_dispatch_board(config)
+    if status is None:
+        return False
+    unseen = _runs_without_exit(state)
+    changed = retry_due_workers(
+        config, state, provider_report, datetime.now(timezone.utc), intake_paused=intake_paused,
+    )
+    _mark_given_up(unseen, task_index_from_status(config, status))
     return changed
 
 
@@ -6718,8 +6844,12 @@ def handle_worker_failure_signal(
     *,
     current_mode: str,
     live: bool,
+    before_refresh: bool = False,
 ) -> tuple[bool, bool]:
-    """Apply a detected provider failure and report (handled, changed)."""
+    """Apply a detected provider failure and report (handled, changed).
+
+    ``before_refresh`` is as in ``poll_workers``.
+    """
     failure_reason = failure_signal.reason
     failure = classify_worker_failure(config, worker, failure_reason)
     if live and failure.get("kind") not in {"auth", "quota_terminal", "capacity"}:
@@ -6740,7 +6870,16 @@ def handle_worker_failure_signal(
         failure,
         failure_reason,
         authorized=failure_signal.provider_pause_authorized,
+        before_refresh=before_refresh,
     ):
+        return True, True
+
+    transient_failure = is_transient_worker_failure(config, worker, failure_reason)
+    retried_first = transient_failure and not (failure.get("kind") == "capacity" and current_mode == "coordination")
+    if before_refresh and _reassignment_due(config, worker, terminal=not retried_first):
+        if live:
+            return False, False
+        _leave_undecided(worker, failure_reason)
         return True, True
 
     if live:
@@ -6771,10 +6910,10 @@ def handle_worker_failure_signal(
                 kind="capacity",
                 reset_seconds=reset_seconds,
             )
-        finalize_terminal_worker_outcome(config, state, worker, failure_reason)
+        finalize_terminal_worker_outcome(config, state, worker, failure_reason, provider_report=provider_report)
         return True, True
 
-    if is_transient_worker_failure(config, worker, failure_reason):
+    if transient_failure:
         handled, changed = maybe_trigger_retry_or_fallback(
             config,
             state,
@@ -6786,6 +6925,28 @@ def handle_worker_failure_signal(
         if handled:
             return True, changed
 
+    _settle_failed_worker(
+        config, state, provider_report, worker, failure_reason, authorized=authorized, before_refresh=before_refresh,
+    )
+    return True, True
+
+
+def _settle_failed_worker(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    worker: dict[str, Any],
+    failure_reason: str,
+    *,
+    authorized: bool,
+    before_refresh: bool = False,
+) -> None:
+    """End an attempt nothing follows on its own lane."""
+    if before_refresh and _reassignment_due(config, worker, terminal=True):
+        _leave_undecided(worker, failure_reason)
+        return
+    agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
+    failure = classify_worker_failure(config, worker, failure_reason)
     if failure.get("kind") == "capacity" and authorized and agent_id:
         reset_seconds = int(
             worker_retry_settings(config, worker.get("provider")).get("capacity_pause_seconds", 300)
@@ -6807,10 +6968,9 @@ def handle_worker_failure_signal(
         worker["last_error"] = failure_reason
         worker["last_event_at"] = utc_now()
         finalize_queue_event_record(config, state, worker, "completed")
-        return True, True
+        return
 
-    finalize_terminal_worker_outcome(config, state, worker, failure_reason)
-    return True, True
+    finalize_terminal_worker_outcome(config, state, worker, failure_reason, provider_report=provider_report)
 
 
 def _failed_review_receipt_matches(worker: dict[str, Any], task: dict[str, Any]) -> bool:
@@ -6845,6 +7005,74 @@ def _account_for_result_file(worker: dict[str, Any], settled_as: str) -> None:
         worker["consumed_report_id"] = outcome_id(str(worker.get("run_id") or ""), reported)
 
 
+def _reported_end(worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The receipt that ends exactly this attempt, or None as long as the board has none."""
+    settled = delivery_receipt(str(worker.get("run_id") or ""), worker, task)
+    if settled is None:
+        return None
+    asked = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
+    if is_failed_evidence_request(asked.get("acceptance_review_request")) and not _failed_review_receipt_matches(
+        worker, task
+    ):
+        return None
+    return settled[1]  # It can be under the name of its reservation.
+
+
+def _settle_by_reported_end(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task_map: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """End an attempt with what it reported as its end, if it has, and say whether it did.
+
+    That outranks a failure in its log and whatever was to follow it. The board is
+    read here unless the caller has just done so.
+    """
+    if task_map is None:
+        board = _load_dispatch_board(config)
+        if board is None:
+            return False
+        task_map = task_index_from_status(config, board)
+    receipt = _reported_end(worker, task_map.get(worker.get("task_id")))
+    if receipt is None:
+        return False
+    _consume_receipt(config, state, worker, receipt, task_map, now=datetime.now(timezone.utc))
+    return True
+
+
+def _consume_receipt(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    receipt: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+    *,
+    now: datetime,
+) -> None:
+    """Complete an attempt with an outcome it committed to the board."""
+    if receipt["outcome"] == "progress":
+        consume_progress_outcome(
+            config, worker, receipt, now=now, state=state, task=task_map.get(worker.get("task_id")), task_map=task_map
+        )
+    else:
+        consume_worker_result(
+            worker, receipt, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
+        )
+    worker.pop("relaunch", None)
+    for key in ("next_retry_at", "deferred_action", "deferred_tool_use"):
+        if worker.get(key):
+            worker[key] = None
+    _account_for_result_file(worker, str(receipt["outcome"]))
+    finalize_queue_event_record(config, state, worker, "completed")
+    clear_lane_failure(state, worker.get("agent_id") or worker.get("provider"))
+    write_activity_log(config, {"type": "worker_completed", "task_id": worker.get("task_id"),
+                               "worker_run_id": worker["run_id"],
+                               "message": "Consumed committed attempt outcome: " + receipt["command"],
+                               "redispatch_after": worker.get("redispatch_after"),
+                               "progress_streak": worker.get("progress_streak")})
+
+
 def finalize_exited_worker(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -6855,8 +7083,13 @@ def finalize_exited_worker(
     expected_completion_statuses: set[str],
     now: datetime,
     fresh_tasks: dict[str, Any] | None = None,
+    provider_report: dict[str, Any] | None = None,
+    before_refresh: bool = False,
 ) -> bool:
-    """Consume the outcome of a dead worker that has no provider failure."""
+    """Consume the outcome of a dead worker that has no provider failure.
+
+    ``before_refresh`` is as in ``poll_workers``.
+    """
     if is_terminal_worker(worker) or worker.get("status") == "manual_pending":
         return False
 
@@ -6867,29 +7100,14 @@ def finalize_exited_worker(
     failed_review = is_failed_evidence_request((metadata.get("task") or {}).get("acceptance_review_request"))
     requires_receipt = failed_review or bool(metadata.get("dispatch_role"))
     run_id = str(worker.get("run_id") or "")
-    receipt = (fresh_task.get("worker_outcomes") or {}).get(run_id)
-    settled = delivery_receipt(run_id, worker, fresh_task)
-    if settled is not None:
-        receipt = settled[1]  # It can be under the name of its reservation.
-    if failed_review and not _failed_review_receipt_matches(worker, fresh_task):
-        receipt = None
+    receipt = _reported_end(worker, fresh_task)
+    if receipt is None and not failed_review:
+        # It has exited, so what it reported on the way is its last word, if it is its own.
+        receipt = (fresh_task.get("worker_outcomes") or {}).get(run_id)
+        if receipt and delivery_receipt(run_id, worker, {"worker_outcomes": {run_id: {**receipt, "final": True}}}) is None:
+            receipt = None
     if receipt and receipt.get("outcome") in {"advanced", "blocked", "progress"}:
-        if receipt["outcome"] == "progress":
-            consume_progress_outcome(
-                config, worker, receipt, now=now, state=state, task=fresh_task, task_map=fresh_tasks
-            )
-        else:
-            consume_worker_result(
-                worker, receipt, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
-            )
-        _account_for_result_file(worker, str(receipt["outcome"]))
-        finalize_queue_event_record(config, state, worker, "completed")
-        clear_lane_failure(state, worker.get("agent_id") or worker.get("provider"))
-        write_activity_log(config, {"type": "worker_completed", "task_id": worker.get("task_id"),
-                                   "worker_run_id": worker["run_id"],
-                                   "message": "Consumed committed attempt outcome: " + receipt["command"],
-                                   "redispatch_after": worker.get("redispatch_after"),
-                                   "progress_streak": worker.get("progress_streak")})
+        _consume_receipt(config, state, worker, receipt, fresh_tasks, now=now)
         return True
 
     if current_mode in {"planning", "coordination"}:
@@ -6901,6 +7119,8 @@ def finalize_exited_worker(
                 worker,
                 "Worker exited without producing its declared output: "
                 + ", ".join(undelivered[:3]),
+                provider_report=provider_report,
+                before_refresh=before_refresh,
             )
             return True
         worker["status"] = "completed"
@@ -7002,6 +7222,8 @@ def finalize_exited_worker(
                 worker,
                 PREMATURE_EXIT_REASON,
                 allow_provider_pause=True,
+                provider_report=provider_report,
+                before_refresh=before_refresh,
             )
             if outcome and outcome["outcome"] == "failed":
                 _account_for_result_file(worker, "failed")
@@ -7410,12 +7632,22 @@ def _other_run_beside_resumed(config: dict[str, Any], state: dict[str, Any], wor
     )
 
 
+def _resume_lane_is_paused(
+    config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any] | None, worker: Mapping[str, Any],
+) -> bool:
+    return is_agent_dispatch_paused(
+        config, state, _worker_seat(worker), provider_report=provider_report or {"providers": {}},
+    )
+
+
 def _resume_approved_worker(
     config: dict[str, Any],
     state: dict[str, Any],
     provider_report: dict[str, Any],
     worker: dict[str, Any],
     approval: dict[str, Any],
+    *,
+    sync: Callable[[], None] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Resume a suspended attempt under the same lock and lease rules as a delivery.
 
@@ -7435,6 +7667,10 @@ def _resume_approved_worker(
 
         def lease_refusal() -> str | None:
             # Neither a decision nor a save takes the board lock, so either can have come since the checks.
+            if sync is not None:
+                sync()
+            if _resume_lane_is_paused(config, state, provider_report, worker):
+                return "resource_admission:provider_paused"
             return _refusal_by_approvals(config, worker, None, str(approval.get("approval_id") or "").strip()) or (
                 _other_run_beside_resumed(config, state, worker)
             )
@@ -7475,8 +7711,14 @@ def handle_worker_approval_state(
     pending: list[dict[str, Any]],
     resolved: list[dict[str, Any]],
     alive: bool,
+    resume: bool = True,
+    sync: Callable[[], None] | None = None,
 ) -> tuple[bool, bool]:
-    """Advance approval state and report (stop_processing, changed)."""
+    """Advance approval state and report (stop_processing, changed).
+
+    Without ``resume`` an exited session that may go on stays suspended, for
+    ``resume_approved_workers``.
+    """
     if pending:
         if not alive and not worker_supports_approval_resume(worker):
             worker["status"] = "failed"
@@ -7562,6 +7804,10 @@ def handle_worker_approval_state(
             return True, changed
         if latest.get("approval_id") != worker.get("last_approval_id"):
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
+                if not resume:
+                    changed = worker.get("status") != "suspended_approval"
+                    worker["status"] = "suspended_approval"
+                    return True, changed
                 # The suspended attempt released its slot. Other work may now
                 # occupy it, so do not consume this approval until a resumed
                 # process can be admitted. Its exact approval/task binding stays
@@ -7576,15 +7822,13 @@ def handle_worker_approval_state(
                     config, admission_state, snapshot.get("metadata") or worker.get("metadata"),
                     agent_id=_worker_seat(worker),
                 )
-                lane_paused = is_agent_dispatch_paused(
-                    config, state, _worker_seat(worker),
-                    provider_report=provider_report or {"providers": {}},
-                )
-                if not admission.allowed or lane_paused:
+                if not admission.allowed or _resume_lane_is_paused(config, state, provider_report, worker):
                     changed = worker.get("status") != "suspended_approval"
                     worker["status"] = "suspended_approval"
                     return True, changed
-                refusal, resumed = _resume_approved_worker(config, state, provider_report, worker, latest)
+                refusal, resumed = _resume_approved_worker(
+                    config, state, provider_report, worker, latest, sync=sync,
+                )
                 if str(refusal or "").startswith("resource_admission:"):
                     changed = worker.get("status") != "suspended_approval"
                     worker["status"] = "suspended_approval"
@@ -7976,29 +8220,97 @@ def _resolve_unknown_delivery(
     return unknown("The launch result was never recorded and no process or committed outcome was found.")
 
 
+def _runs_without_exit(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        run_id: worker for run_id, worker in _dict_records(state.get("workers")).items() if exit_cannot_be_seen(worker)
+    }
+
+
+def _mark_given_up(unseen: dict[str, dict[str, Any]], task_map: dict[str, dict[str, Any]]) -> None:
+    for run_id, worker in unseen.items():
+        # Whatever ended or suspended it here saw no exit, and what the run reported on the way is no end either.
+        if (is_terminal_worker(worker) or waits_for_decision(worker)) and not end_was_shown(run_id, worker, task_map.get(card_of_lease(worker))):
+            worker["given_up"] = True
+
+
+def _current_approvals(config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], bool] | None:
+    try:
+        return read_approval_snapshot(config)
+    except KeyError:
+        # Embedded supervisors may supply the repository without a queue path.
+        try:
+            return load_approval_state(config), True
+        except KeyError:
+            return {"pending": [], "history": []}, True
+    except (OSError, ValueError) as exc:
+        console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+        return None
+
+
+def resume_approved_workers(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    *,
+    sync: Callable[[], None] | None = None,
+) -> bool:
+    """Go on with each exited session whose operation was allowed, once the exits ``poll_workers`` saw are on file.
+
+    Checking its worktree can wait on Git, so the decision is read again for each
+    one. This ends or continues admitted work, so a release lease does not hold it
+    back; a pause of its lane does, and ``sync`` brings in one written meanwhile.
+    """
+    changed = False
+    for worker in list(_dict_records(state.get("workers")).values()):
+        if (
+            not waits_for_decision(worker) or worker.get("delivery_phase")
+            or not worker_supports_approval_resume(worker) or _worker_process_alive(worker)
+        ):
+            continue
+        if runtime_state_lost(config, state):
+            return changed
+        snapshot = _current_approvals(config)
+        if snapshot is None or not snapshot[1]:
+            return changed
+        pending, resolved = (_approvals_of_run(snapshot[0][name], worker) for name in ("pending", "history"))
+        if pending or not resolved or _awaited_request_is_lost(worker, resolved):
+            continue  # Nothing to go on with; the poll keeps or ends these.
+        latest = _decision_for_suspended(worker, resolved)
+        if latest is None or latest.get("decision") != "allow" or latest.get("approval_id") == worker.get("last_approval_id"):
+            continue
+        if sync is not None:
+            sync()
+        changed = handle_worker_approval_state(
+            config, state, provider_report, worker, pending=pending, resolved=resolved, alive=False, sync=sync,
+        )[1] or changed
+    return changed
+
+
 def poll_workers(
     config: dict[str, Any],
     state: dict[str, Any],
     provider_report: dict[str, Any] | None = None,
+    *,
+    save: Callable[[], None] | None = None,
+    resume_approved: bool = True,
+    before_refresh: bool = False,
 ) -> bool:
+    """Settle what became of each attempt and put it on file, with ``save`` if given.
+
+    Nothing is started before that, because every start can wait on Git. What is
+    approved goes on afterwards, unless the caller sees to that itself; the rest is
+    for ``relaunch_due_workers`` and ``process_queue``.
+
+    With ``before_refresh`` no provider report is used or fetched, which can wait on
+    a CLI. A failure that may move its card is only put on file as ended, and one
+    that is still running and an inbox lane to be freed stay as they are, all for
+    the next poll with a report.
+    """
     changed = False
     if runtime_state_lost(config, state):
         return False  # What this copy remembers may be over; the save says why nothing moves.
 
-    def current_approvals() -> tuple[dict[str, list[dict[str, Any]]], bool] | None:
-        try:
-            return read_approval_snapshot(config)
-        except KeyError:
-            # Embedded supervisors may supply the repository without a queue path.
-            try:
-                return load_approval_state(config), True
-            except KeyError:
-                return {"pending": [], "history": []}, True
-        except (OSError, ValueError) as exc:
-            console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
-            return None
-
-    snapshot = current_approvals()
+    snapshot = _current_approvals(config)
     if snapshot is None:
         return False
     status = _load_dispatch_board(config)
@@ -8010,16 +8322,9 @@ def poll_workers(
     active_worker_statuses = set(ACTIVE_RUNTIME_STATUSES)
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
-    provider_report = load_provider_report(config) if provider_report is None else provider_report
-
-    def without_exit() -> dict[str, dict[str, Any]]:
-        return {
-            run_id: worker for run_id, worker in _dict_records(state.get("workers")).items() if exit_cannot_be_seen(worker)
-        }
-
-    unseen = without_exit()
-    changed = retry_due_workers(config, state, provider_report, now) or changed
-    unseen.update(without_exit())  # The attempts that just started can be given up in this same poll.
+    if provider_report is None and not before_refresh:
+        provider_report = load_provider_report(config)
+    unseen = _runs_without_exit(state)
     changed = _settle_reaped_deliveries(state, task_map) or changed
     workers = state.setdefault("workers", {})
     complete_records(workers)
@@ -8051,7 +8356,7 @@ def poll_workers(
             # A final log record, board receipt or approval can arrive after
             # the poll began. Only an observation after exit can settle it.
             update_from_log(config, worker)
-            latest = current_approvals()
+            latest = _current_approvals(config)
             board = _load_dispatch_board(config)
             if latest is None or board is None:
                 continue
@@ -8085,7 +8390,20 @@ def poll_workers(
                 )
                 changed = True
                 continue
+            if _relaunch_kind(worker) == "undecided" and not before_refresh:
+                worker.pop("relaunch")
+                if worker.get("status") == "retry_backoff":
+                    worker["status"] = "running"
+                    worker.pop("next_retry_at", None)
+                changed = True
         if not intact and worker.get("status") in {"waiting_approval", "suspended_approval"}:
+            continue
+        if (
+            not alive and worker.get("status") not in {"manual_pending", "fallback"}
+            and not _approvals_of_run(approvals["pending"], worker)
+            and _settle_by_reported_end(config, state, worker, task_map)
+        ):
+            changed = True
             continue
         last_event_advanced = bool(
             previous_last_event_at
@@ -8195,13 +8513,18 @@ def poll_workers(
             (config.get("supervisor", {}) or {}).get("fallback_reap_redispatch_cap", 4)
         )
         _fallback_reap_seen = int(_fallback_reap_counts.get(_fallback_reap_key, 0)) if _fallback_reap_key else 0
-        _fallback_reap_eligible = (
+        _fallback_reap_open = (
             not alive
             and worker.get("queue_event_id")
             and worker.get("status") == "manual_pending"
             and worker.get("mode") == "file_inbox"
             and worker_matches_current_assignment(config, worker, task_map)
             and task_status in redispatch_statuses
+        )
+        if _fallback_reap_open and before_refresh:
+            continue
+        _fallback_reap_eligible = (
+            _fallback_reap_open
             and provider_info.get("auth_ready")
             and provider_info.get("local_cli_worker_supported")
         )
@@ -8257,12 +8580,6 @@ def poll_workers(
             continue
         pending = _approvals_of_run(approvals["pending"], worker)
         resolved = _approvals_of_run(approvals["history"], worker)
-        if (
-            not alive and not pending and worker.get("status") in {"waiting_approval", "suspended_approval"}
-            and delivery_receipt(run_id, worker, task) is not None
-        ):
-            # It has reported its end, so there is nothing to go on with, whatever is decided about its operation.
-            worker.update(status="running", deferred_action=None, deferred_tool_use=None)
         stop_processing, approval_changed = handle_worker_approval_state(
             config,
             state,
@@ -8271,6 +8588,7 @@ def poll_workers(
             pending=pending,
             resolved=resolved,
             alive=alive,
+            resume=False,
         )
         changed = approval_changed or changed
         if stop_processing:
@@ -8278,6 +8596,13 @@ def poll_workers(
 
         if alive:
             live_failure_signal = detect_worker_failure_signal(worker)
+            if live_failure_signal:
+                # One that has reported its end, maybe since the poll began, is only on its way out.
+                board = _load_dispatch_board(config)
+                if board is None or _reported_end(
+                    worker, task_index_from_status(config, board).get(worker.get("task_id"))
+                ):
+                    live_failure_signal = None
             if live_failure_signal:
                 handled, failure_changed = handle_worker_failure_signal(
                     config,
@@ -8287,6 +8612,7 @@ def poll_workers(
                     live_failure_signal,
                     current_mode=current_mode,
                     live=True,
+                    before_refresh=before_refresh,
                 )
                 changed = failure_changed or changed
                 if handled:
@@ -8314,10 +8640,16 @@ def poll_workers(
             if last_activity:
                 last_dt = datetime.fromisoformat(last_activity.replace("Z", "+00:00"))
                 stalled_for_seconds = (now - last_dt).total_seconds()
-                if worker.get("status") == "stalled" and stalled_for_seconds >= stall_after * 2:
+                if (
+                    worker.get("status") == "stalled" and stalled_for_seconds >= stall_after * 2
+                    and not (before_refresh and _reassignment_due(config, worker, terminal=True))
+                ):
                     terminate_worker_pid(worker.get("pid"))
+                    if _settle_by_reported_end(config, state, worker):
+                        changed = True
+                        continue
                     reason = f"Worker remained stalled for {int(stalled_for_seconds)} seconds and was terminated for redispatch."
-                    finalize_terminal_worker_outcome(config, state, worker, reason)
+                    finalize_terminal_worker_outcome(config, state, worker, reason, provider_report=provider_report)
                     console_log(
                         f"worker terminated after extended stall: task={worker.get('task_id')} provider={worker.get('provider')} run={worker.get('run_id')}",
                         quiet=SUPERVISOR_LOG_QUIET,
@@ -8352,6 +8684,7 @@ def poll_workers(
                 failure_signal,
                 current_mode=current_mode,
                 live=False,
+                before_refresh=before_refresh,
             )
             changed = failure_changed or changed
             if handled:
@@ -8366,20 +8699,28 @@ def poll_workers(
             expected_completion_statuses=expected_completion_statuses,
             now=now,
             fresh_tasks=task_map,
+            provider_report=provider_report,
+            before_refresh=before_refresh,
         ) or changed
-    for run_id, worker in unseen.items():
-        # Whatever ended or suspended it here saw no exit, and what the run reported on the way is no end either.
-        if (is_terminal_worker(worker) or waits_for_decision(worker)) and not end_was_shown(run_id, worker, task_map.get(card_of_lease(worker))):
-            worker["given_up"] = True
-    if (
-        changed
-        and isinstance(config, dict)
-        and (config.get("paths") or {}).get("state_file")
-    ):
-        state_path = config_path(config, "state_file")
-        if state_path.exists():
+    _mark_given_up(unseen, task_map)
+
+    def put_on_file() -> None:
+        if (
+            isinstance(config, dict)
+            and (config.get("paths") or {}).get("state_file")
+            and config_path(config, "state_file").exists()
+        ):
             with _board_transaction(config):
-                save_runtime_state(config, state)
+                if save is not None:
+                    save()
+                else:
+                    save_runtime_state(config, state)
+
+    if changed:
+        put_on_file()
+    if resume_approved and resume_approved_workers(config, state, provider_report):
+        changed = True
+        put_on_file()
     return changed
 
 
@@ -11177,8 +11518,9 @@ def _chair_review_active_worker(
 def refresh_chair_review_state(
     config: dict[str, Any],
     state: dict[str, Any],
-    provider_report: dict[str, Any],
+    provider_report: dict[str, Any] | None,
 ) -> bool:
+    """Follow up on the running chair review. Without a report its decision waits: it can move cards between lanes."""
     chair_state = state.setdefault("chair_review", {})
     active = chair_state.get("active_review")
     if not isinstance(active, dict):
@@ -11261,6 +11603,8 @@ def refresh_chair_review_state(
         return True
 
     if json_path.exists():
+        if provider_report is None:
+            return False
         # The decision packet is model output, so malformed JSON is an ordinary
         # bad review — the same thing `validate_chair_review_payload` already
         # reports — not a reason to take the supervisor down. Letting the
@@ -11736,7 +12080,8 @@ def break_full_deadlock(
     provider_report: dict[str, Any] | None = None,
 ) -> bool:
     """Last-resort recovery when no worker occupies a slot and no runnable queue
-    event remains (suspended approval bindings are retained), backlog remains, and either
+    event remains (suspended approval bindings are retained, and an event held by a pause
+    of its lane waits for this very recovery), backlog remains, and either
     - chairman review is blocked for lack of a dispatch-capable lane
     - provider pauses are present while no dispatch-capable lane is available.
 
@@ -11762,8 +12107,12 @@ def break_full_deadlock(
     active_agents, _ = active_worker_indexes(state, active_statuses & OCCUPIED_WORKER_STATUSES)
     if active_agents:
         return False
-    suspended_events = active_worker_queue_event_ids(state, {"suspended_approval"})
-    if any(event_id not in suspended_events for event_id in state.get("queue", {}).get("events", {})):
+    queue_events = state.get("queue", {}).get("events", {})
+    waiting_events = active_worker_queue_event_ids(state, {"suspended_approval"}) | {
+        event_id for event_id, record in _dict_records(queue_events).items()
+        if record.get("status") == "waiting_capacity" and record.get("blocked_reason") == "resource_admission:provider_paused"
+    }
+    if any(event_id not in waiting_events for event_id in queue_events):
         return False
 
     chair_blocked = bool(state.get("chair_review", {}).get("blocked"))
@@ -11874,6 +12223,8 @@ def supervisor_tick_ports() -> SupervisorTickPorts:
         prune_stale_approvals=prune_stale_approvals,
         run_scan=run_scan,
         poll_workers=poll_workers,
+        resume_approved_workers=resume_approved_workers,
+        relaunch_due_workers=relaunch_due_workers,
         cleanup_inactive_worker_worktrees=cleanup_inactive_worker_worktrees,
         reconcile_queue_records=reconcile_queue_records,
         prune_event_queue=prune_event_queue,
