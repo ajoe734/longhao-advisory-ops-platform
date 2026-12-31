@@ -44,8 +44,6 @@ from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_CI_STATUSES,
     FAILED_EVIDENCE_DISPATCH_PREFIX,
     FAILED_EVIDENCE_HOLD_FIELDS,
-    CardNotNamed,
-    cards_of_lease,
     engineering_continuation,
     current_engineering_continuation,
     development_receipt,
@@ -58,15 +56,12 @@ from control_plane.domain.dispatch_policy import (
     review_request_snapshot,
     unsettled_failed_evidence_history_entry,
 )
-from control_plane.domain.worker_lifecycle import is_terminal_worker  # noqa: E402
-from control_plane.infra.runtime_repo import (  # noqa: E402
-    delivery_receipt,
-    end_is_unknown,
-    names_of_run,
-    worker_pid_alive_or_unknown,
-)
+from control_plane.infra.task_board_repo import parse_single_object  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
+    _attribute_runs,
+    _may_still_act,
+    _named_tasks,
     acceptance_transfer_block,
     append_log_entry,
     claim_snapshot,
@@ -2225,7 +2220,7 @@ def _worker_worktree_root() -> Path:
     return (ROOT / Path(str(settings.get("root") or ".artifacts/worktrees/auto").strip()).expanduser()).resolve()
 
 
-def _guard_runtime_continuation_holds(task: dict[str, Any]) -> None:
+def _guard_runtime_continuation_holds(state: dict[str, Any], task: dict[str, Any]) -> None:
     task_id = task["id"]
     state_file, approval_file = _runtime_guard_paths()
 
@@ -2233,20 +2228,12 @@ def _guard_runtime_continuation_holds(task: dict[str, Any]) -> None:
         if path is None or not path.exists():
             return {}
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            record = parse_single_object(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise SystemExit(f"Cannot verify {label} before engineering continuation: {exc}") from exc
         if not isinstance(record, dict):
             raise SystemExit(f"Cannot verify {label} before engineering continuation: expected JSON object")
         return record
-
-    def names_task(record: Any) -> bool:
-        if not isinstance(record, dict):
-            raise SystemExit("Malformed runtime record before engineering continuation")
-        try:
-            return task_id in cards_of_lease(record)
-        except CardNotNamed as exc:
-            raise SystemExit(f"Cannot verify task of runtime record: {exc}") from exc
 
     runtime = read(state_file, "runtime state")
     approvals = read(approval_file, "approval queue")
@@ -2257,26 +2244,32 @@ def _guard_runtime_continuation_holds(task: dict[str, Any]) -> None:
     receipts = task.get("worker_outcomes", {})
     if not isinstance(receipts, dict) or any(not isinstance(row, dict) for row in receipts.values()):
         raise SystemExit("Malformed worker receipts before engineering continuation")
-    runs = set(receipts) | {str(row.get("lease_id") or "").strip() for row in receipts.values()}
-    runs.discard("")
-    for group in (runtime.get("workers", {}), pruned):
-        if not isinstance(group, dict):
+    records = []
+    for group, tracked in ((runtime.get("workers", {}), True), (pruned, False)):
+        if not isinstance(group, dict) or any(not isinstance(row, dict) for row in group.values()):
             raise SystemExit("Malformed worker records before engineering continuation")
-        for run_id, worker in group.items():
-            if not names_task(worker) and not runs.intersection({run_id, *names_of_run(worker)}):
-                continue
-            if not is_terminal_worker(worker) or worker_pid_alive_or_unknown(worker):
-                raise SystemExit("Cannot continue engineering handoff while an active worker lease exists for this task")
-            if end_is_unknown(worker) and delivery_receipt(run_id, worker, task) is None:
-                raise SystemExit("Cannot continue engineering handoff while a delivery has no recorded end")
-            runs.update({run_id, *names_of_run(worker)})
+        records.extend((run, worker, tracked) for run, worker in group.items())
+
+    # Use the same reservation and receipt identity as acceptance transfer.
+    # The record naming this card may have been pruned before the live one.
+    cards = {row["id"]: row for row in state["tasks"]}
+    attributed, runs = _attribute_runs([(run, worker) for run, worker, _ in records], task, cards)
+    for (run, worker, tracked), (named, ours, has_receipt) in zip(records, attributed):
+        if named is not None and not ours:
+            continue
+        sources = [task] if named is None or has_receipt or task_id in named else [
+            cards.get(name, {}) for name in named or {""}
+        ]
+        if all(_may_still_act(run, worker, card, tracked=tracked) for card in sources):
+            raise SystemExit("Cannot continue engineering handoff while a worker or delivery is outstanding")
 
     for label, rows in (("dispatch pause", runtime.get("dispatch_pauses", [])),
                         ("pending approval", approvals.get("pending", []))):
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise SystemExit(f"Malformed {label} records before engineering continuation")
         for row in rows:
-            if names_task(row) or str(row.get("worker_run_id") or "").strip() in runs:
+            named = _named_tasks(row, runs)
+            if named is None or task_id in named:
                 raise SystemExit(f"Task has a {label}; cannot continue engineering handoff")
 
 
@@ -2399,7 +2392,7 @@ def _validate_failed_evidence_continuation(
             f"{task_id} has no verifiable reviewer wait blocker or system-block provenance"
         )
 
-    _guard_runtime_continuation_holds(task)
+    _guard_runtime_continuation_holds(state, task)
 
     _require_valid_history_list(task)
     history = task.get("acceptance_review_history", [])
