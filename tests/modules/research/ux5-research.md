@@ -1922,6 +1922,8 @@ pytest 使用主庫 `.venv`、前述 `check_recovery_order` 的參數，環境�
 | `e13be10d` | `tests/e2e/ux4_uat` | 42 / 0 / 0，另 77 subtests | 0 |
 | `e13be10d` | Node 簽署與研究全組、`tsc -b`；契約產生器比對、`validate_docs`、`validate_contracts`、`validate_sql` | Node 390 / 0 / 0，其餘 exit 0 | |
 
+其餘 25 個模組在 `e13be10d` 的隔離副本執行，副本已換上下節更新後的服務轉介補丁：5137 過、0 失敗、161 略過、39 xfail。略過的案例未計為通過。`tests/modules/refund` 需要完整 Git 歷史，在該副本無法簽出舊提交而失敗 1 例；改在 `50b79ca3` 的正式工作樹執行，21 過、0 失敗、20 xfail。
+
 限制：
 
 - 恢復模組殘留的 19 組成環，起點是恢復演練，以及發布、退款類查原。這些路徑本卡沒有修改，也沒有觀察到實際死鎖。簽署類查原已不在其中。
