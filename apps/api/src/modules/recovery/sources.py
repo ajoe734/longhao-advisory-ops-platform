@@ -425,7 +425,9 @@ class RecoverySources:
             # Include any secondary receipt read, even if the provider failed.
             repository.read(checked_envelope)
 
-    def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
+    def lookup(
+        self, principal: Principal, original: Original, key: str, correlation_id: str, recheck: Callable[[], Any],
+    ) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
         if original.kind in LOOKUP_ONLY:
             publication = original.kind == "publication"
@@ -492,6 +494,7 @@ class RecoverySources:
                 # A raw provider answer can contradict evidence from S07.2.
                 answer = SigningDesk(service).query_original(
                     context, row.report_version_id, row.id, idempotency_key=key, correlation_id=correlation_id,
+                    recheck=recheck,
                 ).data
                 if answer["provider_state"] == "unavailable":
                     return Observation("unknown", unavailable=True)

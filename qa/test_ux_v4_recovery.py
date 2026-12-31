@@ -707,8 +707,9 @@ def transfer(seed, actor, roles, *, effective_at=None):
               {"decision": "approve", "reason": "確認新職務"}, etag=change.etag, expect=(200,))
 
 
+@pytest.mark.parametrize("answer", ["pending", "failed", "verified"])
 @pytest.mark.parametrize("actor", ["analyst-signer", "compliance-reviewer"])
-def test_signature_transfer_takes_effect_during_lookup(platform, monkeypatch, actor):
+def test_signature_transfer_takes_effect_during_lookup(platform, monkeypatch, actor, answer):
     client, world = platform
     runtime = client.app.state.runtime
     seed = DeferredSignature(client, world)
@@ -719,14 +720,18 @@ def test_signature_transfer_takes_effect_during_lookup(platform, monkeypatch, ac
     pending = get(client, "signature", uid, actor)
     assert pending.json()["allowed_actions"] == ["query_original"]
     provider = world.service("M07", "signature_provider")
-    lookup = provider.lookup
     queries = []
+
+    def m07():
+        state = world.modules["M07"].repository.snapshot()
+        return state.versions, state.signature_requests, state.signatures, state.idempotency, state.outbox
+
+    before = m07()
 
     def lookup_across_transfer(ref):
         queries.append(ref)
-        result = lookup(ref)
         monkeypatch.setattr(runtime.people, "clock", lambda: effective_at)
-        return result
+        return answer
 
     monkeypatch.setattr(provider, "lookup", lookup_across_transfer)
     response = act(client, "signature", pending, actor, key="during-transfer")
@@ -734,6 +739,8 @@ def test_signature_transfer_takes_effect_during_lookup(platform, monkeypatch, ac
     assert response.status_code == 403 and "last_lookup" not in response.text
     assert act(client, "signature", pending, actor, key="during-transfer").status_code == 403
     assert len(queries) == 1
+    # The answer must not reopen the version for signing on behalf of someone who lost the duty.
+    assert m07() == before
     detail = get(client, "signature", uid, actor).json()
     assert detail["allowed_actions"] == [] and detail["timeline"] == [] and detail["last_lookup"] is None
     tenant, resource = UUID(world.tenant_id), UUID(uid)
@@ -820,6 +827,35 @@ def test_signature_recovery_conflict_never_authorizes_replay(platform, monkeypat
     assert request.provider_transaction_id == ref and calls == [ref, ref]
     assert len(provider._sessions) == 1 and not state.signatures
     assert not world.modules["M08"].repository.snapshot().publications
+
+
+@pytest.mark.parametrize("again, state", [("failed", "failed"), ("pending", "waiting"), ("verified", "unknown")])
+def test_a_failed_signature_can_be_traced_again(platform, monkeypatch, again, state):
+    client, world = platform
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    uid, version_id = (seed.callback[0][name] for name in ("signature_request_id", "report_version_id"))
+    actor = "compliance-reviewer"
+    provider, repo = world.service("M07", "signature_provider"), world.modules["M07"].repository
+    answers = ["failed", again]
+    monkeypatch.setattr(provider, "lookup", lambda ref: answers.pop(0))
+    first = act(client, "signature", get(client, "signature", uid, actor), actor)
+    assert first.json()["last_lookup"]["state"] == first.json()["domain_state"] == "failed"
+    before = repo.snapshot()
+    assert before.versions[world.tenant_id, version_id].status == "ready_to_sign"
+
+    second = act(client, "signature", get(client, "signature", uid, actor), actor)
+    assert second.status_code == 200, second.text
+    assert second.json()["last_lookup"]["state"] == state and second.json()["domain_state"] == "failed"
+    after = repo.snapshot()
+    request = after.signature_requests[world.tenant_id, uid]
+    # Only a contradiction changes the original. It then waits for a person.
+    assert (request == before.signature_requests[world.tenant_id, uid]) == (again != "verified")
+    assert (request.manual_review_flagged_at is not None) == (again == "verified")
+    assert after.versions == before.versions and not after.signatures
+    assert len(provider._sessions) == 1
+    if again == "verified":
+        assert second.json()["resolution"]["plans"] == []
 
 
 def test_signature_recovery_does_not_consult_a_different_provider(platform, monkeypatch):

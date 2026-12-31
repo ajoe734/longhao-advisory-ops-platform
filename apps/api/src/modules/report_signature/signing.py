@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import inspect
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid5
 
 from .domain import (
@@ -149,8 +149,14 @@ class SigningDesk:
 
     def query_original(
         self, context: ActorContext, report_version_id: str, signature_request_id: str, *, idempotency_key: str, correlation_id: str | None = None,
+        recheck: Callable[[], Any] | None = None,
     ) -> ServiceResponse:
-        """Ask the provider about the one request already sent. This never opens a second session."""
+        """Ask the provider about the one request already sent. This never opens a second session.
+
+        UC-21 passes `recheck` to repeat its duty check after the provider answered and before
+        anything is stored. It may also trace a request that already failed, and an answer that
+        changes nothing stays in its own history.
+        """
         service = self.service
         service._authorize_staff(context, {"analyst_signer", "compliance_reviewer"})
         report_version_id = require_uuid(report_version_id, "report_version_id")
@@ -185,17 +191,20 @@ class SigningDesk:
         ))
         if prior is not None:
             return prior
-        if original.status != "pending":
+        traceable = {"pending"} if recheck is None else {"pending", "failed"}
+        if original.status not in traceable:
             raise ConflictError("the original request already has a result", code="signature_already_settled")
         known_refs.discard(original.provider_transaction_id)
         found, handle = self._ask_provider(original, known_refs)
+        if recheck is not None:
+            recheck()
 
         def record(state: StoreState) -> ServiceResponse:
             again = replay(state)
             if again is not None:
                 return again
             request, now = target(state), service._clock()
-            if request.status != "pending" and not late_success(request, found):
+            if request.status not in traceable and not late_success(request, found):
                 raise ConflictError("the original request already has a result", code="signature_already_settled")
             used_refs = {
                 row.provider_transaction_id for (tenant, _), row in state.signature_requests.items()
@@ -239,7 +248,9 @@ class SigningDesk:
                 else:
                     result = "waiting" if local_found == "pending" else "unknown"
                 audit_reason = result
-                if result in {"failed", "cancelled", "not_found"}:
+                if request.status == "failed":
+                    pass  # The same failure again. The version may already carry a newer request.
+                elif result in {"failed", "cancelled", "not_found"}:
                     service._reopen_for_retry(request, version, now)
                 elif result == "established" or (
                     result != "unknown" and (request.manual_review_flagged_at is not None or request != original)
@@ -256,6 +267,9 @@ class SigningDesk:
             }
             service._record_audit(state, context, QUERY, "signature_request", request.id, request.version,
                                   correlation_id, "succeeded", audit_reason)
+            if (recheck is not None and request == original
+                    and local_found not in _ESTABLISHED | _NOT_ESTABLISHED | {"not_found"}):
+                return ServiceResponse(value)
             state.idempotency[receipt_key] = _CommandReceipt(
                 aggregate_id=request.id, tenant_id=context.tenant_id, actor_id=context.actor_id, operation=QUERY,
                 key=idempotency_key, request_sha256=fingerprint, response_status=200, response_value=value,

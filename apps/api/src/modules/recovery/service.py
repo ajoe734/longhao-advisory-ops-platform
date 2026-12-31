@@ -244,12 +244,17 @@ class RecoveryWorkbench:
         correlation_id = str(command.correlation_id)
         if action == "query_original":
             digest = sha256(f"{principal.tenant_id}:{kind}:{principal.actor_id}:{command.idempotency_key}".encode()).hexdigest()
-            result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id)
-            # Re-read HR and the owning domain after provider I/O. A remaining
-            # read role cannot substitute for the role that started the lookup.
-            current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())
-            if current_role != role:
-                raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+
+            def recheck() -> Original:
+                # Re-read HR and the owning domain after provider I/O. A remaining
+                # read role cannot substitute for the role that started the lookup.
+                current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())
+                if current_role != role:
+                    raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+                return current
+
+            result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id, recheck)
+            current = recheck()
             if kind in LOOKUP_ONLY and current != original:
                 raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
             if kind == "signature" and (current.related_id != original.related_id
