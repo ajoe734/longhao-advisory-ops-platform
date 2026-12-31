@@ -139,6 +139,10 @@ class _Outcome:
     error: DomainError | None = None
 
 
+class _ApprovalSuperseded(Exception):
+    """The original payment has a newer decision. Reopen the same refund for review."""
+
+
 class FinanceControlService:
     """M14 command/query application service for billing, reconciliation,
     revenue recognition, refunds, accounting export and control evidence.
@@ -1567,13 +1571,15 @@ class FinanceControlService:
             # Source exceptions may contain restricted data. Never propagate them to finance.
             return None
 
-    def _require_eligibility(self, result: RefundEligibility | None) -> None:
+    def _require_eligibility(self, result: RefundEligibility | None) -> RefundEligibility:
         if result is None:
             raise DependencyUnavailableError("payment eligibility unavailable", code="refund_eligibility_unavailable")
         now = self._clock()
         if (result.eligible is not True or (result.decided_at is None) != (result.expires_at is None)
-                or (result.decided_at is not None and not result.decided_at <= now < result.expires_at)):
+                or (result.decided_at is not None and result.decided_at > now)
+                or (result.expires_at is not None and now >= result.expires_at)):
             raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
+        return result
 
     @staticmethod
     def _check_refund_payment(state: StoreState, refund: Refund) -> None:
@@ -1696,9 +1702,8 @@ class FinanceControlService:
         def check_release(approved_at: datetime | None) -> RefundEligibility:
             eligibility = self._payment_eligibility(context, original_payment_id)
             if eligibility and eligibility.decided_at and (approved_at is None or eligibility.decided_at > approved_at):
-                raise ConflictError("refund requires a new approval", code="refund_reapproval_required")
-            self._require_eligibility(eligibility)
-            return eligibility
+                raise _ApprovalSuperseded
+            return self._require_eligibility(eligibility)
 
         def check_source(state: StoreState) -> None:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
@@ -1719,12 +1724,15 @@ class FinanceControlService:
             # Only a provider attestation can release a submitted attempt for retry.
             # Reconciliation is query-only, even if the provider later reports absence.
             absent = known is not None and known.status == "not_submitted"
-            dispatch = original.status == "approved" or (original.status == "submitted" and absent)
-            if dispatch:
-                check_release(approved_at)  # provider lookup can outlive the decision
+            first = original.status == "approved"
+            dispatch = (first and known is None) or (absent and original.status != "reconciliation_required")
+            eligibility = None
+            if first or dispatch:
+                # A restored approval may already have a provider result. Use it
+                # without paying again, after revalidating the payment and key.
+                eligibility = check_release(approved_at)
                 store.read(check_source)
-                if known is not None and not absent:
-                    raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
+            if dispatch:
                 eligibility = check_release(approved_at)  # last external read before committing the attempt
 
             # Commit the key before any submit. A concurrent callback, dispute or executor
@@ -1732,7 +1740,7 @@ class FinanceControlService:
             def prepare(state: StoreState) -> Refund:
                 refund = self._stored_refund(state, context.tenant_id, refund_id)
                 self._cas(refund.version, expected_version)
-                if dispatch:
+                if first or dispatch:
                     self._require_eligibility(eligibility)
                     check_source(state)
                     refund.provider_idempotency_key = provider_key
@@ -1747,9 +1755,12 @@ class FinanceControlService:
                                                      prepared.currency, prepared.original_payment_id)
             else:
                 result = known or RefundProviderResult("unknown", None, None)
+        except _ApprovalSuperseded:
+            return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, return_for_review)
+        except (TimeoutError, ConnectionError):
+            self._audit_failure(context, "execute_refund", correlation_id, "refund_provider_unavailable")
+            raise DependencyUnavailableError("refund provider unavailable", code="refund_provider_unavailable") from None
         except DomainError as exc:
-            if exc.code == "refund_reapproval_required":
-                return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, return_for_review)
             self._audit_failure(context, "execute_refund", correlation_id, exc.code)
             raise
 

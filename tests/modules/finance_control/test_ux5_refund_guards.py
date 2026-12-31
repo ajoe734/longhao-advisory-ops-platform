@@ -1,8 +1,19 @@
 """UC-16 refund safeguards through the registered M14 and M04 HTTP routes."""
+from datetime import timedelta
+from uuid import uuid4
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
 
 from modules.aml_cft.domain import ActorContext as ReviewActor
-from modules.finance_control.ports import RefundProviderResult
+from modules.finance_control.domain import ConflictError, wire_time
+from modules.finance_control.http import create_fastapi_router
+from modules.finance_control.ports import RefundEligibility, RefundProviderResult
+from tests.diagnostics.test_ux5_finance_control_persistence import (
+    ASSET, NOW, OPERATOR, PAYER, PSP, REVIEWER, TENANT, Scenario,
+)
+from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
 from tests.modules.refund.test_ux5_refund_subflow_behavior import CHECKER, MAKER, desk, harness  # noqa: F401
 
 
@@ -66,21 +77,12 @@ def test_missing_submission_proof_cannot_be_supplied_by_the_caller(desk, monkeyp
 
 
 @pytest.mark.parametrize("stage", ["approval", "after_query", "before_submit"])
-@pytest.mark.parametrize("change", ["pending", "denied", "expired", "outage", "missing", "disputed", "new_decision"])
-def test_guards_at_each_payout_boundary(stage, change, monkeypatch):
+@pytest.mark.parametrize("change", [
+    "pending", "denied", "expired", "outage", "missing", "disputed", "new_decision", "wrong_tenant", "wrong_payment",
+])
+@pytest.mark.parametrize("lookup_status", [None, "not_submitted"])
+def test_guards_at_each_payout_boundary(stage, change, lookup_status, monkeypatch):
     """Inject one transition at a time. Keep the HTTP controller, service and repository real."""
-    from datetime import timedelta
-    from uuid import uuid4
-
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from modules.finance_control.http import create_fastapi_router
-    from modules.finance_control.ports import RefundEligibility
-    from tests.diagnostics.test_ux5_finance_control_persistence import (
-        ASSET, NOW, OPERATOR, PAYER, PSP, REVIEWER, TENANT, Scenario,
-    )
-
     s = Scenario()
     invoice, payment = s.paid([(1, "100", "5")], "TWD", "synthetic-capture")
     refund = s.call("request_refund", OPERATOR, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
@@ -97,8 +99,7 @@ def test_guards_at_each_payout_boundary(stage, change, monkeypatch):
 
     def check(context, original):
         assert not s.repository._lock._is_owned()
-        checks.append(context)
-        assert original == payment["id"]
+        checks.append((context, original))
         if len(checks) == target:
             if change == "disputed":
                 dispute()
@@ -106,6 +107,10 @@ def test_guards_at_each_payout_boundary(stage, change, monkeypatch):
                 raise RuntimeError("synthetic restricted investigation")
             elif change in {"pending", "denied"}:
                 return RefundEligibility(TENANT, original, False)
+            elif change == "wrong_tenant":
+                return RefundEligibility(str(uuid4()), original, True)
+            elif change == "wrong_payment":
+                return RefundEligibility(TENANT, str(uuid4()), True)
             elif change == "expired":
                 return RefundEligibility(TENANT, original, True, NOW - timedelta(days=1), NOW)
             elif change == "new_decision":
@@ -123,6 +128,8 @@ def test_guards_at_each_payout_boundary(stage, change, monkeypatch):
     app.include_router(create_fastapi_router(s.service, lambda request: actors[request.headers["authorization"]]))
     path = f"/finance/refunds/{refund['id']}"
     s.provider.register(provider_key, RefundProviderResult("confirmed", "synthetic-ref", NOW))
+    if lookup_status:
+        s.provider.confirm_not_submitted(provider_key)
     query = s.provider.query
     queries = []
 
@@ -141,8 +148,9 @@ def test_guards_at_each_payout_boundary(stage, change, monkeypatch):
                 "Authorization": "payer", "If-Match": response.headers["etag"], "Idempotency-Key": "execute-first",
             }, json={"approval_record_id": refund["id"], "original_payment_id": payment["id"],
                      "provider_idempotency_key": provider_key, "last_provider_status": "confirmed_absent"})
-    assert response.status_code in {409, 503}, response.text
-    assert len(checks) == target - (change == "missing")
+    unavailable = change in {"outage", "missing", "wrong_tenant", "wrong_payment"}
+    assert response.status_code == (503 if unavailable else 409), response.text
+    assert checks == [(actor, payment["id"]) for actor in (REVIEWER, PAYER, PAYER)[:target - (change == "missing")]]
     assert queries == ([(provider_key, 1)] if target > 1 else [])
     assert not s.provider.submit_calls and not s.state.journals
     if stage == "approval" or change == "new_decision":
@@ -151,3 +159,51 @@ def test_guards_at_each_payout_boundary(stage, change, monkeypatch):
         assert s.state.payments[TENANT, payment["id"]].status == "disputed"
     visible = (response.text + repr(s.state.audit_events)).lower()
     assert not any(word in visible for word in ("synthetic restricted", "investigation", "clearance", "aml_"))
+
+
+@pytest.mark.parametrize("decision", [None, "deny", "approve"])
+def test_referral_after_approval_blocks_pending_denied_and_expired(desk, decision, monkeypatch):
+    approved = desk.decide(desk.request(desk.deal, 1000))
+    refer(desk, decision)
+    source = desk.harness.service("M04", "service")
+    if decision == "approve":
+        monkeypatch.setattr(source, "_clock", lambda: desk.now + timedelta(days=3650))
+    check = source.refund_payment_eligibility(
+        ReviewActor(desk.world.tenant_id, desk.harness.actor_id(CHECKER), frozenset({"finance_checker"})),
+        desk.deal["payment_id"])
+    assert check.status == {None: "pending", "deny": "denied", "approve": "expired"}[decision]
+    blocked = desk.pay_out(approved, outcome=RefundProviderResult("confirmed", "synthetic", desk.now))
+    assert blocked.status == 409 and not desk.provider.submit_calls
+    visible = (str(blocked.body) + repr(desk.harness.m14_state().audit_events)).lower()
+    for restricted in ("synthetic investigation", "synthetic_deny", "aml_", "clearance", "restriction"):
+        assert restricted not in visible
+    if check.clearance_id:
+        assert check.clearance_id not in visible
+
+
+@pytest.mark.parametrize("change", [
+    "invoice_id", "application_id", "customer_id", "currency", "amount", "provider_transaction_id",
+    "disputed", "not_captured", "reserved", "wrong_split", "partial",
+])
+def test_duplicate_requires_an_unencumbered_matching_full_capture(change):
+    s = Scenario()
+    invoice, original = s.paid([(1, "100", "5")], "TWD", "synthetic-first")
+    other = historical_checkout(s.repository, TENANT, original["id"])
+    s.call("receive_payment_webhook", PSP, {
+        "event_id": str(uuid4()), "provider_transaction_ref": "synthetic-second", "payment_intent_id": other["id"],
+        "status": "paid", "amount": invoice["total_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})
+    draft = s.draft(invoice, original, [(0, None, "100", "0", "5")])
+    if change == "reserved":
+        s.call("request_refund", OPERATOR, s.draft(invoice, other, [(0, None, "1", "0", "0")]))
+    elif change in {"wrong_split", "partial"}:
+        draft = s.draft(invoice, original, [(0, None, "101" if change == "wrong_split" else "90", "0", "4")])
+    else:
+        field, value = {
+            "disputed": ("status", "disputed"), "not_captured": ("paid_at", None),
+            "currency": ("currency", "USD"), "amount": ("amount", 104),
+            "provider_transaction_id": ("provider_transaction_id", "synthetic-first"),
+        }.get(change, (change, str(uuid4())))
+        s.repository.atomic(lambda state: setattr(state.payments[TENANT, other["id"]], field, value))
+    with pytest.raises(ConflictError) as denied:
+        s.call("request_refund", OPERATOR, draft | {"reason_code": "duplicate_charge"})
+    assert denied.value.code == "duplicate_payment_unverified" and not s.provider.submit_calls
