@@ -31,6 +31,7 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
   const page = await browser.newPage({ viewport, locale: "zh-TW", timezoneId: "Asia/Taipei" });
   const sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   const failures = [];
+  let loseRevisionReceipt = false;
   page.on("pageerror", error => failures.push(error.message));
   await page.route("**/*", async route => {
     const req = route.request();
@@ -46,6 +47,10 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
     const response = await server.fetch(url.pathname + url.search, {
       method: req.method(), headers: req.headers(), body: req.postData() ?? undefined,
     });
+    if (loseRevisionReceipt && url.pathname.endsWith("/description-revisions") && response.ok) {
+      loseRevisionReceipt = false;
+      return route.abort("failed");
+    }
     if (!response.ok) failures.push([req.method(), url.pathname, response.status]);
     const headers = Object.fromEntries(response.headers);
     delete headers["content-length"];
@@ -369,5 +374,77 @@ h.sync.result = None`);
   await click(review, "確認核定此版本");
   await read(draft, "已核准上架");
   assert.deepEqual(await server.run('result = payloads("portfolio.catalog_reassessment_required")'), handoffs);
+  // #755: leave on an actual row click, retain only edits and compare before reusing.
+  await server.run('h.accept(approved("model-d"))\nh.accept(approved("model-e"))');
+  const leave = async (target, keep) => {
+    const dialog = page.waitForEvent("dialog").then(async question => {
+      const message = question.message();
+      if (keep) await question.accept();
+      else await question.dismiss();
+      assert.match(message, /保留草稿/);
+    });
+    await Promise.all([dialog, click(target, "核對詳情")]);
+  };
+  const edit = async target => {
+    await click(target, "核對詳情");
+    await click(details, "建立說明新版");
+  };
+  const base = row("model-d"), other = row("model-e"), next = row("model-d", 2);
+  await open("product");
+  await edit(base);
+  await field(revision, "risk_disclosure_version").fill("risk-D");
+  await leave(other, true);
+  await edit(base);
+  assert.equal(await field(revision, "risk_disclosure_version").inputValue(), "risk-D");
+  await field(revision, "version").fill("copy-D");
+  await field(revision, "text").fill("保留第一版的說明");
+  await field(revision, "reason_code").fill("update_D");
+  await leave(other, true);
+  await server.run('source("model-d", 2, risk_level="high", risk_disclosure_version="risk-D2", description_text="高風險新版")');
+  await click(page.locator(".catalog-header"), "重新載入");
+  await edit(next);
+  assert.equal(await field(revision, "text").inputValue(), "高風險新版");
+  assert.equal(await button(revision, "採用已比較的草稿欄位").count(), 0);
+  await revision.getByRole("button", { name: /^比較草稿/ }).click();
+  await read(revision, "保留草稿與目前內容");
+  await capture("S02.1-draft-compare", revision);
+  await click(revision, "採用已比較的草稿欄位");
+  assert.equal(await field(revision, "text").inputValue(), "保留第一版的說明");
+  await leave(other, false);
+  await edit(next);
+  assert.equal(await field(revision, "text").inputValue(), "高風險新版");
+  await edit(base);
+  assert.equal(await field(revision, "version").inputValue(), "copy-D");
+  await capture("S02.1-draft-restored", revision);
+  await leave(other, true);
+  // Only the latest usable source can accept a new description.
+  await edit(next);
+  await revision.getByRole("button", { name: /^比較草稿/ }).click();
+  await click(revision, "採用已比較的草稿欄位");
+  loseRevisionReceipt = true;
+  await click(revision, "存成新版草稿");
+  const unknown = page.locator(".catalog-unconfirmed");
+  await click(unknown, "查詢原筆");
+  await read(unknown, "原請求可能仍在處理");
+  await capture("S02.1-draft-unknown", unknown);
+  await click(unknown, "以原鍵重送");
+  await unknown.waitFor({ state: "hidden" });
+  await next.nth(1).waitFor();
+  const [lost, replay] = server.posts("/description-revisions").slice(-2);
+  assert.equal(lost.headers["idempotency-key"], replay.headers["idempotency-key"]);
+  assert.equal(lost.body, replay.body);
+  await edit(next.last());
+  assert.equal(await field(revision, "version").inputValue(), "");
+  await open("supervisor");
+  await click(other, "評估暫停影響");
+  await field(review, "note").fill("暫停新訂閱，既有服務續行");
+  await field(review, "new_subscriptions").selectOption("stop");
+  await field(review, "existing_services").selectOption("keep_active");
+  await leave(base, true);
+  await click(other, "評估暫停影響");
+  await read(review, "已保留本版草稿");
+  await button(review, "重新查證服務影響").waitFor();
+  assert.equal(await field(review, "existing_services").inputValue(), "keep_active");
+  await capture("S02.2-pause-restored", review);
   assert.deepEqual(failures, []);
 });
