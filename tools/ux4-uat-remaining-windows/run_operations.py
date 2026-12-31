@@ -1291,6 +1291,7 @@ def _build_item_contracts(
         ],
         "F05": [
             _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
+            _rule("GET", r"^/api/v1/review-cases/([^/]+)/research-workbench$", (200,), bind_id_key="review_case_id", role="analyst"),
             _rule("GET", r"^/api/v1/review-cases/([^/]+)/research-artifacts/[^/]+$", (200,), bind_id_key="review_case_id", role="analyst"),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="upload_version", bind_id_key="review_case_id", role="analyst", body_fields={
                 "filename": "f05-revision.md", "change_summary": "F05 修訂與版本比較", "signal_text": "合成對客訊號修訂文案"}),
@@ -4439,7 +4440,6 @@ def _validate_readbacks(
         root = f"/review-cases/{ids['review_case_id']}/research-versions"
         [upload] = [r for r in responses if r["method"] == "POST" and r["path"] == f"/api/v1{root}"]
         opened = [page for page in read(f"/review-cases/{ids['review_case_id']}/research-workbench", "analyst") if page["sequence"] < upload["sequence"]]
-        require(bool(opened), "F05: the workbench was not read before the upload")
         same("base_version_id", upload["request_body"].get("base_version_id"), opened[-1]["report"]["current_version_id"])
         reviews = read(f"{root}/{ids['uploaded_version_id']}/review", method="POST")
         for reply, revision in ((read(root, "analyst", "POST")[0], ids["review_version"]), (reviews[0], ids["professional_version"])):

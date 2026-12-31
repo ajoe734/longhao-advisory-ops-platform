@@ -11,6 +11,7 @@ import {
   EXPECTED_PRODUCT_SHA,
   EXPECTED_TOOL_SHA,
   EXPECTED_UAT_PR,
+  PASSED_OPERATIONS,
   SCHEMA,
   SCOPES,
   WRITE_CONTRACTS,
@@ -107,7 +108,52 @@ function attachResponses(item, answers) {
   }
 }
 
+const sampleField = kind => {
+  if (typeof kind === "object") return sampleBody(kind);
+  if (kind.startsWith("=")) return kind.slice(1).split("|")[0];
+  return {
+    uuid: "00000000-0000-4000-8000-000000000001", hex64: "a".repeat(64), time: "2026-12-27T00:00:00.000Z", text: "synthetic", bool: true,
+    null: null, list: ["synthetic"], list0: [], uuids: ["00000000-0000-4000-8000-000000000001"], uuids0: [], int0: 0, int1: 1,
+  }[kind];
+};
+const sampleBody = shape => Object.fromEntries(
+  Object.entries(shape).filter(([key]) => !key.endsWith("?")).map(([key, kind]) => [key, sampleField(kind)]));
+
+/** The steps, requests and values PASSED_OPERATIONS asks of an item, or a not_run when no operation completes it at M. */
+function recordedOperation(id) {
+  const operation = PASSED_OPERATIONS[id];
+  if (!operation) return { status: "not_run", not_run_reason: "M 沒有可完成的操作", missing_prerequisites: ["操作入口"] };
+  const uid = n => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const ids = Object.fromEntries(operation.ids.map((key, n) =>
+    [key, key.includes("sha256") ? "a".repeat(64) : key.includes("version") && !key.endsWith("_id") ? 1 : uid(n + 1)]));
+  const fill = value => (typeof value !== "string" ? value : value.replace(/\{(\w+)\}/g, (_, key) => ids[key])
+    .replaceAll("<uuid>", uid(99)).replaceAll("<sha>", "b".repeat(64)).replaceAll("<id8>", "0".repeat(8)));
+  const observe = (expected, observed) => {
+    if (observed === undefined) return fill(expected);
+    if (observed) return observed.filter(part => !part.startsWith("!")).map(fill).join(" ");
+    const [, sign, number] = /^(>=|>|<)? ?(\d+)/.exec(expected);
+    return Number(number) + ({ "<": -1, ">": 1 }[sign] ?? 0);
+  };
+  return {
+    roles_used: operation.roles,
+    original_ids: ids,
+    ui_interactions: operation.ui.map(([type, target, detail]) => ({ type, target: fill(target), ...(detail === undefined ? {} : { detail: fill(detail) }) })),
+    http_responses: operation.http.map(line => {
+      const [method, path, status] = fill(line).split(" ");
+      const response = { method, path, status: Number(status), ...(Number(status) >= 400 ? { expected: true } : {}) };
+      if (method !== "GET") {
+        const [, shapes] = Object.entries(WRITE_CONTRACTS).find(([pattern]) => new RegExp(`^/api/v1${pattern.replaceAll("*", "[^/]+")}$`).test(path));
+        response.request_body = sampleBody(shapes[0]);
+      }
+      return response;
+    }),
+    assertions: operation.checks.map(([name, expected, observed]) =>
+      ({ check: fill(name), passed: true, expected: fill(expected), actual: observe(expected, observed) })),
+  };
+}
+
 function applyDev10Defaults(item) {
+  if (!OWN_OPERATION.has(item.id)) return Object.assign(item, recordedOperation(item.id));
   const custId = "00000000-0000-4000-8000-000000000001";
   const regId = "00000000-0000-4000-8000-000000000011";
   const replayEvId = dev10EventId("uc01-replay", regId, 2);
@@ -502,6 +548,12 @@ function makePassedItem(id, images, dir) {
   });
 }
 
+// These carry the exact steps of dev10Operation, see applyDev10Defaults.
+const OWN_OPERATION = new Set([
+  "UC-01.entry", "UC-01.recovered", "UC-02.exception", "UC-02.normal", "UC-02.recovered",
+  "UC-04.normal", "UC-04.exception", "UC-07.entry", "UC-07.normal", "UC-07.return",
+]);
+
 /** A not_run UC-03.exception with every F03 readback its reason claims. */
 function uc03Handoff() {
   const id = n => `00000000-0000-4000-8000-00000000000${n}`;
@@ -672,15 +724,42 @@ test("valid uc01 and uc01-uc07 bundles pass offline verification", () => {
       assert.equal(res.status, 0, res.stderr || res.stdout);
       const out = JSON.parse(res.stdout);
       assert.equal(out.schema, SCHEMA);
-      const missingF10 = scope === "uc01-uc07" ? 1 : 0;
+      const notRun = ops.items.filter(item => item.status === "not_run").length;
+      assert.equal(notRun, scope === "uc01-uc07" ? 6 : 1);
       assert.equal(out.total, SCOPES[scope].length);
-      assert.equal(out.passed, SCOPES[scope].length - missingF10);
-      assert.equal(out.not_run, missingF10);
+      assert.equal(out.passed, SCOPES[scope].length - notRun);
+      assert.equal(out.not_run, notRun);
       assert.equal(out.failed, 0);
       assert.equal(out.acceptance, "pending");
       assert.equal(out.visual_review_required, true);
     });
   }
+});
+
+test("every passed item without its own dev10Operation needs its recorded steps, requests, values and IDs", () => {
+  withTemp(dir => {
+    const { ops } = buildBundle(dir, "uc01-uc07");
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01-uc07"), []);
+    const rejected = (id, label, change) => {
+      const copy = structuredClone(ops);
+      change(copy.items.find(item => item.id === id));
+      assert.ok(validateEvidenceBundle(copy, "uc01-uc07").some(error => error.startsWith(`${id}:`)), `JS should reject ${id} ${label}`);
+    };
+    for (const row of ops.items) {
+      if (row.status === "not_run") {
+        rejected(row.id, "with only its status changed", item => Object.assign(item, { status: "passed", not_run_reason: null, missing_prerequisites: [] }));
+      } else if (PASSED_OPERATIONS[row.id]) {
+        for (const field of ["ui_interactions", "http_responses", "assertions"]) {
+          row[field].forEach((_, n) => rejected(row.id, `without ${field}[${n}]`, item => item[field].splice(n, 1)));
+        }
+        for (const key of PASSED_OPERATIONS[row.id].ids) rejected(row.id, `without ${key}`, item => { delete item.original_ids[key]; });
+        for (const n of row.assertions.keys()) {
+          rejected(row.id, `with another actual[${n}]`, item => { item.assertions[n].actual = "無關內容"; });
+          rejected(row.id, `with another expected and actual[${n}]`, item => Object.assign(item.assertions[n], { expected: "無關內容", actual: "無關內容" }));
+        }
+      }
+    }
+  });
 });
 
 test("rejects missing item ID", () => {
@@ -826,7 +905,7 @@ test("failed item fails strict verify, passes integrity verify with --allow-item
       target.defect_classification = "product";
       target.product_card = "UX4-PROFILE";
       receipt.item_statuses[target.id] = "failed";
-      receipt.summary.passed -= 1;
+      receipt.summary.not_run -= 1;
       receipt.summary.failed += 1;
       receipt.commands.browser = 1;
     });
@@ -853,7 +932,7 @@ test("failed item fails strict verify, passes integrity verify with --allow-item
       target.defect_classification = "product";
       target.product_card = "UX4-PROFILE";
       receipt.item_statuses[target.id] = "failed";
-      receipt.summary.passed -= 1;
+      receipt.summary.not_run -= 1;
       receipt.summary.failed += 1;
     });
     const res = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures"]);
@@ -1298,18 +1377,13 @@ test("rejects unexpected 4xx HTTP response on passed item while permitting expec
   });
 
   withTemp(dir => {
-    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
-      ops.items[1].http_responses.push({
-        method: "POST",
-        path: "/api/v1/subscriptions/applications",
-        status: 422,
-        expected: true,
-        if_match: '"1"',
-        request_body: { plan_id: "standard_member", preceding_contract_id: "bad-contract" },
-      });
+    // UC-04.return sends an invalid preceding contract on purpose.
+    const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+      const denied = ops.items.find(i => i.id === "UC-04.return").http_responses.find(r => r.status === 422);
+      Object.assign(denied, { if_match: '"1"', request_body: { plan_id: "standard_member", preceding_contract_id: "bad-contract" } });
     });
-    assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
-    const res = runVerify(dir, receiptHash, "uc01");
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01-uc07", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc01-uc07");
     assert.equal(res.status, 0, res.stderr || res.stdout);
   });
 });
@@ -2173,7 +2247,7 @@ test("UC-03 Python keeps legitimate not_run and the 35-case denominator", () => 
     const result = verify();
     assert.equal(result.status, 0);
     const { total, passed, failed, not_run } = JSON.parse(result.stdout);
-    assert.deepEqual([total, passed, failed, not_run], [35, 34, 0, 1]);
+    assert.deepEqual([total, passed, failed, not_run], [35, 29, 0, 6]);
   });
 });
 
@@ -2195,7 +2269,7 @@ test("UC-03 Python retains failed status under the existing opt-in switch only",
     const accepted = verify("--allow-item-failures");
     assert.equal(accepted.status, 0);
     const { total, passed, failed, not_run } = JSON.parse(accepted.stdout);
-    assert.deepEqual([total, passed, failed, not_run], [35, 34, 1, 0]);
+    assert.deepEqual([total, passed, failed, not_run], [35, 29, 1, 5]);
   });
 });
 

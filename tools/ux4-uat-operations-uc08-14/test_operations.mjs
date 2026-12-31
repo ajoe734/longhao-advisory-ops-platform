@@ -31,7 +31,7 @@ import {
   validateEvidenceBundle,
   verifyPublicationMatchesDelivery,
 } from "./operations.mjs";
-import { SCOPES as DEV7_SCOPES } from "../ux4-uat-operations-windows/operations.mjs";
+import { PASSED_OPERATIONS, SCOPES as DEV7_SCOPES, WRITE_CONTRACTS } from "../ux4-uat-operations-windows/operations.mjs";
 import { SCOPES as DEV9_SCOPES } from "../ux4-uat-remaining-windows/operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -57,6 +57,50 @@ const FAKE_PNG = Buffer.concat([
 
 function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
+}
+
+const sampleField = kind => {
+  if (typeof kind === "object") return sampleBody(kind);
+  if (kind.startsWith("=")) return kind.slice(1).split("|")[0];
+  return {
+    uuid: "00000000-0000-4000-8000-000000000001", hex64: "a".repeat(64), time: "2026-12-27T00:00:00.000Z", text: "synthetic", bool: true,
+    null: null, list: ["synthetic"], list0: [], uuids: ["00000000-0000-4000-8000-000000000001"], uuids0: [], int0: 0, int1: 1,
+  }[kind];
+};
+const sampleBody = shape => Object.fromEntries(
+  Object.entries(shape).filter(([key]) => !key.endsWith("?")).map(([key, kind]) => [key, sampleField(kind)]));
+
+/** The steps, requests and values PASSED_OPERATIONS asks of an item, or a not_run when no operation completes it at M. */
+function recordedOperation(id) {
+  const operation = PASSED_OPERATIONS[id];
+  if (!operation) return { status: "not_run", not_run_reason: "M 沒有可完成的操作", missing_prerequisites: ["操作入口"] };
+  const uid = n => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const ids = Object.fromEntries(operation.ids.map((key, n) =>
+    [key, key.includes("sha256") ? "a".repeat(64) : key.includes("version") && !key.endsWith("_id") ? 1 : uid(n + 1)]));
+  const fill = value => (typeof value !== "string" ? value : value.replace(/\{(\w+)\}/g, (_, key) => ids[key])
+    .replaceAll("<uuid>", uid(99)).replaceAll("<sha>", "b".repeat(64)).replaceAll("<id8>", "0".repeat(8)));
+  const observe = (expected, observed) => {
+    if (observed === undefined) return fill(expected);
+    if (observed) return observed.filter(part => !part.startsWith("!")).map(fill).join(" ");
+    const [, sign, number] = /^(>=|>|<)? ?(\d+)/.exec(expected);
+    return Number(number) + ({ "<": -1, ">": 1 }[sign] ?? 0);
+  };
+  return {
+    roles_used: operation.roles,
+    original_ids: ids,
+    ui_interactions: operation.ui.map(([type, target, detail]) => ({ type, target: fill(target), ...(detail === undefined ? {} : { detail: fill(detail) }) })),
+    http_responses: operation.http.map(line => {
+      const [method, path, status] = fill(line).split(" ");
+      const response = { method, path, status: Number(status), ...(Number(status) >= 400 ? { expected: true } : {}) };
+      if (method !== "GET") {
+        const [, shapes] = Object.entries(WRITE_CONTRACTS).find(([pattern]) => new RegExp(`^/api/v1${pattern.replaceAll("*", "[^/]+")}$`).test(path));
+        response.request_body = sampleBody(shapes[0]);
+      }
+      return response;
+    }),
+    assertions: operation.checks.map(([name, expected, observed]) =>
+      ({ check: fill(name), passed: true, expected: fill(expected), actual: observe(expected, observed) })),
+  };
 }
 
 function makePassedItem(id, images, dir) {
@@ -104,6 +148,8 @@ function makePassedItem(id, images, dir) {
     product_card: null,
     product_file: null,
     dev_fix_commit: null,
+    // UC-12.entry and UC-12.normal carry the exact steps of dev10Operation, see below.
+    ...(["UC-12.entry", "UC-12.normal"].includes(id) ? {} : recordedOperation(id)),
   };
   const cohort = (month, sample, opportunity_ids) => ({
     offer: "offer", rule_number: 1, month, segment: "新客", campaign: "批", maturity_days: 30,
@@ -171,7 +217,8 @@ function makePassedItem(id, images, dir) {
     ];
   }
   if (id === "UC-12.exception") {
-    Object.assign(item, s01Roundtrip);
+    const [s01, s02] = s01Roundtrip.http_responses;
+    item.http_responses = item.http_responses.map(row => [s01, s02].find(read => read.path === row.path) ?? row);
     item.original_ids = { source: "S01", rule_number: 1, rule_version: 1, sample: 2, denominator: 2, success_rate: null };
     item.assertions = [
       { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
@@ -227,9 +274,9 @@ function buildBundle(dir, scope, mutator) {
     commands: Object.fromEntries(SETUP_COMMANDS.map(c => [c, 0])),
     summary: {
       total: ids.length,
-      passed: ids.length,
+      passed: items.filter(item => item.status === "passed").length,
       failed: 0,
-      not_run: 0,
+      not_run: items.filter(item => item.status === "not_run").length,
       remaining_manual_matrix_not_run: 159 - ids.length,
       remaining_prototype_nav_not_run: 231,
     },
@@ -421,7 +468,9 @@ test("valid uc08-entry and uc08-uc14 bundles pass shared JS and Python validatio
       assert.equal(valRes.status, 0, valRes.stderr || valRes.stdout);
       const valOut = JSON.parse(valRes.stdout);
       assert.equal(valOut.summary.total, SCOPES[scope].length);
-      assert.equal(valOut.summary.passed, SCOPES[scope].length);
+      const notRun = ops.items.filter(item => item.status === "not_run").length;
+      assert.equal(notRun, scope === "uc08-uc14" ? 3 : 0);
+      assert.equal(valOut.summary.passed, SCOPES[scope].length - notRun);
       assert.equal(valOut.summary.remaining_manual_matrix_not_run, 159 - SCOPES[scope].length);
       assert.equal(valOut.summary.remaining_prototype_nav_not_run, 231);
 
@@ -429,11 +478,37 @@ test("valid uc08-entry and uc08-uc14 bundles pass shared JS and Python validatio
       assert.equal(verRes.status, 0, verRes.stderr || verRes.stdout);
       const verOut = JSON.parse(verRes.stdout);
       assert.equal(verOut.schema, SCHEMA);
-      assert.equal(verOut.passed, SCOPES[scope].length);
+      assert.equal(verOut.passed, SCOPES[scope].length - notRun);
       assert.equal(verOut.images_verified, SCOPES[scope].length * 2);
       assert.equal(verOut.acceptance, "pending");
     });
   }
+});
+
+test("every passed item without its own dev10Operation needs its recorded steps, requests, values and IDs", () => {
+  withTemp(dir => {
+    const { ops } = buildBundle(dir, "uc08-uc14");
+    assert.deepEqual(validateEvidenceBundle(ops, "uc08-uc14", SCOPES), []);
+    const rejected = (id, label, change) => {
+      const copy = structuredClone(ops);
+      change(copy.items.find(item => item.id === id));
+      assert.ok(validateEvidenceBundle(copy, "uc08-uc14", SCOPES).some(error => error.startsWith(`${id}:`)), `JS should reject ${id} ${label}`);
+    };
+    for (const row of ops.items) {
+      if (row.status === "not_run") {
+        rejected(row.id, "with only its status changed", item => Object.assign(item, { status: "passed", not_run_reason: null, missing_prerequisites: [] }));
+      } else if (PASSED_OPERATIONS[row.id]) {
+        for (const field of ["ui_interactions", "http_responses", "assertions"]) {
+          row[field].forEach((_, n) => rejected(row.id, `without ${field}[${n}]`, item => item[field].splice(n, 1)));
+        }
+        for (const key of PASSED_OPERATIONS[row.id].ids) rejected(row.id, `without ${key}`, item => { delete item.original_ids[key]; });
+        for (const n of row.assertions.keys()) {
+          rejected(row.id, `with another actual[${n}]`, item => { item.assertions[n].actual = "無關內容"; });
+          rejected(row.id, `with another expected and actual[${n}]`, item => Object.assign(item.assertions[n], { expected: "無關內容", actual: "無關內容" }));
+        }
+      }
+    }
+  });
 });
 
 test("rejects missing item, duplicate item, wrong SHA, tampered PNG, and unexpected 4xx", () => {
@@ -515,18 +590,12 @@ test("rejects missing item, duplicate item, wrong SHA, tampered PNG, and unexpec
   });
 
   withTemp(dir => {
-    const { ops, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
-      ops.items[0].http_responses.push({
-        method: "POST",
-        path: "/api/v1/member-portfolio-workspaces/x/portfolio",
-        status: 404,
-        expected: true,
-        if_match: '"2"',
-        request_body: { source_snapshot_id: "00000000-0000-0000-0000-000000000099", advisor_id: "00000000-0000-0000-0000-000000000001" },
-      });
+    // UC-10.return binds an unknown source on purpose.
+    const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
+      ops.items.find(i => i.id === "UC-10.return").http_responses.find(r => r.status === 404).if_match = '"2"';
     });
-    assert.deepEqual(validateEvidenceBundle(ops, "uc08-entry", SCOPES), []);
-    const res = runVerify(dir, receiptHash, "uc08-entry");
+    assert.deepEqual(validateEvidenceBundle(ops, "uc08-uc14", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc08-uc14");
     assert.equal(res.status, 0, res.stderr || res.stdout);
   });
 });
@@ -1066,7 +1135,7 @@ test("UC-08.recovered product defect (UX5-DELIVERY, HTTP 403) passes allow-item-
       target.product_card = "UX5-DELIVERY";
       target.product_file = "apps/api/src/modules/publication/service.py";
       receipt.item_statuses["UC-08.recovered"] = "failed";
-      receipt.summary.passed -= 1;
+      receipt.summary.not_run -= 1;
       receipt.summary.failed += 1;
     });
 
@@ -1075,7 +1144,7 @@ test("UC-08.recovered product defect (UX5-DELIVERY, HTTP 403) passes allow-item-
     const allowed = runVerify(dir, receiptHash, "uc08-uc14", ["--allow-item-failures"]);
     assert.equal(allowed.status, 0, allowed.stderr || allowed.stdout);
     const allowedOut = JSON.parse(allowed.stdout);
-    assert.equal(allowedOut.passed, 34);
+    assert.equal(allowedOut.passed, 32);
     assert.equal(allowedOut.failed, 1);
 
     const strict = runVerify(dir, receiptHash, "uc08-uc14");
