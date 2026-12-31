@@ -64,6 +64,7 @@ from control_plane.infra.task_board_repo import parse_single_object  # noqa: E40
 from control_plane.infra.approval_repo import ApprovalRepository
 from control_plane.infra.runtime_repo import (
     has_forgotten_runs,
+    read_state_document,
     refuse_incomplete_state,
     run_was_dropped,
     runtime_state_lock,
@@ -2325,7 +2326,7 @@ def _guard_runtime_continuation_holds(
                 raise SystemExit(f"Task has a {label}; cannot continue engineering handoff")
 
 
-def _archive_continued_review(task: dict[str, Any], timestamp: str, generation: str) -> None:
+def _archive_continued_review(task: dict[str, Any], timestamp: str, generation: str, sha: str) -> None:
     """Only a validated replacement handoff retires the decision and the authority to repair."""
     continuation = task.pop("engineering_continuation")
     request = task.pop("acceptance_review_request")
@@ -2347,7 +2348,7 @@ def _archive_continued_review(task: dict[str, Any], timestamp: str, generation: 
         "settled_at": timestamp, "settled_by": task["owner"], "settled_via": "handoff",
         "settled_reason": continuation["reason"], "engineering_continuation": continuation,
         "handoff_owner": task["owner"], "handoff_reviewer": task["reviewer"],
-        "next_candidate_generation": generation,
+        "next_candidate_generation": generation, "next_candidate_sha": sha,
     })
 
 
@@ -3365,7 +3366,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         proposed = {**task, **handoff, "candidate_review_handoff": handoff}
         if _source_independent(proposed, to_agent, ROOT) is not True:
             raise SystemExit("Replacement candidate requires an independent reviewer")
-        _archive_continued_review(task, timestamp, generation)
+        _archive_continued_review(task, timestamp, generation, candidate_sha)
     clear_candidate_evidence(task)
     task.update(handoff)
     task["candidate_review_handoff"] = handoff
@@ -4363,6 +4364,21 @@ class _StatusCommandExecutor(TaskBoardCommandExecutor):
             if is_failed_evidence_request(task.get("acceptance_review_request")):
                 raise SystemExit("This worker was not dispatched for the failed evidence request")
         TaskBoardCommandExecutor._guard_worker_command(state, command, args)
+        if args and os.environ.get("ORCH_RUN_ID"):
+            task = get_task(state, args[0]) or {}
+            if "engineering_continuation" in task:
+                _guard_continuation_worker(task)
+                if os.environ.get("ORCH_DISPATCH_CANDIDATE_SHA", "") != (task.get("candidate_sha") or ""):
+                    raise SystemExit("Engineering candidate changed; discard stale attempt")
+                # Start, progress and handoff recheck the lease under the commit locks.
+                # Notes and stop reports must also come from this repair, even at the old generation.
+                if command in {"note", "blocker", "system-block"}:
+                    runtime, _, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
+                    try:
+                        leases = read_state_document(runtime) or {}
+                    except (OSError, ValueError) as exc:
+                        raise SystemExit(f"Cannot verify continuation lease: {exc}") from exc
+                    _continuation_owner_lease(runtime, leases, {row["id"]: row for row in state["tasks"]}, task)
 
 
 def execute_command(command: str, args: list[str]) -> Any:

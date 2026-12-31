@@ -7087,28 +7087,39 @@ def _account_for_result_file(worker: dict[str, Any], settled_as: str) -> None:
         worker["consumed_report_id"] = outcome_id(str(worker.get("run_id") or ""), reported)
 
 
+def _repair_receipt_matches(
+    asked: Mapping[str, Any], task: Mapping[str, Any], receipt: Mapping[str, Any],
+) -> bool:
+    """The owner can end on the retained candidate, or advance to the one that archived this ruling."""
+    repair = asked.get("engineering_continuation")
+    if (not isinstance(repair, Mapping) or receipt.get("role") != "owner"
+            or receipt.get("agent") != repair.get("owner") or repair.get("task_id") != task.get("id")):
+        return False
+    if receipt.get("command") == "handoff":
+        return receipt.get("outcome") == "advanced" and any(
+            entry.get("engineering_continuation") == repair
+            and entry.get("next_candidate_generation") == receipt.get("candidate_generation")
+            and entry.get("next_candidate_sha") == receipt.get("candidate_sha")
+            for entry in task.get("acceptance_review_history", []) if isinstance(entry, dict)
+        )
+    return (receipt.get("command") in {"progress", "blocker", "system-block"}
+            and task.get("engineering_continuation") == repair
+            and all(receipt.get(k) == asked.get(k) == task.get(k) for k in ("candidate_generation", "candidate_sha")))
+
+
 def _reported_end(worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """The receipt that ends exactly this attempt, or None as long as the board has none."""
     settled = delivery_receipt(str(worker.get("run_id") or ""), worker, task)
     if settled is None:
         return None
     asked = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
-    if is_failed_evidence_request(asked.get("acceptance_review_request")):
-        if "engineering_continuation" in asked:
-            receipt = settled[1]
-            if receipt.get("role") != "owner" or receipt.get("agent") != asked["engineering_continuation"]["owner"]:
-                return None
-            if receipt.get("command") == "handoff":
-                if not any(
-                    entry.get("engineering_continuation") == asked["engineering_continuation"]
-                    and entry.get("next_candidate_generation") == receipt.get("candidate_generation")
-                    for entry in task.get("acceptance_review_history", []) if isinstance(entry, dict)
-                ):
-                    return None
-            elif receipt.get("candidate_generation") != asked.get("candidate_generation"):
-                return None
-        elif not _failed_review_receipt_matches(worker, task):
+    if "engineering_continuation" in asked:
+        if not _repair_receipt_matches(asked, task, settled[1]):
             return None
+    elif is_failed_evidence_request(asked.get("acceptance_review_request")) and not _failed_review_receipt_matches(
+        worker, task
+    ):
+        return None
     return settled[1]  # It can be under the name of its reservation.
 
 
@@ -7199,8 +7210,10 @@ def finalize_exited_worker(
     if receipt is None and not failed_review:
         # It has exited, so what it reported on the way is its last word, if it is its own.
         receipt = (fresh_task.get("worker_outcomes") or {}).get(run_id)
-        if receipt and delivery_receipt(run_id, worker, {"worker_outcomes": {run_id: {**receipt, "final": True}}}) is None:
-            receipt = None
+        if receipt:
+            closing = {**fresh_task, "worker_outcomes": {run_id: {**receipt, "final": True}}}
+            if _reported_end(worker, closing) is None:
+                receipt = None
     if receipt and receipt.get("outcome") in {"advanced", "blocked", "progress"}:
         _consume_receipt(config, state, worker, receipt, fresh_tasks, now=now)
         return True
