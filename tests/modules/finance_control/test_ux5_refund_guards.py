@@ -118,6 +118,47 @@ def test_missing_submission_proof_cannot_be_supplied_by_the_caller(desk, monkeyp
     assert not desk.journals(approved)
 
 
+@pytest.mark.parametrize("change", ["missing", "pending", "new_decision", "disputed"])
+def test_recovered_attempt_keeps_its_key_when_release_is_blocked(desk, monkeypatch, change):
+    approved = desk.decide(desk.request(desk.deal, 1000))
+    snapshot = desk.harness.m14_state()
+    key = "synthetic-recovered"
+    sent = desk.pay_out(approved, key=key, outcome="timeout")
+    assert sent.body["state"] == "reconciliation_required"
+    # Restore only finance. The provider still knows the original transfer.
+    desk.world.modules["M14"].repository.replace_for_test(snapshot)
+    assert desk.provider.query(key).status == "unknown"
+    with monkeypatch.context() as gate:
+        if change == "missing":
+            gate.setattr(desk.harness.service("M14", "service"), "refund_eligibility", None)
+        elif change == "disputed":
+            query = desk.provider.query
+
+            def dispute_during_lookup(original):
+                assert desk.notify(desk.deal["payment_id"], "disputed")[1].body["status"] == "accepted"
+                return query(original)
+
+            gate.setattr(desk.provider, "query", dispute_during_lookup)
+        else:
+            refer(desk, "approve" if change == "new_decision" else None)
+        blocked = desk.pay_out(approved, key=key)
+        assert blocked.status == (503 if change == "missing" else 409)
+    held = desk.read(approved)
+    assert held.body["state"] == "reconciliation_required" and not desk.journals(held)
+    assert desk.preview(desk.draft(desk.deal, 1000)).status == 409
+    desk.refused(desk.pay_out(held, key="synthetic-replacement"), 409, "provider_idempotency_key_mismatch")
+    with monkeypatch.context() as line:
+        line.setattr(desk.provider, "query", lambda original: None)
+        held = desk.pay_out(held, key=key)
+        assert held.body["state"] == "reconciliation_required"
+    settled = desk.pay_out(held, key=key, outcome=RefundProviderResult("confirmed", "synthetic-late", desk.now))
+    assert settled.body["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == [key]
+    assert len(desk.journals(settled)) == len(desk.confirmations(settled)) == 1
+    if change == "disputed":
+        assert desk.trace(desk.deal["payment_id"])["payment_state"] == "disputed"
+
+
 @pytest.mark.parametrize("stage", ["approval", "after_query", "before_submit"])
 @pytest.mark.parametrize("change", [
     "pending", "denied", "expired", "outage", "missing", "disputed", "new_decision", "wrong_tenant", "wrong_payment",
