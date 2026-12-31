@@ -1,0 +1,148 @@
+name: UX5 Dev Preview browser evidence
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-dev-preview-browser.yml"
+      - "tools/ux5-dev-preview-browser/**"
+  workflow_dispatch:
+    inputs:
+      product_sha:
+        description: Pinned full product commit matching VM 8181
+        required: false
+        default: ba92e17602bb4f66f6f757eb70810345b0fa29fb
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ux5-dev-preview-browser:
+    # Runs an isolated loopback instance inside the hosted runner (NOT VM 127.0.0.1:8181).
+    if: >-
+      github.repository == 'ajoe734/longhao-advisory-ops-platform' &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: ${{ inputs.product_sha || 'ba92e17602bb4f66f6f757eb70810345b0fa29fb' }}
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Keep checked out bytes and long paths unchanged
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out tool candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out pinned product revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tool and product full SHAs separately
+        run: |
+          set -euo pipefail
+          actual_tool=$(git -C tool rev-parse HEAD)
+          actual_product=$(git -C product rev-parse HEAD)
+          echo "tool_sha=$actual_tool expected=$TOOL_SHA"
+          echo "product_sha=$actual_product expected=$PRODUCT_SHA"
+          test "$actual_tool" = "$TOOL_SHA"
+          test "$actual_product" = "$PRODUCT_SHA"
+          test -z "$(git -C tool status --porcelain)"
+          test -z "$(git -C product status --porcelain)"
+          {
+            echo "### UX5 Dev Preview browser evidence"
+            echo
+            echo "- Run \`$GITHUB_RUN_ID\`, attempt \`$GITHUB_RUN_ATTEMPT\`"
+            echo "- Product SHA (pinned VM 8181 version): \`$actual_product\`"
+            echo "- Tool SHA: \`$actual_tool\`"
+            echo "- Instance boundary: hosted runner loopback (separate from VM \`127.0.0.1:8181\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+
+      - name: Offline strict receipt and negative tests
+        run: |
+          node --check tool/tools/ux5-dev-preview-browser/preview.mjs
+          python3 -B -m unittest discover -s tool/tools/ux5-dev-preview-browser -p 'test_receipt.py' -v
+
+      - name: Install pinned product API and build admin dist
+        run: |
+          set -euo pipefail
+          python3 -m venv .product-env
+          .product-env/bin/python -m pip install -r product/requirements-dev.txt -e product/apps/api
+          npm install --prefix product/apps/admin --ignore-scripts --no-package-lock --no-audit --no-fund
+          npm run build --prefix product/apps/admin
+
+      - name: Verify Traditional Chinese fonts for Chrome screenshots
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-cjk
+          fc-list :lang=zh-tw family | grep -F "Noto Sans CJK TC"
+
+      - name: Collect S00.2, S05.1, and S14.1 in hosted Chrome
+        run: |
+          set -euo pipefail
+          .product-env/bin/python -X utf8 -B tool/tools/ux5-dev-preview-browser/run_preview.py collect \
+            --product product \
+            --tool tool \
+            --out evidence \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --channel chrome \
+            --vm-doc tool/evidence/ux5-dev-preview.md 2>&1 | tee console.txt
+
+      - name: Verify receipt and originals against console digest
+        if: always()
+        run: |
+          set -euo pipefail
+          digest=$(sed -n 's/^Receipt SHA256 \([a-f0-9]\{64\}\)\r\{0,1\}$/\1/p' console.txt)
+          test -n "$digest"
+          python3 -X utf8 -B tool/tools/ux5-dev-preview-browser/run_preview.py verify \
+            --dir evidence \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --channel chrome \
+            --receipt-sha256 "$digest" \
+            --vm-doc tool/evidence/ux5-dev-preview.md
+
+      - name: Upload sanitized browser originals
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ux5-dev-preview-browser-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            console.txt
+            evidence/
+          if-no-files-found: error
+          retention-days: 14
