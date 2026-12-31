@@ -1,42 +1,7 @@
 // UI-02 / UI-04 → UI-08 in the production App. Only HTTP responses are synthetic.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test, { after } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-// SERVICE owns the live screen. Build the real caller with its proposed change in
-// an isolated admin tree. After integration the reverse check accepts that exact change.
-const root = mkdtempSync(join(tmpdir(), "matching-ui-"));
-after(() => rmSync(root, { recursive: true, force: true }));
-const source = fileURLToPath(new URL("../../../apps/admin/", import.meta.url));
-const admin = join(root, "apps/admin");
-for (const name of ["src", "tests/matching-host.mjs", "index.html", "package.json", "vite.config.ts", "tsconfig.app.json"]) {
-  cpSync(join(source, name), join(admin, name), { recursive: true });
-}
-symlinkSync(join(source, "node_modules"), join(admin, "node_modules"), "junction");
-const patch = fileURLToPath(new URL("./handoff/revocation-host.patch", import.meta.url));
-const apply = (...args) => execFileSync("git", ["apply", ...args, patch], { cwd: root, stdio: "pipe" });
-// A live-host run must never repair the checkout before testing it.
-if (process.env.MATCHING_LIVE_HOST === "1") {
-  console.info("Testing the checked-out screen without applying the SERVICE patch");
-} else {
-  try {
-    apply("--whitespace=error");
-    console.info("Testing the proposed SERVICE patch in an isolated copy");
-  } catch {
-    apply("--reverse", "--check");
-    console.info("Testing the checked-out screen with the SERVICE change already present");
-  }
-}
-if (process.env.MATCHING_CHECK_TYPES === "1") {
-  execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.app.json",
-    "--noEmit", "--tsBuildInfoFile", join(root, "app.tsbuildinfo")], { cwd: admin, stdio: "inherit" });
-}
-const { button, customer, noMatch, other, path, receipt, record, startMatching, until } =
-  await import(pathToFileURL(join(admin, "tests/matching-host.mjs")));
+import test from "node:test";
+import { button, customer, noMatch, other, path, receipt, record, startMatching, until } from "../../../apps/admin/tests/matching-host.mjs";
 
 const application = "00000000-0000-0000-0000-00000000002a";
 const original = { id: noMatch.assessment_ref, customer_id: customer, application_id: application,
