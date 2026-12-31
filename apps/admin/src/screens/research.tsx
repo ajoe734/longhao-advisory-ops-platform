@@ -9,7 +9,8 @@ import { INBOX_PATH, inboxLink } from "../features/decision/view";
 import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
 import { M06ApiError, FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
-import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
+import type { Page as M06Page, ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
+import { prepareFreeze } from "../features/report_signature/prepareFreeze";
 import { FetchM07Api, ReportWorkbenchView, SignWorkspace, failedState as m07Failed } from "../features/report_signature";
 import type { ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
 import { CorrectionWorkspace, FetchM08Api, PublicationMonitor, failedState as m08Failed } from "../features/publication";
@@ -179,22 +180,34 @@ function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M06
-export function ReviewQueueScreen({ fetcher, identity }: ScreenProps) {
+export function ReviewQueueScreen(props: ScreenProps) {
+  const { identity } = props;
+  return <ScopedReviewQueue key={JSON.stringify([identity?.key, identity?.actor_id, identity?.roles])} {...props} />;
+}
+
+function ScopedReviewQueue({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM06Api("/api/v1", fetcher), [fetcher]);
   const [filter, setFilter] = useState("");
-  const plainAnalyst = Boolean(
-    identity?.roles.includes("analyst")
-    && !identity.roles.includes("analyst_reviewer")
-    && !identity.roles.includes("research_supervisor")
-    && !identity.roles.includes("compliance_reviewer"),
-  );
-  const [state] = useViewState<M06View<ReviewCase[]>>(
-    () => api.listReviewCases({ state: filter || undefined, limit: 50, assignedToMe: plainAnalyst ? true : undefined }).then((page) => page.items.length
-      ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "沒有覆核案件。" })
+  const pages = useCursorPagination();
+  const plainAnalyst = Boolean(identity?.roles.includes("analyst") && !identity.roles.includes("analyst_reviewer"));
+  const [state, reload] = useViewState<M06View<ReviewCase[]> & { page?: M06Page<ReviewCase> }>(
+    () => api.listReviewCases({
+      state: filter || undefined, limit: 50, assignedToMe: plainAnalyst ? true : undefined, cursor: pages.cursor, asOf: pages.asOf,
+    }).then((page) => page.items.length
+      ? { kind: "ready" as const, value: page.items, page } : { kind: "empty" as const, message: "沒有覆核案件。" })
       .catch((failure) => m06Failed<ReviewCase[]>(failure)),
-    { kind: "loading" }, [api, filter, plainAnalyst],
+    { kind: "loading" }, [api, filter, plainAnalyst, pages.cursor, pages.asOf],
   );
-  return <ReviewQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/reviews/${id}`)} />;
+  const page = state.page;
+  return <>
+    <ReviewQueue state={state} onSearch={({ state }) => { setFilter(state); pages.reset(); reload(); }}
+      onOpen={(id) => navigate(`/reviews/${id}`)} />
+    {(page?.next_cursor || pages.canGoPrevious) && state.kind !== "denied" && <nav aria-label="研究覆核分頁">
+      <p role="status">覆核案件第 {pages.pageNumber} 頁</p>
+      <button disabled={!pages.canGoPrevious || state.kind === "loading"} onClick={pages.previous}>上一頁</button>
+      <button disabled={!page?.next_cursor} onClick={() => page?.next_cursor && pages.next(page.next_cursor, page.as_of)}>下一頁</button>
+    </nav>}
+  </>;
 }
 
 export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: ScreenProps) {
@@ -278,7 +291,12 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
 }
 
 // ------------------------------------------------------------------- M07
-export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
+export function ReportVersionsScreen(props: ScreenProps) {
+  const { identity } = props;
+  return <ScopedReportVersions key={JSON.stringify([props.path, identity?.key, identity?.actor_id, identity?.roles])} {...props} />;
+}
+
+function ScopedReportVersions({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
@@ -293,41 +311,44 @@ export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
       : Promise.resolve({ kind: "empty" as const, message: "請從研究案件或既有深連結開啟報告版本。" }),
     { kind: "loading" }, [api, id, versionPagination.cursor],
   );
+  const pending = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    setError(null);
+    return () => { pending.current = null; };
+  }, [api, id, versionPagination.cursor]);
   const freeze = async (versionId: string) => {
+    if (pending.current || state.kind !== "ready" || state.value.report.id !== id) return;
+    const viewed = state.value.versions.find(row => row.id === versionId);
+    if (!viewed?.allowed_actions.includes("freeze_report_version")) return;
+    const attempt = Symbol();
+    pending.current = attempt;
     try {
-      const current = await api.getReportVersion(versionId);
-      let requiredReviewIds = current.value.required_review_ids;
-      if (!requiredReviewIds.length) {
-        const pkg = await api.getSigningPackage(versionId);
-        const latest = new Map(pkg.reviews.map((row) => [row.review_type, row]));
-        requiredReviewIds = [...latest.values()]
-          .filter((row) => row.decision === "approve" && typeof row.id === "string" && row.id.length > 0)
-          .map((row) => row.id as string);
-      }
-      if (!requiredReviewIds.length) {
-        setError("尚未取得核准的必要覆核紀錄，無法凍結此版本。");
-        return;
-      }
-      await api.freezeReportVersion(versionId, current.etag, {
-        report_content_sha256: current.value.report_content_sha256,
-        bundle_manifest_sha256: current.value.bundle_manifest_sha256,
-        required_review_ids: requiredReviewIds,
-        canonicalization: "RFC8785",
-      }, idempotencyKey("freeze_report_version"));
+      const { etag, body } = await prepareFreeze(api, state.value.report, viewed, () => pending.current === attempt);
+      if (pending.current !== attempt) return;
+      await api.freezeReportVersion(versionId, etag, body, idempotencyKey("freeze_report_version"));
+      if (pending.current !== attempt) return;
       setError(null);
       versionPagination.reset();
       reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) {
+      if (pending.current === attempt) setError(describe(failure));
+    } finally {
+      if (pending.current === attempt) pending.current = null;
+    }
   };
-  return <><ActionError error={error} /><ReportWorkbenchView
-    state={state}
-    onReload={reload}
-    onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)}
-    onFreeze={freeze}
-    pageNumber={versionPagination.pageNumber}
-    onNextPage={versionPagination.next}
-    onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}
-  /></>;
+  return <>
+    <ActionError error={error} />
+    {error && <button onClick={() => { setError(null); reload(); }}>重新載入版本並核對</button>}
+    <ReportWorkbenchView
+      state={state}
+      onReload={reload}
+      onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)}
+      onFreeze={freeze}
+      pageNumber={versionPagination.pageNumber}
+      onNextPage={versionPagination.next}
+      onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}
+    />
+  </>;
 }
 
 export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
