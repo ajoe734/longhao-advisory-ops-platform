@@ -478,17 +478,20 @@ def failed_evidence_continuation_snapshot(
     return None
 
 
-def continuation_binding(task: Mapping[str, Any], snapshot: Mapping[str, Any]) -> dict[str, str]:
+def engineering_continuation(
+    task: Mapping[str, Any], snapshot: Mapping[str, Any], *, via: str, at: str, reason: str,
+) -> dict[str, str]:
     """Identify the ruling without copying the delivery into the routing record."""
     facts = {key: task.get(key) for key in (
         "acceptance_review_request", "acceptance_review_history", "candidate_review_handoff",
         "quick_check_status", "full_check_status", "full_check_run_url", "previous_owners", "seat_fallbacks",
     )}
-    encoded = json.dumps([snapshot, facts], sort_keys=True, separators=(",", ":"))
+    encoded = json.dumps([snapshot, facts, via, at, reason], sort_keys=True, separators=(",", ":"))
     return {
         **{key: snapshot[key] for key in (
             "task_id", "owner", "reviewer", "request_id", "candidate_sha", "candidate_generation",
         )},
+        "by": "Supervisor", "via": via, "at": at, "reason": reason,
         "ruling_digest": hashlib.sha256(encoded.encode("ascii")).hexdigest(),
     }
 
@@ -498,7 +501,6 @@ def current_engineering_continuation(task: Mapping[str, Any]) -> Mapping[str, An
     record = task.get("engineering_continuation")
     if (not isinstance(record, Mapping) or record.get("by") != "Supervisor"
             or _parse_aware_timestamp(record.get("at")) is None
-            or not _is_trimmed_non_empty(record.get("id"))
             or not isinstance(record.get("reason"), str) or not record["reason"].strip()
             or task.get("status") != "in_progress" or task.get("waiting_for") is not None
             or not isinstance(task.get("acceptance_review_history", []), list)):
@@ -512,9 +514,12 @@ def current_engineering_continuation(task: Mapping[str, Any]) -> Mapping[str, An
         snapshot = failed_evidence_continuation_snapshot(task)
     else:
         return None
-    if snapshot is None or any(record.get(k) != v for k, v in continuation_binding(task, snapshot).items()):
+    if snapshot is None:
         return None
-    return record
+    expected = engineering_continuation(
+        task, snapshot, via=record["via"], at=record["at"], reason=record["reason"],
+    )
+    return record if record == expected else None
 
 
 def unsettled_failed_evidence_history_entry(task: Mapping[str, Any]) -> Mapping[str, Any] | None:

@@ -46,7 +46,7 @@ from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_HOLD_FIELDS,
     CardNotNamed,
     cards_of_lease,
-    continuation_binding,
+    engineering_continuation,
     current_engineering_continuation,
     development_receipt,
     dependencies_satisfied,
@@ -2266,15 +2266,6 @@ def _guard_runtime_continuation_holds(task_id: str) -> None:
                 raise SystemExit(f"Task has a {label}; cannot continue engineering handoff")
 
 
-def _record_engineering_continuation(
-    task: dict[str, Any], snapshot: dict[str, Any], *, timestamp: str, reason: str, via: str,
-) -> None:
-    task["engineering_continuation"] = {
-        **continuation_binding(task, snapshot),
-        "id": uuid.uuid4().hex, "by": "Supervisor", "at": timestamp, "reason": reason, "via": via,
-    }
-
-
 def _archive_continued_review(task: dict[str, Any], timestamp: str, generation: str) -> None:
     """Only a validated replacement handoff retires the decision and the authority to repair."""
     continuation = task.pop("engineering_continuation")
@@ -2401,8 +2392,11 @@ def _validate_failed_evidence_continuation(
     if request["state"] == "invalidated":
         previous = unsettled_failed_evidence_history_entry(task)
         if (previous is None or previous is not history[-1]
-                or previous.get("request_id") != request["request_id"]
-                or previous.get("state") != request["previous_state"]):
+                or previous.get("state") != request["previous_state"]
+                or any(previous.get(k) != request.get(k) for k in (
+                    "request_id", "task_id", "candidate_sha", "candidate_branch", "candidate_generation",
+                    "owner", "reviewer", "reason", "evidence_ref", "resolved_by", "resolved_at", "resolution",
+                ))):
             raise SystemExit("Invalidated assessment does not match its original history")
     elif any(is_failed_evidence_request(entry) and entry.get("request_id") == request["request_id"]
              for entry in history):
@@ -2452,8 +2446,6 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
-    if "engineering_continuation" in task:
-        raise SystemExit("Engineering continuation already recorded")
     transferring_acceptance = status == "acceptance" and not reviewer_changed
     if owner_changed and not transferring_acceptance and status not in {"backlog", "todo", "in_progress"}:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
@@ -2463,7 +2455,7 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     request = task.get("acceptance_review_request")
     supplied_snapshot_raw = os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip()
     continuing_failed_evidence = not transferring_acceptance and (
-        is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
+        "engineering_continuation" in task or is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
     )
 
     handoff_to = ""
@@ -2485,6 +2477,8 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         )
         handoff_from, handoff_to = old_owner, owner
     elif continuing_failed_evidence:
+        if not message.strip():
+            raise SystemExit("Engineering continuation requires a reason")
         snapshot, handoff_from, handoff_to = _validate_failed_evidence_continuation(
             state,
             task,
@@ -2529,7 +2523,9 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     if continuing_failed_evidence:
-        _record_engineering_continuation(task, snapshot, timestamp=timestamp, reason=message, via="reassign")
+        task["engineering_continuation"] = engineering_continuation(
+            task, snapshot, via="reassign", at=timestamp, reason=message,
+        )
     if transferring_acceptance and owner_changed and old_owner:
         _keep_former_owner(task, old_owner)
     if transferring_acceptance:
@@ -2542,17 +2538,18 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             later = previous_update.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
             timestamp = later.isoformat().replace("+00:00", "Z")
 
-    task["owner"] = owner
-    task["reviewer"] = reviewer
-    if not continuing_failed_evidence and owner_changed and os.environ.get("TASK_REASSIGN_REOPEN") == "1":
-        task["status"] = "todo"
-        clear_candidate_evidence(task)
+    if not continuing_failed_evidence:
+        task["owner"] = owner
+        task["reviewer"] = reviewer
+        task.setdefault("candidate_lifecycle_version", 1)
+        if owner_changed and os.environ.get("TASK_REASSIGN_REOPEN") == "1":
+            task["status"] = "todo"
+            clear_candidate_evidence(task)
     task["last_update"] = timestamp
     # A claim-bound transfer hands over the current instructions unchanged.
     # Its message stays in the activity log.
     if claim is None or continuing_failed_evidence or not task.get("next"):
         task["next"] = message
-    task.setdefault("candidate_lifecycle_version", 1)
 
     evidence_ref = os.environ.get("TASK_EVIDENCE_REF", "").strip()
     if evidence_ref:
@@ -2639,7 +2636,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     request = task.get("acceptance_review_request")
     supplied_snapshot_raw = os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip()
     continuing_failed_evidence = not resume_basis and (
-        is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
+        "engineering_continuation" in task or is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
     )
     if (
         not resume_basis
@@ -2655,6 +2652,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         validate_candidate_ci_resume(state, task, resume_status, resume_basis)
     helper_id = os.environ.get("TASK_RESUME_HELPER_ID", "").strip()
     if continuing_failed_evidence:
+        if not message.strip():
+            raise SystemExit("Engineering continuation requires a reason")
         if helper_id:
             raise SystemExit("Failed evidence continuation cannot use a helper resume")
         if resume_status != "in_progress":
@@ -2677,7 +2676,9 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit(f"Cannot resume {task_id} via {helper_id}: {reason}")
     timestamp = iso_now()
     if continuing_failed_evidence:
-        _record_engineering_continuation(task, snapshot, timestamp=timestamp, reason=message, via="resume-blocked")
+        task["engineering_continuation"] = engineering_continuation(
+            task, snapshot, via="resume-blocked", at=timestamp, reason=message,
+        )
         state.setdefault("handoffs", []).append(
             {
                 "task_id": task_id,
@@ -2692,7 +2693,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("waiting_for", None)
-    task.setdefault("candidate_lifecycle_version", 1)
+    if not continuing_failed_evidence:
+        task.setdefault("candidate_lifecycle_version", 1)
     # For candidate CI recovery this resolves exactly the fingerprinted set,
     # re-read under the same lock above.
     mark_blockers_resolved(state, task_id)

@@ -667,6 +667,8 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(self.delivery(self.task()), before)
         self.assertEqual(self.decision().target_agent, "Codex")
         self.assert_unchanged("reassign", "Codex", "Codex2", message, **env)
+        self.assert_unchanged("assign", "Codex", "Codex2", TASK_METADATA_JSON=json.dumps(
+            {"engineering_continuation": self.task()["engineering_continuation"]}))
 
     def test_continuation_cannot_change_seats_even_if_eligible(self):
         board = self.board()
@@ -713,6 +715,14 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                 runtime.save_runtime_state(self.config, state)
                 state = runtime.load_runtime_state(self.config)
                 self.assertEqual(self.delivery(self.task()), before)
+            if not deliver.called:
+                current = self.task()
+                self.fail(
+                    f"Expected one owner delivery, got none. "
+                    f"Owner eligible={runtime.task_is_dispatch_eligible_for_agent(current, current['owner'])}, "
+                    f"failed review available={runtime._failed_review_available(self.config, state, current, {})}, "
+                    f"events={len(runtime.load_event_queue(self.config))}"
+                )
             deliver.assert_called_once()
             self.assertEqual(state["workers"]["fix"]["agent_id"], "codex")
             self.assertEqual(len(runtime.load_event_queue(self.config)), 1)
@@ -815,12 +825,14 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         state = Path(self.config["paths"]["state_file"])
         approvals = Path(self.config["paths"]["approval_queue"])
         lease = {"task_id": "OTHER", "request_snapshot": {"metadata": {"task": {"id": "TOOL"}}}}
+        initial = self.path.read_bytes()
         for status, pauses, pending in (
             ("running", [], []), ("manual_pending", [], []),
             ("completed", [{"worker_run_id": "w"}], []),
             ("completed", [], [{"worker_run_id": "w"}]),
         ):
             with self.subTest(status=status, pauses=pauses, pending=pending):
+                self.path.write_bytes(initial)
                 state.write_text(json.dumps({"workers": {"w": {**lease, "status": status}},
                                              "dispatch_pauses": pauses}))
                 approvals.write_text(json.dumps({"pending": pending}))
@@ -950,6 +962,8 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
             *({"acceptance_review_request": {**request, key: "drift"}} for key in (
                 "request_id", "candidate_sha", "resolved_by", "resolution", "reason", "evidence_ref", "resolved_run_id"
             )),
+            {"engineering_continuation": {**record, "via": "resume-blocked"}},
+            {"engineering_continuation": {**record, "reason": "Different instruction"}},
             {"engineering_continuation": None}, {"acceptance_review_request": None},
             {"candidate_review_handoff": None}, {"candidate_generation": "new"}, {"ci_sha": new_sha},
             {"full_check_status": "success"}, {"acceptance_review_history": []}, {"manual_hold": True},
