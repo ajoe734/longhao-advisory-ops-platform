@@ -897,6 +897,57 @@ def test_host_refund_uses_a_trusted_source_and_rechecks_after_restart(desk):
     assert checks == [(TENANT, original, kind) for kind in ("staff", "service", "staff", "service", "service")]
 
 
+@pytest.mark.parametrize("stage", ["approval", "after_query", "before_submit"])
+def test_a_refusal_at_each_release_check_is_durable_and_submits_nothing(desk, monkeypatch, stage):
+    """Review changes first, then a dispute, each arriving at the same check and followed by a crash."""
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-guarded")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    clear, target = FakeRefundEligibility().refund_payment_eligibility, {"approval": 1, "after_query": 1, "before_submit": 2}[stage]
+    key = "provider-guarded"
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-guarded", NOW))
+
+    def approve():
+        return desk.call("approve_refund", REVIEWER, refund["id"], {"decision": "approve", "reason_code": "ok"},
+                         expected_version=refund["version"])
+
+    held = refund if stage == "approval" else approve()
+
+    def release():
+        return approve() if stage == "approval" else desk.call("execute_refund", PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "provider_idempotency_key": key, "last_provider_status": "not_submitted"}, expected_version=held["version"])
+
+    for change, code in (("denied", "payment_not_refundable"), ("expired", "payment_not_refundable"),
+                         ("outage", "refund_eligibility_unavailable"), ("disputed", "payment_not_refundable")):
+        checks = []
+
+        def check(context, original):
+            checks.append(original)
+            if len(checks) == target:
+                if change == "denied":
+                    return RefundEligibility(TENANT, original, False)
+                if change == "expired":
+                    return RefundEligibility(TENANT, original, True, NOW - timedelta(days=1), NOW)
+                if change == "outage":
+                    raise RuntimeError("synthetic restricted investigation")
+                desk.call("receive_payment_webhook", PSP, {
+                    "event_id": str(uuid4()), "provider_transaction_ref": "psp-guarded", "payment_intent_id": payment["id"],
+                    "status": "disputed", "amount": invoice["total_amount"], "provider_occurred_at": wire_time(NOW),
+                    "evidence_asset_id": ASSET})
+            return clear(context, original)
+
+        monkeypatch.setattr(desk.service.refund_eligibility, "refund_payment_eligibility", check)
+        with pytest.raises((ConflictError, DependencyUnavailableError)) as refused:
+            release()
+        assert (refused.value.code, len(checks)) == (code, target), change
+        state = desk.restart(crash=True).state
+        saved = state.refunds[TENANT, refund["id"]]
+        assert (saved.status, saved.version, saved.provider_idempotency_key) == (held["state"], held["version"], None)
+        assert not desk.provider.submit_calls and not state.journals
+        assert state.payments[TENANT, payment["id"]].status == ("disputed" if change == "disputed" else "paid")
+        assert "restricted" not in repr(state.audit_events)
+
+
 def test_recovered_attempt_is_query_only_across_a_crash_during_eligibility_outage(desk):
     invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-recovered")
     draft = desk.draft(invoice, payment, [(0, None, "40", "0", "0")])
