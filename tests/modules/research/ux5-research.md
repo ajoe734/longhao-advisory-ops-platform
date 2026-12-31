@@ -1954,3 +1954,76 @@ git add -A; git diff --cached --full-index | sed 's/^ $//' > "$root/$P"
 ```
 
 其他分支只要新增 schema，也會遇到同樣的失敗。
+
+#### `test_isolated_host` 的建議修法：只改測試檔，不需移交補丁檔
+
+上節要求移交補丁檔。以現行排程器 release `dd00bfc3`（#764）的檢查函式唯讀預檢，移交本卡仍會被拒，原因不只一項：
+
+| 條件 | 目前情形 |
+| --- | --- |
+| 本卡只能有一條未合併的本地分支 | `claude/ux5-research` 48 筆、`codex2/ux5-research` 250 筆、`antigravity/ux5-research` 35 筆。前後兩條都是 `codex2/ux5-research` 的祖先 |
+| 提交者須是現任或 `previous_owners` 內的承辦人 | 看板沒有 `previous_owners`，只承認 Claude。分支上另有 Codex2、Antigravity 的提交 |
+| 工作樹須在原分支 | 看板沒有 `execution_branch`，預期為 `claude/ux5-research`，該分支是舊稿 |
+
+改測試檔即可避開。契約、事件與 fixture 不從補丁套用，改在隔離副本執行 `api/build_contracts.py` 重建；`qa/test-catalog.json` 不是產生檔，計數以當時的值加一。補丁檔不變。測試檔 `tests/modules/audit/test_ux5_service_referral_integration.py` 不在本卡 `write_scopes`，查看板時沒有未結卡宣告它，可另開修正卡直接合入 dev。本分支沒有套用下列修改：
+
+```diff
+diff --git a/tests/modules/audit/test_ux5_service_referral_integration.py b/tests/modules/audit/test_ux5_service_referral_integration.py
+index 6810e43..e125d76 100644
+--- a/tests/modules/audit/test_ux5_service_referral_integration.py
++++ b/tests/modules/audit/test_ux5_service_referral_integration.py
+@@ -1,6 +1,7 @@
+ """Run the shared patch in a disposable copy. All HTTP uses the mounted ASGI app, no listeners."""
+ import json
+ import os
++import re
+ from dataclasses import replace
+ from pathlib import Path
+ import subprocess
+@@ -19,6 +20,9 @@ from qa.test_ux_v4_audit import (
+ from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
+ PATCH = ROOT / "project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch"
++# api/build_contracts.py rebuilds these, so their diff context must not pin one branch's schemas.
++GENERATED = ("api/openapi.yaml", "api/operation-catalog.json", "api/schema-index.json",
++             "events/registry.json", "events/schemas/*", "events/examples/*", "mocks/fixtures.json")
+ PATCHED = hasattr(ServiceCaseService, "get_audit_referral_events")
+ REF = "/service-referrals"
+ SERVICE = "/api/v1/service-cases"
+@@ -34,8 +38,19 @@ if not PATCHED:
+         subprocess.run(["git", "archive", "--format=tar", "-o", str(tmp_path / "host.tar"), "HEAD"],
+                        check=True, cwd=ROOT)
+         subprocess.run(["tar", "-xf", str(tmp_path / "host.tar"), "-C", checkout], check=True)
+-        subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=checkout, check=True)
+-        subprocess.run(["git", "apply", str(PATCH)], cwd=checkout, check=True)
++        # The catalog is not generated: carry the patch's one added module case onto the current count.
++        count = json.loads((checkout / "qa/test-catalog.json").read_text())["module_case_count"]
++        text = PATCH.read_text()
++        for sign, value in (("-", count), ("+", count + 1)):
++            text, found = re.subn(rf'(?m)^\{sign}  "module_case_count": \d+,$', f'{sign}  "module_case_count": {value},', text)
++            assert found == 1
++        portable = tmp_path / "referral.patch"
++        portable.write_text(text)
++        apply = ["git", "apply", *(f"--exclude={name}" for name in GENERATED)]
++        subprocess.run([*apply, "--check", str(portable)], cwd=checkout, check=True)
++        subprocess.run([*apply, str(portable)], cwd=checkout, check=True)
++        subprocess.run([sys.executable, "api/build_contracts.py"], cwd=checkout, check=True,
++                       env=dict(os.environ, PYTHONPATH=os.pathsep.join([str(checkout), str(checkout / "apps/api/src")])))
+         assert (checkout / "database/migrations/0011_audit_service_referral.sql").read_bytes() == (
+             ROOT / "database/proposals/ux-v5/audit/service-referral-integration.sql").read_bytes()
+         dependencies = ROOT / "apps/admin/node_modules"
+```
+
+pytest 使用主庫 `.venv`，在 `git archive` 隔離副本執行 `tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host`：
+
+| 版本 | 測試檔 | 結果 |
+| --- | --- | --- |
+| `de08d2a2` | 原檔 | 1 敗，exit 1 |
+| `de08d2a2` | 套用修改 | 1 過，exit 0；內層 45 過、1 略過 |
+| dev `dd00bfc3` | 套用修改 | 1 過，exit 0；內層 45 過、1 略過 |
+
+略過的是需要授權 hosted runner 的 PostgreSQL 案例，未計為通過。內層包含 `test_mounted_dom`。
+
+在 dev `dd00bfc3` 比較直接套用原補丁與上述做法，產品與契約檔只差 `api/operation-catalog.json`：原補丁因行號漂移，把 `support.case_escalated` 掛到 `assign_service_case`，`scripts/check_contract_generator_parity.py` 失敗；重建後掛在 `escalate_service_case`，檢查通過。原測試沒有檢出這個錯位。
+
+修正合入 dev 後，本分支同步 dev、重跑此案例，快檢通過即可交審。
