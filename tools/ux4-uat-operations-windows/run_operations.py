@@ -853,6 +853,103 @@ def _validate_dev10_operation(item: dict[str, object]) -> None:
             )
 
 
+ID_FORMS = {"<uuid>": r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", "<sha>": r"[0-9a-f]{64}", "<id8>": r"[0-9a-f]{8}"}
+_PASSED_OPERATIONS_CACHE: dict[str, dict[str, list]] | None = None
+
+
+def _load_passed_operations() -> dict[str, dict[str, list]]:
+    """PASSED_OPERATIONS of operations.mjs, which describes the format. Both validators read the one object."""
+    global _PASSED_OPERATIONS_CACHE
+    if _PASSED_OPERATIONS_CACHE is None:
+        source = Path(__file__).resolve().with_name("operations.mjs").read_text(encoding="utf-8")
+        match = re.search(r"^export const PASSED_OPERATIONS = (\{$.*?^\});$", source, re.MULTILINE | re.DOTALL)
+        require(match is not None, "operations.mjs has no PASSED_OPERATIONS")
+        _PASSED_OPERATIONS_CACHE = decode_json(match[1].encode("utf-8"))
+    return _PASSED_OPERATIONS_CACHE
+
+
+def _fill_ids(template: str, ids: dict[str, object]) -> str:
+    return re.sub(r"\{(\w+)\}", lambda m: str(ids.get(m[1])), template, flags=re.ASCII)
+
+
+def _matches_template(template: object, value: object, ids: dict[str, object]) -> bool:
+    if not isinstance(template, str):
+        return _same_json(value, template)
+    parts = re.split(r"(<(?:uuid|sha|id8)>)", template)
+    pattern = "".join(ID_FORMS.get(part) or re.escape(_fill_ids(part, ids)) for part in parts)
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def _same_json(left: object, right: object) -> bool:
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True) and _same_json_types(left, right)
+
+
+def _observed_matches(check: dict[str, object], observed: list, ids: dict[str, object]) -> bool:
+    expected, actual = check["expected"], check["actual"]
+    if not observed:
+        return _same_json(actual, expected)
+    if observed[0] is None:
+        if re.fullmatch(r"[0-9]+", str(actual)) is None:
+            return False
+        bound = re.fullmatch(r"(>=|>|<) ?([0-9]+)", expected)
+        if bound is None:
+            return str(actual) in expected.split("/")
+        difference = int(actual) - int(bound[2])
+        return difference < 0 if bound[1] == "<" else difference > 0 if bound[1] == ">" else difference >= 0
+    text = actual if isinstance(actual, str) else json.dumps(actual, ensure_ascii=False, separators=(",", ":"))
+    return all(_fill_ids(part[1:], ids) not in text if part.startswith("!") else _fill_ids(part, ids) in text for part in observed[0])
+
+
+def _validate_passed_operation(item: dict[str, object]) -> None:
+    """A status change alone never makes an item pass: its own steps, requests and observed values have to be on record."""
+    item_id, ids = str(item["id"]), item["original_ids"]
+    if _dev10_operation(item_id, ids) is not None:
+        return
+    operation = _load_passed_operations().get(item_id)
+    require(operation is not None, f"{item_id}: cannot pass at M={EXPECTED_PRODUCT_SHA[:8]}, no recorded operation completes it")
+    missing = [key for key in operation["ids"] if ids.get(key) is None]
+    require(not missing, f"{item_id}: missing original IDs {missing}")
+    require(item["roles_used"] == operation["roles"], f"{item_id}: roles {item['roles_used']!r} != {operation['roles']!r}")
+    steps = item["ui_interactions"]
+    require(
+        len(steps) == len(operation["ui"]) and all(
+            step["type"] == kind and _matches_template(target, step["target"], ids)
+            and _matches_template(detail[0] if detail else None, step.get("detail"), ids)
+            for step, (kind, target, *detail) in zip(steps, operation["ui"])
+        ),
+        f"{item_id}: UI steps do not match the required operation {operation['ui']!r}",
+    )
+
+    def by_segment(lines: list[str]) -> list[list[str]]:
+        segments: list[list[str]] = [[]]
+        for line in lines:
+            if line.startswith("GET "):
+                segments[-1].append(line)
+            else:
+                segments += [[line], []]
+        return segments
+
+    required = by_segment(operation["http"])
+    recorded = by_segment([f"{r['method']} {r['path']} {r['status']}" for r in item["http_responses"]])
+    require(len(required) == len(recorded), f"{item_id}: writes do not match the required operation")
+    for lines, rows in zip(required, recorded):
+        for line in lines:
+            found = next((row for row in rows if _matches_template(line, row, ids)), None)
+            require(found is not None, f"{item_id}: missing required request {_fill_ids(line, ids)}")
+            rows.remove(found)
+    checks = item["assertions"]
+    require(
+        len(checks) == len(operation["checks"])
+        and all(_matches_template(row[0], check["check"], ids) for row, check in zip(operation["checks"], checks)),
+        f"{item_id}: assertions do not match the required operation",
+    )
+    for check, (name, expected, *observed) in zip(checks, operation["checks"]):
+        require(
+            _matches_template(expected, check["expected"], ids) and _observed_matches(check, observed, ids),
+            f"{item_id}: {name} expected {check['expected']!r}, observed {check['actual']!r}",
+        )
+
+
 def _cohort_key(row: dict[str, object]) -> tuple[object, ...]:
     return tuple(row.get(key) for key in ("offer", "rule_number", "month", "segment", "campaign", "maturity_days"))
 
@@ -1106,6 +1203,7 @@ def _validate_dev10_passed_causal_fields(
         # F03 reviewer readback cannot prove a same-member checkout restriction.
         raise ValueError(f"{item_id}: this collector does not capture same-member F10 checkout evidence")
     _validate_dev10_operation(item)
+    _validate_passed_operation(item)
     if not published_710:  # The pinned #710 originals predate the recorded response fields.
         _validate_dev10_readbacks(item)
     http_responses = item.get("http_responses") if isinstance(item.get("http_responses"), list) else []

@@ -2320,7 +2320,6 @@ async function runFlowSales(ctx) {
     customer_id: standard.customer_id,
     application_id: standard.application_id,
     contract_id: standard.contract_id,
-    conversion_id: standard.conversion_id,
     upgrade_application_id: upgrade.application_id,
     upgrade_contract_id: upgrade.contract_id,
     rule_version: observedRuleVersion,

@@ -1199,7 +1199,7 @@ def _build_item_contracts(
         "sales_renewal_denominator_visible", "sales_contribution_visible",
     )
     contracts["flow-sales"]["required_original_id_keys"] = (
-        "opportunity_id", "customer_id", "application_id", "contract_id", "conversion_id",
+        "opportunity_id", "customer_id", "application_id", "contract_id",
         "upgrade_application_id", "upgrade_contract_id", "rule_version", "sales_s01",
         "mature_cohort_denominator", "mature_opportunity_ids", "upgrade_denominator",
         "renewal_denominator", "service_contribution",
@@ -4414,6 +4414,7 @@ def _validate_readbacks(
              fields(ids, "assessment_id", "customer_id", "assessment_state"))
         same("matching", fields(read(f"/customers/{ids['customer_id']}/portfolio-matching")[-1], "state", "reason", "assessment_ref", "candidates"),
              [ids["matching_state"], ids["matching_reason"], ids["assessment_id"], []])
+        same("matching version", ids["version"], read(f"/customers/{ids['customer_id']}/portfolio-matching")[-1].get("version"))
     elif item_id in ("UC-19.exception", "F19"):
         blocked = item_id == "UC-19.exception"
         rows = [r for r in read("/people/work-items", "analyst-signer" if blocked else "research-supervisor")[-1]["items"]
@@ -4436,6 +4437,10 @@ def _validate_readbacks(
         same("signed model version", fields(signed, "id", "state", "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_content_sha256"),
              [ids["report_version_id"], "signed", *fields(ids, "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_sha256")])
         root = f"/review-cases/{ids['review_case_id']}/research-versions"
+        [upload] = [r for r in responses if r["method"] == "POST" and r["path"] == f"/api/v1{root}"]
+        opened = [page for page in read(f"/review-cases/{ids['review_case_id']}/research-workbench", "analyst") if page["sequence"] < upload["sequence"]]
+        require(bool(opened), "F05: the workbench was not read before the upload")
+        same("base_version_id", upload["request_body"].get("base_version_id"), opened[-1]["report"]["current_version_id"])
         reviews = read(f"{root}/{ids['uploaded_version_id']}/review", method="POST")
         for reply, revision in ((read(root, "analyst", "POST")[0], ids["review_version"]), (reviews[0], ids["professional_version"])):
             current = [v["version"] for v in reply["versions"] if v["id"] == reply["report"]["current_version_id"] == ids["uploaded_version_id"]]
@@ -4736,6 +4741,13 @@ def _validate_item(
             require(
                 isinstance(resp["role"], str) and ROLE_RE.fullmatch(resp["role"]) is not None,
                 f"{item_id}.http_responses[{idx}].role invalid: {resp['role']!r}",
+            )
+    for check in assertions:
+        method, _, path = str(check["check"]).partition(" ")
+        if check["kind"] == "http" and check["passed"] and path.startswith("/api/"):
+            require(
+                any(type(check["actual"]) is int and [r["method"], r["path"], r["status"]] == [method, path, check["actual"]] for r in http_responses),
+                f"{item_id}: {check['check']} asserts HTTP {check['actual']!r}, which no recorded response has",
             )
 
     original_ids = item.get("original_ids")

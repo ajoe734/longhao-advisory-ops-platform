@@ -92,7 +92,7 @@ const RESPONSE_READBACKS = [
   [/^\/catalog\/portfolios\/[^/]+\/reviews$/, body => pick(body, LISTING)],
   [/^\/suitability-assessments\/[^/]+$/, body => pick(body, "id customer_id application_id state")],
   [/^\/customers\/[^/]+\/portfolio-matching$/, body => ({
-    ...pick(body, "state reason stale assessment_ref evaluation_version rule_version"),
+    ...pick(body, "state reason stale assessment_ref evaluation_version rule_version version"),
     candidates: pickAll(body.candidates, "portfolio_ref market state reason"),
   })],
   [/^\/people\/work-items$/, body => ({ items: pickAll(body.items, "report_version_id revision assignee_id state signing_block") })],
@@ -904,6 +904,778 @@ function validateDev10Operation(item) {
   return errors;
 }
 
+/**
+ * What a passed UC-01..UC-14 item without a dev10Operation has to hold, the same in five full Windows runs.
+ * run_operations.py reads this same object, so it stays plain JSON.
+ * `ids` are the original IDs it needs. `ui` is every [type, target, detail] in order. `http` is every "METHOD path status":
+ * the writes in order and, between them, at least the reads listed there. `checks` is every [name, expected, observed] in order.
+ * Without `observed` the actual value equals the expected one, null compares ">= 1", "< 6" or "200/201", and a list holds the
+ * parts the actual text contains, or lacks after "!". {key} is an original ID. <uuid>, <sha> and <id8> are any ID of that form.
+ */
+export const PASSED_OPERATIONS = {
+  "UC-01.normal": {
+    "roles": ["cms-operator"],
+    "ids": ["customer_id", "registration_id", "customer_rows_found", "customer_status", "event_version"],
+    "ui": [
+      ["fill", "客戶編號", "{customer_id}"], ["click", "搜尋"], ["click", "開啟"], ["click", "投資 Profile 查看實際摘要"], ["fill", "LegendFlow 註冊收件 ID", "{registration_id}"],
+      ["click", "開啟收件"]
+    ],
+    "http": [
+      "GET /api/v1/customers 200", "GET /api/v1/customers 200", "GET /api/v1/customers/{customer_id}/360 200",
+      "GET /api/v1/legendflow/registrations/{registration_id} 200"
+    ],
+    "checks": [
+      ["single_customer_row", 1], ["customer_prospect", "{customer_id} · prospect"], ["registration_get_200", 200], ["receipt_customer_consolidation", "{customer_id}"]
+    ]
+  },
+  "UC-01.exception": {
+    "roles": ["cms-operator"],
+    "ids": ["customer_id", "other_customer_id", "registration_id", "merge_case_id", "source_customer_id", "target_customer_id", "event_version"],
+    "ui": [
+      ["fill", "客戶編號", "{customer_id}"], ["click", "搜尋"], ["click", "開啟"], ["fill", "LegendFlow 註冊收件 ID", "{registration_id}"], ["click", "開啟收件"],
+      ["click", "開啟合併覆核", "{merge_case_id}"]
+    ],
+    "http": [
+      "GET /api/v1/customers 200", "GET /api/v1/customers 200", "GET /api/v1/customers/{customer_id}/360 200",
+      "GET /api/v1/legendflow/registrations/{registration_id} 200", "GET /api/v1/customer-merges/{merge_case_id} 200"
+    ],
+    "checks": [
+      ["distinct_customers_not_auto_merged", true], ["registration_get_200", 200], ["duplicate_callout_visible", "疑似重複資料 / 不會自動合併客戶", ["疑似重複資料", "不會自動合併客戶"]],
+      ["merge_get_200", 200],
+      ["merge_distinct_customers", "distinct source/target", ["\"來源客戶\":\"{source_customer_id}\"", "\"保留客戶\":\"{target_customer_id}\"", "\"狀態\":\"proposed\""]],
+      ["merge_proposed", "proposed"], ["approve_disabled_for_cms_operator", true]
+    ]
+  },
+  "UC-02.entry": {
+    "roles": ["product-operator"],
+    "ids": ["catalog_id", "snapshot_version", "source_snapshot_sha256", "disclosure_version"],
+    "ui": [["click", "核對來源、績效與對客說明 (快照 v2)"]],
+    "http": ["GET /api/v1/catalog/portfolios 200"],
+    "checks": [
+      ["snapshot_sha256_present", "64-hex sha256", ["{source_snapshot_sha256}"]], ["risk_time_present", "non-empty risk", ["・2026/"]],
+      ["performance_verified", "已驗證", ["已驗證"]], ["disclosure_version_present", "non-empty disclosure version", ["{disclosure_version}"]],
+      ["source_refs_listed", ">=1", null]
+    ]
+  },
+  "UC-03.entry": {
+    "roles": ["suitability-reviewer"],
+    "ids": ["customer_id", "expected_assessment_ref", "assessment_ref", "evaluation_version", "rule_version"],
+    "ui": [["fill", "客戶 ID", "{customer_id}"], ["click", "查詢"]],
+    "http": [
+      "GET /api/v1/suitability-assessments/{expected_assessment_ref} 200", "GET /api/v1/suitability-assessments/{expected_assessment_ref} 200",
+      "GET /api/v1/customers/{customer_id}/portfolio-matching 200", "GET /api/v1/portfolio-matching/metrics 200"
+    ],
+    "checks": [["matching_get_200", 200], ["suitability_suitable", "適合", ["適合"]], ["assessment_matches_start_ref_in_dom", "{expected_assessment_ref}"]]
+  },
+  "UC-03.normal": {
+    "roles": ["suitability-reviewer", "member-a"],
+    "ids": ["customer_id", "assessment_ref", "eligible_count", "evaluation_version"],
+    "ui": [["fill", "客戶 ID", "{customer_id}"], ["click", "查詢"], ["click", "選擇模型訊號訂閱"], ["click", "勾選模型 1"], ["click", "勾選模型 2"], ["click", "返回方案"]],
+    "http": [
+      "GET /api/v1/suitability-assessments/{assessment_ref} 200", "GET /api/v1/customers/{customer_id}/portfolio-matching 200",
+      "GET /api/v1/portfolio-matching/metrics 200", "GET /api/v1/subscriptions/plans 200", "GET /api/v1/member/portfolio-matching 200"
+    ],
+    "checks": [
+      ["matching_get_200", 200], ["two_eligible_models", 2], ["reviewer_cannot_select", 0], ["prices_visible", "1200.00", ["1200.00"]], ["member_sees_two_checkboxes", 2],
+      ["two_models_total_2400", "已選 2 個模型 / 2400.00 TWD", ["已選 2 個模型", "2400.00 TWD"]]
+    ]
+  },
+  "UC-03.return": {
+    "roles": ["suitability-reviewer"],
+    "ids": ["customer_id", "evaluation_version", "rule_version", "clarification_requested", "needs_review_row_status"],
+    "ui": [["fill", "客戶 ID", "{customer_id}"], ["click", "查詢"], ["click", "請求釐清"]],
+    "http": [
+      "GET /api/v1/customers/{customer_id}/portfolio-matching 200", "GET /api/v1/portfolio-matching/metrics 200", "GET /api/v1/suitability-assessments/<uuid> 200",
+      "POST /api/v1/customers/{customer_id}/portfolio-matching/evaluations 200", "GET /api/v1/portfolio-matching/metrics 200"
+    ],
+    "checks": [
+      ["clarification_post_200", 200], ["clarification_message_visible", "已登記釐清，補齊來源後可重新評估。", ["已登記釐清，補齊來源後可重新評估。"]], ["clarification_button_disabled", true],
+      ["needs_review_row_reason_visible", "需釐清 · <non-empty reason>", ["{needs_review_row_status}", "需釐清 · "]]
+    ]
+  },
+  "UC-04.entry": {
+    "roles": ["member-a"],
+    "ids": ["customer_id", "models", "fixed_total", "evaluation_version", "matching_version", "rule_version", "offer_versions"],
+    "ui": [["click", "選擇模型訊號訂閱"], ["click", "勾選模型 1"], ["click", "勾選模型 2"], ["click", "返回方案"]],
+    "http": ["GET /api/v1/subscriptions/plans 200", "GET /api/v1/member/portfolio-matching 200"],
+    "checks": [["member_matching_get_200", 200], ["fixed_total_2400", "已選 2 個模型 / 2400.00 TWD", ["已選 2 個模型", "2400.00 TWD"]]]
+  },
+  "UC-04.return": {
+    "roles": ["member-a", "contract-operator"],
+    "ids": [
+      "draft_application_id", "draft_application_version", "package_version_id", "original_contract_id", "original_contract_version", "original_contract_state"
+    ],
+    "ui": [
+      ["click", "選擇標準會員"], ["fill", "原契約 ID（僅升級填寫）", "bad-contract"], ["click", "建立申辦 (無效 UUID)"], ["fill", "原契約 ID（僅升級填寫）", "{original_contract_id}"], ["click", "建立申辦"],
+      ["click", "放棄本次申辦"]
+    ],
+    "http": [
+      "GET /api/v1/subscriptions/plans 200", "POST /api/v1/subscriptions/applications 422", "POST /api/v1/subscriptions/applications 201",
+      "GET /api/v1/subscriptions/applications/{draft_application_id} 200", "POST /api/v1/applications/{draft_application_id}/withdrawal 200",
+      "GET /api/v1/subscriptions/applications/{draft_application_id} 200", "GET /api/v1/contracts/{original_contract_id} 200",
+      "GET /api/v1/customers/<uuid>/entitlements 200"
+    ],
+    "checks": [
+      ["invalid_preceding_422", 422], ["inline_uuid_error_visible", "UUID message", ["有效的 UUID"]], ["input_preserved", "bad-contract"], ["create_draft_201", 201],
+      ["withdraw_200", 200], ["draft_withdrawn_entitlement_closed", "已放棄 / 已關閉", ["已放棄", "已關閉"]], ["original_contract_get_200", 200],
+      ["original_contract_still_effective", "effective"]
+    ]
+  },
+  "UC-04.recovered": {
+    "roles": ["member-a"],
+    "ids": [
+      "application_id", "application_version", "evaluation_version", "package_version_id", "handoff_id", "receipt_ref", "selected_models_in_dom",
+      "receipt_portfolio_refs", "ui_unrendered_fields_checked_via_api"
+    ],
+    "ui": [["click", "重新查詢"]],
+    "http": ["GET /api/v1/subscriptions/applications/{application_id} 200", "GET /api/v1/subscriptions/applications/{application_id} 200"],
+    "checks": [
+      ["progress_reload_200", 200], ["legendflow_acknowledged", "已收到合成回執 + receipt_ref", ["已收到合成回執 {receipt_ref} · "]],
+      ["selected_models_two_in_dom", "exactly 2 unique models in ul[aria-label='申辦的模型']", ["\"count\":2,\"refs\":[\"MODEL-SYN-01\",\"model-b\"]"]],
+      ["api_only_receipt_models_match_dom_selection", ["MODEL-SYN-01", "model-b"]], ["api_only_handoff_id_matches", "{handoff_id}"]
+    ]
+  },
+  "UC-05.entry": {
+    "roles": ["analyst"],
+    "ids": ["decision_case_id", "event_id", "event_version", "payload_sha256", "version"],
+    "ui": [["fill", "搜尋事件", "{event_id}"], ["click", "搜尋"], ["click", "開啟事件 {event_id}"], ["click", "前後持倉快照"]],
+    "http": ["GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases/{decision_case_id} 200"],
+    "checks": [
+      ["decision_detail_200", 200], ["event_and_holdings_visible", "event_id + 變動前 + 變動後", ["Event ID／來源版次 {event_id} · v{event_version} ", " 變動前 ", " 變動後 "]],
+      ["evidence_sha256_visible", "{payload_sha256}", ["checked in detailText"]]
+    ]
+  },
+  "UC-05.normal": {
+    "roles": ["analyst"],
+    "ids": ["decision_case_id", "event_id", "event_version", "version", "matching_rows", "receive_entries_in_dom"],
+    "ui": [["fill", "搜尋事件", "{event_id}"], ["click", "搜尋"], ["click", "開啟事件 {event_id}"], ["click", "處理紀錄"]],
+    "http": ["GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases/{decision_case_id} 200"],
+    "checks": [["deduplicated_single_row", 1], ["decision_detail_200", 200], ["single_receive_event_in_dom", 1]]
+  },
+  "UC-05.exception": {
+    "roles": ["analyst"],
+    "ids": ["decision_case_id", "event_id", "event_version", "conflict_count", "version"],
+    "ui": [["fill", "搜尋事件", "{event_id}"], ["click", "搜尋"], ["click", "開啟事件 {event_id}"]],
+    "http": ["GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases/{decision_case_id} 200"],
+    "checks": [
+      ["conflict_detail_200", 200], ["quarantine_banner_visible", "異 hash 隔離中 / 待研究主管核對", [" 異 hash 隔離中 ", "Event ID／來源版次 {event_id} · v{event_version} "]],
+      ["analyst_cannot_take_quarantined", false]
+    ]
+  },
+  "UC-05.return": {
+    "roles": ["analyst"],
+    "ids": ["decision_case_id", "event_id", "event_version", "version", "reason"],
+    "ui": [
+      ["fill", "搜尋事件", "{event_id}"], ["click", "搜尋"], ["click", "開啟事件 {event_id}"], ["select", "選擇操作", "return_to_source"],
+      ["fill", "操作原因", "uc05_missing_source_evidence"], ["click", "確認送出"], ["click", "處理紀錄"]
+    ],
+    "http": [
+      "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases/{decision_case_id} 200",
+      "POST /api/v1/decision-cases/{decision_case_id}/actions 200", "GET /api/v1/decision-cases/{decision_case_id} 200", "GET /api/v1/decision-cases 200"
+    ],
+    "checks": [
+      ["return_case_found_in_inbox", "non-null event_id", ["{event_id}"]], ["return_detail_200", 200], ["return_action_200", 200],
+      ["state_returned_and_reason_kept", "returned / uc05_missing_source_evidence", ["returned"]]
+    ]
+  },
+  "UC-05.recovered": {
+    "roles": ["research-supervisor"],
+    "ids": [
+      "conflict_decision_id", "conflict_event_id", "conflict_version", "return_decision_id", "return_event_id", "return_version", "conflict_pending", "reopened_state"
+    ],
+    "ui": [
+      ["fill", "搜尋事件", "{conflict_event_id}"], ["click", "搜尋"], ["click", "開啟事件 {conflict_event_id}"], ["select", "選擇操作", "retain_original"],
+      ["fill", "操作原因", "uc05_supervisor_retain_original"], ["click", "確認送出 (保留原件)"], ["click", "處理紀錄 (衝突案)"], ["click", "返回佇列"], ["fill", "搜尋事件", "{return_event_id}"],
+      ["click", "搜尋"], ["click", "開啟事件 {return_event_id}"], ["select", "選擇操作", "reopen"], ["fill", "操作原因", "uc05_supervisor_reopen"], ["click", "確認送出 (重新驗證並接案)"],
+      ["click", "處理紀錄 (退件案)"]
+    ],
+    "http": [
+      "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases/{conflict_decision_id} 200",
+      "POST /api/v1/decision-cases/{conflict_decision_id}/actions 200", "GET /api/v1/decision-cases/{conflict_decision_id} 200",
+      "GET /api/v1/decision-cases/{return_decision_id} 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200",
+      "POST /api/v1/decision-cases/{return_decision_id}/actions 200", "GET /api/v1/decision-cases/{return_decision_id} 200", "GET /api/v1/decision-cases 200"
+    ],
+    "checks": [
+      ["retain_original_200", 200], ["retain_reload_200", 200], ["conflict_header_cleared_in_dom", "no 異 hash 隔離中", ["待接案", "!異 hash 隔離中"]],
+      ["conflict_confirmed_original_in_dom", "已確認原件 (not 待研究主管核對)", ["已確認原件", "!待研究主管核對"]],
+      ["conflict_timeline_reason_in_dom", "核對後保留原始事件 / uc05_supervisor_retain_original", ["核對後保留原始事件", "uc05_supervisor_retain_original"]],
+      ["return_event_id_found", "non-null event_id", ["{return_event_id}"]], ["reopen_200", 200], ["reopen_reload_200", 200],
+      ["reopened_state_in_dom", "待選研究 (not 已退回來源)", ["待選研究", "!已退回來源"]],
+      ["reopen_timeline_reason_in_dom", "重新驗證並接案 / uc05_supervisor_reopen", ["重新驗證並接案", "uc05_supervisor_reopen"]]
+    ]
+  },
+  "UC-06.normal": {
+    "roles": ["analyst"],
+    "ids": ["review_case_id", "report_id", "report_version_id", "version", "version_number", "report_content_sha256", "source_sha256"],
+    "ui": [
+      ["fill", "報告標題", "合成 UC-06 研究報告"], ["file_upload", "編修文件", "research-v1.md"], ["fill", "修改摘要"], ["fill", "對客訊號草案"], ["click", "上傳並建立新版本"], ["click", "訊號、版次與覆核證據"]
+    ],
+    "http": [
+      "GET /api/v1/decision-cases 200", "GET /api/v1/review-cases/{review_case_id} 200", "GET /api/v1/review-cases/{review_case_id}/research-workbench 200",
+      "POST /api/v1/review-cases/{review_case_id}/research-versions 201", "GET /api/v1/review-cases/{review_case_id}/research-workbench 200"
+    ],
+    "checks": [
+      ["upload_v1_201", 201], ["source_sha256_visible_in_dom", "64-hex 來源 SHA-256 in DOM", ["{source_sha256}"]], ["v1_digest_visible_in_dom", "{report_content_sha256}"],
+      ["v1_digest_differs_from_source_in_dom", "DOM 文件 SHA-256 !== DOM 來源 SHA-256", ["\"dom_source_sha256\":\"{source_sha256}\"", "\"dom_v1_sha256\":\"{report_content_sha256}\""]]
+    ]
+  },
+  "UC-06.exception": {
+    "roles": ["analyst-reviewer"],
+    "ids": ["review_case_id", "stale_version_id", "stale_version_number", "stale_version", "stale_etag", "http_status"],
+    "ui": [
+      ["select", "覆核結果 (舊版分頁)", "approve"], ["click", "勾選 source_confirmed (舊版分頁)"], ["click", "勾選 figures_confirmed (舊版分頁)"], ["click", "勾選 risks_confirmed (舊版分頁)"],
+      ["fill", "覆核原因 (舊版分頁)", "uc06_stale_etag_attempt"], ["click", "送出覆核 (舊版 ETag)"]
+    ],
+    "http": [
+      "POST /api/v1/review-cases/{review_case_id}/research-versions/{stale_version_id}/review 412", "GET /api/v1/review-cases/{review_case_id}/research-workbench 200"
+    ],
+    "checks": [
+      ["v1_id_available", "non-null v1 id", ["{stale_version_id}"]], ["stale_review_rejected_412", 412],
+      ["stale_if_match_header_present", "quoted ETag (e.g. \"1\")", ["{stale_etag}"]], ["stale_notice_shown", "版次已更新", ["版次已更新"]]
+    ]
+  },
+  "UC-06.return": {
+    "roles": ["analyst-reviewer", "analyst"],
+    "ids": [
+      "review_case_id", "report_id", "v1_id", "v1_version", "v1_version_number", "v2_id", "v2_version", "v2_version_number", "v1_sha256", "v2_sha256", "return_note"
+    ],
+    "ui": [
+      ["select", "覆核結果", "return"], ["fill", "覆核原因", "uc06_return_for_revision"], ["click", "送出覆核 (退回修訂)"], ["file_upload", "編修文件", "research-v2.md"],
+      ["fill", "修改摘要", "依退修意見修訂 v2"], ["fill", "對客訊號草案", "合成修訂訊號 v2"], ["click", "上傳並建立新版本 (v2)"], ["click", "訊號、版次與覆核證據 (v2)"], ["select", "查看報告版本", "v1"],
+      ["click", "訊號、版次與覆核證據 (v1)"]
+    ],
+    "http": [
+      "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/review-cases/{review_case_id} 200",
+      "GET /api/v1/review-cases/{review_case_id} 200", "GET /api/v1/review-cases/{review_case_id}/research-workbench 200",
+      "GET /api/v1/review-cases/{review_case_id}/research-workbench 200", "POST /api/v1/review-cases/{review_case_id}/research-versions/{v1_id}/review 201",
+      "GET /api/v1/decision-cases 200", "GET /api/v1/review-cases/{review_case_id} 200", "GET /api/v1/review-cases/{review_case_id}/research-workbench 200",
+      "POST /api/v1/review-cases/{review_case_id}/research-versions 201", "GET /api/v1/review-cases/{review_case_id}/research-workbench 200",
+      "GET /api/v1/review-cases/{review_case_id}/research-workbench 200"
+    ],
+    "checks": [
+      ["v1_id_available", "non-null v1 id", ["{v1_id}"]], ["return_review_201", 201], ["upload_v2_201", 201],
+      ["v2_digest_visible_and_differs_in_dom", "{v2_sha256}", ["{v2_sha256}"]], ["v1_workbench_get_200", 200],
+      ["v1_state_changes_requested_in_dom", "v1 / 待補正", ["v1", "待補正"]],
+      ["v1_return_reason_in_dom", "退回修訂 / uc06_return_for_revision", ["退回修訂", "uc06_return_for_revision"]], ["v1_sha256_in_dom", "{v1_sha256}", ["checked in v1 details"]]
+    ]
+  },
+  "UC-07.exception": {
+    "roles": ["compliance-reviewer", "analyst-reviewer"],
+    "ids": ["signature_id", "version_id", "report_version", "report_version_number", "action_posts", "history_entries"],
+    "ui": [
+      ["click", "查詢分析師簽章原筆與安全恢復"], ["keyboard", "#recovery-signature-{signature_id}", "Enter"], ["click", "查詢原始結果"], ["keyboard", "返回佇列", "Enter"],
+      ["keyboard", "#recovery-signature-{signature_id} (analyst-reviewer)", "Enter"], ["click", "恢復歷史"]
+    ],
+    "http": [
+      "GET /api/v1/report-versions/{version_id} 200", "GET /api/v1/operations/recovery 200", "GET /api/v1/operations/recovery/{signature_id} 200",
+      "POST /api/v1/operations/recovery/{signature_id}/actions 404", "GET /api/v1/operations/recovery 200", "GET /api/v1/operations/recovery 200",
+      "GET /api/v1/report-versions/{version_id} 404", "GET /api/v1/operations/recovery/{signature_id} 200"
+    ],
+    "checks": [
+      ["x6_initial_version_200", 200], ["x6_sign_disabled", true], ["x6_original_id_matches", "{signature_id}"],
+      ["x6_timeout_observed", "查詢服務暫時無法使用...", ["查詢服務暫時無法使用 · "]], ["x6_no_receipt", "未取得"], ["x6_single_lookup_post", 1], ["x6_action_revoked_404", 404],
+      ["x6_alert_not_found", "找不到原業務物件", ["找不到原業務物件"]], ["x6_no_row_residual", 0], ["x6_no_facts_residual", 0], ["x6_no_actions_residual", 0],
+      ["x6_revisit_version_404", 404], ["x6_denied_banner", true, ["checked"]], ["x6_history_preserved", 1]
+    ]
+  },
+  "UC-07.recovered": {
+    "roles": ["analyst-reviewer"],
+    "ids": [
+      "report_version_id", "version", "version_number", "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "state", "ui_unrendered_fields_checked_via_api"
+    ],
+    "ui": [["click", "查看所有報告版本"]],
+    "http": ["GET /api/v1/report-versions/{report_version_id} 200", "GET /api/v1/reports/<uuid> 200", "GET /api/v1/reports/<uuid>/versions 200"],
+    "checks": [
+      ["report_version_get_200", 200], ["sign_page_version_in_dom", "{report_version_id}（v2）"], ["sign_page_bundle_sha256_in_dom", "{bundle_manifest_sha256}"],
+      ["sign_page_content_sha256_in_dom", "b2b3f5c9e63a68b8f1339597376b267d7383a6581ad50a98c307382f9bc5181c"], ["api_only_signature_id_matches", "{signature_id}"],
+      ["api_only_signed_file_sha256_matches", "{signed_file_sha256}"], ["api_only_state_signed", "signed"], ["target_version_row_unique", 1],
+      ["target_version_row_aria_current", "step"], ["target_version_row_signed_in_dom", "v2 / 目前階段：signed", ["v2", "目前階段：signed"]],
+      ["target_version_row_hash_prefix_in_dom", "b2b3f5c9e63a", ["b2b3f5c9e63a"]]
+    ]
+  },
+  "UC-08.entry": {
+    "roles": ["service-agent", "delivery-operator"],
+    "ids": [
+      "publication_id", "publication_version", "report_version_id", "signature_id", "audience_snapshot_id", "snapshot_sha256", "rule_version", "delivery_id",
+      "delivery_version", "customer_id", "entitlement_id", "entitlement_version", "ui_unrendered_fields_checked_via_api"
+    ],
+    "ui": [["fill", "會員 ID", "{customer_id}"], ["click", "查看原始回執與對帳", "{delivery_id}"]],
+    "http": ["GET /api/v1/publications 200", "GET /api/v1/publications/{publication_id} 200", "GET /api/v1/deliveries 200"],
+    "checks": [
+      ["publication_detail_200", 200], ["pub_state_in_dom", "published"], ["pub_recipient_count_in_dom", 1], ["pub_report_version_in_dom", "{report_version_id}"],
+      ["api_only_pub_signature_matches", "{signature_id}"], ["api_only_pub_audience_snapshot_matches", "{audience_snapshot_id}"],
+      ["api_only_pub_snapshot_sha256_matches", "{snapshot_sha256}"], ["api_only_pub_rule_version_present", "non-empty rule_version", ["{rule_version}"]],
+      ["deliveries_get_200", 200], ["delivery_present_in_api", "{delivery_id}"], ["filtered_deliveries_count_one", "共 1 筆", ["共 1 筆"]],
+      ["delivery_publication_in_dom", "{publication_id}"], ["delivery_customer_in_dom", "{customer_id}"], ["delivery_id_in_dom", "{delivery_id}"],
+      ["delivery_entitlement_in_dom", "{entitlement_id}"], ["delivery_entitlement_version_in_dom", "non-empty entitlement_version", ["{entitlement_version}"]],
+      ["publication_delivery_snapshot_match", true, ["\"allMatched\":true", "!false"]]
+    ]
+  },
+  "UC-08.normal": {
+    "roles": ["delivery-operator"],
+    "ids": ["model_delivery_id", "model_delivery_version", "model_state", "private_delivery_id", "private_delivery_version", "private_state"],
+    "ui": [["click", "查看原始回執與對帳", "{model_delivery_id}"], ["click", "查看原始回執與對帳", "{private_delivery_id}"]],
+    "http": ["GET /api/v1/deliveries 200", "GET /api/v1/deliveries 200"],
+    "checks": [
+      ["model_deliveries_200", 200], ["model_item_present", "{model_delivery_id}"], ["model_delivered_not_read_in_dom", "已送達且未讀", [" 交付 {model_delivery_id} ", " 已送達 "]],
+      ["model_read_at_unprovided", "未提供 or 不支援", ["未提供"]], ["model_header_delivered", "delivered / member-a", ["目前狀態：delivered・", " · 交付 {model_delivery_id} "]],
+      ["private_deliveries_200", 200], ["private_item_present", "{private_delivery_id}"],
+      ["private_accepted_not_delivered_in_dom", "供應商已受理 / delivered_at 未提供", [" 交付 {private_delivery_id} ", " 供應商已受理 ", "!已送達"]],
+      ["private_header_accepted_distinct", "accepted / member-b distinct from model", ["目前狀態：accepted・", " · 交付 {private_delivery_id} "]]
+    ]
+  },
+  "UC-08.exception": {
+    "roles": ["delivery-operator"],
+    "ids": ["delivery_id", "delivery_version", "delivery_state", "redrive_disabled"],
+    "ui": [["click", "查看原始回執與對帳", "{delivery_id}"]],
+    "http": ["GET /api/v1/deliveries 200"],
+    "checks": [
+      ["unknown_deliveries_200", 200], ["unknown_item_present", "{delivery_id}"],
+      ["unknown_state_and_no_resend_warning", "unknown / 結果未明，僅查詢原交付，不重送。", ["unknown", "結果未明，僅查詢原交付，不重送。"]], ["redrive_button_disabled_for_unknown", true]
+    ]
+  },
+  "UC-08.return": {
+    "roles": ["delivery-operator"],
+    "ids": [
+      "delivery_id", "delivery_version_before", "delivery_version_after", "delivery_version", "state_before", "state_after", "provider_message_ref",
+      "reconciliation_http_status"
+    ],
+    "ui": [["fill", "對帳原因", "uc08_reconcile_original"], ["click", "查詢供應商並對帳", "{delivery_id}"]],
+    "http": ["GET /api/v1/deliveries 200", "POST /api/v1/deliveries/{delivery_id}/reconciliation 202", "GET /api/v1/deliveries 200"],
+    "checks": [
+      ["recoverable_deliveries_200", 200], ["recoverable_initial_unknown", "unknown"], ["reconciliation_post_202", "200/202", null],
+      ["delivery_id_preserved_in_dom", "{delivery_id}", ["{delivery_id}"]],
+      ["provider_ref_reconciled_in_dom", "synthetic-original-message", ["synthetic-original-message"]],
+      ["reconciled_state_not_unknown", "not unknown", ["目前狀態：{state_after}・", " · 交付 {delivery_id} ", "!目前狀態：unknown"]], ["delivery_version_incremented", "> 6", null]
+    ]
+  },
+  "UC-09.entry": {
+    "roles": ["member-portfolio-advisor"],
+    "ids": ["contract_id", "workspace_version", "status", "entitlement_id", "entitlement_valid_until_in_dom"],
+    "ui": [["click", "開啟親帶契約 {contract_id}"]],
+    "http": ["GET /api/v1/member-portfolio-workspaces 200", "GET /api/v1/member-portfolio-workspaces/{contract_id} 200"],
+    "checks": [
+      ["workspaces_list_200", 200], ["workspace_detail_200", 200], ["advisor_workspace_active_in_dom", "專屬投組可使用"],
+      ["advisor_contract_heading_in_dom", "{contract_id}", ["{contract_id}"]],
+      ["advisor_entitlement_expiry_visible", "visible 親帶權益效期 with timestamp", ["親帶權益效期 {entitlement_valid_until_in_dom}"]]
+    ]
+  },
+  "UC-09.normal": {
+    "roles": ["member-portfolio-supervisor"],
+    "ids": ["contract_id", "workspace_version", "authorization_version", "member_portfolio_ref", "agent_ref", "advisor_id"],
+    "ui": [["click", "開啟親帶契約 {contract_id}"]],
+    "http": ["GET /api/v1/member-portfolio-workspaces 200", "GET /api/v1/member-portfolio-workspaces/{contract_id} 200"],
+    "checks": [
+      ["workspaces_list_200", 200], ["workspace_detail_200", 200], ["auth_scope_analysis_in_dom", "專屬投組分析", ["專屬投組分析"]], ["auth_version_in_dom", ">= 1", null],
+      ["portfolio_ref_matches_in_dom", "{member_portfolio_ref}"], ["agent_ref_present_in_dom", "non-empty agent_ref", ["{agent_ref}"]],
+      ["status_active_in_dom", "專屬投組可使用"]
+    ]
+  },
+  "UC-09.exception": {
+    "roles": ["member-a"],
+    "ids": ["denied_contract_id", "member_a_application_id", "member_a_application_version", "member_a_workspaces_count"],
+    "ui": [["keyboard", "跳到主要內容", "Enter"]],
+    "http": [
+      "GET /api/v1/member-portfolio-workspaces/withdrawable-authorizations 200", "GET /api/v1/member-portfolio-workspaces 200",
+      "GET /api/v1/subscriptions/applications/{member_a_application_id} 200"
+    ],
+    "checks": [
+      ["member_a_workspaces_200", 200], ["private_contract_absent_for_member_a", 0],
+      ["member_a_empty_workspace_text", "目前沒有可檢視的親帶契約。 / 目前沒有可撤回的資料授權。", ["目前沒有可檢視的親帶契約。", "目前沒有可撤回的資料授權。"]], ["member_a_upgrade_200", 200]
+    ]
+  },
+  "UC-09.return": {
+    "roles": ["member-b", "member-portfolio-advisor", "member-portfolio-supervisor"],
+    "ids": [
+      "contract_id", "workspace_version", "supervisor_workspace_version", "authorization_version", "status_after_withdrawal", "member_self_view_retained_portfolio_ref",
+      "member_self_view_note", "advisor_contract_button_count", "supervisor_binding_fields_count"
+    ],
+    "ui": [
+      ["click", "撤回這筆授權", "{contract_id}"], ["click", "確認撤回資料授權", "{contract_id}"], ["click", "開啟親帶契約 {contract_id}"], ["click", "開啟親帶契約 {contract_id}"]
+    ],
+    "http": [
+      "GET /api/v1/member-portfolio-workspaces/withdrawable-authorizations 200", "GET /api/v1/member-portfolio-workspaces 200",
+      "POST /api/v1/member-portfolio-workspaces/{contract_id}/authorization 200", "GET /api/v1/member-portfolio-workspaces/withdrawable-authorizations 200",
+      "GET /api/v1/member-portfolio-workspaces/withdrawable-authorizations 200", "GET /api/v1/member-portfolio-workspaces 200",
+      "GET /api/v1/member-portfolio-workspaces 200", "GET /api/v1/member-portfolio-workspaces 200", "GET /api/v1/member-portfolio-workspaces 200",
+      "GET /api/v1/member-portfolio-workspaces/{contract_id} 200", "GET /api/v1/member-portfolio-workspaces/{contract_id} 200"
+    ],
+    "checks": [
+      ["member_b_workspaces_200", 200], ["withdraw_auth_post_200", 200], ["workspaces_list_200", 200], ["workspace_detail_200", 200],
+      ["workspace_requires_reauth_in_dom", "待會員確認資料用途"], ["no_active_auth_scope_in_dom", "尚無有效用途授權"],
+      ["member_self_view_retains_historical_portfolio", "{member_self_view_retained_portfolio_ref}"], ["advisor_list_200_after_revocation", 200],
+      ["advisor_contract_hidden_after_revocation", 0], ["workspaces_list_200", 200], ["workspace_detail_200", 200], ["supervisor_status_requires_reauth", "待會員確認資料用途"],
+      ["supervisor_binding_unavailable_in_dom", "目前沒有可使用的來源與 Agent 關聯。 (0 binding fields)", ["目前沒有可使用的來源與 Agent 關聯。", "\"binding_fields_count\":0"]]
+    ]
+  },
+  "UC-09.recovered": {
+    "roles": ["member-portfolio-supervisor", "member-b"],
+    "ids": ["contract_id", "supervisor_workspace_version", "member_workspace_version", "authorization_history_count", "latest_history_entry"],
+    "ui": [["click", "開啟親帶契約 {contract_id}"], ["click", "開啟親帶契約 {contract_id}"], ["click", "授權履歷"]],
+    "http": [
+      "GET /api/v1/member-portfolio-workspaces 200", "GET /api/v1/member-portfolio-workspaces 200", "GET /api/v1/member-portfolio-workspaces/{contract_id} 200",
+      "GET /api/v1/member-portfolio-workspaces/{contract_id} 200", "GET /api/v1/member-portfolio-workspaces/withdrawable-authorizations 200"
+    ],
+    "checks": [
+      ["workspaces_list_200", 200], ["workspace_detail_200", 200], ["supervisor_sees_revoked_status", "待會員確認資料用途"],
+      ["supervisor_source_binding_unavailable", "目前沒有可使用的來源與 Agent 關聯。", ["目前沒有可使用的來源與 Agent 關聯。"]], ["workspaces_list_200", 200], ["workspace_detail_200", 200],
+      ["auth_history_has_grant_and_revocation", ">= 2 entries with latest 撤回 and prior 分析", ["[\"{latest_history_entry}\"", "・撤回\"", "・分析與回報\"]"]]
+    ]
+  },
+  "UC-10.entry": {
+    "roles": ["analyst"],
+    "ids": ["decision_case_id", "decision_version", "event_id", "member_portfolio_ref"],
+    "ui": [["fill", "搜尋事件", "{event_id}"], ["click", "搜尋"], ["click", "開啟事件 {event_id}"]],
+    "http": [
+      "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases 200", "GET /api/v1/decision-cases/{decision_case_id} 200"
+    ],
+    "checks": [["private_decision_200", 200], ["event_and_portfolio_in_dom", "{event_id} / {member_portfolio_ref}", ["{event_id}", "{member_portfolio_ref}"]]]
+  },
+  "UC-10.normal": {
+    "roles": ["delivery-operator"],
+    "ids": ["publication_id", "delivery_id", "delivery_version", "sole_customer_id", "excluded_customer_id", "entitlement_version"],
+    "ui": [["click", "查看原始回執與對帳", "{delivery_id}"]],
+    "http": ["GET /api/v1/deliveries 200"],
+    "checks": [
+      ["private_pub_deliveries_200", 200], ["single_exclusive_recipient_count", "共 1 筆", ["共 1 筆"]], ["single_row_in_table", 1],
+      ["member_b_present_and_member_a_excluded", "<id8> (no <id8>)", ["{publication_id} 交付 {delivery_id} "]], ["exclusive_recipient_is_member_b", "{sole_customer_id}"],
+      ["exclusive_delivery_matches", "{delivery_id}"]
+    ]
+  },
+  "UC-10.exception": {
+    "roles": ["member-a"],
+    "ids": ["blocked_contract_id", "blocked_decision_id", "member_a_application_version"],
+    "ui": [["keyboard", "跳到主要內容", "Enter"]],
+    "http": [
+      "GET /api/v1/member-portfolio-workspaces/withdrawable-authorizations 200", "GET /api/v1/member-portfolio-workspaces 200",
+      "GET /api/v1/subscriptions/applications/<uuid> 200"
+    ],
+    "checks": [["member_a_workspaces_200", 200], ["member_a_cannot_see_private_contract", 0], ["member_a_cannot_report_adoption", 0]]
+  },
+  "UC-10.return": {
+    "roles": ["member-portfolio-supervisor"],
+    "ids": ["contract_id", "workspace_version", "rejected_source_snapshot_id", "retained_portfolio_ref", "http_status"],
+    "ui": [
+      ["click", "開啟親帶契約 {contract_id}"], ["fill", "已驗證來源快照 ID", "{rejected_source_snapshot_id}"], ["fill", "指派顧問 ID", "633175c8-2ba7-5d54-ac72-2989a984b7f5"],
+      ["click", "儲存來源與 Agent 關聯"]
+    ],
+    "http": [
+      "GET /api/v1/member-portfolio-workspaces 200", "GET /api/v1/member-portfolio-workspaces/{contract_id} 200",
+      "POST /api/v1/member-portfolio-workspaces/{contract_id}/portfolio 404", "GET /api/v1/member-portfolio-workspaces/{contract_id} 200"
+    ],
+    "checks": [
+      ["workspaces_list_200", 200], ["workspace_detail_200", 200], ["missing_source_rejected_404", 404],
+      ["missing_source_error_visible", "找不到屬於本會員的已驗證資料來源", ["找不到屬於本會員的已驗證資料來源"]], ["existing_portfolio_binding_unchanged", "{retained_portfolio_ref}"]
+    ]
+  },
+  "UC-11.entry": {
+    "roles": ["sales-supervisor"],
+    "ids": ["sources_checked", "distinct_conditions", "s01_rule_version", "s01_rule_revision", "rules"],
+    "ui": [["click", "來源頁籤 S02"], ["click", "來源頁籤 S03"], ["click", "來源頁籤 S04"], ["click", "來源頁籤 S05"], ["click", "來源頁籤 S06"], ["click", "來源頁籤 S07"]],
+    "http": [
+      "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/worklists 200", "GET /api/v1/crm/sources/S02 200", "GET /api/v1/crm/sources/S03 200",
+      "GET /api/v1/crm/sources/S04 200", "GET /api/v1/crm/sources/S05 200", "GET /api/v1/crm/sources/S06 200", "GET /api/v1/crm/sources/S07 200"
+    ],
+    "checks": [
+      ["s01_get_200", 200], ["positive_control_supervisor_sees_generate_button", 1], ["S01_rule_active_in_dom", "v1 / 生效中", ["v1", "生效中"]], ["S02_get_200", 200],
+      ["S02_rule_active_in_dom", "v1 / 生效中", ["v1", "生效中"]], ["S03_get_200", 200], ["S03_rule_active_in_dom", "v1 / 生效中", ["v1", "生效中"]], ["S04_get_200", 200],
+      ["S04_rule_active_in_dom", "v1 / 生效中", ["v1", "生效中"]], ["S05_get_200", 200], ["S05_rule_active_in_dom", "v1 / 生效中", ["v1", "生效中"]], ["S06_get_200", 200],
+      ["S06_rule_active_in_dom", "v1 / 生效中", ["v1", "生效中"]], ["S07_get_200", 200], ["S07_rule_active_in_dom", "v1 / 生效中", ["v1", "生效中"]],
+      ["seven_sources_distinct_rules", 7]
+    ]
+  },
+  "UC-11.normal": {
+    "roles": ["sales"],
+    "ids": ["source", "opportunity_id", "opportunity_version", "rule_number", "sales_visible_count", "total_s01_assigned"],
+    "ui": [["click", "來源頁籤 S01"], ["click", "開啟指派商機 {opportunity_id}"]],
+    "http": [
+      "GET /api/v1/crm/sources/S07 200", "GET /api/v1/crm/worklists 200", "GET /api/v1/crm/sources/S01 200",
+      "GET /api/v1/crm/opportunities/{opportunity_id}/source-case 200"
+    ],
+    "checks": [
+      ["sales_s01_get_200", 200], ["sales_cannot_generate", 0], ["sales_has_own_opportunities", ">= 1", null], ["sales_sees_subset_not_all", "< 6", null],
+      ["opp_case_get_200", 200], ["opp_owner_present_in_dom", "assigned owner", ["3c4e11d4-71ff-5c5f-be11-d4133354d779"]],
+      ["opp_consent_and_condition_in_dom", "non-empty", ["\"cond\":\"新客有效留資・", "\"consent\":\"行銷聯絡・"]]
+    ]
+  },
+  "UC-11.exception": {
+    "roles": ["sales-supervisor"],
+    "ids": ["source", "rule_number", "rule_version", "rule_revision", "suppressed_signal_id", "suppressed_reason"],
+    "ui": [["click", "來源頁籤 S02"]],
+    "http": ["GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/worklists 200", "GET /api/v1/crm/sources/S02 200"],
+    "checks": [
+      ["s02_loaded_200", 200], ["duplicate_suppressed_no_link", "suppressed without opportunity link", ["已有未結商機，抑制重複", "\"dupLinksCount\":0"]],
+      ["positive_control_assigned_rows_have_links", ">= 1", null]
+    ]
+  },
+  "UC-11.recovered": {
+    "roles": ["sales", "sales-supervisor"],
+    "ids": ["opportunity_id", "opportunity_version", "opportunity_version_before", "opportunity_version_after", "rule_number", "outcome"],
+    "ui": [["select", "聯絡結果", "contacted"], ["fill", "下一步", "uc11_follow_up"], ["click", "記錄結果", "{opportunity_id}"]],
+    "http": [
+      "GET /api/v1/crm/opportunities/{opportunity_id}/source-case 200", "POST /api/v1/crm/opportunities/{opportunity_id}/source-case 200",
+      "GET /api/v1/crm/opportunities/{opportunity_id}/source-case 200", "GET /api/v1/crm/opportunities/{opportunity_id}/source-case 200"
+    ],
+    "checks": [
+      ["opp_before_get_200", 200], ["record_outcome_200", 200], ["sup_verify_opp_200", 200],
+      ["outcome_points_to_original_opp_in_dom", "成功聯絡 / uc11_follow_up", ["成功聯絡", "uc11_follow_up"]], ["opp_version_incremented", "> 1", null]
+    ]
+  },
+  "UC-12.exception": {
+    "roles": ["sales-supervisor"],
+    "ids": ["source", "rule_number", "rule_version", "sample", "denominator"],
+    "ui": [["click", "來源頁籤 S02"], ["click", "來源頁籤 S01"]],
+    "http": [
+      "GET /api/v1/crm/sources/S01/cohorts 200", "GET /api/v1/crm/sources/S01/cohorts 200", "GET /api/v1/crm/funnel-metrics 200", "GET /api/v1/analytics/metrics 200",
+      "GET /api/v1/crm/sources/S02/cohorts 200"
+    ],
+    "checks": [["s01_cohorts_200", 200], ["insufficient_sample_not_zero_percent", "樣本不足 / 不可計算 (not 0%)", ["・樣本不足（至少 ", "・不可計算", "!0%"]]]
+  },
+  "UC-12.return": {
+    "roles": ["sales-supervisor", "sales-supervisor-2"],
+    "ids": ["source", "rule_version", "returned_rule_number", "returned_rule_revision", "returned_rule_status", "simulated_sample", "active_rule_preserved"],
+    "ui": [["click", "建立下一版草稿"], ["fill", "生效時間（台北）", "2027-02-01T09:00"], ["click", "儲存草稿 v2"], ["click", "模擬 v2"], ["click", "退回 v2"]],
+    "http": [
+      "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/worklists 200", "POST /api/v1/crm/sources/S01/rules 200", "GET /api/v1/crm/sources/S01 200",
+      "POST /api/v1/crm/sources/S01/rules 200", "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/worklists 200",
+      "POST /api/v1/crm/sources/S01/rules 200", "GET /api/v1/crm/sources/S01 200"
+    ],
+    "checks": [
+      ["crm_S01_get_200", 200], ["draft_v2_200", "200/201", null], ["draft_v2_number", 2], ["simulate_v2_200", 200], ["sup2_s01_200", 200], ["return_v2_200", 200],
+      ["v1_remains_active_in_dom", "生效中", ["生效中"]]
+    ]
+  },
+  "UC-12.recovered": {
+    "roles": ["sales-supervisor", "sales-supervisor-2"],
+    "ids": [
+      "source", "rule_version", "historical_rule_version", "approved_rule_number", "approved_rule_revision", "approved_rule_status", "historical_cohort_rule_number",
+      "historical_cohort_cards"
+    ],
+    "ui": [["click", "建立下一版草稿"], ["fill", "生效時間（台北）", "2027-03-01T09:00"], ["click", "儲存草稿 v3"], ["click", "模擬 v3"], ["click", "核准生效排程 v3"]],
+    "http": [
+      "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/worklists 200", "POST /api/v1/crm/sources/S01/rules 200", "GET /api/v1/crm/sources/S01 200",
+      "POST /api/v1/crm/sources/S01/rules 200", "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/worklists 200",
+      "POST /api/v1/crm/sources/S01/rules 200", "GET /api/v1/crm/sources/S01 200", "GET /api/v1/crm/sources/S01/cohorts 200", "GET /api/v1/crm/funnel-metrics 200",
+      "GET /api/v1/analytics/metrics 200"
+    ],
+    "checks": [
+      ["crm_S01_get_200", 200], ["draft_v3_200", "200/201", null], ["draft_v3_number", 3], ["simulate_v3_200", 200], ["sup2_s01_200", 200], ["approve_v3_200", 200],
+      ["funnel_get_200", 200],
+      ["history_retains_v1_in_dom", "all historical cohort cards remain v1", ["\"ruleVersion\":\"v1\"", "!\"ruleVersion\":\"v2\"", "!\"ruleVersion\":\"v3\""]]
+    ]
+  },
+  "UC-13.entry": {
+    "roles": ["sales", "contract-operator"],
+    "ids": ["plans_count", "available_plans", "expected_rbac_denied_queue_http_status", "upgrade_contract_id", "contract_version"],
+    "ui": [["keyboard", "跳到主要內容", "Enter"]],
+    "http": [
+      "GET /api/v1/applications 403", "GET /api/v1/subscriptions/plans 200", "GET /api/v1/contracts/{upgrade_contract_id} 200",
+      "GET /api/v1/customers/<uuid>/entitlements 200"
+    ],
+    "checks": [
+      ["plans_get_200", 200], ["fixed_prices_and_capacity_visible", "TWD / 月", ["TWD", "月"]], ["capacity_visible", "容量", ["容量"]], ["sales_has_no_checkout_buttons", 0]
+    ]
+  },
+  "UC-13.normal": {
+    "roles": ["member-a"],
+    "ids": ["matching_version", "evaluation_version", "one_model_total", "two_model_total"],
+    "ui": [["click", "選擇模型訊號訂閱"], ["click", "勾選模型 1"], ["click", "勾選模型 2"]],
+    "http": ["GET /api/v1/subscriptions/plans 200", "GET /api/v1/member/portfolio-matching 200"],
+    "checks": [
+      ["matching_get_200", 200], ["one_model_price_1200", "已選 1 個模型 / 1200.00 TWD", ["已選 1 個模型", "1200.00 TWD"]],
+      ["two_models_price_2400", "已選 2 個模型 / 2400.00 TWD", ["已選 2 個模型", "2400.00 TWD"]]
+    ]
+  },
+  "UC-13.exception": {
+    "roles": ["member-a"],
+    "ids": ["matching_version", "evaluation_version", "form_controls_checked", "editable_price_inputs", "note"],
+    "ui": [["click", "選擇模型訊號訂閱"]],
+    "http": ["GET /api/v1/subscriptions/plans 200", "GET /api/v1/member/portfolio-matching 200"],
+    "checks": [["no_custom_price_input_in_dom", 0, ["[]"]]]
+  },
+  "UC-13.return": {
+    "roles": ["member-a", "contract-operator"],
+    "ids": ["rejected_application_id", "rejected_application_version", "original_contract_id", "original_contract_version", "original_contract_state"],
+    "ui": [["click", "重新查詢", "{rejected_application_id}"]],
+    "http": [
+      "GET /api/v1/subscriptions/applications/{rejected_application_id} 200", "GET /api/v1/subscriptions/applications/{rejected_application_id} 200",
+      "GET /api/v1/contracts/{original_contract_id} 200", "GET /api/v1/customers/<uuid>/entitlements 200"
+    ],
+    "checks": [
+      ["rejected_app_200", 200], ["rejected_company_acceptance_in_dom", "拒絕 / 已拒絕", ["拒絕"]], ["orig_contract_200", 200],
+      ["orig_contract_still_effective_in_dom", "effective"]
+    ]
+  },
+  "UC-13.recovered": {
+    "roles": ["sales", "contract-operator"],
+    "ids": ["upgrade_contract_id", "contract_version", "expected_entitlement_count", "active_entitlement_rows", "entitlements_in_dom"],
+    "ui": [["keyboard", "跳到主要內容", "Enter"]],
+    "http": [
+      "GET /api/v1/applications 403", "GET /api/v1/subscriptions/plans 200", "GET /api/v1/contracts/{upgrade_contract_id} 200",
+      "GET /api/v1/customers/<uuid>/entitlements 200"
+    ],
+    "checks": [
+      ["sales_plans_200", 200], ["upgrade_contract_200", 200], ["upgrade_contract_effective_in_dom", "effective"],
+      ["entitlements_all_active_in_dom", "2 model_signal_subscription rows all active", ["[{\"service_code\":\"model_signal_subscription\",\"state\":\"active\"},{\"service_code\":\"model_signal_subscription\",\"state\":\"active\"}]"]]
+    ]
+  },
+  "UC-14.entry": {
+    "roles": ["service-agent"],
+    "ids": ["case_id", "case_version", "added_channel"],
+    "ui": [["select", "沿用本案的通路", "line"], ["fill", "對客摘要", "uc14_cross_channel_check"], ["click", "附加於原案件", "{case_id}"], ["click", "案件歷程"]],
+    "http": [
+      "GET /api/v1/service-cases/{case_id} 200", "GET /api/v1/service-cases/{case_id}/interactions 200", "GET /api/v1/service-cases/{case_id}/responses 200",
+      "GET /api/v1/service-cases/{case_id}/fulfillments 200", "POST /api/v1/service-cases/{case_id}/interactions 201", "GET /api/v1/service-cases/{case_id} 200",
+      "GET /api/v1/service-cases/{case_id} 200", "GET /api/v1/service-cases/{case_id}/interactions 200", "GET /api/v1/service-cases/{case_id}/interactions 200",
+      "GET /api/v1/service-cases/{case_id}/responses 200", "GET /api/v1/service-cases/{case_id}/responses 200", "GET /api/v1/service-cases/{case_id}/fulfillments 200"
+    ],
+    "checks": [
+      ["support_case_200", 200], ["add_interaction_201", "200/201", null],
+      ["cross_channel_interaction_in_timeline", "line / uc14_cross_channel_check", ["line", "uc14_cross_channel_check"]]
+    ]
+  },
+  "UC-14.normal": {
+    "roles": ["service-agent"],
+    "ids": ["case_id", "case_version", "draft_id"],
+    "ui": [["click", "顧問服務"]],
+    "http": [
+      "GET /api/v1/service-cases 200", "GET /api/v1/service-cases 200", "GET /api/v1/service-cases/{case_id} 200", "GET /api/v1/service-cases/{case_id}/interactions 200",
+      "GET /api/v1/service-cases/{case_id}/responses 200", "GET /api/v1/service-cases/{case_id}/fulfillments 200"
+    ],
+    "checks": [
+      ["support_queue_200", 200], ["advisory_queue_200", 200], ["advisory_queue_active", "true"], ["support_case_200", 200],
+      ["draft_visible_in_dom", "{draft_id}", ["{draft_id}"]]
+    ]
+  },
+  "UC-14.exception": {
+    "roles": ["service-agent", "analyst-signer", "service-supervisor"],
+    "ids": [
+      "advisory_case_id", "case_version", "fulfill_button_count", "assign_button_count", "positive_control_analyst_fulfill_count",
+      "positive_control_supervisor_assign_count"
+    ],
+    "ui": [["click", "返回佇列"]],
+    "http": [
+      "GET /api/v1/service-cases/{advisory_case_id} 200", "GET /api/v1/service-cases/{advisory_case_id} 200", "GET /api/v1/service-cases/{advisory_case_id} 200",
+      "GET /api/v1/service-cases/{advisory_case_id}/interactions 200", "GET /api/v1/service-cases/{advisory_case_id}/interactions 200",
+      "GET /api/v1/service-cases/{advisory_case_id}/interactions 200", "GET /api/v1/service-cases/{advisory_case_id}/responses 200",
+      "GET /api/v1/service-cases/{advisory_case_id}/responses 200", "GET /api/v1/service-cases/{advisory_case_id}/responses 200",
+      "GET /api/v1/service-cases/{advisory_case_id}/fulfillments 200", "GET /api/v1/service-cases/{advisory_case_id}/fulfillments 200",
+      "GET /api/v1/service-cases/{advisory_case_id}/fulfillments 200"
+    ],
+    "checks": [
+      ["service_case_200_read_only", 200], ["unqualified_cannot_fulfill_or_take_analysis", "0 / 0", ["0", "0"]], ["positive_control_analyst_get_200", 200],
+      ["positive_control_analyst_sees_fulfill_button", 1], ["positive_control_supervisor_get_200", 200], ["positive_control_supervisor_sees_assign_button", 1]
+    ]
+  },
+  "UC-14.return": {
+    "roles": ["service-supervisor", "service-agent"],
+    "ids": [
+      "complaint_id", "case_version", "case_version_before", "case_version_after", "assigned_handler_id", "assigned_handler_label", "original_agent_check_status",
+      "work_tab_record_resolve_count", "history_tab_resolve_disabled", "history_tab_resolve_title", "positive_control_case_id", "positive_control_allowed"
+    ],
+    "ui": [
+      ["select", "佇列承辦人", "法遵審查員"], ["click", "核對並指派", "{complaint_id}"], ["click", "案件歷程", "{positive_control_case_id}"], ["click", "案件歷程", "{complaint_id}"]
+    ],
+    "http": [
+      "GET /api/v1/service-cases/{complaint_id} 200", "GET /api/v1/service-cases/{complaint_id}/interactions 200",
+      "GET /api/v1/service-cases/{complaint_id}/responses 200", "GET /api/v1/service-cases/{complaint_id}/fulfillments 200",
+      "POST /api/v1/service-cases/{complaint_id}/assignment 200", "GET /api/v1/service-cases/{complaint_id} 200",
+      "GET /api/v1/service-cases/{positive_control_case_id} 200", "GET /api/v1/service-cases/{positive_control_case_id} 200",
+      "GET /api/v1/service-cases/{complaint_id} 200", "GET /api/v1/service-cases/{complaint_id} 200", "GET /api/v1/service-cases/{complaint_id}/interactions 200",
+      "GET /api/v1/service-cases/{positive_control_case_id}/interactions 200", "GET /api/v1/service-cases/{positive_control_case_id}/interactions 200",
+      "GET /api/v1/service-cases/{complaint_id}/interactions 200", "GET /api/v1/service-cases/{complaint_id}/interactions 200",
+      "GET /api/v1/service-cases/{complaint_id}/responses 200", "GET /api/v1/service-cases/{positive_control_case_id}/responses 200",
+      "GET /api/v1/service-cases/{positive_control_case_id}/responses 200", "GET /api/v1/service-cases/{complaint_id}/responses 200",
+      "GET /api/v1/service-cases/{complaint_id}/responses 200", "GET /api/v1/service-cases/{complaint_id}/fulfillments 200",
+      "GET /api/v1/service-cases/{positive_control_case_id}/fulfillments 200", "GET /api/v1/service-cases/{complaint_id}/fulfillments 200"
+    ],
+    "checks": [
+      ["complaint_get_200", 200], ["eligible_handlers_present", ">= 1", null], ["assign_complaint_200", 200], ["positive_control_support_get_200", 200],
+      ["positive_control_service_agent_can_resolve_support_case", {"workTabHasRecordResolve": true, "historyTabResolveEnabled": true}, ["\"allowed\":true", "\"disabled\":false"]],
+      ["service_agent_complaint_get_200", 200],
+      ["service_agent_cannot_resolve_complaint", {"workTabNoRecordResolve": true, "historyTabResolveDisabled": true, "title": "目前角色或狀態不允許結案"}, ["\"blocked\":true", "\"disabled\":true", "\"title\":\"{history_tab_resolve_title}\""]]
+    ]
+  },
+  "UC-14.recovered": {
+    "roles": ["analyst-signer"],
+    "ids": ["case_id", "case_version", "contract_service_id", "report_version_id", "minutes_spent"],
+    "ui": [["click", "案件歷程"], ["click", "處理與履約"]],
+    "http": [
+      "GET /api/v1/service-cases/{case_id} 200", "GET /api/v1/service-cases/{case_id} 200", "GET /api/v1/service-cases/{case_id} 200",
+      "GET /api/v1/service-cases/{case_id}/interactions 200", "GET /api/v1/service-cases/{case_id}/interactions 200",
+      "GET /api/v1/service-cases/{case_id}/interactions 200", "GET /api/v1/service-cases/{case_id}/responses 200", "GET /api/v1/service-cases/{case_id}/responses 200",
+      "GET /api/v1/service-cases/{case_id}/responses 200", "GET /api/v1/service-cases/{case_id}/fulfillments 200", "GET /api/v1/service-cases/{case_id}/fulfillments 200"
+    ],
+    "checks": [
+      ["std_case_200", 200], ["fulfillment_35_minutes_in_dom", "35 分鐘", ["35 分鐘"]],
+      ["fulfillment_contract_service_in_dom", "{contract_service_id}", ["{contract_service_id}"]],
+      ["fulfillment_report_version_in_dom", "{report_version_id}", ["{report_version_id}"]]
+    ]
+  }
+};
+
+const ID_FORMS = { "<uuid>": "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", "<sha>": "[0-9a-f]{64}", "<id8>": "[0-9a-f]{8}" };
+const fillIds = (template, ids) => template.replace(/\{(\w+)\}/g, (_, key) => String(ids[key]));
+function matchesTemplate(template, value, ids) {
+  if (typeof template !== "string") return sameJson(value, template);
+  const source = template.split(/(<(?:uuid|sha|id8)>)/)
+    .map(part => ID_FORMS[part] ?? fillIds(part, ids).replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")).join("");
+  return typeof value === "string" && new RegExp(`^${source}$`).test(value);
+}
+function observedMatches({ expected, actual }, observed, ids) {
+  if (observed === undefined) return sameJson(actual, expected);
+  if (observed === null) {
+    if (!/^\d+$/.test(String(actual))) return false;
+    const bound = /^(>=|>|<) ?(\d+)$/.exec(expected);
+    if (!bound) return expected.split("/").includes(String(actual));
+    const difference = Number(actual) - Number(bound[2]);
+    return bound[1] === "<" ? difference < 0 : bound[1] === ">" ? difference > 0 : difference >= 0;
+  }
+  const text = typeof actual === "string" ? actual : JSON.stringify(actual);
+  return observed.every(part => (part.startsWith("!") ? !text.includes(fillIds(part.slice(1), ids)) : text.includes(fillIds(part, ids))));
+}
+
+/** A status change alone never makes an item pass: its own steps, requests and observed values have to be on record. */
+function validatePassedOperation(item) {
+  const { id, original_ids: ids } = item;
+  if (dev10Operation(id, ids ?? {})) return [];
+  const operation = Object.hasOwn(PASSED_OPERATIONS, id) ? PASSED_OPERATIONS[id] : null;
+  if (!operation) return [`${id}: cannot pass at M=${EXPECTED_PRODUCT_SHA.slice(0, 8)}, no recorded operation completes it`];
+  const missing = operation.ids.filter(key => ids?.[key] == null);
+  if (missing.length) return [`${id}: missing original IDs ${missing.join(", ")}`];
+  const errors = [];
+  if (!sameJson(item.roles_used, operation.roles)) errors.push(`${id}: roles do not match the required operation`);
+  const steps = item.ui_interactions ?? [];
+  if (steps.length !== operation.ui.length || !operation.ui.every(([type, target, detail], i) => steps[i]?.type === type
+    && matchesTemplate(target, steps[i].target, ids) && matchesTemplate(detail ?? null, steps[i].detail ?? null, ids))) {
+    errors.push(`${id}: UI steps do not match the required operation`);
+  }
+  const bySegment = (rows, isWrite) => rows.reduce((all, row) => {
+    if (isWrite(row)) all.push([row], []);
+    else all.at(-1).push(row);
+    return all;
+  }, [[]]);
+  const required = bySegment(operation.http, line => !line.startsWith("GET "));
+  const recorded = bySegment((item.http_responses ?? []).map(r => `${r?.method} ${r?.path} ${r?.status}`), line => !line.startsWith("GET "));
+  if (required.length !== recorded.length || !required.every((lines, i) => lines.every(line => {
+    const found = recorded[i].findIndex(row => matchesTemplate(line, row, ids));
+    return found >= 0 && recorded[i].splice(found, 1);
+  }))) {
+    errors.push(`${id}: requests do not match the required operation`);
+  }
+  const checks = item.assertions ?? [];
+  if (checks.length !== operation.checks.length || !operation.checks.every(([name], i) => matchesTemplate(name, checks[i]?.check, ids))) {
+    errors.push(`${id}: assertions do not match the required operation`);
+  } else {
+    for (const [i, [name, expected, observed]] of operation.checks.entries()) {
+      if (!matchesTemplate(expected, checks[i].expected, ids) || !observedMatches(checks[i], observed, ids)) {
+        errors.push(`${id}: ${name} observed another value`);
+      }
+    }
+  }
+  return errors;
+}
+
 const cohortKey = row => JSON.stringify(["offer", "rule_number", "month", "segment", "campaign", "maturity_days"].map(key => row?.[key]));
 const cohortCard = row => ({
   offer: row.offer, ruleVersion: `v${row.rule_number}`, month: row.month,
@@ -1200,7 +1972,7 @@ export function validateDev10Controls(items) {
 
 export function validateDev10PassedItem(item) {
   if (!item || item.status !== "passed") return [];
-  const errors = [...validateDev10Operation(item), ...dev10ReadbackErrors(item)];
+  const errors = [...validateDev10Operation(item), ...validatePassedOperation(item), ...dev10ReadbackErrors(item)];
   const ids = item.original_ids || {};
   const resps = Array.isArray(item.http_responses) ? item.http_responses : [];
   const assertions = Array.isArray(item.assertions) ? item.assertions : [];
