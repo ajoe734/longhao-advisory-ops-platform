@@ -89,9 +89,30 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/finance_
 
 同版另以 PostgreSQL 16.2 的既有隔離夾具及正式 `PostgresRepository` 執行兩組對照。首次斷線與再次核准後各強制重啟一次，核對原鍵持久化，再執行原鍵退款並重開 repository。無證明時查得待查、零提交、零分錄。有證明時查得已入帳、一次提交、一筆分錄。此為額外探測，退出 0，未計入 pytest 項數。使用既有 `finance.refund.provider_idempotency_key`，未改 schema。
 
+### G15、G17、G18、G20 與核准備份還原
+
+`36541f7772c4bd69b2901bb04abc2693ccaff61c` 的 `Scenario` 探測先送出一筆退款，再把 M14 還原至核准時的快照。假通路仍記得原鍵，查詢回覆 `unknown`。資格來源中斷時，`execute_refund` 回 503，退款卻仍是 `approved` 且沒有通路鍵。恢復來源並換鍵後出現第二次提交，回 `accounting_adjusted`。修正後相同探測回 409 `provider_idempotency_key_mismatch`，只保留第一次提交。
+
+| 測試與入口 | 修正前 | 修正後 |
+| --- | --- | --- |
+| [記憶體與 HTTP](../finance_control/test_ux5_refund_guards.py) 還原 M14，保留 M04 和假通路。在原鍵查詢時遇到來源中斷、未核決、較新決議或拒付 | 原案停在 `approved` 或轉回 `approval_pending`，通路已知的嘗試沒有保存 | 仍回 503 或 409。原鍵及 `reconciliation_required` 一併保存。同額新案和換鍵遭拒，查無紀錄也不再出款。原鍵後續確認時，累計提交、分錄、事件各一次，拒付仍保留 |
+| [PostgreSQL 16.2](../finance_control/test_ux5_postgres_persistence.py) 正式 `PostgresRepository` 已核准，假通路先收原鍵。停用資格來源，執行後強制重啟，恢復來源再重播同命令 | 重播沒有重現原本的 503 | 兩次均回 `refund_eligibility_unavailable`。再次重啟後查得待查與原鍵，無分錄。後續原鍵確認只有一筆分錄 |
+
+首輪 `25a03b3c` 的前三例重現，拒付例因重入 HTTP 測試客戶端而中斷，未算重現。改由正式 `receive_payment_webhook` 送入拒付後，以下命令在 `866a383b15260c8ab75192552368897ce11d8633` 5 敗、退出 1，在 `30942d02832c3d34b0b031052e298e3e6b3f6a23` 5 過、退出 0。兩次均無略過。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short -rs \
+  tests/modules/finance_control/test_ux5_refund_guards.py \
+  tests/modules/finance_control/test_ux5_postgres_persistence.py -k recovered_attempt
+```
+
+`execute_refund.finalize` 先核對版本和通路鍵歸屬。若通路已有這筆嘗試，拒絕出款時也以同一交易記錄原鍵、待查狀態、稽核和命令回執。另以兩筆退款試用同鍵，資格來源已接和未接均拒絕第二案占用，退出 0。尚未送出的退款遇到較新決議仍須重核。備份沒有通路鍵且呼叫端第一次就換鍵的既有缺口仍由母卡追蹤。
+
 ### 跨模組核准夾具
 
 [PR #760 的快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52921663050/job/163842994688) 在 `8621abc7` 退出 1，7,442 過、62 xfail、180 略過、7 敗。`6cd18087` 以以下指令重現相同的七個核准失敗。兩個夾具均在原可寫範圍外，需由 Supervisor 協調。對照程序只為定位，未計為快檢通過。
+
+[`36541f77` 快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52933223568/job/163880906991) 退出 1，7,444 過、62 xfail、180 略過、7 敗。本機同版重跑下列兩組仍是 1 敗及 6 敗。帳務檔在 UX5-LEDGER，分析檔在 UX5-OPPORTUNITY 及 UX5-KPI 的範圍。未放寬資格來源缺席或申辦歸屬不明時的拒絕規則。
 
 | 觸發情境 | 原測試與原因 | 最小修正位置 |
 | --- | --- | --- |
