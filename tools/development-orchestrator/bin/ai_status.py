@@ -65,6 +65,7 @@ from control_plane.infra.runtime_repo import (
     run_was_dropped,
     runtime_state_lock,
     state_file_existed,
+    worker_delivery_unverified,
 )
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
@@ -2293,6 +2294,8 @@ def _guard_runtime_continuation_holds(
         ]
         if all(_may_still_act(run, worker, card, tracked=tracked) for card in sources):
             raise SystemExit("Cannot continue engineering handoff while a worker or delivery is outstanding")
+        if worker_delivery_unverified(run, worker):
+            raise SystemExit("Cannot continue engineering handoff with an unverified worker result")
 
     for label, rows in (("dispatch pause", runtime.get("dispatch_pauses", [])),
                         ("pending approval", approvals.get("pending", []))):

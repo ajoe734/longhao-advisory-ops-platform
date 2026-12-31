@@ -327,6 +327,8 @@ Check live and pruned worker records together. A pause or pending approval
 can identify the task by the run or reservation on its receipt. Removing a
 worker from the live list does not end an outstanding delivery. For example,
 an inbox delivery needs its own ending receipt even after interruption.
+If a worker has a result file, verify that the recorded result matches
+that file. A later report of a blocker must be accounted for before repair.
 If a pending approval refers to a dropped run whose card can no longer be
 verified, resolve that approval before continuing.
 Use the configured runtime and approval files. An empty path override, a
