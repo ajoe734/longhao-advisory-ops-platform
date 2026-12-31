@@ -1713,6 +1713,18 @@ class FinanceControlService:
                    for (tenant, _), row in state.refunds.items()):
                 raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
 
+        def prepare(state: StoreState, release: RefundEligibility | None = None) -> Refund:
+            refund = self._stored_refund(state, context.tenant_id, refund_id)
+            self._cas(refund.version, expected_version)
+            if release is not None:
+                self._require_eligibility(release)
+                check_source(state)
+                refund.provider_idempotency_key = provider_key
+                refund.status = "submitted"
+            refund.version += 1
+            refund.updated_at = self._clock()
+            return refund
+
         try:
             loaded = store.read(load)
             if isinstance(loaded, IdempotencyReceipt):
@@ -1720,12 +1732,17 @@ class FinanceControlService:
                     raise loaded.error
                 return ServiceResponse(loaded.response_value, loaded.response_status, None, True)
             original, approved_at = loaded
+            # A reconciliation can only query. Claim its version before lookup so a
+            # callback received during that lookup is part of the recovery history.
+            query_only = original.status == "reconciliation_required"
+            if query_only:
+                prepared = store.atomic(prepare)
             known = self.refund_provider.query(provider_key)
             # Only a provider attestation can release a submitted attempt for retry.
             # Reconciliation is query-only, even if the provider later reports absence.
             absent = known is not None and known.status == "not_submitted"
             first = original.status == "approved"
-            dispatch = (first and known is None) or (absent and original.status != "reconciliation_required")
+            dispatch = (first and known is None) or (absent and not query_only)
             eligibility = None
             if first or dispatch:
                 # A restored approval may already have a provider result. Use it
@@ -1735,21 +1752,10 @@ class FinanceControlService:
             if dispatch:
                 eligibility = check_release(approved_at)  # last external read before committing the attempt
 
-            # Commit the key before any submit. A concurrent callback, dispute or executor
-            # during the external lookups must win over this snapshot.
-            def prepare(state: StoreState) -> Refund:
-                refund = self._stored_refund(state, context.tenant_id, refund_id)
-                self._cas(refund.version, expected_version)
-                if first or dispatch:
-                    self._require_eligibility(eligibility)
-                    check_source(state)
-                    refund.provider_idempotency_key = provider_key
-                    refund.status = "submitted"
-                refund.version += 1
-                refund.updated_at = self._clock()
-                return refund
-
-            prepared = store.atomic(prepare)
+            # A possible submission still requires a fresh CAS and a durable key
+            # after the external lookups and before the provider call.
+            if not query_only:
+                prepared = store.atomic(lambda state: prepare(state, eligibility))
             if dispatch:
                 result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount,
                                                      prepared.currency, prepared.original_payment_id)
@@ -1768,8 +1774,12 @@ class FinanceControlService:
 
         def finalize(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
-            # A concurrent webhook may have already finalized this refund.
-            if refund.status in _REFUND_EXECUTABLE_CALLBACK_STATUSES:
+            # A failed callback during a still-unresolved lookup remains visible
+            # as a receipt. Keep investigating the key without reopening a success.
+            unresolved = (query_only and refund.version == prepared.version + 1
+                          and refund.status == "failed" and result.status == "unknown"
+                          and refund.provider_idempotency_key == provider_key)
+            if refund.status in _REFUND_EXECUTABLE_CALLBACK_STATUSES or unresolved:
                 refund.version += 1
                 refund.updated_at = now
                 if result.status == "confirmed":
