@@ -239,7 +239,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
     ? { impact, pause, research, approved: !ready.conditions.some(item => item.reason === "never_approved") } : undefined;
   // A paused row alone does not authorize the form. Keep local evidence across
   // retries, but only activate its draft after the dedicated readiness check.
-  const fields = useFields(record, "resume", {}, { editable: !!open, submitted: attempt?.outcome.kind === "confirmed" });
+  const fields = useFields(record, "resume", {}, { editable: !!open });
   const { form, prefix, setIssues, value, control, note } = fields;
   const unreviewed = ready && pause && !ready.action_source && ready.conditions.some(item =>
     item.condition === "research_review" && item.status !== "satisfied" && item.pending_role === "research_supervisor") &&
