@@ -305,8 +305,7 @@ is then kept in the same way. Without it, ordinary reassignment works as before.
 ### Continuing a declined failed-evidence review
 
 For an in-progress task, Supervisor can use the existing
-`reassign <task-id> <owner> <reviewer> <message>` even when both roles stay
-the same. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
+`reassign <task-id> <owner> <reviewer> <message>` with both roles unchanged. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
 `TASK_EXPECTED_REVIEWER` to the current roles, and put the full current
 `request_id` and `candidate_sha` near the start of the message as separate
 values. The Supervisor limits the message to 280 characters.
@@ -314,15 +313,34 @@ values. The Supervisor limits the message to 280 characters.
 Leave `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO` and
 `ACCEPTANCE_REVIEW_SNAPSHOT_JSON` unset together. Under the board lock,
 the transaction checks both identifiers against the current decline, derives
-the sender from the ruling reviewer and hands off to the specified owner.
-It checks worker leases, holds, approvals, open blockers and reviewer
-independence before archiving the ruling and rotating the generation.
-A settled request ID cannot be replayed through ordinary reassignment.
+the sender from the ruling reviewer and checks the original owner, reviewer
+independence, open blockers, holds, approvals and active workers. A note alone
+cannot authorize work. A replay or a change of either seat is refused.
 
 Explicit callers must supply all three values with the exact current
 snapshot. This remains required for invalidated evidence (the same IDs can
 span multiple CI observations) and failed-evidence `resume-blocked`.
-Partial bindings and abbreviated identifiers fail closed.
+Partial bindings and abbreviated identifiers fail closed. A checked
+`resume-blocked` resolves the reviewer wait and restores `in_progress`.
+
+Both commands record the Supervisor's `engineering_continuation` separately
+from the failed delivery. It binds the task, owner, reviewer, request ID,
+candidate SHA and generation to the complete decision and CI observation.
+The decision stays in `acceptance_review_request`. Keep the original handoff,
+history, failure receipt and acceptance requirements intact during repair.
+A change to the ruling or candidate invalidates the authorization.
+
+Verify that the dispatcher actually delivers one development run to the
+original owner. A successful board command or a dispatch policy decision
+alone does not establish delivery. Check the queue, the lease and the owner's
+receipt on the same isolated board. Never turn a declined request back into
+a pending review to make it dispatch.
+
+Only the owner's formal `handoff` of a different commit to the independent
+reviewer archives the ruling in `acceptance_review_history` and consumes the
+continuation. The same transaction creates the replacement generation and
+clears prior check results. Follow the usual review and CI gates for that
+exact SHA. The failed collection grants no external acceptance credit.
 
 For an unblock helper, completing the helper does not erase later parent
 blockers. If a planning or recovery delivery leaves routing or implementation
