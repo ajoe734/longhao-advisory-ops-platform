@@ -42,6 +42,7 @@ from control_plane.domain.task_records import validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_CI_STATUSES,
+    FAILED_EVIDENCE_DELIVERY_FIELDS,
     FAILED_EVIDENCE_DISPATCH_PREFIX,
     FAILED_EVIDENCE_HOLD_FIELDS,
     engineering_continuation,
@@ -1248,9 +1249,7 @@ FIXED_DELIVERY_FIELDS = SUPERVISOR_ONLY_METADATA_FIELDS - {"seat_fallbacks"} | {
     "ci_run_url", "pr_url", "execution_branch", "owner_transfer_id", "previous_owners", "acceptance",
     "required_acceptance", "mutates_canonical", "task_class",
 }
-FAILED_DELIVERY_FIELDS = FIXED_DELIVERY_FIELDS | {
-    "seat_fallbacks", "development_for", "product_sha", "pinned_product_sha", "candidate_lifecycle_version",
-}
+FAILED_DELIVERY_FIELDS = FIXED_DELIVERY_FIELDS | FAILED_EVIDENCE_DELIVERY_FIELDS
 
 
 def task_metadata_from_env() -> dict[str, Any]:
@@ -2166,9 +2165,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         old_reviewer = canonical_agent_name(task.get("reviewer"))
         seat_changed = (old_owner != owner) or (old_reviewer != reviewer)
         request = task.get("acceptance_review_request")
-        frozen = "engineering_continuation" in task or (
-            is_failed_evidence_request(request) and request.get("state") in ("declined", "invalidated")
-        )
+        frozen = "engineering_continuation" in task or is_failed_evidence_request(request)
         if seat_changed and frozen:
             raise SystemExit("Cannot change seats on a failed evidence ruling")
         if seat_changed and current_actor() != "Supervisor":
@@ -2437,12 +2434,19 @@ def _validate_failed_evidence_continuation(
 
     _require_valid_history_list(task)
     history = task.get("acceptance_review_history", [])
+    # An invalidation has exactly one original entry at the end of history.
+    # An earlier settlement of that ID cannot be undone by appending a copy.
+    earlier = history[:-1] if request["state"] == "invalidated" else history
+    if any(is_failed_evidence_request(entry) and entry.get("request_id") == request["request_id"]
+           for entry in earlier):
+        raise SystemExit("This assessment is already archived")
     if request["state"] == "invalidated":
         previous = unsettled_failed_evidence_history_entry(task)
         # CI can change its observation of the branch. The underlying
         # request, ruling and synchronized observation sequence must agree.
         if (previous is None or previous is not history[-1]
                 or previous.get("state") != request["previous_state"]
+                or type(previous.get("observation_seq")) is not int
                 or any(previous.get(k) != request.get(k) for k in (
                     "request_id", "task_id", "requested_by", "requested_at", "reason", "evidence_ref",
                     "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
@@ -2450,9 +2454,6 @@ def _validate_failed_evidence_continuation(
                     "resolved_by", "resolved_at", "resolved_run_id", "resolution", "observation_seq",
                 ))):
             raise SystemExit("Invalidated assessment does not match its original history")
-    elif any(is_failed_evidence_request(entry) and entry.get("request_id") == request["request_id"]
-             for entry in history):
-        raise SystemExit("This assessment is already archived")
     # A changed head or closed PR clears the live handoff. Check the Git
     # range and seat moves of the submission retained in the ruling.
     handoff = {key: request[key] for key in (

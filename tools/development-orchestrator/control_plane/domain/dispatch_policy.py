@@ -479,14 +479,24 @@ def failed_evidence_continuation_snapshot(
     return None
 
 
+# The snapshot identifies the ruling. Keep the underlying delivery as well,
+# including the presence of optional fields. Status can change on resume and
+# the owner's progress adds worker receipts, so neither belongs here.
+FAILED_EVIDENCE_DELIVERY_FIELDS = frozenset({
+    "acceptance_review_request", "acceptance_review_history", "candidate_review_handoff",
+    "candidate_sha", "candidate_branch", "candidate_generation", "candidate_lifecycle_version",
+    "reviewed_sha", "review_file", "merge_sha", "pr_url", "ci_status", "ci_sha", "ci_run_url",
+    "quick_check_status", "full_check_status", "full_check_run_url", "previous_owners", "seat_fallbacks",
+    "acceptance", "required_acceptance", "acceptance_evidence", "evidence_refs",
+    "development_for", "product_sha", "pinned_product_sha",
+})
+
+
 def engineering_continuation(
     task: Mapping[str, Any], snapshot: Mapping[str, Any], *, via: str, at: str, reason: str,
 ) -> dict[str, str]:
     """Identify the ruling without copying the delivery into the routing record."""
-    facts = {key: task.get(key) for key in (
-        "acceptance_review_request", "acceptance_review_history", "candidate_review_handoff",
-        "quick_check_status", "full_check_status", "full_check_run_url", "previous_owners", "seat_fallbacks",
-    )}
+    facts = {key: task[key] for key in FAILED_EVIDENCE_DELIVERY_FIELDS if key in task}
     encoded = json.dumps([snapshot, facts, via, at, reason], sort_keys=True, separators=(",", ":"))
     return {
         **{key: snapshot[key] for key in (
