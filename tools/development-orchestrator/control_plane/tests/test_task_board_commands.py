@@ -672,6 +672,40 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assert_unchanged("assign", "Codex", "Codex2", TASK_METADATA_JSON=json.dumps(
             {"engineering_continuation": self.task()["engineering_continuation"]}))
 
+    def test_assign_preserves_the_ruling_but_can_still_pause_the_owner(self):
+        before = self.delivery(self.task())
+        for continuing in (False, True):
+            if continuing:
+                self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+            original = self.path.read_bytes()
+            for change in ({"acceptance_review_request": None}, {"candidate_generation": "other"},
+                           {"ci_status": "success"}, {"acceptance_review_history": []},
+                           {"worker_outcomes": {}}, {"required_acceptance": []}, {"previous_owners": []}):
+                with self.subTest(continuing=continuing, change=change):
+                    self.path.write_bytes(original)
+                    self.assert_unchanged("assign", "Codex", "Codex2", TASK_METADATA_JSON=json.dumps(change))
+            self.path.write_bytes(original)
+            with self.subTest(continuing=continuing, pause=True):
+                self.call("assign", "Codex", "Codex2", actor="Supervisor", TASK_METADATA_JSON='{"manual_hold":true}')
+                self.assertIsNone(self.decision())
+                self.call("assign", "Codex", "Codex2", actor="Supervisor", TASK_METADATA_JSON='{"manual_hold":false}')
+                self.assertEqual(self.delivery(self.task()), {**before, "manual_hold": False})
+                self.assertEqual(self.decision().target_agent if continuing else self.decision(),
+                                 "Codex" if continuing else None)
+
+    def test_continuation_checks_original_owner_against_legacy_eligibility_lists(self):
+        board = self.board()
+        task = board["tasks"][0]
+        for eligibility in (["Codex2"], {"agents": ["Codex2"]}, {"owner": ["Claude"], "reviewer": ["Codex2"]}):
+            with self.subTest(eligibility=eligibility):
+                task["eligible_agents"] = eligibility
+                self.path.write_text(json.dumps(board))
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", **self.continue_env())
+        task["eligible_agents"] = ["Codex", "Codex2"]
+        self.path.write_text(json.dumps(board))
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        self.assertEqual(self.decision().target_agent, "Codex")
+
     def test_continuation_cannot_change_seats_even_if_eligible(self):
         board = self.board()
         for role in ("owner", "reviewer"):
