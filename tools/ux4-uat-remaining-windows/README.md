@@ -1099,7 +1099,7 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 
 13 筆產品缺口移交與 21 案未執行前置條件維持與第二、九節一致。本機驗證已於 `a3d6a195`（與 `3bf6e217` 僅差單一行尾空白）通過 DEV-7 `40/40`、DEV-8 `18/18`、DEV-9 `85/85`、`py_compile` exit `0`、`test_receipt.py` `49/49`（0 skipped）與原型 `8/8`，且 `3bf6e217` 已重跑 DEV-7 `40/40` 與三組真實原件雙模式 `--verify` 及四批 390 列對帳；母卡 `UX4-UAT` 的 `operational_acceptance_sha` 與 `ux_v4_acceptance_report` 維持 `pending`。
 
-### 十一、`f39033d3` PR `#749` 六組退修完整核驗與 390 列正式對帳（目前正式紀錄）
+### 十一、`f39033d3` PR `#749` 六組退修完整核驗與 390 列正式對帳（前版紀錄）
 
 **原件綁定 `f39033d3f00b79e6431fbd8ed4f19b24c2ee57c9`（Commit A，PR `#738`）。** 接續 `9557b0a765ec1da93678a232404746c38104f819` 與 PR `#749` 退修六項，一次完成 9 個核准程式碼／測試檔之來源關聯、認領動作、成熟群組 ID、必要 HTTP 讀回與 JS/Python 統一判決修正，並重新取得三組同版 Windows Edge 原件；工具執行器 SHA（`f39033d3`）與凍結產品 `M=7253c900`／工具基準 `C=6d0f8743` 分列。原件存於主庫未追蹤目錄 `.artifacts/ux4-uat-dev-10-f39033d3/{dev7,dev8,dev9,proto}`。本 Commit B 為其直接子提交，只更新三份批次 README（略過不算通過，實測結果以 Commit A 原件為準）。
 
@@ -1162,3 +1162,102 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 經核對 `git diff --stat 5a0b7bcb..origin/dev`，13 筆產品缺口對應檔案（`crm/ux_sources.py`、`legendflow_delivery/`、`analytics/`、`catalog/`、`suitability_matching/`、`report_signature_publication/`、`finance_refund/`、`research_conversation/` 與對應 Admin 畫面）在 `origin/dev` 均無異動，移交歸屬維持與第二、九節一致（研究入口與恢復交 `UX5-RESEARCH`；交付合法讀回與恢復交 `UX5-DELIVERY`；九來源 KPI 接合交 `UX5-KPI`）。
 
 離線驗證於 `f39033d3` 通過：DEV-7 Node `40/40`、DEV-8 Node `18/18`、DEV-9 Node `85/85`、DEV-9 Python `test_receipt.py` `50/50`（2 skipped；新增 `test_pr749_six_groups_reconcile_matrix_end_to_end`）、原型 `test_receipt.py` `8/8`、`node --check`/`py_compile`/`git diff --check` 全數退出 `0`，並對 `f39033d3` 新原件副本完成 `36/36` 項（2 項未修改對照 `rc=0` ＋ 34 項六組負例 `rc=1`／D7·D8 JS 全數 `>=1` 錯誤）驗證。本機 VM 未啟動產品伺服器、Playwright、Edge 或 Docker Compose；Commit B 的 Windows workflow 僅為 README-only 略過檢查（不算通過）；母卡 `UX4-UAT` 的 `operational_acceptance_sha` 與 `ux_v4_acceptance_report` 維持 `pending`。
+
+### 十二、`423bc564` 三份原件的核對、collect 失敗原因與「只改狀態即通過」修正
+
+**結論：`423bc564ed73c17332f15821d0704bd302ac6d4e` 三份原件完整，390 列對帳為 131 過、6 敗、253 未執行。核對時另外查出該版 DEV-7／DEV-8 驗證器的漏洞，已在 `43be5b98`、`218326aa` 修正，所以要再收一次同版原件。** `423bc564` 的原件只能用 `423bc564` 的工具核驗。修正後的工具多收一個回應欄位，會以 `X3: matching version` 拒收舊原件，這是預期結果。
+
+原件、`metadata.json`、對帳報表、反例腳本與紀錄都在主庫未追蹤目錄 `.artifacts/ux4-uat-dev-10-423bc564/`（解壓檔在 `unpacked/`，修後紀錄在 `after-fix/`）。
+
+#### 12.1 原件清單與雙模式 `--verify`
+
+三份 ZIP 的 SHA-256 與派工單相同。`runner_sha` 皆為 `423bc564…`，`product_sha=7253c900…`、`tool_sha=6d0f8743…`、Windows `10.0.26100`、Edge `159.0.4402.55`、`stage=closed`。
+
+| 批次 | Run／attempt | Artifact | ZIP 位元組／SHA-256 | 收據／`operations.json`／`records` SHA-256 | 過／敗／未執行（PNG／相異） | 嚴格／`--allow-item-failures`／錯版 `--runner-sha` 退出碼 |
+| --- | --- | --- | --- | --- | --- | --- |
+| DEV-7 | `52864996249`／1 | `18287818136` | `5547579`／`9d23b2d1d524483fe6c9c84d10aa94faf3e90289b57caa1f0bca080c45c50129` | `d6f8b543c1b7dd12bf13576cf1c1b1ae8e4b60e9df59e3391deb15966faaccfa`／`46b3435fde7721a1767f57a14b0e93b67fc116681aa671fcf71c66eb9b8b1de9`／`8e4426fca2059673906b3d1eee17564016f945808eaa20dc2ec20c3b0232fb40` | 29／4／2（77／58） | `1`／`0`／`1` |
+| DEV-8 | `52864996214`／1 | `18287378337` | `5119794`／`46ab7b0c7908a43fc95fe4f1b37daa71bd1f6954f46695a5a0d5caf5560a2f0a` | `c713ff7e137aa4e2de0683ddc3c5b7d345e643f833b8d54e922c0fa66cb10e0d`／`020ff989550ff554afc04c9fc32806de29bd7d73dcaeea66f63cc65734693b1a`／`28da367bd6ecf0d0f801b8068b6df4524b54fccda00352724f91c1ebce0fc721` | 32／1／2（81／72） | `1`／`0`／`1` |
+| DEV-9 | `52864996202`／1 | `18288742133` | `21859493`／`809cba9d88a45a50b349977b2bb7e2f160adfd98eaeed408b9facd9fcccef654` | `3b6ee0ff1fc113f1e05dbc0fa3ae8334716f89c3697dbf11e5d44163ed493570`／`53d9c4c11c9f3e6294912dc962e827a7102f12e8ab537ecdd04937fe0adf5a99`／`6a11b9bd1ec1f00deae95971a0907f3c826b39067f670159c270f32140c63632` | 70／1／18（303／248） | `1`／`0`／`1` |
+| 原型 | `52384395403`／1 | `18088075720` | `6459`／`3f8386da4e28d9e8dea0fa0b75d8ec1e035d5d20c9b5ae11fff80f3868405101` | 收據 `9626d1f1995acf7cf2376b2e6134f533f053aae991a573a656e41db807b1058d` | 0／0／231 | 沿用 `45050e6e` |
+
+#### 12.2 collect 第 11 步的失敗原因
+
+三批的收證器都跑完全部案例，建置、夾具與啟動步驟退出 `0`，`failure.txt` 沒有逾時或例外。`browser=1` 只因下列 6 案的產品斷言失敗，步驟依規以 `1` 結束。**6 案都是凍結 `M=7253c900` 的產品原因，沒有工具原因。** 原結果保留，斷言沒有放寬。
+
+| 案 | 批次 | 產品卡 | 實際觀測 | 責任檔 |
+| --- | --- | --- | --- | --- |
+| `UC-01.return` | DEV-7 | UX4-PROFILE | 畫面與送出前相同，無更正回執文字或 ID | `apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx` |
+| `UC-02.return` | DEV-7 | UX4-CATALOG | 僅顯示「已退修」，無退修理由或 reviews 紀錄 | `apps/admin/src/features/catalog/CatalogWorkbench.tsx` |
+| `UC-06.entry` | DEV-7 | M06-AGORA-REVIEW / UX4-RESEARCH | 佇列共 18 筆，其中 13 筆非本人受派（含 13 筆未指派） | `apps/api/src/modules/agora_review/service.py` |
+| `UC-06.recovered` | DEV-7 | UX4-RESEARCH / M07 | HTTP 422（code=validation_failed；畫面顯示需求覆核 0 筆） | `apps/admin/src/screens/research.tsx & apps/api/src/modules/report_signature/service.py` |
+| `UC-08.recovered` | DEV-8 | UX5-DELIVERY | HTTP 403: UI-17・M08 發布詳情 無權限 此發布不存在或不在你的授權範圍。 | `apps/api/src/modules/publication/service.py` |
+| `F13` | DEV-9 | UX4-PROFILE | signals 摘要 17、明細 18；opportunities 摘要 2、明細 3；services 摘要 16、明細 17 | `apps/admin/src/features/customer_identity_application/Customer360.tsx` |
+
+#### 12.3 390 列對帳與混版
+
+`--reconcile-matrix --require-complete-390` 退出 `0`：`total=390`、`passed=131`、`failed=6`、`not_run=253`（非原型 22、原型 231）、`missing=0`、ID 無重複。`acceptance=pending`、`operational_acceptance_eligible=false`。
+
+混版與缺件 17 案全部退出 `1`，對照組退出 `0`：以 `f39033d3` 原件替換任一批、任兩批或三批，指定錯誤的批次或原型 runner，缺任一批，重複一批，以及把舊批改標成 `423bc564` 並重算摘要。
+
+#### 12.4 21 筆合成事件與資料前置逐案實測（12 通過、9 未執行、0 失敗）
+
+ID 全部取自本輪 `operations.json`。
+
+| 原始 ID | 批次 | 結果 | 原件 ID | 步驟／HTTP |
+| --- | --- | --- | --- | --- |
+| `UC-01.recovered` | DEV-7 | 通過 | 客戶 `a70d87f4-3f61-4713-a4a9-2089bf96baf2`；收件 `f34b03bf-9600-4e8f-a89b-56f04dcb086c`；重送事件 `da12e6e8-f164-52de-83d5-57b61f0c52b0`；`event_version` `2` | 5／4 |
+| `UC-02.recovered` | DEV-7 | 通過 | v4 `25bf37f2-383b-4e1c-a718-e6b6cc13f6a7`；v3 `c77ce2c9-c06f-4b9d-bbbb-530cebe224d4`；v2 `76305760-6373-40cd-bb58-c77049a587cf`；v1 `54286897-0d33-4172-a360-3a0339dfa45e`；暫停後上架版 `null` | 8／19 |
+| `UC-04.exception` | DEV-7 | 通過 | `application_id`=`7fb4470c-325f-4520-9091-1b1acf44bfcf`；`application_version`=`6`；`evaluation_version`=`2`；`contract_id`=`5f4a0c52-b157-4824-9d9a-77af39325f52` | 2／2 |
+| `X8` | DEV-9 | 未執行（管理端沒有重放 PSP 回調的入口） | `before_version`=`3`；`pending_refund_id`=`cdfad896-eba5-4942-b31b-d633107533a0`；`lookup_key_sha256`=`fa283f05256317c1dab375bf33f21bed6af03ad8f88e0a6bda3dd59aab045a20`；`confirmed_refund_id`=`def38797-7597-481d-a4b8-1ed4edd76edb`；`journal_id`=`d9b38c5d-e741-451b-a05f-11578ace3a52`；`receipt_id`=`304d3927-6ed3-5f44-978f-91fc07189bcf`；`refund_version`=`7` | 3／10 |
+| `UC-03.exception` | DEV-7 | 未執行（同一會員在 F10 全拒時不得申辦未驗） | `customer_id`=`48972e9f-ad15-4c1b-a5ce-cfb915af575d`；`assessment_ref`=`9d6427a1-8293-4dce-b8b3-3b13685ac0e9`；`current_evaluation_version`=`11`；`historical_no_match_evaluation_version`=`9`；`no_match_customer_id`=`c7cde499-2bee-4ee8-8d49-39af2d08e240`；`no_match_application_id`=`b5fa1ae2-3b2f-4b55-be76-9a0c15e6eeb5`；`no_match_assessment_ref`=`dd684a58-5528-43a1-9990-19d4b5095465` | 6／8 |
+| `X3` | DEV-9 | 通過 | `customer_id`=`786ff37f-2cf7-4e73-8742-0f59abb65053`；`assessment_id`=`5511abd9-7cd4-46b2-8b49-df7ca125766b`；`assessment_state`=`not_suitable`；`matching_state`=`no_match`；`matching_reason`=`suitability_denied` | 1／3 |
+| `UC-07.return` | DEV-7 | 通過 | `report_version_id`=`722df954-d1c9-4e50-be31-bd0641c28c01`；`signature_request_id`=`f845074f-4fb5-4472-ab02-52909384374f`；`callback_event_id`=`bdff49cf-ba6f-5bc3-8d4d-c0889294a0cd`；`callback_receipt_id`=`5339242e-c305-4081-8f59-701945f079ab` | 1／2 |
+| `F05` | DEV-9 | 未執行（草稿沒有同版合資格簽署回執） | `review_case_id`=`716ed7ac-dae2-5315-8946-2376b577508f`；`uploaded_version_id`=`c3ae6758-3ed1-4440-ba6d-b345fa7c5062`；`draft_state`=`in_review`；`draft_signature_id`=`null`；`report_version_id`=`38ff9876-fc32-4fae-bcfd-e04621b33953`；`signature_id`=`9c4d6083-1c12-43d8-989a-32aa71622c4e` | 4／21 |
+| `UC-12.normal` | DEV-8 | 通過 | `rule_version`=`v1`；`mature_sample`=`2`；`mature_denominator`=`2`；`mature_assigned`=`2`；`mature_immature`=`0`；`minimum_sample`=`3`；`observation_window_days`=`7`；`mature_opportunity_ids` 2 筆，首筆 `dd98588b-82d1-4f22-ab17-117e2efc1535` | 2／5 |
+| `F07` | DEV-9 | 通過 | `sales_s01` 6 筆，首筆 `acef6f0c-0349-4487-876f-afbbd1857885`；`rule_version`=`v1`；`offer`=`online@offer-2026.11`；`month`=`2026-11`；`sample`=`3`；`denominator`=`3`；`assigned`=`3`；`immature`=`0`；`mature_opportunity_ids` 3 筆，首筆 `22fae664-b08f-4ae9-a85f-ce5ce06256d7` | 2／5 |
+| `flow-sales` | DEV-9 | 未執行（缺升級、續約分母與完整服務貢獻） | `opportunity_id`=`bbf8f52d-5a45-4413-b637-a280dd687fa7`；`application_id`=`1361d1e2-8a94-4cdf-93a2-96999938bb8a`；`contract_id`=`b705a484-f529-48e6-aac3-a76505f77d46`；`upgrade_application_id`=`db4c23ef-d405-43de-9a6e-bf268c185113`；`upgrade_contract_id`=`5b992b3e-4a86-432f-865d-1b3a0e54dd38`；`mature_cohort_denominator`=`3`；`upgrade_denominator`=`null`；`renewal_denominator`=`null`；`recognized_revenue`=`138285.71`；`total_cost`=`null`；`service_contribution`=`null` | 10／25 |
+| `X10` | DEV-9 | 未執行（缺 v2 成熟分母） | `baseline_revision`=`1`；`draft_revision`=`1`；`simulated_revision`=`2`；`v1_mature_denominator`=`3`；`v2_mature_denominator`=`null`；`v1_mature_opportunity_ids` 3 筆，首筆 `22fae664-b08f-4ae9-a85f-ce5ce06256d7` | 7／16 |
+| `F06` | DEV-9 | 未執行（沒有可認領的未指派 S01 待辦） | `source`=`S01`；`rule_version`=`v1`；`worklist_total`=`7`；`unassigned_worklist_count`=`6`；`s01_consented_decisions_count`=`5`；`sample_assigned_opportunity_id`=`bbf8f52d-5a45-4413-b637-a280dd687fa7` | 1／2 |
+| `F11` | DEV-9 | 未執行（同一筆發布的更正與撤回互斥） | `publication_id`=`62804759-47bd-4d52-8295-c6196f0b43d9`；`publication_state`=`corrected`；`correction_publication_id`=`dd5c6a66-4c00-4979-a96f-3833b875c108`；`withdrawn_publication_id`=`44f86418-64da-40b7-8bda-56e5b99273dd`；`model_delivery`=`9e6ec409-19d8-4b79-aee1-d365dd787f20`；`private_delivery`=`d14c582f-47a2-41af-895c-de856eb22703`；`unknown_delivery`=`78429863-c8f3-4e0f-a02c-f5b734ab260b` | 4／5 |
+| `X1` | DEV-9 | 未執行（同版只有 1 位有效訂戶） | `decision_id`=`ae977886-494f-464f-9280-ab586f371439`；`publication_id`=`2441a048-f066-40b9-a453-754cc47f4d96`；`delivery_id`=`33664edf-0042-4e9a-8788-f057a4fda64c`；`recipient_count`=`1` | 1／3 |
+| `X7` | DEV-9 | 未執行（管理端沒有發布後撤除單戶權益的入口） | `model_publication`=`2441a048-f066-40b9-a453-754cc47f4d96`；`model_delivery`=`33664edf-0042-4e9a-8788-f057a4fda64c`；`report_version_id`=`38ff9876-fc32-4fae-bcfd-e04621b33953`；`recipient_count`=`1` | 0／1 |
+| `UC-19.exception` | DEV-9 | 通過 | `signing_block`=`PEOPLE_INSTRUMENT_CONFLICT`；`report_version_id`=`3c3b7cb4-5593-4260-9f1f-55eaf5c10500`；`work_version`=`2`；`work_title`=`DEV-10 利衝迴避待簽研究`；`period`=`2026-12`；`change_id`=`028561b1-d71f-47d6-a79e-c10a0e21557f`；`change_version`=`1`；`policy_version`=`ux4-people-synthetic-v1`；`people_version`=`122` | 3／8 |
+| `UC-19.return` | DEV-9 | 通過 | `report_version_id`=`3c3b7cb4-5593-4260-9f1f-55eaf5c10500`；`original_assignee_id`=`0fac437b-eb5f-59aa-9d16-a77b3dc73c55`；`reassigned_staff_id`=`fe381f94-93d8-5440-b9bb-f65bad9433f3`；`recuse_evidence_id`=`69a475db-67f5-5b0f-bb92-bd8cd7c25072`；`assign_evidence_id`=`c1fc3e29-0689-589c-99fe-12621e9fb861`；`before_work_version`=`2`；`recuse_revision`=`3`；`work_version`=`4` | 2／13 |
+| `F19` | DEV-9 | 通過 | `staff_id`=`0fac437b-eb5f-59aa-9d16-a77b3dc73c55`；`people_version`=`123`；`change_id`=`028561b1-d71f-47d6-a79e-c10a0e21557f`；`change_version`=`2`；`report_version_id`=`3c3b7cb4-5593-4260-9f1f-55eaf5c10500`；`reassigned_staff_id`=`fe381f94-93d8-5440-b9bb-f65bad9433f3`；`work_version`=`4`；`review_due_at`=`2027-01-29T23:51:36.829976Z`；`qualification_change_id`=`26d27f74-8ece-4187-a58d-94fed95b99d8` | 3／6 |
+| `flow-control` | DEV-9 | 通過 | `payment_id`=`1b2be3a7-dd62-4017-ba02-0b91d97e6462`；`refund_id`=`def38797-7597-481d-a4b8-1ed4edd76edb`；`refund_version`=`7`；`journal_id`=`d9b38c5d-e741-451b-a05f-11578ace3a52`；`commission_entry_id`=`1d8460e9-8eed-45ca-acf8-979c7570aa6f`；`commission_run_id`=`11f74519-6c2e-4bde-8b48-91176015bf14`；`commission_recipient_id`=`87bcf625-4cd9-535a-857b-9c353f147651`；`reversal_currency`=`TWD`；`recognition_id`=`191dcb60-490f-446c-8100-f81a78bccf7b` | 7／21 |
+| `X9` | DEV-9 | 通過 | `aml_case_id`=`f655abf6-d870-4723-a325-b4390a589d60`；`payment_id`=`1b2be3a7-dd62-4017-ba02-0b91d97e6462`；`case_version`=`6`；`cross_tenant_identity`=`tenant-2-aml-officer`；`cross_tenant_id`=`5e74a901-8c2b-5d3e-9a14-2b4f7c8e9012` | 3／7 |
+
+13 筆產品缺口的責任檔在 `52625bea` → `origin/dev=d65098b3` 之間沒有異動，第二節的歸屬不變。
+
+#### 12.5 本輪查出的漏洞與修正
+
+`5710ba18` 退修的 ①至⑧ 在 `423bc564` 真實原件上重跑：Python 55 案、JS 16 案，對照組通過，反例全部拒收。另對全部 159 筆非原型列做刪改掃描，查出以下問題。
+
+| 觸發情境 | `423bc564` 結果 | 修正位置 | 修後結果 |
+| --- | --- | --- | --- |
+| `UC-10.recovered`、`UC-11.return` 只把未執行改成通過 | 正式 CLI 退出 `0`，`132/6/252` | DEV-7 `operations.mjs` `PASSED_OPERATIONS`、`validatePassedOperation`；`run_operations.py` `_validate_passed_operation` | 兩案皆退出 `1`（`cannot pass at M=7253c900, no recorded operation completes it`）。22 筆未執行與 6 筆失敗改成通過，全部拒收 |
+| DEV-7／DEV-8 沒有專屬契約的 49 個通過案，刪到只剩第一個步驟、請求或斷言 | 多數接受 | 同上。每案固定角色、原始 ID、完整步驟、寫入順序、必要讀回，以及每筆斷言的預期與實測 | 逐筆刪除步驟、斷言或必要讀回，全部拒收 |
+| `F05` 上傳的 `base_version_id` 換成別的版本 | 接受 | DEV-9 `run_operations.py` `_validate_readbacks`：須等於上傳前工作台讀到的目前版本 | 拒收 |
+| `X3.version` 改值 | 接受，原件沒有留下可比對的回應欄位 | 匹配回應加收 `version`，DEV-9 核對 | 拒收。需新原件 |
+| DEV-9 的 HTTP 斷言把預期與實測同時改成 `500`，回應仍是 `200` | 接受 | `_validate_item`：斷言狀態須有同路徑的回應 | 拒收 |
+| `flow-sales.conversion_id` | 任意值皆接受，`M` 的該流程沒有任何畫面或回應讀得到它 | 不再收錄這個無法佐證的 ID，其餘 ID 要求不變 | 不適用 |
+
+`PASSED_OPERATIONS` 由五次完整 Windows 收證（`bd73acb5`、`df149b91`、`3bf6e217`、`f39033d3`、`423bc564`）歸納，這 49 案在五次收證中的步驟與斷言完全一致。沒有參與歸納的 PR `#710` 原件也逐案相符，所以 `#710` 不需豁免，歷史對帳仍為 `119/6/265`。JS 與 Python 讀同一份表。
+
+修後以 `423bc564` 原件的副本核對，副本只補 `X3` 回應的 `version` 並移除 `conversion_id`，**副本不是收證原件**：Python 55 案、翻轉 3 案、JS 16 案，對照組通過、反例全部拒收。
+
+仍可更動而不被拒收的內容，請審查者判定是否需要處理：
+
+- 背景載入與重複讀取的 GET，刪除後仍接受。
+- 自由文字：型錄審查的 `evidence_ref`、`F05` 上傳的 `content`、`F06` 的說明欄 `f06_handoff_reason`。
+- DEV-9 部分只記錄附帶內容的斷言。必要的可見斷言仍由逐案契約要求。
+
+#### 12.6 驗證與未驗項
+
+| 驗收項 | 命令與結果 | 狀態 |
+| --- | --- | --- |
+| 21 筆逐案實測或移交 | 12.4 節，三份原件逐案對照 | `423bc564` 完成。修正後的同版原件未收 |
+| 390 列不重不漏，拒絕缺操作與混版 | 12.3、12.5 節 | 同上 |
+| 三組工具的失敗反例與隔離回歸 | `node --test` DEV-7 `44/44`、DEV-8 `19/19`、DEV-9 `91/91`；DEV-9 `unittest` `54/54`，零略過（以主庫 `.venv` 執行，並提供 `UX4_PR710_ORIGINALS`、`UX4_R5_OPERATIONS_ZIP`）；原型 `8/8`；`node --check`、`git diff --check` 退出 `0` | 通過 |
+
+歷史 ZIP `17941777185` 本輪使用本機既有副本，SHA-256 為 `7b2f0b751da0295614c3cbf4ebef16d34e961701939892c3cde0855be768ae22`，與本文件較早的記錄相同。三份批次 README 的「收證提交」主表仍是 `f39033d3`，等新版原件核對後再由 README-only 提交更新。沒有逐張看圖，`visual_review_required=true` 保留。母卡兩項驗收維持 `pending`。
