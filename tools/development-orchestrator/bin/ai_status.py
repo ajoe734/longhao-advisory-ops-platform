@@ -11,7 +11,7 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     import fcntl
@@ -84,7 +84,7 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     reviewed_by,
     worked_on_it,
 )
-from control_plane.usecases.write_scope_transfer import _jsonl_text, _resolve_runtime_guard_paths  # noqa: E402
+from control_plane.usecases.write_scope_transfer import _jsonl_text, _resolve_runtime_guard_paths, _run_lease  # noqa: E402
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
     merged_acceptance_resume_identity,
@@ -1143,6 +1143,14 @@ def append_log(entry: dict[str, Any]) -> None:
     _append_jsonl_line(LOG_FILE, _jsonl_text(entry))
 
 
+class ContinuationWrite(NamedTuple):
+    state_file: Path
+    approval_file: Path
+    entry: dict[str, Any]
+    # The handoff consumes the ruling and replaces the owner's receipt before sync.
+    owner_source: dict[str, Any] | None = None
+
+
 class BoardState(dict):
     """The board of one transaction, and the owner transfer that has to be saved with it.
 
@@ -1152,7 +1160,7 @@ class BoardState(dict):
 
     owner_transfer: OwnerTransfer | None = None
     # Transient, like owner_transfer. Keep the paths that the command actually checked.
-    continuation: tuple[Path, Path, dict[str, Any]] | None = None
+    continuation: ContinuationWrite | None = None
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
@@ -1983,12 +1991,13 @@ def sync_all(state: dict[str, Any]) -> None:
     if pending is None:
         save_state(state)
     else:
-        state_file, approval_file, entry = pending
+        state_file, approval_file, entry, owner_source = pending
         # Approval and lease writers need not take the board lock. Recheck
         # after Git and board preparation and hold both locks through the save.
         with ApprovalRepository(approval_file).lock(), runtime_state_lock(state_file):
-            task = get_task(state, entry["task_id"])
-            if not task or current_engineering_continuation(task) != entry["engineering_continuation"]:
+            task = owner_source if owner_source is not None else get_task(state, entry["task_id"])
+            expected = owner_source if owner_source is not None else entry
+            if not task or current_engineering_continuation(task) != expected["engineering_continuation"]:
                 raise SystemExit("Engineering continuation changed before save")
             _guard_runtime_continuation_holds(state, task, state_file, approval_file)
             # Preserve the ordinary board command's log-before-save order.
@@ -2285,9 +2294,29 @@ def _guard_runtime_continuation_holds(
     # Use the same reservation and receipt identity as acceptance transfer.
     # The record naming this card may have been pruned before the live one.
     cards = {row["id"]: row for row in state["tasks"]}
+    cards[task_id] = task
+    # Only the exact owner's current delivery can work under its own lease.
+    # A pre-ruling worker can have the very same candidate generation.
+    own_lease = None
+    run_id = os.environ.get("ORCH_RUN_ID", "").strip()
+    if run_id:
+        standing, _, lease = _run_lease(
+            state_file, runtime, run_id, os.environ.get("ORCH_DISPATCH_LEASE_ID", "").strip(), cards,
+        )
+        metadata = (lease.get("request_snapshot") or {}).get("metadata") or {}
+        given = metadata.get("task")
+        if (standing not in {"live", "open"} or metadata.get("dispatch_role") != "owner"
+                or metadata.get("dispatch_agent") != task["owner"] or not isinstance(given, dict)
+                or given.get("id") != task_id
+                or any(given.get(k) != task.get(k) for k in (
+                    "engineering_continuation", "acceptance_review_request", "candidate_sha",
+                    "candidate_generation", "candidate_branch",
+                ))):
+            raise SystemExit("This worker was not dispatched for the current engineering continuation")
+        own_lease = lease
     attributed, runs = _attribute_runs([(run, worker) for run, worker, _ in records], task, cards)
     for (run, worker, tracked), (named, ours, has_receipt) in zip(records, attributed):
-        if named is not None and not ours:
+        if worker is own_lease or (named is not None and not ours):
             continue
         sources = [task] if named is None or has_receipt or task_id in named else [
             cards.get(name, {}) for name in named or {""}
@@ -2653,7 +2682,7 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if continuing_failed_evidence:
         log_entry["engineering_continuation"] = task["engineering_continuation"]
         if isinstance(state, BoardState):
-            state.continuation = (*guard_paths, log_entry)
+            state.continuation = ContinuationWrite(*guard_paths, log_entry)
             return
     if transfer:
         log_entry.update({
@@ -2792,7 +2821,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     if continuing_failed_evidence:
         log_entry["engineering_continuation"] = task["engineering_continuation"]
         if isinstance(state, BoardState):
-            state.continuation = (*guard_paths, log_entry)
+            state.continuation = ContinuationWrite(*guard_paths, log_entry)
             return
     append_log(log_entry)
 
@@ -2913,19 +2942,32 @@ def _guard_continuation_worker(task: dict[str, Any]) -> None:
         raise SystemExit("Engineering continuation requires a bound owner worker")
 
 
-def _owner_continuation(state: dict[str, Any], task: dict[str, Any]) -> bool:
+def _owner_continuation(state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
     """A frozen assessment authorizes work only while its Supervisor record still matches."""
     if "engineering_continuation" not in task:
         if (is_failed_evidence_request(task.get("acceptance_review_request"))
                 or unsettled_failed_evidence_history_entry(task) is not None):
             raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff")
-        return False
+        return None
     _guard_continuation_worker(task)
     if (not current_engineering_continuation(task)
             or worked_on_it(task, task["reviewer"], canonical_agent_name)
             or any(b.get("task_id") == task["id"] and b.get("status") == "open" for b in state.get("blockers", []))):
         raise SystemExit("Engineering continuation is held or no longer matches its ruling")
-    return True
+    return deepcopy(task)
+
+
+def _record_owner_action(
+    state: dict[str, Any], source: dict[str, Any] | None, entry: dict[str, Any],
+) -> None:
+    """Defer the activity entry until the runtime holds have been checked under both locks."""
+    if source is None:
+        append_log(entry)
+        return
+    if not isinstance(state, BoardState):
+        raise SystemExit("Engineering continuation requires a board transaction")
+    runtime, approvals, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
+    state.continuation = ContinuationWrite(runtime, approvals, entry, source)
 
 
 def command_start(state: dict[str, Any], args: list[str]) -> None:
@@ -2958,7 +3000,9 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
     mark_blockers_resolved(state, task_id)
-    append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
+    _record_owner_action(state, continuing, {
+        "ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message,
+    })
 
 
 def command_progress(state: dict[str, Any], args: list[str]) -> None:
@@ -2972,8 +3016,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can progress {task_id}")
-    if "engineering_continuation" in task:
-        _owner_continuation(state, task)
+    continuing = _owner_continuation(state, task) if "engineering_continuation" in task else None
     if task.get("status") != "blocked" and delivery_is_merged(task):
         # Acceptance workers report verification progress without changing the
         # already merged candidate. Reopening implementation is a separate
@@ -2989,7 +3032,9 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
-    append_log({"ts": timestamp, "agent": actor, "type": "progress", "task_id": task_id, "message": message})
+    _record_owner_action(state, continuing, {
+        "ts": timestamp, "agent": actor, "type": "progress", "task_id": task_id, "message": message,
+    })
 
 
 def command_note(state: dict[str, Any], args: list[str]) -> None:
@@ -3364,7 +3409,8 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             "created_at": timestamp,
         }
     )
-    append_log(
+    _record_owner_action(
+        state, continuing,
         {
             "ts": timestamp,
             "agent": actor,
