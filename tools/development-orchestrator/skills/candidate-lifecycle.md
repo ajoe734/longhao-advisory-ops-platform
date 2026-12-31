@@ -317,6 +317,11 @@ the sender from the ruling reviewer and checks the original owner, reviewer
 independence, open blockers, holds, approvals and active workers. A note alone
 cannot authorize work. A replay or a change of either seat is refused.
 
+Before requesting, routing or deciding a failed-evidence review, check
+the reviewer against the owner, earlier owners and owner seat changes for
+the submitted SHA. Use the board's agent aliases for these comparisons.
+The same check applies to a continuation after the branch head has changed.
+
 While a failed-evidence request is pending, declined or invalidated, ordinary
 `assign` cannot replace the request, either seat, the submitted candidate,
 its CI results, the review file or the evidence references. Supervisor can

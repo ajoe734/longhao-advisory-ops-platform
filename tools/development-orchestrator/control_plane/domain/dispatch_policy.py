@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .models import TaskRecord
 from .worker_lifecycle import is_terminal_worker
@@ -110,6 +110,51 @@ def is_failed_evidence_request(request: Any) -> bool:
     return isinstance(request, Mapping) and request.get("kind") == "failed_evidence"
 
 
+AGENT_ALIASES = {
+    "copilot": "Copilot",
+    "copilot host": "Copilot",
+    "copilot_host": "Copilot",
+    "claude2": "Claude2",
+    "claude 2": "Claude2",
+    "gemini2": "Gemini2",
+    "gemini 2": "Gemini2",
+    "codex2": "Codex2",
+    "codex 2": "Codex2",
+    "antigravity": "Antigravity",
+    "agy": "Antigravity",
+    "antigravity2": "Antigravity2",
+    "agy2": "Antigravity2",
+}
+
+
+def resolve_agent_name(name: str | None, known_agents: Iterable[str] = ()) -> str:
+    """Read an agent name the same way in board commands and dispatch decisions."""
+    trimmed = "" if name is None else str(name).strip()
+    legacy = re.fullmatch(r"(.+?)\s+\(legacy alias\)", trimmed, re.IGNORECASE)
+    if legacy:
+        trimmed = legacy.group(1).strip()
+    lowered = trimmed.lower()
+    canonical = {agent.lower(): agent for agent in known_agents}
+    return canonical.get(lowered, AGENT_ALIASES.get(lowered, trimmed))
+
+
+def _failed_reviewer_is_independent_of_owners(task: Mapping[str, Any], submission: Mapping[str, Any]) -> bool:
+    """Check the submitted SHA even after a head change removed it from the live task."""
+    previous = task.get("previous_owners", [])
+    moves = task.get("seat_fallbacks", [])
+    if not isinstance(previous, list) or not isinstance(moves, list):
+        return False
+    owners = [submission["owner"], *previous]
+    for move in moves:
+        if not isinstance(move, Mapping):
+            return False
+        if move.get("seat") == "owner" and move.get("candidate_sha") == submission["candidate_sha"]:
+            owners.append(move.get("previous"))
+    reviewer = resolve_agent_name(submission["reviewer"]).casefold()
+    return all(isinstance(name, str) and name.strip() and resolve_agent_name(name).casefold() != reviewer
+               for name in owners)
+
+
 FAILED_EVIDENCE_DISPATCH_PREFIX = "failed_evidence:"
 
 
@@ -186,10 +231,7 @@ def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, 
     }
     if any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in snapshot.values()):
         return None
-    reviewer = snapshot["reviewer"].casefold()
-    previous_owners = task.get("previous_owners", [])
-    if (reviewer == snapshot["owner"].casefold() or not isinstance(previous_owners, list)
-            or reviewer in {str(v).strip().casefold() for v in previous_owners}
+    if (not _failed_reviewer_is_independent_of_owners(task, snapshot)
             or snapshot["development_for"] == snapshot["task_id"]
             or not _same_repository_ci(snapshot)
             or any(not re.fullmatch("[0-9a-f]{40}", snapshot[k]) for k in ("candidate_sha", "product_sha"))
@@ -330,13 +372,7 @@ def invalidated_failed_evidence_snapshot(
         request["owner"], request["reviewer"], "Supervisor"
     }:
         return None
-    previous_owners = task.get("previous_owners", [])
-    reviewer_cf = request["reviewer"].casefold()
-    if (
-        reviewer_cf == request["owner"].casefold()
-        or not isinstance(previous_owners, list)
-        or reviewer_cf in {str(v).strip().casefold() for v in previous_owners}
-    ):
+    if not _failed_reviewer_is_independent_of_owners(task, request):
         return None
     requested_at = _parse_aware_timestamp(request["requested_at"])
     invalidated_at = _parse_aware_timestamp(request["invalidated_at"])

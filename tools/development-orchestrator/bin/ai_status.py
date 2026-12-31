@@ -55,6 +55,7 @@ from control_plane.domain.dispatch_policy import (
     is_failed_evidence_request,
     parse_timestamp,
     pending_acceptance_review,
+    resolve_agent_name,
     review_request_snapshot,
     unsettled_failed_evidence_history_entry,
 )
@@ -155,22 +156,6 @@ KNOWN_AGENTS = {
         "default_branch": "feat/antigravity2-review",
         "target_workload": 0,
     },
-}
-
-AGENT_ALIASES = {
-    "copilot": "Copilot",
-    "copilot host": "Copilot",
-    "copilot_host": "Copilot",
-    "claude2": "Claude2",
-    "claude 2": "Claude2",
-    "gemini2": "Gemini2",
-    "gemini 2": "Gemini2",
-    "codex2": "Codex2",
-    "codex 2": "Codex2",
-    "antigravity": "Antigravity",
-    "agy": "Antigravity",
-    "antigravity2": "Antigravity2",
-    "agy2": "Antigravity2",
 }
 
 STATUS_LABELS = {
@@ -847,22 +832,7 @@ def iso_now() -> str:
 
 
 def canonical_agent_name(name: str | None) -> str:
-    if name is None:
-        return ""
-    trimmed = str(name).strip()
-    if not trimmed:
-        return ""
-    legacy_alias_match = re.fullmatch(r"(.+?)\s+\(legacy alias\)", trimmed, re.IGNORECASE)
-    if legacy_alias_match:
-        trimmed = legacy_alias_match.group(1).strip()
-    canonical_by_lower = {agent.lower(): agent for agent in KNOWN_AGENTS}
-    lowered = trimmed.lower()
-    if lowered in canonical_by_lower:
-        return canonical_by_lower[lowered]
-    alias_target = AGENT_ALIASES.get(lowered)
-    if alias_target:
-        return alias_target
-    return trimmed
+    return resolve_agent_name(name, KNOWN_AGENTS)
 
 
 def transferable_acceptance(task: Any) -> bool:
