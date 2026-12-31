@@ -317,10 +317,11 @@ the sender from the ruling reviewer and checks the original owner, reviewer
 independence, open blockers, holds, approvals and active workers. A note alone
 cannot authorize work. A replay or a change of either seat is refused.
 
-During a decline or invalidation, ordinary `assign` cannot replace the ruling,
-the submitted candidate, its CI results or either seat. Supervisor can still
-set and clear a manual hold. The original owner must remain eligible under
-the card's role lists or its legacy agent list.
+While a failed-evidence request is pending, declined or invalidated, ordinary
+`assign` cannot replace the request, either seat, the submitted candidate,
+its CI results, the review file or the evidence references. Supervisor can
+still set and clear a manual hold. The original owner must remain eligible
+under the card's role lists or its legacy agent list.
 
 Check live and pruned worker records together. A pause or pending approval
 can identify the task by the run or reservation on its receipt. Removing a
@@ -358,7 +359,10 @@ and role through `start`, `progress` and `handoff`.
 Only the owner's formal `handoff` of a different commit to the independent
 reviewer archives the ruling in `acceptance_review_history` and consumes the
 continuation. The same transaction creates the replacement generation and
-clears prior check results. Follow the usual review and CI gates for that
+clears prior check results. If CI invalidated the request, the original
+history entry keeps the first observation. Its `settled_*` fields record
+the final observation, including who invalidated the request and when.
+Follow the usual review and CI gates for that
 exact SHA. The failed collection grants no external acceptance credit.
 
 For an unblock helper, completing the helper does not erase later parent

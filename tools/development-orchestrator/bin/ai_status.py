@@ -2321,9 +2321,9 @@ def _archive_continued_review(task: dict[str, Any], timestamp: str, generation: 
         archived = history[-1]
         archived.update({
             "settled_from_state": "invalidated",
-            "settled_invalidated_reason": request["invalidated_reason"],
             "settled_observation_seq": request["observation_seq"],
-            **{f"settled_{k}": v for k, v in request.items() if k.startswith(("observed_", "system_block_"))},
+            **{f"settled_{k}": v for k, v in request.items()
+               if k.startswith(("invalidated_", "observed_", "system_block_"))},
         })
     else:
         archived = deepcopy(request)
