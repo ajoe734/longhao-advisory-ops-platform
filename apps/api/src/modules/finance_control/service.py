@@ -1699,19 +1699,24 @@ class FinanceControlService:
                                   current_version=refund.version)
             return _Outcome({}, error.status, "refund", refund.id, refund.version, "customer_confidential", error)
 
-        def check_release(approved_at: datetime | None) -> RefundEligibility:
-            eligibility = self._payment_eligibility(context, original_payment_id)
+        def check_release(eligibility: RefundEligibility | None) -> RefundEligibility:
             if eligibility and eligibility.decided_at and (approved_at is None or eligibility.decided_at > approved_at):
+                if recovered:
+                    # An existing transfer can only be reconciled, never approved for another payout.
+                    raise ConflictError("refund requires reconciliation", code="refund_result_pending")
                 raise _ApprovalSuperseded
             return self._require_eligibility(eligibility)
+
+        def check_key(state: StoreState) -> None:
+            if any(tenant == context.tenant_id and row.id != refund_id and row.provider_idempotency_key == provider_key
+                   for (tenant, _), row in state.refunds.items()):
+                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
 
         def check_source(state: StoreState) -> None:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
             self._cas(refund.version, expected_version)
             self._check_refund_payment(state, refund)
-            if any(tenant == context.tenant_id and row.id != refund.id and row.provider_idempotency_key == provider_key
-                   for (tenant, _), row in state.refunds.items()):
-                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
+            check_key(state)
 
         def prepare(state: StoreState, release: RefundEligibility | None = None) -> Refund:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
@@ -1746,18 +1751,19 @@ class FinanceControlService:
             # for an approval that has never reached the submission step.
             first_attempt = approved and original.provider_idempotency_key is None
             dispatch = (first_attempt and known is None) or (absent and not query_only)
+            recovered = approved and known is not None and not absent
             eligibility = None
             if approved or dispatch:
-                # A restored approval may already have a provider result. Use it
-                # without paying again, after revalidating the payment and key.
-                eligibility = check_release(approved_at)
-                store.read(check_source)
+                eligibility = self._payment_eligibility(context, original_payment_id)
+                if not recovered:
+                    check_release(eligibility)
+                    store.read(check_source)
             if dispatch:
-                eligibility = check_release(approved_at)  # last external read before committing the attempt
+                eligibility = check_release(self._payment_eligibility(context, original_payment_id))
 
             # A possible submission still requires a fresh CAS and a durable key
             # after the external lookups and before the provider call.
-            if not query_only:
+            if not query_only and not recovered:
                 prepared = store.atomic(lambda state: prepare(state, eligibility))
             if dispatch:
                 result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount,
@@ -1777,6 +1783,20 @@ class FinanceControlService:
 
         def finalize(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
+            if recovered:
+                # The provider remembers an attempt missing from the restored approval.
+                # Record its key even on denial, atomically with the audit and command receipt.
+                self._cas(refund.version, expected_version)
+                check_key(state)
+                refund.provider_idempotency_key = provider_key
+                refund.status = "reconciliation_required"
+                refund.version += 1
+                refund.updated_at = now
+                try:
+                    self._check_refund_payment(state, refund)
+                    check_release(eligibility)
+                except (ConflictError, DependencyUnavailableError) as error:
+                    return _Outcome({}, error.status, "refund", refund.id, refund.version, "customer_confidential", error)
             # A failed callback during a still-unresolved lookup remains visible
             # as a receipt. Keep investigating the key without reopening a success.
             unresolved = (query_only and refund.version == prepared.version + 1
