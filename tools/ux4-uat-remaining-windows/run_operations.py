@@ -3584,7 +3584,7 @@ def _validate_business_dom_values(
             require(row["expected"] == f"includes {line}" and line in str(row["actual"]), f"X7: {check} must show {line!r}, got {row!r}")
         operator = str(get_dom("x7_operator_cannot_suspend")["actual"])
         require(f"契約編號 {original_ids['contract_id']} " in operator and "model_signal_subscription active " in operator
-                and " 暫停 不具暫停權限的原因由伺服器決定，按鈕不可操作。" in operator,
+                and re.search(" 暫停 ?不具暫停權限的原因由伺服器決定，按鈕不可操作。", operator) is not None,
                 "X7: the operator did not read the active entitlement and its disabled button")
         denied = str(get_dom("x7_supervisor_contract_denied")["actual"])
         require("無權限查看此契約。" in denied and str(original_ids["contract_id"]) not in denied,

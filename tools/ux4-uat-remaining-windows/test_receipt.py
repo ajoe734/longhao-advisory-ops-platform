@@ -517,7 +517,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     if chk == "x7_operator_cannot_suspend":
         note = "不具暫停權限的原因由伺服器決定，按鈕不可操作。"
         return dom(f"includes {note}", f"契約與權限明細 契約編號 {original_ids['contract_id']} 狀態 effective 服務權限明細 "
-                   f"model_signal_subscription active 2026-12-31 ～ 2027-01-31 暫停 {note}")
+                   f"model_signal_subscription active 2026-12-31 ～ 2027-01-31 decision-1 暫停{note}")
     if chk == "x7_supervisor_contract_denied":
         return dom("includes 無權限查看此契約。", "契約明細 無權限查看此契約。")
     if chk == "x1_model_delivery_visible":

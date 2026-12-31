@@ -1041,7 +1041,7 @@ function deliveryPage({ rows, enabledSuspend = 0, supervisorStatus = 403, superv
         const url = `/api/v1/contracts/${CONTRACT}`;
         if (info.role === "contract-supervisor") return { text: "契約明細 無權限查看此契約。", responses: [{ url, status: supervisorStatus, body: {} }] };
         return {
-          text: `契約與權限明細 契約編號 ${CONTRACT} 狀態 effective 服務權限明細 model_signal_subscription active ${at} ～ ${at} ${uid(72)} 暫停 ${SUSPEND_DENIED}`,
+          text: `契約與權限明細 契約編號 ${CONTRACT} 狀態 effective 服務權限明細 model_signal_subscription active ${at} ～ ${at} ${uid(72)} 暫停${SUSPEND_DENIED}`,
           responses: [
             { url, status: 200, body: { id: CONTRACT, customer_id: uid(12), state: "effective" } },
             { url: `/api/v1/customers/${uid(12)}/entitlements`, status: 200, body: { items: [{ ...right, id: uid(15) }] } },
