@@ -359,6 +359,12 @@ a pending review to make it dispatch. An owner worker must retain its run ID
 and role through `start`, `progress` and `handoff`, including when it writes
 a note or reports a blocker.
 
+Before saving `start`, `progress` or `handoff`, the board checks for pauses,
+pending approvals and competing deliveries again under the approval and
+runtime locks. The owner's own lease must identify the same continuation,
+ruling and candidate. A lease waiting for approval or retry cannot submit
+the repair. A direct owner command cannot take over a worker's live lease.
+
 Only the owner's formal `handoff` of a different commit to the independent
 reviewer archives the ruling in `acceptance_review_history` and consumes the
 continuation. The same transaction creates the replacement generation and

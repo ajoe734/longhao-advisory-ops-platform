@@ -11,7 +11,7 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Mapping, NamedTuple
 
 try:
     import fcntl
@@ -39,6 +39,7 @@ from control_plane.usecases.task_board_commands import (  # noqa: E402
 )
 from control_plane.infra.review_source import _source_independent, task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import validate_task_eligibility
+from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_CI_STATUSES,
@@ -1995,11 +1996,16 @@ def sync_all(state: dict[str, Any]) -> None:
         # Approval and lease writers need not take the board lock. Recheck
         # after Git and board preparation and hold both locks through the save.
         with ApprovalRepository(approval_file).lock(), runtime_state_lock(state_file):
-            task = owner_source if owner_source is not None else get_task(state, entry["task_id"])
-            expected = owner_source if owner_source is not None else entry
-            if not task or current_engineering_continuation(task) != expected["engineering_continuation"]:
+            task = get_task(state, entry["task_id"])
+            if owner_source is not None and entry["type"] == "candidate_handoff":
+                # The receipt and ruling in the task now describe the replacement handoff.
+                archived = task["acceptance_review_history"][-1]
+                actual = archived.get("engineering_continuation")
+            else:
+                actual = current_engineering_continuation(task) if task else None
+            if not actual or actual != (owner_source or entry)["engineering_continuation"]:
                 raise SystemExit("Engineering continuation changed before save")
-            _guard_runtime_continuation_holds(state, task, state_file, approval_file)
+            _guard_runtime_continuation_holds(state, owner_source or task, state_file, approval_file)
             # Preserve the ordinary board command's log-before-save order.
             append_log(entry)
             save_state(state)
@@ -2257,6 +2263,33 @@ def _worker_worktree_root() -> Path:
     return (ROOT / Path(str(settings.get("root") or ".artifacts/worktrees/auto").strip()).expanduser()).resolve()
 
 
+def _continuation_owner_lease(
+    state_file: Path, runtime: dict[str, Any], cards: dict[str, Any], task: dict[str, Any],
+) -> Mapping[str, Any] | None:
+    """Only the current delivery may work under its own lease, including during launch."""
+    run_id = os.environ.get("ORCH_RUN_ID", "").strip()
+    if not run_id:
+        return None
+    standing, name, lease = _run_lease(
+        state_file, runtime, run_id, os.environ.get("ORCH_DISPATCH_LEASE_ID", "").strip(), cards,
+    )
+    if (standing not in {"live", "open"} or runtime.get("workers", {}).get(name) is not lease
+            or not is_active_worker(lease)
+            or lease["status"].strip().lower() in {"retry_backoff", "waiting_approval", "suspended_approval"}):
+        raise SystemExit("The continuation worker is no longer running or is waiting for approval")
+    # A pre-ruling worker can have the very same candidate generation.
+    metadata = (lease.get("request_snapshot") or {}).get("metadata") or {}
+    given = metadata.get("task")
+    if (metadata.get("dispatch_role") != "owner" or metadata.get("dispatch_agent") != task["owner"]
+            or metadata.get("dispatch_task_id") != task["id"] or not isinstance(given, dict)
+            or any(given.get(k) != task.get(k) for k in (
+                "id", "engineering_continuation", "acceptance_review_request", "candidate_sha",
+                "candidate_generation", "candidate_branch",
+            ))):
+        raise SystemExit("This worker was not dispatched for the current engineering continuation")
+    return lease
+
+
 def _guard_runtime_continuation_holds(
     state: dict[str, Any], task: dict[str, Any], state_file: Path, approval_file: Path,
 ) -> None:
@@ -2295,25 +2328,7 @@ def _guard_runtime_continuation_holds(
     # The record naming this card may have been pruned before the live one.
     cards = {row["id"]: row for row in state["tasks"]}
     cards[task_id] = task
-    # Only the exact owner's current delivery can work under its own lease.
-    # A pre-ruling worker can have the very same candidate generation.
-    own_lease = None
-    run_id = os.environ.get("ORCH_RUN_ID", "").strip()
-    if run_id:
-        standing, _, lease = _run_lease(
-            state_file, runtime, run_id, os.environ.get("ORCH_DISPATCH_LEASE_ID", "").strip(), cards,
-        )
-        metadata = (lease.get("request_snapshot") or {}).get("metadata") or {}
-        given = metadata.get("task")
-        if (standing not in {"live", "open"} or metadata.get("dispatch_role") != "owner"
-                or metadata.get("dispatch_agent") != task["owner"] or not isinstance(given, dict)
-                or given.get("id") != task_id
-                or any(given.get(k) != task.get(k) for k in (
-                    "engineering_continuation", "acceptance_review_request", "candidate_sha",
-                    "candidate_generation", "candidate_branch",
-                ))):
-            raise SystemExit("This worker was not dispatched for the current engineering continuation")
-        own_lease = lease
+    own_lease = _continuation_owner_lease(state_file, runtime, cards, task)
     attributed, runs = _attribute_runs([(run, worker) for run, worker, _ in records], task, cards)
     for (run, worker, tracked), (named, ours, has_receipt) in zip(records, attributed):
         if worker is own_lease or (named is not None and not ours):
