@@ -1029,6 +1029,42 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.call("handoff", "Codex2", "Review", **candidate)
         self.assert_fresh_handoff(before, sha)
 
+    def test_only_the_current_continuation_lease_can_be_its_own_writer(self):
+        from control_plane.runtime import supervisor_runtime as runtime
+
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        api = _load_task_board_module(self.root, TASK_BOARD_SCRIPT)
+        state = Path(self.config["paths"]["state_file"])
+        approvals = Path(self.config["paths"]["approval_queue"])
+        task = self.task()
+        event = runtime.build_dispatch_event(task, "Codex", "owned_in_progress_dispatch", {"TOOL": task})
+        given = event["task"]
+        # Exercise the commit guard separately from the scheduler's admission decision.
+        metadata = {"task": given, "dispatch_role": "owner", "dispatch_agent": "Codex",
+                    "dispatch_task_id": "TOOL", "dispatch_candidate_sha": self.sha,
+                    "dispatch_candidate_generation": task["candidate_generation"]}
+        worker = {"run_id": "fix", "reservation_id": "lease-fix", "task_id": "TOOL", "status": "running",
+                  "agent_id": "codex", "request_snapshot": {"metadata": metadata, "reason": event["reason"]}}
+
+        def check(current, **others):
+            state.write_text(json.dumps({"workers": {"fix": current, **others}}))
+            with mock.patch.dict(os.environ, ORCH_RUN_ID="fix", ORCH_DISPATCH_LEASE_ID="lease-fix"):
+                api._guard_runtime_continuation_holds(self.board(), self.task(), state, approvals)
+
+        check(worker)
+        for missing in ("engineering_continuation", "acceptance_review_request", "candidate_generation"):
+            with self.subTest(missing=missing), self.assertRaises(SystemExit):
+                stale = {k: v for k, v in given.items() if k != missing}
+                check({**worker, "request_snapshot": {"metadata": {**metadata, "task": stale}}})
+        for status in ("retry_backoff", "suspended_approval", "waiting_approval", "completed"):
+            with self.subTest(status=status), self.assertRaises(SystemExit):
+                check({**worker, "status": status})
+        with self.assertRaises(SystemExit):
+            check(worker, other={"task_id": "TOOL", "status": "running"})
+        approvals.write_text(json.dumps({"pending": [{"worker_run_id": "lease-fix"}]}))
+        with self.assertRaises(SystemExit):
+            check(worker)
+
     def test_continuation_keeps_pause_and_approval_locks_through_both_writes(self):
         api = _load_task_board_module(self.root, TASK_BOARD_SCRIPT)
         locks = (Path(self.config["paths"]["approval_queue"]).with_suffix(".lock"),
