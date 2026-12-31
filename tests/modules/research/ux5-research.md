@@ -1892,3 +1892,63 @@ PR 原 head 8cac775439c4737da0bb679825c71b233589e0b5 與 dev 5a0b7bcb048a9f1f015
 | 正式分支沿用前述 check_recovery_order tests/modules/research/signature_recovery_lock_probe.py | 退出 1，1 敗、2 警告。行 79 的原筆查詢僅持 store，121 組鎖序有 9 組成環，未觀察實際死鎖。原 9 敗仍列未解，本次未跑整組。 |
 | 同版 git archive 乾淨副本，沿用前節 git init 及三補丁 git apply，再跑同一 probe | 退出 0，1 過、2 警告，118 組鎖序無環。只驗證合成提供者與執行路徑。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 均待驗。仍待 Supervisor 確認 research.tsx 單寫移交與 recovery/sources.py、service.py 範圍。補丁未接入分支。退修 1–5 整組、獨審、完整 CI、合併與 hosted 1440×900 繁中驗收待辦。 |
+
+### #681 退修 3 接入正式分支，並修正整合後的兩項問題
+
+由 Claude 接續 codex2/ux5-research 的 `778f71d5`。merge `f364ac88` 同步 origin/dev `b2751ba9`，沒有衝突。`e13be10d` 接入三補丁，`8aaada96` 移除補丁檔並把鎖序探針改為正式案例 `test_ux5_signature_recovery_lock.py`，`37090883` 修正整合後發現的問題。沒有改 API、事件、schema 或 migration。
+
+| 觸發 | 修改位置 | 修前 → 修後 |
+| --- | --- | --- |
+| 退修 3，恢復工作台與 S07.2 查原結果矛盾，含鎖序 | `recovery/sources.py` `lookup` 改走 `SigningDesk.query_original`；`recovery/service.py` `act` 先取 M07、M06、收件匣，再進平台儲存 | `f364ac88`：10 敗 14 過（原 9 敗加鎖序案例），120 組鎖序有 9 組成環。`e13be10d`：同一組 24 過，0 成環 |
+| UC-06.recovered 凍結與 UC-06.entry 清單 | `screens/research.tsx` 凍結前以 `prepareFreeze` 核對已檢視的版本與覆核；清單可翻頁，換人即重置 | `research-uc06.mjs` 新案例在舊畫面 24 敗（含父測試）→ 全過 |
+| 查詢途中失去職務，M07 仍寫入結果；供應商回覆失敗時還會重新開放簽署 | `signing.py` `query_original` 新增 `recheck`，供應商回覆後、寫入前由恢復工作台重核職務 | `8aaada96` 產品碼：`test_signature_transfer_takes_effect_during_lookup` 6 敗 → 6 過；`test_ux5_effective_authority.py` 的 4 例 → 過 |
+| 已失敗的原筆，工作台提供查原，M07 卻回 409 | 同上。恢復工作台可再查失敗原筆：相同失敗不改版本，回覆成功則標記矛盾、待人工核對 | `test_a_failed_signature_can_be_traced_again` 3 敗 → 3 過；`test_ux5_remaining_gap_fix.py` 2 敗 → 過 |
+| 查得仍在等待，M07 也留下查詢回執 | 同上。沒有新事實時只留稽核，歷程由恢復工作台保存 | `test_ux5_effective_authority.py` 另外 2 例 → 過 |
+
+後三項由三補丁帶入。先前的隔離驗證沒有跑 `tests/modules/people` 與 `tests/modules/recovery`，所以沒有發現。
+
+pytest 使用主庫 `.venv`、前述 `check_recovery_order` 的參數，環境為合成供應商與記憶體庫：
+
+| 版本 | 範圍 | 通過 / 失敗 / 略過 | 鎖序成環 |
+| --- | --- | --- | --- |
+| `37090883` | `qa/test_ux_v4_recovery.py qa/test_ux_v5_research.py` | 244 / 0 / 0 | 0 |
+| `37090883` | `tests/modules/research` | 74 / 0 / 0 | 0 |
+| `37090883` | `tests/modules/report_signature` | 142 / 0 / 0 | 0 |
+| `37090883` | `tests/modules/people` | 170 / 0 / 0 | 0 |
+| `37090883` | `tests/modules/recovery` | 908 / 0 / 19，另 1 xfail | 76 組中 19 組，見限制 |
+| `37090883` | `qa/test_ux_v4_people.py qa/test_ux_v5_foundation.py` | 41 / 0 / 0 | 0 |
+| `e13be10d` | `tests/modules/agora_review`、`publication`、`decision`、`legendflow_delivery` | 160、240、169、419，均 0 失敗 0 略過 | 0 |
+| `e13be10d` | `qa` 的 decision、workbench_assignment、v4_research、v4_member_research、foundation、v4_people、catalog_counts、synthetic_identities | 153 / 0 / 0 | 0 |
+| `e13be10d` | `tests/e2e/ux4_uat` | 42 / 0 / 0，另 77 subtests | 0 |
+| `e13be10d` | Node 簽署與研究全組、`tsc -b`；契約產生器比對、`validate_docs`、`validate_contracts`、`validate_sql` | Node 390 / 0 / 0，其餘 exit 0 | |
+
+限制：
+
+- 恢復模組殘留的 19 組成環，起點是恢復演練，以及發布、退款類查原。這些路徑本卡沒有修改，也沒有觀察到實際死鎖。簽署類查原已不在其中。
+- S07.2 自己的查原在請求開始時核對職務，查詢途中調職不會重核；上述重核只在恢復工作台。
+- 未驗：PostgreSQL、正式供應商、瀏覽器、hosted CI，以及 `operational_acceptance_sha`、`ux_v5_acceptance_report`。
+
+#### 快檢首敗 `test_isolated_host`（未解，需要範圍）
+
+`778f71d5` 與同步後的 `f364ac88` 都失敗，純 origin/dev `b2751ba9` 的 `git apply --check` 通過。`project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch` 以 dev 的產生檔為基準，本分支新增 schema 後就對不上：
+
+| 檔案 | 補丁基準 | 本分支 |
+| --- | --- | --- |
+| `api/schema-index.json` `schema_count` | 703 → 716 | 724 → 737 |
+| `qa/test-catalog.json` `module_case_count` | 246 → 247 | 250 → 251 |
+| `api/openapi.yaml` | 帶入錨點 `&id329` | 與本分支的錨點重複，YAML 無法載入 |
+
+只改兩個計數時，補丁可以套用，但內層 39 敗，都是錨點重複。以 `api/build_contracts.py` 重建產生檔後再產生補丁，`test_isolated_host` 在隔離副本 1 過、exit 0。補丁的檔案清單不變，原始碼內容也不變。此檔不在本卡 `write_scopes`，所以分支沒有修改。取得範圍後在乾淨副本執行：
+
+```bash
+P=project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch
+d=$(mktemp -d); git archive HEAD | tar -x -C "$d"; root=$PWD; cd "$d"
+git init -q; git add -A; git -c user.name=x -c user.email=x@invalid commit -qm base
+sed -e 's/^-  "schema_count": 703,/-  "schema_count": 724,/' -e 's/^+  "schema_count": 716,/+  "schema_count": 737,/' \
+    -e 's/^-  "module_case_count": 246,/-  "module_case_count": 250,/' -e 's/^+  "module_case_count": 247,/+  "module_case_count": 251,/' "$P" > "$d.patch"
+git apply "$d.patch"
+PYTHONPATH=.:apps/api/src python3 api/build_contracts.py
+git add -A; git diff --cached --full-index | sed 's/^ $//' > "$root/$P"
+```
+
+其他分支只要新增 schema，也會遇到同樣的失敗。
