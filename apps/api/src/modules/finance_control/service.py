@@ -1741,10 +1741,13 @@ class FinanceControlService:
             # Only a provider attestation can release a submitted attempt for retry.
             # Reconciliation is query-only, even if the provider later reports absence.
             absent = known is not None and known.status == "not_submitted"
-            first = original.status == "approved"
-            dispatch = (first and known is None) or (absent and not query_only)
+            approved = original.status == "approved"
+            # Reapproval keeps the attempt key. A missing lookup is safe only
+            # for an approval that has never reached the submission step.
+            first_attempt = approved and original.provider_idempotency_key is None
+            dispatch = (first_attempt and known is None) or (absent and not query_only)
             eligibility = None
-            if first or dispatch:
+            if approved or dispatch:
                 # A restored approval may already have a provider result. Use it
                 # without paying again, after revalidating the payment and key.
                 eligibility = check_release(approved_at)
