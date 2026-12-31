@@ -85,8 +85,6 @@ def load_bus_state(config: dict[str, Any]) -> dict[str, Any]:
 
 def persist_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     """Write mid-sync progress; the poll clock moves only when the sync ends."""
-    if not (config.get("paths") or {}).get("github_bus_state"):
-        return
     write_json(config_path(config, "github_bus_state"), state)
 
 
@@ -1354,7 +1352,8 @@ def _active_bus_merge(
 
 
 def _bus_merge_matches(
-    record: dict[str, Any] | None,
+    entry: dict[str, Any],
+    repo: str,
     task: dict[str, Any],
     *,
     sha: str,
@@ -1362,24 +1361,10 @@ def _bus_merge_matches(
     number: int,
     pr_url: str,
 ) -> bool:
-    generation = str(task.get("candidate_generation") or "").strip()
+    record = _active_bus_merge(entry, repo, task, sha, branch=branch, number=number, pr_url=pr_url)
     full_url = str(task.get("full_check_run_url") or "").strip()
     ci_url = str(task.get("ci_run_url") or "").strip()
-    return (
-        isinstance(record, dict)
-        and record.get("outcome") in {"merged", "unknown"}
-        and bool(sha)
-        and bool(generation)
-        and bool(branch)
-        and bool(pr_url)
-        and bool(full_url)
-        and record.get("candidate_sha") == sha
-        and record.get("candidate_generation") == generation
-        and record.get("branch") == branch
-        and record.get("pr_number") == number
-        and record.get("pr_url") == pr_url
-        and record.get("full_check_run_url") == full_url == ci_url
-    )
+    return record is not None and bool(full_url) and record.get("full_check_run_url") == full_url == ci_url
 
 
 def _merged_source(
@@ -1421,7 +1406,7 @@ def _merged_source(
         single_pr = len(own) == 1 and own[0].get("event") == "pull_request"
         split = auto_merged and (missing_rollup or not single_pr)
         if auto_merged and single_pr and own[0].get("pull_requests") and not (
-                _bus_merge_matches(bus_merge, task, sha=sha, branch=branch, number=number, pr_url=observation["url"])
+                _bus_merge_matches(entry, repo, task, sha=sha, branch=branch, number=number, pr_url=observation["url"])
                 and own[0].get("html_url") == bus_merge["full_check_run_url"]):
             return dict(observation, _verified_merged_source=None)
         if split:
@@ -1462,7 +1447,7 @@ def _merged_source(
         superseded_dispatches = set()
         if recover:
             # The recorded URLs identify one run, even when ci.yml ran several times.
-            if not _bus_merge_matches(bus_merge, task, sha=sha, branch=branch, number=number, pr_url=observation["url"]):
+            if not _bus_merge_matches(entry, repo, task, sha=sha, branch=branch, number=number, pr_url=observation["url"]):
                 return observation
             matches = [row for row in own if row["html_url"] == bus_merge["full_check_run_url"]]
             if len(matches) != 1:
@@ -2693,6 +2678,90 @@ def request_full_checks(
     return changed
 
 
+_AMBIGUOUS_MERGE_ERROR_MARKERS = (
+    "timed out",
+    "timeout",
+    "something went wrong while executing your query",
+    "bad gateway",
+    "gateway timeout",
+    "service unavailable",
+    "internal server error",
+    "goaway",
+    "unexpected eof",
+    "connection reset",
+    "broken pipe",
+    "use of closed network connection",
+    "context deadline exceeded",
+    "stream error",
+)
+
+_EXPLICIT_MERGE_REFUSAL_MARKERS = (
+    "not mergeable",
+    "cannot be merged",
+    "can't be merged",
+    "not in a mergeable state",
+    "head branch was modified",
+    "base branch was modified",
+    "expectedheadoid",
+    "expected head oid",
+    "expected head sha",
+    "does not match",
+    "in draft state",
+    "draft pull request",
+    "pull request is a draft",
+    "pull request is closed",
+    "already merged",
+    "merge conflict",
+    "conflicts that must be resolved",
+    "required status check",
+    "approving review",
+    "review is required",
+    "protected branch",
+    "branch protection",
+    "squash merges are not allowed",
+    "merge queue",
+    "api rate limit",
+    "rate limit exceeded",
+    "secondary rate limit",
+    "abuse detection",
+    "resource not accessible",
+    "bad credentials",
+    "not authorized",
+    "must have write access",
+    "not permitted",
+    "permission denied",
+    "insufficient permissions",
+    "forbidden",
+    "could not resolve to a pullrequest",
+    "could not resolve to a repository",
+    "pull request not found",
+    "github cli `gh` is not installed",
+)
+
+
+def _is_explicit_merge_refusal(exc: GitHubBusError) -> bool:
+    """Return True only when GitHub explicitly rejected the merge request.
+
+    Ambiguous failures (timeouts, connection drops, HTTP 408/5xx, GraphQL
+    timeouts, or unrecognized errors) return False so the bus retains the
+    `unknown` marker and all bound identity fields for reconciliation.
+    """
+    if isinstance(exc, GitHubBusOffline):
+        return False
+    lowered = str(exc or "").strip().lower()
+    if not lowered:
+        return False
+    if re.search(r"\bhttp\s+(?:408|5\d\d)\b", lowered):
+        return False
+    if re.search(r"\bhttp\s+4(?:0[0-79]|[1-9]\d)\b", lowered):
+        return True
+    if any(marker in lowered for marker in _AMBIGUOUS_MERGE_ERROR_MARKERS):
+        return False
+    if re.search(r"(?:^|[\s:])eof(?:$|[\s.:;,])", lowered):
+        return False
+    return any(marker in lowered for marker in _EXPLICIT_MERGE_REFUSAL_MARKERS)
+
+
 def request_candidate_auto_merge(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2862,22 +2931,19 @@ def request_candidate_auto_merge(
             # Merge this SHA or nothing. A deferred `--auto` merge would also
             # accept whatever is pushed to the branch later.
             run_gh(["pr", "merge", str(number), "--repo", repo, "--squash", "--match-head-commit", candidate_sha])
-        except GitHubBusOffline as exc:
-            error = trim_text(str(exc), 600)
-            attempt["retry_at"] = (_iso_now_dt() + timedelta(seconds=wait)).isoformat()
-            attempt["error"] = error
-            defer(error)
-            persist_bus_state(config, bus_state)
-            changed = True
-            continue
         except GitHubBusError as exc:
             error = trim_text(str(exc), 600)
-            entry["auto_merge"] = {
-                "candidate_sha": candidate_sha,
-                "outcome": "refused",
-                "retry_at": (_iso_now_dt() + timedelta(seconds=wait)).isoformat(),
-                "error": error,
-            }
+            retry_at = (_iso_now_dt() + timedelta(seconds=wait)).isoformat()
+            if _is_explicit_merge_refusal(exc):
+                entry["auto_merge"] = {
+                    "candidate_sha": candidate_sha,
+                    "outcome": "refused",
+                    "retry_at": retry_at,
+                    "error": error,
+                }
+            else:
+                attempt["retry_at"] = retry_at
+                attempt["error"] = error
             defer(error)
             persist_bus_state(config, bus_state)
             changed = True

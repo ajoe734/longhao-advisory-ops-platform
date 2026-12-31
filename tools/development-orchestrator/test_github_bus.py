@@ -19,6 +19,8 @@ from control_plane.usecases.task_board_commands import run_task_board_command
 from github_command_parser import GitHubCommand
 from orchestrator_test_support import DispatchEnvironmentIsolation
 
+_REAL_RUN_GH = github_bus.run_gh
+
 PASSED_RUN = {"status": "success", "url": "https://github.com/ajoe734/pantheon/actions/runs/99", "detail": ""}
 PASSED_CHECKS = {"ci_status": "success", "ci_run_url": PASSED_RUN["url"], "detail": "",
                  "quick": PASSED_RUN, "full": PASSED_RUN}
@@ -949,12 +951,14 @@ class GitHubBusCommandTests(unittest.TestCase):
             }
         }
         with (
+            tempfile.TemporaryDirectory() as tmpdir,
             mock.patch.object(github_bus, "run_gh") as run_gh,
             mock.patch.object(github_bus, "candidate_pr_observation", return_value={
                 "headRefOid": "abc123", "headRefName": task["candidate_branch"], "state": "OPEN"}),
             mock.patch.object(github_bus, "candidate_check_status", return_value=PASSED_CHECKS),
             mock.patch.object(github_bus, "write_activity_log"),
         ):
+            config["paths"] = {"github_bus_state": str(Path(tmpdir) / "bus.json")}
             first = github_bus.request_candidate_auto_merge(
                 config, bus_state, {"tasks": [task]}, "ajoe734/pantheon"
             )
@@ -1013,20 +1017,28 @@ class GitHubBusProcessTests(unittest.TestCase):
                 with self.assertRaises(github_bus.GitHubBusOffline):
                     github_bus.run_gh(["pr", "merge", "1"])
 
-        with (
-            mock.patch.object(github_bus, "command_exists", return_value=True),
-            mock.patch.object(github_bus, "load_config", return_value={"github_bus": {"command_timeout_seconds": 8}}),
-            mock.patch.object(
-                github_bus,
-                "run_gh_process",
-                return_value=subprocess.CompletedProcess(
-                    ["gh", "pr", "merge"], 1, "", "HTTP 405: Pull Request is not mergeable"
-                ),
-            ),
+        for stderr in (
+            "HTTP 405: Pull Request is not mergeable",
+            "HTTP 502: 502 Bad Gateway",
+            "HTTP 504: 504 Gateway Timeout",
         ):
-            with self.assertRaises(github_bus.GitHubBusError) as ctx:
-                github_bus.run_gh(["pr", "merge", "1"])
-        self.assertNotIsInstance(ctx.exception, github_bus.GitHubBusOffline)
+            with (
+                self.subTest(http_stderr=stderr),
+                mock.patch.object(github_bus, "command_exists", return_value=True),
+                mock.patch.object(github_bus, "load_config", return_value={"github_bus": {"command_timeout_seconds": 8}}),
+                mock.patch.object(
+                    github_bus,
+                    "run_gh_process",
+                    return_value=subprocess.CompletedProcess(["gh", "pr", "merge"], 1, "", stderr),
+                ),
+            ):
+                with self.assertRaises(github_bus.GitHubBusError) as ctx:
+                    github_bus.run_gh(["pr", "merge", "1"])
+                self.assertNotIsInstance(ctx.exception, github_bus.GitHubBusOffline)
+
+    def test_persist_bus_state_raises_when_path_missing(self) -> None:
+        with self.assertRaises(KeyError):
+            github_bus.persist_bus_state({}, {})
 
 
 class GitHubBusLabelTests(unittest.TestCase):
@@ -1283,6 +1295,11 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
     a healthy candidate on current dev still reports `Ran 629 tests ... OK`.
     """
 
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
     def _task(self) -> dict:
         return {
             "id": "T-1",
@@ -1294,7 +1311,13 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
         }
 
     def _run(self, integrates: tuple[bool, str]):
-        config = {"paths": {"activity_log": "/dev/null"}, "github_bus": {"repo": "o/r", "auto_merge": {"enabled": True}}}
+        config = {
+            "paths": {
+                "activity_log": "/dev/null",
+                "github_bus_state": str(self.root / "bus.json"),
+            },
+            "github_bus": {"repo": "o/r", "auto_merge": {"enabled": True}},
+        }
         status = {"tasks": [self._task()]}
         bus_state = {"tasks": {}}
         with mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=integrates), \
@@ -1319,7 +1342,13 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
         self.assertEqual(run_gh.call_args.args[0][:2], ["pr", "merge"])
 
     def test_a_blocked_candidate_is_reported_once_not_every_tick(self) -> None:
-        config = {"paths": {"activity_log": "/dev/null"}, "github_bus": {"repo": "o/r", "auto_merge": {"enabled": True}}}
+        config = {
+            "paths": {
+                "activity_log": "/dev/null",
+                "github_bus_state": str(self.root / "bus.json"),
+            },
+            "github_bus": {"repo": "o/r", "auto_merge": {"enabled": True}},
+        }
         status = {"tasks": [self._task()]}
         bus_state = {"tasks": {}}
         with mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=(False, "nope")), \
@@ -1336,7 +1365,10 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
         self.assertEqual(len(failures), 1, "a stuck candidate logged on every tick")
 
     def test_auto_merge_refuses_a_pr_head_that_drifted_after_review(self) -> None:
-        config = {"github_bus": {"repo": "o/r", "auto_merge": {"enabled": True}}}
+        config = {
+            "paths": {"github_bus_state": str(self.root / "bus.json")},
+            "github_bus": {"repo": "o/r", "auto_merge": {"enabled": True}},
+        }
         with (
             mock.patch.object(github_bus, "candidate_pr_for_task", return_value=7),
             mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "later-wip"}),
@@ -1552,29 +1584,54 @@ class FakeGitHub:
             if getattr(self, "read_state", None):
                 self.on_disk_at_merge = self.read_state()
             assert args[args.index("--match-head-commit") + 1] == self.pr["headRefOid"]
-            if self.on_merge == "merge":
-                self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
-                return ok()
-            if self.on_merge == "merge_timeout":
-                self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
-                raise github_bus.GitHubBusOffline(
-                    f"GitHub CLI timed out after 8s while running: gh {' '.join(args)}"
-                )
-            if self.on_merge == "merge_disconnect":
-                self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
-                raise github_bus.GitHubBusOffline(
-                    "Post https://api.github.com/graphql: read tcp: connection reset by peer"
-                )
             if self.on_merge == "merge_crash":
                 self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
                 raise KeyboardInterrupt("crash during merge")
-            if self.on_merge == "open_timeout":
-                raise github_bus.GitHubBusOffline(
-                    f"GitHub CLI timed out after 8s while running: gh {' '.join(args)}"
-                )
-            if self.on_merge == "refuse":
-                raise github_bus.GitHubBusError("HTTP 405: Pull Request is not mergeable")
-            raise AssertionError(f"Unexpected on_merge mode: {self.on_merge}")
+            if isinstance(self.on_merge, dict):
+                if self.on_merge.get("landed"):
+                    self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
+                process_kwargs = {
+                    "return_value": subprocess.CompletedProcess(
+                        ["gh", *args],
+                        int(self.on_merge.get("returncode", 1)),
+                        str(self.on_merge.get("stdout", "")),
+                        str(self.on_merge.get("stderr", "")),
+                    )
+                }
+            elif self.on_merge == "merge":
+                self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
+                process_kwargs = {"return_value": subprocess.CompletedProcess(["gh", *args], 0, "", "")}
+            elif self.on_merge == "merge_timeout":
+                self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
+                process_kwargs = {"side_effect": subprocess.TimeoutExpired(cmd=["gh", *args], timeout=8.0)}
+            elif self.on_merge == "merge_disconnect":
+                self.pr.update(state="MERGED", mergeCommit={"oid": self.merge_sha})
+                process_kwargs = {
+                    "return_value": subprocess.CompletedProcess(
+                        ["gh", *args],
+                        1,
+                        "",
+                        "Post https://api.github.com/graphql: read tcp: connection reset by peer",
+                    )
+                }
+            elif self.on_merge == "open_timeout":
+                process_kwargs = {"side_effect": subprocess.TimeoutExpired(cmd=["gh", *args], timeout=8.0)}
+            elif self.on_merge == "refuse":
+                process_kwargs = {
+                    "return_value": subprocess.CompletedProcess(
+                        ["gh", *args], 1, "", "HTTP 405: Pull Request is not mergeable"
+                    )
+                }
+            else:
+                raise AssertionError(f"Unexpected on_merge mode: {self.on_merge}")
+            with (
+                mock.patch.object(github_bus, "command_exists", return_value=True),
+                mock.patch.object(
+                    github_bus, "load_config", return_value={"github_bus": {"command_timeout_seconds": 8}}
+                ),
+                mock.patch.object(github_bus, "run_gh_process", **process_kwargs),
+            ):
+                return _REAL_RUN_GH(args)
         path = args[3] if args[1] == "--method" else args[1]
         if path.endswith("/dispatches"):
             return self.dispatch(args)
@@ -5275,6 +5332,186 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                         self.assertEqual(f.hub.merges, 1)
                 finally:
                     f.doCleanups()
+
+    def test_merge_errors_via_run_gh_process_classify_ambiguous_vs_explicit_refusal(self):
+        ambiguous_stderrs = (
+            'Post "https://api.github.com/graphql": EOF',
+            "read tcp 10.0.0.1:54321->140.82.112.6:443: read: connection timed out",
+            "http2: server sent GOAWAY and closed the connection",
+            "HTTP 502: 502 Bad Gateway",
+            "HTTP 504: 504 Gateway Timeout",
+            "GraphQL: Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug.",
+        )
+        for stderr in ambiguous_stderrs:
+            for landed in (True, False):
+                with self.subTest(kind="ambiguous", landed=landed, stderr=stderr):
+                    f = FullCheckAfterApprovalTests()
+                    f.setUp()
+                    try:
+                        quick, full, pr = f._setup_split_ready_to_merge(
+                            on_merge={"landed": landed, "stderr": stderr, "returncode": 1}
+                        )
+                        after_error = f.sync()
+                        bus_doc = json.loads((f.root / "bus.json").read_text())
+                        self.assertIsNone(bus_doc["offline_until"])
+                        self.assertIsNone(bus_doc["last_error"])
+                        self.assertEqual(after_error["status"], "integrating")
+                        self.assertFalse(after_error.get("merge_sha"))
+                        self.assertEqual(f.hub.pr["state"], "MERGED" if landed else "OPEN")
+                        self.assertEqual(f.hub.merges, 1)
+                        attempt = bus_doc["tasks"]["CARD"]["auto_merge"]
+                        self.assertEqual(attempt["outcome"], "unknown")
+                        self.assertEqual(attempt["candidate_sha"], f.sha)
+                        self.assertEqual(attempt["candidate_generation"], after_error["candidate_generation"])
+                        self.assertEqual(attempt["branch"], f.BRANCH)
+                        self.assertEqual(attempt["pr_number"], 5)
+                        self.assertEqual(attempt["pr_url"], f.hub.pr["url"])
+                        self.assertEqual(attempt["full_check_run_url"], full["html_url"])
+                        self.assertTrue(attempt.get("retry_at"))
+                        self.assertTrue(attempt.get("error"))
+                        if landed:
+                            f._finish_split_merge_metadata(quick, full, pr)
+                            done = f.sync()
+                            self.assertEqual(f.shown(done), ("acceptance", "success", "success", "success"))
+                            self.assertEqual(done["merge_sha"], pr["merge_commit_sha"])
+                            self.assertEqual(f.bus()["auto_merge"]["outcome"], "merged")
+                            self.assertEqual(f.hub.merges, 1)
+                        else:
+                            f.sync(31)
+                            f.sync(200)
+                            self.assertEqual(f.hub.merges, 1)
+                            f.hub.on_merge = "merge"
+                            f.sync(100)
+                            self.assertEqual(f.hub.merges, 2)
+                            self.assertEqual(f.hub.pr["state"], "MERGED")
+                            self.assertEqual(f.bus()["auto_merge"]["outcome"], "merged")
+                            f._finish_split_merge_metadata(quick, full, pr)
+                            done = f.sync()
+                            self.assertEqual(f.shown(done), ("acceptance", "success", "success", "success"))
+                            self.assertEqual(done["merge_sha"], pr["merge_commit_sha"])
+                    finally:
+                        f.doCleanups()
+
+        refusal_stderrs = (
+            "HTTP 405: Pull Request is not mergeable",
+            "HTTP 403: API rate limit exceeded",
+            "GraphQL: Pull Request is not mergeable (mergePullRequest)",
+        )
+        for stderr in refusal_stderrs:
+            for external_merge in (True, False):
+                with self.subTest(kind="refused", external_merge=external_merge, stderr=stderr):
+                    f = FullCheckAfterApprovalTests()
+                    f.setUp()
+                    try:
+                        quick, full, pr = f._setup_split_ready_to_merge(
+                            on_merge={"landed": False, "stderr": stderr, "returncode": 1}
+                        )
+                        f.sync()
+                        attempt = f.bus()["auto_merge"]
+                        self.assertEqual(attempt["outcome"], "refused")
+                        for bound_key in (
+                            "candidate_generation",
+                            "branch",
+                            "pr_number",
+                            "pr_url",
+                            "full_check_run_url",
+                        ):
+                            self.assertNotIn(bound_key, attempt)
+                        if external_merge:
+                            f.hub.pr.update(state="MERGED", mergeCommit={"oid": f.hub.merge_sha})
+                            f._finish_split_merge_metadata(quick, full, pr)
+                            for _ in range(2):
+                                res = f.sync()
+                                self.assertEqual(res["status"], "integrating")
+                                self.assertFalse(res.get("merge_sha"))
+                        else:
+                            f.sync(31)
+                            f.sync(200)
+                            self.assertEqual(f.hub.merges, 1)
+                            f.hub.on_merge = "merge"
+                            f.sync(100)
+                            self.assertEqual(f.hub.merges, 2)
+                            self.assertEqual(f.bus()["auto_merge"]["outcome"], "merged")
+                            f._finish_split_merge_metadata(quick, full, pr)
+                            self.assertEqual(f.sync()["status"], "acceptance")
+                    finally:
+                        f.doCleanups()
+
+    def test_unknown_merge_seen_open_then_externally_merged_same_sha_during_backoff(self):
+        # Boundary test: after an unknown merge attempt was observed OPEN, if someone else
+        # merges the exact same approved SHA/generation/branch/PR/full-check URL during
+        # backoff, reconciliation accepts it with only 1 merge command ever sent because
+        # every bound condition matches.
+        quick, full, pr = self._setup_split_ready_to_merge(on_merge="open_timeout")
+        first = self.sync()
+        self.assertEqual(first["status"], "integrating")
+        self.assertEqual(self.hub.pr["state"], "OPEN")
+        self.assertEqual(self.bus()["auto_merge"]["outcome"], "unknown")
+        self.assertEqual(self.hub.merges, 1)
+
+        # Next round still during backoff observes PR OPEN.
+        still_open = self.sync(31)
+        self.assertEqual(still_open["status"], "integrating")
+        self.assertEqual(self.hub.pr["state"], "OPEN")
+        self.assertEqual(self.bus()["auto_merge"]["outcome"], "unknown")
+        self.assertEqual(self.hub.merges, 1)
+
+        # Before retry_at expires, another actor merges the exact same approved SHA.
+        self.hub.pr.update(state="MERGED", mergeCommit={"oid": self.hub.merge_sha})
+        self._finish_split_merge_metadata(quick, full, pr)
+        accepted = self.sync(31)
+        self.assertEqual(self.shown(accepted), ("acceptance", "success", "success", "success"))
+        self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
+        self.assertEqual(self.bus()["auto_merge"]["outcome"], "merged")
+        self.assertEqual(self.hub.merges, 1)
+
+        # Contrast with Acceptance 5: external merge during backoff with any mismatched
+        # binding field, or after an explicit refusal, is still rejected.
+        mismatches = (
+            ("wrong_sha", {"candidate_sha": "a" * 40}),
+            ("wrong_generation", {"candidate_generation": "other-gen"}),
+            ("wrong_branch", {"branch": "other/branch"}),
+            ("wrong_full_url", {"full_check_run_url": full["html_url"] + "0"}),
+        )
+        for name, patch in mismatches:
+            with self.subTest(contrast=name):
+                f = FullCheckAfterApprovalTests()
+                f.setUp()
+                try:
+                    q, fl, p = f._setup_split_ready_to_merge(on_merge="open_timeout")
+                    f.sync()
+                    f.sync(31)
+                    self.assertEqual(f.hub.pr["state"], "OPEN")
+                    bus_path = f.root / "bus.json"
+                    bus_doc = json.loads(bus_path.read_text())
+                    bus_doc["tasks"]["CARD"]["auto_merge"].update(patch)
+                    bus_path.write_text(json.dumps(bus_doc))
+                    f.hub.pr.update(state="MERGED", mergeCommit={"oid": f.hub.merge_sha})
+                    f._finish_split_merge_metadata(q, fl, p)
+                    res = f.sync(31)
+                    self.assertEqual(res["status"], "integrating")
+                    self.assertFalse(res.get("merge_sha"))
+                    self.assertEqual(f.hub.merges, 1)
+                finally:
+                    f.doCleanups()
+
+        with self.subTest(contrast="after_refused"):
+            f = FullCheckAfterApprovalTests()
+            f.setUp()
+            try:
+                q, fl, p = f._setup_split_ready_to_merge(on_merge="refuse")
+                f.sync()
+                f.sync(31)
+                self.assertEqual(f.hub.pr["state"], "OPEN")
+                self.assertEqual(f.bus()["auto_merge"]["outcome"], "refused")
+                f.hub.pr.update(state="MERGED", mergeCommit={"oid": f.hub.merge_sha})
+                f._finish_split_merge_metadata(q, fl, p)
+                res = f.sync(31)
+                self.assertEqual(res["status"], "integrating")
+                self.assertFalse(res.get("merge_sha"))
+                self.assertEqual(f.hub.merges, 1)
+            finally:
+                f.doCleanups()
 
 
 
