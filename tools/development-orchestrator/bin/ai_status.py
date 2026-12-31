@@ -1248,6 +1248,9 @@ FIXED_DELIVERY_FIELDS = SUPERVISOR_ONLY_METADATA_FIELDS - {"seat_fallbacks"} | {
     "ci_run_url", "pr_url", "execution_branch", "owner_transfer_id", "previous_owners", "acceptance",
     "required_acceptance", "mutates_canonical", "task_class",
 }
+FAILED_DELIVERY_FIELDS = FIXED_DELIVERY_FIELDS | {
+    "seat_fallbacks", "development_for", "product_sha", "pinned_product_sha", "candidate_lifecycle_version",
+}
 
 
 def task_metadata_from_env() -> dict[str, Any]:
@@ -2097,6 +2100,15 @@ def _keep_former_owner(task: dict[str, Any], old_owner: str) -> None:
     task["previous_owners"] = previous
 
 
+def _validate_continuation_seats(task: dict[str, Any]) -> None:
+    """Check the seat lists independently of whether this card is ready for a worker."""
+    seats = {key: task.get(key) for key in ("owner", "reviewer", "eligible_agents", "eligibility")}
+    validate_task_eligibility(seats)
+    # The validator checks strict role lists only. A legacy list can also exclude the owner.
+    if not task_is_dispatch_eligible_for_agent(seats, seats["owner"], "owner"):
+        raise SystemExit("Original owner is outside task eligibility")
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -2141,8 +2153,12 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         old_owner = canonical_agent_name(task.get("owner"))
         old_reviewer = canonical_agent_name(task.get("reviewer"))
         seat_changed = (old_owner != owner) or (old_reviewer != reviewer)
-        if seat_changed and "engineering_continuation" in task:
-            raise SystemExit("Cannot change seats during an engineering continuation")
+        request = task.get("acceptance_review_request")
+        frozen = "engineering_continuation" in task or (
+            is_failed_evidence_request(request) and request.get("state") in ("declined", "invalidated")
+        )
+        if seat_changed and frozen:
+            raise SystemExit("Cannot change seats on a failed evidence ruling")
         if seat_changed and current_actor() != "Supervisor":
             raise SystemExit("Only Supervisor can change owner or reviewer on an existing task")
         if task.get("status") == "review" and seat_changed:
@@ -2151,11 +2167,14 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit("Use reassign to transfer an acceptance collection; its reviewer cannot change")
         if merged_review_outstanding(task) and seat_changed:
             raise SystemExit(f"{old_reviewer} must settle the pending acceptance review before a seat can change")
-        if merged_delivery_is_fixed(task):
+        if frozen or merged_delivery_is_fixed(task):
             given = {**({"acceptance": parse_csv_env("TASK_ACCEPTANCE")} if "TASK_ACCEPTANCE" in os.environ else {}), **metadata}
-            changed = sorted(key for key in FIXED_DELIVERY_FIELDS & given.keys() if given[key] != task.get(key))
+            fixed = FAILED_DELIVERY_FIELDS if frozen else FIXED_DELIVERY_FIELDS
+            changed = sorted(key for key in fixed & given.keys()
+                             if given[key] != task.get(key) or (frozen and key not in task))
             if changed:
-                raise SystemExit(f"assign cannot change {', '.join(changed)} of a merged delivery")
+                delivery = "a failed evidence ruling" if frozen else "a merged delivery"
+                raise SystemExit(f"assign cannot change {', '.join(changed)} of {delivery}")
         merged = seat_changed and delivery_is_merged(task)
         if merged and worked_on_it(task, reviewer, canonical_agent_name):
             raise SystemExit(f"{reviewer} worked on this delivery and cannot review it")
@@ -2180,9 +2199,12 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             _keep_former_owner(task, old_owner)
         task["last_update"] = timestamp
         task.setdefault("next", "Ownership updated")
-        task.setdefault("candidate_lifecycle_version", 1)
         validate_task_spec(task)
-        validate_task_eligibility(task)
+        if frozen:
+            _validate_continuation_seats(task)
+        else:
+            task.setdefault("candidate_lifecycle_version", 1)
+            validate_task_eligibility(task)
 
     agent = get_agent(state, owner)
     if os.environ.get("TASK_BRANCH"):
@@ -2431,7 +2453,7 @@ def _validate_failed_evidence_continuation(
         raise SystemExit("Engineering continuation requires the original owner and reviewer")
     if _source_independent(submitted, reviewer, ROOT) is not True:
         raise SystemExit("Engineering continuation requires an independent reviewer")
-    validate_task_eligibility({k: v for k, v in task.items() if k != "acceptance_review_request"})
+    _validate_continuation_seats(task)
     state_file, approval_file, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
     _guard_runtime_continuation_holds(state, task, state_file, approval_file)
     return expected_snapshot, handoff_from, handoff_to, (state_file, approval_file)
