@@ -823,6 +823,44 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         }))
         reject()
 
+    def test_human_authorization_holds_apply_before_and_after_continuation(self):
+        original = self.board()
+        task = original["tasks"][0]
+        for field in ("operator_authorization_required", "human_gate"):
+            with self.subTest(before=field):
+                self.path.write_text(json.dumps({**original, "tasks": [{**task, field: True}]}))
+                self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(),
+                                      TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+        self.path.write_text(json.dumps(original))
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        continued = self.board()
+        self.assertEqual(self.decision().target_agent, "Codex")
+        for field in ("operator_authorization_required", "human_gate"):
+            with self.subTest(after=field):
+                held = {**continued["tasks"][0], field: True}
+                self.path.write_text(json.dumps({**continued, "tasks": [held]}))
+                self.assertIsNone(self.decision())
+                self.assert_unchanged("start", "Repair", actor="Codex")
+
+    def test_pending_approval_of_a_dropped_run_cannot_be_attributed_to_another_card(self):
+        from control_plane.infra.runtime_repo import _run_mark
+
+        state = Path(self.config["paths"]["state_file"])
+        approvals = Path(self.config["paths"]["approval_queue"])
+        approvals.write_text(json.dumps({"pending": [{"task_id": "OTHER", "worker_run_id": " gone "}]}))
+        original = self.path.read_bytes()
+        for history in ({"ended_runs": [_run_mark("gone")]}, {}):
+            with self.subTest(history=history):
+                self.path.write_bytes(original)
+                state.write_text(json.dumps({"workers": {}, "maintenance": history}))
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", **self.continue_env())
+
+        # With a complete history, an unrelated approval does not hold this card.
+        self.path.write_bytes(original)
+        state.write_text(json.dumps({"workers": {}, "maintenance": {"ended_runs": []}}))
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        self.assertEqual(self.decision().target_agent, "Codex")
+
     def test_continuation_checks_the_card_named_on_the_lease_and_pending_queue(self):
         state = Path(self.config["paths"]["state_file"])
         approvals = Path(self.config["paths"]["approval_queue"])
