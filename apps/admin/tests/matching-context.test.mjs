@@ -144,6 +144,30 @@ test("非審查角色只讀授權評估，拒絕後不顯示，審查員的獨�
   assert.equal(independent.requests.length, 0);
 });
 
+for (const stalled of [false, true]) {
+  test(stalled ? "評估拒絕的正文未結束時仍立即顯示無權限" : "評估拒絕的正文須讀完，瀏覽器才能結束該次交換", async t => {
+    let finished = false;
+    const body = new TextEncoder().encode(JSON.stringify({ code: "forbidden", status: 403, detail: "不可顯示的合成細節" }));
+    // No read-ahead: the body finishes only when the product reads it.
+    const response = new Response(new ReadableStream({
+      pull(controller) {
+        if (controller.sent) {
+          if (stalled) return new Promise(() => {});
+          finished = true;
+          return controller.close();
+        }
+        controller.sent = true;
+        controller.enqueue(body);
+      },
+    }, { highWaterMark: 0 }), { status: 403, headers: { "Content-Type": "application/json" } });
+    const ui = start(t, route(original), ({ url }) => url === detail(original) ? response : undefined, "sales");
+    await until(() => ui.document.body.textContent.includes("無權限"));
+    assert.ok(!ui.document.body.textContent.includes("不可顯示的合成細節"));
+    assert.equal(ui.panel(), null);
+    if (!stalled) await until(() => finished);
+  });
+}
+
 test("切換原案時遲到的評估不能顯示，路由已變時舊按鈕不得送出", async t => {
   const late = Promise.withResolvers();
   const ui = start(t, route(original), ({ url }) => url === detail(original) ? late.promise : undefined);

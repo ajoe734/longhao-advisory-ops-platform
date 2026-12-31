@@ -306,8 +306,12 @@ export async function readAssessment(fetcher: typeof fetch, id: string, signal?:
   const api = new FetchM03Api("/api/v1", async (url, init) => {
     const response = await fetcher(url, { ...init, signal, cache: "no-store" });
     // A refusal may have no JSON body. Never render provider details or distinguish a hidden record.
-    if (denied(response)) throw new M03ApiError({ status: 403, code: "assessment_denied",
-      correlation_id: reference(response), detail: "無權限或找不到評估", retryable: false });
+    if (denied(response)) {
+      // Drain it so the browser can finish the exchange, but never delay the refusal on a stalled body.
+      void response.text().catch(() => undefined);
+      throw new M03ApiError({ status: 403, code: "assessment_denied",
+        correlation_id: reference(response), detail: "無權限或找不到評估", retryable: false });
+    }
     return response;
   });
   const { value, etag } = await api.getSuitabilityAssessment(id);
