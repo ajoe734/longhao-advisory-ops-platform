@@ -156,13 +156,13 @@ class Receipt(unittest.TestCase):
             **kwargs,
         )
 
-    def make_case_failed(self, name="vendor", message="AssertionError: expected status"):
+    def make_case_failed(self, name="vendor", message="AssertionError: expected status", keep_steps=1, keep_writes=1):
         row = self.rows[name]
-        while len(row["steps"]) > 1:
+        while len(row["steps"]) > keep_steps:
             idx = len(row["steps"]) - 1
             row["steps"].pop()
             (self.root / f"{name}-{idx}.png").unlink()
-        row["writes"] = row["writes"][:1]
+        row["writes"] = row["writes"][:keep_writes]
         row["status"] = "failed"
         row["failure"] = {
             "kind": "product_failure",
@@ -211,8 +211,9 @@ class Receipt(unittest.TestCase):
         self.assertTrue(same_verdict["product_ok"])
 
     def test_intact_failed_product_verdict_and_known_defect_policy(self):
-        self.make_case_failed("vendor")
-        receipt, verdict = self.check()
+        # Unrelated vendor failure (step_index=1, writes=["submit"], no Timeout) must NOT match KNOWN_DEFECTS.
+        self.make_case_failed("vendor", message="AssertionError: expected status", keep_steps=1, keep_writes=1)
+        receipt, verdict = self.check(known_defects={})
         self.assertEqual(receipt["cases"]["vendor"]["status"], "failed")
         self.assertEqual(verdict["verdict"], "failed")
         self.assertEqual(verdict["failed"], ["vendor"])
@@ -221,19 +222,49 @@ class Receipt(unittest.TestCase):
         self.assertFalse(verdict["merge_allowed"])
         self.assertEqual(run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest), 1)
 
-        registered = {
-            "vendor": {
-                "defect_id": "SYNTH-1",
-                "repro": "python3 -m pytest tests/example.py",
-                "summary": "Synthetic registered defect",
-            }
-        }
-        receipt2, verdict2 = self.check(known_defects=registered)
-        self.assertEqual(receipt2["cases"]["vendor"]["status"], "failed")
-        self.assertFalse(verdict2["product_ok"])
-        self.assertEqual(verdict2["registered_failures"], ["vendor"])
-        self.assertEqual(verdict2["unregistered_failures"], [])
-        self.assertTrue(verdict2["merge_allowed"])
+        # Even with default KNOWN_DEFECTS, a mismatched vendor failure still fails with exit 1.
+        target_hash = run_ops.KNOWN_DEFECTS["vendor"]["journeys_sha256"]
+        for label, mutate in (
+            ("wrong_journeys_sha256", lambda: self.data["journeys"].update(tool_sha256="c" * 64, product_sha256="c" * 64, same_as_product=True)),
+            ("wrong_step_index", lambda: self.rows["vendor"]["failure"].update(step_index=1)),
+            ("wrong_writes", lambda: self.rows["vendor"].update(writes=self.rows["vendor"]["writes"][:1])),
+            ("wrong_message", lambda: self.rows["vendor"]["failure"].update(message="AssertionError: unrelated")),
+        ):
+            with self.subTest(label=label):
+                self.setUp()
+                self.data["journeys"].update(tool_sha256=target_hash, product_sha256=target_hash, same_as_product=True)
+                self.make_case_failed(
+                    "vendor",
+                    message='page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"',
+                    keep_steps=2,
+                    keep_writes=2,
+                )
+                mutate()
+                if label == "wrong_step_index":
+                    self.rows["vendor"]["steps"].pop()
+                    (self.root / "vendor-1.png").unlink()
+                self.seal()
+                _, mismatch_verdict = self.check()
+                self.assertEqual(mismatch_verdict["registered_failures"], [])
+                self.assertEqual(mismatch_verdict["unregistered_failures"], ["vendor"])
+                self.assertFalse(mismatch_verdict["merge_allowed"])
+
+        # Exact matching vendor failure keeps status='failed' and product_ok=False, while allowing tool merge (exit 0).
+        self.setUp()
+        self.data["journeys"].update(tool_sha256=target_hash, product_sha256=target_hash, same_as_product=True)
+        self.make_case_failed(
+            "vendor",
+            message='page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"',
+            keep_steps=2,
+            keep_writes=2,
+        )
+        matched_receipt, matched_verdict = self.check()
+        self.assertEqual(matched_receipt["cases"]["vendor"]["status"], "failed")
+        self.assertFalse(matched_verdict["product_ok"])
+        self.assertEqual(matched_verdict["registered_failures"], ["vendor"])
+        self.assertEqual(matched_verdict["unregistered_failures"], [])
+        self.assertTrue(matched_verdict["merge_allowed"])
+        self.assertEqual(run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest), 0)
 
         with self.assertRaisesRegex(ValueError, "missing repro"):
             self.check(known_defects={"vendor": {"defect_id": "SYNTH-1", "repro": "", "summary": "missing repro"}})

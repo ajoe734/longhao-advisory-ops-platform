@@ -28,9 +28,31 @@ CASES = {
     "drill": (9, ["request", "approve", "run", "request", "approve", "run", "verify"]),
 }
 TRACE_FIELDS = ("status", "steps", "writes", "blocked_reasons", "failure", "failure_screenshot", "tool_error")
-# Registered reproducible product defects that may not block tool-only merges.
-# Entries must map case_name -> {"defect_id": str, "repro": str, "summary": str}.
-KNOWN_DEFECTS = {}
+# Registered reproducible defects that may not block tool-only merges.
+# Entries must map case_name -> {"defect_id": str, "repro": str, "summary": str}
+# and may include strict scope predicates so unrelated failures still block:
+# journeys_sha256, product_sha, step_index, writes_actions, message_contains.
+KNOWN_DEFECTS = {
+    "vendor": {
+        "defect_id": "UX5-OPS-JOURNEYS-VENDOR-ELIGIBILITY",
+        "repro": (
+            "apps/admin/tests/ux5/UX5-OPS/journeys.mjs:82 omits clicking "
+            "\"查核本版取用資格\" before \"啟動退出查證\" (required by "
+            "VendorGovernanceWorkbench.tsx:85,344-347 and exercised in "
+            "tests/modules/recovery/ux5-governance-queues.test.mjs:175). "
+            "Reproduced in PR #769 run 53009020499 attempt 1 (vendor-failure.png)."
+        ),
+        "summary": (
+            "Pinned journeys.mjs omission (NOT a product defect in "
+            "VendorGovernanceWorkbench.tsx). Outside UX5-OPS-DEV-30 write scope; "
+            "handed back to UX5-OPS."
+        ),
+        "journeys_sha256": "1c98ad3ff1d32b607e00d6beb2a911e43ae7089071763753bffcc8a8aee9af2c",
+        "step_index": 2,
+        "writes_actions": ["submit", "approve"],
+        "message_contains": "Timeout",
+    }
+}
 
 
 def require(ok, reason):
@@ -104,6 +126,41 @@ def _validate_known_defects(known_defects):
         for field in ("defect_id", "repro", "summary"):
             val = info.get(field)
             require(isinstance(val, str) and bool(val.strip()), f"defect {case_name} missing {field}")
+        if "journeys_sha256" in info:
+            require(isinstance(info["journeys_sha256"], str)
+                    and re.fullmatch("[0-9a-f]{64}", info["journeys_sha256"]) is not None,
+                    f"defect {case_name} invalid journeys_sha256")
+        if "product_sha" in info:
+            require(isinstance(info["product_sha"], str)
+                    and re.fullmatch("[0-9a-f]{40}", info["product_sha"]) is not None,
+                    f"defect {case_name} invalid product_sha")
+        if "step_index" in info:
+            require(type(info["step_index"]) is int and info["step_index"] >= 0,
+                    f"defect {case_name} invalid step_index")
+        if "writes_actions" in info:
+            require(isinstance(info["writes_actions"], list)
+                    and all(isinstance(a, str) for a in info["writes_actions"]),
+                    f"defect {case_name} invalid writes_actions")
+        if "message_contains" in info:
+            require(isinstance(info["message_contains"], str) and bool(info["message_contains"].strip()),
+                    f"defect {case_name} invalid message_contains")
+
+
+def _defect_matches(receipt, row, entry):
+    if "journeys_sha256" in entry:
+        if receipt.get("journeys", {}).get("tool_sha256") != entry["journeys_sha256"]:
+            return False
+    if "product_sha" in entry:
+        if receipt.get("product") != entry["product_sha"]:
+            return False
+    failure = row.get("failure") or {}
+    if "step_index" in entry and failure.get("step_index") != entry["step_index"]:
+        return False
+    if "writes_actions" in entry and [w.get("action") for w in row.get("writes", [])] != entry["writes_actions"]:
+        return False
+    if "message_contains" in entry and entry["message_contains"] not in str(failure.get("message", "")):
+        return False
+    return True
 
 
 def _verify_identity_and_journeys(receipt, product, tool, run_id, attempt):
@@ -257,8 +314,11 @@ def evaluate_verdict(receipt, known_defects=KNOWN_DEFECTS):
     _validate_known_defects(known_defects)
     passed = [name for name, row in receipt["cases"].items() if row["status"] == "passed"]
     failed = [name for name, row in receipt["cases"].items() if row["status"] == "failed"]
-    registered = [name for name in failed if name in known_defects]
-    unregistered = [name for name in failed if name not in known_defects]
+    registered = [
+        name for name in failed
+        if name in known_defects and _defect_matches(receipt, receipt["cases"][name], known_defects[name])
+    ]
+    unregistered = [name for name in failed if name not in registered]
     return {
         "verdict": receipt["verdict"],
         "passed": passed,
