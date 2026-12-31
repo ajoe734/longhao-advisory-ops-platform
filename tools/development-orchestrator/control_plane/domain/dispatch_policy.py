@@ -150,6 +150,7 @@ FAILED_EVIDENCE_HOLD_FIELDS = (
     "human_hold", "manual_hold", "operator_hold", "operator_pause", "external_gate",
     "dispatch_hold_reason", "non_dispatchable", "human_required_roles", "approval_binding",
     "review_binding", "pending_review_decision", "review_decision_intent", "pending_approval",
+    "paused", "requires_human_approval",
 )
 TASK_DISPATCH_HOLD_FIELDS = (
     "non_dispatchable", "dispatch_hold_reason",
@@ -475,6 +476,45 @@ def failed_evidence_continuation_snapshot(
     return None
 
 
+def continuation_binding(task: Mapping[str, Any], snapshot: Mapping[str, Any]) -> dict[str, str]:
+    """Identify the ruling without copying the delivery into the routing record."""
+    facts = {key: task.get(key) for key in (
+        "acceptance_review_request", "acceptance_review_history", "candidate_review_handoff",
+        "quick_check_status", "full_check_status", "full_check_run_url", "previous_owners", "seat_fallbacks",
+    )}
+    encoded = json.dumps([snapshot, facts], sort_keys=True, separators=(",", ":"))
+    return {
+        **{key: snapshot[key] for key in (
+            "task_id", "owner", "reviewer", "request_id", "candidate_sha", "candidate_generation",
+        )},
+        "ruling_digest": hashlib.sha256(encoded.encode("ascii")).hexdigest(),
+    }
+
+
+def current_engineering_continuation(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Recheck the original decision, including the observation that authorized a blocked resume."""
+    record = task.get("engineering_continuation")
+    if (not isinstance(record, Mapping) or record.get("by") != "Supervisor"
+            or _parse_aware_timestamp(record.get("at")) is None
+            or not _is_trimmed_non_empty(record.get("id"))
+            or not isinstance(record.get("reason"), str) or not record["reason"].strip()
+            or task.get("status") != "in_progress" or task.get("waiting_for") is not None
+            or not isinstance(task.get("acceptance_review_history", []), list)):
+        return None
+    if record.get("via") == "resume-blocked":
+        # The resume has resolved the reviewer wait. The request and any
+        # system-block receipt still describe the original blocked decision.
+        source = {**task, "status": "blocked", "waiting_for": task.get("reviewer")}
+        snapshot = failed_evidence_continuation_snapshot(source, allowed_statuses=("blocked",))
+    elif record.get("via") == "reassign":
+        snapshot = failed_evidence_continuation_snapshot(task)
+    else:
+        return None
+    if snapshot is None or any(record.get(k) != v for k, v in continuation_binding(task, snapshot).items()):
+        return None
+    return record
+
+
 def unsettled_failed_evidence_history_entry(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Return the latest unsettled failed_evidence history entry bound to the current generation."""
     history = task.get("acceptance_review_history")
@@ -773,6 +813,12 @@ def resolve_dispatch_target(
     if history is not None and not isinstance(history, list):
         return None
     request = record.raw.get("acceptance_review_request")
+    if "engineering_continuation" in record.raw:
+        continuation = current_engineering_continuation(record.raw)
+        if (continuation is None or record.status not in policy.in_progress_statuses
+                or not dependencies_satisfied(record, tasks_by_id, policy.dependency_done_statuses)):
+            return None
+        return DispatchDecision(record.id, continuation["owner"], DispatchReason.OWNED_IN_PROGRESS)
     if record.status == "acceptance" or is_failed_evidence_request(request):
         if isinstance(request, Mapping) and request.get("state") == "pending":
             if (pending_acceptance_review(record.raw) is None
@@ -1116,6 +1162,8 @@ def ready_dispatch_signature(
     }
     if record.raw.get("candidate_generation") is not None:
         payload["candidate_generation"] = record.raw.get("candidate_generation")
+    if "engineering_continuation" in record.raw:
+        payload["engineering_continuation"] = record.raw["engineering_continuation"]
     if "acceptance_review_request" in record.raw:
         payload.update({key: record.raw.get(key) for key in (
             "acceptance_review_request", "candidate_generation", "reviewed_sha", "merge_sha"
@@ -1165,6 +1213,8 @@ def material_task_fingerprint(
         "task_id": record.id,
         "waiting_for": raw.get("waiting_for"),
     }
+    if "engineering_continuation" in raw:
+        payload["engineering_continuation"] = raw["engineering_continuation"]
     if "acceptance_review_request" in raw:
         payload["acceptance_review_request"] = raw["acceptance_review_request"]
         if is_failed_evidence_request(raw["acceptance_review_request"]):
@@ -1203,6 +1253,7 @@ def build_dispatch_event(
         "auto_created_by",
         "execution_branch",
         "owner_transfer_id",
+        "engineering_continuation",
         "candidate_sha",
         "candidate_branch",
         "reviewed_sha",
