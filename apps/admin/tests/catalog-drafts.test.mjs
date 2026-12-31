@@ -103,9 +103,7 @@ for (const [label, as, prepare, open, scope, inputs] of forms) {
         await ui.click("核對恢復內容", panel);
         assert.ok(ui.button("確認恢復訂閱"));
       }
-      const event = new ui.window.Event("beforeunload", { cancelable: true });
-      ui.window.dispatchEvent(event);
-      assert.ok(event.defaultPrevented);
+      assert.ok(unloadBlocked(ui));
       await ui.open(B);
       assert.equal(asked.length, 1);
       assert.match(asked[0], /保留草稿/);
@@ -372,15 +370,128 @@ test("晚到的草稿重讀不會取代另一筆表單，也不消耗原草稿",
   assert.equal(ui.server.posts().length, 0);
 });
 
-test("重開恢復時撤回服務影響讀取權限，原佐證不可見", async t => {
-  const ui = await mount(t, { as: "supervisor", prepare: ready });
-  prompts(ui);
+function unloadBlocked(ui) {
+  const event = new ui.window.Event("beforeunload", { cancelable: true });
+  ui.window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+async function keepResume(ui) {
+  const asked = prompts(ui);
   await conditions(ui);
   await ui.set(ui.resume, resume);
   await ui.open(B);
-  await ui.server.run('actors["supervisor"] = cases.SUPERVISOR_NO_SCOPE');
+  assert.equal(asked.length, 1);
+}
+
+test("#765 延遲的恢復條件查詢尚未允許編輯，切列不攔截也不消耗草稿", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: ready });
+  await keepResume(ui);
+  const asked = prompts(ui, false);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  ui.server.after = async call => {
+    if (call.url.pathname.endsWith("/resume-readiness")) {
+      started.resolve();
+      await gate.promise;
+    }
+  };
   await ui.click("查看恢復條件", () => ui.row(A));
+  await started.promise;
+  assert.match(ui.resume().textContent, /查詢恢復條件中/);
+  assert.equal(unloadBlocked(ui), false);
+  await ui.open(B);
+  assert.equal(asked.length, 0);
+  ui.server.after = undefined;
+  gate.resolve();
+  await conditions(ui);
+  values(ui.resume, resume);
+});
+
+const blockedReadings = [
+  ["revoked_scope_403", 'actors["supervisor"] = cases.SUPERVISOR_NO_SCOPE', "權限不足",
+    'actors["supervisor"] = cases.SUPERVISOR'],
+  // Ingest v2 on a fork of the copy-on-write fixture. Reconnect the original
+  // fixture afterwards to test the same v1 draft without rewriting any history.
+  ["unmet_new_source", 'from copy import copy\nh.service.repository = copy(h.repository)\nsource("model-a", 2)',
+    "須先處理來源快照 v2", "h.service.repository = h.repository"],
+  ["links_unavailable", "h.links.read = lambda _: None", "尚未滿足恢復條件", "del h.links.read"],
+];
+for (const [scenario, block, message, restore] of blockedReadings) {
+  test(`#765 ${scenario} 唯讀恢復條件不攔離開，關閉和切列都保留原草稿`, async t => {
+    const ui = await mount(t, { as: "supervisor", prepare: ready });
+    await keepResume(ui);
+    await ui.server.run(block);
+    const before = ui.server.calls.length;
+    const exits = [];
+    for (const close of [true, false]) {
+      const asked = prompts(ui, close);
+      await ui.click("查看恢復條件", () => ui.row(A));
+      await until(() => ui.resume()?.textContent.includes(message));
+      assert.ok(!ui.resume().querySelector("form") && !ui.screen().includes(resume.note));
+      const blocked = unloadBlocked(ui);
+      if (close) await ui.click("關閉", ui.resume);
+      else await ui.open(B);
+      await until(() => !ui.resume());
+      exits.push({ blocked, prompts: asked.length });
+    }
+    const reads = ui.server.calls.slice(before).map(call => call.url.pathname.split("/").at(-1));
+    await ui.server.run(restore);
+    await conditions(ui);
+    assert.deepEqual({ exits, reads, note: read(ui.resume, "note") }, {
+      exits: [{ blocked: false, prompts: 0 }, { blocked: false, prompts: 0 }],
+      reads: ["resume-readiness", "resume-readiness"], note: resume.note,
+    });
+    values(ui.resume, { ...resume, existing_services: "" });
+    assert.ok(unloadBlocked(ui));
+    assert.equal(ui.server.posts().length, 0);
+  });
+}
+
+test("#765 拒收提示和重開未完成原因都不攔離開，重查才還原已保留的佐證", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: ready });
+  await keepResume(ui);
+  const asked = prompts(ui, false);
+  await conditions(ui);
+  values(ui.resume, resume);
+  await ui.set(ui.resume, { existing_services: "resume_verified", [service]: "resume" });
+  await ui.click("核對恢復內容", ui.resume);
+  await ui.server.run("h.links.read = lambda _: None");
+  await ui.click("確認恢復訂閱", ui.resume);
+  for (const close of [true, false]) {
+    await until(() => ui.resume()?.textContent.includes("這筆請求未完成恢復"));
+    assert.ok(!ui.resume().querySelector("form"));
+    assert.equal(unloadBlocked(ui), false);
+    if (close) await ui.click("關閉", ui.resume);
+    else await ui.open(B);
+    assert.equal(asked.length, 0);
+    await ui.click("查看未完成原因", () => ui.row(A));
+  }
+  await ui.server.run("del h.links.read");
+  await ui.click("重新查詢恢復條件", ui.resume);
+  await until(() => ui.resume()?.querySelector("form"));
+  values(ui.resume, { ...resume, existing_services: "" });
+  await ui.set(ui.resume, { existing_services: "resume_verified" });
+  assert.equal(read(ui.resume, service), "");
+  assert.equal(ui.server.posts("/resumes").length, 1);
+});
+
+test("#765 編輯中重查被拒，隱藏期間不攔離開，恢復後保留本次佐證並重選決定", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: ready });
+  await keepResume(ui);
+  const asked = prompts(ui, false);
+  await conditions(ui);
+  await ui.set(ui.resume, { note: "本次更正", existing_services: "resume_verified", [service]: "resume" });
+  await ui.server.run('actors["supervisor"] = cases.SUPERVISOR_NO_SCOPE');
+  await ui.click("重新查詢恢復條件", ui.resume);
   await until(() => ui.resume()?.textContent.includes("權限不足"));
-  assert.ok(!ui.resume().querySelector("form") && !ui.screen().includes(resume.note));
+  assert.ok(!ui.resume().querySelector("form"));
+  assert.equal(unloadBlocked(ui), false);
+  await ui.server.run('actors["supervisor"] = cases.SUPERVISOR');
+  await ui.click("重新查詢恢復條件", ui.resume);
+  await until(() => ui.resume()?.querySelector("form"));
+  values(ui.resume, { ...resume, note: "本次更正", existing_services: "" });
+  assert.equal(asked.length, 0);
+  assert.ok(unloadBlocked(ui));
   assert.equal(ui.server.posts().length, 0);
 });
