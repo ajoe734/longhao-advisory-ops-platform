@@ -495,3 +495,36 @@ test("#765 編輯中重查被拒，隱藏期間不攔離開，恢復後保留本
   assert.ok(unloadBlocked(ui));
   assert.equal(ui.server.posts().length, 0);
 });
+
+test("#765 切列後才收到恢復成功回執，下次暫停不列出已送出的草稿", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: ready });
+  await keepResume(ui);
+  const asked = prompts(ui);
+  await conditions(ui);
+  values(ui.resume, resume);
+  await ui.set(ui.resume, { existing_services: "resume_verified", [service]: "resume" });
+  await ui.click("核對恢復內容", ui.resume);
+  const gate = Promise.withResolvers();
+  ui.server.after = async call => {
+    if (call.url.pathname.endsWith("/resumes")) await gate.promise;
+  };
+  await ui.click("確認恢復訂閱", ui.resume);
+  await until(() => ui.button("查看恢復進度"));
+  assert.equal(unloadBlocked(ui), false);
+  await ui.open(B);
+  assert.equal(asked.length, 0);
+  gate.resolve();
+  await until(() => ui.button("查看恢復收據"));
+  assert.ok(ui.details().textContent.includes(B));
+  assert.equal(ui.server.posts("/resumes").length, 1);
+  await ui.server.run(`
+record = h.accept(next(r for r in h.list_staff().json()["items"] if r["portfolio_ref"] == "model-a"))
+links("model-a")
+paused = h.review(record["id"], record["version"], cases.SUPERVISOR, "pause",
+                  extra={"pause_scope": {"new_subscriptions": "pause", "existing_services": "keep_active"}}).json()
+assert h.confirm_resume_risk(paused).status_code == 200`);
+  await ui.reload();
+  await conditions(ui);
+  assert.equal(read(ui.resume, "note"), "");
+  assert.doesNotMatch(ui.resume().textContent, /比較草稿/);
+});

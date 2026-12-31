@@ -44,6 +44,12 @@ function keyFor(row: PortfolioCatalogRecord, action: DraftAction) {
   return group(row, action) + JSON.stringify(base(row));
 }
 
+// The receipt can arrive after the operator has closed the form or changed rows.
+export function useClearResumeDraft() {
+  const store = useContext(Drafts);
+  return (sent: PortfolioCatalogRecord) => store?.delete(keyFor(sent, "resume"));
+}
+
 async function stillCurrent(row: CatalogListRow, action: DraftAction) {
   const expected = keyFor(row, action);
   const fresh = (await row.resumeClient?.get(row.id))?.value;

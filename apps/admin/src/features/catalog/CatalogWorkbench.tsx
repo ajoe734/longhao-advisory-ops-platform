@@ -7,6 +7,7 @@ import { catalogViews, evidenceGaps, filterRows, noFilter, pauseGuidance, riskLa
 import { actionLabel, formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, sourceGaps } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
 import { CatalogResumePanel, failedResume } from "./CatalogResumePanel";
+import { useClearResumeDraft } from "./catalogDraft";
 import type {
   CatalogListRow, DescriptionDraft, ListingState, PortfolioCatalogRecord, ResumeAttempt, ResumeOutcome, ReviewAction,
   ReviewDraft, RiskConfirmation, SentCommand, ViewState,
@@ -108,6 +109,7 @@ export function CatalogWorkbench({
 }) {
   // Claim the row synchronously, before React commits disabled.
   const reviews = useRef(new Map<string, ReviewStatus>());
+  const clearResumeDraft = useClearResumeDraft();
   const [statuses, setStatuses] = useState<ReadonlyMap<string, ReviewStatus>>(() => new Map());
   const [picked, setPicked] = useState<{ records: PortfolioCatalogRecord[]; id: string } | null>(null);
   const [choice, setChoice] = useState<ReviewChoice | null>(null);
@@ -224,7 +226,10 @@ export function CatalogWorkbench({
     }
     // Another mount may have resent the same request. A receipt is final.
     const latest = attempts.get(key);
-    if (latest?.key === attempt.key && latest.outcome.kind !== "confirmed") attempts.set(key, { ...attempt, outcome });
+    if (latest?.key === attempt.key && latest.outcome.kind !== "confirmed") {
+      attempts.set(key, { ...attempt, outcome });
+      if (outcome.kind === "confirmed") clearResumeDraft(attempt.record);
+    }
     if (active.delete(key)) setStatuses(new Map(active));
   }
 
