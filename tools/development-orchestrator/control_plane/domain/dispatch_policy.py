@@ -465,6 +465,8 @@ def failed_evidence_continuation_snapshot(
     allowed_statuses: tuple[str, ...] = ("in_progress",),
 ) -> dict[str, Any] | None:
     """Resolve the current declined or invalidated failed_evidence continuation snapshot."""
+    if str(task.get("gate_status") or "").strip().lower().startswith("pending"):
+        return None
     request = task.get("acceptance_review_request")
     if not is_failed_evidence_request(request):
         return None

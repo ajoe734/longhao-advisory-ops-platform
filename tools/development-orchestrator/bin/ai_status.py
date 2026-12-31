@@ -44,6 +44,8 @@ from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_CI_STATUSES,
     FAILED_EVIDENCE_DISPATCH_PREFIX,
     FAILED_EVIDENCE_HOLD_FIELDS,
+    CardNotNamed,
+    cards_of_lease,
     continuation_binding,
     current_engineering_continuation,
     development_receipt,
@@ -56,7 +58,8 @@ from control_plane.domain.dispatch_policy import (
     review_request_snapshot,
     unsettled_failed_evidence_history_entry,
 )
-from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
+from control_plane.domain.worker_lifecycle import is_terminal_worker  # noqa: E402
+from control_plane.infra.runtime_repo import names_of_run, worker_pid_alive_or_unknown  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
     acceptance_transfer_block,
@@ -71,7 +74,6 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     reviewed_by,
     worked_on_it,
 )
-from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
 from control_plane.usecases.write_scope_transfer import _jsonl_text  # noqa: E402
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
@@ -2220,38 +2222,48 @@ def _worker_worktree_root() -> Path:
 
 def _guard_runtime_continuation_holds(task_id: str) -> None:
     state_file, approval_file = _runtime_guard_paths()
-    runtime_state: dict[str, Any] = {}
-    if state_file is not None and state_file.exists():
-        try:
-            loaded = json.loads(state_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"Cannot verify runtime state before engineering continuation: {exc}") from exc
-        if not isinstance(loaded, dict):
-            raise SystemExit("Cannot verify runtime state before engineering continuation: expected JSON object")
-        runtime_state = loaded
-        workers = runtime_state.get("workers") or {}
-        if isinstance(workers, dict):
-            for worker in workers.values():
-                if isinstance(worker, dict) and worker.get("task_id") == task_id and is_active_worker(worker):
-                    raise SystemExit("Cannot continue engineering handoff while an active worker lease exists for this task")
-        for pause in runtime_state.get("dispatch_pauses") or []:
-            if isinstance(pause, dict) and pause.get("task_id") == task_id:
-                raise SystemExit("Task has an active dispatch pause; cannot continue engineering handoff")
 
-    if approval_file is not None and approval_file.exists():
+    def read(path: Path | None, label: str) -> dict[str, Any]:
+        if path is None or not path.exists():
+            return {}
         try:
-            approval_state = json.loads(approval_file.read_text(encoding="utf-8"))
+            record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise SystemExit(f"Cannot verify approval queue before engineering continuation: {exc}") from exc
-        if not isinstance(approval_state, dict):
-            raise SystemExit("Cannot verify approval queue before engineering continuation: expected JSON object")
-        workers = runtime_state.get("workers") if isinstance(runtime_state.get("workers"), dict) else {}
-        for item in pending_approval_items(approval_state):
-            if not isinstance(item, dict):
+            raise SystemExit(f"Cannot verify {label} before engineering continuation: {exc}") from exc
+        if not isinstance(record, dict):
+            raise SystemExit(f"Cannot verify {label} before engineering continuation: expected JSON object")
+        return record
+
+    def names_task(record: Any) -> bool:
+        if not isinstance(record, dict):
+            raise SystemExit("Malformed runtime record before engineering continuation")
+        try:
+            return task_id in cards_of_lease(record)
+        except CardNotNamed as exc:
+            raise SystemExit(f"Cannot verify task of runtime record: {exc}") from exc
+
+    runtime = read(state_file, "runtime state")
+    approvals = read(approval_file, "approval queue")
+    maintenance = runtime.get("maintenance", {})
+    pruned = maintenance.get("pruned_worker_evidence", {}) if isinstance(maintenance, dict) else None
+    runs = set()
+    for group in (runtime.get("workers", {}), pruned):
+        if not isinstance(group, dict):
+            raise SystemExit("Malformed worker records before engineering continuation")
+        for run_id, worker in group.items():
+            if not names_task(worker):
                 continue
-            worker = workers.get(item.get("worker_run_id")) or {}
-            if task_id in (item.get("task_id"), worker.get("task_id") if isinstance(worker, dict) else None):
-                raise SystemExit("Task has a pending approval; cannot continue engineering handoff")
+            if not is_terminal_worker(worker) or worker_pid_alive_or_unknown(worker):
+                raise SystemExit("Cannot continue engineering handoff while an active worker lease exists for this task")
+            runs.update({run_id, *names_of_run(worker)})
+
+    for label, rows in (("dispatch pause", runtime.get("dispatch_pauses", [])),
+                        ("pending approval", approvals.get("pending", []))):
+        if not isinstance(rows, list):
+            raise SystemExit(f"Malformed {label} records before engineering continuation")
+        for row in rows:
+            if names_task(row) or str(row.get("worker_run_id") or "").strip() in runs:
+                raise SystemExit(f"Task has a {label}; cannot continue engineering handoff")
 
 
 def _record_engineering_continuation(

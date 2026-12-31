@@ -785,11 +785,14 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         for change in ({"actor": "Codex"}, {"actor": "Codex2"}, {"ORCH_RUN_ID": "worker"},
                        {"TASK_EXPECTED_OWNER": ""}, {"TASK_EXPECTED_REVIEWER": ""},
                        {"TASK_EXPECTED_OWNER": "Claude"}, {"TASK_EXPECTED_REVIEWER": "Claude"},
-                       {"TASK_REASSIGN_REOPEN": "1"}):
+                       {"TASK_REASSIGN_REOPEN": "1"}, {"TASK_EVIDENCE_REF": "not a repair"}):
             with self.subTest(change=change):
                 reject(**change)
         initial = self.board()
-        for change in ({"operator_pause": True}, {"previous_owners": ["Codex2"]},
+        for change in ({"operator_pause": True}, {"paused": True}, {"pending_approval": True},
+                       {"requires_human_approval": True}, {"gate_status": "pending_approval"},
+                       {"previous_owners": ["Codex2"]}, {"previous_owners": ["Codex2 (legacy alias)"]},
+                       {"seat_fallbacks": [{"seat": "owner", "previous": "codex 2", "candidate_sha": self.sha}]},
                        {"acceptance_review_request": {**self.declined_request, "state": "pending"}}):
             self.path.write_text(json.dumps({**initial, "tasks": [{**initial["tasks"][0], **change}]}))
             reject()
@@ -807,6 +810,22 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
             "pending": [{"task_id": "TOOL", "status": "pending"}],
         }))
         reject()
+
+    def test_continuation_checks_the_card_named_on_the_lease_and_pending_queue(self):
+        state = Path(self.config["paths"]["state_file"])
+        approvals = Path(self.config["paths"]["approval_queue"])
+        lease = {"task_id": "OTHER", "request_snapshot": {"metadata": {"task": {"id": "TOOL"}}}}
+        for status, pauses, pending in (
+            ("running", [], []), ("manual_pending", [], []),
+            ("completed", [{"worker_run_id": "w"}], []),
+            ("completed", [], [{"worker_run_id": "w"}]),
+        ):
+            with self.subTest(status=status, pauses=pauses, pending=pending):
+                state.write_text(json.dumps({"workers": {"w": {**lease, "status": status}},
+                                             "dispatch_pauses": pauses}))
+                approvals.write_text(json.dumps({"pending": pending}))
+                self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(),
+                                      TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
 
     def test_rejects_unauthorized_unpinned_held_leased_or_bypass_continuation(self):
         # Unauthorized actors and worker env
