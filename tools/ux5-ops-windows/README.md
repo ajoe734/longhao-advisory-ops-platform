@@ -40,20 +40,20 @@ python3 -B tools/ux5-ops-windows/run_ops.py verify \
   - 退出碼 `2`：完整性、防竄改或工具錯誤（含 `not_run`、`tool_error`、`known_defects` 缺失或不一致、缺組、缺圖、PNG 尺寸／CRC／scanline 錯誤、多餘未綁定截圖、摘要不符、混版、重複 JSON key、把 `failed` 改為 `passed` 等）。
 - **`journeys.mjs` 版本核對**：`ops.mjs` 自工具 checkout 載入 `journeys.mjs`，`run_ops.py` 同時計算工具與產品兩份檔案的 SHA-256 寫入 `receipt.json` 的 `journeys` 區塊（`loaded_from`、`source_sha`、`tool_sha256`、`product_sha256`、`same_as_product`），不一致時不可宣稱同版。
 
-## PR #769 預跑實證（2026-12-31，run `53009020499`）
+## PR #769 預跑實證（2026-12-31，run `53029504058`）
 
-本表紀錄首次實機 Windows Edge 預跑原件（工具版 `c074bf571a6cce63997e48365399118b3202213c`）。最終 PR head 提交的同版執行紀錄、產物名稱與 `quick-checks` 狀態另記於 PR #769 與任務交接。
+本表紀錄修正 F1–F4 後的實機 Windows Edge 預跑原件（工具版 `1e42b060b7330411f064eb2fc85b3f25395a248f`）。先前 run `53009020499`（`c074bf57`）與 run `53009901473`（`36369fd9`）為初版預跑；最終 PR head 提交的同版執行紀錄、產物名稱與 `quick-checks` 狀態另記於 PR #769 與任務交接。
 
 | 項目 | 實測值 |
 | --- | --- |
 | `product_sha` | `7f6a5ce403f11a540ae6f7ed5ec7c5f29bafea70`（已核對為 `origin/dev` 祖先） |
-| `tool_sha` | `c074bf571a6cce63997e48365399118b3202213c` |
-| `run` / `attempt` | `53009020499` / `1` |
-| 產物名稱 | `ux5-ops-53009020499-1` |
-| 收據 SHA-256（日誌） | `e1cd6f4e9e7d824b65fa3cc43da6f44be75b337d2a68df4fcd3f39d463f3506e` |
+| `tool_sha` | `1e42b060b7330411f064eb2fc85b3f25395a248f` |
+| `run` / `attempt` | `53029504058` / `1` |
+| 產物名稱 | `ux5-ops-53029504058-1` |
+| 收據 SHA-256（日誌） | `a78caa94d46d3667157bada21503e26a50c7e4cc3ab4da3c8b32ca8830c6c8f6` |
 | 瀏覽器與視口 | `win32` Microsoft Edge `159.0.4402.55`，`1440×900`，`zh-TW`，`Asia/Taipei` |
 | `journeys.mjs` 核對 | `same_as_product: true`（兩份 SHA-256 皆為 `1c98ad3ff1d32b607e00d6beb2a911e43ae7089071763753bffcc8a8aee9af2c`） |
-| 總計 | `passed: 6`、`failed: 1`、`not_run: 0`、`tool_errors: []` |
+| 總計 | `passed: 6`、`failed: 1`、`not_run: 0`、`tool_errors: []`、`registered: ['vendor']`、`registered_attributions: {'vendor': 'journey_script'}`、`unregistered: []` |
 
 ### 七組操作判決
 
@@ -61,7 +61,7 @@ python3 -B tools/ux5-ops-windows/run_ops.py verify \
 | --- | --- | --- | --- |
 | `denied` | `passed` | `denied-0.png`–`denied-2.png` | 0 筆寫入；依序保留恢復清單、資安事件清單、個資請求三張拒絕畫面 |
 | `delivery` | `passed` | `delivery-0.png`–`delivery-2.png`、`provider.json` | `query_original`、`close`；`original_lookups: 1, sends: 0, reference: "synthetic-ops-original"` |
-| `vendor` | `failed` | `vendor-0.png`–`vendor-1.png`、`vendor-failure.png` | `submit`、`approve`；`step_index: 2` 發生 `waitForResponse` 逾時（詳見下方定位，非產品缺陷） |
+| `vendor` | `failed` | `vendor-0.png`–`vendor-1.png`、`vendor-failure.png` | `submit`、`approve`；`step_index: 2`、`blocked_reasons: []`、`failure.kind: "journey_timeout"`、`failure.name: "TimeoutError"`（`page.waitForResponse` 逾時；詳見下方定位，歸因 `journey_script`） |
 | `incident` | `passed` | `incident-0.png`–`incident-1.png` | `assess`、`contain`、`preserve`；保留原圍堵與新範圍待補 |
 | `privacy` | `passed` | `privacy-0.png`–`privacy-1.png` | `receive`、`refresh`；更正待評估 |
 | `returned` | `passed` | `returned-0.png`–`returned-1.png` | `request`、`return`；退回補正 v2 |
