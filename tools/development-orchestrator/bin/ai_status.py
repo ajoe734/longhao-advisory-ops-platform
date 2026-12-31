@@ -2405,17 +2405,23 @@ def _validate_failed_evidence_continuation(
     history = task.get("acceptance_review_history", [])
     if request["state"] == "invalidated":
         previous = unsettled_failed_evidence_history_entry(task)
+        # CI can change its observation of the branch. The underlying
+        # request, ruling and synchronized observation sequence must agree.
         if (previous is None or previous is not history[-1]
                 or previous.get("state") != request["previous_state"]
                 or any(previous.get(k) != request.get(k) for k in (
-                    "request_id", "task_id", "candidate_sha", "candidate_branch", "candidate_generation",
-                    "owner", "reviewer", "reason", "evidence_ref", "resolved_by", "resolved_at", "resolution",
+                    "request_id", "task_id", "requested_by", "requested_at", "reason", "evidence_ref",
+                    "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+                    "product_sha", "development_for", "ci_sha", "ci_status", "ci_run_url", "pr_url",
+                    "resolved_by", "resolved_at", "resolved_run_id", "resolution", "observation_seq",
                 ))):
             raise SystemExit("Invalidated assessment does not match its original history")
     elif any(is_failed_evidence_request(entry) and entry.get("request_id") == request["request_id"]
              for entry in history):
         raise SystemExit("This assessment is already archived")
-    if worked_on_it(task, reviewer, canonical_agent_name):
+    # A changed PR head clears the live SHA. Seat moves still belong to
+    # the commit named by the assessment and its matching history.
+    if worked_on_it({**task, "candidate_sha": request["candidate_sha"]}, reviewer, canonical_agent_name):
         raise SystemExit("Reviewer conflicts with previous implementation owner")
     if (owner, reviewer) != (old_owner, old_reviewer):
         raise SystemExit("Engineering continuation requires the original owner and reviewer")
