@@ -28,19 +28,36 @@ CASES = {
     "drill": (9, ["request", "approve", "run", "request", "approve", "run", "verify"]),
 }
 TRACE_FIELDS = ("status", "steps", "writes", "blocked_reasons", "failure", "failure_screenshot", "tool_error")
+FAILURE_KINDS = ("product_failure", "journey_timeout")
+DEFECT_ATTRIBUTIONS = ("journey_script", "product")
+ALLOWED_DEFECT_KEYS = {
+    "defect_id",
+    "attribution",
+    "repro",
+    "summary",
+    "journeys_sha256",
+    "product_sha",
+    "failure_kind",
+    "failure_name",
+    "step_index",
+    "step_labels",
+    "writes_actions",
+    "message_pattern",
+    "message_contains",
+}
 # Registered reproducible defects that may not block tool-only merges.
-# Entries must map case_name -> {"defect_id": str, "repro": str, "summary": str}
-# and may include strict scope predicates so unrelated failures still block:
-# journeys_sha256, product_sha, step_index, writes_actions, message_contains.
+# Entries must map case_name -> {"defect_id": str, "attribution": str, "repro": str, "summary": str}
+# and include strict scope predicates so unrelated failures still block.
 KNOWN_DEFECTS = {
     "vendor": {
         "defect_id": "UX5-OPS-JOURNEYS-VENDOR-ELIGIBILITY",
+        "attribution": "journey_script",
         "repro": (
             "apps/admin/tests/ux5/UX5-OPS/journeys.mjs:82 omits clicking "
             "\"查核本版取用資格\" before \"啟動退出查證\" (required by "
-            "VendorGovernanceWorkbench.tsx:85,344-347 and exercised in "
+            "VendorGovernanceWorkbench.tsx:84,347-349 and exercised in "
             "tests/modules/recovery/ux5-governance-queues.test.mjs:175). "
-            "Reproduced in PR #769 run 53009020499 attempt 1 (vendor-failure.png)."
+            "Reproduced in PR #769 run 53009901473 attempt 1 (vendor-failure.png)."
         ),
         "summary": (
             "Pinned journeys.mjs omission (NOT a product defect in "
@@ -48,9 +65,12 @@ KNOWN_DEFECTS = {
             "handed back to UX5-OPS."
         ),
         "journeys_sha256": "1c98ad3ff1d32b607e00d6beb2a911e43ae7089071763753bffcc8a8aee9af2c",
+        "failure_kind": "journey_timeout",
+        "failure_name": "TimeoutError",
         "step_index": 2,
+        "step_labels": ["待異人核定 · v1", "已核定 · v2"],
         "writes_actions": ["submit", "approve"],
-        "message_contains": "Timeout",
+        "message_pattern": r'^page\.waitForResponse: Timeout \d+ms exceeded while waiting for event "response"(?:\n|$)',
     }
 }
 
@@ -123,9 +143,13 @@ def _validate_known_defects(known_defects):
     for case_name, info in known_defects.items():
         require(case_name in CASES, f"unknown defect case: {case_name}")
         require(isinstance(info, dict), f"invalid defect entry: {case_name}")
+        unknown = set(info) - ALLOWED_DEFECT_KEYS
+        require(not unknown, f"defect {case_name} unknown keys: {sorted(unknown)}")
         for field in ("defect_id", "repro", "summary"):
             val = info.get(field)
             require(isinstance(val, str) and bool(val.strip()), f"defect {case_name} missing {field}")
+        require(info.get("attribution") in DEFECT_ATTRIBUTIONS,
+                f"defect {case_name} invalid attribution")
         if "journeys_sha256" in info:
             require(isinstance(info["journeys_sha256"], str)
                     and re.fullmatch("[0-9a-f]{64}", info["journeys_sha256"]) is not None,
@@ -134,19 +158,38 @@ def _validate_known_defects(known_defects):
             require(isinstance(info["product_sha"], str)
                     and re.fullmatch("[0-9a-f]{40}", info["product_sha"]) is not None,
                     f"defect {case_name} invalid product_sha")
+        if "failure_kind" in info:
+            require(info["failure_kind"] in FAILURE_KINDS,
+                    f"defect {case_name} invalid failure_kind")
+        if "failure_name" in info:
+            require(isinstance(info["failure_name"], str) and bool(info["failure_name"].strip()),
+                    f"defect {case_name} invalid failure_name")
         if "step_index" in info:
             require(type(info["step_index"]) is int and info["step_index"] >= 0,
                     f"defect {case_name} invalid step_index")
+        if "step_labels" in info:
+            require(isinstance(info["step_labels"], list)
+                    and all(isinstance(lbl, str) and bool(lbl.strip()) for lbl in info["step_labels"]),
+                    f"defect {case_name} invalid step_labels")
         if "writes_actions" in info:
             require(isinstance(info["writes_actions"], list)
                     and all(isinstance(a, str) for a in info["writes_actions"]),
                     f"defect {case_name} invalid writes_actions")
+        if "message_pattern" in info:
+            require(isinstance(info["message_pattern"], str) and bool(info["message_pattern"].strip()),
+                    f"defect {case_name} invalid message_pattern")
+            try:
+                re.compile(info["message_pattern"])
+            except re.error as exc:
+                raise ValueError(f"defect {case_name} invalid message_pattern regex: {exc}") from exc
         if "message_contains" in info:
             require(isinstance(info["message_contains"], str) and bool(info["message_contains"].strip()),
                     f"defect {case_name} invalid message_contains")
 
 
 def _defect_matches(receipt, row, entry):
+    if row.get("blocked_reasons") != []:
+        return False
     if "journeys_sha256" in entry:
         if receipt.get("journeys", {}).get("tool_sha256") != entry["journeys_sha256"]:
             return False
@@ -154,9 +197,17 @@ def _defect_matches(receipt, row, entry):
         if receipt.get("product") != entry["product_sha"]:
             return False
     failure = row.get("failure") or {}
+    if "failure_kind" in entry and failure.get("kind") != entry["failure_kind"]:
+        return False
+    if "failure_name" in entry and failure.get("name") != entry["failure_name"]:
+        return False
     if "step_index" in entry and failure.get("step_index") != entry["step_index"]:
         return False
+    if "step_labels" in entry and [s.get("label") for s in row.get("steps", [])] != entry["step_labels"]:
+        return False
     if "writes_actions" in entry and [w.get("action") for w in row.get("writes", [])] != entry["writes_actions"]:
+        return False
+    if "message_pattern" in entry and re.search(entry["message_pattern"], str(failure.get("message", ""))) is None:
         return False
     if "message_contains" in entry and entry["message_contains"] not in str(failure.get("message", "")):
         return False
@@ -196,8 +247,9 @@ def _verify_browser(folder, receipt, files_map, product, tool, run_id, attempt):
     require(isinstance(browser.get("version"), str) and bool(browser["version"].strip()), "browser version missing")
 
 
-def verify_integrity(folder, product, tool, run_id, attempt, expected_sha256=None):
+def verify_integrity(folder, product, tool, run_id, attempt, expected_sha256=None, known_defects=KNOWN_DEFECTS):
     """Validate receipt completeness, bindings, traces, PNGs, and tamper resistance."""
+    _validate_known_defects(known_defects)
     folder = Path(folder)
     receipt_path = folder / "receipt.json"
     require(receipt_path.is_file() and not receipt_path.is_symlink(), "missing receipt.json")
@@ -207,6 +259,9 @@ def verify_integrity(folder, product, tool, run_id, attempt, expected_sha256=Non
         require(sha256_file(receipt_path) == expected_sha256, "console sha256 mismatch")
     receipt = read_json(receipt_path)
     _verify_identity_and_journeys(receipt, product, tool, run_id, attempt)
+    require("known_defects" in receipt, "missing known_defects")
+    _validate_known_defects(receipt["known_defects"])
+    require(receipt["known_defects"] == known_defects, "known_defects mismatch")
 
     files_map = receipt.get("files")
     require(isinstance(files_map, dict), "missing files digest map")
@@ -280,9 +335,14 @@ def verify_integrity(folder, product, tool, run_id, attempt, expected_sha256=Non
                 provider = read_json(provider_path)
                 require(row.get("provider") == provider == EXPECTED_PROVIDER, "delivery provider evidence")
         else:
+            require(isinstance(row["blocked_reasons"], list)
+                    and all(isinstance(r, str) for r in row["blocked_reasons"]),
+                    f"invalid blocked_reasons: {name}")
             failure = row["failure"]
-            require(isinstance(failure, dict) and failure.get("kind") == "product_failure",
-                    f"failed case missing product_failure: {name}")
+            require(isinstance(failure, dict) and failure.get("kind") in FAILURE_KINDS,
+                    f"failed case missing valid failure kind: {name}")
+            require(isinstance(failure.get("name"), str) and bool(failure["name"].strip()),
+                    f"failed case missing error name: {name}")
             require(isinstance(failure.get("message"), str) and bool(failure["message"].strip()),
                     f"failed case missing message: {name}")
             require(failure.get("step_index") == len(steps), f"failed case step_index mismatch: {name}")
@@ -319,11 +379,13 @@ def evaluate_verdict(receipt, known_defects=KNOWN_DEFECTS):
         if name in known_defects and _defect_matches(receipt, receipt["cases"][name], known_defects[name])
     ]
     unregistered = [name for name in failed if name not in registered]
+    registered_attributions = {name: known_defects[name]["attribution"] for name in registered}
     return {
         "verdict": receipt["verdict"],
         "passed": passed,
         "failed": failed,
         "registered_failures": registered,
+        "registered_attributions": registered_attributions,
         "unregistered_failures": unregistered,
         "product_ok": not failed,
         "merge_allowed": not unregistered,
@@ -331,7 +393,8 @@ def evaluate_verdict(receipt, known_defects=KNOWN_DEFECTS):
 
 
 def verify(folder, product, tool, run_id=None, attempt=None, expected_sha256=None, known_defects=KNOWN_DEFECTS):
-    receipt = verify_integrity(folder, product, tool, run_id, attempt, expected_sha256=expected_sha256)
+    receipt = verify_integrity(folder, product, tool, run_id, attempt,
+                               expected_sha256=expected_sha256, known_defects=known_defects)
     verdict = evaluate_verdict(receipt, known_defects=known_defects)
     return receipt, verdict
 
@@ -574,7 +637,9 @@ def _cli_verify(output, product_sha, tool_sha, run_id, attempt, expected_sha256)
         print(f"INTEGRITY ERROR: {exc}", flush=True)
         return 2
     print(f"counts={receipt['counts']} verdict={verdict['verdict']} "
-          f"registered={verdict['registered_failures']} unregistered={verdict['unregistered_failures']}",
+          f"registered={verdict['registered_failures']} "
+          f"registered_attributions={verdict['registered_attributions']} "
+          f"unregistered={verdict['unregistered_failures']}",
           flush=True)
     return 0 if verdict["merge_allowed"] else 1
 

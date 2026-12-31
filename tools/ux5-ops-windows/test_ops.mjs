@@ -25,7 +25,7 @@ test("only the expected versioned command is allowed, including after role chang
   assert.throws(() => check("delivery", 0, "query_original"));
 });
 
-test("classifyError separates product assertions from unclassified and infrastructure exceptions", () => {
+test("classifyError separates product assertions, journey timeouts, and tool errors", () => {
   const assertionErr = (() => {
     try {
       assert.equal(1, 2);
@@ -33,20 +33,40 @@ test("classifyError separates product assertions from unclassified and infrastru
       return err;
     }
   })();
-  const timeoutErr = Object.assign(new Error("locator.waitFor: Timeout 30000ms exceeded."), { name: "TimeoutError" });
-  const closedTimeoutErr = Object.assign(
-    new Error("Target page, context or browser has been closed"),
-    { name: "TimeoutError" },
-  );
-  const netTimeoutErr = Object.assign(new Error("net::ERR_CONNECTION_REFUSED"), { name: "TimeoutError" });
+  const makeTimeout = message => Object.assign(new Error(message), { name: "TimeoutError" });
 
+  // Product failures.
   assert.equal(classifyError(assertionErr), "product_failure");
   assert.equal(classifyError(new ProductViolationError("blocked request")), "product_failure");
-  assert.equal(classifyError(timeoutErr, { browserConnected: true }), "product_failure");
 
-  assert.equal(classifyError(timeoutErr, { browserConnected: false }), "tool_error");
-  assert.equal(classifyError(closedTimeoutErr, { browserConnected: true }), "tool_error");
-  assert.equal(classifyError(netTimeoutErr, { browserConnected: true }), "tool_error");
+  // Operation-wait timeouts while browser is connected and exercising journey steps.
+  for (const msg of [
+    "locator.waitFor: Timeout 30000ms exceeded.",
+    "locator.click: Timeout 30000ms exceeded.",
+    'page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"',
+    "locator.innerText: Timeout 30000ms exceeded.",
+  ]) {
+    assert.equal(classifyError(makeTimeout(msg), { browserConnected: true, phase: "exercise" }), "journey_timeout", msg);
+    assert.equal(classifyError(makeTimeout(msg), { browserConnected: true, phase: "create_context" }), "tool_error", msg);
+    assert.equal(classifyError(makeTimeout(msg), { browserConnected: false, phase: "exercise" }), "tool_error", msg);
+  }
+
+  // Tool-action timeouts, generic unclassified timeouts, and infrastructure timeouts.
+  for (const msg of [
+    "browser.newContext: Timeout 30000ms exceeded.",
+    "context.newPage: Timeout 30000ms exceeded.",
+    "page.goto: Timeout 30000ms exceeded.",
+    "page.screenshot: Timeout 30000ms exceeded.",
+    "locator.evaluate: Timeout 30000ms exceeded.",
+    "locator.boundingBox: Timeout 30000ms exceeded.",
+    "Timeout 30000ms exceeded.",
+    "Target page, context or browser has been closed",
+    "net::ERR_CONNECTION_REFUSED",
+  ]) {
+    assert.equal(classifyError(makeTimeout(msg), { browserConnected: true, phase: "exercise" }), "tool_error", msg);
+  }
+
+  // Unclassified non-timeout exceptions.
   assert.equal(classifyError(new Error("unexpected boom")), "tool_error");
   assert.equal(classifyError(new TypeError("cannot read property")), "tool_error");
   assert.equal(classifyError(Object.assign(new Error("missing file"), { code: "ENOENT" })), "tool_error");
@@ -145,6 +165,114 @@ test("runCases records unclassified exceptions as not_run tool_error without mis
     assert.equal(receipt.cases.denied.tool_error.kind, "tool_error");
     assert.match(receipt.cases.denied.tool_error.message, /driver null dereference/);
     assert.equal(receipt.tool_errors.length, 1);
+    assert.equal(receipt.cases.privacy.status, "passed");
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("runCases records journey_timeout as failed with screenshot and preserves blocked_reasons (F1a/F2)", async () => {
+  const out = mkdtempSync(resolve(tmpdir(), "ux5-ops-test-"));
+  try {
+    const meta = { product: "a".repeat(40), tool: "b".repeat(40), run: "123", attempt: "1" };
+    const cases = {
+      vendor: { status: "not_run", steps: [] },
+      privacy: { status: "not_run", steps: [] },
+    };
+    const id = "5479ae29-1855-59d6-b886-1b62d022ecd5";
+    const receipt = await runCases({
+      cases,
+      output: out,
+      meta,
+      async createContext() {
+        return { async close() {} };
+      },
+      async exerciseCase(name, row) {
+        if (name === "vendor") {
+          row.steps.push(
+            { label: "待異人核定 · v1", sha256: "1".repeat(64) },
+            { label: "已核定 · v2", sha256: "2".repeat(64) },
+          );
+          row.writes.push(
+            { action: "submit", version: '"0"', id },
+            { action: "approve", version: '"1"', id },
+          );
+          // Simulate route handler rejecting a wrong 3rd POST via checkWrite before waitForResponse times out.
+          const badUrl = new URL(`http://127.0.0.1:1234/api/v1/operations/vendor-engagements/${id}/actions`);
+          const headers = { authorization: "synthetic", "if-match": '"2"', "idempotency-key": "k3" };
+          try {
+            row.writes.push(checkWrite("vendor", row.writes.length, badUrl, headers, { action: "approve" }));
+          } catch (routeErr) {
+            row.blocked_reasons.push(`blocked POST ${badUrl.href}: ${String(routeErr?.message ?? routeErr)}`);
+          }
+          throw Object.assign(
+            new Error('page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"'),
+            { name: "TimeoutError" },
+          );
+        }
+        row.writes = INVENTORY.privacy.actions.map(action => ({ action, version: '"1"', id: "id-2" }));
+      },
+      async captureFailure(name) {
+        return { file: `${name}-failure.png`, sha256: "f".repeat(64) };
+      },
+    });
+
+    assert.equal(receipt.cases.vendor.status, "failed");
+    assert.equal(receipt.cases.vendor.failure.kind, "journey_timeout");
+    assert.equal(receipt.cases.vendor.failure.name, "TimeoutError");
+    assert.equal(receipt.cases.vendor.failure.step_index, 2);
+    assert.equal(receipt.cases.vendor.writes.length, 2);
+    assert.equal(receipt.cases.vendor.blocked_reasons.length, 1);
+    assert.deepEqual(receipt.cases.vendor.failure_screenshot, { file: "vendor-failure.png", sha256: "f".repeat(64) });
+    assert.equal(receipt.cases.vendor.tool_error, null);
+    assert.equal(receipt.cases.privacy.status, "passed");
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("runCases records browser/nav/screenshot timeouts as not_run tool_error (F2)", async () => {
+  const out = mkdtempSync(resolve(tmpdir(), "ux5-ops-test-"));
+  try {
+    const meta = { product: "a".repeat(40), tool: "b".repeat(40), run: "123", attempt: "1" };
+    const cases = {
+      denied: { status: "not_run", steps: [] },
+      delivery: { status: "not_run", steps: [] },
+      incident: { status: "not_run", steps: [] },
+      privacy: { status: "not_run", steps: [] },
+    };
+    const makeTimeout = message => Object.assign(new Error(message), { name: "TimeoutError" });
+    const receipt = await runCases({
+      cases,
+      output: out,
+      meta,
+      async createContext(name) {
+        if (name === "denied") {
+          throw makeTimeout("browser.newContext: Timeout 30000ms exceeded.");
+        }
+        return { async close() {} };
+      },
+      async exerciseCase(name, row) {
+        if (name === "delivery") {
+          throw makeTimeout("page.goto: Timeout 30000ms exceeded.");
+        }
+        if (name === "incident") {
+          throw makeTimeout("page.screenshot: Timeout 30000ms exceeded.");
+        }
+        row.writes = INVENTORY.privacy.actions.map(action => ({ action, version: '"1"', id: "id-3" }));
+      },
+      async captureFailure() {
+        throw new Error("should not capture failure screenshot for tool_error");
+      },
+    });
+
+    for (const name of ["denied", "delivery", "incident"]) {
+      assert.equal(receipt.cases[name].status, "not_run");
+      assert.equal(receipt.cases[name].failure, null);
+      assert.equal(receipt.cases[name].failure_screenshot, null);
+      assert.equal(receipt.cases[name].tool_error.kind, "tool_error");
+    }
+    assert.equal(receipt.tool_errors.length, 3);
     assert.equal(receipt.cases.privacy.status, "passed");
   } finally {
     rmSync(out, { recursive: true, force: true });

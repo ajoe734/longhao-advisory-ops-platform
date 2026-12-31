@@ -24,13 +24,22 @@ export class ProductViolationError extends Error {
 }
 
 const INFRA_TIMEOUT_PATTERN = /Target page, context or browser has been closed|net::ERR_CONNECTION|ECONNREFUSED|Browser closed/i;
+const TOOL_TIMEOUT_PATTERN = /\b(?:browser\.newContext|browserContext\.newPage|context\.newPage|page\.goto|frame\.goto|page\.screenshot|locator\.screenshot|elementHandle\.screenshot|locator\.evaluate|locator\.boundingBox)\b/i;
+const JOURNEY_WAIT_TIMEOUT_PATTERN = /^(?:page\.waitForResponse|page\.waitForSelector|page\.waitForFunction|locator\.(?:waitFor|click|check|selectOption|fill|inputValue|innerText)):.*Timeout/i;
 
-export function classifyError(err, { browserConnected = true } = {}) {
+export function classifyError(err, { browserConnected = true, phase = "exercise" } = {}) {
+  if (phase !== "exercise") return "tool_error";
   if (err instanceof ProductViolationError) return "product_failure";
   if (err?.code === "ERR_ASSERTION" || err?.name === "AssertionError") return "product_failure";
   const message = String(err?.message ?? err ?? "");
-  if (err?.name === "TimeoutError" && browserConnected === true && !INFRA_TIMEOUT_PATTERN.test(message)) {
-    return "product_failure";
+  if (
+    err?.name === "TimeoutError" &&
+    browserConnected === true &&
+    !INFRA_TIMEOUT_PATTERN.test(message) &&
+    !TOOL_TIMEOUT_PATTERN.test(message) &&
+    JOURNEY_WAIT_TIMEOUT_PATTERN.test(message)
+  ) {
+    return "journey_timeout";
   }
   return "tool_error";
 }
@@ -54,9 +63,13 @@ function writeJson(filePath, value) {
 }
 
 function serializeError(err, kind, stepIndex) {
+  const defaultName =
+    kind === "product_failure" ? "AssertionError"
+    : kind === "journey_timeout" ? "TimeoutError"
+    : "Error";
   return {
     kind,
-    name: String(err?.name || (kind === "product_failure" ? "AssertionError" : "Error")),
+    name: String(err?.name || defaultName),
     message: String(err?.message ?? err),
     step_index: stepIndex,
   };
@@ -83,8 +96,10 @@ export async function runCases({
     row.failure_screenshot = null;
     row.tool_error = null;
     let handle = null;
+    let phase = "create_context";
     try {
       handle = await createContext(name, row);
+      phase = "exercise";
       await exerciseCase(name, row, handle);
       if (!INVENTORY[name]) {
         throw new Error(`Unknown case in inventory: ${name}`);
@@ -101,10 +116,10 @@ export async function runCases({
       } catch {
         connected = false;
       }
-      const kind = classifyError(err, { browserConnected: connected });
-      if (kind === "product_failure") {
+      const kind = classifyError(err, { browserConnected: connected, phase });
+      if (kind === "product_failure" || kind === "journey_timeout") {
         row.status = "failed";
-        row.failure = serializeError(err, "product_failure", row.steps.length);
+        row.failure = serializeError(err, kind, row.steps.length);
         if (handle && captureFailure) {
           try {
             row.failure_screenshot = await captureFailure(name, row, handle);

@@ -1,5 +1,8 @@
 """Offline receipt, tamper, and integrity/verdict separation checks. No Edge or server process."""
+import contextlib
+import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import struct
@@ -102,7 +105,7 @@ class Receipt(unittest.TestCase):
             "browser": self.browser,
             "cases": self.rows,
             "tool_errors": [],
-            "known_defects": {},
+            "known_defects": copy.deepcopy(run_ops.KNOWN_DEFECTS),
         }
         self.seal()
 
@@ -156,17 +159,33 @@ class Receipt(unittest.TestCase):
             **kwargs,
         )
 
-    def make_case_failed(self, name="vendor", message="AssertionError: expected status", keep_steps=1, keep_writes=1):
+    def make_case_failed(
+        self,
+        name="vendor",
+        message="AssertionError: expected status",
+        keep_steps=1,
+        keep_writes=1,
+        kind="product_failure",
+        error_name="AssertionError",
+        step_labels=None,
+        blocked_reasons=None,
+    ):
         row = self.rows[name]
         while len(row["steps"]) > keep_steps:
             idx = len(row["steps"]) - 1
             row["steps"].pop()
             (self.root / f"{name}-{idx}.png").unlink()
+        if step_labels is not None:
+            self.assertEqual(len(step_labels), len(row["steps"]))
+            for step, label in zip(row["steps"], step_labels):
+                step["label"] = label
+        if blocked_reasons is not None:
+            row["blocked_reasons"] = list(blocked_reasons)
         row["writes"] = row["writes"][:keep_writes]
         row["status"] = "failed"
         row["failure"] = {
-            "kind": "product_failure",
-            "name": "AssertionError",
+            "kind": kind,
+            "name": error_name,
             "message": message,
             "step_index": len(row["steps"]),
         }
@@ -211,63 +230,182 @@ class Receipt(unittest.TestCase):
         self.assertTrue(same_verdict["product_ok"])
 
     def test_intact_failed_product_verdict_and_known_defect_policy(self):
+        target_hash = run_ops.KNOWN_DEFECTS["vendor"]["journeys_sha256"]
+        wait_msg = 'page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"'
+        vendor_labels = ["待異人核定 · v1", "已核定 · v2"]
+
+        def setup_matching_vendor():
+            self.setUp()
+            self.data["journeys"].update(tool_sha256=target_hash, product_sha256=target_hash, same_as_product=True)
+            self.make_case_failed(
+                "vendor",
+                message=wait_msg,
+                keep_steps=2,
+                keep_writes=2,
+                kind="journey_timeout",
+                error_name="TimeoutError",
+                step_labels=vendor_labels,
+                blocked_reasons=[],
+            )
+
         # Unrelated vendor failure (step_index=1, writes=["submit"], no Timeout) must NOT match KNOWN_DEFECTS.
+        self.data["known_defects"] = {}
         self.make_case_failed("vendor", message="AssertionError: expected status", keep_steps=1, keep_writes=1)
         receipt, verdict = self.check(known_defects={})
         self.assertEqual(receipt["cases"]["vendor"]["status"], "failed")
         self.assertEqual(verdict["verdict"], "failed")
         self.assertEqual(verdict["failed"], ["vendor"])
         self.assertEqual(verdict["unregistered_failures"], ["vendor"])
+        self.assertEqual(verdict["registered_attributions"], {})
         self.assertFalse(verdict["product_ok"])
         self.assertFalse(verdict["merge_allowed"])
-        self.assertEqual(run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest), 1)
 
-        # Even with default KNOWN_DEFECTS, a mismatched vendor failure still fails with exit 1.
-        target_hash = run_ops.KNOWN_DEFECTS["vendor"]["journeys_sha256"]
-        for label, mutate in (
-            ("wrong_journeys_sha256", lambda: self.data["journeys"].update(tool_sha256="c" * 64, product_sha256="c" * 64, same_as_product=True)),
-            ("wrong_step_index", lambda: self.rows["vendor"]["failure"].update(step_index=1)),
+        # F1 a-f and strict predicate counterexamples MUST all exit 1 and remain unregistered.
+        counterexamples = (
+            ("a_blocked_wrong_post", lambda: self.rows["vendor"].update(blocked_reasons=[
+                "blocked POST http://127.0.0.1:1234/api/v1/operations/vendor-engagements/"
+                "5479ae29-1855-59d6-b886-1b62d022ecd5/actions: AssertionError"
+            ])),
+            ("b_blocked_external_url", lambda: self.rows["vendor"].update(blocked_reasons=[
+                "blocked GET https://external.example.invalid/asset.js: AssertionError"
+            ])),
+            ("c_pageerror", lambda: self.rows["vendor"].update(blocked_reasons=[
+                "pageerror: TypeError: boom"
+            ])),
+            ("d_goto_timeout", lambda: self.rows["vendor"]["failure"].update(
+                message="page.goto: Timeout 30000ms exceeded."
+            )),
+            ("e_locator_click_timeout", lambda: self.rows["vendor"]["failure"].update(
+                message="locator.click: Timeout 30000ms exceeded.\n"
+                        "waiting for locator('.recovery-link').filter({ hasText: '合成文件儲存' })"
+            )),
+            ("f_assertion_error_with_timeout_text", lambda: self.rows["vendor"]["failure"].update(
+                name="AssertionError",
+                message="AssertionError: Timeout waiting for status",
+            )),
+            ("f2_assertion_error_exact_wait_msg", lambda: self.rows["vendor"]["failure"].update(
+                name="AssertionError",
+                message=wait_msg,
+            )),
+            ("wrong_step_labels", lambda: [
+                self.rows["vendor"]["steps"][0].update(label="vendor-step-0"),
+                self.rows["vendor"]["steps"][1].update(label="vendor-step-1"),
+            ]),
+            ("wrong_failure_kind", lambda: self.rows["vendor"]["failure"].update(kind="product_failure")),
+            ("wrong_journeys_sha256", lambda: self.data["journeys"].update(
+                tool_sha256="c" * 64, product_sha256="c" * 64, same_as_product=True
+            )),
+            ("wrong_step_index", lambda: (
+                self.rows["vendor"]["failure"].update(step_index=1),
+                self.rows["vendor"]["steps"].pop(),
+                (self.root / "vendor-1.png").unlink(),
+            )),
             ("wrong_writes", lambda: self.rows["vendor"].update(writes=self.rows["vendor"]["writes"][:1])),
-            ("wrong_message", lambda: self.rows["vendor"]["failure"].update(message="AssertionError: unrelated")),
-        ):
+        )
+        for label, mutate in counterexamples:
             with self.subTest(label=label):
-                self.setUp()
-                self.data["journeys"].update(tool_sha256=target_hash, product_sha256=target_hash, same_as_product=True)
-                self.make_case_failed(
-                    "vendor",
-                    message='page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"',
-                    keep_steps=2,
-                    keep_writes=2,
-                )
+                setup_matching_vendor()
                 mutate()
-                if label == "wrong_step_index":
-                    self.rows["vendor"]["steps"].pop()
-                    (self.root / "vendor-1.png").unlink()
                 self.seal()
                 _, mismatch_verdict = self.check()
                 self.assertEqual(mismatch_verdict["registered_failures"], [])
+                self.assertEqual(mismatch_verdict["registered_attributions"], {})
                 self.assertEqual(mismatch_verdict["unregistered_failures"], ["vendor"])
                 self.assertFalse(mismatch_verdict["merge_allowed"])
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest)
+                self.assertEqual(rc, 1)
+                self.assertIn("unregistered=['vendor']", buf.getvalue())
 
-        # Exact matching vendor failure keeps status='failed' and product_ok=False, while allowing tool merge (exit 0).
+        # Exact matching vendor failure keeps status='failed' and product_ok=False,
+        # emits journey_script attribution, and allows tool merge (exit 0).
+        setup_matching_vendor()
+        matched_receipt, matched_verdict = self.check()
+        self.assertEqual(matched_receipt["cases"]["vendor"]["status"], "failed")
+        self.assertEqual(matched_receipt["cases"]["vendor"]["failure"]["kind"], "journey_timeout")
+        self.assertFalse(matched_verdict["product_ok"])
+        self.assertEqual(matched_verdict["registered_failures"], ["vendor"])
+        self.assertEqual(matched_verdict["registered_attributions"], {"vendor": "journey_script"})
+        self.assertEqual(matched_verdict["unregistered_failures"], [])
+        self.assertTrue(matched_verdict["merge_allowed"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest)
+        self.assertEqual(rc, 0)
+        self.assertIn("registered_attributions={'vendor': 'journey_script'}", buf.getvalue())
+
+        # Unregistered journey_timeout on another case passes integrity, stays failed, exits 1.
         self.setUp()
-        self.data["journeys"].update(tool_sha256=target_hash, product_sha256=target_hash, same_as_product=True)
+        self.make_case_failed(
+            "privacy",
+            message='locator.waitFor: Timeout 30000ms exceeded.',
+            keep_steps=1,
+            keep_writes=1,
+            kind="journey_timeout",
+            error_name="TimeoutError",
+        )
+        unreg_receipt, unreg_verdict = self.check()
+        self.assertEqual(unreg_receipt["cases"]["privacy"]["status"], "failed")
+        self.assertEqual(unreg_receipt["cases"]["privacy"]["failure"]["kind"], "journey_timeout")
+        self.assertEqual(unreg_verdict["unregistered_failures"], ["privacy"])
+        self.assertEqual(run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest), 1)
+
+        # Invalid failure.kind on a failed case (e.g., tool_error) fails integrity (exit 2).
+        self.rows["privacy"]["failure"]["kind"] = "tool_error"
+        self.seal()
+        self.assertRaisesRegex(ValueError, "failure kind", self.check)
+        self.assertEqual(run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest), 2)
+
+    def test_receipt_known_defects_must_match_verifier(self):
+        # Empty known_defects in receipt against non-empty verifier KNOWN_DEFECTS must fail integrity (exit 2).
+        self.data["known_defects"] = {}
+        self.seal()
+        self.assertRaisesRegex(ValueError, "known_defects mismatch", self.check)
+        self.assertEqual(run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest), 2)
+
+        # Missing known_defects field in receipt must fail integrity.
+        del self.data["known_defects"]
+        self.seal()
+        self.assertRaisesRegex(ValueError, "missing known_defects", self.check)
+
+        # Tampered attribution or message_pattern in receipt must fail integrity.
+        for label, mutate in (
+            ("attribution", lambda d: d["vendor"].update(attribution="product")),
+            ("message_pattern", lambda d: d["vendor"].update(message_pattern=".*")),
+        ):
+            with self.subTest(label=label):
+                self.setUp()
+                mutate(self.data["known_defects"])
+                self.seal()
+                self.assertRaisesRegex(ValueError, "known_defects mismatch", self.check)
+
+        # Invalid known_defects schemas rejected.
+        self.setUp()
+        for bad, regex in (
+            ({"vendor": {"defect_id": "S1", "attribution": "journey_script", "repro": "", "summary": "s"}}, "missing repro"),
+            ({"vendor": {"defect_id": "S1", "attribution": "unknown", "repro": "r", "summary": "s"}}, "invalid attribution"),
+            ({"vendor": {"defect_id": "S1", "attribution": "journey_script", "repro": "r", "summary": "s", "message_pattern": "["}}, "invalid message_pattern regex"),
+            ({"vendor": {"defect_id": "S1", "attribution": "journey_script", "repro": "r", "summary": "s", "extra": 1}}, "unknown keys"),
+        ):
+            with self.subTest(regex=regex):
+                self.assertRaisesRegex(ValueError, regex, self.check, known_defects=bad)
+
+        # Matching empty known_defects on both receipt and verifier works and refuses vendor failure (rc=1).
+        self.setUp()
+        self.data["known_defects"] = {}
         self.make_case_failed(
             "vendor",
             message='page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"',
             keep_steps=2,
             keep_writes=2,
+            kind="journey_timeout",
+            error_name="TimeoutError",
         )
-        matched_receipt, matched_verdict = self.check()
-        self.assertEqual(matched_receipt["cases"]["vendor"]["status"], "failed")
-        self.assertFalse(matched_verdict["product_ok"])
-        self.assertEqual(matched_verdict["registered_failures"], ["vendor"])
-        self.assertEqual(matched_verdict["unregistered_failures"], [])
-        self.assertTrue(matched_verdict["merge_allowed"])
-        self.assertEqual(run_ops._cli_verify(self.root, self.product, self.tool, self.run_id, self.attempt, self.digest), 0)
-
-        with self.assertRaisesRegex(ValueError, "missing repro"):
-            self.check(known_defects={"vendor": {"defect_id": "SYNTH-1", "repro": "", "summary": "missing repro"}})
+        _, empty_verdict = self.check(known_defects={})
+        self.assertEqual(empty_verdict["registered_failures"], [])
+        self.assertEqual(empty_verdict["unregistered_failures"], ["vendor"])
+        self.assertFalse(empty_verdict["merge_allowed"])
 
     def test_accepted_response_alone_cannot_prove_safety(self):
         delivery = self.rows["delivery"]
