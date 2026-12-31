@@ -183,7 +183,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
 }) {
   const title = useRef<HTMLHeadingElement>(null);
   const request = useRef<AbortController | null>(null);
-  const fields = useFields(record, "resume", {}, !!attempt && attempt.outcome.kind !== "refused");
+  const fields = useFields(record, "resume", {}, { submitted: !!attempt && attempt.outcome.kind !== "refused" });
   const { form, prefix, setIssues, value, control, note } = fields;
   const [reading, setReading] = useState<Reading>({ status: "loading" });
   const [command, setCommand] = useState<ResumeCommand | null>(null);
@@ -213,6 +213,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
   }
 
   function load() {
+    fields.resetDecisions();
     setReading({ status: "loading" });
     setCommand(null);
     setIssues([]);

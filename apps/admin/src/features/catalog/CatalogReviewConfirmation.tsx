@@ -49,9 +49,12 @@ export function CatalogReviewConfirmation({
 }) {
   const subject = { record, baseline };
   const title = useRef<HTMLHeadingElement>(null);
-  const fields = useFields(record, action, initialFields(action, initialDraft));
+  // The screen hands over a refused command or an explicitly compared correction once.
+  const fields = useFields(record, action, initialFields(action), {
+    correction: initialDraft && initialFields(action, initialDraft),
+  });
   const impact = useServiceImpact(record, isCurrent);
-  useLayoutEffect(() => title.current?.focus(), []);
+  useLayoutEffect(() => title.current?.focus(), [!!fields.guard]);
   useEffect(() => {
     // These decisions are about affected services, so the evidence is read without another click.
     if (needsImpact(subject, action) && !fields.guard) void impact.read();
@@ -121,7 +124,7 @@ export function CatalogReviewConfirmation({
           ? <ImpactSummary preview={impact.preview} />
           : <p>服務影響未知，這份清單未提供查詢連線。請重新載入型錄。</p>}</div>
         {record.readServiceImpact && <button type="button" disabled={impact.busy}
-          onClick={() => void impact.read()}>{impact.known ? "重新查證服務影響" : "查詢服務影響"}</button>}
+          onClick={() => { fields.resetDecisions(); void impact.read(); }}>{impact.known ? "重新查證服務影響" : "查詢服務影響"}</button>}
         <p className="catalog-boundary">本次只審查此型錄版本。預覽不代表核定，也不會變更會員權益。</p>
       </section>
     </div>}

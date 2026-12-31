@@ -16,9 +16,9 @@ export function DescriptionRevision({ record, pending, sent, onCancel, onSubmit 
   const fields = useFields(record, "description", {
     version: "", text: record.client_description, risk_disclosure_version: record.risk_disclosure_version,
     reason_code: "client_description_revised",
-  }, sent);
+  }, { submitted: sent });
   const { value, control, note } = fields;
-  useLayoutEffect(() => title.current?.focus(), []);
+  useLayoutEffect(() => title.current?.focus(), [!!fields.guard]);
 
   if (fields.guard) return fields.guard;
 

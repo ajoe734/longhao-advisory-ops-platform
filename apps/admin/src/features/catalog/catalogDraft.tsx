@@ -1,9 +1,9 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Drafts } from "../../shell/drafts";
-import { riskLabels } from "./modelStatus";
+import { existingServiceLabels, newSubscriptionLabels, riskLabels } from "./modelStatus";
 import type { CatalogListRow, PortfolioCatalogRecord, ReviewAction } from "./types";
 
-type Action = ReviewAction | "description" | "risk" | "resume";
+export type DraftAction = ReviewAction | "description" | "risk" | "resume";
 type Values = Record<string, string>;
 const labels: Values = {
   version: "說明版本名稱", risk_disclosure_version: "風險揭露版本", text: "對客說明", reason_code: "原因代碼",
@@ -15,7 +15,7 @@ const labels: Values = {
 
 // Only editable inputs. Never retain a preview, emergency confirmation, approval,
 // resume scope or per-service decisions, even when reopening the very same row.
-function reusable(action: Action, name: string) {
+function reusable(action: DraftAction, name: string) {
   if (name === "reason_code" || name === "note") return true;
   if (action === "description") return ["version", "risk_disclosure_version", "text"].includes(name);
   if (action === "resume") return ["evidence_ref", "source_recovery_evidence_ref", "source_freshness_valid_until",
@@ -36,33 +36,33 @@ type Saved = { base: ReturnType<typeof base>; edits: Values; reselect: boolean }
 
 // App creates a new Drafts map for every login. Tuple encoding also keeps external
 // references containing separators distinct. A description revision may share a snapshot.
-function group(row: PortfolioCatalogRecord, action: Action) {
+function group(row: PortfolioCatalogRecord, action: DraftAction) {
   return "catalog:" + JSON.stringify([row.tenant_id, row.portfolio_ref, row.agent_ref, row.pool_ref, action]) + ":";
 }
 
-function keyFor(row: PortfolioCatalogRecord, action: Action) {
+function keyFor(row: PortfolioCatalogRecord, action: DraftAction) {
   return group(row, action) + JSON.stringify(base(row));
 }
 
-async function stillCurrent(row: CatalogListRow, action: Action) {
+async function stillCurrent(row: CatalogListRow, action: DraftAction) {
   const expected = keyFor(row, action);
-  const answer = await row.resumeClient?.get(row.id);
-  const fresh = answer?.value;
+  const fresh = (await row.resumeClient?.get(row.id))?.value;
   return !!fresh && keyFor(fresh, action) === expected && keyFor(row, action) === expected &&
     fresh.published_listing_version === row.published_listing_version &&
     fresh.source_change?.record_id === row.source_change?.record_id &&
-    Array.isArray(fresh.allowed_actions) && (action === "description" ? fresh.listing_state !== "quarantined"
+    Array.isArray(fresh.allowed_actions) && (action === "description" ? fresh.listing_state !== "quarantined" &&
+      row.allowed_actions.every(item => fresh.allowed_actions.includes(item))
       : action === "resume" || action === "risk" ? fresh.listing_state === "paused" : fresh.allowed_actions.includes(action));
 }
 
 type Status = "checking" | "blocked" | "ready";
 
 /** One live form. Only an explicit keep writes to the shell's identity-scoped memory. */
-export function useCatalogDraft(record: CatalogListRow, action: Action | undefined, initial: Values, submitted = false) {
+export function useCatalogDraft(record: CatalogListRow, action: DraftAction | undefined, initial: Values, submitted = false, correction?: Values) {
   const store = useContext(Drafts);
   const key = action && keyFor(record, action);
-  const [form, setForm] = useState(initial);
-  const [status, setStatus] = useState<Status>("ready");
+  const [form, setForm] = useState(correction ?? initial);
+  const [status, setStatus] = useState<Status>(key && store ? "checking" : "ready");
   const [restored, setRestored] = useState<Saved>();
   const latest = useRef(form);
   const defaults = useRef(initial);
@@ -74,8 +74,10 @@ export function useCatalogDraft(record: CatalogListRow, action: Action | undefin
   useLayoutEffect(() => {
     if (!key || !store || !action) return;
     let active = true;
+    const origin = base(record);
     const raw = store.get(key);
-    if (raw) {
+    if (!raw) setStatus("ready");
+    else {
       setStatus("checking");
       // Resume and risk inputs are shown only after the version-bound readiness read.
       const check = action === "resume" || action === "risk" ? Promise.resolve(true) : stillCurrent(record, action);
@@ -99,7 +101,7 @@ export function useCatalogDraft(record: CatalogListRow, action: Action | undefin
         return;
       }
       const allowed = changed.filter(([name]) => reusable(action, name));
-      const saved: Saved = { base: base(record), edits: Object.fromEntries(allowed), reselect: allowed.length !== changed.length };
+      const saved: Saved = { base: origin, edits: Object.fromEntries(allowed), reselect: allowed.length !== changed.length };
       store.set(key, JSON.stringify(saved));
     };
   }, [key, store, action, record]);
@@ -108,6 +110,12 @@ export function useCatalogDraft(record: CatalogListRow, action: Action | undefin
     latest.current = { ...latest.current, ...values };
     setForm(latest.current);
     if (key) store?.delete(key);
+  }
+
+  function resetDecisions() {
+    if (!action) return;
+    const obsolete = Object.keys(latest.current).filter(name => !reusable(action, name));
+    if (obsolete.length) update(Object.fromEntries(obsolete.map(name => [name, ""])));
   }
 
   function clear() {
@@ -129,21 +137,28 @@ export function useCatalogDraft(record: CatalogListRow, action: Action | undefin
     {restored && <p role="status">已保留本版草稿。{restored.reselect && "核定、緊急確認及恢復決定須重新選擇。"}</p>}
     <CompareDraft record={record} action={action} form={form} apply={update} />
   </>;
-  return { form, update, clear, guard, notice };
+  return { form, update, clear, resetDecisions, guard, notice };
+}
+
+function display(name: string, value: string | undefined) {
+  if (!value) return "（空白）";
+  if (name === "new_subscriptions") return newSubscriptionLabels[value as keyof typeof newSubscriptionLabels];
+  if (name === "existing_services") return existingServiceLabels[value as keyof typeof existingServiceLabels];
+  return value;
 }
 
 function CompareDraft({ record, action, form, apply }: {
-  record: CatalogListRow; action: Action; form: Values; apply: (values: Values) => void;
+  record: CatalogListRow; action: DraftAction; form: Values; apply: (values: Values) => void;
 }) {
   const store = useContext(Drafts);
   const [comparison, setComparison] = useState<Saved | "checking" | "blocked">();
   const prefix = group(record, action);
   const others = [...store ?? []].filter(([key]) => key.startsWith(prefix) && key !== keyFor(record, action));
   if (!others.length) return null;
-  const prior = others.map(([, raw]) => JSON.parse(raw) as Saved).filter(({ base: before }) =>
-    before.id === record.id || before.id === record.baseline?.record_id ||
+  const prior = others.map(([, raw]) => JSON.parse(raw) as Saved).filter(({ base: before, edits }) =>
+    Object.keys(edits).length && (before.id === record.id || before.id === record.baseline?.record_id ||
     before.snapshot < record.snapshot_version || (before.snapshot === record.snapshot_version &&
-      before.hash === record.source_snapshot_sha256 && before.revision < (record.description_revision ?? 1)));
+      before.hash === record.source_snapshot_sha256 && before.revision < (record.description_revision ?? 1))));
   if (!prior.length) return null;
 
   async function compare(saved: Saved) {
@@ -152,7 +167,7 @@ function CompareDraft({ record, action, form, apply }: {
   }
 
   return <section aria-label="其他版本的草稿">
-    <p>有其他版本的草稿，請先比較差異。尚未套用。</p>
+    <p>有其他版本的草稿。先比較差異，再決定是否採用。</p>
     {prior.map(saved => <button key={JSON.stringify(saved.base)} type="button" disabled={comparison === "checking"}
       onClick={() => void compare(saved)}>比較草稿（快照 v{saved.base.snapshot}・{saved.base.description}・紀錄 v{saved.base.version}）</button>)}
     {comparison === "blocked" && <p role="alert">無法確認版本或權限，請重新載入型錄。</p>}
@@ -168,7 +183,7 @@ function CompareDraft({ record, action, form, apply }: {
             <td>{record.description_version}／{record.risk_disclosure_version}</td></tr>
           <tr><th>風險等級</th><td>{riskLabels[comparison.base.level]}</td><td>{riskLabels[record.risk_level]}</td></tr>
           {Object.entries(comparison.edits).map(([name, value]) =>
-            <tr key={name}><th>{labels[name]}</th><td>{value || "（空白）"}</td><td>{form[name] || "（空白）"}</td></tr>)}
+            <tr key={name}><th>{labels[name]}</th><td>{display(name, value)}</td><td>{display(name, form[name])}</td></tr>)}
         </tbody>
       </table></div>
       <button type="button" onClick={() => { apply(comparison.edits); setComparison(undefined); }}>採用已比較的草稿欄位</button>
