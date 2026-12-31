@@ -1265,6 +1265,27 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
         self.assertEqual(self.decision().target_agent, "Codex")
 
+    def test_changed_head_still_requires_original_ruling_and_independent_reviewer(self):
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": self.product})
+        board = self.board()
+        task = board["tasks"][0]
+        self.assertNotIn("candidate_sha", task)
+        snapshot = invalidated_failed_evidence_snapshot(task)
+        self.assertIsNotNone(snapshot)
+        archived, = task["acceptance_review_history"]
+        move = {"seat": "owner", "candidate_sha": self.sha, "previous": "codex 2"}
+        for change in (
+            {"seat_fallbacks": [move]},
+            *({"acceptance_review_history": [{**archived, key: "drift"}]} for key in (
+                "product_sha", "ci_sha", "ci_run_url", "requested_by", "requested_at",
+                "resolved_run_id", "observation_seq",
+            )),
+        ):
+            with self.subTest(change=change):
+                self.path.write_text(json.dumps({**board, "tasks": [{**task, **change}]}))
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Continue",
+                                      **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snapshot)))
+
     def test_invalidated_candidate_head_changed_for_in_progress_and_blocked(self):
         # in_progress case
         old_gen = self.task()["candidate_generation"]
