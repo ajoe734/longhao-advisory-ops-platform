@@ -2,14 +2,14 @@
 
 > **範圍**：本文件只記錄 `DEV-FIX-DB0EC92C33C82A0F` 的回環開發預覽。預覽使用 `development` 模式、合成身分與假供應者。它不代表 `UX5-UAT` 的正式驗收、7 條 E2E、89 條子流程、60 個畫面、完整 CI 或真實外部整合通過。
 >
-> **目前狀態（2026-12-30T23:37Z）**：`http://127.0.0.1:8181/admin/` 可連線，版本為 `ba92e17602bb4f66f6f757eb70810345b0fa29fb`，來源、成品、入口、健康端點與合成 API 已核對。驗收 1、2、4 經 `Codex` 第三輪獨審核實。驗收 5 的恢復檢查缺口已修正，待複審（§6.1）。**驗收 3 尚未通過**：缺真實瀏覽器的 HAR、Console 與截圖，只能由操作端收件（§4）。
+> **目前狀態（2026-12-31T00:42Z）**：`http://127.0.0.1:8181/admin/` 持續存活，版本為 `ba92e17602bb4f66f6f757eb70810345b0fa29fb`；`2026-12-31T00:40:30–00:40:41Z` 唯讀重驗 `verify`、`live`、`stop` 檢查模式與恢復探針全數通過（`PID=282785`、`InvocationID=a52e7ee50c304b20b9ff7eddf63b6157`、`NRestarts=0`）。驗收 1、2、4 經 `Codex` 第三輪獨審核實。驗收 5 恢復檢查缺口已修正並重驗探針（§6.1）。驗收 3 已由 GitHub 代管 Chrome run [`52872320500`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52872320500) 取得 `S00.2`、`S05.1`、`S14.1` 去敏 HAR、Console、截圖共 9 件原件並離線嚴格校驗通過（§4）；**runner 與 VM `127.0.0.1:8181` 為不同執行個體**，兩者僅透過同一 `product_sha`、936 個來源檔及位元組相同的 `index.html`/CSS/JS 摘要比對關聯，不宣稱直接連過 VM `8181`。待 `Codex` 複審全部五項驗收。
 
 ## 1. 任務與目前部署
 
 | 欄位 | 內容 |
 | --- | --- |
 | Task ID／審查者 | `DEV-FIX-DB0EC92C33C82A0F`／`Codex` |
-| 作者 | 原作者 `Antigravity2`（`be80cb28`、`a5737db3`、`931dcaa8`、`ad628a0d`），由 `Claude` 接回，提交歷史保留 |
+| 作者 | 原作者 `Antigravity2`（`be80cb28`、`a5737db3`、`931dcaa8`、`ad628a0d`），由 `Claude` 接回至 `bfcfa6c7`，再由 `Antigravity2` 接手完成代管 Chrome 收證工具與證據（`ad45e259` 及本提交），提交歷史全部保留 |
 | PR | [#751](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/751)，分支 `antigravity2/dev-fix-db0ec92c33c82a0f` |
 | 原卡 | `UX5-UAT`。原卡保留 `operational_acceptance_sha`、`ux_v5_acceptance_report`、7 條 E2E、89 條子流程、60 畫面與負向防重驗收，本卡不改它 |
 | 部署版本 | `ba92e17602bb4f66f6f757eb70810345b0fa29fb`（啟動時的最新 `origin/dev`；2026-12-30T22:19Z 重查仍是最新） |
@@ -79,57 +79,86 @@
 
 **沒有讀取程序環境**：舊版 §6.3、§6.5 的腳本會讀 `/proc/<pid>/environ` 全文，已移除。路徑設定改由 unit 定義中列名的 `PYTHONPATH`、`LONGHAO_*` 路徑欄位與 `XDG_STATE_HOME` 核對，都指向上述發布目錄與執行期目錄。
 
-## 4. 真實瀏覽器（驗收 3，未通過）
+**2026-12-31T00:40:30–00:40:41Z 唯讀重驗**（`Antigravity2`，附錄 A `preview.py` SHA-256 `f79240775b7a27b9ea87f88215328c1ab8ea07788839821ef76800cb2e381104`，未啟停任何服務）：`verify` 退出碼 0（`source=936 dist=4 referenced=2 symlinks=0`），`live` 退出碼 0（`PID=282785`、`InvocationID=a52e7ee50c304b20b9ff7eddf63b6157`、`NRestarts=0`、`openapi equals package source: paths=342`、客戶甲 `b3b7a824-b7f2-4a32-b755-dd76fab04da1` 360/候選 1/決策 2/客服 2/履約 0/管理員 modules `200`/`sales` `403`/未登入 `401`），`stop` 檢查模式（無 `--execute`）退出碼 0，`5173`（`4698`）、`8080`（`4672`）、`8180`（`2721536`）均未變。
+
+## 4. 真實瀏覽器（驗收 3，已由 GitHub 代管 Chrome 取得 9 件原件並離線嚴格校驗；runner ≠ VM `8181`）
+
+### 4.1 執行邊界與版本分列
+
+| 欄位 | 值 |
+| --- | --- |
+| **產品版本（`product_sha`）** | `ba92e17602bb4f66f6f757eb70810345b0fa29fb`（與 VM `127.0.0.1:8181` 固定部署版相同；`product_tree=c3534f91519a8fc6fa4a8139d2de7ef2ec69d132`） |
+| **工具版本（`tool_sha`）** | `ad45e25956d32f37ab88cd6f330c1396e77f1375`（`C1`；`tool_tree=9a2f38e16b7633d4f5fe3aad0a0da3275a96dc79`；本文件提交 `C2` 未更動四支工具／工作流檔） |
+| **四支工具／工作流檔清單摘要** | `tool_files_sha256=c0da032caf2e43ceab856d836f21bda1bace254ed29188241164eb9db1e73cc6` |
+| **GitHub Actions Run** | [`52872320500`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52872320500)，attempt `1`（`run_id=52872320500-1`，`workflow=.github/workflows/ux5-dev-preview-browser.yml`，結論 `success`，耗時 `1m5s`） |
+| **Artifact 名稱與本機交付區** | `ux5-dev-preview-browser-52872320500-1` → 主庫 `.artifacts/ux5-dev-preview-browser-ba92e176/`（不提交進 Git） |
+| **Receipt 與 Console 摘要** | `evidence/receipt.json` SHA-256 `3239617eb5363b9aedbf85ce22a400d025ef64ca2b9ee21f9e8bb4441549f458`；`console.txt` SHA-256 `52bd336ec1ef39b040d720bbddc84088b6920ad728863d60ff621abffa151edc` |
+| **執行個體邊界** | `same_instance_as_vm_8181=false`、`direct_vm_8181_verification=false`。runner 啟動獨立回環 `http://127.0.0.1:43037`（`ubuntu-24.04`，Google Chrome `158.0.8127.88`，視窗 `1440x900`，`zh-TW`，`Asia/Taipei`，已安裝 `Noto Sans CJK TC`），**不是直接連線 VM `127.0.0.1:8181`** |
+| **與 VM `8181` 的版本與資產比對** | 附錄 B 清單 SHA-256 `75577c91467de8bcaf027fecc561108dfa9be7f65fda415fb7cf4f5cc5dc4fb8`；`936/936` 來源檔與 `git archive ba92e176…` 相同（`source_mismatches=0`）；`index.html`、`index-C_h7sKW3.css`、`index-DkeVC8xu.js` 在 VM `8181`、runner 建置成品、runner HTTP 回應三方 SHA-256 **位元組完全相同**（`.map` 因建置目錄前綴不同：VM `cfc30cbc…`、runner `2ce153f124273d2dfd1dd6cdff184fffde6f07675c3321f1a7f8f9fdc0362261`） |
+| **runner 預檢、播種與負例** | `/health/live` `200`、`/health/ready` `200`（`development`/`synthetic`/`14/14`/`83` events/`release_gate_passed=true`）、`/admin` `307` → `/admin/`；`--seed demo` `requests=94`、`relayed_events=41`、`failures=0`（客戶甲 `eea751a7-8c1f-4fc1-97fa-59598aee33f9`）；`platform-admin` modules `200`、`sales` modules `403`、未登入 customers `401` |
+| **離線嚴格負例驗證** | `tools/ux5-dev-preview-browser/test_receipt.py` 共 `19/19` 通過（含缺畫面/重複畫面、symlink/竄改摘要、壞 PNG/空白圖/錯寬度、未去敏 HAR、外部來源、錯 JS 資產、非 favicon HTTP 4xx、未分列 favicon 404、路由/API/筆數不符、`console.error`/`pageerror`、負向授權退化、seed/契約退化、冒稱同一執行個體等）。本機 `run_preview.py verify` 對下載原件退出碼 `0` |
+
+### 4.2 其他歷史紀錄（不作本輪瀏覽器原件）
 
 | 來源 | 內容 | 可否作為驗收原件 |
 | --- | --- | --- |
-| 操作端 2026-12-30T21:35Z 紀錄 | 從 Windows 經 SSH 轉送開啟 S00.1、S00.2（合成客戶**乙**）、S05.1（2 筆待處理）、S14.1（合法空清單），API 皆 `200`。唯一的 `403` 來自在客戶頁切換成分析師身分 | 否。這是操作端回報，沒有保存 Network、Console 原件 |
-| 本輪 HTTP 核對（§3） | 三個畫面使用的 API 與全部靜態資源皆 `200` | 否。不能證明瀏覽器內的載入與導覽 |
+| 操作端 2026-12-30T21:35Z 紀錄 | 從 Windows 經 SSH 轉送開啟 S00.1、S00.2（合成客戶**乙**）、S05.1（2 筆待處理）、S14.1（合法空清單），API 皆 `200`。唯一的 `403` 來自在客戶頁切換成分析師身分 | 否。操作端摘要未保存 Network、Console 原件 |
+| VM `8181` HTTP 核對（§3） | 三個畫面使用的 API 與全部靜態資源皆 `200` | 否。僅證明 VM `8181` 服務與資產，不含瀏覽器載入與導覽 |
 
-本 worker 無法補件：本 VM 沒有 Chrome、Edge 或 Firefox，派工也禁止在此執行 Playwright。GitHub 代管 runner 連不到本 VM 的 `127.0.0.1:8181`，在 runner 內另啟的服務不是這個預覽。
+### 4.3 三畫面操作步驟與通過條件
 
-**到件狀態**：2026-12-30T23:30Z 後在主庫 `.artifacts/`（不含 worktree、release 與預覽目錄）查 21:00Z 之後的 HAR、Console 匯出與圖片，結果為 0 件。
+每個畫面以全新隔離瀏覽器 context（`serviceWorkers: "block"`，無快取）直接開啟對應起始網址，避免頁面內切換身分產生非預期 `403`。
 
-**操作端收件步驟**：在 Windows 經 SSH 轉送開啟 Edge 或 Chrome，DevTools 勾選 Preserve log 與 Disable cache。每個畫面用新分頁直接開下列網址，不要在頁面內切換身分，以免出現上述 `403`。
-
-| 畫面 | 起始網址（接在 `http://127.0.0.1:8181/admin/` 後） | 操作 | 應到達與應有請求 | 原始碼（`apps/admin/src/`） |
+| 畫面 | 起始網址（接在 `<origin>/admin/` 後） | 操作 | 應到達與應有請求 | 原始碼（`apps/admin/src/`） |
 | --- | --- | --- | --- | --- |
 | S00.2 客戶 360 | `?as=cms-operator#/customers` | 按合成客戶**甲**列的「開啟」 | `#/customers/<甲>`，`GET /api/v1/customers/<甲>/360` | `features/customer_identity_application/CustomerSearch.tsx:46`、`screens/onboarding.tsx:69–78` |
 | S05.1 決策收件 | `?as=analyst#/research/candidates` | 按「投資決策事件佇列」 | `#/research/candidates/decision-inbox`，`GET /api/v1/decision-cases?…`，2 筆 | `screens/research.tsx:122–134`、`features/decision/api.ts:219–225` |
 | S14.1 履約日程 | `?as=service-agent#/support` | 按「履約日程」 | 網址不變，`GET /api/v1/service-schedule?limit=25&view=unscheduled`，顯示「目前沒有待安排的到期義務」 | `screens/serviceWorkspace.tsx:24–37`、`features/service/ServiceSchedule.tsx:25–45,63–74` |
 
-每個畫面各存三份原件：HAR（選 sanitized，不含授權標頭）、Console 匯出、到達後的截圖（含網址列）。放到主庫的本機交付區 `.artifacts/ux5-dev-preview-browser-ba92e176/`，檔名為 `S00.2`、`S05.1`、`S14.1` 加 `.har`、`.console.txt`、`.png`。原件不提交到 Git。
+通過條件（全由 `tools/ux5-dev-preview-browser/run_preview.py verify` 強制檢查）：
 
-通過條件：
+1. HAR 內 JS 是 `index-DkeVC8xu.js`、CSS 是 `index-C_h7sKW3.css`，且不含未去敏 `Authorization`、`Cookie`、`Set-Cookie`、`postData` 或外部來源請求。
+2. 上表請求均為 `200`，無失敗的必要資源或非 favicon 的 API `4xx`、`5xx`。
+3. Console 無未捕捉例外、`pageerror`、`requestfailed` 或阻斷使用的 `error`。
 
-1. HAR 內的 JS 是 `index-DkeVC8xu.js`、CSS 是 `index-C_h7sKW3.css`。
-2. 上表的請求為 `200`，該次載入沒有失敗的必要資源或 API `4xx`、`5xx`。
-3. Console 沒有未捕捉的例外或阻斷使用的 `error`。有訊息時照實列出並判讀。
+### 4.4 原件索引（主庫 `.artifacts/ux5-dev-preview-browser-ba92e176/evidence/`）
 
-**`/favicon.ico` 分列**：直接 `GET` 為 `404`，`index.html` 也沒有宣告圖示，瀏覽器可能會自行請求。若 HAR 或 Console 出現這一筆，另列一行，不與上述資源或 API 錯誤混算。目前沒有瀏覽器原件可確認是否真的發生。
-
-**原件索引**（到件後填寫，缺任一欄就不能判定通過）：
-
-| 畫面 | 原件與 SHA-256 | 時間與瀏覽器版本 | 載入資產 | 實際請求與狀態碼 | 畫面狀態 | 錯誤判讀 |
+| 畫面 | 原件與 SHA-256 | 時間與瀏覽器版本 | 載入資產 | 實際請求與狀態碼（HAR 7/7 皆 `200`） | 畫面狀態 | 錯誤判讀 |
 | --- | --- | --- | --- | --- | --- | --- |
-| S00.2 | 未到件 | — | — | — | — | — |
-| S05.1 | 未到件 | — | — | — | — | — |
-| S14.1 | 未到件 | — | — | — | — | — |
+| `S00.2` | `S00.2.har`（21,650 B）`46101d308e5324c622188916b1db6a414a2c294e2fd9f580c93fee67f0e903bc`<br>`S00.2.console.txt`（300 B）`ec2682d3e772383ddeaff3a5ba5ebbd6dc980846d6719a037a50d5e17620b150`<br>`S00.2.png`（142,402 B）`5bfdd744a0878e9dbffb0484943ceeb3f6d84ab16cec3608c78c76c19ec86b9d` | `2026-12-31T00:41:19.210Z–19.894Z`<br>Google Chrome `158.0.8127.88`（`1440x900`） | `index-DkeVC8xu.js`<br>`index-C_h7sKW3.css` | `/admin/?as=cms-operator` `200`、JS/CSS `200`、`dev-identities` `200`、`/health/ready` `200`、`/api/v1/customers?limit=50` `200`、`/api/v1/customers/eea751a7-8c1f-4fc1-97fa-59598aee33f9/360` `200` | `#/customers/eea751a7-…`；顯示 `UI-02 · M01 Customer 360`、`合成客戶甲` 版本 8 與契約與權益 `effective` 摘要（繁中字型完整） | `blocking_console_errors=0`、`pageerrors=0`、`request_failures=0`、無外部請求、無 `4xx/5xx` |
+| `S05.1` | `S05.1.har`（21,484 B）`5c15727073df42515b93f8b9d829504c8d53bcdfd428fd04a82a49fcab6ec67f`<br>`S05.1.console.txt`（300 B）`ce6515af980173f1eb1b61fd25e96caec46d8737c036fc340bba6b00430fd78d`<br>`S05.1.png`（153,278 B）`6d2ef89ad38f3fa8ca75e8e2a3af4638ba08ec13edccf0f538c1433198e91753` | `2026-12-31T00:41:19.895Z–20.402Z`<br>Google Chrome `158.0.8127.88`（`1440x900`） | `index-DkeVC8xu.js`<br>`index-C_h7sKW3.css` | `/admin/?as=analyst` `200`、JS/CSS `200`、`dev-identities` `200`、`/health/ready` `200`、`/api/v1/research-candidates?limit=50` `200`、`/api/v1/decision-cases?` `200` | `#/research/candidates/decision-inbox`；顯示 `決策收件與事件工作頁`、`待分析師處理 2` 與 2 列決策事件（`2317` 會員專屬、`2330` 模型組合） | `blocking_console_errors=0`、`pageerrors=0`、`request_failures=0`、無外部請求、無 `4xx/5xx` |
+| `S14.1` | `S14.1.har`（21,860 B）`99e85ac5db738b46b294237ee475e623373be028b93e6b1a265bfe5e193f5990`<br>`S14.1.console.txt`（300 B）`d4c86543547a32cbb1ee53de31249916cac6cbf8ef523e34ffa9edb03ef0832b`<br>`S14.1.png`（91,565 B）`fbb81c4695ecc88ba05f88a6334744736afe25cb5f2263a456b038910a9a32d7` | `2026-12-31T00:41:20.403Z–20.878Z`<br>Google Chrome `158.0.8127.88`（`1440x900`） | `index-DkeVC8xu.js`<br>`index-C_h7sKW3.css` | `/admin/?as=service-agent` `200`、JS/CSS `200`、`dev-identities` `200`、`/health/ready` `200`、`/api/v1/service-cases?limit=25&queue=support` `200`、`/api/v1/service-schedule?limit=25&view=unscheduled` `200` | `#/support`（網址不變）；「履約日程」「待安排」皆選取，顯示 `共 0 筆`、`目前沒有待安排的到期義務`（`source_state=complete`）與安全執行模式 | `blocking_console_errors=0`、`pageerrors=0`、`request_failures=0`、無外部請求、無 `4xx/5xx` |
+| `/favicon.ico`（分列） | 不另存原件 | 同上 | — | 直接探測 `GET /favicon.ico` 回 `404`（與 VM `8181` 相同） | 瀏覽器三次載入均**未**請求 `/favicon.ico`（`favicon_requested=false`、`favicon_status=none`） | 非阻斷；`index.html` 未宣告圖示，分列記錄 |
+
+**離線重驗指令**：
+
+```bash
+DEST="/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/ux5-dev-preview-browser-ba92e176"
+DIGEST=$(sed -n 's/^Receipt SHA256 \([a-f0-9]\{64\}\)\r\{0,1\}$/\1/p' "$DEST/console.txt")
+python3 -B tools/ux5-dev-preview-browser/run_preview.py verify \
+  --dir "$DEST/evidence" \
+  --product-sha ba92e17602bb4f66f6f757eb70810345b0fa29fb \
+  --tool-sha ad45e25956d32f37ab88cd6f330c1396e77f1375 \
+  --run-id "52872320500-1" --channel chrome \
+  --receipt-sha256 "$DIGEST" --vm-doc evidence/ux5-dev-preview.md
+```
+
+**限制**：若後續審查或外部操作者要求必須從 Windows 瀏覽器經 SSH 轉送直接對 VM `127.0.0.1:8181` 另行匯出 HAR，本節原件不得冒充該直連收據（見 §8）。
 
 ## 5. 退修項目與驗收對照
 
-| 項目 | 舊版重現 → 目前結果 | 證據 | 未驗項與限制 |
-| --- | --- | --- | --- |
-| 第一、二輪退修：無法瀏覽、版本無從核實 | `8180` 目錄被回收，`/admin/` `500`、資產 `404`（連續兩輪）→ `8181` 改用不受回收的發布目錄，入口與資產 `200` 且摘要相符 | §2、§3 | 無，`Codex` 已於第三輪重連核實 |
-| 第二輪退修：切換與恢復程序的缺口 | 固定摘要未比對、停止失敗被忽略、端點漏查 → 由附錄 A 單一工具處理，任一步不符即停 | §6 | 停止與恢復未在運行中的服務上演練，見 §8 |
-| 第三輪退修 2a：埠檢查只認 `127.0.0.1` | `38f6821a` 遇 `0.0.0.0`、`*`、`[::]`、`[::1]` 占用 `8181` 仍放行啟動，停止後也誤報已釋放 → 全部拒絕 | §6.1，附錄 A `listeners`、`identity` | 隔離測試，未動運行中的服務 |
-| 第三輪退修 2b：恢復可驗甲包、啟動乙包 | `38f6821a` 的 `start --package` 指向內容相同的另一目錄時放行，卻從固定目錄啟動 → `start` 不再接受 `--package`、`--sha`，只驗並啟動固定包 | §6.1，附錄 A `start`、`main` | 同上 |
-| 第二、三輪退修：缺真實瀏覽器證據 | 只有 `jsdom` 與劇本 → 有操作端回報，仍無原件 | §4 | **未通過** |
-| 驗收 1：最新 `dev` SHA、同版建置與啟動 | 936 檔與 Git 相同，成品可由同一 SHA 重建，服務的 OpenAPI 與來源相同 | §2、§3 | 無 |
-| 驗收 2：未占用埠、可瀏覽入口、合成 API | `8181` 專用，入口 `200`，API 正反例符合預期 | §3 | 瀏覽器內的呈現屬驗收 3 |
-| 驗收 3：實測 UX5 畫面 | 未取得 Network、Console 原件 | §4 | **未通過** |
-| 驗收 4：啟動者結束後獨立重連 | `Codex` 於 2026-12-30 23:19:37–23:20:02Z，在 owner 工作樹已移除後從獨立連線核實，`verify`、`live`、`stop` 檢查模式皆退出碼 0 | 本卡第三輪審查紀錄、§3 | 無 |
-| 驗收 5：SHA、網址、埠、目錄、存活、停止與恢復 | 皆已列出，恢復檢查缺口已修正 | §1、§3、§6、§6.1 | 待 `Codex` 複審修正 |
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 第一、二輪退修：無法瀏覽、版本無從核實 | 發布包與 unit 定義（§1–§3、附錄 A/B） | `8180` 目錄被回收，`/admin/` `500`、資產 `404`（連續兩輪）→ `8181` 改用不受回收的發布目錄，入口與資產 `200` 且摘要相符 | `2026-12-30T23:19–23:20Z` `Codex` 核實；`2026-12-31T00:40:30–41Z` `Antigravity2` 唯讀重驗 `verify`/`live` exit `0`（`preview.py` `f7924077…`） | 無 |
+| 第二輪退修：切換與恢復程序的缺口 | 附錄 A `preview.py`（未變更） | 固定摘要未比對、停止失敗被忽略、端點漏查 → 由附錄 A 單一工具處理，任一步不符即停 | `2026-12-31T00:40Z` `stop` 檢查模式 exit `0`；§6 | 停止與恢復未在運行中的 `8181` 上實演（§8） |
+| 第三輪退修 2a：埠檢查只認 `127.0.0.1` | 附錄 A `listeners`、`identity`、`stop`、`start`（`bfcfa6c7`） | `38f6821a` 遇 `0.0.0.0`、`*`、`[::]`、`[::1]` 占用 `8181` 仍放行啟動，停止後也誤報已釋放 → 全部拒絕 | `2026-12-31T00:40Z` 重跑 `stop_probe.py`、`start_probe.sh` 皆 `mismatches: 0`；§6.1 | 隔離測試，未動運行中服務 |
+| 第三輪退修 2b：恢復可驗甲包、啟動乙包 | 附錄 A `start`、`main`（`bfcfa6c7`） | `38f6821a` 允許 `start --package/--sha` 驗甲啟乙 → 移除該參數，只驗並啟動固定包 | `start_probe.sh` 退出碼 `2` 拒絕、`mismatches: 0; systemd-run called: no`；§6.1 | 同上 |
+| 第二、三輪退修：缺真實瀏覽器證據 | 新增 `.github/workflows/ux5-dev-preview-browser.yml`、`tools/ux5-dev-preview-browser/{run_preview.py,preview.mjs,test_receipt.py}`（`ad45e259`） | 只有 `jsdom`、劇本與無原件操作摘要 → 代管 Chrome run `52872320500` 產出 `S00.2`/`S05.1`/`S14.1` 去敏 HAR、Console、截圖共 9 件，全 `200`、0 阻斷錯誤 | `test_receipt.py` `19/19` ok；run `52872320500` `success`（`1m5s`）；本機 `run_preview.py verify` exit `0`（§4.1、§4.4） | **runner ≠ VM `8181`**；未由瀏覽器直連 VM `8181`（由 `product_sha` + 936 檔 + html/css/js 位元組一致關聯） |
+| 驗收 1：最新 `dev` SHA、同版建置與啟動 | `ba92e176…` 發布包、OpenAPI、dist 摘要 | 936 檔與 Git 相同，成品可由同一 SHA 重建，服務 OpenAPI（342 路徑）與來源相同 | §2、§3；`2026-12-31T00:40Z` `verify`/`live` exit `0`；run `52872320500` `936/936` 且核心 3 檔位元組相同 | `dev` 之後前進，保留 `8181` 啟動時固定版 |
+| 驗收 2：未占用埠、可瀏覽入口、合成 API | `127.0.0.1:8181`、附錄 A `live` | `8181` 專用，入口 `200`，API 正反例符合預期 | §3；`2026-12-31T00:40Z` `live` exit `0`（`5173`/`8080`/`8180` PID 不變） | 瀏覽器直連體驗與本節代管 runner 分列 |
+| 驗收 3：實測 UX5 畫面 | `S00.2`、`S05.1`、`S14.1` 真實導覽（`CustomerSearch.tsx:46`、`onboarding.tsx:69–78`、`research.tsx:122–134`、`serviceWorkspace.tsx:24–37`、`ServiceSchedule.tsx:25–45,63–74`） | 缺原件 → 代管 Chrome `158.0.8127.88` 實點操作取得 9 件原件並嚴格驗過，`/favicon.ico` 分列未請求 | run `52872320500`（`tool_sha=ad45e259…`、`product_sha=ba92e176…`）；`.artifacts/ux5-dev-preview-browser-ba92e176/`；§4 | 待 `Codex` 依 §7 判定 runner 同版原件是否足夠（非直連 VM `8181`） |
+| 驗收 4：啟動者結束後獨立重連 | `longhao-ux5-dev-preview-ba92e176.service`（`PID=282785`） | `Codex` 於 `2026-12-30T23:19:37–23:20:02Z` 獨立重連核實，`2026-12-31T00:40Z` `Antigravity2` 再次唯讀核實仍存活（`NRestarts=0`） | 本卡第三輪審查紀錄；§3；`00:40Z` `systemctl --user show` | 待 `Codex` 本輪再次重連確認 |
+| 驗收 5：SHA、網址、埠、目錄、存活、停止與恢復 | §1、§3、§6、§6.1、附錄 A | 第三輪兩處恢復檢查缺口已修並重驗 | `stop_probe.py`、`start_probe.sh` `mismatches: 0`（`00:40Z`） | 待 `Codex` 複審修正；未實機演練 stop/start |
 
 ## 6. 核對、停止與恢復
 
@@ -223,22 +252,25 @@ python3 -B /tmp/preview.py build --sha <origin/dev 完整 SHA> --package <新目
 
 **沿用 `38f6821a` 的結果，本輪沒有重跑**：`start` 印出的程式命令與運行中服務的 `ExecStart` 相同（這段程式碼未改）。另在單一行程內以同一個 M05 資料庫連續播種兩次（不開埠），兩次都是 94 個請求、0 失敗、2 筆決策案件。
 
+**2026-12-31T00:40Z 重跑結果**：`stop_probe.py` 輸出 `mismatches: 0`，`start_probe.sh` 輸出 `mismatches: 0; systemd-run called: no`（工具檔 `preview.py` SHA-256 仍為 `f79240775b7a27b9ea87f88215328c1ab8ea07788839821ef76800cb2e381104`）。
+
 ## 7. `Codex` 核對清單
 
-1. 確認 PR 只改 `evidence/ux5-dev-preview.md`，並依 §6 取出工具，SHA-256 應等於 §6.1 的 `preview-new.py`。
-2. 執行 `verify`，預期 `source=936 dist=4 referenced=2 symlinks=0`。
-3. 執行 `live` 與不加 `--execute` 的 `stop`，預期退出碼 0，且 InvocationID、PID、`NRestarts` 仍為 §1 的值。
-4. 以第三輪的最小重現或 §6.1 的探針重驗通配監聽、無占用、受保護埠與異包。
-5. 核對 §4 的原件與索引。原件未到時，驗收 3 維持未通過。
+1. 確認 PR 差異僅限本卡 `write_scopes` 五檔（`evidence/ux5-dev-preview.md`、`.github/workflows/ux5-dev-preview-browser.yml`、`tools/ux5-dev-preview-browser/{run_preview.py,preview.mjs,test_receipt.py}`），並依 §6 取出工具，SHA-256 應等於 §6.1 的 `preview-new.py`（`f7924077…`）。
+2. 獨立重連 VM `127.0.0.1:8181`，執行 `verify`（預期 `source=936 dist=4 referenced=2 symlinks=0`）、`live` 與不加 `--execute` 的 `stop`（預期退出碼 `0`，且 `InvocationID`、`MainPID`、`NRestarts` 仍為 §1 的值，勿停用任何服務）。
+3. 以第三輪的最小重現或 §6.1 的探針重驗通配監聽、無占用、受保護埠與異包。
+4. 執行 `python3 -B -m unittest discover -s tools/ux5-dev-preview-browser -p 'test_receipt.py' -v`（預期 `19/19` ok），並執行 §4.4 的離線 `run_preview.py verify` 指令核對主庫 `.artifacts/ux5-dev-preview-browser-ba92e176/` 內 9 件原件、`receipt.json` 及 `console.txt` 摘要。
+5. 核對 §4.1 的 `product_sha`（`ba92e176…`）與 `tool_sha`（`ad45e259…`）分列、`tool_files_sha256` 一致，並確認文件明確區分 runner 與 VM `8181` 為不同執行個體。一次列完驗收內剩餘問題。
 
-## 8. 未完成事項
+## 8. 未完成事項與明確邊界
 
 | 項目 | 需要誰 | 說明 |
 | --- | --- | --- |
-| S00.2、S05.1、S14.1 的 HAR、Console、截圖 | 有 Windows 瀏覽器與 SSH 轉送的操作端 | **目前唯一的阻擋項**。依 §4 收件並放入 `.artifacts/ux5-dev-preview-browser-ba92e176/`，再由 owner 核對並填入 §4 的原件索引 |
-| 複審恢復檢查的修正 | `Codex` | 依 §7，與瀏覽器原件同一輪送審 |
-| 停止與恢復的實機演練 | 使用者或操作端決定 | 未執行。驗收 5 要求交付方式，沒有要求演練；第二輪退修曾要求保存停止與恢復前後收據，2026-12-30T22:07Z 的派工已明示不自行把演練加為結案條件。演練會中斷服務，合成資料的 ID 也會改變 |
-| 舊 `8180` 是否停用 | 使用者 | 本卡不處置 |
+| 複審全部五項驗收與新增四檔 | `Codex` | 依 §7 獨立重連 `8181`、核對原件與嚴格負例，並明確判定代管 Chrome 同版證據是否滿足驗收 3 |
+| 直連 VM `8181` 的瀏覽器原件（如有額外要求） | 使用者或授權操作端 | 本輪已以 GitHub 代管 Chrome（run `52872320500`）取得 `S00.2`、`S05.1`、`S14.1` 9 件原件並與 VM `8181` 比對 936 來源與 3 核心成品檔完全相同；runner 無法直連 VM `127.0.0.1:8181`，不宣稱直連同一服務 |
+| 停止與恢復的實機演練 | 使用者或操作端決定 | 未執行。驗收 5 要求交付方式，沒有要求演練；演練會中斷服務並改變合成資料 ID |
+| 舊 `8180` 是否停用 | 使用者 | 本卡不處置；`5173`/`8080`/`8180` 均未更動 |
+| `UX5-UAT` 正式驗收義務 | `UX5-UAT` | 本卡不代表 7 條 E2E、89 條子流程、60 畫面、正式 UAT 或真實外部整合通過 |
 
 ## 9. 歷史紀錄（`8bba80d0`／`8180`）
 
