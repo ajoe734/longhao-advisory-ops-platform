@@ -2228,12 +2228,9 @@ def _guard_runtime_continuation_holds(state: dict[str, Any], task: dict[str, Any
         if path is None or not path.exists():
             return {}
         try:
-            record = parse_single_object(path.read_text(encoding="utf-8"))
+            return parse_single_object(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise SystemExit(f"Cannot verify {label} before engineering continuation: {exc}") from exc
-        if not isinstance(record, dict):
-            raise SystemExit(f"Cannot verify {label} before engineering continuation: expected JSON object")
-        return record
 
     runtime = read(state_file, "runtime state")
     approvals = read(approval_file, "approval queue")

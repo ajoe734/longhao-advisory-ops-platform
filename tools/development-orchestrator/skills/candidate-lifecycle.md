@@ -317,6 +317,11 @@ the sender from the ruling reviewer and checks the original owner, reviewer
 independence, open blockers, holds, approvals and active workers. A note alone
 cannot authorize work. A replay or a change of either seat is refused.
 
+Check live and pruned worker records together. A pause or pending approval
+can identify the task by the run or reservation on its receipt. Removing a
+worker from the live list does not end an outstanding delivery. For example,
+an inbox delivery needs its own ending receipt even after interruption.
+
 Explicit callers must supply all three values with the exact current
 snapshot. This remains required for invalidated evidence (the same IDs can
 span multiple CI observations) and failed-evidence `resume-blocked`.
