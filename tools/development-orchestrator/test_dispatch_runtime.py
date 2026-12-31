@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import subprocess
 import sys
@@ -358,6 +359,88 @@ class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unitte
         }
         env.update(overrides)
         return env
+
+    def authorize_repair(self):
+        _, snap = self._decline_initial()
+        self.call("reassign", "Codex", "Codex2", "Repair", actor="Supervisor", **self._continue_env(snap))
+        self.restart()
+        return self.task()
+
+    def test_only_matching_owner_snapshot_can_enter_or_retry_after_reassignment(self):
+        task = self.authorize_repair()
+        cards = {"TOOL": task}
+        self.assertTrue(supervisor.task_is_dispatch_eligible_for_agent(task, "Codex", "owner"))
+        for name, role in (("Codex", "reviewer"), ("Codex2", "owner"), ("Codex2", "reviewer")):
+            self.assertFalse(supervisor.task_is_dispatch_eligible_for_agent(task, name, role))
+        self.assertTrue(self.dispatch())
+        event = self.events()[-1]
+        for field in ("engineering_continuation", "acceptance_review_request", "candidate_sha",
+                      "candidate_generation", "candidate_branch", "pre_ruling"):
+            with self.subTest(missing=field):
+                stale = deepcopy(event)
+                given = stale["metadata"]["task"]
+                if field == "pre_ruling":
+                    del given["engineering_continuation"], given["acceptance_review_request"]
+                else:
+                    del given[field]
+                self.assertIsNone(supervisor.current_dispatch_event_key(self.config, stale, cards))
+                request = supervisor.build_request(self.config, stale)
+                worker = {"run_id": "old", "task_id": "TOOL", "agent_id": "codex", "status": "running",
+                          "queue_event_id": "stale", "request_snapshot": supervisor.request_snapshot(request)}
+                self.assertFalse(supervisor.worker_matches_current_assignment(self.config, worker, cards))
+                worker["status"] = "retry_backoff"
+                self.assertFalse(supervisor.worker_matches_current_assignment(self.config, worker, cards))
+                self.assertFalse(supervisor.start_worker_for_request(
+                    self.config, self.state, {}, request, queue_event_id="stale",
+                    attempt_count=2, event_id_for_log=None, parent_run_id="old", due_retry_parent=worker)[0])
+        self.deliver.assert_called_once()  # only the original assessment
+
+    def test_continuation_checks_holds_at_queue_and_after_provisioning(self):
+        task = self.authorize_repair()
+        approvals = Path(self.config["paths"]["approval_queue"])
+        pending = {"pending": [{"worker_run_id": task["worker_outcomes"]["r1"]["lease_id"], "status": "pending"}]}
+        approvals.write_text(json.dumps(pending))
+        self.assertFalse(self.dispatch())
+        approvals.write_text("{}")
+        board = self.board()
+        self.path.write_text(json.dumps({**board, "blockers": [{"task_id": "TOOL", "status": "open"}]}))
+        self.assertFalse(self.dispatch())
+        self.path.write_text(json.dumps(board))
+        self.assertTrue(self.dispatch())
+        original = supervisor.ensure_execution_workspace
+
+        def hold(*args):
+            workspace = original(*args)
+            approvals.write_text(json.dumps(pending))
+            return workspace
+
+        with mock.patch.object(supervisor, "ensure_execution_workspace", side_effect=hold):
+            self.process()
+        self.deliver.assert_called_once()
+        self.assertEqual(self.state["queue"]["events"][self.events()[-1]["event_id"]]["status"], "waiting_capacity")
+        self.assertEqual(self.task(), task)
+
+    def test_final_owner_progress_cannot_rearm_a_continuation_after_restart(self):
+        task = self.authorize_repair()
+        self.config["supervisor"] = {"progress_retry_seconds": 0}
+        action = {"task_id": "TOOL", "action": "dispatch_now", "target_agent": "Codex", "reason": "Repair"}
+        self.assertTrue(supervisor.apply_chair_task_action(self.config, self.state, action, {}))
+        self.deliver.return_value.run_id = "fix"
+        self.assertTrue(self.process())
+        request = self.deliver.call_args.args[0]
+        env = {}
+        apply_worker_unit_env(env, self.config, "fix", request.metadata)
+        self.call("progress", "Stopping here", WORKER_DELIVERY_FINAL="1", **env)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.assertEqual(self.state["workers"]["fix"]["terminal_outcome"], "progress")
+        self.assertEqual(self.task()["acceptance_review_request"], task["acceptance_review_request"])
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.assertFalse(supervisor.apply_chair_task_action(self.config, self.state, action, {}))
+        self.assertFalse(supervisor.start_worker_for_request(
+            self.config, self.state, {}, request, queue_event_id="replay", attempt_count=2, event_id_for_log=None)[0])
+        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.deliver.call_count, 2)
 
     def test_no_handoff_never_dispatches_and_explicit_continuation_dispatches_once_through_lifecycle(self):
         # Match UX5-PROFILE-DEV-14: in_progress (no blocker), declined failed_evidence, Supervisor note.
