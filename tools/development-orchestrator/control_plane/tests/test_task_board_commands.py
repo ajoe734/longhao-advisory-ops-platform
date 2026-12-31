@@ -458,6 +458,40 @@ class FailedEvidenceBoard(DispatchEnvironmentIsolation):
 
 
 class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
+    def test_former_owner_cannot_receive_or_decide_a_failed_evidence_request(self):
+        initial = self.board()
+        self.request(actor="Supervisor")
+        pending = self.board()
+        request_id = self.task()["acceptance_review_request"]["request_id"]
+        log = self.root / "ai-activity-log.jsonl"
+        for history in (
+            {"previous_owners": ["Codex2 (legacy alias)"]},
+            {"previous_owners": ["codex 2"]},
+            {"seat_fallbacks": [{"seat": "owner", "candidate_sha": self.sha, "previous": "Codex2"}]},
+        ):
+            for step, board in (("request", initial), ("dispatch", pending), ("decline", pending)):
+                with self.subTest(history=history, step=step):
+                    self.path.write_text(json.dumps({**board, "tasks": [{**board["tasks"][0], **history}]}))
+                    before = self.path.read_bytes(), log.read_bytes()
+                    if step == "request":
+                        self.request(actor="Supervisor", reject=True)
+                    elif step == "dispatch":
+                        self.assertIsNone(self.decision())
+                    else:
+                        self.call("decline-acceptance-review", request_id, "Findings", actor="Codex2",
+                                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), reject=True)
+                    self.assertEqual((self.path.read_bytes(), log.read_bytes()), before)
+
+        # A seat move for a different candidate does not identify a writer of this one.
+        initial["tasks"][0].update(previous_owners=["Claude 2"], seat_fallbacks=[
+            {"seat": "owner", "candidate_sha": self.product, "previous": "Codex2"}])
+        self.path.write_text(json.dumps(initial))
+        self.request(actor="Supervisor")
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.call("decline-acceptance-review", self.task()["acceptance_review_request"]["request_id"],
+                  "Findings", actor="Codex2", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot))
+        self.assertEqual(self.task()["acceptance_review_request"]["state"], "declined")
+
     def test_assignment_cannot_erase_a_pending_assessment(self):
         self.request(actor="Supervisor")
         request = self.task()["acceptance_review_request"]
