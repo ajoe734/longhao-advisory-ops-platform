@@ -688,10 +688,14 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
             with self.subTest(continuing=continuing, pause=True):
                 self.call("assign", "Codex", "Codex2", actor="Supervisor", TASK_METADATA_JSON='{"manual_hold":true}')
                 self.assertIsNone(self.decision())
+                self.assert_unchanged("assign", "Codex", "Codex2", actor="Codex",
+                                      TASK_METADATA_JSON='{"manual_hold":false}')
                 self.call("assign", "Codex", "Codex2", actor="Supervisor", TASK_METADATA_JSON='{"manual_hold":false}')
                 self.assertEqual(self.delivery(self.task()), {**before, "manual_hold": False})
-                self.assertEqual(self.decision().target_agent if continuing else self.decision(),
-                                 "Codex" if continuing else None)
+                if continuing:
+                    self.assertEqual(self.decision().target_agent, "Codex")
+                else:
+                    self.assertIsNone(self.decision())
 
     def test_continuation_checks_original_owner_against_legacy_eligibility_lists(self):
         board = self.board()
@@ -1306,6 +1310,27 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(resume_log["engineering_continuation"], task["engineering_continuation"])
         # Replay is rejected because the task is no longer blocked.
         self.assert_unchanged("resume-blocked", "in_progress", "Replay", **self.continue_env())
+
+    def test_incomplete_worker_identity_cannot_claim_an_unfenced_owner_handoff(self):
+        from control_plane.infra.runtime_repo import save_runtime_state
+
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        self.git("commit", "--allow-empty", "-m", "Repair", "-m", "LLM-Agent: Codex")
+        sha = self.git("rev-parse", "HEAD")
+        worker = {"task_id": "TOOL", "agent_id": "codex", "run_id": "old", "status": "running"}
+        save_runtime_state(self.config, {"workers": {"old": worker}})
+        original = self.path.read_bytes()
+        env = {"ORCH_RUN_ID": "old", "ORCH_DISPATCH_ROLE": "owner", "ORCH_DISPATCH_AGENT": "Codex",
+               "ORCH_DISPATCH_TASK_ID": "TOOL", "ORCH_DISPATCH_CANDIDATE_SHA": self.sha,
+               "ORCH_DISPATCH_CANDIDATE_GENERATION": self.task()["candidate_generation"]}
+        for missing in ("ORCH_DISPATCH_ROLE", "ORCH_RUN_ID"):
+            for command, args in (("start", ["Repair"]), ("progress", ["Tests"]),
+                                  ("handoff", ["Codex2", "Replace"])):
+                with self.subTest(missing=missing, command=command):
+                    self.path.write_bytes(original)
+                    incomplete = {key: value for key, value in env.items() if key != missing}
+                    self.assert_unchanged(command, *args, actor="Codex", CANDIDATE_SHA=sha,
+                                          CANDIDATE_BRANCH="codex/tool", **incomplete)
 
     def test_owner_worker_requires_matching_generation_on_progress_and_handoff(self):
         old_gen = self.task()["candidate_generation"]
