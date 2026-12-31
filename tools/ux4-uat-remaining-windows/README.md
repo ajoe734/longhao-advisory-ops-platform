@@ -675,18 +675,18 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | `UC-02.recovered` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc02_v3` / `verifyUc02PausedNoFallback`) | 改建獨立型錄系譜 `pantheon-model-portfolio-dev10`（不干擾原 `001` 案）：先匯入並三段核准上架較舊 `v3`、再匯入待審 `v4`，以 `member-a` 瀏覽器 `fetch` 實查 `GET /api/v1/member/catalog/portfolios` 完成核准前／核准後／暫停後三點會員可見清單讀回（移除 `?? 3`／`?? null` 預填，拒收 `['v2']` 等退修／隔離版混入） |
 | `UC-04.exception` | 合成事件 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc04_delayed` / `verifyUc04DelayedReadback`) | 透過 `prepare_catalog` wrapper 先建延遲申請並暫切 `legendflow_subscriptions.mode="unknown"`；`verifyUc04DelayedReadback` 與雙端檢核嚴格拒收「已完成」／`completed` 字樣與假回執，確認 `delayed_app != upgrade.application_id` |
 | `X8` | 合成事件 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`x8_replay`／`x8ReplayError`／`_validate_x8_readbacks`） | 待查退款與重放退款是兩筆不同退款，分列記錄。待查退款只做原鍵查回與禁止重送。另一筆已確認退款在夾具內重放同一 PSP 回調，前後各清點一次同租戶、同來源的分錄與送出次數，都必須是同一筆。**固定 `M` 的管理端沒有重放入口**，所以此項不得通過，只能以完整讀回維持未執行 |
-| `UC-03.exception` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc03_no_match` / `verifyUc03NoMatchReadback` / `recordUc03NoMatch`) | 以 `_create_real_no_match_customer` 建立真實 M03 `not_suitable` 評估（HTTP 200 讀回，無 `_nm_read` monkeypatch）；**F10 防誤通過與共用種子移交**：JS 與 Python 兩端收據檢查一律拒絕缺同會員 F10 操作之 `passed`（含缺旗標／`false`／`true`／`--allow-item-failures`），保留誠實 `not_run` 與移交缺件。**歸屬更正見第十三節：這是本卡工具缺口，不需改共用種子** |
+| `UC-03.exception` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc03_no_match` / `verifyUc03NoMatchReadback` / `recordUc03NoMatch`) | `create_no_match_customer` 以正式 API 建立 M03 `not_suitable` 評估，並把該客戶的會員身分 `dev10-no-match-member` 放進合成登入清單。收證器先在 F03 核對單筆排除、歷史與目前的無匹配，再以同一客戶開 F10，核對沒有可申辦的模型、勾選框 0 個、「建立申辦」停用。會員端與審查端的評估時間、評估版次、規則版次與工作區版次必須相同。未執行的舊判讀已移除，見第十四節 |
 | `X3` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.no_match`） | 讀當前同戶的評估與匹配。結論只取適合度詳情的標題欄，必須恰為「不適合」，不再搜尋整頁文字。另驗零候選、停止推薦原因與評估 ID |
 | `UC-07.return` | 資料前置 | `DEV-7` | `tools/ux4-uat-operations-windows/{run_operations.py,operations.mjs}` (`uc07_failed_sig` / `checkUc07Readback` / `verifyUc07FailedSigNoPublication`) | 對齊凍結 `M=7253c900` `report_signature/service.py:672-700`（隔離與有效失敗皆回 `202` 且重開）：強制核對回調 `status == 202`、`body["status"] == "accepted"`（拒收 `"quarantined"`）、`event_id`／`receipt_id`、M07 稽核事件 `reason_code == "provider_verification_failed"`、`state == "ready_to_sign"`、完整分頁（`next_cursor === null`）及 0 筆發布 |
 | `F05` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`runScreen` `F05`） | 修訂稿與已簽模型包分開記錄。收證器自己上傳修訂稿且不代簽，因此此項在固定 `M` 不得通過。未執行時須留下修訂稿的簽署 ID 與簽署檔摘要為空的讀回。`research.tsx:freeze` 送出空 `required_review_ids` 屬 `UX5-RESEARCH` |
 | `UC-12.normal` | 資料前置 | `DEV-8` | `tools/ux4-uat-operations-windows/run_operations.py` (`uc12_mature_s01`) + `tools/ux4-uat-operations-uc08-14/operations.mjs` (`runUc12Normal`) | 夾具端補 2 筆 `now - 45d` 合成 `SourceSignal` 並回撥 `m10._clock`（`finally` 還原）產生 S01 成熟分母（`denominator=2 > 0`）並保留 `UC-12.exception` `insufficient_sample`／`success_rate=None`；雙端收據檢核已強制綁 `mature_cohorts_count > 0`、`rule_version === "v" + rule_number` 與觀察窗。已取得 D8 `operations.mjs` 授權並完成 `runUc12Normal` 切回 S01 後 DOM 讀回（Run `52683251130`/1 通過） |
 | `F07` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.crm_mature`) | 回撥 `m10._clock` 補齊 3 筆 `now - 45d` 之 S01 成熟 cohort（`denominator > 0`） |
 | `flow-sales` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/run_operations.py` (`dev10.crm_mature`) | 工具端已補 S01 成熟 cohort；**移交缺件**：`same_source_upgrade_rate`、`renewal_rate` 與 `service-economics` 成熟分母依賴 M02 到期與 M14 跨期間 `CostStatement`（追 `UX5-KPI`／`UX5-ATTRIBUTION`），未滿觀察期不得補零 |
-| `X10` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.crm_mature.x10_handoff_reason`) | 保留實測 `v1_mature_denominator`（移除 `?? 0` 補零），缺值 `v2_mature_denominator` 保持 `null`；補齊四參 helper 測試。**時鐘移交**：v2 以未來 `effective_from` 當下建立並核准，需推進 M10 時鐘才具雙版成熟分母，保留 `not_run` |
-| `F06` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.f06_unassigned`) | 凍結版 `apps/api/src/modules/crm/ux_sources.py:148-205` 的 `generate_source` 一律指派承辦人，沒有人選時回 `no_assignee`（`origin/dev` 對應 `:413` 的 `_choose`；原件理由字串引用的 `405-417` 是 dev 行號），無公開 API 可產生未指派待認領待辦；`F06` 補齊非空查詢結果與缺前置對照 `original_ids` 後維持誠實 `not_run` |
+| `X10` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.crm_mature.x10_handoff_reason`) | `install_rule_clock` 讓合成 M10 時鐘依標記檔前進三個階段。收證器在畫面核准 v2 後，依序產生 v1 與 v2 各一批名單，等兩批都過觀察期再比較。v2 之前的 v1 成熟分母必須不變。時鐘用完一定還原，缺任一批即失敗，不再記未執行，見第十四節 |
+| `F06` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}` (`dev10.f06_unassigned`) | 固定 `M` 的 `SourceCrmService.generate_source`（`apps/api/src/modules/crm/ux_sources.py`）一律指派承辦人，沒有人選時回 `no_assignee`，沒有公開 API 可產生未指派的 S01 待辦。補齊非空查詢結果與缺前置對照後維持未執行。移交理由已改引函式名稱，不再引用行號 |
 | `F11` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.f11_correction`） | 原發布讀到 `corrected`，另開一筆發布讀到 `withdrawn`，兩者分列。M08 的更正與撤回是互斥終態，同一筆的對照未驗，因此此項在固定 `M` 不得通過 |
-| `X1` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`verifyX1RecipientReceipts`／`_validate_x1_recipients`） | 依 M09 實際欄位（`state`、`accepted_at`、`receipts[].id`、`receipts[].event_id`）逐戶開啟交付與回執。兩戶以上且交付、會員、回執、事件都相異才可通過。目前只有一位模型訂戶，維持未執行並留下該戶原始 ID。**歸屬更正見第十三節：第二位訂戶可由工具夾具建立，不需改 `synthetic_identities.py`** |
-| `X7` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`runCross` `X7`） | 固定 `M` 的交付頁沒有撤除單戶權益的入口，契約頁有「暫停」鈕但有權的主管讀不到該頁（**第十三節更正**），因此此項不得通過。已移除走不到的會員端後續步驟，不再把 HTTP 內容當成畫面。未執行時須留下同版交付、入口數為零及第二戶為空。日後有入口時，會員端應讀 `/api/v1/member/feed` 與 `/api/v1/member/reports/{id}/access` |
+| `X1` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`verifyX1RecipientReceipts`／`_validate_x1_recipients`） | 夾具另建合成會員丙並完成模型訂閱，再用正式流程簽發一份兩戶同收的專用發布（`publish_to_two_members`）。收證器核對同一決策、簽發版本與發布，並逐戶開啟交付與回執。交付、會員、回執、事件都須相異，且等於夾具送出的兩戶。少於兩戶即失敗，不再記未執行，見第十四節 |
+| `X7` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`runCross` `X7`） | 與 `X1` 讀同一份兩戶發布。固定 `M` 的契約頁有逐筆「暫停」鈕：契約作業員可讀頁面但按鈕停用，契約主管具暫停權但讀契約回 `403`，所以此項不得通過。未執行時須留下兩戶交付、契約與權益讀回、停用按鈕及主管遭拒的畫面。日後主管可讀契約時，會員端應讀 `/api/v1/member/feed` 與 `/api/v1/member/reports/{id}/access` |
 | `UC-19.exception` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.uc19_people`） | 只接受 `dev10.uc19_people` 指定的研究版次。缺夾具就維持未執行，不改取其他受阻項目。畫面承辦必須是申報交易的同一人 |
 | `UC-19.return` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.uc19_people` / `uc19Recusable` / `uc19Target` / `uc19Evidence` / `uc19Receipt`） | 核對迴避與改派兩次寫入、證據及版次。改派後切回原承辦，畫面必須仍看得到該列、承辦已是新的人，且沒有任何可用動作。看不到該列視為失敗 |
 | `F19` | 資料前置 | `DEV-9-REM` | `tools/ux4-uat-remaining-windows/{run_operations.py,operations.mjs}`（`dev10.uc19_people`） | `UC-19.entry`、`UC-19.exception`、`UC-19.return`、`UC-19.recovered` 都須通過。人員、資格異動、資格起訖與複核期限須與 `UC-19.entry` 同一筆，資格起日也要與畫面相符 |
@@ -1432,3 +1432,61 @@ for k in ("UC-03.exception", "X8", "F05", "F06", "F11", "X1", "X7", "X10", "flow
 | 21 筆逐案實測或移交 | 9 案有 13.2 節的重現。`X1`、`UC-03.exception` 待修工具。12 案待原件 | 未完成 |
 | 390 列不重不漏，拒絕缺操作與混版 | 只有 `423bc564` 的正式對帳。`ebfdeac6` 只有日誌數字 | 未完成 |
 | 三組工具的失敗反例與隔離回歸 | 工具檔未改，沿用 12.6 節的離線結果。新版原件上的反例未跑 | 未完成 |
+
+### 十四、`X1`、`UC-03.exception`、`X10` 夾具修正與四輪退修對照
+
+**結論：三案的工具缺口已補齊，離線檢查全部通過，但還沒有 Windows 原件，不能算實測通過。** 本節取代第十三節 13.4 的待修清單。`X7` 仍受產品權限阻擋，只改正未執行理由。新版原件由原生收據入口提供前，驗收項 1、2 未完成，本卡不能送審。
+
+#### 14.1 修正內容
+
+舊版為 `fb808f35`（工具檔與 `ebfdeac6` 相同），重現方式見 13.3。新版結果來自本機行程內的完整夾具，產品為固定 `M=7253c900`，沒有開連接埠，也沒有開瀏覽器。
+
+| 案 | 舊版 | 新版夾具讀回 | 收證與判讀 |
+| --- | --- | --- | --- |
+| `UC-03.exception` | 該客戶不在登入清單，收證器沒有 F10 步驟，兩端驗證器一律不准通過 | 登入清單有 `dev10-no-match-member`。會員端與審查端讀到同一次評估（`evaluated_at`、`evaluation_version`、`rule_version`、`version` 皆相同），`no_match`、0 候選，模型方案可受理 | 角色、7 個步驟、6 個必要請求、11 筆斷言與 2 張附加截圖逐筆固定。會員端評估不同、可選模型、按鈕可按、送出申辦，或改記未執行，都拒收 |
+| `X1` | 同版只有 1 位收件人 | 新發布 2 筆 `delivered` 交付，2 位會員、2 筆回執、2 個事件，發布 `recipient_count=2`。會員甲的原評估、`UC-21.recovered` 的未知交付都沒有變 | 決策、事件、簽發版本、簽署、發布與兩戶交付逐一對照回應。不得借用 `flow-model` 的單戶發布 |
+| `X10` | v1 成熟分母 3，v2 沒有樣本 | 三個階段讀回時間與計畫一致。v1、v2 各分派 6 筆、各 2 位業務，成熟分母各 6，版本比較 1 筆。2026-11 的 v1 分母 3 與商機 ID 前後相同。時鐘還原，沒有失敗事件 | 每批的規則版次、分派時間、成熟時間與商機須等於該版樣本。生效時間須落在兩批之間，三者同月。v2 前的分母須等於改規則前讀到的值 |
+| `X7` | 理由寫「沒有撤權入口」 | 契約作業員讀契約與權益 `200`、無可用動作。契約主管兩者都是 `403` | 固定 `M` 不得通過。改核對兩戶交付、停用按鈕與主管遭拒 |
+
+**受控時鐘的範圍：** 只改合成測試宿主的 M10 時鐘，產品檔、資料庫與其他模組的時鐘都不變。規則草擬、模擬、異人核准、產生名單與讀數都由畫面操作。原件以 `original_ids.m10_clock` 記錄三個階段，驗證器會與每次回應的 `as_of` 比對，所以不會被當成真實經過的時間。`X10` 在它之後的項目開始前還原時鐘，中途失敗也會還原。
+
+`X1`、`X7` 的 `start_ref` 仍是矩陣指定的 `model.decision`、`model.delivery`。實際核對的是同一條流程另外簽發的兩戶發布，因為原發布只有一戶，且其他案例依賴它維持一戶。
+
+移除的舊路徑：`UC-03.exception` 的未執行移交判讀、`X1` 與 `X10` 的未執行理由及空值欄位、`X10` 的 `x10_no_draft_entry`／`x10_v2_cohort_count`、`X7` 的 `x7_no_revoke_control`，以及 DEV-9 重複的無匹配客戶建立函式。這三案現在只能通過或失敗。PR `#710` 的三份歷史收據仍依既有摘要例外處理。
+
+#### 14.2 四輪退修對照
+
+三組工具共用同一份清單。「回歸」都在本節版本重跑通過。
+
+| 退修輪次 | 要求 | 目前的約束 | 回歸 |
+| --- | --- | --- | --- |
+| `#738` `d64b6a25`（第四、五節） | 混版、缺操作、會員與分母、`F11`／`X8` 跨筆、`UC-19`／`F19`、`X3`／`flow-control`／`X9` 變異、缺值補零 | 三批同 runner。每個通過案有固定操作。`X10` 不再有可補零的缺值 | `test_reconcile_matrix_strict_bundles_and_rejects_bare_or_forged`、`test_dev10_codex738_mutation_rejections` |
+| `#749` `6fb02c90`（第八節） | 混版、`F05`／`F11`／`X8`／`X1` 假通過、DEV-7／8 缺操作、無關點擊、前置、移交 | `F05`、`F11`、`X7`、`X8` 在 `M` 不得通過。`X1`、`X10` 改記未執行也拒收 | `test_dev10_codex749_forged_passes_and_empty_handoffs`、`test_r4_js_fields_round_trip` |
+| `#749` `9557b0a7`（第 11.1 節六組） | `X10`／`flow-sales`、`X1`／`X7`／`F05`、`F06`、`F07`／`UC-12.normal`、刪除 HTTP 讀回、DEV-7／8 與 `UC-03.exception` | 第二組的綁定改變：`X1`、`X7` 互相綁定同一份兩戶發布，且不得等於 `flow-model` 的發布。`F05` 仍綁 `flow-model` | `test_pr749_six_groups_reconcile_matrix_end_to_end`、DEV-7 `UC-03.exception passes only with…` |
+| `#738` `5710ba18`（①至⑧） | 樣本借用、金額、逐戶清單、認領、快照、必要請求與來源事件、實測值、`#710` 對帳 | ①、③ 改以真正的第二版樣本與第二戶核對，反例改成竄改批次、時鐘、舊分母、決策與簽署 | `test_dev10_samples_bind_ids_responses_and_screen`、`test_real_710_originals_reconcile` |
+
+另對 `UC-03.exception`、`X1`、`X10`、`X7` 逐一刪除每個步驟、請求、斷言與必要原始 ID，全部拒收。逐一改值時，原始 ID 也全部拒收，只有單獨核對 `X7` 時的 `report_version_id` 例外，它在整批核對時須等於 `X1` 的值。仍可改而不被拒收的，是沒有拿來下結論的回應欄位，例如其他發布的交付列、個別業務的筆數與未成熟群組。
+
+用 `423bc564` 的 159 筆真實原件逐案核對新驗證器：154 筆結果不變。拒收的 5 筆是 `UC-03.exception`、`X1`、`X7`、`X10`（本節改了契約）與 `X3`（第 12.5 節已說明）。這只確認其他案例未受影響，舊原件不能當成新版結果。
+
+#### 14.3 驗證與未驗項
+
+| 檢查 | 結果 |
+| --- | --- |
+| `node --test` | DEV-7 `40/40`、DEV-8 `19/19`、DEV-9 `92/92` |
+| DEV-9 `unittest`，以 `.venv` 執行並提供 `#710` 與 R4 歷史原件 | `55/55`，零略過 |
+| 原型收據回歸 | `8/8` |
+| `#710` 四批歷史對帳 | 退出 `0`，`119/6/265` |
+| 固定 `M` 行程內夾具 | DEV-7 `UC-03.exception`、DEV-9 `X1`／`X7`／`X10` 讀回如 14.1 |
+| 三組 Windows Edge 收證 | **未完成。** 推送後由既有工作流執行，結果以原件為準 |
+| 390 列正式對帳 | **未完成。** 需要新版三份原件 |
+
+DEV-7 的案例數由 44 降為 40，因為七個只測舊未執行判讀的案例改成三個新案例，另一個改寫。新案例中，整批收據的竄改情境有 25 個。
+
+| 驗收項 | 狀態 |
+| --- | --- |
+| 21 筆逐案實測或移交 | 未完成。其餘 6 筆未執行案沿用 13.2 節重現（`F05`、`F06`、`F11`、`X7`、`X8`、`flow-sales`），15 筆待新版原件 |
+| 390 列不重不漏，拒絕缺操作與混版 | 未完成，待新版原件 |
+| 三組工具的失敗反例與隔離回歸 | 離線完成。新版原件上的反例未跑 |
+
+母卡兩項驗收維持 `pending`。

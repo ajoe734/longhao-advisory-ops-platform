@@ -3923,11 +3923,21 @@ async function runScreen(ctx) {
 const X7_REASON = "已核對同版發布的兩位會員各自交付。契約頁有逐筆暫停按鈕，但可讀契約的契約作業員不具暫停權，具暫停權的契約主管讀取契約回 403，因此撤權後甲拒讀、乙可讀未驗（對照 qa/test_ux_v4_delivery.py:13-45）";
 
 async function runCross(ctx) {
-  const { standard, upgrade, private: priv, finance, draft, sales } = ctx.records;
+  const { standard, upgrade, model, private: priv, finance, draft, sales } = ctx.records;
   switch (ctx.item.id) {
     case "X1": {
       const signal = ctx.records.dev10.two_members;
       const [{ delivery }] = signal.members;
+      // One decision, signed once, is what every recipient below receives.
+      const signed = await observeJson(
+        ctx,
+        `/api/v1/report-versions/${signal.version}`,
+        () => ctx.visit("analyst", `/report-versions/${signal.version}/sign`),
+      );
+      await waitNotLoading(ctx.page);
+      assert.equal(signed.decision_scope?.decision_case_id, signal.decision, "X1 report version belongs to another decision");
+      await textIncludes(ctx, "x1_signed_version_visible", ctx.page.locator("#main"), signal.version);
+      await textIncludes(ctx, "x1_decision_event_visible", ctx.page.locator("#main"), signed.decision_scope.event_id);
       const pubData = await observeJson(
         ctx,
         `/api/v1/publications/${signal.publication}`,
@@ -3960,6 +3970,9 @@ async function runCross(ctx) {
       }
       ctx.item.original_ids = {
         decision_id: signal.decision,
+        decision_event_id: signed.decision_scope.event_id,
+        report_version_id: signal.version,
+        signature_id: signed.signature_id,
         publication_id: signal.publication,
         delivery_id: delivery,
         recipient_count: x1Res.recipientCount,
@@ -4693,7 +4706,8 @@ async function runCross(ctx) {
         const batches = {};
         for (const [stage, number] of [["v1_batch", 1], ["v2_batch", v2RuleVersion]]) {
           reach(stage);
-          const source = await observeJson(ctx, "/api/v1/crm/sources/S01", () => ctx.visit("sales-supervisor", "/crm/worklists"));
+          const source = await observeJson(ctx, "/api/v1/crm/sources/S01",
+            () => ctx.visit("sales-supervisor", "/crm/worklists"), null, 200, "GET", "sales-supervisor");
           await waitNotLoading(ctx.page);
           same(ctx, `x10_${stage}_clock`, source.as_of, clock[stage], "data");
           const activeRow = ctx.page.locator(".m10-table-scroll tbody tr").filter({

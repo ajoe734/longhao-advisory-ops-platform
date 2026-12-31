@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import {
   checkDraftIsolation,
   closedPolicyScopes,
   withF17Hold,
+  withRuleClock,
   provePolicyReturn,
   materialUseProof,
   submitMaterialUse,
@@ -345,7 +346,7 @@ test("finalizeItemOutcome turns observed errors into failed even when explicitly
   assert.equal(itemClean.status, "not_run");
 
   const itemFailedAssert = mkBase();
-  itemFailedAssert.assertions.push({ check: "x7_no_revoke_control", kind: "dom", passed: false, expected: 403, actual: 200 });
+  itemFailedAssert.assertions.push({ check: "x7_supervisor_suspend_buttons", kind: "dom", passed: false, expected: 0, actual: 1 });
   const rAssert = finalizeItemOutcome(itemFailedAssert, { explicitlyNotRun: true });
   assert.equal(rAssert.failed, true);
   assert.equal(itemFailedAssert.status, "failed");
@@ -455,6 +456,9 @@ function recipientRow(n, changes = {}) {
   };
 }
 
+/** What the fixture recorded when it sent the publication to member n. */
+const sentTo = n => ({ customer: uid(n * 10 + 2), delivery: uid(n * 10 + 1), entitlement: uid(n * 10 + 5), receipt: uid(n * 10 + 3), receipt_event: uid(n * 10 + 4) });
+
 function callbackReplay(changes = {}) {
   return {
     available: true, refund_id: uid(81), callback_refund_id: uid(81),
@@ -485,9 +489,14 @@ test("X8 counts every posting and submission of the same callback before and aft
 test("F2 business verifiers enforce X1, X7, X8, X9, X10, flow-sales and flow-control invariants", () => {
   const h = "a".repeat(64);
   // X1: the frozen M09 list returns state, accepted_at and receipts[].id/event_id, not status or acceptance_id.
-  const x1 = rows => verifyX1RecipientReceipts(rows, uid(1), h);
+  const x1 = (rows, members = [1, 2]) => verifyX1RecipientReceipts(rows, { publication: uid(1), content: h, members: members.map(sentTo) });
   assert.equal(x1([]).outcome, "failed");
-  assert.equal(x1([recipientRow(1)]).outcome, "not_run");
+  // One recipient, an unknown recipient or a member without a row is not the publication the fixture sent.
+  assert.equal(x1([recipientRow(1)]).outcome, "failed");
+  assert.equal(x1([recipientRow(1)], [1]).outcome, "failed");
+  assert.equal(x1([recipientRow(1), recipientRow(2)], [1, 3]).outcome, "failed");
+  assert.equal(x1([recipientRow(1), recipientRow(2), recipientRow(3)]).outcome, "failed");
+  assert.equal(x1([recipientRow(2), recipientRow(1)]).outcome, "passed");
   const two = x1([recipientRow(1), recipientRow(2)]);
   assert.equal(two.outcome, "passed");
   assert.deepEqual(two.recipients.map(r => [r.delivery_id, r.receipt_id, r.event_id, r.state]),
@@ -522,7 +531,7 @@ test("F2 business verifiers enforce X1, X7, X8, X9, X10, flow-sales and flow-con
 
   // X10
   const mktClean = { cohorts: [{ salespeople: [], opportunity_ids: [] }], comparisons: [] };
-  assert.equal(verifyX10DualVersionMatureCohorts({ cohorts: [], comparisons: [] }, 1, 2, mktClean).outcome, "not_run");
+  assert.equal(verifyX10DualVersionMatureCohorts({ cohorts: [], comparisons: [] }, 1, 2, mktClean).outcome, "failed");
   assert.equal(verifyX10DualVersionMatureCohorts({
     cohorts: [
       { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, denominator: 0, success_rate: 0.5 },
@@ -629,14 +638,14 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
   assert.match(source, /finalizeItemOutcome\(item,/);
   assert.match(source, /\["S02", "S03", "S04", "S05", "S06", "S07", "S01"\]/);
   assert.doesNotMatch(source, /analytics_visible.*指標口徑/);
-  assert.match(source, /verifyX1RecipientReceipts\(samePub, model\.publication, model\.content\)/);
+  assert.match(source, /verifyX1RecipientReceipts\(samePub, signal\)/);
   assert.doesNotMatch(source, /planData\?\.evidence_pack\?\.sha256 \?\? "SHA-256"/);
   assert.match(source, /if \(await submittedDetails\.count\(\) === 0\)/);
   assert.match(source, /if \(await returnedAssign\.count\(\) === 0\)/);
 });
 
 // Formal caller tests invoking dispatchItem directly (in-memory fake Playwright page/ctx)
-function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByRoute = {}, hasSecondTenant = true, hasDraftDetails = false }) {
+function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByRoute = {}, hasSecondTenant = true, repoDir }) {
   let currentRole = null;
   let currentRoute = "/";
   let currentMainText = "";
@@ -723,7 +732,6 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
       },
       count: async () => {
         const s = String(selectorOrText);
-        if (s.includes("建立下一版草稿")) return hasDraftDetails ? 1 : 0;
         if (s.includes("attachments") || s.includes("附件")) return 0;
         if (s.includes("查看來源規則與候選")) return 0;
         if (s.includes("向 PSP 送出已核准退款")) return 0;
@@ -775,6 +783,7 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
     item,
     page,
     records,
+    repoDir,
     scenarios: {},
     async visit(role, route) {
       currentRole = role;
@@ -783,6 +792,7 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
       const count = (roleCountMap.get(`${role}:${route}`) || 0) + 1;
       roleCountMap.set(`${role}:${route}`, count);
       const res = routeHandler("visit", { role, route, count });
+      pendingResponseQueue = []; // A listener never sees a response that arrived before the navigation.
       currentMainText = res?.text ?? (textByRoute[`${role}:${route}`] ?? "");
       for (const r of res?.responses || []) emitResponse(r);
       return "goto";
@@ -997,23 +1007,48 @@ function exportItem({ item, isNotRun }) {
 
 const DELIVERY_HEADER = "main.m09-stack header.m09-panel";
 
-function deliveryPage({ rows, revokeControl = 0 }) {
-  let opened = null;
+const CONTRACT = uid(70);
+const SUSPEND_DENIED = "不具暫停權限的原因由伺服器決定，按鈕不可操作。";
+
+function deliveryPage({ rows, enabledSuspend = 0, supervisorStatus = 403, supervisorButtons = 0, members = [1, 2], scope = uid(2) }) {
+  let opened = null, viewer = null;
   const receiptLine = r => `回執 ${r.receipts[0]?.id} · 事件 ${r.receipts[0]?.event_id}`;
   const at = "2026/12/30 上午8:00:00";
   const listed = `通路交付 發布 ${uid(1)} 會員 ID 共 ${rows.length} 筆 · 未知 0 · 失敗 0 · 停止 0 · 已送達 ${rows.length} 更新回執 `
     + `快照時間：${at}・共 ${rows.length} 筆 逐客戶、逐渠道投遞狀態 操作 `
     + rows.map(r => `${r.publication_id} 交付 ${r.id} ${r.customer_id.slice(0, 8)}… legendflow 已送達 ${at} 未提供 ${at} 未提供 ${r.provider_message_ref} — 查看原始回執與對帳`).join(" ")
     + " 安全執行模式 本機環境";
+  const right = { contract_id: CONTRACT, service_code: "model_signal_subscription", state: "active", version: 2, allowed_actions: [] };
   return {
-    records: { model: { decision: uid(2), publication: uid(1), delivery: uid(11), content: "a".repeat(64), version: uid(3) } },
+    records: {
+      support: { evidence: uid(71) },
+      dev10: { two_members: {
+        decision: uid(2), publication: uid(1), content: "a".repeat(64), version: uid(3), contract: CONTRACT, members: members.map(sentTo),
+      } },
+    },
     routeHandler(op, info) {
-      if (op === "visit" && info.role === "service-agent") {
-        return { text: uid(1), responses: [{ url: `/api/v1/publications/${uid(1)}`, status: 200,
-          body: { id: uid(1), report_version_id: uid(3), state: "published", recipient_count: rows.length } }] };
+      if (op !== "visit") return {};
+      viewer = info.role;
+      if (info.role === "analyst") {
+        return { text: `簽署確認 ${uid(3)} 決策事件 ${uid(4)}`, responses: [{ url: `/api/v1/report-versions/${uid(3)}`, status: 200,
+          body: { id: uid(3), state: "signed", signature_id: uid(6), decision_scope: { decision_case_id: scope, event_id: uid(4) } } }] };
       }
-      if (op === "visit") return { text: listed, responses: [{ url: "/api/v1/deliveries", status: 200, body: { items: rows } }] };
-      return {};
+      if (info.role === "service-agent") {
+        return { text: uid(1), responses: [{ url: `/api/v1/publications/${uid(1)}`, status: 200,
+          body: { id: uid(1), report_version_id: uid(3), signature_id: uid(6), state: "published", recipient_count: rows.length } }] };
+      }
+      if (info.route === `/contracts/${CONTRACT}`) {
+        const url = `/api/v1/contracts/${CONTRACT}`;
+        if (info.role === "contract-supervisor") return { text: "契約明細 無權限查看此契約。", responses: [{ url, status: supervisorStatus, body: {} }] };
+        return {
+          text: `契約與權限明細 契約編號 ${CONTRACT} 狀態 effective 服務權限明細 model_signal_subscription active ${at} ～ ${at} ${uid(72)} 暫停 ${SUSPEND_DENIED}`,
+          responses: [
+            { url, status: 200, body: { id: CONTRACT, customer_id: uid(12), state: "effective" } },
+            { url: `/api/v1/customers/${uid(12)}/entitlements`, status: 200, body: { items: [{ ...right, id: uid(15) }] } },
+          ],
+        };
+      }
+      return { text: listed, responses: [{ url: "/api/v1/deliveries", status: 200, body: { items: rows } }] };
     },
     cellText: selector => {
       if (!selector.includes(DELIVERY_HEADER) && !selector.startsWith("text:")) return undefined;
@@ -1028,34 +1063,41 @@ function deliveryPage({ rows, revokeControl = 0 }) {
         loc.count = async () => rows.length;
         loc.filter = ({ hasText }) => ({ getByRole: () => ({ click: async () => { opened = hasText; } }) });
       }
-      if (selector.startsWith("role:button:/撤除單戶權益")) loc.count = async () => revokeControl;
+      if (selector === "role:button:暫停") {
+        loc.all = async () => [{ isEnabled: async () => enabledSuspend > 0 }];
+        loc.count = async () => viewer === "contract-supervisor" ? supervisorButtons : 1;
+      }
     },
   };
 }
 
-test("R3 formal caller tests: X1 opens each recipient's own receipt and X7 records the missing revoke control", async () => {
-  const single = makeFakeCtx("X1", deliveryPage({ rows: [recipientRow(1)] }));
-  await dispatchItem(single.ctx);
-  assert.equal(single.isNotRun(), true);
-  assert.equal(single.item.original_ids.recipients[0].receipt_id, uid(13));
-  exportItem(single);
-
+test("R3 formal caller tests: X1 opens each member's own receipt and X7 records who may neither read nor suspend", async () => {
   const both = makeFakeCtx("X1", deliveryPage({ rows: [recipientRow(1), recipientRow(2)] }));
   await dispatchItem(both.ctx);
   assert.equal(both.isNotRun(), false);
   assert.deepEqual(both.item.ui_interactions.map(s => s.detail), [uid(11), uid(21)]);
   exportItem(both);
 
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X1", deliveryPage({ rows: [recipientRow(1)] })).ctx),
+    /X1 verification failed: expected the deliveries of 2 members, got 1/);
   await assert.rejects(() => dispatchItem(makeFakeCtx("X1", deliveryPage({
     rows: [recipientRow(1), recipientRow(2, { receipts: [] })],
   })).ctx), /X1 verification failed: delivery .* without its own receipt/);
 
-  const x7 = makeFakeCtx("X7", deliveryPage({ rows: [recipientRow(1)] }));
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X1", deliveryPage({ rows: [recipientRow(1), recipientRow(2)], scope: uid(9) })).ctx),
+    /X1 report version belongs to another decision/);
+
+  const rows = [recipientRow(1), recipientRow(2)];
+  const x7 = makeFakeCtx("X7", deliveryPage({ rows }));
   await dispatchItem(x7.ctx);
   assert.equal(x7.isNotRun(), true);
-  assert.equal(x7.item.original_ids.member_b_delivery, null);
+  assert.deepEqual([x7.item.original_ids.member_b_delivery, x7.item.original_ids.suspended_entitlement_id], [uid(21), null]);
   exportItem(x7);
-  await assert.rejects(() => dispatchItem(makeFakeCtx("X7", deliveryPage({ rows: [recipientRow(1)], revokeControl: 1 })).ctx), /x7_no_revoke_control/);
+  // Any of these would mean the product now lets someone suspend from the page, so the reason no longer holds.
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X7", deliveryPage({ rows, enabledSuspend: 1 })).ctx), /x7_operator_enabled_suspend_buttons/);
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X7", deliveryPage({ rows, supervisorStatus: 200 })).ctx), /GET \/api\/v1\/contracts/);
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X7", deliveryPage({ rows, supervisorButtons: 1 })).ctx), /x7_supervisor_suspend_buttons/);
+  await assert.rejects(() => dispatchItem(makeFakeCtx("X7", deliveryPage({ rows: [recipientRow(1)] })).ctx), /x7_second_delivery_visible/);
 });
 
 test("R3 formal caller tests: X8 keeps the pending and the replayed refund apart and never claims a replay on screen", async () => {
@@ -1223,96 +1265,116 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   const performancePage = (cohorts, comparison = "目前缺少相同方案、月份、客群、活動與觀察期的成熟比較樣本。") => "業務績效與篩選品質 S01 新客留資 "
     + cohorts.map(c => `${c.offer}・v${c.rule_number}・${c.month} s／c・7 天觀察期 業務 指派數 來源整體 ${c.assigned}（${c.immature} 未成熟） ${cell(c)} 1・50% 下鑽 ${c.opportunity_ids.length} 筆機會`).join(" ")
     + ` 篩選品質 版本 方案／期間／客群 規則版本比較 ${comparison} 漏斗看板`;
-  const recent = cohort(1, [1, 2, 3, 4], { month: "2026-12", mature: false });
-  const supCohorts = {
-    source: "S01", cohorts: [cohort(1, [11, 12, 13, 14, 15]), cohort(2, [21, 22, 23, 24, 25, 26]), recent],
-    comparisons: [{ offer: "o", month: "2026-11", segment: "s", campaign: "c", baseline_number: 1, current_number: 2, review_required: false }],
+  const history = cohort(1, [31, 32, 33]);
+  const recent = mature => cohort(1, [1, 2, 3, 4], { month: "2026-12", mature });
+  const clock = {
+    effective_from: "2027-01-03T02:00:00.000000Z", v1_batch: "2027-01-02T02:00:00.000000Z",
+    v2_batch: "2027-01-04T02:00:00.000000Z", matured: "2027-01-21T02:00:00.000000Z",
   };
-  const drafted = { number: 2, effective_from: "2026-11-01T00:00:00.000000Z", settings: { maturity_days: 7, minimum_sample: 3, minimum_signals: 1, renewal_window_days: null } };
+  const january = { month: "2027-01" };
+  const five = cohort(1, [11, 12, 13, 14, 15], january), six = cohort(2, [21, 22, 23, 24, 25, 26], january);
+  const supCohorts = {
+    source: "S01", as_of: clock.matured, cohorts: [history, recent(true), five, six],
+    comparisons: [{ offer: "o", month: "2027-01", segment: "s", campaign: "c", baseline_number: 1, current_number: 2, review_required: false }],
+  };
+  const drafted = { number: 2, effective_from: clock.effective_from, settings: { maturity_days: 7, minimum_sample: 3, minimum_signals: 1, renewal_window_days: null } };
+  const rulesPath = "/api/v1/crm/sources/S01/rules";
   // `shown` is what the panels display. It differs from the API only in the counterexamples.
-  const makeX10 = ({ api = supCohorts, shown = api.cohorts, hasDraftDetails = true } = {}) => makeFakeCtx("X10", {
-    records: x10Records,
-    cellText: (selector, text) => {
-      if (selector.includes("m10-table-scroll tbody tr")) {
-        if (selector.endsWith("td:nth(0)")) return "v2";
-        if (selector.endsWith("td:nth(2)")) return "已核准";
-      }
-      const panel = /m10-panel:nth\((\d+)\)/.exec(selector);
-      if (!panel) return;
-      const c = shown[Number(panel[1])];
-      if (selector.endsWith(">>h3")) return c ? `${c.offer}・v${c.rule_number}・${c.month}` : text;
-      if (selector.endsWith(">>td:nth(1)")) return c ? cell(c) : text;
-    },
-    hasDraftDetails,
-    control(loc, selector) {
-      if (selector === "label:篩選已處理結果的規則版本") loc.count = async () => 1;
-    },
-    routeHandler: (op, info) => {
-      const target = String(info.target ?? "");
-      if (op === "click" && target.includes("儲存草稿")) {
-        return {
-          text: "S01 v2 草稿",
+  const makeX10 = ({ api = supCohorts, shown = api.cohorts, asOf = clock, activeRule = { v1_batch: 1, v2_batch: 2 }, batches = { 1: five, 2: six }, approvedText = "已核准" } = {}) => {
+    const repoDir = mkdtempSync(join(tmpdir(), "ux4-x10-"));
+    // The fake server reads the same marker files as install_rule_clock.
+    const stage = () => ["matured", "v2_batch", "v1_batch"].find(name => existsSync(join(repoDir, `.x10-clock-${name}`)));
+    let approved = false, receipt = "";
+    const built = makeFakeCtx("X10", {
+      records: { sales: { S01: [1, 2, 3, 4].map(uid) }, dev10: { rule_clock: clock } },
+      repoDir,
+      cellText: (selector, text) => {
+        if (selector.startsWith("text:/^已處理")) return receipt;
+        if (selector.includes("m10-table-scroll tbody tr")) {
+          if (selector.endsWith("td:nth(0)")) return "v2";
+          if (selector.endsWith("td:nth(2)")) return stage() ? "生效中" : approvedText;
+        }
+        const panel = /m10-panel:nth\((\d+)\)/.exec(selector);
+        if (!panel) return;
+        const c = shown[Number(panel[1])];
+        if (selector.endsWith(">>h3")) return c ? `${c.offer}・v${c.rule_number}・${c.month}` : text;
+        if (selector.endsWith(">>td:nth(1)")) return c ? cell(c) : text;
+      },
+      control(loc, selector) {
+        if (selector === "label:篩選已處理結果的規則版本") loc.count = async () => 1;
+      },
+      routeHandler: (op, info) => {
+        const target = String(info.target ?? "");
+        const now = stage();
+        const source = { source: "S01", as_of: now ? asOf[now] : "2026-12-31T00:00:00.000000Z", active_rule: activeRule[now] ?? 1, rules: [{ number: 1, revision: 1 }] };
+        const rule = (action, ifMatch, status, revision, extra = {}) => ({
+          text: "S01 v2",
           responses: [
-            {
-              method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
-              request_body: { action: "draft", number: 2, effective_from: "2026-11-01T00:00:00.000Z", settings: { maturity_days: 7, minimum_sample: 3, minimum_signals: 1 } },
-              body: { ...drafted, status: "draft", revision: 1 },
-            },
-            { url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }, { number: 2, revision: 1 }] } },
+            { method: "POST", url: rulesPath, status: 200, if_match: `"${ifMatch}"`, request_body: { action, number: 2, ...extra }, body: { ...drafted, status, revision } },
+            { url: "/api/v1/crm/sources/S01", status: 200, body: source },
           ],
-        };
-      }
-      if (op === "click" && target.includes("模擬")) {
-        return {
-          text: "S01 v2 已模擬",
-          responses: [
-            {
-              method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
-              request_body: { action: "simulate", number: 2 }, body: { ...drafted, status: "simulated", revision: 2 },
-            },
-            { url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }, { number: 2, revision: 2 }] } },
-          ],
-        };
-      }
-      if (op === "click" && target.includes("核准生效排程")) {
-        return {
-          text: "S01 v2 已核准",
-          responses: [
-            {
-              method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"',
-              request_body: { action: "approve", number: 2 }, body: { ...drafted, status: "approved", revision: 3 },
-            },
-            { url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }, { number: 2, revision: 3 }] } },
-          ],
-        };
-      }
-      if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
-        const comparison = api.comparisons.length ? "o／2026-11／s／c v1 → v2 未觀察到全體可比業務同步下降" : undefined;
-        return { text: performancePage(shown, comparison), responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: api }] };
-      }
-      if (op === "visit" && info.role === "marketing" && info.route === "/crm/funnel") {
-        return { text: "marketing", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200,
-          body: { source: "S01", cohorts: api.cohorts.map(c => ({ ...c, salespeople: [], opportunity_ids: [] })), comparisons: [] } }] };
-      }
-      return { text: "S01", responses: [{ url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }] } }] };
-    },
-  });
-  await valid(makeX10());
-  const x10NoDraft = makeX10({ hasDraftDetails: false });
-  await dispatchItem(x10NoDraft.ctx);
-  assert.equal(x10NoDraft.isNotRun(), true);
-  assert.deepEqual([x10NoDraft.item.original_ids.v1_mature_denominator, x10NoDraft.item.original_ids.v2_mature_denominator], [null, null]);
-  const [five, six] = supCohorts.cohorts;
-  const x10Handoff = makeX10({ api: { source: "S01", cohorts: [five, recent], comparisons: [] } });
-  await dispatchItem(x10Handoff.ctx);
-  assert.equal(x10Handoff.isNotRun(), true);
-  assert.equal(x10Handoff.item.original_ids.v2_mature_denominator, null);
-  exportItem(x10Handoff);
+        });
+        if (op === "click" && target.includes("儲存草稿")) {
+          return rule("draft", 1, "draft", 1, { effective_from: "2027-01-03T02:00:00.000Z", settings: { maturity_days: 7, minimum_sample: 3, minimum_signals: 1 } });
+        }
+        if (op === "click" && target.includes("模擬")) return rule("simulate", 1, "simulated", 2);
+        if (op === "click" && target.includes("核准生效排程")) { approved = true; return rule("approve", 2, "approved", 3); }
+        if (op === "click" && target.includes("產生名單並公平分派")) {
+          assert.ok(approved && now, "a batch needs the approved rule and the moved clock");
+          const number = now === "v1_batch" ? 1 : 2;
+          const made = batches[number].opportunity_ids;
+          receipt = `已處理 ${made.length} 筆，分派 ${made.length} 筆。`;
+          return { responses: [{
+            method: "POST", url: "/api/v1/crm/sources/S01/generations", status: 201, if_match: `"${number === 1 ? 1 : 3}"`, request_body: { number },
+            body: { decisions: made.map(opportunity_id => ({
+              rule_number: number, reason: "assigned", customer_id: uid(5), opportunity_id, owner_id: uid(901), assigned_at: clock[now],
+              mature_at: `2027-01-${number === 1 ? "09" : "11"}T02:00:00.000000Z`,
+            })) },
+          }] };
+        }
+        if (op === "visit" && info.route === "/crm/funnel") {
+          const url = "/api/v1/crm/sources/S01/cohorts";
+          if (info.role === "marketing") {
+            return { text: "marketing", responses: [{ url, status: 200,
+              body: { ...api, cohorts: api.cohorts.map(c => ({ ...c, salespeople: [], opportunity_ids: [] })), comparisons: [] } }] };
+          }
+          if (now !== "matured") {
+            return { text: "S01", responses: [{ url, status: 200, body: { source: "S01", as_of: source.as_of, cohorts: [history, recent(false)], comparisons: [] } }] };
+          }
+          const comparison = api.comparisons.length ? "o／2027-01／s／c v1 → v2 未觀察到全體可比業務同步下降" : undefined;
+          return { text: performancePage(shown, comparison), responses: [{ url, status: 200, body: { ...api, as_of: asOf.matured } }] };
+        }
+        return { text: "S01", responses: [{ url: "/api/v1/crm/sources/S01", status: 200, body: source }] };
+      },
+    });
+    return { ...built, repoDir, markers: () => readdirSync(repoDir) };
+  };
+  const x10 = makeX10();
+  await valid(x10);
+  assert.deepEqual(x10.markers(), [], "the synthetic clock must be given back");
   const sized = (c, n) => ({ ...c, sample: n, denominator: n });
-  await invalid("X10 swapped", makeX10({ shown: [sized(five, 6), sized(six, 5)] }), /x10_v1_mature_denominator_visible/);
-  await invalid("X10 tenfold", makeX10({ shown: [sized(five, 50), sized(six, 60)] }), /x10_v1_mature_denominator_visible/);
-  await invalid("X10 wrong version", makeX10({ shown: [{ ...five, rule_number: 2 }, { ...six, rule_number: 1 }] }), /x10_v1_mature_denominator_visible/);
-  await assert.rejects(() => dispatchItem(makeX10({ shown: [five] }).ctx), /x10_v2_mature_denominator_visible/);
+  const [older, december] = supCohorts.cohorts;
+  const page = (...rows) => ({ shown: [older, december, ...rows] });
+  await invalid("X10 swapped", makeX10(page(sized(five, 6), sized(six, 5))), /x10_v1_mature_denominator_visible/);
+  await invalid("X10 tenfold", makeX10(page(sized(five, 50), sized(six, 60))), /x10_v1_mature_denominator_visible/);
+  await invalid("X10 wrong version", makeX10(page({ ...five, rule_number: 2 }, { ...six, rule_number: 1 })), /x10_v1_mature_denominator_visible/);
+  const { effective_from: _, ...stages } = clock;
+  for (const [title, options, pattern] of [
+    ["v2 not shown", page(five), /x10_v2_mature_denominator_visible/],
+    ["older denominator changed", { shown: [sized(older, 2), december, five, six] }, /x10_history_mature_denominator_visible/],
+    ["older denominator changed in the response too", { api: { ...supCohorts, cohorts: [sized(older, 2), december, five, six] } }, /x10_history_mature_denominator_visible/],
+    ["older cohort missing", { api: { ...supCohorts, cohorts: [december, five, six] } }, /history cohort missing/],
+    ["no comparison", { api: { ...supCohorts, comparisons: [] } }, /comparisons missing pair/],
+    ["v2 has no sample", { api: { ...supCohorts, cohorts: [older, december, five] } }, /lacks positive mature denominators/],
+    ["cohort of another batch", { batches: { 1: five, 2: older } }, /x10_v2_batch_is_the_cohort/],
+    ["clock did not move", { asOf: { ...stages, v1_batch: "2026-12-31T00:00:00.000000Z" } }, /x10_v1_batch_clock/],
+    ["another clock at the end", { asOf: { ...stages, matured: "2027-01-22T02:00:00.000000Z" } }, /x10_matured_clock/],
+    ["v2 already in force before the batches", { approvedText: "生效中" }, /x10_v2_approved_visible/],
+  ]) {
+    const attempt = makeX10(options);
+    await assert.rejects(() => dispatchItem(attempt.ctx), pattern, title);
+    assert.deepEqual(attempt.markers(), [], `${title}: the clock must be given back after a failure`);
+  }
 
   // flow-sales: healthy API with upgrade=7, renewal=9, DOM omitting renewal=9 must fail
   const [customer, standardApp, standardContract, upgradeApp, upgradeContract] = [31, 32, 33, 34, 35].map(uid);
@@ -1320,7 +1382,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
     standard: { opportunity_id: uid(30), customer_id: customer, application_id: standardApp, contract_id: standardContract, conversion_id: uid(36) },
     sales: { S01: [1, 2, 3, 4].map(uid) }, upgrade: { application_id: upgradeApp, contract_id: upgradeContract },
   };
-  const salesCohorts = [cohort(1, [41, 42, 43, 44], { offer: "model" }), recent];
+  const salesCohorts = [cohort(1, [41, 42, 43, 44], { offer: "model" }), recent(false)];
   const contracts = {
     [standardContract]: { id: standardContract, application_id: standardApp, customer_id: customer, preceding_contract_id: null },
     [upgradeContract]: { id: upgradeContract, application_id: upgradeApp, customer_id: customer, preceding_contract_id: standardContract },
@@ -1767,51 +1829,44 @@ test("R5 version token, entity-ID-as-version collision, and assertion token help
 });
 
 test("R5 X10 rejects substring v20 or missing approved status in RuleTable row", async () => {
-  const x10Records = { sales: { S01: "s01-id" } };
-  const supCohorts = {
-    cohorts: [
-      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, sample: 8, denominator: 5, success_rate: 0.4, maturity_days: 7, opportunity_ids: ["1"] },
-      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, sample: 8, denominator: 6, success_rate: 0.5, maturity_days: 7, opportunity_ids: ["2"] },
-    ],
-    comparisons: [{ offer: "o", month: "m", segment: "s", campaign: "c", baseline_number: 1, current_number: 2 }],
-  };
   const makeBadX10 = (verCell, statusCell) => makeFakeCtx("X10", {
-    records: x10Records,
-    hasDraftDetails: true,
-    cellText: (selector, text) => {
-      if (selector.includes("m10-table-scroll tbody tr")) {
-        if (selector.endsWith("td:nth(0)")) return verCell;
-        if (selector.endsWith("td:nth(2)")) return statusCell;
-      }
-      const panel = /m10-panel:nth\((\d+)\)/.exec(selector);
-      if (!panel) return;
-      const [version, , denominator] = (text.split(" / ")[Number(panel[1])] ?? "").split(" ");
-      if (selector.endsWith(">>h3")) return "o・" + version + "・m";
-      if (selector.endsWith(">>td:nth(1)")) return "8／" + denominator;
+    records: { sales: { S01: "s01-id" }, dev10: { rule_clock: { effective_from: "2027-01-03T02:00:00.000000Z" } } },
+    repoDir: tmpdir(),
+    cellText: selector => {
+      if (!selector.includes("m10-table-scroll tbody tr")) return undefined;
+      return selector.endsWith("td:nth(0)") ? verCell : selector.endsWith("td:nth(2)") ? statusCell : undefined;
     },
     routeHandler: (op, info) => {
       const target = String(info.target ?? "");
-      if (op === "click" && target.includes("儲存草稿")) {
-        return { text: "S01 v2 草稿", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft", revision: 1 } }] };
+      const step = [["儲存草稿", "draft", 1, 1], ["模擬", "simulate", 1, 2], ["核准生效排程", "approve", 2, 3]].find(([button]) => target.includes(button));
+      if (op === "click" && step) {
+        const [, action, ifMatch, revision] = step;
+        return { responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: `"${ifMatch}"`,
+          request_body: { action, number: 2 }, body: { number: 2, revision } }] };
       }
-      if (op === "click" && target.includes("模擬")) {
-        return { text: "S01 v2 已模擬", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated", revision: 2 } }] };
-      }
-      if (op === "click" && target.includes("核准生效排程")) {
-        return { text: "S01 v2 已核准", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"', request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved", revision: 3 } }] };
-      }
-      if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
-        return { text: "v1 分母 5 / v2 分母 6", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: supCohorts }] };
-      }
-      if (op === "visit" && info.role === "marketing" && info.route === "/crm/funnel") {
-        return { text: "marketing", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { cohorts: [], comparisons: [] } }] };
+      if (op === "visit" && info.route === "/crm/funnel") {
+        return { text: "v1", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { cohorts: [{ rule_number: 1, success_rate: 0.5 }], comparisons: [] } }] };
       }
       return { text: "S01", responses: [{ url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }] } }] };
     },
   });
-  await assert.rejects(() => dispatchItem(makeBadX10("v20", "已核准").ctx), /x10_v2_approved_visible/);
-  await assert.rejects(() => dispatchItem(makeBadX10("v2", "草稿").ctx), /x10_v2_approved_visible/);
-  await dispatchItem(makeBadX10("v2", "生效中").ctx);
+  for (const [version, status] of [["v20", "已核准"], ["v2", "草稿"], ["v2", "生效中"]]) {
+    await assert.rejects(() => dispatchItem(makeBadX10(version, status).ctx), /x10_v2_approved_visible/, `${version} ${status}`);
+  }
+});
+
+test("withRuleClock reaches each stage once and always gives the clock back", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ux4-clock-"));
+  assert.equal(await withRuleClock(dir, async reach => {
+    reach("v1_batch");
+    reach("v2_batch");
+    assert.deepEqual(readdirSync(dir).sort(), [".x10-clock-v1_batch", ".x10-clock-v2_batch"]);
+    assert.throws(() => reach("v1_batch"), /EEXIST/);
+    return "read";
+  }), "read");
+  assert.deepEqual(readdirSync(dir), []);
+  await assert.rejects(withRuleClock(dir, async reach => { reach("matured"); throw new Error("page failed"); }), /page failed/);
+  assert.deepEqual(readdirSync(dir), []);
 });
 
 test("unknown refund binds execution ETag, body and impact to one two-phase refund", () => {
@@ -3710,32 +3765,14 @@ test("PR625-R3 B6 KPIs and A4 F21 fail when bound sources, unavailable label, or
 });
 
 test("DEV-10 remaining pure verifiers keep missing samples and reversals not_run", () => {
-  // X10: missing comparison / immature v2 denominator must stay not_run WITHOUT zero-filling v1 or returning vundefined
-  const x10Immature = verifyX10DualVersionMatureCohorts(
-    {
-      cohorts: [
-        { rule_number: 1, denominator: 6, success_rate: 0.5 },
-        { rule_number: 2, denominator: 0, success_rate: null },
-      ],
-      comparisons: [],
-    },
-    1,
-    2,
-    { cohorts: [], comparisons: [] },
-  );
-  assert.equal(x10Immature.outcome, "not_run");
-  assert.equal(x10Immature.v1MatureDenominator, 6);
-  assert.equal(x10Immature.v2MatureDenominator, 0);
-  assert.ok(!x10Immature.reason.includes("vundefined"), x10Immature.reason);
-  const x10MissingV2 = verifyX10DualVersionMatureCohorts(
-    { cohorts: [{ rule_number: 1, denominator: 3, success_rate: null }], comparisons: [] },
-    1,
-    2,
-    { cohorts: [], comparisons: [] },
-  );
-  assert.equal(x10MissingV2.outcome, "not_run");
-  assert.equal(x10MissingV2.v1MatureDenominator, 3);
-  assert.equal(x10MissingV2.v2MatureDenominator, null);
+  // X10 now generates both samples itself, so a missing one is a failure and never a hand-over.
+  for (const cohorts of [
+    [{ rule_number: 1, denominator: 6, success_rate: 0.5 }, { rule_number: 2, denominator: 0, success_rate: null }],
+    [{ rule_number: 1, denominator: 3, success_rate: null }],
+  ]) {
+    const missing = verifyX10DualVersionMatureCohorts({ cohorts, comparisons: [] }, 1, 2, { cohorts: [], comparisons: [] });
+    assert.deepEqual([missing.outcome, missing.reason], ["failed", "comparisons missing pair v1 vs v2"]);
+  }
 
   // flow-control: refund with no commission adjustment must stay not_run
   const fcMissing = verifyFlowControlCommissionAndAudit({
@@ -3958,7 +3995,7 @@ test("DEV-10 PR #738 regressions: UC-19.return prefers dev10 work item and scope
 
   const pySrc = readFileSync(new URL("./run_operations.py", import.meta.url), "utf8");
   // X3 uses real M03 not_suitable assessment (no _nm_read monkeypatch)
-  assert.ok(pySrc.includes("def _create_real_no_match_customer("));
+  assert.ok(pySrc.includes('_load_dev7_module().create_no_match_customer(seeder, label_prefix="dev10-x3-nm")'));
   assert.ok(!pySrc.includes("def _nm_read("));
   // flow-control/X8 fall back to nullcontext on frozen M=7253c900 without earned_refund_window
   assert.ok(pySrc.includes('getattr(finance_qa, "earned_refund_window", nullcontext)()'));

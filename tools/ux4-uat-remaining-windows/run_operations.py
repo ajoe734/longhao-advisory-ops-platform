@@ -1518,16 +1518,17 @@ def _build_item_contracts(
             contracts[sid]["required_roles"] = screen_roles[sid]
 
     # Cross (10 items)
-    contracts["X1"]["required_roles"] = {"service-agent", "delivery-operator"}
+    contracts["X1"]["required_roles"] = {"analyst", "service-agent", "delivery-operator"}
     contracts["X1"]["required_http"] = [
+        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id", role="analyst"),
         _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), bind_id_key="publication_id", role="service-agent"),
         _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
     ]
     contracts["X1"]["required_dom_checks"] = (
-        "x1_model_delivery_visible", "x1_publication_row_count",
+        "x1_signed_version_visible", "x1_decision_event_visible", "x1_model_delivery_visible", "x1_publication_row_count",
         *(f"x1_recipient_{n}_{part}" for n in (1, 2) for part in ("delivery", "state", "receipt")),
     )
-    contracts["X1"]["required_original_id_keys"] = ("decision_id", "publication_id", "delivery_id", "content_sha256", "recipient_count", "recipients", "version")
+    contracts["X1"]["required_original_id_keys"] = ("decision_id", "decision_event_id", "report_version_id", "signature_id", "publication_id", "delivery_id", "content_sha256", "recipient_count", "recipients", "version")
     contracts["X2"]["required_roles"] = {"member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"}
     contracts["X2"]["required_http"] = [
         _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-a"),
@@ -4405,7 +4406,13 @@ def _validate_readbacks(
             })
         same("recipients", ids["recipients"], expected)
         publication = read(f"/publications/{ids['publication_id']}", "service-agent")[-1]
-        same("publication", fields(publication, "id", "state", "recipient_count"), [ids["publication_id"], "published", len(rows)])
+        same("publication", fields(publication, "id", "state", "recipient_count", "report_version_id", "signature_id"),
+             [ids["publication_id"], "published", len(rows), ids["report_version_id"], ids["signature_id"]])
+        signed = read(f"/report-versions/{ids['report_version_id']}", "analyst")[-1]
+        same("signed version", [*fields(signed, "id", "state", "signature_id"), *fields(signed["decision_scope"], "decision_case_id", "event_id")],
+             [ids["report_version_id"], "signed", *fields(ids, "signature_id", "decision_id", "decision_event_id")])
+        for check, key in (("x1_signed_version_visible", "report_version_id"), ("x1_decision_event_visible", "decision_event_id")):
+            require(_contains_field(shown(check), str(ids[key])), f"X1: {check} must show {ids[key]!r}")
         same("version", ids["version"], next((r["version"] for r in rows if r["id"] == ids["delivery_id"]), None))
         page = shown("x1_model_delivery_visible")
         total = Counter(r["state"] for r in rows)
@@ -5614,7 +5621,7 @@ def _build_expected_clauses(
 
     # 10 Cross
     clauses_map["X1"] = (
-        _clause("同版多名各有回執", ("x1_model_delivery_visible", "x1_publication_row_count", "x1_recipient_1_delivery", "x1_recipient_1_receipt", "x1_recipient_2_delivery", "x1_recipient_2_receipt"), "F11 同發布逐戶開啟交付與各自回執", ("service-agent", "delivery-operator"), (("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
+        _clause("同版多名各有回執", ("x1_signed_version_visible", "x1_model_delivery_visible", "x1_publication_row_count", "x1_recipient_1_delivery", "x1_recipient_1_receipt", "x1_recipient_2_delivery", "x1_recipient_2_receipt"), "F04 同一決策簽發的版本，F11 同發布逐戶開啟交付與各自回執", ("analyst", "service-agent", "delivery-operator"), (("GET", r"^/api/v1/report-versions/([^/]+)$", "analyst"), ("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
     )
     clauses_map["X2"] = (
         _clause("甲及撤權後原受派人無權", ("x2_member_a_empty", "x2_member_b_has_contract", "x2_withdrawal_confirmed", "x2_advisor_revoked", "x2_supervisor_revoked"), "F12 甲空清單、乙撤權、顧問與主管皆無權", ("member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"), (("GET", r"^/api/v1/member-portfolio-workspaces$", "member-a"), ("POST", r"^/api/v1/member-portfolio-workspaces/([^/]+)/authorization$", "member-b"), ("GET", r"^/api/v1/member-portfolio-workspaces$", "member-portfolio-advisor"))),
@@ -6022,13 +6029,11 @@ def _validate_handoffs(items: list[dict[str, object]], published_710: bool = Fal
     # X1 and X7 read the publication sent to two members on their own page visits. It is not the one flow-model reads.
     if "X1" in by_id and "X7" in by_id:
         x1, x7 = by_id["X1"]["original_ids"], by_id["X7"]["original_ids"]
-        report = next((r["response_body"].get("report_version_id") for r in by_id["X1"]["http_responses"]
-                       if r["path"] == f"/api/v1/publications/{x1.get('publication_id')}" and isinstance(r.get("response_body"), dict)), None)
         recipients = {r.get("delivery_id"): r.get("customer_id") for r in x1.get("recipients") or [] if isinstance(r, dict)}
         for key, a, b in (("model_publication", x1.get("publication_id"), x7.get("model_publication")),
                           ("model_delivery", x1.get("delivery_id"), x7.get("model_delivery")),
                           ("customer_id", recipients.get(x7.get("model_delivery")), x7.get("customer_id")),
-                          ("report_version_id", report, x7.get("report_version_id"))):
+                          ("report_version_id", x1.get("report_version_id"), x7.get("report_version_id"))):
             require(a is not None and _exact_equal(a, b), f"X7: {key} {b!r} is not the one X1 read")
         require(set(recipients) == {x7.get("model_delivery"), x7.get("member_b_delivery")}, "X7: member_b_delivery is not the other delivery X1 read")
     if "flow-sales" in by_id:
