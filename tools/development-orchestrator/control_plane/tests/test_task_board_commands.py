@@ -650,7 +650,6 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
     def ruling_message(self):
         return f"Continue request_id={self.declined_request['request_id']} candidate_sha={self.sha}"
 
-
     @staticmethod
     def delivery(task):
         from control_plane.tests.test_acceptance_collection_transfer import MANAGED, MANAGED_FIELDS
@@ -885,71 +884,68 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         approvals_file.write_text("{broken")
         self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", **self.continue_env())
 
-    def test_valid_continuation_settles_history_rotates_generation_and_blocks_replay(self):
-        old_gen = self.task()["candidate_generation"]
+    def test_explicit_continuation_preserves_delivery_until_replacement_review(self):
+        before = self.delivery(self.task())
         self.call("reassign", "Codex", "Codex2", "Continue tool fix", actor="Supervisor", **self.continue_env())
-        task = self.task()
-        self.assertNotIn("acceptance_review_request", task)
-        self.assertEqual(len(task["acceptance_review_history"]), 1)
-        archived = task["acceptance_review_history"][0]
-        for key, value in self.declined_request.items():
-            self.assertEqual(archived[key], value)
-        self.assertEqual(archived["settled_by"], "Supervisor")
-        self.assertEqual(archived["handoff_owner"], "Codex")
-        self.assertEqual(archived["handoff_reviewer"], "Codex2")
-        self.assertEqual(archived["next_candidate_generation"], task["candidate_generation"])
-        self.assertNotEqual(task["candidate_generation"], old_gen)
-        self.assertIsNone(task["candidate_review_handoff"])
-        for key in ("candidate_branch", "candidate_sha", "ci_status", "ci_sha", "ci_run_url", "pr_url"):
-            self.assertEqual(task[key], self.declined_request[key])
-        self.assertEqual(self.decision().target_agent, "Codex")
-
-        # Handoff record appended from Codex2 -> Codex (normalize_handoffs marks it done on in_progress).
-        recorded = self.board()["handoffs"][-1]
-        self.assertEqual((recorded["from"], recorded["to"], recorded["message"]), ("Codex2", "Codex", "Continue tool fix"))
-
-        # Replay of reassign is rejected
+        record = self.task()["engineering_continuation"]
+        self.assertEqual(record["by"], "Supervisor")
+        for key in ("task_id", "request_id", "candidate_sha", "candidate_generation", "owner", "reviewer"):
+            self.assertEqual(record[key], self.declined_request[key])
+        self.assertEqual(self.delivery(self.task()), before)
+        entries = [json.loads(line) for line in (self.root / "ai-activity-log.jsonl").read_text().splitlines()]
+        self.assertEqual(entries[-1]["engineering_continuation"], record)
         self.assert_unchanged("reassign", "Codex", "Codex2", "Replay", **self.continue_env())
-
-        # Stale owner worker from older engineering generation is fenced
-        stale_env = {
-            "ORCH_RUN_ID": "stale-owner",
-            "ORCH_DISPATCH_ROLE": "owner",
-            "ORCH_DISPATCH_AGENT": "Codex",
-            "ORCH_DISPATCH_TASK_ID": "TOOL",
-            "ORCH_DISPATCH_CANDIDATE_GENERATION": old_gen,
-        }
-        self.assert_unchanged("progress", "Stale write", actor="Codex", **stale_env)
-        self.assert_unchanged(
-            "handoff", "Codex2", "Stale handoff", actor="Codex",
-            CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH="codex/tool", **stale_env,
-        )
-
-        # Replaying identical failure CI observation is a no-op
-        before_replay = self.task()
-        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
-        self.assertEqual(self.task(), before_replay)
-
-        # Fresh candidate handoff preserves history and requires new-SHA approval
+        self.assert_unchanged("reopen", "Bypass", actor="Codex")
+        self.assert_unchanged("handoff", "Codex2", "Same candidate", actor="Codex",
+                              CANDIDATE_SHA=self.sha[:12], CANDIDATE_BRANCH="codex/tool")
+        self.call("start", "Repair")
+        self.assertEqual(self.delivery(self.task()), before)
+        self.call("progress", "Tests")
+        self.assertEqual(self.delivery(self.task()), before)
         self.git("commit", "--allow-empty", "-m", "Follow-up fix", "-m", "LLM-Agent: Codex")
         sha2 = self.git("rev-parse", "HEAD")
+        for head in (self.sha, sha2):
+            self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": head})
+            self.assertEqual(self.delivery(self.task()), before)
+        self.assert_unchanged("handoff", "Codex2", "Missing branch", actor="Codex",
+                              CANDIDATE_SHA=sha2, CANDIDATE_BRANCH="")
         self.call("handoff", "Codex2", "New candidate", CANDIDATE_SHA=sha2,
                   CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"])
-        self.assertEqual(self.task()["acceptance_review_history"], [archived])
-        self.assert_unchanged("approve", "Old sha", actor="Codex2", REVIEWED_SHA=self.sha)
-        self.call("approve", "Fresh review", actor="Codex2", REVIEWED_SHA=sha2)
-        self.assertEqual(self.task()["status"], "integrating")
-        self.assertEqual(self.task()["reviewed_sha"], sha2)
-        self.assertEqual(self.task()["acceptance_review_history"], [archived])
+        self.assertEqual(self.task()["acceptance_review_history"][-1]["engineering_continuation"], record)
+        self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(),
+                              TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+        self.assert_fresh_handoff(before, sha2)
 
-        # Verify activity log recorded settled history and generation rotation
-        log_lines = [json.loads(line) for line in (self.root / "ai-activity-log.jsonl").read_text().splitlines()]
-        reassign_log = [entry for entry in log_lines if entry.get("type") == "reassign"][-1]
-        self.assertEqual(reassign_log["previous_candidate_generation"], old_gen)
-        self.assertEqual(reassign_log["candidate_generation"], archived["next_candidate_generation"])
-        self.assertEqual(reassign_log["settled_failed_evidence_request"]["request_id"], self.declined_request["request_id"])
-        self.assertEqual(reassign_log["candidate_sha"], self.sha)
-        self.assertEqual(reassign_log["candidate_branch"], "codex/tool")
+    def test_drifted_continuation_cannot_dispatch_start_or_hand_off(self):
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        self.git("commit", "--allow-empty", "-m", "Repair", "-m", "LLM-Agent: Codex")
+        new_sha = self.git("rev-parse", "HEAD")
+        initial = self.board()
+        task = initial["tasks"][0]
+        record = task["engineering_continuation"]
+        request = task["acceptance_review_request"]
+        for change in (
+            *({"engineering_continuation": {**record, key: "stale"}} for key in (
+                "by", "via", "ruling_digest", "request_id", "candidate_sha", "candidate_generation", "owner", "reviewer"
+            )),
+            *({"acceptance_review_request": {**request, key: "drift"}} for key in (
+                "request_id", "candidate_sha", "resolved_by", "resolution", "reason", "evidence_ref", "resolved_run_id"
+            )),
+            {"engineering_continuation": None}, {"acceptance_review_request": None},
+            {"candidate_review_handoff": None}, {"candidate_generation": "new"}, {"ci_sha": new_sha},
+            {"full_check_status": "success"}, {"acceptance_review_history": []}, {"manual_hold": True},
+        ):
+            with self.subTest(change=change):
+                self.path.write_text(json.dumps({**initial, "tasks": [{**task, **change}]}))
+                self.assertIsNone(self.decision())
+                self.assert_unchanged("start", "No authority", actor="Codex")
+                self.assert_unchanged("progress", "No authority", actor="Codex")
+                self.assert_unchanged("handoff", "Codex2", "No authority", actor="Codex",
+                                      CANDIDATE_SHA=new_sha, CANDIDATE_BRANCH="codex/tool")
+        self.path.write_text(json.dumps(initial))
+        self.git("commit", "--allow-empty", "-m", "Reviewer wrote code", "-m", "LLM-Agent: Codex2")
+        self.assert_unchanged("handoff", "Codex2", "Conflicting author", actor="Codex",
+                              CANDIDATE_SHA=self.git("rev-parse", "HEAD"), CANDIDATE_BRANCH="codex/tool")
 
     def test_blocker_and_resume_blocked_enforce_shared_continuation_validation(self):
         self.call("blocker", "waiting", "Codex2", actor="Codex")
@@ -1034,33 +1030,27 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertIsNone(self.decision())
         self.path.write_text(json.dumps(initial))
 
-        # Valid explicit blocked continuation settles history, rotates generation, resolves blocker, and records handoff.
+        # Only status and the reviewer wait change. Delivery stays frozen until handoff.
         self.call("resume-blocked", "in_progress", "Continue blocked fix", actor="Supervisor", **self.continue_env())
         task = self.task()
         self.assertEqual(task["status"], "in_progress")
         self.assertNotIn("waiting_for", task)
-        self.assertNotIn("acceptance_review_request", task)
-        self.assertEqual(len(task["acceptance_review_history"]), 1)
-        self.assertEqual(task["acceptance_review_history"][0]["request_id"], self.declined_request["request_id"])
-        self.assertNotEqual(task["candidate_generation"], old_gen)
-        self.assertIsNone(task["candidate_review_handoff"])
+        self.assertEqual(self.delivery(task), {**self.delivery(initial["tasks"][0]), "status": "in_progress"})
+        self.assertEqual(task["candidate_generation"], old_gen)
         self.assertEqual(self.board()["blockers"][0]["status"], "resolved")
         self.assertEqual(self.decision().target_agent, "Codex")
         recorded = self.board()["handoffs"][-1]
         self.assertEqual((recorded["from"], recorded["to"], recorded["message"]), ("Codex2", "Codex", "Continue blocked fix"))
         log_lines = [json.loads(line) for line in (self.root / "ai-activity-log.jsonl").read_text().splitlines()]
         resume_log = [entry for entry in log_lines if entry.get("type") == "blocked_task_resumed"][-1]
-        self.assertEqual(resume_log["previous_candidate_generation"], old_gen)
-        self.assertEqual(resume_log["candidate_generation"], task["candidate_generation"])
-        self.assertEqual(resume_log["settled_failed_evidence_request"]["request_id"], self.declined_request["request_id"])
+        self.assertEqual(resume_log["engineering_continuation"], task["engineering_continuation"])
         # Replay is rejected because the task is no longer blocked.
         self.assert_unchanged("resume-blocked", "in_progress", "Replay", **self.continue_env())
 
     def test_owner_worker_requires_matching_generation_on_progress_and_handoff(self):
         old_gen = self.task()["candidate_generation"]
         self.call("reassign", "Codex", "Codex2", "Continue tool fix", actor="Supervisor", **self.continue_env())
-        new_gen = self.task()["candidate_generation"]
-        self.assertNotEqual(new_gen, old_gen)
+        self.assertEqual(self.task()["candidate_generation"], old_gen)
 
         base_worker = {
             "ORCH_RUN_ID": "old",
@@ -1081,18 +1071,8 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                     CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH="codex/tool", **env,
                 )
 
-        # Valid new generation is allowed for both progress and handoff.
-        valid_env = {**base_worker, "ORCH_RUN_ID": "new", "ORCH_DISPATCH_CANDIDATE_GENERATION": new_gen}
-        self.call("progress", "bound worker progress", actor="Codex", **valid_env)
-        self.assertEqual(self.task()["next"], "bound worker progress")
-        self.git("commit", "--allow-empty", "-m", "Bound follow-up", "-m", "LLM-Agent: Codex")
-        sha2 = self.git("rev-parse", "HEAD")
-        self.call(
-            "handoff", "Codex2", "bound worker handoff", actor="Codex",
-            CANDIDATE_SHA=sha2, CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"], **valid_env,
-        )
-        self.assertEqual(self.task()["status"], "review")
-        self.assertEqual(self.task()["candidate_sha"], sha2)
+        # The positive case uses the real dispatched environment in
+        # test_message_bound_reassignment_dispatches_once.
 
     def test_invalidated_closed_and_merge_conflict_continuation_and_guards(self):
         initial = self.board()
@@ -1148,18 +1128,12 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                                       **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
                 approvals_file.unlink()
 
-                # Valid continuation enriches the single history entry and rotates generation
+                # The observation must remain unmodified until the actual replacement handoff.
                 self.call("reassign", "Codex", "Codex2", f"Continue after {ci_status}", actor="Supervisor",
                           **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
                 after = self.task()
-                self.assertNotIn("acceptance_review_request", after)
-                self.assertNotEqual(after["candidate_generation"], old_gen)
-                self.assertEqual(len(after["acceptance_review_history"]), 1)
-                h = after["acceptance_review_history"][0]
-                self.assertEqual(h["request_id"], self.declined_request["request_id"])
-                self.assertEqual(h["settled_from_state"], "invalidated")
-                self.assertEqual(h["settled_observed_ci_status"], ci_status)
-                self.assertIs(h["settled_observed_handoff_current"], False)
+                self.assertEqual(self.delivery(after), self.delivery(task))
+                self.assertEqual(after["candidate_generation"], old_gen)
                 self.assertEqual(self.decision().target_agent, "Codex")
                 # Replay rejected
                 self.assert_unchanged("reassign", "Codex", "Codex2", "Replay",
@@ -1173,7 +1147,11 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assert_unchanged("approve", "Old sha", actor="Codex2", REVIEWED_SHA=self.sha)
         self.call("approve", "Fresh sha2", actor="Codex2", REVIEWED_SHA=sha2)
         self.assertEqual(self.task()["status"], "integrating")
-        self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+        h, = self.task()["acceptance_review_history"]
+        self.assertEqual(h["request_id"], self.declined_request["request_id"])
+        self.assertEqual(h["settled_from_state"], "invalidated")
+        self.assertEqual(h["settled_observed_ci_status"], "merge_conflict")
+        self.assertIs(h["settled_observed_handoff_current"], False)
 
     def test_invalidated_round_trip_failure_ci_rejects_stale_snapshots_and_re_request(self):
         old_gen = self.task()["candidate_generation"]
@@ -1202,15 +1180,13 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assert_unchanged("request-acceptance-review", "Re-request declined /job/8", "r8", actor="Supervisor",
                               ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot))
 
-        # Continuation with current seq 2 snapshot succeeds and enriches single history entry
+        before = self.delivery(self.task())
         self.call("reassign", "Codex", "Codex2", "Continue after round-trip", actor="Supervisor",
                   **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap_8)))
         task = self.task()
-        self.assertNotIn("acceptance_review_request", task)
-        self.assertNotEqual(task["candidate_generation"], old_gen)
-        self.assertEqual(len(task["acceptance_review_history"]), 1)
-        self.assertEqual(task["acceptance_review_history"][0]["settled_observation_seq"], 2)
-        self.assertEqual(task["acceptance_review_history"][0]["settled_observed_ci_run_url"], self.ci["CI_RUN_URL"])
+        self.assertEqual(self.delivery(task), before)
+        self.assertEqual(task["candidate_generation"], old_gen)
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
         self.assertEqual(self.decision().target_agent, "Codex")
 
     def test_invalidated_candidate_head_changed_for_in_progress_and_blocked(self):
@@ -1228,10 +1204,11 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.call("reassign", "Codex", "Codex2", "Continue after head change", actor="Supervisor",
                   **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
         after = self.task()
-        self.assertNotIn("acceptance_review_request", after)
-        self.assertNotEqual(after["candidate_generation"], old_gen)
+        self.assertEqual(after["acceptance_review_request"], task["acceptance_review_request"])
+        self.assertEqual(after["acceptance_review_history"], task["acceptance_review_history"])
+        self.assertEqual(after["candidate_generation"], old_gen)
         self.assertEqual(len(after["acceptance_review_history"]), 1)
-        self.assertEqual(after["acceptance_review_history"][0]["settled_observed_head_sha"], self.product)
+        self.assertEqual(after["acceptance_review_request"]["observed_head_sha"], self.product)
         self.assertEqual(self.decision().target_agent, "Codex")
         self.assert_unchanged("reassign", "Codex", "Codex2", "Replay",
                               **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
@@ -1252,8 +1229,9 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                   **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
         after = self.task()
         self.assertEqual(after["status"], "in_progress")
-        self.assertNotIn("acceptance_review_request", after)
-        self.assertNotEqual(after["candidate_generation"], old_gen)
+        self.assertEqual(after["acceptance_review_request"], task["acceptance_review_request"])
+        self.assertEqual(after["acceptance_review_history"], task["acceptance_review_history"])
+        self.assertEqual(after["candidate_generation"], old_gen)
         self.assertEqual(len(after["acceptance_review_history"]), 1)
         self.assertEqual(self.board()["blockers"][0]["status"], "resolved")
         self.assertEqual(self.decision().target_agent, "Codex")
@@ -1290,14 +1268,15 @@ class PendingFailedEvidenceDriftCommandTests(FailedEvidenceBoard, unittest.TestC
         for wrong_from in ("Supervisor", "Codex"):
             self.call("reassign", "Codex", "Codex2", "Wrong from", actor="Supervisor",
                       reject=True, **{**env, "TASK_HANDOFF_FROM": wrong_from})
-        # Valid explicit continuation succeeds and enriches single history entry
+        # The pending decision was already archived on invalidation.
         self.call("reassign", "Codex", "Codex2", "Continue after pending drift", actor="Supervisor", **env)
         after = self.task()
-        self.assertNotIn("acceptance_review_request", after)
-        self.assertNotEqual(after["candidate_generation"], old_gen)
+        self.assertEqual(after["acceptance_review_request"], task["acceptance_review_request"])
+        self.assertEqual(after["acceptance_review_history"], task["acceptance_review_history"])
+        self.assertEqual(after["candidate_generation"], old_gen)
         self.assertEqual(len(after["acceptance_review_history"]), 1)
         self.assertEqual(after["acceptance_review_history"][0]["state"], "pending")
-        self.assertEqual(after["acceptance_review_history"][0]["settled_from_state"], "invalidated")
+        self.assertEqual(after["acceptance_review_request"]["state"], "invalidated")
         self.assertEqual(self.decision().target_agent, "Codex")
 
         # Separate path: fresh request-acceptance-review replaces invalidated pending route
@@ -1342,7 +1321,8 @@ class PendingFailedEvidenceDriftCommandTests(FailedEvidenceBoard, unittest.TestC
                     TASK_HANDOFF_FROM="Codex2", TASK_HANDOFF_TO="Codex",
                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap),
                 )
-                self.assertNotEqual(self.task()["candidate_generation"], old_gen)
+                self.assertEqual(self.task()["candidate_generation"], old_gen)
+                self.assertEqual(self.task()["acceptance_review_request"], task["acceptance_review_request"])
                 self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
                 self.assertEqual(self.decision().target_agent, "Codex")
 
@@ -1467,13 +1447,9 @@ class PendingFailedEvidenceDriftCommandTests(FailedEvidenceBoard, unittest.TestC
                 after = self.task()
                 self.assertEqual(after["status"], "in_progress")
                 self.assertNotIn("waiting_for", after)
-                self.assertNotIn("acceptance_review_request", after)
-                self.assertNotEqual(after["candidate_generation"], old_gen)
-                self.assertEqual(len(after["acceptance_review_history"]), 1)
-                hist = after["acceptance_review_history"][0]
-                self.assertEqual(hist["settled_system_block_source"], expected_source)
-                self.assertEqual(hist["settled_system_block_run_id"], "r-block")
-                self.assertEqual(hist["settled_observation_seq"], 2)
+                self.assertEqual(after["acceptance_review_request"], req)
+                self.assertEqual(after["candidate_generation"], old_gen)
+                self.assertEqual(after["acceptance_review_history"], task["acceptance_review_history"])
                 self.assertEqual(self.decision().target_agent, "Codex")
                 self.call("resume-blocked", "in_progress", "Replay", actor="Supervisor", reject=True, **cont_env)
 
@@ -1522,8 +1498,8 @@ class PendingFailedEvidenceDriftCommandTests(FailedEvidenceBoard, unittest.TestC
                 self.call("resume-blocked", "in_progress", "Fresh seq 3", actor="Supervisor",
                           **base_env, ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snap_seq3))
                 self.assertEqual(self.task()["status"], "in_progress")
-                self.assertEqual(self.task()["acceptance_review_history"][0]["settled_observation_seq"], 3)
-                self.assertEqual(self.task()["acceptance_review_history"][0]["settled_system_block_run_id"], "r-block")
+                self.assertEqual(self.task()["acceptance_review_request"]["observation_seq"], 3)
+                self.assertEqual(self.task()["acceptance_review_request"]["system_block_run_id"], "r-block")
 
     def test_restored_review_system_block_rejects_spoofed_actor_forged_wait_and_preserves_holds(self):
         initial = self.board()
