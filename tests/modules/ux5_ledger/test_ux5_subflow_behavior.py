@@ -18,6 +18,7 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
+from modules.aml_cft import plugin as aml_plugin
 from modules.finance_control import plugin
 from modules.finance_control.domain import canonical_hash
 from modules.finance_control.ports import RefundProviderResult, SettlementLine
@@ -154,6 +155,7 @@ class Desk:
 
     def paid(self, *periods, **kwargs):
         deal = self.bill(*(periods or (JAN,)), **kwargs)
+        self.world.service("M04", "applications").register(self.tenant, deal.application, deal.customer)
         if ok(self.notify(self.callback(deal)))["status"] != "accepted":
             raise BrokenSetup("receipt")
         return deal
@@ -266,6 +268,7 @@ def local(monkeypatch):
 def desk():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
     plugin.register(runtime)
+    aml_plugin.register(runtime)
     with TestClient(create_app(runtime)) as client:
         yield Desk(client, runtime)
 
