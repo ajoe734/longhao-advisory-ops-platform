@@ -52,15 +52,15 @@ def has_retained_payment(
     if any(net or tax for net, tax in balances.values()):
         return False
 
-    # A later ordinary refund on the retained payment consumes the service balance
-    # itself. It must not retroactively turn a settled duplicate into another reversal.
+    # A later ordinary refund or dispute on the retained payment is accounted for on its
+    # own. It must not retroactively turn a settled duplicate into another reversal.
     reserved = {r.original_payment_id for (owner, _), r in state.refunds.items()
                 if owner == tenant and r.status != "rejected"} if not confirmed else set()
     return any(
         owner == other.tenant_id == tenant and key == other.id and key != original.id and key not in reserved
         and other.invoice_id == invoice.id and other.customer_id == original.customer_id
         and other.application_id == original.application_id and other.currency == invoice.currency
-        and other.amount == amount and other.status == "paid" and other.paid_at is not None
+        and other.amount == amount and (confirmed or other.status == "paid") and other.paid_at is not None
         and other.provider_transaction_id and other.provider_transaction_id != original.provider_transaction_id
         for (owner, key), other in state.payments.items()
     )
