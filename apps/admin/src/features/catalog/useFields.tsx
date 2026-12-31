@@ -1,17 +1,18 @@
 import { useId, useState } from "react";
+import { useCatalogDraft } from "./catalogDraft";
 import { StatePanel } from "../../shell/states";
 
 export type Issue = { name: string; message: string };
 
 /** One form's values and its field-level errors, wired to labels and to the shared error summary. */
-export function useFields(initial: Record<string, string> = {}) {
+export function useFields(...args: Parameters<typeof useCatalogDraft>) {
   const prefix = useId();
-  const [form, setForm] = useState(initial);
+  const { form, update, clear, guard, notice } = useCatalogDraft(...args);
   const [issues, setIssues] = useState<Issue[]>([]);
   const find = (name: string) => issues.find(item => item.name === name);
 
   return {
-    form, prefix, setIssues,
+    form, prefix, setIssues, clear, guard, notice,
     value: (name: string) => (form[name] ?? "").trim(),
     control(name: string) {
       const issue = find(name);
@@ -20,7 +21,7 @@ export function useFields(initial: Record<string, string> = {}) {
         "aria-describedby": issue && `${prefix}${name}-issue`,
         onChange: (event: { target: { value: string } }) => {
           const { value } = event.target;
-          setForm(current => ({ ...current, [name]: value }));
+          update({ [name]: value });
         },
       };
     },
