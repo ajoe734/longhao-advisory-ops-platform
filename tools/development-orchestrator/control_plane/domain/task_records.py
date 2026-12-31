@@ -14,6 +14,7 @@ side effect into the domain layer.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping
 
 from common import display_name_for, normalize_agent_id
@@ -62,12 +63,16 @@ def same_engineering_assignment(task: Mapping[str, Any], given: Any) -> bool:
         return "engineering_continuation" not in task
     if "engineering_continuation" not in task and "engineering_continuation" not in given:
         return True
-    return current_engineering_continuation(task) is not None and all(
-        given.get(key) == task.get(key) for key in (
-            "id", "engineering_continuation", "acceptance_review_request",
-            "candidate_sha", "candidate_generation", "candidate_branch",
-        )
-    )
+    if current_engineering_continuation(task) is None:
+        return False
+
+    def identity(card):
+        # Keep absent fields and JSON value types distinct, including false versus zero.
+        keys = ("id", "engineering_continuation", "acceptance_review_request",
+                "candidate_sha", "candidate_generation", "candidate_branch")
+        return json.dumps({key: card[key] for key in keys if key in card}, sort_keys=True)
+
+    return identity(given) == identity(task)
 
 
 def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> str | None:

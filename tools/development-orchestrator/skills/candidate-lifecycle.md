@@ -359,7 +359,17 @@ A change to the ruling or candidate invalidates the authorization.
 Verify that the dispatcher actually delivers one development run to the
 original owner. A successful board command or a dispatch policy decision
 alone does not establish delivery. Check the queue, the lease and the owner's
-receipt on the same isolated board. Never turn a declined request back into
+receipt on the same isolated board. Automatic and manual dispatch both check
+the original submission and the current holds. The owner gets the existing
+candidate generation and a writable development workspace. The queued task
+and the lease must also carry the same continuation and ruling, since an
+older attempt may have the same owner and generation.
+
+Successful launch records the ruling digest in
+`queue.delivered_continuations[task_id]` with the worker lease. Waiting for
+capacity or approval before launch does not consume the delivery. A restart,
+a retry of the old worker or a final progress report cannot launch the same
+repair again. Never turn a declined request back into
 a pending review to make it dispatch. An owner worker must retain its run ID
 and role through `start`, `progress` and `handoff`, including when it writes
 a note or reports a blocker.
@@ -373,7 +383,8 @@ the repair. A direct owner command cannot take over a worker's live lease.
 Only the owner's formal `handoff` of a different commit to the independent
 reviewer archives the ruling in `acceptance_review_history` and consumes the
 continuation. The same transaction creates the replacement generation and
-clears prior check results. If CI invalidated the request, the original
+clears prior check results. The archived ruling links the owner's handoff
+receipt to both the replacement SHA and the replacement generation. If CI invalidated the request, the original
 history entry keeps the first observation. Its `settled_*` fields record
 the final observation, including who invalidated the request and when.
 Follow the usual review and CI gates for that

@@ -2325,6 +2325,7 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
 
 def _continuation_refusal(
     config: dict[str, Any], state: dict[str, Any], task: dict[str, Any], board: dict[str, Any],
+    provider_report: dict[str, Any] | None = None,
 ) -> str | None:
     """Check the live holds and the last delivered ruling, including on a stale supervisor copy."""
     task_id = task["id"]
@@ -2333,14 +2334,19 @@ def _continuation_refusal(
         return held
     try:
         pending = _read_approvals(config)["pending"]
-        disk = read_state_document(config_path(config, "state_file")) or {}
+        state_path = config_path(config, "state_file")
+        disk = read_state_document(state_path) or {}
+        refuse_incomplete_state(state_path, disk, config_path(config, "status_file"))
     except (KeyError, OSError, ValueError):
         return held
     repair = task["engineering_continuation"]
     records = []
     pauses = []
     for source in (state, disk):
-        delivered = source.get("queue", {}).get("delivered_continuations", {})
+        queue = source.get("queue", {})
+        delivered = queue.get("delivered_continuations", {}) if isinstance(queue, dict) else None
+        if not isinstance(delivered, dict) or not isinstance(source.get("dispatch_pauses", []), list):
+            return held
         if delivered.get(task_id) == repair["ruling_digest"]:
             return "dispatch_event_already_delivered"
         records.extend(_dict_records(source.get("workers")).items())
@@ -2353,6 +2359,8 @@ def _continuation_refusal(
         # Pauses and approvals can name just the reservation, even after a run was dropped.
         _, runs = _attribute_runs(records, task, task_index_from_status(config, board))
         for item in [*pending, *pauses]:
+            if not isinstance(item, dict):
+                return held
             named = _named_tasks(item, runs)
             if named is None or task_id in named:
                 return held
@@ -2362,29 +2370,35 @@ def _continuation_refusal(
                 run_was_dropped(source, run) or has_forgotten_runs(source) for source in (state, disk)
             ):
                 return held
+    # The final check under the lease lock only repeats the volatile runtime checks, never Git I/O.
+    if provider_report is not None:
+        if is_agent_dispatch_paused(config, state, task["owner"], provider_report=provider_report):
+            return held
+        submitted = failed_evidence_submission(task)
+        if _source_independent(submitted, task["reviewer"], config_path(config, "status_file").parent) is not True:
+            return held
     return None
 
 
 def _remember_continuation_delivery(state: dict[str, Any], task: Mapping[str, Any]) -> None:
     # One receipt per card survives trimming the worker and queue history. A later ruling has another digest.
-    if "engineering_continuation" in task:
-        receipts = state.setdefault("queue", {}).setdefault("delivered_continuations", {})
-        receipts[task["id"]] = task["engineering_continuation"]["ruling_digest"]
+    receipts = state.setdefault("queue", {}).setdefault("delivered_continuations", {})
+    receipts[task["id"]] = task["engineering_continuation"]["ruling_digest"]
 
 
 def _failed_review_available(
     config: dict[str, Any], state: dict[str, Any], task: dict[str, Any], provider_report: dict[str, Any],
 ) -> bool:
     """Check live holds and authorship at admission and again after worktree I/O."""
+    if "engineering_continuation" in task:
+        if not current_engineering_continuation(task):
+            return False
+        board = _load_dispatch_board(config)
+        return bool(board) and not _continuation_refusal(config, state, task, board, provider_report)
     if not is_failed_evidence_request(task.get("acceptance_review_request")):
         return True
-    repair = current_engineering_continuation(task)
-    if not repair and not pending_acceptance_review(task):
+    if not pending_acceptance_review(task):
         return False
-    if repair:
-        board = _load_dispatch_board(config)
-        if not board or _continuation_refusal(config, state, task, board):
-            return False
     if any(pause.get("task_id") == task["id"] for pause in state.get("dispatch_pauses") or []):
         return False
     for item in pending_approval_items(safe_load_approval_state(config)):
@@ -2393,11 +2407,9 @@ def _failed_review_available(
             for worker in _dict_records(state.get("workers")).values()
         ):
             return False
-    target = task["owner"] if repair else task["reviewer"]
-    if is_agent_dispatch_paused(config, state, target, provider_report=provider_report):
+    if is_agent_dispatch_paused(config, state, task["reviewer"], provider_report=provider_report):
         return False
-    source = failed_evidence_submission(task) if repair else task
-    return _source_independent(source, task["reviewer"], config_path(config, "status_file").parent) is True
+    return _source_independent(task, task["reviewer"], config_path(config, "status_file").parent) is True
 
 
 def load_status(config: dict[str, Any]) -> dict[str, Any]:
@@ -3318,7 +3330,9 @@ def start_worker_for_request(
     if role == "owner" and not request.task_id:
         return False, "dispatch_acceptance_review_changed", None
 
-    def dispatch_contract_error(task_map: dict[str, dict[str, Any]], target: str) -> str | None:
+    def dispatch_contract_error(
+        board: dict[str, Any], task_map: dict[str, dict[str, Any]], target: str,
+    ) -> str | None:
         task = task_map.get(request.task_id)
         if task is None:
             # Allow direct calls without a board. A queued, retried or already
@@ -3340,10 +3354,13 @@ def start_worker_for_request(
             if "engineering_continuation" in task:
                 if request.reason != DomainDispatchReason.OWNED_IN_PROGRESS.value:
                     return "dispatch_acceptance_review_changed"
-                if parent_run_id or not original_task_available():
+                if parent_run_id:
                     return "dispatch_event_already_delivered"
-                if not _failed_review_available(config, state, task, provider_report):
-                    return "resource_admission:evidence_review_held"
+                refusal = _continuation_refusal(config, state, task, board, provider_report)
+                if refusal:
+                    return refusal
+                if not original_task_available():
+                    return "resource_admission:task_writer_active"
             # A todo can become in_progress before retry. Configuration may
             # narrow these routes, but cannot unlock a later lifecycle phase.
             if task.get("status") not in ("backlog", "todo", "in_progress"):
@@ -3366,7 +3383,7 @@ def start_worker_for_request(
         if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None):
             return False, "dispatch_acceptance_review_changed", None
         target = display_name_for(config, agent["id"])
-        error = dispatch_contract_error(task_map, target)
+        error = dispatch_contract_error(status, task_map, target)
         if error:
             return False, error, None
         if task is not None:
@@ -3622,7 +3639,7 @@ def start_worker_for_request(
             if not role and current_live is not None and _write_scope_drifted(request_metadata.get("task"), current_live):
                 return False, "dispatch_write_scope_changed", None
             if role:
-                error = dispatch_contract_error(current_map, target)
+                error = dispatch_contract_error(current_status, current_map, target)
                 if error:
                     return False, error, None
                 planned = request_metadata.get("mode") == "planning"
@@ -3859,8 +3876,7 @@ def start_worker_for_request(
             worker_record["identity"] = codex_quota.worker_identity(config, worker_record)
             if can_persist_lease:
                 def save_delivery(config, disk_state):
-                    if continuing:
-                        _remember_continuation_delivery(disk_state, current_live)
+                    _remember_continuation_delivery(disk_state, current_live)
                     save_runtime_state(config, disk_state)
 
                 has_traces = None
@@ -3876,7 +3892,7 @@ def start_worker_for_request(
                         replace_run_id=provisional_run_id,
                         clear_pause_task_id=request.task_id,
                         name_has_traces=has_traces is not False,
-                        save_fn=save_delivery,
+                        save_fn=save_delivery if continuing else save_runtime_state,
                     )
                 except BaseException:
                     if provisional_run_id is not None:
