@@ -15,7 +15,7 @@ from tests.diagnostics.test_ux5_finance_control_persistence import (
     ASSET, NOW, OPERATOR, PAYER, PSP, REVIEWER, TENANT, Scenario,
 )
 from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
-from tests.modules.refund.test_ux5_refund_subflow_behavior import CHECKER, MAKER, desk, harness  # noqa: F401
+from tests.modules.refund.test_ux5_refund_subflow_behavior import CHECKER, MAKER, desk, give_back, harness  # noqa: F401
 
 
 def refer(desk, decision=None):
@@ -300,3 +300,15 @@ def test_duplicate_requires_an_unencumbered_matching_full_capture(change):
     with pytest.raises(ConflictError) as denied:
         s.call("request_refund", OPERATOR, draft | {"reason_code": "duplicate_charge"})
     assert denied.value.code == "duplicate_payment_unverified" and not s.provider.submit_calls
+
+
+def test_a_dispute_on_the_retained_payment_does_not_charge_the_settled_duplicate_to_the_service(desk):
+    deal = desk.second(charges=2)
+    returned, retained = deal["payments"]
+    give_back(desk, deal, returned)
+    before, left = desk.revenue().body, desk.trace(retained)["prepayment_remaining"]
+    desk.notify(retained, "disputed")
+    after, trace = desk.revenue().body, desk.trace(retained)
+    assert (trace["payment_state"], trace["prepayment_remaining"]) == ("disputed", left)
+    assert (before["entry_count"], before["exception_count"]) == (after["entry_count"], after["exception_count"]) == (2, 0)
+    assert after["recognized_untaxed_total"] == before["recognized_untaxed_total"]

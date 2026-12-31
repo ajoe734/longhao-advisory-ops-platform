@@ -1047,3 +1047,33 @@ def test_duplicate_after_posting_keeps_the_original_recognition_on_restart(desk)
     assert state.payments[TENANT, other["id"]].status == "paid"
     lines = state.journals[TENANT, state.journal_source_index[TENANT, "refund", pending["id"]]].lines
     assert {row.account_code for row in lines} == {"unearned_prepayment_liability", "tax_payable", "cash_refunded"}
+
+
+def test_a_settled_duplicate_leaves_the_disputed_retained_payment_its_revenue_on_restart(desk):
+    from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
+
+    desk.activate()
+    invoice, first = desk.paid([(1, "100", "5")], "TWD", "psp-first")
+    other = historical_checkout(desk.tenant, TENANT, first["id"])
+
+    def notify(status):
+        return desk.call("receive_payment_webhook", PSP, {
+            "event_id": str(uuid4()), "provider_transaction_ref": "psp-second", "payment_intent_id": other["id"],
+            "status": status, "amount": invoice["total_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})
+
+    notify("paid")
+    draft = desk.draft(invoice, first, [(0, None, "100", "0", "5")]) | {"reason_code": "duplicate_charge"}
+    requested = desk.request(*desk.reserve(draft))
+    pending = desk.execute(requested, "provider-excess")
+    desk.call("receive_refund_webhook", PSP, {
+        "event_id": str(uuid4()), "refund_id": pending["id"], "provider_refund_ref": "psp-excess",
+        "status": "confirmed", "amount": requested["requested_amount"], "provider_occurred_at": wire_time(NOW),
+        "evidence_asset_id": ASSET})
+    notify("disputed")
+    desk.restart()
+    assert desk.state.payments[TENANT, other["id"]].status == "disputed"
+    run = desk.calculate()
+    assert (run["entry_count"], run["exception_count"]) == (1, 0)
+    assert desk.post(run)["state"] == "posted"
+    desk.restart()
+    assert [row.untaxed_amount for row in desk.state.revenue_recognitions.values()] == [Decimal("100")]
