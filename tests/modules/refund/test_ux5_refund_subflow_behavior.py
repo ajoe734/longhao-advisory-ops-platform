@@ -591,7 +591,6 @@ def test_gap_b_n01_returning_the_later_charge_keeps_the_service(desk):
     required(state == "active", (state, desk.contract(deal).body["state"], retained["payment_state"]))
 
 
-@product_gap("G10", "returning a duplicate charge removes the revenue of the retained one")
 def test_gap_b_n01_the_retained_charge_still_earns_its_revenue(desk):
     deal = desk.second(charges=2)
     before = desk.revenue().body
@@ -603,7 +602,6 @@ def test_gap_b_n01_the_retained_charge_still_earns_its_revenue(desk):
              (after["entry_count"], after["exception_count"], left["amount"]))
 
 
-@product_gap("G11", "a duplicate charge cannot go back once the revenue is posted")
 def test_gap_b_n01_a_duplicate_can_go_back_after_the_revenue_is_posted(desk):
     deal = desk.second(charges=2)
     run = desk.revenue(dry_run=False)
@@ -621,7 +619,6 @@ def test_gap_b_n01_a_second_charge_on_a_settled_invoice_is_flagged(desk):
     required([row for row in items if row["difference_type"] == "duplicate"], (items, trace["invoice"]["state"]))
 
 
-@product_gap("G13", "the only payment of a valid contract is accepted as a duplicate")
 def test_gap_b_e01_the_only_payment_of_a_contract_is_not_a_duplicate(desk):
     draft = desk.draft(desk.second(), 1200, tax=tax_split("1200.00")[1], reason_code="duplicate_charge")
     refund = desk.submit(draft, desk.preview(draft))

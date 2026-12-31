@@ -78,7 +78,7 @@ from .ports import (
 )
 from .repository import ContractSnapshot, Repository, StoreState
 from .traceability import (
-    journal_view, payment_trace, prepaid_after_refund_hold, prepaid_remaining, refunded_on_payment, settlement_source,
+    has_retained_payment, journal_view, payment_trace, prepaid_after_refund_hold, prepaid_remaining, refunded_on_payment, settlement_source,
     validate_refund_allocations,
 )
 
@@ -1385,7 +1385,12 @@ class FinanceControlService:
             if total != requested_amount:
                 raise ValidationError("allocation amounts must sum to requested_amount", field_name="allocations")
 
-            validate_refund_allocations(state, invoice, allocations, check_prepaid_split=preview or "preview_sha256" in body)
+            duplicate = body["reason_code"] == "duplicate_charge"
+            retained = duplicate and has_retained_payment(state, invoice, payment, requested_amount, allocations)
+            if duplicate and not retained and (not preview or intent_key is not None):
+                raise ConflictError("no matching retained payment", code="duplicate_payment_unverified")
+            validate_refund_allocations(state, invoice, allocations,
+                                        check_prepaid_split=not retained and (preview or "preview_sha256" in body))
             remaining = money_to_api(payment.amount - already_requested, currency)
             source = {
                 "customer_id": customer_id, "contract_id": contract_id, "original_payment_id": payment.id,
@@ -1575,6 +1580,11 @@ class FinanceControlService:
         payment = state.payments.get((refund.tenant_id, refund.original_payment_id))
         if payment is None or payment.status not in {"paid", "refund_pending"}:
             raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
+
+        if refund.reason_code == "duplicate_charge":
+            invoice = state.invoices.get((refund.tenant_id, payment.invoice_id))
+            if invoice is None or not has_retained_payment(state, invoice, payment, refund.requested_amount, refund.allocations):
+                raise ConflictError("no matching retained payment", code="duplicate_payment_unverified")
 
     @staticmethod
     def _approval_time(state: StoreState, refund: Refund) -> datetime | None:
