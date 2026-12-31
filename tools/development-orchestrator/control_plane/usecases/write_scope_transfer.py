@@ -531,56 +531,84 @@ def _validate_open_transfer_history_consistency(
                 )
 
 
-def _replay_transfer_history(parsed_history: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Replay validated transfer history entries to compute currently acquired scopes."""
-    acquired: list[str] = []
+def _replay_transfer_history(
+    parsed_history: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Replay validated transfer history into (acquired_scope, excluded_scopes) slices.
+
+    Each slice equals an incoming scope minus every subsequent outgoing transfer
+    that overlapped it. Missing-split-evidence validation tracks ``intact_cover``
+    independently so legal parent splits and sibling declared scopes neither
+    raise false malformed-history errors nor lose exclusivity.
+    """
+    acquired: list[tuple[str, tuple[str, ...]]] = []
+    intact_cover: list[str] = []
     for entry in parsed_history:
+        entry_scopes = entry["scopes"]
         if entry["direction"] == "in":
-            for scope in entry["scopes"]:
-                if scope not in acquired:
-                    acquired.append(scope)
+            for scope in entry_scopes:
+                item = (scope, ())
+                if item not in acquired:
+                    acquired.append(item)
+                if scope not in intact_cover:
+                    intact_cover.append(scope)
             continue
 
-        entry_scopes = entry["scopes"]
         remaining_map = entry["remaining_scopes"]
         ctx = entry["ctx"]
-        next_acquired: list[str] = []
-        for held in acquired:
+
+        next_intact: list[str] = []
+        for covered in intact_cover:
+            if any(scope_contains(out_s, covered) for out_s in entry_scopes):
+                continue
+            covering_rem_keys = [k for k in remaining_map if scope_contains(k, covered)]
+            if covering_rem_keys:
+                for rem_key in covering_rem_keys:
+                    for rem_val in remaining_map[rem_key]:
+                        if rem_val not in next_intact:
+                            next_intact.append(rem_val)
+                continue
+            if any(scopes_overlap(covered, out_s) for out_s in entry_scopes):
+                raise SystemExit(
+                    f"Malformed {ctx}: outgoing split of {covered!r} missing remaining_scopes"
+                )
+            if covered not in next_intact:
+                next_intact.append(covered)
+        intact_cover = next_intact
+
+        next_acquired: list[tuple[str, tuple[str, ...]]] = []
+        for held, excluded in acquired:
             overlapping_out = [out_s for out_s in entry_scopes if scopes_overlap(held, out_s)]
             if not overlapping_out:
-                if held not in next_acquired:
-                    next_acquired.append(held)
+                item = (held, excluded)
+                if item not in next_acquired:
+                    next_acquired.append(item)
                 continue
             if any(scope_contains(out_s, held) for out_s in overlapping_out):
                 continue
-
-            has_covering_split = False
-            rem_candidates: list[str] = []
-            for rem_key, rem_vals in remaining_map.items():
-                if not scopes_overlap(rem_key, held):
+            merged_excluded: list[str] = list(excluded)
+            for out_s in overlapping_out:
+                if any(scope_contains(ex, out_s) for ex in merged_excluded):
                     continue
-                if scope_contains(rem_key, held):
-                    has_covering_split = True
-                for rem in rem_vals:
-                    inter = _scope_intersection(held, rem)
-                    if inter is not None and inter not in rem_candidates:
-                        rem_candidates.append(inter)
-
-            uncovered_out = [
-                out_s
-                for out_s in overlapping_out
-                if not any(
-                    scopes_overlap(rem_key, held) and scope_contains(rem_key, out_s)
-                    for rem_key in remaining_map
-                )
-            ]
-            if uncovered_out or (not rem_candidates and not has_covering_split):
-                raise SystemExit(f"Malformed {ctx}: outgoing split of {held!r} missing remaining_scopes")
-            for rem in rem_candidates:
-                if rem not in next_acquired:
-                    next_acquired.append(rem)
+                merged_excluded = [ex for ex in merged_excluded if not scope_contains(out_s, ex)]
+                merged_excluded.append(out_s)
+            item = (held, tuple(merged_excluded))
+            if item not in next_acquired:
+                next_acquired.append(item)
         acquired = next_acquired
     return acquired
+
+
+def _slice_overlaps_scope(
+    held_scope: str,
+    excluded_scopes: Sequence[str],
+    candidate_scope: str,
+) -> bool:
+    """Return True iff ``candidate_scope`` overlaps ``held_scope`` outside ``excluded_scopes``."""
+    overlap = _scope_intersection(candidate_scope, held_scope)
+    if overlap is None:
+        return False
+    return not any(scope_contains(ex, overlap) for ex in excluded_scopes)
 
 
 def _held_transferred_write_scopes(
@@ -588,18 +616,24 @@ def _held_transferred_write_scopes(
     current_scopes: Sequence[str],
     *,
     parsed_history: Sequence[Mapping[str, Any]] | None = None,
-) -> list[str]:
-    """Replay a task's formal transfer history and return transferred scopes still held."""
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Replay a task's formal transfer history and intersect with its current write_scopes."""
     history = _parse_transfer_history(task) if parsed_history is None else parsed_history
     acquired = _replay_transfer_history(history)
     if not acquired or not current_scopes:
         return []
-    held_now: list[str] = []
-    for t_scope in acquired:
+    held_now: list[tuple[str, tuple[str, ...]]] = []
+    for t_scope, excluded in acquired:
         for cur_scope in current_scopes:
             effective = _scope_intersection(t_scope, cur_scope)
-            if effective is not None and effective not in held_now:
-                held_now.append(effective)
+            if effective is None:
+                continue
+            if any(scope_contains(ex, effective) for ex in excluded):
+                continue
+            relevant_excluded = tuple(ex for ex in excluded if scopes_overlap(effective, ex))
+            item = (effective, relevant_excluded)
+            if item not in held_now:
+                held_now.append(item)
     return held_now
 
 
@@ -659,9 +693,11 @@ def find_write_scope_conflicts(
             parsed_history=parsed_history,
         )
         for req_scope in normalized_candidates:
-            for held_scope in held_transferred_scopes:
-                if scopes_overlap(req_scope, held_scope):
-                    conflicts.append((other_id, req_scope, held_scope))
+            for held_scope, excluded_scopes in held_transferred_scopes:
+                if _slice_overlaps_scope(held_scope, excluded_scopes, req_scope):
+                    conflict = (other_id, req_scope, held_scope)
+                    if conflict not in conflicts:
+                        conflicts.append(conflict)
     return conflicts
 
 

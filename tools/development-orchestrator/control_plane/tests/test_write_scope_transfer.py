@@ -7,6 +7,7 @@ import itertools
 import json
 import multiprocessing
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -16608,6 +16609,550 @@ class DeclaredOverlapDispatchSerializationTests(IsolatedTransferBoardCase):
                     probe,
                     expected_skip_substring="invalid write_scopes",
                 )
+
+    def test_f5_parent_split_non_overlapping_transferred_subdir_then_retransfer_dispatches_cleanly(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/x.py", "a.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f5-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", d_scope]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{d_scope}a.py"],
+            remaining_scopes={d_scope: [f"{s_scope}x.py"]},
+            transfer_id="f5-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+        res_t3 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}x.py"],
+            transfer_id="f5-xfer-3",
+        )
+        self.assertTrue(res_t3.ok, res_t3.error)
+
+        board = self.read_board()
+        task_map = {t["id"]: t for t in board["tasks"]}
+        for tid in ("TASK-A", "TASK-B", "TASK-C"):
+            card = task_map[tid]
+            self.assertEqual(
+                write_scope_transfer.find_write_scope_conflicts(board, tid, card["write_scopes"]),
+                [],
+            )
+            wake = {
+                "event_id": f"evt-f5-{tid}",
+                "target_agent": card["owner"],
+                "task_id": tid,
+                "reason": "assignee_changed",
+                "task": card,
+            }
+            self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake, task_map))
+
+        delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in delivered), ["TASK-A", "TASK-B", "TASK-C"])
+
+        # History-less control board with the exact same final scopes produces the same dispatch result.
+        control_board = deepcopy(board)
+        for task in control_board["tasks"]:
+            task.pop("write_scope_transfer_history", None)
+        self.write_board(control_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        control_delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in control_delivered), ["TASK-A", "TASK-B", "TASK-C"])
+
+        # TASK-C still exclusively holds sub/x.py across all entries.
+        self.write_board(board)
+        probe_board, probe = self._add_probe_with_holders_blocked([f"{s_scope}x.py"])
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_board,
+                    "PROBE",
+                    [f"{s_scope}x.py"],
+                )
+            ],
+            ["TASK-C"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_board,
+            probe,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+    def test_f6_retained_sibling_declared_scope_inside_transferred_dir_keeps_exclusivity(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/a.py", "sub/keep/k.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f6-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", s_scope, f"{s_scope}keep/"]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}a.py"],
+            remaining_scopes={s_scope: [f"{s_scope}keep/k.py"]},
+            transfer_id="f6-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+
+        base_board = self.read_board()
+        # PROBE targeting sub/keep/future.py must stay exclusively blocked by TASK-B.
+        probe_keep_board, probe_keep = self._add_probe_with_holders_blocked([f"{s_scope}keep/future.py"])
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_keep_board,
+                    "PROBE",
+                    [f"{s_scope}keep/future.py"],
+                )
+            ],
+            ["TASK-B"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_keep_board,
+            probe_keep,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+        # Closing TASK-C and re-assigning S to TASK-B must NOT re-lock the already-transferred-out sub/a.py,
+        # while keeping sub/keep/future.py exclusively locked by TASK-B.
+        closed_board = deepcopy(base_board)
+        for task in closed_board["tasks"]:
+            if task["id"] == "TASK-C":
+                task["status"] = "done"
+        self.write_board(closed_board)
+        res_reassign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", s_scope]}),
+            },
+        )
+        self.assertTrue(res_reassign.ok, res_reassign.error)
+
+        probe_a_board, probe_a = self._add_probe_with_holders_blocked([f"{s_scope}a.py"])
+        for task in probe_a_board["tasks"]:
+            if task["id"] == "TASK-C":
+                task["status"] = "done"
+        self.write_board(probe_a_board)
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(probe_a_board, "PROBE", [f"{s_scope}a.py"]),
+            [],
+        )
+        task_map_a = {t["id"]: t for t in probe_a_board["tasks"]}
+        wake_a = {
+            "event_id": "evt-f6-probe-a",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe_a,
+        }
+        self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_a, task_map_a))
+        deliv_a, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(deliv_a, [("PROBE", "owned_ready_dispatch")])
+
+        res_reassign_board = deepcopy(probe_a_board)
+        res_reassign_board["tasks"] = [t for t in res_reassign_board["tasks"] if t["id"] != "PROBE"]
+        self.write_board(res_reassign_board)
+        probe_keep_after_board, probe_keep_after = self._add_probe_with_holders_blocked([f"{s_scope}keep/future.py"])
+        for task in probe_keep_after_board["tasks"]:
+            if task["id"] == "TASK-C":
+                task["status"] = "done"
+        self.write_board(probe_keep_after_board)
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_keep_after_board,
+                    "PROBE",
+                    [f"{s_scope}keep/future.py"],
+                )
+            ],
+            ["TASK-B"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_keep_after_board,
+            probe_keep_after,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+    def test_seeded_random_legal_assign_and_transfer_sequences_match_expected_held_set(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        k_scope = f"{s_scope}keep/"
+        rel_files = ("a.py", "b.py", "sub/x.py", "sub/keep/k.py")
+        all_files = tuple(f"{d_scope}{rel}" for rel in rel_files)
+        file_probes = all_files + (f"{d_scope}future.py", f"{s_scope}future.py", f"{k_scope}future.py")
+        dir_probes = (d_scope, s_scope, k_scope)
+        sentinel_points = {dp: f"{dp}__probe_dir__.py" for dp in dir_probes}
+        all_points = file_probes + tuple(sentinel_points.values())
+        left_by_id = {"TASK-A": "left-a/", "TASK-B": "left-b/", "TASK-C": "left-c/"}
+        candidate_scopes_pool = [d_scope, s_scope, k_scope, *all_files]
+
+        def persisted_oracle(task: dict) -> set[str]:
+            if task.get("status") in write_scope_transfer.CLOSED_TASK_STATUSES:
+                return set()
+            w_scopes = list(task.get("write_scopes") or [])
+            hist = list(task.get("write_scope_transfer_history") or [])
+            held: set[str] = set()
+            for idx, entry in enumerate(hist):
+                if entry["direction"] != "in":
+                    continue
+                for pt in all_points:
+                    if not any(scope_contains(s, pt) for s in entry["scopes"]):
+                        continue
+                    if any(
+                        scope_contains(out_s, pt)
+                        for later in hist[idx + 1 :]
+                        if later["direction"] == "out"
+                        for out_s in later["scopes"]
+                    ):
+                        continue
+                    if any(scope_contains(ws, pt) for ws in w_scopes):
+                        held.add(pt)
+            return held
+
+        def expected_conflict_ids(board: dict, probe: str, live_held: dict[str, set[str]]) -> tuple[set[str], set[str]]:
+            pts = [pt for pt in all_points if scope_contains(probe, pt)]
+            p_ids = {
+                t["id"]
+                for t in board["tasks"]
+                if t["status"] not in write_scope_transfer.CLOSED_TASK_STATUSES
+                and any(pt in persisted_oracle(t) for pt in pts)
+            }
+            l_ids = {
+                t["id"]
+                for t in board["tasks"]
+                if t["status"] not in write_scope_transfer.CLOSED_TASK_STATUSES
+                and any(pt in live_held.get(t["id"], set()) for pt in pts)
+            }
+            return p_ids, l_ids
+
+        def make_random_step(
+            rng: random.Random,
+            board: dict,
+            live_held: dict[str, set[str]],
+            step_idx: int,
+            do_assign,
+            do_transfer,
+            refresh_board,
+        ) -> bool:
+            open_tasks = [
+                t for t in board["tasks"] if t["status"] not in write_scope_transfer.CLOSED_TASK_STATUSES
+            ]
+            if len(open_tasks) < 2:
+                return False
+            op = rng.random()
+            if op < 0.35:
+                task = rng.choice(open_tasks)
+                tid = task["id"]
+                cur = list(task["write_scopes"])
+                extras = rng.sample(candidate_scopes_pool, k=rng.randint(1, 2))
+                new_scopes = list(dict.fromkeys(cur + extras))
+                if new_scopes == cur:
+                    return False
+                ok = do_assign(tid, new_scopes)
+                return ok
+            if op < 0.42 and len(open_tasks) >= 3:
+                # Occasionally close a non-TASK-A card to verify post-close re-assign exactness.
+                closable = [t for t in open_tasks if t["id"] != "TASK-A"]
+                if closable:
+                    chosen = rng.choice(closable)
+                    chosen["status"] = "done"
+                    live_held[chosen["id"]] = set()
+                    return True
+
+            src = rng.choice(open_tasks)
+            tgt = rng.choice([t for t in open_tasks if t["id"] != src["id"]])
+            src_scopes = [s for s in src["write_scopes"] if not s.startswith("left-")]
+            if not src_scopes:
+                return False
+            chosen_scope = rng.choice(src_scopes)
+            if chosen_scope in all_files:
+                xfer_scopes = [chosen_scope]
+            else:
+                inside_files = [f for f in all_files if scope_contains(chosen_scope, f)]
+                pool = [chosen_scope, *inside_files]
+                for sub_dir in dir_probes:
+                    if sub_dir != chosen_scope and scope_contains(chosen_scope, sub_dir):
+                        pool.append(sub_dir)
+                pick = rng.choice(pool)
+                xfer_scopes = [pick]
+
+            remaining: dict[str, list[str]] = {}
+            for s in src["write_scopes"]:
+                overlapping = [t for t in xfer_scopes if scopes_overlap(s, t)]
+                if not overlapping:
+                    continue
+                if any(scope_contains(t, s) for t in overlapping):
+                    continue
+                if not all(scope_contains(s, t) and not scope_contains(t, s) for t in overlapping):
+                    return False
+                uncovered = [
+                    f
+                    for f in all_files
+                    if scope_contains(s, f) and not any(scope_contains(t, f) for t in overlapping)
+                ]
+                if not uncovered:
+                    return False
+                # Choose either exact files or sub-directories covering uncovered files.
+                rem_items: list[str] = []
+                if rng.random() < 0.45:
+                    for sub_dir in (k_scope, s_scope):
+                        if (
+                            scope_contains(s, sub_dir)
+                            and not scope_contains(sub_dir, s)
+                            and not any(scopes_overlap(sub_dir, t) for t in overlapping)
+                            and any(scope_contains(sub_dir, f) for f in uncovered)
+                        ):
+                            rem_items.append(sub_dir)
+                for f in uncovered:
+                    if not any(scope_contains(r, f) for r in rem_items):
+                        rem_items.append(f)
+                # Ensure disjointness inside remaining_scopes[s].
+                dedup_rem: list[str] = []
+                for item in rem_items:
+                    if any(scope_contains(existing, item) for existing in dedup_rem):
+                        continue
+                    dedup_rem = [existing for existing in dedup_rem if not scope_contains(item, existing)]
+                    dedup_rem.append(item)
+                if not dedup_rem:
+                    return False
+                remaining[s] = dedup_rem
+
+            old_src_scopes = list(src["write_scopes"])
+            src_id = src["id"]
+            tgt_id = tgt["id"]
+            ok = do_transfer(src_id, tgt_id, xfer_scopes, remaining or None, f"rnd-{step_idx}")
+            if ok:
+                refreshed = refresh_board()
+                new_src_task = next(t for t in refreshed["tasks"] if t["id"] == src_id)
+                new_src_scopes = list(new_src_task["write_scopes"])
+                # Update step-by-step live oracle L(T).
+                old_src_live = set(live_held[src_id])
+                next_src_live: set[str] = set()
+                new_tgt_live = set(live_held[tgt_id])
+                for pt in all_points:
+                    if any(scope_contains(t, pt) for t in xfer_scopes):
+                        new_tgt_live.add(pt)
+                        continue
+                    if pt in old_src_live:
+                        still_in_untouched = any(
+                            not any(scopes_overlap(old_s, t) for t in xfer_scopes) and scope_contains(old_s, pt)
+                            for old_s in old_src_scopes
+                        )
+                        still_in_remaining = any(
+                            scope_contains(rem_s, pt)
+                            for rem_vals in remaining.values()
+                            for rem_s in rem_vals
+                        )
+                        if (still_in_untouched or still_in_remaining) and any(
+                            scope_contains(ns, pt) for ns in new_src_scopes
+                        ):
+                            next_src_live.add(pt)
+                live_held[src_id] = next_src_live
+                live_held[tgt_id] = new_tgt_live
+            return ok
+
+        def check_board(seq_label: str, board: dict, live_held: dict[str, set[str]]) -> None:
+            for probe in (*file_probes, *dir_probes):
+                conflicts = write_scope_transfer.find_write_scope_conflicts(board, "PROBE", [probe])
+                actual_ids = {cid for cid, _, _ in conflicts}
+                p_ids, l_ids = expected_conflict_ids(board, probe, live_held)
+                self.assertEqual(
+                    actual_ids,
+                    p_ids,
+                    f"{seq_label}: probe={probe} actual={sorted(actual_ids)} persisted={sorted(p_ids)}",
+                )
+                self.assertTrue(
+                    l_ids.issubset(actual_ids),
+                    f"{seq_label}: under-lock probe={probe} live={sorted(l_ids)} actual={sorted(actual_ids)}",
+                )
+
+        # Part A: real disk + formal command path (run_task_board_command / self.transfer).
+        self.create_commissions_files(rel_files)
+        rng_disk = random.Random(20261231)
+        disk_ops = 0
+        for seq_idx in range(25):
+            init_owner = rng_disk.choice(("TASK-A", "TASK-B"))
+            init_scope = rng_disk.choice((d_scope, s_scope))
+            scopes_map = {tid: [left_by_id[tid]] for tid in left_by_id}
+            scopes_map[init_owner].append(init_scope)
+            self._setup_abc_board(scopes_map["TASK-A"], scopes_map["TASK-B"], scopes_map["TASK-C"])
+            live_held = {tid: set() for tid in left_by_id}
+
+            def disk_assign(tid: str, new_scopes: list[str]) -> bool:
+                res = run_task_board_command(
+                    self.config,
+                    "assign",
+                    [tid, self.read_task(tid)["owner"], "Codex"],
+                    environ={"AI_NAME": "Supervisor", "TASK_METADATA_JSON": json.dumps({"write_scopes": new_scopes})},
+                )
+                return res.ok
+
+            def disk_transfer(
+                src_id: str,
+                tgt_id: str,
+                xfer_scopes: list[str],
+                remaining: dict[str, list[str]] | None,
+                tid_suffix: str,
+            ) -> bool:
+                res = self.transfer(
+                    source_id=src_id,
+                    target_id=tgt_id,
+                    scopes=xfer_scopes,
+                    remaining_scopes=remaining,
+                    transfer_id=f"disk-{seq_idx}-{tid_suffix}",
+                )
+                return res.ok
+
+            for step_idx in range(10):
+                board_now = self.read_board()
+                prev_status = {t["id"]: t["status"] for t in board_now["tasks"]}
+                if make_random_step(
+                    rng_disk, board_now, live_held, step_idx, disk_assign, disk_transfer, self.read_board
+                ):
+                    # Sync any close performed in-place on board_now.
+                    updated_board = self.read_board()
+                    for t in board_now["tasks"]:
+                        if prev_status[t["id"]] != t["status"]:
+                            for ut in updated_board["tasks"]:
+                                if ut["id"] == t["id"]:
+                                    ut["status"] = t["status"]
+                            self.write_board(updated_board)
+                    disk_ops += 1
+                    check_board(f"disk-{seq_idx}-{step_idx}", self.read_board(), live_held)
+        self.assertGreater(disk_ops, 0)
+
+        # Part B: fast formal-handler path (500 seeded sequences; patches only runtime/deliverables/fs checks).
+        rng_fast = random.Random(20261231)
+        all_files_set = frozenset(all_files)
+        fake_status_file = self.root / "ai-status.json"
+        supervisor_env = {"AI_NAME": "Supervisor"}
+
+        def fake_lossless_split(
+            _repo_root: Path,
+            dir_scope: str,
+            transferred_in_dir: Sequence[str],
+            remaining_in_dir: Sequence[str],
+            _worker_commits: Sequence[str],
+        ) -> frozenset[str]:
+            partition = list(transferred_in_dir) + list(remaining_in_dir)
+            scoped = {f for f in all_files_set if scope_contains(dir_scope, f)}
+            uncovered = [f for f in scoped if not any(scope_contains(p, f) for p in partition)]
+            if uncovered:
+                raise SystemExit(f"Uncovered files in split of {dir_scope}: {uncovered}")
+            return frozenset(scoped)
+
+        fast_ops = 0
+        with (
+            mock.patch.object(write_scope_transfer, "_guard_runtime_and_approvals", return_value=None),
+            mock.patch.object(write_scope_transfer, "_guard_board_handoffs_and_deliverables", return_value=None),
+            mock.patch.object(write_scope_transfer, "_worker_commits", return_value=[]),
+            mock.patch.object(write_scope_transfer, "_verify_lossless_directory_split", side_effect=fake_lossless_split),
+            mock.patch.object(write_scope_transfer, "_transfer_id_in_audit_log", return_value=False),
+            mock.patch.object(write_scope_transfer, "_transfer_id_archived_in", return_value=None),
+            mock.patch.object(write_scope_transfer, "_transfer_id_in_sidecar", return_value=False),
+        ):
+            for seq_idx in range(500):
+                init_owner = rng_fast.choice(("TASK-A", "TASK-B"))
+                init_scope = rng_fast.choice((d_scope, s_scope))
+                scopes_map = {tid: [left_by_id[tid]] for tid in left_by_id}
+                scopes_map[init_owner].append(init_scope)
+                board = {
+                    "sprint": "random-test",
+                    "tasks": [
+                        self._make_card("TASK-A", "Claude2", reviewer="Codex", status="backlog", write_scopes=scopes_map["TASK-A"]),
+                        self._make_card("TASK-B", "Claude", reviewer="Codex", status="backlog", write_scopes=scopes_map["TASK-B"]),
+                        self._make_card("TASK-C", "Codex2", reviewer="Codex", status="backlog", write_scopes=scopes_map["TASK-C"]),
+                    ],
+                    "handoffs": [],
+                    "blockers": [],
+                }
+                live_held = {tid: set() for tid in left_by_id}
+
+                def fast_assign(tid: str, new_scopes: list[str]) -> bool:
+                    meta_env = {**supervisor_env, "TASK_METADATA_JSON": json.dumps({"write_scopes": new_scopes})}
+                    try:
+                        write_scope_transfer.guard_task_board_pre_mutation(
+                            board,
+                            "assign",
+                            [tid, "Claude", "Codex"],
+                            status_file=fake_status_file,
+                            environ=meta_env,
+                        )
+                    except SystemExit:
+                        return False
+                    for t in board["tasks"]:
+                        if t["id"] == tid:
+                            t["write_scopes"] = list(new_scopes)
+                            break
+                    return True
+
+                def fast_transfer(
+                    src_id: str,
+                    tgt_id: str,
+                    xfer_scopes: list[str],
+                    remaining: dict[str, list[str]] | None,
+                    tid_suffix: str,
+                ) -> bool:
+                    src_t = next(t for t in board["tasks"] if t["id"] == src_id)
+                    tgt_t = next(t for t in board["tasks"] if t["id"] == tgt_id)
+                    payload: dict = {
+                        "scopes": xfer_scopes,
+                        "expected_source_version": task_scope_version(src_t),
+                        "expected_target_version": task_scope_version(tgt_t),
+                        "transfer_id": f"fast-{seq_idx}-{tid_suffix}",
+                    }
+                    if remaining is not None:
+                        payload["remaining_scopes"] = remaining
+                    try:
+                        write_scope_transfer.execute_write_scope_transfer(
+                            board,
+                            [src_id, tgt_id, "Random legal transfer", json.dumps(payload)],
+                            status_file=fake_status_file,
+                            environ=supervisor_env,
+                        )
+                    except SystemExit:
+                        return False
+                    return True
+
+                for step_idx in range(12):
+                    if make_random_step(
+                        rng_fast, board, live_held, step_idx, fast_assign, fast_transfer, lambda: board
+                    ):
+                        fast_ops += 1
+                        check_board(f"fast-{seq_idx}-{step_idx}", board, live_held)
+        self.assertGreater(fast_ops, 0)
 
 
 if __name__ == "__main__":
