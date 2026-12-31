@@ -356,7 +356,8 @@ original owner. A successful board command or a dispatch policy decision
 alone does not establish delivery. Check the queue, the lease and the owner's
 receipt on the same isolated board. Never turn a declined request back into
 a pending review to make it dispatch. An owner worker must retain its run ID
-and role through `start`, `progress` and `handoff`.
+and role through `start`, `progress` and `handoff`, including when it writes
+a note or reports a blocker.
 
 Only the owner's formal `handoff` of a different commit to the independent
 reviewer archives the ruling in `acceptance_review_history` and consumes the

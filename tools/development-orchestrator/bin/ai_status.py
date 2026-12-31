@@ -2901,13 +2901,9 @@ def _guard_failed_evidence_review(task: dict[str, Any]) -> None:
         raise SystemExit("Await the assigned evidence reviewer. The failed candidate remains frozen")
 
 
-def _owner_continuation(state: dict[str, Any], task: dict[str, Any]) -> bool:
-    """A frozen assessment authorizes work only while its Supervisor record still matches."""
+def _guard_continuation_worker(task: dict[str, Any]) -> None:
     if "engineering_continuation" not in task:
-        if (is_failed_evidence_request(task.get("acceptance_review_request"))
-                or unsettled_failed_evidence_history_entry(task) is not None):
-            raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff")
-        return False
+        return
     # The shared worker guard only runs for a named run with a recognized
     # role. Partial dispatch metadata must never turn it into a direct command.
     if any(os.environ.get(key) for key in (
@@ -2915,6 +2911,16 @@ def _owner_continuation(state: dict[str, Any], task: dict[str, Any]) -> bool:
         "ORCH_DISPATCH_CANDIDATE_SHA", "ORCH_DISPATCH_CANDIDATE_GENERATION", "ORCH_DISPATCH_LEASE_ID",
     )) and (not os.environ.get("ORCH_RUN_ID", "").strip() or os.environ.get("ORCH_DISPATCH_ROLE") != "owner"):
         raise SystemExit("Engineering continuation requires a bound owner worker")
+
+
+def _owner_continuation(state: dict[str, Any], task: dict[str, Any]) -> bool:
+    """A frozen assessment authorizes work only while its Supervisor record still matches."""
+    if "engineering_continuation" not in task:
+        if (is_failed_evidence_request(task.get("acceptance_review_request"))
+                or unsettled_failed_evidence_history_entry(task) is not None):
+            raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff")
+        return False
+    _guard_continuation_worker(task)
     if (not current_engineering_continuation(task)
             or worked_on_it(task, task["reviewer"], canonical_agent_name)
             or any(b.get("task_id") == task["id"] and b.get("status") == "open" for b in state.get("blockers", []))):
@@ -2995,6 +3001,7 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
+    _guard_continuation_worker(task)
     timestamp = iso_now()
     task["last_update"] = timestamp
     task["next"] = message
@@ -3383,6 +3390,7 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can block {task_id}")
     _guard_failed_evidence_review(task)
+    _guard_continuation_worker(task)
     if (
         task.get("acceptance_review_request") is None
         and unsettled_failed_evidence_history_entry(task) is not None
@@ -3416,6 +3424,7 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     _guard_failed_evidence_review(task)
+    _guard_continuation_worker(task)
     timestamp = iso_now()
     previous_status = str(task.get("status") or "").lower()
     actor = current_actor("Supervisor")
