@@ -49,14 +49,18 @@ export function CatalogReviewConfirmation({
 }) {
   const subject = { record, baseline };
   const title = useRef<HTMLHeadingElement>(null);
-  const fields = useFields(initialFields(action, initialDraft));
+  // The screen hands over a refused command or an explicitly compared correction once.
+  const fields = useFields(record, action, initialFields(action), {
+    correction: initialDraft && initialFields(action, initialDraft),
+  });
   const impact = useServiceImpact(record, isCurrent);
-  useLayoutEffect(() => title.current?.focus(), []);
+  useLayoutEffect(() => title.current?.focus(), [!!fields.guard]);
   useEffect(() => {
     // These decisions are about affected services, so the evidence is read without another click.
-    if (needsImpact(subject, action)) void impact.read();
+    if (needsImpact(subject, action) && !fields.guard) void impact.read();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [!!fields.guard]);
+  if (fields.guard) return fields.guard;
 
   function confirm(event: FormEvent) {
     event.preventDefault();
@@ -65,8 +69,12 @@ export function CatalogReviewConfirmation({
     fields.setIssues(issues);
     if (issues.length) return;
     // Recheck evidence the reviewer actually saw. Preview access is not a review privilege.
-    if (impact.known) void impact.read(() => onConfirm(draft));
-    else onConfirm(draft);
+    const send = () => {
+      fields.clear();
+      onConfirm(draft);
+    };
+    if (impact.known) void impact.read(send);
+    else send();
   }
 
   const role = reviewingRole(record, baseline);
@@ -103,6 +111,7 @@ export function CatalogReviewConfirmation({
       <Differences {...subject} />
       <form noValidate aria-label="審查決定" onSubmit={confirm} id="catalog-review-form">
         <h4>{action ? actionLabel(action) : "審查結論"}</h4>
+        {fields.notice}
         {fields.summary}
         {action ? <ReviewDecisionFields {...subject} action={action} fields={fields} impact={impact.known} />
           : record.allowed_actions.length === 0 ? <p>您在這一版沒有可執行的審查動作。</p>
@@ -115,7 +124,7 @@ export function CatalogReviewConfirmation({
           ? <ImpactSummary preview={impact.preview} />
           : <p>服務影響未知，這份清單未提供查詢連線。請重新載入型錄。</p>}</div>
         {record.readServiceImpact && <button type="button" disabled={impact.busy}
-          onClick={() => void impact.read()}>{impact.known ? "重新查證服務影響" : "查詢服務影響"}</button>}
+          onClick={() => { fields.resetDecisions(); void impact.read(); }}>{impact.known ? "重新查證服務影響" : "查詢服務影響"}</button>}
         <p className="catalog-boundary">本次只審查此型錄版本。預覽不代表核定，也不會變更會員權益。</p>
       </section>
     </div>}

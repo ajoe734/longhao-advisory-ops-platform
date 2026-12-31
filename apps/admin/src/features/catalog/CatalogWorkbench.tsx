@@ -269,7 +269,7 @@ export function CatalogWorkbench({
     const held = status?.kind === "pending" || needsRefresh(status, record.version) || !!unanswered(unconfirmed, record);
     const submit = isOffered(record, "product_verified");
     const incomplete = isIncomplete(record);
-    const revise = roles.includes("product_operator") && record.listing_state !== "quarantined" && !!onRevise;
+    const revise = roles.includes("product_operator") && record.listing_state !== "quarantined" && !!reviewBinding(record) && !!onRevise;
     const closed = [
       !submit ? "送出上架審查限產品營運，且版本須待產品核對" : incomplete && "送出上架審查須先補齊來源、風險、揭露與授權",
       !revise && "建立說明新版限產品營運，且來源未遭隔離",
@@ -384,6 +384,7 @@ export function CatalogWorkbench({
       {detailActions(selected, state.value)}
     </PortfolioSourceDetails>}
     {revising && revisingRow && <DescriptionRevision key={revising.sequence} record={revisingRow}
+      sent={!!unanswered(unconfirmed, revisingRow)}
       pending={statuses.get(rowKey(revisingRow))?.kind === "pending"}
       onCancel={() => { dismiss(); revising.trigger?.focus(); }}
       onSubmit={(draft, saved) => {

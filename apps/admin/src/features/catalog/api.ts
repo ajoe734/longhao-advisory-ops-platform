@@ -148,7 +148,7 @@ export class FetchCatalogApi implements ResumeClient {
   }
 
   async get(id: string): Promise<Versioned<PortfolioCatalogRecord>> {
-    const response = await this.fetcher(`${this.baseUrl}/catalog/portfolios/${encodeURIComponent(id)}`, { credentials: "same-origin" });
+    const response = await this.fetcher(`${this.baseUrl}/catalog/portfolios/${encodeURIComponent(id)}`, { credentials: "same-origin", cache: "no-store" });
     return { value: await this.read<PortfolioCatalogRecord>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 

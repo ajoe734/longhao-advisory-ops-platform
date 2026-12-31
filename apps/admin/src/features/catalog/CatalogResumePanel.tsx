@@ -80,18 +80,22 @@ function problemText(problem: ApiProblem, version: number) {
 }
 
 /** UC-02-C step 4. Records that research reviewed the risk after the pause. The listing stays paused. */
-function RiskReview({ pauseReviewId, onConfirm }: { pauseReviewId: string; onConfirm: (body: RiskConfirmation) => void }) {
-  const fields = useFields({ reason_code: "risk_reviewed_after_pause" });
+function RiskReview({ record, pauseReviewId, onConfirm }: { record: PortfolioCatalogRecord; pauseReviewId: string; onConfirm: (body: RiskConfirmation) => void }) {
+  const fields = useFields(record, "risk", { reason_code: "risk_reviewed_after_pause" });
   const { value, control, note } = fields;
+  if (fields.guard) return fields.guard;
   function submit(event: FormEvent) {
     event.preventDefault();
     const issues = [["reason_code", "請填寫確認原因"], ["note", "請說明已核對的風險、資料時點與展示權利"]]
       .filter(([name = ""]) => !value(name)).map(([name = "", message = ""]) => ({ name, message }));
     fields.setIssues(issues);
-    if (!issues.length) onConfirm({ pause_review_id: pauseReviewId, reason_code: value("reason_code"), note: value("note") });
+    if (issues.length) return;
+    fields.clear();
+    onConfirm({ pause_review_id: pauseReviewId, reason_code: value("reason_code"), note: value("note") });
   }
   return <form noValidate onSubmit={submit} aria-label="研究風險確認">
     <h4>研究主管風險確認</h4>
+    {fields.notice}
     {fields.summary}
     <p>來源連線恢復不等於風險已釐清。確認後模型仍維持暫停，須由法遵另行決定恢復範圍。</p>
     <label>確認原因<input type="text" autoComplete="off" maxLength={80} {...control("reason_code")} />{note("reason_code")}</label>
@@ -179,7 +183,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
 }) {
   const title = useRef<HTMLHeadingElement>(null);
   const request = useRef<AbortController | null>(null);
-  const fields = useFields();
+  const fields = useFields(record, "resume", {}, { submitted: !!attempt && attempt.outcome.kind !== "refused" });
   const { form, prefix, setIssues, value, control, note } = fields;
   const [reading, setReading] = useState<Reading>({ status: "loading" });
   const [command, setCommand] = useState<ResumeCommand | null>(null);
@@ -209,6 +213,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
   }
 
   function load() {
+    fields.resetDecisions();
     setReading({ status: "loading" });
     setCommand(null);
     setIssues([]);
@@ -330,9 +335,11 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
         `須先處理來源快照 v${ready.action_source.snapshot_version}。`}請完成標示「須先處理」的項目後重新查詢。
     </p>}
 
-    {unreviewed && onConfirmRisk && <RiskReview pauseReviewId={unreviewed.id} onConfirm={onConfirmRisk} />}
+    {unreviewed && onConfirmRisk && <RiskReview record={record} pauseReviewId={unreviewed.id} onConfirm={onConfirmRisk} />}
 
-    {open && !command && <form noValidate className="work-items" onSubmit={prepare}>
+    {open && fields.guard}
+    {open && !fields.guard && !command && <form noValidate className="work-items" onSubmit={prepare}>
+      {fields.notice}
       {fields.summary}
       <h4>恢復範圍</h4>
       <p>{open.approved ? "核准版生效且確認同步後才恢復新訂閱。生效前維持原限制。"
