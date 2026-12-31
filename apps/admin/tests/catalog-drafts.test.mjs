@@ -344,3 +344,43 @@ test("手動重查恢復條件保留證據，逐件決定、範圍及確認畫�
   assert.ok(!ui.button("確認恢復訂閱"));
   assert.equal(ui.server.posts().length, 0);
 });
+
+test("晚到的草稿重讀不會取代另一筆表單，也不消耗原草稿", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: approved });
+  prompts(ui);
+  await ui.choose(A, "退回修正");
+  await ui.set(ui.review, { note: "只屬於甲" });
+  await ui.open(B);
+  const gate = Promise.withResolvers();
+  let started = false;
+  ui.server.after = async call => {
+    if (/\/portfolios\/[^/]+$/.test(call.url.pathname)) {
+      started = true;
+      await gate.promise;
+    }
+  };
+  await ui.click("退回修正", () => ui.row(A));
+  await until(() => started);
+  await ui.choose(B, "退回修正");
+  assert.equal(read(ui.review, "note"), "");
+  await ui.set(ui.review, { note: "乙的內容" });
+  gate.resolve();
+  await new Promise(resolve => ui.window.requestAnimationFrame(resolve));
+  assert.equal(read(ui.review, "note"), "乙的內容");
+  await ui.choose(A, "退回修正");
+  assert.equal(read(ui.review, "note"), "只屬於甲");
+  assert.equal(ui.server.posts().length, 0);
+});
+
+test("重開恢復時撤回服務影響讀取權限，原佐證不可見", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: ready });
+  prompts(ui);
+  await conditions(ui);
+  await ui.set(ui.resume, resume);
+  await ui.open(B);
+  await ui.server.run('actors["supervisor"] = cases.SUPERVISOR_NO_SCOPE');
+  await ui.click("查看恢復條件", () => ui.row(A));
+  await until(() => ui.resume()?.textContent.includes("權限不足"));
+  assert.ok(!ui.resume().querySelector("form") && !ui.screen().includes(resume.note));
+  assert.equal(ui.server.posts().length, 0);
+});

@@ -47,12 +47,15 @@ function keyFor(row: PortfolioCatalogRecord, action: DraftAction) {
 async function stillCurrent(row: CatalogListRow, action: DraftAction) {
   const expected = keyFor(row, action);
   const fresh = (await row.resumeClient?.get(row.id))?.value;
-  return !!fresh && keyFor(fresh, action) === expected && keyFor(row, action) === expected &&
-    fresh.published_listing_version === row.published_listing_version &&
-    fresh.source_change?.record_id === row.source_change?.record_id &&
-    Array.isArray(fresh.allowed_actions) && (action === "description" ? fresh.listing_state !== "quarantined" &&
-      row.allowed_actions.every(item => fresh.allowed_actions.includes(item))
-      : action === "resume" || action === "risk" ? fresh.listing_state === "paused" : fresh.allowed_actions.includes(action));
+  if (!fresh || keyFor(fresh, action) !== expected || keyFor(row, action) !== expected ||
+      fresh.published_listing_version !== row.published_listing_version ||
+      fresh.source_change?.record_id !== row.source_change?.record_id || !Array.isArray(fresh.allowed_actions)) return false;
+  // Description uses the current product role. Resume and risk also require
+  // the dedicated readiness read. None of these three is a review action.
+  if (action === "description") return fresh.listing_state !== "quarantined" &&
+    row.allowed_actions.every(item => fresh.allowed_actions.includes(item));
+  if (action === "resume" || action === "risk") return fresh.listing_state === "paused";
+  return fresh.allowed_actions.includes(action);
 }
 
 type Status = "checking" | "blocked" | "ready";
@@ -74,14 +77,15 @@ export function useCatalogDraft(record: CatalogListRow, action: DraftAction | un
   useLayoutEffect(() => {
     if (!key || !store || !action) return;
     let active = true;
+    // StrictMode probes a mount before the operator can interact with it.
+    let mounted = false;
+    queueMicrotask(() => { mounted = true; });
     const origin = base(record);
     const raw = store.get(key);
     if (!raw) setStatus("ready");
     else {
       setStatus("checking");
-      // Resume and risk inputs are shown only after the version-bound readiness read.
-      const check = action === "resume" || action === "risk" ? Promise.resolve(true) : stillCurrent(record, action);
-      void check.catch(() => false).then(valid => {
+      void stillCurrent(record, action).catch(() => false).then(valid => {
         if (!active) return;
         if (!valid) { setStatus("blocked"); return; }
         const saved: Saved = JSON.parse(raw);
@@ -93,6 +97,7 @@ export function useCatalogDraft(record: CatalogListRow, action: DraftAction | un
     }
     return () => {
       active = false;
+      if (!mounted) return;
       if (sent.current) { store.delete(key); return; }
       const changed = Object.entries(latest.current).filter(([name, value]) => value !== (defaults.current[name] ?? ""));
       if (!changed.length) return;
@@ -153,7 +158,8 @@ function CompareDraft({ record, action, form, apply }: {
   const store = useContext(Drafts);
   const [comparison, setComparison] = useState<Saved | "checking" | "blocked">();
   const prefix = group(record, action);
-  const others = [...store ?? []].filter(([key]) => key.startsWith(prefix) && key !== keyFor(record, action));
+  const current = keyFor(record, action);
+  const others = [...store ?? []].filter(([key]) => key.startsWith(prefix) && key !== current);
   if (!others.length) return null;
   const prior = others.map(([, raw]) => JSON.parse(raw) as Saved).filter(({ base: before, edits }) =>
     Object.keys(edits).length && (before.id === record.id || before.id === record.baseline?.record_id ||
@@ -163,7 +169,19 @@ function CompareDraft({ record, action, form, apply }: {
 
   async function compare(saved: Saved) {
     setComparison("checking");
-    setComparison(await stillCurrent(record, action).catch(() => false) ? saved : "blocked");
+    try {
+      if (saved.base.id !== record.id) {
+        const source = (await record.resumeClient?.get(saved.base.id))?.value;
+        if (!source || source.id !== saved.base.id || group(source, action) !== prefix ||
+            source.snapshot_version !== saved.base.snapshot || source.source_snapshot_sha256 !== saved.base.hash) {
+          setComparison("blocked");
+          return;
+        }
+      }
+      setComparison(await stillCurrent(record, action) ? saved : "blocked");
+    } catch {
+      setComparison("blocked");
+    }
   }
 
   return <section aria-label="其他版本的草稿">
