@@ -587,16 +587,25 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         domain = f"{dir_scope}domain.py"
         service = f"{dir_scope}service.py"
 
-        # Case 1: Both A and B already hold D; splitting D transfers calculation.py
-        # with remaining=[domain.py], which overlaps B's existing D -> REJECTED.
+        # Case 1: A splits D, transfers calculation.py and keeps domain.py. If B only declares D since
+        # the transfer was worked out, that overlap is new -> REJECTED; if both declared D before, it may stay.
         self.create_commissions_files(["calculation.py", "domain.py"])
         board = deepcopy(self.initial_board)
         board["tasks"][0]["write_scopes"] = ATTRIBUTION_OWN_SCOPES + [dir_scope]
+        self.write_board(board)
+        before_bytes = self.status_file.read_bytes()
+        with self.changed_before_commit(lambda cards: cards["UX5-BONUS"]["write_scopes"].append(dir_scope)):
+            res = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain]})
+        self.assertFalse(res.ok)
+        self.assertIn(f"UX5-BONUS ({domain} overlaps {dir_scope})", res.error)
+        self.assert_board_unchanged(before_bytes)
+
         board["tasks"][1]["write_scopes"] = BONUS_OWN_SCOPES + [dir_scope]
         self.write_board(board)
         res = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain]})
-        self.assertFalse(res.ok)
-        self.assertIn("overlaps target scope", res.error)
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scopes"], [*ATTRIBUTION_OWN_SCOPES, domain])
+        self.assertEqual(self.read_task("UX5-BONUS")["write_scopes"], [*BONUS_OWN_SCOPES, dir_scope, calc])
 
         # Case 2: Only A holds D, repo has service.py too; omitting service.py loses coverage -> REJECTED.
         self.create_commissions_files(["calculation.py", "domain.py", "service.py"])
@@ -2565,13 +2574,15 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertTrue(res_ok.ok, res_ok.error)
 
     def test_r2_finding5_full_final_scope_intersection_and_precommit_split_recheck(self) -> None:
-        # 5A: B already holds apps/api/src/modules/, full transfer of commissions/ must be rejected.
-        board = self.read_board()
-        board["tasks"][1]["write_scopes"] = ["apps/api/src/modules/"]
-        self.write_board(board)
+        # 5A: B declares apps/api/src/modules/ only since the transfer was worked out: a new overlap with what
+        # A keeps there, so it must be rejected (one that was there before may stay, see 5C).
         before_bytes = self.status_file.read_bytes()
-        res_overlap = self.transfer(transfer_id="xfer-r2-f5-parent-overlap")
-        self.assertFalse(res_overlap.ok, "full final authorization sets overlap on apps/api/src/modules/crm/service.py")
+        with self.changed_before_commit(
+            lambda cards: cards["UX5-BONUS"]["write_scopes"].append("apps/api/src/modules/")
+        ):
+            res_overlap = self.transfer(transfer_id="xfer-r2-f5-parent-overlap")
+        self.assertFalse(res_overlap.ok, "new authorization overlap on apps/api/src/modules/crm/service.py")
+        self.assertIn("UX5-BONUS (apps/api/src/modules/crm/ overlaps apps/api/src/modules/)", res_overlap.error)
         self.assert_board_unchanged(before_bytes)
 
         # 5B: File added inside split directory during write_current_work must abort commit.
@@ -2610,6 +2621,14 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             transfer_id="xfer-r2-f5-split-ok",
         )
         self.assertTrue(res_split_ok.ok, res_split_ok.error)
+
+        # 5C: B held apps/api/src/modules/ before, with everything A keeps there.
+        board = deepcopy(self.initial_board)
+        board["tasks"][1]["write_scopes"] = ["apps/api/src/modules/"]
+        self.write_board(board)
+        res_parent = self.transfer(transfer_id="xfer-r2-f5-parent-before")
+        self.assertTrue(res_parent.ok, res_parent.error)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scopes"], ATTRIBUTION_OWN_SCOPES)
 
     def test_r2_finding6_pruned_terminal_worktree_missing_result_and_forged_acceptance_merge(self) -> None:
         # 6A: Real git root; ensure_execution_workspace creates claude2/ux5-attribution with dirty file;
