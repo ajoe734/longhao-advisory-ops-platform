@@ -58,7 +58,13 @@ from control_plane.domain.dispatch_policy import (
 )
 from control_plane.infra.task_board_repo import parse_single_object  # noqa: E402
 from control_plane.infra.approval_repo import ApprovalRepository
-from control_plane.infra.runtime_repo import refuse_incomplete_state, runtime_state_lock, state_file_existed
+from control_plane.infra.runtime_repo import (
+    has_forgotten_runs,
+    refuse_incomplete_state,
+    run_was_dropped,
+    runtime_state_lock,
+    state_file_existed,
+)
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
     _attribute_runs,
@@ -2263,6 +2269,12 @@ def _guard_runtime_continuation_holds(
             raise SystemExit(f"Malformed {label} records before engineering continuation")
         for row in rows:
             named = _named_tasks(row, runs)
+            # As in guard_idle_runtime, a pending decision can still act on
+            # a dropped run. Its original card may differ from the queue row.
+            run = str(row.get("worker_run_id") or "").strip()
+            if (label == "pending approval" and run and run not in runs
+                    and (run_was_dropped(runtime, run) or has_forgotten_runs(runtime))):
+                named = None
             if named is None or task_id in named:
                 raise SystemExit(f"Task has a {label}; cannot continue engineering handoff")
 
