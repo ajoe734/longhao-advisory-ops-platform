@@ -650,53 +650,112 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
     def ruling_message(self):
         return f"Continue request_id={self.declined_request['request_id']} candidate_sha={self.sha}"
 
+
+    @staticmethod
+    def delivery(task):
+        from control_plane.tests.test_acceptance_collection_transfer import MANAGED, MANAGED_FIELDS
+
+        checks = {"ci_run_url", "pr_url", "quick_check_status", "full_check_status", "full_check_run_url"}
+        return {key: value for key, value in task.items()
+                if MANAGED.search(key) or key in MANAGED_FIELDS or key in checks}
+
     def test_message_bound_same_assignment(self):
         message = self.ruling_message()
         env = {"TASK_EXPECTED_OWNER": "Codex", "TASK_EXPECTED_REVIEWER": "Codex2"}
+        before = self.delivery(self.task())
+        self.assertIsNone(self.decision())
         self.call("reassign", "Codex", "Codex2", message, actor="Supervisor", **env)
+        self.assertEqual(self.delivery(self.task()), before)
         self.assertEqual(self.decision().target_agent, "Codex")
         self.assert_unchanged("reassign", "Codex", "Codex2", message, **env)
 
+    def test_continuation_cannot_change_seats_even_if_eligible(self):
+        board = self.board()
+        for role in ("owner", "reviewer"):
+            board["tasks"][0]["eligible_agents"][role].append("Claude")
+        self.path.write_text(json.dumps(board))
+        for owner, reviewer in (("Claude", "Codex2"), ("Codex", "Claude"), ("Claude", "Codex")):
+            with self.subTest(owner=owner, reviewer=reviewer):
+                self.assert_unchanged("reassign", owner, reviewer, self.ruling_message(),
+                                      TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+                self.assert_unchanged("reassign", owner, reviewer, "Continue",
+                                      **self.continue_env(TASK_HANDOFF_TO=owner))
+
     def test_message_bound_reassignment_dispatches_once(self):
         from adapters.base import DeliveryResult
+        from common import apply_worker_unit_env
         from control_plane.runtime import supervisor_runtime as runtime
 
-        self.config["agents"]["claude"] = {
-            "id": "claude", "display_name": "Claude", "provider": "claude", "adapter": "codex",
-        }
-        self.config["supervisor"] = {"helper_claim": {"enabled": False}}
         board = self.board()
-        board["tasks"][0]["eligible_agents"]["owner"].append("Claude")
+        task = board["tasks"][0]
+        task.update(quick_check_status="success", full_check_status="failure",
+                    full_check_run_url=self.ci["CI_RUN_URL"], acceptance_review_history=[{"request_id": "prior"}])
         self.path.write_text(json.dumps(board))
+        before = self.delivery(task)
+        state = {"workers": {}, "queue": {"events": {}}}
+        self.assertFalse(runtime.dispatch_ready_tasks(self.config, state, {}))
+        self.assertEqual(self.delivery(self.task()), before)
         message = self.ruling_message()
         self.assertTrue(runtime.persist_task_reassignment(
-            self.config, task_id="TOOL", new_owner="Claude", new_reviewer="Codex2", message=message,
+            self.config, task_id="TOOL", new_owner="Codex", new_reviewer="Codex2", message=message,
         ))
-        task = self.task()
-        self.assertNotIn("acceptance_review_request", task)
-        archived, = task["acceptance_review_history"]
-        for key, value in self.declined_request.items():
-            self.assertEqual(archived[key], value)
-        self.assertNotEqual(task["candidate_generation"], self.declined_request["candidate_generation"])
-        self.assertEqual(archived["next_candidate_generation"], task["candidate_generation"])
-        self.assertIn("Codex", task["previous_owners"])
+        self.assertEqual(self.delivery(self.task()), before)
         handoff, = self.board()["handoffs"][len(board["handoffs"]):]
-        self.assertEqual((handoff["from"], handoff["to"], handoff["message"]), ("Codex2", "Claude", message))
-        self.assert_unchanged("reassign", "Claude", "Codex2", message,
-                              TASK_EXPECTED_OWNER="Claude", TASK_EXPECTED_REVIEWER="Codex2")
-
-        state = {"workers": {}, "queue": {"events": {}}}
-        with (mock.patch.object(runtime, "ensure_execution_workspace", return_value=(
-                self.root, task["candidate_branch"], "dev", "existing_worktree")),
-              mock.patch.object(runtime, "build_adapter") as adapter):
+        self.assertEqual((handoff["from"], handoff["to"], handoff["message"]), ("Codex2", "Codex", message))
+        self.assert_unchanged("reassign", "Codex", "Codex2", message,
+                              TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        with mock.patch.object(runtime, "build_adapter") as adapter:
             deliver = adapter.return_value.deliver
-            deliver.return_value = DeliveryResult(True, "codex", "claude", "claude", True, False, run_id="fix")
+            deliver.return_value = DeliveryResult(True, "codex", "codex", "codex", True, False, run_id="fix")
             for _ in range(4):
-                runtime.dispatch_ready_tasks(self.config, state, {"providers": {}})
+                runtime.dispatch_ready_tasks(self.config, state, {})
                 runtime.process_queue(self.config, state, {})
+                runtime.save_runtime_state(self.config, state)
+                state = runtime.load_runtime_state(self.config)
+                self.assertEqual(self.delivery(self.task()), before)
             deliver.assert_called_once()
-            self.assertEqual(state["workers"]["fix"]["agent_id"], "claude")
+            self.assertEqual(state["workers"]["fix"]["agent_id"], "codex")
             self.assertEqual(len(runtime.load_event_queue(self.config)), 1)
+            metadata = deliver.call_args.args[0].metadata
+            self.assertEqual(metadata["dispatch_role"], "owner")
+            self.assertNotEqual(metadata.get("dispatch_access"), "evidence_only")
+            env = {}
+            apply_worker_unit_env(env, self.config, "fix", metadata)
+            self.call("start", "Repair", **env)
+            self.call("progress", "Verifying", **env)
+            self.assertEqual(self.delivery(self.task()), before)
+            self.git("commit", "--allow-empty", "-m", "Repair", "-m", "LLM-Agent: Codex")
+            sha2 = self.git("rev-parse", "HEAD")
+            self.call("handoff", "Codex2", "Review repair", CANDIDATE_SHA=sha2,
+                      CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"], **env)
+            self.assertTrue(runtime.poll_workers(self.config, state, provider_report={}))
+            self.assertEqual(state["workers"]["fix"]["terminal_outcome"], "advanced")
+        self.assert_fresh_handoff(before, sha2)
+
+    def assert_fresh_handoff(self, before, sha):
+        task = self.task()
+        self.assertNotIn("engineering_continuation", task)
+        self.assertNotEqual(task["candidate_generation"], before["candidate_generation"])
+        archived = task["acceptance_review_history"][-1]
+        self.assertEqual({k: archived[k] for k in self.declined_request}, self.declined_request)
+        self.assertEqual(archived["next_candidate_generation"], task["candidate_generation"])
+        expected = dict(before)
+        for field in ("acceptance_review_request", "ci_status", "ci_sha", "ci_run_url",
+                      "quick_check_status", "full_check_status", "full_check_run_url"):
+            expected.pop(field, None)
+        expected.update(status="review", candidate_sha=sha, candidate_generation=task["candidate_generation"],
+                        candidate_review_handoff={**before["candidate_review_handoff"], "candidate_sha": sha,
+                                                  "candidate_generation": task["candidate_generation"]},
+                        acceptance_review_history=[*before.get("acceptance_review_history", []), archived])
+        self.assertEqual(self.delivery(task), expected)
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.assert_unchanged("approve", "Old sha", actor="Codex2", REVIEWED_SHA=self.sha)
+        self.assert_unchanged("approve", "Self approval", actor="Codex", REVIEWED_SHA=sha)
+        self.call("approve", "Fresh review", actor="Codex2", REVIEWED_SHA=sha)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.assertEqual(self.task()["reviewed_sha"], sha)
+        self.assertEqual(self.task()["acceptance_review_history"], expected["acceptance_review_history"])
 
     def test_message_bound_reassignment_rejects_stale_or_partial_binding(self):
         rid = self.declined_request["request_id"]
