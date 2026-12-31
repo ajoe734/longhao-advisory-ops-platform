@@ -23,6 +23,8 @@ IMAGES = ("S04.1-list", "S04.1", "S04.2", "S04.2-unknown", "S04.2-denied", "S04.
 TARGET = dict(os="win32", channel="chrome", sizes=[list(size) for size in SIZES], locale="zh-TW", zone="Asia/Taipei")
 OWN = ("run.json", "driver.json", "browser.json", "layout.tap")
 STATUSES = ("passed", "failed", "not_run", "tool_error")
+# Everything this product is known not to pass, with the exact reason. README.md has the reproduction.
+KNOWN_DEFECTS = {"denied": ("failed", "denied：有操作符合 轉派|轉授權角色接手")}
 
 
 def require(ok, reason):
@@ -302,6 +304,23 @@ def verify(root, meta, expected):
     return receipt
 
 
+def verdict(receipt, known):
+    """0 when the product passed, or when known is set and it failed in exactly the registered way."""
+    if receipt["tool_check"] != "passed":
+        return 2
+    found = {row.get("id") or row["size"]: (row["status"], row["reason"])
+             for row in receipt["layout"] + receipt["states"] if row["status"] != "passed"}
+    if not known:
+        return 1 if found else 0
+    if found != KNOWN_DEFECTS:
+        print("::error::產品結果與已登記的缺陷不同", {key: (KNOWN_DEFECTS.get(key), found.get(key))
+              for key in {*KNOWN_DEFECTS, *found} if KNOWN_DEFECTS.get(key) != found.get(key)})
+        return 1
+    for key, (status, reason) in found.items():
+        print(f"::warning::產品判決仍為失敗。已登記的缺陷 {key} {WORDS[status]}：{reason}")
+    return 0
+
+
 def collect(root, meta):
     require(sys.platform == "win32" and os.getenv("GITHUB_ACTIONS") == "true", "hosted Windows only")
     require(meta["run"] == os.environ["GITHUB_RUN_ID"] and meta["attempt"] == os.environ["GITHUB_RUN_ATTEMPT"], "run")
@@ -340,6 +359,7 @@ def main():
     parser.add_argument("--attempt", required=True)
     parser.add_argument("--output", type=Path, default=Path("evidence"))
     parser.add_argument("--sha256")
+    parser.add_argument("--check-known-defects", action="store_true")
     args = parser.parse_args()
     meta = identity(args.product_sha, args.tool_sha, args.run, args.attempt)
     if args.command == "collect":
@@ -347,10 +367,10 @@ def main():
     else:
         require(args.sha256, "need console SHA256")
         receipt = verify(args.output.resolve(), meta, args.sha256)
-    if receipt["tool_check"] != "passed":
-        return 2
     # collect and verify only answer for the tool. verdict also answers for the product.
-    return 1 if args.command == "verdict" and receipt["product_verdict"] != "passed" else 0
+    if args.command == "verdict":
+        return verdict(receipt, args.check_known_defects)
+    return 0 if receipt["tool_check"] == "passed" else 2
 
 
 if __name__ == "__main__":

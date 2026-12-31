@@ -347,6 +347,42 @@ class Receipt(unittest.TestCase):
         self.assertEqual([run("verify"), run("verdict")], [2, 2])
 
 
+    def test_only_the_registered_defect_is_let_through(self):
+        def verdict(known=True):
+            with redirect_stdout(io.StringIO()) as out:
+                return runner.verdict(self.verify(self.seal()), known), out.getvalue()
+        # A product without the defect needs the list updated first.
+        self.assertEqual([verdict(False)[0], verdict()[0]], [0, 1])
+        denied = self.traces["denied"]
+        denied["shots"][0]["controls"] = []
+        self.write("denied", denied)
+        self.assertEqual(self.verify(self.seal())["product_verdict"], "failed")
+        self.assertEqual(verdict(False)[0], 1)
+        code, text = verdict()
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::產品判決仍為失敗", text)
+        # Another reason, one more failure, a state that did not run and a broken tool all stay red.
+        self.write("denied", {**denied, "mismatch": "等到抽屜"})
+        self.assertEqual(verdict()[0], 1)
+        self.write("denied", denied)
+        self.write("refund", {**self.traces["refund"], "mismatch": "等到抽屜"})
+        self.assertEqual(verdict()[0], 1)
+        (self.root / "refund.json").unlink()
+        (self.root / "refund-timeline.png").unlink()
+        self.assertEqual(verdict()[0], 1)
+        self.write("driver", {**self.driver, "states_exit": 1})
+        self.assertEqual(verdict()[0], 2)
+
+    def test_a_layout_failure_is_not_covered_by_the_registered_defect(self):
+        self.traces["denied"]["shots"][0]["controls"] = []
+        self.write("denied", self.traces["denied"])
+        for image in list((self.root / FOLDER).glob("S04.3*-1280.png")):
+            image.unlink()
+        receipt = self.layout(("", "fail"), 1)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.verdict(receipt, True), 1)
+
+
 class Checkout(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

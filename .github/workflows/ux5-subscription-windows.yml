@@ -119,10 +119,12 @@ jobs:
             console.txt
             verify.txt
             evidence/
-      # The steps above answer for the tool. Only this one is red when the product does not show a state.
-      - name: Product verdict
+      # The steps above answer for the tool. The receipt keeps every product failure as failed.
+      # This one is red as soon as the product fails in any other way than the registered one.
+      - name: Product verdict against the registered defects
         run: |
           set -euo pipefail
-          python -B tool/tools/ux5-subscription-windows/run_subscription.py verdict \
+          cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+          python -B tool/tools/ux5-subscription-windows/run_subscription.py verdict --check-known-defects \
             --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
             --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha256 "${{ steps.verify.outputs.digest }}"

@@ -2,7 +2,7 @@
 
 接回 [UX5-SUBSCRIPTION](../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 的 S04.1 至 S04.3。產品固定為 `18fa6b77ae42e27f3bc12a7f709d011ba43b42c8`。本卡只新增本目錄五檔與[工作流](../../.github/workflows/ux5-subscription-windows.yml)，不改產品、產品測試或原卡候選。
 
-**結論：工具檢查通過，產品判決失敗。** 版面測試兩種尺寸都通過，13 個專屬狀態 12 項通過、1 項失敗（S04.2 無權限），沒有未執行或工具錯誤。因為這一項失敗，工作流最後的 **Product verdict** 步驟會是紅燈，前面各步驟都是綠燈。
+**結論：工具檢查通過，產品判決失敗。** 版面測試兩種尺寸都通過，13 個專屬狀態 12 項通過、1 項失敗（S04.2 無權限），沒有未執行或工具錯誤。這項失敗登記在 `run_subscription.py` 的 `KNOWN_DEFECTS`。工作流最後一步核對實際失敗是否與登記完全相同，相同才放行並顯示警告，所以**工作流綠燈不代表產品通過**，產品結果以收據為準。多出失敗、原因改變、有未執行項，或登記的缺陷已消失，都會紅燈。
 
 ## 原件
 
@@ -15,7 +15,7 @@
 |收據 SHA-256（取自 Collect 日誌）|`822a111ea65e5939a5d78681907c1bdfb73b8e24ada2a37eef374f43b8a4d214`|
 |瀏覽器|託管 Windows，Chrome 159.0.8154.59|
 
-填寫本頁會產生新的工具 SHA，並自動再收一輪。交審候選那一輪的 run、attempt 與摘要記在 [PR #768](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/768) 和 handoff。兩輪的檔案不可混用。
+這一輪在 GitHub 顯示紅燈，因為當時最後一步遇到產品失敗就退出 1，還沒有核對登記清單。填寫本頁會產生新的工具 SHA，並自動再收一輪。交審候選那一輪的 run、attempt 與摘要記在 [PR #768](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/768) 和 handoff。兩輪的檔案不可混用。
 
 產物的 `evidence/` 內容：
 
@@ -86,7 +86,7 @@ python3 -B tools/ux5-subscription-windows/run_subscription.py verify \
   --tool-sha "$TOOL" --run "$RUN" --attempt "$ATTEMPT" --sha256 "$DIGEST"
 ```
 
-`verify` 只回答工具是否可信：0 通過，2 工具或原件有問題。把 `verify` 換成 `verdict` 會連產品一起判定，產品失敗或有未執行項時退出 1。
+`verify` 只回答工具是否可信：0 通過，2 工具或原件有問題。把 `verify` 換成 `verdict` 會連產品一起判定，產品失敗或有未執行項時退出 1，目前就是 1。再加 `--check-known-defects` 則與工作流相同，失敗與登記完全相符時退出 0。
 
 ## 驗收對照
 
@@ -96,6 +96,7 @@ python3 -B tools/ux5-subscription-windows/run_subscription.py verify \
 |產品原測試在 Windows Chrome 實跑，TAP 與 26 張圖逐張摘要|`layout.tap` 為 2 過 0 略過，`receipt.json` 的 `layout`|
 |13 個專屬狀態各有原件，不以其他狀態代替|上表。同一張圖不能由兩個狀態使用，見 `test_two_states_cannot_claim_one_layout_image`|
 |拒絕混版、缺圖、重複圖、略過、摘要不符|`test_receipt.py` 的 `Receipt` 各反例|
+|產品失敗照實保留|收據的 `product_verdict` 為 `failed`。登記以外的任何差異都是紅燈，見 `test_only_the_registered_defect_is_let_through`|
 |產品 checkout 收證前後無修改|`run_subscription.py` 的 `checkouts` 前後各查一次，工作流收證後再查一次，反例見 `Checkout`|
 
 ## 範圍
