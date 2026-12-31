@@ -16211,6 +16211,404 @@ class DeclaredOverlapDispatchSerializationTests(IsolatedTransferBoardCase):
         self.assertFalse(res_xfer.ok)
         self.assertIn("UX5-THIRD-OPEN", res_xfer.error)
 
+    def _setup_abc_board(
+        self,
+        a_scopes: list[str],
+        b_scopes: list[str],
+        c_scopes: list[str],
+    ) -> None:
+        board = {
+            **deepcopy(self.initial_board),
+            "tasks": [
+                self._make_card("TASK-A", "Claude2", reviewer="Codex", status="backlog", write_scopes=a_scopes),
+                self._make_card("TASK-B", "Claude", reviewer="Codex", status="backlog", write_scopes=b_scopes),
+                self._make_card("TASK-C", "Codex2", reviewer="Codex", status="backlog", write_scopes=c_scopes),
+            ],
+        }
+        self.write_board(board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+
+    def _add_probe_with_holders_blocked(self, probe_scopes: list[str]) -> tuple[dict, dict]:
+        board = self.read_board()
+        for task in board["tasks"]:
+            task["status"] = "blocked"
+            task["waiting_for"] = "Codex"
+        probe = self._make_card("PROBE", "Codex", reviewer="Codex2", status="backlog", write_scopes=probe_scopes)
+        board["tasks"].append(probe)
+        self.write_board(board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        return board, probe
+
+    def _assert_probe_rejected_both_entries(
+        self,
+        board: dict,
+        probe: dict,
+        *,
+        expected_skip_substring: str,
+    ) -> None:
+        task_map = {t["id"]: t for t in board["tasks"]}
+        wake = {
+            "event_id": "evt-probe",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe,
+        }
+        skip = runtime.stale_dispatch_skip_message(self.config, wake, task_map)
+        self.assertIsNotNone(skip)
+        self.assertIn(expected_skip_substring, skip)
+
+        rt_state = runtime_repo.load_runtime_state(self.config)
+        delivered, rt_state = self._run_dispatch_cycle(rt_state)
+        self.assertEqual(delivered, [])
+        probe_events = [
+            rt_state["queue"]["events"][e["event_id"]]
+            for e in runtime.load_event_queue(self.config)
+            if e["task_id"] == "PROBE"
+        ]
+        self.assertTrue(probe_events)
+        self.assertEqual(probe_events[-1]["status"], "failed")
+        self.assertEqual(probe_events[-1]["error"], "dispatch_write_scope_changed")
+
+    def test_f1_parent_directory_split_emptying_transferred_subdir_allows_dispatch(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/a.py", "b.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f1-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", d_scope]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}a.py"],
+            remaining_scopes={d_scope: [f"{d_scope}b.py"]},
+            transfer_id="f1-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+
+        board = self.read_board()
+        task_map = {t["id"]: t for t in board["tasks"]}
+        for tid in ("TASK-A", "TASK-B", "TASK-C"):
+            card = task_map[tid]
+            self.assertEqual(
+                write_scope_transfer.find_write_scope_conflicts(board, tid, card["write_scopes"]),
+                [],
+            )
+            wake = {
+                "event_id": f"evt-{tid}",
+                "target_agent": card["owner"],
+                "task_id": tid,
+                "reason": "assignee_changed",
+                "task": card,
+            }
+            self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake, task_map))
+
+        delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in delivered), ["TASK-A", "TASK-B", "TASK-C"])
+
+        # History-less control board with the same final scopes produces the same dispatch result.
+        control_board = deepcopy(board)
+        for task in control_board["tasks"]:
+            task.pop("write_scope_transfer_history", None)
+        self.write_board(control_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        control_delivered, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(
+            sorted(tid for tid, _ in control_delivered),
+            sorted(tid for tid, _ in delivered),
+        )
+
+        # C still exclusively holds sub/a.py while B's declared-only b.py does not block PROBE.
+        self.write_board(board)
+        probe_c_board, probe_c = self._add_probe_with_holders_blocked([f"{s_scope}a.py"])
+        self.assertEqual(
+            [c[0] for c in write_scope_transfer.find_write_scope_conflicts(probe_c_board, "PROBE", [f"{s_scope}a.py"])],
+            ["TASK-C"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_c_board,
+            probe_c,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+        self.write_board(board)
+        probe_b_board, probe_b = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(probe_b_board, "PROBE", [f"{d_scope}b.py"]),
+            [],
+        )
+        task_map_b = {t["id"]: t for t in probe_b_board["tasks"]}
+        wake_b = {
+            "event_id": "evt-probe-b",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe_b,
+        }
+        self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_b, task_map_b))
+        deliv_b, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual([(tid, r) for tid, r in deliv_b], [("PROBE", "owned_ready_dispatch")])
+
+        # Genuinely missing remaining_scopes on an outgoing split of S still fails closed.
+        missing_board = deepcopy(board)
+        for task in missing_board["tasks"]:
+            if task["id"] in {"TASK-B", "TASK-C"}:
+                idx = 1 if task["id"] == "TASK-B" else 0
+                task["write_scope_transfer_history"][idx]["remaining_scopes"] = {}
+        with self.assertRaises(SystemExit):
+            write_scope_transfer.find_write_scope_conflicts(missing_board, "TASK-A", ["left-a/"])
+
+    def test_f2_simultaneous_subdir_and_parent_split_merges_retained_intersections(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        s_scope = f"{d_scope}sub/"
+        self.create_commissions_files(["sub/a.py", "sub/keep/k.py", "b.py"])
+        self._setup_abc_board(["left-a/", s_scope], ["left-b/"], ["left-c/"])
+
+        res_t1 = self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[s_scope], transfer_id="f2-xfer-1")
+        self.assertTrue(res_t1.ok, res_t1.error)
+        res_assign = run_task_board_command(
+            self.config,
+            "assign",
+            ["TASK-B", "Claude", "Codex"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["left-b/", s_scope, d_scope]}),
+            },
+        )
+        self.assertTrue(res_assign.ok, res_assign.error)
+        res_t2 = self.transfer(
+            source_id="TASK-B",
+            target_id="TASK-C",
+            scopes=[f"{s_scope}a.py"],
+            remaining_scopes={
+                s_scope: [f"{s_scope}keep/k.py"],
+                d_scope: [f"{d_scope}b.py", f"{s_scope}keep/"],
+            },
+            transfer_id="f2-xfer-2",
+        )
+        self.assertTrue(res_t2.ok, res_t2.error)
+
+        base_board = self.read_board()
+        # PROBE targeting sub/keep/future.py must be blocked by TASK-B across both entries.
+        probe_keep_board, probe_keep = self._add_probe_with_holders_blocked([f"{s_scope}keep/future.py"])
+        self.assertEqual(
+            [
+                c[0]
+                for c in write_scope_transfer.find_write_scope_conflicts(
+                    probe_keep_board,
+                    "PROBE",
+                    [f"{s_scope}keep/future.py"],
+                )
+            ],
+            ["TASK-B"],
+        )
+        self._assert_probe_rejected_both_entries(
+            probe_keep_board,
+            probe_keep,
+            expected_skip_substring="write_scopes conflict",
+        )
+
+        # Declared-only D/b.py must NOT be locked by the transferred sub/keep/ intersection.
+        self.write_board(base_board)
+        probe_b_board, probe_b = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+        self.assertEqual(
+            write_scope_transfer.find_write_scope_conflicts(probe_b_board, "PROBE", [f"{d_scope}b.py"]),
+            [],
+        )
+        task_map_b = {t["id"]: t for t in probe_b_board["tasks"]}
+        wake_b = {
+            "event_id": "evt-probe-declared-b",
+            "target_agent": "Codex",
+            "task_id": "PROBE",
+            "reason": "assignee_changed",
+            "task": probe_b,
+        }
+        self.assertIsNone(runtime.stale_dispatch_skip_message(self.config, wake_b, task_map_b))
+        deliv_b, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual([(tid, r) for tid, r in deliv_b], [("PROBE", "owned_ready_dispatch")])
+
+    def test_f3_rejects_null_cleared_inconsistent_and_invalid_split_history_while_preserving_compat(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        self.create_commissions_files(["a.py", "b.py"])
+
+        tamper_cases = [
+            "null_hist",
+            "empty_hist",
+            "deleted_hist",
+            "unrelated_rem",
+            "overlap_rem",
+            "cross_task_rem_mismatch",
+        ]
+        for case in tamper_cases:
+            with self.subTest(case=case):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(source_id="TASK-A", target_id="TASK-B", scopes=[d_scope], transfer_id=f"f3-{case}-1").ok
+                )
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-B",
+                        target_id="TASK-C",
+                        scopes=[f"{d_scope}a.py"],
+                        remaining_scopes={d_scope: [f"{d_scope}b.py"]},
+                        transfer_id=f"f3-{case}-2",
+                    ).ok
+                )
+                board = self.read_board()
+                task_b = next(t for t in board["tasks"] if t["id"] == "TASK-B")
+                if case == "null_hist":
+                    task_b["write_scope_transfer_history"] = None
+                elif case == "empty_hist":
+                    task_b["write_scope_transfer_history"] = []
+                elif case == "deleted_hist":
+                    task_b.pop("write_scope_transfer_history")
+                elif case == "unrelated_rem":
+                    task_b["write_scope_transfer_history"][1]["remaining_scopes"] = {d_scope: ["unrelated/"]}
+                elif case == "overlap_rem":
+                    task_b["write_scope_transfer_history"][1]["remaining_scopes"] = {d_scope: [f"{d_scope}a.py"]}
+                elif case == "cross_task_rem_mismatch":
+                    task_b["write_scope_transfer_history"][1]["remaining_scopes"] = {d_scope: [f"{d_scope}c.py"]}
+                self.write_board(board)
+
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                with self.assertRaises(SystemExit):
+                    write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="invalid write_scopes",
+                )
+
+        # Split-rule violations still fail closed even when counterparts A and C are archived.
+        for standalone_case, bad_rem in (
+            ("unrelated_rem_archived", {d_scope: ["unrelated/"]}),
+            ("overlap_rem_archived", {d_scope: [f"{d_scope}a.py"]}),
+        ):
+            with self.subTest(case=standalone_case):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-A",
+                        target_id="TASK-B",
+                        scopes=[d_scope],
+                        transfer_id=f"f3-{standalone_case}-1",
+                    ).ok
+                )
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-B",
+                        target_id="TASK-C",
+                        scopes=[f"{d_scope}a.py"],
+                        remaining_scopes={d_scope: [f"{d_scope}b.py"]},
+                        transfer_id=f"f3-{standalone_case}-2",
+                    ).ok
+                )
+                board = self.read_board()
+                board["tasks"] = [t for t in board["tasks"] if t["id"] == "TASK-B"]
+                board["tasks"][0]["write_scope_transfer_history"][1]["remaining_scopes"] = bad_rem
+                self.write_board(board)
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                with self.assertRaises(SystemExit):
+                    write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="invalid write_scopes",
+                )
+
+        # Compatibility: transfer-free cards (no key or []) and open card with archived/closed counterpart.
+        compat_board = {
+            **deepcopy(self.initial_board),
+            "tasks": [
+                self._make_card("NO-HIST", "Claude2", status="backlog", write_scopes=["left-n1/"]),
+                self._make_card(
+                    "EMPTY-HIST",
+                    "Claude",
+                    status="backlog",
+                    write_scopes=["left-n2/"],
+                    extra={"write_scope_transfer_history": []},
+                ),
+            ],
+        }
+        self.write_board(compat_board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        compat_deliv, _ = self._run_dispatch_cycle(runtime_repo.load_runtime_state(self.config))
+        self.assertEqual(sorted(tid for tid, _ in compat_deliv), ["EMPTY-HIST", "NO-HIST"])
+
+        for counterpart_mode in ("archived", "done"):
+            with self.subTest(counterpart=counterpart_mode):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-A",
+                        target_id="TASK-B",
+                        scopes=[d_scope],
+                        transfer_id=f"f3-compat-{counterpart_mode}",
+                    ).ok
+                )
+                board = self.read_board()
+                if counterpart_mode == "archived":
+                    board["tasks"] = [t for t in board["tasks"] if t["id"] == "TASK-B"]
+                else:
+                    board["tasks"] = [t for t in board["tasks"] if t["id"] in {"TASK-A", "TASK-B"}]
+                    for t in board["tasks"]:
+                        if t["id"] == "TASK-A":
+                            t["status"] = "done"
+                self.write_board(board)
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                self.assertEqual(
+                    [c[0] for c in write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])],
+                    ["TASK-B"],
+                )
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="write_scopes conflict",
+                )
+
+    def test_f4_unhashable_direction_fails_closed_with_system_exit_not_type_error(self) -> None:
+        d_scope = "apps/api/src/modules/commissions/"
+        self.create_commissions_files(["a.py", "b.py"])
+        for bad_dir in ([], {}, 123, None):
+            with self.subTest(bad_direction=bad_dir):
+                self._setup_abc_board(["left-a/", d_scope], ["left-b/"], ["left-c/"])
+                self.assertTrue(
+                    self.transfer(
+                        source_id="TASK-A",
+                        target_id="TASK-B",
+                        scopes=[d_scope],
+                        transfer_id=f"f4-dir-{type(bad_dir).__name__}",
+                    ).ok
+                )
+                board = self.read_board()
+                task_b = next(t for t in board["tasks"] if t["id"] == "TASK-B")
+                task_b["write_scope_transfer_history"][0]["direction"] = bad_dir
+                self.write_board(board)
+
+                probe_board, probe = self._add_probe_with_holders_blocked([f"{d_scope}b.py"])
+                with self.assertRaises(SystemExit):
+                    write_scope_transfer.find_write_scope_conflicts(probe_board, "PROBE", [f"{d_scope}b.py"])
+                self._assert_probe_rejected_both_entries(
+                    probe_board,
+                    probe,
+                    expected_skip_substring="invalid write_scopes",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
