@@ -33,6 +33,15 @@ const [bundle] = await require("vite").build({
 });
 const script = bundle.output.find(item => item.type === "chunk").code;
 
+// Pin only the implicit "today" used by initialFilters so fixture periods match regardless of month.
+// Explicit dates still go through the real Taipei timezone formatter.
+const defaultToday = Date.parse("2026-12-20T04:00:00Z");
+function setCalendar(realm) {
+  const proto = realm.Intl.DateTimeFormat.prototype;
+  const original = proto.formatToParts;
+  proto.formatToParts = function (date = defaultToday) { return original.call(this, date); };
+}
+
 function setupDom(t) {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: "https://synthetic.invalid/admin/#/crm/funnel",
@@ -42,6 +51,7 @@ function setupDom(t) {
   const { window } = dom;
   Object.defineProperties(window, { innerWidth: { value: 1440 }, innerHeight: { value: 900 } });
   t.after(() => window.close());
+  setCalendar(window);
   window.eval(script);
   return window;
 }
