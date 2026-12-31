@@ -305,8 +305,7 @@ is then kept in the same way. Without it, ordinary reassignment works as before.
 ### Continuing a declined failed-evidence review
 
 For an in-progress task, Supervisor can use the existing
-`reassign <task-id> <owner> <reviewer> <message>` even when both roles stay
-the same. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
+`reassign <task-id> <owner> <reviewer> <message>` with both roles unchanged. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
 `TASK_EXPECTED_REVIEWER` to the current roles, and put the full current
 `request_id` and `candidate_sha` near the start of the message as separate
 values. The Supervisor limits the message to 280 characters.
@@ -314,15 +313,82 @@ values. The Supervisor limits the message to 280 characters.
 Leave `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO` and
 `ACCEPTANCE_REVIEW_SNAPSHOT_JSON` unset together. Under the board lock,
 the transaction checks both identifiers against the current decline, derives
-the sender from the ruling reviewer and hands off to the specified owner.
-It checks worker leases, holds, approvals, open blockers and reviewer
-independence before archiving the ruling and rotating the generation.
-A settled request ID cannot be replayed through ordinary reassignment.
+the sender from the ruling reviewer and checks the original owner, reviewer
+independence, open blockers, holds, approvals and active workers. A note alone
+cannot authorize work. A replay or a change of either seat is refused.
+
+Before requesting, routing or deciding a failed-evidence review, check
+the reviewer against the owner, earlier owners and owner seat changes for
+the submitted SHA. Use the board's agent aliases for these comparisons.
+The same check applies to a continuation after the branch head has changed.
+
+While a failed-evidence request is pending, declined or invalidated, ordinary
+`assign` cannot replace the request, either seat, the submitted candidate,
+its CI results, the review file or the evidence references. Supervisor can
+still set and clear a manual hold. The original owner must remain eligible
+under the card's role lists or its legacy agent list.
+
+Check live and pruned worker records together. A pause or pending approval
+can identify the task by the run or reservation on its receipt. Removing a
+worker from the live list does not end an outstanding delivery. For example,
+an inbox delivery needs its own ending receipt even after interruption.
+If a worker has a result file, verify that the recorded result matches
+that file. A later report of a blocker must be accounted for before repair.
+If a pending approval refers to a dropped run whose card can no longer be
+verified, resolve that approval before continuing.
+Use the configured runtime and approval files. An empty path override, a
+conflicting path or a lost lease prevents continuation. Both commands recheck
+holds just before saving and keep the approval queue and runtime state locked
+through the board and activity log writes.
 
 Explicit callers must supply all three values with the exact current
 snapshot. This remains required for invalidated evidence (the same IDs can
 span multiple CI observations) and failed-evidence `resume-blocked`.
-Partial bindings and abbreviated identifiers fail closed.
+Partial bindings, duplicate JSON keys, mismatched value types and abbreviated
+identifiers fail closed. Even after a PR closes or its head changes, verify
+reviewer independence against the original submission recorded in the ruling.
+A checked `resume-blocked` resolves the reviewer wait and restores `in_progress`.
+
+Both commands record the Supervisor's `engineering_continuation` separately
+from the failed delivery. It binds the task, owner, reviewer, request ID,
+candidate SHA and generation to the complete decision and CI observation.
+The decision stays in `acceptance_review_request`. Keep the original handoff,
+history, failure receipt and acceptance requirements intact during repair.
+A change to the ruling or candidate invalidates the authorization.
+
+Verify that the dispatcher actually delivers one development run to the
+original owner. A successful board command or a dispatch policy decision
+alone does not establish delivery. Check the queue, the lease and the owner's
+receipt on the same isolated board. Automatic and manual dispatch both check
+the original submission and the current holds. The owner gets the existing
+candidate generation and a writable development workspace. The queued task
+and the lease must also carry the same continuation and ruling, since an
+older attempt may have the same owner and generation.
+
+Successful launch records the ruling digest in
+`queue.delivered_continuations[task_id]` with the worker lease. Waiting for
+capacity or approval before launch does not consume the delivery. A restart,
+a retry of the old worker or a final progress report cannot launch the same
+repair again. Never turn a declined request back into
+a pending review to make it dispatch. An owner worker must retain its run ID
+and role through `start`, `progress` and `handoff`, including when it writes
+a note or reports a blocker.
+
+Before saving `start`, `progress` or `handoff`, the board checks for pauses,
+pending approvals and competing deliveries again under the approval and
+runtime locks. The owner's own lease must identify the same continuation,
+ruling and candidate. A lease waiting for approval or retry cannot submit
+the repair. A direct owner command cannot take over a worker's live lease.
+
+Only the owner's formal `handoff` of a different commit to the independent
+reviewer archives the ruling in `acceptance_review_history` and consumes the
+continuation. The same transaction creates the replacement generation and
+clears prior check results. The archived ruling links the owner's handoff
+receipt to both the replacement SHA and the replacement generation. If CI invalidated the request, the original
+history entry keeps the first observation. Its `settled_*` fields record
+the final observation, including who invalidated the request and when.
+Follow the usual review and CI gates for that
+exact SHA. The failed collection grants no external acceptance credit.
 
 For an unblock helper, completing the helper does not erase later parent
 blockers. If a planning or recovery delivery leaves routing or implementation

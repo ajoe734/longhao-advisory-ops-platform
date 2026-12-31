@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from unittest import mock
 
@@ -48,6 +49,42 @@ class FailedEvidencePolicyTests(FailedEvidenceBoard, unittest.TestCase):
         self.assertEqual(dispatch_policy.build_dispatch_event(task, decision, {})["key"], first["key"])
         task["acceptance_review_request"]["request_id"] = "another"
         self.assertNotEqual(dispatch_policy.build_dispatch_event(task, decision, {})["key"], first["key"])
+
+    def test_only_the_original_owner_gets_one_stable_continuation_event(self):
+        self.request(actor="Supervisor")
+        request_id = self.task()["acceptance_review_request"]["request_id"]
+        self.call("decline-acceptance-review", request_id, "Keep the receipt", actor="Codex2",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot))
+        declined = self.task()
+        self.assertIsNone(self.decision())
+        self.call("reassign", "Codex", "Codex2", f"Continue {request_id} {self.sha}",
+                  actor="Supervisor", TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+        task = self.task()
+        decision = self.decision()
+        self.assertEqual(decision.target_agent, "Codex")
+        self.assertEqual(decision.reason, DispatchReason.OWNED_IN_PROGRESS)
+        self.assertIsNone(dispatch_policy.pending_acceptance_review(task))
+        first = dispatch_policy.build_dispatch_event(task, decision, {})
+        self.assertEqual(first["task"]["engineering_continuation"], task["engineering_continuation"])
+        self.assertEqual(first["task"]["acceptance_review_request"], declined["acceptance_review_request"])
+        self.assertNotEqual(dispatch_policy.material_task_fingerprint(task, {}),
+                            dispatch_policy.material_task_fingerprint(declined, {}))
+        updated = {**task, "last_update": "later", "next": "Another note"}
+        self.assertEqual(first["key"], dispatch_policy.build_dispatch_event(updated, decision, {})["key"])
+        self.assertEqual(dispatch_policy.material_task_fingerprint(task, {}),
+                         dispatch_policy.material_task_fingerprint(updated, {}))
+
+        for change in (
+            *({key: True} for key in dispatch_policy.FAILED_EVIDENCE_HOLD_FIELDS),
+            {"owner": "Claude"}, {"reviewer": "Claude"}, {"previous_owners": ["Codex2"]},
+            {"status": "review"}, {"status": "blocked"}, {"status": "todo"},
+            {"acceptance_review_request": {**task["acceptance_review_request"], "state": "pending"}},
+            {"engineering_continuation": {}}, {"depends_on": ["DEP"]},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(resolve_dispatch_target(
+                    {**task, **change}, {"DEP": {"id": "DEP", "status": "blocked"}}, ReadyDispatchPolicy()))
+        self.assertIsNone(resolve_dispatch_target(task, {}, ReadyDispatchPolicy(in_progress_statuses=frozenset())))
 
     def test_declined_failed_evidence_snapshot_binds_full_ruling_and_fails_closed(self):
         self.request()
