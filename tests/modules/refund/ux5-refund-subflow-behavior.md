@@ -48,7 +48,7 @@ done
 
 ### 驗證結果與版本
 
-使用 Python 3.12.3、pytest 9.2.0 和合成資料。上方指令須分目錄執行。表中各列有重疊，不相加。A 是 `bb48c29d49bc1aef731bf7e9caca52aff53c9c28`，B 是 `d7bcf612a5e55eb73723403cf7e06ecc6f17ad88`。B 恢復了從核准時點的舊備份依原鍵查回已確認結果的行為。C 是 `c5c4b88e929d9aa40c7a9b7ed79eb549bb6bdd86`，與 B 相比只更新本文件。最終 head、整目錄復原重跑與同版快檢結果見本分支 PR 與任務狀態。獨立審查、完整 CI、合併及外部驗收均未在此登錄為通過。
+使用 Python 3.12.3、pytest 9.2.0 和合成資料。上方指令須分目錄執行。表中各列有重疊，不相加。A 是 `bb48c29d49bc1aef731bf7e9caca52aff53c9c28`，B 是 `d7bcf612a5e55eb73723403cf7e06ecc6f17ad88`。B 恢復了從核准時點的舊備份依原鍵查回已確認結果的行為。C 是 `c5c4b88e929d9aa40c7a9b7ed79eb549bb6bdd86`，與 B 相比只更新本文件。D 是 `4fcf26b6f4c86f3e6d10be54693cc1877d21d384`。最終 head、整目錄復原重跑與同版快檢結果見本分支 PR 與任務狀態。獨立審查、完整 CI、合併及外部驗收均未在此登錄為通過。
 
 | 範圍 | 版本 | 通過 | xfail | 失敗 | 略過 | 退出碼 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -58,7 +58,8 @@ done
 | finance_control，含記憶體與 PG16 | B | 218 | 0 | 0 | 0 | 0 |
 | aml_cft | B 的產品程式 | 245 | 0 | 0 | 0 | 0 |
 | recovery 的 `test_ux5_finance_restore_drill.py` | B 的產品程式 | 13 | 1 | 0 | 0 | 0 |
-| ux5_ledger | A | 48 | 0 | 1 | 0 | 1 |
+| 復原查詢競態兩案 | D | 2 | 0 | 0 | 0 | 0 |
+| ux5_ledger | A、D 各一次 | 48 | 0 | 1 | 0 | 1 |
 | ux5_subscription | A | 105 | 0 | 0 | 0 | 0 |
 | bonus | A | 9 | 12 | 0 | 0 | 0 |
 | qa/test_ux_v4_finance.py | B | 11 | 0 | 0 | 0 | 0 |
@@ -67,7 +68,8 @@ done
 
 - 首輪 `submitted` 同額試算回 200。補入同額占用後，`test_ux5_refund_guards.py` 與 `test_m14_uat.py` 當時 41 項通過。B 又增加異租戶、異付款、通路明確未送出與保留款不符等負例。核准、查詢後、提交前都檢查查詢順序與零提交。
 - 復原目錄初跑在舊備份已出款的共用夾具出錯。B 保留查回原回執的路徑，未增加提交。檔內唯一 xfail 是 `test_approved_restore_changed_key_must_never_pay_twice`，核准時點的備份尚無通路鍵，與此次已送出或待查的原鍵規則分列。
-- 帳務目錄以 `-k b_e02_a_refund_after` 重跑，基線 1 過、A 1 敗。另於 B 在獨立程序用原 `desk` 確認 `world.service("M04", "service") is None`，只給該程序的財務服務注入 `FakeRefundEligibility()`，同一測試原斷言全部通過。此為夾具定位，表中仍列原始失敗。不得讓資格來源缺席時自動放行。
+- `04c1db822c871055567c5916f938f4487ee1a0cc` 以 `python -m pytest -q --tb=short tests/modules/recovery/test_ux5_remaining_gap_fix.py -k 'an_unresolved_retry or a_failure_that_an_unresolved'` 重現查詢途中收到失敗回呼，回 412 `stale_version`，1 過 1 敗，退出 1。D 的 `execute_refund` 在純查詢前先核對並遞增版本。仍未知時保留失敗回呼紀錄並繼續待查，已成功結果不覆寫。可出款的路徑仍在最後一次查詢後核對版本與資格。原兩案 2 過，退出 0，未增加提交。
+- 帳務目錄以 `-k b_e02_a_refund_after` 重跑，基線 1 過、A 1 敗。另於 B 在獨立程序用原 `desk` 確認 `world.service("M04", "service") is None`，只給該程序的財務服務注入 `FakeRefundEligibility()`，同一測試原斷言全部通過。D 在獨立程序中用原測試函式做第二組定位。只在 M14 後註冊 M04 得 409，因為合成申辦未登記歸屬。在 `desk.paid()` 後為 M04 的 `application_access.register(desk.tenant, deal.application, deal.customer)` 登記歸屬，原斷言通過且只提交一次。此為夾具定位，表中仍列原始失敗。不得讓資格來源缺席時自動放行。
 - `python scripts/validate_contracts.py` 退出 0，涵蓋 359 個操作、703 個 schema、83 個事件契約、656 個正例與 669 個負例。這些結果不表示外部整合已通過。
 
 ### 母卡待辦
