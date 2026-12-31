@@ -336,94 +336,63 @@ def find_declared_write_scope_conflicts(
     return conflicts
 
 
-def find_new_or_expanded_retained_write_scope_conflicts(
+def _open_declared_scopes(task: Mapping[str, Any]) -> list[str]:
+    """What an open card declares; a closed card, or one without write_scopes, holds nothing."""
+    raw_scopes = task.get("write_scopes")
+    if str(task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES or raw_scopes is None:
+        return []
+    return validate_write_scopes_list(
+        raw_scopes,
+        allow_empty=True,
+        context=f"{str(task.get('id') or '').strip() or '<unknown>'}.write_scopes",
+    )
+
+
+def find_new_or_expanded_write_scope_conflicts(
     state_before: Mapping[str, Any],
-    source_id: str,
-    retained_scopes: Sequence[str],
+    task_id: str,
+    scopes_after: Sequence[str],
     *,
     state_after: Mapping[str, Any] | None = None,
+    handed_over_scopes: Sequence[str] = (),
     exclude_task_ids: AbstractSet[str] = frozenset(),
 ) -> list[tuple[str, str, str]]:
-    """Return open-task conflicts on ``retained_scopes`` that are new or expanded vs ``state_before``.
+    """Return the overlaps of ``scopes_after`` with other open cards that ``state_before`` did not have yet.
 
-    An overlap between ``source_id`` and another open task that already existed
-    in ``state_before`` and was not expanded by the transfer is not reported.
+    An overlap both cards declared before, and neither has widened, is not reported.
+    ``handed_over_scopes`` are what another card declared before and gives up to this
+    one: who shared them with that card shares them with this one, which is no new overlap.
     """
-    norm_source_id = str(source_id or "").strip()
-    before_tasks = _iter_validated_tasks(state_before)
-    source_matches = [
-        task for task in before_tasks if str(task.get("id") or "").strip() == norm_source_id
-    ]
-    if not norm_source_id or not source_matches:
+    norm_task_id = str(task_id or "").strip()
+    before_by_id: dict[str, list[Mapping[str, Any]]] = {}
+    for task in _iter_validated_tasks(state_before):
+        before_by_id.setdefault(str(task.get("id") or "").strip(), []).append(task)
+    own_records = before_by_id.get(norm_task_id, []) if norm_task_id else []
+    if len(own_records) != 1:
         raise SystemExit(
-            f"Cannot verify retained write_scope conflicts: unknown source task {source_id!r} in pre-transfer state"
-        )
-    if len(source_matches) > 1:
-        raise SystemExit(
-            f"Cannot verify retained write_scope conflicts: duplicate task records for {norm_source_id!r} in pre-transfer state"
-        )
-    source_before = source_matches[0]
-    source_before_status = str(source_before.get("status") or "").strip().lower()
-    raw_source_before_scopes = source_before.get("write_scopes")
-    if source_before_status in CLOSED_TASK_STATUSES or raw_source_before_scopes is None:
-        source_before_scopes: list[str] = []
-    else:
-        source_before_scopes = validate_write_scopes_list(
-            raw_source_before_scopes,
-            allow_empty=True,
-            context=f"{norm_source_id}.write_scopes",
+            f"Cannot verify write_scope conflicts: {'duplicate records for' if own_records else 'unknown'} "
+            f"task {task_id!r} in the state before the change"
         )
 
-    target_board = state_before if state_after is None else state_after
     current_conflicts = find_declared_write_scope_conflicts(
-        target_board,
-        norm_source_id,
-        retained_scopes,
+        state_before if state_after is None else state_after,
+        norm_task_id,
+        scopes_after,
         exclude_task_ids=exclude_task_ids,
     )
     if not current_conflicts:
         return []
 
-    before_open_scopes_by_id: dict[str, list[str]] = {}
-    seen_before_ids: set[str] = set()
-    ambiguous_before_ids: set[str] = set()
-    for task in before_tasks:
-        tid = str(task.get("id") or "").strip()
-        if not tid:
-            continue
-        if tid in seen_before_ids:
-            ambiguous_before_ids.add(tid)
-            before_open_scopes_by_id.pop(tid, None)
-            continue
-        seen_before_ids.add(tid)
-        if tid == norm_source_id or tid in exclude_task_ids:
-            continue
-        status = str(task.get("status") or "").strip().lower()
-        if status in CLOSED_TASK_STATUSES:
-            continue
-        raw_scopes = task.get("write_scopes")
-        if raw_scopes is None:
-            continue
-        before_open_scopes_by_id[tid] = validate_write_scopes_list(
-            raw_scopes,
-            allow_empty=True,
-            context=f"{tid}.write_scopes",
-        )
-
+    own_before = [*_open_declared_scopes(own_records[0]), *handed_over_scopes]
     new_or_expanded: list[tuple[str, str, str]] = []
     for other_id, req_scope, held_scope in current_conflicts:
-        if not other_id or other_id == "<unknown>" or other_id in ambiguous_before_ids:
-            new_or_expanded.append((other_id, req_scope, held_scope))
-            continue
-        other_before_scopes = before_open_scopes_by_id.get(other_id, ())
-        preexisting = any(
-            scope_contains(src_before, req_scope)
-            and scope_contains(other_before, held_scope)
-            and scopes_overlap(src_before, other_before)
-            for src_before in source_before_scopes
-            for other_before in other_before_scopes
-        )
-        if not preexisting:
+        other_records = before_by_id.get(other_id, [])
+        # Of two records with one id nobody can tell which was the card.
+        other_before = _open_declared_scopes(other_records[0]) if len(other_records) == 1 else []
+        if not (
+            any(scope_contains(scope, req_scope) for scope in own_before)
+            and any(scope_contains(scope, held_scope) for scope in other_before)
+        ):
             new_or_expanded.append((other_id, req_scope, held_scope))
     return new_or_expanded
 
@@ -1016,7 +985,7 @@ def guard_task_board_pre_mutation(
             f"Cannot remove or shrink write_scopes ({', '.join(removed)}) on {task_id} via assign; "
             f"use {TRANSFER_WRITE_SCOPE_COMMAND} instead."
         )
-    conflicts = find_declared_write_scope_conflicts(state, task_id, candidate_scopes)
+    conflicts = find_new_or_expanded_write_scope_conflicts(state, task_id, candidate_scopes)
     if conflicts:
         detail = ", ".join(
             f"{other_id} ({req} overlaps {held})"
@@ -3407,6 +3376,34 @@ def _guard_runtime_and_approvals(
             )
 
 
+def _refuse_transfer_deadlock(state_after: Mapping[str, Any], target_id: str, transferred_scopes: Sequence[str]) -> None:
+    """Refuse if the receiving card would wait for a card that has to wait for it.
+
+    What a card received is its own until it closes, so the other cards that declare
+    ``transferred_scopes`` now wait for ``target_id``. If that one waits for any of
+    them, because of what they received earlier, none of them is dispatched again.
+    """
+    waiting = {
+        other_id for other_id, _, _ in find_declared_write_scope_conflicts(state_after, target_id, transferred_scopes)
+    }
+    if not waiting:
+        return
+    declared = {str(t.get("id") or "").strip(): _open_declared_scopes(t) for t in _iter_validated_tasks(state_after)}
+    seen = {target_id}
+    pending = [target_id]
+    while pending:
+        tid = pending.pop()
+        for holder_id, req, held in find_write_scope_conflicts(state_after, tid, declared.get(tid, [])):
+            if holder_id in waiting:
+                raise SystemExit(
+                    f"Transfer post-condition failed: {target_id} could not be dispatched: {tid} waits for {holder_id}, "
+                    f"which received {held!r} by transfer (overlaps {req!r}), and {holder_id} would wait for {target_id}"
+                )
+            if holder_id not in seen:
+                seen.add(holder_id)
+                pending.append(holder_id)
+
+
 def verify_transfer_single_writer_postconditions(
     state_before: Mapping[str, Any],
     state_after: Mapping[str, Any],
@@ -3415,7 +3412,7 @@ def verify_transfer_single_writer_postconditions(
     transferred_scopes: Sequence[str],
     remaining_scopes_map: Mapping[str, Sequence[str]] | None = None,
 ) -> None:
-    """Re-verify single-writer invariants on the post-transfer state right before commit."""
+    """Verify the single-writer invariants of a transfer: when it is worked out, and again with the locks held."""
     tasks_by_id = {
         str(t.get("id") or "").strip(): t
         for t in _iter_validated_tasks(state_after)
@@ -3453,43 +3450,46 @@ def verify_transfer_single_writer_postconditions(
             )
 
     for s_scope in source_scopes:
-        for t_scope in target_scopes:
-            if scopes_overlap(s_scope, t_scope):
+        for req_scope in norm_transferred:
+            if scopes_overlap(s_scope, req_scope):
                 raise SystemExit(
-                    f"Transfer post-condition failed: final authorization overlap between "
-                    f"{source_id} ({s_scope!r}) and {target_id} ({t_scope!r})"
+                    f"Transfer post-condition failed: source {source_id} retains {s_scope!r}, "
+                    f"which overlaps transferred scope {req_scope!r}"
                 )
 
-    target_conflicts = find_declared_write_scope_conflicts(
-        state_after,
-        target_id,
-        target_scopes,
-        exclude_task_ids={target_id},
-    )
-    if target_conflicts:
-        detail = ", ".join(
-            f"{other_id} ({req} overlaps {held})"
-            for other_id, req, held in target_conflicts
+    source_before_scopes = [
+        scope
+        for task in _iter_validated_tasks(state_before)
+        if str(task.get("id") or "").strip() == source_id
+        for scope in _open_declared_scopes(task)
+    ]
+    handed_over = [
+        req_scope
+        for req_scope in norm_transferred
+        if any(scope_contains(scope, req_scope) for scope in source_before_scopes)
+    ]
+    # The first of the two compares source and target with each other as well.
+    for tid, scopes, received, excluded in (
+        (source_id, source_scopes, [], frozenset()),
+        (target_id, target_scopes, handed_over, {source_id}),
+    ):
+        conflicts = find_new_or_expanded_write_scope_conflicts(
+            state_before,
+            tid,
+            scopes,
+            state_after=state_after,
+            handed_over_scopes=received,
+            exclude_task_ids=excluded,
         )
-        raise SystemExit(
-            f"Transfer post-condition failed: single-writer violation for {target_id}: {detail}"
-        )
-
-    source_conflicts = find_new_or_expanded_retained_write_scope_conflicts(
-        state_before,
-        source_id,
-        source_scopes,
-        state_after=state_after,
-        exclude_task_ids={source_id, target_id},
-    )
-    if source_conflicts:
-        detail = ", ".join(
-            f"{other_id} ({req} overlaps {held})"
-            for other_id, req, held in source_conflicts
-        )
-        raise SystemExit(
-            f"Transfer post-condition failed: single-writer violation for {source_id}: {detail}"
-        )
+        if conflicts:
+            detail = ", ".join(
+                f"{other_id} ({req} overlaps {held})"
+                for other_id, req, held in conflicts
+            )
+            raise SystemExit(
+                f"Transfer post-condition failed: single-writer violation for {tid}: {detail}"
+            )
+    _refuse_transfer_deadlock(state_after, target_id, norm_transferred)
 
     if remaining_scopes_map:
         for dir_key, rem_values in remaining_scopes_map.items():
@@ -4115,57 +4115,6 @@ def execute_write_scope_transfer(
         if req_scope not in new_target_scopes:
             new_target_scopes.append(req_scope)
 
-    # Check the FULL final authorization sets of source and target for any overlap.
-    for s_scope in new_source_scopes:
-        for t_scope in new_target_scopes:
-            if scopes_overlap(s_scope, t_scope):
-                raise SystemExit(
-                    f"Post-condition failed: final authorization overlap between "
-                    f"{source_id} ({s_scope!r}) overlaps target scope {t_scope!r} on {target_id}"
-                )
-
-    target_conflicts = find_declared_write_scope_conflicts(
-        state,
-        target_id,
-        new_target_scopes,
-        exclude_task_ids={source_id, target_id},
-    )
-    if target_conflicts:
-        detail = ", ".join(
-            f"{other_id} ({req} overlaps {held})"
-            for other_id, req, held in target_conflicts
-        )
-        raise SystemExit(
-            f"Cannot transfer write_scope to {target_id}: conflicts with open task(s): {detail}"
-        )
-
-    source_conflicts = find_new_or_expanded_retained_write_scope_conflicts(
-        state,
-        source_id,
-        new_source_scopes,
-        exclude_task_ids={source_id, target_id},
-    )
-    if source_conflicts:
-        detail = ", ".join(
-            f"{other_id} ({req} overlaps {held})"
-            for other_id, req, held in source_conflicts
-        )
-        raise SystemExit(
-            f"Cannot retain write_scopes on {source_id}: conflicts with open task(s): {detail}"
-        )
-
-    for src_scope in new_source_scopes:
-        for req_scope in transferred_scopes:
-            if scopes_overlap(src_scope, req_scope):
-                raise SystemExit(
-                    f"Post-condition failed: source retains overlapping scope {src_scope!r} vs {req_scope!r}"
-                )
-    for req_scope in transferred_scopes:
-        if not any(scope_contains(tgt_scope, req_scope) for tgt_scope in new_target_scopes):
-            raise SystemExit(
-                f"Post-condition failed: target does not cover transferred scope {req_scope!r}"
-            )
-
     timestamp = _iso_now()
     history_entry: dict[str, Any] = {
         "transfer_id": transfer_id,
@@ -4180,17 +4129,40 @@ def execute_write_scope_transfer(
         "reason": reason,
     }
 
-    source["write_scopes"] = new_source_scopes
-    source["write_scope_version"] = int(source.get("write_scope_version") or 0) + 1
-    source["last_update"] = timestamp
-    src_history = source.setdefault("write_scope_transfer_history", [])
-    src_history.append({**deepcopy(history_entry), "direction": "out"})
-
-    target["write_scopes"] = new_target_scopes
-    target["write_scope_version"] = int(target.get("write_scope_version") or 0) + 1
-    target["last_update"] = timestamp
-    tgt_history = target.setdefault("write_scope_transfer_history", [])
-    tgt_history.append({**deepcopy(history_entry), "direction": "in"})
+    source_after = {
+        **source,
+        "write_scopes": new_source_scopes,
+        "write_scope_version": int(source.get("write_scope_version") or 0) + 1,
+        "last_update": timestamp,
+        "write_scope_transfer_history": [
+            *(source.get("write_scope_transfer_history") or ()), {**deepcopy(history_entry), "direction": "out"},
+        ],
+    }
+    target_after = {
+        **target,
+        "write_scopes": new_target_scopes,
+        "write_scope_version": int(target.get("write_scope_version") or 0) + 1,
+        "last_update": timestamp,
+        "write_scope_transfer_history": [
+            *(target.get("write_scope_transfer_history") or ()), {**deepcopy(history_entry), "direction": "in"},
+        ],
+    }
+    verify_transfer_single_writer_postconditions(
+        state,
+        {
+            **state,
+            "tasks": [
+                source_after if task is source else target_after if task is target else task
+                for task in state["tasks"]
+            ],
+        },
+        source_id,
+        target_id,
+        transferred_scopes,
+        applied_remaining,
+    )
+    source.update(source_after)
+    target.update(target_after)
 
     source_version_after = task_scope_version(source)
     target_version_after = task_scope_version(target)
