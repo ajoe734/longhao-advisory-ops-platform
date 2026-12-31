@@ -628,7 +628,6 @@ def test_gap_b_e01_the_only_payment_of_a_contract_is_not_a_duplicate(desk):
     required(refund.status in (409, 422), (refund.status, refund.body.get("state")))
 
 
-@product_gap("G14", "the refusal does not name the refund that is already open")
 def test_gap_b_e02_the_refusal_names_the_open_refund(desk):
     first = desk.request(desk.deal, 20000)
     refusal = desk.preview(desk.draft(desk.deal, 20000))
@@ -766,7 +765,6 @@ def test_c_e01_a_refund_nobody_can_find_is_handed_over_and_stays_on_hold(desk, m
     assert len(desk.provider.submit_calls) == len(desk.journals(sent)) == 1
 
 
-@product_gap("G15", "the same amount can be requested again while a partial refund is unknown")
 def test_gap_c_n01_the_same_amount_waits_for_an_unknown_partial_refund(desk):
     desk.unknown(desk.deal, 1000)
     draft = desk.draft(desk.deal, 1000)
@@ -785,7 +783,6 @@ def test_gap_c_n01_a_failed_refund_has_a_way_forward(desk):
     required(any(actions.values()) or again.status == 200, (actions, again.status, again.body.get("code")))
 
 
-@product_gap("G17", "an approved refund is still paid out after the payment is disputed")
 def test_gap_c_n01_an_approved_refund_stops_when_the_payment_is_disputed(desk):
     approved = desk.decide(desk.request(desk.deal, 20000))
     assert desk.notify(desk.deal["payment_id"], "disputed")[1].body["status"] == "accepted"
@@ -793,7 +790,6 @@ def test_gap_c_n01_an_approved_refund_stops_when_the_payment_is_disputed(desk):
     required(not desk.provider.submit_calls, (sent.status, sent.body.get("state"), len(desk.provider.submit_calls)))
 
 
-@product_gap("G18", "a confirmed refund erases the open dispute of the same payment")
 def test_gap_c_n01_a_confirmed_refund_keeps_the_dispute_open(desk):
     sent, payment = desk.unknown(desk.deal, 20000), desk.deal["payment_id"]
     assert desk.notify(payment, "disputed")[1].body["status"] == "accepted"
@@ -813,7 +809,6 @@ def test_gap_c_n01_a_dispute_can_be_closed_by_its_result(desk):
     required(state != "disputed", (replies, state, len(desk.harness.m14_state().journals)))
 
 
-@product_gap("G20", "a refund without an answer is submitted a second time")
 def test_gap_c_e01_a_missing_record_is_no_proof_that_nothing_was_sent(desk, monkeypatch):
     sent = desk.unknown(desk.deal, 20000)
     monkeypatch.setattr(desk.provider, "query", lambda key: None)

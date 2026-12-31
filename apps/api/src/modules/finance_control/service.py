@@ -1348,18 +1348,19 @@ class FinanceControlService:
             invoice = state.invoices.get((context.tenant_id, payment.invoice_id))
             if invoice is None:
                 raise ConflictError("original payment invoice was not found", code="payment_invoice_not_found")
-            already_requested = sum(
-                (
-                    r.requested_amount for (tenant, _), r in state.refunds.items()
-                    if tenant == context.tenant_id and r.original_payment_id == original_payment_id and r.status != "rejected"
-                ),
-                Decimal("0"),
-            )
-            if already_requested + requested_amount > payment.amount:
-                raise ConflictError("requested_amount exceeds the original payment amount", code="refund_amount_exceeds_payment")
             if invoice.contract_id != contract_id or invoice.customer_id != customer_id:
                 raise ValidationError("contract or customer does not match the original invoice",
                                       code="refund_contract_mismatch", field_name="contract_id")
+            reserved = [r for (tenant, _), r in state.refunds.items()
+                        if tenant == context.tenant_id and r.original_payment_id == original_payment_id and r.status != "rejected"]
+            already_requested = sum((r.requested_amount for r in reserved), Decimal("0"))
+            if already_requested + requested_amount > payment.amount:
+                cases = ", ".join(r.id for r in reserved)
+                detail = "requested_amount exceeds the original payment amount"
+                raise ConflictError(f"{detail} (refunds: {cases})" if cases else detail, code="refund_amount_exceeds_payment")
+            for prior in reserved:
+                if prior.status in _REFUND_EXECUTABLE_CALLBACK_STATUSES and prior.requested_amount == requested_amount:
+                    raise ConflictError(f"refund {prior.id} is awaiting a provider result", code="refund_result_pending")
             allocations: list[RefundAllocation] = []
             total = Decimal("0")
             for index, raw in enumerate(raw_allocations):
@@ -1547,6 +1548,46 @@ class FinanceControlService:
 
         return self.repository.for_tenant(context.tenant_id).atomic(query)
 
+    def _payment_eligibility(self, context: ActorContext, payment_id: str) -> RefundEligibility | None:
+        # M04 can itself read M14. No tenant transaction may be held here.
+        if self.refund_eligibility is None:
+            return None
+        try:
+            result = self.refund_eligibility.refund_payment_eligibility(context, payment_id)
+            if (result.tenant_id != context.tenant_id or result.original_payment_id != payment_id
+                    or any(t is not None and t.utcoffset() is None for t in (result.decided_at, result.expires_at))):
+                return None
+            return result
+        except Exception:
+            # Source exceptions may contain restricted data. Never propagate them to finance.
+            return None
+
+    def _require_eligibility(self, result: RefundEligibility | None) -> None:
+        if result is None:
+            raise DependencyUnavailableError("payment eligibility unavailable", code="refund_eligibility_unavailable")
+        now = self._clock()
+        if (result.eligible is not True or (result.decided_at is None) != (result.expires_at is None)
+                or (result.decided_at is not None and not result.decided_at <= now < result.expires_at)):
+            raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
+
+    @staticmethod
+    def _check_refund_payment(state: StoreState, refund: Refund) -> None:
+        payment = state.payments.get((refund.tenant_id, refund.original_payment_id))
+        if payment is None or payment.status not in {"paid", "refund_pending"}:
+            raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
+
+    @staticmethod
+    def _approval_time(state: StoreState, refund: Refund) -> datetime | None:
+        # PostgreSQL touches updated_at on every write, including a submission attempt.
+        # The approval response preserves the service timestamp across those writes.
+        approvals = (receipt.response_value for (tenant, actor, operation, _), receipt in state.idempotency.items()
+                     if tenant == refund.tenant_id and actor == refund.approved_by and operation == "approve_refund"
+                     and receipt.response_value.get("id") == refund.id and receipt.response_value.get("state") == "approved")
+        latest = max(approvals, key=lambda value: value["version"], default=None)
+        if latest is not None:
+            return parse_time(latest["updated_at"], "updated_at")
+        return refund.updated_at if refund.status == "approved" else None
+
     def approve_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         refund_id = require_uuid(refund_id, "refund_id")
         self._authorize(context, {FINANCE_CHECKER})
@@ -1557,7 +1598,13 @@ class FinanceControlService:
             if not self.evidence.exists(context.tenant_id, require_uuid(asset_id, "evidence_asset_ids")):
                 raise ValidationError("evidence_asset_ids contains an unknown asset", code="evidence_not_found", field_name="evidence_asset_ids")
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
+        eligibility = None
+        if body["decision"] == "approve":
+            current = self.repository.for_tenant(context.tenant_id).read(
+                lambda state: state.refunds.get((context.tenant_id, refund_id)))
+            if (current and current.status == "approval_pending" and current.version == expected_version
+                    and current.prepared_by != context.actor_id):
+                eligibility = self._payment_eligibility(context, current.original_payment_id)
 
         def mutate(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
@@ -1566,15 +1613,17 @@ class FinanceControlService:
                 raise ForbiddenError("the approver must differ from the preparer", code="maker_checker_violation")
             if refund.status != "approval_pending":
                 raise ConflictError("refund is not awaiting approval", code="refund_not_pending")
-            refund.version += 1
-            refund.updated_at = now
             if body["decision"] == "approve":
+                self._check_refund_payment(state, refund)
+                self._require_eligibility(eligibility)
                 refund.status = "approved"
                 refund.approved_by = context.actor_id
                 refund.approved_amount = refund.requested_amount
                 refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
             else:
                 refund.status = "rejected"
+            refund.version += 1
+            refund.updated_at = self._clock()
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 200, "refund", refund.id, refund.version, classification="customer_confidential")
 
         return self._run_command(context, "approve_refund", idempotency_key, {"refund_id": refund_id, **body}, correlation_id, mutate)
@@ -1591,32 +1640,19 @@ class FinanceControlService:
         if body["last_provider_status"] not in {"not_submitted", "confirmed_absent"}:
             raise ValidationError("last_provider_status is not supported", field_name="last_provider_status")
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
         request = {"refund_id": refund_id, **body}
-
         if not _KEY_RE.fullmatch(idempotency_key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
         fingerprint = canonical_hash(request)
         receipt_key = (context.tenant_id, context.actor_id, "execute_refund", idempotency_key)
+        store = self.repository.for_tenant(context.tenant_id)
 
-        def load_replay(state: StoreState) -> IdempotencyReceipt | None:
+        def load(state: StoreState) -> tuple[Refund, datetime | None] | IdempotencyReceipt:
             receipt = state.idempotency.get(receipt_key)
-            if receipt is not None and receipt.request_sha256 != fingerprint:
-                raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-            return receipt
-
-        replay = self.repository.for_tenant(context.tenant_id).atomic(load_replay)
-        if replay is not None:
-            if replay.error:
-                raise replay.error
-            return ServiceResponse(replay.response_value, replay.response_status, None, True)
-
-        # Phase 1: durably commit the provider idempotency key and a "submitted" marker
-        # *before* calling the refund provider. If the process crashes or the call times
-        # out after this point, the key survives (unlike inside repository.atomic(), which
-        # rolls back entirely on exception) so a retry is forced through the same key
-        # instead of minting a new one and double-submitting to the provider (UAT-M14-006).
-        def prepare(state: StoreState) -> Refund:
+            if receipt is not None:
+                if receipt.request_sha256 != fingerprint:
+                    raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+                return receipt
             refund = self._stored_refund(state, context.tenant_id, refund_id)
             self._cas(refund.version, expected_version)
             if refund.approved_by == context.actor_id:
@@ -1627,40 +1663,92 @@ class FinanceControlService:
                 raise ValidationError("original_payment_id does not match this refund", field_name="original_payment_id")
             if refund.status not in {"approved", "submitted", "reconciliation_required"}:
                 raise ConflictError("refund is not in an executable state", code="refund_not_executable")
-            if refund.provider_idempotency_key is None:
-                refund.provider_idempotency_key = provider_key
-            elif refund.provider_idempotency_key != provider_key:
+            if refund.provider_idempotency_key != provider_key and (
+                    refund.provider_idempotency_key is not None or refund.status != "approved"):
                 raise ConflictError("provider_idempotency_key must stay constant across retries", code="provider_idempotency_key_mismatch")
-            refund.version += 1
-            refund.updated_at = now
             if refund.status == "approved":
-                refund.status = "submitted"
-            return refund
+                self._check_refund_payment(state, refund)
+            return refund, self._approval_time(state, refund)
+
+        def return_for_review(state: StoreState) -> _Outcome:
+            refund = self._stored_refund(state, context.tenant_id, refund_id)
+            self._cas(refund.version, expected_version)
+            refund.status = "approval_pending"
+            refund.approved_by = None
+            refund.approved_amount = None
+            refund.approval_evidence_asset_ids = []
+            refund.updated_at = self._clock()
+            refund.version += 1
+            error = ConflictError("refund requires a new approval", code="refund_reapproval_required",
+                                  current_version=refund.version)
+            return _Outcome({}, error.status, "refund", refund.id, refund.version, "customer_confidential", error)
+
+        def check_release(approved_at: datetime | None) -> RefundEligibility:
+            eligibility = self._payment_eligibility(context, original_payment_id)
+            if eligibility and eligibility.decided_at and (approved_at is None or eligibility.decided_at > approved_at):
+                raise ConflictError("refund requires a new approval", code="refund_reapproval_required")
+            self._require_eligibility(eligibility)
+            return eligibility
+
+        def check_source(state: StoreState) -> None:
+            refund = self._stored_refund(state, context.tenant_id, refund_id)
+            self._cas(refund.version, expected_version)
+            self._check_refund_payment(state, refund)
+            if any(tenant == context.tenant_id and row.id != refund.id and row.provider_idempotency_key == provider_key
+                   for (tenant, _), row in state.refunds.items()):
+                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
 
         try:
-            prepared = self.repository.for_tenant(context.tenant_id).atomic(prepare)
+            loaded = store.read(load)
+            if isinstance(loaded, IdempotencyReceipt):
+                if loaded.error:
+                    raise loaded.error
+                return ServiceResponse(loaded.response_value, loaded.response_status, None, True)
+            original, approved_at = loaded
+            known = self.refund_provider.query(provider_key)
+            # Only a provider attestation can release a submitted attempt for retry.
+            # Reconciliation is query-only, even if the provider later reports absence.
+            absent = known is not None and known.status == "not_submitted"
+            dispatch = original.status == "approved" or (original.status == "submitted" and absent)
+            if dispatch:
+                check_release(approved_at)  # provider lookup can outlive the decision
+                store.read(check_source)
+                if known is not None and not absent:
+                    raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
+                eligibility = check_release(approved_at)  # last external read before committing the attempt
+
+            # Commit the key before any submit. A concurrent callback, dispute or executor
+            # during the external lookups must win over this snapshot.
+            def prepare(state: StoreState) -> Refund:
+                refund = self._stored_refund(state, context.tenant_id, refund_id)
+                self._cas(refund.version, expected_version)
+                if dispatch:
+                    self._require_eligibility(eligibility)
+                    check_source(state)
+                    refund.provider_idempotency_key = provider_key
+                    refund.status = "submitted"
+                refund.version += 1
+                refund.updated_at = self._clock()
+                return refund
+
+            prepared = store.atomic(prepare)
+            if dispatch:
+                result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount,
+                                                     prepared.currency, prepared.original_payment_id)
+            else:
+                result = known or RefundProviderResult("unknown", None, None)
         except DomainError as exc:
+            if exc.code == "refund_reapproval_required":
+                return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, return_for_review)
             self._audit_failure(context, "execute_refund", correlation_id, exc.code)
             raise
 
-        # Phase 2: the provider call itself happens with no open transaction.
-        known = self.refund_provider.query(provider_key)
-        if known is None:
-            try:
-                result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount, prepared.currency, prepared.original_payment_id)
-            except DependencyUnavailableError as exc:
-                self._audit_failure(context, "execute_refund", correlation_id, exc.code)
-                raise
-        else:
-            result = known
+        now = self._clock()
 
-        # Phase 3: commit the provider result.
         def finalize(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
-            # a concurrent receive_refund_webhook may already have finalized this
-            # refund while the provider call above was in flight (Phase 2 holds no
-            # lock); do not re-finalize or double-emit in that case.
-            if refund.status not in {"confirmed", "accounting_adjusted", "closed", "rejected"}:
+            # A concurrent webhook may have already finalized this refund.
+            if refund.status in _REFUND_EXECUTABLE_CALLBACK_STATUSES:
                 refund.version += 1
                 refund.updated_at = now
                 if result.status == "confirmed":
@@ -1669,24 +1757,10 @@ class FinanceControlService:
                     refund.status = "failed"
                 else:
                     refund.status = "reconciliation_required"
-            outcome = _Outcome(refund.to_api(self._refund_actions(refund, context)), 202, "refund", refund.id, refund.version, classification="customer_confidential")
-            self._audit(state, context, "execute_refund", outcome.aggregate_type, outcome.aggregate_id, correlation_id, "success", outcome.classification)
-            state.idempotency[receipt_key] = IdempotencyReceipt(
-                tenant_id=context.tenant_id,
-                actor_id=context.actor_id,
-                operation="execute_refund",
-                key=idempotency_key,
-                request_sha256=fingerprint,
-                response_status=outcome.status,
-                response_value=outcome.value,
-                error=None,
-                completed_at=self._clock(),
-            )
-            return outcome
+            return _Outcome(refund.to_api(self._refund_actions(refund, context)), 202, "refund", refund.id,
+                            refund.version, classification="customer_confidential")
 
-        outcome = self.repository.for_tenant(context.tenant_id).atomic(finalize)
-        etag = self._etag(outcome.aggregate_version) if outcome.aggregate_version else None
-        return ServiceResponse(outcome.value, outcome.status, etag, False)
+        return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, finalize)
 
     def receive_refund_webhook(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {PAYMENT_ADAPTER}, require_service=True)
@@ -1784,7 +1858,8 @@ class FinanceControlService:
         if payment is not None:
             payment.version += 1
             payment.updated_at = now
-            payment.status = "refunded" if refunded_on_payment(state, payment) >= payment.amount else "paid"
+            if payment.status != "disputed":
+                payment.status = "refunded" if refunded_on_payment(state, payment) >= payment.amount else "paid"
 
         self._emit(
             state,
