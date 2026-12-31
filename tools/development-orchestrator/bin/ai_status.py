@@ -2360,11 +2360,14 @@ def _validate_failed_evidence_continuation(
         if not os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip():
             raise SystemExit("Failed evidence continuation requires ACCEPTANCE_REVIEW_SNAPSHOT_JSON")
         try:
-            supplied_snapshot = parse_json_env("ACCEPTANCE_REVIEW_SNAPSHOT_JSON")
+            supplied_snapshot = parse_single_object(os.environ["ACCEPTANCE_REVIEW_SNAPSHOT_JSON"])
         except (ValueError, TypeError) as exc:
             raise SystemExit(f"Invalid ACCEPTANCE_REVIEW_SNAPSHOT_JSON: {exc}") from exc
-        if supplied_snapshot != expected_snapshot:
-            raise SystemExit("ACCEPTANCE_REVIEW_SNAPSHOT_JSON must exactly match the declined failed_evidence snapshot")
+        # Dict equality alone accepts true and 1.0 for observation 1, or 0 for false.
+        if supplied_snapshot != expected_snapshot or any(
+            type(supplied_snapshot[key]) is not type(value) for key, value in expected_snapshot.items()
+        ):
+            raise SystemExit("ACCEPTANCE_REVIEW_SNAPSHOT_JSON must exactly match the current failed_evidence snapshot")
     ensure_agent(handoff_from)
     ensure_agent(handoff_to)
 
@@ -2409,13 +2412,17 @@ def _validate_failed_evidence_continuation(
     elif any(is_failed_evidence_request(entry) and entry.get("request_id") == request["request_id"]
              for entry in history):
         raise SystemExit("This assessment is already archived")
-    # A changed PR head clears the live SHA. Seat moves still belong to
-    # the commit named by the assessment and its matching history.
-    if worked_on_it({**task, "candidate_sha": request["candidate_sha"]}, reviewer, canonical_agent_name):
-        raise SystemExit("Reviewer conflicts with previous implementation owner")
     if (owner, reviewer) != (old_owner, old_reviewer):
         raise SystemExit("Engineering continuation requires the original owner and reviewer")
-    if task.get("candidate_review_handoff") and _source_independent(task, reviewer, ROOT) is not True:
+    # A changed head or closed PR clears the live handoff. Check the Git
+    # range and seat moves of the submission retained in the ruling.
+    handoff = {key: request[key] for key in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+    )}
+    submitted = {**task, **handoff, "candidate_review_handoff": handoff}
+    if worked_on_it(submitted, reviewer, canonical_agent_name):
+        raise SystemExit("Reviewer conflicts with previous implementation owner")
+    if _source_independent(submitted, reviewer, ROOT) is not True:
         raise SystemExit("Engineering continuation requires an independent reviewer")
     validate_task_eligibility({k: v for k, v in task.items() if k != "acceptance_review_request"})
     return expected_snapshot, handoff_from, handoff_to
