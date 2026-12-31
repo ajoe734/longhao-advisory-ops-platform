@@ -59,7 +59,12 @@ from control_plane.domain.dispatch_policy import (
     unsettled_failed_evidence_history_entry,
 )
 from control_plane.domain.worker_lifecycle import is_terminal_worker  # noqa: E402
-from control_plane.infra.runtime_repo import names_of_run, worker_pid_alive_or_unknown  # noqa: E402
+from control_plane.infra.runtime_repo import (  # noqa: E402
+    delivery_receipt,
+    end_is_unknown,
+    names_of_run,
+    worker_pid_alive_or_unknown,
+)
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
     acceptance_transfer_block,
@@ -2220,7 +2225,8 @@ def _worker_worktree_root() -> Path:
     return (ROOT / Path(str(settings.get("root") or ".artifacts/worktrees/auto").strip()).expanduser()).resolve()
 
 
-def _guard_runtime_continuation_holds(task_id: str) -> None:
+def _guard_runtime_continuation_holds(task: dict[str, Any]) -> None:
+    task_id = task["id"]
     state_file, approval_file = _runtime_guard_paths()
 
     def read(path: Path | None, label: str) -> dict[str, Any]:
@@ -2246,15 +2252,23 @@ def _guard_runtime_continuation_holds(task_id: str) -> None:
     approvals = read(approval_file, "approval queue")
     maintenance = runtime.get("maintenance", {})
     pruned = maintenance.get("pruned_worker_evidence", {}) if isinstance(maintenance, dict) else None
-    runs = set()
+    # Pauses and approvals can outlive both the worker and its pruned
+    # record. The board still names the run and its original reservation.
+    receipts = task.get("worker_outcomes", {})
+    if not isinstance(receipts, dict) or any(not isinstance(row, dict) for row in receipts.values()):
+        raise SystemExit("Malformed worker receipts before engineering continuation")
+    runs = set(receipts) | {str(row.get("lease_id") or "").strip() for row in receipts.values()}
+    runs.discard("")
     for group in (runtime.get("workers", {}), pruned):
         if not isinstance(group, dict):
             raise SystemExit("Malformed worker records before engineering continuation")
         for run_id, worker in group.items():
-            if not names_task(worker):
+            if not names_task(worker) and not runs.intersection({run_id, *names_of_run(worker)}):
                 continue
             if not is_terminal_worker(worker) or worker_pid_alive_or_unknown(worker):
                 raise SystemExit("Cannot continue engineering handoff while an active worker lease exists for this task")
+            if end_is_unknown(worker) and delivery_receipt(run_id, worker, task) is None:
+                raise SystemExit("Cannot continue engineering handoff while a delivery has no recorded end")
             runs.update({run_id, *names_of_run(worker)})
 
     for label, rows in (("dispatch pause", runtime.get("dispatch_pauses", [])),
@@ -2385,7 +2399,7 @@ def _validate_failed_evidence_continuation(
             f"{task_id} has no verifiable reviewer wait blocker or system-block provenance"
         )
 
-    _guard_runtime_continuation_holds(task_id)
+    _guard_runtime_continuation_holds(task)
 
     _require_valid_history_list(task)
     history = task.get("acceptance_review_history", [])
