@@ -44,7 +44,9 @@ from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
     acceptance_review_snapshot,
+    current_engineering_continuation,
     failed_evidence_dispatch_generation,
+    failed_evidence_submission,
     is_failed_evidence_request,
     is_unscoped_planning_owner,
     lands_on_a_branch,
@@ -106,6 +108,7 @@ from control_plane.domain.task_records import (
     dispatch_reason_priority,
     outstanding_queue_event_references,
     ready_dispatch_signature,
+    same_engineering_assignment,
     task_index_from_status,
     task_is_noncanonical_report,
     task_role_for_dispatch_reason,
@@ -180,6 +183,7 @@ from control_plane.infra.runtime_repo import (
     release_worker_lease,
     retain_evicted_workers,
     run_ended_on_file,
+    run_was_dropped,
     run_name_is_taken,
     runtime_state_lock,
     runtime_state_lost,
@@ -223,6 +227,7 @@ from control_plane.usecases.supervisor_tick import (
     SupervisorTickPorts,
     SupervisorTickRunner,
 )
+from control_plane.usecases.acceptance_collection_transfer import _attribute_runs, _named_tasks
 from control_plane.usecases.task_board_commands import run_task_board_command
 from control_plane.usecases.write_scope_transfer import (
     CLOSED_TASK_STATUSES,
@@ -2318,10 +2323,78 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
     )
 
 
+def _continuation_refusal(
+    config: dict[str, Any], state: dict[str, Any], task: dict[str, Any], board: dict[str, Any],
+    provider_report: dict[str, Any] | None = None,
+) -> str | None:
+    """Check the live holds and the last delivered ruling, including on a stale supervisor copy."""
+    task_id = task["id"]
+    held = "resource_admission:evidence_review_held"
+    if any(row.get("task_id") == task_id and row.get("status") == "open" for row in board.get("blockers", [])):
+        return held
+    try:
+        pending = _read_approvals(config)["pending"]
+        state_path = config_path(config, "state_file")
+        disk = read_state_document(state_path) or {}
+        refuse_incomplete_state(state_path, disk, config_path(config, "status_file"))
+    except (KeyError, OSError, ValueError):
+        return held
+    repair = task["engineering_continuation"]
+    records = []
+    pauses = []
+    for source in (state, disk):
+        queue = source.get("queue", {})
+        delivered = queue.get("delivered_continuations", {}) if isinstance(queue, dict) else None
+        if not isinstance(delivered, dict) or not isinstance(source.get("dispatch_pauses", []), list):
+            return held
+        if delivered.get(task_id) == repair["ruling_digest"]:
+            return "dispatch_event_already_delivered"
+        records.extend(_dict_records(source.get("workers")).items())
+        records.extend(_pruned_worker_evidence(source).items())
+        pauses.extend(source.get("dispatch_pauses") or [])
+    if any(_task_given_to(worker).get("engineering_continuation") == repair for _, worker in records
+           if worker.get("task_id") == task_id):
+        return "dispatch_event_already_delivered"
+    if pending or pauses:
+        # Pauses and approvals can name just the reservation, even after a run was dropped.
+        _, runs = _attribute_runs(records, task, task_index_from_status(config, board))
+        for item in [*pending, *pauses]:
+            if not isinstance(item, dict):
+                return held
+            named = _named_tasks(item, runs)
+            if named is None or task_id in named:
+                return held
+        for item in pending:
+            run = str(item.get("worker_run_id") or "").strip()
+            if run and run not in runs and any(
+                run_was_dropped(source, run) or has_forgotten_runs(source) for source in (state, disk)
+            ):
+                return held
+    # The final check under the lease lock only repeats the volatile runtime checks, never Git I/O.
+    if provider_report is not None:
+        if is_agent_dispatch_paused(config, state, task["owner"], provider_report=provider_report):
+            return held
+        submitted = failed_evidence_submission(task)
+        if _source_independent(submitted, task["reviewer"], config_path(config, "status_file").parent) is not True:
+            return held
+    return None
+
+
+def _remember_continuation_delivery(state: dict[str, Any], task: Mapping[str, Any]) -> None:
+    # One receipt per card survives trimming the worker and queue history. A later ruling has another digest.
+    receipts = state.setdefault("queue", {}).setdefault("delivered_continuations", {})
+    receipts[task["id"]] = task["engineering_continuation"]["ruling_digest"]
+
+
 def _failed_review_available(
     config: dict[str, Any], state: dict[str, Any], task: dict[str, Any], provider_report: dict[str, Any],
 ) -> bool:
     """Check live holds and authorship at admission and again after worktree I/O."""
+    if "engineering_continuation" in task:
+        if not current_engineering_continuation(task):
+            return False
+        board = _load_dispatch_board(config)
+        return bool(board) and not _continuation_refusal(config, state, task, board, provider_report)
     if not is_failed_evidence_request(task.get("acceptance_review_request")):
         return True
     if not pending_acceptance_review(task):
@@ -3257,7 +3330,9 @@ def start_worker_for_request(
     if role == "owner" and not request.task_id:
         return False, "dispatch_acceptance_review_changed", None
 
-    def dispatch_contract_error(task_map: dict[str, dict[str, Any]], target: str) -> str | None:
+    def dispatch_contract_error(
+        board: dict[str, Any], task_map: dict[str, dict[str, Any]], target: str,
+    ) -> str | None:
         task = task_map.get(request.task_id)
         if task is None:
             # Allow direct calls without a board. A queued, retried or already
@@ -3274,6 +3349,18 @@ def start_worker_for_request(
         if development_owner_dispatch:
             if _writability_changed(request_metadata.get("task"), task):
                 return "dispatch_write_scope_changed"
+            if not same_engineering_assignment(task, request_metadata.get("task")):
+                return "dispatch_acceptance_review_changed"
+            if "engineering_continuation" in task:
+                if request.reason != DomainDispatchReason.OWNED_IN_PROGRESS.value:
+                    return "dispatch_acceptance_review_changed"
+                if parent_run_id:
+                    return "dispatch_event_already_delivered"
+                refusal = _continuation_refusal(config, state, task, board, provider_report)
+                if refusal:
+                    return refusal
+                if not original_task_available():
+                    return "resource_admission:task_writer_active"
             # A todo can become in_progress before retry. Configuration may
             # narrow these routes, but cannot unlock a later lifecycle phase.
             if task.get("status") not in ("backlog", "todo", "in_progress"):
@@ -3296,7 +3383,7 @@ def start_worker_for_request(
         if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None):
             return False, "dispatch_acceptance_review_changed", None
         target = display_name_for(config, agent["id"])
-        error = dispatch_contract_error(task_map, target)
+        error = dispatch_contract_error(status, task_map, target)
         if error:
             return False, error, None
         if task is not None:
@@ -3552,7 +3639,7 @@ def start_worker_for_request(
             if not role and current_live is not None and _write_scope_drifted(request_metadata.get("task"), current_live):
                 return False, "dispatch_write_scope_changed", None
             if role:
-                error = dispatch_contract_error(current_map, target)
+                error = dispatch_contract_error(current_status, current_map, target)
                 if error:
                     return False, error, None
                 planned = request_metadata.get("mode") == "planning"
@@ -3646,6 +3733,8 @@ def start_worker_for_request(
             and (request.task_id or config_path(config, "state_file").parent.exists())
         )
         provisional_run_id: str | None = None
+        continuing = bool(request.task_id and development_owner_dispatch and current_live
+                          and "engineering_continuation" in current_live)
         if can_persist_lease and request.task_id:
             # Reserve a durable write-ahead lease BEFORE invoking adapter.deliver()
             # so a crash or post-deliver state_file write error cannot leave a
@@ -3687,6 +3776,8 @@ def start_worker_for_request(
                 # Whoever saves the state, or asks for an approval, does not take the board lock, so a run or a
                 # request can have come on file since the check.
                 conflict = launch_held()
+                if conflict is None and continuing:
+                    conflict = _continuation_refusal(config, state, current_live, current_status)
                 if conflict is None and followed is not None:
                     conflict = _open_request_of(config, followed)
                 conflict = conflict or other_run_in_the_way()
@@ -3701,7 +3792,8 @@ def start_worker_for_request(
                     provisional_run_id,
                     provisional_worker,
                     refusal=lease_refusal,
-                    beside=approval_repository(config).lock() if followed and config["paths"].get("approval_queue") else None,
+                    beside=approval_repository(config).lock()
+                    if (followed or continuing) and config["paths"].get("approval_queue") else None,
                     save_fn=save_runtime_state,
                 )
             except LeaseRefused as exc:
@@ -3783,6 +3875,10 @@ def start_worker_for_request(
             }
             worker_record["identity"] = codex_quota.worker_identity(config, worker_record)
             if can_persist_lease:
+                def save_delivery(config, disk_state):
+                    _remember_continuation_delivery(disk_state, current_live)
+                    save_runtime_state(config, disk_state)
+
                 has_traces = None
                 try:
                     has_traces = _run_name_has_traces(
@@ -3796,7 +3892,7 @@ def start_worker_for_request(
                         replace_run_id=provisional_run_id,
                         clear_pause_task_id=request.task_id,
                         name_has_traces=has_traces is not False,
-                        save_fn=save_runtime_state,
+                        save_fn=save_delivery if continuing else save_runtime_state,
                     )
                 except BaseException:
                     if provisional_run_id is not None:
@@ -3806,6 +3902,8 @@ def start_worker_for_request(
             if provisional_run_id is not None and provisional_run_id != worker_run_id:
                 state.setdefault("workers", {}).pop(provisional_run_id, None)
             state.setdefault("workers", {})[worker_run_id] = worker_record
+            if continuing:
+                _remember_continuation_delivery(state, current_live)
             clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
     if delivery_failed_message is not None:
         write_activity_log(
@@ -7005,13 +7103,36 @@ def _account_for_result_file(worker: dict[str, Any], settled_as: str) -> None:
         worker["consumed_report_id"] = outcome_id(str(worker.get("run_id") or ""), reported)
 
 
+def _repair_receipt_matches(
+    asked: Mapping[str, Any], task: Mapping[str, Any], receipt: Mapping[str, Any],
+) -> bool:
+    """The owner can end on the retained candidate, or advance to the one that archived this ruling."""
+    repair = asked.get("engineering_continuation")
+    if (not isinstance(repair, Mapping) or receipt.get("role") != "owner"
+            or receipt.get("agent") != repair.get("owner") or repair.get("task_id") != task.get("id")):
+        return False
+    if receipt.get("command") == "handoff":
+        return receipt.get("outcome") == "advanced" and any(
+            entry.get("engineering_continuation") == repair
+            and entry.get("next_candidate_generation") == receipt.get("candidate_generation")
+            and entry.get("next_candidate_sha") == receipt.get("candidate_sha")
+            for entry in task.get("acceptance_review_history", []) if isinstance(entry, dict)
+        )
+    return (receipt.get("command") in {"progress", "blocker", "system-block"}
+            and task.get("engineering_continuation") == repair
+            and all(receipt.get(k) == asked.get(k) == task.get(k) for k in ("candidate_generation", "candidate_sha")))
+
+
 def _reported_end(worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """The receipt that ends exactly this attempt, or None as long as the board has none."""
     settled = delivery_receipt(str(worker.get("run_id") or ""), worker, task)
     if settled is None:
         return None
     asked = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
-    if is_failed_evidence_request(asked.get("acceptance_review_request")) and not _failed_review_receipt_matches(
+    if "engineering_continuation" in asked:
+        if not _repair_receipt_matches(asked, task, settled[1]):
+            return None
+    elif is_failed_evidence_request(asked.get("acceptance_review_request")) and not _failed_review_receipt_matches(
         worker, task
     ):
         return None
@@ -7097,15 +7218,18 @@ def finalize_exited_worker(
         fresh_tasks = task_index_from_status(config, load_status(config))
     fresh_task = fresh_tasks.get(worker.get("task_id")) or {}
     metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
-    failed_review = is_failed_evidence_request((metadata.get("task") or {}).get("acceptance_review_request"))
+    asked = metadata.get("task") or {}
+    failed_review = is_failed_evidence_request(asked.get("acceptance_review_request")) and "engineering_continuation" not in asked
     requires_receipt = failed_review or bool(metadata.get("dispatch_role"))
     run_id = str(worker.get("run_id") or "")
     receipt = _reported_end(worker, fresh_task)
     if receipt is None and not failed_review:
         # It has exited, so what it reported on the way is its last word, if it is its own.
         receipt = (fresh_task.get("worker_outcomes") or {}).get(run_id)
-        if receipt and delivery_receipt(run_id, worker, {"worker_outcomes": {run_id: {**receipt, "final": True}}}) is None:
-            receipt = None
+        if receipt:
+            closing = {**fresh_task, "worker_outcomes": {run_id: {**receipt, "final": True}}}
+            if _reported_end(worker, closing) is None:
+                receipt = None
     if receipt and receipt.get("outcome") in {"advanced", "blocked", "progress"}:
         _consume_receipt(config, state, worker, receipt, fresh_tasks, now=now)
         return True
@@ -7253,6 +7377,10 @@ def _resume_keeps_phase(
         for key in ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha", "acceptance_review_request")
     ):
         return False
+    if not same_engineering_assignment(task, snapshot):
+        return False
+    if "engineering_continuation" in task:
+        return request.reason == DomainDispatchReason.OWNED_IN_PROGRESS.value and not request.metadata.get("dispatch_access")
     review_request = task.get("acceptance_review_request")
     if task.get("status") != "acceptance" and not is_failed_evidence_request(review_request):
         return True
@@ -9077,9 +9205,13 @@ def worker_matches_current_assignment(
         return False
     agent_name = display_name_for(config, _worker_seat(worker))
     request = task.get("acceptance_review_request")
-    queued = (((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}).get(
-        "acceptance_review_request"
-    )
+    snapshot = worker.get("request_snapshot") or {}
+    given_task = (snapshot.get("metadata") or {}).get("task") or {}
+    if not same_engineering_assignment(task, given_task):
+        return False
+    if "engineering_continuation" in task and snapshot.get("reason") != DomainDispatchReason.OWNED_IN_PROGRESS.value:
+        return False
+    queued = given_task.get("acceptance_review_request")
     if is_failed_evidence_request(queued):
         if _failed_review_receipt_matches(worker, task):
             return True

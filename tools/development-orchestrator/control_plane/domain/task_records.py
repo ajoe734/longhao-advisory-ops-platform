@@ -14,7 +14,8 @@ side effect into the domain layer.
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Mapping
 
 from common import display_name_for, normalize_agent_id
 from control_plane.domain.dispatch_policy import (
@@ -22,6 +23,7 @@ from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
     build_dispatch_event as build_domain_dispatch_event,
+    current_engineering_continuation,
     is_failed_evidence_request,
     pending_acceptance_review,
     ready_dispatch_signature as domain_ready_dispatch_signature,
@@ -55,6 +57,24 @@ def build_dispatch_event(task: dict[str, Any], target_agent: str, reason: str, t
     return build_domain_dispatch_event(task, decision, task_map)
 
 
+def same_engineering_assignment(task: Mapping[str, Any], given: Any) -> bool:
+    """A repair keeps the original generation. Only its own snapshot can use that generation."""
+    if not isinstance(given, Mapping):
+        return "engineering_continuation" not in task
+    if "engineering_continuation" not in task and "engineering_continuation" not in given:
+        return True
+    if current_engineering_continuation(task) is None:
+        return False
+
+    def identity(card):
+        # Keep absent fields and JSON value types distinct, including false versus zero.
+        keys = ("id", "engineering_continuation", "acceptance_review_request",
+                "candidate_sha", "candidate_generation", "candidate_branch")
+        return json.dumps({key: card[key] for key in keys if key in card}, sort_keys=True)
+
+    return identity(given) == identity(task)
+
+
 def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> str | None:
     reason = str(event.get("reason") or "")
     task_id = str(event.get("task_id") or "")
@@ -67,6 +87,8 @@ def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], ta
         return None
     request = task.get("acceptance_review_request")
     queued = (event.get("metadata") or {}).get("task") or event.get("task") or {}
+    if not same_engineering_assignment(task, queued):
+        return None
     # CI recovery can keep the reviewer, reason and SHA while removing the
     # assessment. Reject both directions of that change even before enqueue.
     if is_failed_evidence_request(request) or (
@@ -129,7 +151,10 @@ def task_is_dispatch_eligible_for_agent(
 ) -> bool:
     """Nonempty review lists yield only to verified, independent candidate reviewers."""
     role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
-    if is_failed_evidence_request(task.get("acceptance_review_request")):
+    if "engineering_continuation" in task:
+        if role != "owner" or agent_name != task.get("owner") or not current_engineering_continuation(task):
+            return False
+    elif is_failed_evidence_request(task.get("acceptance_review_request")):
         if role != "reviewer" or agent_name != task.get("reviewer") or not pending_acceptance_review(task):
             return False
     raw = task.get("eligible_agents")

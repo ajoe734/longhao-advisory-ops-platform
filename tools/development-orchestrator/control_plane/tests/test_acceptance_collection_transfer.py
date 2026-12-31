@@ -2169,23 +2169,21 @@ class OtherCommandTests(AcceptanceCollectionBoard):
                 self.assertTrue(self.api.transferable_acceptance(self.task()))
 
     def test_a_former_owner_takes_no_seat_after_failed_evidence_under_another_name(self):
-        for name, refused in (("Codex2 (legacy alias)", True), ("codex 2", True), ("Claude 2", False)):
+        for name, former_owner in (("Codex2 (legacy alias)", True), ("codex 2", True), ("Claude 2", False)):
             with self.subTest(name=name):
                 state, task, snapshot = test_ai_status.CandidateLifecycleTest()._declined_failed_evidence_task("in_progress")
                 task["previous_owners"] = [name]
-                env = {"AI_NAME": "Supervisor", "ORCH_STATE_FILE": "", "ORCH_APPROVAL_QUEUE_FILE": "",
+                env = {"AI_NAME": "Supervisor",
                        "TASK_EXPECTED_OWNER": "Codex", "TASK_EXPECTED_REVIEWER": "Claude", "TASK_HANDOFF_FROM": "Claude",
                        "TASK_HANDOFF_TO": "Gemini", "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(snapshot)}
                 before = deepcopy(state)
-                with mock.patch.dict(os.environ, env), mock.patch.object(self.api, "append_log"):
-                    change = [task["id"], "Gemini", "Codex2", "Hand off"]
-                    if refused:
-                        with self.assertRaisesRegex(SystemExit, "previous implementation owner"):
-                            self.api.command_reassign(state, change)
-                        self.assertEqual(state, before)
-                    else:
-                        self.api.command_reassign(state, change)
-                        self.assertEqual((task["reviewer"], task["previous_owners"]), ("Codex2", [name, "Codex"]))
+                # A former author is disqualified even before checking the ban on changing seats.
+                reason = "previous implementation owner" if former_owner else "original owner and reviewer"
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(self.api, "append_log") as log:
+                    with self.assertRaisesRegex(SystemExit, reason):
+                        self.api.command_reassign(state, [task["id"], "Gemini", "Codex2", "Hand off"])
+                    self.assertEqual(state, before)
+                    log.assert_not_called()
 
     def test_an_owner_change_that_only_the_seat_changes_show_counts(self):
         move = {"at": "2026-12-28T13:30:00Z", "by": "Supervisor", "cause": "quota", "candidate_sha": self.candidate}
