@@ -528,6 +528,15 @@ FAILED_EVIDENCE_DELIVERY_FIELDS = frozenset({
 })
 
 
+def failed_evidence_submission(task: Mapping[str, Any]) -> dict[str, Any]:
+    """Recheck authorship on the submitted range even if CI has since cleared the live handoff."""
+    request = task["acceptance_review_request"]
+    handoff = {key: request[key] for key in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+    )}
+    return {**task, **handoff, "candidate_review_handoff": handoff}
+
+
 def engineering_continuation(
     task: Mapping[str, Any], snapshot: Mapping[str, Any], *, via: str, at: str, reason: str,
 ) -> dict[str, str]:

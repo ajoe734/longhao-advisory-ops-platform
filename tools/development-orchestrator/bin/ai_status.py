@@ -38,7 +38,7 @@ from control_plane.usecases.task_board_commands import (  # noqa: E402
     _temporary_environ,
 )
 from control_plane.infra.review_source import _source_independent, task_is_dispatch_eligible_for_agent
-from control_plane.domain.task_records import validate_task_eligibility
+from control_plane.domain.task_records import same_engineering_assignment, validate_task_eligibility
 from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
@@ -52,6 +52,7 @@ from control_plane.domain.dispatch_policy import (
     dependencies_satisfied,
     failed_evidence_continuation_snapshot,
     failed_evidence_dispatch_generation,
+    failed_evidence_submission,
     is_failed_evidence_request,
     parse_timestamp,
     pending_acceptance_review,
@@ -2252,10 +2253,7 @@ def _continuation_owner_lease(
     given = metadata.get("task")
     if (metadata.get("dispatch_role") != "owner" or metadata.get("dispatch_agent") != task["owner"]
             or metadata.get("dispatch_task_id") != task["id"] or not isinstance(given, dict)
-            or any(given.get(k) != task.get(k) for k in (
-                "id", "engineering_continuation", "acceptance_review_request", "candidate_sha",
-                "candidate_generation", "candidate_branch",
-            ))):
+            or not same_engineering_assignment(task, given)):
         raise SystemExit("This worker was not dispatched for the current engineering continuation")
     return lease
 
@@ -2471,12 +2469,7 @@ def _validate_failed_evidence_continuation(
                     "resolved_by", "resolved_at", "resolved_run_id", "resolution", "observation_seq",
                 ))):
             raise SystemExit("Invalidated assessment does not match its original history")
-    # A changed head or closed PR clears the live handoff. Check the Git
-    # range and seat moves of the submission retained in the ruling.
-    handoff = {key: request[key] for key in (
-        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
-    )}
-    submitted = {**task, **handoff, "candidate_review_handoff": handoff}
+    submitted = failed_evidence_submission(task)
     if worked_on_it(submitted, reviewer, canonical_agent_name):
         raise SystemExit("Reviewer conflicts with previous implementation owner")
     if (owner, reviewer) != (old_owner, old_reviewer):

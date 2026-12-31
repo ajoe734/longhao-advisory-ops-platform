@@ -44,7 +44,9 @@ from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
     acceptance_review_snapshot,
+    current_engineering_continuation,
     failed_evidence_dispatch_generation,
+    failed_evidence_submission,
     is_failed_evidence_request,
     is_unscoped_planning_owner,
     lands_on_a_branch,
@@ -106,6 +108,7 @@ from control_plane.domain.task_records import (
     dispatch_reason_priority,
     outstanding_queue_event_references,
     ready_dispatch_signature,
+    same_engineering_assignment,
     task_index_from_status,
     task_is_noncanonical_report,
     task_role_for_dispatch_reason,
@@ -2324,7 +2327,8 @@ def _failed_review_available(
     """Check live holds and authorship at admission and again after worktree I/O."""
     if not is_failed_evidence_request(task.get("acceptance_review_request")):
         return True
-    if not pending_acceptance_review(task):
+    repair = current_engineering_continuation(task)
+    if not repair and not pending_acceptance_review(task):
         return False
     if any(pause.get("task_id") == task["id"] for pause in state.get("dispatch_pauses") or []):
         return False
@@ -2334,9 +2338,11 @@ def _failed_review_available(
             for worker in _dict_records(state.get("workers")).values()
         ):
             return False
-    if is_agent_dispatch_paused(config, state, task["reviewer"], provider_report=provider_report):
+    target = task["owner"] if repair else task["reviewer"]
+    if is_agent_dispatch_paused(config, state, target, provider_report=provider_report):
         return False
-    return _source_independent(task, task["reviewer"], config_path(config, "status_file").parent) is True
+    source = failed_evidence_submission(task) if repair else task
+    return _source_independent(source, task["reviewer"], config_path(config, "status_file").parent) is True
 
 
 def load_status(config: dict[str, Any]) -> dict[str, Any]:
@@ -3274,6 +3280,13 @@ def start_worker_for_request(
         if development_owner_dispatch:
             if _writability_changed(request_metadata.get("task"), task):
                 return "dispatch_write_scope_changed"
+            if not same_engineering_assignment(task, request_metadata.get("task")):
+                return "dispatch_acceptance_review_changed"
+            if "engineering_continuation" in task:
+                if request.reason != DomainDispatchReason.OWNED_IN_PROGRESS.value:
+                    return "dispatch_acceptance_review_changed"
+                if not _failed_review_available(config, state, task, provider_report):
+                    return "resource_admission:evidence_review_held"
             # A todo can become in_progress before retry. Configuration may
             # narrow these routes, but cannot unlock a later lifecycle phase.
             if task.get("status") not in ("backlog", "todo", "in_progress"):
@@ -7011,10 +7024,22 @@ def _reported_end(worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> 
     if settled is None:
         return None
     asked = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
-    if is_failed_evidence_request(asked.get("acceptance_review_request")) and not _failed_review_receipt_matches(
-        worker, task
-    ):
-        return None
+    if is_failed_evidence_request(asked.get("acceptance_review_request")):
+        if "engineering_continuation" in asked:
+            receipt = settled[1]
+            if receipt.get("role") != "owner" or receipt.get("agent") != asked["engineering_continuation"]["owner"]:
+                return None
+            if receipt.get("command") == "handoff":
+                if not any(
+                    entry.get("engineering_continuation") == asked["engineering_continuation"]
+                    and entry.get("next_candidate_generation") == receipt.get("candidate_generation")
+                    for entry in task.get("acceptance_review_history", []) if isinstance(entry, dict)
+                ):
+                    return None
+            elif receipt.get("candidate_generation") != asked.get("candidate_generation"):
+                return None
+        elif not _failed_review_receipt_matches(worker, task):
+            return None
     return settled[1]  # It can be under the name of its reservation.
 
 
@@ -7097,7 +7122,8 @@ def finalize_exited_worker(
         fresh_tasks = task_index_from_status(config, load_status(config))
     fresh_task = fresh_tasks.get(worker.get("task_id")) or {}
     metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
-    failed_review = is_failed_evidence_request((metadata.get("task") or {}).get("acceptance_review_request"))
+    asked = metadata.get("task") or {}
+    failed_review = is_failed_evidence_request(asked.get("acceptance_review_request")) and "engineering_continuation" not in asked
     requires_receipt = failed_review or bool(metadata.get("dispatch_role"))
     run_id = str(worker.get("run_id") or "")
     receipt = _reported_end(worker, fresh_task)
@@ -7253,6 +7279,10 @@ def _resume_keeps_phase(
         for key in ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha", "acceptance_review_request")
     ):
         return False
+    if not same_engineering_assignment(task, snapshot):
+        return False
+    if "engineering_continuation" in task:
+        return request.reason == DomainDispatchReason.OWNED_IN_PROGRESS.value and not request.metadata.get("dispatch_access")
     review_request = task.get("acceptance_review_request")
     if task.get("status") != "acceptance" and not is_failed_evidence_request(review_request):
         return True
@@ -9077,9 +9107,13 @@ def worker_matches_current_assignment(
         return False
     agent_name = display_name_for(config, _worker_seat(worker))
     request = task.get("acceptance_review_request")
-    queued = (((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}).get(
-        "acceptance_review_request"
-    )
+    snapshot = worker.get("request_snapshot") or {}
+    given_task = (snapshot.get("metadata") or {}).get("task") or {}
+    if not same_engineering_assignment(task, given_task):
+        return False
+    if "engineering_continuation" in task and snapshot.get("reason") != DomainDispatchReason.OWNED_IN_PROGRESS.value:
+        return False
+    queued = given_task.get("acceptance_review_request")
     if is_failed_evidence_request(queued):
         if _failed_review_receipt_matches(worker, task):
             return True
