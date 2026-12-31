@@ -4,6 +4,21 @@
 
 **續做規則（2026-12-31 起）：** 續做留在 `claude/ux5-match-clean`，以一般合併同步 `origin/dev`，不回到 `claude/ux5-match`。該分支含獨審者 Antigravity2 於 12/24 的舊提交，會使其無法獨審。舊分支只供追溯。
 
+## 2026-12-31 完整檢查 S03.1 拒絕逾時
+
+Antigravity2 已核准 `675dedfb57bca1cbc31edc6948b1eae8836cf5af`，但同 SHA 完整檢查 [52941215880](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52941215880) 的 `ux5-uat` 失敗，其餘必要工作成功。失敗步驟為 S03.1 Chrome 探測，1280、1440、1600 三個寬度都停在 `denied` 階段，60 秒逾時。產品及測試修正版為 `7476728462b4531b1ddc5c9d3a679a4cd6b669ad`，之後只更新本檔。探測腳本、API、事件、RBAC 與 migration 皆未改。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 → 修正版 | 命令與結果 | 未驗項與限制 |
+|---|---|---|---|---|
+| 切換為 `sales` 後，評估讀取的 403 交換沒有結束（驗收 2、6） | [MatchingScreen.tsx](../../../apps/admin/src/features/matching/MatchingScreen.tsx) 的 `readAssessment`。`75b60381` 讓宿主改用它，遇拒絕即拋錯，沒有讀回應正文。[matching.mjs](../../e2e/ux5_uat/matching.mjs) 的 `exchange` 收到 403 後等正文，因此逾時。失敗截圖已正確顯示「無權限」且沒有原案資料。修正為在背景讀完正文，不顯示內容，也不等它才隱藏原案 | 正文未讀完，**23 過 1 敗** → **24 過、0 敗、0 略過** | [原案組](../../../apps/admin/tests/matching-context.test.mjs)新增 2 例。「正文須讀完」在 `675dedfb` 的產品碼失敗，修正後通過。「正文未結束仍立即顯示無權限」新舊版都通過，用來防止改成等待正文 | 本機為 JSDOM 與合成 HTTP。真實 Chrome 結果以新候選的 `ux5-uat` 為準，記在 PR #756 |
+
+| 在 `74767284` 執行的檢查 | 結果 |
+|---|---|
+| `node --test tests/modules/matching/*.test.mjs apps/admin/tests/matching*.test.mjs` | 235 過、0 敗、0 略過，exit 0 |
+| TypeScript、管理台建置、`python3 scripts/validate_docs.py`、`git diff --check` | 各 exit 0 |
+
+本輪沒有改 Python，未重跑 Python 套件。其他未解項仍見[全部未解項](#全部未解項)。
+
 ## 2026-12-31 正式宿主接回
 
 Antigravity2 獨審 `ef01ee1716e16f03aebd0ec102269306d385fea1`（[#756](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/756)）退修一項：正式宿主沒有接回撤權遮蔽，預設測試又先套補丁，蓋住了 17 項失敗。獨審判定宿主屬本卡範圍。本輪合併 `dev@b2751ba98a5ebc659ab1bcf4b32ce76c3b9289eb` 後修正，產品及測試版為 `75b6038162125e9b29260ace8b9322d230515e58`，之後只更新本檔。API、事件、RBAC、migration 與正式政策皆未改。
