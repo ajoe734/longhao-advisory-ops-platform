@@ -157,6 +157,21 @@ python3 -m pytest -q --tb=short -rs tests/modules/analytics -k 'g14_e02_confirme
 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/finance_control/test_ux5_postgres_persistence.py -k refusal_at_each
 ```
 
+### 重複款退回後保留款遭拒付
+
+送審前自查 G10 時發現。重複款已確認退回後，保留款若再遭拒付，`has_retained_payment` 因保留款不是 `paid` 而不成立，已結案的退回被重新算進服務餘額。單筆付款遭拒付時，應認列收入不變，兩者不一致。
+
+| 儲存 | 案例 | `a803711db`，產品同 `dad5ba54` | `587eac013` |
+| --- | --- | --- | --- |
+| 記憶體與 HTTP | [`test_a_dispute_on_the_retained_payment_does_not_charge_the_settled_duplicate_to_the_service`](../finance_control/test_ux5_refund_guards.py) | 預收餘額由 1142.86 變 0 | 拒付前後餘額與應認列收入相同，兩筆排程都可認列 |
+| PostgreSQL 16.2，拒付後重開 repository | [`test_a_settled_duplicate_leaves_the_disputed_retained_payment_its_revenue_on_restart`](../finance_control/test_ux5_postgres_persistence.py) | 0 筆可認列、1 筆例外 | 1 筆可認列並過帳 |
+
+已確認的退回改為只核對保留款曾實際收款，不再看它目前的狀態。申請、核准與出款前仍要求保留款為 `paid`，拒付後不能以它為由退款。修正前 2 敗、退出 1。修正後連同既有重複款案例 14 過、退出 0。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/finance_control/test_ux5_refund_guards.py tests/modules/finance_control/test_ux5_postgres_persistence.py -k 'retained_payment or duplicate'
+```
+
 ### 母卡待辦
 
 G2 終止後未結負債、G3 至 G5 公式及覆核與受款證據、G7 和 G8 退回與改版、G9 退較晚款的服務保留、G16 明確失敗後的修正、G19 與 G21 和 G22 拒付期限、處置與裁決仍由 UX5-REFUND 接續。G5 有兩個案例，以上合計 12 個預期失敗。另須處理同申辦另案核准與原付款遭拒的隔離，以及復原到核准備份後換鍵的風險。退費公式、替代受款與拒付政策維持 TBD。
