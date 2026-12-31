@@ -839,6 +839,49 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                 self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(),
                                       TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
 
+    def test_unsettled_delivery_requires_its_own_ending_before_continuation(self):
+        state = Path(self.config["paths"]["state_file"])
+        initial = self.path.read_bytes()
+        # The reviewer has a real ending on this board. It cannot end a
+        # different run or a different delivery under a reused run name.
+        worker = {"status": "interrupted", "task_id": "TOOL", "mode": "file_inbox"}
+        for run, details in (
+            ("other", worker),
+            ("other", {"status": "failed", "task_id": "TOOL", "delivery_phase": "delivering"}),
+            ("other", {"status": "completed", "task_id": "TOOL", "given_up": True}),
+            ("ev-1", {**worker, "request_snapshot": {"metadata": {"dispatch_role": "owner"}}}),
+        ):
+            for pruned in (False, True):
+                with self.subTest(run=run, details=details, pruned=pruned):
+                    self.path.write_bytes(initial)
+                    records = {run: details}
+                    runtime = ({"maintenance": {"pruned_worker_evidence": records}} if pruned
+                               else {"workers": records})
+                    state.write_text(json.dumps(runtime))
+                    self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(),
+                                          TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+
+        self.path.write_bytes(initial)
+        before = self.delivery(self.task())
+        state.write_text(json.dumps({"workers": {"ev-1": worker}}))
+        self.call("reassign", "Codex", "Codex2", self.ruling_message(), actor="Supervisor",
+                  TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
+        self.assertEqual(self.delivery(self.task()), before)
+
+    def test_receipt_still_identifies_pauses_and_approvals_after_worker_pruning(self):
+        state = Path(self.config["paths"]["state_file"])
+        approvals = Path(self.config["paths"]["approval_queue"])
+        board = self.board()
+        board["tasks"][0]["worker_outcomes"]["ev-1"]["lease_id"] = "reservation-1"
+        for run in ("ev-1", "reservation-1"):
+            for kind in ("dispatch_pauses", "pending"):
+                with self.subTest(run=run, kind=kind):
+                    self.path.write_text(json.dumps(board))
+                    hold = {kind: [{"worker_run_id": run}]}
+                    state.write_text(json.dumps(hold if kind == "dispatch_pauses" else {}))
+                    approvals.write_text(json.dumps(hold if kind == "pending" else {}))
+                    self.assert_unchanged("reassign", "Codex", "Codex2", "Hold", **self.continue_env())
+
     def test_rejects_unauthorized_unpinned_held_leased_or_bypass_continuation(self):
         # Unauthorized actors and worker env
         self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", actor="Codex", **self.continue_env())
