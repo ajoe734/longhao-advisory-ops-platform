@@ -1496,6 +1496,20 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
         self.assertEqual(self.decision().target_agent, "Codex")
 
+        # The original invalidation and the final observation are distinct.
+        # A replacement handoff must keep both, even after CI returns to job 8.
+        self.git("commit", "--allow-empty", "-m", "Repair", "-m", "LLM-Agent: Codex")
+        self.call("handoff", "Codex2", "New candidate", CANDIDATE_SHA=self.git("rev-parse", "HEAD"),
+                  CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"])
+        archived, = self.task()["acceptance_review_history"]
+        original, = before["acceptance_review_history"]
+        self.assertEqual({key: archived[key] for key in original}, original)
+        self.assertEqual(archived["observed_ci_run_url"], url9)
+        for key, value in task["acceptance_review_request"].items():
+            if key.startswith(("invalidated_", "observed_")) or key == "observation_seq":
+                with self.subTest(field=key):
+                    self.assertEqual(archived.get("settled_" + key), value)
+
     def test_changed_head_still_requires_original_ruling_and_independent_reviewer(self):
         self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": self.product})
         board = self.board()
