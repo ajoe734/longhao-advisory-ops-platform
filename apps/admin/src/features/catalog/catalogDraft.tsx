@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useRef, useState } from "react";
 import { Drafts } from "../../shell/drafts";
 import { existingServiceLabels, newSubscriptionLabels, riskLabels } from "./modelStatus";
 import type { CatalogListRow, PortfolioCatalogRecord, ReviewAction } from "./types";
@@ -59,9 +59,11 @@ async function stillCurrent(row: CatalogListRow, action: DraftAction) {
 }
 
 type Status = "checking" | "blocked" | "ready";
+export type DraftOptions = { editable?: boolean; submitted?: boolean; correction?: Values };
 
 /** One live form. Only an explicit keep writes to the shell's identity-scoped memory. */
-export function useCatalogDraft(record: CatalogListRow, action: DraftAction | undefined, initial: Values, submitted = false, correction?: Values) {
+export function useCatalogDraft(record: CatalogListRow, action: DraftAction | undefined, initial: Values,
+  { editable = true, submitted = false, correction }: DraftOptions = {}) {
   const store = useContext(Drafts);
   const key = action && keyFor(record, action);
   const [form, setForm] = useState(correction ?? initial);
@@ -69,18 +71,17 @@ export function useCatalogDraft(record: CatalogListRow, action: DraftAction | un
   const [restored, setRestored] = useState<Saved>();
   const latest = useRef(form);
   const defaults = useRef(initial);
-  const sent = useRef(submitted);
-  useLayoutEffect(() => { sent.current = submitted; }, [submitted]);
+  const edited = useRef(false);
+  const canEdit = editable && status === "ready";
+  const leave = useRef({ canEdit, submitted });
+  useLayoutEffect(() => { leave.current = { canEdit, submitted }; }, [canEdit, submitted]);
 
   // Read after the outgoing panel's layout cleanup, including a click on the
   // same action twice. A cancelled lookup cannot populate the next selection.
   useLayoutEffect(() => {
     if (!key || !store || !action) return;
+    if (!editable) { setStatus("checking"); return; }
     let active = true;
-    // StrictMode probes a mount before the operator can interact with it.
-    let mounted = false;
-    queueMicrotask(() => { mounted = true; });
-    const origin = base(record);
     const raw = store.get(key);
     if (!raw) setStatus("ready");
     else {
@@ -88,19 +89,35 @@ export function useCatalogDraft(record: CatalogListRow, action: DraftAction | un
       void stillCurrent(record, action).catch(() => false).then(valid => {
         if (!active) return;
         if (!valid) { setStatus("blocked"); return; }
-        const saved: Saved = JSON.parse(raw);
-        latest.current = { ...defaults.current, ...saved.edits };
-        setForm(latest.current);
-        setRestored(saved);
+        // A readiness retry must not overwrite the operator's newer evidence.
+        if (!edited.current) {
+          const saved: Saved = JSON.parse(raw);
+          latest.current = { ...defaults.current, ...saved.edits };
+          setForm(latest.current);
+          setRestored(saved);
+        }
         setStatus("ready");
       });
     }
+    return () => { active = false; };
+  }, [key, store, action, record, editable]);
+
+  // Temporarily hiding the form for a recheck or receipt is not leaving the panel.
+  useLayoutEffect(() => {
+    if (!key || !store || !action) return;
+    const origin = base(record);
+    // StrictMode probes a mount before the operator can interact with it.
+    let mounted = false;
+    queueMicrotask(() => { mounted = true; });
     return () => {
-      active = false;
       if (!mounted) return;
-      if (sent.current) { store.delete(key); return; }
+      if (leave.current.submitted) { store.delete(key); return; }
+      if (!leave.current.canEdit) return;
       const changed = Object.entries(latest.current).filter(([name, value]) => value !== (defaults.current[name] ?? ""));
-      if (!changed.length) return;
+      if (!changed.length) {
+        if (edited.current) store.delete(key);
+        return;
+      }
       if (!window.confirm("尚有未送出內容。是否保留草稿以便返回？核定、緊急確認及恢復決定須重選。取消將捨棄草稿。")) {
         store.delete(key);
         return;
@@ -112,9 +129,11 @@ export function useCatalogDraft(record: CatalogListRow, action: DraftAction | un
   }, [key, store, action, record]);
 
   function update(values: Values) {
+    edited.current = true;
     latest.current = { ...latest.current, ...values };
     setForm(latest.current);
-    if (key) store?.delete(key);
+    // Keep the last explicit save while a resume can still be refused.
+    if (key && action !== "resume") store?.delete(key);
   }
 
   function resetDecisions() {
@@ -124,12 +143,12 @@ export function useCatalogDraft(record: CatalogListRow, action: DraftAction | un
   }
 
   function clear() {
-    sent.current = true;
+    leave.current.submitted = true;
     if (key) store?.delete(key);
   }
 
-  const dirty = !submitted && Object.entries(form).some(([name, value]) => value !== (defaults.current[name] ?? ""));
-  useEffect(() => {
+  const dirty = canEdit && !submitted && Object.entries(form).some(([name, value]) => value !== (defaults.current[name] ?? ""));
+  useLayoutEffect(() => {
     if (!dirty) return;
     const unload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
     window.addEventListener("beforeunload", unload);

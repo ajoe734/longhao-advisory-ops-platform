@@ -183,8 +183,6 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
 }) {
   const title = useRef<HTMLHeadingElement>(null);
   const request = useRef<AbortController | null>(null);
-  const fields = useFields(record, "resume", {}, { submitted: !!attempt && attempt.outcome.kind !== "refused" });
-  const { form, prefix, setIssues, value, control, note } = fields;
   const [reading, setReading] = useState<Reading>({ status: "loading" });
   const [command, setCommand] = useState<ResumeCommand | null>(null);
   const [original, setOriginal] = useState({ at: "尚未查詢", text: "" });
@@ -239,6 +237,10 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
   const research = ready?.conditions.find(item => item.condition === "research_review")?.review;
   const open = ready && impact && pause && research && !ready.action_source && !ready.conditions.some(blocks)
     ? { impact, pause, research, approved: !ready.conditions.some(item => item.reason === "never_approved") } : undefined;
+  // A paused row alone does not authorize the form. Keep local evidence across
+  // retries, but only activate its draft after the dedicated readiness check.
+  const fields = useFields(record, "resume", {}, { editable: !!open, submitted: attempt?.outcome.kind === "confirmed" });
+  const { form, prefix, setIssues, value, control, note } = fields;
   const unreviewed = ready && pause && !ready.action_source && ready.conditions.some(item =>
     item.condition === "research_review" && item.status !== "satisfied" && item.pending_role === "research_supervisor") &&
     !ready.conditions.some(item => item.condition === "source_recovery" && item.status === "unmet") ? pause : undefined;
