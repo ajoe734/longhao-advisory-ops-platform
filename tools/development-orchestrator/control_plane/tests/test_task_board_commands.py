@@ -1053,6 +1053,38 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                   TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
         self.assertEqual(self.delivery(self.task()), before)
 
+    def test_continuation_waits_for_the_recorded_worker_result(self):
+        from control_plane.domain.worker_lifecycle import consume_result
+
+        state = Path(self.config["paths"]["state_file"])
+        result = self.root / "result.json"
+        report = {"outcome": "progress", "summary": "Finished collecting", "task_status_written": "progress",
+                  "blocker": None, "verification": []}
+        worker = {"run_id": "collect", "task_id": "TOOL", "result_path": str(result)}
+        self.assertTrue(consume_result(worker, report, completed_at=self.declined_request["resolved_at"]))
+        pruned = {"maintenance": {"pruned_worker_evidence": {"collect": worker}}}
+        result.write_text(json.dumps({**report, "outcome": "blocked", "blocker": "Waiting"}))
+        original = self.path.read_bytes()
+        for command, args in (("reassign", ("Codex", "Codex2")), ("resume-blocked", ("in_progress",))):
+            if command == "resume-blocked":
+                self.call("blocker", "Waiting", "Codex2")
+            initial = self.path.read_bytes()
+            for runtime in ({"workers": {"collect": worker}}, pruned):
+                with self.subTest(command=command, pruned=runtime is pruned):
+                    self.path.write_bytes(initial)
+                    state.write_text(json.dumps(runtime))
+                    self.assert_unchanged(command, *args, "Continue", **self.continue_env())
+            self.path.write_bytes(original)
+
+        # An unrelated run cannot hold this card. A recorded result for this
+        # run still counts after the worker moves out of the live list.
+        result.write_text(json.dumps(report))
+        other = {**worker, "run_id": "other", "task_id": "OTHER"}
+        state.write_text(json.dumps({**pruned, "workers": {"other": other}}))
+        before = self.delivery(self.task())
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        self.assertEqual(self.delivery(self.task()), before)
+
     def test_receipt_still_identifies_pauses_and_approvals_after_worker_pruning(self):
         state = Path(self.config["paths"]["state_file"])
         approvals = Path(self.config["paths"]["approval_queue"])
