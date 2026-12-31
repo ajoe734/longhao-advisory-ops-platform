@@ -904,6 +904,31 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                 path.unlink()
                 self.path.write_bytes(initial)
 
+    def test_continuation_keeps_pause_and_approval_locks_through_both_writes(self):
+        api = _load_task_board_module(self.root, TASK_BOARD_SCRIPT)
+        locks = (Path(self.config["paths"]["approval_queue"]).with_suffix(".lock"),
+                 runtime_state_lock_path(Path(self.config["paths"]["state_file"])))
+        writes = []
+
+        def observe(write):
+            def record(payload):
+                for path in locks:
+                    with path.open("a+") as handle, self.assertRaises(BlockingIOError):
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                writes.append(write.__name__)
+                write(payload)
+            return record
+
+        before = self.delivery(self.task())
+        with mock.patch.object(api, "save_state", observe(api.save_state)), \
+                mock.patch.object(api, "append_log", observe(api.append_log)):
+            self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        self.assertCountEqual(writes, ["save_state", "append_log"])
+        self.assertEqual(self.delivery(self.task()), before)
+        for path in locks:
+            with path.open("a+") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_unsettled_delivery_requires_its_own_ending_before_continuation(self):
         state = Path(self.config["paths"]["state_file"])
         initial = self.path.read_bytes()

@@ -1982,8 +1982,9 @@ def sync_all(state: dict[str, Any]) -> None:
             if not task or current_engineering_continuation(task) != entry["engineering_continuation"]:
                 raise SystemExit("Engineering continuation changed before save")
             _guard_runtime_continuation_holds(state, task, state_file, approval_file)
-            save_state(state)
+            # Preserve the ordinary board command's log-before-save order.
             append_log(entry)
+            save_state(state)
             state.continuation = None
     sync_task_briefs(state)
     logs = load_logs()

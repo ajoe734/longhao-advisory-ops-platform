@@ -321,12 +321,18 @@ Check live and pruned worker records together. A pause or pending approval
 can identify the task by the run or reservation on its receipt. Removing a
 worker from the live list does not end an outstanding delivery. For example,
 an inbox delivery needs its own ending receipt even after interruption.
+Use the configured runtime and approval files. An empty path override, a
+conflicting path or a lost lease prevents continuation. Both commands recheck
+holds just before saving and keep the approval queue and runtime state locked
+through the board and activity log writes.
 
 Explicit callers must supply all three values with the exact current
 snapshot. This remains required for invalidated evidence (the same IDs can
 span multiple CI observations) and failed-evidence `resume-blocked`.
-Partial bindings and abbreviated identifiers fail closed. A checked
-`resume-blocked` resolves the reviewer wait and restores `in_progress`.
+Partial bindings, duplicate JSON keys, mismatched value types and abbreviated
+identifiers fail closed. Even after a PR closes or its head changes, verify
+reviewer independence against the original submission recorded in the ruling.
+A checked `resume-blocked` resolves the reviewer wait and restores `in_progress`.
 
 Both commands record the Supervisor's `engineering_continuation` separately
 from the failed delivery. It binds the task, owner, reviewer, request ID,
