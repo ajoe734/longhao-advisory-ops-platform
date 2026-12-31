@@ -1308,6 +1308,44 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                 self.assert_unchanged("reassign", "Codex", "Codex2", "Continue",
                                       **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snapshot)))
 
+    def test_invalidated_handoff_still_checks_the_original_git_authors(self):
+        initial = self.board()
+        for observation in ({"CANDIDATE_HEAD_SHA": self.product}, {"CANDIDATE_CI_STATUS": "closed"}):
+            with self.subTest(observation=observation):
+                self.path.write_text(json.dumps(initial))
+                self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, **observation})
+                task = self.task()
+                self.assertIsNone(task.get("candidate_review_handoff"))
+                snapshot = invalidated_failed_evidence_snapshot(task)
+                self.assertIsNotNone(snapshot)
+                env = self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snapshot))
+                with mock.patch.dict(self.config["agents"]["codex2"], provider="codex"):
+                    self.assert_unchanged("reassign", "Codex", "Codex2", "Shared account", **env)
+                self.call("reassign", "Codex", "Codex2", "Independent", actor="Supervisor", **env)
+                self.assertEqual(self.delivery(self.task()), self.delivery(task))
+
+    def test_continuation_snapshot_requires_unambiguous_json_and_exact_types(self):
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "closed"})
+        task = self.task()
+        snapshot = invalidated_failed_evidence_snapshot(task)
+        self.assertEqual(snapshot["observation_seq"], 1)
+        self.assertIs(snapshot["observed_handoff_current"], False)
+        initial = self.path.read_bytes()
+        for supplied in (
+            '{"request_id":"stale",' + json.dumps(snapshot)[1:],
+            json.dumps({**snapshot, "observation_seq": True}),
+            json.dumps({**snapshot, "observation_seq": 1.0}),
+            json.dumps({**snapshot, "observed_handoff_current": 0}),
+        ):
+            with self.subTest(supplied=supplied):
+                self.path.write_bytes(initial)
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Continue",
+                                      **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=supplied))
+        self.path.write_bytes(initial)
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor",
+                  **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snapshot, sort_keys=True)))
+        self.assertEqual(self.delivery(self.task()), self.delivery(task))
+
     def test_invalidated_candidate_head_changed_for_in_progress_and_blocked(self):
         # in_progress case
         old_gen = self.task()["candidate_generation"]
