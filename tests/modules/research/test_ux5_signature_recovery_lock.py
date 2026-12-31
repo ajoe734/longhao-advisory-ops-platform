@@ -1,4 +1,4 @@
-"""Run explicitly with pytest. Observe both acquisition orders without blocking two threads."""
+"""Observe both acquisition orders without blocking two threads."""
 from threading import local
 
 from qa.test_ux_v4_recovery import act, get

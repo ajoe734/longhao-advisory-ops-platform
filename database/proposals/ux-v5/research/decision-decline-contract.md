@@ -25,14 +25,14 @@ UX5-RESEARCH W06、UC-06-C 步驟 5 的現行契約。原先提議新增 `close_
 | 發布前核對是否已有新版 | 持有 M08，再查 M07 | `ReplacedPackageGuard` |
 | 簽署整包與簽署結果頁 | 與其他 M07 端點一樣在事件迴圈執行，不與命令並行 | `research/http.py` |
 
-### 尚未解決：整合事故復原與會員來源檢查
+### 整合事故復原與會員來源檢查
 
-`origin/dev` 原有的反向取鎖，修正點在 `modules/recovery`，不在本卡範圍，本卡沒有修改：
+`origin/dev` 原有一組反向取鎖，已在本卡修正：
 
-- 復原命令 `act_on_provider_recovery_case` 持有平台儲存（`store.execute`），再查 M07。
-- 復原清單與單案（執行緒池端點）查會員簽署時持有 M07，再經會員投組查核讀平台儲存。
+- 修正前，復原命令 `act_on_provider_recovery_case` 先持有平台儲存（`store.execute`）再查 M07；復原清單與單案則持有 M07 再讀平台儲存。兩者同時處理會員簽署時可能互等。
+- 修正後，簽署類復原命令由 `RecoveryWorkbench.act` 依序取得 M07、M06、決策收件匣，再進入平台儲存。其他類別的命令不變。
 
-兩者同時處理會員簽署時可能互等。建議由 `recovery` 在進入 `store.execute` 前先完成 M07 查核，並於寫入時核對版本。本卡的簽署頁已改在事件迴圈執行，不會加入這組交錯。
+`tests/modules/research/test_ux5_signature_recovery_lock.py` 檢查此順序。這項保護只涵蓋合成組裝：查詢期間仍持有這些鎖，因此 `RecoverySources` 只接受合成供應商。正式環境的網路查詢與 PostgreSQL 主機須另訂做法。
 
 ## 正式環境須補的條件
 
