@@ -458,6 +458,21 @@ class FailedEvidenceBoard(DispatchEnvironmentIsolation):
 
 
 class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
+    def test_assignment_cannot_erase_a_pending_assessment(self):
+        self.request(actor="Supervisor")
+        request = self.task()["acceptance_review_request"]
+        log = self.root / "ai-activity-log.jsonl"
+        before = log.read_bytes()
+        self.call("assign", "Codex", "Codex2", actor="Supervisor", reject=True,
+                  TASK_METADATA_JSON='{"acceptance_review_request":null}')
+        self.assertEqual(log.read_bytes(), before)
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.call("assign", "Codex", "Codex2", actor="Supervisor", TASK_METADATA_JSON='{"manual_hold":true}')
+        self.assertIsNone(self.decision())
+        self.call("assign", "Codex", "Codex2", actor="Supervisor", TASK_METADATA_JSON='{"manual_hold":false}')
+        self.assertEqual(self.task()["acceptance_review_request"], request)
+        self.assertEqual(self.decision().target_agent, "Codex2")
+
     def test_changed_failure_url_retires_only_the_old_request(self):
         self.call("blocker", "Await assessment", "Codex2")
         before = self.board()
@@ -681,7 +696,8 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
             for change in ({"acceptance_review_request": None}, {"candidate_generation": "other"},
                            {"ci_status": "success"}, {"acceptance_review_history": []},
                            {"mutates_canonical": 1}, {"merge_sha": None},
-                           {"worker_outcomes": {}}, {"required_acceptance": []}, {"previous_owners": []}):
+                           {"worker_outcomes": {}}, {"required_acceptance": []}, {"previous_owners": []},
+                           {"evidence_refs": ["replacement"]}, {"review_file": "other.md"}):
                 with self.subTest(continuing=continuing, change=change):
                     self.path.write_bytes(original)
                     self.assert_unchanged("assign", "Codex", "Codex2", TASK_METADATA_JSON=json.dumps(change))
@@ -1201,6 +1217,9 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
             {"engineering_continuation": None}, {"acceptance_review_request": None},
             {"candidate_review_handoff": None}, {"candidate_generation": "new"}, {"ci_sha": new_sha},
             {"full_check_status": "success"}, {"acceptance_review_history": []}, {"manual_hold": True},
+            {"quick_check_status": None}, {"full_check_run_url": None}, {"reviewed_sha": ""},
+            {"merge_sha": None}, {"required_acceptance": []}, {"acceptance_evidence": {"external": "other"}},
+            {"evidence_refs": ["replacement"]}, {"review_file": "other.md"},
         ):
             with self.subTest(change=change):
                 self.path.write_text(json.dumps({**initial, "tasks": [{**task, **change}]}))
@@ -1488,6 +1507,9 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         move = {"seat": "owner", "candidate_sha": self.sha, "previous": "codex 2"}
         for change in (
             {"seat_fallbacks": [move]},
+            {"acceptance_review_history": [{**archived, "observation_seq": True}]},
+            {"acceptance_review_history": [{**archived, "observation_seq": 1.0}]},
+            {"acceptance_review_history": [{**archived, "settled_at": archived["resolved_at"]}, archived]},
             *({"acceptance_review_history": [{**archived, key: "drift"}]} for key in (
                 "product_sha", "ci_sha", "ci_run_url", "requested_by", "requested_at",
                 "resolved_run_id", "observation_seq",
