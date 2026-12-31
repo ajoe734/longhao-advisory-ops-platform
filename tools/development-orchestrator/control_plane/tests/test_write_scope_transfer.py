@@ -18,6 +18,7 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Iterator, Sequence
 from unittest import mock
 
 import watch_events
@@ -282,6 +283,75 @@ class IsolatedTransferBoardCase(DispatchEnvironmentIsolation, unittest.TestCase)
         self.assertEqual(self.status_file.read_bytes(), snapshot_bytes)
         self.assertEqual(len(self.read_logs()), log_count)
 
+    def _make_open_card(
+        self,
+        task_id: str,
+        *,
+        status: str = "backlog",
+        owner: str = "Codex",
+        reviewer: str = "Claude",
+        write_scopes: list[str],
+    ) -> dict:
+        return {
+            "id": task_id,
+            "title": task_id,
+            "phase": "UX v5",
+            "owner": owner,
+            "reviewer": reviewer,
+            "status": status,
+            "depends_on": [],
+            "artifacts": list(write_scopes),
+            "acceptance": [f"{task_id} acceptance"],
+            "write_scopes": list(write_scopes),
+            "next": f"{task_id} waiting",
+            "last_update": "2026-12-31T00:00:00Z",
+            "candidate_lifecycle_version": 1,
+            "task_class": "implementation",
+            "mutates_canonical": True,
+        }
+
+    def _run_dispatch_cycle(self, rt_state: dict) -> tuple[list[tuple[str, str]], dict]:
+        delivered: list[tuple[str, str]] = []
+
+        def fake_deliver(request):
+            delivered.append((str(request.task_id), str(request.reason)))
+            return DeliveryResult(
+                True,
+                "codex",
+                request.agent_id,
+                request.agent_id,
+                True,
+                False,
+                run_id=f"run-{request.task_id}-{len(delivered)}",
+            )
+
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = fake_deliver
+            runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
+            runtime.process_queue(self.config, rt_state, {"providers": {}})
+        runtime_repo.save_runtime_state(self.config, rt_state)
+        return delivered, rt_state
+
+    @contextmanager
+    def changed_before_commit(self, change) -> Iterator[None]:
+        """Let ``change`` alter the cards after a transfer was worked out, so that only the check under the locks can see it."""
+        original = task_board_commands.execute_write_scope_transfer
+
+        def execute(state, *args, **kwargs):
+            done = original(state, *args, **kwargs)
+            change({t["id"]: t for t in state["tasks"]})
+            return done
+
+        with mock.patch.object(task_board_commands, "execute_write_scope_transfer", execute):
+            yield
+
     def create_commissions_files(self, names: Sequence[str] | list[str]) -> Path:
         commissions_dir = self.root / "apps/api/src/modules/commissions"
         commissions_dir.mkdir(parents=True, exist_ok=True)
@@ -517,16 +587,25 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         domain = f"{dir_scope}domain.py"
         service = f"{dir_scope}service.py"
 
-        # Case 1: Both A and B already hold D; splitting D transfers calculation.py
-        # with remaining=[domain.py], which overlaps B's existing D -> REJECTED.
+        # Case 1: A splits D, transfers calculation.py and keeps domain.py. If B only declares D since
+        # the transfer was worked out, that overlap is new -> REJECTED; if both declared D before, it may stay.
         self.create_commissions_files(["calculation.py", "domain.py"])
         board = deepcopy(self.initial_board)
         board["tasks"][0]["write_scopes"] = ATTRIBUTION_OWN_SCOPES + [dir_scope]
+        self.write_board(board)
+        before_bytes = self.status_file.read_bytes()
+        with self.changed_before_commit(lambda cards: cards["UX5-BONUS"]["write_scopes"].append(dir_scope)):
+            res = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain]})
+        self.assertFalse(res.ok)
+        self.assertIn(f"UX5-BONUS ({domain} overlaps {dir_scope})", res.error)
+        self.assert_board_unchanged(before_bytes)
+
         board["tasks"][1]["write_scopes"] = BONUS_OWN_SCOPES + [dir_scope]
         self.write_board(board)
         res = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain]})
-        self.assertFalse(res.ok)
-        self.assertIn("overlaps target scope", res.error)
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scopes"], [*ATTRIBUTION_OWN_SCOPES, domain])
+        self.assertEqual(self.read_task("UX5-BONUS")["write_scopes"], [*BONUS_OWN_SCOPES, dir_scope, calc])
 
         # Case 2: Only A holds D, repo has service.py too; omitting service.py loses coverage -> REJECTED.
         self.create_commissions_files(["calculation.py", "domain.py", "service.py"])
@@ -1137,21 +1216,30 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         res = self.transfer(transfer_id="xfer-ignore-done")
         self.assertTrue(res.ok, res.error)
 
-        # Reset and add an open conflicting third task.
+        # Reset and add an open third task that declares one of the moved files.
         board2 = deepcopy(self.initial_board)
         board2["tasks"].append(
-            {
-                "id": "UX5-CONFLICT",
-                "owner": "Codex",
-                "reviewer": "Codex2",
-                "status": "todo",
-                "write_scopes": ["apps/api/src/modules/commissions/payout.py"],
-            }
+            self._make_open_card(
+                "UX5-CONFLICT", status="todo", write_scopes=["apps/api/src/modules/commissions/payout.py"],
+            )
         )
+        # It shared the file with the source all along: the transfer adds no overlap.
         self.write_board(board2)
-        res2 = self.transfer()
-        self.assertFalse(res2.ok)
-        self.assertIn("UX5-CONFLICT", res2.error)
+        res2 = self.transfer(transfer_id="xfer-third-shared-before")
+        self.assertTrue(res2.ok, res2.error)
+
+        # The same declaration is a new overlap if it only appears while the transfer is under way.
+        board3 = deepcopy(self.initial_board)
+        board3["tasks"].append({**board2["tasks"][-1], "write_scopes": ["third/"]})
+        self.write_board(board3)
+        snapshot = self.status_file.read_bytes()
+        with self.changed_before_commit(
+            lambda cards: cards["UX5-CONFLICT"].update(write_scopes=["apps/api/src/modules/commissions/payout.py"])
+        ):
+            res3 = self.transfer(transfer_id="xfer-third-new")
+        self.assertFalse(res3.ok)
+        self.assertIn("UX5-CONFLICT", res3.error)
+        self.assert_board_unchanged(snapshot, log_count=2)
 
     def test_replay_rejected(self) -> None:
         src_v, tgt_v = self.versions()
@@ -2486,13 +2574,15 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertTrue(res_ok.ok, res_ok.error)
 
     def test_r2_finding5_full_final_scope_intersection_and_precommit_split_recheck(self) -> None:
-        # 5A: B already holds apps/api/src/modules/, full transfer of commissions/ must be rejected.
-        board = self.read_board()
-        board["tasks"][1]["write_scopes"] = ["apps/api/src/modules/"]
-        self.write_board(board)
+        # 5A: B declares apps/api/src/modules/ only since the transfer was worked out: a new overlap with what
+        # A keeps there, so it must be rejected (one that was there before may stay, see 5C).
         before_bytes = self.status_file.read_bytes()
-        res_overlap = self.transfer(transfer_id="xfer-r2-f5-parent-overlap")
-        self.assertFalse(res_overlap.ok, "full final authorization sets overlap on apps/api/src/modules/crm/service.py")
+        with self.changed_before_commit(
+            lambda cards: cards["UX5-BONUS"]["write_scopes"].append("apps/api/src/modules/")
+        ):
+            res_overlap = self.transfer(transfer_id="xfer-r2-f5-parent-overlap")
+        self.assertFalse(res_overlap.ok, "new authorization overlap on apps/api/src/modules/crm/service.py")
+        self.assertIn("UX5-BONUS (apps/api/src/modules/crm/ overlaps apps/api/src/modules/)", res_overlap.error)
         self.assert_board_unchanged(before_bytes)
 
         # 5B: File added inside split directory during write_current_work must abort commit.
@@ -2531,6 +2621,14 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             transfer_id="xfer-r2-f5-split-ok",
         )
         self.assertTrue(res_split_ok.ok, res_split_ok.error)
+
+        # 5C: B held apps/api/src/modules/ before, with everything A keeps there.
+        board = deepcopy(self.initial_board)
+        board["tasks"][1]["write_scopes"] = ["apps/api/src/modules/"]
+        self.write_board(board)
+        res_parent = self.transfer(transfer_id="xfer-r2-f5-parent-before")
+        self.assertTrue(res_parent.ok, res_parent.error)
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scopes"], ATTRIBUTION_OWN_SCOPES)
 
     def test_r2_finding6_pruned_terminal_worktree_missing_result_and_forged_acceptance_merge(self) -> None:
         # 6A: Real git root; ensure_execution_workspace creates claude2/ux5-attribution with dirty file;
@@ -15484,35 +15582,6 @@ class DeclaredOverlapDispatchSerializationTests(IsolatedTransferBoardCase):
             "required_acceptance": ["operational_acceptance_sha"],
         }
 
-    def _run_dispatch_cycle(self, rt_state: dict) -> tuple[list[tuple[str, str]], dict]:
-        delivered: list[tuple[str, str]] = []
-
-        def fake_deliver(request):
-            delivered.append((str(request.task_id), str(request.reason)))
-            return DeliveryResult(
-                True,
-                "codex",
-                request.agent_id,
-                request.agent_id,
-                True,
-                False,
-                run_id=f"run-{request.task_id}-{len(delivered)}",
-            )
-
-        with (
-            mock.patch.object(
-                runtime,
-                "ensure_execution_workspace",
-                return_value=(self.root, "dev", "dev", "existing_worktree"),
-            ),
-            mock.patch.object(runtime, "build_adapter") as adapter,
-        ):
-            adapter.return_value.deliver.side_effect = fake_deliver
-            runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
-            runtime.process_queue(self.config, rt_state, {"providers": {}})
-        runtime_repo.save_runtime_state(self.config, rt_state)
-        return delivered, rt_state
-
     def test_three_overlapping_open_cards_take_turns_with_single_active_writer(self) -> None:
         # Match IsolatedTransferBoardCase.config["agents"] order: claude2, claude, codex, codex2.
         board = {
@@ -16202,15 +16271,32 @@ class DeclaredOverlapDispatchSerializationTests(IsolatedTransferBoardCase):
                 self.assertIn("UX5-OPEN-A", res_re.error)
                 self.assert_board_unchanged(before_bytes)
 
-        # 4. Transfer colliding with a third open card's declared scope is rejected.
+        # 4. A transfer that brings a new overlap with a third open card is rejected; one that card
+        # had with the source before stays, and the receiving card alone is dispatched on it.
         xfer_board = deepcopy(self.initial_board)
         xfer_board["tasks"].append(
-            self._make_card("UX5-THIRD-OPEN", "Codex", reviewer="Codex2", status="todo", write_scopes=COMMISSIONS_SCOPES)
+            self._make_card("UX5-THIRD-OPEN", "Codex", reviewer="Codex2", status="todo", write_scopes=["third/"])
         )
         self.write_board(xfer_board)
-        res_xfer = self.transfer(transfer_id="xfer-strict-third")
+        before_bytes = self.status_file.read_bytes()
+        with self.changed_before_commit(
+            lambda cards: cards["UX5-THIRD-OPEN"].update(write_scopes=list(COMMISSIONS_SCOPES))
+        ):
+            res_xfer = self.transfer(transfer_id="xfer-strict-third")
         self.assertFalse(res_xfer.ok)
         self.assertIn("UX5-THIRD-OPEN", res_xfer.error)
+        self.assert_board_unchanged(before_bytes)
+
+        xfer_board["tasks"][-1]["write_scopes"] = list(COMMISSIONS_SCOPES)
+        self.write_board(xfer_board)
+        res_shared = self.transfer(transfer_id="xfer-shared-third")
+        self.assertTrue(res_shared.ok, res_shared.error)
+        after = self.read_board()
+        self.assertEqual(write_scope_transfer.find_write_scope_conflicts(after, "UX5-BONUS", COMMISSIONS_SCOPES), [])
+        self.assertEqual(
+            {c[0] for c in write_scope_transfer.find_write_scope_conflicts(after, "UX5-THIRD-OPEN", COMMISSIONS_SCOPES)},
+            {"UX5-BONUS"},
+        )
 
     def _setup_abc_board(
         self,
@@ -17156,33 +17242,6 @@ class DeclaredOverlapDispatchSerializationTests(IsolatedTransferBoardCase):
 
 
 class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
-    def _make_open_card(
-        self,
-        task_id: str,
-        *,
-        status: str = "backlog",
-        owner: str = "Codex",
-        reviewer: str = "Claude",
-        write_scopes: list[str],
-    ) -> dict:
-        return {
-            "id": task_id,
-            "title": task_id,
-            "phase": "UX v5",
-            "owner": owner,
-            "reviewer": reviewer,
-            "status": status,
-            "depends_on": [],
-            "artifacts": list(write_scopes),
-            "acceptance": [f"{task_id} acceptance"],
-            "write_scopes": list(write_scopes),
-            "next": f"{task_id} waiting",
-            "last_update": "2026-12-31T00:00:00Z",
-            "candidate_lifecycle_version": 1,
-            "task_class": "implementation",
-            "mutates_canonical": True,
-        }
-
     def test_minimal_third_open_card_on_unchanged_retained_scope_allows_transfer(self) -> None:
         board_before = self.read_board()
         board_before["tasks"].append(
@@ -17270,45 +17329,44 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
         )
 
     def test_third_card_overlapping_transferred_or_target_scope_still_rejected(self) -> None:
-        # (a) Third card overlaps BOTH a retained scope AND a transferred scope.
-        board_a = deepcopy(self.initial_board)
-        board_a["tasks"].append(
-            self._make_open_card(
-                "THIRD-BOTH",
-                write_scopes=[
-                    ATTRIBUTION_OWN_SCOPES[0],
-                    "apps/api/src/modules/commissions/payout.py",
-                ],
-            )
-        )
-        self.write_board(board_a)
-        snap_a = self.status_file.read_bytes()
-        res_a = self.transfer(transfer_id="xfer-reject-both")
-        self.assertFalse(res_a.ok)
-        self.assertIn("THIRD-BOTH", res_a.error)
-        self.assert_board_unchanged(snap_a)
+        """Rejected if the overlap is new; each of the three was there before the transfer as well, and may stay."""
+        payout = "apps/api/src/modules/commissions/payout.py"
+        cases = [
+            # (a) A third card overlaps both a retained scope and a transferred one.
+            ("both", "THIRD-BOTH", [ATTRIBUTION_OWN_SCOPES[0], payout], list(BONUS_OWN_SCOPES)),
+            # (b) A third card overlaps what the target had already.
+            ("target-pre", "THIRD-TARGET-PRE", [BONUS_OWN_SCOPES[0]], list(BONUS_OWN_SCOPES)),
+            # (c) Source and target share a scope that is not transferred.
+            ("src-tgt", "UX5-BONUS", ["third/"], [*BONUS_OWN_SCOPES, ATTRIBUTION_OWN_SCOPES[0]]),
+        ]
+        done = 0
+        for label, culprit, third_scopes, target_scopes in cases:
+            third_id = culprit if culprit.startswith("THIRD") else "THIRD"
+            with self.subTest(case=label, overlap="new"):
+                board = deepcopy(self.initial_board)
+                board["tasks"].append(self._make_open_card(third_id, write_scopes=["third/"]))
+                self.write_board(board)
+                snapshot = self.status_file.read_bytes()
 
-        # (b) Third card overlaps target's own pre-existing scope (strict full-set target check).
-        board_b = deepcopy(self.initial_board)
-        board_b["tasks"].append(
-            self._make_open_card("THIRD-TARGET-PRE", write_scopes=[BONUS_OWN_SCOPES[0]])
-        )
-        self.write_board(board_b)
-        snap_b = self.status_file.read_bytes()
-        res_b = self.transfer(transfer_id="xfer-reject-target-pre")
-        self.assertFalse(res_b.ok)
-        self.assertIn("THIRD-TARGET-PRE", res_b.error)
-        self.assert_board_unchanged(snap_b)
+                def declare(cards: dict) -> None:
+                    cards[third_id]["write_scopes"] = third_scopes
+                    cards["UX5-BONUS"]["write_scopes"] = target_scopes + COMMISSIONS_SCOPES
 
-        # (c) Source and target share a legacy overlap on a non-transferred scope.
-        board_c = deepcopy(self.initial_board)
-        board_c["tasks"][1]["write_scopes"] = BONUS_OWN_SCOPES + [ATTRIBUTION_OWN_SCOPES[0]]
-        self.write_board(board_c)
-        snap_c = self.status_file.read_bytes()
-        res_c = self.transfer(transfer_id="xfer-reject-src-tgt-overlap")
-        self.assertFalse(res_c.ok)
-        self.assertIn("overlap", res_c.error)
-        self.assert_board_unchanged(snap_c)
+                with self.changed_before_commit(declare):
+                    res = self.transfer(transfer_id=f"xfer-new-{label}")
+                self.assertFalse(res.ok)
+                self.assertIn(culprit, res.error)
+                self.assertIn("overlaps", res.error)
+                self.assert_board_unchanged(snapshot, log_count=done)
+            with self.subTest(case=label, overlap="existing"):
+                board = deepcopy(self.initial_board)
+                board["tasks"].append(self._make_open_card(third_id, write_scopes=third_scopes))
+                board["tasks"][1]["write_scopes"] = target_scopes
+                self.write_board(board)
+                res = self.transfer(transfer_id=f"xfer-existing-{label}")
+                self.assertTrue(res.ok, res.error)
+                self.assertEqual(self.read_task("UX5-BONUS")["write_scopes"], target_scopes + COMMISSIONS_SCOPES)
+                done += 1
 
     def test_shared_helper_and_postconditions_reject_new_or_expanded_retained_overlaps(self) -> None:
         base_target_scopes = list(BONUS_OWN_SCOPES)
@@ -17367,7 +17425,7 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
                         self._make_open_card("TEST-THIRD", write_scopes=third_after),
                     ],
                 }
-                conflicts = write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+                conflicts = write_scope_transfer.find_new_or_expanded_write_scope_conflicts(
                     board_before,
                     "UX5-ATTRIBUTION",
                     src_after,
@@ -17399,7 +17457,7 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
         board_reopened_after["tasks"][1]["write_scopes"] = base_target_scopes + COMMISSIONS_SCOPES
         board_reopened_after["tasks"][2]["status"] = "todo"
         self.assertTrue(
-            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+            write_scope_transfer.find_new_or_expanded_write_scope_conflicts(
                 board_closed_before,
                 "UX5-ATTRIBUTION",
                 ATTRIBUTION_OWN_SCOPES,
@@ -17426,7 +17484,7 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
             ],
         }
         with self.assertRaises(SystemExit):
-            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+            write_scope_transfer.find_new_or_expanded_write_scope_conflicts(
                 board_missing_src,
                 "UX5-ATTRIBUTION",
                 ATTRIBUTION_OWN_SCOPES,
@@ -17437,7 +17495,7 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
         board_closed_src["tasks"][0]["status"] = "done"
         board_closed_src["tasks"][2]["status"] = "backlog"
         self.assertTrue(
-            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+            write_scope_transfer.find_new_or_expanded_write_scope_conflicts(
                 board_closed_src,
                 "UX5-ATTRIBUTION",
                 ATTRIBUTION_OWN_SCOPES,
@@ -17483,24 +17541,38 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
             {dir_scope: [keep_file]},
         )
 
-        # (b) Negative: third touches transferred file directly or via parent directory.
+        # (b) A third card that shared the moved file with the source, directly or by its parent
+        # directory, may go on declaring it; one that only declares it since may not.
+        done = 1
         for label, third_scopes in (
             ("direct-move", [move_file]),
             ("parent-dir", [dir_scope]),
         ):
             with self.subTest(case=label):
-                board_bad = deepcopy(self.initial_board)
-                board_bad["tasks"].append(self._make_open_card("THIRD-MOVE", write_scopes=third_scopes))
-                self.write_board(board_bad)
+                board_new = deepcopy(self.initial_board)
+                board_new["tasks"].append(self._make_open_card("THIRD-MOVE", write_scopes=["third/"]))
+                self.write_board(board_new)
                 snap = self.status_file.read_bytes()
-                res_bad = self.transfer(
+                with self.changed_before_commit(lambda cards: cards["THIRD-MOVE"].update(write_scopes=third_scopes)):
+                    res_new = self.transfer(
+                        scopes=[move_file],
+                        remaining_scopes={dir_scope: [keep_file]},
+                        transfer_id=f"xfer-split-new-{label}",
+                    )
+                self.assertFalse(res_new.ok)
+                self.assertIn("THIRD-MOVE", res_new.error)
+                self.assert_board_unchanged(snap, log_count=done)
+
+                board_shared = deepcopy(self.initial_board)
+                board_shared["tasks"].append(self._make_open_card("THIRD-MOVE", write_scopes=third_scopes))
+                self.write_board(board_shared)
+                res_shared = self.transfer(
                     scopes=[move_file],
                     remaining_scopes={dir_scope: [keep_file]},
-                    transfer_id=f"xfer-split-bad-{label}",
+                    transfer_id=f"xfer-split-shared-{label}",
                 )
-                self.assertFalse(res_bad.ok)
-                self.assertIn("THIRD-MOVE", res_bad.error)
-                self.assert_board_unchanged(snap, log_count=1)
+                self.assertTrue(res_shared.ok, res_shared.error)
+                done += 1
 
         # (c) Negative: retained sub-scope outside original source scope is rejected everywhere.
         sub_a = f"{dir_scope}sub_a/"
@@ -17522,13 +17594,13 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
             transfer_id="xfer-split-outside-source",
         )
         self.assertFalse(res_out.ok)
-        self.assert_board_unchanged(snap_out, log_count=1)
+        self.assert_board_unchanged(snap_out, log_count=done)
 
         board_out_after = deepcopy(board_out)
         board_out_after["tasks"][0]["write_scopes"] = [*ATTRIBUTION_OWN_SCOPES, sub_b]
         board_out_after["tasks"][1]["write_scopes"] = [*BONUS_OWN_SCOPES, f"{sub_a}move.py"]
         self.assertTrue(
-            write_scope_transfer.find_new_or_expanded_retained_write_scope_conflicts(
+            write_scope_transfer.find_new_or_expanded_write_scope_conflicts(
                 board_out,
                 "UX5-ATTRIBUTION",
                 board_out_after["tasks"][0]["write_scopes"],
@@ -17784,6 +17856,477 @@ class RetainedScopePreexistingOverlapTransferTests(IsolatedTransferBoardCase):
             "DEV-FIX-D56A6635A699CB60",
             transfer_eight,
         )
+
+
+# What the cards of the UX v5 phase declared on 2026-12-31, without the scopes that touch no other card used here.
+UX5_PLATFORM_SCOPES = [
+    "apps/api/src/longhao_platform/synthetic_projections.py",
+    "apps/admin/src/screens/",
+    "apps/admin/tests/",
+    "api/build_contracts.py",
+    "api/openapi.yaml",
+    "api/operation-catalog.json",
+    "api/schema-index.json",
+    "events/registry.json",
+    "events/schemas/",
+    "events/examples/",
+    "mocks/fixtures.json",
+    "api/adapter-ports.yaml",
+    "api/database-projection-map.yaml",
+    "config/rbac-matrix.csv",
+    "apps/api/src/longhao_platform/app.py",
+    "apps/api/src/longhao_platform/http.py",
+    "apps/api/src/longhao_platform/synthetic_identities.py",
+    "apps/admin/src/registry.json",
+    "project/module-manifest.json",
+    "qa/test-catalog.json",
+]
+
+
+def _ux5_module_scopes(module: str) -> list[str]:
+    return [
+        f"apps/api/src/modules/{module}/",
+        f"workers/tasks/{module}/",
+        f"tests/modules/{module}/",
+        f"apps/admin/src/features/{module}/",
+    ]
+
+
+LEDGER_FIXTURE = "tests/modules/ux5_ledger/test_ux5_subflow_behavior.py"
+ANALYTICS_FIXTURE = "tests/modules/analytics/test_ux5_analytics_subflow_behavior.py"
+AUDIT_PATCH = "project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch"
+UX5_CARD_SCOPES = {
+    "UX5-LEDGER": [
+        *_ux5_module_scopes("finance_control"),
+        *_ux5_module_scopes("finance"),
+        "database/proposals/ux-v5/ledger/",
+        *UX5_PLATFORM_SCOPES,
+        "apps/api/src/modules/finance_control/plugin.py",
+        "tests/modules/finance_control/test_ux5_postgres_persistence.py",
+        LEDGER_FIXTURE,
+        "tests/modules/ux5_ledger/ux5-subflow-behavior.md",
+        "tests/modules/refund/test_ux5_refund_subflow_behavior.py",
+        "tests/modules/ux5_subscription/test_ux5_subflow_behavior.py",
+        "tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py",
+    ],
+    "UX5-OPPORTUNITY": [
+        *_ux5_module_scopes("crm"),
+        "database/proposals/ux-v5/opportunity/",
+        "qa/test_ux_v5_opportunity.py",
+        *UX5_PLATFORM_SCOPES,
+        "tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py",
+        "tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py",
+        ANALYTICS_FIXTURE,
+    ],
+    "UX5-KPI": [*_ux5_module_scopes("analytics"), "qa/test_ux_v5_analytics.py", *UX5_PLATFORM_SCOPES],
+    "UX5-REFUND": [
+        *_ux5_module_scopes("finance_control"),
+        *_ux5_module_scopes("contracts_entitlements"),
+        "database/proposals/ux-v5/refund/",
+        *UX5_PLATFORM_SCOPES,
+    ],
+    "UX5-SUBSCRIPTION": [
+        *_ux5_module_scopes("contracts_entitlements"),
+        *_ux5_module_scopes("subscriptions"),
+        *UX5_PLATFORM_SCOPES,
+        "tests/modules/ux5_subscription/test_ux5_subflow_behavior.py",
+        "tests/modules/refund/test_ux5_refund_subflow_behavior.py",
+        "tests/modules/refund/ux5-refund-subflow-behavior.md",
+        "tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py",
+        "tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py",
+        "apps/api/src/modules/crm/service.py",
+        "apps/api/src/modules/finance_control/domain.py",
+        "apps/api/src/modules/finance_control/repository.py",
+        "tests/diagnostics/test_ux5_finance_control_persistence.py",
+        "tests/modules/finance_control/test_ux5_postgres_persistence.py",
+        AUDIT_PATCH,
+        "apps/api/src/modules/finance_control/service.py",
+        "tests/modules/finance_control/test_m14_contract_worker_http.py",
+        "qa/test_ux_v5_opportunity.py",
+    ],
+    "UX5-RESEARCH": [
+        *_ux5_module_scopes("agora_review"),
+        *_ux5_module_scopes("research"),
+        *_ux5_module_scopes("report_signature"),
+        *UX5_PLATFORM_SCOPES,
+        "apps/api/src/modules/decision/service.py",
+        "apps/api/src/modules/recovery/service.py",
+    ],
+    "UX5-REFUND-DEV-7": [
+        "apps/api/src/modules/finance_control/service.py",
+        "apps/api/src/modules/finance_control/ports.py",
+        "apps/api/src/modules/finance_control/plugin.py",
+        "apps/api/src/modules/finance_control/traceability.py",
+        "tests/modules/finance_control/conftest.py",
+        "tests/modules/finance_control/test_m14_uat.py",
+        "tests/modules/finance_control/test_m14_contract_worker_http.py",
+        "tests/modules/finance_control/test_ux5_postgres_persistence.py",
+        "tests/modules/finance_control/test_ux5_refund_guards.py",
+        "tests/modules/refund/test_ux5_refund_subflow_behavior.py",
+        "tests/modules/refund/ux5-refund-subflow-behavior.md",
+        "tests/diagnostics/test_ux5_finance_control_persistence.py",
+    ],
+}
+UX5_CARD_OWNERS = {
+    "UX5-LEDGER": "Codex2",
+    "UX5-OPPORTUNITY": "Codex2",
+    "UX5-KPI": "Claude",
+    "UX5-REFUND": "Claude",
+    "UX5-SUBSCRIPTION": "Codex2",
+    "UX5-RESEARCH": "Claude",
+    "UX5-REFUND-DEV-7": "Codex",
+}
+# (label, source, target, moved file, other open cards)
+UX5_TRANSFERS = [
+    ("ledger-fixture", "UX5-LEDGER", "UX5-REFUND-DEV-7", LEDGER_FIXTURE, ["UX5-REFUND", "UX5-SUBSCRIPTION"]),
+    ("analytics-fixture", "UX5-OPPORTUNITY", "UX5-REFUND-DEV-7", ANALYTICS_FIXTURE, ["UX5-KPI"]),
+    ("audit-patch", "UX5-SUBSCRIPTION", "UX5-RESEARCH", AUDIT_PATCH, ["UX5-KPI", "UX5-OPPORTUNITY"]),
+]
+
+
+class PreexistingOverlapHandoverTests(IsolatedTransferBoardCase):
+    """An overlap two cards had before may stay, whichever of the cards of a transfer has it.
+
+    Finding receiver-existing-scope-overlap of UX5-REFUND-DEV-7. Before the fix,
+    ``transfer-write-scope`` refused the three transfers of UX5_TRANSFERS like this:
+
+    - ledger-fixture: "Post-condition failed: final authorization overlap between UX5-LEDGER
+      ('apps/api/src/modules/finance_control/') overlaps target scope
+      'apps/api/src/modules/finance_control/service.py' on UX5-REFUND-DEV-7"
+    - analytics-fixture: "Cannot transfer write_scope to UX5-REFUND-DEV-7: conflicts with open task(s): UX5-KPI
+      (tests/modules/analytics/test_ux5_analytics_subflow_behavior.py overlaps tests/modules/analytics/)"
+    - audit-patch: "Post-condition failed: final authorization overlap between UX5-SUBSCRIPTION
+      ('apps/api/src/longhao_platform/synthetic_projections.py') overlaps target scope
+      'apps/api/src/longhao_platform/synthetic_projections.py' on UX5-RESEARCH"
+    """
+
+    LANES = ["Claude2", "Claude", "Codex", "Codex2"]
+    BASE = {"SRC": ["src/", "moved/f.py"], "TGT": ["tgt/"], "THIRD": ["third/"]}
+    # relation -> overlap -> (added to the cards before the change, what the cards declare instead after it)
+    OVERLAPS = {
+        "source-target": {
+            "existing": ({"SRC": ["both/"], "TGT": ["both/a.py"]}, {}),
+            "new": ({}, {"TGT": ["tgt/", "src/new.py", "moved/f.py"]}),
+            "expanded": ({"SRC": ["both/a.py"], "TGT": ["both/a.py"]}, {"TGT": ["tgt/", "both/", "moved/f.py"]}),
+        },
+        "source-third": {
+            "existing": ({"SRC": ["both/"], "THIRD": ["both/a.py"]}, {}),
+            "new": ({}, {"THIRD": ["third/", "src/new.py"]}),
+            "expanded": ({"SRC": ["both/"], "THIRD": ["both/a.py"]}, {"THIRD": ["third/", "both/"]}),
+        },
+        "target-third": {
+            "existing": ({"TGT": ["both/"], "THIRD": ["both/a.py"]}, {}),
+            "new": ({}, {"THIRD": ["third/", "tgt/new.py"]}),
+            "expanded": ({"TGT": ["both/"], "THIRD": ["both/a.py"]}, {"THIRD": ["third/", "both/"]}),
+        },
+        "moved-third": {
+            "existing": ({"THIRD": ["moved/"]}, {}),
+            "new": ({}, {"THIRD": ["third/", "moved/"]}),
+            "expanded": ({"THIRD": ["moved/f.py"]}, {"THIRD": ["third/", "moved/"]}),
+        },
+    }
+
+    def set_up_board(self, scopes_by_card: dict[str, list[str]], owners: dict[str, str] | None = None) -> None:
+        """Without ``owners`` every card has a lane of its own, so that only the scopes keep two from running."""
+        owners = owners or dict(zip(scopes_by_card, self.LANES))
+        cards = []
+        for task_id, scopes in scopes_by_card.items():
+            reviewer = self.LANES[self.LANES.index(owners[task_id]) - 1]
+            cards.append(self._make_open_card(task_id, owner=owners[task_id], reviewer=reviewer, write_scopes=scopes))
+        self.write_board({**deepcopy(self.initial_board), "tasks": cards})
+        self.settle_runs()
+
+    def settle_runs(self) -> None:
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        self.write_approval_queue({"version": 1, "pending": [], "history": []})
+
+    def set_up_transfer(self, source: str, target: str, others: list[str]) -> None:
+        # The receiving card is last: that it goes first on the moved file is not for its place on the board.
+        self.set_up_board({tid: UX5_CARD_SCOPES[tid] for tid in (*others, source, target)})
+
+    def transfers_on_record(self) -> int:
+        return sum(entry.get("type") == "write_scope_transfer" for entry in self.read_logs())
+
+    def evidence(self) -> tuple[bytes, bytes]:
+        return self.status_file.read_bytes(), self.log_file.read_bytes() if self.log_file.exists() else b""
+
+    def assert_only_receiver_may_take(self, moved: str, receiver: str) -> None:
+        board = self.read_board()
+        board["tasks"].append(self._make_open_card("PROBE", write_scopes=[moved]))
+        for task in board["tasks"]:
+            holders = {c[0] for c in write_scope_transfer.find_write_scope_conflicts(board, task["id"], [moved])}
+            self.assertEqual(holders, set() if task["id"] == receiver else {receiver}, task["id"])
+
+    def run_until_all_closed(self) -> list[str]:
+        """Dispatch round after round, closing what ran, and return the cards in the order they ran."""
+        order: list[str] = []
+        while still_open := [t for t in self.read_board()["tasks"] if t["status"] != "done"]:
+            self.settle_runs()
+            rt_state = runtime_repo.load_runtime_state(self.config)
+            delivered, rt_state = self._run_dispatch_cycle(rt_state)
+            running = [tid for tid, _ in delivered]
+            for _ in range(2):  # Nothing joins them as long as they run.
+                more, rt_state = self._run_dispatch_cycle(rt_state)
+                running += [tid for tid, _ in more]
+            self.assertTrue(running, f"no card is dispatched any more: {[t['id'] for t in still_open]}")
+            scopes = {t["id"]: t["write_scopes"] for t in still_open}
+            for left, right in itertools.combinations(running, 2):
+                shared = [(a, b) for a in scopes[left] for b in scopes[right] if scopes_overlap(a, b)]
+                self.assertEqual(shared, [], f"{left} and {right} write at the same time")
+            order += running
+            board = self.read_board()
+            for task in board["tasks"]:
+                if task["id"] in running:
+                    task["status"] = "done"
+            self.write_board(board)
+        return order
+
+    def test_the_three_ux5_transfers_succeed_and_leave_one_writer_a_round(self) -> None:
+        for number, (label, source, target, moved, others) in enumerate(UX5_TRANSFERS, start=1):
+            with self.subTest(case=label):
+                self.set_up_transfer(source, target, others)
+                before = {t["id"]: t for t in self.read_board()["tasks"]}
+                res = self.transfer(source_id=source, target_id=target, scopes=[moved], transfer_id=f"xfer-{label}")
+                self.assertTrue(res.ok, res.error)
+                self.assertEqual(self.transfers_on_record(), number)
+                self.assertEqual(
+                    self.read_task(source)["write_scopes"], [s for s in UX5_CARD_SCOPES[source] if s != moved]
+                )
+                self.assertEqual(self.read_task(target)["write_scopes"], [*UX5_CARD_SCOPES[target], moved])
+                for tid in others:
+                    self.assertEqual(self.read_task(tid), before[tid])
+                self.assert_only_receiver_may_take(moved, target)
+
+                sharing = [t for t in others if any(scopes_overlap(s, moved) for s in UX5_CARD_SCOPES[t])]
+                self.assertEqual(sharing, ["UX5-KPI"] if label == "analytics-fixture" else [])
+                order = self.run_until_all_closed()
+                self.assertCountEqual(order, [*others, source, target])
+                for tid in sharing:
+                    self.assertGreater(order.index(tid), order.index(target))
+
+    def test_the_three_ux5_transfers_succeed_one_after_the_other_on_one_board(self) -> None:
+        self.set_up_board(UX5_CARD_SCOPES, UX5_CARD_OWNERS)
+        for label, source, target, moved, _others in UX5_TRANSFERS:
+            res = self.transfer(source_id=source, target_id=target, scopes=[moved], transfer_id=f"xfer-{label}")
+            self.assertTrue(res.ok, res.error)
+        for _label, _source, target, moved, _others in UX5_TRANSFERS:
+            self.assert_only_receiver_may_take(moved, target)
+        order = self.run_until_all_closed()
+        self.assertCountEqual(order, UX5_CARD_SCOPES)
+        self.assertGreater(order.index("UX5-KPI"), order.index("UX5-REFUND-DEV-7"))
+
+    def test_transfer_refuses_new_and_expanded_overlaps_only_when_worked_out_and_under_the_locks(self) -> None:
+        done = 0
+        verify = write_scope_transfer.verify_transfer_single_writer_postconditions
+        for relation, overlaps in self.OVERLAPS.items():
+            for overlap, (added, changed) in overlaps.items():
+                with self.subTest(relation=relation, overlap=overlap):
+                    self.set_up_board({tid: [*own, *added.get(tid, [])] for tid, own in self.BASE.items()})
+                    before, snapshot = self.read_board(), self.evidence()
+
+                    def change(cards: dict) -> None:
+                        for tid, scopes in changed.items():
+                            cards[tid]["write_scopes"] = scopes
+
+                    with self.changed_before_commit(change), mock.patch.object(
+                        write_scope_transfer, "verify_transfer_single_writer_postconditions", side_effect=verify,
+                    ) as verified:
+                        res = self.transfer(
+                            source_id="SRC", target_id="TGT", scopes=["moved/f.py"], transfer_id=f"xfer-{relation}-{overlap}",
+                        )
+                    self.assertEqual(verified.call_count, 2)
+                    if overlap == "existing":
+                        self.assertTrue(res.ok, res.error)
+                        done += 1
+                        self.assertEqual(self.transfers_on_record(), done)
+                        self.assert_only_receiver_may_take("moved/f.py", "TGT")
+                        continue
+                    self.assertFalse(res.ok)
+                    self.assertIn("single-writer violation", res.error)
+                    self.assertIn("TGT" if relation == "source-target" else "THIRD", res.error)
+                    self.assertEqual(self.evidence(), snapshot)
+
+                    # The check that works the transfer out is the same one.
+                    after = deepcopy(before)
+                    cards = {t["id"]: t for t in after["tasks"]}
+                    cards["SRC"]["write_scopes"].remove("moved/f.py")
+                    cards["TGT"]["write_scopes"].append("moved/f.py")
+                    verify(before, deepcopy(after), "SRC", "TGT", ["moved/f.py"])
+                    change(cards)
+                    with self.assertRaisesRegex(SystemExit, "single-writer violation"):
+                        verify(before, after, "SRC", "TGT", ["moved/f.py"])
+
+    def test_assign_compares_only_what_it_adds(self) -> None:
+        # (relation, overlap, added to the cards before, what assign adds to TGT, the card it collides with)
+        cases = [
+            ("target-third", "existing", {"TGT": ["both/"], "THIRD": ["both/a.py"]}, ["free/new.py"], None),
+            ("target-third", "new", {"TGT": ["both/"], "THIRD": ["both/a.py"]}, ["third/new.py"], "THIRD"),
+            ("target-third", "expanded", {"TGT": ["both/a.py"], "THIRD": ["both/"]}, ["both/"], "THIRD"),
+            ("source-target", "existing", {"SRC": ["both/"], "TGT": ["both/a.py"]}, ["free/new.py"], None),
+            ("source-target", "new", {"SRC": ["both/"], "TGT": ["both/a.py"]}, ["src/new.py"], "SRC"),
+            ("source-target", "expanded", {"SRC": ["both/a.py"], "TGT": ["both/a.py"]}, ["both/"], "SRC"),
+            # That two others share a file already does not let a third one have it without a transfer.
+            ("moved-third", "existing", {"TGT": ["both/"], "THIRD": ["both/", "moved/"]}, ["free/new.py"], None),
+            ("moved-third", "new", {"THIRD": ["moved/"]}, ["moved/f.py"], "THIRD"),
+            ("moved-third", "expanded", {"TGT": ["moved/g.py"], "THIRD": ["moved/"]}, ["moved/"], "THIRD"),
+        ]
+        for relation, overlap, added, extra, culprit in cases:
+            with self.subTest(relation=relation, overlap=overlap):
+                self.set_up_board({tid: [*own, *added.get(tid, [])] for tid, own in self.BASE.items()})
+                snapshot = self.evidence()
+                card = self.read_task("TGT")
+                wanted = [*card["write_scopes"], *extra]
+                res = run_task_board_command(
+                    self.config,
+                    "assign",
+                    ["TGT", card["owner"], card["reviewer"]],
+                    environ={"AI_NAME": "Supervisor", "TASK_METADATA_JSON": json.dumps({"write_scopes": wanted})},
+                )
+                if culprit is None:
+                    self.assertTrue(res.ok, res.error)
+                    self.assertEqual(self.read_task("TGT")["write_scopes"], wanted)
+                    continue
+                self.assertFalse(res.ok)
+                self.assertIn(culprit, res.error)
+                self.assertIn(extra[0], res.error)
+                self.assertIn(TRANSFER_WRITE_SCOPE_COMMAND, res.error)
+                if overlap == "new":  # What the two shared before is no part of the refusal.
+                    self.assertNotIn("both/", res.error)
+                self.assertEqual(self.evidence(), snapshot)
+
+    def test_source_may_not_keep_or_give_what_is_not_its_own_to_give(self) -> None:
+        (self.root / "moved").mkdir()
+        for name in ("f.py", "g.py"):
+            (self.root / "moved" / name).write_text("", encoding="utf-8")
+        cases = [
+            ("not-owned", ["src/"], ["tgt/"], ["third/x.py"], None, "does not own"),
+            ("wider-than-owned", ["src/", "moved/f.py"], ["tgt/"], ["moved/"], None, "does not own"),
+            ("directory-kept", ["src/", "moved/", "moved/f.py"], ["tgt/"], ["moved/f.py"], None, "remaining_scopes"),
+            ("kept-as-remaining", ["src/", "moved/"], ["tgt/"], ["moved/f.py"], {"moved/": ["moved/f.py"]}, "overlaps"),
+            # That source and target shared the file does not let the source keep it.
+            ("shared-and-kept", ["src/", "moved/"], ["tgt/", "moved/f.py"], ["moved/f.py"], None, "remaining_scopes"),
+        ]
+        for label, source_scopes, target_scopes, moved, remaining, reason in cases:
+            with self.subTest(case=label):
+                self.set_up_board({"SRC": source_scopes, "TGT": target_scopes, "THIRD": ["third/", "moved/"]})
+                snapshot = self.evidence()
+                res = self.transfer(
+                    source_id="SRC", target_id="TGT", scopes=moved, remaining_scopes=remaining, transfer_id=f"xfer-{label}",
+                )
+                self.assertFalse(res.ok)
+                self.assertIn(reason, res.error)
+                self.assertEqual(self.evidence(), snapshot)
+
+        # Nor may it get it back before the commit.
+        self.set_up_board({"SRC": ["src/", "moved/"], "TGT": ["tgt/", "moved/f.py"], "THIRD": ["third/", "moved/"]})
+        snapshot = self.evidence()
+        with self.changed_before_commit(lambda cards: cards["SRC"].update(write_scopes=["src/", "moved/"])):
+            res = self.transfer(
+                source_id="SRC", target_id="TGT", scopes=["moved/f.py"], remaining_scopes={"moved/": ["moved/g.py"]},
+                transfer_id="xfer-taken-back",
+            )
+        self.assertFalse(res.ok)
+        self.assertIn("SRC retains 'moved/'", res.error)
+        self.assertEqual(self.evidence(), snapshot)
+
+    def test_unsettled_work_and_replay_still_refuse_a_transfer_over_existing_overlaps(self) -> None:
+        dirty, _base_sha = self.make_git_worktree("wt-unsaved")
+        (dirty / "unsaved.txt").write_text("unsaved\n", encoding="utf-8")
+
+        def run_of(task_id: str, **fields) -> dict:
+            return {"workers": {f"run-{task_id}": {"task_id": task_id, "status": "running", **fields}}}
+
+        for label, source, target, moved, others in UX5_TRANSFERS:
+            cards = {"source": source, "target": target, "third": others[0]}
+            states = [
+                *((f"{role}-running", run_of(tid, pid=os.getpid())) for role, tid in cards.items()),
+                *((f"{role}-manual-pending", run_of(tid, status="manual_pending")) for role, tid in cards.items()),
+                *((f"{role}-unknown", run_of(tid, status="mystery")) for role, tid in cards.items()),
+                *((f"{role}-completed-alive", run_of(tid, status="completed", pid=os.getpid())) for role, tid in cards.items()),
+                *(
+                    (f"{role}-queued", {"workers": {}, "queue": {"events": {"evt": {"task_id": tid, "status": "queued"}}}})
+                    for role, tid in cards.items()
+                ),
+                *(
+                    (f"{role}-unsaved", run_of(tid, status="completed", workspace=str(dirty)))
+                    for role, tid in cards.items() if role != "third"
+                ),
+                *(
+                    (f"{role}-handoff-key", {"workers": {}, "pending_handoff_keys": [f"{tid}|Codex|pending"]})
+                    for role, tid in cards.items() if role != "third"
+                ),
+            ]
+            self.set_up_transfer(source, target, others)
+
+            def refused(case: str) -> None:
+                with self.subTest(transfer=label, case=case):
+                    snapshot = self.evidence()
+                    res = self.transfer(source_id=source, target_id=target, scopes=[moved], transfer_id=f"xfer-{label}")
+                    self.assertFalse(res.ok)
+                    self.assertNotIn("post-condition", res.error.lower())
+                    self.assertEqual(self.evidence(), snapshot)
+
+            for case, state in states:
+                self.write_runtime_state({"pending_handoff_keys": [], **state})
+                refused(case)
+            self.settle_runs()
+            for tid in (source, target):
+                self.write_approval_queue(
+                    {"version": 1, "pending": [{"approval_id": "a", "task_id": tid, "status": "pending"}], "history": []}
+                )
+                refused(f"{tid}-approval")
+            self.settle_runs()
+            board = self.read_board()
+            for tid in (source, target):
+                self.write_board({**board, "handoffs": [{"task_id": tid, "status": "pending", "to": "Codex"}]})
+                refused(f"{tid}-board-handoff")
+            self.write_board(board)
+
+            res = self.transfer(source_id=source, target_id=target, scopes=[moved], transfer_id=f"xfer-{label}")
+            self.assertTrue(res.ok, res.error)
+            refused("replay")
+
+    def test_transfer_that_would_leave_cards_waiting_for_each_other_is_refused(self) -> None:
+        def give(source: str, target: str, scope: str):
+            return self.transfer(source_id=source, target_id=target, scopes=[scope], transfer_id=f"{source}-{target}-{scope}")
+
+        cases = [
+            # C received a.py by transfer; B, which declares it too, now would get b.py, which C declares.
+            ("each-other", {"A": ["a/", "a.py", "b.py"], "B": ["b/", "a.py"], "C": ["c/", "b.py"]}, [("A", "C", "a.py")], "b.py"),
+            # C received b.py itself: nobody else can hand it on.
+            ("already-received", {"A": ["a/", "b.py"], "B": ["b/"], "C": ["c/"], "D": ["d/", "b.py"]}, [("D", "C", "b.py")], "b.py"),
+            # B waits for D, and D for C.
+            (
+                "around-a-corner",
+                {"A": ["a/", "x.py", "y.py", "b.py"], "B": ["b/", "x.py"], "C": ["c/", "b.py"], "D": ["d/", "y.py"]},
+                [("A", "D", "x.py"), ("A", "C", "y.py")],
+                "b.py",
+            ),
+        ]
+        for label, scopes, earlier, moved in cases:
+            with self.subTest(case=label):
+                if self.log_file.exists():
+                    self.log_file.unlink()
+                self.set_up_board(scopes)
+                for step in earlier:
+                    res = give(*step)
+                    self.assertTrue(res.ok, res.error)
+                snapshot = self.evidence()
+                res = give("A", "B", moved)
+                self.assertFalse(res.ok)
+                self.assertIn("B could not be dispatched", res.error)
+                self.assertEqual(self.evidence(), snapshot)
+                self.assertCountEqual(self.run_until_all_closed(), scopes)
+
+        # The card that received the file may hand it on, also while others declare it.
+        self.log_file.unlink()
+        self.set_up_board({"A": ["a/", "f.py"], "B": ["b/"], "C": ["c/"], "D": ["d/", "f.py"]})
+        for step in (("A", "B", "f.py"), ("B", "C", "f.py"), ("D", "C", "f.py")):
+            res = give(*step)
+            self.assertTrue(res.ok, res.error)
+        self.assert_only_receiver_may_take("f.py", "C")
+        self.assertCountEqual(self.run_until_all_closed(), ["A", "B", "C", "D"])
 
 
 class ReceivingCardRetainedUnmergedWorkTests(IsolatedTransferBoardCase):
