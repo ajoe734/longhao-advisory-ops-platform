@@ -58,6 +58,48 @@ def test_new_clearance_requires_a_new_approval_on_the_same_refund(desk):
     assert len(desk.provider.submit_calls) == len(desk.journals(paid)) == len(desk.confirmations(paid)) == 1
 
 
+@pytest.mark.parametrize("renewed_proof", [False, True])
+def test_reapproved_attempt_still_needs_provider_proof(desk, monkeypatch, renewed_proof):
+    approved = desk.decide(desk.request(desk.deal, 1000))
+    key = "synthetic-reapproval-check"
+
+    def disconnected(*args):
+        raise ConnectionError()
+
+    with monkeypatch.context() as line:
+        line.setattr(desk.provider, "submit", disconnected)
+        desk.refused(desk.pay_out(approved, key=key), 503, "refund_provider_unavailable")
+    submitted = desk.read(approved)
+    assert submitted.body["state"] == "submitted" and not desk.provider.submit_calls
+
+    refer(desk, "approve")
+    queries = []
+    lookup = desk.provider.query
+
+    def query(provider_key):
+        queries.append(provider_key)
+        if len(queries) == 1:
+            return RefundProviderResult("not_submitted", None, None)
+        return lookup(provider_key)
+
+    monkeypatch.setattr(desk.provider, "query", query)
+    desk.refused(desk.pay_out(submitted, key=key), 409, "refund_reapproval_required")
+    pending = desk.read(approved, CHECKER)
+    assert pending.body["state"] == "approval_pending" and not desk.provider.submit_calls
+    reviewed = desk.decide(pending)
+    assert reviewed.body["state"] == "approved"
+    desk.refused(desk.pay_out(reviewed, key="synthetic-other-key"), 409, "provider_idempotency_key_mismatch")
+    if renewed_proof:
+        desk.provider.confirm_not_submitted(key)
+    result = desk.pay_out(reviewed, key=key, status="confirmed_absent",
+                          outcome=RefundProviderResult("confirmed", "synthetic-refund", desk.now))
+    assert queries == [key, key]
+    assert result.status == 202
+    assert result.body["state"] == ("accounting_adjusted" if renewed_proof else "reconciliation_required")
+    assert desk.provider.submit_calls == ([key] if renewed_proof else [])
+    assert len(desk.journals(result)) == len(desk.confirmations(result)) == int(renewed_proof)
+
+
 def test_missing_submission_proof_cannot_be_supplied_by_the_caller(desk, monkeypatch):
     approved = desk.decide(desk.request(desk.deal, 1000))
     key = "synthetic-no-proof"
