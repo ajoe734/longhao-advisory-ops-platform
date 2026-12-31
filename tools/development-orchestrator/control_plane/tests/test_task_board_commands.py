@@ -999,6 +999,36 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                 path.unlink()
                 self.path.write_bytes(initial)
 
+    def test_owner_cannot_act_on_a_continuation_held_after_reassignment(self):
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        before = self.delivery(self.task())
+        self.git("commit", "--allow-empty", "-m", "Repair", "-m", "LLM-Agent: Codex")
+        sha = self.git("rev-parse", "HEAD")
+        candidate = {"CANDIDATE_SHA": sha, "CANDIDATE_BRANCH": "codex/tool", "PR_URL": self.ci["PR_URL"]}
+        initial = self.path.read_bytes()
+        for key, hold in (
+            ("state_file", {"dispatch_pauses": [{"task_id": "TOOL", "kind": "manual"}]}),
+            ("approval_queue", {"pending": [{"task_id": "TOOL", "status": "pending"}]}),
+            ("state_file", {"workers": {"w": {"task_id": "TOOL", "status": "running", "agent_id": "codex"}}}),
+        ):
+            path = Path(self.config["paths"][key])
+            path.write_text(json.dumps(hold))
+            for command, args in (("start", ["Repair"]), ("progress", ["Tests"]), ("handoff", ["Codex2", "Review"])):
+                with self.subTest(hold=key, command=command, reason=list(hold)):
+                    self.path.write_bytes(initial)
+                    self.assert_unchanged(command, *args, actor="Codex", **candidate)
+            path.unlink()
+
+        # Another task's lease does not prevent the owner from finishing this one.
+        self.path.write_bytes(initial)
+        Path(self.config["paths"]["state_file"]).write_text(json.dumps(
+            {"workers": {"w": {"task_id": "ELSEWHERE", "status": "running"}}}))
+        self.call("start", "Repair")
+        self.call("progress", "Tests")
+        self.assertEqual(self.delivery(self.task()), before)
+        self.call("handoff", "Codex2", "Review", **candidate)
+        self.assert_fresh_handoff(before, sha)
+
     def test_continuation_keeps_pause_and_approval_locks_through_both_writes(self):
         api = _load_task_board_module(self.root, TASK_BOARD_SCRIPT)
         locks = (Path(self.config["paths"]["approval_queue"]).with_suffix(".lock"),
