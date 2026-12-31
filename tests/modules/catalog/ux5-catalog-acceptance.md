@@ -1,6 +1,6 @@
 # UX5-CATALOG 差異表與驗收對照（UC-02、S02.1、S02.2）
 
-最新證據見 [#755 合併後的草稿退修](#post755)，前輪見 [#750 合併後的同步競態退修](#post750) 及 [#748 關閉後的乾淨分支複驗](#post748)。
+最新證據見 [#765 恢復條件唯讀時保留原草稿](#post765)。前輪見 [#755 草稿退修](#post755)、[#750 同步競態退修](#post750) 及 [#748 關閉後的乾淨分支複驗](#post748)。
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
@@ -35,7 +35,7 @@
 | C-1 評估暫停影響 | S02.1 | 需修改 | 依當次職務與明確授權列出申辦、有效服務、待交付與已終止項目（G10、G13） | QA5 `service_impact_lists_only_the_selected_model`、`composed_scopes_and_people_revocation`、UI `UC-02-C-N01` |
 | C-2 分別指定新訂閱與既有服務 | S02.2 | 缺 | 兩者分欄。緊急限制仍查核版本，首次核定前僅暫停審查（G10、[錯版回歸](#post737)） | SF `c_n01_g10_...`；UI `UC-02-C-N01`、`access` |
 | C-3 限制生效並保留歷史 | S02.1 | 需修改 | 列限制範圍與責任人。選配、交接、建單、修訂、送簽、承接及續期均核對可售版本。保留歷史及有效權益 | UI `UC-02-C-N01`、[退修①③與多選、重送、退補正反例](#sales-integrated) |
-| C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11），[重查保留佐證並重選恢復範圍](#post755) | SF `c_n01_g11_...`；UI `UC-02-C-E01`；QA5 `uc02_c_resume_...` |
+| C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11），[重查保留佐證並重選恢復範圍](#post755)。[唯讀時不還原或刪除草稿](#post765) | SF `c_n01_g11_...`、UI `UC-02-C-E01`、QA5 `uc02_c_resume_...`、`catalog-drafts.test.mjs` 的 `#765` |
 | C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 排程到期前維持原限制。到期後依範圍與排除名單恢復，不補發過時訊號，另查回執（G12） | SF `c_e01_g12_...`、`scheduled_direct_resume`、QA5 `composed_resume` |
 | C 例外 1 來源恢復但風險未釐清 | S02.2 | 需修改 | 原案需確認風險，另有送審稿也須在暫停後重新核對 | SF `c_e01_...`、QA5 `pre_pause_research`、UI `UC-02-C-E01`、`pre-pause research` |
 | C 例外 2 契約終止或已退訂 | S02.2 | 需修改 | 影響表標示不可恢復，恢復命令拒絕（G13） | SF `c_e02_...` 兩項；QA5 `uc02_c_resume_...` |
@@ -50,7 +50,7 @@
 | S02.1 | 暫停新訂閱 | 缺 | 新訂閱與既有服務分列，歷史仍可查。排程恢復前篩選仍顯示暫停版 | UI `UC-02-B-E02`、`UC-02-C-N01`、`scheduled direct resume` |
 | S02.2 | 可核定 | 需修改 | 顯示差異、影響與生效範圍後才可決定 | UI `approvable`、`UC-02-B-N01` |
 | S02.2 | 來源改變 | 缺 | 顯示「送審後來源已變更」，不能核定 | UI `source changed` |
-| S02.2 | 權限不足 | 缺 | 送審後及重開僅有唯讀差異、待決角色及取消鍵 | UI `S02.2 denied summary`、`UC-02-A-N01`、`access` |
+| S02.2 | 權限不足 | 缺 | 送審後及重開僅有唯讀差異、待決角色及取消鍵。恢復條件拒權時無表單，離開不提示或刪除已保留的草稿 | UI `S02.2 denied summary`、`UC-02-A-N01`、`access`、[#765 撤權](#post765) |
 | S02.2 | 同步未知 | 缺 | 共用原筆同步查詢。仍停留在原摘要才重整，保留後續開啟的表單與進行中的提交 | UI `S02.2 sync unknown`、`UC-02-A-N01`、[同步競態](#post750) |
 
 共用狀態沿用 UX5-FOUNDATION 的 `StatePanel` 與依身分分開的 `Drafts`：載入、空、失敗、必填錯誤、權限、版本衝突、結果未知、退回與恢復完成。結果未知時保留原鍵與原內容，見 UI `unknown result` 三項。
@@ -1892,3 +1892,86 @@ python3 scripts/validate_sql.py
 - 原五例在 `90bbcae2` 與同步後版本均 1 過 4 敗，實測版 5 過。上段擴為 9 例，舊候選 1 過 8 敗，實測版全部通過。舊版 8 敗分別為分類、換版、退修、暫停、研究與恢復離開提示、純風險欄與手動重查。均為實際斷言失敗。
 - 第一版矩陣 28 過 2 敗。重查原件改用同一次 fixture 呼叫取得紀錄，重送後等待舊清單卸載，兩例重跑成功。手動重查反例在 `36e13fd9` 仍見 resume_verified，修後窄測 11 過。實測版 App／元件 208 過，其中草稿 35、同步競態 26。Foundation 首次在建置結束前執行缺 dist，建置後 3 過。另有 Vite 大分塊提示。
 - QA4／QA5、SF 與 sales 在 `f4f95090a038a6f1225f398373f973ab0484321e` 合計 127 過，與實測版相關 Python 程式及測試無差異。實測版離線收據 75 過。兩次 pytest 各有一項 TestClient 棄用警告。上述成功回歸 0 敗、0 略過，退出 0。JS 語法、型別、建置、文件、契約、產生器一致性與 SQL 語法均退出 0。
+
+<a id="post765"></a>
+
+## §0.7 恢復條件唯讀時保留原草稿
+
+Antigravity2 退回 [PR #765](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/765) 的候選 `95b41619eb40894c5e6967bb73baf8fc5b8e617e`（原基準 `36247de5227c8b38d2a49b6c927aecd6e371b912`，交接代次 `52ab366b13734055a98997dbba68f638`）。
+依 `440793a2:docs/ux-v5/text/States.txt` 第 65 行及 UC-02-C 第 4 步，只有可操作的恢復表單才需要提示保留未送出的輸入。
+本輪基準為 `ec5beb8e535639738e1f5df523523993758eb2ae`，實測版為 `5a7e5bae869555d306e6e76193fa1d34d09ecfb6`。最終候選及快檢見 PR 本文及原卡交接。
+
+指定工作樹已普通推送 `codex/ux5-catalog` 的 `544f966c4d7ef189b61a40d9fd15d73ba70fcad5`。該分支仍有 7 筆審查者舊提交，release `dd00bfc3` 的 `_source_independent` 預檢為 False。
+依 [#748 決議](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/748#issuecomment-8225768838) 延續 #765 的 `codex/ux5-catalog-sync`，正常合併同一 dev 基準後帶入本輪三筆提交。實測版與指定分支全樹相同，預檢為 True。
+
+### 觸發、實作與驗收
+
+`apps/admin/tests/catalog-drafts.test.mjs` 經 `catalog-host.mjs` 掛載正式 App、JSDOM、FastAPI TestClient、目錄服務與記憶體 repository。
+主管在甲模型填入七欄佐證，切到乙並選保留。身分、服務關聯、外部來源與回執為合成資料。新來源情境在寫入時複製的 repository 分支以正式 intake 寫入 v2，再接回原 fixture 核對 v1 草稿。延遲只控制回應到達時間。
+`check_resume_readiness` 仍由服務核對租戶、角色、`catalog:service_impact:read`、紀錄版本及來源摘要。前端 `FetchCatalogApi.resumeReadiness` 驗證回應，`CatalogResumePanel.open` 再判斷服務影響、暫停與研究確認、其他來源及未解條件。
+
+| 觸發或驗收項 | 修改位置與檢查 | 舊版 → 修正版 | 邊界 |
+| --- | --- | --- | --- |
+| C-4 撤權、出現 v2 或關聯不可得 | `CatalogResumePanel` 經 `useFields` 傳入 `editable`，`useCatalogDraft` 分開處理還原與離開。案例 `revoked_scope_403`、`unmet_new_source`、`links_unavailable` | 原本無表單仍攔截卸載、關閉與切列各提示一次，取消後說明空白。現在只查 readiness，無表單、不攔截、兩次均零提示，權限或條件恢復後七欄完整且範圍空白，零 POST | 仍須重新查證原紀錄。草稿只在該登入期間留存 |
+| 載入、編輯中重查遭拒、拒收後重開 | `#765 延遲`、`#765 編輯中`、`#765 拒收` 及 `ux5-resume-ui.test.mjs` 的 `a refused command` | 舊版誤攔離開。現在唯讀時不還原、不提示、不消耗保留內容。原頁重查延續本次更正，跨頁回到明確保留的版本。恢復後重選 `existing_services` 與 `service:*` | 拒收測試僅原請求一次。更正後重新送出用新鍵，未知結果仍查原筆、用原鍵 |
+| 成功回執晚於切列 | `CatalogWorkbench.sendResume` 按原鍵及確認結果呼叫 `useClearResumeDraft`，只刪該身分與送出版本的草稿 | 舊候選對照通過。第一版修補 `022ed9ba5c28b983c41d7c01e4367cf60cfe3164` 保留過久，再暫停時出現已送出 v6 的比較按鈕，1 敗。修正後乙仍開啟，再暫停甲也無舊草稿，1 過 | 只清除已確認的原件，不能用切列或重查推斷成功 |
+| 驗收 1～5 | [三流程及六例外](#子流程步驟)、[八項畫面狀態](#畫面專屬狀態)、[#755 草稿](#post755)、[#750 同步](#post750) | 本輪補 C-4 唯讀、重查及回執，沿用新售、既有服務與重評驗證。核定目錄不取代分析師對每次建議的確認 | 無 API、事件、RBAC、資料庫或 migration 變更，無真實外部驗收 |
+| 驗收 6 與 `ux_v5_acceptance_report` | `apps/admin/tests/catalog-layout.test.mjs` 的 1440×900 zh-TW、拒權、未知及恢復 | 本機限 JS 語法與 JSDOM，未登錄報告 | VM 禁用瀏覽器及服務。Windows 工具仍釘 `313f3a1f`，須更新版本及拒權斷言，補合併版 Chrome／Edge 原圖、TAP、收據與獨立核驗 |
+| `operational_acceptance_sha` | 合併後以實際 merge SHA 重跑受影響流程與負向案例 | 尚無本輪合併證據，未登錄 | 同版獨審、完整 CI、PG16 與合併待後續程序 |
+
+### 可重跑命令
+
+根目錄，Node 22.23.5、Python 3.12.3、pytest 9.2.0、React 19.3.1、JSDOM 26.1.0、TypeScript 7.0.2、Vite 8.3.8。管理端已安裝相依。下列兩個對照組各自執行，預期退出 1。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+set -eo pipefail
+red=$(mktemp -d)
+git archive 95b41619eb40894c5e6967bb73baf8fc5b8e617e apps/admin apps/api tests/modules tests/e2e qa api events config mocks project/module-manifest.json workers | tar -x -C "$red"
+git archive HEAD apps/admin/tests/catalog-drafts.test.mjs | tar -x -C "$red"
+ln -s "$PWD/apps/admin/node_modules" "$red/apps/admin/node_modules"
+(cd "$red" && node --test --test-reporter=tap --test-name-pattern='#765' apps/admin/tests/catalog-drafts.test.mjs)
+```
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+set -eo pipefail
+first=$(mktemp -d)
+git archive 8524546f33017b12d2153612cd6e5b782f094434 apps/admin apps/api tests/modules tests/e2e qa api events config mocks project/module-manifest.json workers | tar -x -C "$first"
+git archive HEAD apps/admin/tests/catalog-drafts.test.mjs | tar -x -C "$first"
+ln -s "$PWD/apps/admin/node_modules" "$first/apps/admin/node_modules"
+(cd "$first" && node --test --test-reporter=tap --test-name-pattern='切列後才收到' apps/admin/tests/catalog-drafts.test.mjs)
+```
+
+修正版及整體回歸使用下列命令。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+set -eo pipefail
+git diff --exit-code 544f966c 5a7e5bae
+git diff --exit-code 5a7e5bae HEAD -- . ':!tests/modules/catalog/ux5-catalog-acceptance.md'
+git diff --check ec5beb8e...HEAD
+node --test --test-reporter=tap --test-name-pattern='#765' apps/admin/tests/catalog-drafts.test.mjs
+node --test --test-concurrency=2 --test-reporter=tap apps/admin/tests/catalog-{drafts,subflows}.test.mjs tests/modules/catalog/ux5-*.test.mjs
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs qa/test_ux_v4_catalog.py qa/test_ux_v5_catalog.py tests/modules/catalog/test_ux5_catalog_{subflow_behavior,sales}.py
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/e2e/ux5_uat/test_catalog.py
+out=$(mktemp -d)
+(cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --tsBuildInfoFile "$out/app.tsbuildinfo" && node_modules/.bin/tsc -p tsconfig.node.json --tsBuildInfoFile "$out/node.tsbuildinfo" && node_modules/.bin/vite build)
+node --test --test-reporter=tap --test-name-pattern='catalog' apps/admin/tests/foundation.test.mjs
+node --check apps/admin/tests/catalog-drafts.test.mjs
+node --check apps/admin/tests/catalog-layout.test.mjs
+node --check tests/modules/catalog/ux5-resume-ui.test.mjs
+python3 scripts/validate_docs.py
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_sql.py
+clean=$(mktemp -d)
+git archive HEAD | tar -x -C "$clean"
+(cd "$clean" && git init -q && python3 scripts/check_public_repository.py)
+```
+
+### 本機結果
+
+- 同一組 `#765` 七例，原候選 1 過 6 敗，退出 1。第七例是成功清除的正向對照，第一版修補單跑該例 0 過 1 敗，退出 1。修正後七例全過，退出 0。兩組舊版失敗皆為實際 App 斷言失敗，沒有略過。
+- 實測版 App 及元件 214 過，包含 41 個草稿案例（擴充原撤權測試並新增六例）及 26 個同步競態案例。Foundation 3 過，QA4、QA5、SF 及 sales 共 127 過，離線收據 75 過。合計 419 過、0 敗、0 略過，各命令退出 0，七例窄測不重複計入。
+- JS 語法、兩份 TypeScript 設定、Vite 建置、文件、契約（359 操作、703 schemas、83 事件）、產生器一致性、SQL 語法、乾淨匯出副本公開庫檢查（2,811 檔）及 `git diff --check` 均退出 0。原工作樹現有的 node_modules 絕對連結未提交。Vite 提示主檔大於 500 kB，兩次 pytest 各有一項 TestClient 相依棄用警告。
