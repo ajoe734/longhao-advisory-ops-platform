@@ -1379,12 +1379,21 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                "ORCH_DISPATCH_CANDIDATE_GENERATION": self.task()["candidate_generation"]}
         for missing in ("ORCH_DISPATCH_ROLE", "ORCH_RUN_ID"):
             for command, args in (("start", ["Repair"]), ("progress", ["Tests"]),
+                                  ("note", ["Stale instructions"]), ("blocker", ["Hold", "Codex2"]),
+                                  ("system-block", ["Old worker stopped"]),
                                   ("handoff", ["Codex2", "Replace"])):
                 with self.subTest(missing=missing, command=command):
                     self.path.write_bytes(original)
                     incomplete = {key: value for key, value in env.items() if key != missing}
                     self.assert_unchanged(command, *args, actor="Codex", CANDIDATE_SHA=sha,
                                           CANDIDATE_BRANCH="codex/tool", **incomplete)
+
+        # An operator can still annotate or stop a continuation directly.
+        before = self.delivery(self.task())
+        self.call("note", "Check the new result", actor="Supervisor")
+        self.assertEqual(self.delivery(self.task()), before)
+        self.call("system-block", "Waiting for a decision", actor="Supervisor")
+        self.assertEqual(self.delivery(self.task()), {**before, "status": "blocked"})
 
     def test_owner_worker_requires_matching_generation_on_progress_and_handoff(self):
         old_gen = self.task()["candidate_generation"]
