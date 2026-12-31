@@ -36,7 +36,7 @@ from modules.finance_control.domain import (
 )
 from modules.finance_control.plugin import M14Host
 from modules.finance_control.ports import (
-    FakeEvidenceAssets, FakeRecognitionPolicies, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
+    FakeEvidenceAssets, FakeRecognitionPolicies, FakeRefundEligibility, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
     RefundProviderResult, SettlementLine,
 )
 from modules.finance_control.postgres_repository import PostgresRepository, _bind, _Unit
@@ -160,7 +160,8 @@ class Durable(Scenario):
 
     def new_service(self, repository, **changes):
         return FinanceControlService(repository, self.provider, self.statements, self.evidence, self.taxes,
-                                     **{"clock": lambda: NOW, "export_files": self.files, "recognition_policies": HostPolicies(POLICY),
+                                     **{"clock": lambda: NOW, "refund_eligibility": FakeRefundEligibility(),
+                                        "export_files": self.files, "recognition_policies": HostPolicies(POLICY),
                                         **changes})
 
     @property

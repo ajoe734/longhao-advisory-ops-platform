@@ -805,7 +805,8 @@ def test_uat_m14_012_control_exception_restore_drill_requires_independent_closur
     # --- restore drill: brand new repository + service + worker instances loaded from the backup ---
     restored_repository = InMemoryRepository()
     restored_repository.replace_for_test(pre_restore)
-    restored_service = FinanceControlService(restored_repository, m14["refund_provider"], m14["statements"], m14["evidence"], m14["tax_mappings"], clock=clock)
+    restored_service = FinanceControlService(restored_repository, m14["refund_provider"], m14["statements"], m14["evidence"], m14["tax_mappings"],
+                                             clock=clock, refund_eligibility=m14["service"].refund_eligibility)
     restored_bus = LocalEventBus()
     restored_publisher = OutboxPublisher(restored_repository, restored_bus, clock=clock)
 

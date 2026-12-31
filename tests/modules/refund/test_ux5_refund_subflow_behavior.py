@@ -702,8 +702,9 @@ def test_c_n01_a_refund_that_never_left_is_sent_again_under_its_original_key(des
         desk.refused(desk.preview(desk.draft(desk.deal, 20000)), 409, "refund_amount_exceeds_payment")
         desk.refused(desk.pay_out(stuck, key="synthetic-another-key"), 409, "provider_idempotency_key_mismatch")
 
-    # The provider has no record of the key, which is how its port reports "not submitted".
+    # A missing lookup alone proves nothing. The provider separately confirms non-submission.
     assert desk.provider.query("synthetic-c-n01-key") is None
+    desk.provider.confirm_not_submitted("synthetic-c-n01-key")
     paid = desk.pay_out(stuck, key="synthetic-c-n01-key", status="confirmed_absent",
                         outcome=RefundProviderResult("confirmed", "psp-c-n01", desk.now))
     assert paid.body["state"] == "accounting_adjusted" and paid.body["id"] == approved.body["id"]

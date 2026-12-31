@@ -74,7 +74,7 @@ from .domain import (
 from . import closing, recognition as recognizing
 from .ports import (
     EvidenceAssetPort, ExportFilePort, FakeRecognitionPolicies, LedgerSourcePort, PayerCheckPort, RecognitionPolicyPort,
-    RefundProviderPort, SettlementStatementPort, TaxMappingPort,
+    RefundEligibility, RefundEligibilityPort, RefundProviderPort, RefundProviderResult, SettlementStatementPort, TaxMappingPort,
 )
 from .repository import ContractSnapshot, Repository, StoreState
 from .traceability import (
@@ -160,6 +160,7 @@ class FinanceControlService:
         *,
         export_files: ExportFilePort | None = None,
         recognition_policies: RecognitionPolicyPort | None = None,
+        refund_eligibility: RefundEligibilityPort | None = None,
         payer_checks: PayerCheckPort | None = None,
         ledger_sources: LedgerSourcePort | None = None,
         clock: Callable[[], datetime] = utc_now,
@@ -168,11 +169,12 @@ class FinanceControlService:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False)
             for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings, export_files,
-                            recognition_policies, payer_checks, ledger_sources)
+                            recognition_policies, payer_checks, ledger_sources, refund_eligibility)
         ):
             raise RuntimeError("fake M14 adapters are forbidden in production")
         self.repository = repository
         self.refund_provider = refund_provider
+        self.refund_eligibility = refund_eligibility
         self.settlement_statements = settlement_statements
         self.evidence = evidence
         self.tax_mappings = tax_mappings
