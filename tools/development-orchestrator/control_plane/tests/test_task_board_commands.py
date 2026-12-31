@@ -882,6 +882,28 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
                     approvals.write_text(json.dumps(hold if kind == "pending" else {}))
                     self.assert_unchanged("reassign", "Codex", "Codex2", "Hold", **self.continue_env())
 
+    def test_active_and_pruned_records_share_a_reservation_but_not_a_reused_name(self):
+        state = Path(self.config["paths"]["state_file"])
+        initial = self.path.read_bytes()
+        old = {"run_id": "old", "task_id": "TOOL", "reservation_id": "shared", "status": "completed"}
+        live = {"run_id": "current", "task_id": "OTHER", "reservation_id": "shared", "status": "running"}
+        history = {"maintenance": {"pruned_worker_evidence": {"old": old}}}
+        for change in (
+            {"workers": {"current": live}},
+            {"workers": {"current": {**live, "status": "completed"}},
+             "dispatch_pauses": [{"worker_run_id": "current", "task_id": "OTHER"}]},
+        ):
+            with self.subTest(change=change):
+                self.path.write_bytes(initial)
+                state.write_text(json.dumps({**history, **change}))
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Hold", **self.continue_env())
+
+        self.path.write_bytes(initial)
+        other = {**live, "run_id": "old", "reservation_id": "unrelated"}
+        state.write_text(json.dumps({**history, "workers": {"old": other}}))
+        self.call("reassign", "Codex", "Codex2", "Continue", actor="Supervisor", **self.continue_env())
+        self.assertEqual(self.decision().target_agent, "Codex")
+
     def test_rejects_unauthorized_unpinned_held_leased_or_bypass_continuation(self):
         # Unauthorized actors and worker env
         self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", actor="Codex", **self.continue_env())
