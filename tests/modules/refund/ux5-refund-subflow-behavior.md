@@ -4,7 +4,7 @@
 
 接回 [UX5-REFUND 第 4 節](../../../project/ux-v5-workpackets/UX5-REFUND.md) 的 W01、W03、W04、W05。G10、G11、G13、G14、G15、G17、G18、G20 已改成一般測試，八個函式內的原斷言都保留。G1、G6、G12 在本次基線已通過。下方 DEV-4 的舊輸出與當時的 CI 結果保留供比對。
 
-**尚待協調**　帳務與分析共七個案例缺少 M04 接線或合成申辦歸屬，見下方「跨模組核准夾具」。未接資格來源時，正式入口必須拒絕核准與出款。
+**跨模組夾具**　帳務與分析共七個案例原本缺少 M04 接線或合成申辦歸屬，已在兩個夾具補上，見下方「跨模組核准夾具」。未接資格來源時，正式入口仍拒絕核准與出款。
 
 ### 修正依據與驗證
 
@@ -110,19 +110,51 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short -rs \
 
 ### 跨模組核准夾具
 
-[PR #760 的快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52921663050/job/163842994688) 在 `8621abc7` 退出 1，7,442 過、62 xfail、180 略過、7 敗。`6cd18087` 以以下指令重現相同的七個核准失敗。兩個夾具均在原可寫範圍外，需由 Supervisor 協調。對照程序只為定位，未計為快檢通過。
+[PR #760 的快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52921663050/job/163842994688) 在 `8621abc7` 退出 1，7,442 過、62 xfail、180 略過、7 敗。`6cd18087` 以以下指令重現相同的七個核准失敗。兩個夾具均在原可寫範圍外，後由 Supervisor 將兩檔納入本卡範圍。對照程序只為定位，未計為快檢通過。
 
 [`36541f77` 快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52933223568/job/163880906991) 退出 1，7,444 過、62 xfail、180 略過、7 敗。本機同版重跑下列兩組仍是 1 敗及 6 敗。帳務檔在 UX5-LEDGER，分析檔在 UX5-OPPORTUNITY 及 UX5-KPI 的範圍。未放寬資格來源缺席或申辦歸屬不明時的拒絕規則。
 
-| 觸發情境 | 原測試與原因 | 最小修正位置 |
+| 觸發情境 | 原測試與原因 | 修正位置 |
 | --- | --- | --- |
-| 關帳後退款 | [帳務核准](../ux5_ledger/test_ux5_subflow_behavior.py#L502) 1 敗，退出 1。`desk` 關閉探索後只註冊 M14，資格來源缺席，回 503 | 在 `desk` 加入 M04，於 `Desk.paid` 登記該筆合成申辦與客戶。保留關帳前後原斷言 |
-| 已認列退款與分析鑽取 | [分析核准](../analytics/test_ux5_analytics_subflow_behavior.py#L293) 6 敗，退出 1。只對 M14 投影，M04 的 `application_access.customer_for` 查無申辦歸屬，回 409 | 在 `_seed_three_chain_postings` 的 `include_refund` 內為 `standard_ref` 登記申辦與客戶。共用呼叫端 `test_ux5_remaining_product_gaps.py` 不需改動 |
+| 關帳後退款 | [帳務核准](../ux5_ledger/test_ux5_subflow_behavior.py#L502) 1 敗，退出 1。`desk` 關閉探索後只註冊 M14，資格來源缺席，回 503 | `desk` 在 M14 之後註冊 M04，`Desk.paid` 登記該筆合成申辦與客戶。關帳前後原斷言不變 |
+| 已認列退款與分析鑽取 | [分析核准](../analytics/test_ux5_analytics_subflow_behavior.py#L293) 6 敗，退出 1。只對 M14 投影，M04 的 `application_access.customer_for` 查無申辦歸屬，回 409 | `_seed_three_chain_postings` 的 `include_refund` 內為 `standard_ref` 登記申辦與客戶。共用呼叫端 `test_ux5_remaining_product_gaps.py` 未改動 |
 
 ```bash
 export PYTHONPATH=.:apps/api/src
 python3 -m pytest -q --tb=short -rs tests/modules/ux5_ledger -k b_e02_a_refund_after
 python3 -m pytest -q --tb=short -rs tests/modules/analytics -k 'g14_e02_confirmed_earned or n01_step2_and_step3_drill or g14_earned_reversal_pre or g14_g9'
+```
+
+同一組指令在 `99c326526bb207b18cc141023f67a7fed4631467` 的匯出副本為帳務 1 敗（503 `refund_eligibility_unavailable`）、分析 6 敗（核准 409），均退出 1。`9a4507345` 補上兩個夾具後，分析六例 6 過、帳務整個目錄 49 過，均退出 0。兩檔合計新增 5 行，只有匯入、註冊與歸屬登記，斷言、金額與案例未改。
+
+| 修正前失敗的案例 | 99c32652 |
+| --- | --- |
+| `test_b_e02_a_refund_after_the_close_adds_a_journal_and_keeps_the_closed_figures` | 503 |
+| `test_gap_g14_e02_confirmed_earned_refund_reversal_not_deducted_from_recognized_or_contribution` | 409 |
+| `test_n01_step2_and_step3_drill_down_cross_checks_cases_costs_and_isolation` | 409 |
+| `test_g14_earned_reversal_pre_refund_snapshot_and_unearned_only_refund` | 409 |
+| `test_g14_g9_economics_and_refund_records_no_drift_across_late_webhook` | 409 |
+| `test_g14_g9_missing_confirmation_events_withhold_affected_flows_and_recover` | 409 |
+| `test_g14_g9_late_payment_and_refund_webhooks_no_drift_and_replay_idempotent` | 409 |
+
+### 同類夾具盤點
+
+全庫搜尋 `FinanceControlService(`、`M14Host(`、`finance_control` 外掛註冊、退款核准與出款路徑，以及 `refund-service` 身分。除上述兩檔外，沒有其他夾具需要補接線或歸屬。
+
+| 宿主 | 檔案 | 判定 |
+| --- | --- | --- |
+| 只註冊 M14 並核准退款 | `tests/modules/ux5_ledger/test_ux5_subflow_behavior.py` | 本次補上 M04 與歸屬 |
+| 完整 App，但申辦只投影到 M14 | `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py`，`test_ux5_remaining_product_gaps.py` 共用其種子 | 本次補上歸屬 |
+| 直接建立財務服務或 `M14Host` | `tests/modules/finance_control` 的 `conftest.py`、`test_m14_uat.py`、`test_ux5_postgres_persistence.py`，以及 `tests/diagnostics/test_ux5_finance_control_persistence.py`。`scripts/recovery_finance_drill.py` 沿用其中的 PG 夾具 | 已明確注入資格埠 |
+| 完整 App，申辦由正式流程或合成種子登記 | `tests/modules` 的 `refund`、`aml_cft`、`bonus`、`recovery`、`service_cases`、`ux5_subscription` 子流程與 `finance_control/test_ux5_refund_guards.py`。`qa/test_ux_v4_finance.py`、`test_ux_v4_recovery.py`、`test_ux_v4_analytics.py`、`test_ux_v4_uat.py`。`tests/diagnostics/test_ux5_bonus_refund_chain.py`。`tests/e2e/ux4_uat/windows`、`tests/e2e/ux5_uat`、`tools/ux4-uat-remaining-windows` | 不需改動 |
+| 只註冊 M14，不核准也不出款 | `tests/modules/refund/test_refund_intent.py`（只退回修改）、`finance_control/test_ux5_payment_collection.py`、`finance_control/test_ux5_revenue_currency.py`、`tests/modules/finance/test_ux5_spending_postgres.py`、`qa/test_ux_v5_ledger.py`、`apps/admin/tests/ledger_bridge.py`、`tests/diagnostics/ux5-ledger-mixed-currency.py` | 不受影響 |
+
+### PostgreSQL 三個時點的拒絕
+
+原有 PG 案例只涵蓋未接來源與較新決議，AML 未通過、逾期、查詢例外與核准後遭拒付僅有記憶體版。`0f31be53` 補上 `test_a_refusal_at_each_release_check_is_durable_and_submits_nothing`，在核准、通路查詢後與提交前各觸發四種變化。每次拒絕後強制重啟資料庫再讀回，核對退款狀態與版本不變、沒有通路鍵、零提交、零分錄，拒付狀態保留，稽核不含來源例外內容。3 過，退出 0。在匯出副本停用資格與付款狀態檢查後，同三例皆敗，退出 1。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/finance_control/test_ux5_postgres_persistence.py -k refusal_at_each
 ```
 
 ### 母卡待辦
