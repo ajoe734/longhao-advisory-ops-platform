@@ -262,10 +262,15 @@ for (const [label, action] of [["請求釐清", "request_clarification"], ["重�
   test(`${action} uses the original command, locks both actions on unknown and replays only the original key`, async t => {
     const posts = [];
     const ui = await mount(t, request => {
-      if (request.method === "GET") return Response.json(action === "evaluate" ? withdrawn : view);
+      if (request.method === "GET") {
+        if (action === "evaluate") return Response.json(withdrawn);
+        // The recorded clarification belongs to run 4. A later run can request its own.
+        return Response.json(posts.length < 2 ? view : { ...view, version: 13, evaluation_version: 5 });
+      }
       posts.push(request);
       if (posts.length === 1) return new Response(null, { status: 503 });
-      return Response.json(view, { headers: { "Idempotency-Replayed": "true" } });
+      const saved = action === "evaluate" ? view : { ...view, version: 12, clarification_requested: true };
+      return Response.json(saved, { headers: { "Idempotency-Replayed": "true" } });
     });
     const send = button(await ui.open(), label);
     send.click();
