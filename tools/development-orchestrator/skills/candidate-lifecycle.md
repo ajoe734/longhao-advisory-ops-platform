@@ -110,6 +110,47 @@ recorded. After a decline the last evidence completes the task as usual.
 Requests and decisions are recorded in the existing append-only activity log.
 `done` reopen permissions and all review/CI/merge/acceptance gates stay intact.
 
+### Resuming acceptance after a repair reviewed by someone else
+
+When a reviewer has already ruled `reopened`, keep the complete request with the
+original delivery. If Supervisor changes the reviewer during the repair, a later
+merge can return from `blocked` to `acceptance` through the existing
+`resume-blocked` command with `TASK_RESUME_BASIS=merged_runtime_acceptance_ready`.
+Use the usual identity, dependency snapshot and blocker fingerprint. Before
+resuming, compare the original finding and evidence with the repair, regression
+results and reviewer findings for the new delivery. Leave the task blocked if
+any finding remains unresolved.
+
+The Supervisor projection and the locked command check the original reviewer's
+recorded decision, the subsequent Supervisor `reassign` naming the new reviewer
+and submitting owner, the handoff, independent approval and successful merge
+observation. Implementation reassignment is recorded in the activity log, which
+can include rotated segments. A note, a changed seat alone or an incomplete
+history cannot authorize recovery. Keep the approval receipt for the exact new
+SHA and generation. The command verifies both merges in Git and checks authorship,
+including former owners. Reusing any of the original SHA, generation or merge
+fails. Pending reviews, failed-evidence reviews and dependency receipts keep
+their existing rules.
+
+Only Supervisor may resume. The command resolves the observed blockers and
+restores evidence collection without changing the frozen delivery or awarding
+any key. Supervisor cannot decide, approve or record acceptance for this repair.
+
+#### DEV-FIX-MERGED-REOPEN-REVIEWER-20270102 verification and follow-up
+
+| Finding | Evidence and result |
+| --- | --- |
+| UX5-MATCH | On read-only `show` copies at `5f0687d5`, `acceptance_review_snapshot` succeeded but `review_allows_current_merge` rejected the change from Codex2 to Antigravity2. The original reviewer reopened #727 at 2026-12-29T17:32:24Z. Supervisor recorded the new assignment at 2026-12-30T00:14:22Z. The W05 fix and the 412/413 regression results are in [the merged verification table](../../../tests/modules/matching/ux5-match-acceptance.md#2026-12-30-w05-412-測試等待條件). The new approval covers `041d24b451` and #756 merged as `ec5beb8e53`. At `2b483bae`, `validate_merged_acceptance_resume` admitted the copy. |
+| UX5-CATALOG | The same reviewer remained assigned. The #765 copy had failed full CI, a cleared handoff and no merge. Both versions refused it. Resolve that delivery separately. |
+| Command and refusal checks | From `tools/development-orchestrator`, run `python3 -B -m unittest -v control_plane.tests.test_merged_reopen_reviewer_change`. At `61a63e9d` the two positive cases failed with exit 1. At `2b483bae` all eight tests passed with exit 0. They compare delivery fields after resume and board and log bytes on refusal. |
+
+After this fix merges and Supervisor loads the new release, Supervisor can
+resume UX5-MATCH through that route. Claude must verify the four artifacts of
+[run 53167792320](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53167792320)
+against `ec5beb8e535639738e1f5df523523993758eb2ae` before recording
+`operational_acceptance_sha` and `ux_v5_acceptance_report` on the original card.
+The tooling delivery in #789 grants neither key.
+
 ### Transferring an acceptance collection to another owner
 
 A merged task in `acceptance` can change its owner through the ordinary `reassign`
