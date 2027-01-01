@@ -271,3 +271,365 @@ export function judge(spec, r) {
     assert.equal(sig.can_retry,id==="failed");
   }
 }
+
+async function scenario(page, group, capture, rpc, subject) {
+  const ui = page.locator(".research-workbench");
+  const button = name => page.getByRole("button",{name,exact:true});
+  const click = name => button(name).click();
+  const visible = text => page.getByText(text).first().waitFor();
+  const sign = button("確認簽署（簽署後自動發布）");
+  const intent = page.getByLabel(/我已(重新)?檢視此版本/);
+  const visit = async (actor, path) => {
+    await page.goto(subject.origin + "/admin/?as=" + actor + "#" + path);
+    await page.waitForLoadState("networkidle");
+  };
+  const open = (actor=analyst) => visit(actor,"/reviews/"+subject.caseId);
+  const signing = () => visit(signer,"/report-versions/"+subject.versionId+"/sign");
+  const check = async () => {
+    await page.getByRole("button",{name:/^(查詢本人|重新查詢)簽署資格$/}).press("Enter");
+    await visible("整包預覽：");
+    await intent.waitFor();
+    assert.ok(await sign.isDisabled());
+  };
+  const agree = async () => {
+    assert.equal(await intent.isChecked(),false);
+    await intent.press("Space");
+    assert.ok(await sign.isEnabled());
+  };
+  async function command(label, suffix, expected=201) {
+    const [res] = await Promise.all([page.waitForResponse(r=>r.request().method()==="POST" && r.url().endsWith("/"+suffix)),click(label)]);
+    assert.equal(res.status(),expected,label+" "+res.status());
+    await page.waitForLoadState("networkidle");
+    return res.json();
+  }
+  const fields = async (form, values) => {
+    for (const [name,value] of Object.entries(values)) await form.locator('[name="'+name+'"]').fill(value);
+  };
+  async function adopt() {
+    const form=ui.locator("form").filter({has:button("採用此來源版本")});
+    await fields(form,{title:"合成研究",market:"TWSE",instrument_code:"2330",risks:"價格波動",audience:"合成研究訂戶",signal_text:"維持配置"});
+    await form.locator("select").selectOption("equity");
+    for(const box of await form.getByRole("checkbox").all()) await box.check();
+    await command("採用此來源版本","adopt-source");
+    await visible("需第二覆核");
+  }
+  const disposition = ui.getByLabel("覆核結果");
+  async function review(actor=reviewer, action="approve", reason="已核對數字、來源及風險", again=false) {
+    await open(actor);
+    await disposition.selectOption(action);
+    const form=ui.locator("form").filter({has:button("送出覆核")});
+    if (action==="approve") {
+      for(const box of await form.getByRole("checkbox").all()) await box.check();
+    } else {
+      if(again) await form.getByLabel("對應問題").selectOption({index:1});
+      await form.getByLabel("須補充或修正的內容").fill(reason);
+    }
+    await fields(form,{note:reason});
+    await command("送出覆核","review");
+    await visible("已記錄 v");
+  }
+  async function scopeAndFreeze(previous) {
+    await review("compliance-reviewer");
+    await open();
+    const form=ui.locator("form").filter({has:button("建立正式簽章包")});
+    if(previous) await form.locator("select").selectOption("update");
+    await fields(form,{rationale:"依合成估值與風險形成建議",signal_text:"【2330】核對後的合成建議",policy_id:crypto.randomUUID(),
+      policy_version:"v5-audience-1",service_codes:"SYNTHETIC_RESEARCH",restriction_policy_version:"v5-restriction-1",
+      ...(previous?{supersedes_recommendation_version_id:previous}:{})});
+    await command("建立正式簽章包","publication-scope");
+    if(!previous) await capture("scope");
+    await review();
+    await review("compliance-reviewer");
+    await open();
+    const freeze=button("確認內容並前往簽署");
+    assert.ok(await freeze.isDisabled());
+    await page.getByLabel("本版支持這次決策").press("Space");
+    await freeze.press("Enter");
+    await visible("將簽的精確版本");
+    subject.versionId = new URL(page.url()).hash.split("/")[2];
+  }
+  const upload = async (content, signal="【2330】增持，目標價 120 元", status=201) => {
+    const form=ui.locator(".research-revise form");
+    await form.locator("[name=file]").setInputFiles({name:"revision.md",mimeType:"text/markdown",buffer:Buffer.from(content)});
+    await fields(form,{change_summary:"修訂來源、風險及重要數值",signal_text:signal});
+    return command("上傳並建立新版本","research-versions",status);
+  };
+  async function answer(text) {
+    await ui.getByLabel("回覆與變更位置").fill(text);
+    await command("送回覆核","issue-responses");
+  }
+  const control = name => rpc({op:"control",name});
+  async function refresh(name) {
+    await control(name);
+    await click("重新載入結果");
+    await page.waitForLoadState("networkidle");
+  }
+  if(["original","policy","source"].includes(group)) {
+    await open();
+    if(group==="source") {
+      await ui.getByText("要求補充或不採用",{exact:true}).click();
+      await ui.getByLabel("須補充或修正的內容").fill("缺少營收依據");
+      await command("要求補充","return-to-source");
+      assert.ok(await button("採用此來源版本").isDisabled());
+      await capture("insufficient");
+      await answer("已補回營收公告與日期");
+      await adopt();
+      return capture("supplemented");
+    }
+    if(group==="original") await capture("source-ready");
+    await adopt();
+    if(group==="original") await capture("adopt");
+    await review();
+    if(group==="policy") return capture("one-review");
+    await capture("professional");
+    await scopeAndFreeze();
+    await capture("freeze");
+  } else if(group==="edit") {
+    await open();
+    const [download] = await Promise.all([page.waitForEvent("download"), click("下載目前預覽")]);
+    const bytes=readFileSync(await download.path());
+    await capture("download");
+    await ui.locator("[name=file]").setInputFiles({name:"bad.txt",mimeType:"text/plain",buffer:Buffer.from([255])});
+    await ui.locator("[name=change_summary]").fill("保留修改摘要");
+    await click("上傳並建立新版本");
+    await capture("parse");
+    await upload("合成私密範例 test@example.invalid",undefined,422);
+    await capture("private");
+    await upload(bytes,"合成草案：待覆核後再確認適用範圍",409);
+    await capture("unchanged");
+    await control("concurrent-edit");
+    const revision="來源：財報公告，目標價 120 元。結論：增持，風險 8%。";
+    await upload(revision,undefined,412);
+    await capture("base");
+    await click("重新套入仍有效內容");
+    assert.equal(await ui.locator("[name=change_summary]").inputValue(),"修訂來源、風險及重要數值");
+    await upload(revision);
+    await capture("diff");
+    await review();
+    return capture("recheck");
+  } else if(group==="issues") {
+    await review(reviewer,"return","請補風險來源");
+    await capture("return");
+    await open();
+    await answer("僅修正標題");
+    await open(reviewer);
+    await disposition.selectOption("approve");
+    assert.ok(await button("送出覆核").isDisabled());
+    await capture("irrelevant");
+    await review(reviewer,"return","補件與風險無關",true);
+    await capture("again");
+    await open();
+    await upload("風險來源：合成財報第 1 行，波動 8%。");
+    await answer("新版第 1 行補入風險來源");
+    await capture("answer");
+    await review();
+    return capture("resolved");
+  } else if(group==="end") {
+    await open();
+    await ui.getByText("要求補充或不採用",{exact:true}).click();
+    await ui.getByLabel("不採用理由").fill("時點已失效，不再衍生建議");
+    page.once("dialog",dialog=>dialog.accept());
+    await command("不採用並結束研究","not-adopt");
+    return capture("closed");
+  } else if(group==="change") {
+    await open();
+    await control("decision-change");
+    await page.reload();
+    await capture("changed");
+    await upload("依更正後資料重寫");
+    return capture("revised");
+  } else if(group==="waiting") {
+    await open(supervisor);
+    return capture("no-analyst");
+  } else if(group==="transfer") {
+    await open();
+    await capture("conflict");
+    await open(supervisor);
+    await ui.getByLabel("接手分析師").selectOption(subject.alternate);
+    await command("確認改派","assignment",200);
+    await capture("assign");
+    await open("analyst-2");
+    await ui.locator("[name=takeover_note]").fill("已重新核對本版數字、來源與風險");
+    await command("確認目前版本","takeover-confirmation");
+    await capture("takeover");
+    await open();
+    return capture("denied");
+  }
+  await signing();
+  if(group==="revoke") {
+    await page.getByLabel("資格憑證 ID").fill(crypto.randomUUID());
+    await click("查詢本人簽署資格");
+    await capture("identity");
+    await page.getByLabel("資格憑證 ID").fill("");
+  }
+  await check();
+  if(group==="batch") {
+    for(const summary of await page.locator('[aria-labelledby="sign-batch-title"] summary').all()) await summary.click();
+    for(const box of await page.getByLabel("納入本次簽署").all()) await box.check();
+    await agree();
+    await capture("select");
+    await control("batch-change");
+    await sign.click();
+    await capture("invalidated");
+    await check();
+    await visible("本次共簽署 2 件，排除 1 件");
+    await agree();
+    await sign.click();
+    await capture("exclude");
+    await refresh("batch-answer");
+    return capture("partial");
+  }
+  await agree();
+  if(group==="original") await capture("ready");
+  if(group==="revoke") {
+    await control("revoke");
+    await sign.click();
+    return capture("revoked");
+  }
+  if(group==="stale" || group==="replace") {
+    const initial=subject.versionId;
+    const previous=byVersion((await rpc({op:"snapshot"})).http,initial).recommendation_version_ids[0];
+    if(group==="stale") {
+      await control("concurrent-edit");
+      await sign.click();
+      await capture("superseded");
+      await open();
+      await capture("new-review");
+    } else {
+      await sign.click();
+      await visible("簽署處理中");
+      await refresh("outage");
+      await visible("發布阻塞");
+      await open();
+      await upload("修復時改寫的研究結論。");
+      await control("repair");
+      await signing();
+      await capture("replaced");
+    }
+    await review();
+    await scopeAndFreeze(previous);
+    await signing();
+    await check();
+    await agree();
+    if(group==="stale") return capture("reconfirm");
+    await sign.click();
+    await visible("簽署處理中");
+    await refresh("answer");
+    return capture("replacement");
+  }
+  if(group==="lost" || group==="retry") {
+    await control("lost_response");
+    await sign.click();
+    await click("查詢原筆簽署");
+    await visible("結果未知");
+    if(group==="lost") {
+      await capture("unknown");
+      await control("timeout");
+      await click("查詢原簽署");
+      await capture("unsettled");
+      await control("verified");
+      await click("查詢原簽署");
+      await capture("established");
+      await refresh("answer");
+      return capture("recovered");
+    }
+    await control("failed");
+    await click("查詢原簽署");
+    await capture("failed");
+    await click("返回簽署重試");
+    await check();
+    await agree();
+  }
+  await sign.click();
+  await visible("簽署處理中");
+  if(group==="original") await capture("accepted");
+  if(group==="hold") {
+    await refresh("outage");
+    await capture("blocked");
+    await refresh("repair");
+    return capture("repaired");
+  }
+  await refresh(group==="mismatch"?"mismatch":"answer");
+  await capture({original:"published",retry:"retried",mismatch:"isolated"}[group]);
+}
+
+async function collect(channel, origin, folder) {
+  assert.equal(process.platform,"win32");
+  assert.match(origin,/^http:\/\/127\.0\.0\.1:\d+$/);
+  const {chromium}=createRequire(resolve("product/apps/admin/package.json"))("playwright");
+  const browser=await chromium.launch({channel,headless:true});
+  const input=createInterface({input:process.stdin})[Symbol.asyncIterator]();
+  async function rpc(data) {
+    process.stdout.write(JSON.stringify(data)+"\n");
+    const message=JSON.parse((await input.next()).value);
+    if(message.error) throw Error(message.error);
+    return message.result;
+  }
+  try {
+    await rpc({op:"browser",version:browser.version(),channel,platform:process.platform});
+    for(const group of new Set(plan.map(s=>s.group))) {
+      const context=await browser.newContext({viewport:{width:1440,height:900},deviceScaleFactor:1,locale:"zh-TW",timezoneId:"Asia/Taipei"});
+      const page=await context.newPage();
+      page.setDefaultTimeout(12000);
+      const pending=plan.filter(s=>s.group===group);
+      const subject={origin};
+      const errors=[];
+      page.on("pageerror",e=>errors.push(e.message));
+      const record=async (spec, failure) => {
+        const file=spec.id+".png";
+        const image=await page.screenshot({path:resolve(folder,file),animations:"disabled"});
+        const dom=await page.evaluate(() => {
+          const button=[...document.querySelectorAll("button")].find(el=>el.innerText.includes("確認簽署（簽署後自動發布）"));
+          return {text:document.body.innerText,entry:location.pathname+location.search+location.hash,
+            width:document.documentElement.scrollWidth, facts:document.querySelectorAll("[data-fact]").length,
+            signDisabled:button?.disabled, intent:!!document.querySelector('.m07-panel input[type="checkbox"]:checked:not(.m07-items input)'),
+            viewport:[innerWidth,innerHeight,navigator.language,document.documentElement.lang,Intl.DateTimeFormat().resolvedOptions().timeZone]};
+        });
+        const snapshot=await rpc({op:"snapshot"});
+        const w=last(snapshot.http,bench)?.result;
+        const data={...subject,...dom,...snapshot,caseVersion:w?.case_version??subject.caseVersion,
+          versionId:spec.screen.startsWith("S06") && w?.review_case_id ? w.report?.current_version_id??null : subject.versionId,
+          id:spec.id,role:spec.role,file,image:sum(image),errors,assertions:[],focus:"",inViewport:false};
+        if(!failure) {
+          const locator=page.getByText(spec.expected[0]).first();
+          const box=await locator.boundingBox();
+          data.inViewport=!!box && box.y<900 && box.y+box.height>0 && box.x<1440 && box.x+box.width>0;
+          data.focus=await locator.innerText();
+          data.assertions=spec.expected.filter(word=>data.text.includes(word));
+          try { assert.deepEqual(errors,[]); judge(spec,data); } catch(e) { failure=e; }
+        }
+        await rpc({op:"row",data:{...data,status:failure?"failed":"passed",reason:failure?String(failure.stack).slice(0,1400):""}});
+        pending.shift();
+      };
+      try {
+        Object.assign(subject,await rpc({op:"start",group}));
+        await scenario(page,group,async id=>{
+          const spec=pending[0];
+          assert.equal(id,spec.id);
+          for(const word of spec.expected) await page.getByText(word).first().waitFor();
+          await page.waitForLoadState("networkidle");
+          await page.getByText(spec.expected[0]).first().evaluate(node=>node.scrollIntoView({block:"center"}));
+          await record(spec);
+        },rpc,subject);
+        assert.equal(pending.length,0);
+      } catch(e) {
+        if(!pending.length) throw e;
+        await record(pending[0],e);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); process.stdin.destroy(); }
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
+  const [action,...args]=process.argv.slice(2);
+  if(action==="plan") console.log(JSON.stringify(plan));
+  else if(action==="audit") {
+    const rows=JSON.parse(readFileSync(0,"utf8"));
+    assert.equal(rows.length,plan.length);
+    for(const [i,r] of rows.entries()) {
+      assert.equal(r.id,plan[i].id);
+      if(r.status==="passed") judge(plan[i],r);
+    }
+  } else if(action==="collect") await collect(...args);
+  else throw Error("unknown command");
+}

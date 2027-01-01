@@ -191,6 +191,13 @@ class Fixture:
                 status = desk.answer(version, request, "failed" if index else "verified",
                                      **({"bundle_manifest_sha256": "f" * 64} if name == "mismatch" else {}))
                 require(status == ("quarantined" if name == "mismatch" else "accepted"), "callback " + status)
+            if name == "outage":
+                # Same isolated scheduler fault as M's test_uc07_c_n01_a_repaired_bundle_store.
+                # Only exhaust retries; the real reader and system ticks decide the outcome.
+                def exhaust(state):
+                    for job in state.jobs.values():
+                        job.status, job.last_error_code = "dead_letter", "report_bundle_timeout"
+                world.modules["M08"].repository.atomic(exhaust)
             world.tick()
         else:
             raise ValueError("unknown upstream operation")
@@ -274,3 +281,244 @@ def hosted(fixture):
             server.shutdown()
             thread.join()
             fixture.close()
+
+
+def png(path, width, height):
+    """Read the whole 8-bit raster, including chunk CRCs and scanlines."""
+    data = path.read_bytes()
+    require(data.startswith(b"\x89PNG\r\n\x1a\n"), "PNG signature")
+    pos, compressed, stride = 8, bytearray(), 0
+    while pos < len(data):
+        require(pos + 12 <= len(data), "PNG chunk")
+        n, tag = struct.unpack_from(">I4s", data, pos)
+        start, stop = pos + 8, pos + 8 + n
+        require(stop + 4 <= len(data) and zlib.crc32(data[pos + 4:stop]) == int.from_bytes(data[stop:stop + 4], "big"), "PNG CRC")
+        if tag == b"IHDR":
+            require(pos == 8 and n == 13, "PNG header")
+            w, h, depth, color, *rest = struct.unpack(">IIBBBBB", data[start:stop])
+            require((w, h, depth, rest) == (width, height, 8, [0, 0, 0]) and color in (2, 6), f"PNG is not {width}x{height}")
+            stride = w * (3 if color == 2 else 4) + 1
+        elif tag == b"IDAT":
+            compressed.extend(data[start:stop])
+        elif tag == b"IEND":
+            require(stop + 4 == len(data) and not n, "PNG trailer")
+            break
+        pos = stop + 4
+    else:
+        raise ValueError("PNG trailer")
+    decoder = zlib.decompressobj()
+    pixels = decoder.decompress(bytes(compressed), stride * height + 1)
+    require(stride and decoder.eof and not decoder.unused_data and len(pixels) == stride * height
+            and all(kind <= 4 for kind in pixels[::stride]), "PNG scanlines")
+
+
+def plan():
+    rows = json.loads(subprocess.check_output(["node", DRIVER, "plan"]))
+    require(len(rows) == len({r["id"] for r in rows}) == 51, "inventory")
+    require(Counter(r["screen"] for r in rows if r["state"]) ==
+            {"S06.1": 5, "S06.2": 4, "S07.1": 4, "S07.2": 4}, "17 states")
+    return rows
+
+
+def initialize(root, meta, specs):
+    root.mkdir(exist_ok=False)
+    for channel in CHANNELS:
+        folder = root / channel
+        folder.mkdir()
+        for spec in specs:
+            (folder / (spec["id"] + ".json")).write_bytes(encoded(dict(
+                **meta, channel=channel, id=spec["id"], status="not_run", reason="尚未執行或前序步驟失敗")))
+        (folder / "browser.json").write_bytes(encoded(dict(**meta, channel=channel, exit=None, build=None)))
+
+
+def run_browser(channel, meta, specs, build):
+    fixture = Fixture()
+    folder = OUT / channel
+    info = dict(**meta, channel=channel, build=build, exit=None)
+    seen = set()
+    try:
+        with hosted(fixture) as origin, subprocess.Popen(
+            ["node", DRIVER, "collect", channel, origin, folder], text=True, encoding="utf-8",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as proc:
+            for line in proc.stdout:
+                msg = json.loads(line)
+                op, result = msg.pop("op"), None
+                try:
+                    if op == "browser":
+                        require(msg["channel"] == channel and msg["platform"] == "win32", "browser")
+                        info.update(msg, origin=origin)
+                    elif op == "start":
+                        result = fixture.start(msg["group"])
+                        result.update(origin=origin)
+                    elif op == "control":
+                        result = fixture.control(msg["name"])
+                    elif op == "snapshot":
+                        result = fixture.snapshot()
+                    elif op == "row":
+                        row = msg["data"]
+                        key = row["id"]
+                        require(key not in seen and any(s["id"] == key and s["group"] == fixture.group for s in specs), "row")
+                        seen.add(key)
+                        row.update(meta, channel=channel, build=build, browser=info["version"])
+                        (folder / (key + ".json")).write_bytes(encoded(row))
+                        print(channel, key, row["status"], row["reason"][:180], flush=True)
+                    else:
+                        raise ValueError("unrecognized driver command")
+                    reply = dict(result=result)
+                except Exception as exc:
+                    reply = dict(error=f"{type(exc).__name__} {str(exc)[:350]}")
+                proc.stdin.write(json.dumps(reply) + "\n")
+                proc.stdin.flush()
+            info["exit"] = proc.wait()
+    except Exception as exc:
+        info["error"] = str(exc)[:350]
+        info["exit"] = 2
+    finally:
+        (folder / "browser.json").write_bytes(encoded(info))
+
+
+def collect(meta, specs):
+    require(sys.platform == "win32" and os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("RUNNER_OS") == "Windows",
+            "hosted Windows only")
+    require(os.environ["GITHUB_RUN_ID"] == meta["run"] and os.environ["GITHUB_RUN_ATTEMPT"] == meta["attempt"]
+            and os.environ["TOOL_SHA"] == meta["tool"], "runtime mismatch")
+    build = checkouts(meta)
+    sys.path[:0] = [str(Path("product").resolve()), str(Path("product/apps/api/src").resolve())]
+    for channel in CHANNELS:
+        run_browser(channel, meta, specs, build)
+        require(checkouts(meta) == build, "product changed during run")
+
+
+def summarize(root, meta, specs):
+    """Recompute the entire review index, including the failed and unexecuted rows."""
+    rows, browsers = [], {}
+    for channel in CHANNELS:
+        folder = root / channel
+        browsers[channel] = digest(folder / "browser.json")
+        for spec in specs:
+            path = folder / (spec["id"] + ".json")
+            data = read(path)
+            image = path.with_suffix(".png")
+            rows.append(dict(**spec, channel=channel, status=data["status"], reason=data["reason"],
+                             trace=digest(path), image=digest(image) if image.is_file() else None))
+    return dict(**meta, browsers=browsers, rows=rows)
+
+
+def report(receipt):
+    lines = ["# UX5-RESEARCH 合成環境收證", "",
+             f"產品 M `{receipt['product']}`　工具 `{receipt['tool']}`",
+             f"執行 {receipt['run']}，第 {receipt['attempt']} 次。Windows Chrome 和 Edge，繁中 1440×900。",
+             "固定版差異表見 tests/modules/research/ux5-research.md。請逐圖核對同名 JSON 中的實際 HTTP、原鍵、角色、版本與可見內容。",
+             "此清單供 Claude 獨審及母卡驗收，不代表正式簽章、供應商接線或公司法遵核定。", ""]
+    for channel in CHANNELS:
+        rows = [r for r in receipt["rows"] if r["channel"] == channel]
+        counts = Counter(row["status"] for row in rows)
+        lines.extend([f"## {channel}", "",
+                      f"通過 {counts['passed']}，失敗 {counts['failed']}，未跑 {counts['not_run']}", "",
+                      "|流程|畫面|狀態或操作|角色|結果|原圖與請求|", "|---|---|---|---|---|---|"])
+        for row in rows:
+            key = row["id"]
+            image = f"[圖]({channel}/{key}.png)" if row["image"] else "無圖"
+            lines.append(f"|{row['flow']}|{row['screen']}|{row['state'] or row['expected'][0]}|{row['role']}|"
+                         f"{row['status']}|{image} [{key}]({channel}/{key}.json)|")
+        lines.append("")
+    return "\n".join(lines).encode()
+
+
+def seal(root, meta, specs):
+    receipt = summarize(root, meta, specs)
+    (root / "report.md").write_bytes(report(receipt))
+    receipt["report"] = digest(root / "report.md")
+    (root / "receipt.json").write_bytes(encoded(receipt))
+    return digest(root / "receipt.json")
+
+
+def verify(root, meta, specs, checksum):
+    path = root / "receipt.json"
+    require(re.fullmatch("[a-f0-9]{64}", checksum) and checksum == digest(path), "console SHA256")
+    receipt = read(path)
+    computed = summarize(root, meta, specs)
+    require(report(computed) == (root / "report.md").read_bytes(), "report")
+    require(receipt == dict(computed, report=digest(root / "report.md")), "inventory, row order or hash")
+    files = {"receipt.json", "report.md"}
+    build, failed = None, False
+    for channel in CHANNELS:
+        folder = root / channel
+        info = read(folder / "browser.json")
+        files.add(f"{channel}/browser.json")
+        identity_fields = dict(**meta, channel=channel)
+        require(all(info[k] == v for k, v in identity_fields.items()), "browser identity")
+        traces, cases, pictures = [], {}, set()
+        if info["exit"] != 0:
+            failed = True
+        for spec in specs:
+            key = spec["id"]
+            data = read(folder / (key + ".json"))
+            files.add(f"{channel}/{key}.json")
+            require(all(data[k] == v for k, v in dict(**identity_fields, id=key).items()), "row identity")
+            status = data["status"]
+            require(status in ("passed", "failed", "not_run"), "status")
+            traces.append(data)
+            if status != "passed":
+                failed = True
+                require(data["reason"], "missing failure reason")
+            if status == "not_run":
+                require("file" not in data and "http" not in data, "not_run contains capture")
+                continue
+            require(re.fullmatch("[0-9a-f]{64}", info["build"]) and info["platform"] == "win32"
+                    and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", info["version"])
+                    and re.fullmatch(r"http://127\.0\.0\.1:\d+", info["origin"]), "Windows browser record")
+            build = build or info["build"]
+            require(data["build"] == info["build"] == build and data["browser"] == info["version"]
+                    and data["origin"] == info["origin"], "mixed build/browser")
+            require(data["file"] == key + ".png", "wrong image name")
+            image = folder / data["file"]
+            files.add(f"{channel}/{image.name}")
+            require(data["image"] == digest(image), "image digest")
+            png(image, 1440, 900)
+            if status == "passed":
+                require(not data["reason"] and not data["errors"] and data["image"] not in pictures, "invalid pass")
+                pictures.add(data["image"])
+                group = spec["group"]
+                previous = cases.get(group)
+                if previous:
+                    require(previous["caseId"] == data["caseId"] and
+                            data["http"][:len(previous["http"])] == previous["http"], "case or HTTP discontinuity")
+                cases[group] = data
+        # Re-evaluate the same assertions against the archived DOM / actual handler results.
+        subprocess.run(["node", DRIVER, "audit"], input=encoded(traces), check=True)
+    require(files == {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}, "unexpected evidence")
+    return 1 if failed else 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("init", "collect", "seal", "verify"))
+    parser.add_argument("--root", type=Path, default=OUT)
+    parser.add_argument("--tool-sha", required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--attempt", required=True)
+    parser.add_argument("--sha256", default="")
+    args = parser.parse_args()
+    meta = identity(args.tool_sha, args.run, args.attempt)
+    specs = plan()
+    if args.action == "init":
+        initialize(args.root, meta, specs)
+        return 0
+    if args.action == "verify":
+        return verify(args.root, meta, specs, args.sha256)
+    if args.action == "collect":
+        require(args.root == OUT, "collection directory")
+        collect(meta, specs)
+    checksum = seal(args.root, meta, specs)
+    print("Receipt SHA256", checksum, flush=True)
+    return verify(args.root, meta, specs, checksum)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print(type(error).__name__, str(error)[:600], file=sys.stderr)
+        sys.exit(2)
