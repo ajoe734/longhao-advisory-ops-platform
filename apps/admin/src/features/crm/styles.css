@@ -106,10 +106,12 @@
 }
 
 .m10-contact-form > label > :is(input, select, textarea) {
+  width: 100%;
   min-width: 0;
 }
 
-.m10-contact-form > label > :is(input, select) {
+.m10-contact-form > label > :is(input, select),
+.m10-contact-form > button {
   min-height: var(--control-height);
 }
 
