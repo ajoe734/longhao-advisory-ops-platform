@@ -59,3 +59,26 @@ test("reject changed report, advice, channel text, audience, version, absent rev
     const pair=bundle(); change(...pair); assert.throws(()=>exactPackage(...pair));
   }
 });
+
+test("transfer binds the supervisor's case version and available assignee to the following GET",()=>{
+  const spec=plan.find(s=>s.id==="assign");
+  const r=sample();
+  Object.assign(r,{role:spec.role,id:spec.id,entry:"/admin/?as=research-supervisor#/reviews/"+r.caseId,
+    assertions:spec.expected,text:spec.expected.join("\n"),focus:spec.expected[0],alternate:randomUUID(),versionId:randomUUID()});
+  const before={...r.http[0],actor:spec.role,actorId:randomUUID(),result:{case_version:1,
+    eligibility:{available_analysts:[{actor_id:r.alternate}]}}};
+  const path="/api/v1/review-cases/"+r.caseId+"/assignment";
+  r.http.push(before,{...before,path,url:path,method:"POST",version:'"1"',body:{assignee_id:r.alternate},
+    key:"assign-once",result:{assignee_id:r.alternate}},
+    {...before,result:{review_case_id:r.caseId,case_version:2,report:{current_version_id:r.versionId},
+      takeover:{required:true},allowed_publication_scope:false}});
+  judge(spec,r);
+  for(const change of [
+    a=>a.http[2].version='"2"',a=>a.http[2].body.assignee_id=randomUUID(),
+    a=>a.http[1].result.eligibility.available_analysts=[],a=>a.http.pop(),a=>a.http[3].result.takeover.required=false,
+  ]) {
+    const copy=structuredClone(r);
+    change(copy);
+    assert.throws(()=>judge(spec,copy));
+  }
+});

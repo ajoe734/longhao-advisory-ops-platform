@@ -47,3 +47,9 @@ python -B run_research.py verify --root "$UNPACKED/evidence" \
 |base.json 只有「比較差異」|先按比較，再驗重新套入與實際新基底。|
 |return.json 在收合的歷史與當前問題同時命中文字|所有文字只定位可見節點，仍要通過 innerText 與視窗位置檢查。|
 |conflict.png 之後無新列，首輪只在結束時寫瀏覽器資訊，重驗報錯|同一建置分組啟動獨立宿主與瀏覽器，兩端並行。逐組先記錄版本與來源，單組逾時保留未跑並繼續，仍以兩端全部 102 列嚴格判決。|
+
+## 第二輪及改派定位
+
+[53213540708/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53213540708) 工具 `f8e091a9d22e41edca7dd5067a8fc1474508ed48`，收據 `aee8796e567a54a36269353a4dc493efcea864aa22176d31d656aba062decc29`。兩端各 48 過、0 敗、3 未跑，離線 verify 退出 1。首輪四項已雙端通過，單組中斷不影響其餘流程。transfer 兩端都在 conflict 後中斷，assign、takeover、denied 不能算通過。
+
+最小重現為 Fixture.start("transfer") 後依次開承辦人與主管工作頁，以主管讀到的 case_version 對 assignment 送分析師乙，再由乙確認 takeover-confirmation，原人重讀。程序內相同正式路由為 200、201、404。Windows 的 console.txt 顯示 80 秒時 HTTP 主機閒置、Python 在等驅動器，尚無證據指向產品。改由實際表單選人與鍵盤送出，等畫面顯示接手需求。實際 HTTP 內容由宿主保留，驅動器不再重讀未使用的 response body。新增測試核對主管實際版本、合格清單、接手人與重讀結果。已用第二輪原件離線重驗全部 96 筆既有通過列及新增的簽署與批次比對，仍嚴格拒絕缺六列的整輪。

@@ -205,7 +205,22 @@ export function judge(spec, r) {
   if (id==="changed") assert.ok(!w.allowed_publication_scope && w.source_changes.fields.some(f=>f.field==="rationale" && f.before!==f.after));
   if (id==="revised") assert.ok(!w.source_changes && w.stage==="review_required");
   if (id==="conflict") assert.ok(!w.allowed_upload && w.eligibility.own_denial==="RESEARCH_INSTRUMENT_CONFLICT");
-  if (id==="takeover") assert.ok(w.takeover.confirmed_at && w.allowed_publication_scope && event.body.report_version_id===r.versionId);
+  if (spec.group==="transfer" && id!=="conflict") {
+    const [assignment] = posts(http,"assignment");
+    const seen = last(http.slice(0,http.indexOf(assignment)),bench);
+    assert.equal(seen.actor,supervisor);
+    assert.ok(seen.result.eligibility.available_analysts.some(a=>a.actor_id===r.alternate));
+    assert.equal(assignment.version,JSON.stringify(String(seen.result.case_version)));
+    assert.equal(assignment.body.assignee_id,r.alternate);
+    assert.equal(assignment.result.assignee_id,r.alternate);
+    assert.equal(assignment.status,200);
+    if (id==="assign") assert.ok(w.takeover.required && !w.allowed_publication_scope);
+    if (id==="takeover") {
+      assert.equal(event.actorId,r.alternate);
+      assert.ok(w.takeover.confirmed_at && w.allowed_publication_scope && event.body.report_version_id===r.versionId);
+    }
+    if (id==="denied") assert.ok(!value.versions && !r.text.includes("synthetic Pantheon research artifact"));
+  }
   if (id==="no-analyst") assert.ok(w.eligibility.awaiting_qualified_analyst && !w.eligibility.available_analysts.length);
   if (id==="identity") assert.ok(value.signing_qualification.qualified && r.signDisabled);
   if (["revoked","superseded"].includes(id)) {
@@ -243,7 +258,10 @@ export function judge(spec, r) {
     assert.deepEqual(request.body.items.map(a=>a.report_version_id),r.versions.slice(0,2));
     assert.equal(request.body.exclusions.length,1);
     assert.equal(request.body.exclusions[0].report_version_id,r.versions[2]);
-    assert.ok(request.body.exclusions[0].reason_code);
+    assert.equal(request.body.exclusions[0].reason_code,"research_blocked");
+    const receipt = last(http,"signing-batches/"+request.result.id).result;
+    assert.deepEqual(receipt.exclusions,request.body.exclusions);
+    assert.deepEqual(receipt.items.map(a=>a.state),id==="partial"?["verified","failed"]:["waiting","waiting"]);
   } else {
     const attempts=posts(http,"signature");
     assert.equal(attempts.length,n);
@@ -256,6 +274,14 @@ export function judge(spec, r) {
       assert.equal(detail.result.correlation_id,attempts[0].correlation);
       for (const q of posts(http,query)) assert.equal(q.body.signature_request_id,sig.attempts[0].signature_request_id);
     }
+  }
+  const command = batch ? posts(http,"signing-batches")[0] : last(http,"signature");
+  const confirmed = batch ? command.body.items[0] : command.body;
+  assert.equal(result.report_content_sha256,confirmed.report_content_sha256);
+  assert.equal(result.bundle_manifest_sha256,confirmed.bundle_manifest_sha256);
+  if (!batch && command.status===202) {
+    assert.equal(command.result.subject_id,r.versionId);
+    assert.equal(command.result.id,sig.attempts.at(-1).signature_request_id);
   }
   if (signed) {
     assert.ok(sig.evidence.matches_report);
@@ -300,9 +326,8 @@ async function scenario(page, group, capture, rpc, subject) {
   async function command(label, suffix, expected=201) {
     const [res] = await Promise.all([page.waitForResponse(r=>r.request().method()==="POST" && r.url().endsWith("/"+suffix)),click(label)]);
     assert.equal(res.status(),expected,label+" "+res.status());
-    const body=await res.json();
+    // The app is the sole consumer of the response body. Judge the bytes recorded by the host.
     await page.waitForLoadState("networkidle");
-    return body;
   }
   const fields = async (form, values) => {
     for (const [name,value] of Object.entries(values)) await form.locator('[name="'+name+'"]').fill(value);
@@ -447,10 +472,20 @@ async function scenario(page, group, capture, rpc, subject) {
   } else if(group==="transfer") {
     await open();
     await capture("conflict");
+    // Re-enter the same case with the supervisor's own app session. Wait for the
+    // rendered handover, including the follow-up GET, before changing actor again.
+    console.error("transfer: opening supervisor case");
+    await page.goto("about:blank");
     await open(supervisor);
-    await ui.getByLabel("接手分析師").selectOption(subject.alternate);
-    await command("確認改派","assignment",200);
+    const assignee=ui.locator('form').filter({has:button("確認改派")}).locator("select");
+    await assignee.selectOption({value:subject.alternate});
+    assert.equal(await assignee.inputValue(),subject.alternate);
+    console.error("transfer: submitting assignment");
+    await button("確認改派").press("Enter");
+    await visible("待接手確認");
+    console.error("transfer: received takeover requirement");
     await capture("assign");
+    console.error("transfer: opening assignee case");
     await open("analyst-2");
     await ui.locator("[name=takeover_note]").fill("已重新核對本版數字、來源與風險");
     await command("確認目前版本","takeover-confirmation");
@@ -618,6 +653,7 @@ async function collect(channel, origin, folder, group) {
         },rpc,subject);
         assert.equal(pending.length,0);
       } catch(e) {
+        console.error("Scenario error",group,pending[0]?.id,String(e).slice(0,300));
         if(!pending.length) throw e;
         await record(pending[0],e);
       } finally { await context.close(); }
