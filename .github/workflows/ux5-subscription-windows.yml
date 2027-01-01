@@ -25,7 +25,7 @@ jobs:
       run:
         shell: bash
     env:
-      PRODUCT_SHA: 18fa6b77ae42e27f3bc12a7f709d011ba43b42c8
+      PRODUCT_SHA: 23ea2716f75d9005f353707b8cdbd6fbc7df1f28
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PYTHONUTF8: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -119,12 +119,13 @@ jobs:
             console.txt
             verify.txt
             evidence/
-      # The steps above answer for the tool. The receipt keeps every product failure as failed.
-      # This one is red as soon as the product fails in any other way than the registered one.
-      - name: Product verdict against the registered defects
+      - name: Strict product verdict after archiving
+        if: always() && steps.verify.outputs.digest != ''
+        env:
+          RECEIPT_SHA256: ${{ steps.verify.outputs.digest }}
         run: |
           set -euo pipefail
           cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
-          python -B tool/tools/ux5-subscription-windows/run_subscription.py verdict --check-known-defects \
+          python -B tool/tools/ux5-subscription-windows/run_subscription.py verdict \
             --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
-            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha256 "${{ steps.verify.outputs.digest }}"
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha256 "$RECEIPT_SHA256"

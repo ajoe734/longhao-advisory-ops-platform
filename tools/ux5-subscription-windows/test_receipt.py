@@ -58,7 +58,7 @@ def cached_png(path, width, height):
         raise fault
 
 
-def observation(want, state):
+def observation(want, state, width, height):
     """What the page would report if it showed exactly what the plan asks for."""
     controls = {}
     def put(key, **more):
@@ -71,12 +71,10 @@ def observation(want, state):
         put(key, value=value)
     for key in want["checked"]:
         put(key, checked=True)
-    if "offered" in want:
-        put("button:" + want["offered"].split("|")[-1])
     text = " ".join(want["texts"])
     return dict(texts=[dict(text=t, exposed=True) for t in want["texts"]], text=text, page=text, controls=list(controls.values()),
                 blocking=want.get("blocking", []), route=state["route"], role=state["as"], language="zh-TW", lang="zh-Hant",
-                zone="Asia/Taipei", viewport=[1440, 900, 1], width=[1440, 1440])
+                zone="Asia/Taipei", viewport=[width, height, 1], width=[width, width])
 
 
 def tap(marks=("", "")):
@@ -115,16 +113,19 @@ class Receipt(unittest.TestCase):
                 seed += 1
                 (self.root / FOLDER / f"{image}-{width}.png").write_bytes(raster(width, height, seed))
         self.traces = {}
-        for name, state in PLAN.items():
-            shots = []
-            for want in state["shots"]:
-                seed += 1
-                file = f"{name}-{want['name']}.png"
-                (self.root / file).write_bytes(raster(1440, 900, seed))
-                shots.append(dict(name=want["name"], file=file, sha256=runner.digest(self.root / file), **observation(want, state)))
-            self.traces[name] = dict(id=name, meta=self.meta, steps=["開啟"], errors=[], toolErrors=[], mismatch="", shots=shots,
-                                     calls=[dict(method="GET", path=path, status=200) for path in state["reads"]])
-            self.write(name, self.traces[name])
+        for width, height in runner.SIZES:
+            for name, state in PLAN.items():
+                key = f"{name}-{width}"
+                shots = []
+                for want in state["shots"]:
+                    seed += 1
+                    file = f"{key}-{want['name']}.png"
+                    (self.root / file).write_bytes(raster(width, height, seed))
+                    shots.append(dict(name=want["name"], file=file, sha256=runner.digest(self.root / file),
+                                      **observation(want, state, width, height)))
+                self.traces[key] = dict(id=name, size=f"{width}x{height}", meta=self.meta, steps=state["steps"], errors=[],
+                                        toolErrors=[], mismatch="", shots=shots, calls=state["calls"])
+                self.write(key, self.traces[key])
         self.console = self.seal()
 
     def write(self, name, data):
@@ -146,19 +147,29 @@ class Receipt(unittest.TestCase):
             self.verify()
         receipt = self.verify(self.seal())
         self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("failed", "not_judged"))
+        self.assertEqual(runner.verdict(receipt), 2)
         self.assertRegex(" ".join(receipt["errors"]), pattern)
         return receipt
 
-    def test_complete_evidence_lists_26_images_and_13_states(self):
+    def test_complete_evidence_lists_13_layout_images_and_13_states_per_size(self):
         receipt = self.verify()
         self.assertEqual((receipt["tool_check"], receipt["product_verdict"], receipt["errors"]), ("passed", "passed", []))
         self.assertEqual(receipt["counts"], dict(layout=dict(passed=2, failed=0, not_run=0, tool_error=0),
-                                                 states=dict(passed=13, failed=0, not_run=0, tool_error=0)))
+                                                 states=dict(passed=26, failed=0, not_run=0, tool_error=0)))
         images = [image for row in receipt["layout"] for image in row["images"]]
         self.assertEqual([len(row["images"]) for row in receipt["layout"]], [13, 13])
         self.assertEqual(len({image["sha256"] for image in images}), 26)
         self.assertTrue(all(receipt["files"][image["file"]] == image["sha256"] for image in images))
         self.assertEqual(receipt["meta"], self.meta)
+        for size in ("1440x900", "1280x800"):
+            rows = [row for row in receipt["states"] if row["size"] == size]
+            self.assertEqual([row["id"] for row in rows], list(PLAN))
+            for row in rows:
+                self.assertTrue(row["checks"] and all(row["checks"].values()))
+                self.assertIn(row["key"] + ".json", receipt["files"])
+                self.assertTrue(row["shots"])
+                for shot in row["shots"]:
+                    self.assertEqual(shot["sha256"], receipt["files"][shot["file"]])
 
     # ---- mixed versions
     def test_product_is_fixed_and_every_sha_is_complete(self):
@@ -173,7 +184,7 @@ class Receipt(unittest.TestCase):
             other = {**self.meta, key: value}
             with self.subTest(key), self.assertRaisesRegex(ValueError, "mismatch"):
                 self.verify(meta=other)
-            for name, data in (("driver", self.driver), ("browser", runner.read(self.root / "browser.json")), ("denied", self.traces["denied"])):
+            for name, data in (("driver", self.driver), ("browser", runner.read(self.root / "browser.json")), ("denied-1280", self.traces["denied-1280"])):
                 with self.subTest(key + " in " + name):
                     self.write(name, {**data, "meta": other})
                     with self.assertRaisesRegex(ValueError, "binding|target"):
@@ -198,7 +209,7 @@ class Receipt(unittest.TestCase):
 
     # ---- missing, duplicate and damaged images
     def test_a_missing_image(self):
-        for name in (FOLDER + "/S04.2-denied-1280.png", "denied-denied.png"):
+        for name in (FOLDER + "/S04.2-denied-1280.png", "denied-1440-denied.png", "denied-1280-denied.png"):
             data = (self.root / name).read_bytes()
             (self.root / name).unlink()
             with self.subTest(name):
@@ -208,7 +219,7 @@ class Receipt(unittest.TestCase):
 
     def test_a_duplicate_image(self):
         first = (self.root / FOLDER / "S04.1-1440.png").read_bytes()
-        for name in (FOLDER + "/S04.3-1440.png", "refund-timeline.png"):
+        for name in (FOLDER + "/S04.3-1440.png", "refund-1440-timeline.png"):
             data = (self.root / name).read_bytes()
             (self.root / name).write_bytes(first)
             with self.subTest(name):
@@ -218,27 +229,27 @@ class Receipt(unittest.TestCase):
 
     def test_two_states_cannot_claim_one_layout_image(self):
         shared = FOLDER + "/S04.2-denied-1440.png"
-        for name in ("denied", "undecided"):
+        for name in ("denied-1440", "undecided-1440"):
             trace = self.traces[name]
             (self.root / trace["shots"][0]["file"]).unlink()
             trace["shots"][0].update(file=shared, sha256=runner.digest(self.root / shared))
             self.write(name, trace)
-            if name == "denied":
+            if name == "denied-1440":
                 self.console = self.seal()
                 self.assertEqual(self.verify()["product_verdict"], "passed")
-        self.rejected("已是 undecided 的原件")
+        self.rejected("已是 undecided-1440 的原件")
 
     def test_a_state_cannot_use_the_smaller_layout_image(self):
-        trace = self.traces["denied"]
+        trace = self.traces["denied-1440"]
         (self.root / trace["shots"][0]["file"]).unlink()
         small = FOLDER + "/S04.2-denied-1280.png"
         trace["shots"][0].update(file=small, sha256=runner.digest(self.root / small))
-        self.write("denied", trace)
+        self.write("denied-1440", trace)
         self.rejected("圖名")
 
     def test_a_digest_that_does_not_match(self):
-        (self.root / "denied-denied.png").write_bytes(raster(1440, 900, 9999))
-        self.rejected("摘要不符 denied-denied.png")
+        (self.root / "denied-1440-denied.png").write_bytes(raster(1440, 900, 9999))
+        self.rejected("摘要不符 denied-1440-denied.png")
 
     def test_wrong_size_and_damaged_png(self):
         path = self.root / FOLDER / "S04.1-1440.png"
@@ -268,6 +279,7 @@ class Receipt(unittest.TestCase):
         receipt = self.layout(("", "skip"), 0)
         self.assertEqual([row["status"] for row in receipt["layout"]], ["passed", "not_run"])
         self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "incomplete"))
+        self.assertEqual(runner.verdict(receipt), 1)
 
     def test_a_product_failure_is_kept_apart_from_the_tool(self):
         for image in list((self.root / FOLDER).glob("S04.3*-1280.png")):
@@ -295,26 +307,67 @@ class Receipt(unittest.TestCase):
 
     # ---- states
     def test_a_state_without_an_observation_is_not_run(self):
-        (self.root / "refund.json").unlink()
-        (self.root / "refund-timeline.png").unlink()
+        (self.root / "refund-1440.json").unlink()
+        (self.root / "refund-1440-timeline.png").unlink()
         receipt = self.verify(self.seal())
         self.assertEqual(receipt["product_verdict"], "incomplete")
+        self.assertEqual(runner.verdict(receipt), 1)
+        self.assertEqual(receipt["counts"]["states"]["passed"], 25)
         self.assertEqual([(row["id"], row["reason"]) for row in receipt["states"] if row["status"] == "not_run"], [("refund", "沒有此狀態的觀察")])
 
     def test_a_failed_state_keeps_its_steps_and_cannot_be_edited_to_pass(self):
-        trace = self.traces["denied"]
+        trace = self.traces["denied-1440"]
         trace["shots"][0]["controls"] = []
-        self.write("denied", trace)
+        self.write("denied-1440", trace)
         console = self.seal()
         receipt = self.verify(console)
         self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "failed"))
         self.assertIn("重現 S04.2 無權限", (self.root / "report.md").read_text(encoding="utf-8"))
         row = next(row for row in receipt["states"] if row["id"] == "denied")
-        self.assertEqual((row["status"], row["steps"]), ("failed", ["開啟"]))
+        self.assertEqual((row["status"], row["steps"]), ("failed", PLAN["denied"]["steps"]))
         row.update(status="passed", reason="")
         self.write("receipt", receipt)
         with self.assertRaisesRegex(ValueError, "receipt differs"):
             self.verify(runner.digest(self.root / "receipt.json"))
+
+    def test_missing_assertion_steps_or_http_cannot_pass(self):
+        trace = self.traces["denied-1280"]
+        self.assertEqual(trace["calls"][-1]["status"], 200)
+        self.assertTrue(trace["calls"][-1]["path"].endswith("/company-acceptance"))
+        for change in (dict(steps=[]), dict(calls=trace["calls"][:-1]), dict(calls=[]),
+                       dict(calls=[trace["calls"][0], {**trace["calls"][1], "response": None}]),
+                       dict(shots=[{**trace["shots"][0], "texts": []}])):
+            with self.subTest(change=list(change)):
+                self.write("denied-1280", {**trace, **change})
+                receipt = self.verify(self.seal())
+                self.assertEqual(runner.verdict(receipt), 1)
+                self.assertEqual([row["key"] for row in receipt["states"] if row["status"] == "failed"], ["denied-1280"])
+        self.write("denied-1280", trace)
+        receipt = self.verify(self.seal())
+        receipt["states"][-1]["checks"].popitem()
+        self.write("receipt", receipt)
+        with self.assertRaisesRegex(ValueError, "receipt differs"):
+            self.verify(runner.digest(self.root / "receipt.json"))
+
+    def test_state_size_cannot_be_swapped(self):
+        self.write("denied-1280", self.traces["denied-1440"])
+        with self.assertRaisesRegex(ValueError, "state binding"):
+            self.seal()
+
+    def test_timeout_retains_failed_state_and_later_observations(self):
+        key = "denied-1440"
+        trace = self.traces[key]
+        image = self.root / trace["shots"][0]["file"]
+        image.rename(self.root / (key + "-failure.png"))
+        self.write(key, {**trace, "shots": [], "steps": trace["steps"][:-1], "mismatch": trace["steps"][-2]})
+        receipt = self.verify(self.seal())
+        self.assertEqual(runner.verdict(receipt), 1)
+        denied = next(row for row in receipt["states"] if row["key"] == key)
+        self.assertEqual(denied["failure"], key + "-failure.png")
+        self.assertIn("轉授權角色接手", denied["reason"])
+        self.assertEqual(receipt["counts"]["states"]["passed"], 25)
+        self.assertIn("parallel-1280.json", receipt["files"])
+        self.assertIn("layout.tap", receipt["files"])
 
     def test_a_crash_of_the_tool_is_not_a_product_failure(self):
         self.write("driver", {**self.driver, "states_exit": 1})
@@ -332,55 +385,31 @@ class Receipt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate JSON"):
             self.verify()
 
-    def test_exit_codes_answer_for_the_tool_and_the_product_separately(self):
+    def test_all_commands_return_strict_exit_codes(self):
         def run(command):
             arguments = [command, "--tool-sha", "a" * 40, "--run", "42", "--attempt", "1", "--output", str(self.root), "--sha256", self.console]
             with patch.object(sys, "argv", ["run_subscription.py", *arguments]), redirect_stdout(io.StringIO()):
                 return runner.main()
-        self.assertEqual([run("verify"), run("verdict")], [0, 0])
-        self.traces["denied"]["mismatch"] = "等到抽屜"
-        self.write("denied", self.traces["denied"])
+        def check(expected):
+            with patch.object(runner, "collect", side_effect=lambda root, meta: runner.verify(root, meta, self.console)):
+                self.assertEqual([run(command) for command in ("collect", "verify", "verdict")], [expected] * 3)
+
+        check(0)
+        # The historical S04.2 failure must fail even as the only defect.
+        denied = self.traces["denied-1440"]
+        denied["shots"][0]["controls"] = []
+        self.write("denied-1440", denied)
         self.console = self.seal()
-        self.assertEqual([run("verify"), run("verdict")], [0, 1])
+        self.assertEqual(self.verify()["counts"]["states"]["failed"], 1)
+        check(1)
+        (self.root / "denied-1440.json").unlink()
+        (self.root / "denied-1440-denied.png").unlink()
+        self.console = self.seal()
+        self.assertEqual(self.verify()["product_verdict"], "incomplete")
+        check(1)
         (self.root / FOLDER / "S04.1-1440.png").unlink()
         self.console = self.seal()
-        self.assertEqual([run("verify"), run("verdict")], [2, 2])
-
-
-    def test_only_the_registered_defect_is_let_through(self):
-        def verdict(known=True):
-            with redirect_stdout(io.StringIO()) as out:
-                return runner.verdict(self.verify(self.seal()), known), out.getvalue()
-        # A product without the defect needs the list updated first.
-        self.assertEqual([verdict(False)[0], verdict()[0]], [0, 1])
-        denied = self.traces["denied"]
-        denied["shots"][0]["controls"] = []
-        self.write("denied", denied)
-        self.assertEqual(self.verify(self.seal())["product_verdict"], "failed")
-        self.assertEqual(verdict(False)[0], 1)
-        code, text = verdict()
-        self.assertEqual(code, 0)
-        self.assertIn("::warning::產品判決仍為失敗", text)
-        # Another reason, one more failure, a state that did not run and a broken tool all stay red.
-        self.write("denied", {**denied, "mismatch": "等到抽屜"})
-        self.assertEqual(verdict()[0], 1)
-        self.write("denied", denied)
-        self.write("refund", {**self.traces["refund"], "mismatch": "等到抽屜"})
-        self.assertEqual(verdict()[0], 1)
-        (self.root / "refund.json").unlink()
-        (self.root / "refund-timeline.png").unlink()
-        self.assertEqual(verdict()[0], 1)
-        self.write("driver", {**self.driver, "states_exit": 1})
-        self.assertEqual(verdict()[0], 2)
-
-    def test_a_layout_failure_is_not_covered_by_the_registered_defect(self):
-        self.traces["denied"]["shots"][0]["controls"] = []
-        self.write("denied", self.traces["denied"])
-        for image in list((self.root / FOLDER).glob("S04.3*-1280.png")):
-            image.unlink()
-        receipt = self.layout(("", "fail"), 1)
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(runner.verdict(receipt, True), 1)
+        check(2)
 
 
 class Checkout(unittest.TestCase):
@@ -413,6 +442,35 @@ class Checkout(unittest.TestCase):
 
 
 class Contract(unittest.TestCase):
+    def test_workflow_pins_both_checkouts_and_runs_strict_commands_even_on_failure(self):
+        import yaml
+        workflow = runner.HERE.parents[1] / ".github/workflows/ux5-subscription-windows.yml"
+        job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["subscription"]
+        self.assertEqual(runner.PRODUCT, "23ea2716f75d9005f353707b8cdbd6fbc7df1f28")
+        self.assertEqual(job["env"]["PRODUCT_SHA"], runner.PRODUCT)
+        self.assertEqual(job["env"]["TOOL_SHA"], "${{ github.event.pull_request.head.sha || github.sha }}")
+        steps = job["steps"]
+        self.assertEqual({s["with"]["path"]: s["with"]["ref"] for s in steps if s.get("uses", "").startswith("actions/checkout@")},
+                         {"tool": "${{ env.TOOL_SHA }}", "product": "${{ env.PRODUCT_SHA }}"})
+        archive, = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertEqual(archive["if"], "always()")
+        self.assertIn("evidence/", archive["with"]["path"])
+        commands = [s for s in steps if "run_subscription.py " in s.get("run", "")]
+        self.assertEqual(len(commands), 3)
+        self.assertLess(steps.index(archive), steps.index(commands[-1]))
+        for step, cmd in zip(commands, ["collect", "verify", "verdict"], strict=True):
+            script = step["run"]
+            self.assertIn("set -euo pipefail", script)
+            self.assertNotIn("continue-on-error", step)
+            self.assertIn("run_subscription.py " + cmd + " ", script)
+            self.assertIn('--product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA"', script)
+            self.assertIn('--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"', script)
+            flags = ["product-sha", "tool-sha", "run", "attempt"]
+            if cmd != "collect":
+                self.assertIn("always()", step["if"])
+                flags.append("sha256")
+            self.assertEqual(re.findall(r" --([a-z0-9-]+)", script), flags)
+
     def test_every_synthetic_answer_fits_the_product_openapi(self):
         import yaml
         from jsonschema import Draft202012Validator
