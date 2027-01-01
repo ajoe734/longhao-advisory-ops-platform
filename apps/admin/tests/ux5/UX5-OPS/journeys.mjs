@@ -77,6 +77,17 @@ export async function exercise(name, page, origin, delivery, capture) {
     }
     case "vendor": {
       let engagementId;
+      let version = 0;
+      async function vendorAction(label, action) {
+        const receipt = await act(label, action);
+        if (action === "submit") {
+          assert.ok(receipt.engagement_id);
+          engagementId = receipt.engagement_id;
+        }
+        assert.equal(receipt.engagement_id, engagementId, action + " engagement_id");
+        version += 1;
+        assert.equal(receipt.version, version, action + " version");
+      }
       const waitForGet = path => page.waitForResponse(r =>
         r.request().method() === "GET" && new URL(r.url()).pathname === path);
       for (const [actor, label, action, status] of [
@@ -86,12 +97,12 @@ export async function exercise(name, page, origin, delivery, capture) {
       ]) {
         await open(actor, "供應商風險與合約");
         if (action === "begin_exit") {
-          assert.ok(engagementId);
           const path = "/api/v1/operations/vendor-engagements/" + engagementId;
           const [detail] = await Promise.all([waitForGet(path), row("合成文件儲存")]);
           assert.equal(detail.status(), 200);
-          const { scope, target } = await detail.json();
+          const { scope, target, version: currentVersion } = await detail.json();
           assert.equal(scope.engagement_id, engagementId);
+          assert.equal(currentVersion, version);
           await root.getByText("取用資格尚未查核").waitFor();
           assert.equal(await button("啟動退出查證").count(), 0);
           const [eligibility] = await Promise.all([
@@ -107,11 +118,10 @@ export async function exercise(name, page, origin, delivery, capture) {
         } else {
           await row("合成文件儲存");
         }
-        const receipt = await act(label, action);
-        if (action === "approve") engagementId = receipt.engagement_id;
+        await vendorAction(label, action);
         await see(status);
       }
-      await act("查證未完成項目", "check_exit");
+      await vendorAction("查證未完成項目", "check_exit");
       await see("僅已停付");
       break;
     }
