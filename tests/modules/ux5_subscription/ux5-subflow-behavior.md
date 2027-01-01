@@ -3469,3 +3469,23 @@ python3 -m pytest -q qa/test_ux_v5_subscriptions.py
 ```
 
 本版上述本機命令均退出 0。D0 1 過，P 2 過、105 未選，D 137 過。L、型別、產生器一致性、契約（360 操作、705 schemas、84 事件）、文件均過。新增操作、查詢參數及可選轉派回執，保留既有決策格式。產生器修改後、產物更新前一致性檢查曾指出 OpenAPI 及 registry 差異，重新產生後通過。模組與 QA 首次合跑因同名 conftest 匯入衝突退出 2，拆開後模組 95 過、QA 21 過，僅 TestClient 棄用警告。上述均無略過。
+
+#### 11.83.1 PR #782 快檢回歸
+
+`5801aa4762ab222c8d3a20d44bd52ffa488e9e29` 的 [53084961966／164383110750](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53084961966/job/164383110750) 退出 1，ux5_subscription 107 過，其他模組五敗。以下修正提交 `0470b3b3554eda6497566a8a87d89dd93ddab86a` 取代上節的程式提交，含紀錄的 SHA 見 PR head。
+
+|失敗|定位及修正|本地重跑|
+|---|---|---|
+|CRM、M01 與 M01 PG 收到跳號卻 applied|event_ordering.requires_contiguous_sequence 依 registry 判定完整訂閱，轉派共用 application 會讓原訂戶變為部分訂戶。api/build_contracts.py 與 M02 service 改用 acceptance_transfer、轉派 ID、版本 1，保留原事件訂閱。|下列 CRM、M01 各 1 過，P 2 過含獨立序號。M01 PG 待 hosted。|
+|稽核補丁無法套用|project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 更新 schema-index.json 首段與新增兩個 schema 的計數。|git apply --check 及隔離整合測試 1 過。首次漏設 PYTHONPATH 匯入失敗，補上本工作樹路徑後通過。|
+|M14 匯出預期 ready 實得 expired|最後一行在本機同樣退出 1。原 dev 測試固定到期日 2027-01-01T00:00:00Z，財會程式及測試相對 dev 零差異。#760 的 ea3c617c 改用相對日期，未合入 dev，test_m14_uat.py 不在本輪範圍。|已向 Supervisor 提報，沒有放寬過期判斷。|
+
+除最後一行外以下均退出 0，另重跑 §11.83 的產生器一致性、契約及文件均退出 0。
+
+```bash
+python3 -m pytest -q tests/modules/crm/test_crm_contract_worker_http.py::test_consumer_holds_sequence_gap_for_retry
+python3 -m pytest -q tests/modules/customer_identity_application/test_contract_worker_http.py::test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap
+git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch
+PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host
+python3 -m pytest -q tests/modules/finance_control/test_m14_uat.py::test_uat_m14_010_evidence_export_manifest_traces_audit_chain
+```
