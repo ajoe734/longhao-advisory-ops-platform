@@ -20,15 +20,17 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition �
 
 ## 關鍵業務規則與其程式位置
 
-- 政策未核准不能正式計獎（`policy_not_approved`）：`CommissionPolicy.live_eligible()` +
-  `CommissionService.create_commission_run`。核准本身只需要 `allocation_interpretation`
-  與 `service_lineage_rule` 已解析；`age_anchor`、`year3_assisted_marketing_rule`、
-  `base_pool_rate` 可在核准後仍為 unresolved——這些只擋 **live**，不擋 **policy 核准**
-  （對照 `database/data-dictionary.md` 的 DB CHECK 僅硬性要求前兩者）。
+- 政策核准檢查 `CommissionPolicy.unresolved_parameters()` 的五個參數。缺率或規則未決時
+  只可試算。核准時的池率和生效日須符合送審摘要，參數證據不能授權追溯已核准的結算期間。
+  同一租戶的政策生效期間須完整涵蓋結算期，兩者均起含迄不含，日期按 UTC 零時比較。
+  同代碼較高版次自生效日起取代舊版，不改舊快照。建立批次、計算、覆核與付款均重查。
+- `create_commission_run` 依租戶保留財會認列 ID。相同輸入可查回原批，明列 ID 有重疊則拒絕，
+  整期結算只取未占用列。排隊後新增的收入留給下批，退回或失敗可用新冪等鍵重新結算。
 - 100/50/25 與 30/70、衰減兩算法（`marketing_decay_only` / `whole_pool_decay`）：
-  `calculation.compute_split()`；兩者結果互斥記錄於 `rule_trace_codes`，conservation
-  （`marketing+sales+company=base_pool`）由「先 quantize 兩個份額、company 吸收餘數」
-  的順序保證，見 `calculation.py` 內註解。
+  `calculation.compute_split()` 先檢查原分配，再各自取整。餘額歸公司。只因取整超出一個
+  最小單位時，從業務減一單位，三份合計等於池額。試算列出 `rounding_remainder:taken_from_sales`，
+  分錄保留 `rounding:fallback_sales_remainder`。依 [USER-11 與 BIZ-COM-05](../../../../../docs/18-decision-register.md)，
+  財務確認前整批只可檢視、退回，不能核准或付款。`exception_count` 以認列計，每筆只算一次。
 - 自助續約業務分配為 0、其餘歸公司（不給現任維護人）：`compute_split()` 的
   `assisted=False` 分支。
 - 退款反向原受款人/原政策、重送只調整一次：`create_commission_adjustment` 以
@@ -41,6 +43,9 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition �
   `prepared_by == context.actor_id` 拒絕並回 `segregation_conflict`。
 - 付款回執去重且部分成功不重複發放：`acknowledge_commission_payout_batch` 以
   `event_id` 記錄在 `batch.ack_event_ids`，重送直接回放現狀；`control_sha256` 不符即拒絕。
+  `PayoutLine.accepted` 為真才顯示已匯出。已受理與結果未知的列都不重編，只有明確拒付的列可重試。
+  建立時先保留所選結算批次，組裝及核准均重算可支付列與淨額。異人核准時才切換
+  `payout_line_by_entry`，送出前退回即解除保留並沿用前次拒付回執。
 
 ## 已知簡化與待核定項（NOT_CONNECTED / 待 steward 決定）
 
@@ -54,8 +59,7 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition �
   需 steward 決定是否要求第二位覆核者，已記錄於 `docs/18-decision-register.md`。
 - **`year3_assisted_marketing_rule=approved_custom_rule`**：尚無核定的自訂尾佣表，
   `simulation` 會以 `zero_unless_continuous_auto` 語意回退並標 `unapproved_assumptions`；
-  `live` 計算一律在 `unapproved_assumptions` 非空時仍會出帳（entries 會被標記
-  `exception_count`），尚未阻擋 live——若 steward 要求更嚴格阻擋，需另行核定門檻。
+  結算遇到自訂規則回退時列入 `exception_count`，整批不得核准或付款。
 - **`age_anchor`、`CommissionEntry.original_entry_id`**：`age_anchor` 目前只有
   `first_paid_effective_start` 一種已核定語意，由呼叫端（`OwnershipCohortPort` fixture）
   直接提供 `customer_year`，模組不再自行從交易時間反算；`original_entry_id` 於本實作
