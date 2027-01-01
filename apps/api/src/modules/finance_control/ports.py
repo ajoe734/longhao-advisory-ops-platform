@@ -175,17 +175,18 @@ class RefundDispatchJournal:
         ).fetchone()
         return row[0] if row is not None else None
 
-    def reserve(self, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
-        held = 1 if self.lookup_only else 0
+    def reserve(self, tenant_id: str, refund_id: str, terms_sha256: str, provider_key: str | None = None) -> None:
+        """Note an approval before the store commits it, with the key of an attempt the store still remembers."""
         with self._transaction() as db:
             db.execute(
                 """
                 INSERT INTO refund_dispatch (
                     tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-                ) VALUES (?, ?, ?, NULL, 0, ?, NULL)
-                ON CONFLICT(tenant_id, refund_id) DO NOTHING
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(tenant_id, refund_id) DO UPDATE SET provider_key = excluded.provider_key, sent = 1
+                    WHERE provider_key IS NULL AND excluded.provider_key IS NOT NULL
                 """,
-                (tenant_id, refund_id, terms_sha256, held),
+                (tenant_id, refund_id, terms_sha256, provider_key, int(provider_key is not None), int(self.lookup_only)),
             )
 
     def inspect(self, tenant_id: str, refund_id: str) -> RefundDispatchRecord | None:
@@ -196,17 +197,21 @@ class RefundDispatchJournal:
         with self._transaction() as db:
             return self._owner_of_key(db, tenant_id, provider_key)
 
+    @staticmethod
+    def _hold(db: sqlite3.Connection, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
+        db.execute(
+            """
+            INSERT INTO refund_dispatch (
+                tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
+            ) VALUES (?, ?, ?, NULL, 0, 1, NULL)
+            ON CONFLICT(tenant_id, refund_id) DO UPDATE SET held = 1
+            """,
+            (tenant_id, refund_id, terms_sha256),
+        )
+
     def hold_unproven(self, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
         with self._transaction() as db:
-            db.execute(
-                """
-                INSERT INTO refund_dispatch (
-                    tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-                ) VALUES (?, ?, ?, NULL, 0, 1, NULL)
-                ON CONFLICT(tenant_id, refund_id) DO UPDATE SET held = 1
-                """,
-                (tenant_id, refund_id, terms_sha256),
-            )
+            self._hold(db, tenant_id, refund_id, terms_sha256)
 
     def claim_for_submit(
         self,
@@ -217,73 +222,42 @@ class RefundDispatchJournal:
         *,
         allow_retry_same_key: bool = False,
     ) -> None:
-        reason: str | None = None
-        code = "refund_reconciliation_required"
+        """Bind the key before the provider hears of it.
+
+        ``allow_retry_same_key`` means the provider attested that this refund's known key never reached it.
+        """
         with self._transaction() as db:
-            if self.lookup_only:
+            owner = self._owner_of_key(db, tenant_id, provider_key)
+            if owner is not None and owner != refund_id:
+                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
+            row = self._load(db, tenant_id, refund_id)
+            if row is not None and row.provider_key not in (None, provider_key):
+                raise ConflictError(
+                    "provider_idempotency_key must stay constant across retries",
+                    code="provider_idempotency_key_mismatch",
+                )
+            unproven = self.lookup_only or (
+                not allow_retry_same_key if row is None else row.held or row.terms_sha256 != terms_sha256
+            )
+            repeated = row is not None and row.provider_key == provider_key and not allow_retry_same_key
+            if unproven:
+                self._hold(db, tenant_id, refund_id, terms_sha256)
+            elif not repeated:
                 db.execute(
                     """
                     INSERT INTO refund_dispatch (
                         tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-                    ) VALUES (?, ?, ?, NULL, 0, 1, NULL)
-                    ON CONFLICT(tenant_id, refund_id) DO UPDATE SET held = 1
+                    ) VALUES (?, ?, ?, ?, 1, 0, NULL)
+                    ON CONFLICT(tenant_id, refund_id) DO UPDATE SET provider_key = excluded.provider_key, sent = 1
                     """,
-                    (tenant_id, refund_id, terms_sha256),
+                    (tenant_id, refund_id, terms_sha256, provider_key),
                 )
-                reason = "refund execution history is unproven; query the original provider key for reconciliation"
-            else:
-                owner = self._owner_of_key(db, tenant_id, provider_key)
-                if owner is not None and owner != refund_id:
-                    raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
-                row = self._load(db, tenant_id, refund_id)
-                if row is None:
-                    db.execute(
-                        """
-                        INSERT INTO refund_dispatch (
-                            tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-                        ) VALUES (?, ?, ?, NULL, 0, 1, NULL)
-                        """,
-                        (tenant_id, refund_id, terms_sha256),
-                    )
-                    reason = "refund execution history is unproven; query the original provider key for reconciliation"
-                elif row.held:
-                    reason = "refund execution history is unproven; query the original provider key for reconciliation"
-                elif row.terms_sha256 != terms_sha256:
-                    db.execute(
-                        "UPDATE refund_dispatch SET held = 1 WHERE tenant_id = ? AND refund_id = ?",
-                        (tenant_id, refund_id),
-                    )
-                    reason = "refund execution history is unproven; query the original provider key for reconciliation"
-                elif row.provider_key is not None:
-                    if row.provider_key != provider_key:
-                        raise ConflictError(
-                            "provider_idempotency_key must stay constant across retries",
-                            code="provider_idempotency_key_mismatch",
-                        )
-                    if not allow_retry_same_key:
-                        reason = "refund execution history is unproven; query the original provider key for reconciliation"
-                    else:
-                        db.execute(
-                            "UPDATE refund_dispatch SET sent = 1 WHERE tenant_id = ? AND refund_id = ?",
-                            (tenant_id, refund_id),
-                        )
-                else:
-                    try:
-                        cursor = db.execute(
-                            """
-                            UPDATE refund_dispatch
-                            SET provider_key = ?, sent = 1
-                            WHERE tenant_id = ? AND refund_id = ?
-                              AND provider_key IS NULL AND sent = 0 AND held = 0
-                            """,
-                            (provider_key, tenant_id, refund_id),
-                        )
-                    except sqlite3.IntegrityError:
-                        raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch") from None
-                    if cursor.rowcount != 1:
-                        reason = "refund execution history is unproven; query the original provider key for reconciliation"
-        if reason is not None:
-            raise ConflictError(reason, code=code)
+        # Raised after the commit, so the hold stays.
+        if unproven or repeated:
+            raise ConflictError(
+                "refund execution history is unproven; query the original provider key for reconciliation",
+                code="refund_reconciliation_required",
+            )
 
     def record_known(
         self,

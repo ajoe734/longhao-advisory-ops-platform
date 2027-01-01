@@ -1635,8 +1635,6 @@ class FinanceControlService:
                     and current.prepared_by != context.actor_id):
                 eligibility = self._payment_eligibility(context, current.original_payment_id)
 
-        approved_terms: list[str] = []
-
         def mutate(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
             self._cas(refund.version, expected_version)
@@ -1651,17 +1649,16 @@ class FinanceControlService:
                 refund.approved_by = context.actor_id
                 refund.approved_amount = refund.requested_amount
                 refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
-                approved_terms.append(self._refund_terms_sha256(refund))
+                # Before the commit: a crash leaves an unused note, never an approval without one.
+                self.refund_journal.reserve(context.tenant_id, refund_id, self._refund_terms_sha256(refund),
+                                            refund.provider_idempotency_key)
             else:
                 refund.status = "rejected"
             refund.version += 1
             refund.updated_at = self._clock()
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 200, "refund", refund.id, refund.version, classification="customer_confidential")
 
-        response = self._run_command(context, "approve_refund", idempotency_key, {"refund_id": refund_id, **body}, correlation_id, mutate)
-        if approved_terms:
-            self.refund_journal.reserve(context.tenant_id, refund_id, approved_terms[0])
-        return response
+        return self._run_command(context, "approve_refund", idempotency_key, {"refund_id": refund_id, **body}, correlation_id, mutate)
 
     def execute_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         refund_id = require_uuid(refund_id, "refund_id")
@@ -1771,8 +1768,9 @@ class FinanceControlService:
             if query_only:
                 prepared = store.atomic(prepare)
             known = self.refund_provider.query(provider_key)
-            # Only a provider attestation and a matching durable journal entry can
-            # authorize submission. A missing lookup never proves non-submission.
+            # A first submission needs a journal entry that was never used. A retry needs the
+            # original key, from the store or the journal, and the provider's attestation about
+            # that key. A missing lookup never proves non-submission.
             absent = known is not None and known.status == "not_submitted"
             approved = original.status == "approved"
             can_start_first_attempt = (
@@ -1790,10 +1788,8 @@ class FinanceControlService:
                 and not query_only
                 and not self.refund_journal.lookup_only
                 and durable_key == provider_key
-                and journal_record is not None
-                and journal_record.provider_key == provider_key
-                and not journal_record.held
-                and journal_record.terms_sha256 == terms_sha256
+                and (journal_record is None
+                     or not journal_record.held and journal_record.terms_sha256 == terms_sha256)
             )
             recovered = approved and known is not None and not absent
             dispatch = (can_start_first_attempt and (known is None or absent)) or can_retry_absent

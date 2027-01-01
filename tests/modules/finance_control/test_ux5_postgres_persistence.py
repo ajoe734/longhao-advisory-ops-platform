@@ -1212,7 +1212,7 @@ def test_concurrent_execute_refund_across_repositories_submits_and_posts_once(de
     assert desk.pg.admin("SELECT sum(debit), sum(credit) FROM finance.journal_line") == [(Decimal("40"), Decimal("40"))]
 
     # Exact Idempotency-Key replay returns cached response without calling the provider again.
-    winning_cmd = "race-cmd-1" if desk.provider.submit_calls == ["provider-race-1"] else "race-cmd-3"
+    winning_cmd = f"race-cmd-{results.index(successes[0]) + 1}"
     winning_key = desk.provider.submit_calls[0]
     queries_before = len(desk.provider.query_calls)
     replayed = desk.service.execute_refund(PAYER, refund["id"], {
@@ -1223,3 +1223,44 @@ def test_concurrent_execute_refund_across_repositories_submits_and_posts_once(de
     assert replayed.data == successes[0].data
     assert len(desk.provider.query_calls) == queries_before
     assert len(desk.provider.submit_calls) == 1
+
+
+@pytest.mark.parametrize("journal", ["unclaimed", "lost"])
+def test_a_stored_key_the_provider_never_received_is_sent_once_after_a_restart(desk, tmp_path, monkeypatch, journal):
+    """The process died after the store kept the key and before the journal claimed it."""
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-stored-key")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    approved = desk.call("approve_refund", REVIEWER, refund["id"], {
+        "decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET],
+    }, expected_version=refund["version"])
+
+    def crash(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    def execute(key, version, service=None, command=None):
+        return (service or desk.service).execute_refund(PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "provider_idempotency_key": key, "last_provider_status": "confirmed_absent",
+        }, expected_version=version, idempotency_key=command or desk.key())
+
+    monkeypatch.setattr(desk.service.refund_journal, "claim_for_submit", crash)
+    with pytest.raises(DependencyUnavailableError):
+        execute("provider-stored", approved["version"])
+    if journal == "lost":
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "new-volume"))
+    desk.restart(crash=True)
+    row = desk.state.refunds[TENANT, refund["id"]]
+    assert (row.status, row.provider_idempotency_key) == ("submitted", "provider-stored")
+    assert desk.provider.submit_calls == []
+
+    with pytest.raises(ConflictError) as changed:
+        execute("provider-other", row.version)
+    assert changed.value.code == "provider_idempotency_key_mismatch"
+    desk.provider.confirm_not_submitted("provider-stored")
+    desk.provider.register("provider-stored", RefundProviderResult("confirmed", "psp-ok", NOW))
+    first = execute("provider-stored", row.version, command="stored-once")
+    desk.restart(crash=True)
+    again = execute("provider-stored", row.version, command="stored-once")
+    assert again.idempotency_replayed and again.data == first.data and first.data["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == ["provider-stored"]
+    assert desk.pg.admin("SELECT sum(debit), sum(credit) FROM finance.journal_line") == [(Decimal("40"), Decimal("40"))]

@@ -209,7 +209,7 @@ def test_concurrent_execute_and_idempotency_replay_and_conflict():
     assert len(s.provider.submit_calls) == 1 and len(s.state.journals) == 1
 
     winning_key = s.provider.submit_calls[0]
-    winning_cmd = "cmd-conc-1" if winning_key == "prov-conc-1" else "cmd-conc-3"
+    winning_cmd = f"cmd-conc-{results.index(ok[0]) + 1}"
     q_before = len(s.provider.query_calls)
     replay = s.service.execute_refund(PAYER, approved["id"], {
         "approval_record_id": approved["id"], "original_payment_id": payment["id"],
@@ -250,3 +250,113 @@ def test_explicit_failure_and_dispute_and_sod_regressions():
         _exec(s, approved2["id"], payment2["id"], "prov-disputed-key", approved2["version"])
     assert blocked.value.code == "payment_not_refundable"
     assert "prov-disputed-key" not in s.provider.submit_calls
+
+
+def test_a_crash_around_the_approval_commit_never_strands_or_releases_the_refund(monkeypatch):
+    """The journal notes the approval before the store commits it, whichever of the two fails."""
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-approval-crash")
+    refund = s.call("request_refund", OPERATOR, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    decision = {"decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET]}
+
+    def unavailable(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(s.service.refund_journal, "reserve", unavailable)
+        with pytest.raises(DependencyUnavailableError):
+            s.call("approve_refund", REVIEWER, refund["id"], decision, expected_version=refund["version"], key="approve-crash")
+    assert s.state.refunds[TENANT, refund["id"]].status == "approval_pending"
+
+    approved = s.call("approve_refund", REVIEWER, refund["id"], decision, expected_version=refund["version"],
+                      key="approve-crash")
+    s.provider.register("prov-after-crash", RefundProviderResult("confirmed", "psp-ok", NOW))
+    settled = _exec(s, refund["id"], payment["id"], "prov-after-crash", approved["version"])
+    assert settled["state"] == "accounting_adjusted"
+    assert s.provider.submit_calls == ["prov-after-crash"] and len(s.state.journals) == 1
+
+
+@pytest.mark.parametrize("journal", ["unclaimed", "lost"])
+def test_a_stored_key_the_provider_never_received_can_be_sent_once_more(monkeypatch, journal):
+    """The store kept the original key, so the provider's word about that key is proof enough."""
+    s = Scenario()
+    _, payment, approved = _approved(s)
+    key = "prov-stored-key"
+
+    def crash(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(s.service.refund_journal, "claim_for_submit", crash)
+        with pytest.raises(DependencyUnavailableError):
+            _exec(s, approved["id"], payment["id"], key, approved["version"])
+    row = s.state.refunds[TENANT, approved["id"]]
+    assert (row.status, row.provider_idempotency_key) == ("submitted", key) and s.provider.submit_calls == []
+    if journal == "lost":
+        s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+
+    with pytest.raises(ConflictError) as changed:
+        _exec(s, row.id, payment["id"], "prov-other-key", row.version, status="confirmed_absent")
+    assert changed.value.code == "provider_idempotency_key_mismatch"
+
+    s.provider.confirm_not_submitted(key)
+    s.provider.register(key, RefundProviderResult("confirmed", "psp-ok", NOW))
+    settled = _exec(s, row.id, payment["id"], key, row.version, status="confirmed_absent")
+    assert settled["state"] == "accounting_adjusted"
+    assert s.provider.submit_calls == [key] and len(s.state.journals) == 1
+    assert s.service.refund_journal.inspect(TENANT, row.id).provider_key == key
+
+
+def test_a_stored_key_stays_unsent_in_lookup_only_mode(monkeypatch):
+    s = Scenario()
+    _, payment, approved = _approved(s)
+    key = "prov-lookup-only"
+    s.provider.submit, submit = lambda *args: (_ for _ in ()).throw(ConnectionError("synthetic drop")), s.provider.submit
+    with pytest.raises(DependencyUnavailableError):
+        _exec(s, approved["id"], payment["id"], key, approved["version"])
+    s.provider.submit = submit
+    s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    monkeypatch.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+    s.provider.confirm_not_submitted(key)
+    row = s.state.refunds[TENANT, approved["id"]]
+    assert _exec(s, row.id, payment["id"], key, row.version, status="confirmed_absent")["state"] == "reconciliation_required"
+    assert s.provider.submit_calls == [] and not s.state.journals
+
+
+def test_a_restore_to_before_the_approval_keeps_the_original_key():
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-before-approval")
+    refund = s.call("request_refund", OPERATOR, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    pending = deepcopy(s.state)
+    decision = {"decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET]}
+    approved = s.call("approve_refund", REVIEWER, refund["id"], decision, expected_version=refund["version"])
+    s.provider.register("prov-first", "timeout")
+    _exec(s, refund["id"], payment["id"], "prov-first", approved["version"])
+
+    s.repository.replace_for_test(pending)
+    again = s.call("approve_refund", REVIEWER, refund["id"], decision, expected_version=refund["version"])
+    with pytest.raises(ConflictError) as denied:
+        _exec(s, refund["id"], payment["id"], "prov-second", again["version"])
+    assert denied.value.code == "provider_idempotency_key_mismatch"
+    assert s.provider.submit_calls == s.provider.query_calls == ["prov-first"]
+
+
+def test_a_new_approval_carries_the_stored_key_into_a_lost_journal():
+    """Otherwise a second restore, to before the key was stored, would look like a first payment."""
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-reapproved")
+    refund = s.call("request_refund", OPERATOR, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    never_sent = deepcopy(s.state)
+    state = s.state
+    state.refunds[TENANT, refund["id"]].provider_idempotency_key = "prov-first"
+    s.repository.replace_for_test(state)
+    s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    decision = {"decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET]}
+    s.call("approve_refund", REVIEWER, refund["id"], decision, expected_version=refund["version"])
+
+    s.repository.replace_for_test(never_sent)
+    again = s.call("approve_refund", REVIEWER, refund["id"], decision, expected_version=refund["version"])
+    with pytest.raises(ConflictError) as denied:
+        _exec(s, refund["id"], payment["id"], "prov-second", again["version"])
+    assert denied.value.code == "provider_idempotency_key_mismatch"
+    assert s.provider.submit_calls == []
