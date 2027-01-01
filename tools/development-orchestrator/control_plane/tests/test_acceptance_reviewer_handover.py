@@ -6,13 +6,10 @@ import json
 import os
 import re
 import sys
-import unittest
 from copy import deepcopy
 from unittest import mock
 
-import test_ai_status
 from control_plane.domain.dispatch_policy import (
-    ACCEPTANCE_REVIEW_HANDOVER_FIELDS,
     _verified_reviewer_seat_chain,
     current_engineering_continuation,
     declined_failed_evidence_snapshot,
@@ -21,10 +18,8 @@ from control_plane.domain.dispatch_policy import (
     invalidated_failed_evidence_snapshot,
     pending_acceptance_review,
 )
-from control_plane.infra import runtime_repo
 from control_plane.tests.test_acceptance_collection_transfer import (
     BRANCH,
-    MESSAGE,
     NEW,
     OLD,
     REVIEWER,
@@ -35,7 +30,7 @@ from control_plane.usecases.acceptance_collection_transfer import (
     acceptance_review_handover_block,
     acceptance_transfer_block,
 )
-from control_plane.usecases.task_board_commands import TASK_BOARD_SCRIPT, _temporary_environ
+from control_plane.usecases.task_board_commands import TASK_BOARD_SCRIPT
 
 PRESERVED_DELIVERY_KEYS = (
     "owner",

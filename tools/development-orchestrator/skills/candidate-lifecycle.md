@@ -349,9 +349,25 @@ until the new reviewer decides. After the new reviewer settles the request (veri
 from `handed_over_at` through `resolved_at` with an unbroken chain), ordinary owner
 transfer and `record-acceptance` become eligible again. No reviewer who approved the
 candidate, held its reviewer seat in `seat_fallbacks`, or decided any acceptance review
-for this candidate may later take the owner seat. Quota exhaustion is only a handover
-reason, never acceptance evidence; Supervisor cannot decide, approve or record
-acceptance in place of the reviewer.
+for this candidate may later take the owner seat. Quota exhaustion can justify a
+handover. It provides no acceptance evidence. Supervisor cannot decide, approve or
+record acceptance in place of the reviewer.
+
+To compare the board with an installed management release, run the following
+from `tools/development-orchestrator` in a clean shell. Point `DEVELOPMENT_SUPERVISOR_DIR`
+at the directory containing the installed `native.py`.
+
+```sh
+DEVELOPMENT_SUPERVISOR_DIR="$HOME/.local/share/development-supervisor/active" \
+  python3 -B -m unittest -v control_plane.tests.test_acceptance_reviewer_handover.ManagementHandoverProbeTests
+```
+
+Both cases exercise `reassign` on temporary boards. With the directory set, they
+also check the installed entry point's first refusal and compare the board and log
+byte for byte. The current management checks reject a pending handover with
+`acceptance is not transferable` and a same-seat continuation with
+`unchanged assignment`. A passing board test alone cannot establish support
+in management.
 
 ### Continuing a declined failed-evidence review
 
