@@ -350,7 +350,7 @@ const observe = ({ scope, texts }) => {
 };
 
 // The verifier can enumerate the exact sequence without executing any browser callbacks.
-function* operations(id, page, world) {
+export function* operations(id, page, world) {
   const want = plan[id];
   const dialog = page?.locator(drawer);
   const act = (name, run) => ({ name, run });
@@ -474,7 +474,7 @@ async function capture(page, trace, want, world, out, layout) {
       if (url.pathname.startsWith("/admin/")) return await route.fulfill({ path: join(dist, url.pathname.slice(7) || "index.html") });
       const reply = respond(world, request.method(), url.pathname);
       // Record the browser's request and returned body, never identity responses or authorization headers.
-      if (url.pathname.startsWith("/api/") || request.method() !== "GET" || reply?.unhandled) {
+      if (url.pathname.startsWith("/api/") || request.method() !== "GET") {
         const call = { method: request.method(), path: url.pathname + url.search, request: request.postData(), status: null, response: null };
         trace.calls.push(call);
         pending.set(request, call);

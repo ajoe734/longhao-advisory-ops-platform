@@ -1,8 +1,9 @@
 // Offline tests of the state plan and its verdicts. No browser is started.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { PRODUCT, answers, evaluate, judge, plan, respond, sizes } from "./subscription.mjs";
+import { PRODUCT, answers, evaluate, judge, operations, plan, respond, sizes } from "./subscription.mjs";
 
 const ledger = JSON.parse(readFileSync(new URL("../../project/reviews/2026-12-15-ux5/screen-acceptance.json", import.meta.url), "utf8"));
 
@@ -36,7 +37,7 @@ const row = (id, trace, size = sizes[0]) => {
   return evaluate({ [key]: trace }, meta).find(item => item.key === key);
 };
 
-test("fixed product, workflow and both strict CLI paths agree", () => {
+test("fixed product, workflow and strict CLI commands agree", () => {
   assert.equal(PRODUCT, "23ea2716f75d9005f353707b8cdbd6fbc7df1f28");
   const workflow = readFileSync(new URL("../../.github/workflows/ux5-subscription-windows.yml", import.meta.url), "utf8");
   assert.ok(workflow.includes("PRODUCT_SHA: " + PRODUCT));
@@ -155,4 +156,64 @@ test("only an enabled transfer after the pending application GET 200 proves S04.
   trace.shots[0].controls = [{ kind: "button", name: "關閉", enabled: true }];
   assert.match(row("denied", trace).reason, /可用 button:轉授權角色接手/);
   assert.equal(row("denied", complete("denied", sizes[1])).status, "tool_error");
+});
+
+test("the operator waits for the correct response and enabled transfer before the shot", async () => {
+  const events = [];
+  const path = "https://synthetic.invalid" + plan.denied.reads.find(path => path.endsWith("/company-acceptance"));
+  const dialog = {
+    locator: selector => selector,
+    getByRole(role, options) {
+      assert.equal(role, "button");
+      assert.deepEqual(options, { name: "轉授權角色接手", exact: true });
+      return { and(selector) {
+        assert.equal(selector, "button:enabled");
+        return { waitFor: () => events.push("enabled") };
+      } };
+    },
+  };
+  const page = {
+    locator: selector => selector === "dialog[open]" ? dialog : { waitFor() {} },
+    goto() {},
+    waitForResponse(match) {
+      events.push("listen");
+      const response = (url, method, status) => ({ url: () => url, request: () => ({ method: () => method }), status: () => status });
+      assert.equal(match(response(path, "POST", 200)), false);
+      assert.equal(match(response(path, "GET", 403)), false);
+      assert.equal(match(response(path + "?transfer_id=other", "GET", 200)), false);
+      assert.equal(match(response(path, "GET", 200)), true);
+      return Promise.resolve().then(() => events.push("received"));
+    },
+    getByRole(role, options) {
+      assert.equal(role, "button");
+      assert.deepEqual(options, { name: "處理公司承接決定", exact: true });
+      return { click: () => events.push("click") };
+    },
+  };
+  for (const step of operations("denied", page)) {
+    if (step.shot) events.push(step.shot);
+    else await step.run();
+  }
+  assert.deepEqual(events, ["listen", "click", "received", "enabled", "denied"]);
+});
+
+test("the Python verdict rejects failed and missing observations in either size", () => {
+  const traces = {};
+  for (const size of sizes) for (const id of Object.keys(plan)) traces[`${id}-${size[0]}`] = complete(id, size);
+  const check = (expected, product) => {
+    const states = evaluate(traces, meta);
+    const layout = sizes.map(size => ({ size: size.join("x"), status: "passed" }));
+    const result = spawnSync(process.platform === "win32" ? "python" : "python3",
+      ["-B", "-c", "import sys, json, run_subscription as r; sys.exit(r.verdict(json.load(sys.stdin)))"],
+      { cwd: new URL(".", import.meta.url), encoding: "utf8", input: JSON.stringify({ tool_check: "passed", product_verdict: product, states, layout }) });
+    assert.equal(result.stderr, "");
+    assert.equal(result.status, expected);
+  };
+  check(0, "passed");
+  traces["denied-1440"].shots[0].controls = [];
+  check(1, "failed");
+  traces["denied-1440"] = complete("denied");
+  delete traces["denied-1280"];
+  check(1, "incomplete");
+  check(1, "passed");
 });
