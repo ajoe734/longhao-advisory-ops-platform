@@ -1,0 +1,37 @@
+# UX5-RESEARCH-DEV-19 研究覆核與簽署收證
+
+本工具接回 [UX5-RESEARCH W01–06](../../project/ux-v5-workpackets/UX5-RESEARCH.md) 與 [M 的差異表](../../tests/modules/research/ux5-research.md)。產品固定為 #681 合併版 `7038daa9aab7cccf21764dd733e3baec71106b9c`。工具以同庫 PR head 或手動派送 SHA 另記，兩個 checkout、建置摘要、run、attempt 必須一致。開工基準 `5f0687d5f4ccc0529e8927d68167ec2ec7a3a50d` 已含 M。原卡的 `operational_acceptance_sha` 保持原值。
+
+母卡 `.artifacts/ux5-research-acceptance-7038daa9/` 的 SHA256SUMS 校驗 24 份原件成功。該清單 SHA-256 為 `0f3b03d4cce56c3eadcad126c12bac5b092ce9562daa6ed5350c0af24a4a5360`，草稿 acceptance-report.md 為 `94423c7b408f4c9bdc3bb42f68938612d70f0ebe5f199fa6937615123fb3dc3f`。其中兩項畫面測試略過，未列入本次實跑。DEV-15 至 18 的宿主、資格、子流程與訊號比較及 #681 的持久化證據沿用。沒有更動產品、API、事件、migration、共用工具、KPI #792 或原卡候選。
+
+## 逐項核對
+
+依 [UC-06](../../docs/ux-v5/text/UC_06.txt)、[UC-07](../../docs/ux-v5/text/UC_07.txt) 及同目錄四份畫面原稿，`node research.mjs plan` 列出每端 51 個必要檢查點、17 個具名狀態、角色、可見文字及 HTTP 條件。兩端各跑全部，依同一順序逐圖核對。每列 JSON 保留同案截至拍攝時的操作序列，含原鍵、If-Match、案件與版次、回覆、角色、DOM、簽署請求／核驗／發布筆數及 PNG 摘要。GET 與瀏覽器端阻擋沒有新命令鍵。
+
+|流程與差異表對應|檢查點與必要結果|
+|---|---|
+|06-A 原稿、制度與 E01|source-ready 至 freeze 核對原稿摘要、專業與法遵兩道覆核、範圍另版、鍵盤確認。one-review 驗不需法遵的合成政策。insufficient、supplemented 查退回與重新確認。|
+|06-B 編修、E01、E02|download 至 recheck 查實際下載稽核、UTF-8 解碼失敗未送出、私密資料 422、未改 409、基底 412、比較後重送與重新覆核。|
+|06-C 補件、E01、E02|return 至 resolved 對回同一問題的五個回合。closed 核對不採用同步停止決策。|
+|06-D 變更與 E01|changed、revised 顯示修訂的理由和新版。conflict 至 denied 查主管改派、接手重驗及舊承辦人 404。no-analyst 查無人可接手。|
+|07-A 確認與 E01|ready 至 published 核對資格、意思、確切包、202 與可讀。identity、revoked、superseded 至 reconfirm 查未核定憑證、撤權與新版重新確認。|
+|07-B 原筆與 E01|unknown 至 recovered 用原 correlation 取請求，依同一 ID 查詢，核驗前仍不可讀。failed、retried 查明確未成立後重試。isolated 查摘要不符。|
+|07-C 阻塞與 E01|blocked、repaired 核對同一簽章技術恢復。replaced、replacement 查舊依賴停止與新版另簽。|
+|07-D 批次與 E01|select 至 partial 查逐項展開、變動失效、重查資格、兩件送出一件排除、逐件回覆及僅一筆發布。|
+
+## 環境與重驗
+
+[工作流](../../.github/workflows/ux5-research-windows.yml) 只在 hosted Windows 啟動 loopback。正式 dist 由 /admin/ 進入，請求交由 M 的 create_app 與 TestClient，不攔截成功回應。每組全新 test runtime、記憶體資料與合成身分。Fixture 沿用 qa/test_ux_v5_research.py 的 Desk、合成資格與假 provider。額外控制限測試程序，含第二覆核政策接點、其他人的併發 HTTP、合成衝突、假資格撤銷、provider 遺失回覆、M08 假儲存逾時及依 M 案例注入重試耗盡。僅系統 tick 處理合成回呼後的發布。未接真實客戶、正式簽署、對外傳送或核定政策。資料庫、跨程序重啟與真實供應商不在這份瀏覽器收據的證明範圍。
+
+在本目錄用 Node 22、Python 3.12 離線檢查。重驗時使用候選上的工具與原 Actions 日誌 Seal 步驟的摘要。
+
+```sh
+node --test test_research.mjs
+python -B -m unittest -v test_receipt
+python -B run_research.py verify --root "$UNPACKED/evidence" \
+  --tool-sha "$HEAD_SHA" --run "$RUN_ID" --attempt "$ATTEMPT" --sha256 "$CONSOLE_SHA256"
+```
+
+原件為 `ux5-research-<run>-<attempt>`。從 evidence/report.md 點入各端同名 JSON 與 PNG。收據綁定逐列及報告摘要，工具重讀 PNG、核對完整清單並重跑斷言。退出 0 代表兩端必要列均通過，1 代表失敗或未跑，2 代表收證或重驗錯誤。失敗仍保留完整清單，未跑不得拼接其他輪次。摘要不判斷畫面語意，須由未參與開發的 Claude 依原圖核對繁中 1440×900、文字、遮擋、按鈕及操作結果，一輪列出全部缺陷。產品缺陷以原圖、請求、步驟及 M 交原卡。
+
+本卡 PR 和 handoff 記錄實跑版本、命令、退出碼與未驗事項。快檢後交獨審，同 SHA 完整 CI 與合併依看板流程。母卡自行依原生入口登錄 `ux_v5_acceptance_report`。工具不代簽、不變更母卡或正式治理決策。

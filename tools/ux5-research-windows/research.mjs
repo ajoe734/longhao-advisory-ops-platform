@@ -11,7 +11,7 @@ const analyst = "analyst", reviewer = "analyst-reviewer", supervisor = "research
 const bench = "research-workbench", outcome = "signing-outcome", query = "signature-query";
 export const plan = [];
 function row(group, id, flow, screen, state, role, title, detail, endpoint, status = 200) {
-  plan.push({group, id, flow:"UC-" + flow, screen:"S" + screen, state, role, expected:[title,detail], endpoint,status});
+  plan.push({group, id, flow:"UC-" + flow, screen:"S" + screen, state, role, expected:[title,detail], endpoint,httpStatus:status});
 }
 row("original","source-ready","06-A","06.1","原稿可用",analyst,"原稿可用","直接採用原稿",bench);
 row("original","adopt","06-A","06.1","需第二覆核",analyst,"需第二覆核","直接採用原稿","adopt-source",201);
@@ -123,7 +123,7 @@ function checkSigning(http) {
 }
 
 export function judge(spec, r) {
-  const {id,role,screen,expected,endpoint,status} = spec;
+  const {id,role,screen,expected,endpoint,httpStatus:status} = spec;
   assert.equal(r.id,id);
   assert.equal(r.role,role);
   assert.match(r.caseId,uuid);
