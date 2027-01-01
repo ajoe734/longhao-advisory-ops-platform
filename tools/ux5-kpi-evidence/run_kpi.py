@@ -306,8 +306,8 @@ def denial(exchanges):
             and requests[0]["correlation"] != requests[1]["correlation"], "wrong retry")
 
 
-QUALITY = {"retention_rate": "留存率", "complaint_rate": "客訴率",
-           "first_contact_resolution_rate": "一次解決率", "obligation_completion_rate": "服務義務完成率"}
+QUALITY = {"complaint_rate": "客訴率", "first_contact_resolution_rate": "一次解決率",
+           "obligation_completion_rate": "服務義務完成率", "retention_rate": "留存率"}
 FLOWS = {"recognized": "已認列收入", "collected": "實收", "refunded": "已退款", "commission_paid": "已付佣金"}
 COSTS = {"direct_cost": "直接成本", "shared_cost": "共同分攤成本", "total_cost": "總成本", "contribution": "淨服務貢獻"}
 PERIODS = (("baseline", "基期"), ("followup", "觀察期"))
@@ -398,6 +398,89 @@ def finance_screen(row, money):
         require(cells == [amount(value)], "wrong finance value " + label)
 
 
+def ledger_digest(tenant, money, statement):
+    evidence = dict(tenant=tenant, period=money["period"], version=statement, metric_version=money["metric_version"],
+                    entries=money["entries"], allocations=money["allocations"])
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def period_lines(label, period, summary, money, finance, tenant):
+    for body in (money, finance):
+        require(all(body[key] == summary[key] for key in ("period", "metric_version", "mode")), label + "帳務期間")
+    accounting(money)
+    cost, = [m for m in finance["metrics"] if m["id"] == "service_cost_per_customer"]
+    statement = cost["source_version"]
+    require(statement and statement.strip().lower() not in ("tbd", "unknown", "n/a")
+            and money["policy_state"] == "approved" and not money["gaps"] and money["currency"] == "TWD",
+            label + "成本清冊或政策")
+    ledger = period["accounting"]
+    fields = {key: money["consolidated"][key] for key in FLOWS}
+    fields.update({key: money[key] for key in COSTS})
+    require(ledger == dict(fields, currency="TWD", policy_state="approved", statement_version=statement,
+                           gaps=[], evidence_digest=ledger_digest(tenant, money, statement)), label + "帳務來源不符")
+    expected = []
+    for metric in summary["metrics"]:
+        if metric["id"] not in QUALITY:
+            continue
+        for group in metric["groups"] or [metric]:
+            if group["state"] == "complete" and not group["pending"] and not group["gaps"]:
+                require(metric["source_version"] and metric["source_version"].strip().lower() not in
+                        ("tbd", "unknown", "n/a"), label + "品質來源版本")
+                expected.append(dict(metric=metric["id"], group=group.get("key"), source_version=metric["source_version"],
+                                     value=group["value"], numerator=group["numerator"], denominator=group["denominator"]))
+    require(period["quality"] == expected, label + "品質來源不符")
+    lines = [
+        f"{label} · {period['start']} 至 {period['end']}（台北，迄日不含）",
+        f"快照 {period['as_of']} · 群組 {period['group']} · 分子 / 分母 {amount(period['numerator'])} / {amount(period['denominator'])}",
+        f"指標版本 {period['metric_version']} · 來源版本 {period['source_version']} · 規則 {'、'.join(period['rule_versions'])}",
+        f"母體 {len(period['record_ids'])} 筆",
+        f"全期間三鏈帳務 · 清冊 {statement} · 政策已核定",
+    ]
+    titles = FLOWS | COSTS
+    for keys in (("recognized", "collected", "refunded"), ("direct_cost", "shared_cost", "total_cost"),
+                 ("commission_paid", "contribution")):
+        lines.append(" · ".join(f"{titles[key]} {amount(ledger[key])} TWD" for key in keys))
+    lines.append("帳務證據摘要")
+    for key, title in QUALITY.items():
+        values = []
+        for q in expected:
+            if q["metric"] == key:
+                amount(q["numerator"])
+                amount(q["denominator"])
+                require(Decimal(q["denominator"]) > 0, label + title)
+                values.append(f"{q['group'] or ''} {amount(q['value'], True)}（{q['numerator']} / {q['denominator']}，來源 {q['source_version']}）".strip())
+        lines.append(title + " " + (" ".join(values) or "未知"))
+    return lines
+
+
+def comparison_lines(row, result, world, created, mature):
+    base, follow = result["baseline"], result["followup"]
+    for period in (base, follow):
+        require(re.fullmatch("[0-9a-f]{64}", period.get("population_digest") or ""), "invalid population digest")
+    require(base["population_digest"] != follow["population_digest"], "reused population digest")
+    for source in [created["response"], json.loads(created["body"])] + [
+            r["response"] for r in mature["http"] if r["step"] == "N01-4" and r["status"] == 200
+            and r["path"] == "/api/v1/analytics/improvements/preview"]:
+        if "population_digest" in source:
+            require(source["population_digest"] == base["population_digest"], "different original population")
+    data = world["after"]
+    obs = data["observation"]
+    tenant = row["before"]["tenant"]
+    require(tenant and tenant == created.get("tenant", tenant), "comparison tenant")
+    first = period_lines("基期", base, world["mature"]["summary"], data["baseline_economics"],
+                         data["baseline_finance"], tenant)
+    second = period_lines("觀察期", follow, obs["summary"], obs["economics"], obs["finance"], tenant)
+    delta = result["contribution_delta"]
+    displayed = amount(delta)
+    require(Decimal(delta) == Decimal(obs["economics"]["contribution"]) -
+            Decimal(data["baseline_economics"]["contribution"]), "wrong contribution delta")
+    return [
+        f"工作 {result['work_id']} · 原紀錄 {result['selection']['record_id']} · 來源 全部 · 服務 全部 · 規則篩選 全部",
+        f"全期間淨服務貢獻差額 {displayed} TWD。單項指標不能代表整體改善成效。",
+        *first, *second,
+    ]
+
+
 def validate_row(root, row, trace, world):
     name = row["id"]
     after = name in ("replenished", "N01-2", "N01-5")
@@ -484,7 +567,8 @@ def validate_row(root, row, trace, world):
             finance_screen(row, money)
     elif name == "N01-5":
         comparison, = comparisons
-        created, = [r for r in read(root / "mature.json")["http"] if r["step"] == "N01-4"
+        mature = read(root / "mature.json")
+        created, = [r for r in mature["http"] if r["step"] == "N01-4"
                     and r["path"] == "/api/v1/analytics/improvements/submit" and r["status"] == 200]
         result = comparison["response"]
         original = json.loads(created["body"])["selection"]
@@ -517,7 +601,10 @@ def validate_row(root, row, trace, world):
                 and result["delta"] == "0" and not result["reasons"], name)
         before, after_value, delta = (amount(result[key], True) for key in ("baseline_value", "followup_value", "delta"))
         prefix = f"可比較 · 基期 {before} → 觀察期 {after_value} · 差額 {delta}"
-        require(re.match(re.escape(prefix) + r"(?=\s|$)", row["comparison"]), "wrong comparison values")
+        if result.get("target_met") is not None:
+            prefix += " · 指標已達標" if result["target_met"] else " · 指標未達標"
+        require(visible_lines(row["comparison"]) == [prefix, *comparison_lines(row, result, world, created, mature)],
+                "wrong comparison values")
         return
     else:
         raise ValueError(name)

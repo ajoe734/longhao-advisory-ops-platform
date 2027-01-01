@@ -129,7 +129,9 @@ class Receipt(unittest.TestCase):
     def test_quality_only_in_comparison(self):
         result = "可比較 · 基期 0 → 觀察期 1 · 差額 1"
         row = dict(id="N01-5", text="退款完成時間 留存 客訴 貢獻 " + result, comparison=result)
-        self.assertEqual(k.missing(row), ["留存", "客訴", "退款", "貢獻"])
+        self.assertEqual(len(k.missing(row)), 9)
+        unknown = result + "\n客訴率 未知\n留存率 未知\n收入、退款、成本與淨服務貢獻未知"
+        self.assertEqual(k.missing(dict(row, text=unknown, comparison=unknown)), k.missing(row))
         with self.assertRaises(ValueError):
             k.missing(dict(row, comparison=result+" 留存 客訴 退款 貢獻"))
 
@@ -281,6 +283,20 @@ class CompleteReceipt(unittest.TestCase):
             before_refund=dict(metric_version=k.EXTENDED, records=[
                 dict(r, outcome="converted" if r["id"] == ids[0] else outcomes[r["id"]]) for r in rows]),
             economics=self.outputs["ux5_extended", k.BASE["start"], "mature"])
+        # Synthetic complete comparison only. The pinned role cannot obtain this combined evidence.
+        data = self.world["after"]
+        data["economics"]["policy_state"] = "approved"
+        data["baseline_economics"] = copy.deepcopy(data["economics"])
+        data["baseline_economics"]["period"] = self.world["mature"]["summary"]["period"]
+        for snapshot, money, container, key in (
+                (self.world["mature"], data["baseline_economics"], data, "baseline_finance"),
+                (data["observation"], data["observation"]["economics"], data["observation"], "finance")):
+            money.update(policy_state="approved", direct_cost="360", shared_cost="540.01")
+            money["consolidated"]["commission_paid"] = "0"
+            container[key] = dict(snapshot["summary"], metrics=[dict(id="service_cost_per_customer", source_version="cost-v1")])
+            for metric, value, numerator in (("complaint_rate", "0.1", "1"), ("retention_rate", "0.8", "8")):
+                snapshot["summary"]["metrics"].append(dict(id=metric, value=value, numerator=numerator,
+                    denominator="10", state="complete", pending=0, gaps=[], groups=[], source_version="quality-v1"))
         self.posts = {}
         for name in k.PLAN:
             self.step(name)
@@ -308,7 +324,7 @@ class CompleteReceipt(unittest.TestCase):
         sales, finance = "sales-supervisor", "finance-operator"
         controls = [[key, "", val, False] for key, val in zip(("source","offer","rule"), k.GROUP.split("／"))]
         row = dict(id=name, binding=self.binding, result="passed", assertions=k.PLAN[name],
-                   text=" ".join(k.PLAN[name]), missing=[], controls=controls, before=dict(outbox=[]), after=dict(outbox=[]))
+                   text=" ".join(k.PLAN[name]), missing=[], controls=controls, before=dict(outbox=[], tenant="test"), after=dict(outbox=[], tenant="test"))
         trace["rows"].append(row)
 
         def image(key, suffix):
@@ -371,6 +387,8 @@ class CompleteReceipt(unittest.TestCase):
             payload = dict(proposal(), expected_version=version, idempotency_key=key)
             payload["selection"]["record_id"] = next(iter(self.world["outcomes"]))
             result = dict(state="confirmed", work_id="work-"+key)
+            if name == "N01-4":
+                result["population_digest"] = "a"*64
             if name == "dispatch":
                 path = "data-gaps/dispatch"
                 payload = dict(k.BASE, scope="economics", module="M14", owner_id="owner",
@@ -381,12 +399,36 @@ class CompleteReceipt(unittest.TestCase):
                 result = dict(payload, state="comparable", comparable=True, metric=k.METRIC, unit="ratio",
                               baseline_value="0", followup_value="0", delta="0", reasons=[])
                 result["selection"] = json.loads(self.posts["N01-4"]["body"])["selection"]
-                for side, snapshot in (("baseline", self.world["mature"]), ("followup", data["observation"])):
+                result["contribution_delta"] = "0"
+                lines = ["可比較 · 基期 0% → 觀察期 0% · 差額 0%",
+                         f"工作 work-N01-4 · 原紀錄 {result['selection']['record_id']} · 來源 全部 · 服務 全部 · 規則篩選 全部",
+                         "全期間淨服務貢獻差額 0 TWD。單項指標不能代表整體改善成效。"]
+                for side, label, snapshot, money in (
+                        ("baseline", "基期", self.world["mature"], data["baseline_economics"]),
+                        ("followup", "觀察期", data["observation"], data["observation"]["economics"])):
                     page = snapshot["records"]
+                    quality = [dict(metric=m["id"], group=None, value=m["value"], numerator=m["numerator"],
+                                    denominator="10", source_version="quality-v1") for m in snapshot["summary"]["metrics"][1:]]
+                    ledger = dict(currency="TWD", recognized="104000", collected="109200", refunded="0",
+                                  commission_paid="0", direct_cost="360", shared_cost="540.01", total_cost="900.01",
+                                  contribution="103099.99", policy_state="approved", statement_version="cost-v1", gaps=[],
+                                  evidence_digest=k.ledger_digest("test", money, "cost-v1"))
                     result[side] = dict(page["period"], group=k.GROUP, rule_versions=["S01@1.1"],
                                         metric_version=page["metric_version"], source_version=page["source_version"],
+                                        quality=quality, accounting=ledger, population_digest=("a" if side=="baseline" else "b")*64,
                                         numerator="0", denominator="6", record_ids=[r["id"] for r in page["records"]])
-                row["comparison"] = row["text"] = "可比較 · 基期 0% → 觀察期 0% · 差額 0% 留存 客訴 退款 貢獻"
+                    period = page["period"]
+                    lines.extend([
+                        f"{label} · {period['start']} 至 {period['end']}（台北，迄日不含）",
+                        f"快照 {period['as_of']} · 群組 {k.GROUP} · 分子 / 分母 0 / 6",
+                        f"指標版本 {page['metric_version']} · 來源版本 {page['source_version']} · 規則 S01@1.1",
+                        "母體 6 筆", "全期間三鏈帳務 · 清冊 cost-v1 · 政策已核定",
+                        "已認列收入 104,000 TWD · 實收 109,200 TWD · 已退款 0 TWD",
+                        "直接成本 360 TWD · 共同分攤成本 540.01 TWD · 總成本 900.01 TWD",
+                        "已付佣金 0 TWD · 淨服務貢獻 103,099.99 TWD", "帳務證據摘要",
+                        "客訴率 10%（1 / 10，來源 quality-v1）", "一次解決率 未知", "服務義務完成率 未知",
+                        "留存率 80%（8 / 10，來源 quality-v1）"])
+                row["comparison"] = row["text"] = "\n".join(lines)
             if name in ("dispatch","N01-4","unknown"):
                 row["after"]["outbox"].append(key)
             if name == "conflict":
@@ -506,6 +548,40 @@ class CompleteReceipt(unittest.TestCase):
         self.reject(ref, at="2026-12-19T16:00:00Z")
         self.reject(ref, at="2026-12-18T15:59:59Z")
 
+    def test_comparison_evidence(self):
+        from unittest.mock import patch
+        row = self.traces["after"]["rows"][-1]
+        result = self.posts["N01-5"]["response"]
+        unknown = row["comparison"].replace("10%（1 / 10，來源 quality-v1）", "未知").replace(
+            "80%（8 / 10，來源 quality-v1）", "未知").replace("0 TWD", "未知").replace("103,099.99 TWD", "未知")
+        empty = dict(result, contribution_delta=None)
+        for side in ("baseline", "followup"):
+            empty[side] = dict(result[side], quality=[], accounting=None)
+        self.assertEqual(len(k.comparison_missing(unknown, empty)), 9)
+        for variant in (empty, dict(empty, contribution_delta="-99999"),
+                        dict(empty, baseline=dict(empty["baseline"], quality=[
+                            dict(result["baseline"]["quality"][0], value="0.9", numerator="9")]))):
+            with patch.dict(self.posts["N01-5"], response=variant):
+                self.reject(row, comparison=unknown, text=unknown)
+        for a, b in (("0 / 6", "5 / 9"), ("10%", "90%"), ("已退款 0", "已退款 5"),
+                     ("差額 0 TWD", "差額 -99,999 TWD"), ("2026-12-19", "2026-12-20"),
+                     ("S01@1.1", "S01@2.1"), ("quality-v1", "quality-v2"), ("103,099.99", "未知")):
+            bad = row["comparison"].replace(a, b)
+            self.reject(row, comparison=bad, text=bad)
+        self.reject(result, contribution_delta="-99999")
+        self.reject(result["followup"], population_digest="a"*64)
+        self.reject(self.posts["N01-4"]["response"], population_digest="c"*64)
+        for side in ("baseline", "followup"):
+            period = result[side]
+            for change in (dict(population_digest="bad"), dict(population_digest=None), dict(quality=[]), dict(accounting=None)):
+                self.reject(period, **change)
+            self.reject(period["quality"][0], value="0.9")
+            self.reject(period["quality"][1], value=None)
+            self.reject(period["accounting"], refunded=None)
+            self.reject(period["accounting"], contribution="100")
+        self.reject(self.world["mature"]["summary"]["metrics"][1], value="0.9")
+        self.reject(self.world["after"]["baseline_economics"]["consolidated"], refunded="9")
+
     def test_comparison(self):
         post = self.posts["N01-5"]
         self.reject(post, actor="finance-operator")
@@ -522,14 +598,14 @@ class CompleteReceipt(unittest.TestCase):
         old = dict(json.loads(post["body"]), as_of=k.CLOCKS["mature"])
         self.reject(post, body=json.dumps(old), response=dict(post["response"], **old))
         for key, value in (("metric","renewal_rate"), ("unit","TWD"), ("as_of",k.CLOCKS["mature"]),
-                           ("work_id","other"), ("followup_value","1"), ("policy_state","approved")):
+                           ("work_id","other"), ("followup_value","1"), ("policy_state","TBD")):
             self.reject(post["response"], **{key:value})
         obs = self.world["after"]["observation"]
         self.reject(obs["records"], metric_version="other")
         self.reject(obs["records"], source_version="other")
         self.reject(obs["records"]["records"][0], id="a")
         self.reject(obs["records"]["records"][0]["sources"][0], version="S01@2.1")
-        self.reject(obs["economics"], policy_state="approved")
+        self.reject(obs["economics"], policy_state="TBD")
         for key in ("entries","allocations"):
             self.reject(obs["economics"][key][0]["source"], module="MOCK")
             self.reject(obs["economics"][key][0]["source"], version="")
