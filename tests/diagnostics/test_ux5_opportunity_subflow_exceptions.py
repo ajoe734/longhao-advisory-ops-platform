@@ -3,8 +3,9 @@
 ``test_ok_*`` asserts behaviour that meets the work packet. ``test_gap_*`` pins
 a defect that exists today: a pass there means the gap is REPRODUCED, never that
 the design is met. UX5-OPPORTUNITY fixed the CRM gaps and turned their tests into
-``test_ok_*``. The remaining gaps belong to M01, M02 and M14. The companion
-report lists every old and new assertion.
+``test_ok_*``. Both test_f_e04_* cases check composed behaviour.
+The remaining gap concerns M01. For M14 payment checks see
+tests/modules/finance_control/ux5-payment-collection.md.
 
 Only the upstream signal feed, the clock and the external providers are
 synthetic. Cases already covered elsewhere are cited in the report, not copied.
@@ -13,7 +14,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
+import re
 import sys
 from uuid import uuid4
 
@@ -217,7 +220,13 @@ def test_ok_b_e02_a_solved_complaint_still_needs_a_confirmed_need(s, monkeypatch
     resumed = confirm_need(s, seller, path, waiting.etag)
     assert resumed.body["outreach_exclusion"] is None and "recommend" in resumed.body["allowed_actions"]
     assert call(s, seller, "POST", path, {"action": "recommend"}, resumed.etag).body["recommended_at"]
-    assert originals(s, member) == before and len(opportunities(s, member["customer_id"])) == 1
+    # M13 has resolved the complaint but has not closed it. Only the
+    # operator's renewal action is withheld. All contract data and rights remain identical.
+    contract, rights = before
+    actions = contract["allowed_actions"].copy()
+    actions.remove("record_renewal_instruction")
+    assert originals(s, member) == ({**contract, "allowed_actions": actions}, rights)
+    assert len(opportunities(s, member["customer_id"])) == 1
 
 
 def test_ok_b_e03_declined_upgrade_keeps_service_and_denominator(s, monkeypatch):
@@ -558,11 +567,58 @@ def renewal_invoice(s, member, contract):
     }).body
 
 
-def payment_intent(s, member, invoice, amount="24000.00"):
+def request_payment_intent(s, member, invoice, amount="24000.00", *, expect=(201,)):
+    """POST one payment intent and return the product's own answer. Refusals must be asserted on this."""
     return call(s, "finance-operator", "POST", "/finance/payment-intents", {
         "application_id": member["application_id"], "invoice_id": invoice["id"],
         "amount": {"amount": amount, "currency": "TWD"}, "method": "card", "return_route": "application_progress",
-    }).body
+    }, expect=expect)
+
+
+def historical_checkout(store, tenant, original, amount=None):
+    """Seed one more pending checkout beside ``original``, as left from before one invoice allowed only one.
+
+    Only the payment and its provider index are written. Every capture still goes through the HTTP callback.
+    """
+    uid, ref = str(uuid4()), str(uuid4())
+
+    def add(state):
+        row = state.payments[tenant, original]
+        # M10 sorts by creation time, then ID, so the seeded checkout is always the latest.
+        created = timedelta(microseconds=1) + max(
+            p.created_at for p in state.payments.values() if (p.tenant_id, p.invoice_id) == (tenant, row.invoice_id))
+        state.payments[tenant, uid] = replace(
+            row, id=uid, amount=row.amount if amount is None else Decimal(amount), status="pending", version=1,
+            created_at=created, updated_at=created, provider_transaction_id=ref, paid_at=None,
+            payment_method_ref=None, capture_evidence_asset_id=None,
+            checkout_url=f"https://payments.example.invalid/checkout/{ref}")
+        state.payment_provider_index[tenant, row.provider, ref] = uid
+        return state.payments[tenant, uid].to_intent_api([])
+
+    return store.atomic(add)
+
+
+def payment_intent(s, member, invoice, amount="24000.00"):
+    """Open a checkout over HTTP, or reproduce a second one that predates the one-open-checkout rule.
+
+    A service without the rule answers 201 and nothing is seeded. With the rule, the only refusal accepted here
+    names the invoice's unresolved payment, as stored. This is old data for CRM and finance to work through, not
+    something the product still allows. To test the refusal itself, use ``request_payment_intent``.
+    """
+    answer = request_payment_intent(s, member, invoice, amount, expect=(201, 409))
+    if answer.status == 201:
+        return answer.body
+    assert answer.body["code"] == "invoice_payment_unresolved", answer.body
+    store, tenant = s.world.modules["M14"].repository, s.world.tenant_id
+    state = store.snapshot()
+    named = re.findall(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", answer.body["detail"])
+    assert len(named) == 1 and (tenant, named[0]) in state.payments, answer.body
+    original, bill = state.payments[tenant, named[0]], state.invoices[tenant, invoice["id"]]
+    assert (original.invoice_id, original.application_id) == (bill.id, member["application_id"]), answer.body
+    assert original.status in {"pending", "authorized"}, (original.status, answer.body)
+    # The product reports the unresolved payment first, so an excess amount would otherwise pass unseen.
+    assert Decimal(amount) <= bill.total_amount - bill.paid_amount, (amount, answer.body)
+    return historical_checkout(store, tenant, original.id, amount)
 
 
 def payment_result(s, intent, status, amount="24000.00"):
@@ -574,7 +630,7 @@ def payment_result(s, intent, status, amount="24000.00"):
     }, headers=s.webhook_headers("payment-provider-01")).body
 
 
-def test_gap_f_e01_an_unknown_payment_can_be_charged_again(s, monkeypatch):
+def test_ok_f_e01_an_unknown_payment_blocks_another_checkout(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     invoice = renewal_invoice(s, member, before[0])
@@ -582,20 +638,38 @@ def test_gap_f_e01_an_unknown_payment_can_be_charged_again(s, monkeypatch):
     s.world.tick()
     # Met: CRM neither calls an unanswered payment a failure nor opens a sales case for it.
     assert not opportunities(s, customer) and not [w for w in work_items(s, customer) if w["worklist"] == "unpaid"]
-    # GAP: a second checkout opens for the same invoice while the first has no answer. Expected 409 naming the first.
-    second = payment_intent(s, member, invoice)
     finance = s.world.modules["M14"].repository
-    held = finance.snapshot().payments
-    assert second["id"] != first["id"]
-    assert {held[s.world.tenant_id, row["id"]].status for row in (first, second)} == {"pending"}
-    # GAP: when both answers arrive, both are accepted and the customer has paid twice.
-    assert [payment_result(s, row, "paid")["status"] for row in (first, second)] == ["accepted", "accepted"]
+    before_attempt = finance.snapshot()
+    assert before_attempt.payments[s.world.tenant_id, first["id"]].status == "pending"
+    denied = request_payment_intent(s, member, invoice, expect=(409,)).body
+    assert denied["code"] == "invoice_payment_unresolved" and first["id"] in denied["detail"]
+    after = finance.snapshot()
+    assert after.payments == before_attempt.payments and after.invoices == before_attempt.invoices
+    assert after.payment_provider_index == before_attempt.payment_provider_index and after.outbox == before_attempt.outbox
+    audit, = after.audit_events[len(before_attempt.audit_events):]
+    assert (audit.action, audit.outcome, audit.actor_id) == ("m14.create_payment_intent", "denied", s.actor("finance-operator"))
+    assert payment_result(s, first, "paid")["status"] == "accepted"
     billed = finance.snapshot().invoices[s.world.tenant_id, invoice["id"]]
-    assert (billed.total_amount, billed.paid_amount) == (24000, 48000)
+    assert (billed.total_amount, billed.paid_amount) == (24000, 24000)
     assert not finance.snapshot().reconciliation_items
 
 
-def test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved(s, monkeypatch):
+def test_ok_f_e01_two_old_checkouts_that_both_settle_leave_one_owned_difference(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    invoice = renewal_invoice(s, member, originals(s, member)[0])
+    # The second row is seeded history. The case above proves that the product no longer opens it.
+    first, late = [payment_intent(s, member, invoice) for _ in range(2)]
+    assert [payment_result(s, row, "paid")["status"] for row in (first, late)] == ["accepted", "accepted"]
+    state = s.world.modules["M14"].repository.snapshot()
+    billed = state.invoices[s.world.tenant_id, invoice["id"]]
+    assert (billed.total_amount, billed.paid_amount) == (24000, 48000)
+    assert {state.payments[s.world.tenant_id, row["id"]].status for row in (first, late)} == {"paid"}
+    item, = state.reconciliation_items.values()
+    assert (item.payment_id, item.difference_type, item.status) == (late["id"], "duplicate", "open")
+    assert (item.expected_amount, item.actual_amount, item.owner_id) == (0, 24000, s.actor("finance-operator"))
+
+
+def test_ok_f_e02_no_retry_until_policy_approval(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     intent = payment_intent(s, member, renewal_invoice(s, member, before[0]))
@@ -603,27 +677,135 @@ def test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved(s, mon
     s.world.tick()
     # Met: nothing assumes a grace period. The entitlement is neither extended nor cut, and no sales case opens.
     assert originals(s, member) == before and not opportunities(s, customer)
-    # GAP: the M14 event still declares retry allowed with no approved policy behind it.
     event, = [e for e in s.world.events if e["event_type"] == "finance.payment_failed"]
-    assert event["payload"]["retry_allowed"] is True
+    assert event["payload"]["payment_id"] == intent["id"]
+    assert event["payload"]["retry_allowed"] is False
     # Met in CRM: staff look into the original payment, and the to-do says the policy is undecided.
     todo, = [w for w in work_items(s, customer) if w["worklist"] == "unpaid"]
     assert (todo["action_type"], todo["reason_codes"]) == ("resolve_issue", ["payment_not_authorized", "payment_policy_pending"])
 
 
-def test_gap_f_e04_no_auto_renewal_control_and_cutoff_requires_tick(s, monkeypatch):
+def renewal_notice(s, member, contract, *, wrong_field=None):
+    """Create the original customer document in the synthetic asset store."""
+    import json
+    from modules.contracts_entitlements.domain import wire_time
+
+    m02 = s.service("M02", "service")
+    tenant, cid = s.world.tenant_id, member["contract_id"]
+    services = m02.repository.read(lambda state: sorted(
+        (r for (owner, _), r in state.contract_services.items() if owner == tenant and r.contract_id == cid),
+        key=lambda r: r.id))
+    requested = wire_time(datetime.now(timezone.utc))
+    document = {
+        "purpose": "renewal_instruction", "tenant_id": tenant, "contract_id": cid,
+        "customer_id": member["customer_id"], "contract_version": contract["version"],
+        "package_version_id": contract["package_version_id"], "decision": "declined",
+        "requested_at": requested, "currency": "TWD",
+        "services": [{"contract_service_id": r.id, "service_chain_id": r.service_chain_id,
+                      "starts_at": wire_time(r.starts_at), "ends_at": wire_time(r.ends_at),
+                      "service_code": r.service_code, "amount": r.untaxed_contract_amount,
+                      "terms": r.features_snapshot} for r in services],
+    }
+    if wrong_field:
+        document[wrong_field] = str(uuid4())
+    asset = s.asset(f"synthetic renewal {uuid4()}", customer_id=member["customer_id"],
+                    content=json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    classification="customer_confidential")
+    return {"decision": "declined", "contract_service_ids": [r.id for r in services],
+            "requested_at": requested, "customer_request_evidence_id": asset.asset_id}
+
+
+def test_f_e04_decline_is_not_a_termination_and_service_expires_normally(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    customer, cid = member["customer_id"], member["contract_id"]
+    path = "/contracts/" + cid
+    rights = f"/customers/{customer}/entitlements"
+    contract, items = originals(s, member)
+    assert "record_renewal_instruction" in published(s)
+    assert "record_renewal_instruction" in contract["allowed_actions"]
+    assert contract["services"][0]["renewal_instruction"] is None
+    assert contract["services"][0]["can_authorize_renewal"] is False
+    end = ends_at(items)
+    at(s, end - timedelta(days=40))
+    offer = next(row for row in generate(s, "S05").body["decisions"] if row["customer_id"] == customer)
+    opened(s, offer)
+    command = path + "/renewal-instructions"
+    request = renewal_notice(s, member, contract)
+    tag = call(s, "contract-operator", "GET", path).etag
+    key = "customer-request:" + str(uuid4())
+    repository = s.service("M02", "service").repository
+
+    def rejected_only(previous, code):
+        # Rejections must be audited. No business data, receipt or outbox write is allowed.
+        after = repository.snapshot()
+        audit, = after.audit_events[len(previous.audit_events):]
+        assert (audit.action, audit.result, audit.reason_code) == ("m02.record_renewal_instruction", "rejected", code)
+        assert after == replace(previous, audit_events=[*previous.audit_events, audit])
+
+    for field in ("customer_id", "contract_id"):
+        original = repository.snapshot()
+        invalid = renewal_notice(s, member, contract, wrong_field=field)
+        rejected = call(s, "contract-operator", "POST", command, invalid, tag, expect=(422,))
+        assert rejected.body["code"] == "renewal_notice_mismatch"
+        rejected_only(original, rejected.body["code"])
+
+    finance = s.world.modules["M14"].repository
+    before = finance.snapshot()
+    called = call(s, "contract-operator", "POST", command, request, tag, key=key)
+    row, = called.body["services"]
+    assert (row["auto_renew"], row["renewal_instruction"]) == (False, "declined")
+    assert called.body["termination_effective_at"] is None
+    assert called.body["service_ends_at"] == contract["service_ends_at"]
+    assert called.body["version"] == contract["version"] + 1
+    committed = repository.snapshot()
+    assert call(s, "contract-operator", "POST", command, request, tag, key=key) == called
+    assert repository.snapshot() == committed
+    stale = call(s, "contract-operator", "POST", command, request, tag, expect=(412,))
+    assert stale.body["code"] == "stale_version"
+    rejected_only(committed, stale.body["code"])
+    looked_up = s.call("contract-operator", "GET", path, headers={
+        "X-Contract-Change-Operation": "record_renewal_instruction", "X-Contract-Change-Key": key})
+    assert looked_up.body["change_receipt"]["contract_version"] == called.body["version"]
+    assert originals(s, member)[1] == items
+    s.world.tick()
+    recorded = [e for e in s.world.events if e["event_type"] == "contract.renewal_instruction_recorded"]
+    assert len(recorded) == 1 and recorded[0]["payload"]["decision"] == "declined"
+    event_id = recorded[0]["event_id"]
+    failures = [f for f in s.world.failures if f.get("event_id") == event_id]
+    assert not failures, failures
+    deliveries = [(d.target, d.status) for d in s.world.deliveries if d.event_id == event_id]
+    assert sorted(deliveries) == [("M10", "applied"), ("M11", "applied"), ("M14", "applied")]
+    after = finance.snapshot()
+    notice = after.renewal_notices[s.world.tenant_id, event_id]
+    assert (notice.contract_id, notice.customer_id, notice.decision) == (cid, customer, "declined")
+    assert before.invoices == after.invoices and before.payments == after.payments
+    assert not [w for w in work_items(s, customer) if w["worklist"] == "renewal" and w["state"] == "open"]
+    assert [o.status for o in opportunities(s, customer)] == ["lost"]
+    for days in (29, 1):
+        at(s, end - timedelta(days=days))
+        s.world.tick()
+        assert not [w for w in work_items(s, customer) if w["worklist"] == "renewal" and w["state"] == "open"]
+        assert not [r for r in generate(s, "S05").body["decisions"] if r["reason"] == "assigned"]
+    now = end - timedelta(microseconds=1)
+    monkeypatch.setattr(s.service("M02", "service"), "_clock", lambda: now)
+    assert originals(s, member)[1] == items
+    now = end
+    assert [r["state"] for r in call(s, "contract-operator", "GET", rights).body["items"]] == ["expired"]
+    s.world.tick()
+    assert call(s, "contract-operator", "GET", path).body["terminated_at"] is None
+    assert [r["state"] for r in call(s, "contract-operator", "GET", rights).body["items"]] == ["expired"]
+
+
+def test_f_e04_explicit_termination_revokes_at_cutoff_even_before_tick(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     contract, items = originals(s, member)
-    # GAP: neither the contract nor any published route knows about automatic renewal.
-    assert "auto_renew" not in str(contract)
-    assert not [name for name in published(s) if "renew" in name]
     end = ends_at(items)
     assert end > datetime.now(timezone.utc) + timedelta(days=300)
     path = f"/contracts/{member['contract_id']}"
     rights = f"/customers/{member['customer_id']}/entitlements"
     notice = termination_request(
         s, member["customer_id"], member["contract_id"], requested_at=iso(s.now),
-        effective_at=contract["service_ends_at"], reason_code="customer_no_renewal",
+        effective_at=contract["service_ends_at"], reason_code="customer_requested_termination",
         refund_evaluation_required=False,
     )
     etag = call(s, "contract-operator", "GET", path).etag
@@ -635,8 +817,8 @@ def test_gap_f_e04_no_auto_renewal_control_and_cutoff_requires_tick(s, monkeypat
     s.world.tick()
     assert originals(s, member)[1] == items
     now = end
-    # GAP on dev: the read still shows active until the due termination worker runs.
-    assert [row["state"] for row in call(s, "contract-operator", "GET", rights).body["items"]] == ["active"]
+    # A separate, verified termination notice takes effect at its stated time.
+    assert [row["state"] for row in call(s, "contract-operator", "GET", rights).body["items"]] == ["revoked"]
     s.world.tick()
     ended = call(s, "contract-operator", "GET", path).body
     assert ended["state"] == "terminated" and ended["terminated_at"] == contract["service_ends_at"]

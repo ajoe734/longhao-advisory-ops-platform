@@ -969,6 +969,7 @@ export function inventory(rows) {
 export function verifyObservations(out, data, expected) {
   assert.deepEqual(data.context, expected, "run binding");
   assert.deepEqual(data.failures, [], "scenario failures");
+  assert.equal(data.rows.length, 61, "observation count");
   assert(data.edge && data.ua?.includes("Edg/" + data.edge.split(".")[0] + "."), "Edge version");
   assert.match(data.ua, /Windows NT.*Edg\/\d+/, "Windows Edge UA");
   assert.equal(data.lang, "zh-TW");
@@ -977,6 +978,11 @@ export function verifyObservations(out, data, expected) {
   assert.deepEqual(data.states, states(data.rows), "design recomputation");
   assert.deepEqual(data.batchGaps, batchGaps, "batch gaps");
   assert.deepEqual(data.summary, summary(data.rows, data.states));
+  assert.deepEqual(data.summary.design, { passed: 41, failed: 0, not_run: 4 }, "unexpected design gap");
+  const gaps = [...data.states.filter((s) => s.status === "not_run"), ...data.batchGaps];
+  assert.equal(gaps.length, 6, "known gaps only");
+  assert(gaps.every((s) => s.status === "not_run" && s.reason?.trim()), "missing gap reason");
+  return gaps;
 }
 
 export function verifyRows(rows) {
@@ -1302,8 +1308,15 @@ async function capture(out, context) {
       assert.deepEqual(errors, []);
     } catch (e) {
       console.error(name, e);
-      data.failures.push({ name, error: String(e), calls, errors });
-      await page.screenshot({ path: join(out, "failed-" + name + ".png") }).catch(() => {});
+      const failure = { name, error: String(e), calls, errors };
+      data.failures.push(failure);
+      try {
+        const file = "failed-" + name + ".png";
+        failure.sha256 = sha(await page.screenshot({ path: join(out, file) }));
+        failure.file = file;
+      } catch (error) {
+        failure.screenshotError = String(error);
+      }
     } finally {
       release?.();
       await page.close();
@@ -1796,7 +1809,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     assert(css.length && script.includes("window.mount"));
     assert(!script.includes("process.env.NODE_ENV"));
   } else {
-    assert.equal(action, "verify");
-    verify(out, JSON.parse(readFileSync(join(out, "results.json"))), JSON.parse(context));
+    const data = JSON.parse(readFileSync(join(out, "results.json")));
+    if (action === "integrity") {
+      console.log(JSON.stringify(verifyObservations(out, data, JSON.parse(context))));
+    } else {
+      assert.equal(action, "verify");
+      verify(out, data, JSON.parse(context));
+    }
   }
 }

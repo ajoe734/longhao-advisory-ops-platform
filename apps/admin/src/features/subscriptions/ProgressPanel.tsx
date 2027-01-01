@@ -4,6 +4,7 @@ import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type Progress, type SignatureLookup } from "./api";
 import { Checkout } from "./Checkout";
+import { canReadRefund, refundDisplay } from "./refund";
 import { corrections, customerNotice, relations, settled, waiting, type Correction } from "./work";
 import "./styles.css";
 
@@ -18,10 +19,6 @@ const labels: Record<string, string> = {
 };
 const signatureLabels: Record<string, string> = {
   not_started: "尚未簽署", pending: "等待客戶簽署", unknown: "簽署結果待查", failed: "原簽署未成立", expired: "原簽署已逾期", verified: "已驗證",
-};
-const refundLabels: Record<string, string> = {
-  review_pending: "待財會評估", approval_pending: "待核准", approved: "已核准，待執行", submitted: "已送出，待結果",
-  reconciliation_required: "結果待查", confirmed: "已確認退回", accounting_adjusted: "已確認退回並完成調整", failed: "退款失敗", rejected: "不予退款",
 };
 
 const intervals: Record<string, string> = { month: "月", year: "年", one_time: "一次" };
@@ -57,7 +54,15 @@ function matchesApplication(value: Progress, id: string) {
     && [value.state, value.customer_signature?.state, value.checks?.kyc, value.checks?.suitability,
       value.checks?.business_clearance, value.company_acceptance, value.payment?.state,
       value.entitlement?.state, value.legendflow?.state].every(state => typeof state === "string" && state.length > 0)
-    && Array.isArray(value.entitlement?.active_ids) && Array.isArray(value.portfolios)
+    && Array.isArray(value.entitlement?.active_ids) && value.entitlement.active_ids.every(id => typeof id === "string")
+    && Array.isArray(value.portfolios) && value.portfolios.every(row => typeof row?.portfolio_ref === "string"
+      && Number.isSafeInteger(row.listing_version) && typeof row.offer_version === "string")
+    && (value.other_contracts === undefined || (Array.isArray(value.other_contracts)
+      && value.other_contracts.every(row => typeof row?.contract_id === "string" && typeof row.ends_at === "string"
+        && Array.isArray(row.service_codes) && row.service_codes.length > 0 && row.service_codes.every(code => typeof code === "string"))))
+    && (value.company_decision == null || (Array.isArray(value.company_decision.correction_items)
+      && value.company_decision.correction_items.every(item => typeof item === "string")))
+    && (value.can_revise === undefined || typeof value.can_revise === "boolean")
     && typeof value.can_withdraw === "boolean";
 }
 
@@ -65,6 +70,8 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
   // App binds the authorized fetcher to the selected identity.
   const source = useMemo(() => ({ id, fetcher, member, canRecover, roles, revision }), [id, fetcher, member, canRecover, roles, revision]);
   const [attempt, setAttempt] = useState(0);
+  // Refresh unmounts LoadedProgress. A draft projection cannot settle an outstanding signature.
+  const [signatureHold, setSignatureHold] = useState<{ source: PanelProps; packageId: string; known: boolean }>();
   const [read, setRead] = useState<ReadResult>();
   const reload = () => setAttempt(value => value + 1);
 
@@ -74,7 +81,9 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
     request<Progress>(source.fetcher, "/subscriptions/applications/" + encodeURIComponent(source.id)).then(({ value }) => {
       if (!active) return;
       if (!matchesApplication(value, source.id)) {
-        setRead({ ...context, kind: "failed", reference: "無法核對申辦案件、版本或進度" });
+        setRead(previous => ({ ...context, kind: "failed", reference: "無法核對申辦案件、版本或進度",
+          last: previous?.source === source ? previous.last : undefined,
+        }));
         return;
       }
       const last = { at: new Date().toISOString(), version: value.application_version, state: value.state };
@@ -91,7 +100,8 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
         // Non-subscription applications still have the staff acceptance workbench.
         setRead({ ...context, kind: "absent" });
       } else {
-        const temporary = error ? error.status >= 500 || error.status === 429 : failure instanceof TypeError;
+        const temporary = error ? error.status >= 500 || error.status === 429
+          : failure?.name === "TypeError" || failure?.name === "SyntaxError";
         setRead(previous => ({ ...context, kind: "failed",
           reference: error?.problem ? describe(error) : "暫時無法讀取訂閱進度",
           last: temporary && previous?.source === source ? previous.last : undefined,
@@ -100,6 +110,16 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
     });
     return () => { active = false; };
   }, [source, attempt]);
+
+  useEffect(() => {
+    if (!member || read?.source !== source || read.kind !== "ready") return;
+    const progress = read.progress;
+    if (progress.customer_signature.state === "unknown") {
+      setSignatureHold({ source, packageId: progress.package_version_id, known: true });
+    } else if (progress.customer_signature.state === "verified" && !progress.can_revise) {
+      setSignatureHold(undefined);
+    }
+  }, [member, read, source]);
 
   if (read?.source !== source || read.attempt !== attempt) return <StatePanel kind="loading" title="訂閱進度" />;
   if (read.kind === "absent") return null;
@@ -112,15 +132,29 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
     </time>・申辦版本 {read.last.version}・{label(read.last.state)}</p>}
     <button type="button" onClick={reload}>重新查詢</button>
   </section>;
-  return <LoadedProgress {...source} progress={read.progress} reload={reload} />;
+  const packageId = read.progress.package_version_id;
+  const held = signatureHold?.source === source && signatureHold.packageId === packageId;
+  return <LoadedProgress {...source} progress={read.progress} reload={reload}
+    held={held && (read.progress.customer_signature.state !== "verified" || !!read.progress.can_revise)}
+    knownSession={held && signatureHold.known}
+    holdSignature={hold => setSignatureHold(previous => {
+      const same = previous?.source === source && previous.packageId === packageId;
+      if (!hold) return same ? undefined : previous;
+      // An inconclusive request cannot erase evidence that a session exists.
+      return { source, packageId, known: hold === "known" || (same && previous.known) };
+    })} />;
 }
 
 function ActivationNotice({ progress, member }: { progress: Progress; member: boolean }) {
   const { entitlement, legendflow } = progress;
+  if (legendflow.state === "stopped" && entitlement.state === "locked" && progress.termination_effective_at) {
+    return <p role="status">終止時間不晚於服務起始時間，本契約不會啟用。其他契約不受影響。</p>;
+  }
   if (legendflow.state === "stopped") return <p role="status">{entitlement.state === "closed"
     ? "本次申辦已結束，不會送出網站開通。"
     : "不可恢復：權益已失效。原開通事件已停止恢復，如需服務請建立新申辦。"}</p>;
-  if (legendflow.state !== "unknown") return null;
+  const firstLookup = legendflow.state === "pending" && entitlement.state === "active";
+  if (legendflow.state !== "unknown" && !firstLookup) return null;
   const available = entitlement.state === "active"
     ? "內部權益有效，網站可用性待確認。不需再次付款或簽署。" : "網站可用性待確認。";
   if (member || !legendflow.event_ref) return <p role="status">{available}</p>;
@@ -128,11 +162,17 @@ function ActivationNotice({ progress, member }: { progress: Progress; member: bo
     ? `下一次自動查詢 ${taipei(legendflow.next_check_at)}（間隔待核定）。` : "權益目前未啟用，自動查詢暫停。";
   const escalation = legendflow.escalation_required_at
     ? `排定查詢後仍無結果（${taipei(legendflow.escalation_required_at)} 起），請資訊維運向來源確認。` : "";
+  if (firstLookup) return <p role="status">{available}首次查詢尚未取得回應，本系統尚未送出開通。
+    查詢識別 {legendflow.event_ref}。{plan}{escalation}</p>;
   return <StatePanel kind="unknown" request={legendflow.event_ref} sent={taipei(legendflow.submitted_at)} owner="資訊維運"
     last={taipei(legendflow.last_checked_at)} guidance={available + plan + escalation} />;
 }
 
 type Row = { name: string; state: ReactNode; basis: ReactNode; owner: string; next?: ReactNode; blocking?: boolean };
+
+function canReadContract(member: boolean, roles: readonly string[]) {
+  return member || roles.includes("contract_operator");
+}
 
 function conditions(progress: Progress, member: boolean, roles: readonly string[]): Row[] {
   const { customer_signature: signature, checks, payment, entitlement, legendflow } = progress;
@@ -145,6 +185,9 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
   const accepted = progress.company_acceptance === "accepted";
   const contract = label(progress.contract_state ?? "pending");
   const finance = roles.some(role => ["finance_operator", "finance_checker"].includes(role));
+  const awaitingReceipt = payment.state === "pending" && !!payment.id;
+  const awaitingWebsite = legendflow.state === "unknown" || (legendflow.state === "pending" && entitlement.state === "active");
+  const unmatched = accepted && payment.state === "received" && progress.waiting_on === "payment";
   const period = progress.service_period;
   return [
     { name: "客簽", state: signatureLabels[signature.state] ?? label(signature.state), owner: "客戶",
@@ -158,38 +201,45 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
     { name: "公司承接", state: label(progress.company_acceptance), owner: "公司授權承接人", basis: "公司承接決定，與客戶簽署分開記錄",
       blocking: !ended && !accepted, next: accepted || ended ? undefined : progress.company_acceptance === "changes_requested"
         ? "依補正項目修正後重新判斷" : "條件具備後由授權承接人決定" },
-    { name: "契約生效", owner: "契約營運", state: progress.contract_id && (member || roles.includes("contract_operator"))
+    { name: "契約生效", owner: "契約營運", state: progress.contract_id && (canReadContract(member, roles))
         ? <a href={"#/contracts/" + progress.contract_id}>{contract}</a> : contract,
       basis: <>{progress.effective_at ? <>生效 {taipei(progress.effective_at)}</> : "依核定契約條件計算"}
         {period && <>・服務 {taipei(period.starts_at)} 至 {taipei(period.ends_at)}</>}</>,
       next: progress.termination_effective_at && progress.contract_state !== "terminated"
-        ? <>已登記終止，服務至 {taipei(progress.termination_effective_at)}</> : undefined },
-    { name: "財會收款", state: label(payment.state), owner: "財會", basis: payment.id ? <>原款項 {payment.id}</> : "財會確認；付款頁成功不等於入帳",
-      blocking: !ended && accepted && payment.state === "pending",
-      next: payment.state === "pending" && !ended ? "等待財會確認原交易" : payment.state === "received" ? "已收款不代表公司必須承接"
-        : payment.state === "refund_review" ? <>沿原筆款項處理退回，不另建應收{finance && <> · <a href="#/finance/refunds">開啟退款工作</a></>}</> : undefined },
+        ? <>已登記終止，預定於 {taipei(progress.termination_effective_at)} 生效</> : undefined },
+    { name: "財會收款", state: unmatched ? "已收款，待核對契約明細" : awaitingReceipt ? "款項待查" : label(payment.state), owner: "財會",
+      basis: payment.id ? <>原款項 {payment.id}</> : "財會確認；付款頁成功不等於入帳",
+      blocking: !ended && accepted && (payment.state === "pending" || unmatched),
+      next: awaitingReceipt || unmatched ? <>由財會查核原交易，請勿再次付款。{finance && !member && <a href="#/finance/reconciliation">收款與對帳</a>}</>
+        : payment.state === "pending" && !ended ? "等待財會確認原交易" : payment.state === "received" ? "已收款不代表公司必須承接"
+        : payment.state === "refund_review" ? <>沿原筆款項處理退回，不另建應收{finance && !member && <> · <a href="#/finance/refunds">開啟退款工作</a></>}</> : undefined },
     { name: "訊號權益", state: label(entitlement.state), owner: "系統", basis: entitlement.active_ids.length
         ? <>權益 {entitlement.active_ids.join("、")}</> : "依契約、條件及服務期間計算",
       next: entitlement.state === "eligible" ? "到期自動重驗後啟用，不需手動開通" : undefined },
     { name: "LegendFlow 同步", state: label(legendflow.state), owner: member ? "系統" : "資訊維運",
-      basis: legendflow.receipt ? <>{legendflow.receipt.receipt_ref}<span> · {legendflow.receipt.received_at}</span>
-        {legendflow.backfilled_at && <span> · 本地回補 {taipei(legendflow.backfilled_at)}</span>}</> : "網站可用回執",
-      blocking: legendflow.state === "unknown",
-      next: legendflow.state !== "unknown" ? undefined : member ? "等待網站確認" : "查原開通事件" },
+      basis: <>
+        {!member && legendflow.receipt && legendflow.event_ref && <div>原開通事件 {legendflow.event_ref}</div>}
+        {!member && legendflow.retried_at && <div>最近重送 {taipei(legendflow.retried_at)}</div>}
+        {legendflow.receipt ? <>{legendflow.receipt.receipt_ref}<span> · {legendflow.receipt.received_at}</span>
+          {!member && legendflow.backfilled_at && <span> · 本地回補 {taipei(legendflow.backfilled_at)}</span>}</> : "網站可用回執"}
+      </>,
+      blocking: awaitingWebsite,
+      next: !awaitingWebsite ? undefined : member ? "等待網站確認" : "查原開通事件" },
   ];
 }
 
-function EndedNotice({ progress }: { progress: Progress }) {
-  const { refund, payment, termination_effective_at: end } = progress;
+function EndedNotice({ progress, linkRefund }: { progress: Progress; linkRefund: boolean }) {
+  const { payment, termination_effective_at: end } = progress;
   if (progress.company_acceptance === "rejected") return <p role="status">{payment.state === "refund_review"
     ? "不承接／款項處理中。款項處理不會改變不承接結論，其他有效契約不受影響。"
     : payment.state === "refunded" ? "不承接，原款項已退回。其他有效契約不受影響。" : "本次申辦不承接。其他有效契約不受影響。"}</p>;
   if (!end) return null;
+  const refund = refundDisplay(progress.refund);
   return <dl aria-label="終止與退款時間線">
-    <dt>權益截止</dt><dd>{taipei(end)}（{progress.contract_state === "terminated" ? "終止已生效" : "尚未到期，服務繼續"}）</dd>
-    <dt>退款狀態</dt><dd>{refund ? refundLabels[refund.state] ?? refund.state : "不需退款評估"}
-      {refund?.id && <> · <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a></>}
-      {refund?.confirmed_at && <> · {taipei(refund.confirmed_at)}</>}</dd>
+    <dt>權益截止</dt><dd>{taipei(end)}（{progress.contract_state === "terminated" ? "終止已生效"
+      : progress.entitlement.state === "active" ? "尚未到期，服務繼續" : "終止尚未生效"}）</dd>
+    <dt>退款狀態</dt><dd>{refund.overview}
+      {refund.id && <> · {linkRefund ? <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a> : refund.id}</>}</dd>
   </dl>;
 }
 
@@ -215,7 +265,7 @@ function CaseSummary({ progress, member, roles }: { progress: Progress; member: 
       </section>}
     {others && <section aria-label="同客戶其他有效契約">
       <h3>同客戶其他有效契約</h3>
-      {others.length ? <ul>{others.map(row => <li key={row.contract_id}>{member || roles.includes("contract_operator")
+      {others.length ? <ul>{others.map(row => <li key={row.contract_id}>{canReadContract(member, roles)
         ? <a href={"#/contracts/" + row.contract_id}>{row.contract_id}</a> : row.contract_id}・
         {row.service_codes.join("、")}・至 {taipei(row.ends_at)}</li>)}</ul> : <p>目前沒有其他有效契約。</p>}
       <p>本申辦的承接、補正、不承接或終止都不改變上列契約。</p>
@@ -223,15 +273,36 @@ function CaseSummary({ progress, member, roles }: { progress: Progress; member: 
   </>;
 }
 
-function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload }: PanelProps & { progress: Progress; reload: () => void }) {
+function matchesSignature(value: SignatureLookup, id: string) {
+  if (value?.application_id !== id || !Object.hasOwn(signatureLabels, value.state) || !Number.isFinite(Date.parse(value.checked_at))) return false;
+  if (value.state === "not_started") return value.session === null;
+  return typeof value.session?.provider_session_ref === "string" && !!value.session.provider_session_ref.trim()
+    && Number.isFinite(Date.parse(value.session.created_at));
+}
+
+function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload, held, knownSession, holdSignature }: PanelProps & {
+  progress: Progress; reload: () => void; held: boolean; knownSession: boolean; holdSignature: (hold: false | "known" | "uncertain") => void;
+}) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signingUrl, setSigningUrl] = useState<string | null>(null);
   const [lookup, setLookup] = useState<SignatureLookup | null>(null);
+  const [signatureUncertain, setSignatureUncertain] = useState(held);
   const [revising, setRevising] = useState(false);
   // A lost response has to be retried as the same request.
   const [retryKey] = useState(() => idempotencyKey("retry_subscription_activation"));
-  const canLookUp = canRecover && progress.customer_signature.state !== "verified" && !["withdrawn", "rejected"].includes(progress.state);
+  const activationEvent = progress.legendflow.event_ref;
+  const canLookUp = (member || canRecover || roles.includes("company_acceptor"))
+    && (progress.customer_signature.state !== "verified" || progress.can_revise)
+    && !["withdrawn", "rejected"].includes(progress.state);
+  const signatureState = signatureUncertain ? "unknown" : signingUrl ? "pending"
+    : lookup && lookup.state !== "not_started" ? lookup.state : progress.customer_signature.state;
+  const maySign = !signingUrl && signatureState !== "unknown" && (!lookup || ["not_started", "failed", "expired"].includes(lookup.state));
+  const displayed = signatureState === progress.customer_signature.state ? progress : {
+    ...progress, customer_signature: { state: signatureState, id: null, at: null },
+    waiting_on: signatureState === "unknown" ? "signature_result"
+      : progress.waiting_on === "signature_result" ? "customer_signature" : progress.waiting_on,
+  };
   const path = "/applications/" + encodeURIComponent(id);
   const invoke = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -248,14 +319,26 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
   const sign = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const consentId = new FormData(event.currentTarget).get("consent");
-    if (busy || !progress.package_sha256) return;
+    if (busy || !maySign || !progress.package_sha256) return;
     void invoke(async () => {
-      const result = await request<{ redirect_url: string }>(fetcher, path + "/customer-signature", {
-        body: { package_version_id: progress.package_version_id, package_sha256: progress.package_sha256,
-          electronic_signing_consent_id: consentId, return_route: "application_progress" },
-        key: idempotencyKey("create_customer_signature"), etag: '"' + progress.application_version + '"',
-      });
-      setSigningUrl(result.value.redirect_url);
+      try {
+        const result = await request<{ redirect_url: string }>(fetcher, path + "/customer-signature", {
+          body: { package_version_id: progress.package_version_id, package_sha256: progress.package_sha256,
+            electronic_signing_consent_id: consentId, return_route: "application_progress" },
+          key: idempotencyKey("create_customer_signature"), etag: '"' + progress.application_version + '"',
+        });
+        if (!result.value?.redirect_url) throw new Error("未取得簽署連結，請查詢原簽署。");
+        setLookup(null);
+        holdSignature("known");
+        setSigningUrl(result.value.redirect_url);
+      } catch (failure) {
+        if (!(failure instanceof SubscriptionApiError) || failure.status >= 500 || failure.status === 409) {
+          setLookup(null);
+          holdSignature("uncertain");
+          setSignatureUncertain(true);
+        }
+        throw failure;
+      }
     });
   };
 
@@ -263,7 +346,7 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
     <h2 id="subscription-progress">訂閱進度</h2>
     <ActionError error={error} />
     <button type="button" disabled={busy} onClick={reload}>重新查詢</button>
-    <CaseSummary progress={progress} member={member} roles={roles} />
+    <CaseSummary progress={displayed} member={member} roles={roles} />
     <dl>
       <dt>申辦 ID</dt><dd>{progress.application_id}</dd>
       <dt>申辦版本</dt><dd>{progress.application_version}</dd>
@@ -273,30 +356,43 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
         {progress.billing_interval && "／" + (intervals[progress.billing_interval] ?? progress.billing_interval)}（依客戶確認版本）</dd>
       {!!progress.evaluation_version && <><dt>匹配評估版本</dt><dd>{progress.evaluation_version}（承接時再次驗證）</dd></>}
       {progress.shared_model_ref && <><dt>共用模型</dt><dd>{progress.shared_model_ref}</dd></>}
-      {progress.preceding_contract_id && <><dt>原契約</dt><dd><a href={"#/contracts/" + progress.preceding_contract_id}>{progress.preceding_contract_id}</a></dd></>}
+      {progress.preceding_contract_id && <><dt>原契約</dt><dd>{canReadContract(member, roles)
+        ? <a href={"#/contracts/" + progress.preceding_contract_id}>{progress.preceding_contract_id}</a> : progress.preceding_contract_id}</dd></>}
     </dl>
     <table className="case-matrix">
       <caption>條件矩陣：正常條件自動推進，只有真正阻塞需要處理</caption>
       <thead><tr><th scope="col">條件</th><th scope="col">目前狀態</th><th scope="col">依據</th><th scope="col">責任</th><th scope="col">下一步</th></tr></thead>
-      <tbody>{conditions(progress, member, roles).map(row => <tr key={row.name} data-blocking={Boolean(row.blocking)}>
+      <tbody>{conditions(displayed, member, roles).map(row => <tr key={row.name} data-blocking={Boolean(row.blocking)}>
         <th scope="row">{row.name}</th><td>{row.state}</td><td>{row.basis}</td><td>{row.owner}</td><td>{row.next ?? "無"}</td>
       </tr>)}</tbody>
     </table>
-    <EndedNotice progress={progress} />
-    {canLookUp && <button type="button" disabled={busy} onClick={() => void invoke(async () =>
-      setLookup((await request<SignatureLookup>(fetcher, path + "/customer-signature")).value))}>查詢原簽署</button>}
+    <EndedNotice progress={progress} linkRefund={!member && canReadRefund(roles)} />
+    {canLookUp && <button type="button" disabled={busy} onClick={() => void invoke(async () => {
+      setLookup(null);
+      holdSignature("uncertain");
+      setSignatureUncertain(true);
+      const { value } = await request<SignatureLookup>(fetcher, path + "/customer-signature");
+      if (!matchesSignature(value, id) || ((knownSession || progress.customer_signature.state === "unknown") && !value.session)) {
+        throw new Error("無法核對原簽署，請重新查詢。");
+      }
+      if (value.state !== "pending") setSigningUrl(null);
+      holdSignature(["not_started", "failed", "expired"].includes(value.state) ? false : "known");
+      setLookup(value);
+      setSignatureUncertain(false);
+    })}>查詢原簽署</button>}
     {lookup && <p role="status">{lookup.session
       ? <>原簽署事件 {lookup.session.provider_session_ref} · {signatureLabels[lookup.state] ?? lookup.state} · 送出 {taipei(lookup.session.created_at)}</>
       : "尚無簽署事件"} · 最後查詢 {taipei(lookup.checked_at)}{lookup.state === "unknown" && "。結果查明前不可要求客戶重新簽署。"}</p>}
     <ActivationNotice progress={progress} member={member} />
-    {canRecover && progress.legendflow.state === "unknown" && progress.entitlement.state === "active" && <div>
+    {canRecover && progress.legendflow.state === "unknown" && progress.entitlement.state === "active" &&
+      (typeof activationEvent === "string" && activationEvent.trim() ? <div>
       <button type="button" disabled={busy} onClick={() => void invoke(async () => {
         await request<Progress>(fetcher, "/subscriptions/applications/" + encodeURIComponent(id) + "/activation-sync/retry",
-          { body: { reason_code: "provider_confirmed_not_executed" }, key: retryKey });
+          { body: { reason_code: "provider_confirmed_not_executed", event_ref: activationEvent }, key: retryKey });
         reload();
       })}>恢復原開通事件</button>
       <p>只有來源確認原事件未執行，且契約與權益仍有效時才會重送；不會另建訂閱、契約或付款。</p>
-    </div>}
+    </div> : <p role="status">缺少原開通事件識別，請重新查詢後再恢復。</p>)}
     {!!progress.portfolios.length && <ul aria-label="申辦的模型">
       {progress.portfolios.map(row => <li key={row.portfolio_ref}>{row.portfolio_ref} · 上架 v{row.listing_version} · 方案 {row.offer_version}</li>)}
     </ul>}
@@ -309,11 +405,11 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
         <Checkout fetcher={fetcher} member revising={{ id, version: progress.application_version, onRevised: reload }} />
       </>}
     </section>}
-    {member && (progress.state === "draft" || (progress.can_revise && !revising)) && progress.package_sha256 && <form onSubmit={sign}>
+    {member && maySign && (progress.state === "draft" || (progress.can_revise && !revising)) && progress.package_sha256 && <form onSubmit={sign}>
       <label>電子簽署同意證據 ID <input name="consent" required /></label>
       <button type="submit" disabled={busy}>{progress.can_revise ? "以相同內容重新簽署" : "建立契約客簽"}</button>
-      {signingUrl && <p>簽署端回傳連結 <code>{signingUrl}</code></p>}
     </form>}
+    {member && signingUrl && !signatureUncertain && <p>簽署端回傳連結 <code>{signingUrl}</code></p>}
     {member && progress.can_withdraw && <button disabled={busy} onClick={() => {
       void invoke(async () => {
         await request(fetcher, path + "/withdrawal", {

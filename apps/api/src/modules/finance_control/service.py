@@ -5,9 +5,14 @@ from longhao_platform.event_ordering import is_sequence_gap
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 import json
 from typing import Any, Callable
 import re
+
+from longhao_platform.contracts import ROOT, EventCatalog
+from longhao_platform.types import PlatformError
+from .repository import RenewalInstructionNotice
 
 from .domain import (
     AccountingExport,
@@ -105,6 +110,14 @@ _CORRECTION_STATES = {"review_pending", "posted", "rejected"}
 # Sub-ledgers that belong in a close but have no source connected to this service.
 _CLOSE_LEDGERS = ("payables", "commission_payouts", "accruals")
 _CONTROL_ACTIONS = {"add_remediation_evidence", "request_closure", "approve_closure", "reject_closure", "reopen"}
+
+
+_RENEWAL_EVENT = "contract.renewal_instruction_recorded"
+
+
+@cache
+def _event_catalog() -> EventCatalog:
+    return EventCatalog.load(ROOT / "events/registry.json")
 
 
 @dataclass(frozen=True)
@@ -313,10 +326,19 @@ class FinanceControlService:
                 invoice = state.invoices.get((context.tenant_id, invoice_id))
                 if invoice is None:
                     raise NotFoundError("invoice was not found")
+                # A checkout can expire while the provider still owes us a result.
+                for (tenant, _), existing in state.payments.items():
+                    if (tenant == context.tenant_id and existing.invoice_id == invoice_id
+                            and existing.status in {"pending", "authorized"}):
+                        raise ConflictError(f"check unresolved payment {existing.id} before collecting again",
+                                            code="invoice_payment_unresolved")
                 if invoice.currency != currency:
                     raise ValidationError("amount currency must match the invoice currency", field_name="amount")
-                if invoice.status not in {"issued"}:
+                if invoice.status != "issued":
                     raise ConflictError("invoice is not payable", code="invoice_not_payable")
+                if amount > invoice.total_amount - invoice.paid_amount:
+                    raise ConflictError("amount exceeds the remaining invoice balance",
+                                        code="payment_exceeds_invoice_balance", field_name="amount")
                 customer_id = invoice.customer_id
             else:
                 customer_id = applicant or self._placeholder_customer_id(context.tenant_id, application_id)
@@ -422,7 +444,7 @@ class FinanceControlService:
                         business_date=provider_occurred_at.date(), held_receipt=held, created_at=now, updated_at=now,
                     )
                     return quarantine()
-                self._confirm_payment(state, payment, held, correlation_id, idempotency_key, now)
+                self._confirm_payment(state, payment, held, context.actor_id, correlation_id, idempotency_key, now)
             elif incoming_status == "failed":
                 if payment.status == "failed":
                     # the same business fact redelivered under a new event_id; already
@@ -447,7 +469,7 @@ class FinanceControlService:
                         "payment_id": payment.id,
                         "application_id": payment.application_id or self._placeholder_application_id(payment.id),
                         "customer_id": payment.customer_id,
-                        "retry_allowed": True,
+                        "retry_allowed": False,  # No automatic retry policy has been approved.
                         "customer_safe_reason_code": "payment_not_authorized",
                     },
                     now=now,
@@ -467,7 +489,7 @@ class FinanceControlService:
 
         return self._run_command(context, "receive_payment_webhook", idempotency_key, body, correlation_id, mutate)
 
-    def _confirm_payment(self, state: StoreState, payment: Payment, receipt: dict[str, Any], correlation_id: str,
+    def _confirm_payment(self, state: StoreState, payment: Payment, receipt: dict[str, Any], recorded_by: str, correlation_id: str,
                          idempotency_key: str, now: datetime) -> None:
         paid_at = parse_time(receipt["provider_occurred_at"], "provider_occurred_at")
         payment.version += 1
@@ -481,6 +503,21 @@ class FinanceControlService:
         if payment.invoice_id:
             invoice = state.invoices.get((payment.tenant_id, payment.invoice_id))
             if invoice:
+                # A second intent from before the guard may still settle. Keep the
+                # entire capture and flag only this payment's excess, once.
+                remaining = max(invoice.total_amount - invoice.paid_amount, Decimal("0"))
+                if payment.amount > remaining:
+                    # create_invoice records the billing operator on each schedule.
+                    owner = next((row.approved_by for (tenant, _), row in state.service_schedules.items()
+                                  if tenant == payment.tenant_id and row.invoice_id == invoice.id), recorded_by)
+                    item_id = new_id()
+                    state.reconciliation_items[payment.tenant_id, item_id] = ReconciliationItem(
+                        id=item_id, tenant_id=payment.tenant_id, settlement_id=new_id(), payment_id=payment.id,
+                        difference_type="duplicate" if remaining == 0 else "amount_mismatch",
+                        expected_amount=remaining, actual_amount=payment.amount, currency=payment.currency,
+                        business_date=paid_at.date(), owner_id=owner, created_by=recorded_by,
+                        created_at=now, updated_at=now,
+                    )
                 invoice.paid_amount += payment.amount
                 invoice.updated_at = now
                 if invoice.status == "issued" and invoice.paid_amount >= invoice.total_amount:
@@ -756,7 +793,7 @@ class FinanceControlService:
                 raise ConflictError("this difference was already decided; its evidence is kept", code="reconciliation_item_resolved")
             decision = body["decision"]
             if item.difference_type == "third_party_payer":
-                self._decide_third_party(state, item, decision, payment_id, correlation_id, idempotency_key, now)
+                self._decide_third_party(state, item, decision, payment_id, context.actor_id, correlation_id, idempotency_key, now)
             elif decision == "match":
                 payment = state.payments.get((context.tenant_id, payment_id))
                 if payment is None:
@@ -785,7 +822,7 @@ class FinanceControlService:
         return self._run_command(context, "resolve_reconciliation_item", idempotency_key, {"item_id": item_id, **body}, correlation_id, mutate)
 
     def _decide_third_party(self, state: StoreState, item: ReconciliationItem, decision: str, payment_id: str | None,
-                            correlation_id: str, idempotency_key: str, now: datetime) -> None:
+                            recorded_by: str, correlation_id: str, idempotency_key: str, now: datetime) -> None:
         """The held receipt is booked only after the restricted check cleared the payer. The answer stays neutral."""
         if decision in {"reject", "escalate"}:
             return
@@ -798,13 +835,18 @@ class FinanceControlService:
         payment = state.payments[(item.tenant_id, item.payment_id)]
         if payment.status not in {"pending", "authorized"}:
             raise ConflictError("the payment already has another result", code="reconciliation_payment_mismatch")
-        self._confirm_payment(state, payment, item.held_receipt, correlation_id, idempotency_key, now)
+        self._confirm_payment(state, payment, item.held_receipt, recorded_by, correlation_id, idempotency_key, now)
 
     @staticmethod
     def _link_reconciled_settlement(state: StoreState, item: ReconciliationItem, payment: Payment, now: datetime) -> None:
         source = item.source_line
         if source is None:
-            return  # Older rows may have only the difference and reviewer decision.
+            # A callback's payment is the source evidence. An equal amount on
+            # another payment does not make it the receipt under review.
+            if item.payment_id is not None and item.payment_id != payment.id:
+                raise ConflictError("a payment difference must stay with its original payment",
+                                    code="reconciliation_payment_mismatch")
+            return
         tenant = item.tenant_id
         if source["provider"] != payment.provider:
             raise ConflictError("the payment belongs to a different PSP", code="reconciliation_payment_mismatch")
@@ -2624,6 +2666,46 @@ class FinanceControlService:
     def apply_contract_effective(self, envelope: dict[str, Any]) -> dict[str, Any]:
         return self._apply_event(envelope, "contract.effective", self._project_contract_effective)
 
+    def apply_renewal_instruction_recorded(self, envelope: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(envelope, dict) or envelope.get("event_type") != _RENEWAL_EVENT:
+            raise ValidationError("invalid renewal event", code="event_schema_invalid")
+        try:
+            _event_catalog().validate(envelope)
+        except PlatformError as exc:
+            if exc.code != "EVENT_SCHEMA_VALIDATION_FAILED":
+                raise
+            raise ValidationError("invalid renewal event", code="event_schema_invalid") from exc
+        payload = envelope["payload"]
+        if canonical_hash(payload) != envelope["payload_sha256"]:
+            raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
+        contract_id = require_uuid(payload["contract_id"], "contract_id")
+        service_ids = tuple(require_uuid(value, "contract_service_ids") for value in payload["contract_service_ids"])
+        recorded = parse_time(payload["recorded_at"], "recorded_at")
+        ends = parse_time(payload["service_ends_at"], "service_ends_at")
+        occurred = parse_time(envelope["occurred_at"], "occurred_at")
+        emitted = parse_time(envelope["emitted_at"], "emitted_at")
+        if (require_uuid(envelope["aggregate_id"], "aggregate_id") != contract_id
+                or len(set(service_ids)) != len(service_ids)
+                or any(type(envelope[field]) is not int for field in ("sequence_no", "aggregate_version"))
+                or not (recorded < ends and recorded <= occurred <= emitted)):
+            raise ValidationError("inconsistent renewal event", code="event_schema_invalid")
+        notice = RenewalInstructionNotice(
+            contract_id, require_uuid(payload["customer_id"], "customer_id"), service_ids,
+            payload["decision"], ends, recorded, envelope["aggregate_version"],
+        )
+        event_id = require_uuid(envelope["event_id"], "event_id")
+
+        def project(state: StoreState, tenant_id: str, _payload: dict[str, Any], _now: datetime) -> None:
+            # M02 may record this before contract.effective. Never create or activate a contract here.
+            # M02 records the entire period. Reordering the same services is valid.
+            for (tenant, _), prior in state.renewal_notices.items():
+                if (tenant == tenant_id and prior.contract_id == contract_id
+                        and prior.service_ends_at == ends and set(prior.contract_service_ids) != set(service_ids)):
+                    raise ConflictError("renewal service mismatch", code="renewal_service_mismatch")
+            state.renewal_notices[tenant_id, event_id] = notice
+
+        return self._apply_event({**envelope, "aggregate_id": contract_id}, _RENEWAL_EVENT, project)
+
     def apply_contract_terminated(self, envelope: dict[str, Any]) -> dict[str, Any]:
         return self._apply_event(envelope, "contract.terminated", self._project_contract_terminated)
 
@@ -2659,6 +2741,11 @@ class FinanceControlService:
 
         aggregate_id = str(envelope["aggregate_id"])
         sequence_no = int(envelope["sequence_no"])
+        version = envelope.get("aggregate_version")
+
+        def receipt(status: str, code: str) -> InboxReceipt:
+            return InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256,
+                                aggregate_id, sequence_no, status, code, now if status == "applied" else None, version)
 
         def mutate(state: StoreState) -> dict[str, Any]:
             key = (tenant_id, "M14", producer, event_id)
@@ -2666,28 +2753,70 @@ class FinanceControlService:
             if previous is not None:
                 if previous.payload_sha256 != payload_sha256:
                     raise ConflictError("inbox payload conflict for a previously applied event", code="inbox_payload_conflict")
+                if _RENEWAL_EVENT in (expected_type, previous.event_type) and (
+                    previous.event_type, previous.aggregate_id, previous.sequence_no, previous.aggregate_version
+                ) != (expected_type, aggregate_id, sequence_no, version):
+                    raise ConflictError("inbox event identity changed", code="inbox_event_conflict")
                 if previous.status != "retry":
                     return {"status": "duplicate"}
 
-            last_sequence = max(
+            if expected_type in (_RENEWAL_EVENT, "contract.effective", "contract.terminated", "contract.service_ended"):
+                self._validate_contract_binding(state, tenant_id, expected_type, aggregate_id, payload)
+
+            latest = max(
                 (
-                    receipt.sequence_no for receipt in state.inbox.values()
-                    if receipt.tenant_id == tenant_id and receipt.producer == producer and receipt.aggregate_id == aggregate_id and receipt.status == "applied"
+                    row for row in state.inbox.values()
+                    if row.tenant_id == tenant_id and row.producer == producer and row.aggregate_id == aggregate_id
+                    and row.status == "applied" and row.result_code != "stale_sequence_ignored"
                 ),
-                default=0,
+                key=lambda row: row.sequence_no, default=None,
             )
+            last_sequence = latest.sequence_no if latest else 0
             if is_sequence_gap("M14", envelope, last_sequence):
-                state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "retry", "sequence_gap", None)
+                state.inbox[key] = receipt("retry", "sequence_gap")
                 return {"status": "retry", "result_code": "sequence_gap"}
             if sequence_no <= last_sequence:
-                state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "applied", "stale_sequence_ignored", now)
+                state.inbox[key] = receipt("applied", "stale_sequence_ignored")
                 return {"status": "applied", "result_code": "stale_sequence_ignored"}
+            if (expected_type == _RENEWAL_EVENT and latest and latest.aggregate_version is not None
+                    and version <= latest.aggregate_version):
+                raise ConflictError("renewal contract version did not advance", code="renewal_version_conflict")
 
             project(state, tenant_id, payload, now)
-            state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "applied", "applied", now)
+            state.inbox[key] = receipt("applied", "applied")
             return {"status": "applied", "result_code": "applied"}
 
         return self.repository.for_tenant(tenant_id).atomic(mutate)
+
+    @staticmethod
+    def _validate_contract_binding(state: StoreState, tenant_id: str, kind: str, aggregate_id: str,
+                                   payload: dict[str, Any]) -> None:
+        contract = require_uuid(payload["contract_id"], "contract_id")
+        customer = require_uuid(payload["customer_id"], "customer_id")
+        snapshot = state.contracts.get((tenant_id, contract))
+        if snapshot and snapshot.customer_id and snapshot.customer_id != customer:
+            raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
+
+        # Service-end events have their own sequence and may arrive before activation.
+        services = set()
+        if kind == "contract.service_ended":
+            service = require_uuid(payload["contract_service_id"], "contract_service_id")
+            if aggregate_id != service:
+                raise ConflictError("service stream mismatch", code="renewal_service_mismatch")
+            services.add(service)
+        elif kind == _RENEWAL_EVENT:
+            services.update(require_uuid(value, "contract_service_ids") for value in payload["contract_service_ids"])
+        for (tenant, _), prior in state.renewal_notices.items():
+            if tenant != tenant_id:
+                continue
+            if prior.contract_id == contract:
+                if prior.customer_id != customer:
+                    raise ConflictError("renewal customer mismatch", code="renewal_customer_mismatch")
+            elif not services.isdisjoint(prior.contract_service_ids):
+                raise ConflictError("renewal service mismatch", code="renewal_service_mismatch")
+        if services and any(tenant == tenant_id and other != contract and not services.isdisjoint(row.ended_services)
+                            for (tenant, other), row in state.contracts.items()):
+            raise ConflictError("renewal service mismatch", code="renewal_service_mismatch")
 
     @staticmethod
     def _project_company_decided(state: StoreState, tenant_id: str, payload: dict[str, Any], now: datetime) -> None:
@@ -2716,6 +2845,7 @@ class FinanceControlService:
     def _project_contract_service_ended(state: StoreState, tenant_id: str, payload: dict[str, Any], now: datetime) -> None:
         contract_id = require_uuid(payload["contract_id"], "contract_id")
         snapshot = state.contracts.setdefault((tenant_id, contract_id), ContractSnapshot(contract_id=contract_id))
+        snapshot.customer_id = require_uuid(payload["customer_id"], "customer_id")
         snapshot.ended_services[str(payload["contract_service_id"])] = parse_time(payload["ended_at"], "ended_at")
 
     @staticmethod

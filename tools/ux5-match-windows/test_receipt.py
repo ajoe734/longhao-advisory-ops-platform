@@ -74,11 +74,11 @@ class ManifestTests(unittest.TestCase):
             "不合適的服務,",
             "leveraged_fx,",
             "逾期未重評 1,",
-            "逾期未重評 1,符合資格",
+            "逾期未重評 1,目前匹配結果與原案評估不符",
             "投資期限：要求 至少 12 個月／客戶 尚未回答",
         ):
             with self.subTest(removed=target):
-                if target == "逾期未重評 1,符合資格":
+                if target == "逾期未重評 1,目前匹配結果與原案評估不符":
                     bad = doc.replace(target, "逾期未重評 1")
                 else:
                     bad = doc.replace(target, "", 1)
@@ -122,8 +122,8 @@ class ReceiptVerificationTests(unittest.TestCase):
                 if spec[row_id]["phase"] != phase_id:
                     continue
                 drawer_set = spec[row_id]["drawer_assertions"]
-                for idx, text in enumerate(spec[row_id]["assertions"]):
-                    fname = f"{phase_id}-{row_id}-{idx}.png"
+                for text in spec[row_id]["assertions"]:
+                    fname = f"{phase_id}-{row_id}-{len(shots)}.png"
                     (self.folder / fname).write_bytes(self.png_bytes)
                     is_drawer = text in drawer_set
                     shots.append({
@@ -141,118 +141,169 @@ class ReceiptVerificationTests(unittest.TestCase):
                         "box": {"x": 20, "y": 40, "width": 300, "height": 30},
                     })
             writes = []
-            requests = [{"method": "GET", "url": base_url, "status": 200}]
+            requests = []
+            origin = "http://127.0.0.1:8000/api/v1"
             for w_idx, (suffix, action, outcome) in enumerate(rm.EXPECTED_PHASE_WRITES_FULL[phase_id]):
-                if phase_id == "phase_5_impact" and action == "propose_service_handling":
-                    body_payload = {
-                        "action": action,
-                        "reason": "合成續行原服務建議",
-                        "contract_id": "contract-b",
-                        "handling": "continue",
-                    }
-                else:
-                    body_payload = {"action": action, "reason": "合成"}
-                w = {
-                    "method": "POST",
-                    "url": f"{base_url}{suffix}",
-                    "body": json.dumps(body_payload, ensure_ascii=False),
-                    "match": '"2"',
-                    "key": "portfolio-matching:replay-1" if phase_id == "phase_8_recovery_unknown" else f"portfolio-matching:{phase_id}-{w_idx}",
-                }
+                payload = {"action": action}
+                if suffix == "/clarification":
+                    payload["reason"] = "合成"
+                if action == "propose_service_handling":
+                    payload.update(reason="合成續行原服務建議", contract_id="contract-b", handling="continue")
+                w = {"method": "POST", "url": base_url + suffix, "match": '"2"',
+                     "key": f"portfolio-matching:{phase_id}-{w_idx}"}
+                if phase_id == rm.PHASES[-1]:
+                    old = w_idx in (0, 3)
+                    w.update(key="portfolio-matching:" + ("a" if old else "b"), match='"4"' if old else '"7"')
+                    payload["reason"] = "合成未知結果原鍵重播" if old else "合成新版未知結果原鍵重播"
+                w["body"] = json.dumps(payload, ensure_ascii=False)
                 if outcome == "FAILED":
                     w["failure"] = "net::ERR_CONNECTION_RESET"
                 else:
-                    w["status"] = outcome
-                    if phase_id == "phase_8_recovery_unknown":
-                        w["replayed"] = "true"
+                    w.update(status=outcome, replayed="true" if phase_id == rm.PHASES[-1] else "false")
                 writes.append(w)
 
-            if phase_id == "phase_1_eligible":
-                requests.extend(dict(w) for w in writes)
-                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/available-services", "status": 200})
-                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/suitability-assessments/a1", "status": 403})
-            elif phase_id == "phase_4_source_failure":
-                requests.append(dict(writes[0]))
-                requests.append({"method": "GET", "url": base_url, "status": 503})
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append(dict(writes[1]))
-            elif phase_id == "phase_5_impact":
-                requests.append(dict(writes[0]))
-                requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=1&current_version=2", "status": 200})
-                requests.append(dict(writes[1]))
-                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/work-items", "status": 200})
-            elif phase_id == "phase_6_upgrade_denied":
-                requests.append({"method": "GET", "url": f"{base_url}/clarification", "status": 200})
-                requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=3&current_version=4", "status": 200})
-            elif phase_id == "phase_8_recovery_unknown":
-                requests.append(dict(writes[0]))
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append({"method": "GET", "url": base_url, "status": 403})
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append(dict(writes[1]))
-            else:
-                requests.extend(dict(w) for w in writes)
+            world = self._make_world_phase(phase_id)
+            self.world_phases[phase_id] = world
+            subject = world["subject"]
+            newer = dict(subject, id="a2", version=3)
+            entries = []
+            transitions = world["transitions"] = []
+            phase = {"id": phase_id, "subject": dict(subject), "result": "passed", "readiness_checked": True,
+                     "writes": writes, "requests": requests, "shots": shots, "errors": [], "entries": entries}
+            self.phases.append(phase)
 
-            subject = {
-                "id": "a1",
-                "customer_id": "c1",
-                "tenant_id": rm.TENANT_ID,
-                "version": 2,
-                "questionnaire_version": "m03-suitability-questionnaire-v1",
-                "rule_version": "m03-suitability-rule-v1",
-            }
-            phase = {
-                "id": phase_id,
-                "subject": dict(subject),
-                "result": "passed",
-                "readiness_checked": True,
-                "writes": writes,
-                "requests": requests,
-                "shots": shots,
-                "errors": [],
-            }
-            if phase_id == "phase_8_recovery_unknown":
-                w_lost, w_replay = writes[0], writes[1]
-                phase["replay_check"] = {
-                    "auth_revoked_post_count": 0,
-                    "lost": {
-                        "url": w_lost["url"],
-                        "match": w_lost["match"],
-                        "key": w_lost["key"],
-                        "body": w_lost["body"],
-                        "upstream_status": 200,
-                        "upstream_replayed": "false",
-                        "failure": w_lost["failure"],
-                    },
-                    "replay": {
-                        "url": w_replay["url"],
-                        "match": w_replay["match"],
-                        "key": w_replay["key"],
-                        "body": w_replay["body"],
-                        "status": 200,
-                        "replayed": "true",
-                    },
-                }
-            history = {"method": "GET", "url": base_url + "?evaluation_version=1", "status": 200}
+            def get(url, status=200, **fields):
+                requests.append(dict(method="GET", url=url, status=status, **fields))
+                return len(requests) - 1
+
+            def view(ref="a1", version=4, evaluation=3, stale=False):
+                return dict(version=version, evaluation_version=evaluation, assessment_ref=ref,
+                            stale=stale, state="needs_review" if stale else "no_match")
+
+            def enter(source, target, current, switch=False):
+                info = {"id": target["id"], "source": source, "input": "c1",
+                        "route": "#/suitability/assessments/" + target["id"], "etag": f'"{target["version"]}"'}
+                if source == "reload":
+                    info["navigation"] = "reload"
+                else:
+                    path = "/customers/c1/360"
+                    if source == "application":
+                        path = "/applications/app1/suitability-assessments"
+                        info["position"] = 1
+                    info["list"] = get(origin + path, assessment_ids=["a0", target["id"]])
+                info["detail"] = get(origin + "/suitability-assessments/" + target["id"], etag=info["etag"], **target)
+                info["staff"] = get(base_url, **current)
+                if switch:
+                    info["switch"] = dict(other="c2", disabled=True, returned="c1", old_actions=0, end=len(requests))
+                entries.append(info)
+
+            for shot in shots:
+                if shot["expected"] == "原案客戶":
+                    target = subject if phase_id == rm.PHASES[0] else newer
+                    shot["actual"] = f'原案客戶 c1 · 適合度評估 {target["id"]}（版本 {target["version"]}）'
+            initial = view(stale=phase_id == rm.PHASES[0])
+            enter("360", subject, initial, phase_id == rm.PHASES[0])
+            history = base_url + "?evaluation_version=1"
             proof = {"version": 1, "before": "d" * 64, "after": "d" * 64}
             if phase_id == "phase_1_eligible":
-                requests.insert(2, history)
-                requests.extend([dict(requests[0]), dict(history)])
+                world["extra"]["other_customer_id"] = "c2"
+                enter("application", subject, initial, True)
+                get(base_url, **initial)
+                writes[0].update(view("a1", 5, 4), state="eligible", match='"4"')
+                requests.append(dict(writes[0]))
+                get(history)
+                get(origin + "/customers/c1/available-services")
+                enter("360", subject, view())
+                get(origin + "/suitability-assessments/a1", 403)
+                enter("360", subject, view())
+                get(history)
+                transitions.extend([
+                    dict(action="member_select", status=200, handoff_id="handoff-old-1", portfolio_refs=["model-a"]),
+                    dict(action="pause_model_a"), dict(action="verify_old_handoff_invalidated"),
+                    dict(action="member_select", status=200, handoff_id="new", prior_handoff_id="handoff-old-1",
+                         portfolio_refs=["model-b"]),
+                ])
                 phase.update(unchanged_disabled=True, filtered=["model-a", "model-b"],
                              pause=dict(proof, stale=False, filtered=["model-b"]),
                              drawer_scroll={"start": {"scroll": 0, "gap": 0}, "end": {"scroll": 100, "gap": 0}})
-            if phase_id == "phase_5_impact":
-                requests.insert(1, dict(requests[0]))
-                requests.insert(-1, history)
-                phase.update(history=proof, before_refresh={"writes": 0, "disabled": True, "request_index": 1})
-            self.phases.append(phase)
-            self.world_phases[phase_id] = self._make_world_phase(phase_id)
+            elif phase_id == "phase_4_source_failure":
+                requests.append(dict(writes[0]))
+                get(base_url, 503)
+                get(base_url)
+                requests.append(dict(writes[1]))
+            elif phase_id == "phase_5_impact":
+                phase.update(history=proof, before_refresh={"writes": 0, "disabled": True, "request_index": len(requests)})
+                get(base_url)
+                requests.append(dict(writes[0]))
+                get(base_url + "/contract-impact?previous_version=1&current_version=2")
+                requests.append(dict(writes[1]))
+                get(history)
+                get(origin + "/work-items")
+            elif phase_id == "phase_6_upgrade_denied":
+                get(base_url + "/clarification")
+                get(base_url + "/contract-impact?previous_version=3&current_version=4")
+            elif phase_id == "phase_8_recovery_unknown":
+                requests.append(dict(writes[0]))
+                get(base_url, **view("a1", 5, 3))
+                enter("360", newer, view("a2", 7, 5))
+                requests.append(dict(writes[1]))
+                latest = view("a2", 8, 5)
+                get(base_url, **latest)
+                get(base_url, 403, correlation_id="synthetic-denial")
+                refusal = next(s for s in shots if s["expected"] == "參考代碼：")
+                refusal["actual"] = "請洽授權人員接手。參考代碼：synthetic-denial"
+                enter("reload", newer, latest)
+                get(base_url, **latest)
+                requests.append(dict(writes[2]))
+                get(base_url, **latest)
+                for source in ("360", "reload"):
+                    enter(source, subject, latest)
+                    get(base_url + "?evaluation_version=3", **view("a1", 8, 3))
+                get(base_url, **latest)
+                get(base_url + "?evaluation_version=3", **view("a1", 8, 3))
+                requests.append(dict(writes[3]))
+                phase["pending_keys"] = [[writes[0]["key"], writes[1]["key"]], [writes[0]["key"]], []]
+                world.update(commands=[], events=[], audits=[])
+
+                def effects(version, runs, n):
+                    return dict(version=version, runs=runs, receipts=n, judgements=n, activity=version-1,
+                                audits=version-1, events=version-1)
+
+                for i, (name, version, run) in enumerate([("original_replay", 5, 3), ("replay_check", 8, 5)]):
+                    if i:
+                        transitions.append(dict(action="second_no_match", replacement=newer))
+                    transitions.extend([dict(action="checkpoint", effects=effects(version-1, run, i)),
+                                        dict(action="checkpoint", effects=effects(version, run, i+1))])
+                    w = writes[i]
+                    phase[name] = dict(auth_revoked_post_count=0,
+                        lost=dict(w, upstream_status=200, upstream_replayed="false", version=version, evaluation_version=run),
+                        replay=dict(writes[3-i], version=version, evaluation_version=run))
+                    world["commands"].append(dict(key_sha256=rm.sha256_bytes(w["key"].encode()), mode="judgement",
+                        actor_id="reviewer", version=version, evaluation_version=run,
+                        action=["confirm_no_match", json.loads(w["body"])["reason"], None, None]))
+                    world["audits"].append(dict(actor_id="reviewer", result="succeeded", reason="confirm_no_match", version=version))
+                    world["events"].append(dict(sequence=version-1, type="portfolio_matching.action_recorded",
+                        action="confirm_no_match", evaluation_version=run, version=version))
+                world["effects"] = effects(8, 5, 2)
+                world["counts"].update(world["effects"])
+                transitions.extend([dict(action="set_revoke_reviewer", revoked=b) for b in (True, False)])
+                transitions.append(dict(action="checkpoint", effects=effects(8, 5, 2)))
+            else:
+                action, idx, outcome = rm.REPLACEMENTS[phase_id]
+                transitions.append(dict(action=action, replacement=newer))
+                requests.extend(dict(w) for w in writes[:idx])
+                changed = view("a2", 7, 4, True)
+                get(base_url, **changed)
+                phase["blocked"] = dict(changed, old_actions=0, writes=idx, end=len(requests))
+                enter("360", newer, changed)
+                writes[idx].update(view("a2", 8, 5), state=outcome, match='"7"')
+                requests.extend(dict(w) for w in writes[idx:])
         self.limitations = [dict(item) for item in rm.KNOWN_LIMITATIONS]
 
     def _make_world_phase(self, phase_id: str) -> dict[str, object]:
         subject = {
             "id": "a1",
+            "application_id": "app1",
             "customer_id": "c1",
             "tenant_id": rm.TENANT_ID,
             "version": 2,
@@ -365,6 +416,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         trace = {
             "binding": binding,
             "browser": self.browser,
+            "headed": True, "platform": "win32",
             "world_sha256": hashlib.sha256(world).hexdigest(),
             "known_limitations": self.limitations,
             "phases": active_phases,
@@ -405,9 +457,131 @@ class ReceiptVerificationTests(unittest.TestCase):
                 self._write_and_verify()
             obj[key] = old
 
+    def test_dev24_rejects_missing_original_and_wrong_assessment(self):
+        # DEV-23 accepted a complete-looking trace without either source or the matching reference.
+        first = self.phases[0]
+        with self.subTest("neither entry"), self.assertRaises(ValueError):
+            self._write_and_verify(phases=[dict(first, entries=[]), *self.phases[1:]])
+        with self.subTest("wrong matching assessment"), self.assertRaises(ValueError):
+            staff = next(r for r in first["requests"] if r["url"].endswith("/portfolio-matching"))
+            staff["assessment_ref"] = "other-assessment"
+            self._write_and_verify()
+
+    def test_revoked_abort_requires_http_denial_and_matching_reference(self):
+        phase = self.phases[-1]
+        denied = next(r for r in phase["requests"] if r.get("status") == 403)
+        denied["failure"] = "net::ERR_ABORTED"
+        self._write_and_verify()
+        lookup = phase["requests"][phase["requests"].index(denied) - 1]
+        for obj, key, value in (
+            (denied, "failure", "net::ERR_FAILED"), (denied, "status", None), (denied, "status", 200),
+            (denied, "correlation_id", None), (denied, "correlation_id", "wrong-reference"),
+            (lookup, "failure", "net::ERR_ABORTED"),
+        ):
+            original = dict(obj)
+            obj[key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self._write_and_verify()
+            obj.clear()
+            obj.update(original)
+
+    def test_rejects_wrong_source_switch_replacement_and_recovery(self):
+        first, missing, corrected, *_, overdue, recovery = self.phases
+        world = self.world_phases[recovery["id"]]
+        old, app = first["entries"][:2]
+        history = next(r for r in recovery["requests"] if "evaluation_version=" in r["url"])
+        for obj, key, bad in (
+            (app, "input", ""), (app, "source", "360"), (app, "position", 0),
+            (first["requests"][app["detail"]], "etag", '"4"'),
+            (old["switch"], "disabled", False), (app["switch"], "old_actions", 1),
+            (self.world_phases[first["id"]]["transitions"][-1], "portfolio_refs", ["model-a"]),
+            (missing["blocked"], "old_actions", 1), (corrected["blocked"], "assessment_ref", "a1"),
+            (overdue["entries"][1], "id", "a1"),
+            (self.world_phases[missing["id"]]["transitions"][0]["replacement"], "customer_id", "c2"),
+            (recovery["entries"][-1], "source", "360"), (recovery["entries"][2], "navigation", "navigate"), (history, "assessment_ref", "a2"),
+            (recovery, "pending_keys", [[], [], []]),
+            (recovery["original_replay"]["replay"], "evaluation_version", 5),
+            (world["commands"][0], "key_sha256", world["commands"][1]["key_sha256"]),
+            (world["effects"], "activity", 8), (world["transitions"][1]["effects"], "judgements", 2),
+            (world, "audits", world["audits"] * 2), (world, "events", []),
+        ):
+            saved = obj[key]
+            with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                obj[key] = bad
+                self._write_and_verify()
+            obj[key] = saved
+        for phase in (missing, corrected, overdue):
+            write = next(w for w in phase["writes"] if w["url"].endswith("/evaluations")
+                         and json.loads(w["body"])["action"] == "evaluate")
+            request = next(r for r in phase["requests"] if r == write)
+            for key, bad in (("assessment_ref", "a1"), ("state", "needs_review"), ("match", '"2"'), ("stale", True)):
+                saved = write[key]
+                write[key] = request[key] = bad
+                with self.subTest(phase=phase["id"], key=key), self.assertRaises(ValueError):
+                    self._write_and_verify()
+                write[key] = request[key] = saved
+
+    def test_missing_png_even_with_complete_metadata(self):
+        (self.folder / self.phases[0]["shots"][0]["file"]).unlink()
+        with self.assertRaisesRegex(ValueError, "missing screenshot"):
+            self._write_and_verify()
+
     def test_positive_full_receipt(self):
         trace = self._write_and_verify()
         self.assertEqual(len(trace["rows"]), 19)
+        self.assertEqual(sum(len(row["evidence"]) for row in trace["rows"]), 74)
+
+    def test_rejects_misfiled_and_reordered_screenshots(self):
+        first, recovery = self.phases[0]["shots"], self.phases[-1]["shots"]
+        for shots, a, b in ((first, 0, 3), (recovery, 6, 8), (recovery, 0, 2)):
+            with self.subTest(phase=shots[0]["row_id"], swap=(a, b)), self.assertRaises(ValueError):
+                shots[a], shots[b] = shots[b], shots[a]
+                self._write_and_verify()
+            shots[a], shots[b] = shots[b], shots[a]
+
+        # Renumbering a swapped pair must not turn the older replay into the newer one.
+        a, b = recovery[6], recovery[8]
+        recovery[6], recovery[8] = dict(b, file=a["file"]), dict(a, file=b["file"])
+        row = rm.compute_rows(self.phases)[-1]
+        self.assertEqual(row["result"], "failed")
+        self.assertIn(a["file"], row["reason"])
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        recovery[6], recovery[8] = a, b
+
+        # Keep contiguous filenames and the same number of switch images in the phase.
+        switch = first[5]
+        filename = switch["file"].replace("S03.1-eligible", "UC-03-A-N01")
+        (self.folder / filename).write_bytes(self.png_bytes)
+        first[5] = dict(switch, row_id="UC-03-A-N01", file=filename)
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        first[5] = switch
+
+        pending = next(s for s in self.phases[4]["shots"] if s["expected"] == "既有服務待決")
+        pending.update(drawer_open=True, root_inert=True)
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+
+    def test_browser_round_reports_reject_mixed_or_diagnostic_results(self):
+        trace = self._write_and_verify()
+        folder = self.folder / "msedge"
+        (folder / "evidence").mkdir(parents=True)
+        summary = folder / "evidence" / "summary.md"
+        verified = folder / "verify.txt"
+        expected = rm.browser_summary_md(trace)
+        verified.write_bytes(b"Receipt verified OK\r\n")
+        for wrong in ("", expected.replace("msedge", "chrome"),
+                      expected.replace("ci-123-1", "ci-123-2"), expected.replace("|passed|", "|failed|", 1)):
+            with self.subTest(summary=wrong[:40]), self.assertRaisesRegex(ValueError, "msedge summary"):
+                summary.write_text(wrong, encoding="utf-8")
+                rm.verify_reports(folder, "msedge", trace)
+        summary.write_bytes(expected.replace("\n", "\r\n").encode("utf-8"))
+        rm.verify_reports(folder, "msedge", trace)
+        for result in ("", "Diagnostic only", "Receipt verified OK\nDiagnostic only", "Operational receipt verified OK"):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "msedge verification"):
+                verified.write_text(result, encoding="utf-8")
+                rm.verify_reports(folder, "msedge", trace)
 
     def test_rejects_bad_shas_binding_and_known_limitations(self):
         bad_cases = [
@@ -551,11 +725,11 @@ class ReceiptVerificationTests(unittest.TestCase):
         # 9. Writes status changed to 500
         old_status = self.phases[0]["writes"][0]["status"]
         self.phases[0]["writes"][0]["status"] = 500
-        self.phases[0]["requests"][1]["status"] = 500
+        next(r for r in self.phases[0]["requests"] if r["method"] == "POST")["status"] = 500
         with self.assertRaises(ValueError):
             self._write_and_verify()
         self.phases[0]["writes"][0]["status"] = old_status
-        self.phases[0]["requests"][1]["status"] = old_status
+        next(r for r in self.phases[0]["requests"] if r["method"] == "POST")["status"] = old_status
 
         # 10. phase_8 extra POST with different key
         p8 = self.phases[-1]
@@ -618,7 +792,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         p8["requests"] = [r for r in old_reqs8 if r.get("status") != 403]
         with self.assertRaises(ValueError):
             self._write_and_verify()
-        p8["requests"] = [r for i, r in enumerate(old_reqs8) if i != 2]
+        p8["requests"] = [r for i, r in enumerate(old_reqs8) if i != 8]
         with self.assertRaises(ValueError):
             self._write_and_verify()
         p8["requests"] = old_reqs8
@@ -634,33 +808,33 @@ class ReceiptVerificationTests(unittest.TestCase):
         orig_reqs8 = json.loads(json.dumps(p8["requests"]))
         orig_lost = dict(p8["replay_check"]["lost"])
 
-        # First lookup GET (index 2) customer_id changed c1 -> c2
+        # New case lookup GET customer_id changed c1 -> c2
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][2]["url"] = p8["requests"][2]["url"].replace("/c1/", "/c2/")
+        p8["requests"][8]["url"] = p8["requests"][8]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p8_lookup_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
 
-        # Revoked GET 403 (index 3) customer_id changed c1 -> c2
+        # Revoked GET 403 customer_id changed c1 -> c2
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][3]["url"] = p8["requests"][3]["url"].replace("/c1/", "/c2/")
+        p8["requests"][9]["url"] = p8["requests"][9]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p8_revoked_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
 
-        # Restored GET (index 4) status changed 200 -> 500
+        # Restored GET status changed 200 -> 500
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][4]["status"] = 500
+        p8["requests"][11]["status"] = 500
         with self.subTest(case="p8_restored_status_500"), self.assertRaises(ValueError):
             self._write_and_verify()
 
-        # Restored GET (index 4) deleted (leaving only [200, 403, 200])
+        # Restored GET deleted (leaving only [200, 403, 200])
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"].pop(4)
+        p8["requests"].pop(11)
         with self.subTest(case="p8_restored_deleted"), self.assertRaises(ValueError):
             self._write_and_verify()
 
         # Swap revoked GET 403 and restored GET 200 (wrong order)
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][3], p8["requests"][4] = p8["requests"][4], p8["requests"][3]
+        p8["requests"][9], p8["requests"][11] = p8["requests"][11], p8["requests"][9]
         with self.subTest(case="p8_wrong_order"), self.assertRaises(ValueError):
             self._write_and_verify()
 
@@ -679,8 +853,8 @@ class ReceiptVerificationTests(unittest.TestCase):
         p1 = self.phases[0]
         orig_reqs1 = json.loads(json.dumps(p1["requests"]))
         for idx, old_tok, new_tok, label in (
-            (4, "/a1", "/a2", "p1_auth_denied_wrong_assessment"),
-            (3, "/c1/", "/c2/", "p1_available_services_wrong_customer"),
+            (13, "/a1", "/a2", "p1_auth_denied_wrong_assessment"),
+            (9, "/c1/", "/c2/", "p1_available_services_wrong_customer"),
         ):
             p1["requests"] = json.loads(json.dumps(orig_reqs1))
             p1["requests"][idx]["url"] = p1["requests"][idx]["url"].replace(old_tok, new_tok)
@@ -690,21 +864,21 @@ class ReceiptVerificationTests(unittest.TestCase):
 
         p4 = next(p for p in self.phases if p["id"] == "phase_4_source_failure")
         orig_reqs4 = json.loads(json.dumps(p4["requests"]))
-        p4["requests"][2]["url"] = p4["requests"][2]["url"].replace("/c1/", "/c2/")
+        p4["requests"][4]["url"] = p4["requests"][4]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p4_503_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
         p4["requests"] = orig_reqs4
 
         p5 = next(p for p in self.phases if p["id"] == "phase_5_impact")
         orig_reqs5 = json.loads(json.dumps(p5["requests"]))
-        p5["requests"][2]["url"] = p5["requests"][2]["url"].replace("/c1/", "/c2/")
+        p5["requests"][5]["url"] = p5["requests"][5]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p5_contract_impact_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
         p5["requests"] = orig_reqs5
 
         p6 = next(p for p in self.phases if p["id"] == "phase_6_upgrade_denied")
         orig_reqs6 = json.loads(json.dumps(p6["requests"]))
-        p6["requests"][1]["url"] = p6["requests"][1]["url"].replace("/c1/", "/c2/")
+        p6["requests"][3]["url"] = p6["requests"][3]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p6_clarification_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
         p6["requests"] = orig_reqs6
@@ -736,7 +910,7 @@ class ReceiptVerificationTests(unittest.TestCase):
 
         # Insert PATCH request before phase_8 restored GET (inside revoked window)
         p8 = self.phases[-1]
-        p8["requests"].insert(4, {
+        p8["requests"].insert(10, {
             "method": "PATCH",
             "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching",
             "body": json.dumps({"action": "noop"}, ensure_ascii=False),
@@ -746,7 +920,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         })
         with self.subTest(case="p8_patch_in_revoked_window"), self.assertRaises(ValueError):
             self._write_and_verify()
-        p8["requests"].pop(4)
+        p8["requests"].pop(10)
 
     def test_rejects_f1c_overdue_and_phase1_handoff_terminal_fields(self):
         wp7 = self.world_phases["phase_7_overdue"]
@@ -832,11 +1006,11 @@ class ReceiptVerificationTests(unittest.TestCase):
             base_body = json.loads(orig_w1_body)
             new_body = json.dumps({**base_body, **patch}, ensure_ascii=False)
             p5["writes"][1]["body"] = new_body
-            p5["requests"][4]["body"] = new_body
+            p5["requests"][6]["body"] = new_body
             with self.subTest(case=f"p5_handling_{label}"), self.assertRaises(ValueError):
                 self._write_and_verify()
         p5["writes"][1]["body"] = orig_w1_body
-        p5["requests"][4]["body"] = orig_w1_body
+        p5["requests"][6]["body"] = orig_w1_body
 
         # Rebind model_signal_subscription entitlement contract_id -> contract-a everywhere
         rebound = [
@@ -856,17 +1030,9 @@ class ReceiptVerificationTests(unittest.TestCase):
         p1 = json.loads(json.dumps(self.phases[0]))
         p1["shots"] = [s for s in p1["shots"] if s["row_id"] == "S03.1-eligible"]
         p1["writes"] = p1["writes"][:1]
-        p1["requests"] = [
-            {"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching", "status": 200},
-            dict(p1["writes"][0]),
-        ]
-        wp1 = {
-            "phase_id": "phase_1_eligible",
-            "subject": dict(p1["subject"]),
-            "extra": {},
-            "counts": {"runs": 1},
-            "entitlements": [],
-        }
+        p1["requests"] = p1["requests"][:8]
+        p1["entries"] = p1["entries"][:2]
+        wp1 = self.world_phases[p1["id"]]
         self._write_and_verify(phases=[p1], world_phases={"phase_1_eligible": wp1}, scope="pilot")
 
         # Extra write in pilot must fail.
@@ -899,6 +1065,53 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
         (self.folder / "logs").mkdir()
         self.tool_sha = "c" * 40
 
+    def reject_mixed_rounds_and_missing_originals(self, receipt, path, verify, **kwargs):
+        def read(**changes):
+            raw = json.dumps(dict(receipt, **changes)).encode()
+            path.write_bytes(raw)
+            verify(self.folder, product_sha=rm.PRODUCT_SHA, tool_sha=self.tool_sha, run_id="ci-123-1", attempt="1",
+                   digest=rm.sha256_bytes(raw), **kwargs)
+
+        product = "base_match_product_sha" if kwargs else "product_sha"
+        for changes in ({product: "b" * 40}, {"tool_sha": "c" * 39}, {"run_id": "ci-124-1"},
+                        {"attempt": "2"}, {"groups": receipt["groups"][:-1]}):
+            with self.subTest(fields=list(changes)), self.assertRaises(ValueError):
+                read(**changes)
+        for field in ("log_file", "junit_file"):
+            original = self.folder / receipt["groups"][0][field]
+            data = original.read_bytes()
+            original.unlink()
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                read()
+            original.write_bytes(data)
+        read()
+
+    def check_linux_round_reports(self, receipt, kind, filename, marker):
+        folder = self.folder / kind
+        (folder / "evidence").mkdir(parents=True)
+        summary = folder / "evidence" / filename
+        verified = folder / "verify.txt"
+        expected = rm.linux_summary_md(receipt)
+        summary.write_text(expected, encoding="utf-8")
+        verified.write_text(marker + "\n", encoding="utf-8")
+        rm.verify_reports(folder, kind, receipt)
+        for wrong in (expected.replace("ci-123-1", "ci-123-2"), expected.replace(self.tool_sha, "f" * 40),
+                      expected.replace("|passed|", "|failed|", 1)):
+            with self.subTest(kind=kind, summary=wrong[:40]), self.assertRaisesRegex(ValueError, f"{kind} summary"):
+                summary.write_text(wrong, encoding="utf-8")
+                rm.verify_reports(folder, kind, receipt)
+        summary.write_text(expected, encoding="utf-8")
+        for result in ("", "Diagnostic only", "Receipt verified OK"):
+            with self.subTest(kind=kind, result=result), self.assertRaisesRegex(ValueError, f"{kind} verification"):
+                verified.write_text(result, encoding="utf-8")
+                rm.verify_reports(folder, kind, receipt)
+
+    def test_round_requires_all_four_originals_and_consistent_attempt(self):
+        with self.assertRaises(ValueError):
+            rm.verify_round(self.folder, tool_sha=self.tool_sha, run_id="ci-123-2", attempt="1")
+        with self.assertRaises(FileNotFoundError):
+            rm.verify_round(self.folder, tool_sha=self.tool_sha, run_id="ci-123-1", attempt="1")
+
     def test_operational_receipt_positive_and_pg16_skip_rejected(self):
         groups = []
         for name in rm.OPERATIONAL_GROUP_NAMES:
@@ -913,6 +1126,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 "zero_skip_required": name == "matching_pg16_zero_skip",
                 "returncode": 0,
                 "duration_seconds": 1.0,
+                "skipped_cases": [], "missing_required": [],
                 "counts": {"total": len(cases), "passed": len(cases), "failed": 0, "errors": 0, "skipped": 0},
                 "status": "passed",
                 "junit_file": f"junit/{name}.xml",
@@ -924,7 +1138,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             "kind": "operational",
             "product_sha": rm.PRODUCT_SHA,
             "tool_sha": self.tool_sha,
-            "run_id": "op-1",
+            "run_id": "ci-123-1",
             "attempt": "1",
             "pg_versions": [
                 "service server_version_num=160004 version=PostgreSQL 16.4",
@@ -939,11 +1153,27 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             self.folder,
             product_sha=rm.PRODUCT_SHA,
             tool_sha=self.tool_sha,
-            run_id="op-1",
+            run_id="ci-123-1",
             attempt="1",
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
+        self.check_linux_round_reports(receipt, "operational", "operational-summary.md", "Operational receipt verified OK")
+        self.reject_mixed_rounds_and_missing_originals(receipt, rpath, rm.verify_operational_receipt)
+        # Keep every case, recompute the digest and counts and skip exactly one recovery test.
+        pg = groups[-1]
+        pg_xml = self.folder / pg["junit_file"]
+        skipped = "test_restart_preserves_exact_receipts_and_historical_handoff"
+        cases = [(pg["name"], name, "skipped" if name == skipped else "passed")
+                 for name in rm.REQUIRED_CASES[pg["name"]]]
+        pg.update(junit_sha256=write_junit(pg_xml, cases), skipped_cases=[skipped], missing_required=[skipped])
+        pg["counts"].update(passed=len(cases)-1, skipped=1)
+        rpath.write_text(json.dumps(receipt), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, skipped):
+            rm.verify_operational_receipt(self.folder, product_sha=rm.PRODUCT_SHA, tool_sha=self.tool_sha,
+                                          run_id="ci-123-1", attempt="1", digest=rm.sha256_file(rpath))
+        pg["counts"].update(skipped=0)
+        pg.update(skipped_cases=[], missing_required=[])
         # A green but unrelated XML must not stand in for the real PG16 suite.
         pg_xml = self.folder / "junit" / "matching_pg16_zero_skip.xml"
         groups[-1]["junit_sha256"] = write_junit(pg_xml, [("fake", "test_one", "passed")])
@@ -953,7 +1183,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing required cases"):
             rm.verify_operational_receipt(
                 self.folder, product_sha=rm.PRODUCT_SHA, tool_sha=self.tool_sha,
-                run_id="op-1", attempt="1", digest=hashlib.sha256(incomplete).hexdigest(),
+                run_id="ci-123-1", attempt="1", digest=hashlib.sha256(incomplete).hexdigest(),
             )
 
         # Reject skipped test in PG16 group.
@@ -968,7 +1198,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 self.folder,
                 product_sha=rm.PRODUCT_SHA,
                 tool_sha=self.tool_sha,
-                run_id="op-1",
+                run_id="ci-123-1",
                 attempt="1",
                 digest=hashlib.sha256(raw2).hexdigest(),
             )
@@ -987,6 +1217,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 "zero_skip_required": False,
                 "returncode": 0,
                 "duration_seconds": 1.0,
+                "skipped_cases": [], "missing_required": [],
                 "counts": {"total": len(cases), "passed": len(cases), "failed": 0, "errors": 0, "skipped": 0},
                 "status": "passed",
                 "junit_file": f"junit/{name}.xml",
@@ -999,7 +1230,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             "base_match_product_sha": rm.PRODUCT_SHA,
             "catalog_product_sha": rm.CATALOG_SHA,
             "tool_sha": self.tool_sha,
-            "run_id": "cat-1",
+            "run_id": "ci-123-1",
             "attempt": "1",
             "required_pause_cases": {t: "passed" for t in rm.REQUIRED_CATALOG_PAUSE_TESTS},
             "groups": groups,
@@ -1012,11 +1243,14 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             product_sha=rm.PRODUCT_SHA,
             catalog_sha=rm.CATALOG_SHA,
             tool_sha=self.tool_sha,
-            run_id="cat-1",
+            run_id="ci-123-1",
             attempt="1",
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
+        self.check_linux_round_reports(receipt, "catalog", "catalog-junction-summary.md", "Catalog junction receipt verified OK")
+        self.reject_mixed_rounds_and_missing_originals(receipt, rpath, rm.verify_catalog_junction_receipt,
+                                                       catalog_sha=rm.CATALOG_SHA)
         receipt["catalog_product_sha"] = "e" * 40
         raw2 = json.dumps(receipt).encode("utf-8")
         rpath.write_bytes(raw2)
@@ -1026,7 +1260,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 product_sha=rm.PRODUCT_SHA,
                 catalog_sha=rm.CATALOG_SHA,
                 tool_sha=self.tool_sha,
-                run_id="cat-1",
+                run_id="ci-123-1",
                 attempt="1",
                 digest=hashlib.sha256(raw2).hexdigest(),
             )

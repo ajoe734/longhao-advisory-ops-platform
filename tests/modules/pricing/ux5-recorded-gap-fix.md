@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | 建立、修訂、核准 | `409 QUOTE_PLAN_BLOCKED`，`detail` 為原因，零寫入 | `503 QUOTE_AUTHORITY_UNAVAILABLE`，零寫入 |
 | 對客預覽 | `409 QUOTE_PREVIEW_UNAVAILABLE`，`detail` 為原因 | 同上 |
-| 接受重查 | `200`，`accepted: false`，另加 `blocked` 說明原因 | 同上 |
+| 接受重查 | `200`，`accepted: true`，另加 `blocked` 說明原因（DEV-20 起，先前為 `false`） | 同上 |
 | 退回、撤回、客戶回執、讀歷史 | 照常 | 照常 |
 
 - 原因有 `not_found`、`not_effective`、`expired`、`suspended`、`capacity_insufficient`、`terms_mismatch: 欄位`。別的租戶的方案視為 `not_found`。
@@ -92,5 +92,5 @@ E        +        where json = <Response [201 Created]>.json
 - 關卡不保留名額。兩筆報價可同時通過，UC-04 建立申辦時仍須鎖定並扣減容量。
 - 接受重查只在讀取當下有效。UC-04 消耗時須在自己的交易內重查。
 - 方案改版後，舊版報價會以 `terms_mismatch: offer_version` 停止。是否放行待公司核定撤銷政策。
-- 工作台收到 `blocked` 時仍顯示「目前沒有有效的同版接受證據」，須由 S13.3 畫面改為顯示原因。
+- 工作台已於 DEV-20 分開顯示同意與承接限制。
 - [HTTP 契約提案](../../../database/proposals/ux-v5/pricing/quote-http-contract.md)須補 `blocked` 與 `QUOTE_PLAN_BLOCKED`，方案契約提案的「沒有任何呼叫端」也已過時。兩檔不在本卡範圍。

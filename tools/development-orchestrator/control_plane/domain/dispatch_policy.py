@@ -6,9 +6,10 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .models import TaskRecord
+from .worker_lifecycle import is_terminal_worker
 
 
 class DispatchReason(str, Enum):
@@ -109,6 +110,51 @@ def is_failed_evidence_request(request: Any) -> bool:
     return isinstance(request, Mapping) and request.get("kind") == "failed_evidence"
 
 
+AGENT_ALIASES = {
+    "copilot": "Copilot",
+    "copilot host": "Copilot",
+    "copilot_host": "Copilot",
+    "claude2": "Claude2",
+    "claude 2": "Claude2",
+    "gemini2": "Gemini2",
+    "gemini 2": "Gemini2",
+    "codex2": "Codex2",
+    "codex 2": "Codex2",
+    "antigravity": "Antigravity",
+    "agy": "Antigravity",
+    "antigravity2": "Antigravity2",
+    "agy2": "Antigravity2",
+}
+
+
+def resolve_agent_name(name: str | None, known_agents: Iterable[str] = ()) -> str:
+    """Read an agent name the same way in board commands and dispatch decisions."""
+    trimmed = "" if name is None else str(name).strip()
+    legacy = re.fullmatch(r"(.+?)\s+\(legacy alias\)", trimmed, re.IGNORECASE)
+    if legacy:
+        trimmed = legacy.group(1).strip()
+    lowered = trimmed.lower()
+    canonical = {agent.lower(): agent for agent in known_agents}
+    return canonical.get(lowered, AGENT_ALIASES.get(lowered, trimmed))
+
+
+def _failed_reviewer_is_independent_of_owners(task: Mapping[str, Any], submission: Mapping[str, Any]) -> bool:
+    """Check the submitted SHA even after a head change removed it from the live task."""
+    previous = task.get("previous_owners", [])
+    moves = task.get("seat_fallbacks", [])
+    if not isinstance(previous, list) or not isinstance(moves, list):
+        return False
+    owners = [submission["owner"], *previous]
+    for move in moves:
+        if not isinstance(move, Mapping):
+            return False
+        if move.get("seat") == "owner" and move.get("candidate_sha") == submission["candidate_sha"]:
+            owners.append(move.get("previous"))
+    reviewer = resolve_agent_name(submission["reviewer"]).casefold()
+    return all(isinstance(name, str) and name.strip() and resolve_agent_name(name).casefold() != reviewer
+               for name in owners)
+
+
 FAILED_EVIDENCE_DISPATCH_PREFIX = "failed_evidence:"
 
 
@@ -149,6 +195,7 @@ FAILED_EVIDENCE_HOLD_FIELDS = (
     "human_hold", "manual_hold", "operator_hold", "operator_pause", "external_gate",
     "dispatch_hold_reason", "non_dispatchable", "human_required_roles", "approval_binding",
     "review_binding", "pending_review_decision", "review_decision_intent", "pending_approval",
+    "paused", "requires_human_approval",
 )
 TASK_DISPATCH_HOLD_FIELDS = (
     "non_dispatchable", "dispatch_hold_reason",
@@ -184,10 +231,7 @@ def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, 
     }
     if any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in snapshot.values()):
         return None
-    reviewer = snapshot["reviewer"].casefold()
-    previous_owners = task.get("previous_owners", [])
-    if (reviewer == snapshot["owner"].casefold() or not isinstance(previous_owners, list)
-            or reviewer in {str(v).strip().casefold() for v in previous_owners}
+    if (not _failed_reviewer_is_independent_of_owners(task, snapshot)
             or snapshot["development_for"] == snapshot["task_id"]
             or not _same_repository_ci(snapshot)
             or any(not re.fullmatch("[0-9a-f]{40}", snapshot[k]) for k in ("candidate_sha", "product_sha"))
@@ -328,13 +372,7 @@ def invalidated_failed_evidence_snapshot(
         request["owner"], request["reviewer"], "Supervisor"
     }:
         return None
-    previous_owners = task.get("previous_owners", [])
-    reviewer_cf = request["reviewer"].casefold()
-    if (
-        reviewer_cf == request["owner"].casefold()
-        or not isinstance(previous_owners, list)
-        or reviewer_cf in {str(v).strip().casefold() for v in previous_owners}
-    ):
+    if not _failed_reviewer_is_independent_of_owners(task, request):
         return None
     requested_at = _parse_aware_timestamp(request["requested_at"])
     invalidated_at = _parse_aware_timestamp(request["invalidated_at"])
@@ -463,6 +501,9 @@ def failed_evidence_continuation_snapshot(
     allowed_statuses: tuple[str, ...] = ("in_progress",),
 ) -> dict[str, Any] | None:
     """Resolve the current declined or invalidated failed_evidence continuation snapshot."""
+    if (task.get("operator_authorization_required") or task.get("human_gate")
+            or str(task.get("gate_status") or "").strip().lower().startswith("pending")):
+        return None
     request = task.get("acceptance_review_request")
     if not is_failed_evidence_request(request):
         return None
@@ -472,6 +513,69 @@ def failed_evidence_continuation_snapshot(
     if req_state == "invalidated":
         return invalidated_failed_evidence_snapshot(task, allowed_statuses=allowed_statuses)
     return None
+
+
+# The snapshot identifies the ruling. Keep the underlying delivery as well,
+# including the presence of optional fields. Status can change on resume and
+# the owner's progress adds worker receipts, so neither belongs here.
+FAILED_EVIDENCE_DELIVERY_FIELDS = frozenset({
+    "acceptance_review_request", "acceptance_review_history", "candidate_review_handoff",
+    "candidate_sha", "candidate_branch", "candidate_generation", "candidate_lifecycle_version",
+    "reviewed_sha", "review_file", "merge_sha", "pr_url", "ci_status", "ci_sha", "ci_run_url",
+    "quick_check_status", "full_check_status", "full_check_run_url", "previous_owners", "seat_fallbacks",
+    "acceptance", "required_acceptance", "acceptance_evidence", "evidence_refs",
+    "development_for", "product_sha", "pinned_product_sha",
+})
+
+
+def failed_evidence_submission(task: Mapping[str, Any]) -> dict[str, Any]:
+    """Recheck authorship on the submitted range even if CI has since cleared the live handoff."""
+    request = task["acceptance_review_request"]
+    handoff = {key: request[key] for key in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+    )}
+    return {**task, **handoff, "candidate_review_handoff": handoff}
+
+
+def engineering_continuation(
+    task: Mapping[str, Any], snapshot: Mapping[str, Any], *, via: str, at: str, reason: str,
+) -> dict[str, str]:
+    """Identify the ruling without copying the delivery into the routing record."""
+    facts = {key: task[key] for key in FAILED_EVIDENCE_DELIVERY_FIELDS if key in task}
+    encoded = json.dumps([snapshot, facts, via, at, reason], sort_keys=True, separators=(",", ":"))
+    return {
+        **{key: snapshot[key] for key in (
+            "task_id", "owner", "reviewer", "request_id", "candidate_sha", "candidate_generation",
+        )},
+        "by": "Supervisor", "via": via, "at": at, "reason": reason,
+        "ruling_digest": hashlib.sha256(encoded.encode("ascii")).hexdigest(),
+    }
+
+
+def current_engineering_continuation(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Recheck the original decision, including the observation that authorized a blocked resume."""
+    record = task.get("engineering_continuation")
+    if (not isinstance(record, Mapping) or record.get("by") != "Supervisor"
+            or _parse_aware_timestamp(record.get("at")) is None
+            or not isinstance(record.get("reason"), str) or not record["reason"].strip()
+            or task.get("status") != "in_progress" or task.get("waiting_for") is not None
+            or not isinstance(task.get("acceptance_review_history", []), list)):
+        return None
+    if record.get("via") == "resume-blocked":
+        # The resume has resolved the reviewer wait. The request and any
+        # system-block receipt still describe the original blocked decision.
+        source = {**task, "status": "blocked", "waiting_for": task.get("reviewer")}
+        snapshot = failed_evidence_continuation_snapshot(source, allowed_statuses=("blocked",))
+    elif record.get("via") == "reassign":
+        snapshot = failed_evidence_continuation_snapshot(task)
+    else:
+        return None
+    if snapshot is None:
+        return None
+    expected = engineering_continuation(
+        task, snapshot, via=record["via"], at=record["at"], reason=record["reason"],
+    )
+    return record if record == expected else None
 
 
 def unsettled_failed_evidence_history_entry(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -772,6 +876,12 @@ def resolve_dispatch_target(
     if history is not None and not isinstance(history, list):
         return None
     request = record.raw.get("acceptance_review_request")
+    if "engineering_continuation" in record.raw:
+        continuation = current_engineering_continuation(record.raw)
+        if (continuation is None or record.status not in policy.in_progress_statuses
+                or not dependencies_satisfied(record, tasks_by_id, policy.dependency_done_statuses)):
+            return None
+        return DispatchDecision(record.id, continuation["owner"], DispatchReason.OWNED_IN_PROGRESS)
     if record.status == "acceptance" or is_failed_evidence_request(request):
         if isinstance(request, Mapping) and request.get("state") == "pending":
             if (pending_acceptance_review(record.raw) is None
@@ -807,6 +917,288 @@ def resolve_dispatch_target(
     return None
 
 
+def claims_write_scopes(task: Any) -> bool:
+    """Whether the card a delivery brings says what may be written."""
+    return isinstance(task, Mapping) and bool(task.get("write_scopes") or task.get("write_scope_version"))
+
+
+class CardNotNamed(ValueError):
+    """A lease, or an event, that does not say in so many words whose card it is for."""
+
+
+def _named_section(record: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    section = record.get(key)
+    if section is not None and not isinstance(section, Mapping):
+        raise CardNotNamed(f"its {key} is not a record")
+    return section or {}
+
+
+def cards_named_in(request: Mapping[str, Any]) -> list[str]:
+    """Every card a request, or a queued event, names."""
+    metadata = _named_section(request, "metadata")
+    named = [
+        request.get("task_id"), metadata.get("dispatch_task_id"),
+        _named_section(metadata, "task").get("id"), _named_section(request, "task").get("id"),
+    ]
+    for name in named:
+        if name is not None and not isinstance(name, str):
+            raise CardNotNamed(f"its identifier {name!r} must be text")
+    return list(dict.fromkeys(name.strip() for name in named if name and name.strip()))
+
+
+def cards_of_lease(lease: Mapping[str, Any]) -> list[str]:
+    """Every card a lease names, in the order in which the places it can be in count.
+
+    The state file, the dispatcher and the commands of a run all ask this one, so
+    that a lease is for the same card to each of them.
+    """
+    return cards_named_in({"task_id": lease.get("task_id")}) + [
+        card for card in cards_named_in(_named_section(lease, "request_snapshot"))
+        if card != str(lease.get("task_id") or "").strip()
+    ]
+
+
+def card_of_lease(lease: Mapping[str, Any]) -> str:
+    """The card a lease is for; empty for one that is about none, or does not say."""
+    try:
+        return next(iter(cards_of_lease(lease)), "")
+    except CardNotNamed:
+        return ""
+
+
+def names_its_scopes(task: Mapping[str, Any]) -> bool:
+    """Whether this version of a card says where its run may write; without that it could be anywhere."""
+    scopes = task.get("write_scopes")
+    return isinstance(scopes, list) and bool(scopes) and all(isinstance(scope, str) and scope.strip() for scope in scopes)
+
+
+# A watcher wakes a seat for a card as well, and what comes of that is one of the dispatches.
+_DISPATCH_REASONS = frozenset({
+    *(reason.value for reason in DispatchReason), "handoff_pending", "assignee_changed", "reviewer_changed", "github_retry",
+})
+_WRITE_AUTHORITY = ("write_scopes", "write_scope_version", "mutates_canonical")
+
+
+def _was_made_for_a_card(request: Mapping[str, Any]) -> bool:
+    """Whether this is a dispatch, or a wake-up that turns into one: it says why, for which role or on which branch."""
+    metadata = request.get("metadata") or {}
+    reason = str(request.get("reason") or "")
+    return (
+        any(metadata.get(key) for key in ("dispatch_role", "dispatch_task_id", "task_branch"))
+        or reason in _DISPATCH_REASONS or reason.startswith("status:")
+    )
+
+
+def task_given_to(request: Any, *, launched: bool = False) -> Mapping[str, Any] | None:
+    """The card as a request, or a queued event, brought it.
+
+    It can bring it twice. If the two do not agree, nobody can tell which one the
+    run goes by, so it may write what either of them grants, and neither of the
+    versions is the one it was given. One that does not say where it ends could
+    grant any path, whatever the other one says; that stands in the scopes as
+    None, which no check takes for a path. One that is no record any more was
+    brought as well, and says nothing, also if it is the only one. Every dispatch
+    of a card brings it, so one that has no place for it has lost that too; None
+    is for a request that was not made for a card.
+
+    A run that was ``launched`` works by the one in the metadata: a delivery hands
+    over no other, and whoever lands the work takes its scopes from there. If the
+    card only stands beside that, the run was never told where it ends.
+    """
+    request = request if isinstance(request, Mapping) else {}
+    versions = [
+        # Every request has metadata, so if that was lost nobody can tell what stood in it.
+        source["task"] if isinstance(source, Mapping) else None for source in (request.get("metadata", {}), request)
+        if not isinstance(source, Mapping) or "task" in source
+    ]
+    if not versions:
+        return {} if _was_made_for_a_card(request) else None
+    metadata = request.get("metadata", {})
+    if launched and isinstance(metadata, Mapping) and "task" not in metadata:
+        versions.append(None)
+    brought = [version if isinstance(version, Mapping) else {} for version in versions]
+    if len(brought) < 2 or all(brought[0].get(key) == brought[1].get(key) for key in _WRITE_AUTHORITY):
+        return brought[0]
+    first, second = brought
+    given = {**second, **first}
+    grants = [card for card in brought if card.get("write_scopes") or card.get("mutates_canonical") is not False]
+    if grants:
+        scopes: list[Any] = []
+        for card in grants:
+            scopes += [scope for scope in card["write_scopes"] if scope not in scopes] if names_its_scopes(card) else [None]
+        given["write_scopes"] = scopes
+    if first.get("write_scope_version") != second.get("write_scope_version"):
+        given["write_scope_version"] = [first.get("write_scope_version"), second.get("write_scope_version")]
+    if first.get("mutates_canonical") != second.get("mutates_canonical"):
+        given["mutates_canonical"] = True
+    return given
+
+
+def task_given_to_run(lease: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The card as the request of this lease brought it; None for a lease about no card.
+
+    One whose request is not on file at all has lost it, like one that has an
+    empty one there: the card on the board says what the next run may write.
+    """
+    request = lease.get("request_snapshot")
+    given = task_given_to(request, launched=True) if isinstance(request, Mapping) else {}
+    if isinstance(request, Mapping) and lands_on_a_branch(lease):
+        # The relay actually lands with metadata.task, including for reports
+        # and reviews. Never let the merged card supply a missing boundary.
+        metadata = request.get("metadata")
+        actual = metadata.get("task") if isinstance(metadata, Mapping) else None
+        top = request.get("task", actual)
+        if (not isinstance(actual, Mapping) or not names_its_scopes(actual)
+                or not isinstance(top, Mapping)
+                or any(top.get(key) != actual.get(key) for key in ("write_scopes", "write_scope_version"))):
+            return {**(given or {}), "write_scopes": [None]}
+    return {} if given is None and card_of_lease(lease) else given
+
+
+def lease_fault(lease: Any, *, history: bool) -> str | None:
+    """Why a lease cannot be acted on, because it does not say whose it is; None for one that can.
+
+    One that names several cards says too much, not too little: it stands in the
+    way of each of them, and the run may work on none.
+    Work that is about no card is all right as long as its request says so: it
+    looks after the board, or was made without a card and without a role on one.
+    ``history`` is for one that is over and has nothing left to settle: an older
+    release left some behind that never had a card, and none of them can write.
+    """
+    if not isinstance(lease, Mapping):
+        return "is not a record"
+    try:
+        cards = cards_of_lease(lease)
+    except CardNotNamed as exc:
+        return f"does not say whose it is: {exc}"
+    if cards or history:
+        return None
+    request = _named_section(lease, "request_snapshot")
+    metadata = _named_section(request, "metadata")
+    if not claims_write_scopes(task_given_to(request)) and (
+        in_control_mode(metadata, lease.get("role"))
+        or "task_id" in request and not metadata.get("dispatch_role")
+        and request.get("reason") not in {reason.value for reason in DispatchReason}
+    ):
+        return None
+    return "does not say whose it is"
+
+
+def branch_continued_by_owner(task: Any) -> str | None:
+    """The branch the owner of this card was told to work on, or None for the one named after the seat.
+
+    That is the one on record. Without one, whoever takes over the acceptance of
+    a merged delivery goes on where it was made. A reviewer goes by the locked
+    candidate and never by this. The value is as the card has it; whether Git and
+    a shell take it as a name is for the caller to check.
+    """
+    task = task if isinstance(task, Mapping) else {}
+    branch = task.get("execution_branch")
+    if branch is not None and str(branch).strip():
+        return branch.strip() if isinstance(branch, str) else None
+    if any(task.get(key) in (None, "", "not_applicable") for key in ("owner_transfer_id", "merge_sha", "candidate_branch")):
+        return None
+    branch = task["candidate_branch"]
+    return branch.strip() or None if isinstance(branch, str) else None
+
+
+def in_control_mode(metadata: Any, role: Any = None) -> bool:
+    """A chair, planning or coordination run.
+
+    It looks after the board and writes nothing, as long as it was given no
+    card's scopes. With those it holds them like any other run, whatever its mode.
+    """
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    return (
+        role == "chair"
+        or metadata.get("control_role") == "chair"
+        or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+    )
+
+
+def lands_on_a_branch(lease: Mapping[str, Any]) -> bool:
+    """Whether this run is a relay, or may be one, that lands on a branch what others made.
+
+    A relay does that whatever its role and its card say of writing: it checks
+    the paths against the scopes it was given, and takes every path without any.
+    An older release also sent one for a report, a review or the acceptance of a
+    merged delivery. What the launch reported says whether it was one. If it does
+    not say so, only Claude's CLI can have been, and only with a branch to land on.
+    """
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    reported = lease.get("metadata") if isinstance(lease.get("metadata"), Mapping) else {}
+    if reported.get("execution") in {"cloud_relay", "local"}:
+        return reported["execution"] == "cloud_relay"
+    return (
+        bool(str(metadata.get("task_branch") or "").strip())
+        and (lease.get("mode") or lease.get("adapter") or "claude_cli") == "claude_cli"
+        and str(metadata.get("mode") or "").strip().lower() not in {"planning", "coordination"}
+    )
+
+
+DEVELOPMENT_REASONS = frozenset({DispatchReason.OWNED_READY.value, DispatchReason.OWNED_IN_PROGRESS.value})
+
+
+def lease_is_read_only(lease: Mapping[str, Any]) -> bool:
+    """Whether the run of this lease was given nothing it may write, and lands nothing either."""
+    if lands_on_a_branch(lease):
+        return False
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    task = task_given_to(snapshot, launched=True) or {}
+    return (
+        in_control_mode(metadata, lease.get("role")) and not claims_write_scopes(task)
+        or str(metadata.get("dispatch_role") or "").strip().lower() == "reviewer"
+        or metadata.get("dispatch_access") == "evidence_only"
+        or snapshot.get("reason") == DispatchReason.REVIEW_READY.value
+        or task.get("mutates_canonical") is False
+    )
+
+
+def is_unscoped_planning_owner(reason: Any, metadata: Mapping[str, Any]) -> bool:
+    task = metadata.get("task") if isinstance(metadata.get("task"), Mapping) else {}
+    return (
+        reason in DEVELOPMENT_REASONS
+        and in_control_mode(metadata)
+        and metadata.get("dispatch_access") != "evidence_only"
+        and task.get("mutates_canonical") is not False
+    )
+
+
+def lease_occupies_card(lease: Mapping[str, Any]) -> bool:
+    """Whether no other attempt may work on this one's card at the same time.
+
+    That is every writer, and an owner on a planning card without scopes, who
+    writes nothing another card holds but does the card's work all the same.
+    """
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    return not lease_is_read_only(lease) or is_unscoped_planning_owner(snapshot.get("reason"), metadata)
+
+
+def misnamed_card(
+    task_id: Any, task: Any, handoff: Any = None, bound_task_id: Any = None, *, required: bool = False,
+) -> str | None:
+    """Why a delivery does not say whose card it carries, or None.
+
+    The checks, the lease and the workspace all go by the card a delivery names.
+    One that brings a card, or scopes, under no name or under another one would
+    get past them, so whatever it brings has to agree with that name.
+    ``required`` is for a delivery that is about a card even if it brings none.
+    """
+    if task and not isinstance(task, Mapping):
+        return "its card is not a record"
+    brought = [
+        source.get(key) for source, key in ((task, "id"), (handoff, "task_id")) if isinstance(source, Mapping)
+    ] + [bound_task_id]
+    names = [name for name in brought if name not in (None, "")]
+    if not isinstance(task_id, str) or not task_id.strip():
+        return "it names no card" if required or task or names else None
+    others = [name for name in names if name != task_id]
+    return f"it names {task_id} and brings {others[0]!r}" if others else None
+
+
 def ready_dispatch_signature(
     task: TaskRecord | Mapping[str, Any],
     reason: DispatchReason | str,
@@ -817,14 +1209,24 @@ def ready_dispatch_signature(
         "candidate_sha": record.raw.get("candidate_sha"),
         "dependency_signature": dependency_signature(record, tasks_by_id),
         "last_update": record.last_update,
+        "mutates_canonical": record.raw.get("mutates_canonical") is not False,
         "owner": record.owner or None,
         "reason": str(reason.value if isinstance(reason, DispatchReason) else reason),
         "reviewer": record.reviewer or None,
         "status": record.status,
+        "task_class": record.raw.get("task_class"),
         "task_id": record.id,
+        "write_scope_version": record.raw.get("write_scope_version"),
+        "write_scopes": (
+            list(record.raw["write_scopes"])
+            if isinstance(record.raw.get("write_scopes"), list)
+            else record.raw.get("write_scopes")
+        ),
     }
     if record.raw.get("candidate_generation") is not None:
         payload["candidate_generation"] = record.raw.get("candidate_generation")
+    if "engineering_continuation" in record.raw:
+        payload["engineering_continuation"] = record.raw["engineering_continuation"]
     if "acceptance_review_request" in record.raw:
         payload.update({key: record.raw.get(key) for key in (
             "acceptance_review_request", "candidate_generation", "reviewed_sha", "merge_sha"
@@ -853,6 +1255,7 @@ def material_task_fingerprint(
     payload = {
         "acceptance_evidence": evidence if isinstance(evidence, Mapping) else None,
         "required_acceptance": raw.get("required_acceptance"),
+        "write_scope_version": raw.get("write_scope_version"),
         "write_scopes": raw.get("write_scopes"),
         "dispatch_hold_reason": raw.get("dispatch_hold_reason"),
         "non_dispatchable": raw.get("non_dispatchable"),
@@ -873,6 +1276,8 @@ def material_task_fingerprint(
         "task_id": record.id,
         "waiting_for": raw.get("waiting_for"),
     }
+    if "engineering_continuation" in raw:
+        payload["engineering_continuation"] = raw["engineering_continuation"]
     if "acceptance_review_request" in raw:
         payload["acceptance_review_request"] = raw["acceptance_review_request"]
         if is_failed_evidence_request(raw["acceptance_review_request"]):
@@ -905,10 +1310,13 @@ def build_dispatch_event(
         "candidate_generation",
         "task_spec_ref",
         "write_scopes",
+        "write_scope_version",
         "required_acceptance",
         "eligible_agents",
         "auto_created_by",
         "execution_branch",
+        "owner_transfer_id",
+        "engineering_continuation",
         "candidate_sha",
         "candidate_branch",
         "reviewed_sha",
@@ -916,7 +1324,11 @@ def build_dispatch_event(
         "acceptance_review_request",
     ):
         if key in record.raw:
-            task_payload[key] = record.raw.get(key)
+            value = record.raw.get(key)
+            if key == "write_scopes" and isinstance(value, list):
+                task_payload[key] = list(value)
+            else:
+                task_payload[key] = value
     event = {
         "key": f"dispatcher:{decision.target_agent}:{record.id}:{decision.reason.value}:{signature}",
         "task_id": record.id,

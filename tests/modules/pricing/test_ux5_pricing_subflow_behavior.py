@@ -39,7 +39,7 @@ from test_ux5_assessment_authority import EVIDENCE, GRANT, REF, SNAPSHOT, FakeAu
 from test_ux5_plan_versions import (
     HOUR, KINDS, LIVE, NOW, QUOTE_TERMS, TERMS as PLAN_TERMS, Plan, basis, blocked, decide, reading, submit,
 )
-from test_ux5_quote_commands import Sources
+from test_ux5_quote_commands import Sources, application_service
 
 
 SALES, OTHER_SALES, CHECKER = "sales", "sales-2", "sales-supervisor"
@@ -126,6 +126,7 @@ class Case:
         self.host, self.originals = host, originals
         self.id, self.version, self.digest, self.approval = str(uuid4()), 0, None, None
         self.customer, self.contract = customer, contract
+        self.settled = host.settled
         self.assign(SALES, str(uuid4()))
 
     def assign(self, owner, opportunity):
@@ -133,6 +134,7 @@ class Case:
         self.originals.binding = QuoteScope(
             self.host.world.tenant_id, opportunity, self.customer, self.contract, actor_id(owner),
             preceding_service_end=preceding_service_end(self.host, self.contract),
+            cleared_refusals=self.settled,
         )
 
     def send(self, persona, method, path, body=None, *, version=None, key=None, prefix=""):
@@ -181,7 +183,9 @@ class Case:
         return self.send(persona, "GET", f"{QUOTES}/{self.id}/preview")
 
     def accepted(self):
-        return ok(self.send(OPS, "GET", f"{QUOTES}/{self.id}/acceptance", version=self.version))["accepted"]
+        """The customer accepted this version and nothing stops UC-04 from taking it."""
+        body = ok(self.send(OPS, "GET", f"{QUOTES}/{self.id}/acceptance", version=self.version))
+        return body["accepted"] and "blocked" not in body
 
     def stored(self):
         with closing(sqlite3.connect(self.host.path)) as db:
@@ -296,6 +300,10 @@ def case(host):
     host.originals.active_codes = frozenset({current_service(host)["service_code"]})
     host.originals.progress = None
     host.originals.store = None
+    # A refusal binds this customer for good. The ones earlier tests left behind count as cleared.
+    with closing(sqlite3.connect(host.path)) as db:
+        host.settled = frozenset(row[0] for row in db.execute(
+            "SELECT evidence_id FROM quote_history WHERE operation='receive_quote_receipt'"))
     return Case(host, host.originals, host.member["customer_id"], host.member["contract_id"])
 
 
@@ -414,11 +422,12 @@ def current_service(host, **changes):
 
 def quote_member_service(case, **changes):
     """Policy, plan and terms approved for the member's own service. Only the rule under test can refuse."""
-    terms = current_service(case.host, **changes)
-    case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
+    terms = {"offer_version": "ux4-fixed-standard_member-1", **current_service(case.host, **changes)}
+    case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"],
+                                    offer_version=terms["offer_version"])
     case.originals.terms["terms-1"] = quoted = replace(QUOTE_TERMS, **terms)
     plan = case.originals.service_plan = active(case.host, replace(PLAN_TERMS, **{
-        name: getattr(quoted, name) for name in ("service_code", "service_scope", "package_version_id",
+        name: getattr(quoted, name) for name in ("service_code", "service_scope", "offer_version", "package_version_id",
                                                  "tax_mapping_version", "amount", "relationship")}))
     try:
         plan.offer(quoted, now=LIVE, availability=reading(plan))
@@ -436,6 +445,7 @@ def test_b_n01_a_forecast_stays_inside_and_the_customer_sees_only_the_fixed_term
         assert ok(case.create(), 201)["status"] == "pending_approval"
         assert ok(case.review(reason="續約機率 0.5，成本底線 970"))["status"] == "awaiting_customer"
         assert ok(case.preview()) == {
+            "customer_id": case.customer,
             "quote_id": case.id, "version": 1, "service_code": "synthetic-advisory",
             "service_scope": "研究說明與風險討論", "fixed_price": {"amount": "1200", "currency": "TWD"},
             "billing_interval": "year", "relationship": "parallel", "service_start": "2027-01-01",
@@ -635,7 +645,9 @@ def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
         deliver(*args)
     assert deliver(*args, recover=True) == "sent"
     assert deliver(*args) == "sent"  # redelivery of the outbox event is lookup-only
-    assert host.provider.sent[case.digest] == (case.customer, ok(case.preview()))
+    preview = ok(case.preview())
+    assert preview.pop("customer_id") == case.customer
+    assert host.provider.sent[case.digest] == (case.customer, preview)
     ok(case.receipt("sent"))
     assert deliver(*args, recover=True) == "sent"
     assert not case.accepted()
@@ -874,6 +886,7 @@ def test_returned_terms_diff_and_original_can_be_traced(case):
 def test_application_conditions_use_the_bound_progress_only(case):
     ok(case.approved().receipt("accepted"))
     case.originals.progress = {
+        "application_id": str(uuid4()), "service_selections": [application_service(QUOTE_TERMS)],
         "preceding_contract_id": case.contract, "package_version_id": QUOTE_TERMS.package_version_id,
         "fixed_total": {"amount": "1200.00", "currency": "TWD"}, "billing_interval": "year",
         "customer_signature": {"state": "verified"}, "company_acceptance": "accepted",
@@ -881,9 +894,14 @@ def test_application_conditions_use_the_bound_progress_only(case):
         "payment": {"state": "pending"}, "contract_state": "pending", "contract_id": str(uuid4()),
     }
     assert case.read()["application_conditions"] == ["business_clearance", "payment", "contract"]
+    # A contract exists. UC-04 or UC-16 ends it, never a withdrawal of the quote.
+    with case.refuses(409, "QUOTE_CHANGE_BLOCKED") as answer:
+        answer(case.review("withdraw", "原件撤回"))
+        answer(case.revise())
+    assert case.accepted()
+    case.originals.progress |= {"contract_state": None, "contract_id": None}
     ok(case.review("withdraw", "原件撤回"))
-    assert case.read()["contract_impact"] == "contract_review"
-    assert not case.accepted()
+    assert case.read()["contract_impact"] == "application_review" and not case.accepted()
 
 
 def test_assessment_source_change_and_rollback(case):
@@ -1010,5 +1028,5 @@ def test_review_progress_value_error_is_unknown(case, monkeypatch):
 
     monkeypatch.setattr(case.host.services.quotes, "_progress", malformed)
     assert case.read()["application_conditions"] == ["unknown"]
-    ok(case.review("withdraw", "撤回"))
-    assert case.read()["contract_impact"] == "verify_before_action"
+    with case.refuses(409, "QUOTE_CHANGE_BLOCKED") as answer:
+        answer(case.review("withdraw", "撤回"))

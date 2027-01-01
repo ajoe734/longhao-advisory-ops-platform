@@ -9,3 +9,6 @@
 .m02-panel label { display: grid; gap: .25rem; }
 button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid #0ea5e9; outline-offset: 2px; }
 @media (max-width: 48rem) { .m02-table-scroll table, .m02-table-scroll tbody, .m02-table-scroll tr, .m02-table-scroll td, .m02-table-scroll th { display: block; } .m02-table-scroll thead { position: absolute; clip: rect(0 0 0 0); } }
+.m02-panel form.m02-instruction { grid-template-columns: minmax(0, 1fr); gap: .75rem; overflow-wrap: anywhere; }
+.m02-instruction :is(p, ul) { margin: 0; }
+.m02-instruction label:has(input:is([type="radio"], [type="checkbox"])) { display: flex; align-items: baseline; gap: .5rem; }

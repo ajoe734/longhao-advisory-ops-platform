@@ -6,6 +6,7 @@ import { delimiter } from "node:path";
 import { createRequire } from "node:module";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { chromeDriver } from "./ux5-workspace-browser.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const require = createRequire(new URL("package.json", admin));
@@ -42,6 +43,10 @@ const checker = {
   scope: "synthetic-checker", quote_id: id, actor_type: "human", policy: "approved",
   allowed_actions: ["read_quote", "decide_quote"], current: head, work,
 };
+// The version a plan step acts on, as the server names it.
+const target = (number, changes) => ({ number, digest: null, name: "合成服務", offer_version: "offer-" + number,
+  amount: "1200", currency: "TWD", effective_from: "2027-01-01", valid_until: "2028-01-01", ...changes });
+const application = "00000000-0000-4000-8000-0000000000a1";
 const internal = (changes = {}, etag) => {
   const { etag: _, ...body } = { ...head, review: null, reason: null, withdrawn: false, receipts: [], ...changes };
   return Response.json(body, { headers: { ETag: etag ?? '"' + body.version + '"' } });
@@ -149,6 +154,23 @@ function changeVersion(ui, version) {
   });
 }
 
+test("the status now, not an old receipt, decides whether a new version may start", async t => {
+  const revise = { ...checker, scope: "synthetic-sales", allowed_actions: ["read_quote", "revise_quote"],
+    work: { operation: "revise_quote", document: { ...terms, version: 3 }, terms_ref: "terms-3" } };
+  const observed = { review: "approve", receipts: ["delivered", "unknown"] };
+  const cases = [["unknown", observed, false], ["policy_unavailable", observed, false], ["expired", observed, true],
+    ["accepted", { review: "approve", receipts: ["accepted"] }, false],
+    ["expired", { review: "approve", receipts: ["accepted"] }, true]];
+  for (const [status, read, open] of cases) {
+    await t.test(status + " after " + read.receipts.at(-1), async t => {
+      const ui = await mount(t, revise, internal({ ...read, status }));
+      await ui.click("讀取最新報價");
+      assert.equal(Boolean(ui.button("建立修訂版")), open);
+      assert.match(ui.text(), /回執順序/);  // the original receipts stay visible either way
+    });
+  }
+});
+
 test("history is requested by aggregate, never writable, malformed input sends nothing", async t => {
   const ui = await mount(t, checker, internal({ version: 3 }), internal());
   for (const value of ["", "01", "0", "1.0", "2147483648"]) {
@@ -169,9 +191,9 @@ test("history is requested by aggregate, never writable, malformed input sends n
 test("preview and acceptance have separate projections, permissions and version checks", async t => {
   const price = "99999999999999.999999";
   const ui = await mount(t, operator,
-    Response.json({ ...terms, fixed_price: { ...terms.fixed_price, amount: price, cost: "SECRET" },
+    Response.json({ ...terms, customer_id: "member-1", fixed_price: { ...terms.fixed_price, amount: price, cost: "SECRET" },
       reason: "SECRET", willingness: "SECRET", digest: head.digest }),
-    Response.json({ quote_id: id, version: 4, accepted: false }, { headers: { ETag: '"4"' } }),
+    Response.json({ quote_id: id, version: 4, accepted: false, status: "awaiting_customer" }, { headers: { ETag: '"4"' } }),
     Response.json({ ...terms, version: head.version }));
   assert.ok(!ui.button("讀取最新報價"));
   await ui.click("預覽對客報價");
@@ -195,7 +217,8 @@ test("preview and acceptance have separate projections, permissions and version 
 test("unavailable preview without an original locator still permits manual acceptance checks", async t => {
   const viewed = [];
   const unavailable = () => problem(409, "QUOTE_PREVIEW_UNAVAILABLE");
-  const acceptance = accepted => Response.json({ quote_id: id, version: head.version, accepted },
+  const acceptance = accepted => Response.json({ quote_id: id, version: head.version, accepted,
+    ...(accepted ? { status: "accepted", application_id: application } : { status: "unknown" }) },
     { headers: { ETag: head.etag } });
   const ui = await mount(t, operator, unavailable, acceptance(true), unavailable, acceptance(false));
   await ui.render(operator, { onViewApplication: key => viewed.push(key) });
@@ -504,13 +527,14 @@ test("actual HTTP: return → revision → independent approval → preview → 
   assert.ok(!ui.button("查看申辦"));
   assert.equal((await send("重查接受證據", 200, 7, 8)).accepted, true);
   assert.match(ui.text(), /同版接受證據有效，待 UC-04 重驗/);
-  await ui.click("查看申辦");
-  assert.deepEqual(viewed, [quote_id]);
+  // Nothing was applied for on this case, so there is nothing to open.
+  assert.match(ui.text(), /尚待確認 · 申辦/);
+  assert.ok(!ui.button("查看申辦"));
   expired = true;
   assert.equal((await send("重查接受證據", 200, 7, 8)).accepted, false);
   assert.ok(!ui.button("查看申辦"));
-  assert.match(ui.text(), /沒有有效/);
-  assert.deepEqual(viewed, [quote_id]);
+  assert.match(ui.text(), /沒有有效的同版接受證據 · 報價已過期/);
+  assert.deepEqual(viewed, []);
   await receipt(accepted, "rejected");
   await send("核對並登錄回執", 409, 7, 8);
   assert.match(ui.text(), /重新檢視/);
@@ -664,22 +688,100 @@ test("request and recheck reject cross-quote, forged ETag, invalid number and no
   const other = id.replace(/13$/, "14");
   const ui = await mount(t, checker, internal({ quote_id: other }), internal({}, '"2"'),
     internal({ number: 5 }), internal({ version: 0 }), internal({ digest: "wrong" }),
-    Response.json({ quote_id: other, version: 4, accepted: true }, { headers: { ETag: '"4"' } }),
-    Response.json({ quote_id: id, version: 4, accepted: true }, { headers: { ETag: '"2"' } }),
-    Response.json({ quote_id: id, version: 4, accepted: "true" }, { headers: { ETag: '"4"' } }));
+    ...[[{ quote_id: other }], [{}, '"2"'], [{ accepted: "true" }], [{ status: "rejected" }], [{ status: "invented" }],
+      [{ application_id: "application" }], [{ accepted: false, status: "unknown", application_id: application }],
+    ].map(([change, tag = '"4"']) => Response.json({ quote_id: id, version: 4, accepted: true, status: "accepted", ...change },
+      { headers: { ETag: tag } })));
   for (let i = 0; i < 5; i++) {
     await ui.click("讀取最新報價");
     assert.match(ui.text(), /回應不符/);
     assert.ok(!ui.button("核准此版"));
   }
   await ui.render(operator, { onViewApplication() {} });
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 7; i++) {
     await ui.click("重查接受證據");
     assert.match(ui.text(), /回應不符/);
     assert.ok(!ui.button("查看申辦"));
   }
-  assert.equal(ui.calls.length, 8);
+  assert.equal(ui.calls.length, 12);
   assert.equal(ui.posts().length, 0);
+});
+
+const creation = { scope: "synthetic-sales", quote_id: id, actor_type: "human", policy: "approved",
+  allowed_actions: ["read_quote", "create_quote"],
+  work: { operation: "create_quote", opportunity_id: "opportunity", terms_ref: "terms-1", document: { ...terms, version: 1 } } };
+
+test("reading a quote that does not exist yet still lets the original be created", async t => {
+  const ui = await mount(t, creation, problem(404, "QUOTE_NOT_FOUND"), written("pending_approval", { number: 1, version: 1 }));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /此案尚未建立報價/);
+  assert.doesNotMatch(ui.text(), /無權|參考代碼/);
+  await ui.click("建立固定報價");
+  assert.match(ui.text(), /待核准/);
+  assert.equal(ui.posts().length, 1);
+});
+
+test("a real denial stays until the server issues the case again, and is asked again then", async t => {
+  const ui = await mount(t, creation, problem(403, "QUOTE_ACCESS_DENIED"), problem(403, "QUOTE_ACCESS_DENIED"));
+  await ui.render(creation, { confirmed: "t1" });
+  await ui.click("讀取最新報價");
+  await ui.render(null);
+  await ui.render(creation, { confirmed: "t1" });
+  assert.match(ui.text(), /無權操作/);
+  assert.ok(!ui.button("建立固定報價"));
+  await ui.render(creation, { confirmed: "t2" });
+  assert.ok(ui.button("建立固定報價"));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /無權操作/);
+  assert.ok(!ui.button("建立固定報價"));
+  assert.equal(ui.posts().length, 0);
+});
+
+test("a definite refusal may be tried again after a newer reading, an unknown write never", async t => {
+  for (const [reply, again] of [[problem(409, "QUOTE_PLAN_BLOCKED"), true], [problem(412, "STALE_AGGREGATE_VERSION"), true],
+    [problem(503, "QUOTE_PERSISTENCE_UNAVAILABLE"), false], [() => { throw Error("timeout"); }, false]]) {
+    await t.test(String(again) + (reply.status ?? "timeout"), async t => {
+      const ui = await mount(t, creation, reply, written("pending_approval", { number: 1, version: 1 }));
+      const props = { onLocateOriginal() {} };
+      await ui.render(creation, { ...props, confirmed: "t1" });
+      await ui.click("建立固定報價");
+      assert.ok(!ui.button("建立固定報價"));
+      await ui.render(null);
+      await ui.render(creation, { ...props, confirmed: "t1" });
+      assert.ok(!ui.button("建立固定報價"));  // the same reading proves nothing new
+      await ui.render(creation, { ...props, confirmed: "t2" });
+      assert.equal(!!ui.button("建立固定報價"), again);
+      if (!again) return assert.equal(ui.posts().length, 1);
+      await ui.click("建立固定報價");
+      assert.equal(ui.posts().length, 2);
+      assert.notEqual(ui.posts()[0].headers["idempotency-key"], ui.posts()[1].headers["idempotency-key"]);
+    });
+  }
+});
+
+test("lost capacity never reads as a missing consent, and an unverified application is never linked", async t => {
+  const reply = changes => Response.json({ quote_id: id, version: 4, accepted: true, status: "accepted", ...changes },
+    { headers: { ETag: head.etag } });
+  const ui = await mount(t, operator,
+    reply({ blocked: "capacity_insufficient", application_id: application, application_conditions: ["signature"] }),
+    reply({ application_conditions: ["unknown"], contract_impact: "verify_before_action" }));
+  const viewed = [];
+  await ui.render(operator, { onViewApplication: key => viewed.push(key) });
+  await ui.click("重查接受證據");
+  assert.match(ui.text(), /同版接受證據有效.*客戶已同意，但目前無法承接 · 方案容量不足/);
+  await ui.click("查看申辦");
+  assert.deepEqual(viewed, [application]);
+  await ui.click("重查接受證據");
+  assert.match(ui.text(), /尚未核對到條件相符的申辦，不提供連結。同意仍保留/);
+  assert.ok(!ui.button("查看申辦"));
+});
+
+test("a withdrawal the server holds back is explained and cannot be sent", async t => {
+  const ui = await mount(t, { ...checker, work: { ...work, action: "withdraw", reason: "客戶取消", hold: "contract_exists" } },
+    internal({ review: "approve", receipts: ["accepted"] }));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /正式契約已存在，變更、終止或退款請走 UC-04／UC-16/);
+  assert.ok(!ui.button("撤回此版"));
 });
 
 test("known unavailable authority: explicit recovery requires exact latest read and keeps original request", async t => {
@@ -854,17 +956,30 @@ test("latest version cannot regress to re-enable a stale grant, even after a his
 });
 
 test("S13.3 sends only the pinned digest after customer preview and never resends", async t => {
-  const sender = { ...checker, allowed_actions: ["preview_quote", "send_quote"],
+  const sender = { ...checker, customer_id: "member-1", allowed_actions: ["preview_quote", "send_quote"],
     work: { operation: "send_quote", document: terms, digest: head.digest } };
-  const ui = await mount(t, sender, Response.json(terms), written("delivery_requested"));
+  const ui = await mount(t, sender, Response.json({ ...terms, customer_id: "member-1" }), written("delivery_requested"));
   await ui.render(sender, { onLocateOriginal() {} });
   assert.ok(!ui.button("送出此版報價"));
   await ui.click("預覽對客報價");
+  assert.match(ui.text(), /收件人 · member-1/);
   await ui.click("送出此版報價");
+  assert.match(ui.confirmations.at(-1), /收件人 · member-1/);
   assert.deepEqual(ui.paths(), ["GET " + url + "/preview", "POST " + url + "/send"]);
   assert.deepEqual(ui.posts()[0].body, { digest: head.digest });
   assert.match(ui.text(), /待核對原回執/);
   assert.ok(!ui.button("送出此版報價"));
+});
+
+test("S13.3 refuses another recipient even for identical terms", async t => {
+  const sender = { ...checker, customer_id: "member-1", allowed_actions: ["preview_quote", "send_quote"],
+    work: { operation: "send_quote", document: terms, digest: head.digest } };
+  const ui = await mount(t, sender, Response.json({ ...terms, customer_id: "member-2" }));
+  await ui.render(sender, { onLocateOriginal() {} });
+  await ui.click("預覽對客報價");
+  assert.match(ui.text(), /收件人與原案不符/);
+  assert.ok(!ui.button("送出此版報價"));
+  assert.deepEqual(ui.posts(), []);
 });
 
 test("S13.3 keeps the decision, reason and old consent separate", async t => {
@@ -873,11 +988,11 @@ test("S13.3 keeps the decision, reason and old consent separate", async t => {
     clarifications: [{ version: 2, evidence_id: "original-2" }] }));
   await ui.click("讀取最新報價");
   if (process.env.PRICING_DOM) console.log("S13.3", ui.main.innerHTML);
-  for (const label of ["暫無需求", "核定說明", "original-2", "不可移用", "amount"]) assert.ok(ui.text().includes(label));
+  for (const label of ["暫無需求", "核定說明", "original-2", "不可移用", "修訂欄位 · 固定費用"]) assert.ok(ui.text().includes(label));
   assert.equal(ui.posts().length, 0);
 });
 
-test("S13.1 synthetic 1440×900 DOM requires current version and stops after conflict", async t => {
+for (const status of [409, 412]) test("S13.1 translates plan fields and stops after " + status, async t => {
   window.confirm = () => true;
   const main = document.querySelector("main");
   const root = createRoot(main);
@@ -885,22 +1000,28 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
   const calls = [];
   const fetcher = async (path, init) => {
     calls.push({path, init});
-    if (init.method === "POST") return problem(412, "STALE_AGGREGATE_VERSION");
+    if (init.method === "POST") return status === 412 ? problem(412, "STALE_AGGREGATE_VERSION")
+      : Response.json({code:"PLAN_CHANGE_INVALID", detail:"plan_incomplete: capacity_limit, PROVIDER_PRIVATE"}, {status});
     return Response.json({ plan_id: id, number: 1, version: 2, digest: head.digest, status: "effective", history: [],
+      changes: ["fee", "capacity"],
       terms: { name: "合成服務", amount: "1200", currency: "TWD", capacity_limit: 4, capacity_unit: "戶",
         capacity_source_ref: "capacity-v1", service_scope: "研究說明", frequency: "每月",
         effective_from: "2027-01-01", valid_until: "2028-01-01",
         costs: [{source_ref:"cost-v1", amount:"100", currency:"TWD"}] } },
       { headers: { ETag: '"2"' } });
   };
-  const source = { id, scope: "test", version: 2, operation: "suspend_service_plan", reference: "stop-1", summary: "超載" };
+  const source = { id, scope: "test", version: 2, operation: "suspend_service_plan", reference: "stop-1", summary: "超載",
+    target: target(1, { digest: head.digest }) };
   await act(async () => root.render(createElement(compiled.ServicePlanWorkbench, { source, fetcher })));
   assert.equal(main.querySelectorAll("button").length, 1);
   await act(async () => main.querySelector("button").click());
   assert.match(main.textContent, /4 戶/);
+  assert.match(main.textContent, /變更欄位 · 費用、容量/);
   if (process.env.PRICING_DOM) console.log("S13.1", main.innerHTML);
   await act(async () => main.querySelectorAll("button")[1].click());
   assert.match(main.textContent, /版本或條件已變更/);
+  if (status === 409) assert.match(main.textContent, /方案尚缺必要資料 · 承接上限/);
+  assert.doesNotMatch(main.textContent, /plan_incomplete|capacity_limit|PROVIDER_PRIVATE/);
   assert.deepEqual([...main.querySelectorAll("button")].map(b => b.textContent), ["查詢方案原件", "比較差異"]);
   assert.equal(calls[1].init.headers["If-Match"], '"2"');
   assert.deepEqual(JSON.parse(calls[1].init.body), {evidence_id:"stop-1"});
@@ -910,7 +1031,8 @@ test("S13.1 clears costs on fetcher change and locks unknown writes through remo
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
-  const source = { id, scope:"session", version:2, operation:"submit_service_plan", summary:"送審" };
+  const source = { id, scope:"session", version:2, operation:"submit_service_plan", summary:"送審",
+    target:target(1, {digest:head.digest}) };
   let writes = 0;
   const fetcher = async (_, init) => {
     if (init.method === "POST") { writes++; throw Error("timeout"); }
@@ -939,7 +1061,8 @@ test("S13.1 create survives GET 404, confirms impact and validates the receipt",
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
-  const source = {id, scope:"sales", version:0, operation:"create_service_plan", reference:"terms", summary:"服務甲"};
+  const source = {id, scope:"sales", version:0, operation:"create_service_plan", reference:"terms", summary:"服務甲",
+    target:target(1)};
   const calls = [];
   const fetcher = async (_, init) => {
     calls.push(init);
@@ -964,6 +1087,71 @@ test("S13.1 create survives GET 404, confirms impact and validates the receipt",
   assert.ok(calls[1].headers["Idempotency-Key"]);
 });
 
+test("S13.1 shows each version with its own unit and hides a reading when it lapses", async t => {
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const source = {id, scope:"session", version:5, summary:"目前沒有待處理的方案原件"};
+  const plan = (unit, limit) => ({name:"合成服務", capacity_unit:unit, capacity_limit:limit, waitlist_rule:unit + "候補規則"});
+  const asOf = "2027-01-01T00:00:00.000Z", until = "2027-01-01T00:00:00.300Z";
+  const reply = (capacity, state = "capacity_insufficient") => Response.json({plan_id:id, number:2, version:5, digest:head.digest, status:"draft", history:[],
+    as_of:asOf, terms:plan("小時", 100), selling:{number:1, status:state, terms:plan("位客戶", 3),
+      capacity}}, {headers:{ETag:'"5"'}});
+  const good = {committed:3, overloaded:false, next_available_on:null, observed_at:"2026-12-31T23:59:59Z", valid_until:until};
+  const replies = [reply(good), reply({...good, valid_until:good.observed_at})];
+  const fetcher = async () => replies.shift();
+  await act(async () => root.render(createElement(compiled.ServicePlanWorkbench,{source,fetcher})));
+  const read = () => act(async () => main.querySelector("button").click());
+  const part = name => main.querySelector(`[aria-label="${name}"]`).textContent;
+  await read();
+  assert.match(part("修訂中版本"), /100 小時.*無此版的有效讀值.*小時候補規則/);
+  assert.match(part("現行銷售版本"), /容量不足.*3 位客戶.*已承接3 位客戶.*位客戶候補規則/);
+  assert.doesNotMatch(part("修訂中版本"), /位客戶/);
+  await act(() => new Promise(resolve => setTimeout(resolve, 400)));
+  assert.match(part("現行銷售版本"), /讀值已失效，請重新查詢/);
+  assert.doesNotMatch(part("現行銷售版本"), /已承接3/);
+  await read();  // a reading that could never have been valid is not accepted at all
+  assert.ok(main.querySelector('[data-state="failed"]'));
+  // The state came from the same reading, so "can take business" goes away with it.
+  replies.push(reply(good, "effective"));
+  await read();
+  assert.match(part("現行銷售版本"), /第 1 版 · 可承接業務可選用/);
+  await act(() => new Promise(resolve => setTimeout(resolve, 400)));
+  assert.match(part("現行銷售版本"), /第 1 版 · 容量來源待確認無法確認有效價格與容量，不可提出新報價/);
+  assert.doesNotMatch(part("現行銷售版本"), /業務可選用|· 可承接(?!日期)/);
+});
+
+for (const [operation, name, status] of [["suspend_service_plan", "暫停新承接", "suspended"],
+  ["resume_service_plan", "恢復新承接", "effective"]]) {
+  test("S13.1 " + operation + " confirms the version it names, not the newest draft", async t => {
+    const main = document.querySelector("main");
+    const root = createRoot(main);
+    t.after(() => act(() => root.unmount()));
+    const sold = target(1, {digest:"b".repeat(64), amount:"36000.00"}), asked = [];
+    window.confirm = text => { asked.push(text); return true; };
+    const source = {id, scope:operation, version:4, operation, reference:"control", summary:name, target:sold};
+    const plan = amount => ({name:"合成服務", amount, currency:"TWD", effective_from:"2027-01-01", valid_until:"2028-01-01"});
+    // The second answer is about the draft. Nobody confirmed that one.
+    const answers = [{number:1, digest:sold.digest}, {number:2, digest:head.digest}];
+    const fetcher = async (_, init) => init.method === "POST"
+      ? Response.json({plan_id:id, version:5, status, ...answers.shift()},
+        {headers:{ETag:'"5"', "Idempotency-Replayed":"false"}})
+      : Response.json({plan_id:id, number:2, version:4, digest:head.digest, status:"draft", history:[], terms:plan("39000.00"),
+        selling:{number:1, status:"effective", terms:plan("36000.00"),
+          review:{actor_id:id, decided_at:"2026-12-31T00:00:00Z", reason:null}}}, {headers:{ETag:'"4"'}});
+    for (const scope of ["first", "second"]) {
+      await act(async () => root.render(createElement(compiled.ServicePlanWorkbench,{source:{...source, scope},fetcher})));
+      await act(async () => main.querySelector("button").click());
+      assert.match(main.querySelector('[aria-label="現行銷售版本"]').textContent, new RegExp("核定人 " + id));
+      assert.match(main.textContent, /對象第 1 版 · 合成服務 · 36000\.00 TWD · 生效 2027-01-01/);
+      await act(async () => main.querySelector("footer button").click());
+      assert.match(asked.at(-1), /版本：狀態版 4 · 第 1 版（offer-1）\n金額：36000\.00 TWD\n有效日：2027-01-01/);
+      assert.doesNotMatch(asked.at(-1), /39000/);
+      assert.match(main.textContent, scope === "first" ? new RegExp("已登記，請查閱最新方案 · 第 1 版") : /結果未知/);
+    }
+  });
+}
+
 for (const invalid of [{delivery_requested:1}, {contract_impact:"invented"}, {period_conflict:{status:"break"}}]) {
   test("reject forged quote field " + Object.keys(invalid)[0], async t => {
     const ui = await mount(t, checker, internal(invalid));
@@ -977,7 +1165,8 @@ test("S13.1 keeps the prior summary on read failure and clears it on denial", as
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
-  const source = {id, scope:"session", version:2, operation:"submit_service_plan", summary:"確認"};
+  const source = {id, scope:"session", version:2, operation:"submit_service_plan", summary:"確認",
+    target:target(1)};
   const replies = [
     Response.json({plan_id:id, number:1, version:2, digest:head.digest, status:"draft", history:[],
       terms:{name:"合成成本"}}, {headers:{ETag:'"2"'}}),
@@ -1003,7 +1192,8 @@ for (const bad of ["replay", "digest", "status"]) {
     const root = createRoot(main);
     t.after(() => act(() => root.unmount()));
     window.confirm = () => true;
-    const source = {id, scope:"session", version:0, operation:"create_service_plan", reference:"draft", summary:"草案"};
+    const source = {id, scope:"session", version:0, operation:"create_service_plan", reference:"draft", summary:"草案",
+      target:target(1)};
     const fetcher = async () => Response.json({plan_id:id, number:1, version:1,
       digest:bad === "digest" ? "x" : head.digest, status:bad === "status" ? "invented" : "draft"},
       {status:201, headers:{ETag:'"1"', "Idempotency-Replayed":bad === "replay" ? "yes" : "false"}});
@@ -1014,3 +1204,63 @@ for (const bad of ["replay", "digest", "status"]) {
     assert.equal(main.querySelector("footer button"), null);
   });
 }
+
+// The same cases from the formal admin entry, with the steward patch applied to a copy.
+// A test that runs out of time stops its journey too, otherwise the runner waits for it until the job is cancelled.
+const journey = (mode, signal) => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL("ux5-workspace-browser.mjs", import.meta.url)), ...mode],
+    { stdio: ["ignore", "inherit", "inherit"], signal });
+  child.once("error", reject);
+  child.once("close", resolve);
+});
+
+test("the assembled admin app walks every S13 state and command", { timeout: 300_000 }, async t => {
+  assert.equal(await journey(["dom"], t.signal), 0);
+});
+
+const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+test("Chrome shows and captures every S13 state at 1440 by 900",
+  { timeout: 600_000, skip: hosted ? false : "needs a hosted runner with Chrome" }, async t => {
+    // ci.yml keeps work-*.png, browser.json and receipt.json from each directory under ux5/pair.
+    assert.equal(await journey(["chrome", process.env.RUNNER_TEMP + "/ux5/pair/pricing"], t.signal), 0);
+  });
+
+// The browser is replaced here. Its waits are the subject: Playwright need not settle a body after navigation.
+async function pageStandIn() {
+  const listeners = {}, visited = [];
+  const area = { count: async () => 1, innerText: async () => "定價工作區" };
+  const page = { on: (name, run) => { listeners[name] = run; }, setDefaultTimeout() {}, route: async () => {},
+    goto: async url => { visited.push(url); }, locator: () => area, getByText: () => ({ first: () => ({ waitFor: async () => {} }) }) };
+  const rows = [];
+  const driver = await chromeDriver({ origin: "http://127.0.0.1" }, row => rows.push(row), "", {},
+    async () => ({ newPage: async () => page }));
+  const send = (path, json) => {
+    const request = { method: () => "GET", url: () => "http://127.0.0.1" + path, headers: () => ({}), postData: () => null };
+    listeners.request?.(request);
+    return () => listeners.response({ request: () => request, url: request.url, status: () => 200, headers: () => ({}), json });
+  };
+  return { driver, rows, visited, send };
+}
+
+test("a body that never arrives fails its own case by name and not the next one", { timeout: 30_000 }, async () => {
+  const { driver, rows, send } = await pageStandIn();
+  let release;
+  send("/api/v1/pricing/lost", () => new Promise((_, reject) => { release = reject; }))();
+  await assert.rejects(driver.see(/定價工作區/), /no complete answer from GET http:\/\/127\.0\.0\.1\/api\/v1\/pricing\/lost/);
+  // Leaving the page settles the body at last. The case it belonged to is already over.
+  release(new Error("page left"));
+  await driver.see(/定價工作區/);
+  assert.deepEqual(rows, []);
+});
+
+test("the page is left only after its requests have been answered and recorded", { timeout: 30_000 }, async () => {
+  const { driver, rows, visited, send } = await pageStandIn();
+  const answer = send("/api/v1/pricing/slow", async () => ({ ok: true }));
+  const leaving = driver.open("sales", "case");
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.deepEqual([visited, rows], [[], []]);
+  answer();
+  await leaving;
+  assert.deepEqual(rows.map(row => row.response), [{ ok: true }]);
+  assert.equal(visited.length, 2);
+});

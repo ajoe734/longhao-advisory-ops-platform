@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 702,
+  "schema_count": 703,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -583,6 +583,7 @@
     "RegistrationReviewRequest",
     "RegistrationReviewWorkspace",
     "RelatedCase",
+    "RenewalInstructionRequest",
     "ReportCreate",
     "ReportReviewRequest",
     "ReportVersion",

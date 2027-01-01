@@ -1,0 +1,28 @@
+{
+  "event_id": "25c9bc8c-f8cd-5be1-ab0a-1340a3dea7cb",
+  "event_type": "contract.renewal_instruction_recorded",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M02",
+  "aggregate_type": "contract",
+  "aggregate_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "contract.renewal_instruction_recorded:synthetic-1",
+  "classification": "customer_confidential",
+  "payload_sha256": "62e13937d38ed023c8b1ddbb89c13586369751834051a2fa8b12da2d37ab74b8",
+  "payload": {
+    "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+    "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+    "contract_service_ids": [
+      "aa733fc6-6d39-5fa9-b1fc-1410a5033f04"
+    ],
+    "decision": "declined",
+    "service_ends_at": "2026-12-22T00:00:00Z",
+    "recorded_at": "2026-11-22T00:00:00Z"
+  }
+}

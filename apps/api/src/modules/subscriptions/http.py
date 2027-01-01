@@ -1,13 +1,14 @@
 """Member checkout and staff/member UC04 progress through the composed API."""
 from __future__ import annotations
 
+import os
 import re
 from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from longhao_platform.types import PlatformError, Request as PrincipalRequest, utc_now
 from modules.contracts_entitlements.domain import ActorContext, DomainError as M02Error, wire_time
@@ -32,6 +33,15 @@ class SubscriptionRevision(BaseModel):
 class ActivationRetry(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason_code: str = Field(min_length=1, max_length=80)
+    event_ref: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("event_ref")
+    @classmethod
+    def supplied_event(cls, value: str | None) -> str:
+        # Older callers omit the field. Never treat an explicit null as an unbound retry.
+        if value is None:
+            raise ValueError("event_ref must identify the original activation")
+        return value
 
 
 def idempotency_key(request: Request) -> str:
@@ -57,10 +67,11 @@ def install(runtime, world) -> APIRouter:
     service = m02.services.get("subscriptions")
     if service is None:
         provider = SyntheticLegendFlow()
-        service = Subscriptions(world, runtime, provider)
+        service = Subscriptions(world, runtime, provider, checkpoint_path=os.environ.get("LONGHAO_SYNTHETIC_SUBSCRIPTIONS_PATH"))
         m02.services.update(subscriptions=service, legendflow_subscriptions=provider)
         m02.services["service"].subscription_terms_guard = service.guard_terms
         m02.services["service"].subscription_renewal_guard = service.guard_renewal
+        m02.services["service"].renewal_review_clear = service.renewal_review_clear
         world.add_worker("M02.legendflow_subscription", service.sync_active)
 
     router = APIRouter(tags=["M02"])
@@ -145,7 +156,8 @@ def install(runtime, world) -> APIRouter:
             raise PlatformError(403, "subscription_access_denied", "此身分無權恢復網站開通。")
         context = ActorContext(tenant, str(actor.actor_id), frozenset(actor.roles))
         replayed = service.retry_activation(
-            context, str(application_id), reason=body.reason_code, key=idempotency_key(request), correlation=request.state.correlation_id)
+            context, str(application_id), reason=body.reason_code, event_ref=body.event_ref,
+            key=idempotency_key(request), correlation=request.state.correlation_id)
         return JSONResponse(service.progress(tenant, str(application_id)), status_code=202,
                             headers={"Idempotency-Replayed": str(replayed).lower()})
 

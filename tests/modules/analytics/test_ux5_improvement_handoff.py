@@ -201,12 +201,12 @@ def test_unknown_reconcile_before_retry(case):
     result = adapter.submit(actor, payload)
     assert result.state == "unknown" and result.work_id is None
     target.uncertain = True
-    assert adapter.submit(actor, payload) == result
+    assert adapter.submit(actor, payload, lookup_only=True) == result
     target.uncertain = False
-    assert adapter.submit(actor, payload).work_id == "work-1"
+    assert adapter.submit(actor, payload, lookup_only=True).work_id == "work-1"
     assert len(target.writes) == 1
     target.writes[payload["idempotency_key"]] = Receipt(digest=target.calls[-1][2].digest, work_id=" ")
-    assert adapter.submit(actor, payload) == result
+    assert adapter.submit(actor, payload, lookup_only=True) == result
     assert [call[0] for call in target.calls].count("execute") == 1
 
 

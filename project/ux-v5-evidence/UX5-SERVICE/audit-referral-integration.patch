@@ -1302,8 +1302,8 @@ index 7393d06d2b16bbae7e8989517f3680b3483a9928..1c1d6c2cbdad3ff3be47447eb3715c17
  {
    "openapi_version": "3.1.0",
    "contract_version": "1.0.0",
--  "schema_count": 702,
-+  "schema_count": 715,
+-  "schema_count": 703,
++  "schema_count": 716,
    "schemas": [
      "AccessTicket",
      "AccountingExport",
@@ -2510,8 +2510,8 @@ index 5cd18989b404d66120c39cc0c53143602180e48b..18c3c989bcab3e9f8be6459cdb43526d
    "schema_version": "1.0.0",
    "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
    "scope": "all_fourteen_modules",
--  "module_case_count": 245,
-+  "module_case_count": 246,
+-  "module_case_count": 246,
++  "module_case_count": 247,
    "end_to_end_case_count": 14,
    "tests": [
 +    {
@@ -2780,10 +2780,10 @@ index 6cd2666f253c9539b8b07103fb485a9d51d0b78b..f1fd551d503f1d8fce7013b0aec01e33
          producer, aggregate_type, payload_fields = contract
          if envelope["schema_version"] != "1.0.0" or envelope["producer"] != producer or envelope["aggregate_type"] != aggregate_type:
              raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
--        if set(envelope["payload"]) != payload_fields:
+-        if not isinstance(envelope["payload"], dict) or set(envelope["payload"]) != payload_fields:
 +        if envelope["event_type"] in {"support.case_escalated", "support.case_reopened"}:
 +            validate_notice(envelope, ValidationError)
-+        elif set(envelope["payload"]) != payload_fields:
++        elif not isinstance(envelope["payload"], dict) or set(envelope["payload"]) != payload_fields:
              raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
          if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
              raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")

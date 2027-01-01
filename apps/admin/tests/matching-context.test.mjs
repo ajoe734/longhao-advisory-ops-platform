@@ -15,7 +15,7 @@ const detail = row => "/api/v1/suitability-assessments/" + row.id;
 const assessment = row => Response.json(row, { headers: { ETag: '"' + row.version + '"' } });
 const refused = () => Response.json({ code: "forbidden", status: 403, correlation_id: "denied" }, { status: 403 });
 
-function start(t, hash, respond = () => undefined) {
+function start(t, hash, respond = () => undefined, as) {
   const ui = startMatching(t, request => {
     const { url, method } = request;
     const reply = respond(request);
@@ -32,7 +32,7 @@ function start(t, hash, respond = () => undefined) {
       if (url === path(id) + "/clarification") return Response.json({ ...record, customer_id: id, version: id === customer ? 11 : 15 });
     }
     return method === "POST" ? receipt({ ...noMatch, version: 12, clarification_requested: true }) : refused();
-  }, { hash });
+  }, { hash, as });
   const find = label => ui.panel() && button(ui.panel(), label);
   const input = () => ui.panel()?.querySelector("input");
   const edit = value => ui.fill(input(), value);
@@ -123,6 +123,50 @@ test("原評估未回或拒絕、錯誤 ID 和版本都不能改走獨立查詢"
     assert.deepEqual(ui.requests.map(row => row.url), [detail(original)]);
   }
 });
+
+test("非審查角色只讀授權評估，拒絕後不顯示，審查員的獨立入口保留說明", async t => {
+  const row = { ...original, conditions: ["合成限制條件"], allowed_actions: ["assess_suitability"] };
+  const reader = start(t, route(original), ({ url }) => url === detail(original) ? assessment(row) : undefined, "sales");
+  await until(() => reader.document.querySelector("#conditions"));
+  assert.ok(reader.document.body.textContent.includes("合成限制條件"));
+  button(reader.document, "重新評估").click();
+  await until(() => reader.document.body.textContent.includes("請從申請審查流程重新發起"));
+  const blocked = start(t, route(original), refused, "sales");
+  await until(() => blocked.document.body.textContent.includes("無權限"));
+  assert.ok(!blocked.document.querySelector("#conditions"));
+  for (const ui of [reader, blocked]) {
+    assert.equal(ui.panel(), null);
+    assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", detail(original)]]);
+  }
+  const independent = start(t, "/suitability/assessments/synthetic-id");
+  await until(() => independent.input() && independent.document.body.textContent.includes("請由申請或既有深連結開啟適合度評估"));
+  assert.equal(independent.input().value, "");
+  assert.equal(independent.requests.length, 0);
+});
+
+for (const stalled of [false, true]) {
+  test(stalled ? "評估拒絕的正文未結束時仍立即顯示無權限" : "評估拒絕的正文須讀完，瀏覽器才能結束該次交換", async t => {
+    let finished = false;
+    const body = new TextEncoder().encode(JSON.stringify({ code: "forbidden", status: 403, detail: "不可顯示的合成細節" }));
+    // No read-ahead: the body finishes only when the product reads it.
+    const response = new Response(new ReadableStream({
+      pull(controller) {
+        if (controller.sent) {
+          if (stalled) return new Promise(() => {});
+          finished = true;
+          return controller.close();
+        }
+        controller.sent = true;
+        controller.enqueue(body);
+      },
+    }, { highWaterMark: 0 }), { status: 403, headers: { "Content-Type": "application/json" } });
+    const ui = start(t, route(original), ({ url }) => url === detail(original) ? response : undefined, "sales");
+    await until(() => ui.document.body.textContent.includes("無權限"));
+    assert.ok(!ui.document.body.textContent.includes("不可顯示的合成細節"));
+    assert.equal(ui.panel(), null);
+    if (!stalled) await until(() => finished);
+  });
+}
 
 test("切換原案時遲到的評估不能顯示，路由已變時舊按鈕不得送出", async t => {
   const late = Promise.withResolvers();
@@ -325,6 +369,13 @@ async function originalReplay(ui, key) {
 const commandParts = request => [request.url, request.headers.get("Idempotency-Key"),
   request.headers.get("If-Match"), request.body];
 
+// The unknown state shows the random key, which may itself contain "412".
+async function versionConflict(ui) {
+  await until(() => [...ui.panel().querySelectorAll('[role="alert"]')]
+    .some(node => node.textContent.includes("匹配版本衝突（412）")) &&
+    ui.find("重新整理") && !ui.find("重新整理").disabled);
+}
+
 test("固定歷史 A 的舊鍵與 B 自己的未決判斷並存，B 只核對自己的收據", async t => {
   const posts = [];
   function respond(request) {
@@ -475,7 +526,7 @@ test("原案核對時版本倒退不發送，無重播證明不解鎖，412 明�
     await originalReplay(ui, legacyKey);
   }
   ui.find("以原鍵重播").click();
-  await until(() => ui.panel().textContent.includes("412"));
+  await versionConflict(ui);
   assert.equal(JSON.parse(ui.window.sessionStorage.getItem(legacyScope)).kind, "changed");
   ui.find("重新整理").click();
   await until(() => ui.find("比較差異"));
@@ -628,7 +679,7 @@ for (const received of [true, false]) {
     if (received) {
       await until(() => ui.panel().textContent.includes("已核對原命令收據"));
     } else {
-      await until(() => ui.panel().textContent.includes("412"));
+      await versionConflict(ui);
       ui.find("重新整理").click();
       await until(() => ui.find("比較差異"));
       ui.find("比較差異").click();

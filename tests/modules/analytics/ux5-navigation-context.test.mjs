@@ -57,6 +57,15 @@ async function until(check) {
   assert.fail(String(check));
 }
 
+// Pin only the implicit "today" used by initialFilters so fixture periods match regardless of month.
+// Explicit dates still go through the real Taipei timezone formatter.
+const defaultToday = Date.parse("2026-12-20T04:00:00Z");
+function setCalendar(realm) {
+  const proto = realm.Intl.DateTimeFormat.prototype;
+  const original = proto.formatToParts;
+  proto.formatToParts = function (date = defaultToday) { return original.call(this, date); };
+}
+
 async function mount(t, respond = (_, data) => data, actor = "finance-operator", route = "/crm/funnel") {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/?as=" + actor + "#" + route, runScripts: "outside-only", pretendToBeVisual: true,
@@ -71,6 +80,7 @@ async function mount(t, respond = (_, data) => data, actor = "finance-operator",
     assert.ok(api.reads.every(r => r.method === "GET"));
     assert.ok(api.reads.filter(r => !r.path.startsWith("/")).every(r => r.actor));
   });
+  setCalendar(window);
   window.eval(script);
   const find = selector => window.document.querySelector(selector);
   const text = () => find(".analytics")?.textContent ?? "";

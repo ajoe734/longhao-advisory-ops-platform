@@ -68,8 +68,8 @@ def serve(demo, active, path):
     http.draft.__wrapped__(quotes, sources)
     authority, source = http.FakeAuthority(), http.FakeSource()
     reader = http.AssessmentService(authority, source)
-    client.app.include_router(http.create_quote_router(runtime.authenticator, quotes), prefix="/api/v1")
-    client.app.include_router(http.create_assessment_router(runtime.authenticator, reader), prefix="/api/v1")
+    http.mount(client.app, http.create_quote_router(runtime.authenticator, quotes),
+               http.create_assessment_router(runtime.authenticator, reader))
     actor = http.PERSONAS_BY_KEY["sales"].principal()
     ref = replace(http.REF, tenant_id=actor.tenant_id, customer_id=UUID(active["customer_id"]))
     grant = replace(http.GRANT, principal=actor, owner_actor_id=actor.actor_id, ref=ref)

@@ -182,6 +182,23 @@ async function progress(t, value, member = false) {
   return { ...view, text };
 }
 
+test("an unanswered first lookup has a plan but no submission or recovery action", async t => {
+  const staff = await progress(t, { legendflow: {
+    ...unknown, state: "pending", submitted_at: null, last_checked_at: null, escalation_required_at: unknown.next_check_at,
+  } });
+  const row = [...staff.document.querySelectorAll("tbody tr")].find(item => item.textContent.includes("LegendFlow 同步"));
+  assert.equal(row.dataset.blocking, "true");
+  assert.match(staff.text(), /首次查詢尚未取得回應.*尚未送出開通/);
+  assert.match(staff.text(), /legendflow-activation:.*下一次自動查詢.*請資訊維運向來源確認/);
+  assert.doesNotMatch(staff.text(), /已送出|恢復原開通事件/);
+});
+
+test("members awaiting a first lookup see no technical reference or request to pay again", async t => {
+  const member = await progress(t, { legendflow: { state: "pending", receipt: null } }, true);
+  assert.match(member.text(), /內部權益有效，網站可用性待確認。不需再次付款或簽署/);
+  assert.doesNotMatch(member.text(), /資訊維運|legendflow-activation|下一次自動查詢|恢復原開通事件/);
+});
+
 test("staff see the original activation event, the next check and when escalation is due", async t => {
   const { document, text } = await progress(t, { legendflow: unknown });
   const panel = document.querySelector('[data-state="unknown"]');
@@ -230,6 +247,26 @@ test("a closed application is not described as a lost entitlement", async t => {
   });
   assert.match(text(), /本次申辦已結束，不會送出網站開通/);
   assert.doesNotMatch(text(), /不可恢復/);
+});
+
+test("activation retry history stays with the original event while still unknown and after backfill", async t => {
+  const retry = { ...unknown, retried_at: "2026-12-01T00:10:00Z" };
+  const pending = await progress(t, { legendflow: retry });
+  assert.match(pending.text(), /最近重送 2026年12月1日.*8:10（臺北）/);
+  assert.match(pending.text(), /網站可用性待確認/);
+  const confirmed = {
+    ...retry, state: "acknowledged", next_check_at: null, backfilled_at: "2026-12-01T00:20:00Z",
+    receipt: { receipt_ref: "synthetic-legendflow:2", received_at: "2026-12-01T00:12:00Z", portfolio_refs: [] },
+  };
+  const staff = await progress(t, { legendflow: confirmed });
+  const row = [...staff.document.querySelectorAll("tbody tr")].find(item => item.textContent.includes("LegendFlow 同步"));
+  assert.ok(row.textContent.includes(unknown.event_ref));
+  assert.match(row.textContent, /最近重送 2026年12月1日.*8:10（臺北）/);
+  assert.match(row.textContent, /synthetic-legendflow:2.*本地回補/);
+  assert.doesNotMatch(staff.text(), /下一次自動查詢/);
+  const member = await progress(t, { legendflow: confirmed }, true);
+  assert.match(member.text(), /synthetic-legendflow:2/);
+  assert.doesNotMatch(member.text(), /最近重送|本地回補|legendflow-activation/);
 });
 
 test("a recovered receipt shows the provider time and the local backfill time", async t => {

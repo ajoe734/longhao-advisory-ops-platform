@@ -10,7 +10,6 @@ A ``product_gap`` test states what the design requires and fails today. Only ``S
 gap, so a broken setup or an unexpected pass fails the suite.
 """
 from contextlib import contextmanager
-from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -22,8 +21,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
 
+from tests.modules.contracts_entitlements.termination import termination_request
 from modules.finance_control.domain import DependencyUnavailableError
 from modules.finance_control.ports import RefundProviderResult, SettlementLine
+from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
     MODEL_SERVICE_CODE, RECOGNITION_POLICY_VERSION, TAX_CODE, TAX_MAPPING_VERSION, _advance_clock as advance_clock, _iso as iso,
     _tax_split as tax_split, harness,
@@ -102,17 +103,9 @@ class Desk:
             "application_id": application, "invoice_id": deal["invoice_id"], "amount": money(1200),
             "method": "card", "return_route": "application_progress"}).body["id"]
 
-        def historical_checkout(state):
-            """Seed a pending checkout from before the one-open-checkout rule."""
-            row = state.payments[self.world.tenant_id, first]
-            uid, ref = str(uuid4()), str(uuid4())
-            state.payments[row.tenant_id, uid] = replace(
-                row, id=uid, provider_transaction_id=ref, checkout_url=f"https://payments.example.invalid/checkout/{ref}")
-            state.payment_provider_index[row.tenant_id, row.provider, ref] = uid
-            return uid
-
         store = self.world.modules["M14"].repository
-        deal["payments"] = [first] + [store.atomic(historical_checkout) for _ in range(charges - 1)]
+        deal["payments"] = [first] + [
+            historical_checkout(store, self.world.tenant_id, first)["id"] for _ in range(charges - 1)]
         for payment in deal["payments"]:
             assert self.notify(payment, "paid")[1].body["status"] == "accepted"
         assert self.services() == {self.deal["contract_id"]: "active", contract: "active"}
@@ -231,9 +224,9 @@ class Desk:
         return {row["contract_id"]: row["state"] for row in rows}
 
     def end(self, deal, *, days=0, actor="contract-operator", etag=None):
-        body = {"requested_at": iso(self.now - timedelta(days=3)), "effective_at": iso(self.now + timedelta(days=days)),
-                "reason_code": "customer_request", "refund_evaluation_required": True,
-                "customer_request_evidence_id": self.evidence("termination request")}
+        body = termination_request(self.harness, self.customer, deal["contract_id"],
+                                   requested_at=iso(self.now - timedelta(days=3)), effective_at=iso(self.now + timedelta(days=days)),
+                                   reason_code="customer_request", refund_evaluation_required=True)
         response = self.call(actor, "POST", f"/contracts/{deal['contract_id']}/termination", body,
                              etag=etag or self.contract(deal).etag, expect=ANY)
         self.world.tick()
@@ -622,7 +615,6 @@ def test_gap_b_n01_a_duplicate_can_go_back_after_the_revenue_is_posted(desk):
     required(trial.status == 200, (trial.status, trial.body.get("code")))
 
 
-@product_gap("G12", "a second charge on a settled invoice is not reported")
 def test_gap_b_n01_a_second_charge_on_a_settled_invoice_is_flagged(desk):
     deal = desk.second(charges=2)
     items, trace = desk.call(MAKER, "GET", ITEMS).body["items"], desk.trace(deal["payments"][1])

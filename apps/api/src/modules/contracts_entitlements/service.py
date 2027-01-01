@@ -31,6 +31,7 @@ from .domain import (
     OutboxEvent,
     PackageVersion,
     PreconditionRequiredError,
+    RenewalInstruction,
     SignatureSession,
     StaleVersionError,
     SuitabilityStatus,
@@ -56,6 +57,9 @@ from .repository import InMemoryRepository, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+# Retain support for equivalent explicit offsets from existing callers, but
+# never silently truncate a timestamp when verifying a notice or consent.
+_TERMS_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:[0-5]\d)", re.ASCII)
 _PENDING_STATES = {"pending_company_acceptance"}
 _AMENDMENT_TYPES = {"upgrade", "renewal", "scope_change"}
 # Terms the customer must confirm again; staff cannot change them on their own.
@@ -128,6 +132,7 @@ class ContractsEntitlementsService:
         self.evidence = evidence
         self.registration_items = registration_items
         self._clock = clock
+        self.renewal_review_clear: Callable[[Contract], bool] | None = None
         self.subscription_terms_guard: Callable[[Any, str, str], bool] | None = None
         self.subscription_renewal_guard: Callable[[Contract, list[dict]], bool] | None = None
         self.service_capabilities = service_capabilities or ServiceCapabilityGate()
@@ -314,7 +319,8 @@ class ContractsEntitlementsService:
 
     def _provider_signature_state(self, session: SignatureSession) -> str | None:
         try:
-            return self.signature_provider.lookup(session.provider_session_ref)
+            result = self.signature_provider.lookup(session.provider_session_ref)
+            return result if result in ("pending", "signed", "failed", "expired") else None
         except Exception:
             return None
 
@@ -341,11 +347,14 @@ class ContractsEntitlementsService:
         self.repository.atomic(close)
 
     def signature_state(self, tenant_id: str, application_id: str, *, now: datetime | None = None) -> str:
+        return self._session_state(self._latest_session(tenant_id, application_id), now or self._clock())
+
+    @staticmethod
+    def _session_state(session: SignatureSession | None, now: datetime) -> str:
         """Our recorded state only; an open session past its expiry has no confirmed result."""
-        session = self._latest_session(tenant_id, application_id)
         if session is None:
             return "not_started"
-        if session.status == "pending" and session.expires_at <= (now or self._clock()):
+        if session.status == "pending" and session.expires_at <= now:
             return "unknown"
         return session.status
 
@@ -357,11 +366,12 @@ class ContractsEntitlementsService:
         correlation_id = self._correlation(correlation_id)
         session = self._latest_session(context.tenant_id, application_id)
         now = self._clock()
-        state = self.signature_state(context.tenant_id, application_id, now=now)
+        state = self._session_state(session, now)
         provider_state = self._provider_signature_state(session) if session else None
         if session and session.status == "pending" and provider_state != "pending":
-            # The provider ended the session but its verified callback has not arrived.
-            state = "unknown"
+            # Read only. A provider's "signed" still requires a verified callback.
+            # The create command rechecks an unsigned result before replacing a session.
+            state = provider_state if provider_state in {"failed", "expired"} else "unknown"
         self.repository.atomic(lambda store: self._audit(
             store, context, "get_customer_signature", "signature_session", session.id if session else None,
             session.version if session else None, correlation_id, "succeeded"))
@@ -442,7 +452,6 @@ class ContractsEntitlementsService:
             self._emit(
                 state, event_type="application.customer_signed", tenant_id=context.tenant_id, aggregate_type="application",
                 aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:customer-signed",
                 payload={
                     "application_id": application_id, "customer_signature_id": signature.id,
                     "package_version_id": package_version_id, "document_sha256": document_sha256,
@@ -524,9 +533,9 @@ class ContractsEntitlementsService:
             raise ValidationError("decision is not supported", field_name="decision")
         package_version_id = require_uuid(body["package_version_id"], "package_version_id")
         customer_signature_id = require_uuid(body["customer_signature_id"], "customer_signature_id")
-        reason_code = str(body["reason_code"])
-        if not 1 <= len(reason_code) <= 80:
-            raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
+        reason_code = body["reason_code"]
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
+            raise ValidationError("請填寫具體決定理由，最多 80 字。", field_name="reason_code")
         if body["decision"] == "accept":
             for field_name in ("kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "intended_effective_at", "payment_condition_version"):
                 if field_name not in body:
@@ -556,6 +565,16 @@ class ContractsEntitlementsService:
             if signature.id != application.customer_signature_id:
                 raise ConflictError("the application is not signed with this signature any more", code="customer_signature_superseded")
 
+            # A local decision can precede M01's projection. Check it in the
+            # same transaction as the new decision, after receipt replay.
+            if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
+                raise ConflictError("a contract already exists for this application", code="contract_already_exists")
+            if application.state in {"accepted", "rejected", "withdrawn"} or any(
+                owner == context.tenant_id and row.application_id == application_id and row.decision == "reject"
+                for (owner, _), row in state.acceptance_decisions.items()
+            ):
+                raise ConflictError("application can no longer be decided", code="application_terminal")
+
             if body["decision"] != "accept":
                 decision = AcceptanceDecision(
                     id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
@@ -575,7 +594,6 @@ class ContractsEntitlementsService:
                 self._emit(
                     state, event_type="application.company_decided", tenant_id=context.tenant_id, aggregate_type="application",
                     aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
-                    idempotency_key=f"{idempotency_key}:company-decided",
                     payload={"application_id": application_id, "acceptance_id": decision.id, "decision": body["decision"], "contract_id": None},
                     now=now,
                 )
@@ -584,9 +602,7 @@ class ContractsEntitlementsService:
             self._require_activation(
                 context.tenant_id, (*package.service_codes, *(item["service_code"] for item in application.service_selections)),
             )
-            if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
-                raise ConflictError("a contract already exists for this application", code="contract_already_exists")
-            intended_effective_at = self._parse_time(body["intended_effective_at"], "intended_effective_at")
+            intended_effective_at = self._terms_time(body["intended_effective_at"], "intended_effective_at")
             consent = [terms["start_consent_evidence_id"]] if "start_consent_evidence_id" in terms else []
             if consent:
                 if intended_effective_at <= now:
@@ -669,7 +685,6 @@ class ContractsEntitlementsService:
             self._emit(
                 state, event_type="application.company_decided", tenant_id=context.tenant_id, aggregate_type="application",
                 aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:company-decided",
                 payload={"application_id": application_id, "acceptance_id": decision.id, "decision": "accept", "contract_id": contract.id},
                 now=now,
             )
@@ -792,49 +807,262 @@ class ContractsEntitlementsService:
 
     # ---- contracts and amendments ------------------------------------------
 
-    def get_contract(self, context, contract_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+    def _contract_view(self, state: StoreState, contract: Contract, context) -> dict[str, Any]:
+        tenant = contract.tenant_id
+        signature = state.signatures[tenant, contract.customer_signature_id]
+        acceptance = state.company_acceptances[tenant, contract.company_acceptance_id]
+        view = contract.to_api(self._contract_actions(contract, context), customer_signed_at=signature.customer_signed_at,
+                               company_accepted_at=acceptance.accepted_at)
+        # The signed snapshot remains the original agreement. Later periods extend
+        # the agreed end, while termination_effective_at is a separate cutoff.
+        latest = max((row.ends_at for (owner, _), row in state.contract_services.items()
+                      if owner == tenant and row.contract_id == contract.id), default=None)
+        if latest:
+            view["service_ends_at"] = wire_time(latest)
+        return view
+
+    def get_contract(self, context, contract_id: str, *, correlation_id: str | None = None,
+                     change_operation: str | None = None, change_key: str | None = None) -> ServiceResponse:
         contract_id = require_uuid(contract_id, "contract_id")
         correlation_id = self._correlation(correlation_id)
 
-        def query(state: StoreState) -> ServiceResponse:
+        def query(state: StoreState) -> tuple[ServiceResponse, Contract, datetime]:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._authorize_customer_resource(context, contract.customer_id, {"contract_operator"})
-            signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
-            acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
-            services = sorted(
-                (
-                    row for (tenant_id, _), row in state.contract_services.items()
-                    if tenant_id == context.tenant_id and row.contract_id == contract.id
-                ),
-                key=lambda row: (row.starts_at, row.ends_at, row.id),
-            )
-            service_statuses = {
-                row.contract_service_id: row.status
-                for (tenant_id, _), row in state.entitlements.items()
-                if tenant_id == context.tenant_id and row.contract_id == contract.id
-            }
+            view = {}
+            if change_operation is not None or change_key is not None:
+                self._authorize_staff(context, {"contract_operator"})
+                if change_operation not in {"create_contract_amendment", "terminate_contract", "record_renewal_instruction"} or not _KEY_RE.fullmatch(change_key or ""):
+                    raise ValidationError("provide the original contract change operation and key together")
+                # Check the receipt and the current contract in one read. Absence is
+                # inconclusive, never evidence that it is safe to write again.
+                identity = (context.tenant_id, context.actor_id, change_operation, change_key)
+                receipt = state.idempotency.get(identity)
+                amendment = change_operation == "create_contract_amendment"
+                if (receipt and not receipt.error and receipt.response_status == (201 if amendment else 200)
+                        and (receipt.tenant_id, receipt.actor_id, receipt.operation, receipt.key) == identity
+                        and receipt.aggregate_version and receipt.aggregate_version <= contract.version
+                        and receipt.response_value.get("contract_id" if amendment else "id") == contract_id
+                        and receipt.response_value.get("tenant_id") == context.tenant_id
+                        and receipt.response_value.get("customer_id") == contract.customer_id):
+                    view["change_receipt"] = {
+                        "operation": receipt.operation, "key": receipt.key, "actor_id": receipt.actor_id,
+                        "contract_version": receipt.aggregate_version, "request_sha256": receipt.request_sha256,
+                    }
+            now = self._clock()
+            contract = contract.for_read(now)
             self._audit(state, context, "get_contract", "contract", contract.id, contract.version, correlation_id, "succeeded")
-            return ServiceResponse(
-                {
-                    **contract.to_api(
-                        self._contract_actions(contract, context),
-                        customer_signed_at=signature.customer_signed_at,
-                        company_accepted_at=acceptance.accepted_at,
-                    ),
-                    "services": [
-                        service.to_api(
-                            currency=contract.currency,
-                            # A missing entitlement is a persistence invariant failure; exposing it
-                            # as locked keeps a damaged projection fail-closed for finance users.
-                            status=service_statuses.get(service.id, "locked"),
-                        )
-                        for service in services
-                    ],
-                },
-                etag=self._etag(contract.version),
-            )
+            detail = self._contract_detail(state, contract, context, now)
+            return ServiceResponse({**detail, **view}, etag=self._etag(contract.version)), contract, now
 
-        return self.repository.atomic(query)
+        response, contract, now = self.repository.atomic(query)
+        # The response is detached from the store. Consult external reviewers and
+        # the catalog after releasing the snapshot lock. The command checks again.
+        actions = response.data["allowed_actions"]
+        if "record_renewal_instruction" not in actions:
+            return response
+        cleared = self._renewal_review_ready(contract, now)
+        if not cleared:
+            actions.remove("record_renewal_instruction")
+        candidates = [s for s in response.data["services"] if s["can_authorize_renewal"]]
+        if candidates and not (cleared and self._renewal_offer_available(contract)):
+            for row in candidates:
+                row["can_authorize_renewal"] = False
+        return response
+
+    def _renewal_review_ready(self, contract: Contract, now: datetime) -> bool:
+        try:
+            return (self._application_gates_satisfied(contract.tenant_id, contract.application_id, now)
+                    and self.renewal_review_clear is not None and self.renewal_review_clear(contract) is True)
+        except (DomainError, OSError):
+            return False
+
+    def _renewal_offer_available(self, contract: Contract) -> bool:
+        # Only authorization requires a positive sale decision. A verified
+        # refusal must still be possible during a catalog outage.
+        guard = self.subscription_renewal_guard
+        try:
+            return guard is not None and guard(contract, contract.service_selections) is True
+        except (DomainError, OSError):
+            return False
+
+    @staticmethod
+    def _renewal_terms_match(contract: Contract, period: list[ContractService]) -> bool:
+        return (sorted(canonical_hash(s.features_snapshot) for s in period)
+                == sorted(map(canonical_hash, contract.service_selections)))
+
+    @staticmethod
+    def _latest_period(contract: Contract, services: list[ContractService], now: datetime) -> list[ContractService]:
+        # A package may share one chain ID across several services. Match
+        # the leaves to the original set, never just the last service row.
+        superseded = {s.predecessor_service_id for s in services}
+        current = [s for s in services if s.id not in superseded]
+        initial = [s for s in services if s.predecessor_service_id is None]
+        by_id = {s.id: s for s in services}
+        for s in services:
+            if s.predecessor_service_id is None:
+                continue
+            parent = by_id.get(s.predecessor_service_id)
+            if not parent or (parent.ends_at, parent.service_chain_id, parent.service_code) != (
+                    s.starts_at, s.service_chain_id, s.service_code):
+                return []
+        if (contract.status not in {"accepted", "effective"} or contract.termination_effective_at
+                or not current or any(s.ends_at <= now or s.starts_at >= s.ends_at for s in current)
+                or len({(s.starts_at, s.ends_at) for s in current}) != 1
+                or sorted((s.service_chain_id, s.service_code) for s in initial)
+                != sorted((s.service_chain_id, s.service_code) for s in current)
+                or sorted(s.service_code for s in current) != sorted(s["service_code"] for s in contract.service_selections)
+                or any(s.features_snapshot.get("billing_interval") not in {"year", "month"} for s in current)):
+            return []
+        return sorted(current, key=lambda s: s.id)
+
+    def _can_authorize_renewal(self, state, contract, period, now):
+        if not period or any(s.auto_renew for s in period):
+            return False
+        if not self._capabilities_available(contract.tenant_id, [s.service_code for s in period], SERVICE_ACTIVATION):
+            return False
+        try:
+            if any(self.payment_ref(state, contract, s) is not None for s in period):
+                return False
+            if any(s.predecessor_service_id is None for s in period) and self.payments.received_refs(
+                    contract.tenant_id, contract.application_id):
+                return False
+        except (DomainError, OSError):
+            # Unknown payment status blocks opt-in. Keep the contract readable for refusal.
+            return False
+        package = state.packages.get((contract.tenant_id, contract.package_version_id))
+        if package is None or package.state != "approved" or package.effective_from > now:
+            return False
+        entitlements = [state.entitlements.get((contract.tenant_id, state.entitlement_by_service_feature.get(
+            (contract.tenant_id, s.id, s.service_code)))) for s in period]
+        return all(e is not None and e.status == "locked" and not e.payment_condition_ref
+                   and not e.restriction_codes for e in entitlements)
+
+    def _contract_detail(self, state, contract, context, now, *, receipt=False):
+        services = sorted(
+            (s for (tenant, _), s in state.contract_services.items()
+             if tenant == contract.tenant_id and s.contract_id == contract.id),
+            key=lambda s: (s.starts_at, s.ends_at, s.id),
+        )
+        statuses = {e.contract_service_id: e.for_read(contract, now).status
+                    for (tenant, _), e in state.entitlements.items()
+                    if tenant == contract.tenant_id and e.contract_id == contract.id}
+        view = self._contract_view(state, contract, context)
+        can_authorize = set()
+        # A replayable receipt confirms the saved instruction. Only a fresh
+        # contract read may offer an action for the next instruction.
+        if (not receipt and context.principal_type == "staff" and "contract_operator" in context.roles
+                and self.renewal_review_clear is not None):
+            current = self._latest_period(contract, services, now)
+            if current:
+                view["allowed_actions"].append("record_renewal_instruction")
+                if (self._renewal_terms_match(contract, current)
+                        and self._can_authorize_renewal(state, contract, current, now)):
+                    can_authorize = {s.id for s in current}
+        view["services"] = []
+        for s in services:
+            row = s.to_api(currency=contract.currency, status=statuses.get(s.id, "locked"))
+            # Stand-alone billing readers may have no renewal adapter. Keep
+            # their original projection unless there is an instruction to show.
+            if self.renewal_review_clear is not None or s.renewal_instruction is not None or s.auto_renew:
+                row.update(auto_renew=s.auto_renew, renewal_instruction=s.renewal_instruction,
+                           can_authorize_renewal=s.id in can_authorize)
+            view["services"].append(row)
+        return view
+
+    def record_renewal_instruction(
+        self, context, contract_id: str, body: dict[str, Any], *, expected_version: int | None,
+        idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """File the customer's original notice. Never buy a period, charge or end service."""
+        self._authorize_staff(context, {"contract_operator"})
+        contract_id = require_uuid(contract_id, "contract_id")
+        fields = {"decision", "contract_service_ids", "requested_at", "customer_request_evidence_id"}
+        self._body(body, fields, fields)
+        decision = body["decision"]
+        if decision not in ("declined", "authorized"):
+            raise ValidationError("invalid renewal decision", field_name="decision")
+        ids = body["contract_service_ids"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 20:
+            raise ValidationError("provide the entire service period", field_name="contract_service_ids")
+        ids = sorted(require_uuid(item, "contract_service_ids") for item in ids)
+        if len(set(ids)) != len(ids):
+            raise ValidationError("duplicate period", field_name="contract_service_ids")
+        evidence_id = require_uuid(body["customer_request_evidence_id"], "customer_request_evidence_id")
+        requested_at = self._terms_time(body["requested_at"], "requested_at")
+        correlation_id = self._correlation(correlation_id)
+        tenant = context.tenant_id
+
+        def mutate(state: StoreState) -> _Outcome:
+            now = self._clock()
+            contract = self._stored_contract(state, tenant, contract_id)
+            self._cas(contract.version, expected_version)
+            services = [s for (owner, _), s in state.contract_services.items()
+                        if owner == tenant and s.contract_id == contract_id]
+            period = self._latest_period(contract, services, now)
+            if [s.id for s in period] != ids:
+                raise ConflictError("請重新核對契約與完整服務期。", code="renewal_period_mismatch")
+            if not self._renewal_review_ready(contract, now):
+                raise ConflictError("請先交專責人員核對。", code="renewal_specialist_required")
+            if all(s.renewal_instruction == decision for s in period):
+                raise ConflictError("本期已有相同意願紀錄。", code="renewal_instruction_unchanged")
+            if decision == "authorized":
+                if not self._renewal_terms_match(contract, period):
+                    raise ConflictError("本期與原約條件不同，請重新核對。", code="subscription_terms_unavailable")
+                if not self._can_authorize_renewal(state, contract, period, now):
+                    raise ConflictError("本期已付款或無法確認授權條件。", code="renewal_authorization_unavailable")
+                self._require_activation(tenant, [s.service_code for s in period])
+                if not self._renewal_offer_available(contract):
+                    raise ConflictError("需重新核對核定方案。", code="subscription_terms_unavailable")
+
+            # This binds the *decision* to the original notice. A termination
+            # document or purchase consent must not authorize this operation.
+            digest = canonical_hash({
+                "purpose": "renewal_instruction", "tenant_id": tenant, "contract_id": contract_id,
+                "customer_id": contract.customer_id, "contract_version": contract.version,
+                "package_version_id": contract.package_version_id, "decision": decision,
+                "requested_at": wire_time(requested_at), "currency": contract.currency,
+                "services": [{"contract_service_id": s.id, "service_chain_id": s.service_chain_id,
+                              "starts_at": wire_time(s.starts_at), "ends_at": wire_time(s.ends_at),
+                              "service_code": s.service_code, "amount": s.untaxed_contract_amount,
+                              "terms": s.features_snapshot} for s in period],
+            })
+            # A fresh filing version does not establish when the customer
+            # made the decision. Do not backdate over a later instruction.
+            prior_requests = (r.requested_at for (owner, _), r in state.renewal_instructions.items()
+                              if owner == tenant and r.contract_id == contract_id
+                              and r.contract_service_ids == tuple(ids))
+            earliest = max(prior_requests, default=max(s.created_at for s in period))
+            if (not earliest <= requested_at <= now
+                    or (tenant, evidence_id) in state.renewal_instructions
+                    or not self.evidence.exists(tenant, evidence_id)
+                    or not self.evidence.confirms(tenant, evidence_id, contract.customer_id, digest)):
+                raise ValidationError("請核對客戶本人、本期服務與意願原件。", code="renewal_notice_mismatch",
+                                      field_name="customer_request_evidence_id")
+            for service in period:
+                service.auto_renew = decision == "authorized"
+                service.renewal_instruction = decision
+                service.version += 1
+                service.updated_at = now
+            contract.version += 1
+            contract.updated_at = now
+            state.renewal_instructions[tenant, evidence_id] = RenewalInstruction(
+                tenant, contract_id, contract.version, tuple(ids), decision, requested_at, now,
+                context.actor_id, evidence_id, digest)
+            self._emit(state, event_type="contract.renewal_instruction_recorded", tenant_id=tenant,
+                       aggregate_type="contract", aggregate_id=contract_id, aggregate_version=contract.version,
+                       correlation_id=correlation_id,
+                       idempotency_key=f"renewal-instruction:{contract_id}:{contract.version}",
+                       now=now, payload={
+                           "contract_id": contract_id, "customer_id": contract.customer_id,
+                           "contract_service_ids": ids, "decision": decision,
+                           "service_ends_at": wire_time(period[0].ends_at), "recorded_at": wire_time(now),
+                       })
+            detail = self._contract_detail(state, contract, context, now, receipt=True)
+            return _Outcome(detail, 200, "contract", contract_id, contract.version)
+
+        return self._run_command(context, "record_renewal_instruction", idempotency_key,
+                                 {"contract_id": contract_id, **body}, correlation_id, mutate)
 
     def create_contract_amendment(
         self, context, contract_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None,
@@ -847,7 +1075,7 @@ class ContractsEntitlementsService:
             raise ValidationError("amendment_type is not supported", field_name="amendment_type")
         new_package_version_id = require_uuid(body["new_package_version_id"], "new_package_version_id")
         self._validate_service_selections(body["service_selections"])
-        effective_at = self._parse_time(body["effective_at"], "effective_at")
+        effective_at = self._terms_time(body["effective_at"], "effective_at")
         consent_id = body.get("customer_consent_evidence_id")
         if consent_id is not None:
             consent_id = require_uuid(consent_id, "customer_consent_evidence_id")
@@ -886,7 +1114,8 @@ class ContractsEntitlementsService:
                 if selection["billing_interval"] not in {"month", "year"}:
                     raise ValidationError("amendments require a recurring billing_interval", field_name="service_selections.billing_interval")
                 self._require_adjacent_period(predecessor, effective_at)
-                if context.principal_type != "customer" and not consent_id and predecessor.features_snapshot != selection:
+                if (context.principal_type != "customer" and not consent_id
+                        and (predecessor.features_snapshot != selection or predecessor.renewal_instruction == "declined")):
                     raise ConflictError("changed terms need the customer's own confirmation", code="customer_consent_required")
                 extensions.append((predecessor, selection))
 
@@ -895,11 +1124,25 @@ class ContractsEntitlementsService:
             selections = body["service_selections"]
             consent_digest = None
             if consent_id:
+                terms = {"contract_id": contract_id, "amendment_type": body["amendment_type"],
+                         "new_package_version_id": new_package_version_id, "effective_at": wire_time(effective_at),
+                         "service_selections": selections}
+                declined = {p.id for p, _ in extensions if p.renewal_instruction == "declined"}
+                if declined:
+                    # Consent issued before a refusal is no longer sufficient
+                    # even if the plan, period and amount have not changed.
+                    withdrawal = max(
+                        (r for (tenant, _), r in state.renewal_instructions.items()
+                         if tenant == context.tenant_id and r.contract_id == contract_id
+                         and r.decision == "declined" and declined.issubset(r.contract_service_ids)),
+                        key=lambda r: r.contract_version, default=None,
+                    )
+                    if withdrawal is None:
+                        raise ConflictError("請核對本期不續約原件。", code="customer_consent_required")
+                    terms.update(contract_version=contract.version, after_nonrenewal=withdrawal.evidence_id)
                 consent_digest = self._verify_consent(
-                    context.tenant_id, contract.customer_id, "customer_consent_evidence_id", consent_id, "contract_amendment",
-                    {"contract_id": contract_id, "amendment_type": body["amendment_type"],
-                     "new_package_version_id": new_package_version_id, "effective_at": wire_time(effective_at),
-                     "service_selections": selections},
+                    context.tenant_id, contract.customer_id, "customer_consent_evidence_id", consent_id,
+                    "contract_amendment", terms,
                 )
             guard = self.subscription_renewal_guard
             if (new_package_version_id != contract.package_version_id or new_package.effective_from > now
@@ -954,51 +1197,88 @@ class ContractsEntitlementsService:
         self._authorize_staff(context, {"contract_operator"})
         self._body(body, {"requested_at", "effective_at", "reason_code", "customer_request_evidence_id", "refund_evaluation_required"},
                    {"requested_at", "effective_at", "reason_code", "customer_request_evidence_id", "refund_evaluation_required"})
-        reason_code = str(body["reason_code"])
-        if not 1 <= len(reason_code) <= 80:
+        reason_code = body["reason_code"]
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         evidence_id = require_uuid(body["customer_request_evidence_id"], "customer_request_evidence_id")
-        if not self.evidence.exists(context.tenant_id, evidence_id):
-            raise ValidationError("termination evidence does not exist", code="evidence_not_found", field_name="customer_request_evidence_id")
         if not isinstance(body["refund_evaluation_required"], bool):
             raise ValidationError("refund_evaluation_required must be boolean", field_name="refund_evaluation_required")
-        effective_at = self._parse_time(body["effective_at"], "effective_at")
-        requested_at = self._parse_time(body["requested_at"], "requested_at")
+        effective_at = self._terms_time(body["effective_at"], "effective_at")
+        requested_at = self._terms_time(body["requested_at"], "requested_at")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._cas(contract.version, expected_version)
+            # A notice is distinct from consent to a new purchase. Bind the source
+            # owner and the exact accepted terms before scheduling or ending service.
+            digest = canonical_hash({
+                "purpose": "contract_termination", "contract_id": contract.id,
+                "requested_at": wire_time(requested_at), "effective_at": wire_time(effective_at),
+                "reason_code": reason_code, "refund_evaluation_required": body["refund_evaluation_required"],
+            })
+            if not self.evidence.exists(contract.tenant_id, evidence_id):
+                raise ValidationError("termination evidence does not exist", code="evidence_not_found", field_name="customer_request_evidence_id")
+            if not self.evidence.confirms(contract.tenant_id, evidence_id, contract.customer_id, digest):
+                raise ValidationError("終止通知與本人、指定契約或受理內容不符，未儲存。請核對原通知。",
+                                      code="termination_notice_mismatch", field_name="customer_request_evidence_id")
             if contract.status == "terminated":
-                signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
-                acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
-                return _Outcome(
-                    contract.to_api(self._contract_actions(contract, context), customer_signed_at=signature.customer_signed_at, company_accepted_at=acceptance.accepted_at),
-                    200, "contract", contract.id, contract.version,
-                )
+                return _Outcome(self._contract_view(state, contract, context), 200, "contract", contract.id, contract.version)
             if contract.termination_effective_at is not None:
                 raise ConflictError("a termination is already registered for this contract", code="termination_already_registered")
+            contract.termination_evidence_id = evidence_id
+            contract.termination_document_sha256 = digest
             contract.termination_requested_at = requested_at
             contract.termination_effective_at = effective_at
             contract.termination_reason_code = reason_code
             contract.termination_refund_evaluation = body["refund_evaluation_required"]
             if effective_at <= now:
-                self._land_termination(state, contract, idempotency_key, correlation_id, now)
+                self._land_termination(state, contract, correlation_id, now)
             else:
                 # Service continues until the agreed date; DueTerminationWorker lands it then.
                 contract.version += 1
                 contract.updated_at = now
-            signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
-            acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
-            return _Outcome(
-                contract.to_api(self._contract_actions(contract, context), customer_signed_at=signature.customer_signed_at, company_accepted_at=acceptance.accepted_at),
-                200, "contract", contract.id, contract.version,
-            )
+                self._limit_scheduled_rights(state, contract, effective_at, correlation_id, now)
+            return _Outcome(self._contract_view(state, contract, context), 200, "contract", contract.id, contract.version)
 
         return self._run_command(context, "terminate_contract", idempotency_key, {"contract_id": contract_id, **body}, correlation_id, mutate)
 
-    def _land_termination(self, state: StoreState, contract: Contract, key: str, correlation_id: str, now: datetime) -> None:
+    def _limit_scheduled_rights(self, state: StoreState, contract: Contract, cutoff: datetime, correlation_id: str, now: datetime) -> None:
+        # Delivery and publication recheck the half-open entitlement interval directly.
+        # Keep the agreed service periods intact for billing. Periods starting at or
+        # after cutoff cannot activate (evaluate_entitlements checks termination_due).
+        tenant = contract.tenant_id
+        affected = [
+            row for (owner, _), row in state.entitlements.items()
+            if owner == tenant and row.contract_id == contract.id and row.status not in {"revoked", "expired"}
+            and row.valid_from < cutoff < row.valid_until
+        ]
+        if not affected:
+            return
+        decision = EntitlementDecision(
+            id=new_id(), tenant_id=tenant, contract_id=contract.id, decision="keep",
+            policy_version="manual_termination", condition_snapshots=[{
+                "gate": "service_period", "result": "pending", "record_id": contract.id,
+                "record_version": contract.version, "evaluated_at": wire_time(now),
+            }],
+            entitlement_ids=[row.id for row in affected], decided_at=now, created_at=now,
+        )
+        state.entitlement_decisions[tenant, decision.id] = decision
+        for row in affected:
+            row.valid_until = cutoff
+            row.version += 1
+            row.updated_at = now
+            row.last_decision_id = decision.id
+            self._emit(
+                state, event_type="entitlement.changed", tenant_id=tenant, aggregate_type="entitlement",
+                aggregate_id=row.id, aggregate_version=row.version, correlation_id=correlation_id,
+                idempotency_key=f"scheduled-cutoff:{row.id}:{row.version}",
+                payload={"entitlement_id": row.id, "customer_id": row.customer_id, "contract_id": contract.id,
+                         "state": row.status, "decision_id": decision.id, "valid_until": wire_time(cutoff)}, now=now,
+            )
+
+    def _land_termination(self, state: StoreState, contract: Contract, correlation_id: str, now: datetime) -> None:
         tenant_id = contract.tenant_id
         contract.status = "terminated"
         contract.terminated_at = contract.termination_effective_at
@@ -1010,9 +1290,12 @@ class ContractsEntitlementsService:
         for (tenant, _), service_row in state.contract_services.items():
             if tenant != tenant_id or service_row.contract_id != contract.id:
                 continue
+            already_ended = False
             for (etenant, _), entitlement in state.entitlements.items():
                 if etenant != tenant_id or entitlement.contract_service_id != service_row.id:
                     continue
+                if entitlement.status == "expired":
+                    already_ended = True
                 if entitlement.status == "revoked":
                     continue
                 entitlement.status = "revoked"
@@ -1023,16 +1306,16 @@ class ContractsEntitlementsService:
                 self._emit(
                     state, event_type="entitlement.changed", tenant_id=tenant_id, aggregate_type="entitlement",
                     aggregate_id=entitlement.id, aggregate_version=entitlement.version, correlation_id=correlation_id,
-                    idempotency_key=f"{key}:entitlement-{entitlement.id}",
                     payload={"entitlement_id": entitlement.id, "customer_id": entitlement.customer_id, "contract_id": contract.id,
                              "state": "revoked", "decision_id": decision_id, "valid_until": wire_time(entitlement.valid_until)},
                     now=now,
                 )
+            if already_ended:
+                continue  # Preserve the revocation history without ending this period twice.
             self._emit(
                 state, event_type="contract.service_ended", tenant_id=tenant_id, aggregate_type="contract_service",
                 aggregate_id=service_row.id, aggregate_version=1, correlation_id=correlation_id,
-                idempotency_key=f"{key}:service-ended-{service_row.id}",
-                payload={"contract_service_id": service_row.id, "contract_id": contract.id, "customer_id": contract.customer_id, "ended_at": wire_time(contract.termination_effective_at)},
+                payload={"contract_service_id": service_row.id, "contract_id": contract.id, "customer_id": contract.customer_id, "ended_at": wire_time(min(service_row.ends_at, contract.termination_effective_at))},
                 now=now,
             )
         if revoked_entitlement_ids:
@@ -1047,7 +1330,6 @@ class ContractsEntitlementsService:
         self._emit(
             state, event_type="contract.terminated", tenant_id=tenant_id, aggregate_type="contract",
             aggregate_id=contract.id, aggregate_version=contract.version, correlation_id=correlation_id,
-            idempotency_key=f"{key}:contract-terminated",
             payload={"contract_id": contract.id, "customer_id": contract.customer_id, "terminated_at": wire_time(contract.termination_effective_at),
                      "refund_evaluation_required": contract.termination_refund_evaluation},
             now=now,
@@ -1070,7 +1352,7 @@ class ContractsEntitlementsService:
             self._cas(contract.version, expected_version)
             if contract.status == "terminated" or not contract.termination_due(now):
                 raise ConflictError("no termination is due for this contract", code="termination_not_due")
-            self._land_termination(state, contract, idempotency_key, correlation_id, now)
+            self._land_termination(state, contract, correlation_id, now)
             return _Outcome({"contract_id": contract_id, "state": contract.status}, 200, "contract", contract.id, contract.version)
 
         return self._run_command(context, "complete_due_termination", idempotency_key, {"contract_id": contract_id}, correlation_id, mutate)
@@ -1088,9 +1370,10 @@ class ContractsEntitlementsService:
         if state_filter and state_filter not in {"locked", "eligible", "active", "suspended", "expired", "revoked"}:
             raise ValidationError("state filter is not supported", field_name="state")
         correlation_id = self._correlation(correlation_id)
-        snapshot_at = as_of or self._clock()
 
         def query(state: StoreState) -> ServiceResponse:
+            now = self._clock()
+            snapshot_at = as_of or now
             permissions: dict[tuple[str, Permission], bool] = {}
 
             def permitted(feature_code: str, permission: Permission) -> bool:
@@ -1105,6 +1388,8 @@ class ContractsEntitlementsService:
                     continue
                 if context.principal_type == "customer" and not permitted(row.feature_code, CUSTOMER_DISPLAY):
                     continue
+                # as_of bounds page membership, never the current authorization check.
+                row = row.for_read(self._stored_contract(state, tenant, row.contract_id), now)
                 if row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
                     # Project the current company gate for reads. The evaluation
                     # command owns durable state transitions and outbox events.
@@ -1192,7 +1477,6 @@ class ContractsEntitlementsService:
                     self._emit(
                         state, event_type="entitlement.changed", tenant_id=context.tenant_id, aggregate_type="entitlement",
                         aggregate_id=entitlement.id, aggregate_version=entitlement.version, correlation_id=correlation_id,
-                        idempotency_key=f"{idempotency_key}:entitlement-{entitlement.id}",
                         payload={"entitlement_id": entitlement.id, "customer_id": entitlement.customer_id, "contract_id": contract_id,
                                  "state": target, "decision_id": decision_id, "valid_until": wire_time(entitlement.valid_until)},
                         now=now, causation_id=cause_event_id,
@@ -1201,8 +1485,7 @@ class ContractsEntitlementsService:
                         self._emit(
                             state, event_type="contract.service_ended", tenant_id=context.tenant_id, aggregate_type="contract_service",
                             aggregate_id=service_row.id, aggregate_version=1, correlation_id=correlation_id,
-                            idempotency_key=f"{idempotency_key}:service-ended-{service_row.id}",
-                            payload={"contract_service_id": service_row.id, "contract_id": contract_id, "customer_id": contract.customer_id, "ended_at": wire_time(now)},
+                            payload={"contract_service_id": service_row.id, "contract_id": contract_id, "customer_id": contract.customer_id, "ended_at": wire_time(service_row.ends_at)},
                             now=now, causation_id=cause_event_id,
                         )
                 snapshot = {
@@ -1224,7 +1507,6 @@ class ContractsEntitlementsService:
                 self._emit(
                     state, event_type="contract.effective", tenant_id=context.tenant_id, aggregate_type="contract",
                     aggregate_id=contract_id, aggregate_version=contract.version, correlation_id=correlation_id,
-                    idempotency_key=f"{idempotency_key}:contract-effective",
                     payload={"contract_id": contract_id, "customer_id": contract.customer_id, "effective_at": wire_time(now),
                              "service_starts_at": wire_time(min(row.starts_at for row in services)) if services else wire_time(now),
                              "service_ends_at": wire_time(max(row.ends_at for row in services)) if services else wire_time(now)},
@@ -1274,10 +1556,11 @@ class ContractsEntitlementsService:
         def mutate(state: StoreState) -> _Outcome:
             entitlement = self._stored_entitlement(state, context.tenant_id, entitlement_id)
             self._cas(entitlement.version, expected_version)
+            contract = self._stored_contract(state, context.tenant_id, entitlement.contract_id)
+            if entitlement.for_read(contract, now).status in {"expired", "revoked"}:
+                raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             if entitlement.status == "suspended" and reason_code in entitlement.restriction_codes:
                 return _Outcome(entitlement.to_api(self._entitlement_actions(entitlement, context)), 200, "entitlement", entitlement.id, entitlement.version)
-            if entitlement.status in {"expired", "revoked"}:
-                raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             entitlement.status = "suspended"
             entitlement.restriction_codes = sorted(set(entitlement.restriction_codes) | {reason_code})
             entitlement.version += 1
@@ -1294,7 +1577,6 @@ class ContractsEntitlementsService:
             self._emit(
                 state, event_type="entitlement.changed", tenant_id=context.tenant_id, aggregate_type="entitlement",
                 aggregate_id=entitlement.id, aggregate_version=entitlement.version, correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:entitlement-{entitlement.id}",
                 payload={"entitlement_id": entitlement.id, "customer_id": entitlement.customer_id, "contract_id": entitlement.contract_id,
                          "state": "suspended", "decision_id": decision.id, "valid_until": wire_time(until or entitlement.valid_until)},
                 now=now,
@@ -1320,13 +1602,16 @@ class ContractsEntitlementsService:
             if receipt:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-                return _Outcome(receipt.response_value, receipt.response_status, "replay", None, None, receipt.error), True
+                return _Outcome(receipt.response_value, receipt.response_status, "replay", None,
+                                receipt.aggregate_version if operation == "record_renewal_instruction" else None,
+                                receipt.error), True
             outcome = mutate(state)
             self._audit(state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version, correlation_id,
                         outcome.error.code if outcome.error else "succeeded", outcome.error.code if outcome.error else None)
             state.idempotency[receipt_key] = IdempotencyReceipt(
                 tenant_id=context.tenant_id, actor_id=context.actor_id, operation=operation, key=key, request_sha256=fingerprint,
                 response_status=outcome.status, response_value=outcome.value, error=outcome.error, completed_at=self._clock(),
+                aggregate_version=outcome.aggregate_version,
             )
             return outcome, False
 
@@ -1341,12 +1626,17 @@ class ContractsEntitlementsService:
         return ServiceResponse(outcome.value, outcome.status, etag, replayed)
 
     def _emit(self, state: StoreState, *, event_type: str, tenant_id: str, aggregate_type: str, aggregate_id: str, aggregate_version: int,
-              correlation_id: str, idempotency_key: str, payload: dict[str, Any], now: datetime, causation_id: str | None = None) -> None:
+              correlation_id: str, payload: dict[str, Any], now: datetime, causation_id: str | None = None,
+              idempotency_key: str | None = None) -> None:
         sequence = 1 + max(
             (event.sequence_no for (tenant, _), event in state.outbox.items()
              if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id),
             default=0,
         )
+        # core.outbox keys are unique per tenant and producer. A request key
+        # can recur across actors/operations and may already be 128 characters.
+        if idempotency_key is None:
+            idempotency_key = f"m02:{aggregate_type}:{aggregate_id}:{sequence}"
         event = OutboxEvent(
             event_id=new_id(), event_type=event_type, tenant_id=tenant_id, aggregate_type=aggregate_type, aggregate_id=aggregate_id,
             aggregate_version=aggregate_version, sequence_no=sequence, correlation_id=correlation_id, causation_id=causation_id,
@@ -1498,15 +1788,13 @@ class ContractsEntitlementsService:
     def _compute_target(
         entitlement: Entitlement, service: ContractService, now: datetime, contract_status: str, payment_ref: str | None, gates_ok: bool,
     ) -> str:
-        if entitlement.status == "revoked":
-            return "revoked"
-        if entitlement.held:
-            return "suspended"
+        if entitlement.status in {"revoked", "expired"}:
+            return entitlement.status
         if contract_status == "terminated":
             return "revoked"
         if now >= service.ends_at:
             return "expired"
-        if not gates_ok:
+        if entitlement.held or not gates_ok:
             return "suspended"
         if now < service.starts_at:
             return "eligible" if contract_status in {"accepted", "effective"} else "locked"
@@ -1541,6 +1829,11 @@ class ContractsEntitlementsService:
         if current != expected:
             raise StaleVersionError("resource version has changed", current_version=current)
 
+    def _terms_time(self, value: str, field_name: str) -> datetime:
+        if not isinstance(value, str) or not _TERMS_TIME.fullmatch(value):
+            raise ValidationError("請核對原件日期、時間與時區，小數秒最多六位。", field_name=field_name)
+        return self._parse_time(value, field_name)
+
     @staticmethod
     def _parse_time(value: str, field_name: str) -> datetime:
         try:
@@ -1548,7 +1841,7 @@ class ContractsEntitlementsService:
             if parsed.tzinfo is None:
                 raise ValueError
             return parsed.astimezone(timezone.utc)
-        except (ValueError, AttributeError) as exc:
+        except (ValueError, AttributeError, OverflowError) as exc:
             raise ValidationError(f"{field_name} must be an RFC3339 timestamp", field_name=field_name) from exc
 
     @staticmethod
