@@ -65,6 +65,13 @@ def m06():
 
 
 @pytest.fixture
+def foreign_m06(m06):
+    # The in-memory repository holds both tenants. PG replay supplies a
+    # separate tenant-bound service over the same database.
+    return m06
+
+
+@pytest.fixture
 def analyst() -> ActorContext:
     return ActorContext(TENANT, ANALYST, frozenset({"analyst"}), principal_type="staff")
 

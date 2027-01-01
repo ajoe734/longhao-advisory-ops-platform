@@ -1,0 +1,263 @@
+// Offline tests of the state plan and its verdicts. No browser is started.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { PRODUCT, answers, evaluate, judge, observeState, operations, plan, respond, sizes } from "./subscription.mjs";
+
+const ledger = JSON.parse(readFileSync(new URL("../../project/reviews/2026-12-15-ux5/screen-acceptance.json", import.meta.url), "utf8"));
+
+/** The observation this image would have if the product showed exactly what is wanted. */
+function shown(want, as, route, [width, height]) {
+  const control = (key, more) => {
+    const [, kind, name] = key.match(/^(\w+):(.*)$/);
+    return { kind, name, enabled: true, checked: null, value: null, ...more };
+  };
+  const rows = new Map();
+  const put = (key, more) => rows.set(key, { ...(rows.get(key) ?? control(key)), ...more });
+  for (const [key, state] of Object.entries(want.controls)) if (state !== "absent") put(key, { enabled: state });
+  for (const [key, value] of Object.entries(want.values)) put(key, { value });
+  for (const key of want.checked) put(key, { checked: true });
+  return {
+    texts: want.texts.map(text => ({ text, exposed: true })), text: want.texts.join(" "), page: want.texts.join(" "), controls: [...rows.values()],
+    blocking: want.blocking ?? [], route, role: as, language: "zh-TW", lang: "zh-Hant", zone: "Asia/Taipei", viewport: [width, height, 1], width: [width, width],
+  };
+}
+const meta = { product: PRODUCT, tool: "a".repeat(40), run: "42", attempt: "1",
+  target: { os: "win32", channel: "chrome", locale: "zh-TW", zone: "Asia/Taipei", sizes } };
+
+function complete(id, size = sizes[0]) {
+  const want = plan[id];
+  return { id, size: size.join("x"), meta, steps: [...want.steps], errors: [], toolErrors: [], mismatch: "",
+    calls: structuredClone(want.calls),
+    shots: want.shots.map(item => ({ name: item.name, file: `${id}-${size[0]}-${item.name}.png`, sha256: "0".repeat(64), ...shown(item, want.as, want.route, size) })) };
+}
+const row = (id, trace, size = sizes[0]) => {
+  const key = `${id}-${size[0]}`;
+  return evaluate({ [key]: trace }, meta).find(item => item.key === key);
+};
+
+test("fixed product, workflow and strict CLI commands agree", () => {
+  assert.equal(PRODUCT, "23ea2716f75d9005f353707b8cdbd6fbc7df1f28");
+  const workflow = readFileSync(new URL("../../.github/workflows/ux5-subscription-windows.yml", import.meta.url), "utf8");
+  assert.ok(workflow.includes("PRODUCT_SHA: " + PRODUCT));
+  assert.ok(workflow.includes("TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}"));
+  assert.deepEqual([...workflow.matchAll(/run_subscription\.py (.+?) \\/g)].map(match => match[1]), ["collect", "verify", "verdict"]);
+  for (const flags of ['--product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA"', '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"']) {
+    assert.equal(workflow.split(flags).length - 1, 3);
+  }
+  for (const change of [{ product: "b".repeat(40) }, { tool: PRODUCT }, { tool: "main" }, { attempt: "0" }, { run: "" }, { target: {} }]) {
+    assert.throws(() => evaluate({}, { ...meta, ...change }), /mismatch/);
+  }
+  for (const change of [{ tool: "b".repeat(40) }, { attempt: "2" }, { run: "43" }]) {
+    assert.equal(row("denied", { ...complete("denied"), meta: { ...meta, ...change } }).status, "tool_error");
+  }
+});
+
+test("the plan covers the 13 states of S04.1 to S04.3 in the ledger's order", () => {
+  const targets = ledger.screens.filter(screen => screen.owner_task_id === "UX5-SUBSCRIPTION")
+    .flatMap(screen => screen.specific_states.map(state => [screen.screen_id, state.state]));
+  assert.equal(targets.length, 13);
+  assert.deepEqual(Object.values(plan).map(want => [want.screen, want.state]), targets);
+  assert.deepEqual(sizes, [[1440, 900], [1280, 800]]);
+  assert.deepEqual(evaluate({}, meta).map(item => item.status), Array(26).fill("not_run"));
+});
+
+for (const size of sizes) for (const id of Object.keys(plan)) {
+  test(`${size.join("x")} ${id}: a complete observation passes and each missing part fails`, () => {
+    const good = row(id, complete(id, size), size);
+    assert.deepEqual([good.status, good.reason], ["passed", ""]);
+    const broken = mutate => {
+      const trace = complete(id, size);
+      mutate(trace);
+      const result = row(id, trace, size);
+      assert.equal(result.status, "failed", String(mutate));
+      assert.notEqual(result.reason, "");
+    };
+    plan[id].shots.forEach((want, i) => {
+      want.texts.forEach((_, n) => {
+        broken(trace => { trace.shots[i].texts[n].exposed = false; });
+        broken(trace => trace.shots[i].texts.splice(n, 1));
+      });
+      for (const text of want.absent) broken(trace => { trace.shots[i].page += text; });
+      for (const [key, state] of Object.entries(want.controls)) {
+        const [, kind, name] = key.match(/^(\w+):(.*)$/);
+        const extra = { kind, name, enabled: true, checked: null, value: null };
+        broken(trace => {
+          const { controls } = trace.shots[i];
+          const found = controls.find(item => item.kind === kind && item.name === name);
+          if (state === "absent") controls.push(extra);
+          else found.enabled = !state;
+        });
+        if (state !== "absent") broken(trace => { trace.shots[i].controls = trace.shots[i].controls.filter(item => item.kind !== kind || item.name !== name); });
+      }
+      for (const key of Object.keys(want.values)) broken(trace => { trace.shots[i].controls.find(item => key.endsWith(":" + item.name)).value = "別的內容"; });
+      for (const key of want.checked) broken(trace => { trace.shots[i].controls.find(item => key === item.kind + ":" + item.name).checked = false; });
+      if (want.forbid) broken(trace => trace.shots[i].controls.push({ kind: "button", name: want.forbid.split("|")[0], enabled: false }));
+      if (want.blocking) broken(trace => { trace.shots[i].blocking = [...want.blocking, "KYC"]; });
+      if (want.buttons === 0) broken(trace => trace.shots[i].controls.push({ kind: "button", name: "通過", enabled: true }));
+      broken(trace => trace.shots.splice(i, 1));
+      broken(trace => { trace.shots[i].viewport = [...sizes.find(other => other !== size), 1]; });
+      broken(trace => { trace.shots[i].language = "en-US"; });
+      broken(trace => { trace.shots[i].role = "someone-else"; });
+      broken(trace => { trace.shots[i].width = [1500, 1440]; });
+    });
+    broken(trace => trace.steps.pop());
+    broken(trace => { trace.calls[0].response = null; });
+    broken(trace => { trace.calls[0].status = 503; });
+    for (const path of plan[id].reads) broken(trace => { trace.calls = trace.calls.filter(call => call.path !== path); });
+    broken(trace => trace.calls.push({ method: "POST", path: "/api/v1/x", status: null }));
+    broken(trace => trace.errors.push("TypeError"));
+    broken(trace => { trace.mismatch = "等到抽屜"; });
+  });
+}
+
+test("another state's observation cannot stand in for this one", () => {
+  for (const id of Object.keys(plan)) {
+    for (const from of Object.keys(plan)) {
+      if (from === id) continue;
+      assert.equal(row(id, complete(from)).status, "tool_error");
+      assert.equal(row(id, { ...complete(from), id }).status, "failed", from + " as " + id);
+    }
+  }
+});
+
+test("a broken tool is told apart from a product that does not show the state", () => {
+  const trace = complete("denied");
+  trace.shots = [];
+  assert.equal(row("denied", { ...trace, toolErrors: ["Error: browser closed"] }).status, "tool_error");
+  assert.equal(row("denied", { ...trace, mismatch: "等到抽屜" }).status, "failed");
+});
+
+test("an unreadable observation fails every check instead of passing by absence", () => {
+  const [want] = plan.payment.shots;
+  assert.ok(Object.values(judge(want, {}, "contract-operator", plan.payment.route, sizes[0])).every(ok => ok === false));
+});
+
+test("synthetic answers never accept a command and name what they do not know", () => {
+  const world = { progress: answers().find(([name]) => name === "SubscriptionProgress")[1] };
+  const path = "/api/v1/subscriptions/applications/" + world.progress.application_id;
+  assert.equal(respond(world, "POST", path), null);
+  assert.equal(respond(world, "GET", path).body, world.progress);
+  assert.equal(respond({ ...world, outage: true }, "GET", path).status, 503);
+  assert.equal(respond(world, "GET", "/api/v1/unknown").unhandled, true);
+});
+
+test("only an enabled transfer after the pending application GET 200 proves S04.2 denied", () => {
+  const trace = complete("denied");
+  const review = trace.calls.find(call => call.path.endsWith("/company-acceptance"));
+  assert.equal(review.method, "GET");
+  assert.equal(review.status, 200);
+  assert.match(trace.steps.at(-3), /GET .*company-acceptance 200/);
+  assert.deepEqual(trace.steps.slice(-2), ["等到「轉授權角色接手」可用", "截圖 denied"]);
+  for (const change of [{ status: 403 }, { method: "POST" }, { response: { ...review.response, version: 10 } }]) {
+    assert.equal(row("denied", { ...trace, calls: [trace.calls[0], { ...review, ...change }] }).status, "failed");
+  }
+  trace.shots[0].controls = [{ kind: "button", name: "關閉", enabled: true }];
+  assert.match(row("denied", trace).reason, /可用 button:轉授權角色接手/);
+  assert.equal(row("denied", complete("denied", sizes[1])).status, "tool_error");
+});
+
+test("the operator waits for the correct response and enabled transfer before the shot", async () => {
+  const events = [];
+  const path = "https://synthetic.invalid" + plan.denied.reads.find(path => path.endsWith("/company-acceptance"));
+  const dialog = {
+    locator: selector => selector,
+    getByRole(role, options) {
+      assert.equal(role, "button");
+      assert.deepEqual(options, { name: "轉授權角色接手", exact: true });
+      return { and(selector) {
+        assert.equal(selector, "button:enabled");
+        return { waitFor: () => events.push("enabled") };
+      } };
+    },
+  };
+  const page = {
+    locator: selector => selector === "dialog[open]" ? dialog : { waitFor() {} },
+    goto() {},
+    waitForResponse(match) {
+      events.push("listen");
+      const response = (url, method, status) => ({ url: () => url, request: () => ({ method: () => method }), status: () => status });
+      assert.equal(match(response(path, "POST", 200)), false);
+      assert.equal(match(response(path, "GET", 403)), false);
+      assert.equal(match(response(path + "?transfer_id=other", "GET", 200)), false);
+      assert.equal(match(response(path, "GET", 200)), true);
+      return Promise.resolve().then(() => events.push("received"));
+    },
+    getByRole(role, options) {
+      assert.equal(role, "button");
+      assert.deepEqual(options, { name: "處理公司承接決定", exact: true });
+      return { click: () => events.push("click") };
+    },
+  };
+  for (const step of operations("denied", page)) {
+    if (step.shot) events.push(step.shot);
+    else await step.run();
+  }
+  assert.deepEqual(events, ["listen", "click", "received", "enabled", "denied"]);
+});
+
+test("the Python verdict rejects failed and missing observations in either size", () => {
+  const traces = {};
+  for (const size of sizes) for (const id of Object.keys(plan)) traces[`${id}-${size[0]}`] = complete(id, size);
+  const check = (expected, product) => {
+    const states = evaluate(traces, meta);
+    const layout = sizes.map(size => ({ size: size.join("x"), status: "passed" }));
+    const result = spawnSync(process.platform === "win32" ? "python" : "python3",
+      ["-B", "-c", "import sys, json, run_subscription as r; sys.exit(r.verdict(json.load(sys.stdin)))"],
+      { cwd: new URL(".", import.meta.url), encoding: "utf8", input: JSON.stringify({ tool_check: "passed", product_verdict: product, states, layout }) });
+    assert.equal(result.stderr, "");
+    assert.equal(result.status, expected);
+  };
+  check(0, "passed");
+  traces["denied-1440"].shots[0].controls = [];
+  check(1, "failed");
+  traces["denied-1440"] = complete("denied");
+  delete traces["denied-1280"];
+  check(1, "incomplete");
+  check(1, "passed");
+});
+
+test("a browser context loads the supplied build and keeps the actual response for each viewport", async t => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const out = mkdtempSync(join(tmpdir(), "s04-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const dist = join(out, "product", "dist");
+  for (const size of sizes) {
+    let route, receive, loaded, closed = false;
+    const trace = { ...complete("auto", size), calls: [], shots: [], steps: [] };
+    const request = async path => {
+      const req = { url: () => "https://synthetic.invalid" + path, method: () => "GET", postData: () => null };
+      await route({
+        request: () => req, abort: async () => {},
+        fulfill: async reply => {
+          if (reply.path) loaded = reply.path;
+          else receive({ request: () => req, status: () => reply.status, json: async () => reply.json });
+        },
+      });
+    };
+    const page = {
+      on(name, fn) { if (name === "response") receive = fn; },
+      route(pattern, fn) { route = fn; },
+      async goto(url) {
+        await request(new URL(url).pathname);
+        await request(plan.auto.reads[0]);
+      },
+      locator: () => ({ waitFor() {} }), setDefaultTimeout() {},
+      evaluate: async () => ({}), screenshot: async () => Buffer.from("synthetic"),
+    };
+    const browser = { newContext: async options => {
+      assert.deepEqual(options.viewport, { width: size[0], height: size[1] });
+      assert.equal(options.locale, "zh-TW");
+      return { newPage: async () => page, close: async () => { closed = true; } };
+    } };
+    await observeState(trace, browser, dist, out, [], size);
+    assert.deepEqual(trace.toolErrors, []);
+    assert.equal(loaded, join(dist, "index.html"));
+    assert.deepEqual(trace.calls, plan.auto.calls);
+    assert.deepEqual(trace.steps, plan.auto.steps);
+    assert.equal(closed, true);
+  }
+});

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+import inspect
 import re
 from typing import Any, Callable
 
@@ -47,6 +49,7 @@ from .repository import InMemoryRepository, StoreState
 
 # How long a reserved request may wait for its provider session before the expiry
 # worker treats the outcome as unknown.
+SIGNATURE_RESERVATION = "reserve_analyst_signature"
 _PROVIDER_CALL_WINDOW = timedelta(minutes=5)
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -124,6 +127,8 @@ class ReportSignatureService:
         environment: str = "test",
         eligibility: SigningEligibilityPort | None = None,
         report_access: Callable[..., None] | None = None,
+        requires_compliance_review: Callable[[AdvisoryReport, dict[str, Any] | None], bool] | None = None,
+        recommendation_actions: Callable[[str, list[str]], list[str]] | None = None,
     ) -> None:
         required_adapters = (repository, signature_provider, qualifications, assets, review_cases, candidates)
         if environment == "production" and (
@@ -136,18 +141,24 @@ class ReportSignatureService:
         self.qualifications = qualifications
         self.eligibility = eligibility
         self.report_access = report_access
+        # BIZ-RES-01 is pending. Until a policy is approved every report needs the second review.
+        self.requires_compliance_review = requires_compliance_review or (lambda report, decision_scope: True)
+        self.recommendation_actions = recommendation_actions
+        # Composition may hold the publication snapshot outside the report transaction.
+        self.with_recommendations = lambda command: command()
         self.assets = assets
         self.review_cases = review_cases
         self.candidates = candidates
         self._clock = clock
 
-    def _check_access(self, state: StoreState, context: ActorContext, operation: str, request: dict) -> None:
+    def _check_access(self, state: StoreState, context: ActorContext, operation: str, request: dict,
+                      *, review_key: str | None = None) -> None:
         """Resolve the target from stored lineage, including the original callback signer."""
         tenant = context.tenant_id
         signer = None
         report_id = request.get("report_id")
         version_id = request.get("report_version_id")
-        if operation in {"receive_analyst_signature", "recover_signature"}:
+        if operation in {"receive_analyst_signature", "verify_analyst_signature", "recover_signature"}:
             session = state.signature_requests.get((tenant, request["signature_request_id"]))
             if (not session or not version_id or session.tenant_id != tenant or session.id != request["signature_request_id"]
                     or session.report_version_id != version_id):
@@ -176,20 +187,31 @@ class ReportSignatureService:
             raise NotFoundError("report was not found")
         case_id = report.review_case_id if report else request["review_case_id"]
         versions = [v for v in state.versions.values() if v.tenant_id == tenant and v.report_id == report_id]
+        if operation == "record_report_review" and (tenant, context.actor_id, operation, review_key) in state.idempotency:
+            # Reauthorize lineage and ownership, but a receipt cannot grant a new approval.
+            # The transaction checks the full fingerprint before returning it.
+            operation = "replay_report_review"
         if self.report_access is None:
             # Standalone M07 has only a shared directory and no member authority.
             if (not self.review_cases.exists(tenant, case_id)
                     or (request.get("decision_scope") or {}).get("portfolio_kind") == "member"
                     or any((v.decision_scope or {}).get("portfolio_kind") == "member" for v in versions)):
                 raise NotFoundError("report authority unavailable")
-            return
-        self.report_access(context, operation, case_id, report, versions, request, signer, self.assets)
+        else:
+            self.report_access(context, operation, case_id, report, versions, request, signer, self.assets)
+        if operation == "record_report_review":
+            if report.current_version_id != version.id:
+                raise StaleVersionError("report version is no longer current", current_version=report.version)
+            if (tenant, version.source_candidate_id) in state.superseded_candidates:
+                raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
 
-    def _preflight(self, context: ActorContext, operation: str, request: dict, correlation_id: str | None) -> None:
+    def _preflight(self, context: ActorContext, operation: str, request: dict, correlation_id: str | None,
+                   *, review_key: str | None = None) -> None:
         """Check the target before object lookups or provider calls, then again at commit."""
         if self.report_access is not None:
             try:
-                self.repository.read(lambda state: self._check_access(state, context, operation, request))
+                self.with_recommendations(lambda: self.repository.read(lambda state: self._check_access(
+                    state, context, operation, request, review_key=review_key)))
             except DomainError as exc:
                 self._audit_failure(context, operation, correlation_id, exc.code)
                 raise
@@ -249,15 +271,16 @@ class ReportSignatureService:
         idempotency_key: str,
         correlation_id: str | None = None,
         research_intake_only: bool = False,
+        link_recommendations: Callable[[str], None] | None = None,
     ) -> ServiceResponse:
         report_id = require_uuid(report_id, "report_id")
         self._authorize_staff(context, {"analyst"})
         allowed = {
             "source_candidate_id", "source_artifact_ref", "report_asset_id", "report_content_sha256",
             "evidence_snapshot_asset_ids", "recommendation_version_ids", "channel_texts", "audience_policy",
-            "valid_from", "valid_until", "supersedes_version_id", "decision_scope",
+            "valid_from", "valid_until", "supersedes_version_id", "decision_scope", "common_reading",
         }
-        required = allowed - {"supersedes_version_id", "decision_scope"}
+        required = allowed - {"supersedes_version_id", "decision_scope", "common_reading"}
         self._body(body, allowed, required)
         source_candidate_id = require_uuid(body["source_candidate_id"], "source_candidate_id")
         decision_scope = self._validate_decision_scope(body.get("decision_scope"))
@@ -293,6 +316,7 @@ class ReportSignatureService:
             raise ValidationError("channel_texts must contain 1 to 8 items", field_name="channel_texts")
         channel_texts = [self._validate_channel_text(item, index) for index, item in enumerate(channel_texts_in)]
         audience_policy = self._validate_audience_policy(body["audience_policy"])
+        common_reading = self._validate_common_reading(context.tenant_id, body.get("common_reading"), decision_scope, evidence_ids)
         valid_from = self._parse_time(body["valid_from"], "valid_from")
         valid_until = self._parse_time(body["valid_until"], "valid_until")
         if valid_until <= valid_from:
@@ -319,6 +343,7 @@ class ReportSignatureService:
             # portfolio part of the same immutable package as the report,
             # client text and audience rule.
             **({"decision_scope": decision_scope} if decision_scope is not None else {}),
+            **({"common_reading": common_reading} if common_reading is not None else {}),
         }
 
         def mutate(state: StoreState) -> _Outcome:
@@ -334,8 +359,17 @@ class ReportSignatureService:
                     superseded.updated_at = now
             version_number = 1 + sum(1 for (tenant, _), item in state.versions.items() if tenant == context.tenant_id and item.report_id == report_id)
             bundle_manifest_asset_id, bundle_manifest_sha256 = self.assets.write(context.tenant_id, bundle_manifest)
+            # The same scope retry must reference the same report even after a lost M08 response.
+            version_id = new_id()
+            if link_recommendations is not None:
+                from uuid import NAMESPACE_URL, uuid5
+
+                version_id = str(uuid5(NAMESPACE_URL, f"longhao:scope:{context.tenant_id}:{report_id}:{idempotency_key}"))
+                if (context.tenant_id, version_id) in state.versions:
+                    raise ConflictError("report version already exists", code="version_conflict")
+                link_recommendations(version_id)
             version = ReportVersion(
-                id=new_id(), tenant_id=context.tenant_id, report_id=report_id, version_number=version_number,
+                id=version_id, tenant_id=context.tenant_id, report_id=report_id, version_number=version_number,
                 source_candidate_id=source_candidate_id, source_artifact_ref=source_artifact_ref,
                 report_asset_id=report_asset_id, report_content_sha256=report_content_sha256,
                 bundle_manifest_asset_id=bundle_manifest_asset_id, bundle_manifest=bundle_manifest,
@@ -345,6 +379,7 @@ class ReportSignatureService:
                 supersedes_version_id=supersedes_version_id, created_at=now, updated_at=now,
                 research_intake_only=research_intake_only,
                 decision_scope=decision_scope,
+                requires_compliance_review=self.requires_compliance_review(report, decision_scope) is not False,
             )
             state.versions[(context.tenant_id, version.id)] = version
             report.current_version_id = version.id
@@ -376,7 +411,9 @@ class ReportSignatureService:
             raise ValidationError("decision is not supported", field_name="decision")
         required_role = "analyst_reviewer" if body["review_type"] == "professional" else "compliance_reviewer"
         self._authorize_staff(context, {required_role})
-        self._preflight(context, "record_report_review", {"report_version_id": report_version_id}, correlation_id)
+        self._preflight(context, "record_report_review",
+                        {"report_version_id": report_version_id, "review_type": body["review_type"]},
+                        correlation_id, review_key=idempotency_key)
         report_content_sha256 = str(body["report_content_sha256"])
         bundle_manifest_sha256 = str(body["bundle_manifest_sha256"])
         if not _SHA_RE.fullmatch(report_content_sha256) or not _SHA_RE.fullmatch(bundle_manifest_sha256):
@@ -526,8 +563,32 @@ class ReportSignatureService:
         self._cas(version.version, expected_version)
         if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
             raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
+        from .signing import unresolved_conflict
+
+        if unresolved_conflict(state, version):
+            raise ConflictError("contradictory provider evidence", code="provider_receipt_conflict")
+        if version.valid_until <= self._clock():
+            raise ConflictError("the report has expired", code="expired")
         if version.status != "ready_to_sign":
             raise ConflictError("report version is not ready to sign", code="report_version_not_ready_to_sign")
+        report = self._stored_report(state, context.tenant_id, version.report_id)
+        if report.current_version_id != version.id:
+            raise ConflictError("a newer report version exists", code="newer_version")
+        return version
+
+    def _confirmed_version(
+        self, state: StoreState, context: ActorContext, report_version_id: str, expected_version: int | None,
+        report_content_sha256: str, bundle_manifest_sha256: str, required_review_ids: list[str], credential_id: str,
+    ) -> ReportVersion:
+        """Exactly the package the signer confirmed, still theirs to sign."""
+        version = self._signable_version(state, context, report_version_id, expected_version)
+        if version.report_content_sha256 != report_content_sha256 or version.bundle_manifest_sha256 != bundle_manifest_sha256:
+            raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
+        if sorted(version.required_review_ids) != required_review_ids:
+            raise ValidationError("required_review_ids does not match the frozen review set", code="required_reviews_mismatch")
+        denial = self._signing_denial(state, version, context.actor_id, credential_id, self._clock())
+        if denial:
+            raise ForbiddenError("current staff policy does not authorize this signing work", code=denial)
         return version
 
     def preview_signing(
@@ -543,7 +604,7 @@ class ReportSignatureService:
             self._check_access(state, context, "request_analyst_signature", {"report_version_id": report_version_id})
             return self._signable_version(state, context, report_version_id, expected_version)
 
-        version = self.repository.read(target)
+        version = self.with_recommendations(lambda: self.repository.read(target))
         status = self._preview_qualification(context, version, credential_id)
 
         def result(state: StoreState) -> ServiceResponse:
@@ -564,7 +625,7 @@ class ReportSignatureService:
                 "required_review_ids": current.required_review_ids,
             }, etag=self._etag(current.version))
 
-        return self.repository.read(result)
+        return self.with_recommendations(lambda: self.repository.read(result))
 
     def _preview_qualification(self, context: ActorContext, version: ReportVersion, credential_id: str) -> str:
         if self.eligibility is None or self.qualifications is None:
@@ -604,7 +665,9 @@ class ReportSignatureService:
         expected_version: int | None,
         idempotency_key: str,
         correlation_id: str | None = None,
+        signature_request_id: str | None = None,
     ) -> ServiceResponse:
+        """``signature_request_id`` is set only by a batch, which reads its own requests back by that id."""
         report_version_id = require_uuid(report_version_id, "report_version_id")
         self._authorize_staff(context, {"analyst_signer"})
         self._body(body, {"report_content_sha256", "bundle_manifest_sha256", "credential_id", "required_review_ids", "signing_intent_confirmed"},
@@ -621,16 +684,35 @@ class ReportSignatureService:
             raise ValidationError("required_review_ids must contain 1 to 10 items", field_name="required_review_ids")
         required_review_ids = sorted(require_uuid(value, "required_review_ids") for value in required_review_ids)
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
         request_payload = {"report_version_id": report_version_id, **body}
 
-        # Idempotent replay must win over every later precondition: a retried
-        # request_analyst_signature call with the same key+body has to return the
-        # original 202 even after the first call already moved the version on to
-        # signature_pending (otherwise the replay sees "not ready to sign" instead
-        # of the receipt). Checked before any CAS/provider/qualification side effect.
+        operation = "request_analyst_signature"
+        fingerprint = canonical_hash(request_payload)
+        receipt_key = (context.tenant_id, context.actor_id, operation, idempotency_key)
+        reservation_key = (context.tenant_id, context.actor_id, SIGNATURE_RESERVATION, idempotency_key)
+
+        def lookup(state: StoreState) -> ServiceResponse | None:
+            self._check_access(state, context, operation, request_payload)
+            # Receipts are append-only. Older completed commands have only the public receipt.
+            receipt = state.idempotency.get(receipt_key) or state.idempotency.get(reservation_key)
+            if receipt is None:
+                return None
+            if receipt.request_sha256 != fingerprint:
+                raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+            if receipt.operation == SIGNATURE_RESERVATION:
+                raise ConflictError("query the original signature request", code="signature_session_unconfirmed")
+            if receipt.error:
+                # Never attach a traceback or replay metadata to the stored error.
+                error = copy(receipt.error)
+                error.idempotency_replayed = True
+                raise error
+            etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
+            return ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
+
         try:
-            replay = self._idempotency_lookup(context, "request_analyst_signature", idempotency_key, request_payload)
+            if not _KEY_RE.fullmatch(idempotency_key):
+                raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
+            replay = self.with_recommendations(lambda: self.repository.read(lookup))
         except DomainError as exc:
             self._audit_failure(context, "request_analyst_signature", correlation_id, exc.code, report_version_id)
             raise
@@ -638,15 +720,10 @@ class ReportSignatureService:
             return replay
 
         def check_signable(state: StoreState) -> ReportVersion:
-            version = self._signable_version(state, context, report_version_id, expected_version)
-            if version.report_content_sha256 != report_content_sha256 or version.bundle_manifest_sha256 != bundle_manifest_sha256:
-                raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
-            if sorted(version.required_review_ids) != required_review_ids:
-                raise ValidationError("required_review_ids does not match the frozen review set", code="required_reviews_mismatch")
-            denial = self._signing_denial(state, version, context.actor_id, credential_id, self._clock())
-            if denial:
-                raise ForbiddenError("current staff policy does not authorize this signing work", code=denial)
-            return version
+            return self._confirmed_version(
+                state, context, report_version_id, expected_version, report_content_sha256, bundle_manifest_sha256,
+                required_review_ids, credential_id,
+            )
 
         try:
             self.repository.read(check_signable)
@@ -655,27 +732,28 @@ class ReportSignatureService:
             raise
         credential = self._verify_qualification(context, credential_id, correlation_id)
         self._preflight(context, "request_analyst_signature", request_payload, correlation_id)
-        fingerprint = canonical_hash(request_payload)
-        receipt_key = (context.tenant_id, context.actor_id, "request_analyst_signature", idempotency_key)
 
         def reserve(state: StoreState) -> tuple[str | None, ServiceResponse | None]:
-            self._check_access(state, context, "request_analyst_signature", request_payload)
-            receipt = state.idempotency.get(receipt_key)
-            if receipt:
-                if receipt.request_sha256 != fingerprint:
-                    raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-                if receipt.error:
-                    raise receipt.error
-                etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
-                return None, ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
+            replay = lookup(state)
+            if replay is not None:
+                return None, replay
             version = check_signable(state)
+            now = self._clock()
+            if version.valid_until <= now:
+                raise ConflictError("the report has expired", code="expired")
             request = SignatureRequest(
-                id=new_id(), tenant_id=context.tenant_id, report_version_id=report_version_id, signer_id=context.actor_id,
+                id=signature_request_id or new_id(), tenant_id=context.tenant_id, report_version_id=report_version_id, signer_id=context.actor_id,
                 credential_id=credential_id, bundle_sha256=bundle_manifest_sha256, provider="pending",
                 provider_transaction_id=None, redirect_url=None,  # type: ignore[arg-type]
                 requested_at=now, expires_at=now + _PROVIDER_CALL_WINDOW, created_at=now, updated_at=now,
             )
             state.signature_requests[(context.tenant_id, request.id)] = request
+            state.idempotency[reservation_key] = _CommandReceipt(
+                aggregate_id=request.id, tenant_id=context.tenant_id, actor_id=context.actor_id,
+                operation=SIGNATURE_RESERVATION, key=idempotency_key, request_sha256=fingerprint,
+                response_status=202, response_value={"signature_request_id": request.id},
+                error=None, completed_at=now, aggregate_version=request.version,
+            )
             version.status = "signature_pending"
             version.version += 1
             version.updated_at = now
@@ -686,7 +764,7 @@ class ReportSignatureService:
             return request.id, None
 
         try:
-            reserved_id, replay = self.repository.atomic(reserve)
+            reserved_id, replay = self.with_recommendations(lambda: self.repository.atomic(reserve))
         except DomainError as exc:
             self._audit_failure(context, "request_analyst_signature", correlation_id, exc.code)
             raise
@@ -695,22 +773,41 @@ class ReportSignatureService:
 
         assert reserved_id is not None
         try:
-            handle = self.signature_provider.create_session(
-                report_version_id=report_version_id, bundle_sha256=bundle_manifest_sha256, signer_subject_ref=credential.subject_ref,
-            )
+            create_kwargs: dict[str, Any] = {
+                "report_version_id": report_version_id,
+                "bundle_sha256": bundle_manifest_sha256,
+                "signer_subject_ref": credential.subject_ref,
+            }
+            params = inspect.signature(self.signature_provider.create_session).parameters
+            if "signature_request_id" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                create_kwargs["signature_request_id"] = reserved_id
+            handle = self.signature_provider.create_session(**create_kwargs)
         except Exception as exc:
             reason = exc.code if isinstance(exc, DomainError) else "signature_provider_unknown"
-            self._flag_unknown_signature_request(context, reserved_id, correlation_id, reason)
+            self._flag_unknown_signature_request(
+                context, reserved_id, correlation_id, reason, reservation_key=reservation_key,
+            )
+            if isinstance(exc, (DependencyUnavailableError, OSError)):
+                raise DependencyUnavailableError("query the original signature request", code=reason) from exc
             raise
 
         def finalize(state: StoreState) -> ServiceResponse:
             request = state.signature_requests[(context.tenant_id, reserved_id)]
+            binding = state.idempotency.get(reservation_key)
+            if (not isinstance(binding, _CommandReceipt) or binding.aggregate_id != reserved_id
+                    or binding.request_sha256 != fingerprint or receipt_key in state.idempotency
+                    or request.signer_id != context.actor_id or request.report_version_id != report_version_id
+                    or request.status != "pending" or request.provider_transaction_id not in {None, handle.provider_transaction_id}):
+                raise ConflictError("the reserved session changed during creation", code="signature_session_changed")
             request.provider = handle.provider
             request.provider_transaction_id = handle.provider_transaction_id
             request.redirect_url = handle.redirect_url
             request.expires_at = handle.expires_at
+            from .signing import contradicted
+            if contradicted(state, request):
+                request.manual_review_flagged_at = request.manual_review_flagged_at or self._clock()
             request.version += 1
-            request.updated_at = now
+            request.updated_at = self._clock()
             payload = request.to_api([])
             state.idempotency[receipt_key] = _CommandReceipt(
                 aggregate_id=request.id,
@@ -728,16 +825,32 @@ class ReportSignatureService:
 
     def _flag_unknown_signature_request(
         self, context: ActorContext, request_id: str, correlation_id: str, reason_code: str,
+        *, reservation_key: tuple[str, str, str, str] | None = None,
     ) -> None:
         now = self._clock()
 
         def flag(state: StoreState) -> None:
             request = state.signature_requests.get((context.tenant_id, request_id))
-            if request is None or request.manual_review_flagged_at is not None:
+            if request is None or request.status != "pending":
                 return
-            request.manual_review_flagged_at = now
+            from .signing import observe
+
+            # A worker can flag the reservation while create_session is still running.
+            # Only this writer knows the call ended without returning its handle.
+            request.manual_review_flagged_at = request.manual_review_flagged_at or now
             request.version += 1
             request.updated_at = now
+            if reservation_key is not None:
+                binding = state.idempotency.get(reservation_key)
+                operation = "request_analyst_signature"
+                key = (context.tenant_id, context.actor_id, operation, reservation_key[-1])
+                if isinstance(binding, _CommandReceipt) and binding.aggregate_id == request.id and key not in state.idempotency:
+                    state.idempotency[key] = replace(
+                        binding, operation=operation, aggregate_version=request.version, completed_at=now,
+                        response_status=503, response_value={},
+                        error=DependencyUnavailableError("query the original signature request", code=reason_code),
+                    )
+            observe(state, request, context.actor_id, "create", "create_inconclusive", now)
             self._record_audit(
                 state, context, "request_analyst_signature", "signature_request", request.id, request.version,
                 correlation_id, "rejected", reason_code,
@@ -807,26 +920,59 @@ class ReportSignatureService:
             if request.status == "verified":
                 receipt = {"receipt_id": request.last_receipt_id, "event_id": event_id, "status": "duplicate", "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
-            if request.status in {"failed", "expired"}:
-                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": wire_time(now), "correlation_id": correlation_id}
-                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", "signature_request_already_closed")
+            from .signing import contradicted, denied_by_provider, established, observe, unresolved_conflict
+
+            if request.status in {"failed", "expired"} or request.manual_review_flagged_at is not None:
+                # Keep late evidence on its original attempt, even after a cancellation or worker lookup.
+                reason = ("signature_request_pending_manual_review" if request.status == "pending"
+                          else "signature_request_already_closed")
+                if request.provider_transaction_id in {None, provider_session_ref} and (
+                    request.status == "pending" or verification_result == "verified" or established(state, request)
+                ):
+                    request.manual_review_flagged_at = request.manual_review_flagged_at or now
+                    request.version += 1
+                    request.updated_at = now
+                    observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
+                    if contradicted(state, request):
+                        reason = "provider_receipt_conflict"
+                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
+                           "received_at": wire_time(now), "correlation_id": correlation_id}
+                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
+                                   request.version, correlation_id, "rejected", reason)
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
-            if request.manual_review_flagged_at is not None:
-                # Flagged for manual reconciliation after an unexplained provider state; a
-                # callback must not silently resolve it either way until a human clears it.
-                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": wire_time(now), "correlation_id": correlation_id}
-                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", "signature_request_pending_manual_review")
+
+            def hold_success(reason: str, *, pending: DependencyUnavailableError | None = None) -> _Outcome:
+                # Keep the evidence and fence expiry until the original session is reconciled.
+                request.version += 1
+                request.updated_at = now
+                observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
+                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
+                                   request.version, correlation_id, "rejected", reason)
+                if pending:
+                    return _Outcome({}, 503, "signature_request", request.id, request.version, pending)
+                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
+                           "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
 
             if request.provider_transaction_id is None:
-                # The provider call is still running or its process died, so there is no stored
-                # session to compare with. Reopening here would allow a second session; without
-                # a receipt the provider can redeliver once the outcome is recorded.
-                raise DependencyUnavailableError(
+                # A callback may precede create_session's return. Keep the assertion,
+                # but only the create result or a request-specific lookup may bind it.
+                pending = DependencyUnavailableError(
                     "the signing request has no confirmed provider session yet", code="signature_session_unconfirmed")
+                if verification_result != "verified":
+                    raise pending
+                return hold_success(pending.code, pending=pending)
 
-            def quarantine(reason_code: str) -> _Outcome:
-                self._reopen_for_retry(request, version, now)
+            def quarantine(reason_code: str, *, isolate: bool = True) -> _Outcome:
+                if isolate:
+                    # Isolate verification/integrity conflicts until compliance investigates; never reopen for immediate retry.
+                    request.status = "failed"
+                    request.manual_review_flagged_at = now
+                    request.version += 1
+                    request.updated_at = now
+                else:
+                    # Signer departure or eligibility loss (UC-21-B): reject this signer's callback and reopen for handover.
+                    self._reopen_for_retry(request, version, now)
                 self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", reason_code)
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
@@ -841,6 +987,9 @@ class ReportSignatureService:
             # source data just because the callback itself race-wins the supersede event.
             if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
                 return quarantine("source_candidate_superseded")
+            report = self._stored_report(state, context.tenant_id, version.report_id)
+            if report.current_version_id != version.id:
+                return quarantine("newer_version")
 
             hashes_match = (
                 version.report_content_sha256 == report_content_sha256
@@ -849,34 +998,61 @@ class ReportSignatureService:
             )
             if not hashes_match:
                 return quarantine("signature_payload_mismatch")
+            if unresolved_conflict(state, version) or (verification_result == "verified" and denied_by_provider(state, request)):
+                return quarantine("provider_receipt_conflict")
             if verification_result == "failed":
+                if established(state, request):
+                    return quarantine("provider_receipt_conflict")
                 self._reopen_for_retry(request, version, now)
                 self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", "provider_verification_failed")
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "accepted", "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
             signed_at = self._parse_time(body["signed_at"], "signed_at")
-            if signed_at < version.frozen_at or signed_at > now or signed_at >= request.expires_at or signed_at >= version.valid_until:
+            if signed_at < max(version.frozen_at, request.requested_at) or signed_at > now or signed_at >= request.expires_at or signed_at >= version.valid_until:
                 return quarantine("signed_at_out_of_window")
-            denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
-            if denial:
-                return quarantine(denial)
             try:
+                denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
+                if denial:
+                    return quarantine(denial, isolate=False)
                 credential = self.qualifications.verify(context.tenant_id, request.signer_id, request.credential_id)
-            except DomainError:
-                return quarantine("qualification_invalid_at_verification")
+            except (DependencyUnavailableError, OSError):
+                return hold_success("qualification_unavailable")
+            except (ForbiddenError, UnauthorizedError):
+                return quarantine("qualification_invalid_at_verification", isolate=False)
             # The provider-asserted signer must be the same subject the credential registry
             # knows for this request's signer_id/credential_id, not merely a well-formed ref.
             if credential.subject_ref != signer_subject_ref:
                 return quarantine("signer_subject_mismatch")
-            for asset_id in filter(None, [signed_asset_id, verification_evidence_asset_id, certificate_chain_asset_id, trusted_timestamp_asset_id]):
-                if not self.assets.exists(context.tenant_id, asset_id):
-                    raise ValidationError("signature evidence asset does not exist", code="evidence_not_found")
-            # content_hash != signed_file_hash by design (packaging adds the certificate), but
-            # when the asset store does record a digest for the signed container it must match
-            # the asserted signed_file_sha256 — this is not the same comparison as content_hash.
-            stored_signed_hash = self.assets.sha256_of(context.tenant_id, signed_asset_id)
+            try:
+                for asset_id in filter(None, [signed_asset_id, verification_evidence_asset_id, certificate_chain_asset_id, trusted_timestamp_asset_id]):
+                    if not self.assets.exists(context.tenant_id, asset_id):
+                        raise ValidationError("signature evidence asset does not exist", code="evidence_not_found")
+                # content_hash != signed_file_hash by design (packaging adds the certificate), but
+                # when the asset store does record a digest for the signed container it must match
+                # the asserted signed_file_sha256 — this is not the same comparison as content_hash.
+                stored_signed_hash = self.assets.sha256_of(context.tenant_id, signed_asset_id)
+            except (DependencyUnavailableError, OSError):
+                return hold_success("signature_evidence_unavailable")
             if stored_signed_hash is not None and stored_signed_hash != signed_file_sha256:
                 return quarantine("signed_file_hash_mismatch")
+
+            # Re-read assignment after credential and asset I/O. A held success stays on this
+            # session so neither expiry nor a later negative lookup can authorize a second one.
+            try:
+                self._check_access(state, context, "verify_analyst_signature", body)
+            except ConflictError as stop:
+                return hold_success(stop.code)
+
+            # Assignment and reviewer checks do not cover the actual signer.
+            # People may have recorded a disclosure during credential or asset I/O.
+            try:
+                denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
+            except (DependencyUnavailableError, OSError):
+                return hold_success("qualification_unavailable")
+            except (ForbiddenError, UnauthorizedError):
+                return quarantine("qualification_invalid_at_verification", isolate=False)
+            if denial:
+                return quarantine(denial, isolate=False)
 
             receipt_id = new_id()
             signature = Signature(
@@ -1189,14 +1365,39 @@ class ReportSignatureService:
         receipt_key = (context.tenant_id, context.actor_id, operation, key)
 
         def transaction(state: StoreState) -> tuple[_Outcome, bool]:
-            self._check_access(state, context, operation, request)
+            self._check_access(state, context, operation, request, review_key=key)
             receipt = state.idempotency.get(receipt_key)
             if receipt:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
                 prior = _Outcome(receipt.response_value, receipt.response_status, "replay", None, receipt.aggregate_version, receipt.error)
+                if operation == "receive_analyst_signature" and receipt.response_value.get("status") == "quarantined":
+                    from .signing import REVERIFY, may_reverify
+
+                    # Preserve the original webhook receipt. A replay supplies the original signed evidence
+                    # again, so a reconciled session can run every verification check in this transaction.
+                    session = state.signature_requests[context.tenant_id, request["signature_request_id"]]
+                    # Preserve each quarantine. Only a fresh established lookup can authorize another check.
+                    attempt_key = canonical_hash([key, session.id, session.version])
+                    verification_key = (context.tenant_id, context.actor_id, REVERIFY, attempt_key)
+                    if verification_key not in state.idempotency and may_reverify(state, session, request, receipt):
+                        checked = mutate(state)
+                        accepted = checked.value["status"] == "accepted"
+                        self._record_audit(state, context, REVERIFY, checked.aggregate_type, checked.aggregate_id,
+                                           checked.aggregate_version, correlation_id, "succeeded" if accepted else "rejected", None)
+                        state.idempotency[verification_key] = _CommandReceipt(
+                            aggregate_id=session.id, tenant_id=context.tenant_id, actor_id=context.actor_id,
+                            operation=REVERIFY, key=attempt_key, request_sha256=fingerprint, response_status=checked.status,
+                            response_value=checked.value, error=checked.error, completed_at=self._clock(),
+                            aggregate_version=checked.aggregate_version,
+                        )
                 return prior, True
             outcome = mutate(state)
+            if (operation == "receive_analyst_signature" and outcome.error
+                    and outcome.error.code == "signature_session_unconfirmed"):
+                # Commit the observation and its rejection audit. The callback itself
+                # has not completed, so the adapter can retry with the same key.
+                return outcome, False
             self._record_audit(
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
                 correlation_id, outcome.error.code if outcome.error else "succeeded", outcome.error.code if outcome.error else None,
@@ -1210,7 +1411,7 @@ class ReportSignatureService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.with_recommendations(lambda: self.repository.atomic(transaction))
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -1218,36 +1419,6 @@ class ReportSignatureService:
             raise outcome.error
         etag = self._etag(outcome.aggregate_version) if outcome.aggregate_version else None
         return ServiceResponse(outcome.value, outcome.status, etag, replayed)
-
-    def _idempotency_lookup(
-        self, context: ActorContext, operation: str, key: str, request: dict[str, Any],
-    ) -> ServiceResponse | None:
-        """Fast-path idempotent replay, checked before any CAS/provider side effect.
-
-        Mirrors the receipt lookup ``_run_command`` performs inside its atomic
-        transaction so a replay of an already-completed command still succeeds
-        even once the aggregate has since moved on to a state the command's
-        own preconditions would otherwise reject (e.g. ``ready_to_sign`` ->
-        ``signature_pending``). ``_run_command`` still re-checks the receipt
-        itself for race safety; this only short-circuits the external calls.
-        """
-        if not _KEY_RE.fullmatch(key):
-            raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
-        fingerprint = canonical_hash(request)
-        receipt_key = (context.tenant_id, context.actor_id, operation, key)
-        def lookup(state: StoreState):
-            self._check_access(state, context, operation, request)
-            return state.idempotency.get(receipt_key)
-
-        receipt = self.repository.read(lookup)
-        if not receipt:
-            return None
-        if receipt.request_sha256 != fingerprint:
-            raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-        if receipt.error:
-            raise receipt.error
-        etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
-        return ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
 
     def _emit(
         self,
@@ -1405,6 +1576,25 @@ class ReportSignatureService:
             "template_version": template_version, "recommendation_version_ids": recommendation_version_ids,
         }
 
+    def _validate_common_reading(
+        self, tenant_id: str, item: Any, decision_scope: dict[str, Any] | None, evidence_ids: list[str],
+    ) -> dict[str, Any] | None:
+        """Reading the report body is separate from receiving the advice, and is reviewed and signed with it."""
+        if item is None:
+            return None
+        if not isinstance(item, dict) or set(item) != {"source_distribution_ref"}:
+            raise ValidationError("common_reading must name the source distribution authorization", field_name="common_reading")
+        reference = item["source_distribution_ref"]
+        if not isinstance(reference, str) or not 1 <= len(reference.strip()) <= 200:
+            raise ValidationError("source_distribution_ref must contain 1 to 200 characters", field_name="common_reading.source_distribution_ref")
+        if decision_scope is not None and decision_scope["portfolio_kind"] == "member":
+            raise ValidationError("member research cannot be opened for common reading", code="common_reading_private", field_name="common_reading")
+        digests = [self.assets.sha256_of(tenant_id, key) for key in sorted(set(evidence_ids))]
+        if any(digest is None for digest in digests):
+            raise ValidationError("common reading needs a digest for every attachment", code="evidence_not_found", field_name="evidence_snapshot_asset_ids")
+        return {"classification": "common_research_body", "audience": "active_members",
+                "source_distribution_ref": reference.strip(), "evidence_sha256": digests}
+
     def _validate_audience_policy(self, item: Any) -> dict[str, Any]:
         self._body(item, {"policy_id", "policy_version", "service_codes", "required_entitlement_state", "restriction_policy_version", "audience_policy_sha256"},
                    {"policy_id", "policy_version", "service_codes", "required_entitlement_state", "restriction_policy_version", "audience_policy_sha256"})
@@ -1447,10 +1637,16 @@ class ReportSignatureService:
         except (ForbiddenError, UnauthorizedError, DependencyUnavailableError) as exc:
             self._audit_failure(context, "verify_signer_qualification", correlation_id, exc.code)
             raise
+        except OSError as exc:
+            # A batch handles only domain errors item by item. A raw disconnect would strand the rest.
+            stopped = DependencyUnavailableError("signer qualification is unavailable", code="qualification_unavailable")
+            self._audit_failure(context, "verify_signer_qualification", correlation_id, stopped.code)
+            raise stopped from exc
 
     @staticmethod
     def _reopen_for_retry(request: SignatureRequest, version: ReportVersion, now: datetime) -> None:
         request.status = "failed"
+        request.manual_review_flagged_at = None
         request.version += 1
         request.updated_at = now
         version.status = "ready_to_sign"

@@ -83,6 +83,50 @@ const accepted = {
 const problem = (status, code) => ({
   type: "about:blank", title: code, status, code, detail: "合成拒絕", retryable: status === 503, correlation_id: id(status),
 });
+const packaged = row => ({
+  report_version_id: row.id, version: row.version, version_number: row.version_number, report_id: row.report_id,
+  review_case_id: id(70), title: "合成研究報告",
+  instrument_refs: [{ market: "TEST", instrument_code: "SYN", instrument_type: "equity" }],
+  state: row.state, report_text: "合成報告全文",
+  decisions: [{
+    recommendation_version_id: id(19), action: "entry", rationale: "合成理由",
+    valid_from: created, valid_until: row.valid_until,
+    messages: row.channel_texts.map(item => ({
+      channel: item.channel, body: item.body, template_version: item.template_version,
+    })),
+  }],
+  attachments: [
+    { role: "common_research", name: "正式研究報告", published: true, artifact: null },
+    { role: "internal_source", name: "來源證據 1", published: false, artifact: null },
+  ],
+  common_reading: null, reviews: [], missing_reviews: [], blockers: [],
+  signing_method: { kind: "provider_session", synthetic: true, policy_status: "pending_approval" },
+});
+const outcomes = row => ({
+  report_version_id: row.id, version_number: row.version_number, report_id: row.report_id, review_case_id: id(70),
+  title: "合成研究報告", state: row.state,
+  report_content_sha256: row.report_content_sha256, bundle_manifest_sha256: row.bundle_manifest_sha256,
+  checked_at: created,
+  signature: {
+    state: "waiting", can_query: true, can_retry: false, revoked_at: null, evidence: null,
+    attempts: [{
+      signature_request_id: id(30), state: "waiting", signer_id: identity.actor_id,
+      requested_at: created, expires_at: row.valid_until, reason_code: null, last_queried_at: null, receipts: [],
+    }],
+  },
+  reading: {
+    state: "not_ready", report_stored: true, published: false, readable: false,
+    recipient_count: 0, stopped_count: 0, published_at: null, publication_ids: [], failure_code: null,
+  },
+  delivery: {
+    waiting_count: 1,
+    items: [{
+      recommendation_version_id: id(19), publication_id: null, state: "waiting_basis",
+      delivered: 0, unknown: 0, failed: 0, stopped: 0, waiting: 0,
+    }],
+  },
+  blocker: null, timeline: [],
+});
 const confirm = () => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith("確認簽署"));
 const field = label => [...document.querySelectorAll("dt")].find(dt => dt.textContent === label)?.nextElementSibling.textContent;
 
@@ -128,6 +172,19 @@ async function mount(t, { first = original, roles = identity.roles, afterClick =
           valid_until: original.valid_until, service_scope: { role: "analyst_signer", purpose: "analyst_report",
             classification: "research_confidential", resource_id: current.id },
         } });
+      }
+      if (method === "GET" && url === resource + "/signing-package") {
+        return Response.json(packaged(current));
+      }
+      if (method === "GET" && url === resource + "/signing-candidates") {
+        return Response.json({ items: [] });
+      }
+      if (method === "GET" && url === resource + "/signing-outcome") {
+        if (current.status) return Response.json(current, { status: current.status });
+        return Response.json(outcomes(current));
+      }
+      if (method === "GET" && url.startsWith("/api/v1/operations/recovery")) {
+        return Response.json({ items: [] });
       }
       assert.equal(method, "POST");
       assert.equal(url, resource + "/signature");

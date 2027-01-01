@@ -57,8 +57,16 @@ async function target(read: ReadVersion, id: string) {
       !Number.isSafeInteger(value.version) || value.version < 1 || etag !== `"${value.version}"`) {
     throw new Error("無法核對簽署版本與租戶。");
   }
-  const scope = "longhao.admin.m07.v1:" + JSON.stringify([value.tenant_id, value.report_id]);
+  const scope = reportScope(value);
   return { scope, value, etag };
+}
+
+function reportScope(value: ReportVersion) {
+  return "longhao.admin.m07.v1:" + JSON.stringify([value.tenant_id, value.report_id]);
+}
+
+export function hasOriginal(value: ReportVersion) {
+  return stored(reportScope(value)) !== null;
 }
 
 function stored(scope: string) {

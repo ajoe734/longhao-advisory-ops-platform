@@ -9,17 +9,17 @@ fallback between the two modes.
 """
 from __future__ import annotations
 
+from copy import copy
 from datetime import datetime
-from hashlib import sha256
 from typing import Any
 
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
-from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
+from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest, utc_now
 from modules.compliance.gate import CUSTOMER_DISPLAY, SERVICE_ACTIVATION, capability_for_service_code
-from modules.decision.research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
+from modules.publication.domain import DependencyUnavailableError as BundleUnavailable
 from modules.publication.audience import availability, resolve_signed_audience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
-from modules.research.artifacts import shared_asset
+from modules.research.artifacts import candidate_scope, signed_assets_intact
 
 from .domain import ActorContext, DependencyUnavailableError
 from .http import create_fastapi_router
@@ -48,6 +48,19 @@ MODULE_ID = "M09"
 _SYNTHETIC_HMAC_KEY = b"m09-synthetic-platform-hmac-key-32-bytes-min!!"
 
 
+class _DispatchBundles:
+    """Preserve temporary verification errors across M08's nullable member-read API."""
+
+    def __init__(self, bundles):
+        self.bundles = bundles
+
+    def verify(self, *args):
+        try:
+            return self.bundles.verify(*args)
+        except BundleUnavailable as exc:
+            raise DependencyUnavailableError("signed bundle temporarily unavailable") from exc
+
+
 class SyntheticReportEligibility:
     """Read live owner records. Never materialize a second audience or entitlement index."""
 
@@ -57,8 +70,17 @@ class SyntheticReportEligibility:
         self.world = world
 
     @staticmethod
-    def _signed_report(state, tenant, version_id, now) -> ReportVersion | None:
+    def _signed_report(state, tenant, version_id, now, *, dispatch=False) -> ReportVersion | None:
         report = state.versions.get((tenant, version_id))
+        if dispatch and report:
+            from modules.research.signing import has_newer_version
+
+            # Use the same snapshot for the signature and replacement checks.
+            # Existing member history keeps its own withdrawal rules.
+            if has_newer_version(state, report):
+                return None
+            if report.status == "signed" and now < report.valid_from:
+                raise DependencyUnavailableError("report validity period has not started")
         if (not report or (report.tenant_id, report.id) != (tenant, version_id)
                 or report.status != "signed" or report.research_intake_only is not False
                 or not report.valid_from <= now < report.valid_until
@@ -95,66 +117,69 @@ class SyntheticReportEligibility:
             return None
         return report
 
-    def _decision_current(self, report: ReportVersion, now: datetime) -> bool:
+    def _decision_current(self, report: ReportVersion, now: datetime, *, dispatch: bool) -> bool:
         """Check the originating Decision without enumerating its subscribers."""
         scope = report.decision_scope
         inbox = self.world.service("M05", "delivery_decisions")
+        if inbox is None:
+            raise DependencyUnavailableError("decision authority unavailable")
         case = inbox.repository.read(lambda store: store.cases.get(scope["decision_case_id"]))
         if (not case or case.id != scope["decision_case_id"] or case.state != "handed_off"
-                or case.conflict_pending or case.source_blocked or case.candidate_id != report.source_candidate_id
+                or case.candidate_id != report.source_candidate_id
                 or (case.source.tenant_id, case.source.kind, case.source.portfolio_ref)
                 != (report.tenant_id, scope["portfolio_kind"], scope["portfolio_ref"])
                 or case.source.reference() != case.event["portfolio"]
                 or (case.event["event_id"], case.event["payload_sha256"], case.event["instrument"])
                 != (scope["event_id"], scope["event_sha256"], scope["instrument"])):
             return False
+        if case.conflict_pending:
+            if dispatch:
+                raise DependencyUnavailableError("decision resolution pending", code="decision_conflict_pending")
+            return False
+        if case.source_blocked:
+            if dispatch and case.source_block["reason_code"] == "DECISION_SOURCE_QUERY_UNKNOWN":
+                raise DependencyUnavailableError("decision source query pending")
+            return False
         try:
             inbox.intake.verify_payload_hash(case.event)
             inbox.intake.verify_evidence(case.source, case.event)
             return inbox.intake.check_current_source(case.source, case.event, now) is None
-        except PlatformError:
+        except PlatformError as exc:
+            if exc.retryable:
+                raise DependencyUnavailableError("decision authority unavailable") from exc
             return False
 
-    def _scope(self, report: ReportVersion, customer: str, now: datetime) -> str | None:
-        """Only unowned research can be shared. A scoped Decision retains its own authority."""
-        tenant = report.tenant_id
-        source = self.world.modules["M05"].repository.read(
-            lambda state: state.candidates.get((tenant, report.source_candidate_id)))
-        if (not source or (source.tenant_id, source.id) != (tenant, report.source_candidate_id)
-                or source.status != "ready" or source.superseded_by_candidate_id is not None):
+    def _audience(self, report: ReportVersion, now: datetime, *, dispatch: bool):
+        try:
+            audience = resolve_signed_audience(self.world, report)
+        except PlatformError as exc:
+            if exc.retryable:
+                raise DependencyUnavailableError("audience authority unavailable") from exc
             return None
-        scope = report.decision_scope
-        origin = report.source_artifact_ref
-        if scope is None:
-            if (origin["kind"] not in {"research_candidate", "report"}
-                    or origin["system"] != source.artifact_ref["system"]
-                    or origin["external_id"] != source.artifact_ref["external_id"]
-                    or source.customer_distribution_allowed is not True
-                    or source.license_scope_ref != SHARED_DISTRIBUTION_SCOPE):
-                return None
-            kind = "research"
-        else:
-            kind = scope["portfolio_kind"]
-            licenses = {"model": MODEL_REVIEW_SCOPE, "member": MEMBER_REVIEW_SCOPE}
-            if (kind not in licenses or source.license_scope_ref != licenses[kind]
-                    or source.external_event_id != scope["decision_case_id"]
-                    or (origin["system"], origin["kind"], origin["external_id"], origin["checksum_sha256"])
-                    != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
-                    or not self._decision_current(report, now)):
-                return None
-        assets = self.world.service("M07", "service").assets
-        for asset_id in [report.report_asset_id, *report.evidence_snapshot_asset_ids]:
-            asset = self.world.assets.get(asset_id)
-            if (not asset or asset.asset_id != asset_id or assets.sha256_of(tenant, asset_id) != asset.sha256
-                    or asset.sha256 != sha256(asset.content.encode()).hexdigest()
-                    or (asset_id == report.report_asset_id and asset.sha256 != report.report_content_sha256)):
-                return None
-            if kind == "member":
-                if asset.customer_id != customer or asset.classification != "customer_confidential":
-                    return None
-            elif shared_asset(asset, asset.sha256) is None:
-                return None
-        return kind
+        if audience is None and dispatch and report.decision_scope["portfolio_kind"] == "member":
+            # The audience reader collapses a failed member lookup and a denial.
+            # Ask M05 for the cause. Even a successful second lookup cannot replace
+            # the missing audience: retry the original event or job in full.
+            if self._decision_current(report, now, dispatch=True):
+                raise DependencyUnavailableError("member audience unavailable")
+        return audience
+
+    def permits_member(self, report: ReportVersion, customer: str, entitlement: str) -> bool:
+        audience = self._audience(report, utc_now(), dispatch=True)
+        return audience is not None and any(
+            row.eligible and (row.customer_id, row.entitlement_id) == (customer, entitlement)
+            for row in audience.candidates
+        )
+
+    def _scope(self, report: ReportVersion, customer: str, now: datetime, *, dispatch: bool) -> str | None:
+        """Only unowned research can be shared. A scoped Decision retains its own authority."""
+        kind = candidate_scope(self.world, report)
+        if not kind or (report.decision_scope and not self._decision_current(report, now, dispatch=dispatch)):
+            return None
+        intact = signed_assets_intact(self.world, report, customer)
+        if dispatch and intact is None:
+            raise DependencyUnavailableError("signed report asset or digest unavailable")
+        return kind if intact else None
 
     def _common_grant(self, report: ReportVersion, now: datetime) -> CommonReportGrant | None:
         # The legacy M07 bundle only names the signal audience. A reviewed
@@ -162,10 +187,7 @@ class SyntheticReportEligibility:
         authority: CommonReportAuthority | None = self.world.service("M07", "common_report_authority")
         if authority is None:
             return None
-        try:
-            grant = authority.current(report.tenant_id, report.id)
-        except Exception as exc:
-            raise DependencyUnavailableError("report authority unavailable") from exc
+        grant = authority.current(report.tenant_id, report.id)
         if grant is None:
             return None
         if (not isinstance(grant, CommonReportGrant)
@@ -176,7 +198,7 @@ class SyntheticReportEligibility:
                 or grant.source_ref_sha256 != canonical_hash(report.source_artifact_ref)
                 or grant.evidence_sha256 != tuple(
                     self.world.assets[key].sha256 for key in report.evidence_snapshot_asset_ids)):
-            raise DependencyUnavailableError("report authorization mismatch")
+            raise ValueError("report authorization mismatch")
         return grant
 
     def resolve(self, context: ActorContext, report_version_id: str, now: datetime) -> ReportEligibility | None:
@@ -210,36 +232,51 @@ class SyntheticReportEligibility:
                 if not proof or proof.entitlement.entitlement_id != entitlement_id:
                     return False
                 store = world.service("M09", "report_access")
-                if store.content_sha256(tenant, snapshot.report_version_id) != proof.content_sha256:
+
+                def matches(report_id, digest):
+                    actual = store.content_sha256(tenant, report_id)
+                    if actual is None:
+                        raise DependencyUnavailableError("report digest unavailable", code="report_digest_missing")
+                    return actual == digest
+
+                if not matches(snapshot.report_version_id, proof.content_sha256):
                     return False
                 for linked_id in snapshot.report_version_ids:
                     if linked_id != snapshot.report_version_id:
-                        linked = self._resolve(tenant, customer, actor, linked_id, now)
-                        if not linked or store.content_sha256(tenant, linked_id) != linked.content_sha256:
+                        linked = self._resolve(tenant, customer, actor, linked_id, now, supporting=True)
+                        if not linked or not matches(linked_id, linked.content_sha256):
                             return False
                 return True
-            except (DependencyUnavailableError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
+            except OSError as exc:
+                raise DependencyUnavailableError("report lookup unavailable") from exc
+            except (LookupError, AttributeError, TypeError, ValueError, RuntimeError):
                 return False
 
         publications.guard_report(tenant, publication_id, readable)
 
     def _resolve(
         self, tenant: str, customer: str, actor: str, report_version_id: str, now: datetime, *,
-        signal: PublicationSnapshot | None = None, entitlement_id: str | None = None,
+        signal: PublicationSnapshot | None = None, entitlement_id: str | None = None, supporting: bool = False,
     ) -> ReportEligibility | None:
         modules = self.world.modules
         member = modules["M01"].repository.read(lambda state: state.customers.get((tenant, customer)))
         if not member or (member.tenant_id, member.id, member.status) != (tenant, customer, "active"):
             return None
+        dispatch = signal is not None or supporting
         report = modules["M07"].repository.read(
-            lambda state: self._signed_report(state, tenant, report_version_id, now))
+            lambda state: self._signed_report(state, tenant, report_version_id, now, dispatch=dispatch))
         if report is None:
             return None
-        kind = self._scope(report, customer, now)
+        publishing = self.world.service("M08", "service")
+        if dispatch:
+            # A local facade keeps concurrent member queries and workers unchanged.
+            publishing = copy(publishing)
+            publishing.report_bundles = _DispatchBundles(publishing.report_bundles)
+        kind = self._scope(report, customer, now, dispatch=dispatch)
         if kind is None:
             return None
         ref = report.decision_scope["portfolio_ref"] if report.decision_scope else ""
-        publication = self.world.service("M08", "service").readable_publication(
+        publication = publishing.readable_publication(
             report, kind, ref, now, for_publication=signal.publication_id if signal else None,
             recipient=(customer, entitlement_id) if signal else None,
         )
@@ -258,10 +295,7 @@ class SyntheticReportEligibility:
         grant = None if kind == "member" else self._common_grant(report, now)
         binding = None
         if report.decision_scope and (grant is None or signal):
-            try:
-                audience = resolve_signed_audience(self.world, report)
-            except PlatformError:
-                return None
+            audience = self._audience(report, now, dispatch=dispatch)
             if not audience or (audience.kind, audience.portfolio_ref) != (kind, ref):
                 return None
             binding = next((c for c in audience.candidates if c.eligible and c.customer_id == customer), None)

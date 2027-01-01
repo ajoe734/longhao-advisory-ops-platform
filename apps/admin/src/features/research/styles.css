@@ -14,4 +14,16 @@
 .research-form textarea { width: min(100%,40rem); }
 .research-form-row { display: flex; flex-wrap: wrap; gap: .7rem; }
 .research-check { display: flex; align-items: center; gap: .4rem; }
+.research-brief { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .6rem; margin: 0; }
+.research-brief div { border: 1px solid var(--color-border); border-radius: .5rem; padding: .5rem .7rem; min-width: 0; }
+.research-brief dt { font-size: .8rem; }
+.research-brief dd { margin: .2rem 0 0; overflow-wrap: anywhere; }
+.research-issues { display: grid; gap: .6rem; padding-left: 1.2rem; margin: .4rem 0; }
+.research-issues textarea { display: block; width: min(100%, 40rem); }
+.research-workbench table { width: 100%; }
+.research-workbench td, .research-workbench th { overflow-wrap: anywhere; }
+.research-workbench summary { cursor: pointer; font-weight: 600; }
+.research-revise { display: grid; gap: .6rem; }
+.research-primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.research-primary:disabled { background: none; color: inherit; border-color: var(--color-border); }
 @media (max-width: 800px) { .research-columns { grid-template-columns: minmax(0,1fr); } }

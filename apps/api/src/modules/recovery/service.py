@@ -200,7 +200,19 @@ class RecoveryWorkbench:
             command_actor = principal
             if role == SIGNING_ROLE and role not in principal.roles:
                 command_actor = replace(principal, roles=frozenset({ORIGINAL_SIGNER}))
-            result = self.runtime.commands.execute(command, command_actor)
+            inbox = getattr(self.runtime, "decision_inbox", None)
+            if kind == "signature" and inbox is not None:
+                # Synthetic member checks read the platform store under M07,
+                # M06 and the decision inbox. Take those locks before execute
+                # enters the store, including on handoff and receipt replay.
+                def execute_locked():
+                    return inbox.repository.read(
+                        lambda _: self.runtime.commands.execute(command, command_actor)
+                    )
+
+                result = self.sources.hold_signature(execute_locked)
+            else:
+                result = self.runtime.commands.execute(command, command_actor)
             if result.replayed:
                 # The store may have waited for a writer before reading the receipt.
                 _, current_role = self._command_target(principal, kind, original_id, self._clock(), action)
@@ -232,12 +244,17 @@ class RecoveryWorkbench:
         correlation_id = str(command.correlation_id)
         if action == "query_original":
             digest = sha256(f"{principal.tenant_id}:{kind}:{principal.actor_id}:{command.idempotency_key}".encode()).hexdigest()
-            result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id)
-            # Re-read HR and the owning domain after provider I/O. A remaining
-            # read role cannot substitute for the role that started the lookup.
-            current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())
-            if current_role != role:
-                raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+
+            def recheck() -> Original:
+                # Re-read HR and the owning domain after provider I/O. A remaining
+                # read role cannot substitute for the role that started the lookup.
+                current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())
+                if current_role != role:
+                    raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+                return current
+
+            result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id, recheck)
+            current = recheck()
             if kind in LOOKUP_ONLY and current != original:
                 raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
             if kind == "signature" and (current.related_id != original.related_id

@@ -2665,12 +2665,13 @@ class RefusalTests(AcceptanceCollectionBoard):
                                      ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
         request = self.task()["acceptance_review_request"]
         self.assert_refused(self.transfer, "review request is outstanding")
-        self.assert_refused(lambda: self.transfer(OLD, "Claude"), "Reviewer reassignment is not allowed")
         self.assert_refused(lambda: self.transfer(NEW, "Claude"), "is not allowed")
         self.assertEqual(self.task()["acceptance_review_request"], request)
         self.assertTrue(self.command("decline-acceptance-review", [TASK, request["request_id"], "No repair"], REVIEWER,
                                      ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
         settled = self.task()["acceptance_review_request"]
+        # With no pending request left, changing the reviewer in acceptance is still refused.
+        self.assert_refused(lambda: self.transfer(OLD, "Claude"), "Reviewer reassignment is not allowed")
         self.assertTrue(self.transfer().ok)
         self.assertEqual(self.task()["acceptance_review_request"], settled)
 

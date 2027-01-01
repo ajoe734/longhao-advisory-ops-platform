@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from common import parse_iso_utc as _parse_iso
@@ -34,6 +35,7 @@ from common import (
 from github_command_parser import GitHubCommand, parse_command
 from control_plane.domain.handoff_context import MAX_NEXT_CHARACTERS
 from control_plane.infra.queue_repo import enqueue_event
+from control_plane.infra.task_board_repo import task_board_transaction
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
 
@@ -98,6 +100,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
                 entry.get("full_check"),
+                entry.get("auto_merge"),
                 entry.get("candidate_branch_mismatch"),
                 entry.get("board_refusals"),
             )
@@ -207,6 +210,20 @@ def run_gh_process(args: list[str], *, timeout_seconds: float) -> subprocess.Com
         return subprocess.CompletedProcess(["gh", *args], process.returncode or 0, stdout, stderr)
 
 
+_OFFLINE_ERROR_MARKERS = (
+    "error connecting to api.github.com",
+    "check your internet connection",
+    "dial tcp",
+    "no such host",
+    "connection reset by peer",
+    "unexpected eof",
+    "i/o timeout",
+    "tls handshake timeout",
+    "broken pipe",
+    "context deadline exceeded",
+)
+
+
 def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
     if not command_exists("gh"):
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
@@ -227,12 +244,7 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
     lowered = combined.lower()
-    if allow_offline and (
-        "error connecting to api.github.com" in lowered
-        or "check your internet connection" in lowered
-        or "dial tcp" in lowered
-        or "no such host" in lowered
-    ):
+    if allow_offline and any(marker in lowered for marker in _OFFLINE_ERROR_MARKERS):
         raise GitHubBusOffline(trim_text(combined, 600))
     raise GitHubBusError(trim_text(combined, 600))
 
@@ -868,12 +880,8 @@ def known_candidate_pr(bus_state: dict[str, Any], task: dict[str, Any]) -> int |
     return int(found["number"]) if found else None
 
 
-def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
-    """Asked right before a review or command acts on a card.
-
-    The board must still have the handoff that `task` was loaded with, and the
-    PR of that handoff, if any, must be on the branch which it names.
-    """
+def pr_on_its_branch(bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+    """Check GitHub outside the board transaction."""
     number, pr_branch = known_candidate_pr(bus_state, task), ""
     if number:
         try:
@@ -882,10 +890,16 @@ def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo:
             raise
         except GitHubBusError:
             return False
+    return not number or bool(pr_branch) and pr_branch == task.get("candidate_branch")
+
+
+def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+    """Check the branch and handoff before acting on an issue command."""
+    if not pr_on_its_branch(bus_state, repo, task):
+        return False
     card = current_card(config, task)
-    return candidate_identity(card) == candidate_identity(task) and (
-        not number or bool(pr_branch) and pr_branch == card.get("candidate_branch")
-    )
+    return (candidate_identity(card) == candidate_identity(task)
+            and card.get("candidate_branch") == task.get("candidate_branch"))
 
 
 def update_card(
@@ -896,16 +910,23 @@ def update_card(
     message: str,
     *,
     operation: str,
+    same_handoff: bool = False,
     **options: Any,
 ) -> bool:
     """Run one card's board transaction; a refusal stops this card, never the round.
 
     The refusal is logged once per operation, candidate and reason. Only the
     board's own answer is contained here: GitHubBusOffline still ends the round.
+    For PR reviews the command re-enters the board lock held across the
+    identity check and write, so another process cannot hand off in between.
     """
     entry = task_bus_entry(bus_state, str(task["id"]))
+    guard_review = same_handoff and (config.get("paths") or {}).get("status_file")
     try:
-        run_ai_status(config, command, str(task["id"]), message, **options)
+        with task_board_transaction(config_path(config, "status_file")) if guard_review else nullcontext():
+            if guard_review and candidate_identity(current_card(config, task)) != candidate_identity(task):
+                raise TaskBoardRejected("the card was handed off again after this review was read")
+            run_ai_status(config, command, str(task["id"]), message, **options)
     except TaskBoardRejected as exc:
         refusal = {**candidate_identity(task), "command": command, "error": str(exc)}
         refusals = entry.setdefault("board_refusals", {})
@@ -1239,6 +1260,124 @@ def _verify_additional_pr_jobs(repo: str, observation: dict[str, Any], run: dict
     raise ValueError("Additional workflow and job conclusions disagree")
 
 
+def _legacy_auto_merge_record(entry: dict[str, Any], repo: str, task: dict[str, Any]) -> dict[str, Any] | None:
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    candidate_generation = str(task.get("candidate_generation") or "").strip()
+    candidate_branch = str(task.get("candidate_branch") or "").strip()
+    review_pr = entry.get("review_pr") if isinstance(entry.get("review_pr"), dict) else {}
+    if candidate_sha and entry.get("auto_merge_candidate_sha") == candidate_sha:
+        return {
+            "candidate_sha": candidate_sha,
+            "candidate_generation": candidate_generation,
+            "branch": candidate_branch,
+            "pr_number": review_pr.get("number"),
+            "pr_url": str(review_pr.get("url") or task.get("pr_url") or "").strip(),
+            "full_check_run_url": str(task.get("full_check_run_url") or "").strip(),
+            "outcome": "merged",
+        }
+    retry_at = str(entry.get("auto_merge_retry_at") or "").strip()
+    if candidate_sha and entry.get("auto_merge_retry_sha") == candidate_sha and _parse_iso(retry_at) is not None:
+        deferred = str(entry.get("auto_merge_deferred") or "").strip()
+        full_check = entry.get("full_check")
+        full_url = str(task.get("full_check_run_url") or "").strip()
+        ci_url = str(task.get("ci_run_url") or "").strip()
+        pr_number = review_pr.get("number")
+        pr_url = str(review_pr.get("url") or "").strip()
+        timeout_match = (
+            type(pr_number) is int
+            and pr_number > 0
+            and bool(re.fullmatch(
+                rf"GitHub CLI timed out after \d+s while running: gh pr merge {pr_number} "
+                rf"--repo {re.escape(repo)} --squash --match-head-commit {re.escape(candidate_sha)}",
+                deferred,
+            ))
+        )
+        if (
+            timeout_match
+            and bool(re.fullmatch(r"[0-9a-f]{40}", candidate_sha))
+            and review_pr.get("head_sha") == candidate_sha
+            and bool(candidate_branch)
+            and review_pr.get("branch") == candidate_branch
+            and pr_url == f"https://github.com/{repo}/pull/{pr_number}"
+            and isinstance(full_check, dict)
+            and full_check.get("candidate_sha") == candidate_sha
+            and bool(candidate_generation)
+            and full_check.get("candidate_generation") == candidate_generation
+            and full_url == ci_url
+            and bool(re.fullmatch(rf"https://github\.com/{re.escape(repo)}/actions/runs/[1-9]\d*", full_url))
+        ):
+            return {
+                "candidate_sha": candidate_sha,
+                "candidate_generation": candidate_generation,
+                "branch": candidate_branch,
+                "pr_number": pr_number,
+                "pr_url": pr_url,
+                "full_check_run_url": full_url,
+                "outcome": "unknown",
+                "retry_at": retry_at,
+                "error": deferred,
+            }
+        return {
+            "candidate_sha": candidate_sha,
+            "outcome": "refused",
+            "retry_at": retry_at,
+            "error": deferred,
+        }
+    return None
+
+
+def _auto_merge_record(entry: dict[str, Any], repo: str, task: dict[str, Any]) -> dict[str, Any] | None:
+    record = entry.get("auto_merge")
+    if isinstance(record, dict):
+        return record
+    return _legacy_auto_merge_record(entry, repo, task)
+
+
+def _active_bus_merge(
+    entry: dict[str, Any],
+    repo: str,
+    task: dict[str, Any],
+    sha: str,
+    *,
+    branch: str,
+    number: int,
+    pr_url: str,
+) -> dict[str, Any] | None:
+    record = _auto_merge_record(entry, repo, task)
+    generation = str(task.get("candidate_generation") or "").strip()
+    if (
+        isinstance(record, dict)
+        and record.get("outcome") in {"merged", "unknown"}
+        and bool(sha)
+        and bool(generation)
+        and bool(branch)
+        and bool(pr_url)
+        and record.get("candidate_sha") == sha
+        and record.get("candidate_generation") == generation
+        and record.get("branch") == branch
+        and record.get("pr_number") == number
+        and record.get("pr_url") == pr_url
+    ):
+        return record
+    return None
+
+
+def _bus_merge_matches(
+    entry: dict[str, Any],
+    repo: str,
+    task: dict[str, Any],
+    *,
+    sha: str,
+    branch: str,
+    number: int,
+    pr_url: str,
+) -> bool:
+    record = _active_bus_merge(entry, repo, task, sha, branch=branch, number=number, pr_url=pr_url)
+    full_url = str(task.get("full_check_run_url") or "").strip()
+    ci_url = str(task.get("ci_run_url") or "").strip()
+    return record is not None and bool(full_url) and record.get("full_check_run_url") == full_url == ci_url
+
+
 def _merged_source(
     config: dict[str, Any], repo: str, entry: dict[str, Any], task: dict[str, Any],
     observation: dict[str, Any],
@@ -1258,7 +1397,10 @@ def _merged_source(
         project, number = _pr_identity(observation)
         sha, branch = observation["headRefOid"], observation["headRefName"]
         policy = load_ci_check_policy()
-        auto_merged = bool(entry.get("auto_merge_candidate_sha"))
+        bus_merge = _active_bus_merge(
+            entry, repo, task, sha, branch=branch, number=number, pr_url=str(observation.get("url") or "")
+        )
+        auto_merged = bus_merge is not None
         missing_rollup = auto_merged and "workflowRuns" not in observation
         if missing_rollup:
             # A dispatch may be invisible in the PR rollup. Fetch the head
@@ -1275,7 +1417,8 @@ def _merged_source(
         single_pr = len(own) == 1 and own[0].get("event") == "pull_request"
         split = auto_merged and (missing_rollup or not single_pr)
         if auto_merged and single_pr and own[0].get("pull_requests") and not (
-                own[0].get("html_url") == task.get("full_check_run_url") == task.get("ci_run_url")):
+                _bus_merge_matches(entry, repo, task, sha=sha, branch=branch, number=number, pr_url=observation["url"])
+                and own[0].get("html_url") == bus_merge["full_check_run_url"]):
             return dict(observation, _verified_merged_source=None)
         if split:
             # Intact PR links must not let a failed split-run verification fall
@@ -1315,8 +1458,10 @@ def _merged_source(
         superseded_dispatches = set()
         if recover:
             # The recorded URLs identify one run, even when ci.yml ran several times.
-            matches = [row for row in own if row["html_url"] == task["full_check_run_url"] == task["ci_run_url"]]
-            if len(matches) != 1 or entry["auto_merge_candidate_sha"] != sha:
+            if not _bus_merge_matches(entry, repo, task, sha=sha, branch=branch, number=number, pr_url=observation["url"]):
+                return observation
+            matches = [row for row in own if row["html_url"] == bus_merge["full_check_run_url"]]
+            if len(matches) != 1:
                 return observation
             full_run = matches[0]
             if full_run["event"] not in ("pull_request", "workflow_dispatch"):
@@ -2058,17 +2203,26 @@ def reconcile_candidate_lifecycle(
             continue
         clear_refusals(entry, "invalidate-candidate", "note-branch-mismatch")
         observation = _merged_source(config, repo, entry, task, observation)
+        bus_merge = _active_bus_merge(
+            entry,
+            repo,
+            task,
+            candidate_sha,
+            branch=str(observation.get("headRefName") or ""),
+            number=number,
+            pr_url=str(observation.get("url") or ""),
+        )
         checks = candidate_check_status(repo, observation)
         # A transient lookup failure must not erase evidence of a previous
         # quick run or turn a dispatch-only merge into a split run.
         previous_quick = task.get("quick_check_status")
-        if (observation.get("state") == "MERGED" and entry.get("auto_merge_candidate_sha") == candidate_sha
+        if (observation.get("state") == "MERGED" and bus_merge is not None
                 and checks["quick"]["status"] == "unknown" and previous_quick
                 and (previous_quick != "not_run" or observation.get("workflowRunLookupFailed")
                      or not observation.get("statusCheckRollup"))):
             checks["quick"]["status"] = previous_quick
         ci_status, ci_run_url = checks["ci_status"], checks["ci_run_url"]
-        if (observation.get("state") == "MERGED" and entry.get("auto_merge_candidate_sha") == candidate_sha
+        if (observation.get("state") == "MERGED" and bus_merge is not None
                 and ci_status != "success"):
             # A blocking rollup job is not the full run which authorized the
             # merge. Keep both recorded URLs for the next verification attempt.
@@ -2158,6 +2312,19 @@ def reconcile_candidate_lifecycle(
             extra_env=env,
         ):
             continue
+        if merge_sha and ci_status == "success" and bus_merge is not None:
+            entry["auto_merge"] = {
+                "candidate_sha": candidate_sha,
+                "candidate_generation": str(task.get("candidate_generation") or "").strip(),
+                "branch": str(observation.get("headRefName") or task.get("candidate_branch") or "").strip(),
+                "pr_number": number,
+                "pr_url": str(observation.get("url") or "").strip(),
+                "full_check_run_url": checks["full"]["url"] or str(task.get("full_check_run_url") or "").strip(),
+                "outcome": "merged",
+                "requested_at": str(bus_merge.get("requested_at") or utc_now()),
+            }
+            for key in ("auto_merge_candidate_sha", "auto_merge_retry_sha", "auto_merge_retry_at", "auto_merge_deferred"):
+                entry.pop(key, None)
         entry.pop("candidate_branch_mismatch", None)
         entry["review_pr"] = {
             "number": number,
@@ -2238,7 +2405,10 @@ def _full_check_sha_record(
             item = by_sha[sha]
             if not item["requests"] and not item.get("prior_run_ids"):
                 del by_sha[sha]
-    if sha_record is not None or by_sha or isinstance(record, dict):
+    if create or (
+        (sha_record is not None and any(not row.get("ended_at") for row in sha_record["requests"]))
+        or (isinstance(record, dict) and str(record.get("candidate_sha") or "") != candidate_sha)
+    ):
         view: dict[str, Any] = {
             "candidate_sha": candidate_sha,
             "candidate_generation": candidate_generation,
@@ -2519,6 +2689,90 @@ def request_full_checks(
     return changed
 
 
+_AMBIGUOUS_MERGE_ERROR_MARKERS = (
+    "timed out",
+    "timeout",
+    "something went wrong while executing your query",
+    "bad gateway",
+    "gateway timeout",
+    "service unavailable",
+    "internal server error",
+    "goaway",
+    "unexpected eof",
+    "connection reset",
+    "broken pipe",
+    "use of closed network connection",
+    "context deadline exceeded",
+    "stream error",
+)
+
+_EXPLICIT_MERGE_REFUSAL_MARKERS = (
+    "not mergeable",
+    "cannot be merged",
+    "can't be merged",
+    "not in a mergeable state",
+    "head branch was modified",
+    "base branch was modified",
+    "expectedheadoid",
+    "expected head oid",
+    "expected head sha",
+    "does not match",
+    "in draft state",
+    "draft pull request",
+    "pull request is a draft",
+    "pull request is closed",
+    "already merged",
+    "merge conflict",
+    "conflicts that must be resolved",
+    "required status check",
+    "approving review",
+    "review is required",
+    "protected branch",
+    "branch protection",
+    "squash merges are not allowed",
+    "merge queue",
+    "api rate limit",
+    "rate limit exceeded",
+    "secondary rate limit",
+    "abuse detection",
+    "resource not accessible",
+    "bad credentials",
+    "not authorized",
+    "must have write access",
+    "not permitted",
+    "permission denied",
+    "insufficient permissions",
+    "forbidden",
+    "could not resolve to a pullrequest",
+    "could not resolve to a repository",
+    "pull request not found",
+    "github cli `gh` is not installed",
+)
+
+
+def _is_explicit_merge_refusal(exc: GitHubBusError) -> bool:
+    """Return True only when GitHub explicitly rejected the merge request.
+
+    Ambiguous failures (timeouts, connection drops, HTTP 408/5xx, GraphQL
+    timeouts, or unrecognized errors) return False so the bus retains the
+    `unknown` marker and all bound identity fields for reconciliation.
+    """
+    if isinstance(exc, GitHubBusOffline):
+        return False
+    lowered = str(exc or "").strip().lower()
+    if not lowered:
+        return False
+    if re.search(r"\bhttp\s+(?:408|5\d\d)\b", lowered):
+        return False
+    if re.search(r"\bhttp\s+4(?:0[0-79]|[1-9]\d)\b", lowered):
+        return True
+    if any(marker in lowered for marker in _AMBIGUOUS_MERGE_ERROR_MARKERS):
+        return False
+    if re.search(r"(?:^|[\s:])eof(?:$|[\s.:;,])", lowered):
+        return False
+    return any(marker in lowered for marker in _EXPLICIT_MERGE_REFUSAL_MARKERS)
+
+
 def request_candidate_auto_merge(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2547,11 +2801,20 @@ def request_candidate_auto_merge(
         if held_back(task_bus_entry(bus_state, str(task["id"])), task, reviews_read):
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
-        if entry.get("auto_merge_candidate_sha") == candidate_sha:
-            continue
-        retry_at = _parse_iso(entry.get("auto_merge_retry_at"))
-        if retry_at and entry.get("auto_merge_retry_sha") == candidate_sha and _iso_now_dt() < retry_at:
-            continue
+        wait = int((config.get("github_bus", {}) or {}).get("offline_backoff_seconds", 300))
+        existing_attempt = _auto_merge_record(entry, repo, task)
+        if existing_attempt and existing_attempt.get("candidate_sha") == candidate_sha:
+            if existing_attempt.get("outcome") == "merged":
+                continue
+            retry_at = _parse_iso(existing_attempt.get("retry_at"))
+            if retry_at is None and existing_attempt.get("outcome") == "unknown":
+                requested_at = _parse_iso(existing_attempt.get("requested_at"))
+                if requested_at is not None:
+                    retry_at = requested_at + timedelta(seconds=wait)
+            if retry_at and _iso_now_dt() < retry_at:
+                continue
+
+        observed_merge_meta = {"pr_url": "", "full_check_run_url": ""}
 
         def defer(message: str) -> None:
             if entry.get("auto_merge_deferred") == message:
@@ -2603,6 +2866,8 @@ def request_candidate_auto_merge(
                     f"PR #{number} is not mergeable now: ci={checks['ci_status']} "
                     f"full check={checks['full']['status'] or '-'} {checks['detail']}", 600))
                 return False
+            observed_merge_meta["pr_url"] = str(observation.get("url") or "").strip()
+            observed_merge_meta["full_check_run_url"] = str((checks.get("full") or {}).get("url") or "").strip()
             return True
 
         def board_still_mergeable() -> bool:
@@ -2643,21 +2908,62 @@ def request_candidate_auto_merge(
             continue
         if not live_check_ok():
             continue
+        had_auto_merge = "auto_merge" in entry
+        previous_auto_merge = (
+            dict(entry["auto_merge"]) if isinstance(entry.get("auto_merge"), dict) else entry.get("auto_merge")
+        )
+        legacy_keys = ("auto_merge_candidate_sha", "auto_merge_retry_at", "auto_merge_retry_sha")
+        previous_legacy = {key: entry[key] for key in legacy_keys if key in entry}
+        attempt = {
+            "candidate_sha": candidate_sha,
+            "candidate_generation": str(task.get("candidate_generation") or "").strip(),
+            "branch": str(task.get("candidate_branch") or "").strip(),
+            "pr_number": number,
+            "pr_url": observed_merge_meta["pr_url"] or str(task.get("pr_url") or "").strip(),
+            "full_check_run_url": (
+                observed_merge_meta["full_check_run_url"] or str(task.get("full_check_run_url") or "").strip()
+            ),
+            "outcome": "unknown",
+            "requested_at": utc_now(),
+        }
+        entry["auto_merge"] = attempt
+        for key in legacy_keys:
+            entry.pop(key, None)
+        persist_bus_state(config, bus_state)
         if not board_still_mergeable():
+            if had_auto_merge:
+                entry["auto_merge"] = previous_auto_merge
+            else:
+                entry.pop("auto_merge", None)
+            entry.update(previous_legacy)
+            persist_bus_state(config, bus_state)
             continue
         try:
             # Merge this SHA or nothing. A deferred `--auto` merge would also
             # accept whatever is pushed to the branch later.
             run_gh(["pr", "merge", str(number), "--repo", repo, "--squash", "--match-head-commit", candidate_sha])
         except GitHubBusError as exc:
-            wait = int((config.get("github_bus", {}) or {}).get("offline_backoff_seconds", 300))
-            entry["auto_merge_retry_sha"] = candidate_sha
-            entry["auto_merge_retry_at"] = (_iso_now_dt() + timedelta(seconds=wait)).isoformat()
-            defer(trim_text(str(exc), 600))
+            error = trim_text(str(exc), 600)
+            retry_at = (_iso_now_dt() + timedelta(seconds=wait)).isoformat()
+            if _is_explicit_merge_refusal(exc):
+                entry["auto_merge"] = {
+                    "candidate_sha": candidate_sha,
+                    "outcome": "refused",
+                    "retry_at": retry_at,
+                    "error": error,
+                }
+            else:
+                attempt["retry_at"] = retry_at
+                attempt["error"] = error
+            defer(error)
+            persist_bus_state(config, bus_state)
+            changed = True
             continue
-        for key in ("auto_merge_deferred", "auto_merge_retry_at", "auto_merge_retry_sha"):
-            entry.pop(key, None)
-        entry["auto_merge_candidate_sha"] = candidate_sha
+        entry.pop("auto_merge_deferred", None)
+        attempt["outcome"] = "merged"
+        attempt.pop("retry_at", None)
+        attempt.pop("error", None)
+        persist_bus_state(config, bus_state)
         write_activity_log(
             config,
             {
@@ -3031,6 +3337,10 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
         if not isinstance(reviews, list):
             continue
+        # A handoff during the fetch may have its own new reviews. Fetch again for
+        # that handoff. Once the batch is bound, every write checks it under lock.
+        if reviews and candidate_identity(current_card(config, task)) != handoff:
+            continue
         settled = bool(candidate_pr)
         allowed = allowed_logins(config, task)
         for review in reviews:
@@ -3053,7 +3363,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
             acts = state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
-            if acts and not still_on_its_branch(config, bus_state, repo, task):
+            if acts and not pr_on_its_branch(bus_state, repo, task):
                 # Unread for this candidate: these reviews come first once the branch is right.
                 settled = False
                 break
@@ -3065,6 +3375,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     "approve",
                     f"GitHub PR approved via PR #{number} by @{actor}.",
                     operation=key,
+                    same_handoff=True,
                     actor=str(task.get("reviewer") or "").strip() or None,
                     extra_env={"REVIEWED_SHA": str(review.get("commit_id") or task.get("candidate_sha") or "")},
                 ):
@@ -3082,6 +3393,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     "reopen",
                     detail,
                     operation=key,
+                    same_handoff=True,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
                 ):
                     settled = False
@@ -3099,6 +3411,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     "note",
                     note,
                     operation=key,
+                    same_handoff=True,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
                 ):
                     continue
@@ -3108,8 +3421,8 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             # Kept when a later card finds GitHub offline, so no review is applied twice.
             bus_state["processed_review_ids"] = list(seen)
             if state_value == "CHANGES_REQUESTED":
-                # The next review of this PR starts from what this one did to the card.
-                task = reopened_card(config, task)
+                # Reopen clears the SHA. Never borrow a later handoff's generation for this batch.
+                task = {**reopened_card(config, task), "candidate_generation": handoff["candidate_generation"]}
         if settled and reviews_read is not None:
             reviews_read[task["id"]] = handoff
     bus_state["processed_review_ids"] = list(seen)

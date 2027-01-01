@@ -2,7 +2,7 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { useDraft } from "../../shell/drafts";
 import { StatePanel } from "../../shell/states";
 import { SOURCE_NAMES, sourceRequest, useSourceCommand, type CaseCommand, type SourceCase } from "./sourceApi";
-import { fromTaipei, label, serviceNames, short, time } from "./sourceLabels";
+import { activityTypes, fromTaipei, label, opportunityStates, serviceName, short, time } from "./sourceLabels";
 import { FactList, PriorCase } from "./ScreeningDrawer";
 import { CommandStatus, SourceError } from "./SourceStatus";
 
@@ -18,7 +18,7 @@ function CaseState({ entry }: { entry: SourceCase }) {
   if (opportunity.state === "converted") return <p role="status" className="m10-notice">成交已由契約與歸屬覆核確認。</p>;
   if (entry.failure_reason) {
     return <StatePanel kind="terminal" status={entry.failure_reason === "withdrawn" ? "已撤回" : "已終止"} effective={time(entry.withdrawn_at ?? opportunity.updated_at)}
-      impact={`本次目標因「${label(entry.failure_reason)}」結束。${entry.current_contract_id ? "原服務與原契約不受影響。" : ""}`} />;
+      impact={`本次目標因「${label(entry.failure_reason)}」結束${entry.current_contract_id ? "。原服務與原契約不受影響" : ""}`} />;
   }
   if (blocked === "service_restricted" || blocked === "need_reconfirmation_required") {
     return <section className="m10-notice" role="alert"><h4>{label(blocked)}</h4>
@@ -46,7 +46,7 @@ function CaseState({ entry }: { entry: SourceCase }) {
 }
 
 const compared: [string, (entry: SourceCase) => string][] = [
-  ["承辦", (entry) => short(entry.opportunity.owner_id)], ["狀態", (entry) => entry.opportunity.state],
+  ["承辦", (entry) => short(entry.opportunity.owner_id)], ["狀態", (entry) => opportunityStates[entry.opportunity.state]],
   ["聯絡結果", (entry) => label(entry.outcome)], ["下一步", (entry) => entry.next_step ?? "—"],
   ["已確認需求", (entry) => entry.need_summary ?? (entry.need_confirmed ? "已確認" : "未確認")],
   ["聯絡限制", (entry) => entry.outreach_exclusion ? label(entry.outreach_exclusion) : "無"], ["來源事件", (entry) => String(entry.sources.length)],
@@ -143,7 +143,7 @@ export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
         <h4>同客戶現況</h4>
         <dl className="m10-source-facts">
           <dt>現行契約</dt><dd>{entry.current_contract_id ? <a href={`#/contracts/${entry.current_contract_id}`}>{short(entry.current_contract_id)}</a> : "沒有"}
-            {entry.current_service && `・${serviceNames[entry.current_service] ?? entry.current_service}`}
+            {entry.current_service && `・${serviceName(entry.current_service)}`}
             {entry.original_service_active !== null && (entry.original_service_active ? "・有效" : "・目前無有效權益")}</dd>
           <dt>未結客服</dt><dd>{entry.service_cases.filter((row) => row.open).map((row) =>
             <a key={row.id} href={`#/support/${row.id}`}>{short(row.id)} </a>)}{entry.service_cases.every((row) => !row.open) && "沒有"}</dd>
@@ -175,7 +175,7 @@ export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
         {can("record_outcome") && <section className="m10-panel" aria-label="聯絡結果">
           <h4>聯絡結果</h4>
           {issues.length > 0 && <StatePanel kind="invalid" issues={[issues[0]!, ...issues.slice(1)]} />}
-          <form className="m10-source-form" noValidate onSubmit={record}>
+          <form className="m10-contact-form" noValidate onSubmit={record}>
             <label>聯絡結果 <select {...field("outcome")}><option value="">請選擇</option>
               {CONTACTS.map((value) => <option key={value} value={value}>{label(value)}</option>)}</select>{hint("outcome")}</label>
             <label>聯絡時間（台北） <input type="datetime-local" {...field("contacted_at")} />{hint("contacted_at")}</label>
@@ -235,7 +235,7 @@ export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
             {row.need_summary && `・需求：${row.need_summary}`}・下一步：{row.next_step}</li>)}</ol></section>}
         {entry.activities.length > 0 && <details><summary>業務活動與歸因證據</summary>
           <ul>{entry.activities.map((activity) => <li key={activity.id}>
-            {time(activity.occurred_at)}・{activity.activity_type}・{activity.id}
+            {time(activity.occurred_at)}・{activityTypes[activity.activity_type]}・{activity.id}
             {activity.qualifies_for_attribution ? "・可提出歸因" : "・未達歸因條件"}</li>)}</ul>
         </details>}
       </div>

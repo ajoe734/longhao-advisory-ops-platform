@@ -10,11 +10,13 @@ from modules.report_signature.domain import (
     DependencyUnavailableError,
     ForbiddenError,
     NotFoundError,
+    SignatureRequest,
     new_id,
     require_uuid,
     utc_now,
 )
 from modules.report_signature.repository import InMemoryRepository, StoreState
+from modules.report_signature.signing import established, late_success, observe
 
 
 def _bind_tenant(component: str, repository: Any, tenant_id: str | None) -> str | None:
@@ -255,6 +257,8 @@ class SignatureExpiryReconciler:
                 if (target_tenant is None or key[0] == target_tenant)
                 and request.status == "pending" and request.expires_at <= now
                 and request.manual_review_flagged_at is None
+                # A person already traced this one to a signed session. Only its evidence is awaited.
+                and not established(state, request)
             ][:limit]
             return candidates
 
@@ -262,60 +266,52 @@ class SignatureExpiryReconciler:
         expired = manual = skipped = 0
         for tenant_id, request_id in due:
             request = self.repository.read(lambda state: state.signature_requests[(tenant_id, request_id)])
-            if request.manual_review_flagged_at is not None:
-                # Already parked for manual reconciliation; re-flagging on every poll
-                # would duplicate the audit trail without the human having acted yet.
-                continue
+            reason = lookup = None
             if not request.provider_transaction_id:
-                # The provider call never returned a session ref (timeout or crash);
-                # never call provider.lookup(None) or auto-expire into a blind re-sign.
-                self._flag_manual_review(tenant_id, request_id, worker_id, "provider_session_unconfirmed")
-                manual += 1
-                continue
-            try:
-                lookup = self.provider.lookup(request.provider_transaction_id)
-            except DependencyUnavailableError:
-                # Provider lookup itself is unavailable — this is transient dependency
-                # failure, not evidence either way; leave the request pending and retry
-                # on the next poll rather than guessing expired or flagging manual review.
+                reason = "provider_session_unconfirmed"
+            else:
+                try:
+                    lookup = self.provider.lookup(request.provider_transaction_id)
+                except (DependencyUnavailableError, OSError):
+                    skipped += 1
+                    continue
+                if lookup not in {"pending", "not_found"}:
+                    reason = "provider_reports_non_pending_after_expiry"
+            if not self._reconcile(request, reason, lookup):
                 skipped += 1
-                continue
-            if lookup not in {"pending", "not_found"}:
-                self._flag_manual_review(tenant_id, request_id, worker_id, "provider_reports_non_pending_after_expiry")
+            elif reason:
                 manual += 1
-                continue
-            self._expire(tenant_id, request_id, worker_id)
-            expired += 1
+            else:
+                expired += 1
         return ReconcileResult(expired, manual, skipped)
 
-    def _expire(self, tenant_id: str, request_id: str, worker_id: str) -> None:
-        now = utc_now()
-
-        def transition(state: StoreState) -> None:
-            request = state.signature_requests[(tenant_id, request_id)]
-            if request.status != "pending":
-                return
-            request.status = "expired"
-            request.version += 1
-            request.updated_at = now
-            version = state.versions.get((tenant_id, request.report_version_id))
-            if version and version.status == "signature_pending":
-                version.status = "ready_to_sign"
-                version.version += 1
-                version.updated_at = now
-
-        self.repository.atomic(transition)
-
-    def _flag_manual_review(self, tenant_id: str, request_id: str, worker_id: str, reason_code: str) -> None:
-        now = utc_now()
-
-        def transition(state: StoreState) -> None:
-            request = state.signature_requests[(tenant_id, request_id)]
-            if request.manual_review_flagged_at is not None:
-                return
+    def _reconcile(self, original: SignatureRequest, reason_code: str | None, lookup: str | None) -> bool:
+        def transition(state: StoreState) -> bool:
+            now = utc_now()
+            tenant_id = original.tenant_id
+            request = state.signature_requests.get((tenant_id, original.id))
+            # An established query can write a receipt without changing the request version.
+            if request is None or request.provider_transaction_id != original.provider_transaction_id:
+                return False
+            if not late_success(request, lookup) and (request != original or request.status != "pending"
+                    or request.expires_at > now or request.manual_review_flagged_at is not None
+                    or established(state, request)):
+                return False
+            if reason_code is None:
+                request.status = "expired"
+                request.version += 1
+                request.updated_at = now
+                version = state.versions.get((tenant_id, request.report_version_id))
+                if version and version.status == "signature_pending":
+                    version.status = "ready_to_sign"
+                    version.version += 1
+                    version.updated_at = now
+                return True
             request.manual_review_flagged_at = now
             request.version += 1
             request.updated_at = now
+            if lookup is not None:
+                observe(state, request, "00000000-0000-0000-0000-000000000002", "expiry", lookup, now)
             state.audit_events.append(
                 AuditEvent(
                     id=new_id(), tenant_id=tenant_id, actor_id="00000000-0000-0000-0000-000000000002", purpose="operations",
@@ -325,5 +321,6 @@ class SignatureExpiryReconciler:
                     reason_code=reason_code,
                 )
             )
+            return True
 
-        self.repository.atomic(transition)
+        return self.repository.atomic(transition)

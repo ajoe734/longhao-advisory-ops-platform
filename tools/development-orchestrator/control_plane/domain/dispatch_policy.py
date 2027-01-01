@@ -241,6 +241,106 @@ def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, 
     return snapshot
 
 
+ACCEPTANCE_REVIEW_HANDOVER_FIELDS = (
+    "original_reviewer",
+    "handed_over_to",
+    "handed_over_at",
+    "handed_over_by",
+    "handover_id",
+)
+
+
+def _candidate_reviewer_moves(
+    task: Mapping[str, Any], since: datetime | None = None
+) -> list[Mapping[str, Any]] | None:
+    """The recorded changes of the reviewer seat of this candidate, or None if malformed.
+
+    Records are only ever appended and stay when a new candidate comes. Those of
+    earlier ones stand in front, by Supervisor and in order, and are older than the first
+    change for this one and than ``since``.
+    """
+    records = task.get("seat_fallbacks")
+    if records is None:
+        return []
+    if not isinstance(records, list) or any(
+        not isinstance(row, Mapping) or row.get("seat") not in ("owner", "waiting_for", "reviewer")
+        for row in records
+    ):
+        return None
+    moves, last = [row for row in records if row["seat"] == "reviewer"], None
+    while moves and moves[0].get("candidate_sha") != task.get("candidate_sha"):
+        move = moves.pop(0)
+        at = _parse_aware_timestamp(move.get("at"))
+        if at is None or move.get("by") != "Supervisor" or (last is not None and at < last) or (since is not None and at > since):
+            return None
+        last = at
+    first = _parse_aware_timestamp(moves[0].get("at")) if moves else None
+    return None if moves and last is not None and (first is None or first < last) else moves
+
+
+def _reviewer_seat_intervals(
+    task: Mapping[str, Any], *, since: datetime | None = None, require_chain: bool = False
+) -> list[tuple[str, datetime | None, datetime | None]] | None:
+    """Chronological ``(holder, start, end)`` intervals for this candidate's reviewer seat."""
+    holder, current = _candidate_review_authority(task), task.get("reviewer")
+    moves = _candidate_reviewer_moves(task, since)
+    if holder is None or moves is None:
+        return None
+    if not moves:
+        if require_chain or holder != current:
+            return None
+        return [(holder, None, None)]
+    if not _verified_reviewer_seat_chain({**task, "seat_fallbacks": moves}, holder, current):
+        return None
+    intervals: list[tuple[str, datetime | None, datetime | None]] = []
+    start: datetime | None = None
+    for move in (*moves, None):
+        end = _parse_aware_timestamp(move["at"]) if move is not None else None
+        intervals.append((holder, start, end))
+        holder, start = (move["current"] if move is not None else None), end
+    return intervals
+
+
+def verified_acceptance_review_handover(
+    task: Mapping[str, Any],
+    request: Mapping[str, Any],
+    requested_at: datetime,
+    *,
+    until: datetime | None = None,
+) -> bool:
+    """Verify a Supervisor-recorded reviewer handover against the candidate seat chain."""
+    if is_failed_evidence_request(request):
+        return False
+    if any(not _is_trimmed_non_empty(request.get(key)) for key in ACCEPTANCE_REVIEW_HANDOVER_FIELDS):
+        return False
+    if request["handed_over_by"] != "Supervisor" or request["handed_over_to"] != request.get("reviewer"):
+        return False
+    handed_over_at = _parse_aware_timestamp(request["handed_over_at"])
+    if handed_over_at is None or handed_over_at < requested_at:
+        return False
+    if until is not None and until < handed_over_at:
+        return False
+    intervals = _reviewer_seat_intervals(task, since=requested_at, require_chain=True)
+    if intervals is None:
+        return False
+    original_reviewer = request["original_reviewer"]
+    had_at_request = any(
+        holder == original_reviewer
+        and (start is None or start <= requested_at)
+        and (end is None or requested_at <= end)
+        for holder, start, end in intervals
+    )
+    if not had_at_request:
+        return False
+    handed_over_to = request["handed_over_to"]
+    return any(
+        holder == handed_over_to
+        and start == handed_over_at
+        and ((until is None and end is None) or (until is not None and (end is None or until <= end)))
+        for holder, start, end in intervals[1:]
+    )
+
+
 def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Fail closed on incomplete, foreign or drifted request metadata."""
     request = task.get("acceptance_review_request")
@@ -252,12 +352,19 @@ def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | No
     if any(not isinstance(request.get(key), str) or not request[key].strip()
            for key in ("request_id", "requested_at", "reason", "evidence_ref")):
         return None
-    if not isinstance(request.get("requested_by"), str) or request["requested_by"] not in {task["owner"], task["reviewer"], "Supervisor"}:
+    requested_at = _parse_aware_timestamp(request.get("requested_at"))
+    if requested_at is None:
         return None
-    try:
-        if datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00")).tzinfo is None:
+    has_handover = any(key in request for key in ACCEPTANCE_REVIEW_HANDOVER_FIELDS)
+    if has_handover:
+        if is_failed_evidence_request(request):
             return None
-    except ValueError:
+        if not verified_acceptance_review_handover(task, request, requested_at, until=None):
+            return None
+        allowed_requesters = {task["owner"], task["reviewer"], request["original_reviewer"], "Supervisor"}
+    else:
+        allowed_requesters = {task["owner"], task["reviewer"], "Supervisor"}
+    if not isinstance(request.get("requested_by"), str) or request["requested_by"] not in allowed_requesters:
         return None
     return request
 

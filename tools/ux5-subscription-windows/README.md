@@ -1,0 +1,90 @@
+# UX5-SUBSCRIPTION-DEV-9 · S04 雙尺寸 Windows Chrome 收證
+
+受測產品固定為 [#782 合併版](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/23ea2716f75d9005f353707b8cdbd6fbc7df1f28) `23ea2716f75d9005f353707b8cdbd6fbc7df1f28`（M）。[工作流](../../.github/workflows/ux5-subscription-windows.yml) 分開 checkout 產品和工具。工具取同庫 PR 的 head 或手動派送的完整 SHA。每次執行分列產品、工具、run 和 attempt，核對兩個工作樹的 HEAD 與乾淨狀態，並在版面測試前後、補拍後核對同一份建置摘要。
+
+接回 [UX5-SUBSCRIPTION 工作包](../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 和[母卡 §11.83](../../tests/modules/ux5_subscription/ux5-subflow-behavior.md)。工具候選、同輪 Windows 原件、退出碼及快檢結果見本卡 PR 與 handoff。審查時以該候選和該次執行的原件為準。原卡分工仍須核對 M 並正式登錄 `operational_acceptance_sha`、`ux_v5_acceptance_report`，本卡不代登錄。
+
+## 如何判讀
+
+`collect`、`verify`、`verdict` 使用相同判決。任一尺寸的失敗或未執行都會使工作流失敗。工作流在收證失敗後仍重驗收據、檢查 checkout、上傳全部已產生的檔案，最後再執行判決。
+
+|退出碼|判定|
+|---|---|
+|0|工具檢查通過，原版面測試兩案與專屬狀態 26 列全部通過|
+|1|產品有 `failed`，或有 `not_run`（包括略過、缺少整個狀態）。兩者並存時總判決為 `failed`，逐列保留各自分類|
+|2|工具或原件有誤，例如混版、缺圖、錯誤摘要、無法重算或 TAP 自相矛盾。不得據此判定產品通過|
+
+先看產物 `ux5-subscription-chrome-<run>-<attempt>` 的 `evidence/report.md`，再按尺寸、狀態核對下列檔案。
+
+- `revisions.txt`、`console.txt`、`verify.txt` 位於產物根目錄。收據摘要另取自同一輪 Actions 的 Collect 日誌。
+- `evidence/receipt.json` 含兩種判決、失敗原因、步驟、逐項斷言、逐圖及各原件 SHA-256。`run.json`、`driver.json`、`browser.json` 記錄執行身分、建置、退出碼與瀏覽器。
+- `evidence/layout.tap` 與 `layout-<M>/` 來自未改動的[產品測試](../../apps/admin/tests/subscription-layout.test.mjs)。1440×900、1280×800 各 13 張 PNG，另驗鍵盤操作、焦點、轉派成功與 403、412、503、斷線查回。原測試若中途失敗，保留 TAP 及已產生的圖並列出缺件。
+- `evidence/<狀態>-<寬度>.json` 各有 `steps`、`calls`、`shots` 和錯誤。記錄瀏覽器實際 API 方法、路徑、請求內容、HTTP 狀態和回應 JSON，排除授權標頭與身分目錄。圖名為 `<狀態>-<寬度>-<步驟>.png`。同一狀態的相同步驟畫面或與同尺寸版面圖位元相同時，按摘要指向原圖。兩個狀態不能共用一張圖。等待逾時留下失敗畫面及最後操作，繼續下一案。
+
+## 每個尺寸的 13 個專屬狀態
+
+依[畫面清單](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)的 `specific_states` 順序，每案在新瀏覽器情境操作。兩種尺寸各有 27 個截圖步驟，逐步核對角色、路徑、可見文字、控制項、視窗、`zh-TW`、`zh-Hant`、`Asia/Taipei`。原版面測試使用繁中頁面情境，原生日期欄依 Chrome 介面語言顯示。補拍另設瀏覽器語言為繁中。
+
+|畫面|狀態與檔名前綴|必要觀察|
+|---|---|---|
+|S04.1|正常自動推進 `auto`|無阻塞，等待服務起始，到期自動重驗，無手動通過鈕|
+|S04.1|款項待查 `payment`|只有財會收款阻塞，帶原款項 ID，提示勿再付款，不揭露 AML 原因|
+|S04.1|簽署結果未知 `signature`|查原簽署事件、最後查詢時間，查明前不能重簽|
+|S04.1|前台未開通 `website`|內部權益有效，網站待查原回執，無須再簽或付款|
+|S04.1|資料載入錯誤 `outage`|同一申辦由 200 轉 503 再恢復 200，錯誤時保留最後成功時點|
+|S04.2|待決定 `undecided`|待決原因、三種選擇，未選不能送出|
+|S04.2|客戶更新條件 `changed`|版本 7 轉 10，保留草稿，重載前禁止送出|
+|S04.2|暫無合格容量 `capacity`|沒有安排禁止承接，較晚起始須填同意證據|
+|S04.2|無權限 `denied`|等待原案 GET 200 和「轉授權角色接手」可用，無決定權，財會不得替代承接|
+|S04.3|等待客戶同意 `consent`|新費用尚未生效，原服務有效，可取消新價|
+|S04.3|終止已生效，退款待查 `refund`|權益截止，退款可查，沒有恢復服務操作|
+|S04.3|續約尚未開始 `upcoming`|舊期間與新期間各自顯示日期、使用及等待狀態|
+|S04.3|原契約仍並行 `parallel`|單約終止仍保留另一契約的有效權益|
+
+## 離線重驗
+
+使用 Node 22.23.5、Python 3.12、`PyYAML==6.0.3`、`jsonschema==4.26.0`。下列檢查不啟動瀏覽器或服務。在工具 checkout 根目錄執行。如有獨立產品 checkout，將 `PRODUCT_ROOT` 設為 M 的絕對路徑。
+
+```sh
+cd tools/ux5-subscription-windows
+node --check subscription.mjs
+node --test test_subscription.mjs
+python3 -B -m unittest -v test_receipt
+```
+
+瀏覽器僅由託管 Windows 工作流執行。同庫對 dev 的 PR 改動本目錄或工作流會自動觸發，也可在 Actions 手動派送。獨立重驗時，在同一工具 SHA 的儲存庫根目錄，從該輪 Actions 記錄取得 `TOOL`、`RUN`、`ATTEMPT` 和 Collect 印出的 `Receipt SHA256`（`DIGEST`）。下載時只選該輪產物，另核對 GitHub 回報的 ZIP 摘要。
+
+```sh
+M=23ea2716f75d9005f353707b8cdbd6fbc7df1f28
+test "$(git rev-parse HEAD)" = "$TOOL" || exit 2
+OUT=$(mktemp -d)
+gh run download "$RUN" -n "ux5-subscription-chrome-$RUN-$ATTEMPT" -D "$OUT"
+python3 -B tools/ux5-subscription-windows/run_subscription.py verdict \
+  --output "$OUT/evidence" --product-sha "$M" --tool-sha "$TOOL" \
+  --run "$RUN" --attempt "$ATTEMPT" --sha256 "$DIGEST"
+```
+
+## 修復及證據對照
+
+基底 `7f86d7d1756df72b064076a643eed4cac95ded2c` 含 DEV-8 合併 `132eebcc6e3500fcffbb3bcc6a40b5c05a5e31a3`。下表的離線案例驗工具邏輯，Windows 結果另由同候選原件確認。
+
+|觸發情境|依據與修正|離線重驗|
+|---|---|---|
+|舊收據 12 過 1 敗仍獲放行|工作流與 `run_subscription.py` 的 `identity`、`main`、`verdict` 統一嚴格判決|下方歷史收據重現。新模擬包只有轉派缺失時三入口均退出 1，見 `test_all_commands_return_strict_exit_codes`|
+|抽屜出現時仍在載入|M 的 `SubscriptionApplicationScreen` 延遲掛載 `AcceptanceScreen`，經 `useAcceptanceTransfer` 和 `StatePanel` 顯示操作。`subscription.mjs` 的 `operations` 先監聽正確申辦的 company-acceptance，再點擊，等 GET 200 及按鈕可用才截圖|JS 驗等待順序、錯誤方法、狀態、路徑、按鈕缺失或停用。Python 重算兩尺寸 HTTP 與操作紀錄|
+|缺少小尺寸、混用原件或竄改斷言|`observeState`、`evaluate`、`summarize`、`verify` 逐尺寸核對清單、原圖與摘要|JS 逐欄移除必要觀察。Python `Receipt` 驗混版、跨尺寸、缺圖、缺斷言、異常 TAP、略過、錯摘要與失敗封存。兩側核對工作流參數與退出碼|
+
+### DEV-8 歷史原件
+
+保留 [run 53121526555，attempt 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53121526555)，Chrome 159.0.8154.59。產品 `18fa6b77ae42e27f3bc12a7f709d011ba43b42c8`，工具 `e25562631ca2e31356bdfcb3aa6e18abac967a5a`。產物 `ux5-subscription-chrome-53121526555-1`（18393079854，保留 90 天）。
+
+- ZIP SHA-256 為 `8bc55e259233effcfdf672098470d481acaf9bc12c59b8e54b8d2296b071e18d`。
+- 收據 SHA-256 為 `de1cda46df97b04f25f4b9d226d063385c46f87150ef87791ed1973c2c7c9d73`。
+- 本輪下載重核兩個摘要。舊產品版面兩案通過，專屬狀態僅 1440×900，12 過、1 敗、0 未跑。契約營運開啟 S04.2 只有關閉按鈕。以基底工具和原參數重跑，舊工作流末步退出 0，舊嚴格判決退出 1。修正 `7120a3b317dbb4809cb5da415a4b8b7dba6d603e` 的 `verdict` 讀取原收據回 1，整包以 M 重驗因版本不符退出 2。歷史結果不轉算至 M。
+- DEV-8 合併候選的另一輪 [53150370415／1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53150370415) 亦綁舊產品，工具 `1c8b07a660576d803bdfd2c22b83e0dd1db87f47`，產物 18406590355。兩輪各自留存。
+
+本工具只改收證工作流和此目錄，沒有契約或 migration 變更。操作使用合成身分和瀏覽器攔截回應，補拍不送出命令。結果不涵蓋真實後端、正式公司政策、職務目錄、網站或 provider 接線。退款僅觀察 S04.3 既有畫面，退款寫入及 G2 由 UX5-REFUND 負責。
+
+### DEV-9 第一輪工具錯誤與修正
+
+[53186776388／1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53186776388) 綁工具 `7b9ab690675d14d9ec3b3e7f6c112c171c451174`。版面兩案通過，26 列補拍因 `observeState` 呼叫 `capture` 漏傳 `dist` 而無法開頁。三入口均退出 2，產物 18419418818 保留失敗原件，產品無法判定。以 `node --test --test-name-pattern='loads the supplied build' test_subscription.mjs` 在瀏覽器邊界使用替身，實際經過兩個函式與路由。修前重現 `ReferenceError: dist is not defined` 退出 1，補傳同一建置路徑後兩尺寸均取對 index.html，退出 0。後續 Windows 需整輪重收。

@@ -18,9 +18,22 @@ class SignatureSessionHandle:
 class SignatureProviderPort(Protocol):
     is_fake: bool
 
-    def create_session(self, *, report_version_id: str, bundle_sha256: str, signer_subject_ref: str) -> SignatureSessionHandle: ...
+    def create_session(
+        self, *, report_version_id: str, bundle_sha256: str, signer_subject_ref: str,
+        signature_request_id: str | None = None,
+    ) -> SignatureSessionHandle: ...
 
     def lookup(self, provider_transaction_id: str) -> str: ...
+
+
+class SessionFinderPort(Protocol):
+    """Optional for a provider: find a session whose creation response was lost. None means it never existed.
+
+    Without it a lost response stays unknown until the provider's own callback."""
+
+    def find_session(
+        self, *, signature_request_id: str, report_version_id: str, bundle_sha256: str,
+    ) -> SignatureSessionHandle | None: ...
 
 
 class FakeSignatureProvider:
@@ -30,19 +43,42 @@ class FakeSignatureProvider:
 
     def __init__(self) -> None:
         self._sessions: dict[str, str] = {}
+        self._handles: dict[str, tuple[str, str, SignatureSessionHandle]] = {}
         self.failure_mode: str | None = None
 
-    def create_session(self, *, report_version_id: str, bundle_sha256: str, signer_subject_ref: str) -> SignatureSessionHandle:
+    def create_session(
+        self, *, report_version_id: str, bundle_sha256: str, signer_subject_ref: str,
+        signature_request_id: str | None = None,
+    ) -> SignatureSessionHandle:
         if self.failure_mode == "timeout":
             raise DependencyUnavailableError("signature provider timed out", code="signature_provider_timeout")
         transaction_id = new_id()
         self._sessions[transaction_id] = "pending"
-        return SignatureSessionHandle(
+        handle = SignatureSessionHandle(
             provider="synthetic-signature-provider",
             provider_transaction_id=transaction_id,
             redirect_url=f"https://signature-provider.invalid/sessions/{transaction_id}",
             expires_at=utc_now() + timedelta(hours=1),
         )
+        if signature_request_id is not None:
+            self._handles[signature_request_id] = (report_version_id, bundle_sha256, handle)
+        if self.failure_mode == "lost_response":
+            raise DependencyUnavailableError("signature provider response was lost", code="signature_provider_timeout")
+        return handle
+
+    def find_session(
+        self, *, signature_request_id: str, report_version_id: str, bundle_sha256: str,
+    ) -> SignatureSessionHandle | None:
+        if self.failure_mode == "timeout":
+            raise DependencyUnavailableError("signature provider timed out", code="signature_provider_timeout")
+        found = self._handles.get(signature_request_id)
+        if found is None or (found[0], found[1]) != (report_version_id, bundle_sha256):
+            return None
+        return found[2]
+
+    def settle(self, provider_transaction_id: str, state: str) -> None:
+        """Synthetic outcome of a session, for example ``verified``, ``failed`` or ``cancelled``."""
+        self._sessions[provider_transaction_id] = state
 
     def lookup(self, provider_transaction_id: str) -> str:
         return self._sessions.get(provider_transaction_id, "not_found")

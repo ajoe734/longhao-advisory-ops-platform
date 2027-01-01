@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 from typing import Any, Callable, ContextManager, Iterator, Mapping
 
@@ -1346,6 +1347,25 @@ def _antigravity_has_success(path: Path) -> bool:
     return success
 
 
+def _ended_without_report(worker: Mapping[str, Any], result_path: Path) -> bool:
+    """Codex leaves an empty result file when it ends without a last message, as it does at a usage limit.
+
+    Only a process that is known to be gone cannot fill it any more, so the file is looked at after that.
+    One whose report was taken over had something in it.
+    """
+    if (
+        worker.get("mode") != "codex" or not is_terminal_worker(worker) or end_is_unknown(worker)
+        or not (names_a_process(worker) or worker.get("stopped_pid")) or worker_pid_alive_or_unknown(worker)
+        or worker.get("consumed_result_id") or worker.get("consumed_report_id")
+    ):
+        return False
+    try:
+        found = os.stat(result_path)
+    except OSError:
+        return False
+    return stat.S_ISREG(found.st_mode) and found.st_size == 0
+
+
 def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any], *, retain_receipt: bool = False) -> bool:
     """An advertised result must be readable and match this run's consumption record.
 
@@ -1369,7 +1389,7 @@ def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any], *, retain
         else:
             reported = worker_reported_outcome(worker_dict)
             if reported is None:
-                return True
+                return not _ended_without_report(worker, result_path)
     if reported is None and worker.get("mode") == "antigravity" and raw_log_path:
         try:
             # Match the supervisor's tail reader even for long logs or mixed stderr.

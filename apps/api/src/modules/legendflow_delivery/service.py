@@ -1068,16 +1068,20 @@ class LegendflowDeliveryService:
         report_version_id: str | None = None, signature_id: str | None = None,
     ) -> Callable[[StoreState], DispatchSummary]:
         """Resolve external authorities before the consumer's single local commit."""
-        snapshot = self.publications.get(tenant_id, publication_id)
-        if (snapshot.publication_id != publication_id
-                or report_version_id is not None and snapshot.report_version_id != report_version_id
-                or signature_id is not None and snapshot.signature_id != signature_id):
-            raise ConflictError("publication authority mismatch", code="publication_mismatch")
-        recipient_rows = self.recipients_port.recipients(tenant_id, publication_id)
-        now = self._clock()
-        checks = []
-        for recipient in recipient_rows:
-            try:
+        try:
+            snapshot = self.publications.get(tenant_id, publication_id)
+            if (snapshot.publication_id != publication_id
+                    or report_version_id is not None and snapshot.report_version_id != report_version_id
+                    or signature_id is not None and snapshot.signature_id != signature_id):
+                raise ConflictError("publication authority mismatch", code="publication_mismatch")
+            recipient_rows = self.recipients_port.recipients(tenant_id, publication_id)
+            now = self._clock()
+            checks = []
+            for recipient in recipient_rows:
+                # Frozen exclusions have no live entitlement projection to retry.
+                if not recipient.eligible:
+                    checks.append((recipient, False, None, False))
+                    continue
                 right = self.entitlements.current(tenant_id, recipient.entitlement_id)
                 entitled = (
                     right.entitlement_id == recipient.entitlement_id and right.customer_id == recipient.customer_id
@@ -1085,12 +1089,13 @@ class LegendflowDeliveryService:
                     and self.publications.permits(tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id)
                 )
                 decision_id = right.decision_id
-            except DependencyUnavailableError:
-                entitled, decision_id = False, None
-            readable = recipient.eligible and entitled and self.publications.report_readable(
-                tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id, now,
-            )
-            checks.append((recipient, entitled, decision_id, readable))
+                readable = entitled and self.publications.report_readable(
+                    tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id, now,
+                )
+                checks.append((recipient, entitled, decision_id, readable))
+        except OSError as exc:
+            # The event consumer retries without committing any recipient or inbox receipt.
+            raise DependencyUnavailableError("dispatch authority unavailable") from exc
 
         def mutate(state: StoreState) -> DispatchSummary:
             existing = state.publications.get((tenant_id, publication_id))
@@ -1309,12 +1314,12 @@ class LegendflowDeliveryService:
 
         if not prep.lookup_only:
             reason = None
+            unavailable = None
             if not prep.notice_decision:
+                dependency = "entitlement_lookup_unavailable"
                 try:
                     entitlement = self.entitlements.current(tenant_id, prep.entitlement_id)
-                except DependencyUnavailableError:
-                    entitlement = None
-                else:
+                    dependency = "publication_lookup_unavailable"
                     if (entitlement.entitlement_id != prep.entitlement_id or entitlement.customer_id != prep.customer_id
                             or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
                             or entitlement.valid_until <= self._clock()
@@ -1327,6 +1332,17 @@ class LegendflowDeliveryService:
                                 or not self.publications.report_readable(
                                     tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, self._clock())):
                             reason = "report_not_readable"
+                except (DependencyUnavailableError, OSError) as exc:
+                    # A supervised resend after definitive provider rejection
+                    # authorizes only the link verified at redrive. A vanished
+                    # link stops that resend. Unsent jobs retain their retry key.
+                    if (prep.generation and isinstance(exc, DependencyUnavailableError)
+                            and exc.code == "report_digest_missing"):
+                        reason = "report_not_readable"
+                    elif isinstance(exc, DependencyUnavailableError) and exc.code == "decision_conflict_pending":
+                        unavailable = exc.code
+                    else:
+                        unavailable = dependency
 
             def mark_sending(state: StoreState) -> JobOutcome | None:
                 # A receipt or reconciliation may have won during any authority check,
@@ -1341,8 +1357,24 @@ class LegendflowDeliveryService:
                 if prep.notice_decision:
                     state.provider_pending[tenant_id, job_id] = PendingSend(checked_at, prep.notice_decision)
                     return None
-                if entitlement is None:
-                    dead = self._fail_job(job, "entitlement_lookup_unavailable", checked_at)
+                if unavailable == "decision_conflict_pending":
+                    # Supervisor review can outlast the technical retry budget.
+                    # Release the lease without spending an attempt or starting a send.
+                    job.status, job.lease_owner, job.lease_until = "retry", None, None
+                    job.last_error_code, job.updated_at = unavailable, checked_at
+                    job.next_attempt_at = checked_at + timedelta(seconds=30)
+                    return JobOutcome(job.id, job.message_id, "unknown")
+                if unavailable:
+                    dead = self._fail_job(job, unavailable, checked_at)
+                    if dead:
+                        # No send was started. Surface exhaustion to S07.2 and the
+                        # existing supervised redrive without inventing a provider attempt.
+                        message = state.deliveries[tenant_id, job.message_id]
+                        message.status = "failed"
+                        message.last_error_code = unavailable
+                        message.version += 1
+                        message.updated_at = checked_at
+                        self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=checked_at)
                     return JobOutcome(job.id, job.message_id, "dead_letter" if dead else "unknown")
                 if reason or entitlement.valid_until <= checked_at:
                     message = state.deliveries[tenant_id, job.message_id]
@@ -1710,12 +1742,12 @@ class LegendflowDeliveryService:
         tenant_id = message.tenant_id
         try:
             status = self.entitlements.current(tenant_id, message.entitlement_id)
+            if (status.entitlement_id == message.entitlement_id and status.customer_id == message.customer_id
+                    and status.state in _ACTIVE_ENTITLEMENT_STATES and status.valid_until > now
+                    and self.publications.permits(tenant_id, message.publication_id, message.customer_id, message.entitlement_id)):
+                return status.valid_until
         except DependencyUnavailableError:
             return None
-        if (status.entitlement_id == message.entitlement_id and status.customer_id == message.customer_id
-                and status.state in _ACTIVE_ENTITLEMENT_STATES and status.valid_until > now
-                and self.publications.permits(tenant_id, message.publication_id, message.customer_id, message.entitlement_id)):
-            return status.valid_until
         return None
 
     @staticmethod

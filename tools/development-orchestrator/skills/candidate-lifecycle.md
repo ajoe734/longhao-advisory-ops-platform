@@ -114,8 +114,11 @@ Requests and decisions are recorded in the existing append-only activity log.
 
 A merged task in `acceptance` can change its owner through the ordinary `reassign`
 command. The reviewer, status, candidate, generation, branches, CI, merge and all
-acceptance requirements and evidence stay as recorded. Changing the reviewer in
-`acceptance` is not supported. `assign` cannot change either role in `acceptance`.
+acceptance requirements and evidence stay as recorded. When no pending acceptance
+review request exists, changing the reviewer in `acceptance` is refused; when a
+pending non-`failed_evidence` acceptance review request exists, Supervisor can hand
+that request over to an eligible independent reviewer through the separate `reassign`
+path described below. `assign` cannot change either role in `acceptance`.
 
 Native management does this with `reassign <new-owner> <same-reviewer> <message>`.
 From the CLI, read the task, then bind that exact record:
@@ -301,6 +304,70 @@ snapshot never matches again, so repeating the command cannot hand the task over
 
 `TASK_CLAIM_SNAPSHOT` also binds an ordinary `reassign` when it is supplied, and `next`
 is then kept in the same way. Without it, ordinary reassignment works as before.
+
+### Handing over a pending acceptance review to another reviewer
+
+When a merged task in `acceptance` has a pending non-`failed_evidence`
+`acceptance_review_request` bound to the current candidate (for example, because the
+assigned reviewer exhausted quota), Supervisor can hand that review over to another
+eligible independent reviewer while keeping the owner unchanged:
+
+```sh
+export AI_NAME=Supervisor
+CLAIM="$("$STATUS_CLI" show "$TASK_ID" --claim-snapshot)"
+TASK_EXPECTED_OWNER="$OWNER" TASK_EXPECTED_REVIEWER="$OLD_REVIEWER" TASK_CLAIM_SNAPSHOT="$CLAIM" \
+  "$STATUS_CLI" reassign "$TASK_ID" "$OWNER" "$NEW_REVIEWER" "$REASON"
+```
+
+The transaction requires `TASK_EXPECTED_OWNER`, `TASK_EXPECTED_REVIEWER`,
+`TASK_CLAIM_SNAPSHOT` and a non-empty reason, and rejects conflicting flags
+(`TASK_REASSIGN_REOPEN`, `TASK_EVIDENCE_REF`, `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO`,
+`ACCEPTANCE_REVIEW_SNAPSHOT_JSON`), `failed_evidence` requests, active holds or open
+blockers, non-`done` downstream tasks bound via `dependency_tracks`, unverified merges,
+owner changes, ineligible reviewers, and any reviewer who worked on the delivery
+(`worked_on_it`, `former_owners` including owner receipts in `worker_outcomes`,
+`_source_independent`, including aliases and commits in the merged range). It reuses
+the same idle-runtime, dispatch-pause and pending-approval checks as owner transfer, and
+rechecks them under the approval and runtime locks before committing board and log
+together.
+
+The handover keeps `owner`, `previous_owners`, `candidate_sha`, `candidate_branch`,
+`candidate_generation`, `candidate_review_handoff`, `reviewed_sha`, `ci_sha`,
+`ci_status`, `merge_sha`, the original approval receipt in `worker_outcomes`,
+`required_acceptance`, `acceptance_evidence`, and the original request's `request_id`,
+`requested_at`, `requested_by`, `reason`, `evidence_ref` and `original_reviewer`. It
+updates `reviewer` and `acceptance_review_request.reviewer` to the new reviewer,
+records `handed_over_to`, `handed_over_at`, `handed_over_by` and `handover_id` on the
+request, and appends a Supervisor-recorded `seat_fallbacks` entry with
+`seat: "reviewer"` bound to `candidate_sha`.
+
+`pending_acceptance_review` and `_is_settled_review` verify the handover against the
+complete `seat_fallbacks` chain for this candidate. Once handed over, the old reviewer
+can no longer settle the request with a late `decline-acceptance-review` or `reopen`,
+and the task remains blocked from owner transfer and completing `record-acceptance`
+until the new reviewer decides. After the new reviewer settles the request (verified
+from `handed_over_at` through `resolved_at` with an unbroken chain), ordinary owner
+transfer and `record-acceptance` become eligible again. No reviewer who approved the
+candidate, held its reviewer seat in `seat_fallbacks`, or decided any acceptance review
+for this candidate may later take the owner seat. Quota exhaustion can justify a
+handover. It provides no acceptance evidence. Supervisor cannot decide, approve or
+record acceptance in place of the reviewer.
+
+To compare the board with an installed management release, run the following
+from `tools/development-orchestrator` in a clean shell. Point `DEVELOPMENT_SUPERVISOR_DIR`
+at the directory containing the installed `native.py`.
+
+```sh
+DEVELOPMENT_SUPERVISOR_DIR="$HOME/.local/share/development-supervisor/active" \
+  python3 -B -m unittest -v control_plane.tests.test_acceptance_reviewer_handover.ManagementHandoverProbeTests
+```
+
+Both cases exercise `reassign` on temporary boards. With the directory set, they
+also check the installed entry point's first refusal and compare the board and log
+byte for byte. The current management checks reject a pending handover with
+`acceptance is not transferable` and a same-seat continuation with
+`unchanged assignment`. A passing board test alone cannot establish support
+in management.
 
 ### Continuing a declined failed-evidence review
 

@@ -3672,3 +3672,157 @@ class CardPriorityDispatchTests(EvidenceOutputIsolation, unittest.TestCase):
                 [event["task_id"] for event in self._read_queue_events(queue_path)],
                 ["TASK-P1", "TASK-UNMARKED", "TASK-P3"],
             )
+
+
+class AcceptanceReviewerHandoverRuntimeTests(
+    __import__("control_plane.tests.test_acceptance_collection_transfer", fromlist=["AcceptanceCollectionBoard"]).AcceptanceCollectionBoard,
+):
+    """Isolated dispatch tests proving only the new reviewer is dispatched once and late rulings fail."""
+
+    def _dispatcher_config(self):
+        place = self.root.parent
+        agents = {}
+        for name in ("Antigravity2", "Claude2", "Codex", "Claude", "Gemini"):
+            agents[name.lower()] = {
+                "id": name.lower(),
+                "display_name": name,
+                "provider": name.lower(),
+                "adapter": "file_inbox",
+                "file_inbox_path": str(place / "inbox" / f"{name.lower()}.md"),
+            }
+        return {
+            **self.config,
+            "providers": {name.lower(): {} for name in ("Antigravity2", "Claude2", "Codex", "Claude", "Gemini")},
+            "paths": {
+                **self.config["paths"],
+                "state_file": str(self.runtime),
+                "event_queue": str(place / "events.jsonl"),
+                "activity_log": str(place / "dispatch-log.jsonl"),
+                "task_briefs_dir": str(self.briefs),
+            },
+            "agents": agents,
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+                "handoffs_path": "handoffs",
+            },
+            "events": {"enqueue_runtime_events": True, "watch_assignee_changes": True, "review_statuses": ["review"]},
+            "branch_strategy": {"worker_worktrees": {"enabled": True, "root": str(self.auto)}},
+        }
+
+    def test_handover_retires_old_queue_dispatches_new_reviewer_once_and_rejects_late_ruling(self) -> None:
+        from control_plane.tests.test_acceptance_collection_transfer import NEW, OLD, REVIEWER, TASK
+        from control_plane.infra import runtime_repo
+
+        snap = self.api.review_request_snapshot(self.task(), None)
+        res = self.command(
+            "request-acceptance-review",
+            [TASK, "Verify F-E01", "docs/e.md"],
+            OLD,
+            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snap),
+        )
+        self.assertTrue(res.ok, res.error)
+        req_id = self.task()["acceptance_review_request"]["request_id"]
+        old_snap_json = json.dumps(snap)
+
+        config = self._dispatcher_config()
+        rt_state = runtime_repo.load_runtime_state(config)
+        deliver_mock = mock.Mock(
+            side_effect=lambda req: DeliveryResult(
+                True, req.agent_id, req.provider, req.agent_id, True, False, run_id=f"run-{req.agent_id}-1"
+            )
+        )
+        with (
+            mock.patch.dict(
+                "os.environ",
+                {"ORCH_STATUS_ROOT": str(self.root), "ORCH_CANONICAL_ROOT": str(self.root)},
+            ),
+            mock.patch.object(supervisor, "build_adapter") as adapter_factory,
+        ):
+            adapter_factory.return_value.deliver = deliver_mock
+            # Queue dispatch for the original reviewer before handover.
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, rt_state, provider_report={}))
+            runtime_repo.save_runtime_state(config, rt_state)
+
+            # Hand over the pending acceptance review to Claude.
+            handover = self.command(
+                "reassign", [TASK, OLD, "Claude", "Quota exhausted"], "Supervisor", **self.binding()
+            )
+            self.assertTrue(handover.ok, handover.error)
+            new_snap = self.api.review_request_snapshot(self.task(), None)
+            self.assertEqual(new_snap["reviewer"], "Claude")
+
+            # First process_queue retires the stale Codex event without delivering it.
+            self.assertTrue(supervisor.process_queue(config, rt_state, provider_report={}))
+            self.assertEqual(deliver_mock.call_count, 0)
+            # Next tick dispatches and delivers only Claude once.
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, rt_state, provider_report={}))
+            self.assertTrue(supervisor.process_queue(config, rt_state, provider_report={}))
+            runtime_repo.save_runtime_state(config, rt_state)
+
+            self.assertEqual(deliver_mock.call_count, 1)
+            delivered = deliver_mock.call_args.args[0]
+            self.assertEqual(delivered.agent_id, "claude")
+            self.assertEqual(delivered.metadata["dispatch_role"], "reviewer")
+            self.assertEqual(delivered.metadata["dispatch_access"], "evidence_only")
+            self.assertIn(req_id, delivered.message)
+            self.assertIn('"reviewer": "Claude"', delivered.message)
+
+            # Second tick must not re-dispatch Claude.
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, rt_state, provider_report={}))
+            self.assertFalse(supervisor.process_queue(config, rt_state, provider_report={}))
+            self.assertEqual(deliver_mock.call_count, 1)
+
+            # Late decline/reopen by old reviewer (fenced or direct) must be rejected.
+            old_env = {
+                "ORCH_RUN_ID": "old-codex-run",
+                "ORCH_DISPATCH_ROLE": "reviewer",
+                "ORCH_DISPATCH_TASK_ID": TASK,
+                "ORCH_DISPATCH_AGENT": REVIEWER,
+                "ORCH_DISPATCH_CANDIDATE_SHA": self.candidate,
+                "ORCH_DISPATCH_CANDIDATE_GENERATION": self.task()["candidate_generation"],
+                "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": old_snap_json,
+                "ACCEPTANCE_REVIEW_REQUEST_ID": req_id,
+            }
+            self.assert_refused(
+                lambda: self.command("decline-acceptance-review", [TASK, req_id, "late"], REVIEWER, **old_env),
+                "Worker assignment changed",
+            )
+            self.assert_refused(
+                lambda: self.command("reopen", [TASK, "late"], REVIEWER, **old_env),
+                "Worker assignment changed",
+            )
+            self.assert_refused(
+                lambda: self.command(
+                    "decline-acceptance-review", [TASK, req_id, "late"], REVIEWER,
+                    ACCEPTANCE_REVIEW_SNAPSHOT_JSON=old_snap_json, ACCEPTANCE_REVIEW_REQUEST_ID=req_id,
+                ),
+                "Only the assigned reviewer",
+            )
+
+            # Dispatched new reviewer settles the request cleanly.
+            new_env = {}
+            apply_worker_unit_env(new_env, config, "run-claude-1", delivered.metadata)
+            decline = self.command(
+                "decline-acceptance-review", [TASK, req_id, "No repair required"], "Claude",
+                **new_env,
+                ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(new_snap),
+                ACCEPTANCE_REVIEW_REQUEST_ID=req_id,
+            )
+            self.assertTrue(decline.ok, decline.error)
+            self.assertEqual(self.task()["acceptance_review_request"]["state"], "declined")
+            self.assertEqual(self.task()["acceptance_review_request"]["resolved_by"], "Claude")
+
+            # Settle worker and verify next dispatch routes to owner and allows transfer + completion.
+            self.assertTrue(supervisor.poll_workers(config, rt_state, provider_report={}))
+            runtime_repo.save_runtime_state(config, rt_state)
+            self.assertTrue(self.command("reassign", [TASK, NEW, "Claude", "Transfer after ruling"], "Supervisor", **self.binding()).ok)
+            rec = self.command(
+                "record-acceptance", [TASK, "Verified"], NEW,
+                ACCEPTANCE_EVIDENCE_JSON=json.dumps({"operational_acceptance_sha": self.merge}),
+            )
+            self.assertTrue(rec.ok, rec.error)
+            self.assertEqual(self.task()["status"], "done")

@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import UUID
 
@@ -515,6 +516,7 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
     from modules.decision.research_port import DecisionResearchPort
     from modules.publication.audience import resolve_signed_audience
     from modules.report_signature.domain import canonical_hash
+    from modules.research.service import matches_advice
 
     payload = envelope["payload"]
     bundles = world.service("M08", "report_bundles")
@@ -545,6 +547,8 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
         and report_id in v.supporting_report_version_ids and report.source_candidate_id == v.source_candidate_id
     ])
     for version, series in versions:
+        if not matches_advice(world, report, version):
+            continue
         if report.decision_scope and series.strategy_scope_ref != f"{audience.kind}:{audience.portfolio_ref}":
             continue
         if not any(text["channel"] == "legendflow" and version.id in text["recommendation_version_ids"]
@@ -553,6 +557,59 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
         bundles.register(world.tenant_id, report_id, version.id, audience=audience,
                          content_sha256=version.content_sha256, report_content_sha256=report.report_content_sha256,
                          bundle_manifest_sha256=report.bundle_manifest_sha256)
+
+
+def recover_signed_publications(world: SyntheticWorld) -> int:
+    """Publish a signed package once whatever stopped it is repaired. The signature is never asked for again.
+
+    M08 keeps one publication per advice, so a package that already published is left alone. A revoked,
+    replaced, expired or ended package stays stopped.
+    """
+    from longhao_platform.types import utc_now
+    from modules.publication.domain import NotFoundError
+    from modules.research.signing import bundle_ready, decision_stop, replaced_package
+
+    binding, now = world.modules.get("M08"), utc_now()
+    if binding is None or "M07" not in world.modules or world.service("M08", "report_bundles") is None:
+        return 0
+
+    def signed(state: Any) -> list[tuple[Any, dict[str, Any]]]:
+        revoked = {row.signature_id for (tenant, _), row in state.revocations.items() if tenant == world.tenant_id}
+        verified = {row.aggregate_id: row.envelope() for (tenant, _), row in state.outbox.items()
+                    if tenant == world.tenant_id and row.event_type == "report.signature_verified"}
+        return [(row, verified[row.id]) for (tenant, _), row in state.versions.items()
+                if tenant == world.tenant_id and row.status == "signed" and row.id in verified
+                and row.signature_id not in revoked and row.valid_until > now
+                and (tenant, row.source_candidate_id) not in state.superseded_candidates]
+
+    def stopped(state: Any) -> list[tuple[Any, dict[str, Any]]]:
+        """Signature received, nothing published and nothing still working on it."""
+        rows = []
+        for version, envelope in versions:
+            mine = [row for key in version.recommendation_version_ids if (row := state.versions.get((world.tenant_id, key)))]
+            working = any(job.status in {"pending", "retry", "leased"} and job.payload.get("recommendation_version_id")
+                          in version.recommendation_version_ids for job in state.jobs.values())
+            if (mine and not working and (world.tenant_id, version.id) in state.verified_reports
+                    and all(row.valid_until > now and (world.tenant_id, row.id) not in state.publications_by_version for row in mine)):
+                rows.append((version, envelope))
+        return rows
+
+    versions = _read(world, "M07", signed) or []
+    repaired = 0
+    for version, envelope in _read(world, "M08", stopped) or []:
+        if replaced_package(world, version) or decision_stop(world, version):
+            continue
+        if not bundle_ready(world, version):
+            try:
+                project_signed_report_to_m08(world, envelope)
+            except NotFoundError:
+                continue
+        if bundle_ready(world, version):
+            binding.repository.atomic(lambda state: binding.services["service"].apply_report_signature_verified(
+                state, world.tenant_id, envelope["payload"], event_id=envelope["event_id"],
+                correlation_id=envelope["correlation_id"]))
+            repaired += 1
+    return repaired
 
 
 def _entitlement_status(world: SyntheticWorld, entitlement_id: str) -> Any:
@@ -595,7 +652,7 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
                  and version.id in row["recommendation_version_ids"]), None)
     if not text or report.signature_id != publication.signature_id:
         return
-    publications.register(world.tenant_id, PublicationSnapshot(
+    projected = PublicationSnapshot(
         publication_id=publication.id,
         report_version_id=publication.report_version_id,
         signature_id=publication.signature_id,
@@ -607,16 +664,10 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
         report_version_ids=tuple(version.supporting_report_version_ids),
         published_at=publication.published_at or publication.created_at,
         valid_until=publication.valid_until,
-    ))
+    )
     if report.decision_scope and report.decision_scope["portfolio_kind"] == "member":
-        from modules.publication.audience import resolve_signed_audience
-
         def authorized(customer_id, entitlement_id):
-            current = resolve_signed_audience(world, report)
-            return current is not None and any(
-                c.eligible and (c.customer_id, c.entitlement_id) == (customer_id, entitlement_id)
-                for c in current.candidates
-            )
+            return publications.report_eligibility.permits_member(report, customer_id, entitlement_id)
 
         publications.guard(world.tenant_id, publication_id, authorized)
     from uuid import UUID, uuid5
@@ -638,6 +689,53 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
     if report is not None:
         world.service("M09", "report_access").register(
             world.tenant_id, publication.report_version_id, report.bundle_manifest.get("report_content_sha256", ""))
+    # Expose the snapshot last. Until the report store acknowledges the exact digest,
+    # prepare_dispatch must return retry instead of permanently suppressing recipients.
+    publications.register(world.tenant_id, projected)
+
+
+def recover_publication_reading(world: SyntheticWorld) -> None:
+    """Resume a missing projection even after the relay has exhausted its short retry window."""
+    from longhao_platform.types import utc_now
+    from modules.legendflow_delivery.plugin import SyntheticReportEligibility
+    from modules.legendflow_delivery.domain import DependencyUnavailableError
+    from modules.research.signing import decision_stop, replaced_package
+
+    delivery = world.modules.get("M09")
+    publishing = world.service("M08", "service")
+    if not delivery or not delivery.consumer or not publishing:
+        return
+    tenant, now = world.tenant_id, utc_now()
+    events = [event for event in world.events if event["event_type"] == "publication.created"
+              and event["producer"] == "M08" and event["tenant_id"] == tenant]
+    if not events:
+        return
+    pending = delivery.repository.read(lambda state: [
+        event for event in events if (tenant, "M09", "M08", event["event_id"]) not in state.inbox
+    ])
+    for event in pending:
+        payload = event["payload"]
+        report = _read(world, "M07", lambda state: SyntheticReportEligibility._signed_report(
+            state, tenant, payload["report_version_id"], now))
+        if (not report or report.signature_id != payload["signature_id"]
+                or report.bundle_manifest_sha256 != payload["bundle_manifest_sha256"]
+                or replaced_package(world, report) or decision_stop(world, report)):
+            continue
+        scope = report.decision_scope
+        kind, ref = (scope["portfolio_kind"], scope["portfolio_ref"]) if scope else ("research", "")
+        publication = publishing.readable_publication(report, kind, ref, now, for_publication=payload["publication_id"])
+        asset = world.assets.get(report.report_asset_id)
+        if (not publication or publication.audience_snapshot_id != payload["audience_snapshot_id"]
+                or not asset or asset.asset_id != report.report_asset_id
+                or not sha256(asset.content.encode("utf-8")).hexdigest() == asset.sha256 == report.report_content_sha256):
+            continue
+        try:
+            project_publication_to_m09(world, event)
+        except (TimeoutError, DependencyUnavailableError):
+            continue
+        # The original event and inbox key keep dispatch idempotent. M09 still checks
+        # the original recipients, live entitlements and report access before sending.
+        delivery.consumer.consume(event)
 
 
 def project_entitlement_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -746,6 +844,8 @@ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], .
 
 
 def install(world: SyntheticWorld) -> None:
+    world.add_worker("M09.publication_reading_recovery", lambda: recover_publication_reading(world))
+    world.add_worker("M08.signed_publication_recovery", lambda: recover_signed_publications(world))
     for event_type, projections in EARLY_PROJECTIONS.items():
         for projection in projections:
             world.on(event_type, projection, before_consumers=True)

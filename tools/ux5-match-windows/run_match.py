@@ -26,7 +26,7 @@ import xml.etree.ElementTree as ET
 import zlib
 
 HERE = Path(__file__).resolve().parent
-PRODUCT_SHA = "562b9208c53ce31f21b87e36b9c8174ebcdab7f2"
+PRODUCT_SHA = "ec5beb8e535639738e1f5df523523993758eb2ae"
 CATALOG_SHA = PRODUCT_SHA
 TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 VIEWPORT = (1440, 900)
@@ -1893,6 +1893,10 @@ def verify_requests_for_phase(
 
     non_get_indices = [i for i, r in enumerate(reqs) if r.get("method") != "GET"]
     pid = str(phase["id"])
+    if scope == "full" and pid in {"phase_1_eligible", "phase_8_recovery_unknown"}:
+        denial = phase.get("denial")
+        require(isinstance(denial, dict) and all(denial.get(key) is False for key in
+                ("detail", "case_controls", "case_data")), f"{pid} missing proof of case concealment on denial")
     if pid == "phase_1_eligible":
         require(phase.get("unchanged_disabled") is True, "unchanged evaluation must be disabled")
     if scope == "full" and pid in {"phase_1_eligible", "phase_5_impact"}:

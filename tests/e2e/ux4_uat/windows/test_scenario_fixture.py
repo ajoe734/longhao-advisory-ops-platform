@@ -1,4 +1,6 @@
 """Exercise #97's Workbench entrypoint without opening any socket."""
+from dataclasses import replace
+from datetime import datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from uuid import UUID
@@ -8,6 +10,8 @@ import pytest
 
 from longhao_platform.synthetic_seed import Seeder
 from longhao_platform.synthetic_world import existing_world
+from modules.analytics.domain import TAIPEI
+from modules.analytics.service import AnalyticsService
 from qa.test_ux_v4_recovery import act, get, signature_list
 from inspect_receipt import check_scenarios
 from run_windows import build_fixture, environment
@@ -21,6 +25,17 @@ def desktop():
         check_scenarios(plan)
         with TestClient(app) as client:
             yield Seeder(client, existing_world(app.state.runtime)), plan
+
+
+KPI = "/analytics/metrics/unknown_resolution_time/records"
+
+
+def recorded_month(timeline):
+    """Name the Taipei month of the first unknown lookup. Without a period the metric reads the month of the query."""
+    at = min(datetime.fromisoformat(row["at"]) for row in timeline
+             if row["action"] == "query_original" and row["observation"] == "unknown")
+    start = at.astimezone(TAIPEI).date().replace(day=1)
+    return f"?period_start={start}&period_end={(start + timedelta(days=32)).replace(day=1)}"
 
 
 def test_workbench_survives_extra_seeds(desktop):
@@ -93,9 +108,45 @@ def check_revocation(s, plan):
     assert get(client, "signature", uid, actor).status_code == 404
     s.call(actor, "GET", version, expect=(404,))
     assert get(client, "signature", uid, "analyst-reviewer").json()["timeline"] == pending.json()["timeline"]
-    kpi = "/analytics/metrics/unknown_resolution_time/records"
+    kpi = KPI + recorded_month(pending.json()["timeline"])
     s.call(actor, "GET", kpi, expect=(403,))
     assert uid in {r["id"] for r in s.call("analyst-reviewer", "GET", kpi).body["records"]}
+
+
+@pytest.mark.parametrize("recorded, queried, same_month", [
+    ("2026-11-30T16:00:00+00:00", "2026-12-31T15:59:59+00:00", True),
+    ("2026-11-30T15:59:59+00:00", "2026-11-30T16:00:00+00:00", False),
+    ("2026-12-31T15:59:59+00:00", "2026-12-31T16:00:00+00:00", False),
+], ids=["same-month", "next-month", "next-year"])
+def test_unknown_record_is_found_in_its_own_month(desktop, monkeypatch, recorded, queried, same_month):
+    """Taipei month and year ends. Only the two clocks are fixed, and the product still picks the default month."""
+    s, plan = desktop
+    uid, store = plan["X6"]["signature"], s.client.app.state.runtime.store
+    aggregate = store.aggregate
+
+    def recorded_then(tenant, kind, resource):
+        row = aggregate(tenant, kind, resource)
+        if kind != "provider_recovery" or str(resource) != uid:
+            return row
+        return replace(row, state={**row.state, "timeline": [{**entry, "at": recorded} for entry in row.state["timeline"]]})
+
+    def context(service, *args):
+        with patch.object(service, "clock", lambda: datetime.fromisoformat(queried)):
+            return real_context(service, *args)
+
+    real_context = AnalyticsService._context
+    monkeypatch.setattr(store, "aggregate", recorded_then)
+    monkeypatch.setattr(AnalyticsService, "_context", context)
+
+    def found(path):
+        return uid in {r["id"] for r in s.call("analyst-reviewer", "GET", path).body["records"]}
+
+    timeline = get(s.client, "signature", uid, "analyst-reviewer").json()["timeline"]
+    assert found(KPI) is same_month
+    kpi = KPI + recorded_month(timeline)
+    assert found(kpi)
+    s.call("compliance-reviewer", "GET", kpi, expect=(403,))
+    s.call("member-a", "GET", kpi, expect=(403,))
 
 
 def test_taipei_periods_and_recognition(desktop):
