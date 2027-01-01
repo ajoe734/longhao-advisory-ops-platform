@@ -408,6 +408,29 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
         self.assertEqual(self.path.read_bytes(), before_board)
         self.assertEqual(self.log_bytes(), before_log)
 
+    def test_interrupted_handover_log_is_settled_by_next_command(self):
+        original_request, _ = self.request_pending_review()
+        result = self.handover("Claude", message="Quota exhausted")
+        self.assertTrue(result.ok, result.error)
+        after = self.task()
+        handover_id = after["acceptance_review_request"]["handover_id"]
+        entries = [json.loads(line) for line in self.log.read_text().splitlines()]
+        handover_entry = next(e for e in entries if e.get("review_handover_id") == handover_id)
+        # Simulate crash after board save but before log append: drop the log entry and leave sidecar.
+        self.log.write_text("".join(json.dumps(e) + "\n" for e in entries if e.get("review_handover_id") != handover_id))
+        pending_sidecar = self.path.with_name(f".{self.path.name}.owner-transfer")
+        pending_sidecar.write_text(json.dumps([handover_entry, {"older_segments": []}]))
+        self.assertTrue(self.command("sync", []).ok)
+        self.assertFalse(pending_sidecar.exists())
+        recovered = [json.loads(line) for line in self.log.read_text().splitlines()]
+        matches = [e for e in recovered if e.get("review_handover_id") == handover_id]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["request_id"], original_request["request_id"])
+        # Subsequent sync must not duplicate the entry.
+        self.assertTrue(self.command("sync", []).ok)
+        recovered_again = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(len([e for e in recovered_again if e.get("review_handover_id") == handover_id]), 1)
+
 
 @unittest.skipUnless(os.environ.get("DEVELOPMENT_SUPERVISOR_DIR"), "DEVELOPMENT_SUPERVISOR_DIR not set")
 class ManagementHandoverProbeTests(AcceptanceCollectionBoard):

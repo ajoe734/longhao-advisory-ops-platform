@@ -1007,7 +1007,6 @@ def _source_author_conflict(task: Mapping[str, Any], reviewer: str, root: Path, 
             return True
     elif _source_independent(task, reviewer, root) is False:
         return True
-    owner_names = _agents([task.get("owner")], canonical) | former_owners(task, canonical)
     raw_owners = [task.get("owner"), *(task.get("previous_owners") or [])]
     if isinstance(handoff, Mapping):
         raw_owners.append(handoff.get("owner"))
