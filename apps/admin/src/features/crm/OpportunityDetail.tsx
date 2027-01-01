@@ -9,16 +9,7 @@ import type {
   ViewState,
 } from "./types";
 import { isAllowed } from "./viewState";
-
-const STATE_LABELS: Record<Opportunity["state"], string> = {
-  open: "開放",
-  qualified: "已篩選",
-  proposal: "已提案",
-  awaiting_customer: "待客戶回覆",
-  converted: "已轉換",
-  lost: "已流失",
-  suppressed: "已抑制／待重評",
-};
+import { activityTypes, conversionStates, opportunityStates, opportunityTypes, serviceName } from "./sourceLabels";
 
 function formatTime(value: string | null): string {
   if (!value) return "未提供";
@@ -71,11 +62,11 @@ export function OpportunityDetail({
       )}
       {state.kind === "stale" && <aside role="status"><strong>資料可能已過期</strong><p>{state.message}</p></aside>}
       <header className="m10-panel">
-        <p className="m10-eyebrow">業務機會・{opportunity.type}</p>
-        <h1>{opportunity.service_code}</h1>
+        <p className="m10-eyebrow">業務機會・{opportunityTypes[opportunity.type]}</p>
+        <h1>{serviceName(opportunity.service_code)}</h1>
         <p>
           客戶（遮罩）：{opportunity.customer_id.slice(0, 8)}…・
-          <span className={`m10-state m10-state-${opportunity.state}`} role="status">{opportunity.state === "lost" && closeLabel ? closeLabel : STATE_LABELS[opportunity.state]}</span>
+          <span className={`m10-state m10-state-${opportunity.state}`} role="status">{opportunity.state === "lost" && closeLabel ? closeLabel : opportunityStates[opportunity.state]}</span>
           ・到期：{formatTime(opportunity.due_at)}
           {opportunity.converted_at && <>・轉換時間：{formatTime(opportunity.converted_at)}</>}
         </p>
@@ -107,17 +98,12 @@ export function OpportunityDetail({
             <label>
               活動類型
               <select name="activity_type" required defaultValue="completed_call">
-                <option value="two_way_message">雙向訊息</option>
-                <option value="completed_call">完成通話</option>
-                <option value="meeting">會談</option>
-                <option value="needs_resolution">需求處理</option>
-                <option value="proposal">提案（單向）</option>
-                <option value="follow_up">追蹤（單向）</option>
+                {Object.entries(activityTypes).map(([value, title]) => <option key={value} value={value}>{title}</option>)}
               </select>
             </label>
             <label>發生時間 <input name="occurred_at" type="datetime-local" required /></label>
-            <label>活動證據 asset id <input name="activity_evidence_asset_id" required /></label>
-            <label>客戶回應證據 asset id（無則留空，將標記證據不足） <input name="customer_response_evidence_id" /></label>
+            <label>活動證據檔案編號 <input name="activity_evidence_asset_id" required /></label>
+            <label>客戶回應證據檔案編號（無則留空，將標記證據不足） <input name="customer_response_evidence_id" /></label>
             <label>客戶需求摘要 <textarea name="needs_summary" required maxLength={2000} /></label>
             <label>下一步 <input name="next_action" required maxLength={500} /></label>
             <label>下一步到期 <input name="next_action_due_at" type="datetime-local" required /></label>
@@ -157,7 +143,7 @@ export function OpportunityDetail({
               );
             }}
           >
-            <label>負責人 actor id <input name="owner_id" required /></label>
+            <label>負責人編號 <input name="owner_id" required /></label>
             <label>
               動作
               <select name="action_type" required defaultValue="call">
@@ -200,10 +186,10 @@ export function OpportunityDetail({
               );
             }}
           >
-            <label>Application id <input name="application_id" required /></label>
-            <label>交易／服務線 id（contract_id） <input name="contract_id" required /></label>
+            <label>申辦編號 <input name="application_id" required /></label>
+            <label>交易／服務線編號 <input name="contract_id" required /></label>
             <label>財務交易參照 <input name="finance_transaction_ref" required /></label>
-            <label>引用活動 id（逗號分隔） <input name="sales_activity_ids" required /></label>
+            <label>引用活動編號（逗號分隔） <input name="sales_activity_ids" required /></label>
             <label>
               轉換類型
               <select name="conversion_type" required defaultValue="renewal">
@@ -213,7 +199,7 @@ export function OpportunityDetail({
                 <option value="reactivation">重新開發</option>
               </select>
             </label>
-            <label>認領業務 actor id <input name="claimed_salesperson_id" required /></label>
+            <label>認領業務編號 <input name="claimed_salesperson_id" required /></label>
             <label>原因代碼 <input name="reason_code" required maxLength={80} /></label>
             <button type="submit" disabled={busy === "claim"}>{busy === "claim" ? "送出中…" : "提出認領"}</button>
           </form>
@@ -224,7 +210,7 @@ export function OpportunityDetail({
         <section aria-labelledby="decision-form" className="m10-panel">
           <h2 id="decision-form">轉換歸因裁定（主管）</h2>
           <p>
-            狀態：<strong>{conversion.state}</strong>・認領人：{conversion.claimed_salesperson_id.slice(0, 8)}…
+            狀態：<strong>{conversionStates[conversion.state]}</strong>・認領人：{conversion.claimed_salesperson_id.slice(0, 8)}…
             {conversion.approved_salesperson_id && <>・核准歸因：{conversion.approved_salesperson_id.slice(0, 8)}…</>}
           </p>
           {!isAllowed(conversion.allowed_actions, "decide_conversion") ? (
@@ -253,8 +239,8 @@ export function OpportunityDetail({
                   <option value="dispute">列爭議（待進一步處理）</option>
                 </select>
               </label>
-              <label>核准歸因人 actor id（留空＝self_service，不計業務獎金） <input name="approved_salesperson_id" /></label>
-              <label>因果證據 asset id <input name="causality_evidence_asset_id" required /></label>
+              <label>核准歸因人編號（留空代表客戶自助，不計業務獎金） <input name="approved_salesperson_id" /></label>
+              <label>因果證據檔案編號 <input name="causality_evidence_asset_id" required /></label>
               <label>原因代碼 <input name="reason_code" required maxLength={80} /></label>
               <button type="submit" disabled={busy === "decide"}>{busy === "decide" ? "送出中…" : "送出裁定"}</button>
             </form>

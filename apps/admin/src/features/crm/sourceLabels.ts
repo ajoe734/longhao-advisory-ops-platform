@@ -1,9 +1,25 @@
 import type { Candidate, Rule, Source } from "./sourceApi";
+import type { ConversionState, OpportunityState, OpportunityType, SalesActivityType } from "./types";
+
+export const opportunityStates: Record<OpportunityState, string> = {
+  open: "開放", qualified: "已篩選", proposal: "已提案", awaiting_customer: "待客戶回覆",
+  converted: "已轉換", lost: "已流失", suppressed: "已抑制／待重評",
+};
+export const opportunityTypes: Record<OpportunityType, string> = {
+  new_subscription: "新申辦", renewal: "續約", upgrade: "升級", retention: "留存", reactivation: "重新開發",
+};
+export const conversionStates: Record<ConversionState, string> = {
+  claimed: "已認領", under_review: "覆核中", approved: "已核准", rejected: "已駁回", disputed: "有爭議", reversed: "已沖回",
+};
+export const activityTypes: Record<SalesActivityType, string> = {
+  two_way_message: "雙向訊息", completed_call: "完成通話", meeting: "會談",
+  needs_resolution: "需求處理", proposal: "提案（單向）", follow_up: "追蹤（單向）",
+};
 
 export const labels: Record<string, string> = {
   valid_lead: "新客有效留資", event_contact_opt_in: "活動後明確同意聯絡", online_upgrade_signal: "線上會員提出互動需求",
   standard_upgrade_signal: "標準會員提出深度互動需求", renewable_contract: "有效契約可續約", annual_review_due: "契約年度回顧到期",
-  customer_service_request: "客戶主動詢問方案", marketing: "行銷聯絡", event_followup: "活動後聯絡",
+  customer_service_request: "客戶主動詢問方案", support_question: "客服詢問", marketing: "行銷聯絡", event_followup: "活動後聯絡",
   renewal_contact: "續約聯絡", service_review: "履約回顧聯絡", requested_contact: "客戶要求聯絡",
   eligible: "符合條件", assigned: "已分派", source_condition_missing: "來源條件不符",
   contact_consent_required: "缺少有效聯絡同意", contact_consent_revoked: "聯絡同意已撤回",
@@ -16,13 +32,16 @@ export const labels: Record<string, string> = {
   demand_confirmation_required: "需求待確認，沒有具體提問或要求", data_required: "等待客戶補充必要資料",
   target_assessment_required: "尚未完成目標服務再評估，不能報價",
   need_reconfirmation_required: "原問題已處理，待客戶確認仍有需求", need_confirmation_required: "尚未確認客戶需求",
-  non_renewal_registered: "已登記終止，停止續約提案，原服務依契約履行至生效日",
+  non_renewal_registered: "已登記不續約或終止，停止續約提案，原服務依契約履行",
   contract_dates_conflict: "到期日與正式契約不一致", automatic_renewal: "正常自動續訂，不派業務",
   paid_pending_activation: "續約已付款，請契約營運追查原權益同步案件，勿再聯絡報價或收款",
   payment_result_unknown: "原付款結果待查，不可再次收款", payment_obstacle: "續約款項未收足，先排除付款障礙",
   already_entitled: "原方案已包含此服務", capacity_insufficient: "服務容量已滿，可候補", capacity_unknown: "無法確認服務容量",
   contact_cooldown: "聯絡冷卻期內", annual_reference_mismatch: "引用的年度回顧不符", capacity_available: "目前有服務容量，不需候補",
-  annual_review_received: "已交服務案處理年度回顧", annual_review_pending: "年度回顧交接待確認",
+  annual_obligation_missing: "缺少年度回顧義務資料", annual_obligation_mismatch: "年度回顧義務與契約資料不符",
+  annual_dates_require_clarification: "年度回顧日期待釐清", contract_service_unavailable: "契約服務不在有效期間",
+  annual_review_unclassified: "年度回顧待分類", annual_review_received: "已交服務案處理年度回顧", annual_review_pending: "年度回顧交接待確認",
+  promise_review_pending: "承諾待覆核，須重新取得同意",
   converted: "成交", contacted: "已接觸", unreachable: "未接通", interested: "有需求", deferred: "暫緩", applying: "申請中",
   waitlisted: "候補容量", declined: "客戶拒絕", unsuitable: "不適合", application_failed: "申辦失敗",
   no_new_service_need: "沒有新增服務需求", withdrawn: "客戶撤回要求", misclassified: "分類已更正",
@@ -52,7 +71,7 @@ export const checkLabels: Record<string, string> = {
   source_condition: "來源事件符合", annual_reference: "引用的年度回顧相符", contact_basis: "有本次用途的聯絡依據",
   contact_limits: "沒有停止聯絡或未結申訴", suitability: "沒有適合度限制", prior_service: "原服務類別相符",
   prior_service_active: "原服務有效", demand: "有具體提問或要求", signal_count: "互動次數達門檻",
-  renewal_notice: "沒有已登記的終止通知",
+  renewal_notice: "沒有已登記的不續約或終止通知", renewal_service_hold: "沒有停止聯絡或服務限制",
   contract_dates: "到期日與契約一致", renewal_window: "在續約窗口內", renewal_payment: "原付款與續期權益狀態允許提案",
   renewal_mode: "需要人工續約", offer: "固定方案已核准", existing_entitlement: "原方案未包含此服務",
   customer_data: "必要資料有效", capacity: "有服務容量", contact_cooldown: "不在聯絡冷卻期", duplicate: "沒有同目的未結機會",
@@ -77,7 +96,12 @@ const handlers: Record<string, string> = {
   contract_operations: "契約營運", finance: "財會", service_supervisor: "服務主管", sales_supervisor: "業務主管",
 };
 export const handler = (value: string | null) => value === null ? "不需處理" : handlers[value] ?? value;
-export const serviceNames: Record<string, string> = { online: "線上研究訂閱", standard: "標準顧問方案", guided: "親帶顧問方案" };
+// Source snapshots use plan levels. Opportunity.service_code identifies the target entitlement.
+const plans = { online: "線上研究訂閱", standard: "標準顧問方案", guided: "親帶顧問方案" };
+export const serviceNames: Record<string, string> = {
+  ...plans, RESEARCH_ACCESS: plans.online, STANDARD_ADVISORY: plans.standard, GUIDED_ADVISORY: plans.guided,
+};
+export const serviceName = (code: string) => Object.hasOwn(serviceNames, code) ? serviceNames[code] : code;
 export const paymentLabels: Record<string, string> = { none: "沒有續約付款", unknown: "原付款結果待查", failed: "續約款項未收足", settled: "已收款" };
 
 export const label = (value: string) => labels[value] ?? value;
