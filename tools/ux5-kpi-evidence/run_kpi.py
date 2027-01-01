@@ -442,6 +442,19 @@ def validate_row(root, row, trace, world):
         created, = [r for r in read(root / "mature.json")["http"] if r["step"] == "N01-4"
                     and r["path"] == "/api/v1/analytics/improvements/submit" and r["status"] == 200]
         result = comparison["response"]
+        original = json.loads(created["body"])["selection"]
+        require({key: value for key, value in result["selection"].items() if value is not None} == original,
+                "different comparison selection")
+        for side, snapshot in (("baseline", world["mature"]), ("followup", data["observation"])):
+            period = result[side]
+            page = snapshot["records"]
+            require(all(period[key] == page["period"][key] for key in ("start", "end", "as_of"))
+                    and period["group"] == GROUP and period["rule_versions"] == ["S01@1.1"]
+                    and period["metric_version"] == page["metric_version"]
+                    and period["source_version"] == page["source_version"]
+                    and period["numerator"] == "0" and period["denominator"] == "6"
+                    and sorted(period["record_ids"]) == sorted(r["id"] for r in page["records"]),
+                    "different comparison population " + side)
         baseline = data["economics"]
         follow = data["observation"]["economics"]
         require(accounting(baseline).isdisjoint(accounting(follow)), "reused M14 entry")

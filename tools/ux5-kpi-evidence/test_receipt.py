@@ -17,7 +17,7 @@ class Receipt(unittest.TestCase):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.binding = k.binding("msedge" if edge else "chrome", "123-1", "a"*40)
+        self.binding = k.binding("chrome", "123-1", "a"*40)
         self.rows = [dict(id=name, binding=self.binding, result="not_run", reason="fixture unavailable",
                           assertions=list(checks)) for name, checks in k.PLAN.items()]
 
@@ -380,6 +380,12 @@ class CompleteReceipt(unittest.TestCase):
                 payload = dict(work_id="work-N01-4", as_of=k.CLOCKS["after"])
                 result = dict(payload, state="comparable", comparable=True, metric=k.METRIC, unit="ratio",
                               baseline_value="0", followup_value="0", delta="0", reasons=[])
+                result["selection"] = json.loads(self.posts["N01-4"]["body"])["selection"]
+                for side, snapshot in (("baseline", self.world["mature"]), ("followup", data["observation"])):
+                    page = snapshot["records"]
+                    result[side] = dict(page["period"], group=k.GROUP, rule_versions=["S01@1.1"],
+                                        metric_version=page["metric_version"], source_version=page["source_version"],
+                                        numerator="0", denominator="6", record_ids=[r["id"] for r in page["records"]])
                 row["comparison"] = row["text"] = "可比較 · 基期 0% → 觀察期 0% · 差額 0% 留存 客訴 退款 貢獻"
             if name in ("dispatch","N01-4","unknown"):
                 row["after"]["outbox"].append(key)
@@ -503,6 +509,10 @@ class CompleteReceipt(unittest.TestCase):
     def test_comparison(self):
         post = self.posts["N01-5"]
         self.reject(post, actor="finance-operator")
+        self.reject(post["response"]["selection"], record_id="b")
+        for side in ("baseline", "followup"):
+            self.reject(post["response"][side], record_ids=list("abcdef") if side == "followup" else list("ghijkl"))
+            self.reject(post["response"][side], rule_versions=["S01@2.1"])
         created = self.posts["N01-4"]
         wrong = json.loads(created["body"])
         wrong["selection"].update(metric="renewal_rate", group="S05")
