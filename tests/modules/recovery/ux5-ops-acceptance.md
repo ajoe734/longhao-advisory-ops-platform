@@ -560,3 +560,23 @@ for old in (True, False):
     r.doCleanups()
 PY
 ```
+
+### 2027-01-01　G17 取消預期失敗標記後的重現
+
+以 dev `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 為基底，OPS `ae05e83632250241f564d13059d233c7e2908d02` 與 #760 `130ea4ddd238147b85517c5edf33e27a0d39f079` 的暫時合併樹為 `314f0cf437b4910feaabadf094b45eeb5e6252e4`。使用專案虛擬環境與本機 PostgreSQL 16.2，保留原測試與 strict xfail，僅透過 pytest 參數揭露失敗。
+
+```bash
+tree=$(git merge-tree --write-tree ae05e83632250241f564d13059d233c7e2908d02 130ea4ddd238147b85517c5edf33e27a0d39f079)
+tmp=$(mktemp -d)
+git archive "$tree" | tar -x -C "$tmp"
+cd "$tmp"
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python -m pytest -q tests/modules/finance_control/test_m14_uat.py -k m14_010
+python -m pytest -q tests/modules/recovery/test_ux5_finance_restore_drill.py --runxfail --tb=short
+```
+
+| 核對項目 | 實測與限制 |
+| --- | --- |
+| M14_010 | OPS 單獨執行退出 1，expired。合併樹退出 0，1 過、15 未選。 |
+| G17 與 operational_acceptance_sha | 合併樹退出 1，13 過、1 敗。test_approved_restore_changed_key_must_never_pay_twice 第 67 行拋出 DuplicateApprovedRefund。合成付款端依序查詢並送出 provider-key-1、provider-key-2，結果 accounting_adjusted，僅 1 筆分錄。#760 的 finance_control/service.py 第 1682–1684、1752–1753 行仍允許 approved 無原鍵時將新鍵查無視為首次送出。須由退款模組修正，保留原 G17 邊界與 hosted PG16 六列要求，未登錄。 |
+| UC-21-F 與 ux_v5_acceptance_report | OPS 在缺少 dist/index.html 時兩個測試檔無法載入。依上文建置後，語法、建置、DOM 35 項及 RECEIPTS=1 三項均退出 0，無略過。未跑 Edge 或人工核圖，政策仍待核定，未登錄。 |
