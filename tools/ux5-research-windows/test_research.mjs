@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import { plan, judge, exactPackage } from "./research.mjs";
+import { plan, judge, exactPackage, checkSigning } from "./research.mjs";
 
 test("one inventory includes all eight normal flows, ten exceptions and 5/4/4/4 unique states",()=>{
   const flows=["06-A","06-B","06-C","06-D","07-A","07-B","07-C","07-D"];
@@ -57,6 +57,27 @@ test("reject changed report, advice, channel text, audience, version, absent rev
     (v,p)=>p.decisions[0].messages[0].template_version="v2", (v,p)=>p.blockers.push({code:"newer_version"}),
   ]) {
     const pair=bundle(); change(...pair); assert.throws(()=>exactPackage(...pair));
+  }
+});
+
+test("a retry requires its own preview between two successful qualification reads by the signer",()=>{
+  const [v,pack]=bundle(), actorId=randomUUID(), credential_id=randomUUID();
+  const root="/api/v1/report-versions/"+v.id;
+  const get=(path,result)=>({path,url:path,actorId,method:"GET",status:200,result});
+  const qualify=()=>get("/api/v1/people/work-items?report_version_id="+v.id,{signing_qualification:{
+    qualified:true,actor_id:actorId,report_version_id:v.id,report_revision:v.version,credential_id,
+  }});
+  const attempt=()=>[get(root,v),qualify(),get(root+"/signing-package",pack),qualify(),
+    {path:root+"/signature",method:"POST",actor:"analyst-signer",actorId,version:'"4"',
+      body:{...v,credential_id,signing_intent_confirmed:true}}];
+  checkSigning([...attempt(),...attempt()]);
+  for (const change of [
+    a=>a.splice(1,3),a=>a.splice(2,1),a=>a.splice(3,1),a=>a[1].status=403,
+    a=>a[3].actorId=randomUUID(),a=>a[2].actorId=randomUUID(),a=>a.splice(1,0,...a.splice(2,1)),
+  ]) {
+    const retry=attempt();
+    change(retry);
+    assert.throws(()=>checkSigning([...attempt(),...retry]));
   }
 });
 

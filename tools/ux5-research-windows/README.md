@@ -53,3 +53,14 @@ python -B run_research.py verify --root "$UNPACKED/evidence" \
 [53213540708/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53213540708) 工具 `f8e091a9d22e41edca7dd5067a8fc1474508ed48`，收據 `aee8796e567a54a36269353a4dc493efcea864aa22176d31d656aba062decc29`。兩端各 48 過、0 敗、3 未跑，離線 verify 退出 1。首輪四項已雙端通過，單組中斷不影響其餘流程。transfer 兩端都在 conflict 後中斷，assign、takeover、denied 不能算通過。
 
 最小重現為 Fixture.start("transfer") 後依次開承辦人與主管工作頁，以主管讀到的 case_version 對 assignment 送分析師乙，再由乙確認 takeover-confirmation，原人重讀。程序內相同正式路由為 200、201、404。Windows 的 console.txt 顯示 80 秒時 HTTP 主機閒置、Python 在等驅動器，尚無證據指向產品。改由實際表單選人與鍵盤送出，等畫面顯示接手需求。實際 HTTP 內容由宿主保留，驅動器不再重讀未使用的 response body。新增測試核對主管實際版本、合格清單、接手人與重讀結果。已用第二輪原件離線重驗全部 96 筆既有通過列及新增的簽署與批次比對，仍嚴格拒絕缺六列的整輪。
+
+## 第三輪及資格查詢定位
+
+[53214709338](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53214709338) 的兩次執行都使用工具 `62e2f8a4fbe97d91cbba494b6bf85e1cb2839d78`。各自離線 verify 退出 1。兩端的 assign、takeover、denied 在兩次都實跑通過。下列兩包各自保留，未合併。
+
+|執行及收據 SHA-256|舊版觸發、證據與修正|
+|---|---|
+|1　`ba84da5f90c01ee5f13c392a32c9e8ca64b86ffb4ad81eac7c8ce0d77b1fd78d`|Edge 51 過，Chrome 47 過、1 敗、3 未跑。chrome/select.json 首次顯示 ui_unexpected_error，無研究 HTTP 紀錄。以 Fixture.start("batch") 建三件，使用合成 analyst-signer 讀主版本，程序內 3 次 200、未有副作用。第 2 次整輪重跑兩端都通過批次，首次錯誤原因尚未確定。增加 requestfailed 的路徑和錯誤類型以利定位，不重送成功取代失敗。|
+|2　`52252e6dbd5e2a16d1a48b73524c592a992fea5dde72d6aedb85edabca7b92fd`|兩端各 50 過、1 敗。retried.json 於原筆已明確失敗後按返回重試，重新讀版為 200，但未觸發下一筆 work-items。SignWorkspace.tsx 的查詢鍵在可操作前就掛載，按鍵可能無效。scenario.check 改等查詢鍵可用、送出鍵盤操作並等指定版本的本人資格 HTTP 200，再驗預覽。|
+
+checkSigning 現在於每次送出後切開紀錄，每筆均需本人兩次成功的資格查詢夾住當次整包預覽。以兩次原件的 58 筆含簽署請求的紀錄試跑此函式，另測缺查詢、挪用前次、錯序、異人和 403。ready 和 reconfirm 的取景移到勾選、合成供應商及實際修訂段落，保留整包內容及摘要斷言。

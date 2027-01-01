@@ -18,7 +18,7 @@ row("original","adopt","06-A","06.1","需第二覆核",analyst,"需第二覆核"
 row("original","professional","06-A","06.1",null,reviewer,"已記錄 v1 的確認","需第二覆核","review",201);
 row("original","scope","06-A","06.1",null,analyst,"已建立含決策與對客範圍的正式版次","需第二覆核","publication-scope",201);
 row("original","freeze","06-A","07.1",null,analyst,"簽署確認","將簽的精確版本","freeze");
-row("original","ready","07-A","07.1","準備簽署",signer,"整包預覽","目前為合成供應商","signing-package");
+row("original","ready","07-A","07.1","準備簽署",signer,"目前為合成供應商","我已檢視此版本的內容","signing-package");
 row("original","accepted","07-A","07.2",null,signer,"簽署處理中","未發布，待簽署結果","signature",202);
 row("original","published","07-A","07.2","簽署成功",signer,"正式報告已可讀","簽署成功，已核驗",outcome);
 row("policy","one-review","06-A","06.1",null,reviewer,"待確認發布範圍","已記錄 v1 的確認","review",201);
@@ -48,7 +48,7 @@ row("revoke","identity","07-A","07.1","本人驗證失敗",signer,"輸入的憑�
 row("revoke","revoked","07-A","07.1","資格或必要覆核不足",signer,"簽署憑證尚未確認","資格未確認","work-items");
 row("stale","superseded","07-A-E01","07.1","版本已變更",signer,"此報告版本目前不可簽署","資格未確認","work-items");
 row("stale","new-review","07-A-E01","06.1",null,analyst,"需第二覆核","來源更正",bench);
-row("stale","reconfirm","07-A-E01","07.1",null,signer,"整包預覽","合成修訂","signing-package");
+row("stale","reconfirm","07-A-E01","07.1",null,signer,"合成修訂","我已檢視此版本的內容","signing-package");
 row("lost","unknown","07-B","07.2","簽署未知",signer,"結果未知","查明前不發布","signature",503);
 row("lost","unsettled","07-B","07.2",null,signer,"查詢原筆：仍未知","結果未知",query);
 row("lost","established","07-B","07.2",null,signer,"供應商已確認簽署，待核驗證據","未發布，待簽署結果",query);
@@ -95,18 +95,25 @@ export function exactPackage(v, pack) {
   }
 }
 
-function checkSigning(http) {
+export function checkSigning(http) {
+  let start=0;
   for (const [i,e] of http.entries()) {
     if (!e.path.endsWith("/signature") && !(e.path.endsWith("/signing-batches") && e.method === "POST")) continue;
-    const before = http.slice(0,i), items = e.body.items ?? [e.body];
+    // A retry cannot borrow the previous request's preview or qualification reads.
+    const before = http.slice(start,i), items = e.body.items ?? [e.body];
+    start=i+1;
     const id = items[0].report_version_id ?? e.path.split("/").at(-2);
     const v = byVersion(before,id);
     assert.equal(e.actor,signer);
     assert.equal(e.body.signing_intent_confirmed,true);
-    exactPackage(v,last(before,"signing-package").result);
-    const checks = before.filter(a => a.path.endsWith("/work-items") && a.url.endsWith(id)).slice(-2);
+    const preview=last(before,"signing-package");
+    assert.ok(preview && preview.actorId===e.actorId && preview.status===200);
+    exactPackage(v,preview.result);
+    const checks = before.filter(a => a.url==="/api/v1/people/work-items?report_version_id="+id).slice(-2);
     assert.equal(checks.length,2);
+    assert.ok(before.indexOf(checks[0]) < before.indexOf(preview) && before.indexOf(preview) < before.indexOf(checks[1]));
     for (const check of checks) {
+      assert.ok(check.actorId===e.actorId && check.status===200);
       const q = check.result.signing_qualification;
       assert.ok(q.qualified && q.actor_id === e.actorId && q.report_version_id === id && q.report_revision === v.version);
       assert.equal(q.credential_id,e.body.credential_id);
@@ -231,7 +238,7 @@ export function judge(spec, r) {
     const v=byVersion(http,r.versionId), pack=last(http,"signing-package").result;
     exactPackage(v,pack);
     assert.equal(pack.review_case_id,r.caseId);
-    assert.ok(r.intent && !r.signDisabled);
+    assert.ok(r.intent && !r.signDisabled && r.text.includes("整包預覽："));
     for (const text of [pack.report_text,v.report_content_sha256,v.bundle_manifest_sha256,...v.channel_texts.map(c=>c.body),
                         ...v.audience_policy.service_codes]) assert.ok(r.text.includes(text));
     if (id==="reconfirm") assert.notEqual(r.versionId,r.versions[0]);
@@ -313,7 +320,15 @@ async function scenario(page, group, capture, rpc, subject) {
   const open = (actor=analyst) => visit(actor,"/reviews/"+subject.caseId);
   const signing = () => visit(signer,"/report-versions/"+subject.versionId+"/sign");
   const check = async () => {
-    await page.getByRole("button",{name:/^(查詢本人|重新查詢)簽署資格$/}).press("Enter");
+    // SignWorkspace mounts the disabled button before the exact version has reloaded.
+    // A keyboard press alone does not wait for it to become actionable.
+    const lookup=page.getByRole("button",{name:/^(查詢本人|重新查詢)簽署資格$/,disabled:false});
+    await lookup.waitFor();
+    const [qualification]=await Promise.all([
+      page.waitForResponse(r=>r.url()===subject.origin+"/api/v1/people/work-items?report_version_id="+subject.versionId),
+      lookup.press("Enter"),
+    ]);
+    assert.equal(qualification.status(),200);
     await visible("整包預覽：");
     await intent.waitFor();
     assert.ok(await sign.isDisabled());
@@ -371,7 +386,7 @@ async function scenario(page, group, capture, rpc, subject) {
     const freeze=button("確認內容並前往簽署");
     assert.ok(await freeze.isDisabled());
     await page.getByLabel("本版支持這次決策").press("Space");
-    await freeze.press("Enter");
+    await freeze.and(page.locator(":enabled")).press("Enter");
     await visible("將簽的精確版本");
     subject.versionId = new URL(page.url()).hash.split("/")[2];
   }
@@ -481,7 +496,7 @@ async function scenario(page, group, capture, rpc, subject) {
     await assignee.selectOption({value:subject.alternate});
     assert.equal(await assignee.inputValue(),subject.alternate);
     console.error("transfer: submitting assignment");
-    await button("確認改派").press("Enter");
+    await button("確認改派").and(page.locator(":enabled")).press("Enter");
     await visible("待接手確認");
     console.error("transfer: received takeover requirement");
     await capture("assign");
@@ -615,6 +630,10 @@ async function collect(channel, origin, folder, group) {
       const subject={origin};
       const errors=[];
       page.on("pageerror",e=>errors.push(e.message));
+      page.on("requestfailed",req=>{
+        const {pathname}=new URL(req.url());
+        if(pathname.startsWith("/api/v1/")) console.error(channel,group,req.method(),pathname,req.failure()?.errorText);
+      });
       const record=async (spec, failure) => {
         const file=spec.id+".png";
         const image=await page.screenshot({path:resolve(folder,file),animations:"disabled"});
