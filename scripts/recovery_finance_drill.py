@@ -7,6 +7,7 @@ from inspect import unwrap
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from time import perf_counter
 from types import SimpleNamespace
@@ -190,6 +191,13 @@ def _refund_backups(pg):
     return uid, images, provider
 
 
+def _posted(cluster, name):
+    with cluster.connect(name) as db:
+        count, debit, credit = db.execute("""SELECT count(DISTINCT journal_id), coalesce(sum(debit),0), coalesce(sum(credit),0)
+                                             FROM finance.journal_line""").fetchone()
+    return {"journals": count, "debit": format(debit.normalize(), "f"), "credit": format(credit.normalize(), "f")}
+
+
 def _refund_replay(cluster, name, uid, provider, point, key):
     desk = control.Durable(SimpleNamespace(cluster=cluster, name=name, admin=None))
     desk.service.refund_provider = provider
@@ -216,8 +224,11 @@ def _refund_replay(cluster, name, uid, provider, point, key):
     else:
         _require(provider.queries == provider.submit_calls == [ORIGINAL]
                  and outcome == "provider_idempotency_key_mismatch", "refund_key_not_enforced")
+    entry = desk.service.refund_journal.inspect(control.TENANT, uid)
+    _require(entry.provider_key == ORIGINAL and entry.provider_refund_ref == ("rail-original" if key == ORIGINAL else None),
+             "refund_journal_not_independent")
     return {"outcome": outcome, "queries": provider.queries, "submissions": provider.submit_calls,
-            "rejections": denied, "journals": len(desk.state.journals)}
+            "rejections": denied, **_posted(cluster, name)}
 
 
 @contextmanager
@@ -302,8 +313,15 @@ def _run(cluster, settings, fault):
             refunds[point] = {}
             for mode, key in (("same", ORIGINAL), ("changed", CHANGED)):
                 name, _ = _restore(cluster, image)
-                # Independent retries against the same post-payment provider history.
-                refunds[point][mode] = _refund_replay(cluster, name, uid, deepcopy(provider), point, key)
+                # Independent retries against the same post-payment provider history. Each has its own copy of
+                # the journal as it was after the payout, because a retry writes its result into it.
+                own = Path(cluster.root) / f"refund_journal_{point}_{mode}"
+                shutil.copytree(Path(cluster.root) / "longhao", own / "longhao")
+                settings.setenv("XDG_STATE_HOME", str(own))
+                try:
+                    refunds[point][mode] = _refund_replay(cluster, name, uid, deepcopy(provider), point, key)
+                finally:
+                    settings.setenv("XDG_STATE_HOME", cluster.root)
         # Also verify the fail-closed path when both the DB and the dispatch journal are lost.
         empty_state = Path(cluster.root) / "empty_refund_state"
         empty_state.mkdir(parents=True, exist_ok=True)
@@ -328,7 +346,7 @@ def _run(cluster, settings, fault):
                      "unproven_history_mutated_refund")
             changed_submissions = list(unproven_provider.submit_calls)
             changed_queries = list(unproven_provider.queries)
-            changed_journals = len(unproven_desk.state.journals)
+            changed_posted = _posted(cluster, unproven_name)
             recovered_outcome = _execute(unproven_desk, after_block, ORIGINAL)["state"]
             _require(recovered_outcome == "accounting_adjusted"
                      and unproven_provider.submit_calls == [ORIGINAL]
@@ -339,11 +357,11 @@ def _run(cluster, settings, fault):
                 "changed_outcome": changed_outcome,
                 "changed_queries": changed_queries,
                 "changed_submissions": changed_submissions,
-                "changed_journals": changed_journals,
+                "changed_posted": changed_posted,
                 "recovered_outcome": recovered_outcome,
                 "recovered_queries": list(unproven_provider.queries),
                 "recovered_submissions": list(unproven_provider.submit_calls),
-                "recovered_journals": len(unproven_desk.state.journals),
+                "recovered_posted": _posted(cluster, unproven_name),
             }
         finally:
             settings.setenv("XDG_STATE_HOME", cluster.root)

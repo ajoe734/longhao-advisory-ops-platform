@@ -1264,3 +1264,112 @@ def test_a_stored_key_the_provider_never_received_is_sent_once_after_a_restart(d
     assert again.idempotency_replayed and again.data == first.data and first.data["state"] == "accounting_adjusted"
     assert desk.provider.submit_calls == ["provider-stored"]
     assert desk.pg.admin("SELECT sum(debit), sum(credit) FROM finance.journal_line") == [(Decimal("40"), Decimal("40"))]
+
+
+# ---- one sender at a time, and a journal that catches up ------------------------------------------
+
+
+def _approved_refund(desk, ref):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", ref)
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    return desk.call("approve_refund", REVIEWER, refund["id"], {
+        "decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET],
+    }, expected_version=refund["version"])
+
+
+def _pay(service, refund, key, version, command):
+    return service.execute_refund(PAYER, refund["id"], {
+        "approval_record_id": refund["id"], "original_payment_id": refund["original_payment_id"],
+        "provider_idempotency_key": key, "last_provider_status": "confirmed_absent",
+    }, expected_version=version, idempotency_key=command)
+
+
+def test_a_second_process_cannot_take_a_refund_in_transit_for_one_never_sent(desk, monkeypatch):
+    """The provider has not received the first request yet, so its "not submitted" is true and still no permission."""
+    approved = _approved_refund(desk, "psp-overlap")
+    key = "provider-overlap"
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-overlap-refund", NOW))
+    second = desk.new_service(PostgresRepository(desk.dsn))
+    assert second.refund_journal is not desk.service.refund_journal
+    assert second.refund_journal.path == desk.service.refund_journal.path
+    submit, overlap = desk.provider.submit, []
+
+    def in_transit(*args):
+        monkeypatch.setattr(desk.provider, "submit", submit)
+        desk.provider.confirm_not_submitted(key)
+        row = desk.state.refunds[TENANT, approved["id"]]
+        assert row.status == "submitted"
+        with pytest.raises(ConflictError) as waiting:
+            _pay(second, approved, key, row.version, "overlap-second")
+        overlap.append((row.version, waiting.value.code))
+        return submit(*args)
+
+    monkeypatch.setattr(desk.provider, "submit", in_transit)
+    first = _pay(desk.service, approved, key, approved["version"], "overlap-first")
+    assert first.data["state"] == "accounting_adjusted" and overlap == [(approved["version"] + 1, "refund_result_pending")]
+    assert desk.provider.submit_calls == desk.provider.query_calls == [key]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+def test_a_process_that_died_while_sending_leaves_no_lock_and_its_key_can_be_sent_again(desk):
+    approved = _approved_refund(desk, "psp-died")
+    key = "provider-died"
+    script = f"""
+import os, sys
+sys.path[:0] = {[str(ROOT / "apps/api/src"), str(ROOT)]!r}
+from modules.finance_control.domain import ActorContext
+from modules.finance_control.ports import (FakeEvidenceAssets, FakeRefundEligibility, FakeRefundProvider, FakeSettlementStatements,
+                                           FakeTaxMappings)
+from modules.finance_control.postgres_repository import PostgresRepository
+from modules.finance_control.service import FinanceControlService
+provider = FakeRefundProvider()
+provider.submit = lambda *args: os._exit(9)
+service = FinanceControlService(PostgresRepository({desk.dsn!r}), provider, FakeSettlementStatements(), FakeEvidenceAssets(),
+                                FakeTaxMappings(), refund_eligibility=FakeRefundEligibility())
+service.execute_refund(ActorContext({TENANT!r}, {PAYER.actor_id!r}, frozenset(["refund_service"]), principal_type="service"), {approved["id"]!r}, {{
+    "approval_record_id": {approved["id"]!r}, "original_payment_id": {approved["original_payment_id"]!r},
+    "provider_idempotency_key": {key!r}, "last_provider_status": "not_submitted"}},
+    expected_version={approved["version"]}, idempotency_key="died-first")
+"""
+    died = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+                          env={name: value for name, value in os.environ.items() if not name.startswith("PG")})
+    assert died.returncode == 9, died.stderr
+    row = desk.restart(crash=True).state.refunds[TENANT, approved["id"]]
+    assert (row.status, row.provider_idempotency_key) == ("submitted", key)
+    desk.provider.confirm_not_submitted(key)
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-after-crash", NOW))
+    assert _pay(desk.service, approved, key, row.version, "died-second").data["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == [key] and len(desk.state.journals) == 1
+
+
+@pytest.mark.parametrize("entry", ["execute", "callback"])
+def test_a_confirmation_the_journal_missed_is_added_by_the_replay_after_a_restart(desk, monkeypatch, entry):
+    approved = _approved_refund(desk, "psp-missed")
+    key, receipt = "provider-missed", "psp-missed-refund"
+    desk.provider.register(key, RefundProviderResult("confirmed", receipt, NOW) if entry == "execute" else "timeout")
+    callback = {"event_id": str(uuid4()), "refund_id": approved["id"], "provider_refund_ref": receipt, "status": "confirmed",
+                "amount": approved["approved_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET}
+    if entry == "callback":
+        _pay(desk.service, approved, key, approved["version"], "missed-sent")
+
+    def command():
+        if entry == "execute":
+            return _pay(desk.service, approved, key, approved["version"], "missed-once")
+        return desk.service.receive_refund_webhook(PSP, callback, idempotency_key="missed-once")
+
+    def unavailable(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    monkeypatch.setattr(desk.service.refund_journal, "record_known", unavailable)
+    with pytest.raises(DependencyUnavailableError) as missed:
+        command()
+    assert missed.value.code == "refund_journal_unavailable"
+    desk.restart(crash=True)
+    assert desk.state.refunds[TENANT, approved["id"]].status == "accounting_adjusted"
+    before, queries = desk.service.refund_journal.inspect(TENANT, approved["id"]), list(desk.provider.query_calls)
+    assert (before.held, before.provider_refund_ref) == (False, None)
+    assert command().idempotency_replayed
+    after = desk.service.refund_journal.inspect(TENANT, approved["id"])
+    assert (after.provider_key, after.held, after.provider_refund_ref) == (key, True, receipt)
+    assert desk.provider.submit_calls == [key] and desk.provider.query_calls == queries
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]

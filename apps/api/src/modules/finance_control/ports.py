@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256
 import os
 from pathlib import Path
 import sqlite3
@@ -47,6 +48,11 @@ class RefundProviderResult:
     status: str  # confirmed | failed | unknown | not_submitted (authoritative query only)
     provider_refund_ref: str | None
     occurred_at: datetime | None
+    # The transfer as the provider holds it, ``reference`` being what ``submit`` was given. An adapter leaves
+    # them empty unless the provider states them. Without the journal they alone tie a key to its refund.
+    amount: Decimal | None = None
+    currency: str | None = None
+    reference: str | None = None
 
 
 class RefundProviderPort(Protocol):
@@ -75,15 +81,24 @@ class RefundDispatchJournal:
 
     A database restore can roll back a refund to ``approved`` with an empty
     ``provider_idempotency_key`` after an attempt already reached the provider.
-    This journal records approved refund terms, binds the first submitted
+    This journal notes every refund when it is requested, binds the first submitted
     provider key, and holds unproven histories so callers cannot swap keys and
     trigger a second payout.
+
+    The journal can be restored as well. A mark beside it names its last generation and
+    the change time the system gave the file, which no copy can bring back. When they
+    disagree, or in lookup-only mode, every refund without a key is held. Only a
+    snapshot of the whole block device goes unnoticed, so that needs lookup-only mode.
+
+    SQLite supplies the durability and the locks, so the file needs a local volume that all processes share.
     """
 
     def __init__(self, *, path: Path | None = None, synthetic: bool = False, lookup_only: bool | None = None) -> None:
         self.is_fake = synthetic
         self._lookup_only = lookup_only
         self._memory = sqlite3.connect(":memory:", check_same_thread=False) if synthetic else None
+        self._memory_mark: tuple[int, int | None] | None = None
+        self._memory_senders: set[str] = set()
         self._lock = Lock()
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         self.path = path if path is not None else root / "longhao" / "refund-dispatch.sqlite3"
@@ -93,6 +108,8 @@ class RefundDispatchJournal:
         if self._lookup_only is not None:
             return self._lookup_only
         return os.environ.get("LONGHAO_REFUND_LOOKUP_ONLY", "0") != "0"
+
+    # ---- storage -------------------------------------------------------------
 
     @contextmanager
     def _transaction(self):
@@ -106,112 +123,255 @@ class RefundDispatchJournal:
                 with cm as db:
                     if self._memory is None:
                         db.execute("PRAGMA synchronous=FULL")
-                    db.execute("BEGIN IMMEDIATE")
-                    try:
-                        db.execute(
-                            """
-                            CREATE TABLE IF NOT EXISTS refund_dispatch (
-                                tenant_id TEXT NOT NULL,
-                                refund_id TEXT NOT NULL,
-                                terms_sha256 TEXT NOT NULL,
-                                provider_key TEXT,
-                                sent INTEGER NOT NULL DEFAULT 0,
-                                held INTEGER NOT NULL DEFAULT 0,
-                                provider_refund_ref TEXT,
-                                PRIMARY KEY (tenant_id, refund_id)
-                            )
-                            """
-                        )
-                        db.execute(
-                            """
-                            CREATE UNIQUE INDEX IF NOT EXISTS ux_refund_dispatch_provider_key
-                                ON refund_dispatch (tenant_id, provider_key)
-                                WHERE provider_key IS NOT NULL
-                            """
-                        )
+                    # Committed on its own: a refusal below must not take the holds back.
+                    with self._change(db):
+                        self._create(db)
+                        if self.lookup_only:
+                            self._hold_unsent(db)
+                    with self._change(db):
                         yield db
-                        db.execute("COMMIT")
-                    except BaseException:
-                        try:
-                            db.execute("ROLLBACK")
-                        except sqlite3.Error:
-                            pass
-                        raise
         except (ConflictError, DependencyUnavailableError):
             raise
         except (sqlite3.Error, OSError):
-            raise DependencyUnavailableError(
-                "refund dispatch journal unavailable",
-                code="refund_journal_unavailable",
-            ) from None
+            raise self._unavailable() from None
 
     @staticmethod
-    def _load(db: sqlite3.Connection, tenant_id: str, refund_id: str) -> RefundDispatchRecord | None:
-        row = db.execute(
+    def _unavailable() -> DependencyUnavailableError:
+        return DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    @staticmethod
+    def _create(db: sqlite3.Connection) -> None:
+        db.execute(
             """
-            SELECT tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-            FROM refund_dispatch
-            WHERE tenant_id = ? AND refund_id = ?
-            """,
-            (tenant_id, refund_id),
-        ).fetchone()
-        if row is None:
-            return None
-        return RefundDispatchRecord(
-            tenant_id=row[0],
-            refund_id=row[1],
-            terms_sha256=row[2],
-            provider_key=row[3],
-            sent=bool(row[4]),
-            held=bool(row[5]),
-            provider_refund_ref=row[6],
+            CREATE TABLE IF NOT EXISTS refund_dispatch (
+                tenant_id TEXT NOT NULL,
+                refund_id TEXT NOT NULL,
+                terms_sha256 TEXT NOT NULL,
+                provider_key TEXT,
+                sent INTEGER NOT NULL DEFAULT 0,
+                held INTEGER NOT NULL DEFAULT 0,
+                provider_refund_ref TEXT,
+                PRIMARY KEY (tenant_id, refund_id)
+            )
+            """
+        )
+        db.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_refund_dispatch_provider_key
+                ON refund_dispatch (tenant_id, provider_key)
+                WHERE provider_key IS NOT NULL
+            """
         )
 
     @staticmethod
-    def _owner_of_key(db: sqlite3.Connection, tenant_id: str, provider_key: str) -> str | None:
-        row = db.execute(
-            "SELECT refund_id FROM refund_dispatch WHERE tenant_id = ? AND provider_key = ?",
-            (tenant_id, provider_key),
-        ).fetchone()
-        return row[0] if row is not None else None
+    def _hold_unsent(db: sqlite3.Connection) -> None:
+        db.execute("UPDATE refund_dispatch SET held = 1 WHERE provider_key IS NULL AND held = 0")
 
-    def reserve(self, tenant_id: str, refund_id: str, terms_sha256: str, provider_key: str | None = None) -> None:
-        """Note an approval before the store commits it, with the key of an attempt the store still remembers."""
-        with self._transaction() as db:
+    @contextmanager
+    def _change(self, db: sqlite3.Connection):
+        """Commit together with the mark, which names the next generation first and the written file afterwards."""
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            before, trusted = db.total_changes, self._trusted(db)
+            if not trusted:
+                self._create(db)
+                self._hold_unsent(db)
+            yield
+            changed = not trusted or db.total_changes != before
+            if changed:
+                # Two steps ahead of a journal that is not trusted, so an interrupted commit cannot pass for its own.
+                known = max(self._generation(db), (self._read_mark() or (0, None))[0])
+                generation = known + (1 if trusted else 2)
+                db.execute(f"PRAGMA user_version = {generation}")
+                self._write_mark(generation, None)
+            db.execute("COMMIT")
+        except BaseException:
+            try:
+                db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        if changed:
+            db.execute("BEGIN IMMEDIATE")
+            self._trusted(db)
+            db.execute("COMMIT")
+
+    @staticmethod
+    def _generation(db: sqlite3.Connection) -> int:
+        return db.execute("PRAGMA user_version").fetchone()[0]
+
+    def _trusted(self, db: sqlite3.Connection) -> bool:
+        """Whether this is the journal the last command left. Completes a mark whose process stopped in between."""
+        generation, mark = self._generation(db), self._read_mark()
+        if generation == 0 and (mark is None or mark[0] == 0):
+            return True
+        if mark is None:
+            return False
+        marked, changed_at = mark
+        if changed_at is not None:
+            return (generation, self._changed_at()) == mark
+        if generation not in (marked, marked - 1):
+            return False
+        self._write_mark(generation, self._changed_at())
+        return True
+
+    def _changed_at(self) -> int:
+        return 0 if self._memory is not None else os.stat(self.path).st_ctime_ns
+
+    def _read_mark(self) -> tuple[int, int | None] | None:
+        if self._memory is not None:
+            return self._memory_mark
+        try:
+            generation, changed_at = self.path.with_suffix(".mark").read_text(encoding="ascii").split()
+            return int(generation), None if changed_at == "-" else int(changed_at)
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            return -1, 0
+
+    def _write_mark(self, generation: int, changed_at: int | None) -> None:
+        if self._memory is not None:
+            self._memory_mark = generation, changed_at
+            return
+        mark = self.path.with_suffix(".mark")
+        draft = mark.with_suffix(".mark-new")
+        with open(draft, "w", encoding="ascii") as file:
+            file.write(f"{generation} {'-' if changed_at is None else changed_at}")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(draft, mark)
+
+    # ---- one sender at a time ------------------------------------------------
+
+    @contextmanager
+    def sending(self, tenant_id: str, payment_id: str):
+        """Nobody else looks up or sends a refund of this payment. The system frees the lock of a process that died."""
+        name = sha256(f"{tenant_id}:{payment_id}".encode()).hexdigest()
+        lock = None
+        if self._memory is not None:
+            with self._lock:
+                alone = name not in self._memory_senders
+                self._memory_senders.add(name)
+        else:
+            folder = self.path.with_suffix(".senders")
+            try:
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                lock = sqlite3.connect(folder / name, timeout=0, isolation_level=None)
+                lock.execute("BEGIN EXCLUSIVE")
+                alone = True
+            except (sqlite3.Error, OSError) as error:
+                if lock is not None:
+                    lock.close()
+                if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise self._unavailable() from None
+                alone = False
+        if not alone:
+            raise ConflictError("a refund of this payment is being sent", code="refund_result_pending")
+        try:
+            yield
+        finally:
+            if lock is not None:
+                lock.close()
+            else:
+                with self._lock:
+                    self._memory_senders.discard(name)
+
+    # ---- what is known about a refund ----------------------------------------
+
+    _COLUMNS = "tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref"
+
+    @staticmethod
+    def _record(row: tuple) -> RefundDispatchRecord:
+        return RefundDispatchRecord(*row[:4], sent=bool(row[4]), held=bool(row[5]), provider_refund_ref=row[6])
+
+    @classmethod
+    def _load(cls, db: sqlite3.Connection, tenant_id: str, refund_id: str) -> RefundDispatchRecord | None:
+        row = db.execute(
+            f"SELECT {cls._COLUMNS} FROM refund_dispatch WHERE tenant_id = ? AND refund_id = ?",
+            (tenant_id, refund_id),
+        ).fetchone()
+        return cls._record(row) if row is not None else None
+
+    @classmethod
+    def _save(cls, db: sqlite3.Connection, record: RefundDispatchRecord) -> None:
+        if cls._load(db, record.tenant_id, record.refund_id) == record:
+            return
+        try:
             db.execute(
-                """
-                INSERT INTO refund_dispatch (
-                    tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-                ) VALUES (?, ?, ?, ?, ?, ?, NULL)
-                ON CONFLICT(tenant_id, refund_id) DO UPDATE SET provider_key = excluded.provider_key, sent = 1
-                    WHERE provider_key IS NULL AND excluded.provider_key IS NOT NULL
+                f"""
+                INSERT INTO refund_dispatch ({cls._COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id, refund_id) DO UPDATE SET
+                    provider_key = excluded.provider_key, sent = excluded.sent, held = excluded.held,
+                    provider_refund_ref = excluded.provider_refund_ref
                 """,
-                (tenant_id, refund_id, terms_sha256, provider_key, int(provider_key is not None), int(self.lookup_only)),
+                (record.tenant_id, record.refund_id, record.terms_sha256, record.provider_key, int(record.sent),
+                 int(record.held), record.provider_refund_ref),
+            )
+        except sqlite3.IntegrityError:
+            raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch") from None
+
+    @staticmethod
+    def _check_key(row: RefundDispatchRecord | None, provider_key: str) -> None:
+        if row is not None and row.provider_key not in (None, provider_key):
+            raise ConflictError(
+                "provider_idempotency_key must stay constant across retries",
+                code="provider_idempotency_key_mismatch",
             )
 
     def inspect(self, tenant_id: str, refund_id: str) -> RefundDispatchRecord | None:
         with self._transaction() as db:
             return self._load(db, tenant_id, refund_id)
 
-    def owner_of_key(self, tenant_id: str, provider_key: str) -> str | None:
+    def same_terms(self, tenant_id: str, terms_sha256: str) -> dict[str, RefundDispatchRecord]:
+        """Every refund ever noted for this payment, amount and currency, also one the store has lost."""
         with self._transaction() as db:
-            return self._owner_of_key(db, tenant_id, provider_key)
+            rows = db.execute(
+                f"SELECT {self._COLUMNS} FROM refund_dispatch WHERE tenant_id = ? AND terms_sha256 = ?",
+                (tenant_id, terms_sha256),
+            ).fetchall()
+        return {record.refund_id: record for record in map(self._record, rows)}
 
-    @staticmethod
-    def _hold(db: sqlite3.Connection, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
-        db.execute(
-            """
-            INSERT INTO refund_dispatch (
-                tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-            ) VALUES (?, ?, ?, NULL, 0, 1, NULL)
-            ON CONFLICT(tenant_id, refund_id) DO UPDATE SET held = 1
-            """,
-            (tenant_id, refund_id, terms_sha256),
-        )
+    def _owner(self, tenant_id: str, column: str, value: str) -> str | None:
+        with self._transaction() as db:
+            row = db.execute(
+                f"SELECT refund_id FROM refund_dispatch WHERE tenant_id = ? AND {column} = ?", (tenant_id, value),
+            ).fetchone()
+        return row[0] if row is not None else None
+
+    def owner_of_key(self, tenant_id: str, provider_key: str) -> str | None:
+        return self._owner(tenant_id, "provider_key", provider_key)
+
+    def owner_of_receipt(self, tenant_id: str, provider_refund_ref: str) -> str | None:
+        return self._owner(tenant_id, "provider_refund_ref", provider_refund_ref)
+
+    # ---- the life of an attempt ----------------------------------------------
+
+    def note(self, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
+        """Note a new refund before the store commits it. A refund that was never noted has an unproven history."""
+        with self._transaction() as db:
+            self._save(db, RefundDispatchRecord(tenant_id, refund_id, terms_sha256, None, False, self.lookup_only))
+
+    def reserve(self, tenant_id: str, refund_id: str, terms_sha256: str, provider_key: str | None = None) -> None:
+        """Confirm the terms before the store commits an approval, with the key of an attempt it still remembers."""
+        with self._transaction() as db:
+            row = self._load(db, tenant_id, refund_id)
+            if row is None:
+                held = self.lookup_only or provider_key is None
+                row = RefundDispatchRecord(tenant_id, refund_id, terms_sha256, provider_key, provider_key is not None, held)
+            else:
+                if row.provider_key is None and provider_key is not None:
+                    row = replace(row, provider_key=provider_key, sent=True)
+                row = replace(row, held=row.held or self.lookup_only)
+            self._save(db, row)
 
     def hold_unproven(self, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
         with self._transaction() as db:
             self._hold(db, tenant_id, refund_id, terms_sha256)
+
+    def _hold(self, db: sqlite3.Connection, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
+        row = self._load(db, tenant_id, refund_id)
+        row = row or RefundDispatchRecord(tenant_id, refund_id, terms_sha256, None, False, True)
+        self._save(db, replace(row, held=True))
 
     def claim_for_submit(
         self,
@@ -227,15 +387,8 @@ class RefundDispatchJournal:
         ``allow_retry_same_key`` means the provider attested that this refund's known key never reached it.
         """
         with self._transaction() as db:
-            owner = self._owner_of_key(db, tenant_id, provider_key)
-            if owner is not None and owner != refund_id:
-                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
             row = self._load(db, tenant_id, refund_id)
-            if row is not None and row.provider_key not in (None, provider_key):
-                raise ConflictError(
-                    "provider_idempotency_key must stay constant across retries",
-                    code="provider_idempotency_key_mismatch",
-                )
+            self._check_key(row, provider_key)
             unproven = self.lookup_only or (
                 not allow_retry_same_key if row is None else row.held or row.terms_sha256 != terms_sha256
             )
@@ -243,21 +396,20 @@ class RefundDispatchJournal:
             if unproven:
                 self._hold(db, tenant_id, refund_id, terms_sha256)
             elif not repeated:
-                db.execute(
-                    """
-                    INSERT INTO refund_dispatch (
-                        tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-                    ) VALUES (?, ?, ?, ?, 1, 0, NULL)
-                    ON CONFLICT(tenant_id, refund_id) DO UPDATE SET provider_key = excluded.provider_key, sent = 1
-                    """,
-                    (tenant_id, refund_id, terms_sha256, provider_key),
-                )
+                self._save(db, RefundDispatchRecord(tenant_id, refund_id, terms_sha256, provider_key, True, False))
         # Raised after the commit, so the hold stays.
         if unproven or repeated:
             raise ConflictError(
                 "refund execution history is unproven; query the original provider key for reconciliation",
                 code="refund_reconciliation_required",
             )
+
+    def withdraw(self, tenant_id: str, refund_id: str, provider_key: str) -> None:
+        """The provider attested that this key never arrived and the refund goes back to its reviewer. The key stays."""
+        with self._transaction() as db:
+            row = self._load(db, tenant_id, refund_id)
+            if row is not None and row.provider_key == provider_key and row.provider_refund_ref is None:
+                self._save(db, replace(row, sent=False))
 
     def record_known(
         self,
@@ -267,43 +419,15 @@ class RefundDispatchJournal:
         provider_key: str,
         *,
         provider_refund_ref: str | None = None,
-        hold: bool = True,
     ) -> None:
-        hold_int = 1 if hold else 0
+        """Take over what the store knows. A payout with a receipt is never sent again."""
         with self._transaction() as db:
-            owner = self._owner_of_key(db, tenant_id, provider_key)
-            if owner is not None and owner != refund_id:
-                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
             row = self._load(db, tenant_id, refund_id)
-            try:
-                if row is None:
-                    db.execute(
-                        """
-                        INSERT INTO refund_dispatch (
-                            tenant_id, refund_id, terms_sha256, provider_key, sent, held, provider_refund_ref
-                        ) VALUES (?, ?, ?, ?, 1, ?, ?)
-                        """,
-                        (tenant_id, refund_id, terms_sha256, provider_key, hold_int, provider_refund_ref),
-                    )
-                else:
-                    if row.provider_key is not None and row.provider_key != provider_key:
-                        raise ConflictError(
-                            "provider_idempotency_key must stay constant across retries",
-                            code="provider_idempotency_key_mismatch",
-                        )
-                    db.execute(
-                        """
-                        UPDATE refund_dispatch
-                        SET provider_key = COALESCE(provider_key, ?),
-                            sent = 1,
-                            held = CASE WHEN held > ? THEN held ELSE ? END,
-                            provider_refund_ref = COALESCE(provider_refund_ref, ?)
-                        WHERE tenant_id = ? AND refund_id = ?
-                        """,
-                        (provider_key, hold_int, hold_int, provider_refund_ref, tenant_id, refund_id),
-                    )
-            except sqlite3.IntegrityError:
-                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch") from None
+            self._check_key(row, provider_key)
+            row = row or RefundDispatchRecord(tenant_id, refund_id, terms_sha256, None, True, False)
+            self._save(db, replace(row, provider_key=provider_key, sent=True,
+                                   held=row.held or provider_refund_ref is not None,
+                                   provider_refund_ref=row.provider_refund_ref or provider_refund_ref))
 
 
 class FakeRefundProvider:
@@ -341,12 +465,9 @@ class FakeRefundProvider:
         self._not_submitted.discard(idempotency_key)
         self.submitted_transfers.append((idempotency_key, amount, currency, reference))
         outcome = self._outcomes.get(idempotency_key)
-        if outcome == "timeout":
-            return RefundProviderResult("unknown", None, None)
         if outcome is None:
             raise DependencyUnavailableError("refund provider timed out", code="refund_provider_timeout")
-        assert isinstance(outcome, RefundProviderResult)
-        return outcome
+        return self._answer(idempotency_key)
 
     def query(self, idempotency_key: str) -> RefundProviderResult | None:
         self.query_calls.append(idempotency_key)
@@ -354,10 +475,17 @@ class FakeRefundProvider:
             return RefundProviderResult("not_submitted", None, None)
         if idempotency_key not in self._submitted:
             return None
+        return self._answer(idempotency_key)
+
+    def _answer(self, idempotency_key: str) -> RefundProviderResult:
+        """The registered outcome, together with the transfer this key was really used for."""
         outcome = self._outcomes.get(idempotency_key)
         if outcome in (None, "timeout"):
-            return RefundProviderResult("unknown", None, None)
+            outcome = RefundProviderResult("unknown", None, None)
         assert isinstance(outcome, RefundProviderResult)
+        for key, amount, currency, reference in self.submitted_transfers:
+            if key == idempotency_key:
+                return replace(outcome, amount=amount, currency=currency, reference=reference)
         return outcome
 
 
