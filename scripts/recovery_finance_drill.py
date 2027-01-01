@@ -213,11 +213,9 @@ def _refund_replay(cluster, name, uid, provider, point, key):
     if key == ORIGINAL:
         _require(provider.queries == [ORIGINAL, ORIGINAL] and provider.submit_calls == [ORIGINAL]
                  and outcome == "accounting_adjusted", "refund_replay_failed")
-    elif point != "approved":
+    else:
         _require(provider.queries == provider.submit_calls == [ORIGINAL]
                  and outcome == "provider_idempotency_key_mismatch", "refund_key_not_enforced")
-    # Report the approved/changed probe separately. The strict regression test
-    # distinguishes a duplicate from an unrelated failure or a future fix.
     return {"outcome": outcome, "queries": provider.queries, "submissions": provider.submit_calls,
             "rejections": denied, "journals": len(desk.state.journals)}
 
@@ -231,6 +229,7 @@ def _cluster():
     with contextmanager(unwrap(ledger.cluster))() as cluster, pytest.MonkeyPatch.context() as settings:
         settings.setenv("XDG_STATE_HOME", cluster.root)
         settings.delenv("LONGHAO_SPENDING_LOOKUP_ONLY", raising=False)
+        settings.delenv("LONGHAO_REFUND_LOOKUP_ONLY", raising=False)
         yield cluster, settings
 
 
@@ -305,14 +304,60 @@ def _run(cluster, settings, fault):
                 name, _ = _restore(cluster, image)
                 # Independent retries against the same post-payment provider history.
                 refunds[point][mode] = _refund_replay(cluster, name, uid, deepcopy(provider), point, key)
+        # Also verify the fail-closed path when both the DB and the dispatch journal are lost.
+        empty_state = Path(cluster.root) / "empty_refund_state"
+        empty_state.mkdir(parents=True, exist_ok=True)
+        unproven_name, _ = _restore(cluster, images["approved"])
+        unproven_provider = deepcopy(provider)
+        settings.setenv("XDG_STATE_HOME", str(empty_state))
+        try:
+            unproven_desk = control.Durable(SimpleNamespace(cluster=cluster, name=unproven_name, admin=None))
+            unproven_desk.service.refund_provider = unproven_provider
+            unproven_row = unproven_desk.state.refunds[control.TENANT, uid]
+            try:
+                changed_outcome = _execute(unproven_desk, unproven_row, CHANGED)["state"]
+            except ConflictError as error:
+                changed_outcome = error.code
+            _require(changed_outcome == "refund_reconciliation_required"
+                     and unproven_provider.submit_calls == [ORIGINAL]
+                     and unproven_provider.queries == [ORIGINAL, CHANGED]
+                     and len(unproven_desk.state.journals) == 0,
+                     "unproven_history_not_blocked")
+            after_block = unproven_desk.state.refunds[control.TENANT, uid]
+            _require(after_block.status == "approved" and after_block.provider_idempotency_key is None,
+                     "unproven_history_mutated_refund")
+            changed_submissions = list(unproven_provider.submit_calls)
+            changed_queries = list(unproven_provider.queries)
+            changed_journals = len(unproven_desk.state.journals)
+            recovered_outcome = _execute(unproven_desk, after_block, ORIGINAL)["state"]
+            _require(recovered_outcome == "accounting_adjusted"
+                     and unproven_provider.submit_calls == [ORIGINAL]
+                     and unproven_provider.queries == [ORIGINAL, CHANGED, ORIGINAL]
+                     and len(unproven_desk.state.journals) == 1,
+                     "unproven_history_not_recovered")
+            unproven_history = {
+                "changed_outcome": changed_outcome,
+                "changed_queries": changed_queries,
+                "changed_submissions": changed_submissions,
+                "changed_journals": changed_journals,
+                "recovered_outcome": recovered_outcome,
+                "recovered_queries": list(unproven_provider.queries),
+                "recovered_submissions": list(unproven_provider.submit_calls),
+                "recovered_journals": len(unproven_desk.state.journals),
+            }
+        finally:
+            settings.setenv("XDG_STATE_HOME", cluster.root)
+
         live = control.Durable(pg)
         live.service.refund_provider = provider
         settled = _execute(live, live.state.refunds[control.TENANT, uid], ORIGINAL)
         _require(settled["state"] == "accounting_adjusted" and provider.submit_calls == [ORIGINAL],
                  "original_refund_not_reconciled")
-        return {"scope": "synthetic M14 PostgreSQL restore; changed-key safety reported separately",
+        duplicate_detected = any(len(row["submissions"]) > 1 for point in refunds.values() for row in point.values())
+        return {"scope": "synthetic M14 PostgreSQL restore with durable refund dispatch journal",
                 "refunds": refunds,
-                "refund_duplicate_detected": len(refunds["approved"]["changed"]["submissions"]) > 1,
+                "refund_unproven_history": unproven_history,
+                "refund_duplicate_detected": duplicate_detected,
                 **_supplier(pg, settings)}
 
 

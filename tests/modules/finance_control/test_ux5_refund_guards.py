@@ -312,3 +312,58 @@ def test_a_dispute_on_the_retained_payment_does_not_charge_the_settled_duplicate
     assert (trace["payment_state"], trace["prepayment_remaining"]) == ("disputed", left)
     assert (before["entry_count"], before["exception_count"]) == (after["entry_count"], after["exception_count"]) == (2, 0)
     assert after["recognized_untaxed_total"] == before["recognized_untaxed_total"]
+
+
+def test_approved_rollback_with_intact_journal_rejects_changed_key_over_http(desk):
+    approved = desk.decide(desk.request(desk.deal, 1000))
+    snapshot = desk.harness.m14_state()
+    orig_key, changed_key = "synthetic-http-orig", "synthetic-http-changed"
+    sent = desk.pay_out(approved, key=orig_key, outcome="timeout")
+    assert sent.body["state"] == "reconciliation_required"
+    desk.world.modules["M14"].repository.replace_for_test(snapshot)
+
+    denied = desk.pay_out(approved, key=changed_key,
+                          outcome=RefundProviderResult("confirmed", "synthetic-dup", desk.now))
+    desk.refused(denied, 409, "provider_idempotency_key_mismatch")
+    assert desk.provider.submit_calls == [orig_key]
+    assert changed_key not in desk.provider.query_calls
+    assert not desk.journals(approved)
+
+    settled = desk.pay_out(approved, key=orig_key,
+                           outcome=RefundProviderResult("confirmed", "synthetic-orig", desk.now))
+    assert settled.status == 202 and settled.body["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == [orig_key]
+    assert len(desk.journals(approved)) == 1
+
+
+@pytest.mark.parametrize("reply_absent", [False, True])
+def test_approved_rollback_with_lost_journal_blocks_changed_key_and_recovers_original(desk, monkeypatch, reply_absent):
+    from modules.finance_control.ports import RefundDispatchJournal
+
+    approved = desk.decide(desk.request(desk.deal, 1000))
+    snapshot = desk.harness.m14_state()
+    orig_key, changed_key = "synthetic-lost-orig", "synthetic-lost-changed"
+    sent = desk.pay_out(approved, key=orig_key, outcome="timeout")
+    assert sent.body["state"] == "reconciliation_required"
+    desk.world.modules["M14"].repository.replace_for_test(snapshot)
+    fresh_journal = RefundDispatchJournal(synthetic=True)
+    monkeypatch.setattr(desk.harness.service("M14", "service"), "refund_journal", fresh_journal)
+    monkeypatch.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+    if reply_absent:
+        desk.provider.confirm_not_submitted(changed_key)
+
+    blocked = desk.pay_out(approved, key=changed_key, status="confirmed_absent",
+                           outcome=RefundProviderResult("confirmed", "synthetic-dup", desk.now))
+    desk.refused(blocked, 409, "refund_reconciliation_required")
+    assert desk.provider.submit_calls == [orig_key] and not desk.journals(approved)
+
+    monkeypatch.delenv("LONGHAO_REFUND_LOOKUP_ONLY", raising=False)
+    still_blocked = desk.pay_out(approved, key=changed_key, status="confirmed_absent",
+                                 outcome=RefundProviderResult("confirmed", "synthetic-dup", desk.now))
+    desk.refused(still_blocked, 409, "refund_reconciliation_required")
+    assert desk.provider.submit_calls == [orig_key]
+
+    recovered = desk.pay_out(approved, key=orig_key,
+                             outcome=RefundProviderResult("confirmed", "synthetic-orig", desk.now))
+    assert recovered.status == 202 and recovered.body["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == [orig_key] and len(desk.journals(approved)) == 1

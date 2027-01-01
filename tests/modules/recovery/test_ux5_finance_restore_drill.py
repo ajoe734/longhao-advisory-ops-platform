@@ -51,22 +51,30 @@ def test_stored_refund_key_rejects_replacement_before_query(report, point):
     }
 
 
-class DuplicateApprovedRefund(AssertionError):
-    pass
-
-
-@pytest.mark.xfail(strict=True, raises=DuplicateApprovedRefund,
-                   reason="UX5-REFUND: approved backup lost the original key and a new key paid twice")
 def test_approved_restore_changed_key_must_never_pay_twice(report):
     result = report["refunds"]["approved"]["changed"]
-    assert result["rejections"] == ["forbidden", "resource_not_found"]
-    if result["submissions"] == ["provider-key-1", "provider-key-2"]:
-        assert report["refund_duplicate_detected"]
-        assert result["queries"] == result["submissions"]
-        assert result["outcome"] == "accounting_adjusted" and result["journals"] == 1
-        raise DuplicateApprovedRefund(result)
-    assert result["submissions"] == ["provider-key-1"]
+    assert result == {
+        "queries": ["provider-key-1"],
+        "submissions": ["provider-key-1"],
+        "outcome": "provider_idempotency_key_mismatch",
+        "journals": 0,
+        "rejections": ["forbidden", "resource_not_found"],
+    }
     assert not report["refund_duplicate_detected"]
+
+
+def test_approved_restore_without_journal_blocks_changed_key_and_recovers_original(report):
+    result = report["refund_unproven_history"]
+    assert result == {
+        "changed_outcome": "refund_reconciliation_required",
+        "changed_queries": ["provider-key-1", "provider-key-2"],
+        "changed_submissions": ["provider-key-1"],
+        "changed_journals": 0,
+        "recovered_outcome": "accounting_adjusted",
+        "recovered_queries": ["provider-key-1", "provider-key-2", "provider-key-1"],
+        "recovered_submissions": ["provider-key-1"],
+        "recovered_journals": 1,
+    }
 
 
 @pytest.fixture(scope="module")
