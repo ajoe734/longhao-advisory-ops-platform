@@ -847,15 +847,21 @@ class CommissionService:
                 raise NotFoundError("commission run was not found")
             if run.state != "queued":
                 return "already_processed"
-            reserved = set(run.recognition_ids)
-            if not reserved or reserved & self._settling_recognitions(state, tenant_id, excluding=run.id):
-                raise ConflictError("invalid recognition reservation", code="recognition_already_settled")
             context = ActorContext(tenant_id, SERVICE_ACTOR_ID, frozenset({"platform_worker"}), principal_type="service", actor_type="service")
+            # Finish all business checks before writing any ledger rows. A
+            # dependency outage must escape this transaction for worker retry.
             try:
+                reserved = set(run.recognition_ids)
+                if not reserved or reserved & self._settling_recognitions(state, tenant_id, excluding=run.id):
+                    raise ConflictError("invalid recognition reservation", code="recognition_already_settled")
                 policy = self._run_policy(state, run)
+                lines, unapproved, _control_total, currency, customer_years = self._compute_lines(
+                    context, policy, run.period_start, run.period_end, run.revenue_cutoff_at, reserved
+                )
+                if len(lines) != len(reserved) or set(customer_years) != reserved:
+                    raise ConflictError("settlement revenue changed after reservation", code="commission_basis_incomplete")
             except (ConflictError, ValidationError) as error:
-                # A new policy can take effect between the 202 and this job.
-                # Retrying stale terms would keep the recognitions locked.
+                # Closing the run releases its recognitions for a new request.
                 run.state = "failed"
                 run.failure_code = error.code
                 run.version += 1
@@ -863,11 +869,6 @@ class CommissionService:
                 self._audit(state, context, "run_calculation_job", "commission_run", run.id,
                             run.version, new_id(), "rejected", error.code)
                 return "failed"
-            lines, unapproved, _control_total, currency, customer_years = self._compute_lines(
-                context, policy, run.period_start, run.period_end, run.revenue_cutoff_at, reserved
-            )
-            if len(lines) != len(reserved) or set(customer_years) != reserved:
-                raise ConflictError("settlement revenue changed after reservation", code="commission_basis_incomplete")
             run.currency = currency
             now = self._clock()
             for line in lines:

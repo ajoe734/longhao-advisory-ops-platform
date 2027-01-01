@@ -26,6 +26,11 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition �
   同代碼較高版次自生效日起取代舊版，不改舊快照。建立批次、計算、覆核與付款均重查。
 - `create_commission_run` 依租戶保留財會認列 ID。相同輸入可查回原批，明列 ID 有重疊則拒絕，
   整期結算只取未占用列。排隊後新增的收入留給下批，退回或失敗可用新冪等鍵重新結算。
+  `run_calculation_job` 在寫入分錄前檢查占用、政策、認列集合與拆分。遇到固定的衝突或
+  驗證錯誤，交易一併寫入 `failed`、內部 `failure_code` 及拒絕稽核，整批釋放認列，
+  不產生分錄或 `commission.run_calculated` 事件。財務逾時或缺少 cohort 快照時，
+  原批維持 `queued` 並保留認列。工作預設最多嘗試五次，進入 `dead_letter` 後，
+  待依賴恢復再用 `CommissionJobRunner.redrive` 註明原因並重驅原工作。
 - 100/50/25 與 30/70、衰減兩算法（`marketing_decay_only` / `whole_pool_decay`）：
   `calculation.compute_split()` 先檢查原分配，再各自取整。餘額歸公司。只因取整超出一個
   最小單位時，從業務減一單位，三份合計等於池額。試算列出 `rounding_remainder:taken_from_sales`，
