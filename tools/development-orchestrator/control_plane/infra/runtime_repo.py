@@ -1619,32 +1619,45 @@ def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: di
 
 def _bounded_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     """Evict only settled evidence that no worktree depends on, oldest first, once past the limit."""
-    if len(evidence) <= _PRUNED_WORKER_EVIDENCE_LIMIT:
+    surplus = len(evidence) - _PRUNED_WORKER_EVIDENCE_LIMIT
+    if surplus <= 0:
         return evidence
-    pinned = {
-        rid: rec
-        for rid, rec in evidence.items()
-        if isinstance(rec, Mapping) and _is_pinned_pruned_evidence(rid, rec)
-    }
-    evictable = sorted(
-        ((rid, rec) for rid, rec in evidence.items() if rid not in pinned),
+    oldest_first = sorted(
+        evidence.items(),
         key=lambda item: str(
             (item[1] or {}).get("completed_at")
             or (item[1] or {}).get("last_event_at")
             or ""
         ),
     )
-    # The last attempt of a card in a worktree says as much about it as all before.
-    last_in_worktree = {
-        held: rid for rid, rec in evictable if isinstance(rec, Mapping) for held in _held_worktrees(rec)
-    }
-    pinned.update((rid, evidence[rid]) for rid in last_in_worktree.values())
-    evictable = [(rid, rec) for rid, rec in evictable if rid not in pinned]
-    keep_evictable = max(0, _PRUNED_WORKER_EVIDENCE_LIMIT - len(pinned))
-    kept = dict(pinned)
-    if keep_evictable > 0:
-        kept.update(dict(evictable[-keep_evictable:]))
-    return kept
+    # None denotes a pinned attempt, which cannot stand in for a settled one.
+    held: dict[str, set[tuple[str, str]] | None] = {}
+
+    def holds(run_id: str, record: Any) -> set[tuple[str, str]] | None:
+        if run_id not in held:
+            if not isinstance(record, Mapping):
+                held[run_id] = set()
+            elif _is_pinned_pruned_evidence(run_id, record):
+                held[run_id] = None
+            else:
+                held[run_id] = _held_worktrees(record)
+        return held[run_id]
+
+    evicted: set[str] = set()
+    for at, (run_id, record) in enumerate(oldest_first):
+        if len(evicted) == surplus:
+            break
+        last_in = holds(run_id, record)
+        if last_in is None:
+            continue
+        # The last attempt of a card in a worktree says as much about it as all before.
+        for later in range(at + 1, len(oldest_first)):
+            if not last_in:
+                break
+            last_in = last_in.difference(holds(*oldest_first[later]) or ())
+        if not last_in:
+            evicted.add(run_id)
+    return {run_id: record for run_id, record in evidence.items() if run_id not in evicted}
 
 
 def retain_evicted_workers(state: dict[str, Any], before: Mapping[str, Any]) -> None:

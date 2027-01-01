@@ -82,6 +82,330 @@ test("UC-02-A-N01 a new model goes from source check to approval, and is visible
   assert.equal(ui.server.posts("/reviews").length, 3, "a lookup never approves again");
 });
 
+test("S02.2 host reports the single loaded module in the synthetic catalogue", async t => {
+  const ui = await mount(t, { prepare: 'source()' });
+  assert.equal(text(ui.document.querySelector(".status.loaded")), "1/14 已載入・本機降級模式");
+});
+
+test("S02.2 denied summary stays read-only after submission and on reopening", async t => {
+  const ui = await mount(t, { prepare: "source()" });
+  await decide(ui, "model-a", "送出上架審查");
+  for (const entry of ["submitted", "reopened"]) {
+    if (entry === "reopened") await ui.click("查看上架審查", ui.details);
+    await until(ui.review);
+    assert.match(text(ui.review()), /權限不足，只顯示審查摘要.*研究主管/);
+    assert.match(text(ui.review()), /變更前後描述及揭露差異/);
+    assert.deepEqual([...ui.review().querySelectorAll("button")].map(text), ["取消"], entry);
+    assert.equal(ui.review().querySelectorAll("form,input,select,textarea").length, 0);
+    await ui.click("取消", ui.review);
+  }
+  assert.deepEqual(ui.server.posts("/reviews").map(call => body(call).action), ["product_verified"]);
+  // The summary is read-only. The first listing still has a separate, authorized workflow pause.
+  await ui.click("評估暫停影響", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /首次核定前.*暫停.*審查/);
+  assert.doesNotMatch(text(ui.review()), /限制在伺服器接受時立即生效/);
+});
+
+test("S02.2 sync unknown looks up the same saved decision without another review", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  await ui.open("model-a");
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => text(ui.details()).includes("結果未知"));
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /同步未知.*核定已保存.*結果未知，對外目錄尚無回執/);
+  await ui.click("查原目錄同步", ui.review);
+  await until(() => !ui.button("查原目錄同步", ui.review())?.disabled && ui.server.posts("/sync-checks").length === 2);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  await ui.server.run('h.sync.result = "accepted"');
+  await ui.click("查原目錄同步", ui.review);
+  await until(() => text(ui.review()).includes("對外目錄已接收；會員可見"));
+  assert.doesNotMatch(text(ui.review()), /同步未知|查原目錄同步/);
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 1, "description-v1"]]);
+  const checks = ui.server.posts("/sync-checks");
+  assert.equal(checks.length, 3);
+  assert.equal(new Set(checks.map(c => c.url.pathname)).size, 1);
+  assert.deepEqual(checks.map(c => c.headers["if-match"]), ['"4"', '"4"', '"4"']);
+  assert.equal(ui.server.posts("/reviews").length, 0);
+  assert.equal(await ui.server.run('result = len(payloads("portfolio.catalog_approved"))'), 1);
+});
+
+const nextFrame = ui => new Promise(resolve => ui.window.requestAnimationFrame(resolve));
+
+// Let the real sync handler finish, but hold its response at the fetch boundary.
+// Fault cases replace an unknown (non-writing) receipt with an HTTP or transport error.
+async function deferSync(ui, view, result, model = "model-a") {
+  await ui.open(model);
+  await until(() => text(ui.details()).includes(model));
+  if (view === "review") await ui.click("查看上架審查", ui.details);
+  const gate = Promise.withResolvers();
+  const receipt = result === "accepted" || result === "rejected" ? result : "unknown";
+  await ui.server.run(`h.sync.result = ${receipt === "unknown" ? "None" : JSON.stringify(receipt)}`);
+  let answer;
+  ui.server.after = async (call, response) => {
+    if (!call.url.pathname.endsWith("/sync-checks")) return;
+    answer = await response.clone().json();
+    await gate.promise;
+    if (result === "offline") throw new TypeError("offline");
+    if (typeof result === "number") return Response.json({ status: result, code: "sync_error" }, { status: result });
+  };
+  await ui.click("查原目錄同步", ui[view]);
+  await until(() => answer);
+  ui.server.after = undefined;
+  assert.equal(answer.portfolio_ref, model);
+  assert.equal(answer.sync_check.result, receipt);
+  assert.ok(ui.button("查原目錄同步", ui[view]()).disabled);
+  return async () => {
+    gate.resolve();
+    await nextFrame(ui);
+  };
+}
+
+for (const view of ["details", "review"]) {
+  test(`late sync from ${view} cannot reopen a closed panel or leave an error on the next visit`, async t => {
+    const ui = await mount(t, { prepare: "approved()" });
+    for (const result of [401, 404, 409, 412, "offline", "unknown", "rejected"]) {
+      const release = await deferSync(ui, view, result);
+      if (view === "review") await ui.click("取消", ui.review);
+      await ui.click("關閉詳情", ui.details);
+      const calls = ui.server.calls.length;
+      await release();
+      assert.equal(ui.server.calls.length, calls);
+      assert.ok(!ui.details() && !ui.review() && ui.row("model-a"));
+      assert.equal(ui.document.querySelector("[role=alert]"), null);
+      await ui.open("model-a");
+      assert.doesNotMatch(text(ui.details()), /最後查詢|查詢中|對外目錄拒收/);
+      await ui.click("關閉詳情", ui.details);
+    }
+    assert.equal(ui.server.posts("/reviews").length, 0);
+  });
+
+  test(`late sync from ${view} cannot clear a newer lookup on another model or a reopened panel`, async t => {
+    const ui = await mount(t, { prepare: 'approved()\napproved("model-b")' });
+    const first = await deferSync(ui, view, "offline");
+    const second = await deferSync(ui, view, "unknown", "model-b");
+    await first();
+    assert.ok(ui.button("查原目錄同步", ui[view]()).disabled);
+    assert.match(text(ui[view]()), /model-b.*查詢中/s);
+    await ui.click("核對詳情", () => ui.row("model-b"));
+    const third = await deferSync(ui, view, "rejected", "model-b");
+    await second();
+    assert.ok(ui.button("查原目錄同步", ui[view]()).disabled);
+    await third();
+    await until(() => text(ui[view]()).includes("對外目錄拒收這筆上架決定"));
+    assert.match(text(ui[view]()), /model-b/);
+    assert.equal(ui.server.posts("/sync-checks").length, 3);
+    assert.equal(ui.server.posts("/reviews").length, 0);
+  });
+
+  for (const result of ["accepted", "rejected", "unknown", 403]) {
+    for (const action of ["退回修正", "評估暫停影響"]) {
+      test(`late sync from ${view} (${result}) preserves model B ${action}`, async t => {
+        const ui = await mount(t, { as: "supervisor", prepare: 'approved()\nh.accept(approved("model-b"))' });
+        const releaseSync = await deferSync(ui, view, result);
+        const pause = action === "評估暫停影響";
+        const impact = [];
+        const recheck = Promise.withResolvers();
+        ui.server.after = async (call, response) => {
+          if (!call.url.pathname.endsWith("/service-impact")) return;
+          impact.push([response.status, (await response.clone().json()).preview_sha256]);
+          if (impact.length === 2) await recheck.promise;
+        };
+        await ui.choose("model-b", action);
+        const note = "B 待補風險揭露";
+        await ui.set(ui.review, { note });
+        if (pause) {
+          await until(() => ui.button("重新查證服務影響", ui.review()));
+          await ui.set(ui.review, { new_subscriptions: "stop", existing_services: "keep_active" });
+          await ui.click("確認限制範圍", ui.review);
+          await until(() => impact.length === 2);
+          assert.equal(impact[0][0], 200);
+          assert.match(impact[0][1], /^[a-f0-9]{64}$/);
+          assert.deepEqual(impact[1], impact[0]);
+        }
+        const calls = ui.server.calls.length;
+        await releaseSync();
+        assert.equal(ui.server.calls.length, calls, "no reload or version read for A");
+        assert.match(text(ui.review()), /model-b/);
+        assert.equal(ui.review().querySelector("[name=note]").value, note);
+        assert.equal(ui.document.querySelector("[role=alert]"), null);
+        assert.equal(ui.server.posts("/reviews").length, 0);
+        if (!pause) return;
+
+        recheck.resolve();
+        await until(() => text(ui.row("model-b")).includes("已暫停"));
+        const posts = ui.server.posts("/reviews");
+        assert.equal(posts.length, 1);
+        const sent = body(posts[0]);
+        assert.equal(sent.action, "pause");
+        assert.equal(sent.service_impact_sha256, impact[0][1]);
+        assert.deepEqual(sent.pause_scope, { new_subscriptions: "stop", existing_services: "keep_active" });
+        const events = await ui.server.run('result = payloads("portfolio.catalog_paused")');
+        assert.deepEqual(events.map(event => event.portfolio_ref), ["model-b"]);
+        assert.deepEqual(await ui.server.run("result = public()"),
+          result === "accepted" ? [["model-a", 1, "description-v1"]] : []);
+      });
+    }
+  }
+}
+
+test("current sync still reports transport, conflict and access failures without a new approval", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  const offline = await deferSync(ui, "details", "offline");
+  await offline();
+  await until(() => text(ui.details()).includes("對外目錄暫時無法查詢"));
+  await ui.click("關閉詳情", ui.details);
+  const conflict = await deferSync(ui, "review", 409);
+  await conflict();
+  await until(() => ui.screen().includes("sync_error"));
+  await ui.server.run('h.accept(h.list_staff().json()["items"][0])');
+  await ui.click("查原目錄同步", ui.review);
+  await until(() => ui.state("changed"));
+  assert.match(text(ui.state("changed")), /v4.*v5/);
+  await ui.click("重新載入並核對新版");
+  await ui.open("model-a");
+  assert.match(text(ui.details()), /對外目錄已接收；會員可見/);
+  await ui.server.run('approved("model-b")');
+  await ui.reload();
+  const denied = await deferSync(ui, "review", 403, "model-b");
+  await denied();
+  await until(() => ui.state("denied"));
+  assert.equal(ui.rows().length, 0);
+  assert.equal(ui.server.posts("/reviews").length, 0);
+});
+
+test("late sync leaves the same model's review summary, correction and description drafts alone", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  const summary = await deferSync(ui, "details", "unknown");
+  await ui.click("查看上架審查", ui.details);
+  await summary();
+  assert.doesNotMatch(text(ui.review()), /最後查詢/);
+  await ui.click("核對詳情", () => ui.row("model-a"));
+
+  const correction = await deferSync(ui, "review", "offline");
+  await ui.click("選擇退回修正", ui.review);
+  await ui.set(ui.review, { note: "確認使用的快照" });
+  await correction();
+  assert.doesNotMatch(text(ui.details()), /最後查詢/);
+  assert.equal(ui.review().querySelector("[name=note]").value, "確認使用的快照");
+  assert.ok(!ui.button("查原目錄同步", ui.details()));
+  await ui.click("取消", ui.review);
+  await ui.click("關閉詳情", ui.details);
+
+  const revision = await deferSync(ui, "details", "accepted");
+  await ui.click("建立說明新版", ui.details);
+  await ui.set(ui.revision, { version: "new-copy", text: "保留未送出的內容" });
+  await revision();
+  assert.equal(ui.revision().querySelector("[name=version]").value, "new-copy");
+  assert.equal(ui.revision().querySelector("[name=text]").value, "保留未送出的內容");
+  assert.equal(ui.server.posts("/description-revisions").length, 0);
+});
+
+test("late sync preserves the resume draft and a changed version still blocks a fresh readiness check", async t => {
+  const ui = await mount(t, { as: "supervisor", prepare: `
+record = approved()
+paused = h.review(record["id"], record["version"], cases.SUPERVISOR, "pause",
+                  extra={"pause_scope": {"new_subscriptions": "pause", "existing_services": "keep_active"}}).json()
+assert h.confirm_resume_risk(paused).status_code == 200` });
+  const release = await deferSync(ui, "review", 403);
+  await ui.click("查看恢復條件", () => ui.row("model-a"));
+  await ui.set(ui.resume, { reason_code: "checked_risk" });
+  await release();
+  assert.equal(ui.resume().querySelector("[name=reason_code]").value, "checked_risk");
+  await ui.click("關閉", ui.resume);
+  await ui.click("關閉詳情", ui.details);
+
+  // A definite receipt already advanced the server version before its response arrived.
+  const changed = await deferSync(ui, "details", "rejected");
+  await ui.click("查看恢復條件", () => ui.row("model-a"));
+  await until(() => text(ui.resume()).includes("請重新載入型錄"));
+  await changed();
+  assert.match(text(ui.resume()), /請重新載入型錄/);
+  assert.ok(!ui.resume().querySelector("form"));
+  assert.equal(ui.server.posts("/resumes").length, 0);
+});
+
+test("late sync after an identity switch cannot request details as the former actor", async t => {
+  const ui = await mount(t, { prepare: "approved()" });
+  const release = await deferSync(ui, "review", 412);
+  await ui.as("research");
+  await ui.choose("model-a", "退回修正");
+  await ui.set(ui.review, { note: "研究補件" });
+  const calls = ui.server.calls.length;
+  await release();
+  assert.equal(ui.server.calls.length, calls);
+  assert.equal(ui.review().querySelector("[name=note]").value, "研究補件");
+});
+
+for (const failRead of [false, true]) {
+  test(`late sync 412 cannot replace a new draft when the detail read ${failRead ? "fails" : "succeeds"}`, async t => {
+    const ui = await mount(t, { prepare: 'approved()\napproved("model-b")' });
+    await ui.open("model-a");
+    await ui.server.run('h.accept(next(r for r in h.list_staff().json()["items"] if r["portfolio_ref"] == "model-a"))');
+    const gate = Promise.withResolvers();
+    let status, latest;
+    ui.server.after = async (call, response) => {
+      if (call.url.pathname.endsWith("/sync-checks")) status = response.status;
+      if (call.method === "GET") {
+        latest = await response.clone().json();
+        await gate.promise;
+        if (failRead) throw new TypeError("offline");
+      }
+    };
+    await ui.click("查原目錄同步", ui.details);
+    await until(() => latest);
+    assert.equal(status, 412);
+    assert.deepEqual([latest.portfolio_ref, latest.version], ["model-a", 5]);
+    await ui.choose("model-b", "退回修正");
+    await ui.set(ui.review, { note: "保留乙案" });
+    gate.resolve();
+    await nextFrame(ui);
+    assert.equal(ui.review()?.querySelector("[name=note]")?.value, "保留乙案");
+    assert.equal(ui.server.posts("/reviews").length, 0);
+  });
+}
+
+for (const stage of ["draft", "pending", "synced"]) {
+  test(`S02.2 wrong revision cannot start a model pause from any entry (${stage})`, async t => {
+    const update = stage === "draft" ? 'source("model-a", 2, risk_level="high")'
+      : 'approved("model-a", 2, display_name="更名")';
+    const ui = await mount(t, { prepare: `h.accept(approved())
+${stage === "synced" ? `h.accept(${update})` : update}` });
+    const [target, wrong] = stage === "draft" ? [1, 2] : [2, 1];
+    assert.ok(!ui.button("評估暫停影響", ui.row("model-a", wrong)));
+    await ui.open("model-a", wrong);
+    assert.ok(ui.button("評估暫停影響", ui.details()).disabled);
+    assert.ok(text(ui.details()).includes("最新核定版 v" + target));
+    await ui.click("查看上架審查", ui.details);
+    await until(ui.review);
+    assert.ok(!ui.button("選擇評估暫停影響", ui.review()));
+    assert.ok(text(ui.review()).includes("最新核定版 v" + target));
+    await ui.click("取消", ui.review);
+    await decide(ui, "model-a", "評估暫停影響", { new_subscriptions: "stop", existing_services: "keep_active" }, target);
+    assert.deepEqual(await ui.server.run("result = public()"), []);
+    const [event] = await ui.server.run('result = payloads("portfolio.catalog_paused")');
+    assert.equal(event.snapshot_version, target);
+    assert.equal(ui.server.posts("/reviews").length, 1);
+  });
+}
+
+test("S02.2 stale emergency pause reloads the new approval without retrying the command", async t => {
+  const ui = await mount(t, { prepare: "h.accept(approved())" });
+  // Another reviewer approves v2 after the list loads. The v1 ETag has not changed.
+  await ui.server.run('approved("model-a", 2, display_name="更名")');
+  await ui.choose("model-a", "評估暫停影響", 1);
+  await until(() => text(ui.review()).includes("來源或服務影響已變更"));
+  await ui.set(ui.review, { new_subscriptions: "stop", existing_services: "keep_active", emergency: "yes" });
+  await ui.click("確認限制範圍", ui.review);
+  await until(() => ui.screen().includes("本次限制未生效") && text(ui.details()).includes("最新核定版 v2"));
+  assert.ok(ui.button("評估暫停影響", ui.details()).disabled);
+  assert.ok(ui.button("評估暫停影響", ui.row("model-a", 2)));
+  assert.deepEqual(ui.server.posts("/reviews").map(call => body(call).action), ["pause"]);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_paused")'), []);
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 1, "description-v1"]]);
+});
+
 test("UC-02-A-E01 a return without its fee basis or trade evidence cannot be submitted or claimed", async t => {
   const ui = await mount(t, { prepare: 'source("model-a", evidence=False)' });
   await ui.open("model-a");

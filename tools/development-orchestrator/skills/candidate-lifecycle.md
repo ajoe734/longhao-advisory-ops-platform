@@ -88,7 +88,8 @@ approve a candidate or grant acceptance credit. Scope is merged canonical
    consumes the request and clears candidate/acceptance evidence under the
    existing contract. A dispatched worker must have the actual reviewer role
    and `AI_NAME` matching its dispatched agent to consume a pending request
-   through reopen; owner dispatch cannot claim the reviewer identity. Genuine
+   through reopen, and for every other reopen of a merged delivery, also while it
+   is `blocked` or `done`; owner dispatch cannot claim the reviewer identity. Genuine
    unfenced reviewer decisions and nonacceptance reopen permissions retain
    their existing behavior. If no repair is needed, use
    `decline-acceptance-review <task-id> <request-id> <reason>`; it resolves only
@@ -97,14 +98,214 @@ approve a candidate or grant acceptance credit. Scope is merged canonical
 
 Invalid/stale pending requests hold dispatch closed; never change task status,
 global `review_statuses`, or another worker's task/fence to route a review.
+A blocker does not settle a pending request on a merged task. While both exist, `assign`
+cannot change a seat, `resume-blocked` refuses every status, a finished unblock helper
+leaves the task as it is, and later pull request observations are ignored. The assigned
+reviewer can still decide from `blocked` with the exact snapshot and request ID. After a
+decline, Supervisor restores `acceptance` through the ordinary checked resume. The
+dispatcher does not wake a reviewer for a blocked task, so Supervisor has to ask for it.
+While a request is pending, `record-acceptance` refuses the evidence that would complete
+the task, because a `done` task has no request left to decide. Other evidence can still be
+recorded. After a decline the last evidence completes the task as usual.
 Requests and decisions are recorded in the existing append-only activity log.
 `done` reopen permissions and all review/CI/merge/acceptance gates stay intact.
+
+### Transferring an acceptance collection to another owner
+
+A merged task in `acceptance` can change its owner through the ordinary `reassign`
+command. The reviewer, status, candidate, generation, branches, CI, merge and all
+acceptance requirements and evidence stay as recorded. Changing the reviewer in
+`acceptance` is not supported. `assign` cannot change either role in `acceptance`.
+
+Native management does this with `reassign <new-owner> <same-reviewer> <message>`.
+From the CLI, read the task, then bind that exact record:
+
+```sh
+export AI_NAME=Supervisor
+CLAIM="$("$STATUS_CLI" show "$TASK_ID" --claim-snapshot)"
+TASK_EXPECTED_OWNER="$OWNER" TASK_EXPECTED_REVIEWER="$REVIEWER" TASK_CLAIM_SNAPSHOT="$CLAIM" \
+  "$STATUS_CLI" reassign "$TASK_ID" "$NEW_OWNER" "$REVIEWER" "$REASON"
+```
+
+One board transaction checks everything before it writes. Right before the save it checks
+the runtime state, the approval queue and the worktrees again. It holds the locks of the
+approval queue and the runtime state, in this order and after the board lock, until the
+board and the log entry are written. An approval, pause or lease that was there first
+refuses the transfer, and a later one waits. The transaction refuses, and leaves the board
+and activity log unchanged, when:
+
+- a binding is missing or the task changed since the snapshot, even by a note;
+- review, CI and merge do not cover the same candidate, or no required acceptance is
+  outstanding. Review needs the independent reviewer's `approve` receipt for this
+  generation. A task with any quick or full check field needs `full_check_status=success`;
+- a recorded `operational_acceptance_sha` or `dev_deploy_sha` is not the `merge_sha`;
+- `merge_sha` is not on the integration trunk, or is not the merge of this candidate.
+  Merging the candidate into that commit's first parent must give the same tree, which
+  holds for a squash merge and for a merge commit;
+- the new owner is outside `eligible_agents`, or the reviewer is a previous owner or the
+  owner who submitted the candidate. Names are compared as the board reads them, so an alias
+  such as `Codex (legacy alias)` or `claude 2` in an earlier record is the same agent. The
+  record keeps the name it has;
+- the current or the new owner is the reviewer who approved this candidate or decided its
+  recorded acceptance review, also when another agent has that seat now. As a previous owner
+  it could no longer be the independent reviewer, and the collection could not change hands
+  again;
+- an acceptance review request is outstanding or has no complete reviewer decision. A
+  pending request stays, and the assigned reviewer settles it first. A decision counts when
+  its reviewer had the seat from the request to the decision, whoever has it now. After a
+  seat change only a complete chain of `seat_fallbacks` for this candidate shows that: from
+  the reviewer of the handoff to the current one, recorded by Supervisor, in order. This
+  holds as well when the reviewer of the handoff is back in the seat. Without any recorded
+  change of that seat they had it all the time. Changes for an earlier candidate do not
+  count, here and for the review of the merge, if they stand in front, are recorded by
+  Supervisor in order, and are older than the first change for this candidate and than the
+  request. Resuming a blocked task and dependency receipts still read the whole record;
+- a hold, any human, credential, production, deployment or external data gate,
+  `requires_human_approval`, a pending `gate_status`, a completion track in
+  `external_wait`, `waiting_for` or an open blocker exists;
+- a worker of this task is not in a terminal status, may still have a process, or has a
+  result that is not recorded. This includes workers that are only left in
+  `maintenance.pruned_worker_evidence`. A delivery without a process, such as an inbox
+  payload, ends only with its own final receipt on the task, whatever its status says. If
+  only another record of the run names this task, that receipt is on the task it names;
+- the task has a dispatch pause or a pending approval. Every entry in the queue's `pending`
+  list counts, whatever its own status says. Workers, pauses and approvals belong to every
+  task named by the record, its worker, that worker's request snapshot or the receipt of
+  the run. A receipt counts by its run ID and its `lease_id`, also when the record of a
+  running worker names another task, and for every other name that the records of that run
+  have: `run_id`, `launched_run_id` and `reservation_id`. Several records can be of one run,
+  such as two with the same reservation, and then a task that any of them names counts for
+  all of them. Two records with one name and different reservations are of different runs. A
+  pause or approval that waits under such a name counts for both. One that names no task
+  counts as this task's, unless it is a chair, planning or coordination run without a task's
+  write scopes. So does an approval whose run may have been dropped from the runtime state;
+- the runtime state or approval queue is missing or cannot be read, the runtime state lost
+  a section or a worker it had, or `ORCH_STATE_FILE` or `ORCH_APPROVAL_QUEUE_FILE` is
+  empty or names another file than the configuration;
+- a worktree of this task has uncommitted or untracked files, or a task branch has
+  commits that were never pushed. This includes the dispatcher's numbered directories,
+  detached worktrees, review worktrees, the worktrees of earlier owners, and every worktree
+  and every branch that a recorded run of this task had, wherever the worktree was moved and
+  whatever it has checked out now. Only the `node_modules` links that the dispatcher makes,
+  to the same place in the main checkout, are no work;
+- a recorded run of this task worked in a place of its own, and work is left there: a clone
+  with uncommitted files or commits that were never pushed, or a directory with files that
+  no Git worktree accounts for. In the main checkout, which everyone uses, only uncommitted
+  files within the `write_scopes` of the task count. A place that is gone holds nothing;
+- a registered worktree of this task is missing, or something else is in its place;
+- a run of other work that may still act uses the same branch or one of these worktrees.
+  Its workspace, branch and Git registration count wherever the dispatcher looks for them:
+  in the run's record, its request or the metadata its adapter reported. If the branch is in
+  no worktree, this includes the directory that the dispatcher would make for the new owner,
+  and the registration that Git would give it, which can be the one of a removed worktree;
+- the dispatcher would start nobody in the workspace of the new owner because a record of a
+  writer that does not name this task still has it, also when the run itself is over. It goes
+  by each record alone: one dropped to `maintenance.pruned_worker_evidence` in an open status
+  such as `manual_pending` keeps its branch, directory and registration whatever its receipt
+  says, and an inbox delivery that names several tasks ends only with the receipt on the first
+  one. This also counts where another record of the same run names this task;
+- the dispatcher would not continue on the recorded branch: `execution_branch` is not
+  text, there is none and `candidate_branch` is `not_applicable`, or Git or a shell does not
+  take the name. It would start a new branch for the new owner instead;
+- the dispatcher would send the new owner to the main checkout: the task is a `planning`
+  one, `worker_worktrees.enabled` is `false`, or Git cannot check the branch out, because an
+  existing branch such as `a/b` rules out `a/b/c`, or an unfinished rebase or bisect holds
+  it. A branch that is only on the remote, or not made yet, is no obstacle;
+- the branch is checked out where the dispatcher would not continue: outside its worktree
+  root or at that root itself, in the reviewers' directory, in more than one worktree, or at
+  a path that it misreads, with a blank at the end or a line break. It would otherwise add a
+  second writable checkout or not find the directory;
+- the branch is in no worktree, and the dispatcher could not make one for the new owner. The
+  first directory name of that owner and task that is free, or has the branch checked out,
+  holds a clone or a link with the branch, where it would start nobody, or is a broken link
+  or a missing worktree that is still registered. A clone on another branch is no obstacle;
+- another unfinished task has a `dependency-track` on this delivery. That receipt names
+  the implementation owner, so a transfer would stop the dependent work.
+
+The transfer adds the old owner to `previous_owners` and records a new
+`owner_transfer_id`. Native management compares every candidate, acceptance, merge and
+branch field before and after the command and rejects any change, so
+`candidate_generation` and `execution_branch` stay as they were. The dispatcher sends the
+owner of a transferred collection to its `execution_branch`, or to its `candidate_branch`
+when none is set.
+
+The activity log entry carries the `owner_transfer_id` and is written after the board is
+saved. If an error is reported, the log decides, not the call that failed:
+
+- the whole entry is there as a line that ends with LF: the transfer has happened and the
+  command succeeds, also when closing the log failed;
+- it is not: the board is restored, and the same command can be repeated. Restoring the
+  board only renames a second name of it and needs no space on a full disk.
+  `current-work.md` may name the new owner until the next command writes it again;
+- the log or a new archived segment cannot be read, or the old board cannot be put back: the
+  command fails and says that the transfer is not settled. Do not repeat it. Run `sync` first.
+
+In the last case, and when the process dies on the way, the entry is kept in
+`.ai-status.json.owner-transfer`. The next command that changes the board settles it before
+anything else. It looks for the `owner_transfer_id` in the log and in every segment that was
+rotated out of it since the transfer began, under the lock of the log. It writes the entry
+only if the board has that transfer and none of them has the whole line, and refuses if one
+of them cannot be read. The file goes only after that check. A rotation itself archives the
+whole log and keeps its last lines, so one entry can be in both places; recovery adds none.
+
+Every board command writes its log entries in the same way:
+
+1. The entry is kept in `.ai-activity-log.jsonl.unfinished`.
+2. A line of blanks of the same length is appended. It needs all the space, and a cut one
+   does no harm, because readers skip blanks.
+3. The entry goes over these blanks. Only that place decides whether it is written. An equal
+   entry of an earlier command does not count and is never touched.
+4. If that fails, blanks go over it again and the command fails. The kept file goes last.
+
+The activity log is never cut or rewritten for this, because a writer without its lock may
+append at any time. Such a writer can only append behind the line, never join it. Lines of
+blanks can stay behind. If the blanks cannot be written either, or the process dies, the
+kept file stays. The next command that changes the board clears the rest first, wherever it
+stopped and also after a rotation, and refuses while it cannot. Until then that one line is
+not valid JSON. An ordinary command that dies between its whole entry and the board leaves
+that entry in the log, as before.
+
+Only LF separates entries of the activity log. Entries escape U+0085, U+2028 and U+2029, and
+readers must not split on them.
+
+The new owner collects evidence only. Until the reviewer reopens it, a transferred delivery
+keeps its candidate, merge and evidence on every route:
+
+- its owner cannot use `start`, `reopen` or `handoff`, and `progress` only updates the message;
+- `resume-blocked` restores only `acceptance`, through the checked merged-acceptance resume;
+- a finished unblock helper leaves it blocked, and Supervisor then restores `acceptance`.
+  A helper that records `resolved_parent_status: blocked` still updates what it waits for;
+- later pull request observations through `reconcile-candidate` are ignored;
+- while it is blocked, `assign` can move a seat, but not make an earlier owner the reviewer,
+  or the reviewer who approved the candidate or decided its acceptance review the owner.
+  Whoever gives up the owner seat is added to `previous_owners` and counts as an earlier
+  owner at once, also when both seats change in one command. This holds for every merged
+  delivery, transferred or not. For a transferred one, `assign` also cannot change the
+  status, candidate, merge, evidence, required acceptance or the acceptance text, whether
+  they come from `TASK_ACCEPTANCE` or from the metadata.
+
+A long collection keeps the approval of the reviewer it was submitted to, and of the one in
+that seat now, when older worker receipts are dropped, also while it is blocked.
+
+The reviewer's `reopen` starts development again. It records the same branch as
+`execution_branch`, because it clears the candidate, and ends the transfer, so the next
+candidate follows the ordinary lifecycle.
+
+After a transfer, `candidate_review_handoff` still names the owner who submitted the
+candidate, and `previous_owners` includes them. For this reason a new development
+`dependency-track` cannot be bound to the delivery. Dependents wait for its completion.
+
+`next` keeps the current collection instructions. The message is stored with the handoff
+and in the activity log. Use `note` afterwards if the instructions must change. A used
+snapshot never matches again, so repeating the command cannot hand the task over twice.
+
+`TASK_CLAIM_SNAPSHOT` also binds an ordinary `reassign` when it is supplied, and `next`
+is then kept in the same way. Without it, ordinary reassignment works as before.
 
 ### Continuing a declined failed-evidence review
 
 For an in-progress task, Supervisor can use the existing
-`reassign <task-id> <owner> <reviewer> <message>` even when both roles stay
-the same. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
+`reassign <task-id> <owner> <reviewer> <message>` with both roles unchanged. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
 `TASK_EXPECTED_REVIEWER` to the current roles, and put the full current
 `request_id` and `candidate_sha` near the start of the message as separate
 values. The Supervisor limits the message to 280 characters.
@@ -112,15 +313,82 @@ values. The Supervisor limits the message to 280 characters.
 Leave `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO` and
 `ACCEPTANCE_REVIEW_SNAPSHOT_JSON` unset together. Under the board lock,
 the transaction checks both identifiers against the current decline, derives
-the sender from the ruling reviewer and hands off to the specified owner.
-It checks worker leases, holds, approvals, open blockers and reviewer
-independence before archiving the ruling and rotating the generation.
-A settled request ID cannot be replayed through ordinary reassignment.
+the sender from the ruling reviewer and checks the original owner, reviewer
+independence, open blockers, holds, approvals and active workers. A note alone
+cannot authorize work. A replay or a change of either seat is refused.
+
+Before requesting, routing or deciding a failed-evidence review, check
+the reviewer against the owner, earlier owners and owner seat changes for
+the submitted SHA. Use the board's agent aliases for these comparisons.
+The same check applies to a continuation after the branch head has changed.
+
+While a failed-evidence request is pending, declined or invalidated, ordinary
+`assign` cannot replace the request, either seat, the submitted candidate,
+its CI results, the review file or the evidence references. Supervisor can
+still set and clear a manual hold. The original owner must remain eligible
+under the card's role lists or its legacy agent list.
+
+Check live and pruned worker records together. A pause or pending approval
+can identify the task by the run or reservation on its receipt. Removing a
+worker from the live list does not end an outstanding delivery. For example,
+an inbox delivery needs its own ending receipt even after interruption.
+If a worker has a result file, verify that the recorded result matches
+that file. A later report of a blocker must be accounted for before repair.
+If a pending approval refers to a dropped run whose card can no longer be
+verified, resolve that approval before continuing.
+Use the configured runtime and approval files. An empty path override, a
+conflicting path or a lost lease prevents continuation. Both commands recheck
+holds just before saving and keep the approval queue and runtime state locked
+through the board and activity log writes.
 
 Explicit callers must supply all three values with the exact current
 snapshot. This remains required for invalidated evidence (the same IDs can
 span multiple CI observations) and failed-evidence `resume-blocked`.
-Partial bindings and abbreviated identifiers fail closed.
+Partial bindings, duplicate JSON keys, mismatched value types and abbreviated
+identifiers fail closed. Even after a PR closes or its head changes, verify
+reviewer independence against the original submission recorded in the ruling.
+A checked `resume-blocked` resolves the reviewer wait and restores `in_progress`.
+
+Both commands record the Supervisor's `engineering_continuation` separately
+from the failed delivery. It binds the task, owner, reviewer, request ID,
+candidate SHA and generation to the complete decision and CI observation.
+The decision stays in `acceptance_review_request`. Keep the original handoff,
+history, failure receipt and acceptance requirements intact during repair.
+A change to the ruling or candidate invalidates the authorization.
+
+Verify that the dispatcher actually delivers one development run to the
+original owner. A successful board command or a dispatch policy decision
+alone does not establish delivery. Check the queue, the lease and the owner's
+receipt on the same isolated board. Automatic and manual dispatch both check
+the original submission and the current holds. The owner gets the existing
+candidate generation and a writable development workspace. The queued task
+and the lease must also carry the same continuation and ruling, since an
+older attempt may have the same owner and generation.
+
+Successful launch records the ruling digest in
+`queue.delivered_continuations[task_id]` with the worker lease. Waiting for
+capacity or approval before launch does not consume the delivery. A restart,
+a retry of the old worker or a final progress report cannot launch the same
+repair again. Never turn a declined request back into
+a pending review to make it dispatch. An owner worker must retain its run ID
+and role through `start`, `progress` and `handoff`, including when it writes
+a note or reports a blocker.
+
+Before saving `start`, `progress` or `handoff`, the board checks for pauses,
+pending approvals and competing deliveries again under the approval and
+runtime locks. The owner's own lease must identify the same continuation,
+ruling and candidate. A lease waiting for approval or retry cannot submit
+the repair. A direct owner command cannot take over a worker's live lease.
+
+Only the owner's formal `handoff` of a different commit to the independent
+reviewer archives the ruling in `acceptance_review_history` and consumes the
+continuation. The same transaction creates the replacement generation and
+clears prior check results. The archived ruling links the owner's handoff
+receipt to both the replacement SHA and the replacement generation. If CI invalidated the request, the original
+history entry keeps the first observation. Its `settled_*` fields record
+the final observation, including who invalidated the request and when.
+Follow the usual review and CI gates for that
+exact SHA. The failed collection grants no external acceptance credit.
 
 For an unblock helper, completing the helper does not erase later parent
 blockers. If a planning or recovery delivery leaves routing or implementation

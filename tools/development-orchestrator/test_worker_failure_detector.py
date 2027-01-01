@@ -234,9 +234,22 @@ class TestCapacityRetryStorm(unittest.TestCase):
         )
         self.assertTrue(handled)
         
-        # Since we reached max_attempts, it should fallback
+        # Since we reached max_attempts, it should fallback, once its end is on file
+        mock_start.assert_called_once()
+        self.assertEqual(worker2["status"], "retry_backoff")
+        self.assertEqual(worker2["relaunch"]["kind"], "fallback")
+
+        mock_start.return_value = (True, "wrk-125", None)
+        self.assertTrue(supervisor_runtime.retry_due_workers(config, state, {}, datetime.now(timezone.utc)))
+        self.assertFalse(supervisor_runtime.retry_due_workers(config, state, {}, datetime.now(timezone.utc)))
+        self.assertEqual(mock_start.call_count, 2)
+        self.assertEqual(mock_start.call_args[1]["delivery_mode_override"], "file_inbox")
+        self.assertEqual(mock_start.call_args[1]["parent_run_id"], "wrk-124")
+        self.assertEqual(mock_start.call_args[1]["retry_count"], 0)
         self.assertEqual(worker2["status"], "fallback")
-        
+        self.assertEqual(worker2["fallback_run_id"], "wrk-125")
+        self.assertNotIn("relaunch", worker2)
+
         # AND it should pause the provider for dispatch_cooldown_seconds (900)
         self.assertIn("gemini2", state.get("provider_pauses", {}))
         self.assertEqual(state["provider_pauses"]["gemini2"]["kind"], "capacity")

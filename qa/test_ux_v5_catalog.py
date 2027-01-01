@@ -694,7 +694,7 @@ def test_quarantine_blocks_copy_until_corrected_source_is_reviewed(assembled, fi
     assert recovery["source"]["record_id"] == rejected.json()["id"]
     staff = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
     assert staff["source_change"]["record_id"] == rejected.json()["id"]
-    assert set(staff["allowed_actions"]) == {"request_changes", "pause"}
+    assert staff["allowed_actions"] == ["request_changes"]
     assert not a.events("portfolio.catalog_resumed")
 
     # Even unchanged risk and text require review of the repaired source, not the old copy.
@@ -744,7 +744,7 @@ def test_repaired_source_supersedes_unpaused_review(assembled, copy):
     assert a.repository.snapshot() == before
     staff = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
     assert staff["source_change"]["record_id"] == receipt.json()["id"]
-    assert set(staff["allowed_actions"]) == {"request_changes", "pause"}
+    assert staff["allowed_actions"] == (["request_changes"] if copy else ["request_changes", "pause"])
     assert a.public() == ({MODEL: 1} if copy else {})
     assert a.advance(receipt.json())["snapshot_version"] == 3
     assert a.public() == {MODEL: 3}
@@ -820,7 +820,7 @@ def test_pre_pause_research_cannot_reopen_a_listing(assembled, kind, explicit):
     assert a.repository.snapshot() == before and not a.public()
     assert a.events("portfolio.catalog_resumed") == []
     detail = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
-    assert detail["allowed_actions"] == ["request_changes", "pause"]
+    assert detail["allowed_actions"] == ["request_changes"]
     assert detail["service_restriction"] == paused["service_restriction"]
     for path in (BASE, f"{BASE}/{pending['id']}/history"):
         rows = a.call(STAFF[2], "GET", path).json()["items"]

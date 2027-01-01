@@ -463,6 +463,7 @@ class PollWorkersRecoveryTests(EvidenceOutputIsolation, unittest.TestCase):
             "Worker exited before the task reached a terminal status.",
             terminal=True,
             state=state,
+            provider_report={},
         )
         write_activity_log.assert_not_called()
 
@@ -1300,7 +1301,7 @@ class PollWorkersRecoveryTests(EvidenceOutputIsolation, unittest.TestCase):
         self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "completed")
         maybe_reassign.assert_called_once()
         self.assertIn("terminated for redispatch", maybe_reassign.call_args.args[2])
-        self.assertEqual(maybe_reassign.call_args.kwargs, {"terminal": True, "state": state})
+        self.assertEqual(maybe_reassign.call_args.kwargs, {"terminal": True, "state": state, "provider_report": {}})
         write_activity_log.assert_not_called()
 
     def test_alive_worker_is_superseded_after_reassignment(self) -> None:

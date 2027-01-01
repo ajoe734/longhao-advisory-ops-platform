@@ -54,6 +54,14 @@ export function revisionLabel(row: { snapshot_version: number; description_revis
   return `v${row.snapshot_version}${text > 1 ? `・說明第 ${text} 版` : ""}`;
 }
 
+/** Follow the server's offer, including a scheduled or still unsynced approval. */
+export function pauseGuidance(record: PortfolioCatalogRecord, records: PortfolioCatalogRecord[]) {
+  const target = records.find(row => row.tenant_id === record.tenant_id && row.portfolio_ref === record.portfolio_ref &&
+    row.listing_state === "approved" && row.allowed_actions?.includes("pause"));
+  if (!target || target.id === record.id) return;
+  return `本版無法限制模型服務。請在「全部版本」開啟最新核定版 ${revisionLabel(target)}（${target.description_version}），再評估暫停影響`;
+}
+
 /** Evidence the review needs that the source has not supplied. */
 export function evidenceGaps(row: PortfolioCatalogRecord) {
   return [
