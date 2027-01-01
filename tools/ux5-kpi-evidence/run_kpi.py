@@ -688,7 +688,7 @@ def decide(head):
 
 def main():
     mode, *args = sys.argv[1:]
-    root = Path("evidence").resolve()
+    root = Path("kpi-evidence").resolve()
     if mode == "--decide":
         return decide(*args)
     if mode == "--verify":

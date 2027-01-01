@@ -132,4 +132,4 @@ jobs:
           name: kpi-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             console.txt
-            product/evidence/
+            product/kpi-evidence/
