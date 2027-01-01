@@ -32,6 +32,8 @@ export function checkHeaders(request) {
 export function checkReplay(first, next) {
   checkHeaders(first);
   checkHeaders(next);
+  assert.equal(first.lookup,null);
+  assert.equal(next.lookup,"true");
   for (const field of ["method", "path", "key", "match", "body"]) {
     assert.ok(first[field]);
     assert.equal(first[field], next[field]);
@@ -116,6 +118,7 @@ async function main() {
       const headers = await req.allHeaders();
       const entry = {step:current.id,method,path,query:Object.fromEntries(url.searchParams),
         actor:items.find(a=>a.authorization===headers.authorization)?.key,
+        lookup:headers["analytics-lookup-only"] ?? null,
         match:headers["if-match"] ?? null,key:headers["idempotency-key"] ?? null,body:req.postData()};
       trace.http.push(entry);
       try {
@@ -191,7 +194,10 @@ async function main() {
         current.before = await effects();
         await action();
         const write = trace.http.find(r=>r.step===id && /\/(submit|dispatch)$/.test(r.path));
-        if (write) checkHeaders(write);
+        if (write) {
+          checkHeaders(write);
+          assert.equal(write.lookup,id==="recover" ? "true" : null);
+        }
         current.result = "passed";
         delete current.reason;
       } catch (error) {
@@ -221,7 +227,7 @@ async function main() {
     const fill = async fields => {
       for (const [key,value] of Object.entries(fields)) await panel.locator('input[name="'+key+'"]').fill(value);
     };
-    const summary = panel.locator('section[aria-label="既有改善觀察期比較"] > p').filter({hasText:/^可比較 · 基期/});
+    const summary = panel.locator('section[aria-label="既有改善觀察期比較"] > div[aria-live="polite"]').filter({hasText:/^可比較 · 基期/});
     const drillGroup = async ()=>{
       await rule.getByRole("button",{name:"查看分層來源"}).click();
       await drill.locator("tbody tr").nth(5).waitFor();

@@ -12,12 +12,14 @@ test("maturity keeps the entire denominator and the source", () => {
 });
 
 test("unknown recovery must preserve original wire request", () => {
-  const request = {method:"POST", path:"/api/v1/analytics/improvements/submit",
+  const request = {lookup:null,method:"POST", path:"/api/v1/analytics/improvements/submit",
     key:"kpi-original-001", match:'"1"', body:'{"expected_version":1,"idempotency_key":"kpi-original-001"}'};
-  checkReplay(request, {...request});
-  for (const field of Object.keys(request)) {
-    assert.throws(() => checkReplay(request, {...request,[field]:"changed"}));
-    assert.throws(() => checkReplay({...request,[field]:null}, {...request,[field]:null}));
+  const replay = {...request,lookup:"true"};
+  checkReplay(request,replay);
+  assert.throws(()=>checkReplay(request,request));
+  for (const field of Object.keys(replay)) {
+    assert.throws(() => checkReplay(request, {...replay,[field]:"changed"}));
+    assert.throws(() => checkReplay({...request,[field]:null}, {...replay,[field]:null}));
   }
 });
 
@@ -46,7 +48,7 @@ if (process.argv.includes("--component")) {
         import { createImprovementHttpPort, createDataGapHttpPort } from "./features/analytics/AnalyticsImprovementHttpPort";
         window.mount = (fetcher, expected_version) => {
           const target = {expected_version};
-          const port = createImprovementHttpPort(fetcher, target, {sendIdempotencyHeader:true});
+          const port = createImprovementHttpPort(fetcher, target);
           createRoot(document.querySelector("main")).render(<AnalyticsWorkbench fetcher={fetcher}
             improvementPort={port} dataGapPort={createDataGapHttpPort(fetcher,target)} />);
         };` : null}],
@@ -64,6 +66,9 @@ if (process.argv.includes("--component")) {
       Object.assign(w,{AbortSignal, Response, TextEncoder, TextDecoder, structuredClone});
       w.HTMLElement.prototype.scrollIntoView = ()=>{};
       w.eval("Date.now=()=>Date.parse('2026-12-18T06:00:00Z')");
+      const formatter = w.Intl.DateTimeFormat.prototype;
+      const parts = formatter.formatToParts;
+      formatter.formatToParts = function(date=w.Date.now()) { return parts.call(this,date); };
       w.eval(code);
       w.mount(async (url,init={})=>{
         const path = new URL(url,w.location.href).pathname;
@@ -78,7 +83,7 @@ if (process.argv.includes("--component")) {
             fingerprint:"a".repeat(64),evidence:row.sources.map(({module,resource,id,version,at})=>({module,resource,id,version,at}))});
         }
         const h = new Headers(init.headers);
-        const post = {path,method:init.method,body:init.body,match:h.get("if-match"),key:h.get("idempotency-key")};
+        const post = {lookup:h.get("analytics-lookup-only"),path,method:init.method,body:init.body,match:h.get("if-match"),key:h.get("idempotency-key")};
         posts.push(post);
         const receipt = id=>Response.json({state:"confirmed",work_id:id});
         if (finance) return receipt("gap");
@@ -141,12 +146,13 @@ if (process.argv.includes("--component")) {
     }
     assert.deepEqual(posts.map(p=>JSON.parse(p.body).expected_version),[1,1,1,2,2]);
     assert.equal(new Set(posts.slice(1).map(p=>p.key)).size,3);
-    assert.deepEqual(posts[4],lost);
+    assert.deepEqual(posts[4],{...lost,lookup:"true"});
+    assert.deepEqual(posts.map(p=>p.lookup),[null,null,null,null,"true"]);
     for (const post of posts) {
       assert.ok(post.key);
-      assert.equal(post.match,null);
-      assert.throws(()=>checkHeaders(post),/If-Match/);
+      checkHeaders(post);
+      assert.throws(()=>checkHeaders({...post,match:null}),/If-Match/);
     }
-    assert.throws(()=>checkReplay(lost,posts[4]),/If-Match/);
+    checkReplay(lost,posts[4]);
   });
 }

@@ -69,13 +69,13 @@ class Receipt(unittest.TestCase):
                 k.pair(a, other)
 
     def test_replay(self):
-        original = dict(path="/api/v1/analytics/improvements/submit", actor="sales-supervisor",
+        original = dict(lookup=None, path="/api/v1/analytics/improvements/submit", actor="sales-supervisor",
                         body=json.dumps(dict(proposal(), expected_version=1, idempotency_key="test-key-01")),
                         match='"1"', key="test-key-01", lost=True, method="POST", status=200,
                         response=dict(state="confirmed", work_id="test-work"))
         trace = dict(http=[original])
         row = dict(text="已確認改善工作 test-work", before={"count":1}, after={"count":1})
-        replay = dict(original, lost=False)
+        replay = dict(original, lost=False, lookup="true")
         k.write_evidence("recover", row, [replay], trace, list("abcdef"))
         for key in ("body", "key", "match", "actor"):
             with self.assertRaises(ValueError):
@@ -87,7 +87,7 @@ class Receipt(unittest.TestCase):
         import json
         endpoint = "/api/v1/analytics/"
         confirmed = dict(state="confirmed", work_id="work-1")
-        first = dict(step="N01-4", path=endpoint+"improvements/submit", method="POST",
+        first = dict(lookup=None, step="N01-4", path=endpoint+"improvements/submit", method="POST",
                      actor="sales-supervisor", key="first", match='"1"', status=200,
                      response=confirmed, body=json.dumps(dict(expected_version=1, idempotency_key="first",
                                                             **proposal())))
@@ -383,7 +383,7 @@ class CompleteReceipt(unittest.TestCase):
                 row["text"] += " "+result["work_id"]
             self.posts[name] = dict(step=name, method="POST", path=self.api+path, actor=finance if name=="dispatch" else sales,
                 key=key, match=f'"{version}"', body=json.dumps(payload), status=409 if name=="conflict" else 200,
-                lost=name=="unknown", response=result)
+                lost=name=="unknown", lookup="true" if name=="recover" else None, response=result)
             trace["http"].append(self.posts[name])
 
     def verify(self):

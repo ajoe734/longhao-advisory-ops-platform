@@ -254,6 +254,7 @@ def write_evidence(name, row, exchanges, trace, outcomes):
     require(request.get("key") and request["key"] == payload.get("idempotency_key"), "missing or wrong Idempotency-Key")
     require(request["actor"] == ("finance-operator" if dispatch else "sales-supervisor"), name)
     require(request.get("lost", False) == (name == "unknown"), "unexpected response loss")
+    require(request["lookup"] == ("true" if name == "recover" else None), "wrong lookup mode")
     if dispatch:
         require(all(payload.get(k) == v for k, v in BASE.items()), "wrong gap period")
         require(payload.get("scope") == "economics" and payload.get("module") == "M14"
