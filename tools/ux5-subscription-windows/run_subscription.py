@@ -126,7 +126,8 @@ def layout_rows(text, code):
             status = "tool_error" if "browserType.launch" in block else "failed"
         rows.append(dict(size=f"{width}x{height}", test=name, status=status, reason=reason))
     states = [row["status"] for row in rows]
-    expected = {"tests": 2, "pass": states.count("passed"), "skipped": states.count("not_run")}
+    expected = {"tests": 2, "pass": states.count("passed"), "skipped": states.count("not_run"),
+                "fail": sum(word == "not ok" for word, _, _ in points), "cancelled": 0, "todo": 0}
     for key, value in expected.items():
         if re.findall(rf"^# {key} (\d+)$", text, re.M) != [str(value)]:
             errors.append(f"TAP 的 {key} 統計不符")
@@ -135,13 +136,19 @@ def layout_rows(text, code):
     return rows, errors
 
 
-def evaluate(traces):
-    result = subprocess.run(["node", DRIVER, "evaluate"], input=encoded(traces), stdout=subprocess.PIPE, check=True)
+def evaluate(traces, meta):
+    result = subprocess.run(["node", DRIVER, "evaluate"], input=encoded(dict(traces=traces, meta=meta)), stdout=subprocess.PIPE, check=True)
     rows = json.loads(result.stdout)
     ledger = read(HERE.parents[1] / "project/reviews/2026-12-15-ux5/screen-acceptance.json")
     targets = [(screen["screen_id"], state["state"]) for screen in ledger["screens"]
                if screen["owner_task_id"] == "UX5-SUBSCRIPTION" for state in screen["specific_states"]]
-    require(len(targets) == 13 and targets == [(row["screen"], row["state"]) for row in rows], "screen targets")
+    expected = [(f"{width}x{height}", *target) for width, height in SIZES for target in targets]
+    require(len(targets) == 13 and expected == [(row["size"], row["screen"], row["state"]) for row in rows], "screen targets")
+    require(len({row["key"] for row in rows}) == len(expected), "duplicate state")
+    for row in rows:
+        if row["status"] == "passed":
+            require(row["steps"] and row["shots"] and row["checks"] and all(v is True for v in row["checks"].values()),
+                    "missing state evidence " + row["key"])
     return rows
 
 
@@ -210,30 +217,41 @@ def summarize(root, meta):
     for name in files:
         if name in OWN or name.endswith(".png"):
             continue
-        require(re.fullmatch(r"[a-z]+\.json", name), "unexpected file " + name)
+        require(re.fullmatch(r"[a-z]+-[0-9]+\.json", name), "unexpected file " + name)
         trace = read(root / name)
-        require(trace["meta"] == meta and trace["id"] == name[:-5], "state binding " + name)
-        traces[trace["id"]] = trace
-    states = evaluate(traces)
-    require(set(traces) <= {row["id"] for row in states}, "unknown state")
+        require(trace["meta"] == meta and any(
+            name == f"{trace['id']}-{width}.json" and trace["size"] == f"{width}x{height}" for width, height in SIZES
+        ), "state binding " + name)
+        traces[name[:-5]] = trace
+    states = evaluate(traces, meta)
+    require(set(traces) <= {row["key"] for row in states}, "unknown state")
     for row in states:
+        width, height = map(int, row["size"].split("x"))
+        key = row["key"]
+        saved = set()
         for shot in row["shots"]:
             name = shot["file"]
-            shared = name.startswith(folder + "/") and name.endswith("-1440.png")
+            shared = name in {f"{folder}/{image}-{width}.png" for image in IMAGES}
             fault = "圖名 " + name
-            if shared or re.fullmatch(re.escape(row["id"]) + r"-[a-z]+\.png", name):
-                fault = original(name, 1440, 900)
+            if shared or name in saved or (re.fullmatch("[a-z]+", shot["name"]) and name == f"{key}-{shot['name']}.png"):
+                fault = original(name, width, height)
                 if fault is None and files[name] != shot["sha256"]:
                     fault = "摘要不符 " + name
-                elif claims.setdefault(name, row["id"]) != row["id"]:
+                elif claims.setdefault(name, key) != key:
                     fault = f"{name} 已是 {claims[name]} 的原件"
+                saved.add(name)
             if fault:
                 errors.append(fault)
                 tool_error(row, fault)
-        failure = row["id"] + "-failure.png"
+        failure = key + "-failure.png"
         if failure in files:
             images.add(failure)
             row["failure"] = failure
+            try:
+                png(root / failure, width, height)
+            except (ValueError, struct.error, zlib.error) as exc:
+                errors.append(f"{failure} {exc}")
+                tool_error(row, errors[-1])
             if row["status"] == "passed":
                 errors.append("通過的狀態附有失敗截圖 " + failure)
                 tool_error(row, errors[-1])
@@ -268,13 +286,15 @@ def report(receipt):
     for row in receipt["layout"]:
         links = " ".join(f"[{image['name']}]({image['file']})" if image["sha256"] else image["name"] + "（缺）" for image in row["images"])
         lines.append(f"|{row['size']}|{WORDS[row['status']]}|{links}|{cell(row['reason'])}|")
-    lines += ["", "|畫面|狀態|結果|原件|未符合處|", "|---|---|---|---|---|"]
+    lines += ["", "|尺寸|畫面|狀態|結果|操作及 HTTP|原圖|未符合處|", "|---|---|---|---|---|---|---|"]
     for row in receipt["states"]:
         links = [f"[{shot['name']}]({shot['file']})" for shot in row["shots"]] + ([f"[失敗畫面]({row['failure']})"] if "failure" in row else [])
-        lines.append(f"|{row['screen']}|{row['state']}|{WORDS[row['status']]}|{' '.join(links)}|{cell(row['reason'])}|")
+        trace = row["key"] + ".json"
+        calls = f"[{trace}]({trace})" if trace in receipt["files"] else "缺"
+        lines.append(f"|{row['size']}|{row['screen']}|{row['state']}|{WORDS[row['status']]}|{calls}|{' '.join(links)}|{cell(row['reason'])}|")
     for row in receipt["states"]:
         if row["status"] == "failed":
-            lines += ["", f"重現 {row['screen']} {row['state']}（回應見 {row['id']}.json 的 calls）：", ""]
+            lines += ["", f"重現 {row['screen']} {row['state']} {row['size']}（回應見 {row['key']}.json 的 calls）：", ""]
             lines += [f"{i}. {cell(step)}" for i, step in enumerate(row["steps"], 1)]
     return ("\n".join(lines) + "\n").encode()
 
@@ -298,7 +318,7 @@ def verify(root, meta, expected):
     for error in receipt["errors"]:
         print("Tool error:", error)
     for row in receipt["layout"] + receipt["states"]:
-        print(row.get("size") or row["screen"] + " " + row["state"], row["status"], row["reason"])
+        print(row["size"], row.get("screen", "layout"), row.get("state", ""), row["status"], row["reason"])
     return receipt
 
 
