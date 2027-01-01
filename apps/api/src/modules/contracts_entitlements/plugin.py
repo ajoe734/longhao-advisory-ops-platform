@@ -93,6 +93,13 @@ def register(runtime: Any) -> None:
         repository, applications, gates.kyc_port(), gates.suitability_port(), gates.clearance_port(),
         payments, FakeSignatureProvider(), evidence, customer_data, environment=env, service_capabilities=runtime.service_capabilities,
     )
+    if world is not None and env != "production":
+        def directory(tenant: str):
+            for persona in PERSONAS_BY_KEY.values():
+                principal = persona.principal()
+                if principal.actor_type == "human" and str(principal.tenant_id) == tenant:
+                    yield ActorContext(tenant, str(principal.actor_id), principal.roles)
+        service.acceptance_directory = directory
     router = create_fastapi_router(service, webhook, _context_resolver(runtime))
 
     if world is not None:

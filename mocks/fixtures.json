@@ -642,6 +642,20 @@
       "customer_data_return": null
     }
   },
+  "transfer_company_acceptance": {
+    "module": "M02",
+    "request": {
+      "transfer_id": "639e043d-739e-55f3-b946-02ae4b54dbdc"
+    },
+    "response_status": 200,
+    "response": {
+      "transfer_id": "639e043d-739e-55f3-b946-02ae4b54dbdc",
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "application_version": 1,
+      "assignee_id": "594b215c-f3c7-5704-a40e-f72310f3e544",
+      "transferred_by": "23f86c55-9495-584f-bf17-ebd47b63deb4"
+    }
+  },
   "decide_company_acceptance": {
     "module": "M02",
     "request": {

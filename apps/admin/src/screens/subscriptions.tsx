@@ -27,7 +27,8 @@ export function SubscriptionApplicationScreen(props: ScreenProps) {
   return <>
     {id && <ProgressPanel key={id + ":" + props.identity?.actor_id} id={id} fetcher={props.fetcher} member={member}
       roles={props.identity?.roles} revision={decisions} canRecover={!member && !!props.identity?.roles.includes("contract_operator")} />}
-    {!member && <CaseDrawer open="處理公司承接決定" title="公司承接／退回／不承接決定">
+    {!member && <CaseDrawer key={JSON.stringify([id, props.identity?.key, props.identity?.actor_id])}
+      lazy={!props.identity?.roles.includes("company_acceptor")} open="處理公司承接決定" title="公司承接／退回／不承接決定">
       <AcceptanceScreen key={JSON.stringify(["acceptance", id, props.identity?.key, props.identity?.actor_id])} {...props}
         onDecided={() => setDecisions(count => count + 1)} />
     </CaseDrawer>}

@@ -74,7 +74,7 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
       posts.push({ url, body: JSON.parse(init.body), key: headers.get("Idempotency-Key"), etag: headers.get("If-Match") });
     }
     if (!reply) { unexpected.push(method + " " + url); return problem(404, "not_found"); }
-    return reply(posts.length, new Headers(init.headers));
+    return reply(posts.length, new Headers(init.headers), posts.at(-1));
   };
   window.eval(code);
   t.after(() => { window.unmount(); window.close(); assert.deepEqual(unexpected, []); });
@@ -89,7 +89,7 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   };
   const pick = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input").click();
-  return { window, document, text, button, field, type, pick, posts, confirms, renderAs, waitFor: value => until(() => text().includes(value), value) };
+  return { routes, window, document, text, button, field, type, pick, posts, confirms, renderAs, waitFor: value => until(() => text().includes(value), value) };
 }
 
 // ------------------------------------------------------------- S04.1 / S04.2
@@ -789,10 +789,72 @@ test("a new assessment at the same application version requires review and then 
   assert.equal(ui.posts[0].body.suitability_assessment_id, assessment);
 });
 
-test("without the acceptor role the drawer has no decision controls", async t => {
-  const ui = openCase(t, { identity: { ...staff, roles: ["contract_operator", "cms_operator"] } });
+const operator = { ...staff, roles: ["contract_operator", "cms_operator"] };
+const transferred = post => ({ transfer_id: post.body.transfer_id, application_id: appId, application_version: 7,
+  transferred_by: staff.actor_id, assignee_id: uuid(88) });
+
+test("without the acceptor role the drawer has no decision controls but can transfer once", async t => {
+  const ui = openCase(t, { identity: operator, routes: {
+    [acceptance + "/transfers"]: (_, headers, post) => Response.json(transferred(post)),
+  } });
+  ui.button("處理公司承接決定").click();
   await ui.waitFor("待授權承接人處理");
   assert.equal(submitButton(ui), null);
+  await ui.waitFor("轉授權角色接手");
+  assert.match(ui.text(), /財會收款確認不能替代承接/);
+  const action = ui.button("轉授權角色接手");
+  action.click();
+  action.click();
+  await ui.waitFor("已轉派授權承接人");
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.posts[0].etag, '"7"');
+  assert.match(ui.posts[0].key, /^transfer_company_acceptance:/);
+  assert.deepEqual(Object.keys(ui.posts[0].body), ["transfer_id"]);
+  assert.ok(ui.text().includes(ui.posts[0].body.transfer_id));
+  assert.equal(ui.button("轉授權角色接手"), undefined);
+  assert.equal(submitButton(ui), null);
+});
+
+for (const status of [403, 412, 503, "offline"]) {
+  test("denied transfer recovers without a second write " + status, async t => {
+    const routes = { [acceptance + "/transfers"]: () => {
+      if (status === "offline") throw new TypeError("network");
+      return problem(status, "transfer_error");
+    } };
+    const ui = openCase(t, { identity: operator, routes });
+    ui.button("處理公司承接決定").click();
+    await ui.waitFor("轉授權角色接手");
+    ui.button("轉授權角色接手").click();
+    if (status === 403 || status === 412) {
+      await ui.waitFor(status === 403 ? "轉派遭拒" : "申辦內容已改變");
+      assert.equal(ui.button("轉授權角色接手"), undefined);
+      ui.button("重載版本").click();
+      await ui.waitFor("轉授權角色接手");
+    } else {
+      await ui.waitFor("轉派結果未知");
+      const receipt = transferred(ui.posts[0]);
+      let attempt = 0;
+      ui.routes["GET " + appUrl + "/company-acceptance?transfer_id=" + receipt.transfer_id] = () =>
+        Response.json({ ...review, version: 8, transfer: ++attempt === 1 ? { ...receipt, transfer_id: uuid(99) } : receipt },
+          { headers: { ETag: '"8"' } });
+      ui.button("查詢原筆轉派").click();
+      await ui.waitFor("尚無可核對的回執");
+      assert.equal(ui.button("轉授權角色接手"), undefined);
+      ui.button("查詢原筆轉派").click();
+      await ui.waitFor("已轉派授權承接人");
+    }
+    assert.equal(ui.posts.length, 1);
+    assert.equal(submitButton(ui), null);
+  });
+}
+
+test("finance confirmation cannot replace company acceptance or transfer", async t => {
+  const ui = openCase(t, { identity: { ...staff, roles: ["finance_operator"] } });
+  ui.button("處理公司承接決定").click();
+  await ui.waitFor("待授權承接人處理");
+  assert.equal(ui.button("轉授權角色接手"), undefined);
+  assert.equal(submitButton(ui), null);
+  assert.deepEqual(ui.posts, []);
 });
 
 test("the case names its blocker, its owner and the contracts that stay, and the member sees no internal reason", async t => {

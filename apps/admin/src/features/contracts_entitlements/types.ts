@@ -64,8 +64,17 @@ export interface CompanyAcceptance {
   service_capacity?: "confirmed" | "later_start";
 }
 
+export interface AcceptanceTransfer {
+  transfer_id: string;
+  application_id: string;
+  application_version: number;
+  assignee_id: string;
+  transferred_by: string;
+}
+
 /** What a company decision has to name. The company acceptor reads it here, not in the M01 application. */
 export interface AcceptanceReview {
+  transfer?: AcceptanceTransfer | null;
   id: string;
   tenant_id: string;
   version: number;

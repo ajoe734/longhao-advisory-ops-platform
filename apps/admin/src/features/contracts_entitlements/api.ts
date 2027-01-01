@@ -1,4 +1,4 @@
-import type { AcceptanceReview, ApiProblem, ChangeLookup, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, RenewalInstruction, SignatureSession } from "./types";
+import type { AcceptanceReview, AcceptanceTransfer, ApiProblem, ChangeLookup, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, RenewalInstruction, SignatureSession } from "./types";
 
 export class M02ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -41,8 +41,13 @@ export class FetchM02Api implements M02Api {
   createCustomerSignature(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureSession>("POST", `/applications/${encodeURIComponent(applicationId)}/customer-signature`, body, key, etag);
   }
-  getAcceptanceReview(applicationId: string) {
-    return this.versioned<AcceptanceReview>(`/applications/${encodeURIComponent(applicationId)}/company-acceptance`);
+  getAcceptanceReview(applicationId: string, transferId?: string) {
+    const query = transferId ? "?transfer_id=" + encodeURIComponent(transferId) : "";
+    return this.versioned<AcceptanceReview>(`/applications/${encodeURIComponent(applicationId)}/company-acceptance` + query);
+  }
+  transferAcceptance(applicationId: string, version: number, transferId: string, key: string) {
+    return this.command<AcceptanceTransfer>("POST", `/applications/${encodeURIComponent(applicationId)}/company-acceptance/transfers`,
+      { transfer_id: transferId }, key, `"${version}"`, response => this.readChange(response, 200));
   }
   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<CompanyAcceptance>("POST", `/applications/${encodeURIComponent(applicationId)}/company-acceptance`,

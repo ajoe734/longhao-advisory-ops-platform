@@ -40,7 +40,9 @@ op('M02','get','/contract-packages/{package_version_id}','get_contract_package',
 op('M02','post','/applications/{application_id}/customer-signature','create_customer_signature','CustomerSignatureRequest','SignatureSession','客戶先簽署申辦／契約文件包','contract_operator','customer',202,True)
 op('M02','get','/applications/{application_id}/customer-signature','get_customer_signature',None,'CustomerSignatureStatus','查詢原簽署事件與結果，不建立新的簽署','contract_operator,company_acceptor','customer',etag=False)
 op('M02','post','/webhooks/customer-signatures','receive_customer_signature','CustomerSignatureCallback','CallbackReceipt','驗證客戶簽署完成回呼','signature_adapter','integration',202)
-op('M02','get','/applications/{application_id}/company-acceptance','get_company_acceptance_review',None,'CompanyAcceptanceReview','讀取承接決定所依據的申辦版本、簽署、審查與收款引用','company_acceptor,contract_operator')
+op('M02','get','/applications/{application_id}/company-acceptance','get_company_acceptance_review',None,'CompanyAcceptanceReview','讀取承接決定所依據的申辦版本、簽署、審查與收款引用','company_acceptor,contract_operator',
+   extra_params=[{'in':'query','name':'transfer_id','schema':{'type':'string','format':'uuid'},'description':'查原案指定轉派回執，省略時顯示目前版本轉派。'}])
+op('M02','post','/applications/{application_id}/company-acceptance/transfers','transfer_company_acceptance','AcceptanceTransferRequest','AcceptanceTransfer','依申辦版本轉派同租戶合格承接人，保留原決策狀態','contract_operator',cas=True,event='application.acceptance_transferred')
 op('M02','post','/applications/{application_id}/company-acceptance','decide_company_acceptance','CompanyAcceptanceRequest','CompanyAcceptance','KYC、適合度與 AML clearance 完成後記錄公司承諾','company_acceptor',cas=True)
 contract_changes=('create_contract_amendment','terminate_contract','record_renewal_instruction')
 change_key={'type':'string','minLength':8,'maxLength':128,'pattern':'^[A-Za-z0-9._:-]+$'}
@@ -353,7 +355,10 @@ resource('CompanyAcceptance',{'application_id':U,'decision':enum('accept','rejec
     ['application_id','decision','actor_id','decided_at','decision_evidence_ids','intended_effective_at','contract_id'])
 add('RegistrationItems',{'state':enum('available','no_registration','unknown'),'items':arr(obj({'code':string(maxlen=80),'name':string(maxlen=200)}),0,200)},
     d='公司承接人可要求客戶更正的項目代碼與名稱，不含答案。no_registration表示網站尚無收件；unknown表示目前讀不到，不代表沒有項目。')
-add('CompanyAcceptanceReview',{'id':U,'tenant_id':U,'version':POS,'customer_id':U,'package_version_id':U,'state':string(maxlen=80),'customer_signature_id':nullable(U),
+add('AcceptanceTransferRequest',{'transfer_id':U})
+transfer_fields={'transfer_id':U,'application_id':U,'application_version':POS,'assignee_id':U,'transferred_by':U}
+add('AcceptanceTransfer',transfer_fields)
+add('CompanyAcceptanceReview',{'transfer':nullable(ref('AcceptanceTransfer')),'id':U,'tenant_id':U,'version':POS,'customer_id':U,'package_version_id':U,'state':string(maxlen=80),'customer_signature_id':nullable(U),
     'kyc_status':enum('pending','approved','rejected','refresh_required'),'kyc_submission_id':nullable(U),
     'suitability_status':enum('pending','suitable','conditional','not_suitable'),'suitability_assessment_id':nullable(U),
     'business_clearance':enum('pending','approved','denied','expired'),'business_clearance_id':nullable(U),
@@ -2408,6 +2413,7 @@ evt('customer.identity_linked','M01','M09','customer',{'customer_id':U,'identity
 evt('application.created','M01','M02,M10','application',{'application_id':U,'customer_id':U,'package_version_id':U,'intent':enum('new','renewal','upgrade','reactivation')},'customer_confidential')
 evt('application.revised','M01','M02','application',{'application_id':U,'customer_id':U,'package_version_id':U},'customer_confidential','公司退回後由會員在同一申辦改選條件；原簽署與適合度不再適用。')
 evt('application.customer_signed','M02','M01,M03,M04,M10','application',{'application_id':U,'customer_signature_id':U,'package_version_id':U,'document_sha256':SHA,'customer_signed_at':T},'customer_confidential')
+evt('application.acceptance_transferred','M02','','acceptance_transfer',transfer_fields,'customer_confidential','公司承接待辦轉派，由 M02 原案查閱。')
 evt('application.company_decided','M02','M01,M10,M14','application',{'application_id':U,'acceptance_id':U,'decision':enum('accept','reject','request_changes'),'contract_id':nullable(U)},'customer_confidential')
 evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')
 evt('contract.renewal_instruction_recorded','M02','M10,M11,M14','contract',{
