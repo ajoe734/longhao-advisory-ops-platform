@@ -30,7 +30,8 @@ from .domain import ActorContext
 from .http import create_fastapi_router
 from .ports import (
     EvidenceAssetPort, ExportFilePort, FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
-    LedgerSourcePort, PayerCheckPort, RecognitionPolicyPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort,
+    LedgerSourcePort, PayerCheckPort, RecognitionPolicyPort, RefundEligibility, RefundEligibilityPort,
+    RefundProviderPort, SettlementStatementPort, TaxMappingPort,
 )
 from .repository import InMemoryRepository
 from .service import FinanceControlService
@@ -46,6 +47,30 @@ def _trusted(port: Any, *methods: str) -> None:
         raise RuntimeError("M14 host requires explicitly trusted adapters")
 
 
+class _SyntheticRefundEligibility:
+    """Resolve the source at call time, independent of module registration order."""
+
+    is_fake = True
+
+    def __init__(self, world: Any) -> None:
+        self.world = world
+
+    def refund_payment_eligibility(self, context: ActorContext, original_payment_id: str) -> RefundEligibility:
+        from modules.aml_cft.domain import ActorContext as ReviewActor
+
+        review = self.world.service("M04", "service")
+        actor = ReviewActor(context.tenant_id, context.actor_id, context.roles, context.scopes,
+                            principal_type=context.principal_type, purpose=context.purpose)
+        result = review.refund_payment_eligibility(actor, original_payment_id)
+        unlinked = (result.linkage == "unlinked" and result.status == "not_linked"
+                    and result.decided_at is None and result.expires_at is None)
+        approved = (result.linkage == "linked" and result.status == "approved"
+                    and result.decided_at is not None and result.expires_at is not None)
+        return RefundEligibility(result.tenant_id, result.original_payment_id,
+                                 result.eligible is True and (unlinked or approved) and not result.version_changed,
+                                 result.decided_at, result.expires_at)
+
+
 @dataclass(frozen=True)
 class M14Host:
     repository: PostgresRepository
@@ -58,6 +83,7 @@ class M14Host:
     # Without these a third-party receipt stays held, and a close lists the missing sub-ledgers.
     payer_checks: PayerCheckPort | None = None
     ledger_sources: LedgerSourcePort | None = None
+    refund_eligibility: RefundEligibilityPort | None = None
 
     def compose(self, runtime: Any) -> FinanceControlService:
         from longhao_platform.app import SyntheticAuthenticator
@@ -77,6 +103,8 @@ class M14Host:
         _trusted(self.tax_mappings, "approved")
         _trusted(self.export_files, "store")
         _trusted(self.recognition_policies, "approved")
+        if self.refund_eligibility is not None:
+            _trusted(self.refund_eligibility, "refund_payment_eligibility")
         if self.payer_checks is not None:
             _trusted(self.payer_checks, "cleared")
         if self.ledger_sources is not None:
@@ -84,7 +112,8 @@ class M14Host:
         return FinanceControlService(
             self.repository, self.refund_provider, self.settlement_statements, self.evidence, self.tax_mappings,
             export_files=self.export_files, recognition_policies=self.recognition_policies, payer_checks=self.payer_checks,
-            ledger_sources=self.ledger_sources, environment=runtime.config.environment,
+            ledger_sources=self.ledger_sources, refund_eligibility=self.refund_eligibility,
+            environment=runtime.config.environment,
         )
 
 
@@ -150,6 +179,7 @@ def register(runtime: Any) -> None:
     service = FinanceControlService(
         repository, refund_provider, statements, evidence, tax_mappings, payer_checks=payer_checks,
         ledger_sources=ledger_sources, environment=env,
+        refund_eligibility=_SyntheticRefundEligibility(world) if world is not None else None,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 

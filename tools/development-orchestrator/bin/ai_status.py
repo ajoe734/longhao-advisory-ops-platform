@@ -11,7 +11,7 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, NamedTuple
 
 try:
     import fcntl
@@ -38,26 +38,45 @@ from control_plane.usecases.task_board_commands import (  # noqa: E402
     _temporary_environ,
 )
 from control_plane.infra.review_source import _source_independent, task_is_dispatch_eligible_for_agent
-from control_plane.domain.task_records import validate_task_eligibility
+from control_plane.domain.task_records import same_engineering_assignment, validate_task_eligibility
+from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_CI_STATUSES,
+    FAILED_EVIDENCE_DELIVERY_FIELDS,
     FAILED_EVIDENCE_DISPATCH_PREFIX,
     FAILED_EVIDENCE_HOLD_FIELDS,
-    declined_failed_evidence_snapshot,
+    engineering_continuation,
+    current_engineering_continuation,
     development_receipt,
     dependencies_satisfied,
     failed_evidence_continuation_snapshot,
     failed_evidence_dispatch_generation,
+    failed_evidence_submission,
     is_failed_evidence_request,
     parse_timestamp,
     pending_acceptance_review,
+    resolve_agent_name,
     review_request_snapshot,
     unsettled_failed_evidence_history_entry,
 )
-from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
+from control_plane.infra.task_board_repo import parse_single_object  # noqa: E402
+from control_plane.infra.approval_repo import ApprovalRepository
+from control_plane.infra.runtime_repo import (
+    has_forgotten_runs,
+    read_state_document,
+    refuse_incomplete_state,
+    run_was_dropped,
+    runtime_state_lock,
+    state_file_existed,
+    worker_delivery_unverified,
+)
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
+    _attribute_runs,
+    _may_still_act,
+    _named_tasks,
+    acceptance_review_handover_block,
     acceptance_transfer_block,
     append_log_entry,
     claim_snapshot,
@@ -65,13 +84,14 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     collection_was_transferred,
     delivery_is_merged,
     evidence_of_another_commit,
+    guard_acceptance_review_handover,
     guard_acceptance_transfer,
     prepare_owner_transfer,
+    prepare_reviewer_handover,
     reviewed_by,
     worked_on_it,
 )
-from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
-from control_plane.usecases.write_scope_transfer import _jsonl_text  # noqa: E402
+from control_plane.usecases.write_scope_transfer import _jsonl_text, _resolve_runtime_guard_paths, _run_lease  # noqa: E402
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
     merged_acceptance_resume_identity,
@@ -141,22 +161,6 @@ KNOWN_AGENTS = {
         "default_branch": "feat/antigravity2-review",
         "target_workload": 0,
     },
-}
-
-AGENT_ALIASES = {
-    "copilot": "Copilot",
-    "copilot host": "Copilot",
-    "copilot_host": "Copilot",
-    "claude2": "Claude2",
-    "claude 2": "Claude2",
-    "gemini2": "Gemini2",
-    "gemini 2": "Gemini2",
-    "codex2": "Codex2",
-    "codex 2": "Codex2",
-    "antigravity": "Antigravity",
-    "agy": "Antigravity",
-    "antigravity2": "Antigravity2",
-    "agy2": "Antigravity2",
 }
 
 STATUS_LABELS = {
@@ -833,27 +837,17 @@ def iso_now() -> str:
 
 
 def canonical_agent_name(name: str | None) -> str:
-    if name is None:
-        return ""
-    trimmed = str(name).strip()
-    if not trimmed:
-        return ""
-    legacy_alias_match = re.fullmatch(r"(.+?)\s+\(legacy alias\)", trimmed, re.IGNORECASE)
-    if legacy_alias_match:
-        trimmed = legacy_alias_match.group(1).strip()
-    canonical_by_lower = {agent.lower(): agent for agent in KNOWN_AGENTS}
-    lowered = trimmed.lower()
-    if lowered in canonical_by_lower:
-        return canonical_by_lower[lowered]
-    alias_target = AGENT_ALIASES.get(lowered)
-    if alias_target:
-        return alias_target
-    return trimmed
+    return resolve_agent_name(name, KNOWN_AGENTS)
 
 
 def transferable_acceptance(task: Any) -> bool:
     """Management asks this under the board lock before it reassigns the owner of a collection."""
     return acceptance_transfer_block(task, canonical_agent_name) is None
+
+
+def handoverable_acceptance_review(task: Any) -> bool:
+    """Preflight check for handing over a pending acceptance review to another reviewer."""
+    return acceptance_review_handover_block(task, canonical_agent_name) is None
 
 
 def current_actor(default: str = "Codex") -> str:
@@ -1130,6 +1124,14 @@ def append_log(entry: dict[str, Any]) -> None:
     _append_jsonl_line(LOG_FILE, _jsonl_text(entry))
 
 
+class ContinuationWrite(NamedTuple):
+    state_file: Path
+    approval_file: Path
+    entry: dict[str, Any]
+    # The handoff consumes the ruling and replaces the owner's receipt before sync.
+    owner_source: dict[str, Any] | None = None
+
+
 class BoardState(dict):
     """The board of one transaction, and the owner transfer that has to be saved with it.
 
@@ -1138,6 +1140,8 @@ class BoardState(dict):
     """
 
     owner_transfer: OwnerTransfer | None = None
+    # Transient, like owner_transfer. Keep the paths that the command actually checked.
+    continuation: ContinuationWrite | None = None
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
@@ -1235,10 +1239,13 @@ FIXED_DELIVERY_FIELDS = SUPERVISOR_ONLY_METADATA_FIELDS - {"seat_fallbacks"} | {
     "ci_run_url", "pr_url", "execution_branch", "owner_transfer_id", "previous_owners", "acceptance",
     "required_acceptance", "mutates_canonical", "task_class",
 }
+FAILED_DELIVERY_FIELDS = FIXED_DELIVERY_FIELDS | FAILED_EVIDENCE_DELIVERY_FIELDS
 
 
 def task_metadata_from_env() -> dict[str, Any]:
     metadata = parse_json_env("TASK_METADATA_JSON")
+    if "engineering_continuation" in metadata:
+        raise SystemExit("Only a checked Supervisor continuation can authorize engineering work")
     if "dependency_tracks" in metadata:
         raise SystemExit("Use dependency-track to bind a reviewed delivery")
     seat_fields = sorted(ASSIGN_EXPLICIT_SEAT_FIELDS.intersection(metadata))
@@ -1961,7 +1968,28 @@ def sync_all(state: dict[str, Any]) -> None:
     recompute_agents(state)
     recompute_workload(state)
     state["updated_at"] = iso_now()
-    save_state(state)
+    pending = getattr(state, "continuation", None)
+    if pending is None:
+        save_state(state)
+    else:
+        state_file, approval_file, entry, owner_source = pending
+        # Approval and lease writers need not take the board lock. Recheck
+        # after Git and board preparation and hold both locks through the save.
+        with ApprovalRepository(approval_file).lock(), runtime_state_lock(state_file):
+            task = get_task(state, entry["task_id"])
+            if owner_source is not None and entry["type"] == "candidate_handoff":
+                # The receipt and ruling in the task now describe the replacement handoff.
+                archived = task["acceptance_review_history"][-1]
+                actual = archived.get("engineering_continuation")
+            else:
+                actual = current_engineering_continuation(task) if task else None
+            if not actual or actual != (owner_source or entry)["engineering_continuation"]:
+                raise SystemExit("Engineering continuation changed before save")
+            _guard_runtime_continuation_holds(state, owner_source or task, state_file, approval_file)
+            # Preserve the ordinary board command's log-before-save order.
+            append_log(entry)
+            save_state(state)
+            state.continuation = None
     sync_task_briefs(state)
     logs = load_logs()
     transfer = getattr(state, "owner_transfer", None)
@@ -2067,6 +2095,27 @@ def _keep_former_owner(task: dict[str, Any], old_owner: str) -> None:
     task["previous_owners"] = previous
 
 
+def _validate_continuation_seats(task: dict[str, Any]) -> None:
+    """Check the seat lists independently of whether this card is ready for a worker."""
+    seats = {key: task.get(key) for key in ("owner", "reviewer", "eligible_agents", "eligibility")}
+    validate_task_eligibility(seats)
+    # The validator checks strict role lists only. A legacy list can also exclude the owner.
+    if not task_is_dispatch_eligible_for_agent(seats, seats["owner"], "owner"):
+        raise SystemExit("Original owner is outside task eligibility")
+
+
+def _guard_failed_delivery_assignment(task: dict[str, Any], given: dict[str, Any]) -> None:
+    fixed = FAILED_DELIVERY_FIELDS
+    if current_actor() != "Supervisor":
+        fixed = fixed | {*FAILED_EVIDENCE_HOLD_FIELDS, "gate_status", "human_gate", "waiting_for",
+                         "operator_authorization_required", "eligible_agents", "eligibility"}
+    # Keep missing fields distinct from null and booleans distinct from numbers.
+    changed = sorted(key for key in fixed & given.keys()
+                     if key not in task or json.dumps(given[key], sort_keys=True) != json.dumps(task[key], sort_keys=True))
+    if changed:
+        raise SystemExit(f"assign cannot change {', '.join(changed)} of a failed evidence ruling")
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -2111,15 +2160,22 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         old_owner = canonical_agent_name(task.get("owner"))
         old_reviewer = canonical_agent_name(task.get("reviewer"))
         seat_changed = (old_owner != owner) or (old_reviewer != reviewer)
+        request = task.get("acceptance_review_request")
+        frozen = "engineering_continuation" in task or is_failed_evidence_request(request)
+        if seat_changed and frozen:
+            raise SystemExit("Cannot change seats on a failed evidence ruling")
         if seat_changed and current_actor() != "Supervisor":
             raise SystemExit("Only Supervisor can change owner or reviewer on an existing task")
         if task.get("status") == "review" and seat_changed:
             raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         if task.get("status") == "acceptance" and seat_changed:
-            raise SystemExit("Use reassign to transfer an acceptance collection; its reviewer cannot change")
+            raise SystemExit("Use reassign to transfer an acceptance collection or hand over a pending acceptance review")
         if merged_review_outstanding(task) and seat_changed:
             raise SystemExit(f"{old_reviewer} must settle the pending acceptance review before a seat can change")
-        if merged_delivery_is_fixed(task):
+        if frozen:
+            given = {"acceptance": parse_csv_env("TASK_ACCEPTANCE")} if "TASK_ACCEPTANCE" in os.environ else {}
+            _guard_failed_delivery_assignment(task, {**given, **metadata})
+        elif merged_delivery_is_fixed(task):
             given = {**({"acceptance": parse_csv_env("TASK_ACCEPTANCE")} if "TASK_ACCEPTANCE" in os.environ else {}), **metadata}
             changed = sorted(key for key in FIXED_DELIVERY_FIELDS & given.keys() if given[key] != task.get(key))
             if changed:
@@ -2148,9 +2204,12 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             _keep_former_owner(task, old_owner)
         task["last_update"] = timestamp
         task.setdefault("next", "Ownership updated")
-        task.setdefault("candidate_lifecycle_version", 1)
         validate_task_spec(task)
-        validate_task_eligibility(task)
+        if frozen:
+            _validate_continuation_seats(task)
+        else:
+            task.setdefault("candidate_lifecycle_version", 1)
+            validate_task_eligibility(task)
 
     agent = get_agent(state, owner)
     if os.environ.get("TASK_BRANCH"):
@@ -2164,35 +2223,6 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             "task_id": task_id,
             "message": f"Assigned {task_id} to {owner} with reviewer {reviewer}",
         }
-    )
-
-
-def _runtime_guard_paths() -> tuple[Path | None, Path | None]:
-    cfg_paths: dict[str, Any] = {}
-    for name in ("config.json", "config.local.json"):
-        path = ROOT / ".orchestrator" / name
-        try:
-            if path.exists():
-                data = json.loads(path.read_text(encoding="utf-8"))
-                section = data.get("paths") if isinstance(data, dict) else None
-                if isinstance(section, dict):
-                    cfg_paths.update(section)
-        except (OSError, ValueError):
-            continue
-
-    def resolve_path(env_key: str, cfg_key: str, default_name: str) -> Path | None:
-        if env_key in os.environ:
-            raw = os.environ.get(env_key, "").strip()
-            return Path(raw).expanduser().resolve() if raw else None
-        raw = cfg_paths.get(cfg_key)
-        if isinstance(raw, str) and raw.strip():
-            candidate = Path(raw.strip()).expanduser()
-            return (candidate if candidate.is_absolute() else ROOT / candidate).resolve()
-        return ROOT / ".orchestrator" / default_name
-
-    return (
-        resolve_path("ORCH_STATE_FILE", "state_file", "state.json"),
-        resolve_path("ORCH_APPROVAL_QUEUE_FILE", "approval_queue", "approval-queue.json"),
     )
 
 
@@ -2213,106 +2243,121 @@ def _worker_worktree_root() -> Path:
     return (ROOT / Path(str(settings.get("root") or ".artifacts/worktrees/auto").strip()).expanduser()).resolve()
 
 
-def _guard_runtime_continuation_holds(task_id: str) -> None:
-    state_file, approval_file = _runtime_guard_paths()
-    runtime_state: dict[str, Any] = {}
-    if state_file is not None and state_file.exists():
+def _continuation_owner_lease(
+    state_file: Path, runtime: dict[str, Any], cards: dict[str, Any], task: dict[str, Any],
+) -> Mapping[str, Any] | None:
+    """Only the current delivery may work under its own lease, including during launch."""
+    run_id = os.environ.get("ORCH_RUN_ID", "").strip()
+    if not run_id:
+        return None
+    standing, name, lease = _run_lease(
+        state_file, runtime, run_id, os.environ.get("ORCH_DISPATCH_LEASE_ID", "").strip(), cards,
+    )
+    if (standing not in {"live", "open"} or runtime.get("workers", {}).get(name) is not lease
+            or not is_active_worker(lease)
+            or lease["status"].strip().lower() in {"retry_backoff", "waiting_approval", "suspended_approval"}):
+        raise SystemExit("The continuation worker is no longer running or is waiting for approval")
+    # A pre-ruling worker can have the very same candidate generation.
+    metadata = (lease.get("request_snapshot") or {}).get("metadata") or {}
+    given = metadata.get("task")
+    if (metadata.get("dispatch_role") != "owner" or metadata.get("dispatch_agent") != task["owner"]
+            or metadata.get("dispatch_task_id") != task["id"] or not isinstance(given, dict)
+            or not same_engineering_assignment(task, given)):
+        raise SystemExit("This worker was not dispatched for the current engineering continuation")
+    return lease
+
+
+def _guard_runtime_continuation_holds(
+    state: dict[str, Any], task: dict[str, Any], state_file: Path, approval_file: Path,
+) -> None:
+    task_id = task["id"]
+
+    def read(path: Path, label: str) -> dict[str, Any]:
         try:
-            loaded = json.loads(state_file.read_text(encoding="utf-8"))
+            return parse_single_object(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if path == state_file and state_file_existed(state_file, STATUS_FILE):
+                raise SystemExit("Cannot verify engineering continuation: runtime state is missing")
+            return {}
         except (OSError, ValueError) as exc:
-            raise SystemExit(f"Cannot verify runtime state before engineering continuation: {exc}") from exc
-        if not isinstance(loaded, dict):
-            raise SystemExit("Cannot verify runtime state before engineering continuation: expected JSON object")
-        runtime_state = loaded
-        workers = runtime_state.get("workers") or {}
-        if isinstance(workers, dict):
-            for worker in workers.values():
-                if isinstance(worker, dict) and worker.get("task_id") == task_id and is_active_worker(worker):
-                    raise SystemExit("Cannot continue engineering handoff while an active worker lease exists for this task")
-        for pause in runtime_state.get("dispatch_pauses") or []:
-            if isinstance(pause, dict) and pause.get("task_id") == task_id:
-                raise SystemExit("Task has an active dispatch pause; cannot continue engineering handoff")
+            raise SystemExit(f"Cannot verify {label} before engineering continuation: {exc}") from exc
 
-    if approval_file is not None and approval_file.exists():
-        try:
-            approval_state = json.loads(approval_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"Cannot verify approval queue before engineering continuation: {exc}") from exc
-        if not isinstance(approval_state, dict):
-            raise SystemExit("Cannot verify approval queue before engineering continuation: expected JSON object")
-        workers = runtime_state.get("workers") if isinstance(runtime_state.get("workers"), dict) else {}
-        for item in pending_approval_items(approval_state):
-            if not isinstance(item, dict):
-                continue
-            worker = workers.get(item.get("worker_run_id")) or {}
-            if task_id in (item.get("task_id"), worker.get("task_id") if isinstance(worker, dict) else None):
-                raise SystemExit("Task has a pending approval; cannot continue engineering handoff")
+    runtime = read(state_file, "runtime state")
+    try:
+        refuse_incomplete_state(state_file, runtime, STATUS_FILE)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot verify runtime leases before engineering continuation: {exc}") from exc
+    approvals = read(approval_file, "approval queue")
+    maintenance = runtime.get("maintenance", {})
+    pruned = maintenance.get("pruned_worker_evidence", {}) if isinstance(maintenance, dict) else None
+    # Pauses and approvals can outlive both the worker and its pruned
+    # record. The board still names the run and its original reservation.
+    receipts = task.get("worker_outcomes", {})
+    if not isinstance(receipts, dict) or any(not isinstance(row, dict) for row in receipts.values()):
+        raise SystemExit("Malformed worker receipts before engineering continuation")
+    records = []
+    for group, tracked in ((runtime.get("workers", {}), True), (pruned, False)):
+        if not isinstance(group, dict) or any(not isinstance(row, dict) for row in group.values()):
+            raise SystemExit("Malformed worker records before engineering continuation")
+        records.extend((run, worker, tracked) for run, worker in group.items())
+
+    # Use the same reservation and receipt identity as acceptance transfer.
+    # The record naming this card may have been pruned before the live one.
+    cards = {row["id"]: row for row in state["tasks"]}
+    cards[task_id] = task
+    own_lease = _continuation_owner_lease(state_file, runtime, cards, task)
+    attributed, runs = _attribute_runs([(run, worker) for run, worker, _ in records], task, cards)
+    for (run, worker, tracked), (named, ours, has_receipt) in zip(records, attributed):
+        if worker is own_lease or (named is not None and not ours):
+            continue
+        sources = [task] if named is None or has_receipt or task_id in named else [
+            cards.get(name, {}) for name in named or {""}
+        ]
+        if all(_may_still_act(run, worker, card, tracked=tracked) for card in sources):
+            raise SystemExit("Cannot continue engineering handoff while a worker or delivery is outstanding")
+        if worker_delivery_unverified(run, worker):
+            raise SystemExit("Cannot continue engineering handoff with an unverified worker result")
+
+    for label, rows in (("dispatch pause", runtime.get("dispatch_pauses", [])),
+                        ("pending approval", approvals.get("pending", []))):
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise SystemExit(f"Malformed {label} records before engineering continuation")
+        for row in rows:
+            named = _named_tasks(row, runs)
+            # As in guard_idle_runtime, a pending decision can still act on
+            # a dropped run. Its original card may differ from the queue row.
+            run = str(row.get("worker_run_id") or "").strip()
+            if (label == "pending approval" and run and run not in runs
+                    and (run_was_dropped(runtime, run) or has_forgotten_runs(runtime))):
+                named = None
+            if named is None or task_id in named:
+                raise SystemExit(f"Task has a {label}; cannot continue engineering handoff")
 
 
-def _settle_failed_evidence_request(
-    task: dict[str, Any],
-    *,
-    actor: str,
-    timestamp: str,
-    reason: str,
-    owner: str,
-    reviewer: str,
-) -> tuple[dict[str, Any], str | None, str]:
-    resolved_request = task.pop("acceptance_review_request")
-    previous_generation = task.get("candidate_generation")
-    new_generation = uuid.uuid4().hex
-    history = task.get("acceptance_review_history")
-    if (
-        resolved_request.get("state") == "invalidated"
-        and isinstance(history, list)
-        and history
-        and isinstance(history[-1], dict)
-        and history[-1].get("request_id") == resolved_request.get("request_id")
-    ):
-        settlement: dict[str, Any] = {
-            "settled_at": timestamp,
-            "settled_by": actor,
-            "settled_reason": reason,
+def _archive_continued_review(task: dict[str, Any], timestamp: str, generation: str, sha: str) -> None:
+    """Only a validated replacement handoff retires the decision and the authority to repair."""
+    continuation = task.pop("engineering_continuation")
+    request = task.pop("acceptance_review_request")
+    history = task.setdefault("acceptance_review_history", [])
+    if request["state"] == "invalidated":
+        # Reconciliation already archived the original decision. Keep that
+        # entry and attach the final observation, including any block receipt.
+        archived = history[-1]
+        archived.update({
             "settled_from_state": "invalidated",
-            "settled_invalidated_reason": resolved_request.get("invalidated_reason"),
-            "settled_observation_seq": resolved_request.get("observation_seq"),
-            "handoff_owner": owner,
-            "handoff_reviewer": reviewer,
-            "next_candidate_generation": new_generation,
-        }
-        for key in (
-            "observed_head_sha",
-            "observed_ci_status",
-            "observed_ci_sha",
-            "observed_ci_run_url",
-            "observed_pr_url",
-            "observed_handoff_current",
-            "system_block_source",
-            "system_block_run_id",
-        ):
-            if key in resolved_request:
-                settlement[f"settled_{key}"] = resolved_request[key]
-        history[-1].update(settlement)
-        archived = deepcopy(history[-1])
+            "settled_observation_seq": request["observation_seq"],
+            **{f"settled_{k}": v for k, v in request.items()
+               if k.startswith(("invalidated_", "observed_", "system_block_"))},
+        })
     else:
-        archived = {
-            **deepcopy(resolved_request),
-            "settled_at": timestamp,
-            "settled_by": actor,
-            "settled_reason": reason,
-            "handoff_owner": owner,
-            "handoff_reviewer": reviewer,
-            "next_candidate_generation": new_generation,
-        }
-        if history is None:
-            task["acceptance_review_history"] = [archived]
-        else:
-            history.append(archived)
-    task["candidate_generation"] = new_generation
-    task["candidate_review_handoff"] = None
-    for key in ("reviewed_sha", "merge_sha", "acceptance_evidence", "waiting_for"):
-        task.pop(key, None)
-    return archived, previous_generation, new_generation
+        archived = deepcopy(request)
+        history.append(archived)
+    archived.update({
+        "settled_at": timestamp, "settled_by": task["owner"], "settled_via": "handoff",
+        "settled_reason": continuation["reason"], "engineering_continuation": continuation,
+        "handoff_owner": task["owner"], "handoff_reviewer": task["reviewer"],
+        "next_candidate_generation": generation, "next_candidate_sha": sha,
+    })
 
 
 def _message_names_identifier(message: str, identifier: str) -> bool:
@@ -2330,11 +2375,15 @@ def _validate_failed_evidence_continuation(
     allowed_statuses: tuple[str, ...],
     allow_reviewer_wait_blocker: bool,
     reassign_message: str | None = None,
-) -> tuple[dict[str, Any], str, str]:
+) -> tuple[dict[str, Any], str, str, tuple[Path, Path]]:
     task_id = str(task.get("id") or "")
     request = task.get("acceptance_review_request")
     if not is_failed_evidence_request(request):
-        raise SystemExit("No declined failed_evidence request to settle on this task")
+        raise SystemExit("No current failed_evidence request to continue on this task")
+    if "engineering_continuation" in task:
+        raise SystemExit("Engineering continuation already recorded")
+    if os.environ.get("TASK_EVIDENCE_REF", "").strip():
+        raise SystemExit("Engineering continuation cannot add evidence")
     if os.environ.get("TASK_REASSIGN_REOPEN") == "1":
         raise SystemExit("Cannot use TASK_REASSIGN_REOPEN=1 when continuing a declined failed_evidence request")
 
@@ -2375,11 +2424,14 @@ def _validate_failed_evidence_continuation(
         if not os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip():
             raise SystemExit("Failed evidence continuation requires ACCEPTANCE_REVIEW_SNAPSHOT_JSON")
         try:
-            supplied_snapshot = parse_json_env("ACCEPTANCE_REVIEW_SNAPSHOT_JSON")
+            supplied_snapshot = parse_single_object(os.environ["ACCEPTANCE_REVIEW_SNAPSHOT_JSON"])
         except (ValueError, TypeError) as exc:
             raise SystemExit(f"Invalid ACCEPTANCE_REVIEW_SNAPSHOT_JSON: {exc}") from exc
-        if supplied_snapshot != expected_snapshot:
-            raise SystemExit("ACCEPTANCE_REVIEW_SNAPSHOT_JSON must exactly match the declined failed_evidence snapshot")
+        # Dict equality alone accepts true and 1.0 for observation 1, or 0 for false.
+        if supplied_snapshot != expected_snapshot or any(
+            type(supplied_snapshot[key]) is not type(value) for key, value in expected_snapshot.items()
+        ):
+            raise SystemExit("ACCEPTANCE_REVIEW_SNAPSHOT_JSON must exactly match the current failed_evidence snapshot")
     ensure_agent(handoff_from)
     ensure_agent(handoff_to)
 
@@ -2404,29 +2456,39 @@ def _validate_failed_evidence_continuation(
             f"{task_id} has no verifiable reviewer wait blocker or system-block provenance"
         )
 
-    _guard_runtime_continuation_holds(task_id)
-
-    if "acceptance_review_history" in task and not isinstance(task.get("acceptance_review_history"), list):
-        raise SystemExit("Malformed acceptance_review_history")
-    previous_owners = task.get("previous_owners", [])
-    if not isinstance(previous_owners, list):
-        raise SystemExit("Malformed previous_owners")
-    owner_changed = owner != old_owner
-    reviewer_changed = reviewer != old_reviewer
-    excluded_reviewers = {canonical_agent_name(v).casefold() for v in previous_owners}
-    if owner_changed and old_owner:
-        excluded_reviewers.add(old_owner.strip().casefold())
-    if reviewer.strip().casefold() in excluded_reviewers:
+    _require_valid_history_list(task)
+    history = task.get("acceptance_review_history", [])
+    # An invalidation has exactly one original entry at the end of history.
+    # An earlier settlement of that ID cannot be undone by appending a copy.
+    earlier = history[:-1] if request["state"] == "invalidated" else history
+    if any(is_failed_evidence_request(entry) and entry.get("request_id") == request["request_id"]
+           for entry in earlier):
+        raise SystemExit("This assessment is already archived")
+    if request["state"] == "invalidated":
+        previous = unsettled_failed_evidence_history_entry(task)
+        # CI can change its observation of the branch. The underlying
+        # request, ruling and synchronized observation sequence must agree.
+        if (previous is None or previous is not history[-1]
+                or previous.get("state") != request["previous_state"]
+                or type(previous.get("observation_seq")) is not int
+                or any(previous.get(k) != request.get(k) for k in (
+                    "request_id", "task_id", "requested_by", "requested_at", "reason", "evidence_ref",
+                    "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+                    "product_sha", "development_for", "ci_sha", "ci_status", "ci_run_url", "pr_url",
+                    "resolved_by", "resolved_at", "resolved_run_id", "resolution", "observation_seq",
+                ))):
+            raise SystemExit("Invalidated assessment does not match its original history")
+    submitted = failed_evidence_submission(task)
+    if worked_on_it(submitted, reviewer, canonical_agent_name):
         raise SystemExit("Reviewer conflicts with previous implementation owner")
-    projected = {
-        **{k: v for k, v in task.items() if k != "acceptance_review_request"},
-        "owner": owner,
-        "reviewer": reviewer,
-    }
-    if reviewer_changed and not reviewer_eligible(projected, reviewer):
-        raise SystemExit("Reviewer conflicts with implementation owner or eligibility")
-    validate_task_eligibility(projected, reviewer_checked=reviewer_changed)
-    return expected_snapshot, handoff_from, handoff_to
+    if (owner, reviewer) != (old_owner, old_reviewer):
+        raise SystemExit("Engineering continuation requires the original owner and reviewer")
+    if _source_independent(submitted, reviewer, ROOT) is not True:
+        raise SystemExit("Engineering continuation requires an independent reviewer")
+    _validate_continuation_seats(task)
+    state_file, approval_file, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
+    _guard_runtime_continuation_holds(state, task, state_file, approval_file)
+    return expected_snapshot, handoff_from, handoff_to, (state_file, approval_file)
 
 
 def command_reassign(state: dict[str, Any], args: list[str]) -> None:
@@ -2464,23 +2526,29 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
+    request = task.get("acceptance_review_request")
     transferring_acceptance = status == "acceptance" and not reviewer_changed
+    handing_over_acceptance_review = (
+        status == "acceptance"
+        and not owner_changed
+        and reviewer_changed
+        and isinstance(request, dict)
+        and request.get("state") == "pending"
+        and not is_failed_evidence_request(request)
+    )
     if owner_changed and not transferring_acceptance and status not in {"backlog", "todo", "in_progress"}:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
-    if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
+    if (reviewer_changed and not handing_over_acceptance_review
+            and status not in {"backlog", "todo", "in_progress", "review"}):
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
-    request = task.get("acceptance_review_request")
     supplied_snapshot_raw = os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip()
-    continuing_failed_evidence = not transferring_acceptance and (
-        is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
+    continuing_failed_evidence = not transferring_acceptance and not handing_over_acceptance_review and (
+        "engineering_continuation" in task or is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
     )
 
     handoff_to = ""
     handoff_from = ""
-    archived_request: dict[str, Any] | None = None
-    previous_generation: str | None = None
-    new_generation: str | None = None
     transfer: OwnerTransfer | None = None
 
     if transferring_acceptance:
@@ -2497,8 +2565,24 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             status_file=STATUS_FILE, root=ROOT, worktree_root=_worker_worktree_root(),
         )
         handoff_from, handoff_to = old_owner, owner
+    elif handing_over_acceptance_review:
+        if not isinstance(state, BoardState):
+            raise SystemExit("An acceptance review handover can only be saved by the board transaction")
+        guard_acceptance_review_handover(
+            state, task, owner=owner, reviewer=reviewer, message=message,
+            merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT, canonical=canonical_agent_name,
+        )
+        transfer_entry = {}
+        transfer = prepare_reviewer_handover(
+            deepcopy(dict(state)), deepcopy(task), log_entry=transfer_entry,
+            append_log=lambda: append_log(transfer_entry),
+            status_file=STATUS_FILE,
+        )
+        handoff_from, handoff_to = old_reviewer, reviewer
     elif continuing_failed_evidence:
-        _, handoff_from, handoff_to = _validate_failed_evidence_continuation(
+        if not message.strip():
+            raise SystemExit("Engineering continuation requires a reason")
+        snapshot, handoff_from, handoff_to, guard_paths = _validate_failed_evidence_continuation(
             state,
             task,
             owner=owner,
@@ -2542,15 +2626,10 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     if continuing_failed_evidence:
-        archived_request, previous_generation, new_generation = _settle_failed_evidence_request(
-            task,
-            actor=actor,
-            timestamp=timestamp,
-            reason=message,
-            owner=owner,
-            reviewer=reviewer,
+        task["engineering_continuation"] = engineering_continuation(
+            task, snapshot, via="reassign", at=timestamp, reason=message,
         )
-    if (continuing_failed_evidence or transferring_acceptance) and owner_changed and old_owner:
+    if transferring_acceptance and owner_changed and old_owner:
         _keep_former_owner(task, old_owner)
     if transferring_acceptance:
         # Owners and seconds repeat when a task goes back and forth. This does not. It
@@ -2561,18 +2640,56 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         if previous_update is not None and previous_update >= parse_timestamp(timestamp):
             later = previous_update.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
             timestamp = later.isoformat().replace("+00:00", "Z")
+    elif handing_over_acceptance_review:
+        handover_at = timestamp
+        handover_dt = parse_timestamp(handover_at)
+        requested_dt = parse_timestamp(request.get("requested_at"))
+        if requested_dt is not None and handover_dt is not None and requested_dt > handover_dt:
+            handover_at = str(request["requested_at"])
+            handover_dt = requested_dt
+        for entry in task.get("seat_fallbacks") or []:
+            if isinstance(entry, dict) and entry.get("seat") == "reviewer":
+                entry_dt = parse_timestamp(entry.get("at"))
+                if entry_dt is not None and handover_dt is not None and entry_dt > handover_dt:
+                    handover_at = str(entry["at"])
+                    handover_dt = entry_dt
+        handover_id = uuid.uuid4().hex
+        updated_request = dict(request)
+        updated_request["reviewer"] = reviewer
+        updated_request.setdefault("original_reviewer", old_reviewer)
+        updated_request["handed_over_to"] = reviewer
+        updated_request["handed_over_at"] = handover_at
+        updated_request["handed_over_by"] = "Supervisor"
+        updated_request["handover_id"] = handover_id
+        task["acceptance_review_request"] = updated_request
+        fallbacks = list(task.get("seat_fallbacks") or [])
+        fallbacks.append({
+            "at": handover_at,
+            "by": "Supervisor",
+            "seat": "reviewer",
+            "previous": old_reviewer,
+            "current": reviewer,
+            "cause": message,
+            "candidate_sha": task["candidate_sha"],
+        })
+        task["seat_fallbacks"] = fallbacks
+        previous_update = parse_timestamp(task.get("last_update"))
+        if previous_update is not None and previous_update >= parse_timestamp(timestamp):
+            later = previous_update.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+            timestamp = later.isoformat().replace("+00:00", "Z")
 
-    task["owner"] = owner
-    task["reviewer"] = reviewer
-    if not continuing_failed_evidence and owner_changed and os.environ.get("TASK_REASSIGN_REOPEN") == "1":
-        task["status"] = "todo"
-        clear_candidate_evidence(task)
+    if not continuing_failed_evidence:
+        task["owner"] = owner
+        task["reviewer"] = reviewer
+        task.setdefault("candidate_lifecycle_version", 1)
+        if owner_changed and os.environ.get("TASK_REASSIGN_REOPEN") == "1":
+            task["status"] = "todo"
+            clear_candidate_evidence(task)
     task["last_update"] = timestamp
     # A claim-bound transfer hands over the current instructions unchanged.
     # Its message stays in the activity log.
     if claim is None or continuing_failed_evidence or not task.get("next"):
         task["next"] = message
-    task.setdefault("candidate_lifecycle_version", 1)
 
     evidence_ref = os.environ.get("TASK_EVIDENCE_REF", "").strip()
     if evidence_ref:
@@ -2610,20 +2727,28 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         "reviewer": reviewer,
     }
     if continuing_failed_evidence:
-        log_entry.update({
-            "settled_failed_evidence_request": archived_request,
-            "previous_candidate_generation": previous_generation,
-            "candidate_generation": new_generation,
-            "candidate_sha": task.get("candidate_sha"),
-            "candidate_branch": task.get("candidate_branch"),
-        })
+        log_entry["engineering_continuation"] = task["engineering_continuation"]
+        if isinstance(state, BoardState):
+            state.continuation = ContinuationWrite(*guard_paths, log_entry)
+            return
     if transfer:
-        log_entry.update({
-            "previous_owner": old_owner,
-            "claim_snapshot": claim,
-            **{key: task[key] for key in ("owner_transfer_id", "candidate_sha", "candidate_generation",
-                                          "candidate_branch", "merge_sha")},
-        })
+        if transferring_acceptance:
+            log_entry.update({
+                "previous_owner": old_owner,
+                "claim_snapshot": claim,
+                **{key: task[key] for key in ("owner_transfer_id", "candidate_sha", "candidate_generation",
+                                              "candidate_branch", "merge_sha")},
+            })
+        else:
+            log_entry.update({
+                "previous_reviewer": old_reviewer,
+                "claim_snapshot": claim,
+                "review_handover_id": handover_id,
+                "request_id": updated_request["request_id"],
+                "original_reviewer": updated_request["original_reviewer"],
+                "handed_over_at": handover_at,
+                **{key: task[key] for key in ("candidate_sha", "candidate_generation", "candidate_branch", "merge_sha")},
+            })
         transfer.log_entry.update(log_entry)
         state.owner_transfer = transfer
         return
@@ -2665,7 +2790,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     request = task.get("acceptance_review_request")
     supplied_snapshot_raw = os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip()
     continuing_failed_evidence = not resume_basis and (
-        is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
+        "engineering_continuation" in task or is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
     )
     if (
         not resume_basis
@@ -2681,13 +2806,15 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         validate_candidate_ci_resume(state, task, resume_status, resume_basis)
     helper_id = os.environ.get("TASK_RESUME_HELPER_ID", "").strip()
     if continuing_failed_evidence:
+        if not message.strip():
+            raise SystemExit("Engineering continuation requires a reason")
         if helper_id:
             raise SystemExit("Failed evidence continuation cannot use a helper resume")
         if resume_status != "in_progress":
             raise SystemExit("Failed evidence continuation via resume-blocked must resume to in_progress")
         owner = canonical_agent_name(task.get("owner"))
         reviewer = canonical_agent_name(task.get("reviewer"))
-        _, handoff_from, handoff_to = _validate_failed_evidence_continuation(
+        snapshot, handoff_from, handoff_to, guard_paths = _validate_failed_evidence_continuation(
             state,
             task,
             owner=owner,
@@ -2702,19 +2829,9 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         if reason:
             raise SystemExit(f"Cannot resume {task_id} via {helper_id}: {reason}")
     timestamp = iso_now()
-    archived_request: dict[str, Any] | None = None
-    previous_generation: str | None = None
-    new_generation: str | None = None
     if continuing_failed_evidence:
-        # Explicit Supervisor resumption after assessment hands back repair
-        # to the author. The assessment itself cannot release the blocker.
-        archived_request, previous_generation, new_generation = _settle_failed_evidence_request(
-            task,
-            actor=actor,
-            timestamp=timestamp,
-            reason=message,
-            owner=owner,
-            reviewer=reviewer,
+        task["engineering_continuation"] = engineering_continuation(
+            task, snapshot, via="resume-blocked", at=timestamp, reason=message,
         )
         state.setdefault("handoffs", []).append(
             {
@@ -2730,7 +2847,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("waiting_for", None)
-    task.setdefault("candidate_lifecycle_version", 1)
+    if not continuing_failed_evidence:
+        task.setdefault("candidate_lifecycle_version", 1)
     # For candidate CI recovery this resolves exactly the fingerprinted set,
     # re-read under the same lock above.
     mark_blockers_resolved(state, task_id)
@@ -2759,13 +2877,10 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         **({"merge_sha": task.get("merge_sha")} if merged_acceptance else {}),
     }
     if continuing_failed_evidence:
-        log_entry.update({
-            "settled_failed_evidence_request": archived_request,
-            "previous_candidate_generation": previous_generation,
-            "candidate_generation": new_generation,
-            "candidate_sha": task.get("candidate_sha"),
-            "candidate_branch": task.get("candidate_branch"),
-        })
+        log_entry["engineering_continuation"] = task["engineering_continuation"]
+        if isinstance(state, BoardState):
+            state.continuation = ContinuationWrite(*guard_paths, log_entry)
+            return
     append_log(log_entry)
 
 
@@ -2873,6 +2988,46 @@ def _guard_failed_evidence_review(task: dict[str, Any]) -> None:
         raise SystemExit("Await the assigned evidence reviewer. The failed candidate remains frozen")
 
 
+def _guard_continuation_worker(task: dict[str, Any]) -> None:
+    if "engineering_continuation" not in task:
+        return
+    # The shared worker guard only runs for a named run with a recognized
+    # role. Partial dispatch metadata must never turn it into a direct command.
+    if any(os.environ.get(key) for key in (
+        "ORCH_RUN_ID", "ORCH_DISPATCH_ROLE", "ORCH_DISPATCH_AGENT", "ORCH_DISPATCH_TASK_ID",
+        "ORCH_DISPATCH_CANDIDATE_SHA", "ORCH_DISPATCH_CANDIDATE_GENERATION", "ORCH_DISPATCH_LEASE_ID",
+    )) and (not os.environ.get("ORCH_RUN_ID", "").strip() or os.environ.get("ORCH_DISPATCH_ROLE") != "owner"):
+        raise SystemExit("Engineering continuation requires a bound owner worker")
+
+
+def _owner_continuation(state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
+    """A frozen assessment authorizes work only while its Supervisor record still matches."""
+    if "engineering_continuation" not in task:
+        if (is_failed_evidence_request(task.get("acceptance_review_request"))
+                or unsettled_failed_evidence_history_entry(task) is not None):
+            raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff")
+        return None
+    _guard_continuation_worker(task)
+    if (not current_engineering_continuation(task)
+            or worked_on_it(task, task["reviewer"], canonical_agent_name)
+            or any(b.get("task_id") == task["id"] and b.get("status") == "open" for b in state.get("blockers", []))):
+        raise SystemExit("Engineering continuation is held or no longer matches its ruling")
+    return deepcopy(task)
+
+
+def _record_owner_action(
+    state: dict[str, Any], source: dict[str, Any] | None, entry: dict[str, Any],
+) -> None:
+    """Defer the activity entry until the runtime holds have been checked under both locks."""
+    if source is None:
+        append_log(entry)
+        return
+    if not isinstance(state, BoardState):
+        raise SystemExit("Engineering continuation requires a board transaction")
+    runtime, approvals, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
+    state.continuation = ContinuationWrite(runtime, approvals, entry, source)
+
+
 def command_start(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: start <task-id> <message>")
@@ -2886,11 +3041,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can start {task_id}")
     _guard_failed_evidence_review(task)
-    if (
-        is_failed_evidence_request(task.get("acceptance_review_request"))
-        or unsettled_failed_evidence_history_entry(task) is not None
-    ):
-        raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff before starting new work")
+    continuing = _owner_continuation(state, task)
     if not tracked_dependencies_ready(state, task):
         raise SystemExit("Tracked delivery is no longer ready")
     if delivery_is_merged(task):
@@ -2899,7 +3050,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
             "record-acceptance for evidence, or an explicit reviewer reopen for code changes"
         )
     timestamp = iso_now()
-    if task.get("candidate_sha"):
+    if task.get("candidate_sha") and not continuing:
         # Explicit owner work requires a fresh handoff, even at the same SHA.
         task["candidate_review_handoff"] = None
     task["status"] = "in_progress"
@@ -2907,7 +3058,9 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
     mark_blockers_resolved(state, task_id)
-    append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
+    _record_owner_action(state, continuing, {
+        "ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message,
+    })
 
 
 def command_progress(state: dict[str, Any], args: list[str]) -> None:
@@ -2921,6 +3074,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can progress {task_id}")
+    continuing = _owner_continuation(state, task) if "engineering_continuation" in task else None
     if task.get("status") != "blocked" and delivery_is_merged(task):
         # Acceptance workers report verification progress without changing the
         # already merged candidate. Reopening implementation is a separate
@@ -2936,7 +3090,9 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
-    append_log({"ts": timestamp, "agent": actor, "type": "progress", "task_id": task_id, "message": message})
+    _record_owner_action(state, continuing, {
+        "ts": timestamp, "agent": actor, "type": "progress", "task_id": task_id, "message": message,
+    })
 
 
 def command_note(state: dict[str, Any], args: list[str]) -> None:
@@ -2948,6 +3104,7 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
+    _guard_continuation_worker(task)
     timestamp = iso_now()
     task["last_update"] = timestamp
     task["next"] = message
@@ -3114,6 +3271,8 @@ def command_request_acceptance_review(state: dict[str, Any], args: list[str]) ->
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     actor = current_actor()
+    if "engineering_continuation" in task:
+        raise SystemExit("Engineering continuation requires a new candidate")
     if actor not in {task.get("owner"), task.get("reviewer"), "Supervisor"}:
         raise SystemExit("Only the owner, reviewer, or Supervisor can request acceptance review")
     snapshot = _require_acceptance_review_snapshot(task, allow_invalidated_replacement=True)
@@ -3245,11 +3404,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can hand off {task_id} for review")
     _guard_failed_evidence_review(task)
-    if (
-        is_failed_evidence_request(task.get("acceptance_review_request"))
-        or unsettled_failed_evidence_history_entry(task) is not None
-    ):
-        raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff before submitting a new candidate")
+    continuing = _owner_continuation(state, task)
     if delivery_is_merged(task):
         raise SystemExit(
             f"Cannot hand off {task_id} from {task['status']}: its candidate is already merged. "
@@ -3279,13 +3434,21 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         candidate_branch = "not_applicable"
 
     timestamp = iso_now()
+    generation = uuid.uuid4().hex
+    handoff = {
+        "owner": actor, "reviewer": to_agent, "candidate_sha": candidate_sha,
+        "candidate_branch": candidate_branch, "candidate_generation": generation,
+    }
+    if continuing:
+        if candidate_sha == task["acceptance_review_request"]["candidate_sha"]:
+            raise SystemExit("Engineering continuation requires a different candidate SHA")
+        proposed = {**task, **handoff, "candidate_review_handoff": handoff}
+        if _source_independent(proposed, to_agent, ROOT) is not True:
+            raise SystemExit("Replacement candidate requires an independent reviewer")
+        _archive_continued_review(task, timestamp, generation, candidate_sha)
     clear_candidate_evidence(task)
-    task["candidate_generation"] = uuid.uuid4().hex
-    task["candidate_sha"] = candidate_sha
-    task["candidate_branch"] = candidate_branch
-    task["candidate_review_handoff"] = {key: task[key] for key in (
-        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
-    )}
+    task.update(handoff)
+    task["candidate_review_handoff"] = handoff
     pr_url = os.environ.get("PR_URL", "").strip()
     if pr_url:
         task["pr_url"] = pr_url
@@ -3304,7 +3467,8 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             "created_at": timestamp,
         }
     )
-    append_log(
+    _record_owner_action(
+        state, continuing,
         {
             "ts": timestamp,
             "agent": actor,
@@ -3330,6 +3494,7 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can block {task_id}")
     _guard_failed_evidence_review(task)
+    _guard_continuation_worker(task)
     if (
         task.get("acceptance_review_request") is None
         and unsettled_failed_evidence_history_entry(task) is not None
@@ -3363,6 +3528,7 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     _guard_failed_evidence_review(task)
+    _guard_continuation_worker(task)
     timestamp = iso_now()
     previous_status = str(task.get("status") or "").lower()
     actor = current_actor("Supervisor")
@@ -3557,6 +3723,10 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         return
     expected_generation = os.environ.get("EXPECTED_CANDIDATE_GENERATION", "").strip()
     if expected_generation and str(task.get("candidate_generation") or "").strip() != expected_generation:
+        return
+    if "engineering_continuation" in task:
+        # The owner can push the repair before handoff. A bus observation
+        # of that branch cannot submit it or restore review of the old SHA.
         return
     if merged_delivery_is_fixed(task):
         # What happens to the branch or pull request after the merge cannot
@@ -4273,6 +4443,21 @@ class _StatusCommandExecutor(TaskBoardCommandExecutor):
             if is_failed_evidence_request(task.get("acceptance_review_request")):
                 raise SystemExit("This worker was not dispatched for the failed evidence request")
         TaskBoardCommandExecutor._guard_worker_command(state, command, args)
+        if args and os.environ.get("ORCH_RUN_ID"):
+            task = get_task(state, args[0]) or {}
+            if "engineering_continuation" in task:
+                _guard_continuation_worker(task)
+                if os.environ.get("ORCH_DISPATCH_CANDIDATE_SHA", "") != (task.get("candidate_sha") or ""):
+                    raise SystemExit("Engineering candidate changed; discard stale attempt")
+                # Start, progress and handoff recheck the lease under the commit locks.
+                # Notes and stop reports must also come from this repair, even at the old generation.
+                if command in {"note", "blocker", "system-block"}:
+                    runtime, _, _ = _resolve_runtime_guard_paths(STATUS_FILE, os.environ)
+                    try:
+                        leases = read_state_document(runtime) or {}
+                    except (OSError, ValueError) as exc:
+                        raise SystemExit(f"Cannot verify continuation lease: {exc}") from exc
+                    _continuation_owner_lease(runtime, leases, {row["id"]: row for row in state["tasks"]}, task)
 
 
 def execute_command(command: str, args: list[str]) -> Any:

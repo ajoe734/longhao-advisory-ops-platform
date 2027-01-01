@@ -114,8 +114,11 @@ Requests and decisions are recorded in the existing append-only activity log.
 
 A merged task in `acceptance` can change its owner through the ordinary `reassign`
 command. The reviewer, status, candidate, generation, branches, CI, merge and all
-acceptance requirements and evidence stay as recorded. Changing the reviewer in
-`acceptance` is not supported. `assign` cannot change either role in `acceptance`.
+acceptance requirements and evidence stay as recorded. When no pending acceptance
+review request exists, changing the reviewer in `acceptance` is refused; when a
+pending non-`failed_evidence` acceptance review request exists, Supervisor can hand
+that request over to an eligible independent reviewer through the separate `reassign`
+path described below. `assign` cannot change either role in `acceptance`.
 
 Native management does this with `reassign <new-owner> <same-reviewer> <message>`.
 From the CLI, read the task, then bind that exact record:
@@ -302,11 +305,74 @@ snapshot never matches again, so repeating the command cannot hand the task over
 `TASK_CLAIM_SNAPSHOT` also binds an ordinary `reassign` when it is supplied, and `next`
 is then kept in the same way. Without it, ordinary reassignment works as before.
 
+### Handing over a pending acceptance review to another reviewer
+
+When a merged task in `acceptance` has a pending non-`failed_evidence`
+`acceptance_review_request` bound to the current candidate (for example, because the
+assigned reviewer exhausted quota), Supervisor can hand that review over to another
+eligible independent reviewer while keeping the owner unchanged:
+
+```sh
+export AI_NAME=Supervisor
+CLAIM="$("$STATUS_CLI" show "$TASK_ID" --claim-snapshot)"
+TASK_EXPECTED_OWNER="$OWNER" TASK_EXPECTED_REVIEWER="$OLD_REVIEWER" TASK_CLAIM_SNAPSHOT="$CLAIM" \
+  "$STATUS_CLI" reassign "$TASK_ID" "$OWNER" "$NEW_REVIEWER" "$REASON"
+```
+
+The transaction requires `TASK_EXPECTED_OWNER`, `TASK_EXPECTED_REVIEWER`,
+`TASK_CLAIM_SNAPSHOT` and a non-empty reason, and rejects conflicting flags
+(`TASK_REASSIGN_REOPEN`, `TASK_EVIDENCE_REF`, `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO`,
+`ACCEPTANCE_REVIEW_SNAPSHOT_JSON`), `failed_evidence` requests, active holds or open
+blockers, non-`done` downstream tasks bound via `dependency_tracks`, unverified merges,
+owner changes, ineligible reviewers, and any reviewer who worked on the delivery
+(`worked_on_it`, `former_owners` including owner receipts in `worker_outcomes`,
+`_source_independent`, including aliases and commits in the merged range). It reuses
+the same idle-runtime, dispatch-pause and pending-approval checks as owner transfer, and
+rechecks them under the approval and runtime locks before committing board and log
+together.
+
+The handover keeps `owner`, `previous_owners`, `candidate_sha`, `candidate_branch`,
+`candidate_generation`, `candidate_review_handoff`, `reviewed_sha`, `ci_sha`,
+`ci_status`, `merge_sha`, the original approval receipt in `worker_outcomes`,
+`required_acceptance`, `acceptance_evidence`, and the original request's `request_id`,
+`requested_at`, `requested_by`, `reason`, `evidence_ref` and `original_reviewer`. It
+updates `reviewer` and `acceptance_review_request.reviewer` to the new reviewer,
+records `handed_over_to`, `handed_over_at`, `handed_over_by` and `handover_id` on the
+request, and appends a Supervisor-recorded `seat_fallbacks` entry with
+`seat: "reviewer"` bound to `candidate_sha`.
+
+`pending_acceptance_review` and `_is_settled_review` verify the handover against the
+complete `seat_fallbacks` chain for this candidate. Once handed over, the old reviewer
+can no longer settle the request with a late `decline-acceptance-review` or `reopen`,
+and the task remains blocked from owner transfer and completing `record-acceptance`
+until the new reviewer decides. After the new reviewer settles the request (verified
+from `handed_over_at` through `resolved_at` with an unbroken chain), ordinary owner
+transfer and `record-acceptance` become eligible again. No reviewer who approved the
+candidate, held its reviewer seat in `seat_fallbacks`, or decided any acceptance review
+for this candidate may later take the owner seat. Quota exhaustion can justify a
+handover. It provides no acceptance evidence. Supervisor cannot decide, approve or
+record acceptance in place of the reviewer.
+
+To compare the board with an installed management release, run the following
+from `tools/development-orchestrator` in a clean shell. Point `DEVELOPMENT_SUPERVISOR_DIR`
+at the directory containing the installed `native.py`.
+
+```sh
+DEVELOPMENT_SUPERVISOR_DIR="$HOME/.local/share/development-supervisor/active" \
+  python3 -B -m unittest -v control_plane.tests.test_acceptance_reviewer_handover.ManagementHandoverProbeTests
+```
+
+Both cases exercise `reassign` on temporary boards. With the directory set, they
+also check the installed entry point's first refusal and compare the board and log
+byte for byte. The current management checks reject a pending handover with
+`acceptance is not transferable` and a same-seat continuation with
+`unchanged assignment`. A passing board test alone cannot establish support
+in management.
+
 ### Continuing a declined failed-evidence review
 
 For an in-progress task, Supervisor can use the existing
-`reassign <task-id> <owner> <reviewer> <message>` even when both roles stay
-the same. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
+`reassign <task-id> <owner> <reviewer> <message>` with both roles unchanged. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
 `TASK_EXPECTED_REVIEWER` to the current roles, and put the full current
 `request_id` and `candidate_sha` near the start of the message as separate
 values. The Supervisor limits the message to 280 characters.
@@ -314,15 +380,82 @@ values. The Supervisor limits the message to 280 characters.
 Leave `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO` and
 `ACCEPTANCE_REVIEW_SNAPSHOT_JSON` unset together. Under the board lock,
 the transaction checks both identifiers against the current decline, derives
-the sender from the ruling reviewer and hands off to the specified owner.
-It checks worker leases, holds, approvals, open blockers and reviewer
-independence before archiving the ruling and rotating the generation.
-A settled request ID cannot be replayed through ordinary reassignment.
+the sender from the ruling reviewer and checks the original owner, reviewer
+independence, open blockers, holds, approvals and active workers. A note alone
+cannot authorize work. A replay or a change of either seat is refused.
+
+Before requesting, routing or deciding a failed-evidence review, check
+the reviewer against the owner, earlier owners and owner seat changes for
+the submitted SHA. Use the board's agent aliases for these comparisons.
+The same check applies to a continuation after the branch head has changed.
+
+While a failed-evidence request is pending, declined or invalidated, ordinary
+`assign` cannot replace the request, either seat, the submitted candidate,
+its CI results, the review file or the evidence references. Supervisor can
+still set and clear a manual hold. The original owner must remain eligible
+under the card's role lists or its legacy agent list.
+
+Check live and pruned worker records together. A pause or pending approval
+can identify the task by the run or reservation on its receipt. Removing a
+worker from the live list does not end an outstanding delivery. For example,
+an inbox delivery needs its own ending receipt even after interruption.
+If a worker has a result file, verify that the recorded result matches
+that file. A later report of a blocker must be accounted for before repair.
+If a pending approval refers to a dropped run whose card can no longer be
+verified, resolve that approval before continuing.
+Use the configured runtime and approval files. An empty path override, a
+conflicting path or a lost lease prevents continuation. Both commands recheck
+holds just before saving and keep the approval queue and runtime state locked
+through the board and activity log writes.
 
 Explicit callers must supply all three values with the exact current
 snapshot. This remains required for invalidated evidence (the same IDs can
 span multiple CI observations) and failed-evidence `resume-blocked`.
-Partial bindings and abbreviated identifiers fail closed.
+Partial bindings, duplicate JSON keys, mismatched value types and abbreviated
+identifiers fail closed. Even after a PR closes or its head changes, verify
+reviewer independence against the original submission recorded in the ruling.
+A checked `resume-blocked` resolves the reviewer wait and restores `in_progress`.
+
+Both commands record the Supervisor's `engineering_continuation` separately
+from the failed delivery. It binds the task, owner, reviewer, request ID,
+candidate SHA and generation to the complete decision and CI observation.
+The decision stays in `acceptance_review_request`. Keep the original handoff,
+history, failure receipt and acceptance requirements intact during repair.
+A change to the ruling or candidate invalidates the authorization.
+
+Verify that the dispatcher actually delivers one development run to the
+original owner. A successful board command or a dispatch policy decision
+alone does not establish delivery. Check the queue, the lease and the owner's
+receipt on the same isolated board. Automatic and manual dispatch both check
+the original submission and the current holds. The owner gets the existing
+candidate generation and a writable development workspace. The queued task
+and the lease must also carry the same continuation and ruling, since an
+older attempt may have the same owner and generation.
+
+Successful launch records the ruling digest in
+`queue.delivered_continuations[task_id]` with the worker lease. Waiting for
+capacity or approval before launch does not consume the delivery. A restart,
+a retry of the old worker or a final progress report cannot launch the same
+repair again. Never turn a declined request back into
+a pending review to make it dispatch. An owner worker must retain its run ID
+and role through `start`, `progress` and `handoff`, including when it writes
+a note or reports a blocker.
+
+Before saving `start`, `progress` or `handoff`, the board checks for pauses,
+pending approvals and competing deliveries again under the approval and
+runtime locks. The owner's own lease must identify the same continuation,
+ruling and candidate. A lease waiting for approval or retry cannot submit
+the repair. A direct owner command cannot take over a worker's live lease.
+
+Only the owner's formal `handoff` of a different commit to the independent
+reviewer archives the ruling in `acceptance_review_history` and consumes the
+continuation. The same transaction creates the replacement generation and
+clears prior check results. The archived ruling links the owner's handoff
+receipt to both the replacement SHA and the replacement generation. If CI invalidated the request, the original
+history entry keeps the first observation. Its `settled_*` fields record
+the final observation, including who invalidated the request and when.
+Follow the usual review and CI gates for that
+exact SHA. The failed collection grants no external acceptance credit.
 
 For an unblock helper, completing the helper does not erase later parent
 blockers. If a planning or recovery delivery leaves routing or implementation

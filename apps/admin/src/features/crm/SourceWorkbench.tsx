@@ -4,7 +4,7 @@ import { ScreeningDrawer } from "./ScreeningDrawer";
 import {
   SOURCE_NAMES, SOURCES, useSourceCommand, useSourceQuery, type Candidate, type Rule, type RuleCommand, type Source, type SourceView,
 } from "./sourceApi";
-import { handler, label, serviceNames, short, time, viewOf, VIEWS, type View } from "./sourceLabels";
+import { handler, label, serviceName, short, time, viewOf, VIEWS, type View } from "./sourceLabels";
 import { SourceRules } from "./SourceRules";
 import { CommandStatus, SourceError } from "./SourceStatus";
 
@@ -52,7 +52,7 @@ function Candidates({ rows, explain }: { rows: Candidate[]; explain: (id: string
     <tbody>{rows.map((row) => {
       const target = row.opportunity_id ?? row.linked_opportunity_id;
       return <tr key={row.signal_id}>
-        <td>{short(row.customer_id)}<br />{row.current_service ? serviceNames[row.current_service] ?? row.current_service : "尚無服務"}</td>
+        <td>{short(row.customer_id)}<br />{row.current_service ? serviceName(row.current_service) : "尚無服務"}</td>
         <td>{row.campaign}<br />{time(row.occurred_at)}</td>
         <td>{row.offer?.title ?? "—"}<br />{row.demand?.summary ?? label(row.condition)}</td>
         <td>{row.consent_evidence_id ? label(row.consent_purpose) : "沒有依據"}</td>
