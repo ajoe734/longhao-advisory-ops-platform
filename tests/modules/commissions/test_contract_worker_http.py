@@ -755,6 +755,72 @@ def test_partial_payout_reserves_rejected_line_but_never_retries_unknown_or_acce
     assert snapshot.payout_lines[TENANT, snapshot.payout_line_by_entry[TENANT, unknown]].accepted is None
 
 
+@pytest.mark.parametrize("stage", ["draft", "approval_pending", "unknown", "accepted", "rejected"])
+def test_payout_requires_every_requested_run(m12, operator, approver, payroll_operator, payroll_adapter, stage):
+    service, repository = m12["service"], m12["repository"]
+    controller = M12Controller(service)
+    policy = approve_policy(service, approver, create_policy(service, operator, "multi-draft"), "multi-policy")
+
+    def approved_run(amount):
+        rid, customer = str(uuid4()), str(uuid4())
+        seed_recognition(m12, recognition_id=rid, contract_id=str(uuid4()), customer_id=customer, amount=amount)
+        seed_cohort(m12, customer_id=customer, customer_year=1)
+        run = service.create_commission_run(
+            operator, run_request(policy["id"], [rid]), idempotency_key=f"multi-run-{rid}",
+        ).data
+        run_jobs(m12)
+        service.approve_commission_run(
+            approver, run["id"], {"decision": "approve", "reason_code": "checked"},
+            expected_version=run["version"], idempotency_key=f"multi-approve-{rid}",
+        )
+        return run["id"]
+
+    def submit(ids):
+        return controller.handle(
+            "create_commission_payout_batch", payroll_operator,
+            body={"approved_run_ids": ids, "payout_period": "2026-02", "payroll_mapping_version": "v1"},
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+
+    first, second = approved_run("100"), approved_run("200")
+    original = submit([first])
+    assert original.status == 202
+    batch_id = original.body["id"]
+    if stage != "draft":
+        run_jobs(m12)
+    if stage in {"unknown", "accepted", "rejected"}:
+        assembled = service.get_commission_payout_batch(approver, batch_id).data
+        approved = service.approve_commission_payout_batch(
+            approver, batch_id, {"decision": "approve", "reason_code": "checked"},
+            expected_version=assembled["version"], idempotency_key="multi-batch-approve",
+        ).data
+        if stage != "unknown":
+            entry = next(e["id"] for e in entries_for_run(m12, first) if e["recipient_type"] == "marketing")
+            service.acknowledge_commission_payout_batch(
+                payroll_adapter, batch_id,
+                {"event_id": str(uuid4()), "external_batch_ref": "synthetic-multi", "status": stage,
+                 "control_sha256": approved["control_sha256"], "acknowledgement_evidence_id": EVIDENCE_ACK,
+                 "accepted_entry_ids": [entry] if stage == "accepted" else [],
+                 "rejected_entry_ids": [entry] if stage == "rejected" else []},
+                idempotency_key="multi-batch-ack",
+            )
+
+    before = repository.snapshot()
+    response = submit([first, second])
+    if stage == "rejected":
+        assert response.status == 202 and set(response.body["run_ids"]) == {first, second}
+        run_jobs(m12)
+        batch = service.get_commission_payout_batch(approver, response.body["id"]).data
+        assert batch["line_count"] == 2 and batch["total"]["amount"] == "30"
+    else:
+        assert response.status == 409, response.body.get("run_ids")
+        assert response.body["code"] == "entry_already_batched"
+        after = repository.snapshot()
+        assert after.payout_batches == before.payout_batches and after.jobs == before.jobs
+        assert after.payout_lines == before.payout_lines and after.idempotency == before.idempotency
+        assert submit([second]).status == 202
+
+
 def test_queued_and_calculated_runs_reserve_recognitions_until_return(m12, operator, approver):
     service = m12["service"]
     policy = approve_policy(service, approver, create_policy(service, operator, "dedupe-policy"), "dedupe-approve")
