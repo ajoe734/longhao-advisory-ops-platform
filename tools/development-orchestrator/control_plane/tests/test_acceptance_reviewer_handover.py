@@ -14,6 +14,10 @@ import test_ai_status
 from control_plane.domain.dispatch_policy import (
     ACCEPTANCE_REVIEW_HANDOVER_FIELDS,
     _verified_reviewer_seat_chain,
+    declined_failed_evidence_snapshot,
+    development_receipt,
+    failed_evidence_continuation_snapshot,
+    invalidated_failed_evidence_snapshot,
     pending_acceptance_review,
 )
 from control_plane.infra import runtime_repo
@@ -188,6 +192,108 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
                 target = "Claude2" if "alias" in name else "Claude"
                 self.assert_refused(lambda: self.handover(target), "Cannot hand over acceptance review")
 
+    def _failed_evidence_task(self, req_state: str) -> tuple[dict, dict]:
+        """Build a valid failed_evidence card on this isolated board for pending/declined/invalidated."""
+        product_sha = "b" * 40
+        pr_url = "https://github.com/example/project/pull/5"
+        ci_run_url = "https://github.com/example/project/actions/runs/7/job/8"
+        base_request = {
+            "task_id": TASK,
+            "kind": "failed_evidence",
+            "owner": OLD,
+            "reviewer": REVIEWER,
+            "candidate_sha": self.candidate,
+            "candidate_branch": BRANCH,
+            "candidate_generation": "gen-1",
+            "product_sha": product_sha,
+            "ci_status": "failure",
+            "ci_sha": self.candidate,
+            "ci_run_url": ci_run_url,
+            "pr_url": pr_url,
+            "development_for": "PRODUCT",
+            "request_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+            "state": "pending",
+            "requested_by": OLD,
+            "requested_at": "2026-12-26T13:49:30Z",
+            "reason": "Review failed assertions",
+            "evidence_ref": "receipt-1",
+        }
+        task = {
+            "id": TASK,
+            "title": "Failed evidence",
+            "phase": "test",
+            "owner": OLD,
+            "reviewer": REVIEWER,
+            "status": "in_progress",
+            "task_class": "implementation",
+            "mutates_canonical": True,
+            "development_for": "PRODUCT",
+            "acceptance": [f"Keep product {product_sha} fixed"],
+            "depends_on": [],
+            "artifacts": [],
+            "candidate_lifecycle_version": 1,
+            "candidate_sha": self.candidate,
+            "candidate_branch": BRANCH,
+            "candidate_generation": "gen-1",
+            "candidate_review_handoff": {
+                "owner": OLD,
+                "reviewer": REVIEWER,
+                "candidate_sha": self.candidate,
+                "candidate_branch": BRANCH,
+                "candidate_generation": "gen-1",
+            },
+            "ci_status": "failure",
+            "ci_sha": self.candidate,
+            "ci_run_url": ci_run_url,
+            "pr_url": pr_url,
+            "last_update": "2026-12-28T13:10:08Z",
+            "next": "Review failed evidence",
+        }
+        if req_state == "pending":
+            task["acceptance_review_request"] = base_request
+            return task, {}
+        declined_request = {
+            **base_request,
+            "state": "declined",
+            "resolved_by": REVIEWER,
+            "resolved_at": "2026-12-26T14:04:12Z",
+            "resolution": "Product defect confirmed; keep failed evidence.",
+        }
+        if req_state == "declined":
+            task["acceptance_review_request"] = declined_request
+            snap = declined_failed_evidence_snapshot(task)
+            self.assertIsNotNone(snap)
+            return task, snap
+        if req_state == "invalidated":
+            history_entry = {
+                **declined_request,
+                "resolved_run_id": "run-rev-1",
+                "observation_seq": 1,
+            }
+            invalidated_request = {
+                **declined_request,
+                "resolved_run_id": "run-rev-1",
+                "state": "invalidated",
+                "previous_state": "declined",
+                "invalidated_reason": "ci_observation_changed",
+                "invalidated_at": "2026-12-26T14:10:00Z",
+                "invalidated_by": "Supervisor",
+                "observation_seq": 1,
+                "observed_ci_status": "running",
+                "observed_ci_sha": self.candidate,
+                "observed_ci_run_url": ci_run_url,
+                "observed_pr_url": pr_url,
+                "observed_handoff_current": False,
+            }
+            task.pop("candidate_review_handoff")
+            task["ci_status"] = "running"
+            task["acceptance_review_request"] = invalidated_request
+            task["acceptance_review_history"] = [history_entry]
+            snap = invalidated_failed_evidence_snapshot(task)
+            self.assertIsNotNone(snap)
+            return task, snap
+        raise ValueError(f"unknown req_state: {req_state}")
+
     def test_rejects_commit_author_for_squash_and_true_merge(self):
         # Create a candidate commit carrying LLM-Agent: Claude2 trailer.
         (self.worktree / "authored.txt").write_text("by claude2")
@@ -217,6 +323,175 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
                 self.write(task)
                 self.request_pending_review()
                 self.assert_refused(lambda: self.handover("Claude2"), "not source-independent")
+
+    def test_rejects_former_owner_from_worker_outcomes_for_squash_and_true_merge(self):
+        # F1: neutral summaries and empty role in worker_outcomes must still block handover,
+        # without relying on commit trailers or previous_owners / seat_fallbacks.
+        for merge_mode in ("squash", "merge"):
+            with self.subTest(merge_mode=merge_mode):
+                self.setUp()
+                # Ensure candidate commit has NO LLM-Agent trailer.
+                (self.worktree / f"plain-{merge_mode}.txt").write_text("neutral commit")
+                self.git("add", "-A", cwd=self.worktree)
+                self.git("commit", "-q", "-m", "chore: neutral commit without trailer", cwd=self.worktree)
+                candidate = self.git("rev-parse", "HEAD", cwd=self.worktree)
+                self.git("push", "-q", "--force", "origin", BRANCH)
+                self.git("reset", "-q", "--hard", f"{self.merge}^")
+                if merge_mode == "squash":
+                    self.git("merge", "-q", "--squash", BRANCH)
+                    self.git("commit", "-q", "-m", "squashed")
+                else:
+                    self.git("merge", "-q", "--no-ff", "-m", "merged", BRANCH)
+                self.git("push", "-q", "--force", "origin", "dev")
+                merge = self.git("rev-parse", "HEAD")
+
+                base_task = deepcopy(self.task())
+                base_task["candidate_sha"] = candidate
+                base_task["reviewed_sha"] = candidate
+                base_task["ci_sha"] = candidate
+                base_task["merge_sha"] = merge
+                base_task["candidate_review_handoff"]["candidate_sha"] = candidate
+                base_task["worker_outcomes"]["codex-1"]["candidate_sha"] = candidate
+                base_task.pop("previous_owners", None)
+                base_task.pop("seat_fallbacks", None)
+                base_task.pop("acceptance_review_request", None)
+
+                # Neutral summaries with role="owner" and role="" (no previous_owners/seat_fallbacks).
+                for role, agent, target, summary in (
+                    ("owner", "Claude", "Claude", "接續處理，尚未交審"),
+                    ("owner", "Claude", "Claude", "Running the finance regression suites"),
+                    ("", "Claude", "Claude", "接續處理，尚未交審"),
+                    ("", "Claude", "Claude", "Running the finance regression suites"),
+                    ("owner", "claude 2", "Claude2", "接續處理，尚未交審"),
+                    ("", "Claude2 (legacy alias)", "Claude2", "Running the finance regression suites"),
+                    ("owner", "Claude", "Claude (legacy alias)", "接續處理，尚未交審"),
+                ):
+                    with self.subTest(merge_mode=merge_mode, role=role, agent=agent, target=target, summary=summary):
+                        task = deepcopy(base_task)
+                        task["worker_outcomes"] = {
+                            "prior-0": {
+                                "agent": agent, "role": role, "outcome": "progress", "command": "progress",
+                                "candidate_sha": None, "candidate_generation": None, "summary": summary,
+                                "at": "2026-12-01T00:00:00Z", "lease_id": "l0",
+                            },
+                            **task["worker_outcomes"],
+                        }
+                        self.write(task)
+                        self.request_pending_review()
+                        self.assert_refused(lambda: self.handover(target), "worked on this delivery")
+
+                # Real CLI sequence: progress under lease -> ordinary in_progress reassign -> merged delivery.
+                in_progress = {k: v for k, v in base_task.items()
+                               if not k.startswith(("candidate_", "ci_", "merge", "reviewed", "quick", "full"))
+                               and k != "worker_outcomes"}
+                in_progress["candidate_lifecycle_version"] = 1
+                in_progress.update(status="in_progress", owner="Claude")
+                self.write(in_progress)
+                with self.lease("Claude") as run:
+                    prog = self.command("progress", [TASK, "Running the finance regression suites"], "Claude", **run)
+                    self.assertTrue(prog.ok, prog.error)
+                moved = self.command("reassign", [TASK, OLD, REVIEWER, "move"], "Supervisor")
+                self.assertTrue(moved.ok, moved.error)
+                self.assertIsNone(self.task().get("previous_owners"))
+                self.assertIsNone(self.task().get("seat_fallbacks"))
+                cli_outcomes = self.task()["worker_outcomes"]
+                self.write({**base_task, "worker_outcomes": {**cli_outcomes, **base_task["worker_outcomes"]}})
+                self.request_pending_review()
+                self.assert_refused(lambda: self.handover("Claude"), "worked on this delivery")
+
+                # Positive non-regression: reviewer-only receipts (including empty role) must NOT block handover.
+                for role, cmd in (
+                    ("reviewer", "approve"),
+                    ("reviewer", "reopen"),
+                    ("reviewer", "decline-acceptance-review"),
+                    ("reviewer", "request-acceptance-review"),
+                    ("", "approve"),
+                    ("", "decline-acceptance-review"),
+                    ("", "reopen"),
+                    ("", "request-acceptance-review"),
+                ):
+                    with self.subTest(merge_mode=merge_mode, reviewer_only_role=role, command=cmd):
+                        task = deepcopy(base_task)
+                        task["worker_outcomes"] = {
+                            "rev-0": {
+                                "agent": "Claude", "role": role, "outcome": "progress", "command": cmd,
+                                "candidate_sha": None, "candidate_generation": None, "summary": "review note",
+                                "at": "2026-12-01T00:00:00Z", "lease_id": "lr0",
+                            },
+                            **task["worker_outcomes"],
+                        }
+                        self.write(task)
+                        self.request_pending_review()
+                        res = self.handover("Claude", message="Independent reviewer with prior review receipt")
+                        self.assertTrue(res.ok, res.error)
+
+    def test_two_round_handover_bars_every_prior_decider_from_owning(self):
+        # F2: Codex approves -> handover Claude -> decline -> request #2 -> handover Gemini -> decline.
+        req1, _ = self.request_pending_review(reason="round 1")
+        self.assertTrue(self.handover("Claude", message="hop 1").ok)
+        self.assertTrue(self.command("decline-acceptance-review", [TASK, req1["request_id"], "r1 ok"], "Claude",
+                                     **self.review_snapshot_env()).ok)
+
+        req2, _ = self.request_pending_review(reason="round 2", evidence_ref="docs/e2.md")
+        self.assertTrue(self.handover("Gemini", message="hop 2").ok)
+        self.assertTrue(self.command("decline-acceptance-review", [TASK, req2["request_id"], "r2 ok"], "Gemini",
+                                     **self.review_snapshot_env()).ok)
+
+        # Neither approver nor any round's decider (including alias) may take owner seat.
+        for forbidden, expected in (
+            ("Claude", "reviewed this candidate"),
+            ("claude", "reviewed this candidate"),
+            (REVIEWER, "reviewed this candidate"),
+            ("Gemini", "Reviewer cannot equal owner"),
+        ):
+            with self.subTest(transfer_owner=forbidden):
+                self.assert_refused(lambda: self.transfer(forbidden, "Gemini"), expected)
+
+        # Independent owner transfer succeeds.
+        self.assertTrue(self.transfer(NEW, "Gemini").ok)
+        self.assertEqual(self.task()["owner"], NEW)
+
+        # Same guard applies to assign while blocked with a different reviewer.
+        self.assertTrue(self.as_worker(NEW, "blocker", [TASK, "Waiting", "Gemini"]).ok)
+        for forbidden in ("Claude", "claude", REVIEWER, "Gemini"):
+            with self.subTest(blocked_assign_owner=forbidden):
+                self.assert_refused(
+                    lambda: self.command("assign", [TASK, forbidden, "Codex2"]),
+                    "reviewed this candidate",
+                )
+
+    def test_rejects_handover_when_downstream_tracks_development_receipt(self):
+        # F3: non-done downstream tasks binding this delivery's development receipt must block handover.
+        self.edit(
+            task_class="implementation",
+            required_acceptance=["operational_acceptance_sha", "report"],
+            acceptance_evidence={"operational_acceptance_sha": self.merge},
+            pr_url="https://github.com/a/b/pull/1",
+            ci_run_url="https://github.com/a/b/actions/runs/1",
+        )
+        receipt = development_receipt(self.task())
+        self.assertIsNotNone(receipt)
+        upstream = self.task()
+        down1 = {
+            "id": "DOWN", "title": "d1", "phase": "x", "owner": NEW, "reviewer": "Claude",
+            "status": "in_progress", "depends_on": [TASK],
+            "dependency_tracks": {TASK: {"track": "development", "receipt": receipt}},
+            "task_class": "implementation", "artifacts": [], "acceptance": [],
+            "next": "n", "last_update": "2026-12-01T00:00:00Z", "candidate_lifecycle_version": 1,
+        }
+        down2 = {**down1, "id": "DOWN2", "title": "d2"}
+        self.write(upstream, down1, down2)
+        self.request_pending_review()
+        self.assert_refused(lambda: self.handover("Claude"), "DOWN, DOWN2 develops against this delivery")
+
+        # Single non-done downstream task.
+        self.write(self.task(), down1, {**down2, "status": "done"})
+        self.assert_refused(lambda: self.handover("Claude"), "DOWN develops against this delivery")
+
+        # Once all downstream tasks are done, handover succeeds.
+        self.write(self.task(), {**down1, "status": "done"}, {**down2, "status": "done"})
+        res = self.handover("Claude", message="Quota exhausted")
+        self.assertTrue(res.ok, res.error)
 
     def test_rejects_active_worker_pause_approval_and_before_save_race(self):
         self.request_pending_review()
@@ -384,20 +659,43 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
         self.assert_refused(lambda: self.handover("Claude"), "Reviewer reassignment is not allowed")
         self.assert_refused(lambda: self.transfer(NEW, REVIEWER), "Owner reassignment is not allowed")
 
-        # 4. failed_evidence (pending / declined / invalidated): handover path never fires
-        helper = test_ai_status.CandidateLifecycleTest()
-        helper.setUp()
-        try:
-            state, task, _ = helper._declined_failed_evidence_task("in_progress")
-            fe_req = task["acceptance_review_request"]
-            self.assertEqual(fe_req["kind"], "failed_evidence")
-            # Pending failed_evidence rejects handover
-            pending_fe = {**task, "acceptance_review_request": {**fe_req, "state": "pending"}}
-            self.assertIsNotNone(acceptance_review_handover_block(pending_fe, self.api.canonical_agent_name))
-            # Declined failed_evidence rejects handover
-            self.assertIsNotNone(acceptance_review_handover_block(task, self.api.canonical_agent_name))
-        finally:
-            helper.doCleanups()
+        # 4. failed_evidence (pending / declined / invalidated): real reassign command runs for both actions (T1).
+        for req_state, plain_err in (
+            ("pending", "Await the assigned evidence reviewer"),
+            ("declined", "Reassign message requires the full current request_id and candidate_sha"),
+            ("invalidated", "Invalidated evidence requires an explicit continuation snapshot"),
+        ):
+            with self.subTest(failed_evidence_state=req_state):
+                self.setUp()
+                fe_task, fe_snap = self._failed_evidence_task(req_state)
+                self.write(fe_task)
+                self.assertIsNotNone(acceptance_review_handover_block(self.task(), self.api.canonical_agent_name))
+
+                # Plain binding: both reviewer change and owner change refused.
+                self.assert_refused(lambda: self.handover("Gemini"), plain_err)
+                self.assert_refused(lambda: self.transfer(NEW, REVIEWER), plain_err)
+
+                # For declined / invalidated, also test with valid continuation snapshot env.
+                if fe_snap:
+                    self.assert_refused(
+                        lambda: self.handover(
+                            "Gemini",
+                            TASK_HANDOFF_FROM=REVIEWER,
+                            TASK_HANDOFF_TO=OLD,
+                            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(fe_snap),
+                        ),
+                        "original owner and reviewer",
+                    )
+                    self.assert_refused(
+                        lambda: self.transfer(
+                            NEW,
+                            REVIEWER,
+                            TASK_HANDOFF_FROM=REVIEWER,
+                            TASK_HANDOFF_TO=NEW,
+                            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(fe_snap),
+                        ),
+                        "original owner and reviewer",
+                    )
 
     def test_handover_rolls_back_on_log_failure(self):
         self.request_pending_review()
@@ -456,7 +754,24 @@ class ManagementHandoverProbeTests(AcceptanceCollectionBoard):
         cfg = {"store": "board", "actor": "Supervisor", "root": str(self.root), "script": str(TASK_BOARD_SCRIPT),
                "runtime": str(self.runtime), "state": str(self.root.parent)}
         plan = {"id": TASK, "native": ["reassign", OLD, "Claude", "Quota exhausted"], "reason": "review"}
-        with self.assertRaises((ValueError, SystemExit)):
+        with self.assertRaisesRegex(ValueError, "acceptance is not transferable"):
+            importlib.import_module("native").execute(cfg, self.state(), plan)
+        self.assertEqual(self.path.read_bytes(), before_board)
+        self.assertEqual(self.log_bytes(), before_log)
+
+    def test_installed_management_rejects_same_seat_failed_evidence_continuation_without_mutation(self):
+        fe_task, fe_snap = AcceptanceReviewerHandoverTests._failed_evidence_task(self, "declined")
+        self.write(fe_task)
+        self.assertIsNotNone(failed_evidence_continuation_snapshot(self.task()))
+        req_id = fe_snap["request_id"]
+        cand_sha = fe_snap["candidate_sha"]
+        msg = f"Continue {req_id} on {cand_sha}"
+        self.assertLessEqual(len(msg), 280)
+        before_board, before_log = self.path.read_bytes(), self.log_bytes()
+        cfg = {"store": "board", "actor": "Supervisor", "root": str(self.root), "script": str(TASK_BOARD_SCRIPT),
+               "runtime": str(self.runtime), "state": str(self.root.parent)}
+        plan = {"id": TASK, "native": ["reassign", OLD, REVIEWER, msg], "reason": "review"}
+        with self.assertRaisesRegex(ValueError, "unchanged assignment"):
             importlib.import_module("native").execute(cfg, self.state(), plan)
         self.assertEqual(self.path.read_bytes(), before_board)
         self.assertEqual(self.log_bytes(), before_log)

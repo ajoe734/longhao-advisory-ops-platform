@@ -144,15 +144,73 @@ def _agents(names: Iterable[Any], canonical: Canonical) -> set[str]:
 
 def _reviewers_on_record(task: Mapping[str, Any], canonical: Canonical) -> set[str]:
     """Whose approval, and whose decision of an acceptance review, cover the candidate, whoever has the seat now."""
-    names = [_candidate_review_authority(task)]
+    candidate_sha = task.get("candidate_sha")
+    candidate_generation = task.get("candidate_generation")
+
+    def matches_candidate(record: Mapping[str, Any]) -> bool:
+        return (
+            (candidate_generation is not None and record.get("candidate_generation") == candidate_generation)
+            or (bool(candidate_sha) and record.get("candidate_sha") == candidate_sha)
+        )
+
+    names: list[Any] = [_candidate_review_authority(task)]
     request = task.get("acceptance_review_request")
-    if isinstance(request, Mapping) and request.get("candidate_generation") == task.get("candidate_generation"):
+    if isinstance(request, Mapping) and matches_candidate(request):
         names.append(request.get("resolved_by"))
+    history = task.get("acceptance_review_history")
+    if isinstance(history, list):
+        for entry in history:
+            if isinstance(entry, Mapping) and matches_candidate(entry):
+                names.append(entry.get("resolved_by"))
+    moves = task.get("seat_fallbacks")
+    if isinstance(moves, list) and candidate_sha:
+        for move in moves:
+            if (isinstance(move, Mapping) and move.get("seat") == "reviewer"
+                    and move.get("candidate_sha") == candidate_sha):
+                names.append(move.get("previous"))
+                names.append(move.get("current"))
+    outcomes = task.get("worker_outcomes")
+    if isinstance(outcomes, Mapping):
+        for receipt in outcomes.values():
+            if not isinstance(receipt, Mapping) or not matches_candidate(receipt):
+                continue
+            if (receipt.get("command") in ("approve", "decline-acceptance-review")
+                    or (receipt.get("role") == "reviewer" and receipt.get("outcome") == "advanced")):
+                names.append(receipt.get("agent"))
     return _agents(names, canonical)
 
 
 def reviewed_by(task: Mapping[str, Any], agent: str, canonical: Canonical) -> bool:
     return bool(_agents([agent], canonical) & _reviewers_on_record(task, canonical))
+
+
+_OWNER_ONLY_RECEIPT_COMMANDS = frozenset({"progress", "handoff", "blocker"})
+
+
+def _is_owner_worker_receipt(receipt: Any) -> bool:
+    """Whether a worker_outcomes receipt proves the agent worked in the owner seat."""
+    if not isinstance(receipt, Mapping):
+        return False
+    role = str(receipt.get("role") or "").strip().lower()
+    if role == "owner":
+        return True
+    if role:
+        return False
+    return str(receipt.get("command") or "").strip().lower() in _OWNER_ONLY_RECEIPT_COMMANDS
+
+
+def _owner_receipt_agents(task: Mapping[str, Any]) -> list[str]:
+    """Agents recorded as having worked in the owner seat in worker_outcomes."""
+    outcomes = task.get("worker_outcomes")
+    if not isinstance(outcomes, Mapping):
+        return []
+    agents: list[str] = []
+    for receipt in outcomes.values():
+        if _is_owner_worker_receipt(receipt):
+            agent = receipt.get("agent")
+            if isinstance(agent, str) and agent.strip():
+                agents.append(agent)
+    return agents
 
 
 def former_owners(task: Mapping[str, Any], canonical: Canonical) -> set[str]:
@@ -161,6 +219,7 @@ def former_owners(task: Mapping[str, Any], canonical: Canonical) -> set[str]:
     names = [*(task.get("previous_owners") or []), handoff.get("owner") if isinstance(handoff, Mapping) else None]
     names += [move.get("previous") for move in (moves if isinstance(moves, list) else []) if isinstance(move, Mapping)
               and move.get("seat") == "owner" and move.get("candidate_sha") == task.get("candidate_sha")]
+    names += _owner_receipt_agents(task)
     return _agents(names, canonical)
 
 
@@ -187,22 +246,14 @@ def _review_covers_merge(task: Mapping[str, Any]) -> bool:
         {**task, "seat_fallbacks": moves}, allow_reviewer_seat_chain=True)
 
 
-def _was_reviewer(
-    task: Mapping[str, Any],
-    agent: str,
-    since: datetime,
-    until: datetime,
-    *,
-    require_chain: bool = False,
-    earlier_before: datetime | None = None,
-) -> bool:
+def _was_reviewer(task: Mapping[str, Any], agent: str, since: datetime, until: datetime) -> bool:
     """This agent had the reviewer seat of the candidate all that time, by the recorded seat changes.
 
     The seat may have moved on since. That takes nothing away from a decision made in it.
     A reviewer who is back in the seat was not in it all the time, so any recorded change
     has to be part of a complete chain.
     """
-    intervals = _reviewer_seat_intervals(task, since=earlier_before or since, require_chain=require_chain)
+    intervals = _reviewer_seat_intervals(task, since=since)
     if intervals is None:
         return False
     return any(
@@ -1017,9 +1068,12 @@ def _source_author_conflict(task: Mapping[str, Any], reviewer: str, root: Path, 
             if isinstance(move, Mapping) and move.get("seat") == "owner"
             and move.get("candidate_sha") == task.get("candidate_sha")
         )
+    raw_owners.extend(_owner_receipt_agents(task))
     for name in raw_owners:
-        if isinstance(name, str) and name.strip() and _source_independent({"owner": name}, reviewer, root) is False:
-            return True
+        if isinstance(name, str) and name.strip():
+            for candidate_name in dict.fromkeys((name, canonical(name))):
+                if candidate_name and _source_independent({"owner": candidate_name}, reviewer, root) is False:
+                    return True
     merge_sha = task.get("merge_sha")
     candidate_sha = task.get("candidate_sha")
     if isinstance(merge_sha, str) and isinstance(candidate_sha, str) and merge_sha.strip() and candidate_sha.strip():
@@ -1247,6 +1301,15 @@ def prepare_reviewer_handover(
     return OwnerTransfer(log_entry, append_log, state_file, approval_file, verify)
 
 
+def _bound_dependents(state: Mapping[str, Any], task_id: str) -> list[str]:
+    """Non-done downstream tasks whose development track binds this delivery's receipt."""
+    return [
+        str(row.get("id")) for row in state.get("tasks") or []
+        if isinstance(row, Mapping) and row.get("status") != "done"
+        and isinstance(row.get("dependency_tracks"), Mapping) and task_id in row["dependency_tracks"]
+    ]
+
+
 def guard_acceptance_review_handover(
     state: Mapping[str, Any],
     task: Mapping[str, Any],
@@ -1289,6 +1352,9 @@ def guard_acceptance_review_handover(
     if any(isinstance(row, Mapping) and row.get("task_id") == task_id
            and row.get("status") not in CLOSED_BLOCKER_STATUSES for row in state.get("blockers") or []):
         refuse("it has an open blocker")
+    bound = _bound_dependents(state, task_id)
+    if bound:
+        refuse(f"{', '.join(bound)} develops against this delivery")
     if merge_status != "verified":
         refuse(f"merge {task['merge_sha']} is not verified on the integration trunk ({merge_status})")
     if not merge_contains_candidate(task, root):
@@ -1335,9 +1401,7 @@ def guard_acceptance_transfer(
         refuse("it has an open blocker")
     # That binding names the implementation owner. A transfer would silently
     # stop work that is already running on this delivery.
-    bound = [str(row.get("id")) for row in state.get("tasks") or []
-             if isinstance(row, Mapping) and row.get("status") != "done"
-             and isinstance(row.get("dependency_tracks"), Mapping) and task_id in row["dependency_tracks"]]
+    bound = _bound_dependents(state, task_id)
     if bound:
         refuse(f"{', '.join(bound)} develops against this delivery")
     if merge_status != "verified":

@@ -322,12 +322,14 @@ TASK_EXPECTED_OWNER="$OWNER" TASK_EXPECTED_REVIEWER="$OLD_REVIEWER" TASK_CLAIM_S
 The transaction requires `TASK_EXPECTED_OWNER`, `TASK_EXPECTED_REVIEWER`,
 `TASK_CLAIM_SNAPSHOT` and a non-empty reason, and rejects conflicting flags
 (`TASK_REASSIGN_REOPEN`, `TASK_EVIDENCE_REF`, `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO`,
-`ACCEPTANCE_REVIEW_SNAPSHOT_JSON`), `failed_evidence` requests, missing holds or open
-blockers, unverified merges, owner changes, ineligible reviewers, and any reviewer who
-worked on the delivery (`worked_on_it`, `former_owners`, `_source_independent`,
-including aliases and commits in the merged range). It reuses the same idle-runtime,
-dispatch-pause and pending-approval checks as owner transfer, and rechecks them under
-the approval and runtime locks before committing board and log together.
+`ACCEPTANCE_REVIEW_SNAPSHOT_JSON`), `failed_evidence` requests, active holds or open
+blockers, non-`done` downstream tasks bound via `dependency_tracks`, unverified merges,
+owner changes, ineligible reviewers, and any reviewer who worked on the delivery
+(`worked_on_it`, `former_owners` including owner receipts in `worker_outcomes`,
+`_source_independent`, including aliases and commits in the merged range). It reuses
+the same idle-runtime, dispatch-pause and pending-approval checks as owner transfer, and
+rechecks them under the approval and runtime locks before committing board and log
+together.
 
 The handover keeps `owner`, `previous_owners`, `candidate_sha`, `candidate_branch`,
 `candidate_generation`, `candidate_review_handoff`, `reviewed_sha`, `ci_sha`,
@@ -345,11 +347,11 @@ can no longer settle the request with a late `decline-acceptance-review` or `reo
 and the task remains blocked from owner transfer and completing `record-acceptance`
 until the new reviewer decides. After the new reviewer settles the request (verified
 from `handed_over_at` through `resolved_at` with an unbroken chain), ordinary owner
-transfer and `record-acceptance` become eligible again. Neither the reviewer who
-approved the candidate nor the reviewer who decided the acceptance review may later
-take the owner seat. Quota exhaustion is only a handover reason, never acceptance
-evidence; Supervisor cannot decide, approve or record acceptance in place of the
-reviewer.
+transfer and `record-acceptance` become eligible again. No reviewer who approved the
+candidate, held its reviewer seat in `seat_fallbacks`, or decided any acceptance review
+for this candidate may later take the owner seat. Quota exhaustion is only a handover
+reason, never acceptance evidence; Supervisor cannot decide, approve or record
+acceptance in place of the reviewer.
 
 ### Continuing a declined failed-evidence review
 
