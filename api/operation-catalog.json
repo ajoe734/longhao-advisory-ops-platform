@@ -450,6 +450,22 @@
   {
     "module": "M02",
     "method": "post",
+    "path": "/applications/{application_id}/company-acceptance/transfers",
+    "operation_id": "transfer_company_acceptance",
+    "request": "AcceptanceTransferRequest",
+    "response": "AcceptanceTransfer",
+    "summary": "依申辦版本轉派同租戶合格承接人，保留原決策狀態",
+    "roles": [
+      "contract_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "application.acceptance_transferred"
+  },
+  {
+    "module": "M02",
+    "method": "post",
     "path": "/applications/{application_id}/company-acceptance",
     "operation_id": "decide_company_acceptance",
     "request": "CompanyAcceptanceRequest",
