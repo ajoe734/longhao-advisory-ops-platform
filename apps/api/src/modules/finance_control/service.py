@@ -1629,22 +1629,25 @@ class FinanceControlService:
         if pending - {own_id}:
             raise ConflictError(f"refund {min(pending - {own_id})} is awaiting a provider result", code="refund_result_pending")
 
-    def _fits_refund(self, state: StoreState, refund: Refund, result: RefundProviderResult) -> bool:
-        """Whether a provider result agrees with the terms and with every receipt already known."""
+    @staticmethod
+    def _fits_store(state: StoreState, refund: Refund, result: RefundProviderResult) -> bool:
+        """Whether a provider result agrees with the approved terms and brings no receipt of another refund."""
         own = (refund.approved_amount or refund.requested_amount, refund.currency, refund.original_payment_id)
-        if any(said not in (None, held) for said, held in zip((result.amount, result.currency, result.reference), own, strict=True)):
-            return False
+        return (all(said in (None, held) for said, held in zip((result.amount, result.currency, result.reference), own, strict=True))
+                and (result.provider_refund_ref is None or not any(
+                    tenant == refund.tenant_id and row.id != refund.id and row.provider_refund_ref == result.provider_refund_ref
+                    for (tenant, _), row in state.refunds.items())))
+
+    def _fits_journal(self, refund: Refund, result: RefundProviderResult) -> bool:
+        """The same for what a restored store may have forgotten: this refund's own receipt and everybody else's."""
         entry = self.refund_journal.inspect(refund.tenant_id, refund.id)
         known = entry.provider_refund_ref if entry else None
         if result.status == "failed":
             return known is None
         if result.status != "confirmed" or result.provider_refund_ref is None:
             return True
-        return (known in (None, result.provider_refund_ref)
-                and self.refund_journal.owner_of_receipt(refund.tenant_id, result.provider_refund_ref) in (None, refund.id)
-                and not any(tenant == refund.tenant_id and row.id != refund.id
-                            and row.provider_refund_ref == result.provider_refund_ref
-                            for (tenant, _), row in state.refunds.items()))
+        return (known in (None, result.provider_refund_ref) and
+                self.refund_journal.owner_of_receipt(refund.tenant_id, result.provider_refund_ref) in (None, refund.id))
 
     @staticmethod
     def _names_refund(state: StoreState, refund: Refund, result: RefundProviderResult) -> bool:
@@ -1854,7 +1857,8 @@ class FinanceControlService:
             # original key, from the store or the journal, and the provider's attestation about
             # that key. A missing lookup never proves non-submission.
             absent = known is not None and known.status == "not_submitted"
-            if known is not None and not absent and not store.read(lambda state: self._fits_refund(state, original, known)):
+            if known is not None and not absent and not (
+                    store.read(lambda state: self._fits_store(state, original, known)) and self._fits_journal(original, known)):
                 self._audit_failure(context, "execute_refund", correlation_id, "refund_evidence_conflict")
                 known = RefundProviderResult("unknown", None, None)
             approved = original.status == "approved"
@@ -1908,7 +1912,12 @@ class FinanceControlService:
                 )
                 result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount,
                                                      prepared.currency, prepared.original_payment_id)
-                if not store.read(lambda state: self._fits_refund(state, prepared, result)):
+                fits = store.read(lambda state: self._fits_store(state, prepared, result))
+                try:
+                    fits = fits and self._fits_journal(prepared, result)
+                except DependencyUnavailableError:
+                    pass  # The money moved. Keep the result in the store, and let the replay bring the journal up to it.
+                if not fits:
                     self._audit_failure(context, "execute_refund", correlation_id, "refund_evidence_conflict")
                     result = RefundProviderResult("unknown", None, None)
             else:
@@ -2003,7 +2012,7 @@ class FinanceControlService:
             confirmed = body["status"] == "confirmed"
             result = RefundProviderResult(body["status"], body["provider_refund_ref"], provider_occurred_at,
                                           *((amount, currency) if confirmed else ()))
-            if not self._fits_refund(state, refund, result):
+            if not (self._fits_store(state, refund, result) and self._fits_journal(refund, result)):
                 state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "quarantined", "refund_id": refund.id}
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": now, "correlation_id": correlation_id}
                 return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version)

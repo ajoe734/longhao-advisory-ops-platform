@@ -428,6 +428,19 @@ def test_a_restored_refund_still_occupies_its_amount(journal):
     assert sorted(_posted(s)) == [(25, 25), (40, 40), (40, 40)]
 
 
+def test_a_payout_whose_refund_the_restore_removed_still_blocks_its_amount():
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-before-request")
+    draft, before = s.draft(invoice, payment, [(0, None, "40", "0", "0")]), deepcopy(s.state)
+    refund = s.call("request_refund", OPERATOR, draft)
+    approved = s.call("approve_refund", REVIEWER, refund["id"], APPROVE, expected_version=refund["version"])
+    s.provider.register("provider-a", "timeout")
+    _exec(s, refund["id"], payment["id"], "provider-a", approved["version"])
+    s.repository.replace_for_test(before)
+    assert _code(s.call, "request_refund", OPERATOR, draft) == "refund_result_pending"
+    s.call("request_refund", OPERATOR, s.draft(invoice, payment, [(0, None, "30", "0", "0")]))
+
+
 @pytest.mark.parametrize("restored", [False, True])
 def test_an_approved_sibling_of_the_same_amount_waits_for_the_first_answer(restored):
     s = Scenario()
@@ -698,8 +711,9 @@ def test_nobody_looks_up_or_sends_a_refund_while_another_command_is_sending_it(t
     assert s.provider.submit_calls == s.provider.query_calls == ["provider-a"] and _posted(s) == [(40, 40)]
 
 
-@pytest.mark.parametrize("entry", ["execute", "callback"])
+@pytest.mark.parametrize("entry", ["execute", "callback", "execute, journal gone since the submission"])
 def test_a_confirmation_the_journal_missed_is_added_by_the_replay(monkeypatch, entry):
+    entry, gone = entry.partition(",")[0], "," in entry
     s = Scenario()
     _, payment, approved = _approved(s)
     s.provider.register("provider-a", _confirmed("psp-a") if entry == "execute" else "timeout")
@@ -719,7 +733,12 @@ def test_a_confirmation_the_journal_missed_is_added_by_the_replay(monkeypatch, e
         raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
 
     with monkeypatch.context() as broken:
-        broken.setattr(s.service.refund_journal, "record_known", unavailable)
+        if gone:
+            submit = s.provider.submit
+            broken.setattr(s.provider, "submit", lambda *args: (
+                broken.setattr(s.service.refund_journal, "_transaction", unavailable), submit(*args))[1])
+        else:
+            broken.setattr(s.service.refund_journal, "record_known", unavailable)
         for _ in range(2):
             assert _code(command) == "refund_journal_unavailable"
     assert s.state.refunds[TENANT, approved["id"]].status == "accounting_adjusted"

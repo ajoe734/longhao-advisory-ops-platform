@@ -2,26 +2,34 @@
 
 接回 `UX5-REFUND`（W01、W03、W04、W05）與 `UX5-OPS`（G17）。備份還原後，同一筆已核准退款不會再因換鍵而第二次出款。本卡不登錄母卡驗收。無 migration、OpenAPI 或 CI 設定變更。
 
-分支 `claude/ux5-refund-dev-8`，基準 `e0506c1a83d43fb87cde634cbc2c8ef03eae5601`（含 #760 的 `efd828345f0b1e9db5bf5160c37717c4bb167c79`）。以 merge 承接 `antigravity2/ux5-refund-dev-8` 的 `53a6304762070d682f322ad50fd6620552e9ff3c`（#788）。程式與測試固定於 `465a35d271caa1b11cee2ebbc28dfc0fdd63917d`，其後只補本紀錄。
+分支 `claude/ux5-refund-dev-8`，基準 `e0506c1a83d43fb87cde634cbc2c8ef03eae5601`（含 #760 的 `efd828345f0b1e9db5bf5160c37717c4bb167c79`）。以 merge 承接 `antigravity2/ux5-refund-dev-8` 的 `53a6304762070d682f322ad50fd6620552e9ff3c`（#788）。首輪候選 `43efdc34c6c925f9d17e2c5fa3e6a35a610dfd23`（PR #790）由 Codex 退修五項，修正在 `0c214542`，其後只補本紀錄。
 
 ## 原因與修正
 
 原本的 `execute_refund` 看到 approved 且資料庫無鍵，就把新鍵查無結果當成首次出款。還原會抹掉鍵，所以這個判斷不成立。
 
 - `ports.py` 的 `RefundDispatchJournal` 記在業務庫之外，做法同 `finance/journal.py` 的 `PaymentJournal`。檔案是 `$XDG_STATE_HOME/longhao/refund-dispatch.sqlite3`，未設定時用 `~/.local/state`。記憶體版 repository 則隨物件保存，不受快照還原影響。
-- `approve_refund` 在業務庫提交前預留一列。`execute_refund` 在呼叫付款端前把鍵綁進該列。
-- 首次出款須有一列從未用過的預留紀錄。原鍵重送須付款端明確回覆 `not_submitted`，且鍵與業務庫或日誌所存相同。已知原鍵時，換鍵在查詢前就拒絕。
-- 沒有紀錄、條款不符或設了 `LONGHAO_REFUND_LOOKUP_ONLY=1` 時，回 `409 refund_reconciliation_required`，不出款、不入帳，並保留待查標記。原鍵仍可查回並入帳。
+- 申請退款時就記一列，核准時確認，兩者都在業務庫提交前寫入。`execute_refund` 在呼叫付款端前把鍵綁進該列。
+- 首次出款須有一列從未用過的紀錄。原鍵重送須付款端明確回覆 `not_submitted`，且鍵與業務庫或日誌所存相同。已知原鍵時，換鍵在查詢前就拒絕。
+- 沒有紀錄、條款不符、日誌不可信或設了 `LONGHAO_REFUND_LOOKUP_ONLY=1` 時，回 `409 refund_reconciliation_required`，不出款、不入帳，並保留待查標記。原鍵仍可查回並入帳。
 
-承接後另修 `53a63047` 的三項缺陷。新測試在該版 4 敗 13 過，修正後全過。
+## 首輪獨審退修
 
-| 缺陷 | `53a63047` 的結果 | 修正 |
-| --- | --- | --- |
-| 核准提交後才預留日誌 | 其間中斷，合法首次退款永遠待查 | 改在提交前預留，日誌不可用時核准不成立 |
-| 業務庫已存原鍵，日誌缺鍵或遺失 | 付款端證明未送出也不能重送 | 認可業務庫所存原鍵，只查模式仍不送 |
-| 日誌遺失後重新核准已有鍵的退款 | 預留列沒有原鍵，再次還原後第二把鍵會送出 | 預留時一併寫入業務庫所存原鍵 |
+同一份新測試先跑 `43efdc34` 再跑修正版。舊版除下表註明者外，都是因該缺陷失敗，不是缺套件或 fixture 錯誤。記憶體測試在 `test_ux5_refund_restore_identity.py`，PG 16.2 測試在 `test_ux5_finance_restore_drill.py`（真實 dump 還原，第 1 至 3 項）與 `test_ux5_postgres_persistence.py`（第 4、5 項）。
 
-兩個並行測試原本假定勝出命令固定，偶發失敗，已改為讀取實際勝者。
+| 退修項 | 修正位置與做法 | 回歸（記憶體；PG） | `43efdc34` | 修正後 |
+| --- | --- | --- | --- | --- |
+| 1 同額占用失效 | `service._check_same_amount`。試算、申請、出款都同時看業務庫與日誌。已送出、待查或沒有紀錄的同額案會擋下新案與已核准的兄弟案。可能已送出的退款也不得駁回，以免釋放金額 | `restored_refund_still_occupies`、`approved_sibling`、`cannot_be_rejected`；`restored_approval_still_occupies`（日誌保留、遺失） | 同額新案可申請 | `refund_result_pending`。原鍵查回後解除，第二筆同額與其他金額可正常出款 |
+| 2 舊日誌當首次出款 | `ports._change`、`_trusted`。日誌旁的 `refund-dispatch.mark` 記下代數與檔案變更時間（ctime）。單檔、整個目錄或搬移後的還原都會對不上，此時所有無鍵退款持久待查。只查模式對舊列也同樣標記 | `restored_to_before_the_payout`（4 種還原）、`lookup_only_mode_marks`；`journal_from_the_same_backup`（3 列） | B 送出，或 `held=False` | 只送 A，B 回 `refund_reconciliation_required`。還原後新申請的退款照常首送 |
+| 3 錯筆入帳 | `service._fits_refund`、`_names_refund`。業務庫或日誌沒有原鍵時，付款端回覆須帶原付款、金額、幣別，且全部相符，又沒有另一筆無鍵同額案。回執須與已知回執一致且未被他筆使用。通知回呼用同一檢查 | `receipt_of_another_refund`、`does_not_name_its_transfer`、`two_unkeyed`、`changed_receipt`；`receipt_of_another_refund`（一般、只查） | 40 元案記入 `receipt-b` | 不綁鍵、不入帳。各自的原鍵仍可查回，入帳 40 與 10 |
+| 4 送出途中被重送 | `ports.sending`。同一付款的查原、認領、送出與寫回由跨程序檔案鎖互斥，程序死亡時由系統釋放 | `while_another_command_is_sending`；`refund_in_transit`、`process_that_died_while_sending` | A 查兩次、送兩次 | 第二個命令回 `refund_result_pending`，A 查一次、送一次。程序被終止後，原鍵憑 `not_submitted` 可再送 |
+| 5 確認未寫入日誌 | `service._note_refund_result`。業務庫提交後依其內容補寫日誌，同命令或同事件重播時再補一次 | `confirmation_the_journal_missed`、`confirmation_the_store_lost`；`journal_missed_..._after_a_restart` | 重播成功但 `held=False`、回執為空 | 重播後 `held=True`、回執已補，不再查詢、不重送、不重記帳 |
+
+舊版結果：記憶體 23 敗 18 過，其中 1 敗是單元測試用到新方法 `note`，不列為重現。PG 還原 6 敗 1 過，過的是日誌不存在加只查模式。PG 持久化 3 敗 1 過，過的是程序死亡後恢復，屬保留行為。
+
+演練腳本改為六列各用一份送出後日誌的獨立複本，並逐列輸出業務庫借貸。
+
+承接 `53a63047` 時已先修三項，仍由原測試覆蓋：核准提交後才預留日誌、業務庫已存原鍵卻不能憑證明重送、重新核准時漏帶原鍵。
 
 ## 六列結果
 
