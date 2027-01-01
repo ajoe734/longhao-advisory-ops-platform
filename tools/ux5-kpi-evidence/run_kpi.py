@@ -331,7 +331,7 @@ def comparison_missing(text, result):
             title = QUALITY[metric]
             values = [q for q in period.get("quality") or [] if q["metric"] == metric]
             rows = [line for line in block if line.startswith(title + " ")]
-            if (not values or any(not q.get("value") for q in values) or len(rows) != 1
+            if (not values or any(not all(q.get(k) for k in ("value", "numerator", "denominator", "source_version")) for q in values) or len(rows) != 1
                     or "未知" in rows[0] or not re.search(r"[0-9]%（", rows[0])):
                 issues.append(label + title)
         for field, title in (("refunded", "已退款"), ("contribution", "淨服務貢獻")):
@@ -407,7 +407,6 @@ def ledger_digest(tenant, money, statement):
 def period_lines(label, period, summary, money, finance, tenant):
     for body in (money, finance):
         require(all(body[key] == summary[key] for key in ("period", "metric_version", "mode")), label + "帳務期間")
-    accounting(money)
     cost, = [m for m in finance["metrics"] if m["id"] == "service_cost_per_customer"]
     statement = cost["source_version"]
     require(statement and statement.strip().lower() not in ("tbd", "unknown", "n/a")
@@ -466,7 +465,10 @@ def comparison_lines(row, result, world, created, mature):
     data = world["after"]
     obs = data["observation"]
     tenant = row["before"]["tenant"]
-    require(tenant and tenant == created.get("tenant", tenant), "comparison tenant")
+    original, = [item for item in mature["rows"] if item["id"] == "N01-4"]
+    require(tenant and original["result"] == "passed" and original["after"]["tenant"] == tenant, "comparison tenant")
+    require(base["accounting"]["statement_version"] == follow["accounting"]["statement_version"],
+            "different cost statements")
     first = period_lines("基期", base, world["mature"]["summary"], data["baseline_economics"],
                          data["baseline_finance"], tenant)
     second = period_lines("觀察期", follow, obs["summary"], obs["economics"], obs["finance"], tenant)
@@ -586,9 +588,11 @@ def validate_row(root, row, trace, world):
                     "different comparison population " + side)
         baseline = data["economics"]
         follow = data["observation"]["economics"]
-        require(accounting(baseline).isdisjoint(accounting(follow)), "reused M14 entry")
+        documents = accounting(follow)
+        require(accounting(baseline).isdisjoint(documents)
+                and accounting(data["baseline_economics"]).isdisjoint(documents), "reused M14 entry")
         require(baseline["policy_state"] == follow["policy_state"] and baseline["currency"] == follow["currency"]
-                and result.get("policy_state") in (None, follow["policy_state"]), "wrong accounting policy")
+                and result["policy_state"] == follow["policy_state"], "wrong accounting policy")
         require(get(sales) == data["summary"] and row["before"] == row["after"], "comparison snapshot")
         work = created["response"]["work_id"]
         require(created["actor"] == comparison["actor"] == sales and created["response"]["state"] == "confirmed"

@@ -399,6 +399,7 @@ class CompleteReceipt(unittest.TestCase):
                 result = dict(payload, state="comparable", comparable=True, metric=k.METRIC, unit="ratio",
                               baseline_value="0", followup_value="0", delta="0", reasons=[])
                 result["selection"] = json.loads(self.posts["N01-4"]["body"])["selection"]
+                result["policy_state"] = "approved"
                 result["contribution_delta"] = "0"
                 lines = ["可比較 · 基期 0% → 觀察期 0% · 差額 0%",
                          f"工作 work-N01-4 · 原紀錄 {result['selection']['record_id']} · 來源 全部 · 服務 全部 · 規則篩選 全部",
@@ -569,6 +570,12 @@ class CompleteReceipt(unittest.TestCase):
             bad = row["comparison"].replace(a, b)
             self.reject(row, comparison=bad, text=bad)
         self.reject(result, contribution_delta="-99999")
+        with patch.dict(result, contribution_delta="-99999"):
+            bad = row["comparison"].replace("差額 0 TWD", "差額 -99,999 TWD")
+            self.reject(row, text=bad, comparison=bad)
+        with patch.dict(result["baseline"]["quality"][0], value="0.9", numerator="9"):
+            bad = row["comparison"].replace("10%（1 /", "90%（9 /", 1)
+            self.reject(row, text=bad, comparison=bad)
         self.reject(result["followup"], population_digest="a"*64)
         self.reject(self.posts["N01-4"]["response"], population_digest="c"*64)
         for side in ("baseline", "followup"):

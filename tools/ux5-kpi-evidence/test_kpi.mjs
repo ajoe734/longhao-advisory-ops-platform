@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkGroup, checkReplay, checkHeaders, dispatchGap, propose, recover } from "./kpi.mjs";
+import { comparisonSelector, comparisonMissing, checkGroup, checkReplay, checkHeaders, dispatchGap, propose, recover } from "./kpi.mjs";
 
 test("maturity keeps the entire denominator and the source", () => {
   const group = { key: "S01／online@offer-2026.11／1／2026-12／初次接觸／合成來源批次",
@@ -44,8 +44,21 @@ if (process.argv.includes("--component")) {
     plugins:[{name:"component-probe", resolveId:id=>isEntry(id) ? entry : null,
       load:id=>isEntry(id) ? `
         import { createRoot } from "react-dom/client";
+        import { useEffect } from "react";
         import { AnalyticsWorkbench } from "./features/analytics/AnalyticsWorkbench";
         import { createImprovementHttpPort, createDataGapHttpPort } from "./features/analytics/AnalyticsImprovementHttpPort";
+        import { AnalyticsImprovementComparison } from "./features/analytics/AnalyticsImprovementHandoff";
+        import { ImprovementSession } from "./features/analytics/AnalyticsImprovementSession";
+        window.mountComparison = (result, compare) => new Promise(ready => {
+          const view = {column:{data:{period:{as_of:result.as_of},metrics:[],can_view_economics:!!result.baseline.accounting}}};
+          const port = {works:[{work_id:result.work_id,selection:result.selection}],compare};
+          function Probe() {
+            useEffect(()=>{ ready(); },[]);
+            return <AnalyticsImprovementComparison
+              view={view} port={port} session={new ImprovementSession()} />;
+          }
+          createRoot(document.querySelector("main")).render(<Probe />);
+        });
         window.mount = (fetcher, expected_version) => {
           const target = {expected_version};
           const port = createImprovementHttpPort(fetcher, target);
@@ -55,6 +68,54 @@ if (process.argv.includes("--component")) {
     build:{write:false, lib:{entry,formats:["iife"],name:"Probe"}}
   });
   const code = [output].flat()[0].output.find(o=>o.type==="chunk").code;
+  for (const complete of [false,true]) {
+    test("existing work comparison with "+(complete ? "values" : "unknown outcomes"), async t=>{
+      const result = structuredClone(data.comparison);
+      assert.equal(result.contribution_delta,null);
+      for (const period of [result.baseline,result.followup]) {
+        assert.equal(period.accounting,null);
+        assert.deepEqual(period.quality,[]);
+        if (complete) {
+          period.accounting = {currency:"TWD",statement_version:"cost-v1",policy_state:"approved",
+            evidence_digest:"a".repeat(64),gaps:[],recognized:"104000",collected:"109200",refunded:"0",
+            direct_cost:"360",shared_cost:"540.01",total_cost:"900.01",commission_paid:"0",contribution:"103099.99"};
+          period.quality = ["complaint_rate","retention_rate"].map((metric,i)=>({metric,group:null,
+            source_version:"quality-v1",numerator:i?"8":"1",denominator:"10",value:i?"0.8":"0.1"}));
+        }
+      }
+      if (complete) result.contribution_delta="0";
+      const dom = new JSDOM("<main></main>",{runScripts:"outside-only"});
+      const w = dom.window;
+      t.after(()=>w.close());
+      w.eval(code);
+      const requests = [];
+      await w.mountComparison(result,async (...args)=>{ requests.push(args); return result; });
+      async function find(selector) {
+        for (let n=0;n<100;n++) {
+          const el = w.document.querySelector(selector);
+          if (el) return el;
+          await delay(10);
+        }
+        assert.fail(selector+" "+w.document.body.textContent);
+      }
+      (await find("button")).click();
+      const panel = await find(comparisonSelector);
+      assert.deepEqual(requests,[[result.work_id,result.as_of]]);
+      assert.match(panel.textContent,/^可比較 · 基期/);
+      // jsdom has no innerText. Use visible block boundaries and closed detail summaries.
+      const text = [...panel.querySelectorAll("h5,p,summary")]
+        .filter(el=>el.tagName==="SUMMARY" || !el.closest("details")).map(el=>el.textContent).join("\n");
+      const missing = comparisonMissing(data.python,text,result);
+      assert.equal(missing.length,complete ? 0 : 9,JSON.stringify(missing));
+      assert.equal(text.split("分子 / 分母 0 / 6").length,3);
+      if (complete) {
+        assert.match(text,/淨服務貢獻 103,099.99 TWD/);
+        assert.deepEqual(comparisonMissing(data.python,text.replace("已退款 0 TWD","已退款 未知"),result),["基期已退款"]);
+        result.followup.quality=[];
+        assert.deepEqual(comparisonMissing(data.python,text,result),["觀察期留存率","觀察期客訴率"]);
+      } else assert.match(text,/客訴率 未知/);
+    });
+  }
   const owner = "c7b09a9f-7a1f-56f5-9f27-000000000001";
   test("wired AnalyticsWorkbench opens gaps, submits stale and refreshed drafts, and replays", async t=>{
     const posts = [];

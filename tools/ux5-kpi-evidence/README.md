@@ -227,7 +227,7 @@ A 依前述重跑命令，KPI_PRODUCT_ROOT 指向固定產品 git archive，來�
 
 請 Claude 核對 A 至 B 只有本頁、逐張檢閱兩包原圖與 HTTP，首輪集中列出工具問題。UX5-KPI §4–5 接回上述入口、正式資料來源與契約啟用，保留全數原相依。operational_acceptance_sha、ux_v5_acceptance_report 仍須另行收證及獨審。具名權限、服務水準、備援、通報與保存政策未核定。
 
-```kpi-record
+```json
 {"channel":"chrome","round":"53197140044-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"d00ee16ec3b37c2dd249df3be26b707ee5532555","receipt":"8dc6547ad40eb6e391f9485137afe13adb57305a0feb7239042ae00d80b435d7","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 {"channel":"msedge","round":"53197140044-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"d00ee16ec3b37c2dd249df3be26b707ee5532555","receipt":"b213c71bbc4dbf0dc33852fa18619c0e444328b2f49317039cf6f3e3e84cae9e","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 ```
