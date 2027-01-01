@@ -455,6 +455,90 @@ def test_commission_job_runner_retries_dead_letters_and_manual_redrive_recovers(
     assert calculated_run["state"] == "calculated"
 
 
+def _queue_recognition_pair(m12, operator, approver, *, second_amount="200"):
+    service = m12["service"]
+    policy = approve_policy(service, approver, create_policy(service, operator, "pair-draft"), "pair-approve")
+    # The port orders by ID. Always calculate the valid row before the problem row.
+    first, second = sorted((str(uuid4()), str(uuid4())))
+    customer = str(uuid4())
+    seed_recognition(m12, recognition_id=first, contract_id=str(uuid4()), customer_id=customer, amount="100")
+    seed_cohort(m12, customer_id=customer, customer_year=1)
+    other = dict(recognition_id=second, contract_id=str(uuid4()), customer_id=str(uuid4()), amount=second_amount)
+    seed_recognition(m12, **other)
+    queued = service.create_commission_run(operator, run_request(policy["id"]), idempotency_key="pair-whole-period")
+    assert queued.status == 202
+    return queued.data, first, other
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("no_longer_eligible", "commission_basis_incomplete"),
+    ("invalid_year", "validation_failed"),
+    ("negative_basis", "commission_conservation_violated"),
+])
+def test_permanent_calculation_failure_releases_recognitions(m12, operator, approver, case, code):
+    service, repository = m12["service"], m12["repository"]
+    run, first, other = _queue_recognition_pair(
+        m12, operator, approver, second_amount="-50" if case == "negative_basis" else "200",
+    )
+    seed_cohort(m12, customer_id=other["customer_id"], customer_year=0 if case == "invalid_year" else 1)
+    if case == "no_longer_eligible":
+        seed_recognition(m12, **other, occurred_at=NOW)  # outside the submitted period
+
+    runner = CommissionJobRunner(repository, service)
+    result = runner.run_once("calculation-worker")
+    snapshot = repository.snapshot()
+    failed = snapshot.runs[TENANT, run["id"]]
+    job, = snapshot.jobs.values()
+    assert (failed.state, failed.failure_code, job.status) == ("failed", code, "done")
+    assert result.processed == 1 and job.attempt_count == 0
+    assert failed.version == run["version"] + 1 and failed.completed_at == m12["clock"]()
+    audit, = [a for a in snapshot.audit_events if a.action == "m12.run_calculation_job"]
+    assert (audit.aggregate_id, audit.aggregate_version, audit.result, audit.reason_code) == (
+        run["id"], failed.version, "rejected", code,
+    )
+    assert not snapshot.entries and not snapshot.outbox
+    assert service.get_commission_run(operator, run["id"]).data["state"] == "failed"
+
+    retry = service.create_commission_run(
+        operator, run_request(run["policy_id"], [first]), idempotency_key="pair-retry-valid",
+    ).data
+    assert retry["id"] != run["id"]
+    assert runner.run_once("calculation-worker").processed == 1
+    entries = entries_for_run(m12, retry["id"])
+    assert len(entries) == 3 and {e["calculation"]["recognition_id"] for e in entries} == {first}
+    event, = repository.snapshot().outbox.values()
+    assert (event.event_type, event.aggregate_id) == ("commission.run_calculated", retry["id"])
+
+
+def test_missing_cohort_preserves_recognitions_until_redrive(m12, operator, approver, monkeypatch):
+    service, repository = m12["service"], m12["repository"]
+    run, first, other = _queue_recognition_pair(m12, operator, approver)
+    monkeypatch.setattr("workers.tasks.commissions.tasks.utc_now", m12["clock"])
+    runner = CommissionJobRunner(repository, service, max_attempts=2)
+    assert runner.run_once("cohort-worker").retried == 1
+    m12["clock"].advance(60)
+    assert runner.run_once("cohort-worker").dead_lettered == 1
+    snapshot = repository.snapshot()
+    job, = snapshot.jobs.values()
+    assert job.last_error_code == "cohort_snapshot_unavailable"
+    queued = snapshot.runs[TENANT, run["id"]]
+    assert queued.state == "queued" and queued.failure_code is None
+    assert not snapshot.entries and not snapshot.outbox
+    whole = service.create_commission_run(operator, run_request(run["policy_id"]), idempotency_key="cohort-whole")
+    assert whole.data["id"] == run["id"]
+    with pytest.raises(ConflictError) as caught:
+        service.create_commission_run(operator, run_request(run["policy_id"], [first]), idempotency_key="cohort-first")
+    assert caught.value.code == "recognition_already_settled"
+
+    seed_cohort(m12, customer_id=other["customer_id"], customer_year=1)
+    runner.redrive(TENANT, job.id, "cohort snapshot restored")
+    assert runner.run_once("cohort-worker").processed == 1
+    calculated = service.get_commission_run(operator, run["id"]).data
+    assert calculated["state"] == "calculated" and calculated["entry_count"] == 6
+    event, = repository.snapshot().outbox.values()
+    assert (event.event_type, event.aggregate_id) == ("commission.run_calculated", run["id"])
+
+
 def test_payout_assembly_and_approval_agree_on_control_total_when_an_adjustment_is_not_offsettable(m12, operator, approver, payroll_operator):
     """Regression for F2: assemble_payout_batch_job and _payable_total used to diverge
     whenever an adjustment exceeded the original award (payroll_offset_allowed=False).
