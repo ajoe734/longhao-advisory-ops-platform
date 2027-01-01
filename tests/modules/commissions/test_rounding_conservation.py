@@ -1,6 +1,7 @@
 """REQ-M12-010: synthetic finance inputs through the preview and worker paths."""
 from dataclasses import replace
 from decimal import Decimal
+from itertools import product
 from uuid import uuid4
 
 import pytest
@@ -75,6 +76,12 @@ def test_rounding_preview_and_run_agree_on_each_line(m12, operator, approver, mo
     assert result["state"] == "calculated" and result["entry_count"] == 9
     assert result["exception_count"] == 1
     assert result["pool_total"] == preview.body["control_total"]
+    with pytest.raises(ValidationError) as blocked:
+        service.approve_commission_run(
+            approver, run_id, {"decision": "approve", "reason_code": "checked"},
+            expected_version=result["version"], idempotency_key="mixed-approval",
+        )
+    assert blocked.value.code == "policy_not_approved"
     entries = entries_for_run(m12, run_id)
     assert len(entries) == 9
     field = {"marketing": "marketing_award", "sales": "sales_award", "company_retained": "company_retained"}
@@ -174,3 +181,34 @@ def test_563_at_fifteen_percent(m12, operator, approver, path):
         fields = ("pool_total", "marketing_total", "sales_total", "company_retained_total")
         assert line["exception_count"] == 1
     assert [line[key]["amount"] for key in fields] == ["84.45", "25.34", "59.11", "0"]
+
+
+def test_whole_unit_revenue_sweep_matches_ledger_reproduction(m12, operator):
+    """Repeat the 48,000 synthetic #589 cases with independently rounded control amounts."""
+    draft = create_policy(m12["service"], operator, "ledger-sweep")
+    template = m12["repository"].snapshot().policies[TENANT, draft["id"]]
+    cohort = CohortFact("customer", 1, False, None, None)
+    conversion = ConversionFact("conversion", SALES_A, True)
+    adjusted = 0
+    for rate, mode, scale, decay in product(
+        (Decimal("0.10"), Decimal("0.15")), ("ROUND_HALF_UP", "ROUND_HALF_EVEN"),
+        (0, 2), ("marketing_decay_only", "whole_pool_decay"),
+    ):
+        selected = replace(template, base_pool_rate=rate, rounding_mode=mode, rounding_scale=scale,
+                           allocation_interpretation=decay)
+        unit = Decimal(1).scaleb(-scale)
+        for amount in range(3000):
+            fact = RecognitionFact("recognition", "contract", "customer", m12["clock"](), Decimal(amount), "TWD")
+            result = compute_split(fact, cohort, conversion, selected)
+            pool = (rate * amount).quantize(unit, rounding=mode)
+            marketing = (rate * amount * Decimal("0.30")).quantize(unit, rounding=mode)
+            sales = (rate * amount * Decimal("0.70")).quantize(unit, rounding=mode)
+            excess = max(Decimal(0), marketing + sales - pool)
+            assert excess in (0, unit)
+            assert result.base_pool == pool and result.marketing_award == marketing
+            assert result.sales_award == sales - excess
+            shares = result.marketing_award, result.sales_award, result.company_retained
+            assert min(shares) >= 0 and sum(shares) == pool
+            assert ("rounding:fallback_sales_remainder" in result.trace_codes) == (excess > 0)
+            adjusted += excess > 0
+    assert adjusted == 7544
