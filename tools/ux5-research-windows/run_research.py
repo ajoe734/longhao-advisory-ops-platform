@@ -1,5 +1,7 @@
 """UX5-RESEARCH-DEV-19. One fixed product, two installed Windows browsers, one receipt."""
 import argparse
+import faulthandler
+import multiprocessing
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
@@ -11,7 +13,8 @@ import re
 import struct
 import subprocess
 import sys
-from threading import Thread
+from threading import RLock, Thread
+from time import monotonic
 from urllib.parse import urlsplit
 import zlib
 
@@ -67,6 +70,7 @@ class Fixture:
 
     def __init__(self):
         self.stack = ExitStack()
+        self.lock = RLock()
 
     def close(self):
         self.stack.close()
@@ -253,7 +257,10 @@ def hosted(fixture):
             elif self.path.startswith(("/health/", "/internal/platform/dev-identities", "/api/v1/")):
                 headers = {k: v for k, v in self.headers.items() if k.lower() in
                            ("authorization", "content-type", "if-match", "idempotency-key", "x-correlation-id", "accept")}
-                response = fixture.request(self.command, self.path, headers, self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                # One TestClient portal per scenario. Keep parallel browser reads out of one another's transactions.
+                with fixture.lock:
+                    response = fixture.request(self.command, self.path, headers, raw)
                 data = response.content
                 self.send_response(response.status_code)
                 for key in ("content-type", "etag", "x-correlation-id", "content-disposition", "idempotency-replayed"):
@@ -266,7 +273,7 @@ def hosted(fixture):
             self.end_headers()
             try:
                 self.wfile.write(data)
-            except (ConnectionResetError, BrokenPipeError):
+            except ConnectionError:
                 pass
 
         do_POST = do_GET
@@ -328,17 +335,20 @@ def initialize(root, meta, specs):
         for spec in specs:
             (folder / (spec["id"] + ".json")).write_bytes(encoded(dict(
                 **meta, channel=channel, id=spec["id"], status="not_run", reason="尚未執行或前序步驟失敗")))
-        (folder / "browser.json").write_bytes(encoded(dict(**meta, channel=channel, exit=None, build=None)))
+        (folder / "browser.json").write_bytes(encoded(dict(**meta, channel=channel, exit=None, build=None, origins={})))
 
 
-def run_browser(channel, meta, specs, build):
+def run_browser(channel, meta, specs, build, group):
+    faulthandler.dump_traceback_later(80)
+    print(channel, group, "start", flush=True)
     fixture = Fixture()
     folder = OUT / channel
-    info = dict(**meta, channel=channel, build=build, exit=None)
+    info = read(folder / "browser.json")
+    info.update(build=build)
     seen = set()
     try:
         with hosted(fixture) as origin, subprocess.Popen(
-            ["node", DRIVER, "collect", channel, origin, folder], text=True, encoding="utf-8",
+            ["node", DRIVER, "collect", channel, origin, folder, group], text=True, encoding="utf-8",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         ) as proc:
             for line in proc.stdout:
@@ -347,14 +357,20 @@ def run_browser(channel, meta, specs, build):
                 try:
                     if op == "browser":
                         require(msg["channel"] == channel and msg["platform"] == "win32", "browser")
-                        info.update(msg, origin=origin)
+                        require(info.get("version", msg["version"]) == msg["version"], "browser version changed")
+                        info.update(msg)
+                        info["origins"][group] = origin
+                        (folder / "browser.json").write_bytes(encoded(info))
                     elif op == "start":
-                        result = fixture.start(msg["group"])
+                        require(msg["group"] == group, "group mismatch")
+                        result = fixture.start(group)
                         result.update(origin=origin)
                     elif op == "control":
-                        result = fixture.control(msg["name"])
+                        with fixture.lock:
+                            result = fixture.control(msg["name"])
                     elif op == "snapshot":
-                        result = fixture.snapshot()
+                        with fixture.lock:
+                            result = fixture.snapshot()
                     elif op == "row":
                         row = msg["data"]
                         key = row["id"]
@@ -370,12 +386,13 @@ def run_browser(channel, meta, specs, build):
                     reply = dict(error=f"{type(exc).__name__} {str(exc)[:350]}")
                 proc.stdin.write(json.dumps(reply) + "\n")
                 proc.stdin.flush()
-            info["exit"] = proc.wait()
+            info["exit"] = proc.wait() or info["exit"] or 0
     except Exception as exc:
         info["error"] = str(exc)[:350]
         info["exit"] = 2
     finally:
         (folder / "browser.json").write_bytes(encoded(info))
+        faulthandler.cancel_dump_traceback_later()
 
 
 def collect(meta, specs):
@@ -385,9 +402,26 @@ def collect(meta, specs):
             and os.environ["TOOL_SHA"] == meta["tool"], "runtime mismatch")
     build = checkouts(meta)
     sys.path[:0] = [str(Path("product").resolve()), str(Path("product/apps/api/src").resolve())]
-    for channel in CHANNELS:
-        run_browser(channel, meta, specs, build)
-        require(checkouts(meta) == build, "product changed during run")
+    # Isolate both browser AND host per scenario. A stuck handler cannot starve either inventory.
+    for group in dict.fromkeys(s["group"] for s in specs):
+        workers = {c: multiprocessing.get_context("spawn").Process(
+            target=run_browser, args=(c, meta, specs, build, group)) for c in CHANNELS}
+        deadline = monotonic() + 115
+        for worker in workers.values():
+            worker.start()
+        for channel, worker in workers.items():
+            worker.join(max(0, deadline - monotonic()))
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+            if worker.exitcode:
+                path = OUT / channel / "browser.json"
+                info = read(path)
+                info["exit"] = worker.exitcode
+                info.setdefault("interrupted", []).append(group)
+                path.write_bytes(encoded(info))
+                print(channel, group, "host interrupted", worker.exitcode, flush=True)
+    require(checkouts(meta) == build, "product changed during run")
 
 
 def summarize(root, meta, specs):
@@ -468,10 +502,10 @@ def verify(root, meta, specs, checksum):
                 continue
             require(re.fullmatch("[0-9a-f]{64}", info["build"]) and info["platform"] == "win32"
                     and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", info["version"])
-                    and re.fullmatch(r"http://127\.0\.0\.1:\d+", info["origin"]), "Windows browser record")
+                    and re.fullmatch(r"http://127\.0\.0\.1:\d+", info["origins"][spec["group"]]), "Windows browser record")
             build = build or info["build"]
             require(data["build"] == info["build"] == build and data["browser"] == info["version"]
-                    and data["origin"] == info["origin"], "mixed build/browser")
+                    and data["origin"] == info["origins"][spec["group"]], "mixed build/browser")
             require(data["file"] == key + ".png", "wrong image name")
             image = folder / data["file"]
             files.add(f"{channel}/{image.name}")

@@ -16,7 +16,7 @@ function row(group, id, flow, screen, state, role, title, detail, endpoint, stat
 row("original","source-ready","06-A","06.1","原稿可用",analyst,"原稿可用","直接採用原稿",bench);
 row("original","adopt","06-A","06.1","需第二覆核",analyst,"需第二覆核","直接採用原稿","adopt-source",201);
 row("original","professional","06-A","06.1",null,reviewer,"已記錄 v1 的確認","需第二覆核","review",201);
-row("original","scope","06-A","06.1",null,analyst,"需第二覆核","正式簽章包","publication-scope",201);
+row("original","scope","06-A","06.1",null,analyst,"已建立含決策與對客範圍的正式版次","需第二覆核","publication-scope",201);
 row("original","freeze","06-A","07.1",null,analyst,"簽署確認","將簽的精確版本","freeze");
 row("original","ready","07-A","07.1","準備簽署",signer,"整包預覽","目前為合成供應商","signing-package");
 row("original","accepted","07-A","07.2",null,signer,"簽署處理中","未發布，待簽署結果","signature",202);
@@ -160,7 +160,8 @@ export function judge(spec, r) {
   checkSigning(http);
   if (id==="source-ready") assert.equal(w.stage,"original_available");
   if (["adopt","supplemented","one-review","freeze"].includes(id)) {
-    const adopted=last(http,"adopt-source"), original=http.find(e=>e.path.endsWith("/"+bench)).result;
+    const adopted=last(http,"adopt-source"), original=last(http.slice(0,http.indexOf(adopted)),bench).result;
+    if(id==="supplemented") assert.notEqual(original.adoption.digest,http.find(e=>e.path.endsWith("/"+bench)).result.adoption.digest);
     assert.equal(adopted.body.source_digest,original.adoption.digest);
     assert.equal(adopted.result.versions[0].report_content_sha256,original.source_artifact.sha256);
     assert.equal(r.downloads,0);
@@ -276,7 +277,7 @@ async function scenario(page, group, capture, rpc, subject) {
   const ui = page.locator(".research-workbench");
   const button = name => page.getByRole("button",{name,exact:true});
   const click = name => button(name).click();
-  const visible = text => page.getByText(text).first().waitFor();
+  const visible = text => page.getByText(text).filter({visible:true}).first().waitFor();
   const sign = button("確認簽署（簽署後自動發布）");
   const intent = page.getByLabel(/我已(重新)?檢視此版本/);
   const visit = async (actor, path) => {
@@ -299,8 +300,9 @@ async function scenario(page, group, capture, rpc, subject) {
   async function command(label, suffix, expected=201) {
     const [res] = await Promise.all([page.waitForResponse(r=>r.request().method()==="POST" && r.url().endsWith("/"+suffix)),click(label)]);
     assert.equal(res.status(),expected,label+" "+res.status());
+    const body=await res.json();
     await page.waitForLoadState("networkidle");
-    return res.json();
+    return body;
   }
   const fields = async (form, values) => {
     for (const [name,value] of Object.entries(values)) await form.locator('[name="'+name+'"]').fill(value);
@@ -400,6 +402,7 @@ async function scenario(page, group, capture, rpc, subject) {
     await control("concurrent-edit");
     const revision="來源：財報公告，目標價 120 元。結論：增持，風險 8%。";
     await upload(revision,undefined,412);
+    await click("比較差異");
     await capture("base");
     await click("重新套入仍有效內容");
     assert.equal(await ui.locator("[name=change_summary]").inputValue(),"修訂來源、風險及重要數值");
@@ -553,7 +556,9 @@ async function scenario(page, group, capture, rpc, subject) {
   await capture({original:"published",retry:"retried",mismatch:"isolated"}[group]);
 }
 
-async function collect(channel, origin, folder) {
+async function collect(channel, origin, folder, group) {
+  assert.ok(plan.some(s=>s.group===group));
+  const timer=setTimeout(()=>{ console.error("Timed out",channel,group); process.exit(2); },95000);
   assert.equal(process.platform,"win32");
   assert.match(origin,/^http:\/\/127\.0\.0\.1:\d+$/);
   const {chromium}=createRequire(resolve("product/apps/admin/package.json"))("playwright");
@@ -567,7 +572,7 @@ async function collect(channel, origin, folder) {
   }
   try {
     await rpc({op:"browser",version:browser.version(),channel,platform:process.platform});
-    for(const group of new Set(plan.map(s=>s.group))) {
+    {
       const context=await browser.newContext({viewport:{width:1440,height:900},deviceScaleFactor:1,locale:"zh-TW",timezoneId:"Asia/Taipei"});
       const page=await context.newPage();
       page.setDefaultTimeout(12000);
@@ -591,7 +596,7 @@ async function collect(channel, origin, folder) {
           versionId:spec.screen.startsWith("S06") && w?.review_case_id ? w.report?.current_version_id??null : subject.versionId,
           id:spec.id,role:spec.role,file,image:sum(image),errors,assertions:[],focus:"",inViewport:false};
         if(!failure) {
-          const locator=page.getByText(spec.expected[0]).first();
+          const locator=page.getByText(spec.expected[0]).filter({visible:true}).first();
           const box=await locator.boundingBox();
           data.inViewport=!!box && box.y<900 && box.y+box.height>0 && box.x<1440 && box.x+box.width>0;
           data.focus=await locator.innerText();
@@ -606,9 +611,9 @@ async function collect(channel, origin, folder) {
         await scenario(page,group,async id=>{
           const spec=pending[0];
           assert.equal(id,spec.id);
-          for(const word of spec.expected) await page.getByText(word).first().waitFor();
+          for(const word of spec.expected) await page.getByText(word).filter({visible:true}).first().waitFor();
           await page.waitForLoadState("networkidle");
-          await page.getByText(spec.expected[0]).first().evaluate(node=>node.scrollIntoView({block:"center"}));
+          await page.getByText(spec.expected[0]).filter({visible:true}).first().evaluate(node=>node.scrollIntoView({block:"center"}));
           await record(spec);
         },rpc,subject);
         assert.equal(pending.length,0);
@@ -617,7 +622,7 @@ async function collect(channel, origin, folder) {
         await record(pending[0],e);
       } finally { await context.close(); }
     }
-  } finally { await browser.close(); process.stdin.destroy(); }
+  } finally { await browser.close(); process.stdin.destroy(); clearTimeout(timer); }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {

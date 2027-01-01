@@ -35,3 +35,15 @@ python -B run_research.py verify --root "$UNPACKED/evidence" \
 原件為 `ux5-research-<run>-<attempt>`。從 evidence/report.md 點入各端同名 JSON 與 PNG。收據綁定逐列及報告摘要，工具重讀 PNG、核對完整清單並重跑斷言。退出 0 代表兩端必要列均通過，1 代表失敗或未跑，2 代表收證或重驗錯誤。失敗仍保留完整清單，未跑不得拼接其他輪次。摘要不判斷畫面語意，須由未參與開發的 Claude 依原圖核對繁中 1440×900、文字、遮擋、按鈕及操作結果，一輪列出全部缺陷。產品缺陷以原圖、請求、步驟及 M 交原卡。
 
 本卡 PR 和 handoff 記錄實跑版本、命令、退出碼與未驗事項。快檢後交獨審，同 SHA 完整 CI 與合併依看板流程。母卡自行依原生入口登錄 `ux_v5_acceptance_report`。工具不代簽、不變更母卡或正式治理決策。
+
+## 首輪原件與修正
+
+[PR #795 首輪 53206497583/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53206497583) 的工具為 `95ae7933b34fcac953f69b90350ea455e9506004`，快檢 53206497461 通過。Windows 收證逾時，收據 `b008cb85e90a2ece051b8e19cc854fc83302015f3789b9ecca6d49e1c9ea79bf`，Chrome 通過 13、失敗 4、未跑 34，Edge 未跑 51。該輪不通過。首輪工作樹的 Git 預設作者為 Claude2，四個保存點的實作者依 LLM-Agent trailer 均為 Codex。
+
+|觸發與原始檔|修正及重新驗證點|
+|---|---|
+|scope.json 的原稿沒有決策事件，201 後沒有決策事件提示|以實際「已建立含決策與對客範圍的正式版次」及需重新覆核為準，查 scope 回覆與後續整包。|
+|supplemented.json 的回覆使來源摘要改變|改驗送出前最後一次 GET 的 digest，並要求補件前後不同。|
+|base.json 只有「比較差異」|先按比較，再驗重新套入與實際新基底。|
+|return.json 在收合的歷史與當前問題同時命中文字|所有文字只定位可見節點，仍要通過 innerText 與視窗位置檢查。|
+|conflict.png 之後無新列，首輪只在結束時寫瀏覽器資訊，重驗報錯|同一建置分組啟動獨立宿主與瀏覽器，兩端並行。逐組先記錄版本與來源，單組逾時保留未跑並繼續，仍以兩端全部 102 列嚴格判決。|

@@ -34,7 +34,7 @@ class Receipts(unittest.TestCase):
     def capture(self, channel="chrome"):
         folder = self.root / channel
         info = dict(**self.meta, channel=channel, build="a"*64, origin="http://127.0.0.1:4444",
-                    platform="win32", version="140.0.0.1", exit=0)
+                    origins={"original": "http://127.0.0.1:4444"}, platform="win32", version="140.0.0.1", exit=0)
         (folder / "browser.json").write_bytes(rr.encoded(info))
         file = folder / "source-ready.png"
         file.write_bytes(picture())
