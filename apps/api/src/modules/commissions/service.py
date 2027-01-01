@@ -56,6 +56,7 @@ _AGE_ANCHOR = {"unresolved", "first_paid_effective_start"}
 _LINEAGE = {"unresolved", "sticky_assisted_share", "transaction_only_share"}
 _YEAR3_RULE = {"unresolved", "zero_unless_continuous_auto", "approved_custom_rule"}
 _ROUNDING_MODES = {"ROUND_HALF_UP", "ROUND_HALF_EVEN"}
+_CLOSED_RUNS = {"rejected", "failed"}
 SERVICE_ACTOR_ID = "00000000-0000-0000-0000-000000000001"
 
 
@@ -295,14 +296,34 @@ class CommissionService:
                     "commission policy is not approved for live calculation",
                     code="policy_not_approved",
                 )
-            run_key = canonical_hash(
-                {"policy_id": policy_id, "period_start": str(period_start), "period_end": str(period_end),
-                 "revenue_cutoff_at": wire_time(revenue_cutoff_at), "recognition_ids": sorted(recognition_ids)}
+            # Resolve a whole-period request once, inside the same transaction
+            # as the reservation. An empty ID list means "all" to the port.
+            tenant_id = context.tenant_id
+            facts = self.revenue.eligible_recognitions(
+                tenant_id, period_start=period_start, period_end=period_end, revenue_cutoff_at=revenue_cutoff_at,
+                recognition_ids=tuple(sorted(recognition_ids)),
             )
-            existing_id = state.run_keys.get((context.tenant_id, run_key))
-            if existing_id:
-                run = state.runs[(context.tenant_id, existing_id)]
-                return self._run_outcome(state, run, context, 202)
+            wanted = {fact.recognition_id for fact in facts}
+            if not wanted or len(wanted) != len(facts) or (recognition_ids and wanted != recognition_ids):
+                raise ConflictError("missing or duplicate settlement revenue", code="commission_basis_incomplete")
+            occupied = self._settling_recognitions(state, tenant_id)
+            available = wanted - occupied
+            if not available or (recognition_ids and available != wanted):
+                # Identical requests can still find the original receipt.
+                for (tenant, _), previous in state.runs.items():
+                    if (tenant == tenant_id and previous.state not in _CLOSED_RUNS
+                            and previous.policy_id == policy_id and previous.period_start == period_start
+                            and previous.period_end == period_end and previous.revenue_cutoff_at == revenue_cutoff_at
+                            and set(previous.recognition_ids) == wanted):
+                        return self._run_outcome(state, previous, context, 202)
+                raise ConflictError("recognition already belongs to an active run", code="recognition_already_settled")
+            selected = tuple(sorted(available))
+            request_key = canonical_hash(
+                {"policy_id": policy_id, "period_start": str(period_start), "period_end": str(period_end),
+                 "revenue_cutoff_at": wire_time(revenue_cutoff_at), "recognition_ids": selected}
+            )
+            previous_id = state.run_keys.get((tenant_id, request_key))
+            run_key = canonical_hash({"request": request_key, "retry_of": previous_id}) if previous_id else request_key
             run = CommissionRun(
                 id=new_id(),
                 tenant_id=context.tenant_id,
@@ -311,13 +332,13 @@ class CommissionService:
                 period_end=period_end,
                 revenue_cutoff_at=revenue_cutoff_at,
                 run_key=run_key,
-                recognition_ids=tuple(sorted(recognition_ids)),
+                recognition_ids=selected,
                 prepared_by=context.actor_id,
                 policy_sha256=policy.content_hash(),
                 started_at=now,
             )
             state.runs[(context.tenant_id, run.id)] = run
-            state.run_keys[(context.tenant_id, run_key)] = run.id
+            state.run_keys[(tenant_id, request_key)] = run.id
             job = Job(id=new_id(), tenant_id=context.tenant_id, kind="calculate_commission_run", payload={"run_id": run.id})
             state.jobs[(context.tenant_id, job.id)] = job
             return self._run_outcome(state, run, context, 202)
@@ -796,11 +817,16 @@ class CommissionService:
                 raise NotFoundError("commission run was not found")
             if run.state != "queued":
                 return "already_processed"
+            reserved = set(run.recognition_ids)
+            if not reserved or reserved & self._settling_recognitions(state, tenant_id, excluding=run.id):
+                raise ConflictError("invalid recognition reservation", code="recognition_already_settled")
             policy = state.policies[(tenant_id, run.policy_id)]
             context = ActorContext(tenant_id, SERVICE_ACTOR_ID, frozenset({"platform_worker"}), principal_type="service", actor_type="service")
             lines, unapproved, _control_total, currency, customer_years = self._compute_lines(
-                context, policy, run.period_start, run.period_end, run.revenue_cutoff_at, set(run.recognition_ids)
+                context, policy, run.period_start, run.period_end, run.revenue_cutoff_at, reserved
             )
+            if len(lines) != len(reserved) or set(customer_years) != reserved:
+                raise ConflictError("settlement revenue changed after reservation", code="commission_basis_incomplete")
             run.currency = currency
             now = self._clock()
             for line in lines:
@@ -886,6 +912,17 @@ class CommissionService:
         return self.repository.atomic(mutate)
 
     # ---- calculation helpers -------------------------------------------------
+
+    @staticmethod
+    def _settling_recognitions(state: StoreState, tenant_id: str, *, excluding: str | None = None) -> set[str]:
+        active = {key: run for (tenant, key), run in state.runs.items()
+                  if tenant == tenant_id and key != excluding and run.state not in _CLOSED_RUNS}
+        occupied = {rid for run in active.values() for rid in run.recognition_ids}
+        # Earlier whole-period runs kept an empty request list. Their ledger
+        # rows still establish which recognitions have already been settled.
+        occupied.update(entry.recognition_id for (tenant, _), entry in state.entries.items()
+                        if tenant == tenant_id and entry.run_id in active)
+        return occupied
 
     def _compare_policies(
         self, context: ActorContext, left: CommissionPolicy, right: CommissionPolicy,

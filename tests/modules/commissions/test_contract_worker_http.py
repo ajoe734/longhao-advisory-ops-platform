@@ -669,3 +669,57 @@ def test_partial_payout_reserves_rejected_line_but_never_retries_unknown_or_acce
     assert len(snapshot.payout_batches) == 2
     assert [line.entry_id for line in snapshot.payout_lines.values() if line.batch_id == retry["id"]] == [rejected]
     assert snapshot.payout_lines[TENANT, snapshot.payout_line_by_entry[TENANT, unknown]].accepted is None
+
+
+def test_queued_and_calculated_runs_reserve_recognitions_until_return(m12, operator, approver):
+    service = m12["service"]
+    policy = approve_policy(service, approver, create_policy(service, operator, "dedupe-policy"), "dedupe-approve")
+    other = approve_policy(
+        service, approver, create_policy(service, operator, "dedupe-other", policy_code="other"), "dedupe-other-approve",
+    )
+
+    def add():
+        rid, customer = str(uuid4()), str(uuid4())
+        seed_recognition(m12, recognition_id=rid, contract_id=str(uuid4()), customer_id=customer, amount="100")
+        seed_cohort(m12, customer_id=customer, customer_year=1)
+        return rid
+
+    def submit(body):
+        return service.create_commission_run(operator, body, idempotency_key=str(uuid4())).data
+
+    first_id = add()
+    body = run_request(policy["id"])
+    first = submit(body)
+    assert submit(body)["id"] == first["id"]
+    second_id = add()
+    for request in (run_request(other["id"], [first_id]), run_request(policy["id"], [first_id, second_id])):
+        with pytest.raises(ConflictError) as caught:
+            submit(request)
+        assert caught.value.code == "recognition_already_settled"
+    second = submit(body)
+    assert second["id"] != first["id"]
+    late_id = add()
+    run_jobs(m12)
+    for run, rid in ((first, first_id), (second, second_id)):
+        entries = entries_for_run(m12, run["id"])
+        assert len(entries) == 3 and {e["calculation"]["recognition_id"] for e in entries} == {rid}
+    assert len(m12["repository"].snapshot().entries) == 6
+    with pytest.raises(ConflictError) as caught:
+        submit(dict(run_request(policy["id"], [first_id]), revenue_cutoff_at="2026-02-01T00:00:00Z"))
+    assert caught.value.code == "recognition_already_settled"
+
+    service.approve_commission_run(
+        approver, first["id"], {"decision": "reject", "reason_code": "recheck"},
+        expected_version=first["version"], idempotency_key="dedupe-return",
+    )
+    retry = submit(run_request(policy["id"], [first_id]))
+    assert retry["id"] != first["id"]
+    assert submit(run_request(policy["id"], [first_id]))["id"] == retry["id"]
+    late = submit(body)
+    run_jobs(m12)
+    snapshot = m12["repository"].snapshot()
+    assert snapshot.runs[TENANT, late["id"]].recognition_ids == (late_id,)
+    assert len({run.run_key for run in snapshot.runs.values()}) == 4
+    assert len(snapshot.jobs) == 4
+    assert len(entries_for_run(m12, retry["id"])) == 3
+    assert len(entries_for_run(m12, first["id"])) == 3
