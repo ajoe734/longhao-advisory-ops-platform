@@ -624,3 +624,12 @@ python -m pytest -q tests/modules/recovery/test_ux5_finance_restore_drill.py --r
 - operational_acceptance_sha 未登錄。G17 仍失敗，須於修正合入後同一合格版本取得 hosted PG16 六列及獨立核驗。
 - ux_v5_acceptance_report 未登錄。DEV-30 的 Windows Edge 七組 denied、delivery、vendor、incident、privacy、returned、drill 本輪各組均未跑，逐圖獨審未做。待 DEV-30 工具及 UAT-DEV-28 定價轉頁回歸，收齊同版七組、負向結果及 PG16 證據。VM 未啟動瀏覽器或產品服務。
 - 權限矩陣、緊急處置、服務水準、備援目標、通報及保存政策仍待具名核定。真實外部接線與 provider 契約驗證另待，合成測試不作核定或外部通過證明。
+
+#### 整體回歸與防重界線
+
+上述分檔命令從本節執行版啟動，執行期間僅提交本文 `33ff407795812da34c4fc07a791d7aac826b01fb`。29 檔各自退出 0，Recovery 908 過、QA 24 過，合計 932 過、0 非預期失敗、1 預期失敗（上列 G17）、19 項 hosted 限定略過（治理 migration 1、持久化 10、還原 8）。`test_ux5_ops_subflow_behavior.py` 40 過、0 略過，含以下兩項。
+
+- test_cross_process_restart_replay_and_g17_side_effect_conservation 在 PG 160002 以 0010 及演練提案驗證合成簽署、出款、交付、開通非空基線不變。跨 PID 重讀與重播取得原報告，過期版本 412、不可用 409、重跑 0 次。
+- test_g_e02_a_restored_delivery_is_checked_with_the_provider_and_never_sent_again 驗證已接受及逾時兩種交付還原後均無重送。以上結果不能排除獨立財務還原的換鍵反例。
+
+在 33ff4077 執行 `python scripts/validate_docs.py` 通過，`python scripts/validate_contracts.py` 通過（359 操作、703 schemas、83 事件）。上述結果供 Claude 對 #780 新候選逐項獨審，非完整 CI 或營運驗收。
