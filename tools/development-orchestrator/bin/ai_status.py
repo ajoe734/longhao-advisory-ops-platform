@@ -76,6 +76,7 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     _attribute_runs,
     _may_still_act,
     _named_tasks,
+    acceptance_review_handover_block,
     acceptance_transfer_block,
     append_log_entry,
     claim_snapshot,
@@ -83,8 +84,10 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     collection_was_transferred,
     delivery_is_merged,
     evidence_of_another_commit,
+    guard_acceptance_review_handover,
     guard_acceptance_transfer,
     prepare_owner_transfer,
+    prepare_reviewer_handover,
     reviewed_by,
     worked_on_it,
 )
@@ -840,6 +843,11 @@ def canonical_agent_name(name: str | None) -> str:
 def transferable_acceptance(task: Any) -> bool:
     """Management asks this under the board lock before it reassigns the owner of a collection."""
     return acceptance_transfer_block(task, canonical_agent_name) is None
+
+
+def handoverable_acceptance_review(task: Any) -> bool:
+    """Preflight check for handing over a pending acceptance review to another reviewer."""
+    return acceptance_review_handover_block(task, canonical_agent_name) is None
 
 
 def current_actor(default: str = "Codex") -> str:
@@ -2161,7 +2169,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         if task.get("status") == "review" and seat_changed:
             raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         if task.get("status") == "acceptance" and seat_changed:
-            raise SystemExit("Use reassign to transfer an acceptance collection; its reviewer cannot change")
+            raise SystemExit("Use reassign to transfer an acceptance collection or hand over a pending acceptance review")
         if merged_review_outstanding(task) and seat_changed:
             raise SystemExit(f"{old_reviewer} must settle the pending acceptance review before a seat can change")
         if frozen:
@@ -2518,15 +2526,24 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
+    request = task.get("acceptance_review_request")
     transferring_acceptance = status == "acceptance" and not reviewer_changed
+    handing_over_acceptance_review = (
+        status == "acceptance"
+        and not owner_changed
+        and reviewer_changed
+        and isinstance(request, dict)
+        and request.get("state") == "pending"
+        and not is_failed_evidence_request(request)
+    )
     if owner_changed and not transferring_acceptance and status not in {"backlog", "todo", "in_progress"}:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
-    if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
+    if (reviewer_changed and not handing_over_acceptance_review
+            and status not in {"backlog", "todo", "in_progress", "review"}):
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
-    request = task.get("acceptance_review_request")
     supplied_snapshot_raw = os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip()
-    continuing_failed_evidence = not transferring_acceptance and (
+    continuing_failed_evidence = not transferring_acceptance and not handing_over_acceptance_review and (
         "engineering_continuation" in task or is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
     )
 
@@ -2548,6 +2565,20 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             status_file=STATUS_FILE, root=ROOT, worktree_root=_worker_worktree_root(),
         )
         handoff_from, handoff_to = old_owner, owner
+    elif handing_over_acceptance_review:
+        if not isinstance(state, BoardState):
+            raise SystemExit("An acceptance review handover can only be saved by the board transaction")
+        guard_acceptance_review_handover(
+            state, task, owner=owner, reviewer=reviewer, message=message,
+            merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT, canonical=canonical_agent_name,
+        )
+        transfer_entry = {}
+        transfer = prepare_reviewer_handover(
+            deepcopy(dict(state)), deepcopy(task), log_entry=transfer_entry,
+            append_log=lambda: append_log(transfer_entry),
+            status_file=STATUS_FILE,
+        )
+        handoff_from, handoff_to = old_reviewer, reviewer
     elif continuing_failed_evidence:
         if not message.strip():
             raise SystemExit("Engineering continuation requires a reason")
@@ -2609,6 +2640,43 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         if previous_update is not None and previous_update >= parse_timestamp(timestamp):
             later = previous_update.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
             timestamp = later.isoformat().replace("+00:00", "Z")
+    elif handing_over_acceptance_review:
+        handover_at = timestamp
+        handover_dt = parse_timestamp(handover_at)
+        requested_dt = parse_timestamp(request.get("requested_at"))
+        if requested_dt is not None and handover_dt is not None and requested_dt > handover_dt:
+            handover_at = str(request["requested_at"])
+            handover_dt = requested_dt
+        for entry in task.get("seat_fallbacks") or []:
+            if isinstance(entry, dict) and entry.get("seat") == "reviewer":
+                entry_dt = parse_timestamp(entry.get("at"))
+                if entry_dt is not None and handover_dt is not None and entry_dt > handover_dt:
+                    handover_at = str(entry["at"])
+                    handover_dt = entry_dt
+        handover_id = uuid.uuid4().hex
+        updated_request = dict(request)
+        updated_request["reviewer"] = reviewer
+        updated_request.setdefault("original_reviewer", old_reviewer)
+        updated_request["handed_over_to"] = reviewer
+        updated_request["handed_over_at"] = handover_at
+        updated_request["handed_over_by"] = "Supervisor"
+        updated_request["handover_id"] = handover_id
+        task["acceptance_review_request"] = updated_request
+        fallbacks = list(task.get("seat_fallbacks") or [])
+        fallbacks.append({
+            "at": handover_at,
+            "by": "Supervisor",
+            "seat": "reviewer",
+            "previous": old_reviewer,
+            "current": reviewer,
+            "cause": message,
+            "candidate_sha": task["candidate_sha"],
+        })
+        task["seat_fallbacks"] = fallbacks
+        previous_update = parse_timestamp(task.get("last_update"))
+        if previous_update is not None and previous_update >= parse_timestamp(timestamp):
+            later = previous_update.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+            timestamp = later.isoformat().replace("+00:00", "Z")
 
     if not continuing_failed_evidence:
         task["owner"] = owner
@@ -2664,12 +2732,23 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             state.continuation = ContinuationWrite(*guard_paths, log_entry)
             return
     if transfer:
-        log_entry.update({
-            "previous_owner": old_owner,
-            "claim_snapshot": claim,
-            **{key: task[key] for key in ("owner_transfer_id", "candidate_sha", "candidate_generation",
-                                          "candidate_branch", "merge_sha")},
-        })
+        if transferring_acceptance:
+            log_entry.update({
+                "previous_owner": old_owner,
+                "claim_snapshot": claim,
+                **{key: task[key] for key in ("owner_transfer_id", "candidate_sha", "candidate_generation",
+                                              "candidate_branch", "merge_sha")},
+            })
+        else:
+            log_entry.update({
+                "previous_reviewer": old_reviewer,
+                "claim_snapshot": claim,
+                "review_handover_id": handover_id,
+                "request_id": updated_request["request_id"],
+                "original_reviewer": updated_request["original_reviewer"],
+                "handed_over_at": handover_at,
+                **{key: task[key] for key in ("candidate_sha", "candidate_generation", "candidate_branch", "merge_sha")},
+            })
         transfer.log_entry.update(log_entry)
         state.owner_transfer = transfer
         return

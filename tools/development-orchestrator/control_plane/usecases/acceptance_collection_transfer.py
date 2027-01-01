@@ -28,11 +28,14 @@ from typing import Any
 
 from common import activity_log_archive_dir, normalize_agent_id
 from control_plane.domain.dispatch_policy import (
+    ACCEPTANCE_REVIEW_HANDOVER_FIELDS,
     FAILED_EVIDENCE_HOLD_FIELDS,
     TASK_DISPATCH_HOLD_FIELDS,
     CardNotNamed,
     _candidate_review_authority,
+    _candidate_reviewer_moves,
     _parse_aware_timestamp,
+    _reviewer_seat_intervals,
     _verified_reviewer_seat_chain,
     acceptance_review_snapshot,
     branch_continued_by_owner,
@@ -41,12 +44,15 @@ from control_plane.domain.dispatch_policy import (
     current_approval_id,
     is_failed_evidence_request,
     lease_is_read_only,
+    pending_acceptance_review,
     review_allows_current_merge,
     unsettled_failed_evidence_history_entry,
+    verified_acceptance_review_handover,
 )
 from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
 from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker
 from control_plane.infra.approval_repo import ApprovalRepository
+from control_plane.infra.review_source import _source_independent
 from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
@@ -170,27 +176,8 @@ def evidence_of_another_commit(merge_sha: str, evidence: Mapping[str, Any]) -> s
 
 
 def _reviewer_moves(task: Mapping[str, Any], since: datetime | None = None) -> list[Mapping[str, Any]] | None:
-    """The recorded changes of the reviewer seat of this candidate, or None if the record does not say.
-
-    The records are only ever appended and stay when a new candidate comes. Those of
-    earlier ones stand in front, by Supervisor and in order, and are older than the first
-    change for this one and than anything asked about it, which was at ``since``.
-    """
-    records = task.get("seat_fallbacks")
-    if records is None:
-        return []
-    if not isinstance(records, list) or any(
-            not isinstance(row, Mapping) or row.get("seat") not in ("owner", "waiting_for", "reviewer") for row in records):
-        return None
-    moves, last = [row for row in records if row["seat"] == "reviewer"], None
-    while moves and moves[0].get("candidate_sha") != task.get("candidate_sha"):
-        move = moves.pop(0)
-        at = _parse_aware_timestamp(move.get("at"))
-        if at is None or move.get("by") != "Supervisor" or last and at < last or since and at > since:
-            return None
-        last = at
-    first = _parse_aware_timestamp(moves[0].get("at")) if moves else None
-    return None if moves and last and (first is None or first < last) else moves
+    """The recorded changes of the reviewer seat of this candidate, or None if the record does not say."""
+    return _candidate_reviewer_moves(task, since)
 
 
 def _review_covers_merge(task: Mapping[str, Any]) -> bool:
@@ -200,28 +187,28 @@ def _review_covers_merge(task: Mapping[str, Any]) -> bool:
         {**task, "seat_fallbacks": moves}, allow_reviewer_seat_chain=True)
 
 
-def _was_reviewer(task: Mapping[str, Any], agent: str, since: datetime, until: datetime) -> bool:
+def _was_reviewer(
+    task: Mapping[str, Any],
+    agent: str,
+    since: datetime,
+    until: datetime,
+    *,
+    require_chain: bool = False,
+    earlier_before: datetime | None = None,
+) -> bool:
     """This agent had the reviewer seat of the candidate all that time, by the recorded seat changes.
 
     The seat may have moved on since. That takes nothing away from a decision made in it.
     A reviewer who is back in the seat was not in it all the time, so any recorded change
     has to be part of a complete chain.
     """
-    holder, current = _candidate_review_authority(task), task.get("reviewer")
-    moves = _reviewer_moves(task, since)
-    if holder is None or moves is None:
+    intervals = _reviewer_seat_intervals(task, since=earlier_before or since, require_chain=require_chain)
+    if intervals is None:
         return False
-    if not moves:
-        return agent == holder == current
-    if not _verified_reviewer_seat_chain({**task, "seat_fallbacks": moves}, holder, current):
-        return False
-    start = None
-    for move in (*moves, None):
-        end = _parse_aware_timestamp(move["at"]) if move else None
-        if agent == holder and (start is None or start <= since) and (end is None or until <= end):
-            return True
-        holder, start = move["current"] if move else None, end
-    return False
+    return any(
+        holder == agent and (start is None or start <= since) and (end is None or until <= end)
+        for holder, start, end in intervals
+    )
 
 
 def _is_settled_review(task: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
@@ -238,10 +225,24 @@ def _is_settled_review(task: Mapping[str, Any], request: Mapping[str, Any]) -> b
     if (request["task_id"] != task.get("id") or request["resolved_by"] != request["reviewer"]
             or request["candidate_sha"] != request["reviewed_sha"]):
         return False
+    has_handover = any(key in request for key in ACCEPTANCE_REVIEW_HANDOVER_FIELDS)
     # The decision is about this delivery or about an earlier one, never a mix.
     same = [request[key] == task.get(key) for key in ("candidate_sha", "candidate_generation", "merge_sha")]
     if any(same):
-        return all(same) and _was_reviewer(task, request["reviewer"], requested_at, resolved_at)
+        if not all(same):
+            return False
+        if has_handover:
+            return verified_acceptance_review_handover(task, request, requested_at, until=resolved_at)
+        return _was_reviewer(task, request["reviewer"], requested_at, resolved_at)
+    if has_handover:
+        if any(not isinstance(request.get(key), str) or not request[key].strip()
+               for key in ACCEPTANCE_REVIEW_HANDOVER_FIELDS):
+            return False
+        if request["handed_over_by"] != "Supervisor" or request["handed_over_to"] != request["reviewer"]:
+            return False
+        handed_over_at = _parse_aware_timestamp(request.get("handed_over_at"))
+        if handed_over_at is None or handed_over_at < requested_at or resolved_at < handed_over_at:
+            return False
     return True
 
 
@@ -997,7 +998,104 @@ def _log_segments(log_path: Path) -> set[str]:
     return {name for name in names if name.startswith(f"{log_path.stem}-") and name.endswith(f"{log_path.suffix}.gz")}
 
 
-def _transfer_is_logged(status_file: Path, transfer_id: str, older_segments: Iterable[str]) -> bool:
+def _source_author_conflict(task: Mapping[str, Any], reviewer: str, root: Path, canonical: Canonical) -> bool:
+    """True when ``reviewer`` conflicts with candidate authorship or owner account pools."""
+    handoff = task.get("candidate_review_handoff")
+    if isinstance(handoff, Mapping):
+        submitted = {**task, "owner": handoff.get("owner"), "reviewer": handoff.get("reviewer")}
+        if _source_independent(submitted, reviewer, root) is False:
+            return True
+    elif _source_independent(task, reviewer, root) is False:
+        return True
+    owner_names = _agents([task.get("owner")], canonical) | former_owners(task, canonical)
+    raw_owners = [task.get("owner"), *(task.get("previous_owners") or [])]
+    if isinstance(handoff, Mapping):
+        raw_owners.append(handoff.get("owner"))
+    moves = task.get("seat_fallbacks")
+    if isinstance(moves, list):
+        raw_owners.extend(
+            move.get("previous") for move in moves
+            if isinstance(move, Mapping) and move.get("seat") == "owner"
+            and move.get("candidate_sha") == task.get("candidate_sha")
+        )
+    for name in raw_owners:
+        if isinstance(name, str) and name.strip() and _source_independent({"owner": name}, reviewer, root) is False:
+            return True
+    merge_sha = task.get("merge_sha")
+    candidate_sha = task.get("candidate_sha")
+    if isinstance(merge_sha, str) and isinstance(candidate_sha, str) and merge_sha.strip() and candidate_sha.strip():
+        parents_result = _run_git(root, "rev-list", "--parents", "--max-count=1", merge_sha)
+        if parents_result.returncode == 0:
+            parents = os.fsdecode(parents_result.stdout).split()[1:]
+            if parents:
+                log_result = _run_git(root, "log", "--format=%B", f"{parents[0]}..{candidate_sha}")
+                if log_result.returncode == 0:
+                    reviewer_ids = _agents([reviewer], canonical)
+                    for tag in re.findall(r"^LLM-Agent:[ \t]*(.+?)\s*$", os.fsdecode(log_result.stdout), re.I | re.M):
+                        if _agents([tag], canonical) & reviewer_ids:
+                            return True
+                        if _source_independent({"owner": tag}, reviewer, root) is False:
+                            return True
+    return False
+
+
+def acceptance_review_handover_block(task: Any, canonical: Canonical) -> str | None:
+    """Why this record alone rules out handing over a pending acceptance review, or None."""
+    if not isinstance(task, Mapping):
+        return "there is no task record"
+    if task.get("status") != "acceptance":
+        return "the task is not in acceptance"
+    request = task.get("acceptance_review_request")
+    if is_failed_evidence_request(request):
+        return "failed_evidence requests follow their own rules"
+    if pending_acceptance_review(task) is None:
+        return "it has no valid pending acceptance review request for the current candidate"
+    history = task.get("acceptance_review_history")
+    if (history is not None and not isinstance(history, list)
+            or unsettled_failed_evidence_history_entry(task) is not None):
+        return "its acceptance review history is not settled"
+    if any(str(key).startswith(("quick_check_", "full_check_")) for key in task) and (
+            task.get("full_check_status") != "success"):
+        return "the full check of its candidate has not passed"
+    approver = _candidate_review_authority(task)
+    if approver is None or current_approval_id({**task, "reviewer": approver}) is None:
+        return "it has no approval by its independent reviewer for this candidate generation"
+    moves = _reviewer_moves(task)
+    if moves is None:
+        return "its reviewer seat chain is malformed"
+    if (moves or task.get("reviewer") != approver) and not _verified_reviewer_seat_chain(
+            {**task, "seat_fallbacks": moves}, approver, task["reviewer"]):
+        return "its reviewer seat chain is incomplete"
+    previous = task.get("previous_owners") or []
+    if not isinstance(previous, list) or any(not isinstance(name, str) for name in previous):
+        return "its previous_owners record is malformed"
+    if (_agents([task["reviewer"]], canonical) | _reviewers_on_record(task, canonical)) & former_owners(task, canonical):
+        return "its reviewer is a previous implementation owner"
+    if reviewed_by(task, task["owner"], canonical):
+        return f"its owner {task['owner']} reviewed this candidate, and a previous owner cannot be its reviewer"
+    required = task.get("required_acceptance")
+    evidence = task.get("acceptance_evidence") or {}
+    if (not isinstance(required, list) or not isinstance(evidence, Mapping)
+            or not any(str(key).strip() and not str(evidence.get(key) or "").strip() for key in required)):
+        return "it has no outstanding required acceptance"
+    mismatched = evidence_of_another_commit(task["merge_sha"], evidence)
+    if mismatched:
+        return f"its acceptance evidence {mismatched} does not match its merge"
+    held = _holds(task)
+    if held:
+        return f"it is held by {', '.join(held)}"
+    return None
+
+
+def _transfer_identity(log_entry: Mapping[str, Any]) -> tuple[str, str]:
+    if "owner_transfer_id" in log_entry:
+        return "owner_transfer_id", log_entry["owner_transfer_id"]
+    return "review_handover_id", log_entry["review_handover_id"]
+
+
+def _transfer_is_logged(
+    status_file: Path, transfer_id: str, older_segments: Iterable[str], *, key: str = "owner_transfer_id",
+) -> bool:
     """Whether a whole line of the log has the entry of this transfer, also after a rotation moved it.
 
     A segment that was there before the transfer cannot have it. Any other has to be readable.
@@ -1009,7 +1107,7 @@ def _transfer_is_logged(status_file: Path, transfer_id: str, older_segments: Ite
         for line in lines:
             if needle in line and _is_json_object(line):
                 entry = json.loads(line)
-                if entry.get("type") == "reassign" and entry.get("owner_transfer_id") == transfer_id:
+                if entry.get("type") == "reassign" and entry.get(key) == transfer_id:
                     return True
         return False
 
@@ -1041,7 +1139,7 @@ def recoverable_commit(status_file: Path, log_entry: Mapping[str, Any]) -> Itera
     ``finish_interrupted_transfer`` settles the transfer in the next command.
     """
     pending, former = _pending_transfer_path(status_file), _former_board_path(status_file)
-    transfer_id = log_entry["owner_transfer_id"]
+    id_key, transfer_id = _transfer_identity(log_entry)
     try:
         former.unlink(missing_ok=True)
         segments = _log_segments(_audit_log_path(status_file))
@@ -1056,7 +1154,7 @@ def recoverable_commit(status_file: Path, log_entry: Mapping[str, Any]) -> Itera
     except BaseException as exc:
         error = exc
     try:
-        logged = _transfer_is_logged(status_file, transfer_id, segments)
+        logged = _transfer_is_logged(status_file, transfer_id, segments, key=id_key)
         if not logged:
             os.replace(former, status_file)
     except OSError as exc:
@@ -1098,12 +1196,20 @@ def finish_interrupted_transfer(
                     _end_open_line(fd)
         if transferring:
             entry, found = json.loads(pending.read_text(encoding="utf-8"))
-            transfer_id, segments = entry["owner_transfer_id"], found["older_segments"]
-            if (not _transfer_is_logged(status_file, transfer_id, segments)
-                    and any(isinstance(row, Mapping) and row.get("owner_transfer_id") == transfer_id
+            id_key, transfer_id = _transfer_identity(entry)
+            segments = found["older_segments"]
+
+            def on_board(row: Mapping[str, Any]) -> bool:
+                if id_key == "owner_transfer_id":
+                    return row.get("owner_transfer_id") == transfer_id
+                req = row.get("acceptance_review_request")
+                return isinstance(req, Mapping) and req.get("handover_id") == transfer_id
+
+            if (not _transfer_is_logged(status_file, transfer_id, segments, key=id_key)
+                    and any(isinstance(row, Mapping) and on_board(row)
                             for row in state.get("tasks") or [])):
                 append_log(entry)
-                if not _transfer_is_logged(status_file, transfer_id, segments):
+                if not _transfer_is_logged(status_file, transfer_id, segments, key=id_key):
                     raise OSError("the activity log did not keep its entry")
             _forget_transfer(status_file)
     except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -1126,6 +1232,68 @@ def prepare_owner_transfer(
 
     verify()
     return OwnerTransfer(log_entry, append_log, state_file, approval_file, verify)
+
+
+def prepare_reviewer_handover(
+    state: Mapping[str, Any], task: Mapping[str, Any], *,
+    log_entry: dict[str, Any], append_log: Callable[[], None], status_file: Path,
+) -> OwnerTransfer:
+    """Refuse handing over a review while any worker, pause, or pending approval is outstanding."""
+    state_file, approval_file, _event_queue = _resolve_runtime_guard_paths(status_file, os.environ)
+
+    def verify() -> None:
+        guard_idle_runtime(state, task, state_file, approval_file, status_file)
+
+    verify()
+    return OwnerTransfer(log_entry, append_log, state_file, approval_file, verify)
+
+
+def guard_acceptance_review_handover(
+    state: Mapping[str, Any],
+    task: Mapping[str, Any],
+    *,
+    owner: str,
+    reviewer: str,
+    message: str,
+    merge_status: str,
+    root: Path,
+    canonical: Canonical,
+) -> None:
+    """Refuse unless only the reviewer of a pending acceptance review changes."""
+    task_id = task["id"]
+
+    def refuse(reason: str) -> None:
+        raise SystemExit(f"Cannot hand over acceptance review of {task_id}: {reason}")
+
+    missing = [name for name in ("TASK_EXPECTED_OWNER", "TASK_EXPECTED_REVIEWER", "TASK_CLAIM_SNAPSHOT")
+               if not os.environ.get(name, "").strip()]
+    if missing:
+        refuse(f"{', '.join(missing)} must bind the observed task")
+    conflicting = [name for name in CONFLICTING_INPUTS if os.environ.get(name, "").strip()]
+    if conflicting:
+        refuse(f"{', '.join(conflicting)} cannot be combined with it")
+    if not message.strip():
+        refuse("a handover reason is required")
+    if owner != task["owner"]:
+        refuse("the owner must stay the same")
+    if reviewer == task["reviewer"]:
+        refuse(f"{reviewer} is already reviewing it")
+    reason = acceptance_review_handover_block(task, canonical)
+    if reason:
+        refuse(reason)
+    if worked_on_it(task, reviewer, canonical):
+        refuse(f"{reviewer} worked on this delivery and cannot review it")
+    if not task_is_dispatch_eligible_for_agent({**task, "reviewer": reviewer}, reviewer, "reviewer"):
+        refuse(f"{reviewer} is outside task eligibility")
+    if _source_author_conflict(task, reviewer, root, canonical):
+        refuse(f"{reviewer} is not source-independent of this delivery")
+    if any(isinstance(row, Mapping) and row.get("task_id") == task_id
+           and row.get("status") not in CLOSED_BLOCKER_STATUSES for row in state.get("blockers") or []):
+        refuse("it has an open blocker")
+    if merge_status != "verified":
+        refuse(f"merge {task['merge_sha']} is not verified on the integration trunk ({merge_status})")
+    if not merge_contains_candidate(task, root):
+        refuse(f"merge {task['merge_sha']} is not the merge of candidate {task['candidate_sha']}")
 
 
 def guard_acceptance_transfer(
