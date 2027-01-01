@@ -793,6 +793,7 @@ test("without the acceptor role the drawer has no decision controls", async t =>
   const ui = openCase(t, { identity: { ...staff, roles: ["contract_operator", "cms_operator"] } });
   await ui.waitFor("待授權承接人處理");
   assert.equal(submitButton(ui), null);
+  await ui.waitFor("轉授權角色接手");
 });
 
 test("the case names its blocker, its owner and the contracts that stay, and the member sees no internal reason", async t => {
