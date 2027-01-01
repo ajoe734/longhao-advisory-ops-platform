@@ -3434,3 +3434,79 @@ run_renewal_cases -rs qa/test_ux_v5_opportunity.py
 run_renewal_cases -rs tests/modules/ownership_pool/test_{consumer,ux5_postgres_recovery}.py
 node --check apps/admin/tests/subscription-layout.test.mjs
 ```
+
+### 11.83 S04.2 無權限時轉派授權承接人
+
+退修來源為 acceptance review `8d6473699568413fba0520e45a60a2b5`，候選 `d2a9d18f171290a4c7939493e2802b040c4a9193`，合併 `18fa6b77ae42e27f3bc12a7f709d011ba43b42c8`。Windows Chrome zh-TW 53049314545／18364438433 與 53003279591／18344469040 為前輪 12 過 1 敗。依設計 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2` 的 S04_2.txt 76–78、States.txt §2.2 及 screen-acceptance.json 修補 §8.3、§11.51、§11.65 的轉派缺口。UC-04-A 至 D 其餘步驟、例外及未解項沿用 §11.51 與 §11.80–82。
+
+本輪 dev 基底 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`。程式與測試提交 `3a01357a6de65766261014f6d47b2cbae57863cb`，最終含此紀錄的 SHA 見 PR head 與 handoff。Python 3.12.3、Node 22.23.5。下列路徑相對於儲存庫根目錄。
+
+|觸發情境|正式路徑與修改|舊版重現與本版結果|限制|
+|---|---|---|---|
+|非承接人開啟 S04.2|apps/admin/src/screens/subscriptions.tsx → onboarding.tsx AcceptanceScreen → features/contracts_entitlements/AcceptanceWorkbench.tsx → StatePanel.transfer。contract_operator 開抽屜後才讀原案，保留「待授權承接人處理」及財會不可替代提示，無決定按鈕。|原候選加單一斷言的 c911b8cd 執行 D0 退出 1，missing 轉授權角色接手。修後 D0 與 D 通過。另一次合跑發現未開抽屜即多讀兩次，CaseDrawer 首開才掛載後 D 全過。|JSDOM 使用合成 HTTP，實際 React、FetchM02Api 與按鈕。|
+|轉派與資格|apps/api/src/modules/contracts_entitlements/http.py 的 POST /applications/{application_id}/company-acceptance/transfers → service.py transfer_company_acceptance。只收 transfer_id，plugin.py 的同租戶人員名冊選首位合格 company_acceptor，排除本人、財會、條款製作與核准人。repository.py 以租戶、申辦、版本唯一記錄。|8ee79a13 加 P 的首例退出 1，路由 404。75656ab1 執行 P 通過，含 403、跨租戶、無合格人、已決案、428、412、重播、不同內容同鍵、稽核失敗回滾。無新增決策、契約。|沿用 M02 InMemoryRepository 與合成名冊。尚待正式有效職務目錄及持久化，無 migration 或 PG 驗收。|
+|結果未知與失敗|useAcceptanceTransfer.tsx 用 commandReservation 保存原操作，403 明確拒絕，412 重讀版本，網路或 5xx 只 GET company-acceptance?transfer_id= 原筆，核對租戶、申辦、客戶、原版本、操作者與轉派 ID。|D 驗錯筆不解鎖、正確回執復原、連按只寫一次。P 驗查回及 application.acceptance_transferred 與 audit、receipt 同交易。|事件供 M02 原案查閱，未接外部通知。未查得回執時保留待查，不重送。|
+|operational_acceptance_sha|見 PR 與候選生命週期|尚無本版合併及營運驗收 SHA|待同版獨審及完整 CI|
+|ux_v5_acceptance_report|apps/admin/tests/subscription-layout.test.mjs，zh-TW 1440×900、1280×800，鍵盤轉派、成功、403、412、503 及斷線查回|L 僅語法通過|VM 禁止啟動瀏覽器與伺服器，待 hosted Chrome 及 Windows 驗收，不沿用前輪結果|
+
+```bash
+# D0 原版重現與新版窄測
+node --test --test-name-pattern='without the acceptor role' apps/admin/tests/subscription-change.test.mjs
+# P
+python3 -m pytest -q tests/modules/ux5_subscription -k acceptance_transfer -x
+# D
+node --test apps/admin/tests/subscription-change.test.mjs tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs
+# L
+node --check apps/admin/tests/subscription-layout.test.mjs
+npm run typecheck --prefix apps/admin
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_contracts.py
+python3 scripts/validate_docs.py
+python3 -m pytest -q tests/modules/contracts_entitlements tests/modules/subscriptions
+python3 -m pytest -q qa/test_ux_v5_subscriptions.py
+# 以下僅供授權 hosted 環境
+(cd apps/admin && npm run build && GITHUB_ACTIONS=true node --test tests/subscription-layout.test.mjs)
+```
+
+本版上述本機命令均退出 0。D0 1 過，P 2 過、105 未選，D 137 過。L、型別、產生器一致性、契約（360 操作、705 schemas、84 事件）、文件均過。新增操作、查詢參數及可選轉派回執，保留既有決策格式。產生器修改後、產物更新前一致性檢查曾指出 OpenAPI 及 registry 差異，重新產生後通過。模組與 QA 首次合跑因同名 conftest 匯入衝突退出 2，拆開後模組 95 過、QA 21 過，僅 TestClient 棄用警告。上述均無略過。
+
+#### 11.83.1 PR #782 快檢回歸
+
+`5801aa4762ab222c8d3a20d44bd52ffa488e9e29` 的 [53084961966／164383110750](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53084961966/job/164383110750) 退出 1，ux5_subscription 107 過，其他模組五敗。以下修正提交 `0470b3b3554eda6497566a8a87d89dd93ddab86a` 取代上節的程式提交，含紀錄的 SHA 見 PR head。
+
+|失敗|定位及修正|本地重跑|
+|---|---|---|
+|CRM、M01 與 M01 PG 收到跳號卻 applied|event_ordering.requires_contiguous_sequence 依 registry 判定完整訂閱，轉派共用 application 會讓原訂戶變為部分訂戶。api/build_contracts.py 與 M02 service 改用 acceptance_transfer、轉派 ID、版本 1，保留原事件訂閱。|下列 CRM、M01 各 1 過，P 2 過含獨立序號。M01 PG 待 hosted。|
+|稽核補丁無法套用|project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch 更新 schema-index.json 首段與新增兩個 schema 的計數。|git apply --check 及隔離整合測試 1 過。首次漏設 PYTHONPATH 匯入失敗，補上本工作樹路徑後通過。|
+|M14 匯出預期 ready 實得 expired|最後一行在本機同樣退出 1。原 dev 測試固定到期日 2027-01-01T00:00:00Z，財會程式及測試相對 dev 零差異。#760 的 ea3c617c 改用相對日期，未合入 dev，test_m14_uat.py 不在本輪範圍。|已向 Supervisor 提報，沒有放寬過期判斷。|
+
+除最後一行外以下均退出 0，另重跑 §11.83 的產生器一致性、契約及文件均退出 0。
+
+```bash
+python3 -m pytest -q tests/modules/crm/test_crm_contract_worker_http.py::test_consumer_holds_sequence_gap_for_retry
+python3 -m pytest -q tests/modules/customer_identity_application/test_contract_worker_http.py::test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap
+git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch
+PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host
+python3 -m pytest -q tests/modules/finance_control/test_m14_uat.py::test_uat_m14_010_evidence_export_manifest_traces_audit_chain
+```
+
+#### 11.83.2 同步 #760 後重驗
+
+#782 原候選 `1304b06802f88a8d7d42c7c09907ad4db1fd86ac` 的[快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53092009007/job/164405446248)僅餘 M14 失敗。合入 dev `efd828345f0b1e9db5bf5160c37717c4bb167c79` 後程式提交為 `5f2a427166598b6082e161974b448e72865f83c5`。含本紀錄的候選與快檢見 #782 和 handoff。
+
+|驗收項|定位與結果|限制|
+|---|---|---|
+|M14 匯出到期|§11.83.1 最後一行加 `--tb=short`，舊版 :679 expired ≠ ready，退出 1。#760 的 test_uat_m14_010_evidence_export_manifest_traces_audit_chain 改以 utc_now() 加一天建立合成測資，同例 1 過退出 0。本 PR 相對新 dev 未更動財會程式或測資。|未變更到期規則。|
+|operational_acceptance_sha|以下同樹測試均通過，未新增 migration。|待本候選獨審、完整 CI、合併及營運驗收。|
+|ux_v5_acceptance_report|§11.83 S04.2 轉派及 UC-04 回歸，保留前輪未驗項。|本 VM 未執行 PG、瀏覽器或外部接線，1440×900 繁中操作待 hosted 驗證。|
+
+以 `git merge-tree --write-tree 1304b068 130ea4dd` 產生並用 git archive 解出，與 `git rev-parse 5f2a4271^{tree}` 同為 `8519d8932697095a639953e0678fb3ec2e6ee96f`。在解出目錄依序執行，各退出 0，123、95、21 過，無略過，僅 TestClient 棄用警告。
+
+```bash
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python3 -m pytest -q --tb=short tests/modules/finance_control/test_m14_uat.py tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements tests/modules/subscriptions
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py
+```
+
+工作樹另重跑 §11.83 的 L、型別、產生器一致性、契約（360 操作、705 schemas、84 事件）、文件及 §11.83.1 的 git apply --check，均退出 0。

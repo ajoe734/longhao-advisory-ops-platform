@@ -1,0 +1,25 @@
+{
+  "event_id": "906338f2-d788-53d8-a88b-4dddcd2de567",
+  "event_type": "application.acceptance_transferred",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M02",
+  "aggregate_type": "acceptance_transfer",
+  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "application.acceptance_transferred:synthetic-1",
+  "classification": "customer_confidential",
+  "payload_sha256": "0a5e6bd45a76a3c38605ab1b157c4ad3a286baac451881c984bee9dd3363047b",
+  "payload": {
+    "transfer_id": "639e043d-739e-55f3-b946-02ae4b54dbdc",
+    "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+    "application_version": 1,
+    "assignee_id": "594b215c-f3c7-5704-a40e-f72310f3e544",
+    "transferred_by": "23f86c55-9495-584f-bf17-ebd47b63deb4"
+  }
+}

@@ -1,8 +1,10 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 703,
+  "schema_count": 705,
   "schemas": [
+    "AcceptanceTransfer",
+    "AcceptanceTransferRequest",
     "AccessTicket",
     "AccountingExport",
     "AccountingExportPage",
