@@ -3434,3 +3434,38 @@ run_renewal_cases -rs qa/test_ux_v5_opportunity.py
 run_renewal_cases -rs tests/modules/ownership_pool/test_{consumer,ux5_postgres_recovery}.py
 node --check apps/admin/tests/subscription-layout.test.mjs
 ```
+
+### 11.83 S04.2 無權限時轉派授權承接人
+
+退修來源為 acceptance review `8d6473699568413fba0520e45a60a2b5`，候選 `d2a9d18f171290a4c7939493e2802b040c4a9193`，合併 `18fa6b77ae42e27f3bc12a7f709d011ba43b42c8`。Windows Chrome zh-TW 53049314545／18364438433 與 53003279591／18344469040 為前輪 12 過 1 敗。依設計 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2` 的 S04_2.txt 76–78、States.txt §2.2 及 screen-acceptance.json 修補 §8.3、§11.51、§11.65 的轉派缺口。UC-04-A 至 D 其餘步驟、例外及未解項沿用 §11.51 與 §11.80–82。
+
+本輪 dev 基底 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`。程式與測試提交 `3a01357a6de65766261014f6d47b2cbae57863cb`，最終含此紀錄的 SHA 見 PR head 與 handoff。Python 3.12.3、Node 22.23.5。下列路徑相對於儲存庫根目錄。
+
+|觸發情境|正式路徑與修改|舊版重現與本版結果|限制|
+|---|---|---|---|
+|非承接人開啟 S04.2|apps/admin/src/screens/subscriptions.tsx → onboarding.tsx AcceptanceScreen → features/contracts_entitlements/AcceptanceWorkbench.tsx → StatePanel.transfer。contract_operator 開抽屜後才讀原案，保留「待授權承接人處理」及財會不可替代提示，無決定按鈕。|原候選加單一斷言的 c911b8cd 執行 D0 退出 1，missing 轉授權角色接手。修後 D0 與 D 通過。另一次合跑發現未開抽屜即多讀兩次，CaseDrawer 首開才掛載後 D 全過。|JSDOM 使用合成 HTTP，實際 React、FetchM02Api 與按鈕。|
+|轉派與資格|apps/api/src/modules/contracts_entitlements/http.py 的 POST /applications/{application_id}/company-acceptance/transfers → service.py transfer_company_acceptance。只收 transfer_id，plugin.py 的同租戶人員名冊選首位合格 company_acceptor，排除本人、財會、條款製作與核准人。repository.py 以租戶、申辦、版本唯一記錄。|8ee79a13 加 P 的首例退出 1，路由 404。75656ab1 執行 P 通過，含 403、跨租戶、無合格人、已決案、428、412、重播、不同內容同鍵、稽核失敗回滾。無新增決策、契約。|沿用 M02 InMemoryRepository 與合成名冊。尚待正式有效職務目錄及持久化，無 migration 或 PG 驗收。|
+|結果未知與失敗|useAcceptanceTransfer.tsx 用 commandReservation 保存原操作，403 明確拒絕，412 重讀版本，網路或 5xx 只 GET company-acceptance?transfer_id= 原筆，核對租戶、申辦、客戶、原版本、操作者與轉派 ID。|D 驗錯筆不解鎖、正確回執復原、連按只寫一次。P 驗查回及 application.acceptance_transferred 與 audit、receipt 同交易。|事件供 M02 原案查閱，未接外部通知。未查得回執時保留待查，不重送。|
+|operational_acceptance_sha|見 PR 與候選生命週期|尚無本版合併及營運驗收 SHA|待同版獨審及完整 CI|
+|ux_v5_acceptance_report|apps/admin/tests/subscription-layout.test.mjs，zh-TW 1440×900、1280×800，鍵盤轉派、成功、403、412、503 及斷線查回|L 僅語法通過|VM 禁止啟動瀏覽器與伺服器，待 hosted Chrome 及 Windows 驗收，不沿用前輪結果|
+
+```bash
+# D0 原版重現與新版窄測
+node --test --test-name-pattern='without the acceptor role' apps/admin/tests/subscription-change.test.mjs
+# P
+python3 -m pytest -q tests/modules/ux5_subscription -k acceptance_transfer -x
+# D
+node --test apps/admin/tests/subscription-change.test.mjs tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs
+# L
+node --check apps/admin/tests/subscription-layout.test.mjs
+npm run typecheck --prefix apps/admin
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_contracts.py
+python3 scripts/validate_docs.py
+python3 -m pytest -q tests/modules/contracts_entitlements tests/modules/subscriptions
+python3 -m pytest -q qa/test_ux_v5_subscriptions.py
+# 以下僅供授權 hosted 環境
+(cd apps/admin && npm run build && GITHUB_ACTIONS=true node --test tests/subscription-layout.test.mjs)
+```
+
+本版上述本機命令均退出 0。D0 1 過，P 2 過、105 未選，D 137 過。L、型別、產生器一致性、契約（360 操作、705 schemas、84 事件）、文件均過。新增操作、查詢參數及可選轉派回執，保留既有決策格式。產生器修改後、產物更新前一致性檢查曾指出 OpenAPI 及 registry 差異，重新產生後通過。模組與 QA 首次合跑因同名 conftest 匯入衝突退出 2，拆開後模組 95 過、QA 21 過，僅 TestClient 棄用警告。上述均無略過。
