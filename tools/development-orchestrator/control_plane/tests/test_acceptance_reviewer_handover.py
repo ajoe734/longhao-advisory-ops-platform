@@ -779,7 +779,11 @@ class ManagementHandoverProbeTests(AcceptanceCollectionBoard):
         msg = f"Continue {req_id} on {cand_sha}"
         self.assertLessEqual(len(msg), 280)
         self.check_installed_refusal(REVIEWER, msg, "unchanged assignment")
-        result = self.transfer(OLD, REVIEWER, msg)
+        # A release checkout has no live roster. Only supply the fixture identities,
+        # leaving the Git attribution and reviewer independence checks in place.
+        agents = {name.lower(): {"display_name": name} for name in (OLD, REVIEWER)}
+        with mock.patch("control_plane.infra.review_source.load_config", return_value={"agents": agents}):
+            result = self.transfer(OLD, REVIEWER, msg)
         self.assertTrue(result.ok, result.error)
         continuation = current_engineering_continuation(self.task())
         self.assertIsNotNone(continuation)
