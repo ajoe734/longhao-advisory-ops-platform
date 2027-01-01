@@ -163,7 +163,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await dialog.waitFor({ state: "hidden" });
     assert.ok(await opener.evaluate((node) => node === document.activeElement), "focus returns to where the drawer was opened");
 
-    // The same pending case is read-only for an operator without company_acceptor.
+    // An operator may route the pending case but cannot decide it.
     const operator = await visit("contract-operator", "/applications/" + appId);
     await operator.page.getByRole("button", { name: "處理公司承接決定" }).click();
     const denied = operator.page.getByRole("dialog", { name: "公司承接／退回／不承接決定" });
@@ -173,7 +173,59 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await drawerFits(denied);
     await check(operator.page, "S04.2-denied");
     assert.deepEqual(operator.posts, []);
+    const transfer = denied.getByRole("button", { name: "轉授權角色接手" });
+    const writes = [];
+    let receipt;
+    await operator.page.route("**/company-acceptance/transfers", route => {
+      const request = route.request();
+      writes.push(request.headers());
+      const status = [403, 412, 503][writes.length - 1];
+      receipt = { transfer_id: request.postDataJSON().transfer_id, application_id: appId,
+        application_version: 7, transferred_by: uid(91), assignee_id: uid(90) };
+      return route.fulfill({ status, json: { status, code: "transfer_error", detail: "合成錯誤" } });
+    });
+    for (const message of ["轉派遭拒", "申辦內容已改變"]) {
+      await transfer.press("Enter");
+      await denied.getByText(message, { exact: false }).waitFor();
+      assert.equal(await transfer.count(), 0);
+      await denied.getByRole("button", { name: "重載版本" }).click();
+    }
+    await transfer.press("Enter");
+    await denied.getByText(/轉派結果未知/).waitFor();
+    assert.equal(await transfer.count(), 0);
+    await operator.page.route(url => url.pathname === `/api/v1/applications/${appId}/company-acceptance`
+      && url.searchParams.get("transfer_id") === receipt.transfer_id, route =>
+      route.fulfill({ json: { ...review, transfer: receipt }, headers: { ETag: '"7"' } }));
+    await denied.getByRole("button", { name: "查詢原筆轉派" }).click();
+    await denied.getByText(/已轉派授權承接人/).waitFor();
+    assert.equal(writes.length, 3);
+    assert.ok(writes.every(headers => headers["if-match"] === '"7"' && headers["idempotency-key"]));
+    assert.deepEqual(operator.posts, []);
+    await drawerFits(denied);
     await operator.page.close();
+
+    for (const offline of [false, true]) {
+      const attempt = await visit("contract-operator", "/applications/" + appId);
+      let original;
+      let count = 0;
+      await attempt.page.route("**/company-acceptance/transfers", route => {
+        count++;
+        original = { ...receipt, transfer_id: route.request().postDataJSON().transfer_id };
+        return offline ? route.abort("connectionreset") : route.fulfill({ json: original });
+      });
+      await attempt.page.getByRole("button", { name: "處理公司承接決定" }).click();
+      await attempt.page.getByRole("button", { name: "轉授權角色接手" }).click();
+      if (offline) {
+        await attempt.page.getByText(/轉派結果未知/).waitFor();
+        await attempt.page.route(url => url.searchParams.get("transfer_id") === original.transfer_id, route =>
+          route.fulfill({ json: { ...review, transfer: original }, headers: { ETag: '"7"' } }));
+        await attempt.page.getByRole("button", { name: "查詢原筆轉派" }).click();
+      }
+      await attempt.page.getByText(/已轉派授權承接人/).waitFor();
+      assert.equal(count, 1);
+      assert.equal(await attempt.page.getByRole("radio").count(), 0);
+      await attempt.page.close();
+    }
 
     // S04.1 with the entitlement active but the website unconfirmed.
     const waiting = await visit("contract-operator", "/applications/" + appId, unavailable);

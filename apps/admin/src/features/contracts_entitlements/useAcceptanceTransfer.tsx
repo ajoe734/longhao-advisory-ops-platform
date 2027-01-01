@@ -8,6 +8,10 @@ import type { AcceptanceReview, AcceptanceTransfer } from "./types";
 type Marker = { id: string; version: number };
 type Result = { scope: string; message: string; receipt?: AcceptanceTransfer };
 
+function focusResult(node: HTMLParagraphElement | null) {
+  if (node?.closest("dialog[open]")) node.focus();
+}
+
 export function useAcceptanceTransfer(api: FetchM02Api, operator: string, row: AcceptanceReview | null,
   check: (response: Versioned<AcceptanceReview>, id: string) => AcceptanceReview, reload: () => void) {
   const scope = operator && row ? scopeOf(row) + ":transfer:" + operator : null;
@@ -16,7 +20,7 @@ export function useAcceptanceTransfer(api: FetchM02Api, operator: string, row: A
   const [checking, setChecking] = useState(false);
   if (!scope || !row) return undefined;
 
-  const matches = (receipt: AcceptanceTransfer | null | undefined, marker: Marker) =>
+  const matches = (receipt: AcceptanceTransfer | null | undefined, marker: Marker)  : receipt is AcceptanceTransfer =>
     receipt?.application_id === row.id && receipt.application_version === marker.version
     && receipt.transferred_by === operator && receipt.transfer_id === marker.id && evidenceUuid.test(receipt.assignee_id);
 
@@ -35,22 +39,22 @@ export function useAcceptanceTransfer(api: FetchM02Api, operator: string, row: A
         const original = check(await api.getAcceptanceReview(row.id, marker.id), row.id);
         if (original.tenant_id !== row.tenant_id || original.customer_id !== row.customer_id
           || !matches(original.transfer, marker)) throw new Error();
-        setResult({ scope, receipt: original.transfer!, message: "" });
+        setResult({ scope, receipt: original.transfer, message: "" });
         clearReservation(scope);
       } catch {
         setResult({ scope, message: "尚無可核對的回執，請稍後再查。" });
       } finally { setChecking(false); }
     };
-    return { status: <p role="alert">轉派結果未知，勿重送。原版本 {marker.version} · 原操作 {marker.id}
+    return { status: <p tabIndex={-1} ref={focusResult} role="alert">轉派結果未知，勿重送。原版本 {marker.version} · 原操作 {marker.id}
       {result?.scope === scope && result.message}
       <button type="button" disabled={checking} onClick={lookup}>查詢原筆轉派</button></p> };
   }
 
   const current = result?.scope === scope ? result : undefined;
   const receipt = current?.receipt ?? row.transfer;
-  if (receipt) return { status: <p role="status">已轉派授權承接人 {receipt.assignee_id}（版本 {receipt.application_version}）
+  if (receipt) return { status: <p key={receipt.transfer_id} tabIndex={-1} ref={focusResult} role="status">已轉派授權承接人 {receipt.assignee_id}（版本 {receipt.application_version}）
     · 轉派編號 {receipt.transfer_id}。轉派不代表公司承接。</p> };
-  if (current?.message) return { status: <p role="alert">{current.message}
+  if (current?.message) return { status: <p tabIndex={-1} ref={focusResult} role="alert">{current.message}
     <button type="button" onClick={() => { setResult(undefined); reload(); }}>重載版本</button></p> };
   if (!row.customer_signature_id || row.contract_id || row.company_accepted_at
     || !["customer_signed", "due_diligence_pending", "review_in_progress"].includes(row.state)
