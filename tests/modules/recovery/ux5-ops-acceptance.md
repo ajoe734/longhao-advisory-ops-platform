@@ -581,3 +581,46 @@ python -m pytest -q tests/modules/recovery/test_ux5_finance_restore_drill.py --r
 | G17 與 operational_acceptance_sha | 合併樹退出 1，13 過、1 敗。test_approved_restore_changed_key_must_never_pay_twice 第 67 行拋出 DuplicateApprovedRefund。合成付款端依序查詢並送出 provider-key-1、provider-key-2，結果 accounting_adjusted，僅 1 筆分錄。#760 的 finance_control/service.py 第 1682–1684、1752–1753 行仍允許 approved 無原鍵時將新鍵查無視為首次送出。須由退款模組修正，保留原 G17 邊界與 hosted PG16 六列要求，未登錄。 |
 | UC-21-F 與 ux_v5_acceptance_report | OPS 在缺少 dist/index.html 時兩個測試檔無法載入。依上文建置後，語法、建置、DOM 35 項及 RECEIPTS=1 三項均退出 0，無略過。未跑 Edge 或人工核圖，政策仍待核定，未登錄。 |
 | OPS 回歸 | ae05e836 執行 `python -m pytest -q tests/modules/recovery qa/test_ux_v5_ops.py -rs`，退出 0，932 過、19 項 hosted PostgreSQL 限定略過、1 項預期失敗、3 則警告，耗時 1432.20 秒。測試期間僅補此文件，未改產品、契約或 migration。 |
+
+### 2027-01-01　PR #780 合入 #760 後的正式分支重驗
+
+原工作樹 `codex2/ux5-ops` 的 `418c0b149676a3ca6687d97399e9a5f790585c63` 保留已發布的 `43b1789000b458fe0d9349e506dea75f51ce7b40` 及其後六筆提交。正常合併 dev `efd828345f0b1e9db5bf5160c37717c4bb167c79` 後，以下執行版為 **`4d3b6ddf20e1546e8efd03a3994acd44479317e2`**。相對 dev 僅有 OPS journeys.mjs 與本文，未改產品、契約、正式 migration 或平行卡工具。後續只補本文，交審 SHA 由 #780 與看板鎖定。
+
+從工作樹根目錄使用專案虛擬環境、Node 22.23.5 與隔離 PostgreSQL 16.2。分檔回歸與 G17 揭露命令各自執行，兩者的案例數不可相加。
+
+```bash
+source ../../../../.venv/bin/activate
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python -m pytest -q tests/modules/finance_control/test_m14_uat.py::test_uat_m14_010_evidence_export_manifest_traces_audit_chain
+npm --prefix apps/admin run build
+node --check apps/admin/tests/ux5/UX5-OPS/journeys.mjs
+node --test tests/modules/recovery/ux5-{governance-queues,vendor-workbench}.test.mjs
+printf '%s\n' tests/modules/recovery/test*.py qa/test_ux_v5_ops.py | xargs -P4 -n1 python -m pytest -q -rs --tb=short
+python -m pytest -q tests/modules/recovery/test_ux5_finance_restore_drill.py --runxfail --tb=short
+```
+
+| 觸發情境 | 結果及核對位置 |
+| --- | --- |
+| #780 的 M14_010 到期 | 舊版 expired，合併後指定節點 1 過，退出 0。解除等待 #760。 |
+| UC-21-F 查核前退出、誤連他案 | build、語法及 DOM 均退出 0，35 過、0 敗、0 略過。沿用上文 RECEIPTS=1 探針，將 const fixed 改為本節完整執行版，退出 0，3 過。b4303a8f 誤收錯案。新版 exercise 的 vendorAction 核對同案及逐版回執，退出前讀取本案明細及符合 revision、digest 的 eligible 回覆。正常四筆寫入、四個狀態至「僅已停付」，錯案在第四張前拒絕。1440×900 正式 App、JSDOM、TestClient 與合成資料。保留建置 chunk 大小及套件棄用警告。 |
+
+#### G17 交 UX5-REFUND 原線
+
+本次揭露命令退出 **1**，13 過、1 敗、0 略過。A、B 為合成端 provider-key-1、provider-key-2，次數包含備份後的首次送出。各列均驗證 forbidden、resource_not_found 拒絕。下表僅計本次本機實跑，沒有沿用暫時合併樹。
+
+| 還原狀態 | 重試鍵 | 查詢順序 | 送出順序 | 本機斷言 | 同版 hosted PG16 |
+| --- | --- | --- | --- | --- | --- |
+| approved | A | A、A | A | 過，已調帳 | 未跑 |
+| approved | B | A、B | A、B | **敗**，已調帳卻只記一張傳票 | 未跑 |
+| submitted | A | A、A | A | 過，已調帳 | 未跑 |
+| submitted | B | A | A | 過，拒絕換鍵 | 未跑 |
+| reconciliation_required | A | A、A | A | 過，已調帳 | 未跑 |
+| reconciliation_required | B | A | A | 過，拒絕換鍵 | 未跑 |
+
+[test_approved_restore_changed_key_must_never_pay_twice](test_ux5_finance_restore_drill.py#L58) 第 67 行仍拋 DuplicateApprovedRefund，outcome=accounting_adjusted、journals=1。核准備份無原鍵時，finance_control/service.py 的 execute_refund.prepare（1682–1684）容許 B，1752–1753 將 B 查無視為首次送出。請退款原線依[原修正邊界](ux5-finance-restore-drill.md)處理並重驗六列。保留 strict xfail。供應商付款三個還原點均只送一次，借貸各 40，無真實出款。
+
+#### 同版驗收缺口
+
+- operational_acceptance_sha 未登錄。G17 仍失敗，須於修正合入後同一合格版本取得 hosted PG16 六列及獨立核驗。
+- ux_v5_acceptance_report 未登錄。DEV-30 的 Windows Edge 七組 denied、delivery、vendor、incident、privacy、returned、drill 本輪各組均未跑，逐圖獨審未做。待 DEV-30 工具及 UAT-DEV-28 定價轉頁回歸，收齊同版七組、負向結果及 PG16 證據。VM 未啟動瀏覽器或產品服務。
+- 權限矩陣、緊急處置、服務水準、備援目標、通報及保存政策仍待具名核定。真實外部接線與 provider 契約驗證另待，合成測試不作核定或外部通過證明。
