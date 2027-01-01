@@ -1,0 +1,1775 @@
+{
+  "schema_version": "1.0",
+  "artifact_kind": "dated_assessment_not_live_task_board",
+  "baseline_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+  "task_count": 24,
+  "work_item_count": 117,
+  "tasks": [
+    {
+      "task_id": "UX5-FOUNDATION",
+      "title": "共用外框、13 項主導覽、我的工作與 11 種共用狀態",
+      "assessment_status": "已合併共用外框與狀態；完整模式待驗",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "13 導覽、工作清單及共用狀態已有合併。",
+      "remaining_work_or_required_evidence": "逐一對照60模式真實入口、11共通狀態及必要寬度/鍵盤；不能把registry項數視為模式數。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Codex",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-FOUNDATION.md",
+      "work_items": [
+        {
+          "id": "UX5-FOUNDATION-W01",
+          "required_change": "核對 13 個主導覽、60 個設計模式與實際 route/mode 對應；已有深連結保留，缺入口由原功能任務補，不再做另一套首頁。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-FOUNDATION-W02",
+          "required_change": "既有 11 種 StatePanel 狀態逐模式套用；清單失敗不能顯示零件、未知不能顯示失敗後可重送。",
+          "current_finding_ids": [
+            "LOCAL20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-FOUNDATION-W03",
+          "required_change": "共同返回狀態、草稿提示、唯一主要 CTA、抽屜焦點與影響確認保留；同一角色切客戶後不得帶入前一客戶資料。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-FOUNDATION-W04",
+          "required_change": "把 Chrome 1280/1440 的既有局部測試補為應用入口的 1280/1440/1600 覆蓋；Windows Edge 證據另列，不能拿 fixture 截圖當完整業務驗收。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "1d44f8f9423c5c5f003614dc6d8cfc516c520003",
+          "subject": "[ReviewBus] UX5-FOUNDATION 共用外框、13 項主導覽、我的工作與 11 種共用狀態 (#166)"
+        },
+        {
+          "sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+          "subject": "UX5-FOUNDATION: reserve focus-ring space in .screen, share control sizing outside workbench/worklist-state (V/W) (#156)"
+        },
+        {
+          "sha": "8c74b3067b5c540a00cef2fcd553ef8e6147e3b6",
+          "subject": "UX5-FOUNDATION: fix changed-panel sizing (T) and focus ring override (U) (#151)"
+        },
+        {
+          "sha": "5ea959fdaad8eeaa7b2bb6467c2b5d2dcbe3f1b1",
+          "subject": "UX5-FOUNDATION｜共用外框、角色工作清單與 11 種狀態 (#122)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "LOCAL20-01"
+      ]
+    },
+    {
+      "task_id": "UX5-PROFILE",
+      "title": "網站資料核對、更正與客戶 360",
+      "assessment_status": "API/client已合併；工作入口未接完",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#321 已將待核對收件清單接正式M01路由與client。",
+      "remaining_work_or_required_evidence": "接我的工作→同一Customer360；中央API/RBAC晉升、固定版核對、網站更正及原通知恢復。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-PROFILE.md",
+      "work_items": [
+        {
+          "id": "UX5-PROFILE-W01",
+          "required_change": "補權威待核對收件清單、逐題原答案、文件可讀來源與制度所需審查項；從我的工作進同一客戶 360，不能要求營運手輸來源 ID 才能工作。",
+          "current_finding_ids": [
+            "G20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PROFILE-W02",
+          "required_change": "補對固定 Profile 版的人工核對／必要獨立覆核命令及結案讀回，讓 UC-03/04 使用正式結果；新版本令舊待送結論失效。",
+          "current_finding_ids": [
+            "G20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PROFILE-W03",
+          "required_change": "同步缺漏建立 UC-21 技術子工作，驗原 event/file/hash 後回原核對位置；確認源檔損壞才送網站更正，後台不代客上傳。",
+          "current_finding_ids": [
+            "G20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PROFILE-W04",
+          "required_change": "更正要求支援跨工作階段查原案、待結要求去重、通知原筆 GET；不能從 Profile 有更新推定通知已送達或允許再送。",
+          "current_finding_ids": [
+            "G20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PROFILE-W05",
+          "required_change": "疑似重複身分需本人證據、契約／款項影響表及異人覆核；同電話或 email 不合併，取消只影響指定申辦。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "8785c8f0a44722d51cb43800186da33454c21ae5",
+          "subject": "UX5-PROFILE-DEV-7｜M01 既有收件清單路由與前端 client 互通 (#321)"
+        },
+        {
+          "sha": "8cfff916caca9a332b9e5ccb2a53ab4546bb99fe",
+          "subject": "UX5-PROFILE-DEV-6｜轉接 M01 網站收件清單並驗證 HTTP 隔離 (#207)"
+        },
+        {
+          "sha": "b065469877cd265e05d8e8b2d3a4f18190ab9e37",
+          "subject": "UX5-PROFILE-DEV-5｜依租戶、來源版本與讀取權限列出待核對網站收件 (#185)"
+        },
+        {
+          "sha": "f18d0c68551a81405bd3d5816cfce445ab49113a",
+          "subject": "UX5-PROFILE-DEV-4｜保留送出中的更正項目與原理由，查明原要求後清除對應草稿 (#161)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "G20-01"
+      ]
+    },
+    {
+      "task_id": "UX5-CATALOG",
+      "title": "模型目錄來源核對與上架審查",
+      "assessment_status": "局部合併；另有舊候選待核對",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "#223/#226 服務影響與版本確認、#247條件輸入已合併。#203仍open。",
+      "remaining_work_or_required_evidence": "先比對#203與已合併型錄，保留有用差異；完成重大風險變更→受影響服務重評→有條件恢復的整鏈。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Claude",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-CATALOG.md",
+      "work_items": [
+        {
+          "id": "UX5-CATALOG-W01",
+          "required_change": "在同一模型詳情顯示另一投資公司的 pool 來源、策略／風險／對客說明版本；不得標為投顧或客戶資金。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-CATALOG-W02",
+          "required_change": "核定上架前預覽適用受眾與服務影響；來源已變更須比較再決定，不以目錄核准代替每次建議的分析師責任。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-CATALOG-W03",
+          "required_change": "區分描述修正與重大風險變更；重大變更產生受影響會員重評，文案修正不產生全員工單。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-CATALOG-W04",
+          "required_change": "暫停新訂閱、停止特定建議及既有服務維持分開；恢復前確認原限制解除且來源有效，結果未知查原筆。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "d52d6e84b542d8b2c5bbff549bc95c8023c6ae3b",
+          "subject": "UX5-CATALOG-DEV-7｜型錄審查只接受單一 ASCII 正整數強 ETag (#247)"
+        },
+        {
+          "sha": "ccd0aa59f31810341eae1f059304152399eeca21",
+          "subject": "UX5-CATALOG-DEV-6｜型錄服務影響查詢與 S02.2 版本確認 (#226)"
+        },
+        {
+          "sha": "86c3b8b199fa336f9dde632b2fec8b149e41ceaf",
+          "subject": "UX5-CATALOG-DEV-5｜型錄版本變動的授權服務影響預覽核心 (#223)"
+        },
+        {
+          "sha": "ad7be504cec4d948ee419dec81061e519f4a34e4",
+          "subject": "UX5-CATALOG-DEV-4｜型錄審查綁定版本的確認與失效恢復 (#219)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": []
+    },
+    {
+      "task_id": "UX5-MATCH",
+      "title": "適合度匹配、釐清與重大變動重評",
+      "assessment_status": "逐項事實與恢復已有進展",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "#307 已加市場/風險事實與匹配原因；既有原請求恢復成果保留。",
+      "remaining_work_or_required_evidence": "接回UC03全部步驟，特別是資料更正與不適合分流、受影響契約、跨重啟原請求證據。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-MATCH.md",
+      "work_items": [
+        {
+          "id": "UX5-MATCH-W01",
+          "required_change": "接回 PR #129 的同一原請求查詢、版本差異及明確再評估規則；不可另做第二套恢復狀態機。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MATCH-W02",
+          "required_change": "列出每個可選／排除組合的資料版、規則版、原因與有效時間；來源不可得不等同沒有合適組合。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MATCH-W03",
+          "required_change": "資料事實錯誤回網站更正，真正不適合保留 No Match；業務偏好或業績目標不能改適合度結果。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MATCH-W04",
+          "required_change": "重大變更重評要顯示受影響契約／模型與不受影響服務；新版判定不改寫歷史建議當時依據。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MATCH-W05",
+          "required_change": "補整頁重新載入、跨角色及持久化原請求證據的測試；查到目前資料沒有變更，不足以單獨證明原命令未執行。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "499bd658389fab981535ce327860f20e2c9b5293",
+          "subject": "[UX5-MATCH-DEV-9] S03.2 逐項並列市場、風險事實與匹配原因 (#307)"
+        },
+        {
+          "sha": "8e20cb172d8bf4ed6d8c615d2d096b9737156d4f",
+          "subject": "UX5-MATCH-DEV-8｜匹配命令拒絕重複 JSON 欄位並保留合法冪等重播 (#285)"
+        },
+        {
+          "sha": "c3b875bfd4f5abeca00826557e67034f647bb051",
+          "subject": "UX5-MATCH-DEV-7｜員工評估與會員選擇只接受一個合法冪等鍵 (#274)"
+        },
+        {
+          "sha": "aca12d3889ba69d48453782b4911bcf1af4f9fd4",
+          "subject": "UX5-MATCH-DEV-6｜匹配歷史評估保留當次 Profile 的原始期限 (#246)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": []
+    },
+    {
+      "task_id": "UX5-SUBSCRIPTION",
+      "title": "申辦條件總覽、公司承接與契約變更",
+      "assessment_status": "已確認載入恢復缺陷；報價交接未接",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#187 是首次503診斷，ProgressPanel提前返回仍在。",
+      "remaining_work_or_required_evidence": "錯誤狀態提供同案唯讀重查；補報價接受至申辦交接，客簽/承接/生效/款項/權益分開。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-SUBSCRIPTION.md",
+      "work_items": [
+        {
+          "id": "UX5-SUBSCRIPTION-W01",
+          "required_change": "S04.1 分開客戶簽署、必要審查、公司承接、契約生效、收款、權益與前台回執；每項顯示時間、依據、責任及下一步。",
+          "current_finding_ids": [
+            "LOCAL20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SUBSCRIPTION-W02",
+          "required_change": "承接、補正及不承接在同案抽屜完成；已付款但不承接需帶原款項去處，不能只把申辦標失敗。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SUBSCRIPTION-W03",
+          "required_change": "前台同步失敗只重查／修復原權益同步，不新建契約或付款；按目前有效範圍重查，不恢復失效權益。",
+          "current_finding_ids": [
+            "LOCAL20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SUBSCRIPTION-W04",
+          "required_change": "增購、續約、調整下一期固定費與終止須保留指定契約、期間與客戶同意版；升級失敗原服務仍有效。",
+          "current_finding_ids": [
+            "BUS-20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SUBSCRIPTION-W05",
+          "required_change": "與 PRICING 協定 offer/quote acceptance 到 application 的交接，避免兩個任務同時改 subscriptions 聚合；外部網站僅 adapter。",
+          "current_finding_ids": [
+            "BUS-20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "f1a83913ca8fbf06055d6e2a60c9ea3d2fd6dfcc",
+          "subject": "UX5-SUBSCRIPTION-DEV｜從正式申辦入口重現首次 503 後無法重查 (#187)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-05",
+        "LOCAL20-01"
+      ]
+    },
+    {
+      "task_id": "UX5-DECISION",
+      "title": "決策收件、來源衝突與修復",
+      "assessment_status": "來源及支持範圍局部合併",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "#262 已加共同研究支持範圍核對與連結時重驗。",
+      "remaining_work_or_required_evidence": "驗決策→可用研究→簽署/交付同鏈；來源失效只停受影響建議，不補發過時訊號。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Claude",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-DECISION.md",
+      "work_items": [
+        {
+          "id": "UX5-DECISION-W01",
+          "required_change": "先接回 PR #130 差異，不重寫來源衝突處理；補 A/D 與 B/C 尚未覆蓋的具體步驟。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-DECISION-W02",
+          "required_change": "來源 event ID + payload digest + 來源時點共同識別；相同重送不新建研究或推播，不同內容隔離並由有權人核驗。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-DECISION-W03",
+          "required_change": "顯示投資公司 agent/pool、決策方向與適用條件、正式報告連結及缺證；維運只修同步 metadata，不擔任分析師核定。",
+          "current_finding_ids": [
+            "BUS-20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-DECISION-W04",
+          "required_change": "來源撤銷或過期阻擋受影響建議；恢復重驗有效性而不補發過時訊號。共通報告可重用，但須逐次驗支持範圍，不用同標的當全部依據。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "c44a74a8701ef60a3271608b1cba25d7db6c3bfe",
+          "subject": "UX5-DECISION-DEV-2｜共用研究引用核對支持範圍並於連結時重驗 (#262)"
+        },
+        {
+          "sha": "b1a94b154fa67aa2bdc74ad70acda5262a18c45b",
+          "subject": "[ReviewBus] UX5-DECISION-DEV 決策來源衝突核驗與失效恢復差異 (#130)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-04"
+      ]
+    },
+    {
+      "task_id": "UX5-RESEARCH",
+      "title": "研究檢視、外部編修差異與簽署",
+      "assessment_status": "重要正常路徑及確認缺陷仍在",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#193/#240 原請求恢復/衝突元件已有進展；#280僅診斷。",
+      "remaining_work_or_required_evidence": "補直接採原稿、權威資格、本人已閱整包綁定與重新確認；簽驗成功自動發布。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-RESEARCH.md",
+      "work_items": [
+        {
+          "id": "UX5-RESEARCH-W01",
+          "required_change": "補從 Pantheon 候選全文直接採用原稿、形成可覆核正式版本的正常入口；不得把下載修改上傳設成首版必經步驟。",
+          "current_finding_ids": [
+            "BUS-20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-RESEARCH-W02",
+          "required_change": "接回 PR #128：下載時固定基底、可選外部 LLM 編修、上傳比較、無實質變化、來源授權與原請求回執；不內建另一套強制 AI 編輯器。",
+          "current_finding_ids": [
+            "BUS-20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-RESEARCH-W03",
+          "required_change": "簽署資格顯示以伺服器當下判定為準，不用非空 credential ID 顯示 qualified。本人看過的 report/advice/channel/audience digest 與送出版本一致。",
+          "current_finding_ids": [
+            "BUS-20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-RESEARCH-W04",
+          "required_change": "預覽後若版本或受眾改變，要求看差異再確認；不能送出時默默 GET 最新版並代換 hash/ETag。",
+          "current_finding_ids": [
+            "BUS-20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-RESEARCH-W05",
+          "required_change": "簽署未知查原筆；成功後自動發布，發布可讀失敗交修復，不新增人工發布站或再簽同內容。",
+          "current_finding_ids": [
+            "BUS-20-02",
+            "BUS-20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-RESEARCH-W06",
+          "required_change": "批次簽署只覆蓋明確項目，過期／衝突項逐筆排除；退修有解除條件、不採用有終態。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "3137bf86fe9c2a0fbc70dc7673d7ee287bad00d6",
+          "subject": "UX5-RESEARCH-DEV-4｜重現 SignScreen 未核驗資格啟用及首次送簽代換預覽內容 (#280)"
+        },
+        {
+          "sha": "9a1f97955799fc0d82d568ff1028f6b349586565",
+          "subject": "UX5-RESEARCH-DEV-3｜簽署確認在版本衝突時阻擋操作並要求重新檢視 (#240)"
+        },
+        {
+          "sha": "54f8fc9470d5d55bcf98e7c13d3c127e483bc2bc",
+          "subject": "UX5-RESEARCH-DEV-2｜M07 簽署待查保留原請求並阻擋換鍵重送 (#193)"
+        },
+        {
+          "sha": "54f75f01921f966ee456ba7eeed309c7aabb5312",
+          "subject": "UX5-RESEARCH-DEV｜外部編修上傳保留基底、比較新版與恢復原筆回執 (#128)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-02",
+        "BUS-20-03",
+        "BUS-20-04"
+      ]
+    },
+    {
+      "task_id": "UX5-DELIVERY",
+      "title": "逐會員交付工作台與更正撤回",
+      "assessment_status": "交付恢復進展；共同閱讀政策未完成",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#275/#279 過期/衝突/連點防護已合併；原delivery前置已移除。",
+      "remaining_work_or_required_evidence": "共同正式研究去除原模型訂閱/服務碼限制，保留私人配置隔離；驗逐會員交付、可讀性、更正及撤回。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-DELIVERY.md",
+      "work_items": [
+        {
+          "id": "UX5-DELIVERY-W01",
+          "required_change": "驗共用正式研究：合資格會員不因會員價格等級或未收到某一則私人建議而無法閱讀；個別配置／持倉資料仍依本人權限。",
+          "current_finding_ids": [
+            "BUS-20-02"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-DELIVERY-W02",
+          "required_change": "S08.1 按會員／通路分出送出、送達、未知、失敗、停止與已讀；不能以整份發布綠勾取代逐受眾結果。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-DELIVERY-W03",
+          "required_change": "交付前檢查確切 report-version 連結可讀及當下權益；未可讀不得先發訊號。未知先查原筆，明確可重試只選失敗對象。",
+          "current_finding_ids": [
+            "BUS-20-02"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-DELIVERY-W04",
+          "required_change": "更正建立新版回研究簽署，撤回保留原版與影響人；原 URL 的歷史版、更新提示、私密隔離及通知部分恢復都要驗。",
+          "current_finding_ids": [
+            "BUS-20-02"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "997dcbe2d207b610d2fc7a0678d328cc7abfbad1",
+          "subject": "UX5-DELIVERY-DEV-6｜更正請求處理中阻擋連點與同輪重複提交 (#279)"
+        },
+        {
+          "sha": "3078c903d32248d286cc1e849fe5f5a84cffdb5c",
+          "subject": "UX5-DELIVERY-DEV-5｜發布清單過期或衝突時停用撤回與更正，提供重讀 (#275)"
+        },
+        {
+          "sha": "5632b5f60b37695d8c99fd7fdc1728d921b5273d",
+          "subject": "UX5-DELIVERY-DEV-4｜更正工作頁在衝突、過期與撤權時阻擋送出，恢復後重新核對 (#245)"
+        },
+        {
+          "sha": "cc55ffffb69e4862153c7a7c714e194d137c317b",
+          "subject": "UX5-DELIVERY-DEV-3 共用正式研究取用與私人建議交付分離 (#182)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-02"
+      ]
+    },
+    {
+      "task_id": "UX5-MEMBER",
+      "title": "會員專屬組合、授權與執行結果",
+      "assessment_status": "報告連結與授權恢復局部合併",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "#278 可查確切報告版，#265保草稿，既有撤權恢復保留。",
+      "remaining_work_or_required_evidence": "逐會員資料用途、有效契約、私密補研、採納/自述/可信成交分級及真實結果接PRICING/KPI。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Claude",
+      "default_reviewer": "Codex",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-MEMBER.md",
+      "work_items": [
+        {
+          "id": "UX5-MEMBER-W01",
+          "required_change": "有效專屬契約、本人資料讀取授權與用途成立才建 agent reference；不要求券商交易權限或代管資金。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MEMBER-W02",
+          "required_change": "持倉過期／衝突／撤權只限制受影響專屬建議；其他共用研究權益及獨立契約保留。恢復不補發過時指令。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MEMBER-W03",
+          "required_change": "每個專屬建議綁共通正式研究的適用版本與本人配置；不足則補研並重新簽署，私人補充不進公共庫。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MEMBER-W04",
+          "required_change": "分開送達、客戶採納、自述成交、可信成交及可計實際結果；缺資料顯示未知，不拿模型／pool 績效替代。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-MEMBER-W05",
+          "required_change": "授權用途、時點、完整度與更正版本一起交內部價值評估；PRICING/KPI 讀同一來源，不複製自造獲利數字。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "00ceb9c2c1ba86427341765908fdf24a1b7baf34",
+          "subject": "UX5-MEMBER-DEV-6｜會員建議卡查閱確切報告版本及拒讀恢復 (#278)"
+        },
+        {
+          "sha": "f0af0e725ef0b70b156058e93c2ce91f7504e1c0",
+          "subject": "UX5-MEMBER-DEV-5｜會員來源綁定返回後保留未送出草稿 (#265)"
+        },
+        {
+          "sha": "4b5a476106931d635e0b57d1465a1c74c2c69733",
+          "subject": "UX5-MEMBER-DEV-4｜會員工作區三個命令拒絕重複或非法的 If-Match (#253)"
+        },
+        {
+          "sha": "1655fc684ba181d263b225b89002ddeeb2c1ed8e",
+          "subject": "UX5-MEMBER-DEV-3｜修復會員 DOM 測試載入 React DOM 的建置邊界 (#215)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": []
+    },
+    {
+      "task_id": "UX5-OPPORTUNITY",
+      "title": "業務機會來源、聯絡結果與入選規則",
+      "assessment_status": "S06方向錯誤仍在",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#189為S05/S06互相排除的診斷；正式來源仍建立renewal商機。",
+      "remaining_work_or_required_evidence": "年度回顧改接履約；保留規則版本、合格事件、完整成熟指派群組，沒有新需求不得自動轉調價。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-OPPORTUNITY.md",
+      "work_items": [
+        {
+          "id": "UX5-OPPORTUNITY-W01",
+          "required_change": "恢復 UC-11-C：只有費用潛力、沒有新增服務需求，結束 S04 並維持原服務；不得自動另建調價案。另有合格下期報價／續約事件、資料用途及聯絡依據才可進 S13.2。",
+          "current_finding_ids": [
+            "BUS-20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPPORTUNITY-W02",
+          "required_change": "修 S06 年度回顧：先產生 UC-14 履約工作；完成回顧不自動製造續約／升級商機或獎金。若有新需求須另記來源事件並去重。",
+          "current_finding_ids": [
+            "BUS-20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPPORTUNITY-W03",
+          "required_change": "各來源逐項展示入選／排除條件、規則版本、有效服務、用途／聯絡依據、可提供方案與容量；正常自動續約不派業務。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPPORTUNITY-W04",
+          "required_change": "升級名單需可解釋客戶需求與服務適合性；不足資料回補資料用途／等待，不以單一獲利或資產數強迫升級。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPPORTUNITY-W05",
+          "required_change": "聯絡結果含未接、拒絕、暫緩、不適合、申辦失敗與下一步；同戶同目標去重，限制、客訴及撤回聯絡同意抑制不當觸達。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "954469b09d53b1d740a3595bbde144d49e68a996",
+          "subject": "UX5-OPPORTUNITY-DEV：重現 S05 續約與 S06 年度回顧互相排除及原鍵重播 (#189)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-01",
+        "BUS-20-06"
+      ]
+    },
+    {
+      "task_id": "UX5-ATTRIBUTION",
+      "title": "分派、成交歸屬、來源績效與公司名單",
+      "assessment_status": "歸屬與公司名單操作局部合併",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "#290/#296/#298/#300改善釋出、時間、預演防重及可讀統計。",
+      "remaining_work_or_required_evidence": "同鏈驗維護人/實際促成/獎金受領人；成熟已指派分母含未接/拒絕/失敗；離職交接不追改原佣金。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-ATTRIBUTION.md",
+      "work_items": [
+        {
+          "id": "UX5-ATTRIBUTION-W01",
+          "required_change": "分開來源人、維護業務、實際促成人及獎金受領人；認領只改責任，不產生成交或佣金。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-ATTRIBUTION-W02",
+          "required_change": "有效聯絡與需求處理在成交前留證；成交須連實際 quote/contract/revenue，爭議由有權異人判定，單向群發不算促成。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-ATTRIBUTION-W03",
+          "required_change": "升級考核以同版本、同入選條件的成熟有效指派為分母，未聯絡／拒絕／失敗／退款一併保留；列 pending 不把未成熟當失敗。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-ATTRIBUTION-W04",
+          "required_change": "Pool 依多份有效有償服務期間聯集判斷失效；七日草案參數未核定不可生產啟用，不以一週沒聯絡回收客戶。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-ATTRIBUTION-W05",
+          "required_change": "離職即撤權並交接未完工作、原證據及中性限制；接手不追溯改已確認的實際促成與佣金。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "26429ff78c471e03d6cc8302ee11b73a61c33f2a",
+          "subject": "UX5-ATTRIBUTION-DEV-8 公司名單預演只顯示可讀且版本相符的統計 (#300)"
+        },
+        {
+          "sha": "803c4849df6377d85bd72237982c73816184b67b",
+          "subject": "UX5-ATTRIBUTION-DEV-7: 防止公司名單政策預演重複送出 (#298)"
+        },
+        {
+          "sha": "1b9bacc79ac6006367554e972e85e7e1a9e218c6",
+          "subject": "UX5-ATTRIBUTION-DEV-6 公司名單政策預演明示台北時間並驗證日期 (#296)"
+        },
+        {
+          "sha": "bc4839f69c130f21815aeb50555676d946c53f7b",
+          "subject": "UX5-ATTRIBUTION-DEV-5｜維護歸屬釋出防重送與時間軸讀取恢復 (#290)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": []
+    },
+    {
+      "task_id": "UX5-PRICING",
+      "title": "服務方案容量、內部價值評估與固定報價",
+      "assessment_status": "領域/命令/SQLite/HTTP已有；正式流程未接",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#234/#237/#271已交固定報價與內部評估元件。",
+      "remaining_work_or_required_evidence": "在M02掛受信組裝、權威來源與S13三模式；接受報價只接UC04，不能直接開約/收款/開權益。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-PRICING.md",
+      "work_items": [
+        {
+          "id": "UX5-PRICING-W01",
+          "required_change": "建立方案版本、服務內容、成本假設、容量與可承接狀態的維護／核准畫面；金額及門檻依正式核定或明標 draft，不把示例價格當政策。",
+          "current_finding_ids": [
+            "BUS-20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PRICING-W02",
+          "required_change": "S13.2 內部評估讀可信且用途適合的實際客戶結果、服務成本、歷史固定費與需求；缺值不推算，顯示來源／時點／完整度。",
+          "current_finding_ids": [
+            "BUS-20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PRICING-W03",
+          "required_change": "先區分新增服務需求與下一期固定費評估的合法事件；只有支付潛力不能自動製造升級或調價工作。",
+          "current_finding_ids": [
+            "BUS-20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PRICING-W04",
+          "required_change": "建立固定報價版本、核准、對客預覽、客戶接受／拒絕／到期與原契約持續的狀態；內部底價／意願推估不外傳，實際費用與服務條件須明示。",
+          "current_finding_ids": [
+            "BUS-20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PRICING-W05",
+          "required_change": "同一報價版的接受事件交 UC-04；不得把顧問費計成獲利比例，拒絕新價不提前終止原有效契約。KPI追 accepted_quote→effective_contract→earned_revenue→contribution。",
+          "current_finding_ids": [
+            "BUS-20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "9df8aa97e64e7d64be086e1c957314281a0cb559",
+          "subject": "UX5-PRICING-DEV-5｜修復內部評估高精度留存機率與微小差額 (#271)"
+        },
+        {
+          "sha": "2d305970c18a23a4fa2324019aa657b93ac8274e",
+          "subject": "UX5-PRICING-DEV-4｜固定報價 HTTP 接入既有命令並驗證租戶與預覽隔離 (#237)"
+        },
+        {
+          "sha": "4de886ba6d58b46d3ca6f31f047a6c380a0c81aa",
+          "subject": "UX5-PRICING-DEV-3｜固定報價命令授權、持久化版本與原子交易 (#234)"
+        },
+        {
+          "sha": "2315035d1fb08a8d95e3335b7362685ed96d67fc",
+          "subject": "UX5-PRICING-DEV-2｜固定報價逐版核定、客戶決定與回執衝突處理 (#230)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-05",
+        "BUS-20-06"
+      ]
+    },
+    {
+      "task_id": "UX5-SERVICE",
+      "title": "履約日程、同案服務客服與結案成本",
+      "assessment_status": "同案服務與成本證據已有進展",
+      "evidence_level": "DIRECT_SOURCE_AND_MERGE_INVENTORY",
+      "verified_progress": "#204/#250/#252/#258成本證據查詢及#281/#294恢復已合併。",
+      "remaining_work_or_required_evidence": "契約義務/來訊/新需求分流，S06接履約；服務成本讀正式財會來源，結案/重開/貢獻同鏈。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Claude",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-SERVICE.md",
+      "work_items": [
+        {
+          "id": "UX5-SERVICE-W01",
+          "required_change": "契約義務／年度回顧／客戶主動需求為明確觸發；按服務等級核定義務產生日程，客服來訊先找同案，不重建第二套服務紀錄。",
+          "current_finding_ids": [
+            "BUS-20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SERVICE-W02",
+          "required_change": "服務內容涉投資建議需具資格顧問及確切研究版本；帳務問題交財會、技術問題交維運，仍保留原案客戶脈絡。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SERVICE-W03",
+          "required_change": "會前準備、實際完成、對客摘要與內部筆記分開；同案問題回覆不等於商機已成交。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SERVICE-W04",
+          "required_change": "取消／改期／客戶不回覆與受限服務有終態及恢復條件；沒有核定天數不自造催辦 SLA。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-SERVICE-W05",
+          "required_change": "結案記問題是否解決、是否重開、投入分鐘與成本來源；成本單價由財會核定，滿意或完成數不代替收入／成本效益。",
+          "current_finding_ids": [
+            "G20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "31a95834be9a5292f06addfdc91258c7db8b7ce0",
+          "subject": "UX5-SERVICE-DEV-10｜服務受理防重入與未知結果安全恢復 (#294)"
+        },
+        {
+          "sha": "4fb3d73cf9ce9f8346fc91a9ec540b435ad024ec",
+          "subject": "UX5-SERVICE-DEV-9｜履約工作頁保留未知命令並安全重讀與重播 (#281)"
+        },
+        {
+          "sha": "a0fa45d6a645e8750d8ec7d4b4d020b3e6116c4f",
+          "subject": "UX5-SERVICE-DEV-8｜M13 命令拒絕重複冪等標頭並保留合法重播 (#276)"
+        },
+        {
+          "sha": "ee650b9dbf4e891dd0e520d10ee990c2a5d7547b",
+          "subject": "UX5-SERVICE-DEV-7｜M13 在命令分派前拒絕無效 JSON 與非物件根值 (#272)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-01",
+        "G20-05"
+      ]
+    },
+    {
+      "task_id": "UX5-LEDGER",
+      "title": "收款對帳、收入認列、支出應付與月結",
+      "assessment_status": "混幣診斷未修；AP/成本提供端仍缺",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#191是混幣收入認列診斷；既有收款/清算/認列/退款可重用。",
+      "remaining_work_or_required_evidence": "修混幣原子拒絕，補AP/成本、正式持久化與月結control totals；收入與現金分開。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-LEDGER.md",
+      "work_items": [
+        {
+          "id": "UX5-LEDGER-W01",
+          "required_change": "收款、PSP清算、應收、預收、未稅認列及已退款各自列事實；分拆同客戶多契約，不能收現就當營收。",
+          "current_finding_ids": [
+            "G20-08"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-LEDGER-W02",
+          "required_change": "對帳差異按原批次／付款識別查明，異人核決；重送同批次及晚到事件不重複入帳或改寫歷史截止快照。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-LEDGER-W03",
+          "required_change": "支出／應付串研究、AI、資料、人工與履約等正式來源；記金額、稅、期間、成本動因與分攤版，缺資料保持未能核算。",
+          "current_finding_ids": [
+            "G20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-LEDGER-W04",
+          "required_change": "收入試算／覆核／過帳綁契約與履約期間；取消與退款產生有來源調整，已關帳更正走核准追調，不覆寫舊帳。",
+          "current_finding_ids": [
+            "G20-06",
+            "G20-08"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-LEDGER-W05",
+          "required_change": "月結列未對帳、待核、退款、認列及成本阻塞；提供可重現 control totals 供獎金 E 與 KPI貢獻讀同一正式帳。",
+          "current_finding_ids": [
+            "G20-05",
+            "G20-08"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "02e27a9c6eee6991c4ee722ce5dbfd155d1e8154",
+          "subject": "UX5-LEDGER-DEV 收入認列混幣集合的正式 HTTP 反例與單幣對照 (#191)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "G20-05",
+        "G20-06",
+        "G20-08"
+      ]
+    },
+    {
+      "task_id": "UX5-BONUS",
+      "title": "獎金結算追調與政策試算核定",
+      "assessment_status": "政策同基礎比較仍缺",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#192是政策基礎漂移/遲回覆寫診斷；佣金追調業務已存在。",
+      "remaining_work_or_required_evidence": "A/B政策用同一不可變財會/歸因快照；遲回不覆寫；原期原政策追調與退款不雙扣。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-BONUS.md",
+      "work_items": [
+        {
+          "id": "UX5-BONUS-W01",
+          "required_change": "E 僅讀財會確認已賺取未稅收入及可歸屬調整；收現／預收不直接計獎，未核定政策只試算。",
+          "current_finding_ids": [
+            "G20-06",
+            "G20-08",
+            "G20-09"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-BONUS-W02",
+          "required_change": "逐筆明細連來源、實際促成、維護歸屬、契約、收入及政策版；不同責任不可混成單一業務欄位。",
+          "current_finding_ids": [
+            "G20-09"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-BONUS-W03",
+          "required_change": "試算、異人核定、結算與付款分開；不因 assignment 即產生應付獎金。",
+          "current_finding_ids": [
+            "G20-09"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-BONUS-W04",
+          "required_change": "退款或拒付重算原受領項及政策版，收入更正與佣金沖回各有目的；同一調整不可在 E 重扣兩次、事件重播不可再沖回。",
+          "current_finding_ids": [
+            "G20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-BONUS-W05",
+          "required_change": "制度改版保留生效日與試算對照，舊期重算依適用版；逾期／離職結算規則仍待核定者明標。",
+          "current_finding_ids": [
+            "G20-09"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "dfcfe92c8d16a90ae0142a8d554af2960415654f",
+          "subject": "UX5-BONUS-DEV｜從正式獎金試算入口重現政策基礎漂移與過期回應覆寫 (#192)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "G20-06",
+        "G20-08",
+        "G20-09"
+      ]
+    },
+    {
+      "task_id": "UX5-REFUND",
+      "title": "終止退費、退款外部結果與拒付",
+      "assessment_status": "結果查閱已有進展；初次送核恢復仍缺",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#284局部唯讀退款probe已合併；#186首次未知換鍵診斷仍需修。",
+      "remaining_work_or_required_evidence": "從建立退款前持久化原意圖/收據到跨登入恢復；同鏈驗指定契約終止、原款及獎金沖回。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Codex",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-REFUND.md",
+      "work_items": [
+        {
+          "id": "UX5-REFUND-W01",
+          "required_change": "退款申請帶指定契約／原付款／原因／計算依據及已退款額；送出影響確認，異人核決後才發起外部請求。",
+          "current_finding_ids": [
+            "G20-07"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-REFUND-W02",
+          "required_change": "終止生效日與退款現金完成日分開；退款爭議不無期限保留已終止權益，也不能把等待退款變成全戶停權。",
+          "current_finding_ids": [
+            "G20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-REFUND-W03",
+          "required_change": "未知先 GET原退款回執，核對原鍵與金額；明確可重試才重送原意圖，跨工作階段與重啟後仍不得重複付款。",
+          "current_finding_ids": [
+            "G20-06",
+            "G20-07"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-REFUND-W04",
+          "required_change": "重複扣款退還不終止原有效服務；拒付另存外部證據／爭議／結果，不以退款按鈕取代。",
+          "current_finding_ids": [
+            "G20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-REFUND-W05",
+          "required_change": "原認列／預收／稅／佣金及KPI按來源事件調整；多次回調無雙重沖回，另一契約持續有效。",
+          "current_finding_ids": [
+            "G20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "bbbd2067b658798a8cd82ff486baef4c0c508f5a",
+          "subject": "UX5-REFUND-DEV 重現退款送核失聯後換鍵重複申請 (#186)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "G20-06",
+        "G20-07"
+      ]
+    },
+    {
+      "task_id": "UX5-AML",
+      "title": "AML 例外比對、EDD 與受限申報",
+      "assessment_status": "原生申報與PG已合併；正式組裝/來源待接",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#311/#312/#318交原生路由、DDL提案及PG repository。",
+      "remaining_work_or_required_evidence": "晉升中央契約/正式DDL，補宿主注入及權威ports、原件回填；真申報核定單列，正常自動檢核不派人工。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Claude",
+      "default_reviewer": "Codex2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-AML.md",
+      "work_items": [
+        {
+          "id": "UX5-AML-W01",
+          "required_change": "正常自動檢核不另造每戶人工管理工作；命中、補查或申報需要授權人判斷才進受限佇列。",
+          "current_finding_ids": [
+            "G20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AML-W02",
+          "required_change": "比對依據、名單版、同名排除與EDD證據只限專責角色；業務／客服僅收到中性服務限制及聯絡責任。",
+          "current_finding_ids": [
+            "G20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AML-W03",
+          "required_change": "核決依據及必要覆核綁案件版；查無、供應商失聯與真正命中分開，不把未知改通過。",
+          "current_finding_ids": [
+            "G20-02"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AML-W04",
+          "required_change": "申報草稿、核定、送出、原筆回執及保存隔離；通知文案、客戶360、全域搜尋與匯出均不帶申報內容。",
+          "current_finding_ids": [
+            "G20-02",
+            "G20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AML-W05",
+          "required_change": "限制解除需專責判定與當下有效條件，不因技術重試成功自動解除全部契約限制。",
+          "current_finding_ids": [
+            "G20-02",
+            "G20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "41d531f62959ae2294787298037381fa9c215176",
+          "subject": "UX5-AML-DEV-9｜M04 PostgreSQL 正式儲存接線與跨程序交易恢復 (#318)"
+        },
+        {
+          "sha": "fb1f19634ba237fce4f33bbd133ea158e3d4c856",
+          "subject": "UX5-AML-DEV-8 受限申報持久化 SQL 提案及隔離驗證 (#312)"
+        },
+        {
+          "sha": "d9154e4e47fe3d465e3457a5e70848abe08d760b",
+          "subject": "UX5-AML-DEV-7｜M04 原生申報路由與受限生命週期驗證 (#311)"
+        },
+        {
+          "sha": "82a2d8be8de218661c78185a29e7163accadebbf",
+          "subject": "UX5-AML-DEV-6｜在 M04 原生註冊流程注入開發與測試用合成申報通路 (#302)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "G20-02",
+        "G20-03"
+      ]
+    },
+    {
+      "task_id": "UX5-COMPLIANCE",
+      "title": "素材審查、實際使用證據與制度改版",
+      "assessment_status": "原收據與讀權投影局部合併",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "#293/#310/#315已接原命令收據及正常HTTP/身分投影。",
+      "remaining_work_or_required_evidence": "素材實際使用對核准版、制度改版影響、缺失複驗及跨程序原收據；正式核定與工程元件分開。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-COMPLIANCE.md",
+      "work_items": [
+        {
+          "id": "UX5-COMPLIANCE-W01",
+          "required_change": "素材審查顯示完整對客版本、依據與通路；必要核定成功才可使用，退回保留原因及對應版本。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-COMPLIANCE-W02",
+          "required_change": "實際上線內容、時間與核准版比對；不符開缺失與受影響清單，不只保存一個核准綠勾。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-COMPLIANCE-W03",
+          "required_change": "撤回或制度改版形成新版本，舊同意／歷史使用證據不覆寫；連到受影響流程與訓練。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-COMPLIANCE-W04",
+          "required_change": "政策草稿／核定／生效分開，法遵未決條件僅阻擋對應正式動作；其他工程及合成驗證照常。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "dac24ebf229b048770623fa69f708bcbf0e7cbbb",
+          "subject": "UX5-COMPLIANCE-DEV-7｜法遵授權讀取身分投影與原命令收據互通 (#315)"
+        },
+        {
+          "sha": "f799236bb96951b6e6c0c30e7d64d753aa8140dc",
+          "subject": "UX5-COMPLIANCE-DEV-6｜法遵命令收據接入標準 HTTP 查原路由 (#310)"
+        },
+        {
+          "sha": "e9dc3ee762be0d3509bbc578daaa632c4ebd1680",
+          "subject": "UX5-COMPLIANCE-DEV-5｜法遵命令依原鍵收據查核，隔離未知結果 (#293)"
+        },
+        {
+          "sha": "210a146684b0a8039736677f3271baf5b0d871bc",
+          "subject": "UX5-COMPLIANCE-DEV-4｜依原鍵與命令指紋唯讀查核法遵收據 (#214)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": []
+    },
+    {
+      "task_id": "UX5-PEOPLE",
+      "title": "人員資格、訓練、利益衝突與存取權限",
+      "assessment_status": "職權/申請/條件控制已有進展",
+      "evidence_level": "DIRECT_SOURCE_AND_MERGE_INVENTORY",
+      "verified_progress": "#174/#243/#270已擴展職務用途、核決與條件控制。",
+      "remaining_work_or_required_evidence": "本人資格接S07權威判斷；離職/到期撤權影響實際服務及未完工作；完整UC19/UC21-E同版驗收。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Claude",
+      "default_reviewer": "Codex",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-PEOPLE.md",
+      "work_items": [
+        {
+          "id": "UX5-PEOPLE-W01",
+          "required_change": "資格種類／有效期／服務範圍及訓練缺口影響實際可接研究、可簽署和可提供服務，不用手輸證號判合格。",
+          "current_finding_ids": [
+            "BUS-20-03"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PEOPLE-W02",
+          "required_change": "個人交易及利益衝突依職權受限；衝突未解除時阻擋該決策／版本的簽署，證據不進客戶訊息。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PEOPLE-W03",
+          "required_change": "權限申請、異人核准、生效及到期撤回分開；UI與API都依當下角色、租戶及物件scope判斷。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PEOPLE-W04",
+          "required_change": "離職撤 session/簽署權並交接未完工作；不能由新負責人冒簽舊結論，保留既有佣金事實。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-PEOPLE-W05",
+          "required_change": "直接URL、快取、返回、遲到回應、下載與匯出都測撤權後隔離，不只看按鈕有沒有藏。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "486551f6cbcbf2e9f0916309c412581778b88d5f",
+          "subject": "UX5-PEOPLE-DEV-6｜人員提案、異人核決與研究指派拒絕重複冪等鍵 (#270)"
+        },
+        {
+          "sha": "20595accd0092857f75dd4f79c569cf16858168d",
+          "subject": "UX5-PEOPLE-DEV-5｜人員異動、核決與待辦指派拒絕歧義 If-Match (#243)"
+        },
+        {
+          "sha": "be27042b466311d7bdb3e828ed37c7877d50f4d5",
+          "subject": "UX5-PEOPLE-DEV-4｜按版本化政策申請職務用途、資源範圍及代理期限 (#174)"
+        },
+        {
+          "sha": "8ecc30119d7188cdb0062987b5354379276b86e1",
+          "subject": "UX5-PEOPLE-DEV-3｜整頁重載後依原身分查核人員異動與工作交接 (#169)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-03"
+      ]
+    },
+    {
+      "task_id": "UX5-AUDIT",
+      "title": "稽核計畫抽樣、查核底稿與缺失改善",
+      "assessment_status": "母體鎖樣/底稿已有；PG仍提案",
+      "evidence_level": "MERGE_INVENTORY_AND_ACCEPTANCE",
+      "verified_progress": "#313交PG提案與隔離驗證，#283保留合法冪等；已有S20.1probe。",
+      "remaining_work_or_required_evidence": "正式schema與可信全鏈原件接線；底稿→缺失→異人複驗、保全/匯出及重啟驗收。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Claude2",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-AUDIT.md",
+      "work_items": [
+        {
+          "id": "UX5-AUDIT-W01",
+          "required_change": "稽核計畫、範圍與抽樣版綁完整證據清單，不用空證據包表示完成。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AUDIT-W02",
+          "required_change": "底稿沿真實原件串決策／報告／簽署／交付／契約／帳務與事件；產包異常可查原請求，保留封包版。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AUDIT-W03",
+          "required_change": "缺失交責任單位改善，獨立稽核複驗才結案；責任人不得自關缺失。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AUDIT-W04",
+          "required_change": "保全、法定留存及受限資料匯出依角色與範圍，證據可核查但不公開真客戶內容。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-AUDIT-W05",
+          "required_change": "重跑目前 merge SHA 的焦點、返回、抽屜、權限與例外恢復；不可更新舊截圖標籤冒充新版驗收。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "cfeb8845d10fe7d418db947666402e1915a4cf85",
+          "subject": "UX5-AUDIT-DEV-13｜稽核母體、選樣與鎖樣版本的 PostgreSQL 提案及隔離驗證 (#313)"
+        },
+        {
+          "sha": "d22129a49d86b6a9b81f206cabf93a50e726ac0b",
+          "subject": "UX5-AUDIT-DEV-12｜稽核命令拒絕重複 JSON 欄位並保留合法重播 (#283)"
+        },
+        {
+          "sha": "3e5d142a60992aafcd57a9f8aa08c227be7c2116",
+          "subject": "UX5-AUDIT-DEV-11｜稽核命令拒絕重複冪等鍵並保留合法重播 (#273)"
+        },
+        {
+          "sha": "ceba144bac657eadec3b76888148f5f6b4ba326a",
+          "subject": "UX5-AUDIT-DEV-10｜稽核原始證據須符合鎖定樣本才顯示 (#242)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": []
+    },
+    {
+      "task_id": "UX5-OPS",
+      "title": "整合事故、資安個資、供應商與備援恢復",
+      "assessment_status": "13路由已掛；事件/正式組裝仍缺",
+      "evidence_level": "DIRECT_SOURCE",
+      "verified_progress": "#317合併正式recovery入口治理組裝。",
+      "remaining_work_or_required_evidence": "晉升3事件及10治理API；以官方catalog和權威ports跑完整正向，完成持久化/重啟/DR。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-OPS.md",
+      "work_items": [
+        {
+          "id": "UX5-OPS-W01",
+          "required_change": "把介面失聯、供應商處理中、結果未知、明確失敗分開；先查原 command/receipt，不由清單未更新推論可重送。",
+          "current_finding_ids": [
+            "G20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPS-W02",
+          "required_change": "跨分頁、登出再登入及應用重啟可找回原請求識別／狀態；資料與權限重查，技術恢復不得代業務批准。",
+          "current_finding_ids": [
+            "G20-02",
+            "G20-04",
+            "G20-06",
+            "G20-07"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPS-W03",
+          "required_change": "外部資料缺漏只在本庫adapter修復，保留原來源證據，不修改Pantheon/LegendFlow/Agora/Servant專案。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPS-W04",
+          "required_change": "資安／個資事件記影響資料、範圍、責任與處置；受限證據及內部調查不進普通角色或對客通知。",
+          "current_finding_ids": [
+            "G20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-OPS-W05",
+          "required_change": "備援復原演練需應用+持久化DB+outbox/inbox重播證據，列恢復後金額與交付control totals；純PG migration成功不等於完整DR。",
+          "current_finding_ids": [
+            "G20-02",
+            "G20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+          "subject": "UX5-OPS-DEV-18｜從正式 recovery 入口掛載資安、個資與供應商治理路由 (#317)"
+        },
+        {
+          "sha": "661cd1d00afe7732618e891a7326461ee06e968c",
+          "subject": "UX5-OPS-DEV-17｜資安事件拒絕未定義查詢與不符契約的 JSON 媒體類型 (#269)"
+        },
+        {
+          "sha": "f933a3ab2d97ceb957b0408f8d6d6ed900b18fab",
+          "subject": "UX5-OPS-DEV-16｜個資請求拒絕歧義輸入、限制串流容量並禁止快取 (#267)"
+        },
+        {
+          "sha": "5a5aae3d32c4c87e1b01957b1d33c0cb9eb5a917",
+          "subject": "UX5-OPS-DEV-15｜S21.3 查案依本人、租戶與原案顯示即時操作權限 (#259)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "G20-02",
+        "G20-04",
+        "G20-06",
+        "G20-07"
+      ]
+    },
+    {
+      "task_id": "UX5-KPI",
+      "title": "經營分析與可追溯成效",
+      "assessment_status": "成本/快照保護進展；正式來源與整鏈待驗",
+      "evidence_level": "DIRECT_SOURCE_AND_CI",
+      "verified_progress": "#297成熟群組、#308成本守恆等已合併；#316新候選需同SHA核對。",
+      "remaining_work_or_required_evidence": "完成跨頁同版核對及正式成本來源；成熟指派→固定費認列→淨貢獻、退款調整與研究合規成本同鏈。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-KPI.md",
+      "work_items": [
+        {
+          "id": "UX5-KPI-W01",
+          "required_change": "每指標固定來源事件、期間、as_of、規則／政策版本、分子／分母及可下鑽原件；缺值、未成熟與樣本不足分開。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-KPI-W02",
+          "required_change": "升級成效使用完整成熟有效指派 cohort；來源、需求、實際聯絡、接受報價、契約生效與退款調整同鏈，不挑只接通名單。",
+          "current_finding_ids": [
+            "BUS-20-01",
+            "BUS-20-06"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-KPI-W03",
+          "required_change": "評估固定費收入、服務成本與實現貢獻；可靠實績僅作受限用途的內部輸入，模型績效與客戶自述不可冒充已驗證獲利。",
+          "current_finding_ids": [
+            "BUS-20-06",
+            "G20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-KPI-W04",
+          "required_change": "財會確認未稅認列－可歸屬成本／佣金依已核定口徑列示；合成cost provider與正式資料分開，缺正式成本不補0。",
+          "current_finding_ids": [
+            "BUS-20-06",
+            "G20-05",
+            "G20-08"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-KPI-W05",
+          "required_change": "研究合規成本看每件支持完整率、首次可用時間、人工分鐘、補研比例與查核取證時間；節省量必有同口徑基期，不能憑報告數宣稱省錢。",
+          "current_finding_ids": [],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-KPI-W06",
+          "required_change": "服務品質看完成義務、一次解決／重開、投入成本與後續留存／貢獻，不把聯絡次數或紀錄篇數直接算業務好壞。",
+          "current_finding_ids": [
+            "BUS-20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "723698e80e39266ba5c0df249bea68774b44b00f",
+          "subject": "UX5-KPI-DEV-12: S21.4 成本分攤與鏈別或總表不一致時拒算 (#308)"
+        },
+        {
+          "sha": "836b57f3bcd03ebf3f521e8d222b61e2e1f938ec",
+          "subject": "UX5-KPI-DEV-11｜S21.4 返回時保存未套用草稿並隔離身分 (#305)"
+        },
+        {
+          "sha": "7007f38838163f1a0b86a7ccd3ada8d0d2bfe14c",
+          "subject": "UX5-KPI-DEV-10｜S21.4 來源下鑽返回後還原捲動位置 (#303)"
+        },
+        {
+          "sha": "1b7513e52259a4d1c76aeea39d944f785a1fa576",
+          "subject": "UX5-KPI-DEV-9｜來源查核返回後恢復雙期分析與下鑽 (#301)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "BUS-20-01",
+        "BUS-20-06",
+        "G20-05",
+        "G20-08"
+      ]
+    },
+    {
+      "task_id": "UX5-UAT-PREP",
+      "title": "UX v5 E2E 測試準備：同輪測資、瀏覽器 runner、證據與 CI",
+      "assessment_status": "runner/局部Chrome已可重用",
+      "evidence_level": "DIRECT_SOURCE_AND_CI",
+      "verified_progress": "14已登錄partial probes；本次讀到11種bound-runner執行證據。",
+      "remaining_work_or_required_evidence": "擴充UC/例外/journey實際執行及證據映射；保留既有runner，補所需Edge/三寬/鍵盤，不再重建準備工具。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-UAT-PREP.md",
+      "work_items": [
+        {
+          "id": "UX5-UAT-PREP-W01",
+          "required_change": "建立 UX5 真瀏覽器 runner、同一 run/tenant 合成資料、角色切換及產品／工具SHA綁定；保留既有v4測試，新增v5入口。",
+          "current_finding_ids": [
+            "EVID20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-PREP-W02",
+          "required_change": "建立89流程／199例外／60畫面／7端到端流程的結果驗證器，PASS必有實際testID、來源證據及副作用斷言。",
+          "current_finding_ids": [
+            "EVID20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-PREP-W03",
+          "required_change": "將需要的Node/DOM與目前候選瀏覽器工作納CI，無瀏覽器、缺依賴或skip不可變綠燈；保留可下載logs/screens/trace。",
+          "current_finding_ids": [
+            "EVID20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-PREP-W04",
+          "required_change": "先用已存在基礎頁跑一條positive與一條negative確認runner能辨識失敗，再交各領域寫業務情境。",
+          "current_finding_ids": [
+            "EVID20-01"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-PREP-W05",
+          "required_change": "Windows Edge入口與1280/1440/1600版面證據由此準備；PREP通過僅表示測試工具可用，不取得89條業務流程owner或PASS。",
+          "current_finding_ids": [
+            "EVID20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "EVID20-01",
+        "EVID20-04"
+      ]
+    },
+    {
+      "task_id": "UX5-UAT",
+      "title": "89 條子流程與 7 條端到端流程整合驗收",
+      "assessment_status": "完整同版驗收尚未被證明",
+      "evidence_level": "DIRECT_SOURCE_AND_CI",
+      "verified_progress": "receipt明列PARTIAL/NOT_RUN；沒有355義務全通過證據。",
+      "remaining_work_or_required_evidence": "固定同一整合SHA完成89正常+199例外+60模式+7整鏈；含原件/金額/副作用及獨立review。",
+      "runtime_status": "NOT_OBSERVED",
+      "parent_acceptance": "NOT_VERIFIED_BY_THIS_REVIEW",
+      "default_owner": "Codex2",
+      "default_reviewer": "Antigravity",
+      "role_rule": "Preserve live owner/reviewer; defaults are not a reassignment",
+      "task_spec_ref": "project/ux-v5-workpackets/UX5-UAT.md",
+      "work_items": [
+        {
+          "id": "UX5-UAT-W01",
+          "required_change": "沿用23原任務，加測試準備PREP後收斂到同一整合產品SHA；先盤每條既有測試assertion可對應哪些步驟，不能從測試檔名或數量推PASS。",
+          "current_finding_ids": [
+            "EVID20-01",
+            "EVID20-02",
+            "EVID20-03",
+            "EVID20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-W02",
+          "required_change": "跑7條跨部門鏈的正常、例外、退回與恢復，核對UI、API、帳務、outbox/inbox及實際副作用計數。",
+          "current_finding_ids": [
+            "EVID20-02"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-W03",
+          "required_change": "驗89流程與199原稿例外的逐條結果，60畫面在必要寬度／角色／狀態下的有效入口與操作；N/A必有原設計理由及獨立審查。",
+          "current_finding_ids": [
+            "EVID20-01",
+            "EVID20-03",
+            "EVID20-04"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-W04",
+          "required_change": "全部原22功能／框架任務加PREP完成才可最終acceptance；不把development dependency當UAT通過或省略最後依賴。",
+          "current_finding_ids": [
+            "EVID20-02",
+            "EVID20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        },
+        {
+          "id": "UX5-UAT-W05",
+          "required_change": "提交實際mergeSHA報告；分出本平台合成provider驗收、真外部provider對接、政策核定及正式上線readiness，不冒稱全已上線。",
+          "current_finding_ids": [
+            "EVID20-02",
+            "EVID20-04",
+            "EVID20-05"
+          ],
+          "interpretation": "Original required scope retained. Empty finding list is not a completion result; reconcile actual assertions and live acceptance."
+        }
+      ],
+      "recent_merged_history": [
+        {
+          "sha": "c81a6c4d662b9875d77fe262f02007be9e65ca50",
+          "subject": "UX5-UAT-DEV-16：S17.3 受限申報正式畫面查閱與隔離收證 (#314)"
+        },
+        {
+          "sha": "2bb295a138696cceedfc9bafd0a9d7270c44284f",
+          "subject": "UX5-UAT-DEV-15｜S21.2 恢復佇列原筆查閱與零重送收證 (#309)"
+        },
+        {
+          "sha": "8f285fc20206c17a30b2dbddb85ffe47ddc134f4",
+          "subject": "UX5-UAT-DEV-14｜S15.1 收款對帳清單、清算來源與拒讀探測 (#306)"
+        },
+        {
+          "sha": "1d1b502e7cd1652322dca321f47746d250980bb8",
+          "subject": "UX5-UAT-DEV-13｜S07.1 簽署前資格探測、零命令與失敗收據 (#304)"
+        }
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v5_acceptance_report"
+      ],
+      "finding_ids": [
+        "EVID20-01",
+        "EVID20-02",
+        "EVID20-03",
+        "EVID20-04",
+        "EVID20-05"
+      ]
+    }
+  ]
+}

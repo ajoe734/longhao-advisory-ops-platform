@@ -1,0 +1,132 @@
+{
+  "status": "PASS",
+  "scope": "Documentation, reference, structure and unchanged-scope checks only",
+  "code_baseline_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+  "product_tests_run": false,
+  "new_ci_triggered_before_publication": false,
+  "runtime_observed": false,
+  "task_count": 24,
+  "preserved_work_item_count": 117,
+  "finding_count": 21,
+  "original_gap_count": 18,
+  "unique_referenced_work_items": 65,
+  "work_item_reference_count": 89,
+  "validated_source_paths_at_baseline": 63,
+  "task_objects_preserved_exactly": true,
+  "fourteen_module_manifest_unchanged": true,
+  "four_path_acceptance_for_every_finding": true,
+  "checks": [
+    {
+      "command": [
+        "python3",
+        "scripts/validate_docs.py"
+      ],
+      "exit_code": 0,
+      "stdout": "PASS documentation: 14 parallel modules, 240 API operations traced, 224 acceptance cases, 182 trace rows; implementation UAT status remains separately recorded",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/check_public_repository.py"
+      ],
+      "exit_code": 0,
+      "stdout": "PASS targeted public-repository checks: 1836 files; no claim of comprehensive secret/PII scanning",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    }
+  ],
+  "independent_document_review": {
+    "result": "PASS_AFTER_CORRECTIONS",
+    "reviewer": "separate read-only review agent",
+    "resolved": [
+      "Customer signature before due diligence; registration completeness distinct",
+      "Actual publication module path",
+      "SERVICE-W05 mapping for cost consumer",
+      "FOUNDATION coordination separated from implementation tasks"
+    ]
+  },
+  "not_claimed": [
+    "Product tests rerun",
+    "All 355 acceptance obligations passed",
+    "External provider connection",
+    "Production readiness",
+    "Runtime task import or worker execution",
+    "Pull request merged"
+  ],
+  "file_integrity": {
+    "README.md": {
+      "bytes": 3673,
+      "sha256": "3216ee27abe1d612503c6104a3d5f58fac7865d7cada65ab1e1be3cd4127dafe"
+    },
+    "business-direction.md": {
+      "bytes": 22080,
+      "sha256": "f7e140e6860f9d246b2b2d873cb261190910545f9309626b16253a3978536110"
+    },
+    "ci-evidence.json": {
+      "bytes": 62328,
+      "sha256": "c6d8dcaaa3d645772289033f79430924ab5545cce32cc4da0b89b542eabb958c"
+    },
+    "ci-evidence.md": {
+      "bytes": 11529,
+      "sha256": "bb70d1b6024436c408aeaf221d5cf4ceffbf7a809832d53dbbf186eef2bad1f5"
+    },
+    "correction-plan.json": {
+      "bytes": 121384,
+      "sha256": "b5f71df70af915ec11d2bb5c695a97fda38fc440560c413bbd5f295821c8d983"
+    },
+    "correction-work-items.md": {
+      "bytes": 58212,
+      "sha256": "f90e55eabcb8a01e98e37b00dab0139356b1ab65210b93724dd0e8f526cb2450"
+    },
+    "development-assessment.md": {
+      "bytes": 7729,
+      "sha256": "a4167f83e3f82a510e5b8e6af74b5d55b5c17d298050bf505748434d97e3dd2d"
+    },
+    "e2e-acceptance.md": {
+      "bytes": 5175,
+      "sha256": "235002c90ca40448a6746ca9faec94729dc266d16997e2aa43510cefe2b0d82c"
+    },
+    "evidence-snapshot.json": {
+      "bytes": 38591,
+      "sha256": "cac729a2e45f8a19bd0502d51e85b02674cc7c6958abe1a5f4d6425459ba5083"
+    },
+    "gap-delta.json": {
+      "bytes": 7523,
+      "sha256": "e2ea85f19b933c715bad9ece2075b476cfc542a6c3235f647c58bfaa75e480e7"
+    },
+    "gap-delta.md": {
+      "bytes": 3045,
+      "sha256": "5d816da5560bf907e74ef132a0edb840d8187dc8c41a446882a019d264cda91b"
+    },
+    "governance-finance-review.md": {
+      "bytes": 34101,
+      "sha256": "fdeab7d75553e6eb18b0abbc568e7bd6e7602a05e171811eb9c4bca9bf4cc3f9"
+    },
+    "source-evidence.json": {
+      "bytes": 121153,
+      "sha256": "29117339cc93d42d4c3ccb13580637b8f06823b7ba6af5c70141bea8cdcd479d"
+    },
+    "supervisor-handoff.md": {
+      "bytes": 6196,
+      "sha256": "d3bd0acf5041031600b95cb28685d91d7d453082047ea82ec5301cf6fafe84aa"
+    },
+    "task-status.json": {
+      "bytes": 92538,
+      "sha256": "c8c09f7612f718c389bde8f5f03deef346dd91750190915c6199ce68b4e6e072"
+    },
+    "task-status.md": {
+      "bytes": 13289,
+      "sha256": "3b87968504449122d9f7701a9cfd5aa8b2de876306ed408243c5517fa5e5c911"
+    }
+  }
+}

@@ -1,0 +1,897 @@
+{
+  "schema_version": "1.0",
+  "artifact_kind": "dated_github_snapshot",
+  "repository": "ajoe734/longhao-advisory-ops-platform",
+  "observed_at_utc": "2026-12-20T15:21:20Z",
+  "timezone": "Asia/Taipei",
+  "code_baseline_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+  "original_design_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+  "previous_review_candidate_sha": "6c9d586ad592dd2875f5ca2b3cbef42cbb744803",
+  "runtime_state": "NOT_OBSERVED",
+  "open_prs": [
+    {
+      "number": 316,
+      "title": "UX5-KPI-DEV-13: S21.4 同快照跨頁來源成本累積核對與安全重讀",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux5-kpi-dev-13",
+      "head_sha": "d4feb81b75aa041a4ff2ac97a61482bb5d986e49",
+      "base": "dev",
+      "base_sha": "41d531f62959ae2294787298037381fa9c215176",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-20T15:16:38Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/316"
+    },
+    {
+      "number": 203,
+      "title": "[ReviewBus] UX5-CATALOG-DEV-3 型錄選中版本的來源與對客揭露詳情",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "antigravity/ux5-catalog-dev-3",
+      "head_sha": "a4555f417f4452f9b510393d65c626211defb020",
+      "base": "dev",
+      "base_sha": "1a76a03465e084ac821163e8a2211bd7ff3fa3ee",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-17T13:20:04Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/203"
+    },
+    {
+      "number": 184,
+      "title": "docs(ux): 12/16 進度與方向驗證、24任務及18缺口接續工作",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "docs/ux-v5-progress-direction-20261216",
+      "head_sha": "6c9d586ad592dd2875f5ca2b3cbef42cbb744803",
+      "base": "dev",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-16T12:52:57Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/184"
+    },
+    {
+      "number": 160,
+      "title": "UX5-MATCH-DEV-2 匹配整頁重載後保留原命令並重新授權",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux5-match-dev-2",
+      "head_sha": "04d3a9670a6d08ec3e74f339e966f38d316aa2ae",
+      "base": "dev",
+      "base_sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-15T15:43:39Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/160"
+    },
+    {
+      "number": 148,
+      "title": "[ReviewBus] UX5-KPI-DEV 經營分析快照一致與完整性狀態操作",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "claude/ux5-kpi-dev",
+      "head_sha": "d9ff2a397cd61bb41ed70864b4157c1c194f1acf",
+      "base": "dev",
+      "base_sha": "ff4ebf14543d1a4a47b88b1948778c2066dab16b",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-15T14:05:51Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/148"
+    },
+    {
+      "number": 133,
+      "title": "[ReviewBus] UX5-SERVICE-DEV 同案服務結案證據與未完事項檢核",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "claude/ux5-service-dev",
+      "head_sha": "85f90563ff11050bb86ae3ec53de3c625de216dd",
+      "base": "dev",
+      "base_sha": "be411aefd0caebd9e9190c992f819bed572ead8b",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-16T05:53:41Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/133"
+    },
+    {
+      "number": 131,
+      "title": "[ReviewBus] UX5-MEMBER-DEV 會員授權撤回及未知結果的正式入口恢復",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "claude/ux5-member-dev",
+      "head_sha": "441a8eec02f594c5c5378e2fbdd2a57153e92b17",
+      "base": "dev",
+      "base_sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-15T14:03:58Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/131"
+    },
+    {
+      "number": 126,
+      "title": "ORCH-SINGLE-APPROVAL-1215 同次工具請求只建立一筆審批",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex/orch-single-approval-1215",
+      "head_sha": "a2e4f882ec7e06c01c8130a273c9d74fcaa5632f",
+      "base": "dev",
+      "base_sha": "bfee05c919b6bab1a4e058dafb8b79f2d946e069",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-15T00:52:39Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/126"
+    },
+    {
+      "number": 123,
+      "title": "docs: 補存 UX v5 原始流程、畫面規格與設計提示詞",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "docs/ux-v5-original-deliverables-20261214",
+      "head_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+      "base": "dev",
+      "base_sha": "7253c90065bbc2c5591360c4e25bb14255fe3efa",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-14T17:55:00Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/123"
+    },
+    {
+      "number": 91,
+      "title": "docs: 龍好完整開發盤點、15項缺口與操作驗收計畫",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "docs/development-audit-20261213-b3ece949",
+      "head_sha": "3431686ae97e2008e6482521f4d2b3dd2804ffd9",
+      "base": "dev",
+      "base_sha": "b3ece949dc0351a977280453e26014789ffbc051",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-13T13:43:38Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/91"
+    },
+    {
+      "number": 72,
+      "title": "UX4-RESEARCH：Frame 05 文件版本與異人覆核",
+      "state": "open",
+      "draft": true,
+      "merged": false,
+      "head": "codex2/ux4-research",
+      "head_sha": "70bbc4893f6b2e94ed0cc7a114beb0ff95eebdc5",
+      "base": "dev",
+      "base_sha": "6fa5e6f7ef2224a844e83eb69b929f5281e5ee64",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T06:27:01Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/72"
+    },
+    {
+      "number": 69,
+      "title": "UX4-MATCH：投資屬性與既有模型組合匹配",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-match",
+      "head_sha": "57b81f9cdcf7e74f3b4a6025c9aec5c85c9d388c",
+      "base": "dev",
+      "base_sha": "73c335560a7461256b9e93f55dcd71f62df2d122",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T20:43:49Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/69"
+    },
+    {
+      "number": 68,
+      "title": "UX4-FINANCE：對帳、退款與原獎金調整",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-finance",
+      "head_sha": "3e0856760c2b4b950df85e4b8ace35c977bbbdae",
+      "base": "dev",
+      "base_sha": "40c5e219f74f43366b561c7ce2e2855864f176dd",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T06:14:39Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/68"
+    },
+    {
+      "number": 67,
+      "title": "UX4-PEOPLE｜人員職權、利益衝突與 M07 簽署資格",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-people",
+      "head_sha": "71bcd48883f91256bf1520b5b3dc943e4564b318",
+      "base": "dev",
+      "base_sha": "ddc1669ccba43a4c0f8e3178dc8475c4a766d324",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T06:22:04Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/67"
+    },
+    {
+      "number": 66,
+      "title": "UX4-SERVICE：顧問履約、客服雙佇列與案件交接",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-service",
+      "head_sha": "acb433d13e89245e53eda7a759b75a06254dd699",
+      "base": "dev",
+      "base_sha": "40c5e219f74f43366b561c7ce2e2855864f176dd",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T06:11:49Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/66"
+    },
+    {
+      "number": 65,
+      "title": "UX4-OPS：原筆簽章、投遞與退款的安全恢復",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-ops",
+      "head_sha": "275b095d55adf2870d4260f66d754b2efdd64aa9",
+      "base": "dev",
+      "base_sha": "ddc1669ccba43a4c0f8e3178dc8475c4a766d324",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T06:20:52Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/65"
+    },
+    {
+      "number": 63,
+      "title": "UX4-MEMBER：親帶會員專屬投組、授權與採納回報",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-member",
+      "head_sha": "b79fe32dcfe511881c04274b5beb87f16d8fbbe5",
+      "base": "dev",
+      "base_sha": "ddc1669ccba43a4c0f8e3178dc8475c4a766d324",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T06:23:22Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/63"
+    },
+    {
+      "number": 61,
+      "title": "UX4-CRM｜來源規則、固定方案推薦與成熟 cohort",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-crm",
+      "head_sha": "3738334f462458b971cddfb2bb223bc70856f592",
+      "base": "dev",
+      "base_sha": "321f9365d2bb1e94a45e8c98dfed26196ddc9b16",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T05:19:35Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/61"
+    },
+    {
+      "number": 59,
+      "title": "UX4-COMPLIANCE：廣告活動素材與制度版本治理",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux4-compliance",
+      "head_sha": "2313bda1cc5b1467793340615745a9cd1728630d",
+      "base": "dev",
+      "base_sha": "8db12fbeb6e634f0f4dd3740444c7b64e8ce78f7",
+      "merge_commit_sha": null,
+      "merged_at": null,
+      "updated_at": "2026-12-12T08:38:36Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/59"
+    }
+  ],
+  "targeted_prs": [
+    {
+      "number": 321,
+      "title": "UX5-PROFILE-DEV-7｜M01 既有收件清單路由與前端 client 互通",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "head": "codex2/ux5-profile-dev-7",
+      "head_sha": "71be38ba0e2650fffa1dde9775623a9aae25f06f",
+      "base": "dev",
+      "base_sha": "41d531f62959ae2294787298037381fa9c215176",
+      "merge_commit_sha": "8785c8f0a44722d51cb43800186da33454c21ae5",
+      "merged_at": "2026-12-20T15:03:00Z",
+      "updated_at": "2026-12-20T15:03:00Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/321"
+    },
+    {
+      "number": 317,
+      "title": "UX5-OPS-DEV-18｜從正式 recovery 入口掛載資安、個資與供應商治理路由",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "head": "codex/ux5-ops-dev-18",
+      "head_sha": "847af4415ebf8c92761e385ad98bf306dcb053df",
+      "base": "dev",
+      "base_sha": "41d531f62959ae2294787298037381fa9c215176",
+      "merge_commit_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+      "merged_at": "2026-12-20T15:15:44Z",
+      "updated_at": "2026-12-20T15:15:44Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/317"
+    },
+    {
+      "number": 316,
+      "title": "UX5-KPI-DEV-13: S21.4 同快照跨頁來源成本累積核對與安全重讀",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "head": "codex2/ux5-kpi-dev-13",
+      "head_sha": "d4feb81b75aa041a4ff2ac97a61482bb5d986e49",
+      "base": "dev",
+      "base_sha": "41d531f62959ae2294787298037381fa9c215176",
+      "merge_commit_sha": "ea98b1e6247dedda56d3dfcc8c6fd3341377b83f",
+      "merged_at": null,
+      "updated_at": "2026-12-20T15:16:38Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/316"
+    },
+    {
+      "number": 318,
+      "title": "UX5-AML-DEV-9｜M04 PostgreSQL 正式儲存接線與跨程序交易恢復",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "head": "codex/ux5-aml-dev-9",
+      "head_sha": "46e79844f5745cce38d200e079c72c6305fb1ecc",
+      "base": "dev",
+      "base_sha": "dac24ebf229b048770623fa69f708bcbf0e7cbbb",
+      "merge_commit_sha": "41d531f62959ae2294787298037381fa9c215176",
+      "merged_at": "2026-12-20T14:15:22Z",
+      "updated_at": "2026-12-20T14:15:22Z",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/318"
+    }
+  ],
+  "historical_review_pr": {
+    "number": 184,
+    "title": "docs(ux): 12/16 進度與方向驗證、24任務及18缺口接續工作",
+    "state": "open",
+    "draft": false,
+    "merged": false,
+    "head": "docs/ux-v5-progress-direction-20261216",
+    "head_sha": "6c9d586ad592dd2875f5ca2b3cbef42cbb744803",
+    "base": "dev",
+    "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+    "merge_commit_sha": "02d3bdd0c088e11d7c7b9fe5acc91385a28e36ae",
+    "merged_at": null,
+    "updated_at": "2026-12-16T12:52:57Z",
+    "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/184"
+  },
+  "merged_history_since_20261216": [
+    {
+      "merge_or_commit_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+      "subject": "UX5-OPS-DEV-18｜從正式 recovery 入口掛載資安、個資與供應商治理路由 (#317)"
+    },
+    {
+      "merge_or_commit_sha": "8785c8f0a44722d51cb43800186da33454c21ae5",
+      "subject": "UX5-PROFILE-DEV-7｜M01 既有收件清單路由與前端 client 互通 (#321)"
+    },
+    {
+      "merge_or_commit_sha": "41d531f62959ae2294787298037381fa9c215176",
+      "subject": "UX5-AML-DEV-9｜M04 PostgreSQL 正式儲存接線與跨程序交易恢復 (#318)"
+    },
+    {
+      "merge_or_commit_sha": "dac24ebf229b048770623fa69f708bcbf0e7cbbb",
+      "subject": "UX5-COMPLIANCE-DEV-7｜法遵授權讀取身分投影與原命令收據互通 (#315)"
+    },
+    {
+      "merge_or_commit_sha": "723698e80e39266ba5c0df249bea68774b44b00f",
+      "subject": "UX5-KPI-DEV-12: S21.4 成本分攤與鏈別或總表不一致時拒算 (#308)"
+    },
+    {
+      "merge_or_commit_sha": "c81a6c4d662b9875d77fe262f02007be9e65ca50",
+      "subject": "UX5-UAT-DEV-16：S17.3 受限申報正式畫面查閱與隔離收證 (#314)"
+    },
+    {
+      "merge_or_commit_sha": "cfeb8845d10fe7d418db947666402e1915a4cf85",
+      "subject": "UX5-AUDIT-DEV-13｜稽核母體、選樣與鎖樣版本的 PostgreSQL 提案及隔離驗證 (#313)"
+    },
+    {
+      "merge_or_commit_sha": "fb1f19634ba237fce4f33bbd133ea158e3d4c856",
+      "subject": "UX5-AML-DEV-8 受限申報持久化 SQL 提案及隔離驗證 (#312)"
+    },
+    {
+      "merge_or_commit_sha": "d9154e4e47fe3d465e3457a5e70848abe08d760b",
+      "subject": "UX5-AML-DEV-7｜M04 原生申報路由與受限生命週期驗證 (#311)"
+    },
+    {
+      "merge_or_commit_sha": "f799236bb96951b6e6c0c30e7d64d753aa8140dc",
+      "subject": "UX5-COMPLIANCE-DEV-6｜法遵命令收據接入標準 HTTP 查原路由 (#310)"
+    },
+    {
+      "merge_or_commit_sha": "2bb295a138696cceedfc9bafd0a9d7270c44284f",
+      "subject": "UX5-UAT-DEV-15｜S21.2 恢復佇列原筆查閱與零重送收證 (#309)"
+    },
+    {
+      "merge_or_commit_sha": "499bd658389fab981535ce327860f20e2c9b5293",
+      "subject": "[UX5-MATCH-DEV-9] S03.2 逐項並列市場、風險事實與匹配原因 (#307)"
+    },
+    {
+      "merge_or_commit_sha": "8f285fc20206c17a30b2dbddb85ffe47ddc134f4",
+      "subject": "UX5-UAT-DEV-14｜S15.1 收款對帳清單、清算來源與拒讀探測 (#306)"
+    },
+    {
+      "merge_or_commit_sha": "836b57f3bcd03ebf3f521e8d222b61e2e1f938ec",
+      "subject": "UX5-KPI-DEV-11｜S21.4 返回時保存未套用草稿並隔離身分 (#305)"
+    },
+    {
+      "merge_or_commit_sha": "1d1b502e7cd1652322dca321f47746d250980bb8",
+      "subject": "UX5-UAT-DEV-13｜S07.1 簽署前資格探測、零命令與失敗收據 (#304)"
+    },
+    {
+      "merge_or_commit_sha": "7007f38838163f1a0b86a7ccd3ada8d0d2bfe14c",
+      "subject": "UX5-KPI-DEV-10｜S21.4 來源下鑽返回後還原捲動位置 (#303)"
+    },
+    {
+      "merge_or_commit_sha": "82a2d8be8de218661c78185a29e7163accadebbf",
+      "subject": "UX5-AML-DEV-6｜在 M04 原生註冊流程注入開發與測試用合成申報通路 (#302)"
+    },
+    {
+      "merge_or_commit_sha": "1b7513e52259a4d1c76aeea39d944f785a1fa576",
+      "subject": "UX5-KPI-DEV-9｜來源查核返回後恢復雙期分析與下鑽 (#301)"
+    },
+    {
+      "merge_or_commit_sha": "e9dc3ee762be0d3509bbc578daaa632c4ebd1680",
+      "subject": "UX5-COMPLIANCE-DEV-5｜法遵命令依原鍵收據查核，隔離未知結果 (#293)"
+    },
+    {
+      "merge_or_commit_sha": "26429ff78c471e03d6cc8302ee11b73a61c33f2a",
+      "subject": "UX5-ATTRIBUTION-DEV-8 公司名單預演只顯示可讀且版本相符的統計 (#300)"
+    },
+    {
+      "merge_or_commit_sha": "0089d72815667a958050b6ddb00697e78948e022",
+      "subject": "UX5-KPI-DEV-8｜S21.4 集中查閱雙期資料缺口 (#299)"
+    },
+    {
+      "merge_or_commit_sha": "803c4849df6377d85bd72237982c73816184b67b",
+      "subject": "UX5-ATTRIBUTION-DEV-7: 防止公司名單政策預演重複送出 (#298)"
+    },
+    {
+      "merge_or_commit_sha": "d4525bf5cbbc57534201f7051b04a41d9986dcd2",
+      "subject": "UX5-KPI-DEV-7｜S21.4 依來源、方案版本與規則篩選指派群組，保留完整母體 (#297)"
+    },
+    {
+      "merge_or_commit_sha": "31a95834be9a5292f06addfdc91258c7db8b7ce0",
+      "subject": "UX5-SERVICE-DEV-10｜服務受理防重入與未知結果安全恢復 (#294)"
+    },
+    {
+      "merge_or_commit_sha": "1b9bacc79ac6006367554e972e85e7e1a9e218c6",
+      "subject": "UX5-ATTRIBUTION-DEV-6 公司名單政策預演明示台北時間並驗證日期 (#296)"
+    },
+    {
+      "merge_or_commit_sha": "6969e93952db2bc0627cd098080f2f09a8257c5f",
+      "subject": "UX5-KPI-DEV-6｜經營分析並列基準期與分析期，依來源與成熟度核對差額 (#295)"
+    },
+    {
+      "merge_or_commit_sha": "bc4839f69c130f21815aeb50555676d946c53f7b",
+      "subject": "UX5-ATTRIBUTION-DEV-5｜維護歸屬釋出防重送與時間軸讀取恢復 (#290)"
+    },
+    {
+      "merge_or_commit_sha": "3d12389022f686350618fd5f19bc7afb23fd6c5c",
+      "subject": "UX5-KPI-DEV-5｜成本來源缺證時停止分攤，統一摘要與下鑽 (#289)"
+    },
+    {
+      "merge_or_commit_sha": "997dcbe2d207b610d2fc7a0678d328cc7abfbad1",
+      "subject": "UX5-DELIVERY-DEV-6｜更正請求處理中阻擋連點與同輪重複提交 (#279)"
+    },
+    {
+      "merge_or_commit_sha": "2f599ef3cc37bb8b40ea926f97188ac4e1de694f",
+      "subject": "NATIVE-CLEANUP-20261220: Reuse capability reports and simplify queue ticks"
+    },
+    {
+      "merge_or_commit_sha": "210a146684b0a8039736677f3271baf5b0d871bc",
+      "subject": "UX5-COMPLIANCE-DEV-4｜依原鍵與命令指紋唯讀查核法遵收據 (#214)"
+    },
+    {
+      "merge_or_commit_sha": "8e20cb172d8bf4ed6d8c615d2d096b9737156d4f",
+      "subject": "UX5-MATCH-DEV-8｜匹配命令拒絕重複 JSON 欄位並保留合法冪等重播 (#285)"
+    },
+    {
+      "merge_or_commit_sha": "c44a74a8701ef60a3271608b1cba25d7db6c3bfe",
+      "subject": "UX5-DECISION-DEV-2｜共用研究引用核對支持範圍並於連結時重驗 (#262)"
+    },
+    {
+      "merge_or_commit_sha": "a00350476a9df01d964e9d8ed63df8db29396e64",
+      "subject": "UX5-UAT-DEV-12｜S20.1 封存後依手動 GET 身分核對重讀本文 (#288)"
+    },
+    {
+      "merge_or_commit_sha": "ca89fd8075b9b8302b6e776c6f1e85a732fd9359",
+      "subject": "UX5-KPI-DEV-4｜依快照時間核對財務來源，拒算缺證金額並保留可查明細 (#287)"
+    },
+    {
+      "merge_or_commit_sha": "d22129a49d86b6a9b81f206cabf93a50e726ac0b",
+      "subject": "UX5-AUDIT-DEV-12｜稽核命令拒絕重複 JSON 欄位並保留合法重播 (#283)"
+    },
+    {
+      "merge_or_commit_sha": "53975891cbad6039d579afa69cd00793fef7dad7",
+      "subject": "[ReviewBus] UX5-ATTRIBUTION-DEV-4 認領 HTTP 保存接收本文並轉接唯讀原收據查詢 (#208)"
+    },
+    {
+      "merge_or_commit_sha": "5bc6052808ab6ee6e9b8cd279c5efcc885616d31",
+      "subject": "UX5-KPI-DEV-3｜經營分析拒算快照後來源並保留缺證及重送衝突 (#261)"
+    },
+    {
+      "merge_or_commit_sha": "3c8380334ed236ac75047c9504110754021e7d6f",
+      "subject": "UX5-UAT-DEV-11｜S16.2 退款結果未知時查原筆、重載及零重送證據 (#284)"
+    },
+    {
+      "merge_or_commit_sha": "3989e54b3e15bd662c4d34503ac71448c3d51934",
+      "subject": "UX5-UAT-DEV-10｜S08.1 發布清單、逐會員交付與原回執查閱及同版收證 (#282)"
+    },
+    {
+      "merge_or_commit_sha": "4fb3d73cf9ce9f8346fc91a9ec540b435ad024ec",
+      "subject": "UX5-SERVICE-DEV-9｜履約工作頁保留未知命令並安全重讀與重播 (#281)"
+    },
+    {
+      "merge_or_commit_sha": "3137bf86fe9c2a0fbc70dc7673d7ee287bad00d6",
+      "subject": "UX5-RESEARCH-DEV-4｜重現 SignScreen 未核驗資格啟用及首次送簽代換預覽內容 (#280)"
+    },
+    {
+      "merge_or_commit_sha": "00ceb9c2c1ba86427341765908fdf24a1b7baf34",
+      "subject": "UX5-MEMBER-DEV-6｜會員建議卡查閱確切報告版本及拒讀恢復 (#278)"
+    },
+    {
+      "merge_or_commit_sha": "65150f284be21d81f58084cbb6fc1e25caa4d5e9",
+      "subject": "DEV-FIX-099EB361024ECC6F｜按 run 保存信箱本文，保留每張投遞收據的原文 (#277)"
+    },
+    {
+      "merge_or_commit_sha": "3078c903d32248d286cc1e849fe5f5a84cffdb5c",
+      "subject": "UX5-DELIVERY-DEV-5｜發布清單過期或衝突時停用撤回與更正，提供重讀 (#275)"
+    },
+    {
+      "merge_or_commit_sha": "a0fa45d6a645e8750d8ec7d4b4d020b3e6116c4f",
+      "subject": "UX5-SERVICE-DEV-8｜M13 命令拒絕重複冪等標頭並保留合法重播 (#276)"
+    },
+    {
+      "merge_or_commit_sha": "c3b875bfd4f5abeca00826557e67034f647bb051",
+      "subject": "UX5-MATCH-DEV-7｜員工評估與會員選擇只接受一個合法冪等鍵 (#274)"
+    },
+    {
+      "merge_or_commit_sha": "3e5d142a60992aafcd57a9f8aa08c227be7c2116",
+      "subject": "UX5-AUDIT-DEV-11｜稽核命令拒絕重複冪等鍵並保留合法重播 (#273)"
+    },
+    {
+      "merge_or_commit_sha": "9df8aa97e64e7d64be086e1c957314281a0cb559",
+      "subject": "UX5-PRICING-DEV-5｜修復內部評估高精度留存機率與微小差額 (#271)"
+    },
+    {
+      "merge_or_commit_sha": "ee650b9dbf4e891dd0e520d10ee990c2a5d7547b",
+      "subject": "UX5-SERVICE-DEV-7｜M13 在命令分派前拒絕無效 JSON 與非物件根值 (#272)"
+    },
+    {
+      "merge_or_commit_sha": "486551f6cbcbf2e9f0916309c412581778b88d5f",
+      "subject": "UX5-PEOPLE-DEV-6｜人員提案、異人核決與研究指派拒絕重複冪等鍵 (#270)"
+    },
+    {
+      "merge_or_commit_sha": "661cd1d00afe7732618e891a7326461ee06e968c",
+      "subject": "UX5-OPS-DEV-17｜資安事件拒絕未定義查詢與不符契約的 JSON 媒體類型 (#269)"
+    },
+    {
+      "merge_or_commit_sha": "52fdd72379a9763a447964a3c9d41a42dfb3c9d3",
+      "subject": "依實際提交驗證獨立審查並恢復換審 (#268)"
+    },
+    {
+      "merge_or_commit_sha": "f933a3ab2d97ceb957b0408f8d6d6ed900b18fab",
+      "subject": "UX5-OPS-DEV-16｜個資請求拒絕歧義輸入、限制串流容量並禁止快取 (#267)"
+    },
+    {
+      "merge_or_commit_sha": "5e8ae9e194081ef5611cfbf66610d3d22df4d9b5",
+      "subject": "UX5-UAT-DEV-9｜S19.1 人員資格與權限查閱、拒讀及同版收據 (#266)"
+    },
+    {
+      "merge_or_commit_sha": "f0af0e725ef0b70b156058e93c2ce91f7504e1c0",
+      "subject": "UX5-MEMBER-DEV-5｜會員來源綁定返回後保留未送出草稿 (#265)"
+    },
+    {
+      "merge_or_commit_sha": "3331a4536be6f721cbaf0cbb8c0fe409636a2dd4",
+      "subject": "UX5-UAT-DEV-8｜S14.2 同案查閱、角色拒讀與版本綁定收據 (#264)"
+    },
+    {
+      "merge_or_commit_sha": "c69bdddf3abb3951a5cb7c5c11dbe7c049398f80",
+      "subject": "UX5-UAT-DEV-7｜S02.1 目錄來源查閱與同版瀏覽器收據 (#263)"
+    },
+    {
+      "merge_or_commit_sha": "7d81cee87a658070d787ef7479bbbbff3f90f0ec",
+      "subject": "UX5-UAT-DEV-6｜S09.1 會員專屬工作區正式入口與同版讀取收據 (#260)"
+    },
+    {
+      "merge_or_commit_sha": "5a5aae3d32c4c87e1b01957b1d33c0cb9eb5a917",
+      "subject": "UX5-OPS-DEV-15｜S21.3 查案依本人、租戶與原案顯示即時操作權限 (#259)"
+    },
+    {
+      "merge_or_commit_sha": "1702400dd080ba291f1b4084b0ca70707bcee95a",
+      "subject": "UX5-SERVICE-DEV-6｜S14.3 原案成本證據工作頁與讀取恢復 (#258)"
+    },
+    {
+      "merge_or_commit_sha": "49000e3c64c9b51f8b5b97fe570ce78ef1f5b070",
+      "subject": "UX5-UAT-DEV-5｜S03.1 正式匹配入口、角色隔離與同版 Chrome 收據 (#255)"
+    },
+    {
+      "merge_or_commit_sha": "48efab84a1150222bafcce0ac9623f37096e3ff4",
+      "subject": "UX5-OPS-DEV-14｜S21.3 資安事件分軸檢視與原案恢復工作頁 (#254)"
+    },
+    {
+      "merge_or_commit_sha": "51e21caaa790bed497977e84343edb037b6ad8ca",
+      "subject": "UX5-SERVICE-DEV-5｜M13 成本查詢模組分派與型別化 client (#252)"
+    },
+    {
+      "merge_or_commit_sha": "4b5a476106931d635e0b57d1465a1c74c2c69733",
+      "subject": "UX5-MEMBER-DEV-4｜會員工作區三個命令拒絕重複或非法的 If-Match (#253)"
+    },
+    {
+      "merge_or_commit_sha": "848e0e3baa067b5a76df39090d689dec351228a2",
+      "subject": "UX5-SERVICE-DEV-4｜將合成財會快照接入 M13 履約成本查詢 (#250)"
+    },
+    {
+      "merge_or_commit_sha": "274ce2780ece9b37e07bf2d677f4b6fca03d89c3",
+      "subject": "UX5-OPS-DEV-13｜S21.2 供應商查案回傳逐案操作權限，工作頁直接使用原回應 (#251)"
+    },
+    {
+      "merge_or_commit_sha": "9706a1e6ac300397512a05b7b155590e4ce4aa40",
+      "subject": "UX5-UAT-DEV-4｜經營分析正式工作頁的來源下鑽、拒絕與同版 Chrome 收證 (#248)"
+    },
+    {
+      "merge_or_commit_sha": "a62f8988e126e653e978344244cdc4d07148708d",
+      "subject": "UX5-SERVICE-DEV-3｜履約成本證據與稽核同筆提交，跨服務實例查核歷史版本 (#204)"
+    },
+    {
+      "merge_or_commit_sha": "d52d6e84b542d8b2c5bbff549bc95c8023c6ae3b",
+      "subject": "UX5-CATALOG-DEV-7｜型錄審查只接受單一 ASCII 正整數強 ETag (#247)"
+    },
+    {
+      "merge_or_commit_sha": "aca12d3889ba69d48453782b4911bcf1af4f9fd4",
+      "subject": "UX5-MATCH-DEV-6｜匹配歷史評估保留當次 Profile 的原始期限 (#246)"
+    },
+    {
+      "merge_or_commit_sha": "5632b5f60b37695d8c99fd7fdc1728d921b5273d",
+      "subject": "UX5-DELIVERY-DEV-4｜更正工作頁在衝突、過期與撤權時阻擋送出，恢復後重新核對 (#245)"
+    },
+    {
+      "merge_or_commit_sha": "6a6f71664f8b0b8f635af701a18ff415819c7d3f",
+      "subject": "UX5-OPS-DEV-12｜S21.2 供應商治理與退出查證工作頁 (#241)"
+    },
+    {
+      "merge_or_commit_sha": "20595accd0092857f75dd4f79c569cf16858168d",
+      "subject": "UX5-PEOPLE-DEV-5｜人員異動、核決與待辦指派拒絕歧義 If-Match (#243)"
+    },
+    {
+      "merge_or_commit_sha": "a76bc99754b507d9c03bf001fd8e2ec56020163f",
+      "subject": "UX5-MATCH-DEV-5｜匹配評估與會員選擇拒絕重複或多值 If-Match (#244)"
+    },
+    {
+      "merge_or_commit_sha": "ceba144bac657eadec3b76888148f5f6b4ba326a",
+      "subject": "UX5-AUDIT-DEV-10｜稽核原始證據須符合鎖定樣本才顯示 (#242)"
+    },
+    {
+      "merge_or_commit_sha": "9a1f97955799fc0d82d568ff1028f6b349586565",
+      "subject": "UX5-RESEARCH-DEV-3｜簽署確認在版本衝突時阻擋操作並要求重新檢視 (#240)"
+    },
+    {
+      "merge_or_commit_sha": "0ea511fdd6bb22159e3b939dd255960b31863cdc",
+      "subject": "UX5-AUDIT-DEV-9｜稽核命令拒絕重複及多值 If-Match (#239)"
+    },
+    {
+      "merge_or_commit_sha": "93affcb7a20f410179899dae0ab5f45604817d9a",
+      "subject": "UX5-MATCH-DEV-4｜過期或缺少期限的適合度否決改列待釐清 (#238)"
+    },
+    {
+      "merge_or_commit_sha": "2d305970c18a23a4fa2324019aa657b93ac8274e",
+      "subject": "UX5-PRICING-DEV-4｜固定報價 HTTP 接入既有命令並驗證租戶與預覽隔離 (#237)"
+    },
+    {
+      "merge_or_commit_sha": "50723f8b4ab46fd30965cc73ad95668536546cf0",
+      "subject": "UX5-OPS-DEV-11｜供應商治理 HTTP 認證、核定與退出查證隔離 (#236)"
+    },
+    {
+      "merge_or_commit_sha": "4de886ba6d58b46d3ca6f31f047a6c380a0c81aa",
+      "subject": "UX5-PRICING-DEV-3｜固定報價命令授權、持久化版本與原子交易 (#234)"
+    },
+    {
+      "merge_or_commit_sha": "1dc45c5bb9ed7f5c6f1c1b26bf4689ed78a89498",
+      "subject": "UX5-AUDIT-DEV-8｜稽核封存證據重讀時重驗當前來源授權 (#233)"
+    },
+    {
+      "merge_or_commit_sha": "215caafcb94f0ddf4f4a89be9a989dfe4527f2e2",
+      "subject": "UX5-OPS-DEV-10｜UC-21-D 資安事件 HTTP 認證、分軸查閱與原通知查回 (#232)"
+    },
+    {
+      "merge_or_commit_sha": "2315035d1fb08a8d95e3335b7362685ed96d67fc",
+      "subject": "UX5-PRICING-DEV-2｜固定報價逐版核定、客戶決定與回執衝突處理 (#230)"
+    },
+    {
+      "merge_or_commit_sha": "98a64a7676b30d3fe9a7259120842bde938b1b74",
+      "subject": "UX5-OPS-DEV-9｜UC-21-D 資安事件影響、保全與分軸恢復的合成治理 (#229)"
+    },
+    {
+      "merge_or_commit_sha": "86b7a03a2329a5d78ea712f8d2390edb2cc645be",
+      "subject": "UX5-AML-DEV-5｜S17.3 受限申報、退回補正與原提交查回 (#228)"
+    },
+    {
+      "merge_or_commit_sha": "1259772d741dd79366f0741beefb912babf13069",
+      "subject": "UX5-OPS-DEV-8｜UC-21-F 供應商範圍核定與逐項退出證據核心 (#225)"
+    },
+    {
+      "merge_or_commit_sha": "ccd0aa59f31810341eae1f059304152399eeca21",
+      "subject": "UX5-CATALOG-DEV-6｜型錄服務影響查詢與 S02.2 版本確認 (#226)"
+    },
+    {
+      "merge_or_commit_sha": "d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8",
+      "subject": "UX5-UAT-DEV-3｜S20.1 母體不足、補齊及鎖樣原件的同版 Chrome 收證 (#224)"
+    },
+    {
+      "merge_or_commit_sha": "3dbc951e4965f99d525264a8f5762ff76420f0aa",
+      "subject": "UX5-OPS-DEV-7｜個資請求依現行授權與原案狀態提供可用動作 (#221)"
+    },
+    {
+      "merge_or_commit_sha": "86c3b8b199fa336f9dde632b2fec8b149e41ceaf",
+      "subject": "UX5-CATALOG-DEV-5｜型錄版本變動的授權服務影響預覽核心 (#223)"
+    },
+    {
+      "merge_or_commit_sha": "84561a0df8bc2d6a5db201770eaf2c070e7fd797",
+      "subject": "[ReviewBus] UX5-OPS-DEV-6 個資請求工作頁與原操作回執查證 (#220)"
+    },
+    {
+      "merge_or_commit_sha": "ad7be504cec4d948ee419dec81061e519f4a34e4",
+      "subject": "UX5-CATALOG-DEV-4｜型錄審查綁定版本的確認與失效恢復 (#219)"
+    },
+    {
+      "merge_or_commit_sha": "25935ac0972df5abb41a4a05fb4514b514a3db3f",
+      "subject": "[ReviewBus] UX5-OPS-DEV-5 個資權利請求的授權 HTTP adapter 與原回執隔離驗證 (#205)"
+    },
+    {
+      "merge_or_commit_sha": "8cfff916caca9a332b9e5ccb2a53ab4546bb99fe",
+      "subject": "UX5-PROFILE-DEV-6｜轉接 M01 網站收件清單並驗證 HTTP 隔離 (#207)"
+    },
+    {
+      "merge_or_commit_sha": "8908fc66ada69c349f7e9f17da5798a92b2c0c0b",
+      "subject": "UX5-CATALOG-DEV-3｜型錄選中版本的來源與對客揭露詳情 (#216)"
+    },
+    {
+      "merge_or_commit_sha": "1655fc684ba181d263b225b89002ddeeb2c1ed8e",
+      "subject": "UX5-MEMBER-DEV-3｜修復會員 DOM 測試載入 React DOM 的建置邊界 (#215)"
+    },
+    {
+      "merge_or_commit_sha": "1a76a03465e084ac821163e8a2211bd7ff3fa3ee",
+      "subject": "UX5-AUDIT-DEV-7｜稽核命令結果未知時跨重讀保留原請求 (#202)"
+    },
+    {
+      "merge_or_commit_sha": "974b5d0a9ef14f78a93cbdb5c241ab75e040931c",
+      "subject": "UX5-AML-DEV-4｜受限申報命令、原鍵查原與 HTTP 授權邊界 (#201)"
+    },
+    {
+      "merge_or_commit_sha": "97c6a00a93e119031b54fced6e287d331b38e745",
+      "subject": "UX5-ATTRIBUTION-DEV-3｜M11 保存原認領證據並依當下權限唯讀查原 (#200)"
+    },
+    {
+      "merge_or_commit_sha": "b065469877cd265e05d8e8b2d3a4f18190ab9e37",
+      "subject": "UX5-PROFILE-DEV-5｜依租戶、來源版本與讀取權限列出待核對網站收件 (#185)"
+    },
+    {
+      "merge_or_commit_sha": "22aa8037dea4344e3e90a2765105bde0002596f2",
+      "subject": "UX5-MATCH-DEV-3｜UI-08 釐清抽屜顯示原評估依據與逐項阻擋原因 (#183)"
+    },
+    {
+      "merge_or_commit_sha": "11ea5b36e515422542270679ff5df2c6c2ecf603",
+      "subject": "UX5-OPS-DEV-4｜UC-21-E 個資請求、保存限制與原回執處理核心 (#175)"
+    },
+    {
+      "merge_or_commit_sha": "cc55ffffb69e4862153c7a7c714e194d137c317b",
+      "subject": "UX5-DELIVERY-DEV-3 共用正式研究取用與私人建議交付分離 (#182)"
+    },
+    {
+      "merge_or_commit_sha": "954469b09d53b1d740a3595bbde144d49e68a996",
+      "subject": "UX5-OPPORTUNITY-DEV：重現 S05 續約與 S06 年度回顧互相排除及原鍵重播 (#189)"
+    },
+    {
+      "merge_or_commit_sha": "df1652d397051ed001f7c3da324e701fa0c3fecc",
+      "subject": "UX5-SERVICE-DEV-2｜用履約工時與財會版本核算人工及活動分攤 (#199)"
+    },
+    {
+      "merge_or_commit_sha": "f1a83913ca8fbf06055d6e2a60c9ea3d2fd6dfcc",
+      "subject": "UX5-SUBSCRIPTION-DEV｜從正式申辦入口重現首次 503 後無法重查 (#187)"
+    },
+    {
+      "merge_or_commit_sha": "88952068defba37d5334165e9409030aaf6d61a9",
+      "subject": "UX5-AUDIT-DEV-6｜稽核母體與鎖樣阻擋提供繁中提示，換版時清除舊來源 (#198)"
+    },
+    {
+      "merge_or_commit_sha": "bbbd2067b658798a8cd82ff486baef4c0c508f5a",
+      "subject": "UX5-REFUND-DEV 重現退款送核失聯後換鍵重複申請 (#186)"
+    },
+    {
+      "merge_or_commit_sha": "0a05fdb87438867772d53aba2230ebf1a330bd15",
+      "subject": "UX5-COMPLIANCE-DEV-3｜制度工作頁分列現行合成適用版與待審改版 (#176)"
+    },
+    {
+      "merge_or_commit_sha": "be27042b466311d7bdb3e828ed37c7877d50f4d5",
+      "subject": "UX5-PEOPLE-DEV-4｜按版本化政策申請職務用途、資源範圍及代理期限 (#174)"
+    },
+    {
+      "merge_or_commit_sha": "1ab37502aae4ffcc0a9be3df65ec18fbb2e78695",
+      "subject": "UX5-ATTRIBUTION-DEV-2 公司名單認領保存原命令與未知結果恢復核心 (#177)"
+    },
+    {
+      "merge_or_commit_sha": "aad6bf1bdf3b96aaee626c69a87e0b4f39b3c690",
+      "subject": "UX5-CATALOG-DEV-2：目錄同來源快照比較與過期比較阻擋 (#170)"
+    },
+    {
+      "merge_or_commit_sha": "54f8fc9470d5d55bcf98e7c13d3c127e483bc2bc",
+      "subject": "UX5-RESEARCH-DEV-2｜M07 簽署待查保留原請求並阻擋換鍵重送 (#193)"
+    },
+    {
+      "merge_or_commit_sha": "8c2a9dd56b12b2394f3d699ca92b3e6d834fe121",
+      "subject": "UX5-MEMBER-DEV-2 依會員授權與確切發布版本判讀實績來源、缺漏和更正 (#179)"
+    },
+    {
+      "merge_or_commit_sha": "b1ab17fa9f8fc00d6e83dcad00fe3ed95aa36c8f",
+      "subject": "UX5-AML-DEV-3｜受限申報版本核決、原回執恢復與補正鏈 (#178)"
+    },
+    {
+      "merge_or_commit_sha": "dfcfe92c8d16a90ae0142a8d554af2960415654f",
+      "subject": "UX5-BONUS-DEV｜從正式獎金試算入口重現政策基礎漂移與過期回應覆寫 (#192)"
+    },
+    {
+      "merge_or_commit_sha": "2a82cdee63841924b8d36f6cc68faa98108ae831",
+      "subject": "UX5-AUDIT-DEV-5｜核對完整稽核母體並按版本鎖定可重現樣本 (#180)"
+    },
+    {
+      "merge_or_commit_sha": "f620cf1ee08b29cf58de2d34ca72a30b2e1fe142",
+      "subject": "UX5-SERVICE-DEV 核對同案結案義務、原筆通知與重開輪次 (#194)"
+    },
+    {
+      "merge_or_commit_sha": "02e27a9c6eee6991c4ee722ce5dbfd155d1e8154",
+      "subject": "UX5-LEDGER-DEV 收入認列混幣集合的正式 HTTP 反例與單幣對照 (#191)"
+    },
+    {
+      "merge_or_commit_sha": "b52f5acd135eec014b7408c42c3cd32994fbd446",
+      "subject": "UX5-PRICING-DEV｜UC-13-B 固定報價內部情境比較與留存反例 (#190)"
+    },
+    {
+      "merge_or_commit_sha": "a4e343f0e6628f6b0badbd5a0cf5ba40dc4f41c0",
+      "subject": "UX5-KPI-DEV-2｜合成清冊缺必要成本時停止計算每戶服務成本 (#196)"
+    },
+    {
+      "merge_or_commit_sha": "1674b9f7cc5ea86c16ba9d3aff89a6e349699258",
+      "subject": "修正 #94 歷史清理誤刪有效等待而提早派送收證工作 (#197)"
+    },
+    {
+      "merge_or_commit_sha": "d61a77fa3b96dbd8454e89f43dcf4987b7b55501",
+      "subject": "UX5-UAT-DEV-2｜候選版工作台 Chrome 雙例、離線回歸與失敗證據 (#181)"
+    },
+    {
+      "merge_or_commit_sha": "d10fbe4b503dd4186f19ee8b05f74a1dbe04a65c",
+      "subject": "ORCH-AGY2-REGISTRY-20261217 註冊 Antigravity2 並驗證 AGY 雙向交審與自審拒絕 (#195)"
+    },
+    {
+      "merge_or_commit_sha": "b1a94b154fa67aa2bdc74ad70acda5262a18c45b",
+      "subject": "[ReviewBus] UX5-DECISION-DEV 決策來源衝突核驗與失效恢復差異 (#130)"
+    }
+  ],
+  "scope_note": "Git commit history documents merged scope only, not whole-task acceptance. Open-PR merge_commit_sha may be a synthetic test merge and is never treated as actual merge without merged=true.",
+  "later_pr_observation": {
+    "observed_at_utc": "2026-12-20T15:31:05Z",
+    "number": 316,
+    "state": "open",
+    "merged": false,
+    "head_sha": "e17fc337ce4469ed2d4e0ed3952dcf5d66ab89a7",
+    "run_id": 50644021354,
+    "run_status": "queued",
+    "run_conclusion": null,
+    "code_baseline_unchanged": true
+  }
+}

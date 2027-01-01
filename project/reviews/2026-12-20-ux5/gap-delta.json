@@ -1,0 +1,209 @@
+{
+  "artifact_kind": "dated_gap_assessment_not_task_board",
+  "baseline_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+  "findings": [
+    {
+      "id": "UXG-01",
+      "original_title": "PR123升級例外在PR121匯出遺漏",
+      "owner_tasks": [
+        "UX5-OPPORTUNITY",
+        "UX5-PRICING"
+      ],
+      "current_status": "SPEC_RESTORED_IMPLEMENTATION_PENDING",
+      "assessment": "12/15已補回199例外；產品仍需保證無新需求結束升級且不自動轉調價。",
+      "follow_up_ref": "BUS-20-06"
+    },
+    {
+      "id": "UXG-02",
+      "original_title": "客戶核對父流程仍缺命令與權威回執",
+      "owner_tasks": [
+        "UX5-PROFILE"
+      ],
+      "current_status": "MERGED_PARTIAL",
+      "assessment": "更正/通知原件GET已存在，#321清單router/client已合併；缺正常UI入口、中央契約及完整核對閉環。",
+      "follow_up_ref": "G20-01"
+    },
+    {
+      "id": "UXG-03",
+      "original_title": "畫面資格與已閱版本意思確認不完整",
+      "owner_tasks": [
+        "UX5-RESEARCH",
+        "UX5-PEOPLE"
+      ],
+      "current_status": "CONFIRMED_OPEN",
+      "assessment": "SignScreen非空識別碼當合格與首次送出代換已閱版仍在；#280僅診斷。",
+      "follow_up_ref": "BUS-20-03"
+    },
+    {
+      "id": "UXG-04",
+      "original_title": "原稿直接採用的首版正常入口缺失",
+      "owner_tasks": [
+        "UX5-RESEARCH"
+      ],
+      "current_status": "CONFIRMED_OPEN",
+      "assessment": "預覽/上傳/比較可重用；尚缺只持Pantheon原件即可直接採用首版的操作。",
+      "follow_up_ref": "BUS-20-04"
+    },
+    {
+      "id": "UXG-05",
+      "original_title": "匹配未知／412恢復只是局部PR",
+      "owner_tasks": [
+        "UX5-MATCH"
+      ],
+      "current_status": "PROGRESSED_FULL_ACCEPTANCE_UNVERIFIED",
+      "assessment": "匹配原請求恢復及#307逐項事實已有成果；完整UC03重評/跨程序驗收仍須證明。",
+      "follow_up_ref": "task:UX5-MATCH"
+    },
+    {
+      "id": "UXG-06",
+      "original_title": "共用研究資格被個別delivery綁住",
+      "owner_tasks": [
+        "UX5-DELIVERY"
+      ],
+      "current_status": "PARTIAL_CONFIRMED_OPEN",
+      "assessment": "原delivery門檻已除，但共同研究仍受原model binding及service_codes限制。",
+      "follow_up_ref": "BUS-20-02"
+    },
+    {
+      "id": "UXG-07",
+      "original_title": "內部價值到固定報價三模式尚未形成",
+      "owner_tasks": [
+        "UX5-PRICING",
+        "UX5-MEMBER",
+        "UX5-KPI"
+      ],
+      "current_status": "MERGED_COMPONENTS_NOT_WIRED",
+      "assessment": "pricing已有計算/固定條件/命令/SQLite/HTTP；正式M02組裝、S13頁及UC04消費未接。",
+      "follow_up_ref": "BUS-20-05,BUS-20-06"
+    },
+    {
+      "id": "UXG-08",
+      "original_title": "年度回顧仍被建為續約商機",
+      "owner_tasks": [
+        "UX5-OPPORTUNITY",
+        "UX5-SERVICE",
+        "UX5-ATTRIBUTION"
+      ],
+      "current_status": "CONFIRMED_OPEN",
+      "assessment": "S06仍建立renewal商機並與S05去重，年度履約可能被吞；需要改接M13義務。",
+      "follow_up_ref": "BUS-20-01"
+    },
+    {
+      "id": "UXG-09",
+      "original_title": "支出／成本來源不足以支撐效益核算",
+      "owner_tasks": [
+        "UX5-LEDGER",
+        "UX5-SERVICE",
+        "UX5-KPI"
+      ],
+      "current_status": "PARTIAL_CONFIRMED_OPEN",
+      "assessment": "服務成本證據與KPI守恆已有；正式AP/成本提供端及財會持久化仍缺。",
+      "follow_up_ref": "G20-05"
+    },
+    {
+      "id": "UXG-10",
+      "original_title": "完整成熟名單與財會沖回鏈未同輪驗完",
+      "owner_tasks": [
+        "UX5-KPI",
+        "UX5-LEDGER",
+        "UX5-BONUS",
+        "UX5-REFUND",
+        "UX5-ATTRIBUTION"
+      ],
+      "current_status": "FULL_CHAIN_UNVERIFIED",
+      "assessment": "成熟群組/退款追調邏輯存在；同版正式成本、認列/沖回、獎金比較與貢獻整鏈尚待驗。",
+      "follow_up_ref": "G20-06,G20-08,G20-09"
+    },
+    {
+      "id": "UXG-11",
+      "original_title": "畫面標籤與流程完整性尚未逐條證實",
+      "owner_tasks": [
+        "UX5-FOUNDATION",
+        "UX5-UAT"
+      ],
+      "current_status": "FULL_UI_ACCEPTANCE_UNVERIFIED",
+      "assessment": "共用外框與多頁改善已合併，60模式逐條CTA/狀態及鍵盤證據不足。",
+      "follow_up_ref": "task:UX5-FOUNDATION"
+    },
+    {
+      "id": "UXG-12",
+      "original_title": "主CI未跑全產品瀏覽器與NodeUI",
+      "owner_tasks": [
+        "UX5-UAT-PREP",
+        "UX5-UAT",
+        "UX5-FOUNDATION"
+      ],
+      "current_status": "OLD_BLANKET_FINDING_SUPERSEDED_PARTIAL_REMAINS",
+      "assessment": "主CI已執行大量Node/DOM與局部Chrome；舊「沒有UI CI」已不成立，剩完整355義務及必要平台。",
+      "follow_up_ref": "ci-evidence.md"
+    },
+    {
+      "id": "UXG-13",
+      "original_title": "部分恢復只在App記憶體或缺權威原筆查詢",
+      "owner_tasks": [
+        "UX5-PROFILE",
+        "UX5-MATCH",
+        "UX5-RESEARCH",
+        "UX5-OPS",
+        "UX5-REFUND"
+      ],
+      "current_status": "PROGRESSED_SPECIFIC_GAPS_REMAIN",
+      "assessment": "多領域已有原筆查詢與恢復；首退款送核、SignScreen及正式跨程序鏈仍有特定缺口，不能一概稱只有App記憶體。",
+      "follow_up_ref": "BUS-20-03,G20-06,G20-07"
+    },
+    {
+      "id": "UXG-14",
+      "original_title": "政策核定與真供應商證據須獨立保留",
+      "owner_tasks": [
+        "UX5-AML",
+        "UX5-COMPLIANCE",
+        "UX5-OPS",
+        "UX5-AUDIT"
+      ],
+      "current_status": "FORMAL_READINESS_SEPARATE",
+      "assessment": "保留正式政策/外部通路門檻；內部schema、ports及正式組裝可繼續，不把全部工程歸外部等待。",
+      "follow_up_ref": "G20-02,G20-03,G20-04"
+    },
+    {
+      "id": "UXG-15",
+      "original_title": "現有seed不讀UX5且會漏驗收門檻",
+      "owner_tasks": [
+        "UX5-UAT-PREP",
+        "UX5-UAT"
+      ],
+      "current_status": "HANDOFF_PROCEDURE_KNOWN_RUNTIME_NOT_OBSERVED",
+      "assessment": "seed仍讀舊project-tasks；已有原生runbook可接回，不能推論現場未派工。",
+      "follow_up_ref": "supervisor-handoff.md"
+    },
+    {
+      "id": "UXG-16",
+      "original_title": "AML申報決策／提交／回執模式未完整",
+      "owner_tasks": [
+        "UX5-AML"
+      ],
+      "current_status": "MERGED_PARTIAL",
+      "assessment": "S17.3原生申報生命週期、路由及PG已交；中央契約/正式migration、宿主及真通路仍待。",
+      "follow_up_ref": "G20-02,G20-03"
+    },
+    {
+      "id": "UXG-17",
+      "original_title": "系統治理仍不只三類recovery",
+      "owner_tasks": [
+        "UX5-OPS"
+      ],
+      "current_status": "MERGED_PARTIAL_CONTRACTS_MISSING",
+      "assessment": "#317已掛13路由；仍缺3官方事件、正式ports/持久化及非合成宿主。",
+      "follow_up_ref": "G20-04"
+    },
+    {
+      "id": "UXG-18",
+      "original_title": "存取管理仍偏分析師簽署用途",
+      "owner_tasks": [
+        "UX5-PEOPLE"
+      ],
+      "current_status": "PROGRESSED_FULL_ACCEPTANCE_UNVERIFIED",
+      "assessment": "人員用途/資源範圍提案與核決已有；完整存取生命週期、撤權及S07真資格連動待驗。",
+      "follow_up_ref": "task:UX5-PEOPLE"
+    }
+  ]
+}
