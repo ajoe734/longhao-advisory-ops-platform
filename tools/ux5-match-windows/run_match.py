@@ -1893,6 +1893,10 @@ def verify_requests_for_phase(
 
     non_get_indices = [i for i, r in enumerate(reqs) if r.get("method") != "GET"]
     pid = str(phase["id"])
+    if scope == "full" and pid in {"phase_1_eligible", "phase_8_recovery_unknown"}:
+        denial = phase.get("denial")
+        require(isinstance(denial, dict) and all(denial.get(key) is False for key in
+                ("detail", "case_controls", "case_data")), f"{pid} missing proof of case concealment on denial")
     if pid == "phase_1_eligible":
         require(phase.get("unchanged_disabled") is True, "unchanged evaluation must be disabled")
     if scope == "full" and pid in {"phase_1_eligible", "phase_5_impact"}:

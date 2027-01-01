@@ -332,6 +332,26 @@ async function assertNoActions(panel) {
   }).count(), 0, "old matching controls survived a change of subject");
 }
 
+// #756 conceals the host's SuitabilityDetail as well as the matching form.
+// Keep only the result of the DOM check, never a copy of the rejected case.
+async function recordDenial(page, phase, extra = []) {
+  const { customer_id, id, application_id, questionnaire_version, rule_version } = phase.subject;
+  phase.denial = await page.evaluate(values => {
+    const panel = document.querySelector('[aria-labelledby="matching-title"]');
+    const content = [document.body.textContent];
+    for (const element of document.body.querySelectorAll("*")) {
+      for (const attr of element.attributes) content.push(attr.value);
+      if (element.matches("input, textarea, select")) content.push(element.value);
+    }
+    return {
+      detail: !!document.querySelector(".m03-stack, #conditions, #evaluation-facts-title"),
+      case_controls: !!panel?.querySelector("form, input, textarea, select, a"),
+      case_data: values.some(value => content.some(text => text.includes(value))),
+    };
+  }, [customer_id, id, application_id, questionnaire_version, rule_version, "原案客戶", ...extra]);
+  assert.deepEqual(phase.denial, { detail: false, case_controls: false, case_data: false });
+}
+
 async function checkSwitch(page, phase, output, entry, other) {
   const panel = panelOf(page);
   const input = panel.getByLabel("客戶 ID");
@@ -542,6 +562,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     await deniedText.waitFor({ state: "visible" });
     await capture(page, output, phase, "AUTH-DENIED", deniedText, "此評估不存在或不在你的授權範圍。");
     assert.equal(await page.locator("#matching-title").count(), 0, "matching region must disappear on 403");
+    await recordDenial(page, phase);
 
     phase.stage = "UC-03-A-E01:pause";
     await harnessCall(origin, token, "transition", { action: "pause_model_a" });
@@ -996,6 +1017,7 @@ async function recoverBoth(page, origin, token, output, phase) {
   await assertNoActions(panel);
   assert.equal(await panel.locator('[data-state="unknown"], textarea, #evaluation-facts-title').count(), 0);
   assert.equal(await page.locator("dialog.matching-clarification[open]").count(), 0);
+  await recordDenial(page, phase, [replacement.id, ...keys, "合成未知結果原鍵重播", "合成新版未知結果原鍵重播"]);
   const hidden = await panel.innerText();
   for (const value of [...keys, "合成未知結果原鍵重播", "合成新版未知結果原鍵重播", "以原鍵重播", "歷次評估"]) {
     assert.ok(!hidden.includes(value));

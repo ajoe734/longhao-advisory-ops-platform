@@ -301,6 +301,7 @@ test("collector rejects other product, tool, attempt, missing rows and missing o
   const binding = { product_sha: "ec5beb8e535639738e1f5df523523993758eb2ae", tool_sha: "a".repeat(40),
     run_id: "ci-123-1", attempt: "1", channel: "chrome", scope: "full" };
   checkBinding(binding);
+  assert.throws(() => checkBinding({ ...binding, product_sha: "562b9208c53ce31f21b87e36b9c8174ebcdab7f2" }));
   for (const patch of [{ product_sha: "b".repeat(40) }, { tool_sha: binding.product_sha }, { tool_sha: "short" },
     { attempt: "2" }, { run_id: "123" }, { channel: "unknown" }]) {
     assert.throws(() => checkBinding({ ...binding, ...patch }));
