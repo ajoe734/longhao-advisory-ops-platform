@@ -63,8 +63,12 @@
 | `tests/modules/finance` | 0 | 94 / 0 / 0 / 0 |
 | `tests/modules/ux5_ledger` | 0 | 51 / 0 / 0 / 0 |
 | `tests/modules/ux5_subscription` | 0 | 107 / 0 / 0 / 0 |
+| `tests/modules/analytics` | 0 | 404 / 0 / 0 / 13 |
+| `tests/e2e/ux5_uat/test_ci_integration.py -k pins_pg16` | 0 | 1 / 0 / 0 / 0 |
 | `tests/modules/recovery`，不含財務還原檔 | 0 | 895 / 0 / 19 / 0，略過者均為限 hosted 的治理 PG |
 | `python3 scripts/recovery_drill.py --source finance` | 0 | `status=passed`，`refund_duplicate_detected=false` |
+
+本機 `run_quick_checks.py` 未跑完。契約、型別檢查及 34 組中的 2 組（people、decision）通過後，為避免工作階段逾時而主動停止。同 SHA 快檢以 PR 的 hosted 結果為準。
 
 退款的 12 項 xfail 是母卡既有待辦（G2 至 G22），本卡未增減。
 
