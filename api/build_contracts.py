@@ -40,7 +40,8 @@ op('M02','get','/contract-packages/{package_version_id}','get_contract_package',
 op('M02','post','/applications/{application_id}/customer-signature','create_customer_signature','CustomerSignatureRequest','SignatureSession','客戶先簽署申辦／契約文件包','contract_operator','customer',202,True)
 op('M02','get','/applications/{application_id}/customer-signature','get_customer_signature',None,'CustomerSignatureStatus','查詢原簽署事件與結果，不建立新的簽署','contract_operator,company_acceptor','customer',etag=False)
 op('M02','post','/webhooks/customer-signatures','receive_customer_signature','CustomerSignatureCallback','CallbackReceipt','驗證客戶簽署完成回呼','signature_adapter','integration',202)
-op('M02','get','/applications/{application_id}/company-acceptance','get_company_acceptance_review',None,'CompanyAcceptanceReview','讀取承接決定所依據的申辦版本、簽署、審查與收款引用','company_acceptor,contract_operator')
+op('M02','get','/applications/{application_id}/company-acceptance','get_company_acceptance_review',None,'CompanyAcceptanceReview','讀取承接決定所依據的申辦版本、簽署、審查與收款引用','company_acceptor,contract_operator',
+   extra_params=[{'in':'query','name':'transfer_id','schema':{'type':'string','format':'uuid'},'description':'查原案指定轉派回執，省略時顯示目前版本轉派。'}])
 op('M02','post','/applications/{application_id}/company-acceptance/transfers','transfer_company_acceptance','AcceptanceTransferRequest','AcceptanceTransfer','依申辦版本轉派同租戶合格承接人，保留原決策狀態','contract_operator',cas=True,event='application.acceptance_transferred')
 op('M02','post','/applications/{application_id}/company-acceptance','decide_company_acceptance','CompanyAcceptanceRequest','CompanyAcceptance','KYC、適合度與 AML clearance 完成後記錄公司承諾','company_acceptor',cas=True)
 contract_changes=('create_contract_amendment','terminate_contract','record_renewal_instruction')

@@ -12,6 +12,7 @@ from modules.compliance.gate import (
 from .domain import (
     CONDITION_SUSPENSION,
     AcceptanceDecision,
+    ActorContext,
     AmendmentRecord,
     ApplicationSnapshot,
     AuditEvent,
@@ -122,6 +123,7 @@ class ContractsEntitlementsService:
             for adapter in (repository, applications, kyc, suitability, clearance, payments, signature_provider, evidence, registration_items)
         ):
             raise RuntimeError("fake M02 adapters are forbidden in production")
+        self.acceptance_directory: Callable[[str], Iterable[ActorContext]] = lambda tenant: ()
         self.repository = repository
         self.applications = applications
         self.kyc = kyc
@@ -465,10 +467,61 @@ class ContractsEntitlementsService:
 
     # ---- company acceptance -------------------------------------------------
 
-    def get_company_acceptance_review(self, context, application_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+    def transfer_company_acceptance(self, context, application_id: str, body: dict, *, expected_version: int | None,
+                                    idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize_staff(context, {"contract_operator"})
+        finance = {"finance_operator", "finance_checker"}
+        if context.roles & finance:
+            raise ForbiddenError("finance cannot transfer company acceptance")
+        if set(body) != {"transfer_id"}:
+            raise ValidationError("only transfer_id is allowed", field_name="transfer_id")
+        transfer_id = require_uuid(body["transfer_id"], "transfer_id")
+        application_id = require_uuid(application_id, "application_id")
+        tenant = context.tenant_id
+        correlation_id = self._correlation(correlation_id)
+
+        def mutate(state: StoreState) -> _Outcome:
+            application = self.applications.get(tenant, application_id)
+            self._cas(application.version, expected_version)
+            key = tenant, application_id, application.version
+            if (application.state not in {"customer_signed", "due_diligence_pending", "review_in_progress"}
+                    or not application.customer_signature_id or (tenant, application_id) in state.contract_by_application
+                    or any(owner == tenant and row.application_id == application_id and row.decision in {"accept", "reject"}
+                           for (owner, _), row in state.acceptance_decisions.items())):
+                raise ConflictError("application cannot be transferred", code="application_terminal")
+            if key in state.acceptance_transfers or any(
+                    owner == tenant and row["transfer_id"] == transfer_id
+                    for (owner, _, _), row in state.acceptance_transfers.items()):
+                raise ConflictError("transfer already recorded", code="already_transferred")
+            package = state.packages.get((tenant, application.package_version_id))
+            if not package:
+                raise NotFoundError("contract package was not found")
+            excluded = {package.proposed_by, package.approved_by, context.actor_id}
+            assignee = next((person.actor_id for person in self.acceptance_directory(tenant)
+                             if person.tenant_id == tenant and person.principal_type == "staff"
+                             and "company_acceptor" in person.roles and not person.roles & finance
+                             and person.actor_id not in excluded), None)
+            if not assignee:
+                raise ForbiddenError("no independent company acceptor", code="no_eligible_acceptor")
+            transfer = {"transfer_id": transfer_id, "application_id": application_id, "application_version": application.version,
+                        "assignee_id": assignee, "transferred_by": context.actor_id}
+            state.acceptance_transfers[key] = transfer
+            self._emit(state, event_type="application.acceptance_transferred", tenant_id=tenant, aggregate_type="application",
+                       aggregate_id=application_id, aggregate_version=application.version, correlation_id=correlation_id,
+                       payload=transfer, now=self._clock())
+            return _Outcome(transfer, 200, "application", application_id, application.version)
+
+        return self._run_command(context, "transfer_company_acceptance", idempotency_key,
+                                 {"application_id": application_id, "version": expected_version, "transfer_id": transfer_id},
+                                 correlation_id, mutate)
+
+    def get_company_acceptance_review(self, context, application_id: str, *, transfer_id: str | None = None,
+                                      correlation_id: str | None = None) -> ServiceResponse:
         """The exact version, evidence and gate records a company decision has to name."""
         application_id = require_uuid(application_id, "application_id")
         self._authorize_staff(context, {"company_acceptor", "contract_operator"})
+        if transfer_id is not None:
+            transfer_id = require_uuid(transfer_id, "transfer_id")
         tenant = context.tenant_id
         application = self.applications.get(tenant, application_id)
         correlation_id = self._correlation(correlation_id)
@@ -493,6 +546,10 @@ class ContractsEntitlementsService:
             accepted = next((row for row in decisions if row.decision == "accept"), None)
             jobs = {job.payload["decision_id"]: job for (owner, _), job in state.jobs.items() if owner == tenant and job.kind == COMPANY_RETURN}
             asked = next((jobs[row.id] for row in decisions if row.id in jobs), None)
+            transfer = state.acceptance_transfers.get((tenant, application_id, application.version))
+            if transfer_id is not None:
+                transfer = next((row for (owner, app, _), row in state.acceptance_transfers.items()
+                                 if owner == tenant and app == application_id and row["transfer_id"] == transfer_id), None)
             self._audit(state, context, "get_company_acceptance_review", "application", application_id, application.version,
                         correlation_id, "succeeded")
             return ServiceResponse({
@@ -509,6 +566,7 @@ class ContractsEntitlementsService:
                 "payment_status": "paid" if payment else "pending", "payment_id": payment,
                 "company_accepted_at": wire_time(accepted.decided_at) if accepted else None,
                 "contract_id": state.contract_by_application.get((tenant, application_id)),
+                "transfer": transfer,
                 "decisions": [row.to_api([]) for row in decisions[:20]],
                 "customer_data_return": None if asked is None else {
                     "decision_id": asked.payload["decision_id"],
@@ -1603,7 +1661,7 @@ class ContractsEntitlementsService:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
                 return _Outcome(receipt.response_value, receipt.response_status, "replay", None,
-                                receipt.aggregate_version if operation == "record_renewal_instruction" else None,
+                                receipt.aggregate_version if operation in {"record_renewal_instruction", "transfer_company_acceptance"} else None,
                                 receipt.error), True
             outcome = mutate(state)
             self._audit(state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version, correlation_id,

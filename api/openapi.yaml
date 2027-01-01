@@ -1816,6 +1816,12 @@ paths:
         name: application_id
         required: true
         schema: *id001
+      - in: query
+        name: transfer_id
+        schema:
+          type: string
+          format: uuid
+        description: 查原案指定轉派回執，省略時顯示目前版本轉派。
       x-module: M02
       x-allowed-roles:
       - company_acceptor

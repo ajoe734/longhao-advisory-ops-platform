@@ -3482,3 +3482,79 @@ def test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effec
     assert _business_state(h) == before
     assert h.call("contract-operator", "GET", path).body == current.body
     assert h.call("contract-operator", "GET", progress).body["refund"] is None
+
+
+def test_acceptance_transfer_replay_and_isolation(case):
+    version = case.sheet("contract-operator").etag
+    body = {"transfer_id": str(uuid4())}
+    key = str(uuid4())
+
+    def transfer(status, persona="contract-operator", etag=version, payload=body, token=key):
+        return case.h.call(persona, "POST", case.path + "/transfers", payload,
+                           etag=etag, key=token, expect=(status,)).body
+
+    for role in ("finance-operator", "cms-operator", "company-acceptor"):
+        transfer(403, role)
+    transfer(412, etag='"999"')
+    transfer(428, etag=None)
+    transfer(422, payload={**body, "assignee_id": str(uuid4())})
+    before = case.h.m02_state()
+    result = transfer(200)
+    assert result == transfer(200) == case.sheet().body["transfer"]
+    assert result["assignee_id"] == str(PERSONAS_BY_KEY["company-acceptor"].id)
+    assert result["transfer_id"] == body["transfer_id"]
+    transfer(409, payload={"transfer_id": str(uuid4())})
+    transfer(409, token=str(uuid4()))
+    after = case.h.m02_state()
+    assert after.acceptance_decisions == before.acceptance_decisions
+    assert after.contracts == before.contracts
+    assert [e.payload for k, e in after.outbox.items() if k not in before.outbox] == [result]
+    assert len(after.idempotency) == len(before.idempotency) + 1
+    assert sum(a.action == "m02.transfer_company_acceptance" and a.result == "succeeded"
+               for a in after.audit_events) == 1
+    case.send(decision="reject")
+    transfer(409, token=str(uuid4()), etag=case.sheet().etag)
+    for reference, expected in ((body["transfer_id"], result), (str(uuid4()), None)):
+        lookup = case.h.call("contract-operator", "GET", case.path + "?transfer_id=" + reference)
+        assert lookup.body["transfer"] == expected
+
+
+def test_acceptance_transfer_rechecks_directory_and_rolls_back(case, monkeypatch):
+    from modules.contracts_entitlements.domain import ActorContext, NotFoundError
+
+    service = case.h.service("M02", "service")
+    tenant = str(SYNTHETIC_TENANT_ID)
+    operator = ActorContext(tenant, str(PERSONAS_BY_KEY["contract-operator"].id), frozenset({"contract_operator"}))
+    target = ActorContext(tenant, str(uuid4()), frozenset({"company_acceptor"}))
+    package = case.h.m02_state().packages[tenant, case.h.model_package_id]
+    sheet = case.sheet("contract-operator")
+    body = {"transfer_id": str(uuid4())}
+    key = str(uuid4())
+
+    def send(actor=operator):
+        return service.transfer_company_acceptance(actor, case.id, body, expected_version=sheet.body["version"],
+                                                   idempotency_key=key)
+
+    with pytest.raises(NotFoundError):
+        send(replace(operator, tenant_id=str(uuid4())))
+    for candidate in (replace(target, tenant_id=str(uuid4())), replace(target, actor_id=package.proposed_by),
+                      replace(target, actor_id=package.approved_by), replace(target, roles=operator.roles),
+                      replace(target, roles=target.roles | {"finance_checker"})):
+        monkeypatch.setattr(service, "acceptance_directory", lambda tenant: [candidate])
+        result = case.h.call("contract-operator", "POST", case.path + "/transfers", body, etag=sheet.etag,
+                             key=key, expect=(403,))
+        assert result.body["code"] == "no_eligible_acceptor"
+
+    monkeypatch.setattr(service, "acceptance_directory", lambda tenant: [target])
+    before = case.h.m02_state()
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise RuntimeError("audit unavailable")
+        patch.setattr(service, "_audit", fail)
+        with pytest.raises(RuntimeError, match="audit unavailable"):
+            send()
+    after = case.h.m02_state()
+    assert after.acceptance_transfers == before.acceptance_transfers
+    assert after.outbox == before.outbox
+    assert after.idempotency == before.idempotency
+    assert send().data["assignee_id"] == target.actor_id
