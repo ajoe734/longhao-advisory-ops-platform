@@ -771,3 +771,19 @@ def test_a_confirmation_the_store_lost_is_looked_up_and_booked_once(monkeypatch)
     assert _exec(s, row.id, payment["id"], "provider-a", row.version)["state"] == "accounting_adjusted"
     assert s.service.refund_journal.inspect(TENANT, row.id).provider_refund_ref == "psp-a"
     assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+def test_a_receipt_already_booked_for_another_refund_is_not_taken_from_the_provider():
+    s = Scenario()
+    _, first_payment, first = _approved(s)
+    _, second_payment, second = _approved(s)
+    for key in ("provider-a", "provider-b"):
+        s.provider.register(key, _confirmed("receipt-shared"))
+    assert _exec(s, first["id"], first_payment["id"], "provider-a", first["version"])["state"] == "accounting_adjusted"
+    held = _exec(s, second["id"], second_payment["id"], "provider-b", second["version"])
+    assert held["state"] == "reconciliation_required" and _posted(s) == [(40, 40)]
+    # A callback names its refund and its amount itself.
+    assert s.call("receive_refund_webhook", PSP, {
+        "event_id": str(uuid4()), "refund_id": second["id"], "provider_refund_ref": "receipt-shared", "status": "confirmed",
+        "amount": second["approved_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})["status"] == "accepted"
+    assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(40, 40), (40, 40)]
