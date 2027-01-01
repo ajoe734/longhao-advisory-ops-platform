@@ -201,7 +201,7 @@ class Fixture:
         path = urlsplit(url).path
         response = self.desk.client.request(method, url, headers=headers, content=raw)
         if path.startswith(("/api/v1/review-cases/", "/api/v1/report-versions/", "/api/v1/signing-batches",
-                            "/api/v1/recovery", "/api/v1/people/work-items")):
+                            "/api/v1/operations/recovery", "/api/v1/people/work-items")):
             auth = response.request.headers.get("authorization")
             who = next((k for k, v in self.people.items() if v.authorization == auth), None)
             if "application/json" in response.headers.get("content-type", "") or "+json" in response.headers.get("content-type", ""):
