@@ -252,6 +252,8 @@ def _seed_three_chain_postings(s: Seeder, world, posted_at: datetime, *, include
     refund_payload = None
     if include_refund:
         assert standard_ref is not None
+        s.service("M04", "applications").register(
+            world.tenant_id, standard_ref["application_id"], standard_ref["customer_id"])
         project(
             "contract.terminated",
             standard_ref["contract_id"],

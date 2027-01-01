@@ -18,6 +18,7 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
+from modules.aml_cft import plugin as aml_plugin
 from modules.finance_control import plugin
 from modules.finance_control.domain import canonical_hash
 from modules.finance_control.ports import RefundProviderResult, SettlementLine
@@ -154,6 +155,8 @@ class Desk:
 
     def paid(self, *periods, **kwargs):
         deal = self.bill(*(periods or (JAN,)), **kwargs)
+        if "M04" in self.world.modules:
+            self.world.service("M04", "applications").register(self.tenant, deal.application, deal.customer)
         if ok(self.notify(self.callback(deal)))["status"] != "accepted":
             raise BrokenSetup("receipt")
         return deal
@@ -262,12 +265,38 @@ def local(monkeypatch):
     monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
 
 
-@pytest.fixture
-def desk():
+@contextmanager
+def mounted_desk(*, with_aml):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
     plugin.register(runtime)
+    if with_aml:
+        aml_plugin.register(runtime)
     with TestClient(create_app(runtime)) as client:
         yield Desk(client, runtime)
+
+
+@pytest.fixture
+def desk():
+    with mounted_desk(with_aml=True) as current:
+        yield current
+
+
+@pytest.mark.parametrize("with_aml", [False, True], ids=["M14-only", "M04-M14"])
+def test_close_works_without_aml_but_refund_approval_requires_it(with_aml):
+    with mounted_desk(with_aml=with_aml) as desk:
+        deal = desk.paid()
+        desk.settled(deal)
+        desk.closed(desk.posted())
+        [recognition] = desk.trace(deal)["recognitions"]
+        refund = desk.refund(deal, recognition=recognition["recognition_id"])
+        response = desk.post(f"/finance/refunds/{refund['id']}/approval",
+                             {"decision": "approve", "reason_code": "synthetic_review"}, CHECKER, version=1)
+        if with_aml:
+            applications = desk.world.service("M04", "applications")
+            assert applications.customer_for(desk.tenant, deal.application) == deal.customer
+            ok(response, 200)
+        else:
+            problem(response, 503, "refund_eligibility_unavailable")
 
 
 @pytest.fixture
