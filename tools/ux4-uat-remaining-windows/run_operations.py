@@ -39,7 +39,24 @@ TOTAL_MATRIX_ITEMS = 390
 TOTAL_MANUAL_MATRIX_ITEMS = 159
 TOTAL_PROTOTYPE_NAV_ITEMS = 231
 README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
-SIBLING_README_REL_PATHS = ("tools/ux4-uat-prototype-windows/README.md",)
+DEV7_README_REL_PATH = "tools/ux4-uat-operations-windows/README.md"
+DEV8_README_REL_PATH = "tools/ux4-uat-operations-uc08-14/README.md"
+DEV9_README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
+OPERATIONS_TRIAD_READMES = (
+    DEV7_README_REL_PATH,
+    DEV8_README_REL_PATH,
+    DEV9_README_REL_PATH,
+)
+_DEV8_TRIGGER_SHARED_FILES = frozenset((
+    "tools/ux4-uat-operations-windows/run_operations.py",
+    "tools/ux4-uat-operations-windows/operations.mjs",
+    "tools/ux4-uat-operations-windows/test_operations.mjs",
+))
+SIBLING_README_REL_PATHS = (
+    DEV7_README_REL_PATH,
+    DEV8_README_REL_PATH,
+    "tools/ux4-uat-prototype-windows/README.md",
+)
 
 KNOWN_PRODUCT_FAILURES_AT_M: tuple[str, ...] = (
     "UC-01.return",
@@ -47,7 +64,26 @@ KNOWN_PRODUCT_FAILURES_AT_M: tuple[str, ...] = (
     "UC-06.entry",
     "UC-06.recovered",
     "UC-08.recovered",
+    "F13",
 )
+KNOWN_PRODUCT_FAILURE_SCHEMAS_AT_M: dict[str, str] = {
+    "UC-01.return": LEGACY_OPERATIONS_SCHEMA,
+    "UC-02.return": LEGACY_OPERATIONS_SCHEMA,
+    "UC-06.entry": LEGACY_OPERATIONS_SCHEMA,
+    "UC-06.recovered": LEGACY_OPERATIONS_SCHEMA,
+    "UC-08.recovered": LEGACY_OPERATIONS_SCHEMA,
+    "F13": "UX4-UAT-Remaining-Windows/1",
+}
+KNOWN_PRODUCT_FAILURE_CARDS_AT_M: dict[str, str] = {
+    "F13": "UX4-PROFILE",
+}
+# The fixed product or this runner cannot perform the operation, so no evidence can pass these items.
+NOT_EXERCISABLE_AT_M: dict[str, str] = {
+    "F05": "the runner never signs, so the revision it uploads has no signature receipt",
+    "F11": "M08 ends a publication as corrected or withdrawn, never both",
+    "X7": "the admin has no control to revoke one recipient after publication",
+    "X8": "the admin has no control to replay a PSP callback",
+}
 
 SETUP_COMMANDS = (
     "node",
@@ -69,6 +105,8 @@ VALID_INTERACTION_TYPES = (
     "keyboard",
     "file_upload",
     "dialog",
+    "goto",
+    "reload",
 )
 WRITE_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
 VALID_DEFECT_CLASSES = ("product", "operation", "environment")
@@ -458,7 +496,7 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "uc16_maker_cannot_self_approve",
     "F16_no_attachments", "F09_no_disabled_purchase", "F09_sales_cannot_order", "x3_no_choices", "x3_empty_table",
     "uc16_no_resubmit_button",
-    "x8_no_resubmit_button",
+    "x8_no_resubmit_button", "x8_no_replay_control", "x7_no_revoke_control", "x10_no_draft_entry", "x10_v2_cohort_count",
     "uc18_marketing_cannot_decide", "uc18_no_usage",
     "uc20_owner_cannot_close_finding",
     "uc19_self_cannot_approve_own_change", "uc19_no_sign_link", "F13_no_residual",
@@ -470,7 +508,6 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "x6_no_residual_actions",
     "x6_no_m07_panels",
     "x6_kpi_no_drill",
-    "x7_member_a_feed_data_empty",
     "uc21_return_no_resubmit",
     "F15_pending_maker_cannot_approve",
     "F18_owner_cannot_close",
@@ -483,9 +520,6 @@ COUNT_ONE_CHECKS: frozenset[str] = frozenset((
     "F04_received_once", "checker_sees_approval_control",
     "uc16_single_journal_entry",
     "x6_single_lookup_post",
-    "x8_single_posting_after_replay",
-    "x8_data_single_submission_after_replay",
-    "x8_data_single_posting_after_replay",
     "kpi_receipt_dom_count",
     "model_pub_single_delivery",
 ))
@@ -493,7 +527,8 @@ COUNT_POS_INT_CHECKS: frozenset[str] = frozenset((
     "rendered rows",
     "source count",
     "private_single_recipient_delivery",
-    "x1_data_distinct_acceptance_ids",
+    "x1_publication_row_count",
+    "flow_control_commission_row_count",
     "F10_models_count",
 ))
 COUNT_NONNEG_INT_CHECKS: frozenset[str] = frozenset((
@@ -515,7 +550,6 @@ BOOL_TRUE_CHECKS: frozenset[str] = frozenset((
     "x6_return_focus_visible",
     "x6_return_collapsed",
     "receipts_audit_pack_sha_valid",
-    "x1_data_content_sha_match",
     "uc21_return_same_row",
     "uc21_return_focus_visible",
     "uc21_return_scroll_restored",
@@ -528,7 +562,6 @@ BOOL_FALSE_CHECKS: frozenset[str] = frozenset((
     "x5_zero_publication_for_draft",
     "x5_zero_delivery_for_draft",
     "uc17_no_restricted_note_leak",
-    "x7_member_a_feed_empty",
 ))
 HTTP_STATUS_CHECK_RE = re.compile(r"^(?:(?:GET|POST|PUT|PATCH|DELETE)\s+/|.*_(?:http|http_status|http_404)$)")
 HASH_ROUTE_CHECKS: frozenset[str] = frozenset((
@@ -664,6 +697,13 @@ def _check_passed_assertion_consistency(
                 f"{item_id}: {name!r} sha256={actual['sha256']!r} disagrees with original_ids.source_download_sha256={expected_dl_sha!r}",
             )
         return
+    if name in ("sales_upgrade_denominator_missing", "sales_renewal_denominator_missing"):
+        require(
+            expected == "no positive denominator" and isinstance(actual, str) and actual.strip() != ""
+            and re.search(r"分母(?:：\S+)? [1-9]", actual) is None,
+            f"{item_id}: {name!r} must show the metric without a positive denominator, got {actual!r}",
+        )
+        return
     if name.startswith("CRM widget "):
         require(
             type(expected) is int and type(actual) is int and 100 <= expected <= 599 and actual == expected,
@@ -727,12 +767,6 @@ def _check_passed_assertion_consistency(
             require(
                 cid != "" and cid in expected and cid in actual and (expected.startswith("includes ") or expected != actual),
                 f"{item_id}: {name!r} must verify commission_entry_id {cid!r} in DOM (not self-comparison)",
-            )
-        elif name == "x7_member_b_still_readable":
-            bid = str(oids.get("member_b_delivery", ""))
-            require(
-                bid != "" and bid in expected and bid in actual,
-                f"{item_id}: {name!r} must verify member_b_delivery {bid!r} in DOM",
             )
         elif name == "x9_cross_tenant_not_found":
             cid = str(oids.get("aml_case_id", ""))
@@ -1141,9 +1175,12 @@ def _build_item_contracts(
             _rule("GET", rf"^/api/v1/crm/sources/S0{i}$", (200,), role="sales-supervisor")
             for i in range(1, 8)
         ),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)$", (200,), bind_id_key="opportunity_id", role="sales"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/crm/sources/S02/cohorts$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
     ]
     contracts["flow-sales"]["required_dom_checks"] = (
@@ -1159,33 +1196,38 @@ def _build_item_contracts(
     )
     contracts["flow-control"]["required_roles"] = {
         "finance-operator", "finance-checker", "aml-officer",
-        "sales", "compliance-reviewer", "internal-auditor", "compliance-supervisor",
+        "sales", "compliance-reviewer", "internal-auditor", "audit-reviewer", "compliance-supervisor",
     }
     contracts["flow-control"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/crm/funnel-metrics$", (403,), expected=True, role="finance-operator"),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/commissions/refunds/([^/]+)/trace$", (200,), bind_id_key="refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
         _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
         _rule("GET", r"^/api/v1/compliance/materials$", (200,), role="compliance-reviewer"),
         _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor"),
+        _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="audit-reviewer"),
         _rule("GET", r"^/api/v1/people/staff$", (200,), role="compliance-supervisor"),
         _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="finance-checker"),
     ]
     contracts["flow-control"]["required_dom_checks"] = (
         "flow_control_payment", "flow_control_economics", "flow_control_refund",
-        "flow_control_commission_trace", "flow_control_commission_reversal_visible",
+        "flow_control_commission_trace", "flow_control_commission_row_count", "flow_control_commission_reversal_visible",
         "flow_control_commission_run_visible", "flow_control_commission_recipient_visible",
         "flow_control_commission_reversal_amount_visible",
         "flow_control_aml_case", "flow_control_sales_neutral_aml",
         "flow_control_material_visible", "flow_control_audit_pack_sha",
+        "flow_control_audit_independent_review",
         "flow_control_people_visible", "flow_control_recovery_visible",
     )
     contracts["flow-control"]["required_original_id_keys"] = (
         "payment_id", "refund_id", "refund_version", "journal_id",
         "commission_entry_id", "commission_run_id", "commission_recipient_id",
-        "recognition_id", "adjustment_id", "reversal_amount", "reversal_currency",
-        "referred_payment_id", "material_id",
+        "recognition_id", "adjustment_id", "reversal_amount", "reversal_currency", "commission_reversals",
+        "referred_payment_id", "aml_case_id", "material_id",
         "audit_plan_id", "audit_plan_version", "evidence_pack_sha256",
     )
 
@@ -1239,6 +1281,7 @@ def _build_item_contracts(
         ],
         "F05": [
             _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
+            _rule("GET", r"^/api/v1/review-cases/([^/]+)/research-artifacts/[^/]+$", (200,), bind_id_key="review_case_id", role="analyst"),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="upload_version", bind_id_key="review_case_id", role="analyst", body_fields={"filename": "f05-revision.md"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="review_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="analyst-reviewer", body_fields={"review_type": "professional", "disposition": "approve"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="professional_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="compliance-reviewer", body_fields={"review_type": "compliance", "disposition": "approve"}),
@@ -1283,6 +1326,7 @@ def _build_item_contracts(
         ],
         "F11": [
             _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
+            _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), role="service-agent", bind_id_key="withdrawn_publication_id"),
             _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), role="service-agent", bind_id_key="publication_id"),
         ],
         "F12": [
@@ -1331,7 +1375,10 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="audit-reviewer"),
             _rule("GET", r"^/api/v1/audit/workspace$", (200,), role="audit-finance-owner"),
         ],
-        "F19": [_rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role=str(manual_matrix["F19"]["role"]))],
+        "F19": [
+            _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role=str(manual_matrix["F19"]["role"])),
+            _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
+        ],
         "F20": [
             _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
             _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), role="delivery-operator", bind_id_key="unknown_delivery"),
@@ -1390,7 +1437,8 @@ def _build_item_contracts(
                 "F10_rejected_status", "F10_rejected_preceding_contract", "F10_original_contract_effective", "F10_original_not_terminated"),
         "F11": ("F11_visible", "F11_unknown_notice", "F11_delivered_id", "F11_delivered",
                 "F11_accepted_id", "F11_accepted", "F11_unknown_id", "F11_unknown", "F11_receipt", "F11_entitlement",
-                "F11_publication", "F11_revoked", "F11_replacement_id", "F11_correction"),
+                "F11_publication", "F11_publication_state", "F11_replacement_id", "F11_correction",
+                "F11_withdrawn_publication", "F11_withdrawn_state"),
         "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible", "F12_history", "F12_withdraw",
                 "F12_member_a_isolated", "F12_member_a_no_b_contract"),
         "F13": ("F13_visible", "F13_contract", "F13_sources", "F13_cross_customer_denied", "F13_no_residual",
@@ -1403,7 +1451,7 @@ def _build_item_contracts(
                 "F17_reviewed_policy", "F17_maker", "F17_checker"),
         "F18": ("audit_plans_heading", "F18_event", "F18_evidence_pack", "F18_paper", "F18_report", "F18_reviewed_report",
                 "F18_remediation_actor", "F18_close_review_actor", "F18_owner_cannot_close", "F18_owner_sees_closed_finding"),
-        "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
+        "F19": ("F19_visible", "F19_person", "F19_review_due_visible", "F19_qual_effective_visible", "F19_qual_valid_until_visible", "F19_approved", "F19_change", "F19_reassignment_effect_visible"),
         "F20": ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
         "F21": ("snapshot", "metric", "source version", "denominator", "drill heading", "kpi_bound_source_visible",
                 "destination heading", "source route", "return to F21",
@@ -1421,8 +1469,7 @@ def _build_item_contracts(
         "F04": ("conflict_decision", "return_decision", "version", "conflict_sha256", "event_id", "before_pct",
                 "after_pct", "analyst_id", "review_case_id", "reopen_version", "supplement_version", "assign_research_version"),
         "F05": ("review_case_id", "uploaded_version_id", "report_version_number", "source_download_sha256", "review_version", "upload_version", "professional_version",
-                "report_version_id", "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_sha256",
-                "draft_signature_id", "draft_signed_sha256"),
+                "report_version_id", "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_sha256", "draft_state"),
         "F06": ("opportunity_id", "rule_version", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"),
         "F07": ("sales_s01", "rule_version", "offer", "month", "sample", "denominator"),
         "F08": ("reconciliation_id", "review_evidence_id", "checker_id", "before_version", "reconciliation_version", "payment_id", "recognition_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
@@ -1431,7 +1478,8 @@ def _build_item_contracts(
                 "models", "before_version", "application_version", "rejected_application_version", "original_contract_version",
                 "matching_version", "handoff_id"),
         "F11": ("model_delivery", "private_delivery", "unknown_delivery", "delivery_version", "publication_id",
-                "receipt_id", "event_id", "entitlement_id", "entitlement_version", "correction_id"),
+                "receipt_id", "event_id", "entitlement_id", "entitlement_version", "correction_id",
+                "publication_state", "correction_publication_id", "withdrawn_publication_id", "withdrawn_state"),
         "F12": ("contract_id", "portfolio_ref", "workspace_version", "authorization_version"),
         "F13": ("customer_id", "contract_id", "customer_version"),
         "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
@@ -1442,7 +1490,7 @@ def _build_item_contracts(
                 "policy_revision", "policy_maker", "policy_checker", "policy_returned_at"),
         "F18": ("audit_plan_id", "finding_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256",
                 "remediation_actor_id", "close_reviewer_actor_id"),
-        "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
+        "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id", "reassigned_staff_id", "work_version", "review_due_at", "qualification_change_id", "qualification_effective_at", "qualification_valid_until"),
         "F20": ("before_version", "after_query_version", "unknown_delivery", "recovery_version"),
         "F21": ("metric", "metric_version", "source_version", "period", "settlement_import_id", "unavailable_metric", "midnight_dates"),
     }
@@ -1460,11 +1508,10 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
     ]
     contracts["X1"]["required_dom_checks"] = (
-        "x1_model_delivery_visible", "x1_multi_recipient_deliveries_visible",
-        "x1_multi_recipient_content_match", "x1_distinct_acceptance_ids",
-        "x1_delivery_not_presumed",
+        "x1_model_delivery_visible", "x1_publication_row_count",
+        *(f"x1_recipient_{n}_{part}" for n in (1, 2) for part in ("delivery", "state", "receipt")),
     )
-    contracts["X1"]["required_original_id_keys"] = ("decision_id", "publication_id", "delivery_id", "content_sha256", "recipient_count", "version")
+    contracts["X1"]["required_original_id_keys"] = ("decision_id", "publication_id", "delivery_id", "content_sha256", "recipient_count", "recipients", "version")
     contracts["X2"]["required_roles"] = {"member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"}
     contracts["X2"]["required_http"] = [
         _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-a"),
@@ -1481,8 +1528,14 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role="suitability-reviewer"),
         _rule("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", (200,), bind_id_key="customer_id", role="suitability-reviewer"),
     ]
-    contracts["X3"]["required_dom_checks"] = ("x3_assessment_visible", "x3_no_match_empty_candidates", "x3_no_choices", "x3_empty_table")
-    contracts["X3"]["required_original_id_keys"] = ("assessment_id", "customer_id", "version")
+    contracts["X3"]["required_dom_checks"] = (
+        "x3_assessment_visible", "x3_assessment_conclusion", "x3_no_match_empty_candidates",
+        "x3_no_match_reason_visible", "x3_matching_assessment_visible",
+        "x3_no_choices", "x3_empty_table",
+    )
+    contracts["X3"]["required_original_id_keys"] = (
+        "assessment_id", "customer_id", "assessment_state", "matching_state", "matching_reason", "version",
+    )
     contracts["X4"]["required_roles"] = {"member-a", "contract-operator"}
     contracts["X4"]["required_http"] = [
         _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="rejected_application_id", role="member-a"),
@@ -1527,60 +1580,35 @@ def _build_item_contracts(
         "x6_kpi_denied", "x6_reviewer_sees_pending", "x6_reviewer_original_id",
     )
     contracts["X6"]["required_original_id_keys"] = ("before_version", "signature_id", "report_version_id", "report_version_number")
-    contracts["X7"]["required_roles"] = {"delivery-operator", "member-a", "member-b"}
-    contracts["X7"]["required_http"] = [
-        _rule(
-            "POST",
-            r"^/api/v1/(?:entitlements|deliveries)/([^/]+)/(?:revoke|revocations)$",
-            (200, 204),
-            if_match_from_id_key="before_version",
-            bind_id_key="revocation_target_id",
-            role="delivery-operator",
-        ),
-        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-a"),
-        _rule(
-            "GET",
-            r"^/api/v1/deliveries/([^/]+)$",
-            (403, 404),
-            expected=True,
-            bind_id_key="model_delivery",
-            role="member-a",
-        ),
-        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-b"),
-        _rule(
-            "GET",
-            r"^/api/v1/deliveries/([^/]+)$",
-            (200,),
-            bind_id_key="member_b_delivery",
-            role="member-b",
-        ),
-    ]
-    contracts["X7"]["required_dom_checks"] = (
-        "x7_delivery_visible", "x7_revoke_effective", "x7_member_a_denied",
-        "x7_member_a_feed_empty", "x7_member_b_still_readable",
-    )
+    contracts["X7"]["required_roles"] = {"delivery-operator"}
+    contracts["X7"]["required_http"] = [_rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator")]
+    contracts["X7"]["required_dom_checks"] = ("x7_delivery_visible", "x7_no_revoke_control")
     contracts["X7"]["required_original_id_keys"] = (
-        "model_delivery", "member_b_delivery", "revocation_target_id",
-        "model_publication", "version", "before_version",
+        "model_delivery", "model_publication", "report_version_id", "recipient_count", "version",
     )
     contracts["X8"]["required_roles"] = {"finance-operator"}
     contracts["X8"]["required_http"] = [
+        _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="pending_refund_id", role="finance-operator", if_match_from_id_key="before_version", body_fields={"action": "query_original"}),
-        _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/(?:callback|webhook|replay)$", (200, 202), bind_id_key="confirmed_refund_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="confirmed_refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="confirmed_refund_id", role="finance-operator"),
     ]
     contracts["X8"]["required_dom_checks"] = (
-        "x8_same_lookup_key", "x8_pending_unknown", "x8_no_resubmit_button",
-        "x8_confirmed_single_journal", "x8_single_submission_after_replay",
-        "x8_single_posting_after_replay",
+        "x8_same_lookup_key", "x8_pending_unknown", "x8_no_resubmit_button", "x8_confirmed_single_journal", "x8_no_replay_control",
     )
-    contracts["X8"]["required_original_id_keys"] = ("before_version", "pending_refund_id", "confirmed_refund_id", "journal_id", "receipt_id", "lookup_key_sha256", "refund_version")
+    contracts["X8"]["required_original_id_keys"] = (
+        "before_version", "pending_refund_id", "confirmed_refund_id", "journal_id", "receipt_id", "lookup_key_sha256",
+        "refund_version", "synthetic_webhook_replay",
+    )
     contracts["X9"]["required_roles"] = {"aml-officer", "aml-supervisor", "sales"}
     contracts["X9"]["required_http"] = [
         _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), bind_id_key="aml_case_id", role="aml-officer"),
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), bind_id_key="aml_case_id", role="aml-supervisor"),
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403, 404), expected=True, bind_id_key="aml_case_id", role="sales"),
+        _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
         _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (404,), expected=True, bind_id_key="aml_case_id", role_from_id_key="cross_tenant_identity"),
     ]
     contracts["X9"]["required_dom_checks"] = (
@@ -1591,9 +1619,14 @@ def _build_item_contracts(
     contracts["X9"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "case_version", "cross_tenant_identity")
     contracts["X10"]["required_roles"] = {"sales-supervisor", "sales-supervisor-2", "marketing"}
     contracts["X10"]["required_http"] = [
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
         _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match_from_id_key="baseline_revision", role="sales-supervisor", body_fields={"action": "draft"}),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
         _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match_from_id_key="draft_revision", role="sales-supervisor", body_fields={"action": "simulate"}),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor-2"),
         _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match_from_id_key="simulated_revision", role="sales-supervisor-2", body_fields={"action": "approve"}),
+        _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales-supervisor-2"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
         _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="marketing"),
     ]
@@ -1816,17 +1849,24 @@ def _build_item_contracts(
         "uc19_hr_people_visible", "uc19_self_pending", "uc19_self_cannot_approve_own_change",
         "uc19_blocked_title", "uc19_signing_block", "uc19_no_sign_link",
     )
-    contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version", "work_title", "work_version", "report_version_id", "signing_block")
+    contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version", "work_title", "work_version", "report_version_id", "signing_block", "period")
     contracts["UC-19.return"]["required_roles"] = {"analyst-signer", "research-supervisor"}
     contracts["UC-19.return"]["required_http"] = [
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
         _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="before_work_version", bind_id_key="report_version_id", role="analyst-signer", body_fields={"action": "recuse"}),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
         _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="recuse_revision", bind_id_key="report_version_id", role="research-supervisor", body_fields={"action": "assign"}, body_id_keys={"assignee_id": "reassigned_staff_id"}),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="research-supervisor"),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
     ]
     contracts["UC-19.return"]["required_dom_checks"] = (
         "uc19_recuse_recorded", "uc19_reassign_recorded", "uc19_reassigned_assignee_visible",
+        "uc19_original_view_new_assignee", "uc19_original_assignee_cannot_process",
     )
     contracts["UC-19.return"]["required_original_id_keys"] = (
-        "report_version_id", "reassigned_staff_id", "before_work_version", "recuse_revision", "work_version",
+        "report_version_id", "original_assignee_id", "reassigned_staff_id", "recuse_evidence_id", "assign_evidence_id",
+        "before_work_version", "recuse_revision", "work_version",
     )
     contracts["UC-19.recovered"]["required_roles"] = {"hr-supervisor", "compliance-supervisor"}
     contracts["UC-19.recovered"]["required_http"] = [
@@ -2064,6 +2104,245 @@ FULL_SCOPE = "remaining-all"
 ITEM_ID_PATTERN = r"(?:UC-(?:1[5-9]|2[01])\.(?:entry|normal|exception|return|recovered)|F(?:0[1-9]|1[0-9]|2[01])|flow-(?:model|standard|private|sales|control)|X(?:[1-9]|10)|keyboard|forms|handoff|receipts|midnight|KPI-[a-z_]+)"
 
 
+# (type, target[, detail]) in order. Braces are filled from original_ids. Extra steps in between are allowed.
+_PERIOD_STEPS: tuple[tuple[str, ...], ...] = (("fill", "起始日"), ("fill", "結束日（不含）"), ("keyboard", "套用"))
+UI_STEPS: dict[str, tuple[tuple[str, ...], ...]] = {
+    **{item_id: (*_PERIOD_STEPS, ("click", "來源紀錄"), ("click", "收合來源紀錄")) for item_id in SCOPES["kpi"]},
+    "midnight": (
+        ("select", "資料模式"), ("fill", "期間"), ("click", "套用"), ("click", "展開財務紀錄與分攤依據"), ("select", "資料模式"),
+        ("fill", "期間"), ("click", "套用"), ("click", "展開財務紀錄與分攤依據"), ("select", "資料模式"), ("fill", "期間"),
+        ("click", "套用"), ("click", "展開財務紀錄與分攤依據"), ("fill", "認列批次 ID"), ("click", "查詢"),
+        ("fill", "認列批次 ID"), ("click", "查詢"), ("fill", "認列批次 ID"), ("click", "查詢"),
+        ("fill", "認列批次 ID", "{approved_run_id}"), ("click", "查詢"),
+    ),
+    "UC-21.entry": (("select", "顯示狀態"), ("click", "開啟未知交付工作")),
+    "UC-21.normal": (
+        ("click", "搜尋未知項目"), ("click", "開啟未知交付原件"), ("fill", "起始日"), ("fill", "結束日（不含）"),
+        ("keyboard", "套用"), ("click", "下鑽 Unknown 未解時間 KPI 回執"),
+    ),
+    "UC-21.exception": (("click", "查詢原始結果"),),
+    "F20": (
+        ("select", "結果"), ("click", "搜尋"), ("keyboard", "開啟未知列"), ("keyboard", "查詢原始結果"),
+        ("keyboard", "開啟人工核對"), ("keyboard", "返回佇列"),
+    ),
+    "UC-21.recovered": (
+        ("fill", "原物件查詢", "{recoverable_delivery}"), ("click", "搜尋可恢復交付"), ("click", "開啟可恢復原交付"),
+        ("click", "查詢原始結果（恢復）"), ("select", "結果"), ("fill", "起始日"), ("fill", "結束日（不含）"),
+        ("keyboard", "套用"), ("click", "下鑽 Unknown 未解時間 KPI 回執"),
+    ),
+    "flow-model": (
+        ("click", "重新查詢"), ("click", "開啟模型決策事件", "{decision_event_id}"),
+        ("click", "查看原始回執與對帳", "{delivery_id}"), ("click", "查看實際摘要"),
+    ),
+    "flow-standard": (
+        ("click", "查看實際摘要"), ("click", "案件歷程"), ("fill", "起始日"), ("fill", "結束日（不含）"), ("keyboard", "套用"),
+        ("click", "查看每戶服務成本來源"),
+    ),
+    "flow-sales": (
+        ("click", "切換來源 S02"), ("click", "切換來源 S03"), ("click", "切換來源 S04"), ("click", "切換來源 S05"),
+        ("click", "切換來源 S06"), ("click", "切換來源 S07"), ("click", "切換來源 S01"), ("click", "切換 S02 績效"),
+        ("click", "切回 S01 績效"), ("click", "套用經營分析"),
+    ),
+    "F01": (
+        ("select", "顯示狀態"), ("keyboard", "開啟工作"), ("click", "返回原工作清單"), ("click", "再次返回原工作清單"),
+        ("keyboard", "載入時主動移焦至身分選單"), ("click", "退回客服草稿", "{draft_id}"), ("click", "查原草稿核定"),
+        ("click", "獨立承辦申訴", "{complaint_id}"),
+    ),
+    "F02": (
+        ("click", "核對來源、績效與對客說明"), ("click", "核對來源、績效與對客說明"), ("click", "產品核對完成", "{catalog_id}"),
+        ("click", "研究核對完成", "{catalog_id}"), ("click", "法遵核准上架", "{catalog_id}"),
+        ("click", "暫停上架", "{catalog_id}"),
+    ),
+    "F03": (("fill", "F03 客戶 ID", "{customer_id}"), ("click", "F03 查詢匹配"), ("keyboard", "F03 鍵盤篩選切換")),
+    "F04": (
+        ("click", "開啟決策"), ("click", "開啟決策", "{event_id}"), ("click", "reopen", "{return_decision}"),
+        ("click", "supplement", "{return_decision}"), ("click", "assign_research", "{return_decision}"),
+        ("click", "驗證處理紀錄"),
+    ),
+    "X5": (
+        ("file_upload", "上傳 X5 v1 草稿"), ("click", "退回 X5 v1 草稿"), ("click", "舊版覆核觸發 412"),
+        ("click", "查看所有報告版本"), ("click", "簽署與受眾快照", "{publication_id}"),
+    ),
+    "F05": (
+        ("click", "下載原研究文件"), ("file_upload", "上傳修訂版本"), ("click", "送出獨立專業覆核"),
+        ("click", "送出獨立法遵覆核"),
+    ),
+    "F06": (("select", "S01 規則版本", "{active_rule}"), ("click", "認領同意聯絡商機", "{opportunity_id}")),
+    "F07": (("click", "切換 S02 績效"), ("click", "切回 S01 績效")),
+    "F09": (("click", "選擇模型訊號訂閱"), ("click", "返回方案")),
+    "F10": (
+        ("click", "選擇模型訊號訂閱"), ("click", "勾選兩個模型"), ("click", "送出格式錯誤原契約 ID"), ("click", "修正後建立申辦"),
+        ("click", "放棄本次申辦"),
+    ),
+    "F11": (
+        ("click", "查看原始回執與對帳", "{model_delivery}"), ("click", "查看原始回執與對帳", "{private_delivery}"),
+        ("click", "查看原始回執與對帳", "{unknown_delivery}"), ("click", "查看原始回執與對帳", "{correction_id}"),
+    ),
+    "F12": (("click", "開啟親帶契約詳情"), ("click", "會員乙切換檢視授權歷史與回報"), ("click", "展開授權履歷")),
+    "F14": (
+        ("click", "切換顧問服務佇列"), ("click", "切換行政客服佇列"), ("click", "附加於原案件"), ("click", "附加於原案件"),
+        ("click", "建立草稿"), ("click", "開啟案件歷程"),
+    ),
+    "F21": (
+        ("fill", "起始日"), ("fill", "結束日（不含）"), ("keyboard", "套用"), ("click", "來源紀錄"), ("click", "收合來源紀錄"),
+        ("click", "來源紀錄"), ("click", "來源 {settlement_import_id}"), ("fill", "期間"), ("click", "套用"),
+        ("click", "展開財務紀錄與分攤依據"), ("fill", "期間"), ("click", "套用"), ("click", "展開財務紀錄與分攤依據"),
+    ),
+    "X3": (("click", "查詢目前客戶的匹配結果", "{customer_id}"),),
+    "X4": (("click", "重新查詢拒絕升級案"),),
+    "forms": (
+        ("fill", "空白申辦查詢"), ("click", "送出空白查詢"), ("click", "送出格式錯誤原契約 ID"),
+        ("fill", "F15 原付款 ID", "{payment_id}"), ("click", "已認列沖回未選原收入認列"), ("click", "補選原收入認列後重送試算"),
+    ),
+    "handoff": (("click", "重查待核退款權限"), ("click", "過期版本操作觸發 412")),
+    "receipts": (("click", "稽核計畫與改善"), ("click", "選取已封存稽核計畫"), ("click", "切換原始稽核證據核對 audit events")),
+    "keyboard": (
+        ("keyboard", "F01 Tab 焦點檢查"), ("keyboard", "Tab 順序記錄"), ("keyboard", "Shift+Tab 反向焦點"),
+        ("keyboard", "Enter 搜尋目標異常"), ("keyboard", "Enter 展開原筆（查原）"), ("keyboard", "Enter 查詢原始結果"),
+        ("keyboard", "Enter 返回佇列（查原後）"), ("keyboard", "Enter 展開原筆（交接）"), ("keyboard", "ArrowDown 選擇交接原因"),
+        ("keyboard", "Enter 開啟人工核對"), ("keyboard", "Enter 返回佇列（交接後）"),
+    ),
+    "UC-15.entry": (("fill", "原付款 ID", "{payment_id}"), ("click", "查詢"), ("click", "點選原契約連結（驗證財務拒讀）")),
+    "UC-15.normal": (("click", "查詢原付款清算"), ("click", "展開清算明細")),
+    "UC-15.exception": (("click", "查看來源", "{reconciliation_id}"),),
+    "UC-15.return": (("click", "查看來源"), ("click", "儲存差異覆核")),
+    "UC-15.recovered": (
+        ("fill", "原付款 ID", "{payment_id}"), ("click", "查詢原付款追溯認列"), ("fill", "認列批次 ID", "{revenue_run_id}"),
+        ("click", "查詢已過帳認列批次", "{revenue_run_id}"), ("fill", "會計匯出 ID", "{export_id}"),
+        ("click", "查詢會計匯出回執", "{export_id}"), ("fill", "起始日"), ("fill", "結束日（不含）"), ("keyboard", "套用"),
+        ("click", "下鑽對帳自動匹配率明細"),
+    ),
+    "F08": (
+        ("fill", "原付款 ID", "{payment_id}"), ("click", "查詢"), ("click", "開啟清算明細"), ("click", "查看來源"),
+        ("click", "儲存差異覆核"), ("click", "查詢已過帳批次", "{revenue_run_id}"),
+    ),
+    "UC-16.entry": (("click", "查詢原付款"), ("click", "展開原發票明細")),
+    "UC-16.normal": (("click", "送出覆核決定"),),
+    "UC-16.exception": (("click", "向 PSP 送出已核准退款"),),
+    "UC-16.return": (("click", "開啟退款異常列"), ("click", "查詢原始結果"), ("select", "交接原因"), ("click", "開啟人工核對")),
+    "UC-21.return": (("click", "檢視交接後之退款原件"), ("click", "展開查詢與交接紀錄")),
+    "UC-16.recovered": (("click", "重查原退款調帳分錄"),),
+    "F15": (("fill", "原付款 ID", "{payment_id}"), ("click", "查詢原付款"), ("click", "依原收入認列試算退款")),
+    "X8": (
+        ("click", "開啟待查原退款列", "{pending_refund_id}"), ("click", "同鍵查詢原始結果", "{pending_refund_id}"),
+        ("click", "重查原退款調帳影響", "{confirmed_refund_id}"),
+    ),
+    "UC-18.entry": (("click", "開啟素材", "{material_id}"),),
+    "UC-18.return": (
+        ("click", "開啟素材", "{material_id}"), ("click", "退回補正"), ("click", "開啟素材", "{material_id}"),
+        ("click", "建立補正版"), ("click", "送審 v2"),
+    ),
+    "UC-18.exception": (("click", "開啟素材", "{material_id}"),),
+    "UC-18.normal": (
+        ("click", "開啟素材", "{material_id}"), ("click", "核准 v2"), ("click", "開啟素材", "{material_id}"),
+        ("click", "記錄合成使用"),
+    ),
+    "UC-18.recovered": (
+        ("click", "開啟素材", "{material_id}"), ("click", "重送相同使用證據"), ("click", "開啟素材", "{material_id}"),
+        ("click", "查回原始合成使用回執"),
+    ),
+    "UC-20.entry": (
+        ("click", "稽核計畫與改善"), ("click", "選取稽核計畫"), ("click", "展開範圍內樣本", "{sample_id}"),
+        ("click", "唯讀查看樣本原始證據", "{sample_id}"),
+    ),
+    "UC-20.normal": (
+        ("click", "稽核計畫與改善"), ("click", "選取稽核計畫"), ("click", "展開樣本"), ("click", "唯讀查看原始證據"),
+        ("click", "新增底稿"), ("click", "指派分級缺失"),
+    ),
+    "UC-20.exception": (("click", "展開我的缺失改善"), ("click", "提交改善證據")),
+    "UC-20.return": (
+        ("click", "稽核計畫與改善"), ("click", "開啟稽核計畫進行獨立複查"), ("click", "展開待複查缺失"),
+        ("click", "退回缺失改善"),
+    ),
+    "UC-20.recovered": (
+        ("click", "展開退回缺失補正"), ("click", "重新提送補正"), ("click", "稽核計畫與改善"), ("click", "展開複查補正後缺失"),
+        ("click", "確認獨立結案"), ("click", "稽核計畫與改善"), ("click", "留存董事會報告"),
+    ),
+    "F18": (
+        ("click", "稽核計畫與改善"), ("click", "選取稽核計畫"), ("click", "唯讀查看原始證據", "{sample_id}"),
+        ("click", "稽核計畫與改善"), ("click", "獨立複查同一計畫"), ("click", "展開已結案缺失核對異人複查", "{finding_id}"),
+    ),
+    "UC-19.entry": (("select", "選擇人員", "{staff_id}"), ("click", "展開已核准資格登錄", "{qualification_change_id}")),
+    "UC-19.normal": (("click", "展開提出人員異動或申報"), ("click", "送出個人交易申報")),
+    "UC-19.exception": (
+        ("select", "選擇人員", "{staff_id}"), ("click", "展開待公司核定項目"),
+        ("click", "展開本人申報核對核准權限", "{change_id}"),
+    ),
+    "UC-19.return": (
+        ("click", "迴避此件", "{report_version_id}"), ("click", "改派", "{report_version_id} → {reassigned_staff_id}"),
+    ),
+    "UC-19.recovered": (
+        ("select", "選擇人員", "{staff_id}"), ("click", "展開待覆核異動"), ("click", "獨立核准異動"),
+        ("select", "選擇人員", "{staff_id}"),
+    ),
+    "F19": (
+        ("select", "選擇人員", "{staff_id}"), ("click", "展開已核准資格登錄期間", "{qualification_change_id}"),
+        ("click", "展開已核准交易申報", "{change_id}"),
+    ),
+    "UC-17.entry": (("fill", "第三人付款的原付款 ID", "{payment_id}"), ("click", "轉介原付款"), ("click", "搜尋受限案件")),
+    "UC-17.normal": (("click", "送出調查作業"), ("click", "展開受限證據引用")),
+    "UC-17.exception": (("click", "返回中性狀態檢核佇列"),),
+    "UC-17.return": (("click", "移交主管"), ("click", "退回補正")),
+    "UC-17.recovered": (("click", "核定解除"),),
+    "F16": (("click", "依轉介付款搜尋受限案件", "{referred_payment_id}"), ("click", "匯出中性狀態")),
+    "flow-control": (
+        ("click", "查詢原付款鏈", "{payment_id}"), ("click", "查詢退款與原獎金批次", "{refund_id}"),
+        ("click", "搜尋受限 AML 案件", "{referred_payment_id}"), ("click", "稽核計畫與改善"),
+        ("click", "選取稽核計畫與封包", "{audit_plan_id}"), ("click", "稽核計畫與改善"),
+        ("click", "獨立複核員選取稽核封包", "{audit_plan_id}"),
+    ),
+    "X9": (
+        ("fill", "案件、申請或原付款 ID", "{payment_id}"), ("click", "搜尋受限案件"),
+        ("click", "AML 專責開啟受限案件", "{aml_case_id}"),
+    ),
+    "X10": (
+        ("click", "切換 S01 來源規則"), ("click", "展開建立下一版草稿"), ("click", "儲存 v2 草稿"), ("click", "模擬 v2 規則"),
+        ("click", "異人核准 v2 生效排程"), ("select", "篩選規則版本", "1"), ("goto|reload", "行銷檢視 S01 績效", "/crm/funnel"),
+    ),
+    "flow-private": (
+        ("click", "開啟親帶契約詳情"), ("click", "主管開啟親帶契約詳情"), ("click", "會員乙開啟親帶契約詳情"),
+        ("click", "展開授權履歷"), ("click", "展開回報歷史"),
+    ),
+    "X2": (("click", "撤回這筆授權"), ("click", "確認撤回資料授權")),
+    "F17": (("click", "制度版本"),),
+    "X6": (
+        ("click", "查詢分析師簽章原筆與安全恢復"), ("keyboard", "展開原筆簽章列"), ("keyboard", "返回佇列"),
+        ("keyboard", "重新展開原筆簽章列"), ("click", "查詢原始結果"), ("click", "查看Unknown 未解時間來源"),
+    ),
+}
+# An item that reads or continues the records written by an earlier item in the same run (same map as operations.mjs).
+PREREQUISITES: dict[str, tuple[str, ...]] = {
+    "UC-16.normal": ("UC-16.entry",), "UC-16.exception": ("UC-16.normal",), "UC-16.return": ("UC-16.exception",),
+    "UC-21.return": ("UC-16.return",), "F15": ("UC-16.normal",),
+    "UC-17.normal": ("UC-17.entry",), "UC-17.exception": ("UC-17.normal",), "UC-17.return": ("UC-17.exception",),
+    "UC-17.recovered": ("UC-17.return",), "F16": ("UC-17.recovered",), "X9": ("UC-17.recovered",),
+    "UC-18.return": ("UC-18.entry",), "UC-18.exception": ("UC-18.return",), "UC-18.normal": ("UC-18.exception",),
+    "UC-18.recovered": ("UC-18.normal",), "F17": ("UC-18.recovered",),
+    "UC-19.normal": ("UC-19.entry",), "UC-19.exception": ("UC-19.normal",), "UC-19.return": ("UC-19.exception",),
+    "UC-19.recovered": ("UC-19.normal",),
+    "F19": ("UC-19.entry", "UC-19.exception", "UC-19.return", "UC-19.recovered"),
+    "UC-20.normal": ("UC-20.entry",), "UC-20.exception": ("UC-20.normal",), "UC-20.return": ("UC-20.exception",),
+    "UC-20.recovered": ("UC-20.return",), "F18": ("UC-20.recovered",),
+    "flow-control": ("UC-17.recovered", "UC-18.recovered", "UC-20.recovered"),
+}
+BLOCKED_REASON_PREFIX = "前置案例未通過："
+
+
+def _validate_ui_steps(item_id: str, item: dict[str, object], *, match_details: bool = True) -> None:
+    """Require the item's own operations on its own records, in order. A step count proves nothing."""
+    ids = item["original_ids"]
+    recorded = iter(item["ui_interactions"])
+    for kind, target, *detail in UI_STEPS.get(item_id, ()):
+        allowed_kinds = tuple(kind.split("|"))
+        wanted = target.format_map(ids)
+        value = detail[0].format_map(ids) if detail and match_details else None
+        require(
+            any(step["type"] in allowed_kinds and step["target"] == wanted and (value is None or str(step.get("detail")) == value)
+                for step in recorded),
+            f"{item_id}: missing required UI step {kind} {wanted!r}" + (f" on {value!r}" if value else ""),
+        )
+
+
 def categorize_id(item_id: str) -> str:
     if item_id.startswith("KPI-"):
         return "kpi"
@@ -2108,8 +2387,11 @@ def _check_screenshot_ref(
     return name
 
 
-def _validate_visible_fields(item_id: str, ids: dict, assertions: list) -> None:
-    """Check the observed column and complete value independently of passed/expected."""
+def _validate_visible_fields(item_id: str, ids: dict, assertions: list, *, allow_missing: bool = False, allow_legacy_710: bool = False) -> None:
+    """Check the observed column and complete value independently of passed/expected.
+
+    A handoff may leave a sample missing, but only as an explicit null with its own screen readback.
+    """
     def field(check):
         rows = [a for a in assertions if a["kind"] == "dom" and a["check"] == check]
         require(len(rows) == 1, f"{item_id}: missing or ambiguous {check}")
@@ -2142,8 +2424,27 @@ def _validate_visible_fields(item_id: str, ids: dict, assertions: list) -> None:
                 and values == [("includes " + amount.split()[0], page) for amount in amounts],
                 "UC-15.normal: expected one ordered TWD gross, fee and net settlement")
     elif item_id == "X10":
+        def _require_unique_uuids(val: object, label: str, min_len: int = 1) -> list[str]:
+            require(
+                isinstance(val, list) and len(val) >= min_len
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in val)
+                and len(set(val)) == len(val),
+                f"X10: {label} must be >= {min_len} unique UUIDs",
+            )
+            return val  # type: ignore[return-value]
+
+        if "sales_s01" in ids:
+            _require_unique_uuids(ids["sales_s01"], "sales_s01")
         pair = []
         for version, key in (("v1", "baseline_rule_version"), ("v2", "rule_version")):
+            if allow_missing and version == "v2":
+                require(ids["v2_mature_denominator"] is None and field("x10_v2_cohort_count") == (0, 0),
+                        "X10: the missing v2 sample needs a null denominator and an empty v2 panel")
+                require(ids.get("v2_mature_opportunity_ids") is None,
+                        "X10: not_run v2 must not carry v2_mature_opportunity_ids")
+                require(not any(a["check"] in ("x10_v2_mature_denominator_visible", "x10_data_dual_mature_denominators") for a in assertions),
+                        "X10: not_run v2 must not claim v2 mature denominator assertions")
+                return
             value = exact(f"x10_{version}_mature_denominator_visible")
             rule = str(ids[key]).removeprefix("v")
             match = re.fullmatch(r"(.+)・v([0-9]+)・(.+?) · (.+)", value)
@@ -2152,26 +2453,96 @@ def _validate_visible_fields(item_id: str, ids: dict, assertions: list) -> None:
             pair.append((match[1], match[3], rule))
         require(pair[0][:2] == pair[1][:2] and pair[0][2] == "1" and pair[1][2] != "1",
                 "X10: mismatched comparison pair")
+        if not allow_missing:
+            require(not any(a["check"] == "x10_v2_cohort_count" for a in assertions),
+                    "X10: passed item must not carry x10_v2_cohort_count=0")
+            dual = [a for a in assertions if a.get("kind") == "data" and a["check"] == "x10_data_dual_mature_denominators"]
+            expected_min = min(ids["v1_mature_denominator"], ids["v2_mature_denominator"])
+            require(len(dual) == 1 and dual[0]["expected"] == ">= 1" and dual[0]["actual"] == expected_min,
+                    "X10: passed item requires matching x10_data_dual_mature_denominators assertion")
+            funnel_page = str(field("x10_funnel_v1")[1])
+            for ver_idx, ver_tag in ((0, "v1"), (1, "v2")):
+                offer_val, month_val, _ = pair[ver_idx]
+                require(f"{offer_val}・{ver_tag}・{month_val}" in funnel_page,
+                        f"X10: x10_funnel_v1 is missing {ver_tag} cohort heading {offer_val}・{ver_tag}・{month_val}")
+            _require_unique_uuids(ids.get("v1_mature_opportunity_ids"), "v1_mature_opportunity_ids", ids["v1_mature_denominator"]) if not allow_legacy_710 else None
+            _require_unique_uuids(ids.get("v2_mature_opportunity_ids"), "v2_mature_opportunity_ids", ids["v2_mature_denominator"]) if not allow_legacy_710 else None
     elif item_id == "flow-sales":
+        if "sales_s01" in ids:
+            s01 = ids["sales_s01"]
+            require(
+                isinstance(s01, list) and len(s01) > 0
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in s01)
+                and len(set(s01)) == len(s01),
+                "flow-sales: sales_s01 must contain unique UUIDs",
+            )
         counts(exact("sales_mature_cohort_visible"), ids["mature_cohort_denominator"])
+        funnel_text = None
+        if not allow_missing and not allow_legacy_710:
+            funnel_rows = [a for a in assertions if a.get("kind") == "dom" and a.get("check") == "funnel_screening_visible"]
+            if len(funnel_rows) == 1 and isinstance(funnel_rows[0].get("actual"), str):
+                funnel_text = funnel_rows[0]["actual"]
         for key in ("upgrade", "renewal"):
+            if allow_missing and ids[key + "_denominator"] is None:
+                field(f"sales_{key}_denominator_missing")
+                require(not any(a["check"] == f"sales_{key}_denominator_visible" for a in assertions),
+                        f"flow-sales: cannot have both missing and visible {key} denominator")
+                continue
+            require(not any(a["check"] == f"sales_{key}_denominator_missing" for a in assertions),
+                    f"flow-sales: cannot retain sales_{key}_denominator_missing alongside value")
             value = exact(f"sales_{key}_denominator_visible")
-            denominator = format(ids[key + "_denominator"], ",")
+            den_int = ids[key + "_denominator"]
+            require(type(den_int) is int and den_int > 0, f"flow-sales: {key}_denominator must be a positive integer")
+            denominator = format(den_int, ",")
             group = ids.get(key + "_group")
             if group:
                 pattern = re.escape(str(group)) + r" · [^·]+ · 分母 " + denominator
             else:
                 label = _check_non_empty_str(ids.get(key + "_label"), key + "_label")
                 pattern = "分母：" + re.escape(label) + " " + denominator + r" · 觀測 [0-9]+ · 待結果 [0-9]+"
+                if funnel_text is not None:
+                    require(
+                        f"分母：{label} —" not in funnel_text and f"分母：{label} 0" not in funnel_text,
+                        f"flow-sales: funnel_screening_visible contradicts positive {key}_denominator for {label!r}",
+                    )
             require(re.fullmatch(pattern, value), f"flow-sales: wrong {key} denominator field")
         contribution = ids["service_contribution"]
+        if allow_missing and contribution is None:
+            require(exact("sales_contribution_missing") == "—" and ids["economics_state"] != "complete",
+                    "flow-sales: missing contribution must read — while economics are incomplete")
+            require(not any(a["check"] == "sales_contribution_visible" for a in assertions),
+                    "flow-sales: cannot have both missing and visible contribution")
+            return
+        require(ids.get("economics_state") == "complete",
+                f"flow-sales: passed item requires economics_state=='complete', got {ids.get('economics_state')!r}")
+        require(not any(a["check"] == "sales_contribution_missing" for a in assertions),
+                "flow-sales: passed item must not retain sales_contribution_missing")
         require(type(contribution) in (int, float), "flow-sales: invalid contribution")
         try:
             rounded = Decimal(str(contribution)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
         except InvalidOperation as error:
             raise ValueError("flow-sales: invalid contribution") from error
-        require(rounded.is_finite() and exact("sales_contribution_visible") == format(rounded, ",f").rstrip("0").rstrip("."),
+        formatted_contrib = format(rounded, ",f").rstrip("0").rstrip(".")
+        require(rounded.is_finite() and exact("sales_contribution_visible") == formatted_contrib,
                 "flow-sales: wrong contribution")
+        if not allow_missing and not allow_legacy_710:
+            econ_text = str(field("sales_economics_visible")[1])
+            require("服務貢獻 —" not in econ_text and f"服務貢獻 {formatted_contrib}" in econ_text,
+                    "flow-sales: sales_economics_visible does not match complete service contribution")
+            rev, cost = ids.get("recognized_revenue"), ids.get("total_cost")
+            require(
+                type(rev) in (int, float) and type(cost) in (int, float)
+                and Decimal(str(rev)).is_finite() and Decimal(str(cost)).is_finite()
+                and abs((Decimal(str(rev)) - Decimal(str(cost))) - Decimal(str(contribution))) <= Decimal("0.02"),
+                "flow-sales: recognized_revenue - total_cost must match service_contribution",
+            )
+            m_ids = ids.get("mature_opportunity_ids")
+            require(
+                isinstance(m_ids, list) and len(m_ids) >= ids["mature_cohort_denominator"]
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in m_ids)
+                and len(set(m_ids)) == len(m_ids),
+                "flow-sales: mature_opportunity_ids must contain unique UUIDs",
+            )
     elif item_id == "flow-control":
         run, entry = ids["commission_run_id"], ids["commission_entry_id"]
         recipient, code = ids["commission_recipient_id"], ids["reversal_currency"]
@@ -2189,6 +2560,57 @@ def _validate_visible_fields(item_id: str, ids: dict, assertions: list) -> None:
         prefix = re.escape(str(ids["adjustment_id"])) + r" · approved · "
         match = re.fullmatch(prefix + r"(-[0-9]+(?:[.][0-9]+)?) " + code, amount)
         require(match and Decimal(match[1]) == Decimal(value), "flow-control: missing matching approved adjustment")
+        _validate_commission_reversals(ids, assertions)
+
+
+COMMISSION_ROW_RE = re.compile(
+    r"([0-9a-f-]{36}) ([0-9a-f-]{36}) ([0-9a-f-]{36}|—) (-?[0-9]+(?:\.[0-9]+)?) ([A-Z]{3}) ([0-9a-f-]{36} · \w+ · -?[0-9.]+ [A-Z]{3}|—)"
+)
+
+
+def _validate_commission_reversals(ids: dict, assertions: list) -> None:
+    """Every commission row of the refund must be reversed, on the commission page and on the refund page."""
+    reversals = ids["commission_reversals"]
+    keys = ("run_id", "entry_id", "recipient_id", "adjustment_id", "amount", "currency")
+    require(isinstance(reversals, list) and all(isinstance(r, dict) and set(r) == set(keys) for r in reversals),
+            "flow-control: invalid commission reversals")
+    require(
+        len({r["entry_id"] for r in reversals}) == len({r["adjustment_id"] for r in reversals}) == len(reversals) >= 1
+        and all(re.fullmatch(r"-[0-9]+(?:\.[0-9]+)?", str(r["amount"])) and Decimal(r["amount"]) < 0 for r in reversals),
+        "flow-control: every reversal needs its own entry, adjustment and negative amount",
+    )
+    assigned = [r for r in reversals if r["recipient_id"] is not None]
+    require(
+        bool(assigned) and [assigned[0][key] for key in keys] == [
+            ids["commission_run_id"], ids["commission_entry_id"], ids["commission_recipient_id"],
+            ids["adjustment_id"], ids["reversal_amount"], ids["reversal_currency"],
+        ],
+        "flow-control: the first reversal must be the bound commission entry",
+    )
+    shown = {a["check"]: str(a["actual"]) for a in assertions if a["kind"] == "dom"}
+    expected = {
+        (r["run_id"], r["entry_id"], r["recipient_id"] or "—", r["amount"], r["currency"],
+         f"{r['adjustment_id']} · approved · {r['amount']} {r['currency']}")
+        for r in reversals
+    }
+    for check in ("flow_control_commission_trace", "flow_control_refund"):
+        rows = COMMISSION_ROW_RE.findall(shown[check])
+        require(
+            {row for row in rows if Decimal(row[3]) != 0} == expected and len(rows) == len(set(rows)),
+            f"flow-control: {check} commission rows {rows!r} do not match the approved reversals",
+        )
+    rows = [a["actual"] for a in assertions if a["check"] == "flow_control_commission_row_count"]
+    require(rows == [len(COMMISSION_ROW_RE.findall(shown["flow_control_commission_trace"]))],
+            "flow-control: commission row count does not match the trace")
+    for n, r in enumerate(assigned, 1):
+        suffix = "" if n == 1 else f"_{n}"
+        row = f"{r['run_id']} {r['entry_id']}"
+        for check, value in (
+            ("reversal", row), ("run", row), ("recipient", r["recipient_id"]),
+            ("reversal_amount", f"{r['adjustment_id']} · approved · {r['amount']} {r['currency']}"),
+        ):
+            name = f"flow_control_commission_{check}_visible{suffix}"
+            require(shown.get(name) == value, f"flow-control: {name} must read {value!r}, got {shown.get(name)!r}")
 
 
 def _validate_x10_dual_control(
@@ -2367,6 +2789,43 @@ def _validate_stateful_writes(
     elif item_id == "UC-19.return":
         require_inc("before_work_version", "recuse_revision")
         require_inc("recuse_revision", "work_version")
+        require(
+            original_ids["original_assignee_id"] != original_ids["reassigned_staff_id"],
+            "UC-19.return: work must move to a different person than the original assignee",
+        )
+        rec_ev = str(original_ids.get("recuse_evidence_id") or "")
+        asg_ev = str(original_ids.get("assign_evidence_id") or "")
+        require(UUID_RE.fullmatch(rec_ev) is not None, f"UC-19.return: invalid recuse_evidence_id {rec_ev!r}")
+        require(UUID_RE.fullmatch(asg_ev) is not None, f"UC-19.return: invalid assign_evidence_id {asg_ev!r}")
+        action_posts = [
+            (idx, r) for idx, r in enumerate(http_responses)
+            if r.get("method") == "POST"
+            and r.get("path") == f"/api/v1/people/work-items/{original_ids['report_version_id']}/actions"
+            and r.get("status") == 200
+        ]
+        require(len(action_posts) == 2, f"UC-19.return: expected exactly 2 action POSTs, got {len(action_posts)}")
+        rec_body = action_posts[0][1].get("request_body") or {}
+        asg_body = action_posts[1][1].get("request_body") or {}
+        require(
+            isinstance(rec_body, dict) and rec_body.get("evidence_id") == rec_ev,
+            "UC-19.return: recuse POST request_body missing matching UUID evidence_id",
+        )
+        require(
+            isinstance(asg_body, dict) and asg_body.get("evidence_id") == asg_ev,
+            "UC-19.return: assign POST request_body missing matching UUID evidence_id",
+        )
+        assign_idx = action_posts[1][0]
+        orig_recheck = [
+            r for r in http_responses[assign_idx + 1:]
+            if r.get("method") == "GET"
+            and r.get("path") == "/api/v1/people/work-items"
+            and r.get("status") == 200
+            and r.get("role") == "analyst-signer"
+        ]
+        require(
+            len(orig_recheck) >= 1,
+            "UC-19.return: missing post-reassignment GET /api/v1/people/work-items readback by original assignee analyst-signer",
+        )
     elif item_id == "UC-19.recovered":
         # Each approval advances the staff and trade declaration independently.
         require(sum(row.get("method") == "POST" for row in http_responses) == 1,
@@ -2412,6 +2871,8 @@ EXACT_DOM_FIELDS = {
     "uc18_no_receipt": "尚無使用證據。",
     "uc18_use_scope": "活動／潛在客戶／活動現場 · campaign:synthetic-ux18 · NT$ 10.00 · 1／2",
     "F18_paper": "UX4 合成查核底稿",
+    "x3_assessment_visible": "適合度詳情",
+    "x3_assessment_conclusion": "不適合",
     "x3_no_match_empty_candidates": "無匹配",
     "F06_before": "未指派",
     "F14_timeline_internal_separated": "內部筆記：F14 內部處理筆記（不對客顯示）",
@@ -2445,7 +2906,8 @@ EXACT_DOM_FIELDS = {
     "F02_approved": "已核准上架", "F02_paused": "已暫停", "F02_listing_pending_research": "尚未上架",
     "F02_listing_pending_compliance": "尚未上架", "F02_listing_approved": "v2", "F02_listing_paused": "尚未上架",
     "F04_history": "f04_assign_research", "F04_review": "開啟研究覆核案件",
-    "F11_revoked": "狀態：withdrawn",
+    "F11_publication_state": "狀態：corrected",
+    "F11_withdrawn_state": "狀態：withdrawn",
     "F12_withdraw": "撤回資料授權",
     **{"F13_" + key: label + "安全摘要" for key, label in CUSTOMER_TABS.items()},
     **{"F13_status_" + key: "來源狀態：available" for key in CUSTOMER_TABS},
@@ -2835,11 +3297,33 @@ def _validate_business_dom_values(
         require_contains("flow_control_payment", str(original_ids["payment_id"]))
         require_contains("flow_control_economics", "三條服務鏈的收入與成本")
         require_contains("flow_control_refund", str(original_ids["journal_id"]))
+        refund_text = str(get_dom("flow_control_refund")["actual"])
+        for part in (
+            f"退款 {original_ids['refund_id']} 重查進度",
+            f" 原付款 {original_ids['payment_id']} ",
+            f" 原付款／狀態 {original_ids['payment_id']} · paid ",
+            f" · {original_ids['journal_id']} 科目 ",
+        ):
+            require(part in refund_text, f"flow-control: refund page must show {part.strip()!r}")
+        require(
+            _contains_field(str(get_dom("flow_control_refund")["actual"]), str(original_ids["recognition_id"])),
+            "flow-control: flow_control_refund must show the original recognition_id",
+        )
         require_contains("flow_control_commission_trace", "原獎金批次與退款調整")
-        require_contains("flow_control_aml_case", "案件")
+        aml_case_id = str(original_ids["aml_case_id"])
+        require(UUID_RE.fullmatch(aml_case_id) is not None, f"flow-control: invalid aml_case_id {aml_case_id!r}")
+        aml_dom = get_dom("flow_control_aml_case")
+        require(
+            "0 筆" not in str(aml_dom["actual"]) and _contains_field(str(aml_dom["actual"]), aml_case_id),
+            f"flow-control: flow_control_aml_case must show referred AML case {aml_case_id!r} (never '0 筆'), got {aml_dom!r}",
+        )
         require_contains("flow_control_sales_neutral_aml", "申請檢核狀態")
-        _validate_neutral_aml_dom(item_id, get_dom("flow_control_sales_neutral_aml"), (str(original_ids.get("referred_payment_id", "")),))
+        _validate_neutral_aml_dom(item_id, get_dom("flow_control_sales_neutral_aml"), (str(original_ids.get("referred_payment_id", "")), aml_case_id))
         require_contains("flow_control_material_visible", "v2")
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        require(HEX64.fullmatch(pack_sha) is not None, f"flow-control: invalid evidence_pack_sha256 {pack_sha!r}")
+        require_contains("flow_control_audit_pack_sha", pack_sha)
+        require_contains("flow_control_audit_independent_review", pack_sha)
         require_contains("flow_control_people_visible", "人員資格與權限")
         require_contains("flow_control_recovery_visible", "結果")
     elif item_id == "F01":
@@ -2888,20 +3372,121 @@ def _validate_business_dom_values(
         require_contains("f05_signed_version", str(original_ids["report_version_id"]))
         require_contains("f05_signed_bundle", str(original_ids["bundle_manifest_sha256"]))
         require_contains("f05_signed_report", str(original_ids["report_sha256"]))
-        require(all(original_ids[a] != original_ids[b] for a, b in (
-            ("uploaded_version_id", "report_version_id"), ("signature_id", "draft_signature_id"),
-            ("signed_file_sha256", "draft_signed_sha256"))), "F05: other report cannot satisfy draft signing")
-        require_contains("f05_signer_preview_visible", str(original_ids["uploaded_version_id"]))
+        signed_report_dom = str(get_dom("f05_signed_report")["actual"])
+        require(
+            str(original_ids["report_version_id"]) in signed_report_dom
+            and str(original_ids["bundle_manifest_sha256"]) in signed_report_dom,
+            "F05: f05_signed_report must bind report_version_id and bundle_manifest_sha256",
+        )
+        sig_id = str(original_ids.get("signature_id") or "")
+        require(
+            UUID_RE.fullmatch(sig_id) is not None
+            and sig_id not in {
+                str(original_ids.get("review_case_id")),
+                str(original_ids.get("uploaded_version_id")),
+                str(original_ids.get("report_version_id")),
+            },
+            f"F05: signature_id {sig_id!r} must be a distinct signature UUID",
+        )
+        require(original_ids["uploaded_version_id"] != original_ids["report_version_id"],
+                "F05: other report cannot satisfy draft signing")
+        preview = str(get_dom("f05_signer_preview_visible")["actual"])
+        require(
+            f"將簽的精確版本 {original_ids['uploaded_version_id']}（v{original_ids['report_version_number']}）" in preview
+            and sig_id not in preview and str(original_ids["report_version_id"]) not in preview,
+            "F05: signer preview must show the uploaded revision only",
+        )
     elif item_id == "F06":
+        opp_id = str(original_ids.get("opportunity_id") or "")
+        consent_id = str(original_ids.get("consent_evidence_id") or "")
+        owner_id = str(original_ids.get("owner_id") or "")
+        require(
+            all(UUID_RE.fullmatch(v) for v in (opp_id, consent_id, owner_id))
+            and len({opp_id, consent_id, owner_id}) == 3,
+            "F06: opportunity_id, consent_evidence_id and owner_id must be 3 distinct UUIDs",
+        )
+        require(
+            type(original_ids.get("active_rule")) is int and original_ids["active_rule"] > 0
+            and original_ids.get("rule_version") == f"v{original_ids['active_rule']}",
+            "F06: rule_version must match positive integer active_rule",
+        )
+        require(
+            original_ids.get("claimable_opportunity_id") == opp_id
+            and "f06_handoff_reason" not in original_ids
+            and "sample_assigned_opportunity_id" not in original_ids,
+            "F06: passed item must not carry handoff/assigned-sample fields",
+        )
+        require(
+            not any(a.get("check") == "f06_claimable_s01_count" and a.get("actual") == 0 for a in assertions),
+            "F06: passed item cannot report f06_claimable_s01_count=0",
+        )
+        require(
+            type(original_ids.get("before_version")) is int and original_ids["before_version"] >= 1
+            and original_ids.get("opportunity_version") == original_ids["before_version"] + 1,
+            "F06: opportunity_version must increment before_version by 1",
+        )
         require_contains("F06_visible", "新客有效留資／行銷聯絡")
-        require_exact_str("F06_consent", str(original_ids["consent_evidence_id"])[:8])
-        require_exact_str("F06_claimed", str(original_ids["owner_id"])[:8] + "…")
+        f06_page = str(get_dom("F06_visible")["actual"])
+        require(" 未指派 " in f06_page, "F06: pre-claim F06_visible must contain an unassigned row")
+        require_exact_str("F06_before", "未指派")
+        require_exact_str("F06_consent", consent_id[:8])
+        require_exact_str("F06_claimed", owner_id[:8] + "…")
     elif item_id == "F07":
         require_contains("F07_visible", "績效")
+        f07_page = str(get_dom("F07_visible")["actual"])
         sample, denominator = original_ids["sample"], original_ids["denominator"]
-        require(all(type(v) is int and v > 0 for v in (sample, denominator)), "F07: invalid mature cohort")
-        require_exact_str("F07_cohort", f"{original_ids['offer']}・{original_ids['rule_version']}・{original_ids['month']}")
+        assigned, immature = original_ids.get("assigned"), original_ids.get("immature")
+        obs_days = original_ids.get("observation_window_days")
+        segment, campaign = original_ids.get("segment"), original_ids.get("campaign")
+        require(
+            all(type(v) is int and v > 0 for v in (sample, denominator)) and sample == denominator,
+            f"F07: sample ({sample!r}) must equal positive denominator ({denominator!r})",
+        )
+        require(
+            type(assigned) is int and assigned >= denominator
+            and type(immature) is int and immature >= 0
+            and assigned == sample + immature,
+            f"F07: assigned ({assigned!r}) must equal sample ({sample}) + immature ({immature!r})",
+        )
+        require(type(obs_days) is int and obs_days > 0, f"F07: invalid observation_window_days {obs_days!r}")
+        require(
+            isinstance(segment, str) and segment.strip() != ""
+            and isinstance(campaign, str) and campaign.strip() != "",
+            "F07: missing segment or campaign",
+        )
+        mature_ids = original_ids.get("mature_opportunity_ids")
+        require(
+            isinstance(mature_ids, list) and len(mature_ids) == assigned
+            and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in mature_ids)
+            and len(set(mature_ids)) == len(mature_ids),
+            f"F07: mature_opportunity_ids must contain {assigned} unique UUIDs",
+        )
+        if "sales_s01" in original_ids:
+            s01 = original_ids["sales_s01"]
+            require(
+                isinstance(s01, list) and len(s01) > 0
+                and all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in s01)
+                and len(set(s01)) == len(s01),
+                "F07: sales_s01 must contain unique UUIDs",
+            )
+        heading = f"{original_ids['offer']}・{original_ids['rule_version']}・{original_ids['month']}"
+        window_meta = f"{segment}／{campaign}・{obs_days} 天觀察期"
+        require_exact_str("F07_cohort", heading)
+        require_exact_str("F07_window", window_meta)
         require_exact_str("F07_sample", f"{sample}／{denominator}")
+        bam = [a for a in assertions if a.get("kind") == "data" and a["check"] == "F07_before_after_match"]
+        require(len(bam) == 1 and bam[0].get("passed") is True and bam[0].get("expected") == bam[0].get("actual"),
+                "F07: missing matching F07_before_after_match data assertion")
+        # Bind claimed cohort heading, window and sample/denominator inside the pre-switch DOM slice.
+        pos = f07_page.find(heading)
+        require(pos >= 0, f"F07: F07_visible missing heading {heading!r}")
+        after_heading = f07_page[pos + len(heading):]
+        next_match = re.search(r"[^\s]+・v\d+・\d{4}-\d{2}|規則版本比較", after_heading)
+        cohort_slice = after_heading[:next_match.start()] if next_match else after_heading
+        require(
+            window_meta in cohort_slice and f"來源整體" in cohort_slice and f"{sample}／{denominator}" in cohort_slice,
+            f"F07: F07_visible slice for {heading!r} does not show {window_meta!r} and {sample}／{denominator}",
+        )
     elif item_id == "F08":
         require_contains("F08_visible", "PSP 與銀行差異")
         require_exact_str("F08_trace_recognition_run", str(original_ids["revenue_run_id"]))
@@ -2917,6 +3502,18 @@ def _validate_business_dom_values(
         require_contains("F11_replacement_id", str(original_ids["correction_id"]))
         require_contains("F11_correction", "更正原交付 " + str(original_ids["model_delivery"]))
         require_exact_str("F11_publication", "原發布 " + str(original_ids["publication_id"]))
+        publications = [str(original_ids[key]) for key in ("publication_id", "correction_publication_id", "withdrawn_publication_id")]
+        require(
+            len(set(publications)) == 3 and all(UUID_RE.fullmatch(value) for value in publications),
+            "F11: original, correction and withdrawn publications must be three publications",
+        )
+        require(
+            original_ids["publication_state"] == "corrected" and original_ids["withdrawn_state"] == "withdrawn",
+            "F11: the original publication was corrected and only the separate one was withdrawn",
+        )
+        require_actual_contains("F11_delivered_id", str(original_ids["publication_id"]))
+        require_actual_contains("F11_replacement_id", str(original_ids["correction_publication_id"]))
+        require_exact_str("F11_withdrawn_publication", "原發布 " + str(original_ids["withdrawn_publication_id"]))
         require_exact_str("F11_receipt", f"回執 {original_ids['receipt_id']} · 事件 {original_ids['event_id']}")
         require_exact_str("F11_entitlement", f"權益 {original_ids['entitlement_id']} · 快照版本 {original_ids['entitlement_version']}")
     elif item_id == "F12":
@@ -2935,25 +3532,7 @@ def _validate_business_dom_values(
             require(type(count) is int and count > 0, f"F13: missing {key} records")
             require_exact_str("F13_summary_" + key, f"查看實際摘要（{count}）")
     elif item_id == "X1":
-        deliv_id = str(original_ids["delivery_id"])
-        require_contains("x1_model_delivery_visible", deliv_id)
-        multi_row = get_dom("x1_multi_recipient_deliveries_visible")
-        multi_exp = str(multi_row["expected"])
-        multi_act = str(multi_row["actual"])
-        second_id = multi_exp[9:] if multi_exp.startswith("includes ") else ""
-        require(
-            second_id != "" and second_id != deliv_id and _contains_field(multi_act, second_id),
-            f"X1: x1_multi_recipient_deliveries_visible must verify distinct second delivery ID, got {multi_row!r}",
-        )
-        require_contains("x1_multi_recipient_content_match", str(original_ids["content_sha256"])[:12])
-        acc_row = get_dom("x1_distinct_acceptance_ids")
-        acc_exp = str(acc_row["expected"])
-        acc_id = acc_exp[9:] if acc_exp.startswith("includes ") else ""
-        require(
-            acc_id != "" and _contains_field(str(acc_row["actual"]), acc_id),
-            f"X1: x1_distinct_acceptance_ids must verify acceptance ID, got {acc_row!r}",
-        )
-        require_contains("x1_delivery_not_presumed", deliv_id)
+        _validate_x1_recipients(original_ids, assertions)
     elif item_id == "X2":
         require_contains("x2_member_a_empty", "目前沒有可檢視的親帶契約")
         require_contains("x2_member_b_has_contract", str(original_ids["contract_id"]))
@@ -2961,38 +3540,41 @@ def _validate_business_dom_values(
         require_contains("x2_advisor_revoked", "目前沒有可檢視的親帶契約")
         require_contains("x2_supervisor_revoked", "待會員確認資料用途")
     elif item_id == "X3":
-        require_contains("x3_assessment_visible", "適合度詳情")
+        require(original_ids.get("assessment_state") == "not_suitable", f"X3: assessment_state must be 'not_suitable', got {original_ids.get('assessment_state')!r}")
+        require(original_ids.get("matching_state") == "no_match", f"X3: matching_state must be 'no_match', got {original_ids.get('matching_state')!r}")
+        require(original_ids.get("matching_reason") == "suitability_denied", f"X3: matching_reason must be 'suitability_denied', got {original_ids.get('matching_reason')!r}")
+        require_contains("x3_no_match_reason_visible", "適合度未通過，停止推薦")
+        require_contains("x3_matching_assessment_visible", str(original_ids["assessment_id"]))
     elif item_id == "X4":
         require_exact_str("x4_decision", str(original_ids["decision_id"]))
     elif item_id == "X7":
-        require_contains("x7_delivery_visible", str(original_ids["model_delivery"]))
-        rev_row = get_dom("x7_revoke_effective")
+        pub_id = str(original_ids["model_publication"])
+        deliv_id = str(original_ids["model_delivery"])
+        x7_row = get_dom("x7_delivery_visible")
         require(
-            rev_row["expected"] == "已撤除 or 已撤回 or revoked"
-            and re.search(r"已撤除|已撤回|撤銷|revoked", str(rev_row["actual"]), re.IGNORECASE) is not None,
-            f"X7: x7_revoke_effective must show revocation status, got {rev_row!r}",
-        )
-        den_row = get_dom("x7_member_a_denied")
-        require(
-            den_row["expected"] == "無權限 or 找不到 or 查無"
-            and re.search(r"無權限|找不到|不存在|查無|denied|403|404", str(den_row["actual"]), re.IGNORECASE) is not None
-            and str(original_ids["model_delivery"]) not in str(den_row["actual"]),
-            f"X7: x7_member_a_denied must show denial without leaking delivery ID, got {den_row!r}",
+            x7_row["expected"] in (f"includes {pub_id} 交付 {deliv_id}", f"includes {deliv_id}")
+            and f"{pub_id} 交付 {deliv_id}" in str(x7_row["actual"]),
+            f"X7: x7_delivery_visible must bind '{pub_id} 交付 {deliv_id}', got {x7_row!r}",
         )
     elif item_id == "X8":
-        lk = str(original_ids["lookup_key_sha256"])
-        require(HEX64.fullmatch(lk) is not None, "X8: lookup_key_sha256 must be 64-hex")
-        require_exact_str("x8_same_lookup_key", lk)
-        require_contains("x8_pending_unknown", "外部結果未知，待查原單")
-        require_contains("x8_confirmed_single_journal", str(original_ids["journal_id"]))
-        require_contains("x8_single_submission_after_replay", str(original_ids["receipt_id"]))
+        _validate_x8_readbacks(original_ids, assertions)
     elif item_id == "X9":
         case_id = str(original_ids["aml_case_id"])
         require_contains("x9_officer_sees_case", case_id)
         require_contains("x9_supervisor_sees_case", case_id)
+        for check in ("x9_officer_sees_case", "x9_supervisor_sees_case"):
+            require(
+                f"（版本 {original_ids['case_version']}）" in str(get_dom(check)["actual"]),
+                f"X9: {check} must show case_version {original_ids['case_version']!r}",
+            )
+        require(
+            original_ids.get("cross_tenant_id") == SECOND_TENANT_ID,
+            f"X9: cross_tenant_id must be the injected second tenant, got {original_ids.get('cross_tenant_id')!r}",
+        )
         require_contains("x9_sales_denied_aml_case", "無權限檢視此資料")
         require_contains("x9_sales_neutral_panel", "申請檢核狀態")
-        _validate_neutral_aml_dom(item_id, get_dom("x9_sales_neutral_panel"), (case_id, str(original_ids.get("payment_id", ""))))
+        for check in ("x9_sales_denied_aml_case", "x9_sales_neutral_panel", "x9_cross_tenant_not_found"):
+            _validate_neutral_aml_dom(item_id, get_dom(check), (case_id, str(original_ids["payment_id"])))
         cn_row = get_dom("x9_cross_tenant_not_found")
         require(
             cn_row["expected"] == "找不到 or 不存在 or 無權限"
@@ -3053,8 +3635,31 @@ def _validate_business_dom_values(
     elif item_id == "F19":
         require_contains("F19_visible", "人員資格與權限")
         require_exact_str("F19_person", f"人員 ID {original_ids['staff_id']}・版本 {original_ids['people_version']}")
+        due_row = get_dom("F19_review_due_visible")
+        require(
+            str(due_row["actual"]).startswith("複核期限 ") and "—" not in str(due_row["actual"]),
+            f"F19: invalid F19_review_due_visible {due_row!r}",
+        )
+        require(
+            str(due_row["actual"]) == "複核期限 " + _taipei_display_time(str(original_ids["review_due_at"])),
+            f"F19: F19_review_due_visible must show review_due_at {original_ids['review_due_at']!r}, got {due_row!r}",
+        )
+        require_exact_str("F19_qual_valid_until_visible", str(original_ids["qualification_valid_until"]))
+        require(
+            str(get_dom("F19_qual_effective_visible")["actual"]).startswith(
+                f"異動編號 {original_ids['qualification_change_id']}・預定生效 "
+                + _taipei_display_time(str(original_ids["qualification_effective_at"]))),
+            f"F19: qualification start {original_ids['qualification_effective_at']!r} is not the one on screen",
+        )
+        eff_dt = datetime.fromisoformat(str(original_ids["qualification_effective_at"]))
+        until_dt = datetime.fromisoformat(str(original_ids["qualification_valid_until"]))
+        require(
+            eff_dt.utcoffset() is not None and until_dt.utcoffset() is not None and eff_dt < until_dt,
+            "F19: qualification effective_at must precede valid_until",
+        )
         require_contains("F19_approved", "個人交易申報・已核准・")
         require_contains("F19_change", str(original_ids["change_id"]))
+        require_contains("F19_reassignment_effect_visible", f"承辦 {original_ids['reassigned_staff_id']}")
     elif item_id == "UC-17.entry":
         require_contains("uc17_referral_received", "已收件。")
         require_contains("uc17_case_links_payment", str(original_ids["payment_id"]))
@@ -3096,7 +3701,7 @@ def _validate_business_dom_values(
             due_row["expected"] == "includes 複核期限"
             and due_actual.startswith("複核期限 ")
             and "—" not in due_actual
-            and re.search(r"\d{4}[/-]\d{1,2}[/-]\d{1,2}", due_actual) is not None,
+            and due_actual == "複核期限 " + _taipei_display_time(review_due_iso),
             f"UC-19.entry: uc19_review_due_visible must show non-empty review due date, got {due_row!r}",
         )
         qual_id = str(original_ids["qualification_change_id"])
@@ -3105,9 +3710,8 @@ def _validate_business_dom_values(
         eff_actual = str(eff_row["actual"])
         require(
             eff_row["expected"] == f"includes 異動編號 {qual_id}・預定生效"
-            and f"異動編號 {qual_id}・預定生效 " in eff_actual
-            and "—" not in eff_actual
-            and re.search(r"\d{4}[/-]\d{1,2}[/-]\d{1,2}", eff_actual) is not None,
+            and eff_actual.startswith(
+                f"異動編號 {qual_id}・預定生效 " + _taipei_display_time(str(original_ids["qualification_effective_at"]))),
             f"UC-19.entry: uc19_qual_effective_visible must show approved qualification effective date, got {eff_row!r}",
         )
         qual_eff_iso = str(original_ids["qualification_effective_at"])
@@ -3124,12 +3728,24 @@ def _validate_business_dom_values(
         require_contains("uc19_self_pending", "個人交易申報・待覆核・")
         require_exact_str("uc19_blocked_title", str(original_ids["work_title"]))
         block = str(original_ids["signing_block"])
-        require(block in SIGNING_BLOCKS, "UC-19.exception: unrelated signing block")
-        require_contains("uc19_signing_block", "本人簽署狀態：" + SIGNING_BLOCKS[block])
+        require(block == "PEOPLE_INSTRUMENT_CONFLICT", "UC-19.exception: unrelated signing block")
+        require_exact_str("uc19_signing_block", f"承辦 {original_ids['staff_id']}・本人簽署狀態：{SIGNING_BLOCKS[block]}")
     elif item_id == "UC-19.return":
         require_contains("uc19_recuse_recorded", "迴避已記錄。")
         require_contains("uc19_reassign_recorded", "改派已記錄。")
         require_contains("uc19_reassigned_assignee_visible", str(original_ids["reassigned_staff_id"]))
+        require_contains("uc19_original_view_new_assignee", f"承辦 {original_ids['reassigned_staff_id']}")
+        require_exact_str(
+            "uc19_original_assignee_cannot_process",
+            f"origRowPresent=true; assignee_id={original_ids['reassigned_staff_id']}; allowed_actions=none; origDomBlocked=true",
+        )
+        for check, revision, assignee in (
+            ("uc19_recuse_refreshed_unassigned", "recuse_revision", None),
+            ("uc19_assign_refreshed_new_assignee", "work_version", original_ids["reassigned_staff_id"]),
+        ):
+            rows = [a["actual"] for a in assertions if a["check"] == check]
+            require(rows == [{"revision": original_ids[revision], "assignee_id": assignee}],
+                    f"UC-19.return: {check} does not match the recorded work item, got {rows!r}")
     elif item_id == "F14":
         require_contains("F14_visible", "客服")
         require_contains("F14_handoff_visible", "獨立法遵／申訴")
@@ -3360,12 +3976,241 @@ def _validate_business_dom_values(
                 )
 
 
+def _taipei_display_time(value: str) -> str:
+    """Format an ISO instant like the admin screens, for example 2027/1/29 下午1:02:58."""
+    instant = datetime.fromisoformat(value)
+    require(instant.utcoffset() is not None, f"timestamp without offset: {value!r}")
+    local = instant.astimezone(timezone(timedelta(hours=8)))
+    half = "上午" if local.hour < 12 else "下午"
+    return f"{local.year}/{local.month}/{local.day} {half}{local.hour % 12 or 12}:{local:%M:%S}"
+
+
+def _validate_x1_recipients(ids: dict[str, object], assertions: list[dict[str, object]]) -> None:
+    """Each recipient of the publication needs its own delivery and receipt, opened and read on screen."""
+    recipients = ids["recipients"]
+    keys = {"delivery_id", "customer_id", "state", "accepted_at", "receipt_id", "event_id", "content_sha256"}
+    require(isinstance(recipients, list) and all(isinstance(r, dict) and set(r) == keys for r in recipients),
+            "X1: invalid recipients")
+    require(len(recipients) == ids["recipient_count"], "X1: recipient_count does not match the recipients read")
+    for key in ("delivery_id", "customer_id", "receipt_id", "event_id"):
+        values = [r[key] for r in recipients]
+        require(len(set(values)) == len(values) and all(UUID_RE.fullmatch(str(v)) for v in values),
+                f"X1: each recipient needs its own {key}, got {values!r}")
+    identities = [r[key] for r in recipients for key in ("delivery_id", "customer_id", "receipt_id", "event_id")]
+    require(len(set(identities)) == len(identities) and not {ids["publication_id"], ids["decision_id"]} & set(identities),
+            "X1: a publication, decision or other record cannot stand in for a recipient's delivery")
+    require(ids["delivery_id"] in [r["delivery_id"] for r in recipients], "X1: model delivery is not a recipient")
+    rows: dict[str, list[dict[str, object]]] = {}
+    for a in assertions:
+        rows.setdefault(str(a["check"]), []).append(a)
+    require(all(len(found) == 1 for name, found in rows.items() if name.startswith("x1_")), "X1: ambiguous readback")
+    seen = {name: found[0]["actual"] for name, found in rows.items()}
+    listed = str(seen.get("x1_model_delivery_visible"))
+    require(f"發布 {ids['publication_id']}" in listed, "X1: missing publication heading in x1_model_delivery_visible")
+    total_counts = [int(m) for m in re.findall(r"共\s+(\d+)\s+筆", listed)]
+    require(
+        len(total_counts) >= 1 and all(c == len(recipients) for c in total_counts),
+        f"X1: x1_model_delivery_visible row totals {total_counts!r} do not match recipient count {len(recipients)}",
+    )
+    require(seen.get("x1_publication_row_count") == len(recipients), "X1: the publication lists other deliveries")
+    for n, r in enumerate(recipients, 1):
+        row_prefix = f"{ids['publication_id']} 交付 {r['delivery_id']} {r['customer_id'][:8]}…"
+        require(_contains_field(listed, row_prefix),
+                f"X1: delivery row {row_prefix!r} is not listed under the publication")
+        state_txt = str(seen.get(f"x1_recipient_{n}_state"))
+        require(
+            r["state"] in ("accepted", "sent", "delivered")
+            and datetime.fromisoformat(str(r["accepted_at"])).utcoffset() is not None
+            and r["content_sha256"] == ids["content_sha256"] == seen.get(f"x1_recipient_{n}_content")
+            and seen.get(f"x1_recipient_{n}_delivery") == f"會員 {r['customer_id']} · 交付 {r['delivery_id']}"
+            and f" 目前狀態：{r['state']}・" in state_txt
+            and str(ids["publication_id"]) in state_txt
+            and str(r["delivery_id"]) in state_txt
+            and seen.get(f"x1_recipient_{n}_receipt") == f"回執 {r['receipt_id']} · 事件 {r['event_id']}",
+            f"X1: recipient {n} is not backed by its own screen readback",
+        )
+
+
+def _validate_x1_steps(item: dict[str, object]) -> None:
+    opened = [s.get("detail") for s in item["ui_interactions"] if (s["type"], s["target"]) == ("click", "查看原始回執與對帳")]
+    require(opened == [r["delivery_id"] for r in item["original_ids"]["recipients"]],
+            "X1: every recipient's own receipt must be opened")
+
+
+def _validate_x8_readbacks(ids: dict[str, object], assertions: list[dict[str, object]]) -> None:
+    """The pending refund is looked up again. A different, confirmed refund had its callback replayed."""
+    seen = {str(a["check"]): a["actual"] for a in assertions}
+    pending, confirmed, journal = (str(ids[key]) for key in ("pending_refund_id", "confirmed_refund_id", "journal_id"))
+    require(pending != confirmed, "X8: the replayed refund must not be the pending refund")
+    lookup = str(ids["lookup_key_sha256"])
+    require(HEX64.fullmatch(lookup) is not None and seen["x8_same_lookup_key"] == lookup, "X8: lookup key mismatch")
+    require(f"退款 {pending} 重查進度 目前進度 外部結果未知，待查原單" in str(seen["x8_pending_unknown"]),
+            "X8: pending refund is not the one on screen")
+    page = str(seen["x8_confirmed_single_journal"])
+    require(
+        f"退款 {confirmed} 重查進度 目前進度 外部成功，已調帳" in page
+        and page.count(f" · {journal} 科目 ") == page.count("退款調帳 ") == 1
+        and f"外退回執 {ids['receipt_id']} " in page,
+        "X8: confirmed refund must show its single posting and receipt",
+    )
+    for check, value in (("x8_refund_adjusted_state", "accounting_adjusted"), ("x8_journal_matches_record", journal),
+                         ("x8_receipt_matches_record", ids["receipt_id"])):
+        require(seen.get(check) == value, f"X8: {check} must read {value!r}, got {seen.get(check)!r}")
+    replay = ids["synthetic_webhook_replay"]
+    require(isinstance(replay, dict) and replay.get("available") is True, "X8: callback replay did not run")
+    events = [replay.get("callback_event_id"), replay.get("quarantined_event_id")]
+    require(
+        replay.get("refund_id") == replay.get("callback_refund_id") == confirmed
+        and all(UUID_RE.fullmatch(str(e)) for e in events) and events[0] != events[1],
+        f"X8: callback does not belong to {confirmed}",
+    )
+    require(replay.get("duplicate_status") == "duplicate" and replay.get("quarantined_status") == "quarantined",
+            "X8: replayed callback was applied again")
+    require(replay.get("receipt_id") == ids["receipt_id"], "X8: replay receipt mismatch")
+    for when in ("before", "after"):
+        require(replay.get(f"journal_ids_{when}") == [journal], f"X8: expected one posting {when} the replay, got {replay!r}")
+        require(type(replay.get(f"submit_count_{when}")) is int and replay[f"submit_count_{when}"] == 1,
+                f"X8: expected one submission {when} the replay, got {replay!r}")
+        require(replay.get(f"{when}_refund_version") == ids["refund_version"], f"X8: refund version changed: {replay!r}")
+
+
+# Items that stay not_run after real work: the exact reason, the null readbacks and the checks that back it.
+NOT_RUN_REASONS: dict[str, tuple[str, ...]] = {
+    "F05": ("已分查本輪異人覆核草稿與合成已簽模型包。草稿缺同版合資格模擬簽署回執",),
+    "F06": ("無具同意證據、連結 S01 商機且允許認領的未指派待辦",),
+    "F11": ("已實測送達、受理、未知原件、原發布更正連結，以及另一筆發布的撤回。M08 的更正與撤回是互斥終態，同一筆發布的更正與撤回對照未驗",),
+    "X1": ("本輪發布僅 1 位有效模型訂戶，已核對該戶交付與回執，無法驗證同版多名訂戶逐戶回執",),
+    "X7": ("已核對同版模型交付。管理端沒有發布後撤除單戶權益的操作入口，且本輪同版僅 1 位有效訂戶，撤權後甲拒讀、乙可讀未驗（對照 qa/test_ux_v4_delivery.py:13-45）",),
+    "X8": ("已分列核對兩筆退款。待查退款以原鍵查回且不可重送。另一筆已確認退款在收證環境重放同一 PSP 回調，送出及同來源分錄前後各 1 筆。管理端沒有重放 PSP 回調的入口，畫面重放未驗（另驗 qa/test_ux_v4_finance.py）",),
+    "X10": ("已完成 S01 v2 草稿、模擬、異人核准、v1 歷史保留與行銷隱私隔離；惟缺乏 v1 與 v2 雙版成熟分母比較資料（另驗 qa/test_ux_v4_crm.py）",),
+    "receipts": ("已完成研究、建議、通路文案、受眾摘要、發布與逐戶回執核對，並重算證據包 SHA-256 及核對原始稽核事件；惟管理端未掛載 outbox 檢視畫面，無法於瀏覽器完成 audit/outbox 對照（另驗 tests/e2e/ux4_uat/test_bound_receipts.py）",),
+    **{item_id: ("當輪明細只顯示來源識別碼，無可回跳連結", "當輪無授權來源明細") for item_id in SCOPES["kpi"]},
+}
+NOT_RUN_NULL_IDS: dict[str, tuple[str, ...]] = {
+    "F05": ("draft_signature_id", "draft_signed_sha256"),
+    "F06": ("claimable_opportunity_id",),
+    "F11": ("same_publication_withdrawal",),
+    "X7": ("member_b_delivery",),
+    "X10": ("v2_mature_denominator",),
+    "receipts": ("outbox_event_id",),
+}
+SALES_SAMPLES: tuple[tuple[str, str, str, str], ...] = (
+    ("mature_cohort_denominator", "sales_mature_cohort", "", "S01 成熟 cohort 分母"),
+    ("upgrade_denominator", "sales_upgrade_denominator", "sales_upgrade_denominator_missing", "成熟同源升級分母 (same_source_upgrade_rate)"),
+    ("renewal_denominator", "sales_renewal_denominator", "sales_renewal_denominator_missing", "成熟續約分母 (renewal_rate)"),
+    ("service_contribution", "sales_contribution", "sales_contribution_missing", "完整服務收入貢獻 (service-economics contribution)"),
+)
+
+
+def _validate_not_run_handoff(item_id: str, item: dict[str, object], contract: dict[str, object]) -> None:
+    """A not_run item that claims work needs that work's steps, requests, screen values and original IDs."""
+    ids, reason = item["original_ids"], str(item["not_run_reason"])
+    assertions, responses = item["assertions"], item["http_responses"]
+    absent_ids: set[str] = set(NOT_RUN_NULL_IDS.get(item_id, ()))
+    absent_checks: set[str] = set()
+    rules = list(contract["required_http"])
+    if item_id == "flow-sales":
+        missing = [row for row in SALES_SAMPLES if ids.get(row[0]) is None]
+        require(bool(missing), "flow-sales: not_run without a missing sample")
+        labels = [row[3] for row in missing]
+        require(
+            reason == "已完成 S01–S07 來源規則與轉換機會檢視；惟當前合成資料尚缺：" + "、".join(labels)
+            and item["missing_prerequisites"] == labels,
+            f"flow-sales: reason must name exactly the null samples {labels!r}",
+        )
+        absent_ids = {row[0] for row in missing}
+        absent_checks = {row[1] + "_visible" for row in missing}
+        if "mature_cohort_denominator" in absent_ids:
+            absent_checks.add("sales_cohort_version")
+    else:
+        require(reason in NOT_RUN_REASONS[item_id], f"{item_id}: unknown not_run reason {reason!r}")
+    if item_id == "F06":
+        absent_ids |= {"opportunity_id", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"}
+        absent_checks = {"F06_consent", "F06_before", "F06_claimed"}
+        rules = [r for r in rules if "opportunities" not in r["path_desc"]]
+    elif item_id == "X1":
+        absent_checks = {c for c in contract["required_dom_checks"] if c.startswith("x1_recipient_2_")}
+        require(ids.get("recipient_count") == 1, f"X1: reason claims one recipient, got {ids.get('recipient_count')!r}")
+    elif item_id == "X10":
+        absent_checks = {"x10_v2_mature_denominator_visible"}
+    elif item_id == "receipts":
+        absent_checks = {"receipts_outbox"}
+    elif item_id.startswith("KPI-"):
+        absent_checks = {"destination heading", "return to F21", "kpi_bound_source_visible", "destination", "source route"}
+        require(ids.get("metric") == item_id[4:], f"{item_id}: metric ID mismatch")
+        rules = [r for r in rules if "/finance/" not in r["path_desc"]]
+        absent_ids = {"refund_id", "settlement_import_id", "receipt_id", "receipt_event_id"}
+    for key in contract["required_original_id_keys"]:
+        if key not in absent_ids:
+            require(_is_non_empty_id_value(key, ids.get(key)), f"{item_id}: handoff is missing original ID {key}")
+    for key in absent_ids & {*NOT_RUN_NULL_IDS.get(item_id, ()), *(row[0] for row in SALES_SAMPLES)}:
+        require(key in ids and ids[key] is None, f"{item_id}: {key} must be an explicit null, got {ids.get(key)!r}")
+    _validate_version_entity_separation(item_id, ids)
+    for check in assertions:
+        _check_passed_assertion_consistency(item_id, check, ids)
+    shown = {str(a["check"]) for a in assertions if _is_visible_dom_assertion(a)}
+    lacking = [c for c in contract["required_dom_checks"] if c not in absent_checks and c not in shown]
+    require(not lacking, f"{item_id}: handoff is missing screen readbacks {lacking}")
+    require(not absent_checks & shown, f"{item_id}: handoff shows checks it reports as missing: {sorted(absent_checks & shown)}")
+    if item_id == "X1":
+        _validate_x1_steps(item)
+    elif item_id == "F06":
+        require(
+            [(s["type"], s["target"], s.get("detail")) for s in item["ui_interactions"]]
+            == [("select", "S01 規則版本", str(ids.get("active_rule")))],
+            f"F06: handoff ui_interactions must select active_rule {ids.get('active_rule')!r}",
+        )
+    else:
+        _validate_ui_steps(item_id, item)
+    if item_id == "F06":
+        for rule in rules:  # The page requests both lists at once.
+            _validate_ordered_http_sequence(item_id, responses, ids, [rule])
+    else:
+        matched = _validate_ordered_http_sequence(item_id, responses, ids, rules)
+        writes = [r for r in responses if r["method"] in WRITE_METHODS]
+        require(writes == [r for r in matched if r["method"] in WRITE_METHODS], f"{item_id}: unexpected or duplicate write")
+    require(all(r.get("sequence") == n for n, r in enumerate(responses, 1)), f"{item_id}: reordered HTTP responses")
+    roles = set(item["roles_used"])
+    require(contract["required_roles"] <= roles and all(r.get("role") in roles for r in responses),
+            f"{item_id}: handoff roles do not match its requests")
+    require(all(item["screenshots"].get(slot) is not None for slot in ("before", "after")), f"{item_id}: missing screenshot")
+    if item_id in ("F05", "F11", "X1", "X7", "X8"):
+        _validate_business_dom_values(item_id, ids, assertions)
+    if item_id == "F05":
+        require(ids["professional_version"] == ids["review_version"] + 1, "F05: review versions do not follow")
+        require(ids["draft_state"] not in ("signed", "published"), "F05: the uploaded revision is already signed")
+    elif item_id == "F06":
+        page = str(next(a["actual"] for a in assertions if a["check"] == "F06_visible"))
+        require(
+            ids.get("source") == "S01" and ids["rule_version"] == f"v{ids.get('active_rule')}"
+            and "新客有效留資／行銷聯絡" in page
+            and f"・共 {ids.get('worklist_total')} 筆 " in page
+            and type(ids.get("unassigned_worklist_count")) is int
+            and page.count(" 未指派 ") == ids["unassigned_worklist_count"]
+            and type(ids.get("s01_consented_decisions_count")) is int and ids["s01_consented_decisions_count"] > 0
+            and [a["actual"] for a in assertions if a["check"] == "f06_claimable_s01_count"] == [0],
+            "F06: worklist counts do not match the screen",
+        )
+        for key in ("sample_assigned_opportunity_id", "sample_assigned_owner_id"):
+            require(UUID_RE.fullmatch(str(ids.get(key))) is not None, f"F06: handoff is missing original ID {key}")
+        require(str(ids["sample_assigned_owner_id"])[:8] in page, "F06: assigned owner is not on screen")
+    elif item_id == "X7":
+        require(ids["recipient_count"] == 1, "X7: reason claims one recipient")
+    elif item_id == "X10":
+        require(ids["simulated_revision"] == ids["draft_revision"] + 1, "X10: rule revisions do not follow")
+        _validate_x10_dual_control(ids, responses, assertions)
+        _validate_visible_fields(item_id, ids, assertions, allow_missing=True)
+    elif item_id == "flow-sales":
+        _validate_visible_fields(item_id, ids, assertions, allow_missing=True)
+
+
 def _validate_item(
     item: object,
     expected_ids: set[str],
     images: dict[str, str],
     folder: Path | None,
     seen_images: dict[str, str],
+    published_710: bool = False,
 ) -> tuple[str, str]:
     require(isinstance(item, dict), "item must be an object")
     item_id = _check_non_empty_str(item.get("id"), "item.id")
@@ -3466,6 +4311,10 @@ def _validate_item(
             item_id not in KNOWN_PRODUCT_FAILURES_AT_M,
             f"{item_id}: known M={EXPECTED_PRODUCT_SHA[:8]} product failure must not be marked passed",
         )
+        require(
+            item_id not in NOT_EXERCISABLE_AT_M,
+            f"{item_id}: cannot pass at M={EXPECTED_PRODUCT_SHA[:8]}, {NOT_EXERCISABLE_AT_M.get(item_id)}",
+        )
         require(item.get("missing_prerequisites") == [] and item.get("not_run_reason") is None
                 and item.get("first_failure_assertion") is None and item.get("defect_classification") is None
                 and screenshots.get("failure") is None, f"{item_id}: passed item retains skip or failure evidence")
@@ -3511,11 +4360,7 @@ def _validate_item(
         if item_id == "X1":
             rc = original_ids.get("recipient_count")
             require(type(rc) is int and rc >= 2, f"X1: passed item requires recipient_count >= 2, got {rc!r}")
-        if item_id == "X7":
-            require(
-                str(original_ids.get("member_b_delivery")) != str(original_ids.get("model_delivery")),
-                "X7: member_b_delivery must differ from model_delivery",
-            )
+            _validate_x1_steps(item)
         if item_id == "X10":
             for dk in ("v1_mature_denominator", "v2_mature_denominator"):
                 dv = original_ids.get(dk)
@@ -3613,20 +4458,67 @@ def _validate_item(
                 f"UC-15.recovered: uc15_f21_settlement_source_visible must include settlement_import_id: {r_settle!r}",
             )
         if item_id in {"UC-15.normal", "X10", "flow-sales", "flow-control"}:
-            _validate_visible_fields(item_id, original_ids, assertions)
+            _validate_visible_fields(item_id, original_ids, assertions, allow_legacy_710=published_710)
         if item_id == "X10":
             _validate_x10_dual_control(original_ids, http_responses, assertions)
         _validate_business_dom_values(item_id, original_ids, assertions)
+        if item_id == "UC-19.return":
+            wi_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == "GET /api/v1/people/work-items"]
+            require(
+                len(wi_asserts) == 5 and all(str(a.get("actual")) == "200" for a in wi_asserts),
+                f"UC-19.return: expected 5 passing GET /api/v1/people/work-items HTTP assertions, got {len(wi_asserts)}",
+            )
+            rec_data = [a for a in assertions if a.get("kind") == "data" and a.get("check") == "uc19_recuse_refreshed_unassigned"]
+            asg_data = [a for a in assertions if a.get("kind") == "data" and a.get("check") == "uc19_assign_refreshed_new_assignee"]
+            require(
+                len(rec_data) == 1 and rec_data[0].get("actual") == {"revision": original_ids["recuse_revision"], "assignee_id": None},
+                "UC-19.return: missing or mismatched uc19_recuse_refreshed_unassigned assertion",
+            )
+            require(
+                len(asg_data) == 1 and asg_data[0].get("actual") == {"revision": original_ids["work_version"], "assignee_id": original_ids["reassigned_staff_id"]},
+                "UC-19.return: missing or mismatched uc19_assign_refreshed_new_assignee assertion",
+            )
+        elif item_id == "F19":
+            wi_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == "GET /api/v1/people/work-items"]
+            require(
+                len(wi_asserts) >= 1 and all(str(a.get("actual")) == "200" for a in wi_asserts),
+                "F19: missing passing GET /api/v1/people/work-items HTTP assertion",
+            )
+        elif item_id == "X8":
+            rec_check = f"GET /api/v1/operations/recovery/{original_ids['pending_refund_id']}"
+            rec_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == rec_check]
+            require(
+                len(rec_asserts) >= 1 and all(str(a.get("actual")) == "200" for a in rec_asserts),
+                f"X8: missing passing {rec_check} HTTP assertion",
+            )
+        elif item_id == "flow-sales":
+            s02_asserts = [a for a in assertions if a.get("kind") == "http" and a.get("check") == "GET /api/v1/crm/sources/S02/cohorts"]
+            require(
+                len(s02_asserts) >= 1 and all(str(a.get("actual")) == "200" for a in s02_asserts),
+                "flow-sales: missing passing GET /api/v1/crm/sources/S02/cohorts HTTP assertion",
+            )
 
         allowed_roles = set(VALID_SYNTHETIC_ROLES)
+        if item_id == "F06":
+            s01_rules = [r for r in http_responses if r.get("method") == "GET" and r.get("path") == "/api/v1/crm/sources/S01" and r.get("status") == 200 and r.get("role") == "sales"]
+            require(len(s01_rules) >= 1, "F06: missing GET /api/v1/crm/sources/S01 readback")
+            get_opp_idx = next((idx for idx, r in enumerate(http_responses) if r.get("method") == "GET" and r.get("path") == f"/api/v1/crm/opportunities/{original_ids['opportunity_id']}" and r.get("status") == 200 and r.get("role") == "sales"), None)
+            post_idx = next((idx for idx, r in enumerate(http_responses) if r.get("method") == "POST" and r.get("path") == f"/api/v1/crm/opportunities/{original_ids['opportunity_id']}/next-actions" and r.get("status") == 201 and r.get("role") == "sales"), None)
+            require(get_opp_idx is not None and post_idx is not None and get_opp_idx < post_idx,
+                    "F06: GET opportunity must precede POST next-actions")
+            after_wl = [r for r in http_responses[post_idx + 1:] if r.get("method") == "GET" and r.get("path") == "/api/v1/crm/worklists" and r.get("status") == 200 and r.get("role") == "sales"]
+            require(len(after_wl) >= 1, "F06: missing post-claim GET /api/v1/crm/worklists readback")
         if item_id == "X9":
             cross_id = original_ids.get("cross_tenant_identity")
             require(
-                isinstance(cross_id, str)
-                and SECOND_TENANT_IDENTITY_RE.fullmatch(cross_id) is not None
-                and cross_id not in VALID_SYNTHETIC_ROLES,
-                f"X9: invalid cross_tenant_identity {cross_id!r} (must be distinct authorized synthetic second-tenant identity)",
+                cross_id == SECOND_TENANT_KEY,
+                f"X9: cross_tenant_identity must match injected second-tenant AML role {SECOND_TENANT_KEY!r}, got {cross_id!r}",
             )
+            if "cross_tenant_id" in original_ids:
+                require(
+                    original_ids.get("cross_tenant_id") == SECOND_TENANT_ID,
+                    f"X9: cross_tenant_id must equal {SECOND_TENANT_ID!r}, got {original_ids.get('cross_tenant_id')!r}",
+                )
             assert isinstance(cross_id, str)
             require(
                 cross_id in roles_used,
@@ -3652,6 +4544,7 @@ def _validate_item(
             )
 
         _validate_stateful_writes(item_id, original_ids, http_responses, contract)
+        _validate_ui_steps(item_id, item, match_details=not published_710)
         _validate_expected_clauses(item_id, item, assertions, http_responses, roles_used)
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
         invalid_roles = [r for r in roles_used if r not in allowed_roles]
@@ -3675,8 +4568,19 @@ def _validate_item(
         )
         has_shot = any(screenshots.get(slot) is not None for slot in ("before", "after", "failure"))
         require(has_shot, f"{item_id}: failed item requires at least one screenshot")
+        product_card: str | None = None
         if defect_class == "product":
-            _check_non_empty_str(item.get("product_card"), f"{item_id}.product_card")
+            product_card = _check_non_empty_str(item.get("product_card"), f"{item_id}.product_card")
+        if item_id in KNOWN_PRODUCT_FAILURE_CARDS_AT_M:
+            expected_card = KNOWN_PRODUCT_FAILURE_CARDS_AT_M[item_id]
+            require(
+                defect_class == "product",
+                f"{item_id}: known M={EXPECTED_PRODUCT_SHA[:8]} failure must keep defect_classification='product', got {defect_class!r}",
+            )
+            require(
+                product_card == expected_card,
+                f"{item_id}: known M={EXPECTED_PRODUCT_SHA[:8]} failure must keep product_card={expected_card!r}, got {product_card!r}",
+            )
     elif status == "not_run":
         _check_non_empty_str(item.get("not_run_reason"), f"{item_id}.not_run_reason")
         missing = item.get("missing_prerequisites")
@@ -3707,13 +4611,18 @@ def _validate_item(
             f"{item_id}: not_run item masked failing assertion: {failing_assertions[0]['check']}"
             if failing_assertions else "",
         )
+        handoff = item_id in NOT_RUN_REASONS or item_id == "flow-sales"
+        blocked = str(item["not_run_reason"]).startswith(BLOCKED_REASON_PREFIX)
+        if handoff and not published_710:
+            _validate_not_run_handoff(item_id, item, contract)
+        elif blocked:
+            require(not assertions and not original_ids and not ui_interactions and not http_responses,
+                    f"{item_id}: an item blocked by a prerequisite cannot claim evidence")
         if item_id == "X9" and original_ids.get("cross_tenant_identity") is not None:
             cross_id = original_ids.get("cross_tenant_identity")
             require(
-                isinstance(cross_id, str)
-                and SECOND_TENANT_IDENTITY_RE.fullmatch(cross_id) is not None
-                and cross_id not in VALID_SYNTHETIC_ROLES,
-                f"X9: invalid cross_tenant_identity {cross_id!r} on not_run item",
+                cross_id == SECOND_TENANT_KEY,
+                f"X9: invalid cross_tenant_identity {cross_id!r} on not_run item (expected {SECOND_TENANT_KEY!r})",
             )
 
     _validate_screen_state_coverage(item_id, item, status, assertions)
@@ -3749,6 +4658,11 @@ HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("UC-16.recovered", "F15", (("refund_id", "refund_id"), ("refund_version", "refund_version"), ("journal_id", "journal_id"))),
     ("UC-16.recovered", "KPI-refund_completion_time", (("refund_id", "refund_id"),)),
     ("UC-17.recovered", "F16", (("aml_case_id", "aml_case_id"), ("case_version", "aml_version"), ("payment_id", "referred_payment_id"))),
+    ("UC-17.recovered", "flow-control", (("aml_case_id", "aml_case_id"), ("payment_id", "referred_payment_id"))),
+    ("UC-17.recovered", "X9", (("aml_case_id", "aml_case_id"), ("payment_id", "payment_id"))),
+    ("F16", "flow-control", (("referred_payment_id", "referred_payment_id"), ("aml_case_id", "aml_case_id"))),
+    ("forms", "flow-control", (("payment_id", "payment_id"),)),
+    ("UC-20.recovered", "flow-control", (("audit_plan_id", "audit_plan_id"), ("evidence_pack_sha256", "evidence_pack_sha256"))),
     ("UC-20.recovered", "F18", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "version"), ("report_sha256", "report_sha256"), ("evidence_pack_sha256", "evidence_pack_sha256"))),
     ("UC-16.entry", "UC-16.exception", (("payment_id", "payment_id"),)),
     ("UC-16.normal", "UC-16.exception", (("refund_id", "refund_id"), ("refund_version", "before_version"))),
@@ -3763,18 +4677,22 @@ HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("UC-18.exception", "F17", (("material_id", "material_id"),)),
     ("UC-18.return", "UC-18.normal", (("material_id", "material_id"), ("material_version", "before_version"), ("revised_revision_sha256", "approved_revision_sha256"))),
     ("UC-18.normal", "UC-18.recovered", (("material_id", "material_id"), ("use_id", "use_id"), ("approved_revision_sha256", "approved_revision_sha256"), ("creator_id", "creator_id"), ("reviewer_id", "reviewer_id"), ("material_version", "version"))),
+    ("UC-18.recovered", "flow-control", (("material_id", "material_id"),)),
     ("UC-18.recovered", "F17", (("material_id", "material_id"), ("use_id", "use_id"), ("version", "material_version"))),
     ("UC-19.entry", "UC-19.normal", (("staff_id", "staff_id"),)),
-    ("UC-19.normal", "UC-19.exception", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "change_version"), ("people_version", "people_version"))),
+    ("UC-19.normal", "UC-19.exception", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "change_version"), ("people_version", "people_version"), ("period", "period"))),
+    ("UC-19.exception", "UC-19.return", (("report_version_id", "report_version_id"), ("work_version", "before_work_version"), ("staff_id", "original_assignee_id"))),
     ("UC-19.normal", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "before_change_revision"))),
     ("UC-19.exception", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "before_staff_revision"))),
+    ("UC-19.entry", "F19", (("staff_id", "staff_id"), ("qualification_change_id", "qualification_change_id"), ("qualification_effective_at", "qualification_effective_at"), ("qualification_valid_until", "qualification_valid_until"), ("review_due_at", "review_due_at"))),
     ("UC-19.recovered", "F19", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "people_version"), ("change_version", "change_version"))),
-    ("UC-19.return", "F19", (("report_version_id", "report_version_id"),)),
+    ("UC-19.return", "F19", (("report_version_id", "report_version_id"), ("reassigned_staff_id", "reassigned_staff_id"), ("work_version", "work_version"))),
     ("UC-20.entry", "UC-20.normal", (("audit_plan_id", "audit_plan_id"), ("version", "before_version"))),
     ("UC-20.entry", "F18", (("sample_id", "sample_id"),)),
     ("UC-20.normal", "UC-20.exception", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
     ("UC-20.exception", "UC-20.return", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
     ("UC-20.return", "UC-20.recovered", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
+    ("UC-20.recovered", "flow-control", (("audit_plan_id", "audit_plan_id"), ("version", "audit_plan_version"), ("evidence_pack_sha256", "evidence_pack_sha256"))),
     ("UC-20.normal", "UC-20.recovered", (("evidence_pack_sha256", "evidence_pack_sha256"),)),
     ("UC-21.entry", "UC-21.normal", (("unknown_delivery", "unknown_delivery"),)),
     ("UC-21.normal", "UC-21.exception", (("unknown_delivery", "unknown_delivery"), ("recovery_version", "before_version"))),
@@ -3875,7 +4793,7 @@ SCREEN_STATE_COVERAGE: dict[str, dict[str, object]] = {
         "verified": {
             "正常": {"checks": ("F11_visible", "F11_delivered_id", "F11_delivered", "F11_accepted_id", "F11_accepted", "F11_receipt", "F11_entitlement"), "summary": "分別檢視已送達與已受理原件、回執及權益快照"},
             "結果未知": {"checks": ("F11_unknown_id", "F11_unknown", "F11_unknown_notice"), "summary": "結果未知原件顯示僅查詢不重送提示"},
-            "恢復": {"checks": ("F11_replacement_id", "F11_correction", "F11_publication", "F11_revoked"), "summary": "核對更正連結與撤回原發布"},
+            "恢復": {"checks": ("F11_replacement_id", "F11_correction", "F11_publication", "F11_publication_state", "F11_withdrawn_publication", "F11_withdrawn_state"), "summary": "更正連結與原發布的已更正狀態，另一筆發布的撤回狀態（兩者互斥，同筆未驗）"},
         },
         "unverified": {
             "空清單": "合成環境含預置交付列，未驗空清單畫面",
@@ -3905,7 +4823,7 @@ SCREEN_STATE_COVERAGE: dict[str, dict[str, object]] = {
         "unverified": {
             "空清單": "合成環境含客戶甲與六來源資料，未驗無結果搜尋",
             "載入中": "未於實機凍結網路觀測載入中狀態",
-            "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 15 列 vs 14 筆）",
+            "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 #710 15/14；DEV-10 18/17）",
             "結果未知": "Customer 360 為內部唯讀彙總，無外部結果未知狀態",
             "恢復": "未於本項觸發來源異常後重試恢復",
         },
@@ -3970,9 +4888,9 @@ SCREEN_STATE_COVERAGE: dict[str, dict[str, object]] = {
             "空清單": "合成環境含預置人員清單，未驗空清單狀態",
             "載入中": "未於實機凍結網路觀測載入中狀態",
             "權限不足": "未於本項切換非授權角色驗拒讀",
-            "例外": "固定 M 未預置利衝／到期 ready_to_sign 簽署件（UC-19.exception 為 not_run）",
+            "例外": "利衝拒簽於 UC-19.exception 驗證；F19 本項未單獨注入資格過期錯誤狀態",
             "結果未知": "人員異動為同步命令，無外部結果未知狀態",
-            "恢復": "固定 M 缺可改派第二位合資格人員待簽件（UC-19.return 為 not_run）",
+            "恢復": "迴避改派與資格期效果於 UC-19.return 及 F19 驗證（缺 dev10 夾具時退回 not_run）",
         },
     },
     "F21": {
@@ -4114,8 +5032,8 @@ def _build_expected_clauses(
         _clause("原商機另追成交", ("sales_opportunity_visible", "sales_opportunity_converted", "sales_upgrade_denominator_visible", "sales_renewal_denominator_visible", "sales_economics_visible", "sales_contribution_visible"), "業務機會已轉換、升級/續約分母與收入貢獻", ("sales", "sales-supervisor", "finance-operator"), (("GET", r"^/api/v1/crm/opportunities/([^/]+)$", "sales"), ("GET", r"^/api/v1/analytics/service-economics$", "finance-operator"))),
     )
     clauses_map["flow-control"] = (
-        _clause("原付款連退款及 AML 轉介", ("flow_control_payment", "flow_control_economics", "flow_control_refund", "flow_control_commission_trace", "flow_control_commission_reversal_visible", "flow_control_commission_run_visible", "flow_control_commission_recipient_visible", "flow_control_commission_reversal_amount_visible", "flow_control_aml_case", "flow_control_sales_neutral_aml"), "付款追溯、退款分錄、獎金沖回與 AML 受限/中性視圖", ("finance-operator", "aml-officer", "sales"), (("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/commissions/refunds/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/aml/cases$", "aml-officer"), ("GET", r"^/api/v1/aml/check-statuses$", "sales"))),
-        _clause("封包有獨立覆核", ("flow_control_material_visible", "flow_control_audit_pack_sha", "flow_control_people_visible", "flow_control_recovery_visible"), "素材 v2、稽核證據包 SHA-256、資格與恢復清單", ("compliance-reviewer", "internal-auditor", "compliance-supervisor", "finance-checker"), (("GET", r"^/api/v1/audit/plans/([^/]+)$", "internal-auditor"), ("GET", r"^/api/v1/people/staff$", "compliance-supervisor"))),
+        _clause("原付款連退款及 AML 轉介", ("flow_control_payment", "flow_control_economics", "flow_control_refund", "flow_control_commission_trace", "flow_control_commission_row_count", "flow_control_commission_reversal_visible", "flow_control_commission_run_visible", "flow_control_commission_recipient_visible", "flow_control_commission_reversal_amount_visible", "flow_control_aml_case", "flow_control_sales_neutral_aml"), "付款追溯、退款分錄、獎金沖回與 AML 受限/中性視圖", ("finance-operator", "aml-officer", "sales"), (("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/commissions/refunds/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/aml/cases$", "aml-officer"), ("GET", r"^/api/v1/aml/check-statuses$", "sales"))),
+        _clause("封包有獨立覆核", ("flow_control_material_visible", "flow_control_audit_pack_sha", "flow_control_audit_independent_review", "flow_control_people_visible", "flow_control_recovery_visible"), "素材 v2、稽核證據包 SHA-256、資格與恢復清單", ("compliance-reviewer", "internal-auditor", "compliance-supervisor", "finance-checker"), (("GET", r"^/api/v1/audit/plans/([^/]+)$", "internal-auditor"), ("GET", r"^/api/v1/people/staff$", "compliance-supervisor"))),
     )
 
     # 21 Screens
@@ -4159,7 +5077,7 @@ def _build_expected_clauses(
     )
     clauses_map["F11"] = (
         _clause("受理未必送達", ("F11_visible", "F11_delivered_id", "F11_delivered", "F11_accepted_id", "F11_accepted", "F11_receipt", "F11_entitlement"), "F11 分列 delivered 與 accepted 原件、回執與權益快照", ("delivery-operator",), (("GET", r"^/api/v1/deliveries$", "delivery-operator"),)),
-        _clause("結果未知只查原件", ("F11_unknown_id", "F11_unknown", "F11_unknown_notice", "F11_publication", "F11_revoked", "F11_replacement_id", "F11_correction"), "F11 結果未知提示僅查原件、更正連結與原發布狀態", ("delivery-operator", "service-agent"), (("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"),)),
+        _clause("結果未知只查原件", ("F11_unknown_id", "F11_unknown", "F11_unknown_notice", "F11_publication", "F11_publication_state", "F11_replacement_id", "F11_correction", "F11_withdrawn_publication", "F11_withdrawn_state"), "F11 結果未知提示僅查原件、更正連結與原發布狀態、另一筆發布的撤回狀態", ("delivery-operator", "service-agent"), (("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"),)),
     )
     clauses_map["F12"] = (
         _clause("投組只綁乙", ("F12_contract_visible", "F12_portfolio_visible", "F12_history", "F12_withdraw", "F12_member_a_isolated", "F12_member_a_no_b_contract"), "F12 顧問/乙檢視原授權，並切換甲驗證無乙契約", ("member-portfolio-advisor", "member-b", "member-a"), (("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", "member-b"), ("GET", r"^/api/v1/member-portfolio-workspaces$", "member-a")), ("flow-private", ("contract_id", "contract_id"))),
@@ -4188,8 +5106,8 @@ def _build_expected_clauses(
         _clause("受查人不得核結", ("F18_remediation_actor", "F18_close_review_actor", "F18_owner_cannot_close", "F18_owner_sees_closed_finding"), "F18 補正與複查結案 actor_id 相異，audit-finance-owner 無「提交獨立複查」鈕", ("audit-finance-owner", "audit-reviewer"), (("GET", r"^/api/v1/audit/workspace$", "audit-finance-owner"),), ("UC-20.recovered", ("finding_id", "finding_id"))),
     )
     clauses_map["F19"] = (
-        _clause("資格具期限", ("F19_visible", "F19_person"), "F19 人員資格與權限頁面之人員 ID 與版次", ("hr-operator",), (("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-operator"),)),
-        _clause("迴避後不可繼續處理", ("F19_approved", "F19_change"), "F19 已核准交易申報與異動紀錄（需 UC-19.return 改派前提）", ("hr-operator",), (("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-operator"),), ("UC-19.return", ("report_version_id", "report_version_id"))),
+        _clause("資格具期限", ("F19_visible", "F19_person", "F19_review_due_visible", "F19_qual_effective_visible", "F19_qual_valid_until_visible"), "F19 人員 ID 與版次、複核期限及同筆資格的起訖", ("hr-operator",), (("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-operator"),)),
+        _clause("迴避後不可繼續處理", ("F19_approved", "F19_change", "F19_reassignment_effect_visible"), "F19 已核准交易申報、異動紀錄與改派後承辦（需 UC-19.return 改派前提）", ("hr-operator",), (("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-operator"),), ("UC-19.return", ("report_version_id", "report_version_id"))),
     )
     clauses_map["F20"] = (
         _clause("查原及交接不重送", ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored"), "F20 查原/交接回執、同列焦點與雙容器捲動還原", ("delivery-operator",), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "delivery-operator"),)),
@@ -4202,13 +5120,13 @@ def _build_expected_clauses(
 
     # 10 Cross
     clauses_map["X1"] = (
-        _clause("同版多名各有回執", ("x1_model_delivery_visible", "x1_multi_recipient_deliveries_visible", "x1_multi_recipient_content_match", "x1_distinct_acceptance_ids", "x1_delivery_not_presumed"), "F11 同發布多名訂戶內容雜湊與相異受理 ID", ("service-agent", "delivery-operator"), (("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
+        _clause("同版多名各有回執", ("x1_model_delivery_visible", "x1_publication_row_count", "x1_recipient_1_delivery", "x1_recipient_1_receipt", "x1_recipient_2_delivery", "x1_recipient_2_receipt"), "F11 同發布逐戶開啟交付與各自回執", ("service-agent", "delivery-operator"), (("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
     )
     clauses_map["X2"] = (
         _clause("甲及撤權後原受派人無權", ("x2_member_a_empty", "x2_member_b_has_contract", "x2_withdrawal_confirmed", "x2_advisor_revoked", "x2_supervisor_revoked"), "F12 甲空清單、乙撤權、顧問與主管皆無權", ("member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"), (("GET", r"^/api/v1/member-portfolio-workspaces$", "member-a"), ("POST", r"^/api/v1/member-portfolio-workspaces/([^/]+)/authorization$", "member-b"), ("GET", r"^/api/v1/member-portfolio-workspaces$", "member-portfolio-advisor"))),
     )
     clauses_map["X3"] = (
-        _clause("不適合不得推薦", ("x3_assessment_visible", "x3_no_match_empty_candidates", "x3_no_choices", "x3_empty_table"), "F03 無匹配、無選擇鈕與空表", ("suitability-reviewer",), (("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", "suitability-reviewer"),)),
+        _clause("不適合不得推薦", ("x3_assessment_visible", "x3_assessment_conclusion", "x3_no_match_empty_candidates", "x3_no_choices", "x3_empty_table"), "F03 結論欄「不適合」、無匹配、無選擇鈕與空表", ("suitability-reviewer",), (("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", "suitability-reviewer"),)),
     )
     clauses_map["X4"] = (
         _clause("拒絕案保留有效原約", ("x4_rejected_status", "x4_original_effective", "x4_service", "x4_right", "x4_decision", "x4_not_terminated"), "F10 拒絕申辦與契約作業員檢視原約 effective/active/未終止", ("member-a", "contract-operator"), (("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", "member-a"), ("GET", r"^/api/v1/contracts/([^/]+)$", "contract-operator"))),
@@ -4220,10 +5138,10 @@ def _build_expected_clauses(
         _clause("查原時撤權不得殘留", ("x6_sign_disabled", "x6_return_same_row", "x6_revoked_alert", "x6_original_id", "x6_return_focus_visible", "x6_return_collapsed", "x6_single_lookup_post", "x6_no_residual_actions", "x6_no_m07_panels", "x6_kpi_no_drill", "x6_no_residual_rows", "x6_no_residual_facts", "x6_version_denied", "x6_kpi_denied", "x6_reviewer_sees_pending", "x6_reviewer_original_id"), "F20 查中撤權、焦點還原、無殘留與 KPI 拒讀", ("compliance-reviewer", "analyst-reviewer"), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "compliance-reviewer"), ("GET", r"^/api/v1/report-versions/([^/]+)$", "compliance-reviewer"), ("GET", r"^/api/v1/analytics/metrics$", "compliance-reviewer"))),
     )
     clauses_map["X7"] = (
-        _clause("失權後僅該戶拒讀", ("x7_delivery_visible", "x7_revoke_effective", "x7_member_a_denied", "x7_member_a_feed_empty", "x7_member_b_still_readable"), "F11 撤甲權益、甲拒讀與 feed 空、乙仍可讀", ("delivery-operator", "member-a", "member-b"), (("POST", r"^/api/v1/(?:entitlements|deliveries)/([^/]+)/(?:revoke|revocations)$", "delivery-operator"), ("GET", r"^/api/v1/deliveries/([^/]+)$", "member-a"), ("GET", r"^/api/v1/deliveries/([^/]+)$", "member-b"))),
+        _clause("失權後僅該戶拒讀", ("x7_delivery_visible", "x7_no_revoke_control"), "未驗。F11 只核對同版交付，管理端無單戶撤權入口", ("delivery-operator",), (("GET", r"^/api/v1/deliveries$", "delivery-operator"),)),
     )
     clauses_map["X8"] = (
-        _clause("重放不重複出款或入帳", ("x8_same_lookup_key", "x8_pending_unknown", "x8_no_resubmit_button", "x8_confirmed_single_journal", "x8_single_submission_after_replay", "x8_single_posting_after_replay"), "F15 同鍵查原、回調重放與單次提交/入帳", ("finance-operator",), (("POST", r"^/api/v1/finance/refunds/([^/]+)/(?:callback|webhook|replay)$", "finance-operator"), ("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"))),
+        _clause("重放不重複出款或入帳", ("x8_same_lookup_key", "x8_pending_unknown", "x8_no_resubmit_button", "x8_confirmed_single_journal", "x8_no_replay_control"), "F15 待查退款同鍵查原、另一筆退款單一分錄；畫面重放未驗", ("finance-operator",), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "finance-operator"), ("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"))),
     )
     clauses_map["X9"] = (
         _clause("非專責不得讀取", ("x9_officer_sees_case", "x9_supervisor_sees_case", "x9_sales_denied_aml_case", "x9_sales_no_restricted_attachment", "x9_sales_neutral_panel", "x9_cross_tenant_not_found"), "F16 專責/主管可讀、業務拒讀與第二租戶 404", ("aml-officer", "aml-supervisor", "sales"), (("GET", r"^/api/v1/aml/cases/([^/]+)$", "aml-officer"), ("GET", r"^/api/v1/aml/cases/([^/]+)$", "sales"))),
@@ -4304,7 +5222,7 @@ def _build_expected_clauses(
         _clause("到期或利衝不可簽", ("uc19_hr_people_visible", "uc19_self_pending", "uc19_self_cannot_approve_own_change", "uc19_blocked_title", "uc19_signing_block", "uc19_no_sign_link"), "F19 無法自核且利衝/到期件無簽署連結", ("hr-operator", "analyst-signer"), (("GET", r"^/api/v1/people/staff/([^/]+)$", "analyst-signer"),)),
     )
     clauses_map["UC-19.return"] = (
-        _clause("原承辦不再可處理", ("uc19_recuse_recorded", "uc19_reassign_recorded", "uc19_reassigned_assignee_visible"), "F19 迴避並改派給相異合資格承辦人", ("analyst-signer", "research-supervisor"), (("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", "analyst-signer"), ("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", "research-supervisor"))),
+        _clause("原承辦不再可處理", ("uc19_recuse_recorded", "uc19_reassign_recorded", "uc19_reassigned_assignee_visible", "uc19_original_view_new_assignee", "uc19_original_assignee_cannot_process"), "F19 迴避並改派給相異合資格承辦人，原承辦重開同件已無可用動作", ("analyst-signer", "research-supervisor"), (("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", "analyst-signer"), ("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", "research-supervisor"))),
     )
     clauses_map["UC-19.recovered"] = (
         _clause("異人核准後依現權讀取", ("uc19_compliance_supervisor_view", "uc19_independent_approved", "uc19_hr_supervisor_view", "uc19_hr_sees_approved"), "F19 合規主管核准後由人資主管重查已核准申報", ("compliance-supervisor", "hr-supervisor"), (("POST", r"^/api/v1/people/changes/([^/]+)/decision$", "compliance-supervisor"), ("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-supervisor"))),
@@ -4578,7 +5496,23 @@ def format_screen_state_coverage_markdown(coverage: dict[str, dict] | None = Non
 
 def _validate_handoffs(items: list[dict[str, object]]) -> None:
     """Compare independent screen observations on either side of each handoff."""
+    by_id = {row["id"]: row for row in items}
     observed = {row["id"]: row["original_ids"] for row in items if row["status"] == "passed"}
+    for target, prerequisites in PREREQUISITES.items():
+        waiting = [p for p in prerequisites if p in by_id and p not in observed]
+        if target in observed:
+            require(not waiting, f"{target}: cannot pass while prerequisite {', '.join(waiting)} did not pass")
+        elif target in by_id and str(by_id[target].get("not_run_reason")).startswith(BLOCKED_REASON_PREFIX):
+            require(
+                waiting and by_id[target]["not_run_reason"] == BLOCKED_REASON_PREFIX + "、".join(waiting)
+                and by_id[target]["missing_prerequisites"] == waiting,
+                f"{target}: blocked reason does not name the prerequisites that did not pass",
+            )
+    for row in items:
+        require(
+            row["id"] in PREREQUISITES or not str(row.get("not_run_reason")).startswith(BLOCKED_REASON_PREFIX),
+            f"{row['id']}: has no prerequisite to be blocked by",
+        )
     for source, target, pairs in HANDOFF_LINKS:
         if source not in observed or target not in observed:
             continue  # Partial scopes and prerequisites are accounted for separately.
@@ -4586,6 +5520,101 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
             a, b = observed[source].get(left), observed[target].get(right)
             require(a is not None and _exact_equal(a, b),
                     f"{target}: inconsistent {right} received from {source}.{left}")
+    # Bind flow-model to F05, X7, and X1 even when they remain not_run handoffs.
+    if "flow-model" in observed:
+        fm = observed["flow-model"]
+        if "F05" in by_id:
+            f05 = by_id["F05"]["original_ids"]
+            for left, right in (
+                ("report_version_id", "report_version_id"),
+                ("signature_id", "signature_id"),
+                ("bundle_manifest_sha256", "bundle_manifest_sha256"),
+            ):
+                a, b = fm.get(left), f05.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"F05: inconsistent {right} received from flow-model.{left}")
+        if "X7" in by_id:
+            x7 = by_id["X7"]["original_ids"]
+            for left, right in (
+                ("publication_id", "model_publication"),
+                ("delivery_id", "model_delivery"),
+                ("report_version_id", "report_version_id"),
+            ):
+                a, b = fm.get(left), x7.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"X7: inconsistent {right} received from flow-model.{left}")
+        if "X1" in by_id:
+            x1 = by_id["X1"]["original_ids"]
+            for left, right in (
+                ("decision_id", "decision_id"),
+                ("publication_id", "publication_id"),
+                ("delivery_id", "delivery_id"),
+                ("content_sha256", "content_sha256"),
+            ):
+                a, b = fm.get(left), x1.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"X1: inconsistent {right} received from flow-model.{left}")
+            x1_recips = x1.get("recipients") if isinstance(x1.get("recipients"), list) else []
+            matched_r = [r for r in x1_recips if isinstance(r, dict) and r.get("delivery_id") == fm.get("delivery_id")]
+            require(len(matched_r) == 1, "X1: recipients must contain exactly one flow-model delivery entry")
+            mr = matched_r[0]
+            for left, right in (
+                ("customer_id", "customer_id"),
+                ("receipt_id", "receipt_id"),
+                ("receipt_event_id", "event_id"),
+                ("content_sha256", "content_sha256"),
+            ):
+                a, b = fm.get(left), mr.get(right)
+                require(a is not None and _exact_equal(a, b),
+                        f"X1: recipient {right} does not match flow-model.{left}")
+    # Reject cross-item ID borrowing into X1 from F11 or X3 (for both passed and not_run).
+    if "X1" in by_id:
+        x1 = by_id["X1"]["original_ids"]
+        x1_recips = x1.get("recipients") if isinstance(x1.get("recipients"), list) else []
+        if "F11" in by_id:
+            f11 = by_id["F11"]["original_ids"]
+            if f11.get("publication_id") != x1.get("publication_id"):
+                f11_foreign_ids = {
+                    f11.get(k) for k in (
+                        "model_delivery", "private_delivery", "unknown_delivery",
+                        "correction_id", "receipt_id", "event_id", "publication_id",
+                        "correction_publication_id", "withdrawn_publication_id",
+                    ) if isinstance(f11.get(k), str)
+                }
+                for r in x1_recips:
+                    if isinstance(r, dict):
+                        for fk in ("delivery_id", "receipt_id", "event_id"):
+                            require(r.get(fk) not in f11_foreign_ids,
+                                    f"X1: recipient {fk} cannot borrow F11 ID {r.get(fk)!r}")
+        if "X3" in by_id:
+            x3_cid = by_id["X3"]["original_ids"].get("customer_id")
+            if isinstance(x3_cid, str):
+                for r in x1_recips:
+                    if isinstance(r, dict):
+                        require(r.get("customer_id") != x3_cid,
+                                f"X1: recipient cannot borrow not_suitable X3 customer_id {x3_cid!r}")
+    # Reject F06 borrowing already-assigned flow-sales opportunity or F11 IDs as consent.
+    if "F06" in observed:
+        f06 = observed["F06"]
+        if "flow-sales" in by_id:
+            require(f06.get("opportunity_id") != by_id["flow-sales"]["original_ids"].get("opportunity_id"),
+                    "F06: opportunity_id cannot reuse flow-sales assigned opportunity")
+        if "F11" in by_id:
+            f11 = by_id["F11"]["original_ids"]
+            f11_ids = {
+                f11.get(k) for k in (
+                    "model_delivery", "private_delivery", "unknown_delivery",
+                    "correction_id", "receipt_id", "event_id", "publication_id",
+                ) if isinstance(f11.get(k), str)
+            }
+            require(f06.get("consent_evidence_id") not in f11_ids,
+                    "F06: consent_evidence_id cannot borrow F11 ID")
+    # X8 stays not_run without a replay button, but it still reads the same refund on its own page.
+    x8_ids = by_id["X8"]["original_ids"] if "X8" in by_id else {}
+    if "flow-control" in observed and "synthetic_webhook_replay" in x8_ids:
+        for left, right in (("confirmed_refund_id", "refund_id"), ("refund_version", "refund_version"), ("journal_id", "journal_id")):
+            a, b = x8_ids.get(left), observed["flow-control"].get(right)
+            require(a is not None and _exact_equal(a, b), f"flow-control: inconsistent {right} received from X8.{left}")
     if "midnight" in observed and "F08" in observed:
         require(
             observed["F08"]["revenue_run_id"] != observed["midnight"]["approved_run_id"],
@@ -4607,6 +5636,7 @@ def validate_operations_data(
     uat_pr: int,
     runner_sha: str | None = None,
     folder: Path | None = None,
+    published_710: bool = False,
 ) -> dict[str, object]:
     check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha, require_runner_sha=True)
     require(isinstance(ops, dict), "operations.json must be an object")
@@ -4658,7 +5688,7 @@ def validate_operations_data(
     seen: dict[str, str] = {}
     seen_images: dict[str, str] = {}
     for entry in items:
-        item_id, status = _validate_item(entry, expected_set, images, folder, seen_images)
+        item_id, status = _validate_item(entry, expected_set, images, folder, seen_images, published_710)
         require(item_id not in seen, f"duplicate item id: {item_id}")
         seen[item_id] = status
 
@@ -4824,6 +5854,7 @@ def verify_bundle(
         uat_pr=uat_pr,
         runner_sha=runner_sha,
         folder=folder,
+        published_710=receipt_sha256 in PR710_RECEIPTS,
     )
     require(ops["run_id"] == receipt["run_id"], "run_id mismatch between receipt and operations (mixed run)")
     require(ops["origin"] == receipt["origin"], "origin mismatch between receipt and operations (mixed run)")
@@ -4885,8 +5916,15 @@ def parse_batch_spec(raw: str) -> tuple[Path, str]:
     return Path(path_str), digest
 
 
-# Published DEV-7/DEV-8 runs 51960658094/1 and 51960658096/1.
-HISTORICAL_RUNNER_SHA = "b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a"
+# The only batches allowed to combine two runners: DEV-7/DEV-8 runs 51960658094/1 and 51960658096/1 (b3dd6ad6)
+# with DEV-9 run 52384395374/1 (45050e6e), as published by PR #710.
+PR710_RECEIPTS = frozenset((
+    "28788a2f533604ad202432e4693ab598c4ddeb10bc961ac25a0352e571724551",
+    "f1cf4a81386c440c39518eb579b43e3c8fe8268889546113bac0b9bb51781065",
+    "a61ae4b12bf66cca30930b40ce639577bd1f20844393ff9903225b96339624e6",
+))
+# Prototype run 52384395403/1. Later runs reuse it because no prototype navigation has been exercised since.
+PROTOTYPE_RUNNER_SHA = "45050e6e6b992fed6f193c5e8b098b81ffcfdcc4"
 
 
 def _verify_batch_bundle(
@@ -4897,6 +5935,8 @@ def _verify_batch_bundle(
     candidate_sha: str,
     uat_pr: int,
     expected_runner_sha: str | None = None,
+    expected_ops_runner_sha: str | None = None,
+    expected_prototype_runner_sha: str | None = None,
 ) -> tuple[dict[str, object], str, str, list[dict[str, object]], tuple[str, ...]]:
     """Verify one complete evidence bundle directory against its schema verifier, trusted SHA-256, and trusted runner SHA."""
     require(HEX64.fullmatch(trusted_receipt_sha256) is not None, f"invalid trusted receipt sha256: {trusted_receipt_sha256!r}")
@@ -4941,9 +5981,10 @@ def _verify_batch_bundle(
         )
         expected_ids = SCOPES[scope]
     elif schema == PROTOTYPE_SCHEMA:
+        proto_runner = expected_prototype_runner_sha or expected_runner_sha
         require(
-            expected_runner_sha is not None,
-            f"reconcile_matrix requires trusted runner_sha for DEV-9 batch {folder} ({schema}/{scope})",
+            proto_runner is not None,
+            f"reconcile_matrix requires trusted runner_sha/prototype_runner_sha for prototype batch {folder} ({schema}/{scope})",
         )
         rp = _load_sibling_module("_ux4_reconcile_proto", "tools/ux4-uat-prototype-windows/run_prototype.py")
         rp.verify_bundle(
@@ -4953,7 +5994,7 @@ def _verify_batch_bundle(
             product_sha=product_sha,
             uat_pr=uat_pr,
             scope=scope,
-            runner_sha=expected_runner_sha,
+            runner_sha=proto_runner,
             allow_item_failures=True,
         )
         expected_ids = tuple(rp.SCOPES[scope])
@@ -4966,8 +6007,15 @@ def _verify_batch_bundle(
             cfg = dev8.DEV8_CONFIG
         else:
             raise ValueError(f"unknown legacy operations scope {scope!r} in {folder}")
-        require(reported_runner_sha == HISTORICAL_RUNNER_SHA,
-                f"legacy runner_sha mismatch for {scope}: {reported_runner_sha}")
+        ops_runner = expected_ops_runner_sha or expected_runner_sha
+        require(
+            ops_runner is not None,
+            f"reconcile_matrix requires trusted runner_sha/ops_runner_sha for {scope} batch {folder}",
+        )
+        require(
+            reported_runner_sha == ops_runner,
+            f"legacy runner_sha mismatch for {scope}: expected {ops_runner}, got {reported_runner_sha}",
+        )
         dev7.verify_bundle(
             folder,
             trusted_receipt_sha256,
@@ -4976,6 +6024,7 @@ def _verify_batch_bundle(
             uat_pr=uat_pr,
             scope=scope,
             allow_item_failures=True,
+            runner_sha=ops_runner,
             config=cfg,
         )
         require(receipt.get("stage") == "closed", f"legacy batch stage incomplete in {folder}: {receipt.get('stage')!r}")
@@ -4998,10 +6047,18 @@ def reconcile_matrix(
     candidate_sha: str = EXPECTED_TOOL_SHA,
     uat_pr: int = EXPECTED_UAT_PR,
     runner_sha: str | None = None,
+    ops_runner_sha: str | None = None,
+    prototype_runner_sha: str | None = None,
     require_complete_390: bool = False,
 ) -> dict[str, object]:
     """Reconcile multiple fully verified evidence bundles against the authoritative 390-item matrix."""
     check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha)
+    if ops_runner_sha is not None:
+        check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=ops_runner_sha)
+    if prototype_runner_sha is not None:
+        check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=prototype_runner_sha)
+    effective_ops_runner_sha = ops_runner_sha or runner_sha
+    effective_proto_runner_sha = prototype_runner_sha or PROTOTYPE_RUNNER_SHA
     require(len(batch_specs) >= 1, "at least one --batch is required")
     _, cases, _ = load_authoritative_matrix()
     universe = set(cases)
@@ -5025,6 +6082,8 @@ def reconcile_matrix(
             candidate_sha=candidate_sha,
             uat_pr=uat_pr,
             expected_runner_sha=runner_sha,
+            expected_ops_runner_sha=effective_ops_runner_sha,
+            expected_prototype_runner_sha=effective_proto_runner_sha,
         )
         schema = str(receipt["schema"])
         scope = str(receipt["scope"])
@@ -5066,9 +6125,10 @@ def reconcile_matrix(
             require(item_id not in entries, f"duplicate item ID across batches: {item_id}")
             detail = detail_map[item_id]
             if item_id in KNOWN_PRODUCT_FAILURES_AT_M and product_sha == EXPECTED_PRODUCT_SHA:
+                expected_schema = KNOWN_PRODUCT_FAILURE_SCHEMAS_AT_M[item_id]
                 require(
-                    schema == LEGACY_OPERATIONS_SCHEMA,
-                    f"known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} must come from historical {LEGACY_OPERATIONS_SCHEMA}",
+                    schema == expected_schema,
+                    f"known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} must come from {expected_schema}, got {schema}",
                 )
                 require(
                     status == "failed",
@@ -5078,6 +6138,12 @@ def reconcile_matrix(
                     detail.get("defect_classification") == "product" and bool(detail.get("product_card")),
                     f"known failure {item_id} missing product defect metadata",
                 )
+                if item_id in KNOWN_PRODUCT_FAILURE_CARDS_AT_M:
+                    expected_card = KNOWN_PRODUCT_FAILURE_CARDS_AT_M[item_id]
+                    require(
+                        detail.get("product_card") == expected_card,
+                        f"known failure {item_id} must keep product_card={expected_card!r}, got {detail.get('product_card')!r}",
+                    )
             shots = detail.get("screenshots") or {}
             images = [entry for entry in (
                 shots.get("before"), shots.get("after"), shots.get("failure"), *(shots.get("extra") or []),
@@ -5117,6 +6183,13 @@ def reconcile_matrix(
             "receipt_sha256": receipt_digest,
             "item_count": len(item_statuses),
         })
+
+    operation_batches = [b for b in batches_meta if b["schema"] != PROTOTYPE_SCHEMA]
+    operation_runners = {str(b["runner_sha"]) for b in operation_batches}
+    require(
+        len(operation_runners) <= 1 or {b["receipt_sha256"] for b in operation_batches} <= PR710_RECEIPTS,
+        f"mixed runners across DEV-7/DEV-8/DEV-9 batches: {sorted(operation_runners)}",
+    )
 
     ordered_ids = sorted(universe)
     index: list[dict[str, object]] = []
@@ -5179,6 +6252,8 @@ def reconcile_matrix(
         "product_sha": product_sha,
         "tool_sha": candidate_sha,
         "runner_sha": runner_sha,
+        "ops_runner_sha": effective_ops_runner_sha,
+        "prototype_runner_sha": effective_proto_runner_sha,
         "uat_pr": uat_pr,
         "total": TOTAL_MATRIX_ITEMS,
         "passed": totals["passed"],
@@ -5212,6 +6287,8 @@ def format_reconciliation_markdown(report: dict[str, object]) -> str:
         f"- 產品基準 `M`：`{report['product_sha']}`",
         f"- 工具基準 `C`：`{report['tool_sha']}`（PR #{report['uat_pr']}）",
         f"- 綁定 DEV-9 執行器 `runner_sha`：`{report.get('runner_sha') or 'legacy-only'}`",
+        f"- 綁定 DEV-7/DEV-8 執行器 `ops_runner_sha`：`{report.get('ops_runner_sha') or 'n/a'}`",
+        f"- 綁定 Prototype 執行器 `prototype_runner_sha`：`{report.get('prototype_runner_sha') or 'n/a'}`",
         f"- `coverage.json` SHA-256：`{report['coverage_sha256']}`",
         (
             f"- 總計 `{report['total']}` 項：**`passed: {report['passed']}`、`failed: {report['failed']}`、"
@@ -5309,19 +6386,783 @@ def prepare_policy_fixture(client, marker: Path):
     authority.current = current_approval
 
 
+SECOND_TENANT_ID = "5e74a901-8c2b-5d3e-9a14-2b4f7c8e9012"
+SECOND_TENANT_KEY = "tenant-2-aml-officer"
+
+
+def install_second_tenant_persona(runtime) -> dict[str, str]:
+    """Attach a test-only second-tenant AML identity without modifying production auth."""
+    from dataclasses import replace as _replace
+    from longhao_platform.types import Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "second-tenant persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = f"Bearer synthetic-{SECOND_TENANT_KEY}"
+    tenant_uuid = UUID(SECOND_TENANT_ID)
+    actor_uuid = UUID("9f41c802-3e7a-4b11-8c22-1d6e5f4a3b2c")
+    second_principal = Principal(
+        actor_uuid,
+        tenant_uuid,
+        f"{SECOND_TENANT_KEY}@synthetic.invalid",
+        frozenset({"aml_officer"}),
+        actor_type="human",
+    )
+    second_view = {
+        "key": SECOND_TENANT_KEY,
+        "label": "第二租戶 AML 專員",
+        "group": "客戶與契約",
+        "roles": ["aml_officer"],
+        "actor_type": "human",
+        "actor_id": str(actor_uuid),
+        "authorization": token,
+    }
+    if not getattr(base_auth, "_dev10_second_tenant_installed", False):
+        orig_personas = base_auth.personas
+        orig_auth = base_auth.authenticate
+
+        def wrapped_personas():
+            items = list(orig_personas())
+            if not any(it.get("key") == SECOND_TENANT_KEY for it in items):
+                items.append(dict(second_view))
+            return items
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    from longhao_platform.types import PlatformError
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return second_principal
+            return orig_auth(request)
+
+        base_auth.personas = wrapped_personas
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_second_tenant_installed = True
+    return {"identity_key": SECOND_TENANT_KEY, "tenant_id": SECOND_TENANT_ID, "authorization": token}
+
+
+def _publish_model_signal(seeder, records, title_suffix: str) -> dict[str, object]:
+    """Publish one synthetic model signal through the real M05/M06/M07/M08/M09 pipeline."""
+    from copy import deepcopy
+    from qa.test_ux_v4_decision import CASES, action as decision_action, identity, post_event
+    from qa.test_ux_v4_research import publish_decision
+    from qa import test_ux_v4_uat as uat
+
+    client = seeder.client
+    model_page = client.get(CASES, params={"portfolio_kind": "model"}, headers=identity())
+    require(model_page.status_code == 200 and model_page.json().get("items"), f"missing template model case for {title_suffix}")
+    model_tpl = client.get(f"{CASES}/{model_page.json()['items'][0]['id']}", headers=identity())
+    require(model_tpl.status_code == 200, f"failed to read template model case for {title_suffix}")
+    ev = deepcopy(model_tpl.json()["event"])
+    ev["event_id"] = str(uuid4())
+    accepted = post_event(client, ev)
+    require(accepted.status_code == 202, f"model event intake failed: {accepted.status_code}")
+    case_path = f"{CASES}/{accepted.json()['decision_case_id']}"
+    record = client.get(case_path, headers=identity())
+    taken = decision_action(client, record, "take")
+    received = decision_action(client, taken, "supplement")
+    assigned = decision_action(
+        client, received, "assign_research", actor="research-supervisor", analyst_id=seeder.actor("analyst")
+    )
+    require(assigned.status_code == 200, f"model assignment failed: {assigned.status_code}")
+    formal = publish_decision(client, seeder.world, assigned.json(), uat.subscription.MODEL_SIGNAL_SUBSCRIPTION)
+    pubs = seeder.call("service-agent", "GET", "/publications").body["items"]
+    pub = next((p for p in pubs if p.get("report_version_id") == formal["id"]), None)
+    require(pub is not None, f"missing publication for {title_suffix}")
+    seeder.world.tick()
+    all_delivs = seeder.call("delivery-operator", "GET", "/deliveries").body["items"]
+    matched = [d for d in all_delivs if d.get("publication_id") == pub["id"]]
+    return {
+        "decision_id": accepted.json()["decision_case_id"],
+        "publication_id": pub["id"],
+        "report_version_id": formal["id"],
+        "deliveries": matched,
+    }
+
+
+def _install_no_match_customer_persona(runtime) -> dict[str, str]:
+    """Attach a deterministic test-only customer identity for creating a real M03 not_suitable assessment."""
+    from longhao_platform.types import PlatformError, Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 no-match customer persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = "Bearer synthetic-dev10-no-match-customer"
+    actor_uuid = UUID("8d32b701-4f6a-4c22-9e11-2a5b6c7d8e9f")
+    principal = Principal(
+        actor_uuid,
+        base_auth.tenant_id(),
+        "dev10-nomatch@synthetic.invalid",
+        frozenset({"customer"}),
+        actor_type="customer",
+    )
+    if not getattr(base_auth, "_dev10_no_match_customer_installed", False):
+        orig_auth = base_auth.authenticate
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return principal
+            return orig_auth(request)
+
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_no_match_customer_installed = True
+    return {"actor_id": str(actor_uuid), "authorization": token}
+
+
+def _create_real_no_match_customer(seeder, *, label_prefix: str = "dev10-x3-nm") -> dict[str, object]:
+    """Create a real customer with an actual M03 not_suitable SuitabilityAssessment (no monkeypatch)."""
+    from longhao_platform import synthetic_seed as seed
+    from modules.contracts_entitlements.domain import canonical_hash
+    from modules.customer_identity_application.ports import VerifiedIdentity
+
+    runtime = seeder.client.app.state.runtime
+    world = seeder.world
+    persona = _install_no_match_customer_persona(runtime)
+    nm_token = persona["authorization"]
+    nm_actor_id = persona["actor_id"]
+    nm_headers = {"Authorization": nm_token}
+
+    nm_proof = seeder.asset(f"{label_prefix} identity proof")
+    seeder.service("M01", "identity_provider").register(
+        nm_proof.asset_id,
+        VerifiedIdentity(
+            "legendflow",
+            f"synthetic:{label_prefix}-{uuid4()}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            seeder.now,
+            seeder.now + timedelta(days=30),
+            "aal2",
+            "合成 X3 無匹配客戶",
+            f"{label_prefix}@example.invalid",
+            "+886900000499",
+        ),
+    )
+    nm_cid = seeder.call(
+        "cms-operator",
+        "POST",
+        "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": nm_proof.asset_id,
+            "display_name": "合成 X3 無匹配客戶",
+            "marketing_source_ref": f"campaign:synthetic-{label_prefix}",
+        },
+    ).body["id"]
+    world.link_customer(nm_actor_id, nm_cid)
+
+    pkg_doc = seeder.asset(
+        f"contract package ADVISORY-NM {label_prefix}",
+        content=f"synthetic advisory nm contract terms {label_prefix}",
+    )
+    pkg = seeder.call(
+        "contract-operator",
+        "POST",
+        "/contract-packages",
+        {
+            "package_code": "ADVISORY-NM",
+            "version_label": "2026.11",
+            "service_codes": [seed.SERVICE_CODE],
+            "effective_from": seed.iso(seeder.now - timedelta(days=1)),
+            "acceptance_terms_version": "terms-2026.11",
+            "documents": [{
+                "asset_id": pkg_doc.asset_id,
+                "sha256": pkg_doc.sha256,
+                "media_type": "application/pdf",
+                "classification": "internal",
+                "scan_status": "clean",
+            }],
+        },
+    )
+    pkg_approved = seeder.call(
+        "compliance-reviewer",
+        "POST",
+        f"/contract-packages/{pkg.body['id']}/approval",
+        {"decision": "approve", "reason_code": "terms_reviewed"},
+        etag=pkg.etag,
+    )
+    pkg_id = pkg.body["id"]
+    pkg_sha = canonical_hash(pkg_approved.body["documents"])
+
+    nm_app = seeder.call(
+        "cms-operator",
+        "POST",
+        "/applications",
+        {
+            "customer_id": nm_cid,
+            "package_version_id": pkg_id,
+            "intent": "new",
+            "service_selections": [{
+                "service_code": seed.SERVICE_CODE,
+                "offer_version": "offer-2026.11",
+                "quantity": 1,
+                "billing_interval": "year",
+                "quoted_price": {"amount": "12000.00", "currency": "TWD"},
+                "tax_mapping_version": seed.TAX_MAPPING_VERSION,
+            }],
+        },
+    ).body["id"]
+
+    esign_consent = seed._consent(seeder, nm_cid, "electronic_signing", f"{label_prefix} esign consent")
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    session = seeder.call(
+        "contract-operator",
+        "POST",
+        f"/applications/{nm_app}/customer-signature",
+        {
+            "package_version_id": pkg_id,
+            "package_sha256": pkg_sha,
+            "electronic_signing_consent_id": esign_consent,
+            "return_route": "application_progress",
+        },
+        etag=cur_app.etag,
+    ).body
+    signed_doc = seeder.asset(f"signed contract {nm_app}", content=f"synthetic signed container {nm_app}", customer_id=nm_cid)
+    verif_doc = seeder.asset(f"signature verification {nm_app}")
+    seeder.call(
+        "signature-adapter",
+        "POST",
+        "/webhooks/customer-signatures",
+        {
+            "event_id": str(uuid4()),
+            "provider_session_ref": session["provider_session_ref"],
+            "application_id": nm_app,
+            "package_version_id": pkg_id,
+            "document_sha256": pkg_sha,
+            "result": "signed",
+            "signed_asset_id": signed_doc.asset_id,
+            "signed_file_sha256": signed_doc.sha256,
+            "provider_signed_at": seed.iso(seeder.now),
+            "verification_evidence_asset_id": verif_doc.asset_id,
+        },
+        headers=seeder.webhook_headers("m02-signature-provider", signature="valid"),
+    )
+    signature_id = seed.latest_event(world, "application.customer_signed", application_id=nm_app)["payload"]["customer_signature_id"]
+
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    submission = seeder.call(
+        None,
+        "POST",
+        f"/applications/{nm_app}/kyc-submissions",
+        {"form_version": "m03-kyc-form-v1", "customer_signature_id": signature_id},
+        etag=cur_app.etag,
+        headers=nm_headers,
+    )
+    kyc_id = submission.body["id"]
+    identity_doc = seeder.asset(
+        f"{label_prefix} identity document",
+        content=f"synthetic identity document {label_prefix}",
+        customer_id=nm_cid,
+        classification="customer_confidential",
+    )
+    upload = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/document-uploads",
+        {
+            "document_type": "identity_front",
+            "filename_extension": "png",
+            "media_type": "image/png",
+            "size_bytes": 20480,
+            "sha256": identity_doc.sha256,
+        },
+        etag=submission.etag,
+        headers=nm_headers,
+    )
+    document_id = upload.body["asset_id"]
+    world.tick()
+    decl_consent = seed._consent(seeder, nm_cid, "suitability_declaration", f"{label_prefix} kyc declaration")
+    submitted = seeder.call(
+        None,
+        "POST",
+        f"/kyc-submissions/{kyc_id}/submit",
+        {
+            "form_version": "m03-kyc-form-v1",
+            "document_ids": [document_id],
+            "declaration_consent_id": decl_consent,
+            "answers": [
+                {"question_id": "occupation", "answer_type": "text", "text_value": "工程師"},
+                {"question_id": "identity_basis", "answer_type": "choice", "choice_codes": ["national_id"]},
+            ],
+        },
+        etag=upload.etag,
+        headers=nm_headers,
+    )
+    seeder.call(
+        "kyc-reviewer",
+        "POST",
+        f"/kyc-submissions/{kyc_id}/decision",
+        {
+            "decision": "approve",
+            "identity_verification_method": "manual_document_review",
+            "verification_evidence_ids": [document_id],
+            "reason_code": "evidence_confirmed",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=submitted.etag,
+    )
+    cur_app = seeder.call("cms-operator", "GET", f"/applications/{nm_app}")
+    nm_assess_id = seeder.call(
+        "suitability-reviewer",
+        "POST",
+        f"/applications/{nm_app}/suitability-assessments",
+        {
+            "kyc_submission_id": kyc_id,
+            "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1",
+            "service_codes": ["leveraged_fx"],
+            "decision": "not_suitable",
+            "answers": [
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["low"]},
+                {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "1"},
+            ],
+            "conditions": [],
+            "reason_code": "risk_tolerance_mismatch",
+            "next_review_due_at": seed.iso(seeder.now + timedelta(days=365)),
+        },
+        etag=cur_app.etag,
+    ).body["id"]
+    world.tick()
+    nm_assess = seeder.call("suitability-reviewer", "GET", f"/suitability-assessments/{nm_assess_id}", expect=(200,)).body
+    require(nm_assess.get("id") == nm_assess_id, "X3 suitability assessment readback mismatch")
+    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
+    require(
+        nm_view.get("state") == "no_match"
+        and (nm_view.get("candidates") or []) == []
+        and nm_view.get("assessment_ref") == nm_assess_id,
+        f"X3 no-match customer unexpected matching view: {nm_view}",
+    )
+    return {
+        "customer_id": nm_cid,
+        "assessment_id": nm_assess_id,
+        "state": nm_view.get("state"),
+        "candidates_count": 0,
+        "version": nm_view.get("version"),
+    }
+
+
+def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[str, object]:
+    """Seed isolated DEV-10 prerequisites for remaining 15 items strictly before manual_scenarios.scroll."""
+    from contextlib import nullcontext
+    from dataclasses import replace as _replace
+    from decimal import Decimal
+    from hashlib import sha256 as _sha256
+    import hmac as _hmac
+    from secrets import token_bytes
+    from unittest.mock import patch
+
+    from longhao_platform import synthetic_seed as seed
+    from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
+    from modules.legendflow_delivery.ports import IntegrationKey
+    from qa import test_ux_v4_crm as crm_qa
+    from qa import test_ux_v4_finance as finance_qa
+    from qa import test_ux_v4_people as people_qa
+    from qa import test_ux_v4_subscriptions as sub_qa
+    from qa import test_ux_v4_uat as uat
+
+    client = seeder.client
+    runtime = client.app.state.runtime
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 remaining fixture requires synthetic test environment",
+    )
+    world = seeder.world
+    dev10: dict[str, object] = {}
+
+    # 1. X3 — Dedicated customer with a real M03 not_suitable SuitabilityAssessment (GET 200 -> 適合度詳情).
+    dev10["no_match"] = _create_real_no_match_customer(seeder, label_prefix="dev10-x3-nm")
+
+    # 2. F06 — Verify whether M10 exposes an unassigned claimable S01 worklist item.
+    worklist_items = seeder.call("sales", "GET", "/crm/worklists").body.get("items") or []
+    s01_info = seeder.call("sales", "GET", "/crm/sources/S01").body
+    s01_rule = s01_info.get("active_rule")
+    s01_matches = [
+        r for r in (s01_info.get("decisions") or [])
+        if r.get("rule_number") == s01_rule and r.get("consent_evidence_id") and r.get("opportunity_id")
+    ]
+    unassigned_s01 = [
+        it for it in worklist_items
+        if not it.get("owner_id")
+        and "set_next_action" in (it.get("allowed_actions") or [])
+        and any(m["opportunity_id"] == it.get("opportunity_id") and m["customer_id"] == it.get("customer_id") for m in s01_matches)
+    ]
+    if unassigned_s01:
+        dev10["f06_unassigned"] = {"available": True, "opportunity_id": unassigned_s01[0]["opportunity_id"]}
+    else:
+        dev10["f06_unassigned"] = {
+            "available": False,
+            "handoff_reason": (
+                "apps/api/src/modules/crm/ux_sources.py:405-417 generate_source always assigns an owner "
+                "via _choose(available, ...); no public API creates an unassigned S01 source worklist item."
+            ),
+        }
+
+    # 3. F07 / flow-sales / X10 — Backdated mature S01 v1 cohort.
+    m10 = world.service("M10", "service")
+    orig_clock = m10._clock
+    try:
+        from modules.crm.synthetic_sources import synthetic_id
+
+        backdated = datetime.now(timezone.utc) - timedelta(days=45)
+        existing_s01 = next(
+            (sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01" and sig.consent_granted),
+            None,
+        )
+        if existing_s01 is not None:
+            for idx in range(3):
+                label = f"dev10-rem-s01-{idx}-{uuid4()}"
+                sig_id = synthetic_id(f"signals/{label}")
+                m10.source_inputs.signal_records[sig_id] = _replace(
+                    existing_s01,
+                    id=sig_id,
+                    customer_id=synthetic_id(f"customers/{label}"),
+                    occurred_at=backdated - timedelta(minutes=idx + 1),
+                    consent_evidence_id=synthetic_id(f"consents/{label}"),
+                    consent_granted=True,
+                    signals=1,
+                )
+        m10._clock = lambda: backdated
+        crm_qa.generate(seeder, "S01")
+    finally:
+        m10._clock = orig_clock
+    cohorts = seeder.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts").body.get("cohorts") or []
+    mature = [c for c in cohorts if (c.get("denominator") or 0) > 0 and c.get("success_rate") is not None]
+    dev10["crm_mature"] = {
+        "mature_s01_count": len(mature),
+        "mature_opportunity_ids": list(mature[0].get("opportunity_ids") or []) if mature else [],
+        "first_mature": (
+            {
+                "rule_number": mature[0].get("rule_number"),
+                "offer": mature[0].get("offer"),
+                "month": mature[0].get("month"),
+                "segment": mature[0].get("segment"),
+                "campaign": mature[0].get("campaign"),
+                "maturity_days": mature[0].get("maturity_days"),
+                "assigned": mature[0].get("assigned"),
+                "immature": mature[0].get("immature"),
+                "minimum_sample": mature[0].get("minimum_sample"),
+                "sample": mature[0].get("sample"),
+                "denominator": mature[0].get("denominator"),
+                "success_rate": mature[0].get("success_rate"),
+                "opportunity_ids": list(mature[0].get("opportunity_ids") or []),
+            }
+            if mature else None
+        ),
+        "x10_handoff_reason": (
+            "X10 v2 rule is created/approved interactively in the browser with future effective_from; "
+            "maturing v2 requires advancing M10 clock after UI approval."
+        ),
+    }
+
+    # 4. F11 — Dedicated signed model publication + delivered receipt + replacement correction + withdrawal.
+    try:
+        orig_pub_info = _publish_model_signal(seeder, records, "f11-orig")
+        orig_pub_id = str(orig_pub_info["publication_id"])
+        orig_deliv = next(
+            (d for d in orig_pub_info["deliveries"] if d.get("customer_id") == records["standard"]["customer_id"]),
+            orig_pub_info["deliveries"][0],
+        )
+        # Register delivered webhook receipt for orig_deliv.
+        ckey = IntegrationKey(
+            f"dev10-f11-{uuid4().hex[:8]}",
+            world.tenant_id,
+            token_bytes(32),
+            CHANNEL_PROVIDER_NAME[orig_deliv["channel"]],
+        )
+        seeder.service("M09", "integration_keys").register(ckey)
+        receipt_ev_id = str(uuid4())
+        raw_cb = json.dumps({
+            "event_id": receipt_ev_id,
+            "delivery_id": orig_deliv["id"],
+            "provider_message_ref": orig_deliv["provider_message_ref"],
+            "provider_status": "delivered",
+            "provider_occurred_at": seed.iso(datetime.now(timezone.utc)),
+            "provider_receipt_asset_id": seeder.asset("dev10 f11 delivery").asset_id,
+        }).encode()
+        cb_headers = seeder.webhook_headers(ckey.key_id, epoch=True)
+        material = "\n".join((
+            cb_headers["X-Webhook-Timestamp"], cb_headers["X-Webhook-Nonce"],
+            "POST", "/api/v1/webhooks/message-receipts", _sha256(raw_cb).hexdigest(),
+        ))
+        cb_headers["X-Webhook-Signature"] = _hmac.new(ckey.secret, material.encode(), _sha256).hexdigest()
+        cb_res = seeder.call(None, "POST", "/webhooks/message-receipts", raw=raw_cb, headers=cb_headers, expect=(202,)).body
+
+        corr_pub_info = _publish_model_signal(seeder, records, "f11-corr")
+        corr_pub_id = str(corr_pub_info["publication_id"])
+        corr_rv_id = str(corr_pub_info["report_version_id"])
+        # get_publication authorizes analyst / service_agent / compliance_reviewer (service.py:472),
+        # while link_publication_correction authorizes analyst_reviewer (service.py:330).
+        orig_pub_obj = seeder.call("service-agent", "GET", f"/publications/{orig_pub_id}")
+        link_res = seeder.call(
+            "analyst-reviewer", "POST", f"/publications/{orig_pub_id}/correction-links",
+            {
+                "replacement_publication_id": corr_pub_id,
+                "replacement_report_version_id": corr_rv_id,
+                "reason_code": "material_correction",
+            },
+            etag=orig_pub_obj.etag, expect=(200, 201),
+        )
+        world.tick()
+        # M08 treats "corrected" and "withdrawn" as mutually exclusive terminal states
+        # (service.py:53,292,375), so withdrawal runs on a separate signed model publication.
+        withdrawn_pub_info = _publish_model_signal(seeder, records, "f11-withdraw")
+        withdrawn_pub_id = str(withdrawn_pub_info["publication_id"])
+        withdrawn_pub_obj = seeder.call("service-agent", "GET", f"/publications/{withdrawn_pub_id}")
+        withdraw_res = seeder.call(
+            "compliance-supervisor", "POST", f"/publications/{withdrawn_pub_id}/withdrawal",
+            {
+                "reason_code": "superseded_by_correction",
+                "evidence_asset_id": seeder.asset("dev10 f11 withdraw").asset_id,
+                "notify_recipients": False,
+                "notice_template_version": "withdrawal-notice-v1",
+            },
+            etag=withdrawn_pub_obj.etag, expect=(200,),
+        )
+        world.tick()
+        refreshed_delivs = seeder.call("delivery-operator", "GET", "/deliveries").body["items"]
+        corr_deliv = next(
+            (d for d in refreshed_delivs if d.get("replaces_delivery_id") == orig_deliv["id"]),
+            None,
+        )
+        dev10["f11_correction"] = {
+            "available": corr_deliv is not None and withdraw_res.body.get("state") == "withdrawn",
+            "publication_id": orig_pub_id,
+            "corrected_state": link_res.body.get("state"),
+            "withdrawn_publication_id": withdrawn_pub_id,
+            "withdrawn_state": withdraw_res.body.get("state"),
+            "delivery_id": orig_deliv["id"],
+            "delivery_version": orig_deliv.get("version"),
+            "entitlement_id": orig_deliv.get("entitlement_id"),
+            "entitlement_version": orig_deliv.get("entitlement_version"),
+            "receipt_id": cb_res.get("receipt_id"),
+            "receipt_event": receipt_ev_id,
+            "correction_publication_id": corr_pub_id,
+            "correction_delivery_id": corr_deliv["id"] if corr_deliv else None,
+            "link_status": link_res.status,
+        }
+    except Exception as exc:
+        dev10["f11_correction"] = {"available": False, "handoff_reason": str(exc)}
+
+    # 5. X1 / X7 — manual_workbench binds only member-a to MODEL_SIGNAL_SUBSCRIPTION. member-b is the private
+    # workspace member, so a second model recipient needs a new persona in synthetic_identities.py (not in this scope).
+
+    # 6. UC-19.exception / UC-19.return / F19 — Frozen ready_to_sign report (instrument 2330)
+    # assigned to analyst-signer + qualified replacement analyst-2 (follows qa/test_ux_v4_people.py:210-235).
+    # Do NOT pre-approve a trade declaration on 2330 here; UC-19.normal submits TWSE:2330 live,
+    # triggering PEOPLE_INSTRUMENT_CONFLICT for UC-19.exception and recusal/reassign to analyst-2 for UC-19.return.
+    try:
+        from modules.report_signature.ports import QualifiedCredential
+
+        version, content, _etag = people_qa.frozen_report(
+            seeder, instrument="2330", title="DEV-10 利衝迴避待簽研究"
+        )
+        people_qa.signing_ready(seeder, content["credential_id"])
+        people_qa.change_work(seeder, "research-supervisor", version, 1, "assign", "analyst-signer")
+
+        replacement = "analyst-2"
+        repl_cred = str(uuid4())
+        seeder.service("M07", "qualifications").register(
+            world.tenant_id,
+            seeder.actor(replacement),
+            repl_cred,
+            QualifiedCredential(
+                repl_cred,
+                seeder.actor(replacement),
+                "analyst_report",
+                seeder.now + timedelta(days=60),
+                f"subject:{seeder.actor(replacement)}",
+            ),
+        )
+        grant_scope = {
+            "role": "analyst_signer",
+            "purpose": "analyst_report",
+            "classification": "research_confidential",
+            "resource_id": version,
+            "valid_until": seed.iso(seeder.now + timedelta(days=20)),
+        }
+        people_qa.approved(seeder, "grant", grant_scope, subject=replacement)
+        people_qa.signing_ready(seeder, repl_cred, subject=replacement)
+        work_items = seeder.call("analyst-signer", "GET", "/people/work-items").body.get("items") or []
+        seeded_item = next((w for w in work_items if w.get("report_version_id") == version), None)
+        dev10["uc19_people"] = {
+            "available": seeded_item is not None and seeded_item.get("state") == "ready_to_sign",
+            "report_version_id": version,
+            "second_signer": replacement,
+            "replacement_credential_id": repl_cred,
+            "state": seeded_item.get("state") if seeded_item else None,
+            "ready_to_sign_count": sum(1 for w in work_items if w.get("state") == "ready_to_sign"),
+        }
+    except Exception as exc:
+        dev10["uc19_people"] = {"available": False, "handoff_reason": str(exc)}
+
+    # 7. flow-control — Confirmed EARNED refund reaching original commission run/entry once.
+    # earned_refund_window exists on newer dev but NOT on frozen M=7253c900; fall back to nullcontext().
+    try:
+        std_info = records["standard"]
+        fin_info = records["finance"]
+        with getattr(finance_qa, "earned_refund_window", nullcontext)():
+            earned_body = finance_qa.refund_body(
+                seeder, std_info, 500, recognition=fin_info["recognition"], earned=500
+            )
+            r_path, r_id, _pkey = finance_qa.approve_and_send(seeder, earned_body)
+            cb_body, receipt_asset = finance_qa.confirmed_callback(seeder, r_id, 500)
+            cb_out = finance_qa.send_callback(seeder, cb_body)
+            world.tick()
+        impact = seeder.call("finance-operator", "GET", f"{r_path}/impact").body
+        comm_trace = seeder.call("commission-operator", "GET", f"/commissions/refunds/{r_id}/trace").body
+        for row in comm_trace.get("items") or []:
+            prop_amt = Decimal(str((row.get("proposed_adjustment") or {}).get("amount") or "0"))
+            if prop_amt < 0 and row.get("adjustment") is None:
+                seeder.call(
+                    "commission-operator",
+                    "POST",
+                    "/commissions/adjustments",
+                    {
+                        "original_entry_id": row["original_entry_id"],
+                        "refund_id": r_id,
+                        "attributable_recognition_id": row["recognition_id"],
+                        "adjustment_amount": finance_qa.money(prop_amt),
+                        "reason_code": "synthetic_verified_reversal",
+                        "evidence_asset_id": receipt_asset,
+                    },
+                )
+        comm_trace = seeder.call("finance-operator", "GET", f"/commissions/refunds/{r_id}/trace").body
+        items_with_adj = [it for it in (comm_trace.get("items") or []) if it.get("adjustment")]
+        all_approved = all(it["adjustment"].get("state") == "approved" for it in items_with_adj)
+        dev10["flow_control_earned_refund"] = {
+            "available": (
+                len(items_with_adj) >= 1
+                and all_approved
+                and impact.get("refund", {}).get("state") == "accounting_adjusted"
+            ),
+            "refund_id": r_id,
+            "refund_version": impact.get("refund", {}).get("version"),
+            "journal_id": (impact.get("journal") or {}).get("id"),
+            "receipt_id": receipt_asset,
+            "callback_status": cb_out.get("status"),
+            "commission_adjustment_count": len(items_with_adj),
+            "commission_adjustments_approved": all_approved,
+            "commission_run_id": items_with_adj[0]["original_run_id"] if items_with_adj else None,
+            "commission_entry_id": items_with_adj[0]["original_entry_id"] if items_with_adj else None,
+            "adjustment_id": items_with_adj[0]["adjustment"]["id"] if items_with_adj else None,
+            "adjustment_amount": items_with_adj[0]["adjustment"]["amount"]["amount"] if items_with_adj else None,
+            "_cb_body": cb_body,
+        }
+    except Exception as exc:
+        dev10["flow_control_earned_refund"] = {"available": False, "handoff_reason": str(exc)}
+    require(
+        dev10["flow_control_earned_refund"].get("available") is True,
+        f"flow-control earned refund fixture unavailable: {dev10['flow_control_earned_refund']}",
+    )
+
+    # 8. X8 — Real synthetic PSP refund webhook replay (duplicate + quarantined) against single journal.
+    fc = dev10.get("flow_control_earned_refund")
+    if isinstance(fc, dict) and fc.get("_cb_body"):
+        cb_body = fc.pop("_cb_body")
+        r_id = fc["refund_id"]
+        provider = seeder.service("M14", "refund_provider")
+        repository = seeder.service("M14", "service").repository
+
+        def observe() -> dict[str, object]:
+            """Count every posting of this refund in this tenant. The impact API only follows a one-entry index."""
+            postings = repository.read(lambda state: sorted(
+                journal.id for (tenant, _), journal in state.journals.items()
+                if tenant == str(world.tenant_id) and journal.source_type == "refund" and journal.source_id == r_id
+            ))
+            body = seeder.call("finance-operator", "GET", f"/finance/refunds/{r_id}/impact").body
+            return {
+                "journal_ids": postings,
+                "submit_count": sum(1 for key in provider.submit_calls if r_id in key),
+                "refund_version": body["refund"]["version"],
+                "receipt_id": body["provider_receipt_asset_id"],
+            }
+
+        before = observe()
+        dup_out = finance_qa.send_callback(seeder, cb_body)
+        second_event = {**cb_body, "event_id": str(uuid4())}
+        quar_out = finance_qa.send_callback(seeder, second_event)
+        after = observe()
+        dev10["x8_replay"] = {
+            "available": (
+                dup_out.get("status") == "duplicate"
+                and quar_out.get("status") == "quarantined"
+                and before == after
+                and before["journal_ids"] == [fc["journal_id"]]
+                and before["submit_count"] == 1
+                and before["receipt_id"] == fc["receipt_id"]
+            ),
+            "refund_id": r_id,
+            "callback_refund_id": cb_body["refund_id"],
+            "callback_event_id": cb_body["event_id"],
+            "quarantined_event_id": second_event["event_id"],
+            "duplicate_status": dup_out.get("status"),
+            "quarantined_status": quar_out.get("status"),
+            "receipt_id": after["receipt_id"],
+            **{f"{key}_{when}": seen[key] for when, seen in (("before", before), ("after", after))
+               for key in ("journal_ids", "submit_count")},
+            "before_refund_version": before["refund_version"],
+            "after_refund_version": after["refund_version"],
+        }
+    else:
+        dev10["x8_replay"] = {
+            "available": False,
+            "handoff_reason": "earned refund callback body unavailable for replay",
+        }
+    require(
+        dev10["x8_replay"].get("available") is True,
+        f"X8 replay fixture unavailable: {dev10['x8_replay']}",
+    )
+
+    # 9. X9 — Second-tenant AML identity verified in dev-identities.
+    dev10["x9_second_tenant"] = {
+        "identity_key": SECOND_TENANT_KEY,
+        "tenant_id": SECOND_TENANT_ID,
+    }
+
+    records["dev10"] = dev10
+    return dev10
+
+
 def serve_policy_scenario():
-    """Finish setup writes before the pinned extension seeds the unknown deliveries."""
+    """Run DEV-10 setup strictly before manual_scenarios.scroll so UC-21.recovered stays unknown."""
     from unittest.mock import patch
     import manual_scenarios
     import run_windows
 
-    original = manual_scenarios.extend
+    original_extend = manual_scenarios.extend
+    original_scroll = manual_scenarios.scroll
+
+    def scroll_with_dev10(seeder, records):
+        # Run DEV-10 fixture (which executes world.tick()) BEFORE scroll seeds
+        # records["recovery"]["recoverable"], leaving ZERO world.tick() calls
+        # after the recoverable unknown delivery is staged.
+        prepare_dev10_remaining_fixture(seeder, records)
+        original_scroll(seeder, records)
+        recoverable = (records.get("recovery") or {}).get("recoverable")
+        if recoverable:
+            rec_view = seeder.call(
+                "delivery-operator", "GET", f"/operations/recovery/{recoverable}?kind=delivery"
+            ).body
+            require(
+                rec_view.get("state") == "unknown",
+                f"UC-21.recovered delivery must remain unknown before browser run, got {rec_view.get('state')}",
+            )
 
     def extend(seeder, records):
+        install_second_tenant_persona(seeder.client.app.state.runtime)
         prepare_policy_fixture(seeder.client, Path.cwd() / ".f17-model-hold")
-        original(seeder, records)
+        original_extend(seeder, records)
 
-    with patch.object(manual_scenarios, "extend", extend):
+    with (
+        patch.object(manual_scenarios, "scroll", scroll_with_dev10),
+        patch.object(manual_scenarios, "extend", extend),
+    ):
         return run_windows.serve_fixture("manual")
 
 
@@ -5795,6 +7636,46 @@ def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
     }
 
 
+_DEV7_MOD_CACHE: object | None = None
+
+
+def _load_dev7_module():
+    global _DEV7_MOD_CACHE
+    if _DEV7_MOD_CACHE is not None:
+        return _DEV7_MOD_CACHE
+    mod = _load_sibling_module("_ux4_skip_dev7", "tools/ux4-uat-operations-windows/run_operations.py")
+    _DEV7_MOD_CACHE = mod
+    return mod
+
+
+def _parse_triad_readme_record(rel_path: str, readme_text: str) -> dict[str, object]:
+    if rel_path == DEV9_README_REL_PATH:
+        return parse_readme_evidence_record(readme_text)
+    if rel_path == DEV7_README_REL_PATH:
+        dev7 = _load_dev7_module()
+        return dev7.parse_readme_evidence_record(readme_text, config=dev7.DEV7_CONFIG)
+    if rel_path == DEV8_README_REL_PATH:
+        dev7 = _load_dev7_module()
+        return dev7.parse_readme_evidence_record(readme_text, config=dev7._DEV8_SIBLING_CONFIG)
+    raise ValueError(f"unsupported triad README path: {rel_path}")
+
+
+def _affected_triad_readmes(commit_paths: list[str]) -> set[str]:
+    affected: set[str] = set()
+    for p in commit_paths:
+        if p == ".github/workflows/ux4-uat-operations-windows.yml" or p.startswith("tools/ux4-uat-operations-windows/"):
+            affected.add(DEV7_README_REL_PATH)
+        if (
+            p == ".github/workflows/ux4-uat-operations-uc08-14-windows.yml"
+            or p.startswith("tools/ux4-uat-operations-uc08-14/")
+            or p in _DEV8_TRIGGER_SHARED_FILES
+        ):
+            affected.add(DEV8_README_REL_PATH)
+        if p == ".github/workflows/ux4-uat-remaining-windows.yml" or p.startswith("tools/ux4-uat-remaining-windows/"):
+            affected.add(DEV9_README_REL_PATH)
+    return affected
+
+
 def evaluate_readme_only_skip(
     repo_root: Path,
     *,
@@ -5805,6 +7686,7 @@ def evaluate_readme_only_skip(
     scope: str = FULL_SCOPE,
     event_name: str = "pull_request",
     evidence_sha: str | None = None,
+    expected_receipt_sha256: str | None = None,
 ) -> dict[str, object]:
     check_sha_binding(candidate_sha, product_sha, uat_pr)
     require(scope in SCOPES, f"unknown scope: {scope}")
@@ -5834,6 +7716,8 @@ def evaluate_readme_only_skip(
         return _no_skip("checked-out HEAD does not match head_sha")
     if _run_git(repo_root, "cat-file", "-t", head_sha).stdout.strip() != b"commit":
         return _no_skip(f"head_sha is not a commit: {head_sha}")
+    if evidence_sha is not None and HEX40.fullmatch(evidence_sha) is None:
+        return _no_skip(f"invalid evidence_sha format: {evidence_sha!r}", ev_sha=evidence_sha)
 
     show_proc = _run_git(repo_root, "show", f"{head_sha}:{README_REL_PATH}")
     if show_proc.returncode != 0:
@@ -5842,6 +7726,14 @@ def evaluate_readme_only_skip(
         record = parse_readme_evidence_record(show_proc.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         return _no_skip(f"invalid README evidence record: {exc}", ev_sha=evidence_sha)
+
+    if expected_receipt_sha256 is not None:
+        if HEX64.fullmatch(expected_receipt_sha256) is None or record["receipt_sha256"] != expected_receipt_sha256:
+            return _no_skip(
+                f"receipt SHA-256 mismatch: expected {expected_receipt_sha256}, got {record['receipt_sha256']}",
+                ev_sha=evidence_sha if evidence_sha is not None else str(record["evidence_sha"]),
+                record=record,
+            )
 
     target_ev = evidence_sha if evidence_sha is not None else str(record["evidence_sha"])
     if HEX40.fullmatch(target_ev) is None or target_ev == head_sha:
@@ -5864,9 +7756,104 @@ def evaluate_readme_only_skip(
     if README_REL_PATH not in changed_files:
         return _no_skip(f"diff does not include {README_REL_PATH}", ev_sha=target_ev, changed=changed_files, record=record)
 
+    parents_proc = _run_git(repo_root, "rev-list", "--parents", "-n", "1", head_sha)
+    parent_tokens = parents_proc.stdout.decode("utf-8", "replace").strip().split()
+    if (
+        parents_proc.returncode != 0
+        or len(parent_tokens) != 2
+        or parent_tokens[0] != head_sha
+        or parent_tokens[1] != target_ev
+    ):
+        return _no_skip(
+            f"evidence_sha {target_ev} is not the direct parent of head_sha {head_sha} (parents={parent_tokens[1:]})",
+            ev_sha=target_ev,
+            changed=changed_files,
+            record=record,
+        )
+
+    prev_own_proc = _run_git(repo_root, "show", f"{target_ev}:{README_REL_PATH}")
+    if prev_own_proc.returncode == 0:
+        try:
+            prev_own_record = _parse_triad_readme_record(README_REL_PATH, prev_own_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            prev_own_record = None
+        if prev_own_record is not None and prev_own_record["receipt_sha256"] == record["receipt_sha256"]:
+            return _no_skip(
+                f"receipt SHA-256 in {README_REL_PATH} is unchanged from direct parent {target_ev}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+
+    commit_a_proc = _run_git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "-z", target_ev)
+    commit_a_paths = [p for p in commit_a_proc.stdout.decode("utf-8", "replace").split("\x00") if p] if commit_a_proc.returncode == 0 else []
+    required_triad = {p for p in changed_files if p in OPERATIONS_TRIAD_READMES}
+    for affected in _affected_triad_readmes(commit_a_paths):
+        if _run_git(repo_root, "cat-file", "-e", f"{head_sha}:{affected}").returncode == 0:
+            required_triad.add(affected)
+    missing_updates = sorted(p for p in required_triad if p not in changed_files)
+    if missing_updates:
+        return _no_skip(
+            f"missing required batch README update(s) for {target_ev}: {missing_updates}",
+            ev_sha=target_ev,
+            changed=changed_files,
+            record=record,
+        )
+
+    seen_receipts: dict[str, str] = {str(record["receipt_sha256"]): README_REL_PATH}
+    for sib in sorted(required_triad):
+        if sib == README_REL_PATH:
+            continue
+        sib_proc = _run_git(repo_root, "show", f"{head_sha}:{sib}")
+        if sib_proc.returncode != 0:
+            return _no_skip(
+                f"unable to read sibling README {sib} at {head_sha}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        try:
+            sib_record = _parse_triad_readme_record(sib, sib_proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return _no_skip(
+                f"invalid sibling README evidence record ({sib}): {exc}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        if str(sib_record["evidence_sha"]) != target_ev:
+            return _no_skip(
+                f"sibling README {sib} cites evidence_sha {sib_record['evidence_sha']}, expected {target_ev}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        prev_sib_proc = _run_git(repo_root, "show", f"{target_ev}:{sib}")
+        if prev_sib_proc.returncode == 0:
+            try:
+                prev_sib_record = _parse_triad_readme_record(sib, prev_sib_proc.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                prev_sib_record = None
+            if prev_sib_record is not None and prev_sib_record["receipt_sha256"] == sib_record["receipt_sha256"]:
+                return _no_skip(
+                    f"receipt SHA-256 in {sib} is unchanged from direct parent {target_ev}",
+                    ev_sha=target_ev,
+                    changed=changed_files,
+                    record=record,
+                )
+        sib_digest = str(sib_record["receipt_sha256"])
+        if sib_digest in seen_receipts:
+            return _no_skip(
+                f"duplicate receipt SHA-256 across batches ({seen_receipts[sib_digest]} and {sib}): {sib_digest}",
+                ev_sha=target_ev,
+                changed=changed_files,
+                record=record,
+            )
+        seen_receipts[sib_digest] = sib
+
     return {
         "skip": True,
-        "reason": f"evidence_sha {target_ev} is an ancestor of {head_sha} and diff contains only allowed batch README(s): {changed_files}",
+        "reason": f"evidence_sha {target_ev} is the direct parent of {head_sha} and diff contains only allowed batch README(s): {changed_files}",
         "head_sha": head_sha,
         "evidence_sha": target_ev,
         "changed_files": changed_files,
@@ -5932,12 +7919,15 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--uat-pr", type=int, default=EXPECTED_UAT_PR)
     parser.add_argument("--scope", choices=sorted(SCOPES), default=FULL_SCOPE)
     parser.add_argument("--runner-sha")
+    parser.add_argument("--ops-runner-sha", help="Explicit trusted runner SHA for DEV-7/DEV-8 batches during --reconcile-matrix (e.g., historical #710 b3dd6ad6...)")
+    parser.add_argument("--prototype-runner-sha", help="Explicit trusted runner SHA for prototype-all batch during --reconcile-matrix (e.g., #710 45050e6e...)")
     parser.add_argument("--sha256")
     parser.add_argument("--allow-item-failures", action="store_true")
     parser.add_argument("--reject-not-run", action="store_true")
     parser.add_argument("--head-sha")
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--evidence-sha")
+    parser.add_argument("--receipt-sha256")
     parser.add_argument("--summary-file", type=Path)
     parser.add_argument("--batch", action="append", type=str, default=[], help="<DIR>=<trusted_receipt_sha256>")
     parser.add_argument("--require-complete-390", action="store_true")
@@ -5989,6 +7979,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 candidate_sha=args.candidate_sha,
                 uat_pr=args.uat_pr,
                 runner_sha=args.runner_sha,
+                ops_runner_sha=args.ops_runner_sha,
+                prototype_runner_sha=args.prototype_runner_sha,
                 require_complete_390=args.require_complete_390,
             )
             if args.report_json is not None:
@@ -6012,6 +8004,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 scope=args.scope,
                 event_name=args.event_name,
                 evidence_sha=args.evidence_sha,
+                expected_receipt_sha256=args.receipt_sha256,
             )
             if decision["skip"] is True and args.summary_file is not None:
                 with args.summary_file.open("a", encoding="utf-8") as fh:

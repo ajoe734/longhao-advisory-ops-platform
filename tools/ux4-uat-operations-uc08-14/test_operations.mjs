@@ -21,20 +21,24 @@ import {
   evaluatePositiveResolveControl,
   findEditablePriceInputs,
   isActiveCrmSourceStatus,
+  matchMatureCohortInDom,
   parseCrmCohortCard,
   parseDeliveryDetailHeader,
   parseMemberWorkspaceStatus,
   parsePublicationOriginalCard,
+  parseSampleDenominatorCell,
   selectExecutionPlan,
   validateEvidenceBundle,
   verifyPublicationMatchesDelivery,
 } from "./operations.mjs";
 import { SCOPES as DEV7_SCOPES } from "../ux4-uat-operations-windows/operations.mjs";
+import { SCOPES as DEV9_SCOPES } from "../ux4-uat-remaining-windows/operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
 const RUN_OPERATIONS = join(HERE, "run_operations.py");
 const MANUAL_MATRIX = join(REPO_ROOT, "tests/e2e/ux4_uat/windows/manual_matrix.json");
+const MATRIX_BY_ID = new Map(Object.entries(JSON.parse(readFileSync(MANUAL_MATRIX, "utf8"))));
 
 const SETUP_COMMANDS = [
   "node", "npm", "product", "archive", "venv",
@@ -68,14 +72,16 @@ function makePassedItem(id, images, dir) {
     writeFileSync(join(dir, beforeName), pngBefore);
     writeFileSync(join(dir, afterName), pngAfter);
   }
-  return {
+  const m = MATRIX_BY_ID.get(id);
+  assert.ok(m, `missing matrix entry for ${id}`);
+  const item = {
     id,
-    frame: "F11",
-    role: "service-agent",
-    roles_used: ["service-agent"],
-    action: "synthetic action",
-    expected: "synthetic expected",
-    start_ref: "model.delivery",
+    frame: m.frame,
+    role: m.role,
+    roles_used: [m.role],
+    action: m.action,
+    expected: m.expected,
+    start_ref: m.start_ref,
     status: "passed",
     ui_interactions: [{ type: "click", target: "簽署與受眾快照" }],
     assertions: [{ check: "dom_ok", passed: true, expected: "ok", actual: "ok" }],
@@ -99,6 +105,60 @@ function makePassedItem(id, images, dir) {
     product_file: null,
     dev_fix_commit: null,
   };
+  const s01Roundtrip = {
+    role: "sales-supervisor",
+    roles_used: ["sales-supervisor"],
+    ui_interactions: ["來源頁籤 S02", "來源頁籤 S01"].map(target => ({ type: "click", target })),
+    http_responses: ["S01", "S02", "S01"].map(source => ({
+      method: "GET", path: `/api/v1/crm/sources/${source}/cohorts`, status: 200,
+    })),
+  };
+  if (id === "UC-12.entry") {
+    Object.assign(item, s01Roundtrip);
+    item.original_ids.after_cohorts = [
+      { offer: "offer", ruleVersion: "v1", month: "2026-12", segment: "新客", campaign: "批", maturityDays: 30 },
+    ];
+    item.assertions = [
+      { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_active_status_before", passed: true, expected: true, actual: true },
+      { check: "s01_cohort_cards_parsed_before", passed: true, expected: 1, actual: 1 },
+      { check: "s02_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s02_active_status_switched", passed: true, expected: true, actual: true },
+      { check: "s01_return_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_active_status_after", passed: true, expected: true, actual: true },
+      { check: "s01_cohort_conditions_unchanged_after_roundtrip", passed: true, expected: { diffs: [] }, actual: { diffs: [], after: item.original_ids.after_cohorts } },
+    ];
+  }
+  if (id === "UC-12.normal") {
+    Object.assign(item, s01Roundtrip);
+    item.original_ids = {
+      source: "S01",
+      rule_number: 1,
+      rule_version: "v1",
+      cohorts_count: 1,
+      mature_cohorts_count: 1,
+      mature_sample: 2,
+      mature_denominator: 2,
+      mature_assigned: 2,
+      mature_immature: 0,
+      minimum_sample: 3,
+      mature_opportunity_ids: [
+        "00000000-0000-4000-8000-000000000101",
+        "00000000-0000-4000-8000-000000000102",
+      ],
+      observation_window_days: 30,
+      comparisons_count: 0,
+      mature_cohort: { offer: "offer", month: "2026-12", segment: "新客", campaign: "批" },
+    };
+    item.assertions = [
+      { check: "s01_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s02_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_return_cohorts_200", passed: true, expected: 200, actual: 200 },
+      { check: "s01_mature_denominator_visible_after_roundtrip", passed: true, expected: { sample: 2, denominator: 2 }, actual: { sample: 2, denominator: 2, cell: "2／2・樣本不足（至少 3）" } },
+      { check: "s01_rule_and_window_visible_after_roundtrip", passed: true, expected: { rule_version: "v1", observation_window_days: 30 }, actual: { rule_version: "v1", observation_window_days: 30, heading: "offer・v1・2026-12", meta: "新客／批・30 天觀察期" } },
+    ];
+  }
+  return item;
 }
 
 function buildBundle(dir, scope, mutator) {
@@ -557,7 +617,7 @@ function writeRepoFile(repoDir, relPath, content) {
   writeFileSync(full, content, "utf8");
 }
 
-function makeDev8ReadmeFixture({ evidenceSha, failedId = "UC-10.return", collectExit = 1 }) {
+function makeDev8ReadmeFixture({ evidenceSha, receiptSha = "5".repeat(64), failedId = "UC-10.return", collectExit = 1 }) {
   const rows = SCOPES["uc08-uc14"].map(id => {
     if (failedId && id === failedId) {
       return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`UX4-MEMBER\`）**：詳見下節 |`;
@@ -580,7 +640,7 @@ function makeDev8ReadmeFixture({ evidenceSha, failedId = "UC-10.return", collect
     "| --- | --- |",
     `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
     "| Run／attempt | [51900000000](https://example.invalid/runs/51900000000)／1 |",
-    `| 主控台 Operations Receipt SHA-256 | \`${"5".repeat(64)}\` |`,
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
     `| 35 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: 0\`** |`,
     `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
     "",
@@ -780,7 +840,75 @@ test("R8 regression: old some(active) check falsely passes mixed states; new eve
   assert.equal(evaluateEntitlementRows(okRows, 2).passed, true);
 });
 
-test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is included", () => {
+function makeDev7ReadmeFixture({ evidenceSha, receiptSha = "6".repeat(64) }) {
+  const rows = DEV7_SCOPES["uc01-uc07"].map(id => {
+    if (id === "UC-01.return") {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`UX4-PROFILE\`）**：詳見下節 |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  return [
+    "# Fixture DEV-7 README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [51900000001](https://example.invalid/runs/51900000001)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    "| 35 項結果統計 | **`passed: 34`、`failed: 1`、`not_run: 0`** |",
+    "| `collect` 退出碼 | `1`（synthetic status） |",
+    "",
+    "## 35 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function makeDev9ReadmeFixture({ evidenceSha, receiptSha = "7".repeat(64) }) {
+  const rows = DEV9_SCOPES["remaining-all"].map(id => {
+    if (id === "F13") {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | 產品缺陷（\`UX4-PROFILE\`）：synthetic |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  return [
+    "# Fixture DEV-9 README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [51900000002](https://example.invalid/runs/51900000002)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    "| 89 項結果統計 | **`passed: 88`、`failed: 1`、`not_run: 0`** |",
+    "| `collect` 退出碼 | `1`（synthetic status） |",
+    "",
+    "## 89 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is included and both records are valid", () => {
   const SIBLING_README_REL = "tools/ux4-uat-operations-windows/README.md";
   withTemp(repoDir => {
     git(repoDir, "init");
@@ -797,7 +925,7 @@ test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is inc
     const shaA = git(repoDir, "rev-parse", "HEAD");
 
     writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA }));
-    writeRepoFile(repoDir, SIBLING_README_REL, "# dev7 updated\n");
+    writeRepoFile(repoDir, SIBLING_README_REL, makeDev7ReadmeFixture({ evidenceSha: shaA }));
     git(repoDir, "add", README_REL, SIBLING_README_REL);
     git(repoDir, "commit", "-m", "Commit B both READMEs");
     const shaB = git(repoDir, "rev-parse", "HEAD");
@@ -813,6 +941,83 @@ test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is inc
     const bad = runCheckSkip(repoDir, shaSiblingOnly, "uc08-uc14", ["--evidence-sha", shaB]);
     assert.equal(bad.skip, false);
     assert.match(bad.reason, /does not include/i);
+
+    git(repoDir, "reset", "--hard", shaB);
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaB, receiptSha: "8".repeat(64) }));
+    writeRepoFile(repoDir, SIBLING_README_REL, "# dev7 invalid record\n");
+    git(repoDir, "add", README_REL, SIBLING_README_REL);
+    git(repoDir, "commit", "-m", "Both updated but DEV-7 record invalid");
+    const shaInvalidSib = git(repoDir, "rev-parse", "HEAD");
+    const badSib = runCheckSkip(repoDir, shaInvalidSib, "uc08-uc14");
+    assert.equal(badSib.skip, false);
+    assert.match(badSib.reason, /invalid sibling README/i);
+  });
+});
+
+test("DEV-8 check-skip enforces tri-batch completeness, direct parent, distinct receipts, and non-README rejection", () => {
+  const DEV7_REL = "tools/ux4-uat-operations-windows/README.md";
+  const DEV9_REL = "tools/ux4-uat-remaining-windows/README.md";
+  withTemp(repoDir => {
+    git(repoDir, "init");
+    git(repoDir, "config", "user.name", "Test User");
+    git(repoDir, "config", "user.email", "test@example.invalid");
+    git(repoDir, "config", "core.autocrlf", "false");
+    const prevSha = "1".repeat(40);
+    writeRepoFile(repoDir, "tools/ux4-uat-operations-windows/run_operations.py", "# dev7 v1\n");
+    writeRepoFile(repoDir, "tools/ux4-uat-operations-uc08-14/run_operations.py", "# dev8 v1\n");
+    writeRepoFile(repoDir, "tools/ux4-uat-remaining-windows/run_operations.py", "# dev9 v1\n");
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: prevSha, receiptSha: "a".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: prevSha, receiptSha: "b".repeat(64) }));
+    writeRepoFile(repoDir, DEV9_REL, makeDev9ReadmeFixture({ evidenceSha: prevSha, receiptSha: "c".repeat(64) }));
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit A triad");
+    const shaA = git(repoDir, "rev-parse", "HEAD");
+
+    // Missing DEV-9 README update must be rejected.
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "d".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA, receiptSha: "e".repeat(64) }));
+    git(repoDir, "add", DEV7_REL, README_REL);
+    git(repoDir, "commit", "-m", "Missing DEV-9 README");
+    const shaMissing = git(repoDir, "rev-parse", "HEAD");
+    const missingRes = runCheckSkip(repoDir, shaMissing, "uc08-uc14");
+    assert.equal(missingRes.skip, false);
+    assert.match(missingRes.reason, /missing required batch README update/i);
+
+    // Adding DEV-9 with unchanged receipt digest must be rejected.
+    git(repoDir, "reset", "--hard", shaA);
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "d".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA, receiptSha: "e".repeat(64) }));
+    writeRepoFile(repoDir, DEV9_REL, makeDev9ReadmeFixture({ evidenceSha: shaA, receiptSha: "c".repeat(64) }));
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Stale DEV-9 receipt");
+    const shaStale = git(repoDir, "rev-parse", "HEAD");
+    assert.equal(runCheckSkip(repoDir, shaStale, "uc08-uc14").skip, false);
+
+    // All three updated with distinct fresh receipts -> skip=true.
+    git(repoDir, "reset", "--hard", shaA);
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "d".repeat(64) }));
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA, receiptSha: "e".repeat(64) }));
+    writeRepoFile(repoDir, DEV9_REL, makeDev9ReadmeFixture({ evidenceSha: shaA, receiptSha: "f".repeat(64) }));
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Valid triad Commit B");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const ok = runCheckSkip(repoDir, shaB, "uc08-uc14");
+    assert.equal(ok.skip, true, ok.reason);
+    assert.deepEqual([...ok.changed_files].sort(), [DEV7_REL, README_REL, DEV9_REL].sort());
+
+    // Expected receipt SHA mismatch must be rejected.
+    const mismatch = runCheckSkip(repoDir, shaB, "uc08-uc14", ["--receipt-sha256", "9".repeat(64)]);
+    assert.equal(mismatch.skip, false);
+    assert.match(mismatch.reason, /receipt SHA-256 mismatch/i);
+
+    // Non-direct parent must be rejected.
+    writeRepoFile(repoDir, DEV7_REL, makeDev7ReadmeFixture({ evidenceSha: shaA, receiptSha: "2".repeat(64) }));
+    git(repoDir, "add", DEV7_REL);
+    git(repoDir, "commit", "-m", "Extra commit after B");
+    const shaGrandchild = git(repoDir, "rev-parse", "HEAD");
+    const notParent = runCheckSkip(repoDir, shaGrandchild, "uc08-uc14");
+    assert.equal(notParent.skip, false);
+    assert.match(notParent.reason, /not the direct parent/i);
   });
 });
 
@@ -856,4 +1061,207 @@ test("UC-08.recovered product defect (UX5-DELIVERY, HTTP 403) passes allow-item-
     assert.notEqual(strict.status, 0);
     assert.match(strict.stderr, /1 failed item/);
   });
+});
+
+test("DEV-10 UC-12.normal rejects immature/unrelated evidence and enforces --runner-sha", () => {
+  // Codex #738 Finding 2: unrelated click + GET /unrelated + mature_cohorts_count=0 MUST fail
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
+      const it = ops.items.find(i => i.id === "UC-12.normal");
+      it.ui_interactions = [{ type: "click", target: "unrelated" }];
+      it.http_responses = [{ method: "GET", path: "/unrelated", status: 200 }];
+      it.assertions = [{ check: "unrelated", passed: true, expected: true, actual: true }];
+      it.original_ids.mature_cohorts_count = 0;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.normal")));
+    const res = runVerify(dir, receiptHash, "uc08-uc14");
+    assert.notEqual(res.status, 0);
+  });
+
+  // Historical not_run UC-12.normal stays accepted
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops, receipt }) => {
+      const it = ops.items.find(i => i.id === "UC-12.normal");
+      it.status = "not_run";
+      it.not_run_reason = "historical immature cohort";
+      it.missing_prerequisites = ["mature S01 cohort"];
+      receipt.item_statuses["UC-12.normal"] = "not_run";
+      receipt.summary.passed -= 1;
+      receipt.summary.not_run += 1;
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc08-uc14", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc08-uc14");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+
+  // Wrong --runner-sha rejected even with --allow-item-failures
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc08-uc14", ({ receipt }) => {
+      receipt.runner_sha = "1".repeat(40);
+    });
+    const wrong = runVerify(dir, receiptHash, "uc08-uc14", ["--allow-item-failures", "--runner-sha", "2".repeat(40)]);
+    assert.notEqual(wrong.status, 0);
+    assert.match(wrong.stderr, /runner_sha mismatch/i);
+    const right = runVerify(dir, receiptHash, "uc08-uc14", ["--allow-item-failures", "--runner-sha", "1".repeat(40)]);
+    assert.equal(right.status, 0, right.stderr || right.stdout);
+  });
+
+  // Forged UC-12.normal DOM assertion values (wrong denominator / rule / window) MUST fail in both JS and Python
+  for (const [label, mutate] of [
+    ["wrong_denom", it => {
+      const a = it.assertions.find(x => x.check === "s01_mature_denominator_visible_after_roundtrip");
+      a.actual = { sample: 2, denominator: 99, cell: "2／99" };
+    }],
+    ["wrong_rule_version", it => {
+      const a = it.assertions.find(x => x.check === "s01_rule_and_window_visible_after_roundtrip");
+      a.actual = { rule_version: "v2", observation_window_days: 30 };
+    }],
+    ["wrong_window_days", it => {
+      const a = it.assertions.find(x => x.check === "s01_rule_and_window_visible_after_roundtrip");
+      a.actual = { rule_version: "v1", observation_window_days: 7 };
+    }],
+    ["cell_prefix_only", it => {
+      it.assertions.find(x => x.check === "s01_mature_denominator_visible_after_roundtrip").actual.cell = "2／20・樣本不足（至少 3）";
+    }],
+    ["keeps_missing_prerequisites", it => { it.missing_prerequisites = ["mature cohort"]; }],
+    ["hidden_5xx", it => { it.http_responses.push({ method: "GET", path: "/api/v1/crm/funnel-metrics", status: 503 }); }],
+    ["wrong_status_value", it => { it.assertions[0].actual = 500; }],
+    ["unrelated_click", it => { it.ui_interactions = [{ type: "click", target: "無關" }]; }],
+    ["s01_never_reopened", it => { it.http_responses.pop(); }],
+    ["entry_unrelated_click", (_it, entry) => { entry.ui_interactions = [{ type: "click", target: "無關" }]; }],
+    ["entry_unrelated_get", (_it, entry) => { entry.http_responses = [{ method: "GET", path: "/api/v1/unrelated", status: 200 }]; }],
+    ["other_sample", it => { it.original_ids.mature_sample = 7; }],
+    ["other_cohort_month", it => { it.original_ids.mature_cohort.month = "2026-11"; }],
+    ["other_cohort_segment", it => { it.original_ids.mature_cohort.segment = "舊客"; }],
+    ["mature_exceeds_total", it => { it.original_ids.mature_cohorts_count = 9; }],
+    ["other_cohorts_count", it => { it.original_ids.cohorts_count = 93; }],
+    ["missing_comparisons_count", it => { delete it.original_ids.comparisons_count; }],
+    ["negative_comparisons_count", it => { it.original_ids.comparisons_count = -1; }],
+    ["entry_without_cohort", (_it, entry) => { entry.original_ids.after_cohorts = []; }],
+    ["entry_other_cohort", (_it, entry) => { entry.original_ids.after_cohorts[0].month = "2026-11"; }],
+    ["mismatched_original_rule_version", it => {
+      it.original_ids.rule_version = "v2";
+    }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
+        mutate(ops.items.find(i => i.id === "UC-12.normal"), ops.items.find(i => i.id === "UC-12.entry"));
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.")), `JS should reject ${label}`);
+      const res = runVerify(dir, receiptHash, "uc08-uc14");
+      assert.notEqual(res.status, 0, `Python should reject ${label}`);
+    });
+  }
+});
+
+test("DEV-10 UC-12.normal pure helpers verify post-roundtrip mature denominator, rule version, and observation window", () => {
+  assert.deepEqual(parseSampleDenominatorCell("2／2・樣本不足（至少 3）"), {
+    sample: 2,
+    denominator: 2,
+    insufficientSample: true,
+    minimumSample: 3,
+  });
+  assert.deepEqual(parseSampleDenominatorCell("5／5"), {
+    sample: 5,
+    denominator: 5,
+    insufficientSample: false,
+    minimumSample: null,
+  });
+  assert.equal(parseSampleDenominatorCell("樣本不足"), null);
+
+  const opp1 = "00000000-0000-4000-8000-000000000201";
+  const opp2 = "00000000-0000-4000-8000-000000000202";
+  const apiCohort = {
+    offer: "online@offer-2026.11",
+    rule_number: 1,
+    month: "2026-12",
+    segment: "初次接觸",
+    campaign: "合成來源批次",
+    maturity_days: 7,
+    assigned: 2,
+    immature: 0,
+    minimum_sample: 3,
+    sample: 2,
+    denominator: 2,
+    opportunity_ids: [opp1, opp2],
+  };
+  const validCard = {
+    heading: "online@offer-2026.11・v1・2026-12",
+    meta: "初次接觸／合成來源批次・7 天觀察期",
+    overallCellText: "2／2・樣本不足（至少 3）",
+    parsed: parseCrmCohortCard("online@offer-2026.11・v1・2026-12", "初次接觸／合成來源批次・7 天觀察期"),
+    overall: parseSampleDenominatorCell("2／2・樣本不足（至少 3）"),
+  };
+  const ok = matchMatureCohortInDom([apiCohort], [validCard]);
+  assert.equal(ok.hasMature, true);
+  assert.equal(ok.matureCount, 1);
+  assert.equal(ok.denominatorMatched, true);
+  assert.equal(ok.ruleAndWindowMatched, true);
+  assert.deepEqual(ok.reasons, []);
+
+  // M invariant rejections: sample != denominator, assigned != sample + immature, duplicate opportunity_ids
+  assert.equal(matchMatureCohortInDom([{ ...apiCohort, sample: 2, denominator: 3 }], [validCard]).denominatorMatched, false);
+  assert.equal(matchMatureCohortInDom([{ ...apiCohort, assigned: 3, immature: 0 }], [validCard]).denominatorMatched, false);
+  assert.equal(matchMatureCohortInDom([{ ...apiCohort, opportunity_ids: [opp1, opp1] }], [validCard]).denominatorMatched, false);
+
+  // Zero-denominator immature response -> hasMature: false
+  const immature = matchMatureCohortInDom([{ ...apiCohort, sample: 0, denominator: 0, assigned: 0, immature: 0, opportunity_ids: [] }], [validCard]);
+  assert.equal(immature.hasMature, false);
+  assert.equal(immature.matureCount, 0);
+
+  // Group 4 bundle negatives: expected.denominator=0 & 2/20 (JS & Python parity)
+  for (const [label, mutate] of [
+    ["expected_denominator_0", it => {
+      it.assertions.find(a => a.check === "s01_mature_denominator_visible_after_roundtrip").expected.denominator = 0;
+    }],
+    ["sample_2_denominator_20", it => {
+      it.original_ids.mature_denominator = 20;
+      const a = it.assertions.find(a => a.check === "s01_mature_denominator_visible_after_roundtrip");
+      a.expected.denominator = 20;
+      a.actual.denominator = 20;
+      a.actual.cell = "2／20・樣本不足（至少 3）";
+    }],
+    ["duplicate_opportunity_ids", it => {
+      it.original_ids.mature_opportunity_ids = [opp1, opp1];
+    }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops }) => {
+        mutate(ops.items.find(i => i.id === "UC-12.normal"));
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("UC-12.normal")), `JS should reject ${label}`);
+      const res = runVerify(dir, receiptHash, "uc08-uc14");
+      assert.notEqual(res.status, 0, `Python should reject ${label}`);
+    });
+  }
+
+  // Mismatched DOM denominator -> denominatorMatched: false
+  const badDenom = matchMatureCohortInDom([apiCohort], [{
+    ...validCard,
+    overallCellText: "2／5",
+    overall: parseSampleDenominatorCell("2／5"),
+  }]);
+  assert.equal(badDenom.hasMature, true);
+  assert.equal(badDenom.denominatorMatched, false);
+  assert.equal(badDenom.ruleAndWindowMatched, true);
+
+  // Mismatched DOM observation window -> ruleAndWindowMatched: false
+  const badWindow = matchMatureCohortInDom([apiCohort], [{
+    ...validCard,
+    meta: "初次接觸／合成來源批次・30 天觀察期",
+    parsed: parseCrmCohortCard(validCard.heading, "初次接觸／合成來源批次・30 天觀察期"),
+  }]);
+  assert.equal(badWindow.hasMature, true);
+  assert.equal(badWindow.denominatorMatched, true);
+  assert.equal(badWindow.ruleAndWindowMatched, false);
+
+  // Mismatched DOM rule version -> card not found, both false
+  const badRule = matchMatureCohortInDom([apiCohort], [{
+    ...validCard,
+    heading: "online@offer-2026.11・v2・2026-12",
+    parsed: parseCrmCohortCard("online@offer-2026.11・v2・2026-12", validCard.meta),
+  }]);
+  assert.equal(badRule.hasMature, true);
+  assert.equal(badRule.denominatorMatched, false);
+  assert.equal(badRule.ruleAndWindowMatched, false);
 });

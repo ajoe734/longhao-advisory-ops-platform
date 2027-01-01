@@ -1510,38 +1510,268 @@ async function runUc12Entry(ctx) {
   await ctx.after();
 }
 
+export function parseSampleDenominatorCell(text) {
+  const normalized = normalizeText(text);
+  const match = normalized.match(/^(\d+)\s*／\s*(\d+)(?:\s*・\s*樣本不足（至少\s*(\d+)）)?$/);
+  if (!match) return null;
+  const sample = Number(match[1]);
+  const denominator = Number(match[2]);
+  const minimumSample = match[3] ? Number(match[3]) : null;
+  if (!Number.isInteger(sample) || sample < 0 || !Number.isInteger(denominator) || denominator < 0) {
+    return null;
+  }
+  return {
+    sample,
+    denominator,
+    insufficientSample: Boolean(match[3]),
+    minimumSample,
+  };
+}
+
+const COHORT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function isUniqueUuidList(value, expectedLength = null) {
+  if (!Array.isArray(value)) return false;
+  if (expectedLength !== null && value.length !== expectedLength) return false;
+  const set = new Set();
+  for (const id of value) {
+    if (typeof id !== "string" || !COHORT_UUID_RE.test(id) || set.has(id)) return false;
+    set.add(id);
+  }
+  return true;
+}
+
+export function matchMatureCohortInDom(apiCohorts, domCards) {
+  const list = Array.isArray(apiCohorts) ? apiCohorts : [];
+  const matureApi = list.filter(c => c && Number.isInteger(c.denominator) && c.denominator > 0);
+  if (matureApi.length === 0) {
+    return {
+      hasMature: false,
+      matureCount: 0,
+      apiCohort: null,
+      domCard: null,
+      denominatorMatched: false,
+      ruleAndWindowMatched: false,
+      reasons: ["no mature cohorts in post-roundtrip API response"],
+    };
+  }
+  const apiCohort = matureApi[0];
+  const reasons = [];
+  if (!Number.isInteger(apiCohort.rule_number) || apiCohort.rule_number < 1) {
+    reasons.push(`invalid api rule_number: ${String(apiCohort.rule_number)}`);
+  }
+  if (!Number.isInteger(apiCohort.maturity_days) || apiCohort.maturity_days < 1) {
+    reasons.push(`invalid api maturity_days: ${String(apiCohort.maturity_days)}`);
+  }
+  if (apiCohort.sample !== apiCohort.denominator) {
+    reasons.push(`api sample (${String(apiCohort.sample)}) must equal denominator (${String(apiCohort.denominator)})`);
+  }
+  const hasAssignedSplit = Number.isInteger(apiCohort.assigned) && apiCohort.assigned >= apiCohort.denominator
+    && Number.isInteger(apiCohort.immature) && apiCohort.immature >= 0
+    && apiCohort.assigned === apiCohort.sample + apiCohort.immature;
+  if (!hasAssignedSplit) {
+    reasons.push(`invalid api assigned/immature split: assigned=${String(apiCohort.assigned)} sample=${String(apiCohort.sample)} immature=${String(apiCohort.immature)}`);
+  }
+  const hasUniqueIds = hasAssignedSplit && isUniqueUuidList(apiCohort.opportunity_ids, apiCohort.assigned);
+  if (!hasUniqueIds) {
+    reasons.push(`invalid api opportunity_ids: expected ${String(apiCohort.assigned)} unique UUIDs`);
+  }
+  const expectedRuleVersion = Number.isInteger(apiCohort.rule_number) ? `v${apiCohort.rule_number}` : null;
+  const cards = Array.isArray(domCards) ? domCards : [];
+  const domCard = cards.find(card => {
+    const p = card?.parsed;
+    return Boolean(
+      p &&
+      p.offer === apiCohort.offer &&
+      p.ruleVersion === expectedRuleVersion &&
+      p.month === apiCohort.month &&
+      p.segment === apiCohort.segment &&
+      p.campaign === apiCohort.campaign,
+    );
+  }) ?? null;
+  if (!domCard) {
+    reasons.push("matching mature cohort card not found in post-roundtrip DOM");
+  }
+  const denominatorMatched = Boolean(
+    hasAssignedSplit &&
+    hasUniqueIds &&
+    apiCohort.sample === apiCohort.denominator &&
+    domCard &&
+    domCard.overall &&
+    domCard.overall.sample === apiCohort.sample &&
+    domCard.overall.denominator === apiCohort.denominator &&
+    domCard.overall.sample === domCard.overall.denominator &&
+    domCard.overall.denominator > 0,
+  );
+  if (!denominatorMatched) {
+    reasons.push(
+      `DOM sample/denominator mismatch: expected ${apiCohort.sample}／${apiCohort.denominator}, got ${domCard?.overallCellText ?? "missing"}`,
+    );
+  }
+  const ruleAndWindowMatched = Boolean(
+    domCard &&
+    domCard.parsed &&
+    expectedRuleVersion !== null &&
+    domCard.parsed.ruleVersion === expectedRuleVersion &&
+    Number.isInteger(apiCohort.maturity_days) &&
+    apiCohort.maturity_days > 0 &&
+    domCard.parsed.maturityDays === apiCohort.maturity_days,
+  );
+  if (!ruleAndWindowMatched) {
+    reasons.push(
+      `DOM rule/window mismatch: expected ${expectedRuleVersion}/${apiCohort.maturity_days}d, got ${domCard?.parsed ? `${domCard.parsed.ruleVersion}/${domCard.parsed.maturityDays}d` : "missing"}`,
+    );
+  }
+  return {
+    hasMature: true,
+    matureCount: matureApi.length,
+    apiCohort,
+    domCard,
+    denominatorMatched,
+    ruleAndWindowMatched,
+    reasons,
+  };
+}
+
+async function readDomCohortDetails(page, perf, sourceCode) {
+  const statusEl = perf.locator('p[role="status"]').filter({ hasText: new RegExp(`^${CRM_SOURCE_NAMES[sourceCode]}・`) }).first();
+  await statusEl.waitFor();
+  const cohortCards = perf.locator("section.m10-panel").filter({
+    has: page.locator("h3", { hasText: /・v\d+・\d{4}-\d{2}/ }),
+  });
+  await cohortCards.first().waitFor();
+  const statusText = normalizeText(await statusEl.innerText());
+  const rawCards = await cohortCards.evaluateAll(nodes =>
+    nodes.map(node => {
+      const heading = node.querySelector("h3")?.textContent ?? "";
+      const meta = node.querySelector("p")?.textContent ?? "";
+      const rows = [...node.querySelectorAll("tbody tr")];
+      const overallRow = rows.find(tr => tr.querySelector("th")?.textContent?.trim() === "來源整體") ?? null;
+      const cells = overallRow ? [...overallRow.querySelectorAll("td")] : [];
+      const overallCellText = cells[1]?.textContent ?? "";
+      return { heading, meta, overallCellText };
+    }),
+  );
+  const cards = rawCards.map(raw => ({
+    heading: normalizeText(raw.heading),
+    meta: normalizeText(raw.meta),
+    overallCellText: normalizeText(raw.overallCellText),
+    parsed: parseCrmCohortCard(raw.heading, raw.meta),
+    overall: parseSampleDenominatorCell(raw.overallCellText),
+  }));
+  return { statusText, cards, firstCard: cohortCards.first() };
+}
+
 async function runUc12Normal(ctx) {
-  const res = await openCrmSource(ctx, "sales-supervisor", "/crm/funnel", "S01", true);
-  ctx.check("s01_cohorts_200", res.status() === 200, 200, res.status());
-  const body = await res.json();
+  const initRes = await openCrmSource(ctx, "sales-supervisor", "/crm/funnel", "S01", true);
+  ctx.check("s01_cohorts_200", initRes.status() === 200, 200, initRes.status());
+  const initBody = await initRes.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
   await perf.waitFor();
   await ctx.ensureVisibleInViewport(perf, "UC-12.normal cohort maturity", "start");
+  const beforeSnap = await readDomCohortDetails(ctx.page, perf, "S01");
+  const beforeMatch = matchMatureCohortInDom(initBody.cohorts, beforeSnap.cards);
   await ctx.before();
 
-  await selectSourceTab(ctx, "S02", "/api/v1/crm/sources/S02/cohorts");
+  // Switch away to S02 and verify banner changes before returning to S01.
+  const s02Res = await selectSourceTab(ctx, "S02", "/api/v1/crm/sources/S02/cohorts");
+  ctx.check("s02_cohorts_200", s02Res.status() === 200, 200, s02Res.status());
   await perf.locator('p[role="status"]').filter({ hasText: /^活動後同意聯絡・/ }).waitFor();
-  await selectSourceTab(ctx, "S01", "/api/v1/crm/sources/S01/cohorts");
-  await perf.locator('p[role="status"]').filter({ hasText: /^新客留資・/ }).waitFor();
-  const hasMature = (body.cohorts || []).some(c => c.denominator > 0);
-  await ctx.ensureVisibleInViewport(perf, "UC-12.normal comparisons panel", "end");
-  await ctx.after();
+
+  // Switch back to S01 and use ONLY this post-roundtrip response and current DOM.
+  const backRes = await selectSourceTab(ctx, "S01", "/api/v1/crm/sources/S01/cohorts");
+  ctx.check("s01_return_cohorts_200", backRes.status() === 200, 200, backRes.status());
+  const backBody = await backRes.json();
+  const afterSnap = await readDomCohortDetails(ctx.page, perf, "S01");
+  const match = matchMatureCohortInDom(backBody.cohorts, afterSnap.cards);
+
+  if (!match.hasMature) {
+    const firstCohort = Array.isArray(backBody.cohorts) ? backBody.cohorts[0] : null;
+    ctx.item.original_ids = {
+      source: "S01",
+      rule_number: firstCohort?.rule_number ?? null,
+      rule_version: firstCohort?.rule_number != null ? `v${firstCohort.rule_number}` : null,
+      cohorts_count: backBody.cohorts?.length ?? 0,
+      mature_cohorts_count: 0,
+      mature_denominator: null,
+      observation_window_days: firstCohort?.maturity_days ?? null,
+      comparisons_count: backBody.comparisons?.length ?? 0,
+    };
+    await ctx.ensureVisibleInViewport(perf, "UC-12.normal comparisons panel", "end");
+    await ctx.after();
+    ctx.setNotRun(
+      "切回 S01 後已核對實際回應與當前 DOM，群組仍為未成熟（denominator=0）。因尚未滿觀察期且不得補值或沿用切換前回應，故維持 not_run。",
+      [
+        "已滿觀察期之成熟分群樣本（denominator > 0），以驗證切回 S01 後之成熟分母、規則與觀察窗 DOM",
+      ],
+    );
+    return;
+  }
+
+  const apiC = match.apiCohort;
+  const beforeC = beforeMatch.apiCohort;
+  const sortedIds = arr => Array.isArray(arr) ? [...arr].sort() : [];
+  assert.ok(
+    beforeMatch.hasMature && beforeC &&
+    beforeC.offer === apiC.offer &&
+    beforeC.month === apiC.month &&
+    beforeC.rule_number === apiC.rule_number &&
+    beforeC.maturity_days === apiC.maturity_days &&
+    beforeC.sample === apiC.sample &&
+    beforeC.denominator === apiC.denominator &&
+    beforeC.assigned === apiC.assigned &&
+    beforeC.immature === apiC.immature &&
+    JSON.stringify(sortedIds(beforeC.opportunity_ids)) === JSON.stringify(sortedIds(apiC.opportunity_ids)),
+    "UC-12.normal mature cohort changed across S01 -> S02 -> S01 roundtrip",
+  );
+  const expectedRuleVersion = Number.isInteger(apiC.rule_number) ? `v${apiC.rule_number}` : null;
+  ctx.check(
+    "s01_mature_denominator_visible_after_roundtrip",
+    match.denominatorMatched,
+    { sample: apiC.sample, denominator: apiC.denominator },
+    match.domCard ? {
+      sample: match.domCard.overall?.sample ?? null,
+      denominator: match.domCard.overall?.denominator ?? null,
+      cell: match.domCard.overallCellText,
+    } : null,
+  );
+  ctx.check(
+    "s01_rule_and_window_visible_after_roundtrip",
+    match.ruleAndWindowMatched,
+    { rule_version: expectedRuleVersion, observation_window_days: apiC.maturity_days },
+    match.domCard?.parsed ? {
+      rule_version: match.domCard.parsed.ruleVersion,
+      observation_window_days: match.domCard.parsed.maturityDays,
+      heading: match.domCard.heading,
+      meta: match.domCard.meta,
+    } : null,
+  );
 
   ctx.item.original_ids = {
     source: "S01",
-    rule_number: body.cohorts?.[0]?.rule_number ?? 1,
-    rule_version: body.cohorts?.[0]?.rule_number ?? 1,
-    cohorts_count: body.cohorts?.length ?? 0,
-    mature_cohorts_count: (body.cohorts || []).filter(c => c.denominator > 0).length,
-    comparisons_count: body.comparisons?.length ?? 0,
+    rule_number: apiC.rule_number ?? null,
+    rule_version: expectedRuleVersion,
+    cohorts_count: backBody.cohorts.length,
+    mature_cohorts_count: match.matureCount,
+    mature_sample: apiC.sample ?? null,
+    mature_denominator: apiC.denominator ?? null,
+    mature_assigned: apiC.assigned ?? null,
+    mature_immature: apiC.immature ?? null,
+    minimum_sample: apiC.minimum_sample ?? null,
+    mature_opportunity_ids: Array.isArray(apiC.opportunity_ids) ? [...apiC.opportunity_ids] : [],
+    observation_window_days: apiC.maturity_days ?? null,
+    comparisons_count: backBody.comparisons?.length ?? 0,
+    mature_cohort: {
+      offer: apiC.offer ?? null,
+      month: apiC.month ?? null,
+      segment: apiC.segment ?? null,
+      campaign: apiC.campaign ?? null,
+    },
   };
-  if (!hasMature) {
-    ctx.setNotRun(
-      "已於 F07 /crm/funnel 核對 S01 群組仍為未成熟（denominator=0，比較區顯示「目前缺少相同方案、月份、客群、活動與觀察期的成熟比較樣本。」）。因合成商機於當下建立，尚未滿觀察期（manual_matrix.json 註記：成熟分群另跑 crm，未滿觀察期不得補值），故維持 not_run。",
-      [
-        "已滿觀察期之成熟分群樣本（denominator > 0），以驗證成熟分母另列比較",
-      ],
-    );
+  await ctx.ensureVisibleInViewport(afterSnap.firstCard, "UC-12.normal mature cohort after roundtrip", "start");
+  await ctx.after();
+  if (!match.denominatorMatched || !match.ruleAndWindowMatched) {
+    throw new Error(`UC-12.normal post-roundtrip DOM verification failed: ${match.reasons.join("; ")}`);
   }
 }
 

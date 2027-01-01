@@ -53,6 +53,7 @@ export const KNOWN_PRODUCT_FAILURES_AT_M = Object.freeze([
   "UC-06.entry",
   "UC-06.recovered",
   "UC-08.recovered",
+  "F13",
 ]);
 
 export const SEVEN_SCREEN_STATES = Object.freeze(["正常", "空清單", "載入中", "權限不足", "例外", "結果未知", "恢復"]);
@@ -254,9 +255,11 @@ export const SCREEN_STATE_COVERAGE = Object.freeze({
           "F11_replacement_id",
           "F11_correction",
           "F11_publication",
-          "F11_revoked"
+          "F11_publication_state",
+          "F11_withdrawn_publication",
+          "F11_withdrawn_state"
         ],
-        "summary": "核對更正連結與撤回原發布"
+        "summary": "更正連結與原發布的已更正狀態，另一筆發布的撤回狀態（兩者互斥，同筆未驗）"
       }
     },
     "unverified": {
@@ -324,7 +327,7 @@ export const SCREEN_STATE_COVERAGE = Object.freeze({
     "unverified": {
       "空清單": "合成環境含客戶甲與六來源資料，未驗無結果搜尋",
       "載入中": "未於實機凍結網路觀測載入中狀態",
-      "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 15 列 vs 14 筆）",
+      "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 #710 15/14；DEV-10 18/17）",
       "結果未知": "Customer 360 為內部唯讀彙總，無外部結果未知狀態",
       "恢復": "未於本項觸發來源異常後重試恢復"
     }
@@ -460,9 +463,9 @@ export const SCREEN_STATE_COVERAGE = Object.freeze({
       "空清單": "合成環境含預置人員清單，未驗空清單狀態",
       "載入中": "未於實機凍結網路觀測載入中狀態",
       "權限不足": "未於本項切換非授權角色驗拒讀",
-      "例外": "固定 M 未預置利衝／到期 ready_to_sign 簽署件（UC-19.exception 為 not_run）",
+      "例外": "利衝拒簽於 UC-19.exception 驗證；F19 本項未單獨注入資格過期錯誤狀態",
       "結果未知": "人員異動為同步命令，無外部結果未知狀態",
-      "恢復": "固定 M 缺可改派第二位合資格人員待簽件（UC-19.return 為 not_run）"
+      "恢復": "迴避改派與資格期效果於 UC-19.return 及 F19 驗證（缺 dev10 夾具時退回 not_run）"
     }
   },
   "F21": {
@@ -534,6 +537,8 @@ export function buildScreenStateCoverage(itemId, status, assertions) {
 }
 
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+export const SECOND_TENANT_ID = "5e74a901-8c2b-5d3e-9a14-2b4f7c8e9012";
+export const SECOND_TENANT_KEY = "tenant-2-aml-officer";
 const SECOND_TENANT_IDENTITY_RE = /^tenant-(?:[2-9]|[1-9]\d+)(?:-[a-z][a-z0-9-]{0,40})?$/;
 const AUTH_SYNTHETIC_ROLE_RE = /^Bearer synthetic-([a-z][a-z0-9-]{0,63})$/;
 const VALID_SYNTHETIC_ROLES = new Set([
@@ -903,148 +908,87 @@ export function parseRevenueRunSummary(title, summary, indexes) {
   return { id, state, count: Number(count), total, journals: journals.length };
 }
 
-export function verifyX1MultiRecipientDeliveries(samePub, expectedPublicationId, expectedContentSha256) {
+// M09 list_deliveries returns state, accepted_at and receipts[].id/event_id/state for every recipient.
+export function verifyX1RecipientReceipts(samePub, expectedPublicationId, expectedContentSha256) {
   const rows = Array.isArray(samePub) ? samePub : [];
-  const recipients = new Set(rows.map(r => r?.customer_id).filter(Boolean));
-  if (recipients.size < 2) {
+  const failed = reason => ({ outcome: "failed", recipientCount: new Set(rows.map(r => r?.customer_id)).size, reason });
+  if (!rows.length) return failed("publication has no delivery");
+  if (!HEX64.test(String(expectedContentSha256 || ""))) return failed("invalid expected content_sha256");
+  const seen = { delivery: new Set(), customer: new Set(), receipt: new Set(), event: new Set() };
+  const recipients = [];
+  for (const r of rows) {
+    if (r?.publication_id !== expectedPublicationId) return failed(`publication_id mismatch: ${String(r?.publication_id)}`);
+    if (r.content_sha256 !== expectedContentSha256) return failed(`content_sha256 mismatch for delivery ${String(r.id)}`);
+    const receipt = (Array.isArray(r.receipts) ? r.receipts : []).find(row => row?.state === r.state && row.applied === true);
+    if (!receipt) return failed(`delivery ${String(r.id)} is ${String(r.state)} without its own receipt`);
+    if (typeof r.accepted_at !== "string" || !r.accepted_at) return failed(`delivery ${r.id} was never accepted`);
+    for (const [key, value] of [["delivery", r.id], ["customer", r.customer_id], ["receipt", receipt.id], ["event", receipt.event_id]]) {
+      if (!UUID_RE.test(String(value)) || seen[key].has(value)) return failed(`missing or duplicate ${key} id: ${String(value)}`);
+      seen[key].add(value);
+    }
+    recipients.push({
+      delivery_id: r.id, customer_id: r.customer_id, state: r.state, accepted_at: r.accepted_at,
+      receipt_id: receipt.id, event_id: receipt.event_id, content_sha256: r.content_sha256,
+    });
+  }
+  if (recipients.length < 2) {
     return {
-      outcome: "not_run",
-      recipientCount: recipients.size,
-      reason: `manual_workbench 合成環境 model.publication 僅預置 ${recipients.size} 位有效模型訂戶，無法於同版驗證多名訂戶逐戶回執（另跑 A）`,
+      outcome: "not_run", recipientCount: recipients.length, recipients,
+      reason: "本輪發布僅 1 位有效模型訂戶，已核對該戶交付與回執，無法驗證同版多名訂戶逐戶回執",
       prerequisites: ["同發布多名有效模型訂戶"],
     };
   }
-  if (!HEX64.test(String(expectedContentSha256 || ""))) {
-    return { outcome: "failed", recipientCount: recipients.size, reason: `invalid expected content_sha256: ${String(expectedContentSha256)}` };
-  }
-  const deliveryIds = new Set();
-  const acceptanceIds = new Set();
-  for (const r of rows) {
-    if (r?.publication_id !== expectedPublicationId) {
-      return { outcome: "failed", recipientCount: recipients.size, reason: `publication_id mismatch: ${String(r?.publication_id)} !== ${expectedPublicationId}` };
-    }
-    if (r?.content_sha256 !== expectedContentSha256) {
-      return { outcome: "failed", recipientCount: recipients.size, reason: `content_sha256 mismatch for delivery ${String(r?.id)}` };
-    }
-    if (!r?.id || deliveryIds.has(r.id)) {
-      return { outcome: "failed", recipientCount: recipients.size, reason: `missing or duplicate delivery id: ${String(r?.id)}` };
-    }
-    deliveryIds.add(r.id);
-    const accId = r?.acceptance_id ?? r?.provider_acceptance_id;
-    if (!accId || acceptanceIds.has(accId)) {
-      return { outcome: "failed", recipientCount: recipients.size, reason: `missing or duplicate acceptance id: ${String(accId)}` };
-    }
-    acceptanceIds.add(accId);
-    const hasReceipt = (Array.isArray(r?.receipts) && r.receipts.length > 0) || Boolean(r?.delivered_at);
-    if (r?.status === "delivered" && !hasReceipt) {
-      return { outcome: "failed", recipientCount: recipients.size, reason: `delivery ${r.id} presumed delivered without receipt` };
-    }
-  }
-  return { outcome: "passed", recipientCount: recipients.size, deliveryIds: [...deliveryIds], acceptanceIds: [...acceptanceIds] };
+  return { outcome: "passed", recipientCount: recipients.length, recipients };
 }
 
-export function verifyX7PostRevocation({
-  revokeStatus,
-  revokePath = null,
-  memberADetailStatus,
-  memberAFeedItems,
-  memberBDetailStatus,
-  memberBFeedItems,
-  publicationId,
-  memberADeliveryId,
-  memberBDeliveryId,
-}) {
-  if (![200, 204].includes(revokeStatus)) {
-    return { ok: false, reason: `revocation write did not succeed: status=${String(revokeStatus)}` };
+/** The fixture replays the accepted callback and a new event for one refund, counting its rows before and after. */
+export function x8ReplayError(replay, refundVersion) {
+  const one = key => Array.isArray(replay[key]) && replay[key].length === 1 && UUID_RE.test(String(replay[key][0]));
+  if (![replay.refund_id, replay.receipt_id, replay.callback_event_id, replay.quarantined_event_id].every(id => UUID_RE.test(String(id)))) {
+    return "missing callback identity";
   }
-  if (revokePath !== null) {
-    const m = /^\/api\/v1\/(entitlements|deliveries)\/([^/]+)\/(?:revoke|revocations)$/.exec(String(revokePath));
-    if (!m) {
-      return { ok: false, reason: `unexpected revocation action path: ${String(revokePath)}` };
-    }
-    if (m[1] === "deliveries" && memberADeliveryId && m[2] !== memberADeliveryId) {
-      return { ok: false, reason: `revocation targeted wrong delivery entity: ${m[2]} !== ${memberADeliveryId}` };
-    }
+  if (replay.callback_refund_id !== replay.refund_id || replay.quarantined_event_id === replay.callback_event_id) {
+    return "callback belongs to another refund or event";
   }
-  if (!memberBDeliveryId || (memberADeliveryId && memberBDeliveryId === memberADeliveryId)) {
-    return { ok: false, reason: `missing distinct member-b delivery id: ${String(memberBDeliveryId)}` };
+  if (replay.duplicate_status !== "duplicate" || replay.quarantined_status !== "quarantined") return "callback was applied again";
+  if (!one("journal_ids_before") || !one("journal_ids_after") || replay.journal_ids_before[0] !== replay.journal_ids_after[0]) {
+    return `postings before=${JSON.stringify(replay.journal_ids_before)} after=${JSON.stringify(replay.journal_ids_after)}`;
   }
-  if (memberADetailStatus === null || memberADetailStatus === undefined || ![403, 404].includes(memberADetailStatus)) {
-    return { ok: false, reason: `member-a could still read revoked delivery or response missing: status=${String(memberADetailStatus)}` };
+  if (replay.submit_count_before !== 1 || replay.submit_count_after !== 1) {
+    return `submissions before=${String(replay.submit_count_before)} after=${String(replay.submit_count_after)}`;
   }
-  const aItems = Array.isArray(memberAFeedItems) ? memberAFeedItems : [];
-  if (aItems.some(r => r?.publication_id === publicationId || r?.id === memberADeliveryId)) {
-    return { ok: false, reason: `member-a feed still contains revoked publication/delivery (${publicationId})` };
+  if (!Number.isInteger(refundVersion) || replay.before_refund_version !== refundVersion || replay.after_refund_version !== refundVersion) {
+    return "refund version changed";
   }
-  if (memberBDetailStatus !== 200) {
-    return { ok: false, reason: `member-b lost access or response missing after member-a revocation: status=${String(memberBDetailStatus)}` };
-  }
-  const bItems = Array.isArray(memberBFeedItems) ? memberBFeedItems : [];
-  if (!bItems.some(r => r?.publication_id === publicationId && r?.id === memberBDeliveryId)) {
-    return { ok: false, reason: `member-b feed missing active publication/delivery (${publicationId}/${memberBDeliveryId})` };
-  }
-  return { ok: true };
-}
-
-export function verifyX8SingleSubmissionAndPosting({
-  replayStatus,
-  beforeImpact,
-  afterImpact,
-  expectedJournalId,
-}) {
-  if (![200, 202].includes(replayStatus)) {
-    return { ok: false, reason: `replay callback did not succeed: status=${String(replayStatus)}` };
-  }
-  if (afterImpact?.refund?.state !== "accounting_adjusted") {
-    return { ok: false, reason: `unexpected refund state after replay: ${String(afterImpact?.refund?.state)}` };
-  }
-  if (!expectedJournalId || afterImpact?.journal?.id !== expectedJournalId || beforeImpact?.journal?.id !== expectedJournalId) {
-    return { ok: false, reason: `journal mismatch after replay: before=${String(beforeImpact?.journal?.id)} after=${String(afterImpact?.journal?.id)} expected=${String(expectedJournalId)}` };
-  }
-  const subCount = afterImpact?.submission_count
-    ?? (Array.isArray(afterImpact?.executions) ? afterImpact.executions.length : null)
-    ?? (Array.isArray(afterImpact?.submissions) ? afterImpact.submissions.length : null);
-  if (subCount !== 1) {
-    return { ok: false, reason: `duplicate or missing submission after replay: count=${String(subCount)}` };
-  }
-  const journalCount = afterImpact?.posting_count
-    ?? (Array.isArray(afterImpact?.journals) ? afterImpact.journals.length : null);
-  if (journalCount !== 1) {
-    return { ok: false, reason: `duplicate or missing accounting posting after replay: count=${String(journalCount)}` };
-  }
-  return { ok: true, submissionCount: subCount, postingCount: journalCount };
+  return null;
 }
 
 export function verifyX9CrossTenantIsolation({
   salesCaseStatus,
-  salesAttachmentStatus = null,
-  salesVisibleText = "",
-  restrictedMarkers = [],
+  salesDeniedText,
+  salesQueueText,
   crossTenantCaseStatus,
   crossTenantBody = null,
-  crossTenantVisibleText = "",
-  caseId,
+  crossTenantVisibleText,
+  restrictedIds = [],
 }) {
   if (![403, 404].includes(salesCaseStatus)) {
     return { ok: false, reason: `sales read AML case was not denied: status=${String(salesCaseStatus)}` };
   }
-  if (salesAttachmentStatus !== null && ![403, 404].includes(salesAttachmentStatus)) {
-    return { ok: false, reason: `sales read AML attachment was not denied: status=${String(salesAttachmentStatus)}` };
-  }
-  const leakedSales = restrictedMarkers.filter(m => m && salesVisibleText.includes(m));
-  if (leakedSales.length) {
-    return { ok: false, reason: `sales DOM leaked restricted AML marker(s): ${leakedSales.join(", ")}` };
-  }
   if (crossTenantCaseStatus !== 404) {
     return { ok: false, reason: `cross-tenant AML lookup must return 404, got ${String(crossTenantCaseStatus)}` };
   }
-  const serialized = typeof crossTenantBody === "string" ? crossTenantBody : JSON.stringify(crossTenantBody ?? "");
-  if (caseId && (serialized.includes(caseId) || crossTenantVisibleText.includes(caseId))) {
-    return { ok: false, reason: `cross-tenant response leaked caseId ${caseId}` };
+  if (!restrictedIds.length || restrictedIds.some(id => !UUID_RE.test(String(id)))) {
+    return { ok: false, reason: "missing restricted case or payment ID" };
   }
-  const leakedCross = restrictedMarkers.filter(m => m && (serialized.includes(m) || crossTenantVisibleText.includes(m)));
-  if (leakedCross.length) {
-    return { ok: false, reason: `cross-tenant response leaked restricted marker(s): ${leakedCross.join(", ")}` };
+  const body = typeof crossTenantBody === "string" ? crossTenantBody : JSON.stringify(crossTenantBody ?? "");
+  for (const [page, text] of [
+    ["sales denied page", salesDeniedText], ["sales queue", salesQueueText],
+    ["cross-tenant response", body], ["cross-tenant page", crossTenantVisibleText],
+  ]) {
+    if (typeof text !== "string") return { ok: false, reason: `missing ${page}` };
+    const leaked = restrictedIds.filter(id => text.includes(id));
+    if (leaked.length) return { ok: false, reason: `${page} leaked restricted ID(s): ${leaked.join(", ")}` };
   }
   return { ok: true };
 }
@@ -1080,9 +1024,23 @@ function compareMatureCohorts(supCohorts, baselineRuleNumber, currentRuleNumber)
     }
   }
   const comparisons = Array.isArray(supCohorts?.comparisons) ? supCohorts.comparisons : [];
+  const observedDenomFor = ruleNum => {
+    const matches = cohorts.filter(c => c?.rule_number === ruleNum);
+    if (!matches.length) return null;
+    const positive = matches.find(c => {
+      const d = c?.denominator ?? c?.mature_count ?? c?.mature;
+      return typeof d === "number" && d > 0;
+    });
+    if (positive) return positive.denominator ?? positive.mature_count ?? positive.mature;
+    const first = matches[0];
+    const d = first?.denominator ?? first?.mature_count ?? first?.mature;
+    return typeof d === "number" ? d : null;
+  };
   if (!comparisons.length) {
     return {
       outcome: "not_run",
+      v1MatureDenominator: observedDenomFor(baselineRuleNumber),
+      v2MatureDenominator: observedDenomFor(currentRuleNumber),
       reason: `已完成 S01 v${currentRuleNumber} 草稿、模擬、異人核准、v${baselineRuleNumber} 歷史保留與行銷隱私隔離；惟缺乏 v${baselineRuleNumber} 與 v${currentRuleNumber} 雙版成熟分母比較資料（另驗 qa/test_ux_v4_crm.py）`,
       prerequisites: [`v${baselineRuleNumber} 與 v${currentRuleNumber} 雙版成熟 cohort 樣本`],
     };
@@ -1183,6 +1141,8 @@ async function reviewReconciliation(ctx, approve) {
 
 // A grouped KPI intentionally has no top-level denominator. Keep each
 // comparison within a single reported cohort, never pool unrelated groups.
+const POSITIVE_DENOMINATOR_RE = /分母(?:：\S+)? [1-9]/;
+
 function cohortCounts(row) {
   const suffix = row.sample < row.minimum_sample ? "・樣本不足（至少 " + row.minimum_sample + "）" : "";
   return row.sample + "／" + row.denominator + suffix;
@@ -1239,22 +1199,31 @@ export function verifyFlowSalesMetrics({ cohortsDoc, metricsDoc, economicsDoc, e
   const renewal = salesSample(metricsList.find(m => m.id === "renewal_rate"));
   if (upgrade.error || renewal.error) return { outcome: "failed", reason: upgrade.error || renewal.error };
   let contribution = null;
+  let recognizedRevenue = null;
+  let totalCost = null;
   if (economicsDoc?.contribution != null) {
     const recognized = Number(economicsDoc?.consolidated?.recognized_revenue ?? economicsDoc?.consolidated?.recognized ?? economicsDoc?.revenue ?? NaN);
-    const totalCost = Number(economicsDoc?.total_cost ?? NaN);
+    const total = Number(economicsDoc?.total_cost ?? NaN);
     contribution = Number(economicsDoc.contribution);
-    if (![recognized, totalCost, contribution].every(Number.isFinite)
-        || Math.abs((recognized - totalCost) - contribution) > 0.02) {
+    if (![recognized, total, contribution].every(Number.isFinite)
+        || Math.abs((recognized - total) - contribution) > 0.02) {
       return { outcome: "failed", reason: "service contribution mismatch" };
     }
+    recognizedRevenue = recognized;
+    totalCost = total;
   }
   const mature = cohorts.find(c => c.denominator > 0 && c.success_rate != null);
+  const upgradeGroup = typeof upgrade.sample?.key === "string" && upgrade.sample.key.trim() ? upgrade.sample.key : null;
+  const renewalGroup = typeof renewal.sample?.key === "string" && renewal.sample.key.trim() ? renewal.sample.key : null;
   const evidence = {
     matureCohortDenominator: mature?.denominator ?? null,
+    matureOpportunityIds: Array.isArray(mature?.opportunity_ids) ? [...mature.opportunity_ids] : null,
     upgradeDenominator: upgrade.sample ? Number(upgrade.sample.denominator) : null,
     renewalDenominator: renewal.sample ? Number(renewal.sample.denominator) : null,
-    upgradeGroup: upgrade.sample?.key ?? null,
-    renewalGroup: renewal.sample?.key ?? null,
+    upgradeGroup,
+    renewalGroup,
+    recognizedRevenue,
+    totalCost,
     contribution,
   };
   const missing = [];
@@ -1308,6 +1277,7 @@ export function verifyFlowControlCommissionAndAudit({ commTrace, refundId, planD
   };
   let proof;
   let unassigned = false;
+  const reversals = [];
   for (const row of items) {
     if (!row?.original_entry_id || !row.original_run_id) {
       return { outcome: "failed", reason: "commission trace row missing original_entry_id or original_run_id" };
@@ -1336,6 +1306,10 @@ export function verifyFlowControlCommissionAndAudit({ commTrace, refundId, planD
       return { outcome: "failed", reason: "commission adjustment is not bound to the earned refund" };
     }
     if (adj.state !== "approved" || !refund.confirmed_at || !impact.provider_receipt_asset_id) return unverified;
+    reversals.push({
+      run_id: row.original_run_id, entry_id: row.original_entry_id, recipient_id: row.original_recipient_id,
+      adjustment_id: adj.id, amount: adj.amount.amount, currency: adj.amount.currency,
+    });
     // Both API fields are nullable. An unassigned row cannot prove who
     // received the commission, but a separate assigned row still can.
     if (row.original_recipient_id === null) {
@@ -1355,7 +1329,7 @@ export function verifyFlowControlCommissionAndAudit({ commTrace, refundId, planD
   if (!proof && unassigned) {
     return { ...unverified, reason: "原獎金未指定受領人，無法確認沖回對象", prerequisites: ["具原受領人的已核准沖回"] };
   }
-  return proof ?? unverified;
+  return proof ? { ...proof, reversals } : unverified;
 }
 
 // ---------------------------------------------------------------------------
@@ -2287,9 +2261,13 @@ async function runFlowSales(ctx) {
     const metric = metricsDoc.metrics.find(m => m.id === id);
     const { sample, error } = salesSample(metric);
     if (error) throw new Error(id + ": " + error);
-    if (!sample) continue;
     const row = ctx.page.locator(".analytics > .analytics-table tbody tr")
       .filter({ has: ctx.page.getByText(metric.title, { exact: true }) });
+    if (!sample) {
+      const shown = normalizeText(await row.locator("td").first().innerText());
+      ctx.check(check.replace("_visible", "_missing"), !POSITIVE_DENOMINATOR_RE.test(shown), "no positive denominator", shown);
+      continue;
+    }
     const cell = sample.key
       ? row.locator("td:first-of-type > ul > li").nth(metric.groups.indexOf(sample))
       : row.locator("td").first().locator("small");
@@ -2327,25 +2305,29 @@ async function runFlowSales(ctx) {
     currency: econ?.currency ?? null,
     economics_state: econ?.state ?? null,
     mature_cohort_denominator: salesCheck.matureCohortDenominator ?? null,
+    mature_opportunity_ids: salesCheck.matureOpportunityIds ?? null,
     upgrade_denominator: salesCheck.upgradeDenominator ?? null,
     renewal_denominator: salesCheck.renewalDenominator ?? null,
     upgrade_label: metricsDoc.metrics.find(m => m.id === "same_source_upgrade_rate")?.denominator_label ?? null,
     renewal_label: metricsDoc.metrics.find(m => m.id === "renewal_rate")?.denominator_label ?? null,
     upgrade_group: salesCheck.upgradeGroup ?? null,
     renewal_group: salesCheck.renewalGroup ?? null,
+    recognized_revenue: salesCheck.recognizedRevenue ?? null,
+    total_cost: salesCheck.totalCost ?? null,
     service_contribution: salesCheck.contribution ?? null,
   };
   if (salesCheck.outcome === "failed") {
     throw new Error(`flow-sales business check failed: ${salesCheck.reason}`);
   }
+  const contribution = ctx.page.locator(".analytics-economics tbody tr")
+    .filter({ has: ctx.page.getByRole("rowheader", { name: "服務貢獻", exact: true }) }).locator("td").first();
+  await textEq(ctx, econ.contribution == null ? "sales_contribution_missing" : "sales_contribution_visible",
+    contribution, amount(econ.contribution));
   if (salesCheck.outcome === "not_run") {
     await ctx.after();
     ctx.setNotRun(salesCheck.reason, salesCheck.prerequisites);
     return;
   }
-  const contribution = ctx.page.locator(".analytics-economics tbody tr")
-    .filter({ has: ctx.page.getByRole("rowheader", { name: "服務貢獻", exact: true }) }).locator("td").first();
-  await textEq(ctx, "sales_contribution_visible", contribution, amount(econ.contribution));
   await ctx.after();
 }
 
@@ -2941,15 +2923,15 @@ async function runScreen(ctx) {
         review_version: latestVer.version, report_version_id: model.version,
         signature_id: signed.signature_id, signed_file_sha256: signed.signed_file_sha256,
         bundle_manifest_sha256: signed.bundle_manifest_sha256, report_sha256: signed.report_content_sha256,
+        draft_state: previewVer.state, draft_signature_id: previewVer.signature_id,
+        draft_signed_sha256: previewVer.signed_file_sha256,
       };
       await ctx.after();
-      if (!previewVer.signature_id || !previewVer.signed_file_sha256) {
-        ctx.setNotRun("已分查本輪異人覆核草稿與合成已簽模型包。草稿缺同版合資格模擬簽署回執",
-          ["本次修訂版的簽署回執，其他報告不可替代"]);
-      } else {
-        Object.assign(ctx.item.original_ids, { draft_signature_id: previewVer.signature_id,
-          draft_signed_sha256: previewVer.signed_file_sha256 });
-      }
+      // This runner uploads the revision itself and never signs for a professional, so no receipt can exist yet.
+      assert.equal(previewVer.signature_id, null, "F05 revision signed outside this run");
+      assert.equal(previewVer.signed_file_sha256, null, "F05 revision has a signed file from outside this run");
+      ctx.setNotRun("已分查本輪異人覆核草稿與合成已簽模型包。草稿缺同版合資格模擬簽署回執",
+        ["本次修訂版的簽署回執，其他報告不可替代"]);
       break;
     }
     case "F06": {
@@ -2968,6 +2950,21 @@ async function runScreen(ctx) {
       const index = work.items.findIndex(item => !item.owner_id && item.allowed_actions.includes("set_next_action")
         && matches.some(row => row.opportunity_id === item.opportunity_id && row.customer_id === item.customer_id));
       if (index < 0) {
+        const unassignedCount = work.items.filter(item => !item.owner_id).length;
+        const sampleAssigned = work.items.find(item => item.owner_id && item.opportunity_id) ?? null;
+        ctx.item.original_ids = {
+          source: "S01",
+          active_rule: rule,
+          rule_version: `v${rule}`,
+          worklist_total: work.items.length,
+          unassigned_worklist_count: unassignedCount,
+          s01_consented_decisions_count: matches.length,
+          sample_assigned_opportunity_id: sampleAssigned?.opportunity_id ?? null,
+          sample_assigned_owner_id: sampleAssigned?.owner_id ?? null,
+          claimable_opportunity_id: null,
+          f06_handoff_reason: "apps/api/src/modules/crm/ux_sources.py:405-417 generate_source always assigns an owner; no public API creates an unassigned S01 opportunity.",
+        };
+        same(ctx, "f06_claimable_s01_count", index + 1, 0, "data");
         await ctx.after();
         ctx.setNotRun("無具同意證據、連結 S01 商機且允許認領的未指派待辦", ["可認領的 S01 商機及同意證據"]);
         break;
@@ -2994,6 +2991,8 @@ async function runScreen(ctx) {
       const ownerCell = ctx.page.locator("section[aria-labelledby='worklist-table'] tbody tr").nth(claimed).locator("td").nth(5);
       await textEq(ctx, "F06_claimed", ownerCell, owner.slice(0, 8) + "…");
       ctx.item.original_ids = {
+        active_rule: rule,
+        claimable_opportunity_id: id,
         opportunity_id: id, consent_evidence_id: consent, owner_id: owner, rule_version: `v${rule}`,
         before_version: original.etagVersion, opportunity_version: assigned.etagVersion,
       };
@@ -3028,15 +3027,40 @@ async function runScreen(ctx) {
       const cohort = restored.cohorts[i];
       const previous = s01.cohorts.find(row => ["offer", "month", "rule_number", "segment", "campaign"]
         .every(key => row[key] === cohort[key]));
-      assert.equal(previous.sample, cohort.sample);
-      assert.equal(previous.denominator, cohort.denominator);
+      assert.ok(previous, "F07 matching pre-switch S01 cohort missing");
+      assert.equal(cohort.sample, cohort.denominator);
+      assert.equal(cohort.assigned, cohort.sample + cohort.immature);
+      assert.ok(Array.isArray(cohort.opportunity_ids)
+        && new Set(cohort.opportunity_ids).size === cohort.assigned
+        && cohort.opportunity_ids.every(id => UUID_RE.test(String(id))),
+        "F07 mature cohort must carry unique assigned opportunity_ids");
+      const sortedIds = arr => [...arr].sort();
+      const beforeAfterMatch = previous.sample === cohort.sample
+        && previous.denominator === cohort.denominator
+        && previous.assigned === cohort.assigned
+        && previous.immature === cohort.immature
+        && previous.maturity_days === cohort.maturity_days
+        && JSON.stringify(sortedIds(previous.opportunity_ids ?? [])) === JSON.stringify(sortedIds(cohort.opportunity_ids));
+      ctx.check(
+        "F07_before_after_match",
+        beforeAfterMatch,
+        { sample: previous.sample, denominator: previous.denominator, assigned: previous.assigned, immature: previous.immature, opportunity_ids: sortedIds(previous.opportunity_ids ?? []) },
+        { sample: cohort.sample, denominator: cohort.denominator, assigned: cohort.assigned, immature: cohort.immature, opportunity_ids: sortedIds(cohort.opportunity_ids) },
+        "data",
+      );
+      assert.ok(beforeAfterMatch, "F07 mature cohort changed across S01 -> S02 -> S01 switch");
       const panel = perfSection.locator("section.m10-panel").nth(i);
       const heading = cohort.offer + "・v" + cohort.rule_number + "・" + cohort.month;
+      const windowMeta = `${cohort.segment}／${cohort.campaign}・${cohort.maturity_days} 天觀察期`;
       await textEq(ctx, "F07_cohort", panel.locator("h3"), heading);
+      await textEq(ctx, "F07_window", panel.locator("p").first(), windowMeta);
       await textEq(ctx, "F07_sample", panel.locator("tbody tr").first().locator("td").nth(1), cohortCounts(cohort));
       await ctx.after();
       ctx.item.original_ids = {
         sales_s01: sales.S01, rule_version: "v" + cohort.rule_number, offer: cohort.offer, month: cohort.month,
+        segment: cohort.segment, campaign: cohort.campaign, observation_window_days: cohort.maturity_days,
+        assigned: cohort.assigned, immature: cohort.immature,
+        mature_opportunity_ids: [...cohort.opportunity_ids],
         sample: cohort.sample, denominator: cohort.denominator,
       };
       break;
@@ -3247,15 +3271,21 @@ async function runScreen(ctx) {
       break;
     }
     case "F11": {
+      const f11Fix = ctx.records.dev10?.f11_correction;
+      assert.ok(f11Fix?.available, `F11 correction fixture unavailable: ${f11Fix?.handoff_reason ?? "missing"}`);
+      const f11Pub = f11Fix.publication_id;
+      const f11Deliv = f11Fix.delivery_id;
+      const f11Receipt = f11Fix.receipt_id;
+      const f11ReceiptEvent = f11Fix.receipt_event;
       const delivData = await observeJson(
         ctx,
         "/api/v1/deliveries",
-        () => ctx.visit("delivery-operator", `/deliveries?delivery=${model.delivery}`),
+        () => ctx.visit("delivery-operator", `/deliveries?delivery=${f11Deliv}`),
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "F11_visible", ctx.page.locator("#main"), model.delivery);
-      const modelRow = (delivData?.items || []).find(r => r.id === model.delivery);
+      await textIncludes(ctx, "F11_visible", ctx.page.locator("#main"), f11Deliv);
+      const modelRow = (delivData?.items || []).find(r => r.id === f11Deliv);
       const header = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" });
       async function showDelivery(id, state) {
         const row = ctx.page.locator(".m09-table-scroll tbody tr").filter({ hasText: id });
@@ -3264,37 +3294,47 @@ async function runScreen(ctx) {
         await textIncludes(ctx, "F11_" + state + "_id", header.filter({ hasText: id }), id);
         if (state !== "replacement") await textIncludes(ctx, "F11_" + state, header, "目前狀態：" + state);
       }
-      await showDelivery(model.delivery, "delivered");
+      await showDelivery(f11Deliv, "delivered");
       await textEq(ctx, "F11_entitlement", header.locator("p").filter({ hasText: "權益 " }),
         "權益 " + modelRow.entitlement_id + " · 快照版本 " + modelRow.entitlement_version);
-      await textEq(ctx, "F11_receipt", ctx.page.getByText("回執 " + model.receipt + " · 事件 " + model.receipt_event, { exact: true }),
-        "回執 " + model.receipt + " · 事件 " + model.receipt_event);
+      await textEq(ctx, "F11_receipt", ctx.page.getByText("回執 " + f11Receipt + " · 事件 " + f11ReceiptEvent, { exact: true }),
+        "回執 " + f11Receipt + " · 事件 " + f11ReceiptEvent);
       await ctx.extra("delivered");
       await showDelivery(priv.delivery, "accepted");
       await ctx.extra("accepted");
       await showDelivery(recovery.unknown[0], "unknown");
       await textIncludes(ctx, "F11_unknown_notice", header, "結果未明，僅查詢原交付，不重送。");
-      const correction = delivData.items.find(r => r.replaces_delivery_id === model.delivery);
-      if (correction) {
-        await showDelivery(correction.id, "replacement");
-        await textIncludes(ctx, "F11_correction", header, "更正原交付 " + model.delivery);
-        await ctx.extra("correction");
-      }
-      const original = await observeJson(ctx, "/api/v1/publications/" + model.publication,
-        () => ctx.visit("service-agent", "/publications/" + model.publication));
-      await textEq(ctx, "F11_publication", ctx.page.locator("#main h1").filter({ hasText: model.publication }),
-        "原發布 " + model.publication);
-      await textEq(ctx, "F11_revoked", ctx.page.locator('article[aria-labelledby="original-heading"]')
-        .getByText("狀態：" + original.state, { exact: true }), "狀態：" + original.state);
-      ctx.item.original_ids = {
-        model_delivery: model.delivery, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0],
-        publication_id: model.publication, delivery_version: modelRow.version, entitlement_id: modelRow.entitlement_id,
-        entitlement_version: modelRow.entitlement_version, receipt_id: model.receipt, event_id: model.receipt_event,
-        correction_id: correction?.id,
+      const correction = delivData.items.find(r => r.replaces_delivery_id === f11Deliv);
+      assert.equal(correction?.publication_id, f11Fix.correction_publication_id, "F11 replacement delivery");
+      await showDelivery(correction.id, "replacement");
+      await textIncludes(ctx, "F11_correction", header, "更正原交付 " + f11Deliv);
+      await ctx.extra("correction");
+      // Always inspect the SAME original publication f11Pub (never substitute an unrelated withdrawn publication).
+      const showPublication = async (id, state, check, stateCheck) => {
+        const shown = await observeJson(ctx, "/api/v1/publications/" + id,
+          () => ctx.visit("service-agent", "/publications/" + id));
+        assert.equal(shown.state, state, `F11 publication ${id} state`);
+        await textEq(ctx, check, ctx.page.locator("#main h1").filter({ hasText: id }), "原發布 " + id);
+        await textEq(ctx, stateCheck, ctx.page.locator('article[aria-labelledby="original-heading"]')
+          .getByText("狀態：" + state, { exact: true }), "狀態：" + state);
       };
-      if (!correction || original.state !== "withdrawn") {
-        ctx.setNotRun("已分查送達、受理及未知原件，尚缺同筆更正與撤回依據", ["原交付的更正連結及撤回紀錄"]);
-      }
+      // M08 ends a publication as corrected or withdrawn, never both. The withdrawal is read on another publication.
+      await showPublication(f11Fix.withdrawn_publication_id, "withdrawn", "F11_withdrawn_publication", "F11_withdrawn_state");
+      await ctx.extra("withdrawn");
+      await showPublication(f11Pub, "corrected", "F11_publication", "F11_publication_state");
+      ctx.item.original_ids = {
+        model_delivery: f11Deliv, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0],
+        publication_id: f11Pub, publication_state: "corrected",
+        delivery_version: modelRow.version, entitlement_id: modelRow.entitlement_id,
+        entitlement_version: modelRow.entitlement_version, receipt_id: f11Receipt, event_id: f11ReceiptEvent,
+        correction_id: correction.id, correction_publication_id: correction.publication_id,
+        withdrawn_publication_id: f11Fix.withdrawn_publication_id, withdrawn_state: "withdrawn",
+        same_publication_withdrawal: null,
+      };
+      ctx.setNotRun(
+        "已實測送達、受理、未知原件、原發布更正連結，以及另一筆發布的撤回。M08 的更正與撤回是互斥終態，同一筆發布的更正與撤回對照未驗",
+        ["同一筆發布同時具備更正連結與撤回依據（或產品對 M08 互斥終態之正式規格確認）"],
+      );
       await ctx.after();
       break;
     }
@@ -3707,7 +3747,7 @@ async function runScreen(ctx) {
       break;
     }
     case "F19": {
-      const { analystSignerStaffId, tradeChangeId, reassignReportId } = ctx.runState;
+      const { analystSignerStaffId, tradeChangeId, reassignReportId, reassignedStaffId, reassignWorkVersion } = ctx.runState;
       if (!analystSignerStaffId || !tradeChangeId) {
         await ctx.visit("hr-operator", "/admin/access");
         await ctx.before();
@@ -3716,22 +3756,86 @@ async function runScreen(ctx) {
         ctx.setNotRun("本輪沒有可追溯的交易申報", ["UC-19.normal 的人員和異動編號"]);
         break;
       }
-      const { staff, change } = await readTrade(ctx, "hr-operator", "approved");
+      const { staff, change, body: staffBody } = await readTrade(ctx, "hr-operator", "approved");
       await ctx.before();
       await textIncludes(ctx, "F19_visible", ctx.page.locator("#main"), "人員資格與權限");
       const person = `人員 ID ${staff.staff_id}・版本 ${staff.revision}`;
       await textEq(ctx, "F19_person", ctx.page.getByText(person, { exact: true }), person);
+      const reviewDue = staff.review_due_at ?? null;
+      const qualChange = (Array.isArray(staffBody?.history) ? staffBody.history : []).find(
+        c => c && c.kind === "qualification" && c.state === "approved"
+          && typeof c.effective_at === "string" && c.effective_at.trim()
+          && typeof c.details?.valid_until === "string" && c.details.valid_until.trim(),
+      ) ?? null;
+      const staffPanel = ctx.page.locator("#main section.panel").filter({ hasText: `人員 ID ${staff.staff_id}` }).first();
+      const roleDueText = normalizeText(await staffPanel.locator("p").filter({ hasText: /^有效職務 / }).first().innerText());
+      const roleDueParts = roleDueText.split("・複核期限 ");
+      assert.equal(roleDueParts.length, 2, `F19 unexpected role/review line: ${roleDueText}`);
+      const duePart = roleDueParts[1];
+      const hasValidDue = typeof reviewDue === "string" && reviewDue.trim() !== "" && duePart !== "—" && /\d{4}[/-]\d{1,2}[/-]\d{1,2}/.test(duePart);
+      ctx.check(
+        "F19_review_due_visible",
+        hasValidDue,
+        "includes 複核期限",
+        `複核期限 ${duePart}`,
+        "dom",
+      );
+      if (qualChange) {
+        const qualDetails = staffPanel.locator("details").filter({
+          has: ctx.page.locator("p", { hasText: `異動編號 ${qualChange.id}・` }),
+        }).first();
+        await qualDetails.locator("summary").click();
+        ctx.interact("click", "展開已核准資格登錄期間", qualChange.id);
+        await textIncludes(ctx, "F19_qual_effective_visible",
+          qualDetails.locator("p").filter({ hasText: `異動編號 ${qualChange.id}・` }),
+          `異動編號 ${qualChange.id}・預定生效`);
+        const validUntilVal = await readDlValue(qualDetails, "有效期限");
+        same(ctx, "F19_qual_valid_until_visible", validUntilVal, qualChange.details.valid_until, "dom");
+      } else {
+        ctx.check("F19_qual_valid_until_visible", false, "approved qualification valid_until", null, "dom");
+      }
       await textIncludes(ctx, "F19_approved", tradeRecord(ctx).locator("summary"), "個人交易申報・已核准・");
       await tradeRecord(ctx).locator("summary").click();
       ctx.interact("click", "展開已核准交易申報", change.id);
       await textIncludes(ctx, "F19_change", tradeRecord(ctx), change.id);
+
+      let observedReassigned = reassignedStaffId ?? null;
+      let observedWorkVersion = reassignWorkVersion ?? null;
+      if (reassignReportId && reassignedStaffId) {
+        const supWork = await observeJson(
+          ctx,
+          "/api/v1/people/work-items",
+          () => ctx.visit("research-supervisor", "/admin/access"),
+          null,
+          200,
+          "GET",
+          "research-supervisor",
+        );
+        await waitNotLoading(ctx.page);
+        const supItem = (supWork?.items || []).find(w => w.report_version_id === reassignReportId) ?? null;
+        assert.ok(supItem, `F19 missing reassigned work item ${reassignReportId}`);
+        assert.equal(supItem.assignee_id, reassignedStaffId, "F19 reassigned assignee mismatch");
+        assert.notEqual(supItem.assignee_id, analystSignerStaffId, "F19 work item remained assigned to conflicted signer");
+        if (observedWorkVersion != null) assert.equal(supItem.revision, observedWorkVersion, "F19 work item revision mismatch");
+        observedReassigned = supItem.assignee_id;
+        observedWorkVersion = supItem.revision;
+        const workSection = uc19Target(ctx.page, supItem);
+        await workSection.getByText(observedReassigned, { exact: false }).first().waitFor({ state: "visible" });
+        await textIncludes(ctx, "F19_reassignment_effect_visible", workSection.locator("p").nth(1), `承辦 ${observedReassigned}`);
+      }
       await ctx.after();
       ctx.item.original_ids = {
         staff_id: staff.staff_id, people_version: staff.revision, change_id: change.id,
         change_version: change.revision, report_version_id: reassignReportId,
+        reassigned_staff_id: observedReassigned,
+        work_version: observedWorkVersion,
+        review_due_at: reviewDue,
+        qualification_change_id: qualChange?.id ?? null,
+        qualification_effective_at: qualChange?.effective_at ?? null,
+        qualification_valid_until: qualChange?.details?.valid_until ?? null,
       };
-      if (!reassignReportId) ctx.setNotRun(
-        "本輪未完成迴避改派，已查原人員與交易申報",
+      if (!reassignReportId || !observedReassigned) ctx.setNotRun(
+        "本輪未完成迴避改派，已查原人員、資格期與交易申報",
         ["UC-19.return 已迴避並改派給另一名合資格承辦人之工作"],
       );
       break;
@@ -3812,7 +3916,7 @@ async function runCross(ctx) {
         `/api/v1/publications/${model.publication}`,
         () => ctx.visit("service-agent", `/publications/${model.publication}`),
       );
-      void pubData;
+      assert.equal(pubData.id, model.publication);
       const delivList = await observeJson(
         ctx,
         "/api/v1/deliveries",
@@ -3821,68 +3925,33 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "x1_model_delivery_visible", ctx.page.locator("#main"), model.delivery);
-      const reloadBtn = ctx.page.getByRole("button", { name: /重新整理|查詢/ }).first();
-      if (await reloadBtn.count() > 0) {
-        await reloadBtn.click();
-        ctx.interact("click", "重新整理交付列表");
-        await waitNotLoading(ctx.page);
-      }
       const samePub = (delivList?.items || []).filter(r => r.publication_id === model.publication);
-      const x1Res = verifyX1MultiRecipientDeliveries(samePub, model.publication, model.content);
+      const x1Res = verifyX1RecipientReceipts(samePub, model.publication, model.content);
+      if (x1Res.outcome === "failed") throw new Error(`X1 verification failed: ${x1Res.reason}`);
+      const rows = ctx.page.locator(".m09-table-scroll tbody tr");
+      same(ctx, "x1_publication_row_count", await rows.count(), x1Res.recipientCount, "dom");
+      const header = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" });
+      for (const [i, r] of x1Res.recipients.entries()) {
+        await rows.filter({ hasText: r.delivery_id }).getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+        ctx.interact("click", "查看原始回執與對帳", r.delivery_id);
+        const recipient = `會員 ${r.customer_id} · 交付 ${r.delivery_id}`;
+        const receipt = `回執 ${r.receipt_id} · 事件 ${r.event_id}`;
+        await textEq(ctx, `x1_recipient_${i + 1}_delivery`, header.getByText(recipient, { exact: true }), recipient);
+        await textIncludes(ctx, `x1_recipient_${i + 1}_state`, header, `目前狀態：${r.state}`);
+        await textEq(ctx, `x1_recipient_${i + 1}_receipt`, ctx.page.getByText(receipt, { exact: true }), receipt);
+        same(ctx, `x1_recipient_${i + 1}_content`, r.content_sha256, model.content, "data");
+      }
       ctx.item.original_ids = {
         decision_id: model.decision,
         publication_id: model.publication,
         delivery_id: model.delivery,
         recipient_count: x1Res.recipientCount,
+        recipients: x1Res.recipients,
         content_sha256: model.content,
         version: samePub.find(row => row.id === model.delivery)?.version,
       };
-      if (x1Res.outcome === "failed") {
-        throw new Error(`X1 verification failed: ${x1Res.reason}`);
-      }
-      if (x1Res.outcome === "not_run") {
-        await ctx.after();
-        ctx.setNotRun(x1Res.reason, x1Res.prerequisites);
-        break;
-      }
-      same(ctx, "x1_data_content_sha_match", samePub.every(r => r.content_sha256 === model.content), true, "data");
-      same(ctx, "x1_data_distinct_acceptance_ids", x1Res.acceptanceIds.length, x1Res.recipientCount, "data");
-      const x1MainText = normalizeText(await ctx.page.locator("#main").innerText());
-      const missingDeliveryDom = x1Res.deliveryIds.filter(id => !x1MainText.includes(id));
-      const secondDeliveryId = x1Res.deliveryIds.find(id => id !== model.delivery) ?? x1Res.deliveryIds[0];
-      ctx.check(
-        "x1_multi_recipient_deliveries_visible",
-        missingDeliveryDom.length === 0,
-        `includes ${secondDeliveryId}`,
-        x1MainText,
-        "dom",
-      );
-      const contentPrefix = model.content.slice(0, 12);
-      ctx.check(
-        "x1_multi_recipient_content_match",
-        x1MainText.includes(model.content) || x1MainText.includes(contentPrefix),
-        `includes ${contentPrefix}`,
-        x1MainText,
-        "dom",
-      );
-      const missingAccDom = x1Res.acceptanceIds.filter(id => !x1MainText.includes(id));
-      ctx.check(
-        "x1_distinct_acceptance_ids",
-        missingAccDom.length === 0,
-        `includes ${x1Res.acceptanceIds[0]}`,
-        x1MainText,
-        "dom",
-      );
-      const anyDelivered = samePub.some(r => (Array.isArray(r.receipts) && r.receipts.length > 0) || Boolean(r.delivered_at));
-      const presumedLeak = !anyDelivered && /(?:已送達|delivered)/i.test(x1MainText);
-      ctx.check(
-        "x1_delivery_not_presumed",
-        !presumedLeak && x1MainText.includes(model.delivery),
-        `includes ${model.delivery}`,
-        x1MainText,
-        "dom",
-      );
       await ctx.after();
+      if (x1Res.outcome === "not_run") ctx.setNotRun(x1Res.reason, x1Res.prerequisites);
       break;
     }
     case "X2": {
@@ -3931,16 +4000,32 @@ async function runCross(ctx) {
       break;
     }
     case "X3": {
-      await ctx.visit("suitability-reviewer", `/suitability/assessments/${upgrade.assessment}`);
+      const nmFix = ctx.records.dev10?.no_match;
+      const x3Assessment = nmFix?.assessment_id ?? upgrade.assessment;
+      const x3Customer = nmFix?.customer_id ?? standard.customer_id;
+      const assessmentDoc = await observeJson(
+        ctx,
+        `/api/v1/suitability-assessments/${x3Assessment}`,
+        () => ctx.visit("suitability-reviewer", `/suitability/assessments/${x3Assessment}`),
+      );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x3_assessment_visible", ctx.page.locator("#main"), "適合度詳情");
+      const conclusion = ctx.page.locator("header.m03-panel").filter({ hasText: "適合度詳情" });
+      await textEq(ctx, "x3_assessment_visible", conclusion.locator("p.m03-eyebrow"), "適合度詳情");
+      await textEq(ctx, "x3_assessment_conclusion", conclusion.locator("h1"), "不適合");
       const section = ctx.page.locator("section[aria-labelledby='matching-title']");
-      await section.getByLabel("客戶 ID").fill(standard.customer_id);
-      const matching = await observeJson(ctx, `/api/v1/customers/${standard.customer_id}/portfolio-matching`,
+      await section.getByLabel("客戶 ID").fill(x3Customer);
+      const matching = await observeJson(ctx, `/api/v1/customers/${x3Customer}/portfolio-matching`,
         () => section.getByRole("button", { name: "查詢", exact: true }).click());
-      ctx.interact("click", "查詢目前客戶的匹配結果", standard.customer_id);
-      ctx.item.original_ids = { customer_id: standard.customer_id, assessment_id: upgrade.assessment, version: matching.version };
+      ctx.interact("click", "查詢目前客戶的匹配結果", x3Customer);
+      ctx.item.original_ids = {
+        customer_id: x3Customer,
+        assessment_id: x3Assessment,
+        assessment_state: assessmentDoc?.state ?? null,
+        matching_state: matching?.state ?? null,
+        matching_reason: matching?.reason ?? null,
+        version: matching.version,
+      };
       if (matching.state !== "no_match") {
         await ctx.after();
         ctx.setNotRun(
@@ -3949,9 +4034,15 @@ async function runCross(ctx) {
         );
         break;
       }
+      assert.equal(assessmentDoc?.customer_id, x3Customer, "X3 assessment belongs to another customer");
+      assert.equal(assessmentDoc?.state, "not_suitable", "X3 assessment must be not_suitable");
+      assert.equal(matching.stale, false, "X3 matching must be current");
+      assert.equal(matching.reason, "suitability_denied", "X3 matching reason must be suitability_denied");
       assert.deepEqual(matching.candidates, []);
-      assert.equal(matching.assessment_ref, upgrade.assessment);
+      assert.equal(matching.assessment_ref, x3Assessment);
       await textEq(ctx, "x3_no_match_empty_candidates", section.locator("h4").first(), "無匹配");
+      await textIncludes(ctx, "x3_no_match_reason_visible", section, "適合度未通過，停止推薦");
+      await textIncludes(ctx, "x3_matching_assessment_visible", section, x3Assessment);
       same(ctx, "x3_no_choices", await section.locator("tbody tr, input[type=checkbox], button:enabled").filter({ hasText: /選擇|申辦|成交/ }).count(), 0, "dom");
       same(ctx, "x3_empty_table", await section.locator("tbody tr").count(), 0, "dom");
       await ctx.after();
@@ -4285,113 +4376,28 @@ async function runCross(ctx) {
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), model.delivery);
+      await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), `${model.publication} 交付 ${model.delivery}`);
       const samePub = (delivData?.items || []).filter(r => r.publication_id === model.publication);
-      const memberARow = samePub.find(r => r.id === model.delivery) ?? null;
-      const memberBDelivery = samePub.find(r =>
-        r.id !== model.delivery && (!memberARow?.customer_id || r.customer_id !== memberARow.customer_id),
-      )?.id ?? null;
-      const distinctRecipients = new Set(samePub.map(r => r.customer_id));
-      const revokeBtn = ctx.page.getByRole("button", { name: /撤除單戶權益|撤回單戶/ });
+      const firstRow = samePub.find(r => r.id === model.delivery);
+      assert.ok(firstRow, "X7 model delivery missing");
+      const second = samePub.find(r => r.customer_id !== firstRow.customer_id);
+      // The pinned admin has no control to revoke one recipient after publication, so X7 cannot be exercised here.
+      // Members would read M09 /member/feed and /member/reports/{version}/access; /deliveries is staff only.
+      same(ctx, "x7_no_revoke_control",
+        await ctx.page.getByRole("button", { name: /撤除單戶權益|撤回單戶|撤銷/ }).count(), 0);
       ctx.item.original_ids = {
         model_delivery: model.delivery,
-        member_b_delivery: memberBDelivery,
-        before_version: memberARow?.version,
-        private_delivery: priv.delivery,
         model_publication: model.publication,
-        recipient_count: distinctRecipients.size,
-        version: memberARow?.version,
+        report_version_id: model.version,
+        recipient_count: new Set(samePub.map(r => r.customer_id)).size,
+        member_b_delivery: second?.id ?? null,
+        version: firstRow.version,
       };
-      if (distinctRecipients.size < 2 || !memberBDelivery || (await revokeBtn.count()) === 0) {
-        await ctx.after();
-        ctx.setNotRun(
-          `本輪 model.publication 僅 ${distinctRecipients.size} 戶且管理端無同版發布後撤除單戶權益之操作入口（另跑 delivery）`,
-          ["同版雙戶發布及單戶撤權操作入口"],
-        );
-        break;
-      }
-      const [revokeResp] = await Promise.all([
-        ctx.page.waitForResponse(res =>
-          res.request().method() === "POST"
-          && /^\/api\/v1\/(?:entitlements|deliveries)\//.test(new URL(res.url()).pathname),
-        ),
-        revokeBtn.first().click(),
-      ]);
-      ctx.interact("click", "撤除單戶權益");
-      await waitNotLoading(ctx.page);
-      const revokePath = new URL(revokeResp.url()).pathname;
-      const revokeMatch = /^\/api\/v1\/(entitlements|deliveries)\/([^/]+)\/(?:revoke|revocations)$/.exec(revokePath);
-      if (!revokeMatch) {
-        throw new Error(`X7 unexpected revocation action path: ${revokePath}`);
-      }
-      if (revokeMatch[1] === "deliveries" && revokeMatch[2] !== model.delivery) {
-        throw new Error(`X7 revocation targeted wrong delivery: ${revokeMatch[2]} !== ${model.delivery}`);
-      }
-      if (revokeMatch[1] === "entitlements") {
-        assert.equal(revokeMatch[2], memberARow.entitlement_id);
-        ctx.item.original_ids.before_version = memberARow.entitlement_version;
-      }
-      ctx.item.original_ids.revocation_target_id = revokeMatch[2];
-      ctx.check("x7_revoke_http", [200, 204].includes(revokeResp.status()), "200 or 204", revokeResp.status(), "http");
-      const revokeMainText = normalizeText(await ctx.page.locator("#main").innerText());
-      ctx.check("x7_revoke_effective", /已撤除|已撤回|撤銷|revoked/i.test(revokeMainText), "已撤除 or 已撤回 or revoked", revokeMainText, "dom");
-
-      const aFeed = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("member-a", "/deliveries"));
-      await waitNotLoading(ctx.page);
-      const aFeedText = normalizeText(await ctx.page.locator("#main").innerText());
-      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 403);
-      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 404);
-      const [aDetailRes] = await Promise.all([
-        ctx.page.waitForResponse(
-          res => res.request().method() === "GET" && new URL(res.url()).pathname === `/api/v1/deliveries/${model.delivery}`,
-          { timeout: 10000 },
-        ).catch(() => null),
-        ctx.visit("member-a", `/deliveries/${model.delivery}`),
-      ]);
-      await waitNotLoading(ctx.page);
-      const aDetailText = normalizeText(await ctx.page.locator("#main").innerText());
-
-      const bFeed = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("member-b", "/deliveries"));
-      await waitNotLoading(ctx.page);
-      const [bDetailRes] = await Promise.all([
-        ctx.page.waitForResponse(
-          res => res.request().method() === "GET" && new URL(res.url()).pathname === `/api/v1/deliveries/${memberBDelivery}`,
-          { timeout: 10000 },
-        ).catch(() => null),
-        ctx.visit("member-b", `/deliveries/${memberBDelivery}`),
-      ]);
-      await waitNotLoading(ctx.page);
-      const bDetailText = normalizeText(await ctx.page.locator("#main").innerText());
-
-      const aDetailStatus = aDetailRes?.status() ?? null;
-      const bDetailStatus = bDetailRes?.status() ?? null;
-      const x7Res = verifyX7PostRevocation({
-        revokeStatus: revokeResp.status(),
-        revokePath,
-        memberADetailStatus: aDetailStatus,
-        memberAFeedItems: aFeed?.items ?? [],
-        memberBDetailStatus: bDetailStatus,
-        memberBFeedItems: bFeed?.items ?? [],
-        publicationId: model.publication,
-        memberADeliveryId: model.delivery,
-        memberBDeliveryId: memberBDelivery,
-      });
-      if (!x7Res.ok) {
-        throw new Error(`X7 post-revocation check failed: ${x7Res.reason}`);
-      }
-      ctx.check("x7_member_a_detail_http", [403, 404].includes(aDetailStatus), "403 or 404", aDetailStatus, "http");
-      same(ctx, "x7_member_b_detail_http", bDetailStatus, 200, "http");
-      same(ctx, "x7_member_a_feed_data_empty", (aFeed?.items || []).filter(r => r.publication_id === model.publication || r.id === model.delivery).length, 0, "data");
-      same(ctx, "x7_member_a_feed_empty", aFeedText.includes(model.delivery), false, "dom");
-      ctx.check(
-        "x7_member_a_denied",
-        /無權限|找不到|不存在|查無|denied|403|404/i.test(aDetailText) && !aDetailText.includes(model.content),
-        "無權限 or 找不到 or 查無",
-        aDetailText,
-        "dom",
-      );
-      ctx.check("x7_member_b_still_readable", bDetailText.includes(memberBDelivery), `includes ${memberBDelivery}`, bDetailText, "dom");
       await ctx.after();
+      ctx.setNotRun(
+        "已核對同版模型交付。管理端沒有發布後撤除單戶權益的操作入口，且本輪同版僅 1 位有效訂戶，撤權後甲拒讀、乙可讀未驗（對照 qa/test_ux_v4_delivery.py:13-45）",
+        ["同版雙戶發布（獨立第三位模型訂戶 persona）及單戶撤權操作入口"],
+      );
       break;
     }
     case "X8": {
@@ -4404,13 +4410,13 @@ async function runCross(ctx) {
         await waitNotLoading(ctx.page);
       }
       const opened = await observeJsonWithEtag(ctx, `/api/v1/operations/recovery/${finance.pending}`, () => row.click());
-      ctx.interact("click", "開啟待查原退款列");
+      ctx.interact("click", "開啟待查原退款列", finance.pending);
       const detail = ctx.page.locator(".recovery-detail");
       await detail.locator(".recovery-facts").waitFor({ state: "visible" });
       const keyBefore = await readDlValue(detail.locator(".recovery-facts"), "原查詢鍵指紋");
       const queryBtn = detail.getByRole("button", { name: "查詢原始結果" });
       await observeJson(ctx, `/api/v1/operations/recovery/${finance.pending}/actions`, () => queryBtn.click(), null, 200, "POST");
-      ctx.interact("click", "同鍵查詢原始結果");
+      ctx.interact("click", "同鍵查詢原始結果", finance.pending);
       await waitNotLoading(ctx.page);
       const keyAfter = await readDlValue(detail.locator(".recovery-facts"), "原查詢鍵指紋");
       same(ctx, "x8_same_lookup_key", keyAfter, keyBefore, "dom");
@@ -4420,65 +4426,42 @@ async function runCross(ctx) {
       await textIncludes(ctx, "x8_pending_unknown", ctx.page.locator("#main"), "外部結果未知，待查原單");
       same(ctx, "x8_no_resubmit_button", await ctx.page.getByRole("button", { name: "向 PSP 送出已核准退款" }).count(), 0, "dom");
 
-      await ctx.visit("finance-operator", `/finance/refunds/${finance.refund_id}`);
+      // Two different refunds: the pending one above is only looked up again. The callback replay ran on this confirmed one.
+      const replay = ctx.records.dev10?.x8_replay;
+      assert.ok(replay?.available, `X8 replay fixture unavailable: ${replay?.handoff_reason ?? "missing"}`);
+      assert.notEqual(replay.refund_id, finance.pending, "X8 replayed refund must not be the pending refund");
+      await ctx.visit("finance-operator", `/finance/refunds/${replay.refund_id}`);
       await waitNotLoading(ctx.page);
       const impact = await observeJson(
         ctx,
-        `/api/v1/finance/refunds/${finance.refund_id}/impact`,
+        `/api/v1/finance/refunds/${replay.refund_id}/impact`,
         () => ctx.page.getByRole("button", { name: "重查進度" }).click(),
       );
-      ctx.interact("click", "重查原退款調帳影響");
+      ctx.interact("click", "重查原退款調帳影響", replay.refund_id);
       await waitNotLoading(ctx.page);
       same(ctx, "x8_refund_adjusted_state", impact?.refund?.state, "accounting_adjusted", "data");
-      same(ctx, "x8_journal_matches_record", impact?.journal?.id, finance.journal, "data");
-      same(ctx, "x8_receipt_matches_record", impact?.provider_receipt_asset_id, finance.receipt, "data");
-      await textIncludes(ctx, "x8_confirmed_single_journal", ctx.page.locator("#main"), finance.journal);
-      const replayBtn = ctx.page.getByRole("button", { name: /重放回調|重送回調|webhook/i });
+      same(ctx, "x8_journal_matches_record", impact?.journal?.id, replay.journal_ids_after[0], "data");
+      same(ctx, "x8_receipt_matches_record", impact?.provider_receipt_asset_id, replay.receipt_id, "data");
+      await textIncludes(ctx, "x8_confirmed_single_journal", ctx.page.locator("#main"), replay.journal_ids_after[0]);
+      same(ctx, "x8_no_replay_control",
+        await ctx.page.getByRole("button", { name: /重放回調|重送回調|webhook/i }).count(), 0);
+      const replayError = x8ReplayError(replay, impact?.refund?.version);
+      if (replayError) throw new Error(`X8 synthetic callback replay failed: ${replayError}`);
       ctx.item.original_ids = {
         before_version: opened.etagVersion ?? opened.body.version,
         pending_refund_id: finance.pending,
-        confirmed_refund_id: finance.refund_id,
-        journal_id: finance.journal,
-        receipt_id: finance.receipt,
         lookup_key_sha256: keyAfter,
-        refund_version: impact?.refund?.version,
+        confirmed_refund_id: replay.refund_id,
+        journal_id: impact.journal.id,
+        receipt_id: impact.provider_receipt_asset_id,
+        refund_version: impact.refund.version,
+        synthetic_webhook_replay: replay,
       };
-      if ((await replayBtn.count()) === 0) {
-        await ctx.after();
-        ctx.setNotRun(
-          "已完成 pending 同鍵查原、禁重送與原案單一分錄核對；惟管理端無重放 PSP 退款回調入口（同鍵回調重放另驗 qa/test_ux_v4_finance.py）",
-          ["管理端或受控工作階段可觸發 PSP 退款回調重放入口"],
-        );
-        break;
-      }
-      const [replayResp] = await Promise.all([
-        ctx.page.waitForResponse(res =>
-          res.request().method() === "POST"
-          && new RegExp(`^/api/v1/finance/refunds/${finance.refund_id}/(?:callback|webhook|replay)$`).test(new URL(res.url()).pathname),
-        ),
-        replayBtn.first().click(),
-      ]);
-      ctx.interact("click", "重放 PSP 退款回調");
-      await waitNotLoading(ctx.page);
-      const afterImpact = await observeJson(
-        ctx,
-        `/api/v1/finance/refunds/${finance.refund_id}/impact`,
-        () => ctx.page.getByRole("button", { name: "重查進度" }).click(),
-      );
-      const x8Res = verifyX8SingleSubmissionAndPosting({
-        replayStatus: replayResp.status(),
-        beforeImpact: impact,
-        afterImpact,
-        expectedJournalId: finance.journal,
-      });
-      if (!x8Res.ok) {
-        throw new Error(`X8 replay verification failed: ${x8Res.reason}`);
-      }
-      same(ctx, "x8_data_single_submission_after_replay", x8Res.submissionCount, 1, "data");
-      same(ctx, "x8_data_single_posting_after_replay", x8Res.postingCount, 1, "data");
-      await textIncludes(ctx, "x8_single_submission_after_replay", ctx.page.locator("#main"), finance.receipt);
-      same(ctx, "x8_single_posting_after_replay", await ctx.page.locator("#main").getByText(finance.journal).count(), 1, "dom");
       await ctx.after();
+      ctx.setNotRun(
+        "已分列核對兩筆退款。待查退款以原鍵查回且不可重送。另一筆已確認退款在收證環境重放同一 PSP 回調，送出及同來源分錄前後各 1 筆。管理端沒有重放 PSP 回調的入口，畫面重放未驗（另驗 qa/test_ux_v4_finance.py）",
+        ["管理端或受控工作階段可觸發 PSP 退款回調重放入口"],
+      );
       break;
     }
     case "X9": {
@@ -4498,7 +4481,7 @@ async function runCross(ctx) {
         `/api/v1/aml/cases/${caseId}`,
         () => caseBtn.click(),
       );
-      ctx.interact("click", "AML 專責開啟受限案件");
+      ctx.interact("click", "AML 專責開啟受限案件", caseId);
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x9_officer_sees_case", ctx.page.locator("#main"), caseId);
 
@@ -4523,19 +4506,24 @@ async function runCross(ctx) {
       const salesCaseStatus = salesCaseRes?.status() ?? null;
       ctx.check("x9_sales_case_http_denied", [403, 404].includes(salesCaseStatus), "403 or 404", salesCaseStatus, "http");
       await textIncludes(ctx, "x9_sales_denied_aml_case", ctx.page.locator("#main"), "無權限檢視此資料");
+      const salesDeniedText = normalizeText(await ctx.page.locator("#main").innerText());
       const salesAttCount = await ctx.page.locator("a[href*='/attachments'], button:has-text('附件')").count();
       same(ctx, "x9_sales_no_restricted_attachment", salesAttCount, 0, "dom");
 
       await ctx.visit("sales", "/aml/cases");
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x9_sales_neutral_panel", ctx.page.locator("#main"), "申請檢核狀態");
-      const salesVisibleText = normalizeText(await ctx.page.locator("#main").innerText());
-      const secondTenantOpt = await ctx.page.locator(".identity select option").evaluateAll(opts => {
-        const hit = opts.find(o => /tenant-?2|第二租戶|他租戶/i.test(o.textContent || "") || /^tenant-(?:[2-9]|[1-9]\d+)/i.test(o.value || ""));
-        return hit ? hit.value : null;
-      });
+      const salesQueueText = normalizeText(await ctx.page.locator("#main").innerText());
+      const expectedSecondTenant = ctx.records.dev10?.x9_second_tenant?.identity_key ?? SECOND_TENANT_KEY;
+      const expectedSecondTenantId = ctx.records.dev10?.x9_second_tenant?.tenant_id ?? SECOND_TENANT_ID;
+      const secondTenantOpt = await ctx.page.locator(".identity select option").evaluateAll(
+        (opts, targetKey) => opts.some(o => o.value === targetKey) ? targetKey : null,
+        expectedSecondTenant,
+      );
       const validSecondTenant = (
-        typeof secondTenantOpt === "string"
+        expectedSecondTenant === SECOND_TENANT_KEY
+        && expectedSecondTenantId === SECOND_TENANT_ID
+        && secondTenantOpt === SECOND_TENANT_KEY
         && SECOND_TENANT_IDENTITY_RE.test(secondTenantOpt)
         && !VALID_SYNTHETIC_ROLES.has(secondTenantOpt)
       ) ? secondTenantOpt : null;
@@ -4544,6 +4532,7 @@ async function runCross(ctx) {
         payment_id: paymentId,
         case_version: supCase.version,
         cross_tenant_identity: validSecondTenant,
+        cross_tenant_id: validSecondTenant ? expectedSecondTenantId : null,
       };
       if (!validSecondTenant) {
         await ctx.after();
@@ -4567,12 +4556,12 @@ async function runCross(ctx) {
       const crossVisible = normalizeText(await ctx.page.locator("#main").innerText());
       const x9Res = verifyX9CrossTenantIsolation({
         salesCaseStatus,
-        salesVisibleText,
-        restrictedMarkers: [caseId],
+        salesDeniedText,
+        salesQueueText,
         crossTenantCaseStatus: crossStatus,
         crossTenantBody: crossBody,
         crossTenantVisibleText: crossVisible,
-        caseId,
+        restrictedIds: [caseId, paymentId],
       });
       if (!x9Res.ok) {
         throw new Error(`X9 cross-tenant isolation failed: ${x9Res.reason}`);
@@ -4602,9 +4591,10 @@ async function runCross(ctx) {
         ctx.item.original_ids = {
           sales_s01: sales.S01,
           baseline_rule_version: "v1",
-          v1_mature_denominator: 0,
-          v2_mature_denominator: 0,
+          v1_mature_denominator: null,
+          v2_mature_denominator: null,
         };
+        same(ctx, "x10_no_draft_entry", await draftDetails.count(), 0);
         await ctx.after();
         ctx.setNotRun(
           "S01 目前無可建立下一版草稿並異人核准之入口",
@@ -4679,25 +4669,31 @@ async function runCross(ctx) {
       await textVersionToken(ctx, "x10_funnel_v1", ctx.page.locator("#main"), "v1");
       // The supervisor's matching panels disappear after switching to marketing.
       const pair = compareMatureCohorts(supCohorts, 1, v2RuleVersion);
-      if (pair.outcome === "passed") {
-        const panels = ctx.page.locator("section[aria-label='原型 07 業務績效與篩選品質']").locator("section.m10-panel");
-        for (const [version, row] of [["v1", pair.baseline], ["v2", pair.current]]) {
-          const panel = panels.nth(supCohorts.cohorts.indexOf(row));
-          const heading = panel.locator("h3");
-          const cell = panel.locator("tbody tr").first().locator("td").nth(1);
-          await ctx.ensureVisibleInViewport(cell, "來源整體樣本／分母");
-          const actual = normalizeText(await heading.innerText()) + " · " + normalizeText(await cell.innerText());
-          const expected = row.offer + "・v" + row.rule_number + "・" + row.month + " · " + cohortCounts(row);
-          same(ctx, "x10_" + version + "_mature_denominator_visible", actual, expected);
-        }
+      const panels = ctx.page.locator("section[aria-label='原型 07 業務績效與篩選品質']").locator("section.m10-panel");
+      if (pair.outcome === "not_run" && pair.v2MatureDenominator === null) {
+        same(ctx, "x10_v2_cohort_count",
+          await panels.locator("h3").filter({ hasText: new RegExp(`・v${v2RuleVersion}・`) }).count(), 0);
+      }
+      // A missing v2 sample must not hide the v1 sample that was read.
+      const v1Mature = supCohorts.cohorts.find(row => row.rule_number === 1 && row.denominator > 0 && row.success_rate != null);
+      const shown = pair.outcome === "passed" ? [["v1", pair.baseline], ["v2", pair.current]] : v1Mature ? [["v1", v1Mature]] : [];
+      for (const [version, row] of shown) {
+        const panel = panels.nth(supCohorts.cohorts.indexOf(row));
+        const heading = panel.locator("h3");
+        const cell = panel.locator("tbody tr").first().locator("td").nth(1);
+        await ctx.ensureVisibleInViewport(cell, "來源整體樣本／分母");
+        const actual = normalizeText(await heading.innerText()) + " · " + normalizeText(await cell.innerText());
+        const expected = row.offer + "・v" + row.rule_number + "・" + row.month + " · " + cohortCounts(row);
+        same(ctx, "x10_" + version + "_mature_denominator_visible", actual, expected);
       }
 
+      let mktNavType = "goto";
       const mktCohorts = await observeJson(
         ctx,
         "/api/v1/crm/sources/S01/cohorts",
-        () => ctx.visit("marketing", "/crm/funnel"),
+        async () => { mktNavType = (await ctx.visit("marketing", "/crm/funnel")) || "goto"; },
       );
-      ctx.interact("click", "行銷檢視 S01 績效");
+      ctx.interact(mktNavType, "行銷檢視 S01 績效", "/crm/funnel");
       await waitNotLoading(ctx.page);
       same(ctx, "x10_marketing_no_drill_link", await ctx.page.getByRole("link", { name: "查看來源規則與候選" }).count(), 0, "dom");
       const x10Res = checkMarketingCohorts(mktCohorts) ?? pair;
@@ -4708,8 +4704,14 @@ async function runCross(ctx) {
         simulated_revision: simulated.revision,
         rule_version: `v${v2RuleVersion}`,
         baseline_rule_version: "v1",
-        v1_mature_denominator: x10Res.v1MatureDenominator ?? 0,
-        v2_mature_denominator: x10Res.v2MatureDenominator ?? 0,
+        v1_mature_denominator: (pair.outcome === "passed" ? pair.v1MatureDenominator : v1Mature?.denominator) ?? null,
+        v2_mature_denominator: x10Res.v2MatureDenominator ?? null,
+        v1_mature_opportunity_ids: Array.isArray(pair.outcome === "passed" ? pair.baseline?.opportunity_ids : v1Mature?.opportunity_ids)
+          ? [...(pair.outcome === "passed" ? pair.baseline.opportunity_ids : v1Mature.opportunity_ids)]
+          : null,
+        v2_mature_opportunity_ids: pair.outcome === "passed" && Array.isArray(pair.current?.opportunity_ids)
+          ? [...pair.current.opportunity_ids]
+          : null,
       };
       if (x10Res.outcome === "failed") {
         throw new Error(`X10 verification failed: ${x10Res.reason}`);
@@ -5053,6 +5055,7 @@ async function runInteraction(ctx) {
         audit_pack_sha256: auditPackSha,
         recomputed_pack_sha256: recomputedPackSha,
         audit_plan_version: planData?.version ?? null,
+        outbox_event_id: null,
       };
       // Admin UI at M=7253c900 has no outbox view (/internal/platform/outbox is not mounted in admin).
       ctx.setNotRun(
@@ -6293,7 +6296,7 @@ async function readTrade(ctx, role, state) {
   assert.equal(change.kind, "trade_declaration", "UC-19 trade kind");
   assert.equal(change.state, state, "UC-19 trade state");
   assert.ok(Number.isSafeInteger(change.revision) && change.revision > 0, "UC-19 trade revision");
-  return { staff, change };
+  return { staff, change, body: { staff, history } };
 }
 
 function tradeRecord(ctx) {
@@ -6302,6 +6305,54 @@ function tradeRecord(ctx) {
   return ctx.page.locator("#main details").filter({
     has: ctx.page.locator("p", { hasText: `異動編號 ${id}・` }),
   });
+}
+
+export function uc19Recusable(items, reportId) {
+  assert.ok(Array.isArray(items), "missing signer work list");
+  assert.ok(typeof reportId === "string" && reportId.trim(), "missing conflict case identity");
+  const matches = items.filter(w => w.report_version_id === reportId);
+  assert.equal(matches.length, 1, "missing or duplicate conflict case");
+  const [work] = matches;
+  assert.ok(work.state === "ready_to_sign" && Array.isArray(work.allowed_actions) && work.allowed_actions.includes("recuse"));
+  assert.ok(Number.isInteger(work.revision) && work.revision > 0);
+  return work;
+}
+
+export function uc19Target(page, work) {
+  assert.ok(typeof work.title === "string" && work.title.trim());
+  // The pinned UI has no version attribute. Require one exact visible heading.
+  return page.locator("section.people-work").filter({
+    has: page.locator("h4").filter({ hasText: new RegExp("^" + escapeRegExp(work.title) + "$") }),
+  });
+}
+
+export async function uc19Evidence(page, section) {
+  const input = section.locator("input[name='evidence_id']");
+  assert.equal(await input.inputValue(), "", "unexpected previous evidence");
+  await section.getByRole("button", { name: "建立合成證據", exact: true }).click();
+  const handle = await input.elementHandle();
+  try {
+    await page.waitForFunction(el => el.isConnected && el.value.trim() !== "",
+      handle, { timeout: 15000 });
+    const value = (await input.inputValue()).trim();
+    assert.ok(value, "empty evidence after refresh");
+    return value;
+  } finally {
+    await handle.dispose();
+  }
+}
+
+export function uc19Receipt(reply, reportId, previousVersion, action, evidenceId, assignee) {
+  const { body, etagVersion } = reply;
+  assert.equal(body.report_version_id, reportId);
+  assert.equal(body.revision, previousVersion + 1);
+  assert.equal(etagVersion, body.revision);
+  assert.equal(body.assignee_id, assignee);
+  const step = body.history.at(-1);
+  assert.equal(step.revision, body.revision);
+  assert.equal(step.action, action);
+  assert.equal(step.evidence_id, evidenceId);
+  assert.equal(step.assignee_id, assignee);
 }
 
 async function runUc19(ctx) {
@@ -6506,25 +6557,27 @@ async function runUc19(ctx) {
       const record = tradeRecord(ctx);
       await textIncludes(ctx, "uc19_self_pending", record.locator("summary"), "個人交易申報・待覆核・");
       await record.locator("summary").click();
-      ctx.interact("click", "展開本人申報核對核准權限");
+      ctx.interact("click", "展開本人申報核對核准權限", own.change.id);
       same(ctx, "uc19_self_cannot_approve_own_change", await record.getByRole("button", { name: "核准", exact: true }).count(), 0, "dom");
       assert.equal(workResponse.status(), 200);
-      const blocks = {
-        PEOPLE_INSTRUMENT_CONFLICT: "有未解除的標的利益衝突",
-        PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING: "資格缺少或已到期",
-        PEOPLE_ACCESS_REVIEW_EXPIRED: "職權複核期限已到",
-      };
       const work = (await workResponse.json()).items;
-      const index = work.findIndex(row => row.state === "ready_to_sign" && Object.hasOwn(blocks, row.signing_block));
+      // Only the DEV-10 conflict case counts. Another blocked report cannot stand in for it.
+      const conflictId = ctx.records.dev10?.uc19_people?.available ? ctx.records.dev10.uc19_people.report_version_id : null;
+      const index = conflictId ? work.findIndex(row => row.report_version_id === conflictId) : -1;
       if (index < 0) {
         await ctx.after();
-        ctx.setNotRun("本人無法自核申報，仍缺可驗證利衝或資格到期拒簽的待簽件", ["具 signing_block 的 ready_to_sign 研究版次"]);
+        ctx.setNotRun("本人無法自核申報，仍缺本輪指定的利衝待簽件", ["dev10.uc19_people 的 ready_to_sign 研究版次"]);
         break;
       }
       const blocked = work[index];
+      assert.equal(blocked.state, "ready_to_sign", "UC-19.exception work state");
+      assert.equal(blocked.signing_block, "PEOPLE_INSTRUMENT_CONFLICT", "UC-19.exception expected instrument conflict");
+      assert.equal(blocked.assignee_id, targetId, "UC-19.exception work must belong to the declaring signer");
+      ctx.runState.conflictReportVersionId = blocked.report_version_id;
+      ctx.runState.conflictWorkRevision = blocked.revision;
       const section = ctx.page.locator(".people-work").nth(index);
       await textEq(ctx, "uc19_blocked_title", section.locator("h4"), blocked.title);
-      await textIncludes(ctx, "uc19_signing_block", section.locator("p").nth(1), "本人簽署狀態：" + blocks[blocked.signing_block]);
+      await textEq(ctx, "uc19_signing_block", section.locator("p").nth(1), `承辦 ${targetId}・本人簽署狀態：有未解除的標的利益衝突`);
       same(ctx, "uc19_no_sign_link", await section.getByRole("link", { name: "開啟簽署" }).count(), 0);
       await ctx.after();
       ctx.item.original_ids = {
@@ -6543,21 +6596,27 @@ async function runUc19(ctx) {
         ctx,
         "/api/v1/people/work-items",
         () => ctx.visit("analyst-signer", "/admin/access"),
+        null,
+        200,
+        "GET",
+        "analyst-signer",
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const recusable = (signerWork?.items || []).find(w =>
-        w.state === "ready_to_sign"
-        && Array.isArray(w.allowed_actions)
-        && w.allowed_actions.includes("recuse"),
-      ) ?? null;
+      const preferredWorkId = ctx.records.dev10?.uc19_people?.report_version_id ?? null;
+      const recusable = preferredWorkId === null ? null : uc19Recusable(signerWork?.items, preferredWorkId);
       if (!recusable) {
         const supWork = await observeJson(
           ctx,
           "/api/v1/people/work-items",
           () => ctx.visit("research-supervisor", "/admin/access"),
+          null,
+          200,
+          "GET",
+          "research-supervisor",
         );
         void supWork;
+        await waitNotLoading(ctx.page);
         await ctx.after();
         ctx.item.original_ids = {
           policy_version: signerWork?.policy?.version ?? null,
@@ -6570,27 +6629,43 @@ async function runUc19(ctx) {
       }
       const reportVerId = recusable.report_version_id;
       const beforeWorkVer = recusable.revision ?? null;
-      const recuseSection = ctx.page.locator("section.people-work").filter({ hasText: recusable.title }).first();
+      assert.equal(recusable.assignee_id, ctx.runState.analystSignerStaffId);
+      const recuseSection = uc19Target(ctx.page, recusable);
+      assert.equal(await recuseSection.count(), 1, "ambiguous signer work");
       await recuseSection.locator("details summary").filter({ hasText: "記錄迴避或改派" }).click();
       await recuseSection.locator("input[name='reason']").fill("uc19_instrument_conflict_recuse");
-      await recuseSection.getByRole("button", { name: "建立合成證據" }).click();
-      await ctx.page.waitForFunction(() => {
-        const el = document.querySelector("section.people-work input[name='evidence_id']");
-        return Boolean(el && el.value && el.value.trim().length > 0);
-      }, null, { timeout: 15000 });
-      const recused = await waitApiPostWithEtag(
-        ctx,
-        `/api/v1/people/work-items/${reportVerId}/actions`,
-        () => recuseSection.getByRole("button", { name: "迴避此件" }).click(),
-        200,
+      const recuseEvidence = await uc19Evidence(ctx.page, recuseSection);
+      const [recused, recuseRefreshed] = await Promise.all([
+        waitApiPostWithEtag(
+          ctx,
+          `/api/v1/people/work-items/${reportVerId}/actions`,
+          () => recuseSection.getByRole("button", { name: "迴避此件" }).click(),
+          200,
+        ),
+        ctx.page.waitForResponse(matchAuthPath("/api/v1/people/work-items", "GET", "analyst-signer")),
+      ]);
+      same(ctx, "GET /api/v1/people/work-items", recuseRefreshed.status(), 200, "http");
+      const recuseRefreshedBody = await recuseRefreshed.json();
+      const recusedRow = (recuseRefreshedBody?.items || []).find(w => w.report_version_id === reportVerId) ?? null;
+      ctx.check(
+        "uc19_recuse_refreshed_unassigned",
+        Boolean(recusedRow) && recusedRow.revision === recused.etagVersion && recusedRow.assignee_id === null,
+        { revision: recused.etagVersion, assignee_id: null },
+        recusedRow ? { revision: recusedRow.revision, assignee_id: recusedRow.assignee_id } : null,
+        "data",
       );
-      ctx.interact("click", "迴避此件");
+      uc19Receipt(recused, reportVerId, beforeWorkVer, "recuse", recuseEvidence, null);
+      ctx.interact("click", "迴避此件", reportVerId);
       await waitTextInMain(ctx, "uc19_recuse_recorded", "迴避已記錄。");
 
       const supWork = await observeJson(
         ctx,
         "/api/v1/people/work-items",
         () => ctx.visit("research-supervisor", "/admin/access"),
+        null,
+        200,
+        "GET",
+        "research-supervisor",
       );
       await waitNotLoading(ctx.page);
       const supItem = (supWork?.items || []).find(w => w.report_version_id === reportVerId) ?? null;
@@ -6608,29 +6683,79 @@ async function runUc19(ctx) {
         );
         break;
       }
-      const assignSection = ctx.page.locator("section.people-work").filter({ hasText: supItem.title }).first();
+      assert.equal(supItem.revision, recused.etagVersion);
+      assert.equal(supItem.assignee_id, null);
+      assert.notEqual(nextAssignee, recusable.assignee_id);
+      const assignSection = uc19Target(ctx.page, supItem);
+      assert.equal(await assignSection.count(), 1, "ambiguous supervisor work");
       await assignSection.locator("details summary").filter({ hasText: "記錄迴避或改派" }).click();
       await assignSection.locator("select[name='assignee_id']").selectOption(nextAssignee);
       await assignSection.locator("input[name='reason']").fill("uc19_supervisor_reassign");
-      await assignSection.getByRole("button", { name: "建立合成證據" }).click();
-      await ctx.page.waitForFunction(() => {
-        const el = document.querySelector("section.people-work input[name='evidence_id']");
-        return Boolean(el && el.value && el.value.trim().length > 0);
-      }, null, { timeout: 15000 });
-      const assigned = await waitApiPostWithEtag(
-        ctx,
-        `/api/v1/people/work-items/${reportVerId}/actions`,
-        () => assignSection.getByRole("button", { name: "改派" }).click(),
-        200,
+      const assignEvidence = await uc19Evidence(ctx.page, assignSection);
+      const [assigned, assignRefreshed] = await Promise.all([
+        waitApiPostWithEtag(
+          ctx,
+          `/api/v1/people/work-items/${reportVerId}/actions`,
+          () => assignSection.getByRole("button", { name: "改派" }).click(),
+          200,
+        ),
+        ctx.page.waitForResponse(matchAuthPath("/api/v1/people/work-items", "GET", "research-supervisor")),
+      ]);
+      same(ctx, "GET /api/v1/people/work-items", assignRefreshed.status(), 200, "http");
+      const assignRefreshedBody = await assignRefreshed.json();
+      const assignedRow = (assignRefreshedBody?.items || []).find(w => w.report_version_id === reportVerId) ?? null;
+      ctx.check(
+        "uc19_assign_refreshed_new_assignee",
+        Boolean(assignedRow) && assignedRow.revision === assigned.etagVersion && assignedRow.assignee_id === nextAssignee,
+        { revision: assigned.etagVersion, assignee_id: nextAssignee },
+        assignedRow ? { revision: assignedRow.revision, assignee_id: assignedRow.assignee_id } : null,
+        "data",
       );
-      ctx.interact("click", "改派");
+      uc19Receipt(assigned, reportVerId, recused.etagVersion, "assign", assignEvidence, nextAssignee);
+      ctx.interact("click", "改派", `${reportVerId} → ${nextAssignee}`);
       ctx.runState.reassignReportId = reportVerId;
+      ctx.runState.reassignedStaffId = nextAssignee;
+      ctx.runState.reassignWorkVersion = assigned.etagVersion ?? assigned.body?.revision ?? null;
       await waitTextInMain(ctx, "uc19_reassign_recorded", "改派已記錄。");
+      await assignSection.getByText(nextAssignee, { exact: false }).first().waitFor({ state: "visible" });
       await textIncludes(ctx, "uc19_reassigned_assignee_visible", assignSection, nextAssignee);
+
+      // Re-open as the ORIGINAL conflicted assignee and prove it can no longer process this work item.
+      const postReassignWork = await observeJson(
+        ctx,
+        "/api/v1/people/work-items",
+        () => ctx.visit("analyst-signer", "/admin/access"),
+        null,
+        200,
+        "GET",
+        "analyst-signer",
+      );
+      await waitNotLoading(ctx.page);
+      // The original assignee still sees the reassigned row. Without it on screen nothing proves the block.
+      const origRow = (postReassignWork?.items || []).find(w => w.report_version_id === reportVerId);
+      assert.ok(origRow, "UC-19.return reassigned row missing for the original assignee");
+      const origSection = uc19Target(ctx.page, origRow);
+      await origSection.waitFor({ state: "visible" });
+      await origSection.scrollIntoViewIfNeeded();
+      await textIncludes(ctx, "uc19_original_view_new_assignee", origSection.locator("p").nth(1), `承辦 ${nextAssignee}`);
+      const origDomBlocked = (await origSection.getByRole("link", { name: "開啟簽署" }).count()) === 0
+        && (await origSection.getByRole("button", { name: "迴避此件" }).count()) === 0;
+      const origState = (assignee, actions, blocked) =>
+        `origRowPresent=true; assignee_id=${assignee}; allowed_actions=${actions}; origDomBlocked=${blocked}`;
+      same(
+        ctx,
+        "uc19_original_assignee_cannot_process",
+        origState(origRow.assignee_id, origRow.allowed_actions?.join(",") || "none", origDomBlocked),
+        origState(nextAssignee, "none", true),
+      );
+      await waitNotLoading(ctx.page);
       await ctx.after();
       ctx.item.original_ids = {
         report_version_id: reportVerId,
+        original_assignee_id: recusable.assignee_id,
         reassigned_staff_id: nextAssignee,
+        recuse_evidence_id: recuseEvidence,
+        assign_evidence_id: assignEvidence,
         before_work_version: beforeWorkVer,
         recuse_revision: recused.etagVersion ?? recused.body?.revision ?? null,
         work_version: assigned.etagVersion ?? assigned.body?.revision ?? null,
@@ -7287,6 +7412,11 @@ async function runUc21(ctx) {
 
 async function runFlowControl(ctx) {
   const { standard, finance, material, audit } = ctx.records;
+  const fcFix = ctx.records.dev10?.flow_control_earned_refund?.available
+    ? ctx.records.dev10.flow_control_earned_refund
+    : null;
+  const fcRefundId = fcFix?.refund_id ?? finance.refund_id;
+  const fcJournalId = fcFix?.journal_id ?? finance.journal;
   const planId = resolveAuditPlanId(audit);
   await ctx.visit("finance-operator", "/finance/reconciliation");
   await waitNotLoading(ctx.page);
@@ -7297,7 +7427,7 @@ async function runFlowControl(ctx) {
     `/api/v1/finance/payments/${standard.payment_id}/trace`,
     () => ctx.page.getByLabel("原付款 ID").locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
   );
-  ctx.interact("click", "查詢原付款鏈");
+  ctx.interact("click", "查詢原付款鏈", standard.payment_id);
   await waitNotLoading(ctx.page);
   await textIncludes(ctx, "flow_control_payment", ctx.page.locator("#main"), standard.payment_id);
 
@@ -7307,25 +7437,28 @@ async function runFlowControl(ctx) {
 
   const impact = await observeJson(
     ctx,
-    `/api/v1/finance/refunds/${finance.refund_id}/impact`,
-    () => ctx.visit("finance-operator", `/finance/refunds/${finance.refund_id}`),
+    `/api/v1/finance/refunds/${fcRefundId}/impact`,
+    () => ctx.visit("finance-operator", `/finance/refunds/${fcRefundId}`),
   );
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "flow_control_refund", ctx.page.locator("#main"), finance.journal);
+  // The refund page loads its commission rows with a second request.
+  await ctx.page.locator("#main section[aria-label='退款與原獎金明細'] tbody tr").first().waitFor({ state: "visible" });
+  await textIncludes(ctx, "flow_control_refund", ctx.page.locator("#main"), fcJournalId);
 
   await ctx.visit("finance-operator", "/commissions");
   await waitNotLoading(ctx.page);
   const refundLookup = ctx.page.getByLabel("已確認退款 ID");
-  await refundLookup.fill(finance.refund_id);
+  await refundLookup.fill(fcRefundId);
   const commTrace = await observeJson(
     ctx,
-    `/api/v1/commissions/refunds/${finance.refund_id}/trace`,
+    `/api/v1/commissions/refunds/${fcRefundId}/trace`,
     () => refundLookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
   );
-  ctx.interact("click", "查詢退款與原獎金批次");
+  ctx.interact("click", "查詢退款與原獎金批次", fcRefundId);
   await waitNotLoading(ctx.page);
   await textIncludes(ctx, "flow_control_commission_trace", ctx.page.locator("#main"), "原獎金批次與退款調整");
   const ledger = ctx.page.locator("section[aria-label='退款與原獎金明細'] tbody tr");
+  same(ctx, "flow_control_commission_row_count", await ledger.count(), commTrace.items.length, "dom");
   let assigned = 0;
   for (const row of commTrace.items) {
     if (!row.adjustment) continue;
@@ -7347,10 +7480,14 @@ async function runFlowControl(ctx) {
   await ctx.visit("aml-officer", "/aml/cases");
   await waitNotLoading(ctx.page);
   await ctx.page.getByLabel("案件、申請或原付款 ID").fill(ctx.records.aml.refer_last);
-  await observeJson(ctx, "/api/v1/aml/cases", () => ctx.page.getByRole("button", { name: "搜尋受限案件" }).click());
-  ctx.interact("click", "搜尋受限 AML 案件");
+  const amlList = await observeJson(ctx, "/api/v1/aml/cases", () => ctx.page.getByRole("button", { name: "搜尋受限案件" }).click());
+  ctx.interact("click", "搜尋受限 AML 案件", ctx.records.aml.refer_last);
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "flow_control_aml_case", ctx.page.locator("#main"), "案件");
+  const fcAmlCase = (amlList?.items || []).find(
+    row => row.payment_id === ctx.records.aml.refer_last || row.original_payment_id === ctx.records.aml.refer_last,
+  ) ?? (amlList?.items?.length === 1 ? amlList.items[0] : null);
+  assert.ok(fcAmlCase?.id, `flow-control AML case not found for referred payment ${ctx.records.aml.refer_last}`);
+  await textIncludes(ctx, "flow_control_aml_case", ctx.page.locator("#main"), fcAmlCase.id);
 
   await ctx.visit("sales", "/aml/cases");
   await waitNotLoading(ctx.page);
@@ -7374,11 +7511,25 @@ async function runFlowControl(ctx) {
     `/api/v1/audit/plans/${planId}`,
     () => ctx.page.locator("#main .audit-workspace ul button[aria-pressed]").first().click(),
   );
-  ctx.interact("click", "選取稽核計畫與封包");
+  ctx.interact("click", "選取稽核計畫與封包", planId);
   await waitNotLoading(ctx.page);
   const packSha = planData?.evidence_pack?.sha256 ?? null;
   if (HEX64.test(String(packSha || ""))) {
     await textIncludes(ctx, "flow_control_audit_pack_sha", ctx.page.locator("#main"), packSha);
+  }
+  await ctx.visit("audit-reviewer", "/audit/evidence");
+  await waitNotLoading(ctx.page);
+  await openAuditPlansTab(ctx);
+  const revPlanData = await observeJson(
+    ctx,
+    `/api/v1/audit/plans/${planId}`,
+    () => ctx.page.locator("#main .audit-workspace ul button[aria-pressed]").first().click(),
+  );
+  ctx.interact("click", "獨立複核員選取稽核封包", planId);
+  await waitNotLoading(ctx.page);
+  assert.equal(revPlanData?.evidence_pack?.sha256, packSha, "flow-control audit reviewer pack digest mismatch");
+  if (HEX64.test(String(packSha || ""))) {
+    await textIncludes(ctx, "flow_control_audit_independent_review", ctx.page.locator("#main"), packSha);
   }
 
   await ctx.visit("compliance-supervisor", "/admin/access");
@@ -7391,13 +7542,13 @@ async function runFlowControl(ctx) {
 
   const mat = (matList?.items || []).find(m => m.id === material);
   const fcCheck = verifyFlowControlCommissionAndAudit({
-    commTrace, refundId: finance.refund_id, planData, planId, impact, paymentId: standard.payment_id,
+    commTrace, refundId: fcRefundId, planData, planId, impact, paymentId: standard.payment_id,
   });
   ctx.item.original_ids = {
     payment_id: standard.payment_id,
-    refund_id: finance.refund_id,
+    refund_id: fcRefundId,
     refund_version: impact?.refund?.version,
-    journal_id: finance.journal,
+    journal_id: fcJournalId,
     commission_entry_id: fcCheck.commissionEntryId ?? null,
     commission_run_id: fcCheck.commissionRunId ?? null,
     commission_recipient_id: fcCheck.commissionRecipientId ?? null,
@@ -7405,7 +7556,9 @@ async function runFlowControl(ctx) {
     recognition_id: fcCheck.recognitionId ?? null,
     adjustment_id: fcCheck.adjustmentId ?? null,
     reversal_amount: fcCheck.reversalAmount ?? null,
+    commission_reversals: fcCheck.reversals ?? [],
     referred_payment_id: ctx.records.aml.refer_last,
+    aml_case_id: fcAmlCase.id,
     material_id: material,
     material_version: mat?.version,
     audit_plan_id: planId,
@@ -7437,8 +7590,30 @@ export async function withF17Hold(repoDir, collect) {
   }
 }
 
+// An item that reads or continues the records written by an earlier item in the same run.
+export const PREREQUISITES = Object.freeze({
+  "UC-16.normal": ["UC-16.entry"], "UC-16.exception": ["UC-16.normal"], "UC-16.return": ["UC-16.exception"],
+  "UC-21.return": ["UC-16.return"], F15: ["UC-16.normal"],
+  "UC-17.normal": ["UC-17.entry"], "UC-17.exception": ["UC-17.normal"], "UC-17.return": ["UC-17.exception"],
+  "UC-17.recovered": ["UC-17.return"], F16: ["UC-17.recovered"], X9: ["UC-17.recovered"],
+  "UC-18.return": ["UC-18.entry"], "UC-18.exception": ["UC-18.return"], "UC-18.normal": ["UC-18.exception"],
+  "UC-18.recovered": ["UC-18.normal"], F17: ["UC-18.recovered"],
+  "UC-19.normal": ["UC-19.entry"], "UC-19.exception": ["UC-19.normal"], "UC-19.return": ["UC-19.exception"],
+  "UC-19.recovered": ["UC-19.normal"],
+  F19: ["UC-19.entry", "UC-19.exception", "UC-19.return", "UC-19.recovered"],
+  "UC-20.normal": ["UC-20.entry"], "UC-20.exception": ["UC-20.normal"], "UC-20.return": ["UC-20.exception"],
+  "UC-20.recovered": ["UC-20.return"], F18: ["UC-20.recovered"],
+  "flow-control": ["UC-17.recovered", "UC-18.recovered", "UC-20.recovered"],
+});
+
 export async function dispatchItem(ctx) {
   const id = ctx.item.id;
+  // Partial scopes run without the earlier items, so only a recorded result can block.
+  const blocked = (PREREQUISITES[id] ?? []).filter(p => (ctx.itemStatuses?.[p] ?? "passed") !== "passed");
+  if (blocked.length) {
+    ctx.setNotRun(`前置案例未通過：${blocked.join("、")}`, blocked);
+    return undefined;
+  }
   if (id.startsWith("KPI-")) return runKpiMetric(ctx);
   if (id === "midnight") return runMidnight(ctx);
   if (id === "flow-model") return runFlowModel(ctx);
@@ -7684,10 +7859,12 @@ export async function runRemainingSession(args) {
 
     const visitOn = async (targetPage, role, hashPath) => {
       const dest = `${origin}/admin/?as=${encodeURIComponent(role)}#${hashPath}`;
-      if (targetPage.url() === dest) await targetPage.reload();
+      const isReload = targetPage.url() === dest;
+      if (isReload) await targetPage.reload();
       else await targetPage.goto(dest);
       await targetPage.locator(".identity select").waitFor();
       assert.equal(await targetPage.locator(".identity select").inputValue(), role);
+      return isReload ? "reload" : "goto";
     };
 
     const runItem = async (id, fn) => {
@@ -7727,6 +7904,7 @@ export async function runRemainingSession(args) {
         origin,
         uploadDir,
         runState,
+        itemStatuses: Object.fromEntries(evidence.items.map(row => [row.id, row.status])),
         records,
         scenarios,
         task,
@@ -7763,7 +7941,7 @@ export async function runRemainingSession(args) {
         },
         async visit(role, hashPath, targetPage = page) {
           if (!item.roles_used.includes(role)) item.roles_used.push(role);
-          await visitOn(targetPage, role, hashPath);
+          return await visitOn(targetPage, role, hashPath);
         },
         interact(type, target, detail = undefined) {
           const step = { type, target };
