@@ -3489,3 +3489,24 @@ git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.
 PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host
 python3 -m pytest -q tests/modules/finance_control/test_m14_uat.py::test_uat_m14_010_evidence_export_manifest_traces_audit_chain
 ```
+
+#### 11.83.2 同步 #760 後重驗
+
+#782 原候選 `1304b06802f88a8d7d42c7c09907ad4db1fd86ac` 的[快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53092009007/job/164405446248)僅餘 M14 失敗。合入 dev `efd828345f0b1e9db5bf5160c37717c4bb167c79` 後程式提交為 `5f2a427166598b6082e161974b448e72865f83c5`。含本紀錄的候選與快檢見 #782 和 handoff。
+
+|驗收項|定位與結果|限制|
+|---|---|---|
+|M14 匯出到期|§11.83.1 最後一行加 `--tb=short`，舊版 :679 expired ≠ ready，退出 1。#760 的 test_uat_m14_010_evidence_export_manifest_traces_audit_chain 改以 utc_now() 加一天建立合成測資，同例 1 過退出 0。本 PR 相對新 dev 未更動財會程式或測資。|未變更到期規則。|
+|operational_acceptance_sha|以下同樹測試均通過，未新增 migration。|待本候選獨審、完整 CI、合併及營運驗收。|
+|ux_v5_acceptance_report|§11.83 S04.2 轉派及 UC-04 回歸，保留前輪未驗項。|本 VM 未執行 PG、瀏覽器或外部接線，1440×900 繁中操作待 hosted 驗證。|
+
+以 `git merge-tree --write-tree 1304b068 130ea4dd` 產生並用 git archive 解出，與 `git rev-parse 5f2a4271^{tree}` 同為 `8519d8932697095a639953e0678fb3ec2e6ee96f`。在解出目錄依序執行，各退出 0，123、95、21 過，無略過，僅 TestClient 棄用警告。
+
+```bash
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python3 -m pytest -q --tb=short tests/modules/finance_control/test_m14_uat.py tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements tests/modules/subscriptions
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py
+```
+
+工作樹另重跑 §11.83 的 L、型別、產生器一致性、契約（360 操作、705 schemas、84 事件）、文件及 §11.83.1 的 git apply --check，均退出 0。
