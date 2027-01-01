@@ -14,6 +14,7 @@ import test_ai_status
 from control_plane.domain.dispatch_policy import (
     ACCEPTANCE_REVIEW_HANDOVER_FIELDS,
     _verified_reviewer_seat_chain,
+    current_engineering_continuation,
     declined_failed_evidence_snapshot,
     development_receipt,
     failed_evidence_continuation_snapshot,
@@ -192,7 +193,7 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
                 target = "Claude2" if "alias" in name else "Claude"
                 self.assert_refused(lambda: self.handover(target), "Cannot hand over acceptance review")
 
-    def _failed_evidence_task(self, req_state: str) -> tuple[dict, dict]:
+    def _failed_evidence_task(self, req_state: str, branch: str = BRANCH) -> tuple[dict, dict]:
         """Build a valid failed_evidence card on this isolated board for pending/declined/invalidated."""
         product_sha = "b" * 40
         pr_url = "https://github.com/example/project/pull/5"
@@ -203,7 +204,7 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
             "owner": OLD,
             "reviewer": REVIEWER,
             "candidate_sha": self.candidate,
-            "candidate_branch": BRANCH,
+            "candidate_branch": branch,
             "candidate_generation": "gen-1",
             "product_sha": product_sha,
             "ci_status": "failure",
@@ -233,13 +234,13 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
             "artifacts": [],
             "candidate_lifecycle_version": 1,
             "candidate_sha": self.candidate,
-            "candidate_branch": BRANCH,
+            "candidate_branch": branch,
             "candidate_generation": "gen-1",
             "candidate_review_handoff": {
                 "owner": OLD,
                 "reviewer": REVIEWER,
                 "candidate_sha": self.candidate,
-                "candidate_branch": BRANCH,
+                "candidate_branch": branch,
                 "candidate_generation": "gen-1",
             },
             "ci_status": "failure",
@@ -730,48 +731,62 @@ class AcceptanceReviewerHandoverTests(AcceptanceCollectionBoard):
         self.assertEqual(len([e for e in recovered_again if e.get("review_handover_id") == handover_id]), 1)
 
 
-@unittest.skipUnless(os.environ.get("DEVELOPMENT_SUPERVISOR_DIR"), "DEVELOPMENT_SUPERVISOR_DIR not set")
 class ManagementHandoverProbeTests(AcceptanceCollectionBoard):
-    """Read-only probe against the installed development-supervisor release."""
+    """Run the board contract everywhere and compare the installed entry point when supplied."""
 
-    def setUp(self):
-        super().setUp()
-        self.native = os.environ["DEVELOPMENT_SUPERVISOR_DIR"]
-        self.addCleanup(os.chdir, os.getcwd())
-        self.enterContext(mock.patch.object(sys, "path", [self.native, *sys.path]))
-        sys.modules.pop("ai_status", None)
-        self.addCleanup(sys.modules.pop, "ai_status", None)
-        self.enterContext(mock.patch.dict(os.environ, {
-            "AI_NAME": "Supervisor", "AI_STATUS_ROOT": str(self.root), "ORCH_STATUS_ROOT": str(self.root),
-            "ORCH_STATE_FILE": str(self.runtime), "ORCH_APPROVAL_QUEUE_FILE": str(self.approvals),
-        }))
-
-    def test_installed_management_rejects_pending_handover_without_mutation(self):
-        snap = self.api.review_request_snapshot(self.task(), None)
-        self.assertTrue(self.command("request-acceptance-review", [TASK, "check", "docs/x.md"], OLD,
-                                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snap)).ok)
+    def check_installed_refusal(self, reviewer: str, message: str, error: str):
+        native = os.environ.get("DEVELOPMENT_SUPERVISOR_DIR")
+        if not native:
+            return
         before_board, before_log = self.path.read_bytes(), self.log_bytes()
         cfg = {"store": "board", "actor": "Supervisor", "root": str(self.root), "script": str(TASK_BOARD_SCRIPT),
                "runtime": str(self.runtime), "state": str(self.root.parent)}
-        plan = {"id": TASK, "native": ["reassign", OLD, "Claude", "Quota exhausted"], "reason": "review"}
-        with self.assertRaisesRegex(ValueError, "acceptance is not transferable"):
-            importlib.import_module("native").execute(cfg, self.state(), plan)
+        plan = {"id": TASK, "native": ["reassign", OLD, reviewer, message], "reason": "review"}
+        env = {
+            "AI_NAME": "Supervisor", "AI_STATUS_ROOT": str(self.root), "ORCH_STATUS_ROOT": str(self.root),
+            "ORCH_STATE_FILE": str(self.runtime), "ORCH_APPROVAL_QUEUE_FILE": str(self.approvals),
+        }
+        self.addCleanup(os.chdir, os.getcwd())
+        with mock.patch.object(sys, "path", [native, *sys.path]), mock.patch.dict(os.environ, env):
+            sys.modules.pop("ai_status", None)
+            try:
+                with self.assertRaisesRegex(ValueError, f"^{re.escape(error)}$"):
+                    importlib.import_module("native").execute(cfg, self.state(), plan)
+            finally:
+                sys.modules.pop("ai_status", None)
         self.assertEqual(self.path.read_bytes(), before_board)
         self.assertEqual(self.log_bytes(), before_log)
 
-    def test_installed_management_rejects_same_seat_failed_evidence_continuation_without_mutation(self):
-        fe_task, fe_snap = AcceptanceReviewerHandoverTests._failed_evidence_task(self, "declined")
+    def test_pending_handover_through_management_and_board(self):
+        snap = self.api.review_request_snapshot(self.task(), None)
+        self.assertTrue(self.command("request-acceptance-review", [TASK, "check", "docs/x.md"], OLD,
+                                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snap)).ok)
+        request_id = self.task()["acceptance_review_request"]["request_id"]
+        self.check_installed_refusal("Claude", "Quota exhausted", "acceptance is not transferable")
+        result = self.transfer(OLD, "Claude", "Quota exhausted")
+        self.assertTrue(result.ok, result.error)
+        request = pending_acceptance_review(self.task())
+        self.assertIsNotNone(request)
+        self.assertEqual((request["request_id"], request["reviewer"]), (request_id, "Claude"))
+
+    def test_same_seat_failed_evidence_continuation_through_management_and_board(self):
+        # This path needs an attributable, unmerged candidate for the source independence check.
+        branch = "antigravity2/failed-collection"
+        self.git("switch", "-q", "-c", branch)
+        self.git("commit", "-q", "--allow-empty", "-m", "Collect evidence", "-m", f"LLM-Agent: {OLD}")
+        self.candidate = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", "origin", branch)
+        fe_task, fe_snap = AcceptanceReviewerHandoverTests._failed_evidence_task(self, "declined", branch)
         self.write(fe_task)
         self.assertIsNotNone(failed_evidence_continuation_snapshot(self.task()))
         req_id = fe_snap["request_id"]
         cand_sha = fe_snap["candidate_sha"]
         msg = f"Continue {req_id} on {cand_sha}"
         self.assertLessEqual(len(msg), 280)
-        before_board, before_log = self.path.read_bytes(), self.log_bytes()
-        cfg = {"store": "board", "actor": "Supervisor", "root": str(self.root), "script": str(TASK_BOARD_SCRIPT),
-               "runtime": str(self.runtime), "state": str(self.root.parent)}
-        plan = {"id": TASK, "native": ["reassign", OLD, REVIEWER, msg], "reason": "review"}
-        with self.assertRaisesRegex(ValueError, "unchanged assignment"):
-            importlib.import_module("native").execute(cfg, self.state(), plan)
-        self.assertEqual(self.path.read_bytes(), before_board)
-        self.assertEqual(self.log_bytes(), before_log)
+        self.check_installed_refusal(REVIEWER, msg, "unchanged assignment")
+        result = self.transfer(OLD, REVIEWER, msg)
+        self.assertTrue(result.ok, result.error)
+        continuation = current_engineering_continuation(self.task())
+        self.assertIsNotNone(continuation)
+        self.assertEqual((continuation["request_id"], continuation["candidate_sha"]), (req_id, cand_sha))
+        self.assertEqual(self.task()["acceptance_review_request"], fe_task["acceptance_review_request"])
