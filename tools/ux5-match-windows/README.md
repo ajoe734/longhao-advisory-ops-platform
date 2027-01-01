@@ -1,11 +1,11 @@
-# UX5-MATCH-DEV-24｜UC-03 與 S03.1、S03.2 收證工具
+# UX5-MATCH-DEV-25｜UC-03 與 S03.1、S03.2 收證工具
 
 原卡：`UX5-MATCH`（保留原交付、產品候選與外部驗收）。本卡僅調整本目錄五檔與 `.github/workflows/ux5-match-windows.yml`，不修改產品程式、API／事件契約、既有測試、`ci.yml` 或原卡狀態。兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）由原卡依本卡產出之同版原件自行登錄，本工具不代填。
 
 ## 固定版本與設計基線
 
-- 受測產品（`PRODUCT_SHA`）：`562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（PR #727 合併版）
-- 停售接合產品（`CATALOG_SHA`）：`562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（與產品同版）
+- 受測產品（`PRODUCT_SHA`）：`ec5beb8e535639738e1f5df523523993758eb2ae`（PR #756 合併版）
+- 停售接合產品（`CATALOG_SHA`）：`ec5beb8e535639738e1f5df523523993758eb2ae`（與產品同版）
 - 設計基線：`440793a2` 之 `docs/ux-v5/text/UC_03.txt`、`S03_1.txt`、`S03_2.txt`
 - 租戶 ID：`3e624789-e990-5c6b-bf39-82de2afce2c8`
 - 瀏覽器工具版本（`TOOL_SHA`）：執行時之 PR head 完整 40 碼 SHA（與 `PRODUCT_SHA`、`CATALOG_SHA` 分開核對且不得相同）
@@ -40,7 +40,7 @@
 |UC-03-C-N01|phase_5_impact|適合度審查員|於契約影響表單送出 `propose_service_handling`（`continue`）、查看歷史評估，切 `contract-operator` 開「我的工作」並比對前後契約與權益|建議送至契約作業員「我的工作」（其他角色不可見）且前後契約與權益不變；舊評估唯讀保留|`已保存：既有服務處理建議。規則結果與契約不變。,歷史評估 · 唯讀,契約處理建議・續行原服務,合成續行原服務建議`|
 |UC-03-C-E02|phase_6_upgrade_denied|適合度審查員|升級申辦評估 `not_suitable` 後開抽屜核對否決服務，再按「查詢受影響契約」核對升級申辦與原有效服務另列|升級評估顯示無匹配與不合適的服務（`leveraged_fx`），契約影響標示升級申辦不符合並將原有效 `RESEARCH_ACCESS` 契約另列，權益維持 `active`|`無匹配 · 適合度未通過，停止推薦,不合適的服務,leveraged_fx,升級申辦不符合，原契約另行判斷,未使用模型的契約 1 件，依原契約條件另行判斷。,生效中 · RESEARCH_ACCESS`|
 |UC-03-C-E01|phase_7_overdue|適合度審查員|時鐘跨過有效期限後觸發背景重評與合成逾期通知（核對通知紀錄與舊選配失效），補新評估後舊案受阻，從 360 選新版重評並核對不恢復舊選配|顯示到期原因與逾期未重評 1；查詢端點與世界快照確認合成逾期通知（`state=sent`、`policy_status=TBD`）、舊選配失效且原服務維持 `active`；補新資料重評恢復符合資格且不恢復舊選配|`需釐清 · 投資屬性已到期或資料不足,逾期未重評 1,目前匹配結果與原案評估不符，無法送出。,開啟適合度評估,原案客戶,符合資格`|
-|RECOVERY-UNKNOWN|phase_8_recovery_unknown|適合度審查員|同客戶兩版評估分別送出 `confirm_no_match` 並中斷回應，兩次查詢原筆。撤權擋重播（403），復權後分別重載新版與舊版、核對及原鍵重播|查詢原筆回 200 並顯示重播提示；撤銷期間 GET 403、0 筆 POST 且隱藏原鍵、判斷理由、歷史及重播操作；恢復後以原鍵／原 `If-Match`／原內容重播回 200 `Idempotency-Replayed: true`|`結果未知,目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。,結果未知,目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。,無權限或找不到評估,參考代碼：,已保存：確認無可提供方案。規則結果與契約不變。,以送出時的版本核對收據，不會套用到新評估。,已核對原命令收據（確認無可提供方案），未再次執行。`|
+|RECOVERY-UNKNOWN|phase_8_recovery_unknown|適合度審查員|同客戶兩版評估分別送出 `confirm_no_match` 並中斷回應，兩次查詢原筆。撤權擋重播（403），復權後分別重載新版與舊版、核對及原鍵重播|查詢原筆回 200 並顯示重播提示；撤銷期間 GET 403、0 筆 POST 且隱藏原案摘要、客戶欄、原鍵、判斷理由、歷史及重播操作；恢復後以原鍵／原 `If-Match`／原內容重播回 200 `Idempotency-Replayed: true`|`結果未知,目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。,結果未知,目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。,無權限或找不到評估,參考代碼：,已保存：確認無可提供方案。規則結果與契約不變。,以送出時的版本核對收據，不會套用到新評估。,已核對原命令收據（確認無可提供方案），未再次執行。`|
 
 ## 已知限制（不得列為 passed）
 
@@ -74,22 +74,24 @@ python3 -X utf8 -B -m unittest discover -s tools/ux5-match-windows -p 'test_rece
 ```bash
 # Windows Chrome/Edge 收據（<DIGEST> 取自 Collect 主控台 Receipt SHA256）
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify \
-  --output evidence --channel msedge --product-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
+  --output evidence --channel msedge --product-sha ec5beb8e535639738e1f5df523523993758eb2ae \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 
 # Linux 營運回歸與 PG16 收據
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-operational \
-  --output operational-evidence --product-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
+  --output operational-evidence --product-sha ec5beb8e535639738e1f5df523523993758eb2ae \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 
 # 固定 M 停售接合收據
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-catalog-junction \
-  --output catalog-evidence --product-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
-  --catalog-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
+  --output catalog-evidence --product-sha ec5beb8e535639738e1f5df523523993758eb2ae \
+  --catalog-sha ec5beb8e535639738e1f5df523523993758eb2ae \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 ```
 
 ## DEV-24 接回 UX5-MATCH
+
+> 本節與其子節為歷史紀錄。當時的 M 為 PR #727 合併版 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2`，舊輪結果只適用該版。
 
 沿用已發布的工作分支，父版為 `287bdc8b1a5fb90ffef316f8f27e7a5f00068a04`，與 M 的差異僅為 #730 另三個 UAT 檔。產品與型錄均從 M 獨立簽出。保留 DEV-23（合併 `d30d1504fb1dc787b39dd29b310b938be71aae35`）[舊收據及原審結果](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/726) 與 [#727 步驟、欄位及簽核歷史](../../tests/modules/matching/ux5-match-acceptance.md#子流程差異表)。下表描述固定 M 的產品差異，實跑結果只取本次 PR 同輪原件。表內「已符合」限原差異表所列合成範圍，未取得原件時實測均為缺。
 
@@ -178,3 +180,21 @@ Claude 已核對 `e2dc67ef2d182c4b6743072f4d9417936274130d` 的 [148 張原圖�
 ```sh
 node --import="data:text/javascript,import c from 'node:crypto';let n=0;c.randomUUID=()=>'41200000-0000-4000-8000-'+String(++n).padStart(12,'0')" --test --test-name-pattern='缺 Profile 的釐清未送達' apps/admin/tests/matching-context.test.mjs
 ```
+
+## DEV-25 接回 UX5-MATCH
+
+本輪 M 見[固定版本與設計基線](#固定版本與設計基線)。[PR #756 的 UC-03 差異表](../../tests/modules/matching/ux5-match-acceptance.md)沿用母卡原件。以下記錄從 #727 至 #756 對上方 19 列的影響。
+
+|涉及列|正式畫面與請求依據|收證處理|
+|---|---|---|
+|雙入口、所有進案與換版重評|客戶 360 的 `Original`、申請的 `CaseDrawer` 與 `SuitabilityHistory` 保留「開啟適合度評估」「處理公司承接決定」「查看評估」。`readAssessment` 以 `no-store` 讀評估，`MatchingScreen.load` 核對匹配後才顯示原案。|沿用 `enter`，先等來源清單、評估與匹配 GET，再核對客戶欄、ETag、評估引用與評次。換版仍須舊案受阻且零寫入。|
+|AUTH-DENIED、RECOVERY-UNKNOWN|切業務時評估 GET 403，`SuitabilityDetail` 顯示原拒絕文案。撤權重播時匹配預查 GET 403，`MatchingScreen.concealed` 與宿主 `renderDetail` 撤下詳情與原案欄位。名冊複核失敗另有提示，不能替代這兩個 403。|保留原圖與請求順序。`recordDenial` 加驗兩處 DOM，收據的 `denial` 必須有 `detail`、`case_controls`、`case_data` 且全為 false。復權後仍重載兩版，以各自原鍵、版本及內容重播。|
+|釐清、判斷及契約建議|匹配命令核對送出評次，請求釐清另核對評估引用與釐清狀態。匹配 API、成功文案與八個專屬狀態未變。|保留三流程、六例外和兩筆原收據比對。每瀏覽器 19 列、74 張圖。|
+|A-E01、C-N01、C-E01、C-E02|型錄 `can_restrict` 依最新核准版判斷停售權。訂閱進度、開通重試、承接與續訂有改動，未改本清單使用的會員選配、結帳與影響查詢。|保留停售兩個 409、另選 200 及既有契約權益快照。真實產品程式的停售建單、送簽、既有加購及次期重查由同版 Linux 專組驗證，外部網站為合成替身。|
+
+### 重現與交接
+
+- 基底 `132eebcc6e3500fcffbb3bcc6a40b5c05a5e31a3` 的 `checkBinding` 和 Python `verify` 都拒收 #756。改綁後，以[舊輪 52689609398](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52689609398)的四包執行上方 `verify-round`，工具參數為 `6df17b865d2ae883569bea3c919f7315fe7ebca4`、attempt 1。基底退出 0，改綁版因舊產品退出 1。
+- 離線 unittest 加 `-k ProductBinding` 逐處替換工作流、工具與測試、現行 README 及命令的版本。另以 `-k denial_requires_concealed` 驗證缺證或仍有原案的十個反例。將該測試套用至只改綁版本的 `1236c4a50b1795ff574d361a8c069f0a336ac558` 會誤收，修正後全部拒收。
+- 用本卡 PR head 作為工具 SHA，按[同輪原件](#同輪原件)下載該 PR 的 full 四包並合讀。核對 PG16 專組必要案例與零略過、停售案例、每列原圖及請求。完整 SHA、run、attempt、原件編號、摘要、各項退出碼及未驗項記在本卡 PR，供 Claude2 逐圖獨審。只有同一候選的原件可接回。
+- Supervisor 核對後由 UX5-MATCH 恢復驗收，母卡自行登錄兩項驗收鍵。門檻、重評週期、人工覆核範圍、通知範本與外部通道待業務與法遵核定或接通，連同上列已知限制維持 `known_limitation_not_passed`。

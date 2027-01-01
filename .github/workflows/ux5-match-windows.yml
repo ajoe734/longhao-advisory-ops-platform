@@ -34,7 +34,7 @@ jobs:
       run:
         shell: bash
     env:
-      PRODUCT_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
+      PRODUCT_SHA: ec5beb8e535639738e1f5df523523993758eb2ae
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       SCOPE: ${{ inputs.scope || 'full' }}
       PYTHONUTF8: "1"
@@ -235,7 +235,7 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     env:
-      PRODUCT_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
+      PRODUCT_SHA: ec5beb8e535639738e1f5df523523993758eb2ae
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LONGHAO_TEST_DATABASE_URL: postgresql://postgres:ci-disposable-only@localhost:5432/longhao_test
       PYTHONUTF8: "1"
@@ -403,8 +403,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      PRODUCT_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
-      CATALOG_SHA: 562b9208c53ce31f21b87e36b9c8174ebcdab7f2
+      PRODUCT_SHA: ec5beb8e535639738e1f5df523523993758eb2ae
+      CATALOG_SHA: ec5beb8e535639738e1f5df523523993758eb2ae
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PYTHONUTF8: "1"
     steps:

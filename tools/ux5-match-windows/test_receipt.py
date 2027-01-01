@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 import tempfile
 import unittest
@@ -9,6 +10,73 @@ import xml.etree.ElementTree as ET
 import zlib
 
 import run_match as rm
+
+PREVIOUS_PRODUCT = "562b9208c53ce31f21b87e36b9c8174ebcdab7f2"  # PR #727
+
+
+class ProductBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.sources = {
+            name: (rm.HERE / name).read_text(encoding="utf-8")
+            for name in ("match.mjs", "test_match.mjs", "README.md")
+        }
+        workflow = rm.HERE.parents[1] / ".github/workflows/ux5-match-windows.yml"
+        self.sources["workflow"] = workflow.read_text(encoding="utf-8")
+        # Older receipts, tool commits and reproduction commands belong to DEV-24.
+        self.sources["README.md"] = self.sources["README.md"].split("## DEV-24 接回 UX5-MATCH", 1)[0]
+
+    def check_bindings(self, sources, product, catalog):
+        self.assertRegex(product, r"^[0-9a-f]{40}$")
+        self.assertEqual(catalog, product)
+        # These checks run before dependency installation on Windows. Only inspect
+        # job-level env blocks, never a postgres service, a checkout or a step.
+        workflow = sources["workflow"]
+        jobs = re.findall(r"^  (ux5-match-[\w-]+):\n(.*?)(?=^  \S|\Z)", workflow, re.M | re.S)
+        pins = []
+        for job, block in jobs:
+            env = re.findall(r"^    env:\n((?:      .+\n)+)", block, re.M)
+            self.assertEqual(len(env), 1, job)
+            for key, value in re.findall(r"^      ((?:PRODUCT|CATALOG)_SHA): (.+)$", env[0], re.M):
+                pins.append((job, key, value))
+        self.assertCountEqual(pins, [
+            ("ux5-match-windows", "PRODUCT_SHA", product),
+            ("ux5-match-linux-operational", "PRODUCT_SHA", product),
+            ("ux5-match-catalog-junction", "PRODUCT_SHA", product),
+            ("ux5-match-catalog-junction", "CATALOG_SHA", product),
+        ])
+        self.assertEqual(re.findall(r'assert\.equal\(binding\.product_sha, "([^"]+)"\)', sources["match.mjs"]), [product])
+        self.assertEqual(re.findall(r'const binding = \{ product_sha: "([^"]+)"', sources["test_match.mjs"]), [product])
+
+        current = sources["README.md"]
+        self.assertEqual(re.findall(r"（`(PRODUCT_SHA|CATALOG_SHA)`）：`([^`]+)`（(.+)）", current), [
+            ("PRODUCT_SHA", product, "PR #756 合併版"), ("CATALOG_SHA", product, "與產品同版"),
+        ])
+        commands = re.findall(r"run_match\.py (verify[\w-]*) (.*)", current.replace("\\\n", " "))
+        self.assertEqual([(cmd, re.findall(r"--(product|catalog)-sha (\S+)", args)) for cmd, args in commands], [
+            ("verify", [("product", product)]),
+            ("verify-operational", [("product", product)]),
+            ("verify-catalog-junction", [("product", product), ("catalog", product)]),
+        ])
+
+    def test_current_product_bindings(self):
+        self.check_bindings(self.sources, rm.PRODUCT_SHA, rm.CATALOG_SHA)
+
+    def test_each_pin_rejects_previous_and_unrelated_products(self):
+        self.check_bindings(self.sources, rm.PRODUCT_SHA, rm.CATALOG_SHA)
+        for bad in (PREVIOUS_PRODUCT, "f" * 40):
+            for key in ("product", "catalog"):
+                pins = dict(product=rm.PRODUCT_SHA, catalog=rm.CATALOG_SHA)
+                pins[key] = bad
+                with self.subTest(pin=key, bad=bad), self.assertRaises(AssertionError):
+                    self.check_bindings(self.sources, **pins)
+            for name, count in (("workflow", 4), ("match.mjs", 1), ("test_match.mjs", 1), ("README.md", 6)):
+                source = self.sources[name]
+                matches = list(re.finditer(rm.PRODUCT_SHA, source))
+                self.assertEqual(len(matches), count, name)
+                for match in matches:
+                    changed = source[:match.start()] + bad + source[match.end():]
+                    with self.subTest(file=name, offset=match.start(), bad=bad), self.assertRaises(AssertionError):
+                        self.check_bindings({**self.sources, name: changed}, rm.PRODUCT_SHA, rm.CATALOG_SHA)
 
 
 def make_png(width: int = 1440, height: int = 900) -> bytes:
@@ -170,6 +238,8 @@ class ReceiptVerificationTests(unittest.TestCase):
             transitions = world["transitions"] = []
             phase = {"id": phase_id, "subject": dict(subject), "result": "passed", "readiness_checked": True,
                      "writes": writes, "requests": requests, "shots": shots, "errors": [], "entries": entries}
+            if phase_id in ("phase_1_eligible", "phase_8_recovery_unknown"):
+                phase["denial"] = dict(detail=False, case_controls=False, case_data=False)
             self.phases.append(phase)
 
             def get(url, status=200, **fields):
@@ -438,9 +508,14 @@ class ReceiptVerificationTests(unittest.TestCase):
         )
 
     def test_rejects_self_consistent_wrong_product(self):
-        self.binding["product_sha"] = "f" * 40
-        with self.assertRaises(ValueError):
-            self._write_and_verify()
+        for product in (PREVIOUS_PRODUCT, "f" * 40):
+            self.binding["product_sha"] = product
+            with self.subTest(product=product), self.assertRaisesRegex(ValueError, "wrong product SHA"):
+                self._write_and_verify()
+            with self.subTest(receipt=product), self.assertRaisesRegex(ValueError, "binding mismatch"):
+                rm.verify_receipt(self.folder, channel="msedge", product_sha=rm.PRODUCT_SHA,
+                                  tool_sha=self.tool_sha, run_id="ci-123-1", attempt="1",
+                                  digest=rm.sha256_file(self.folder / "receipt.json"))
 
     def test_rejects_missing_or_inconsistent_interaction_evidence(self):
         first, risk = self.phases[0], self.phases[4]
@@ -466,6 +541,15 @@ class ReceiptVerificationTests(unittest.TestCase):
             staff = next(r for r in first["requests"] if r["url"].endswith("/portfolio-matching"))
             staff["assessment_ref"] = "other-assessment"
             self._write_and_verify()
+
+    def test_denial_requires_concealed_case_in_both_roles(self):
+        for phase in (self.phases[0], self.phases[-1]):
+            clean = phase["denial"]
+            for bad in (None, {}, *(dict(clean, **{key: True}) for key in clean)):
+                phase["denial"] = bad
+                with self.subTest(phase=phase["id"], denial=bad), self.assertRaisesRegex(ValueError, "conceal"):
+                    rm.verify_requests_for_phase(phase, world_phase=self.world_phases[phase["id"]])
+            phase["denial"] = clean
 
     def test_revoked_abort_requires_http_denial_and_matching_reference(self):
         phase = self.phases[-1]
@@ -1073,8 +1157,13 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                    digest=rm.sha256_bytes(raw), **kwargs)
 
         product = "base_match_product_sha" if kwargs else "product_sha"
-        for changes in ({product: "b" * 40}, {"tool_sha": "c" * 39}, {"run_id": "ci-124-1"},
-                        {"attempt": "2"}, {"groups": receipt["groups"][:-1]}):
+        previous = {product: PREVIOUS_PRODUCT}
+        if kwargs:
+            previous["catalog_product_sha"] = PREVIOUS_PRODUCT
+            with self.assertRaisesRegex(ValueError, "catalog_product_sha mismatch"):
+                read(catalog_product_sha=PREVIOUS_PRODUCT)
+        for changes in (previous, {product: "b" * 40}, {"tool_sha": "c" * 39}, {"run_id": "ci-124-1"},
+                        {"attempt": "2"}, {"run_id": "ci-123-2", "attempt": "2"}, {"groups": receipt["groups"][:-1]}):
             with self.subTest(fields=list(changes)), self.assertRaises(ValueError):
                 read(**changes)
         for field in ("log_file", "junit_file"):
