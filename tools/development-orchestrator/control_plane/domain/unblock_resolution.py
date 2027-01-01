@@ -1,9 +1,16 @@
 """Decide whether a completed helper still covers a parent's open blocker."""
 from __future__ import annotations
 
+import gzip
+import zlib
+from pathlib import Path
 from typing import Any
 
-from .dispatch_policy import acceptance_review_snapshot, parse_timestamp, review_allows_current_merge
+import common
+from control_plane.infra.task_board_repo import parse_single_object
+from .dispatch_policy import (
+    acceptance_review_snapshot, parse_timestamp, reopened_with_new_reviewer, review_allows_current_merge,
+)
 
 
 def parent_resume_blocker(
@@ -41,7 +48,39 @@ def parent_resume_blocker(
 MERGED_RUNTIME_ACCEPTANCE_READY = "merged_runtime_acceptance_ready"
 
 
-def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | None:
+def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
+    """Read just this task's decisions, including the tail duplicated by log rotation."""
+    kinds = {"acceptance_review_resolved", "reassign", "candidate_handoff",
+             "candidate_approved", "candidate_reconciled"}
+    needle = task["id"].encode("utf-8")
+    rows: list[dict[str, Any]] = []
+    try:
+        with common.hold_jsonl_lock(log):
+            archives = common.activity_log_archive_dir(log).glob(f"{log.stem}-*{log.suffix}.gz")
+            for path in [log, *sorted(archives, reverse=True)]:
+                segment = []
+                with (path.open("rb") if path == log else gzip.open(path, "rb")) as stream:
+                    for line in stream:
+                        if needle not in line or not line.endswith(b"\n"):
+                            continue
+                        row = parse_single_object(line.decode("utf-8"))
+                        if row.get("task_id") == task["id"] and row.get("type") in kinds:
+                            segment.append(row)
+                # The live file retains an overlapping suffix of the preceding archive.
+                if rows and rows[0] in segment:
+                    segment = segment[:segment.index(rows[0])]
+                rows[:0] = segment
+                if any(row.get("type") == "acceptance_review_resolved"
+                       and row.get("request") == task["acceptance_review_request"] for row in segment):
+                    break
+    except (OSError, ValueError, TypeError, EOFError, zlib.error):
+        return []
+    return rows
+
+
+def merged_acceptance_resume_identity(
+    task: dict[str, Any], *, activity_log: Path | None = None,
+) -> dict[str, Any] | None:
     """Frozen identity a blocked task must keep to re-enter its acceptance phase.
 
     Reuses the acceptance-review snapshot rules (independent reviewer, same-SHA
@@ -51,8 +90,12 @@ def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | 
     if task.get("status") != "blocked":
         return None
     snapshot = acceptance_review_snapshot({**task, "status": "acceptance"})
-    if (snapshot is None or not review_allows_current_merge(task, allow_reviewer_seat_chain=True)
-            or task.get("external_gate") or task.get("dispatch_hold_reason") or task.get("non_dispatchable")):
+    if snapshot is None or task.get("external_gate") or task.get("dispatch_hold_reason") or task.get("non_dispatchable"):
+        return None
+    events = []
+    if reopened_with_new_reviewer(task):
+        events = _reopen_activity(task, activity_log or common.ROOT / "ai-activity-log.jsonl")
+    if not review_allows_current_merge(task, allow_reviewer_seat_chain=True, reopen_events=events):
         return None
     required = task.get("required_acceptance")
     evidence = task.get("acceptance_evidence") or {}
