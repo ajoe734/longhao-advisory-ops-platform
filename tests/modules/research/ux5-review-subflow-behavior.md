@@ -1,5 +1,7 @@
 # UX5-RESEARCH-DEV-17｜UC-06 研究檢視與退修四條子流程逐案行為驗證與缺口對照
 
+> 本檔記錄 DEV-17 當時的盤點。G1 至 G11 已由 UX5-RESEARCH 處理，現況與證據見 [ux5-research.md](ux5-research.md)。測試檔中的 `gap_g1` 至 `gap_g11` 沿用原編號，現在是一般測試，不再標示為預期失敗。
+
 接回 [UX5-RESEARCH](../../../project/ux-v5-workpackets/UX5-RESEARCH.md) 第 4 節的 UC-06-A 至 UC-06-D（共十案）。UC-07 不在本卡範圍。規格另據 [UC_06.txt](../../../docs/ux-v5/text/UC_06.txt)、[S06_1.txt](../../../docs/ux-v5/text/S06_1.txt) 與 [S06_2.txt](../../../docs/ux-v5/text/S06_2.txt)。
 
 母卡 `UX5-RESEARCH` 保留原交付、畫面（`apps/admin/src/screens/research.tsx`）、對 `UX5-FOUNDATION` 與 `UX5-DECISION` 的相依及全部外部驗收。本卡僅新增本檔與 [test_ux5_review_subflow_behavior.py](test_ux5_review_subflow_behavior.py)，未修改產品程式、共用契約產生檔、`events/registry.json` 或 `.github/workflows/ci.yml`。

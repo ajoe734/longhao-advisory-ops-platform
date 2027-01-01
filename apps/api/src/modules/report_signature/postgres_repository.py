@@ -32,13 +32,14 @@ from .domain import (
     SignatureRequest, SignatureRevocation, StaleVersionError, UnauthorizedError, ValidationError, canonical_hash,
 )
 from .repository import StoreState
-from .service import _CommandReceipt
+from .service import SIGNATURE_RESERVATION, _CommandReceipt
 
 T = TypeVar("T")
 
 _COMMANDS = [
     "create_report", "create_report_version", "record_report_review", "freeze_report_version",
-    "request_analyst_signature", "receive_analyst_signature", "revoke_signature",
+    SIGNATURE_RESERVATION, "request_analyst_signature", "receive_analyst_signature", "revoke_signature",
+    "query_original_signature", "request_signing_batch", "reserve_signing_batch", "signature_provider_observation", "reverify_analyst_signature",
 ]
 _REQUESTED = "m07.request_analyst_signature"
 _DECISIONS = {"approve": "approved", "request_changes": "changes_requested", "reject": "rejected"}

@@ -37,6 +37,30 @@ def test_uat_m06_001_valid_candidate_enters_analyst_queue_and_case_can_be_claime
     assert m06["service"].get_review_case(analyst, case_id).data["candidate_id"] == CANDIDATE_A
 
 
+def test_list_review_cases_filters_assigned_to_me_and_hides_colleague_cases(m06, analyst, analyst_2, analyst_reviewer, supervisor):
+    from modules.agora_review.http import M06Controller
+
+    case_mine = seed_case(m06)
+    assign(m06, supervisor, case_mine, assignee_id=ANALYST, key="assign-mine-001")
+    case_other = seed_case(m06, candidate_id="30000000-0000-0000-0000-000000000002", review_case_id="40000000-0000-0000-0000-000000000002")
+    assign(m06, supervisor, case_other, assignee_id=ANALYST_2, key="assign-other-001")
+    case_open = seed_case(m06, candidate_id="30000000-0000-0000-0000-000000000003", review_case_id="40000000-0000-0000-0000-000000000003")
+
+    mine_only = m06["service"].list_review_cases(analyst, assigned_to_me=True).data["items"]
+    assert [row["id"] for row in mine_only] == [case_mine]
+    unfiltered_analyst = m06["service"].list_review_cases(analyst).data["items"]
+    assert {row["id"] for row in unfiltered_analyst} == {case_mine, case_open}
+    reviewer_all = m06["service"].list_review_cases(analyst_reviewer).data["items"]
+    assert {row["id"] for row in reviewer_all} == {case_mine, case_other, case_open}
+
+    controller = M06Controller(m06["service"])
+    filtered = controller.handle("list_review_cases", analyst, query={"assigned_to_me": "true"})
+    assert filtered.status == 200
+    assert [row["id"] for row in filtered.body["items"]] == [case_mine]
+    invalid = controller.handle("list_review_cases", analyst, query={"assigned_to_me": "maybe"})
+    assert invalid.status == 422
+
+
 def test_uat_m06_002_revision_request_binds_the_exact_candidate_version(m06, analyst, supervisor):
     case_id = seed_case(m06)
     assign(m06, supervisor, case_id)
@@ -282,3 +306,65 @@ def test_uat_m06_012_research_conversation_never_carries_kyc_or_aml_content(m06,
     sent_payload = m06["servant"].received_conversation_payloads["conv-amlallow1"]
     assert set(sent_payload) == {"artifact_ref", "purpose", "evidence_refs", "service_tone"}
     assert allowed["status"] == "active"
+
+
+def test_uc06_entry_assignment_and_tenant_precede_pagination(m06, foreign_m06, analyst, analyst_reviewer, supervisor):
+    from dataclasses import replace
+
+    from conftest import OTHER_TENANT, candidate_validated_envelope
+    from modules.agora_review.http import M06Controller
+
+    def create(n, owner=None, *, foreign=False):
+        case = f"40000000-0000-0000-0000-{n:012}"
+        candidate = f"30000000-0000-0000-0000-{n:012}"
+        actor = replace(supervisor, tenant_id=OTHER_TENANT) if foreign else supervisor
+        app = foreign_m06 if foreign else m06
+        event = candidate_validated_envelope(candidate, case, tenant=actor.tenant_id)
+        assert app["consumer"].consume(event).result_code == "case_created"
+        if owner:
+            app["service"].assign_review_case(
+                actor, case, {"assignee_id": owner, "reason_code": "workload_balance"},
+                expected_version=case_version(app, case, actor.tenant_id), idempotency_key=f"assign-page-{n}",
+            )
+        return case
+
+    open_case = create(1)
+    create(2, ANALYST, foreign=True)
+    first = create(3, ANALYST)
+    colleague = create(4, ANALYST_2)
+    last = create(5, ANALYST)
+    controller = M06Controller(m06["service"])
+
+    def page(actor, **query):
+        result = controller.handle("list_review_cases", actor, query=query)
+        assert result.status == 200, result.body
+        return result.body
+
+    mine = page(analyst, assigned_to_me="true", limit="1")
+    assert [row["id"] for row in mine["items"]] == [first]
+    assert mine["total_estimate"] == 2 and mine["next_cursor"] == first
+    tail = page(analyst, assigned_to_me="true", limit="1", cursor=mine["next_cursor"], as_of=mine["as_of"])
+    assert [row["id"] for row in tail["items"]] == [last]
+    assert tail["total_estimate"] == 1 and tail["next_cursor"] is None
+    assert [row["id"] for row in page(analyst, assigned_to_me="false")["items"]] == [open_case, first, last]
+    assert [row["id"] for row in page(analyst_reviewer)["items"]] == [open_case, first, colleague, last]
+    # Only an M06 reviewer may enumerate colleagues' assignments.
+    for role in ("analyst_signer", "research_supervisor", "compliance_reviewer", "analyst_reviewer"):
+        mixed = replace(analyst, roles=analyst.roles | {role})
+        expected = [open_case, first, colleague, last] if role == "analyst_reviewer" else [open_case, first, last]
+        result = page(mixed, assigned_to_me="false")
+        assert [row["id"] for row in result["items"]] == expected, role
+        assert result["total_estimate"] == len(expected)
+        assert [row["id"] for row in page(mixed, assigned_to_me="true")["items"]] == [first, last]
+    assert not page(analyst, assigned_to_me="true", state="queued")["items"]
+    assert not page(analyst_reviewer, assigned_to_me="true")["items"]
+    assert controller.handle("list_review_cases", supervisor).status == 403
+
+    # An old cursor neither includes newly created work nor keeps a former assignee's visibility.
+    m06["clock"].advance(2)
+    late = create(6, ANALYST)
+    query = dict(assigned_to_me="true", cursor=mine["next_cursor"], as_of=mine["as_of"], state="assigned")
+    assert [row["id"] for row in page(analyst, **query)["items"]] == [last]
+    assign(m06, supervisor, last, ANALYST_2, key="uc06-reassign")
+    assert not page(analyst, **query)["items"]
+    assert [row["id"] for row in page(analyst, assigned_to_me="true")["items"]] == [first, late]

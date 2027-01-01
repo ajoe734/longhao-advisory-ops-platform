@@ -9,10 +9,10 @@ import { INBOX_PATH, inboxLink } from "../features/decision/view";
 import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
 import { M06ApiError, FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
-import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
-import { FetchM07Api, M07ApiError, ReportWorkbenchView, SignatureConfirmation, SignatureRequestUnknown, failedState as m07Failed, querySigningQualification } from "../features/report_signature";
-import type { ReportVersion, ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
-import type { SigningCredential, SigningQualification, Versioned } from "../features/report_signature";
+import type { Page as M06Page, ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
+import { prepareFreeze } from "../features/report_signature/prepareFreeze";
+import { FetchM07Api, ReportWorkbenchView, SignWorkspace, failedState as m07Failed } from "../features/report_signature";
+import type { ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
 import { CorrectionWorkspace, FetchM08Api, PublicationMonitor, failedState as m08Failed } from "../features/publication";
 import type { Page as M08Page, Publication, ViewState as M08View } from "../features/publication/types";
 import { DeliveryMonitor, deliveryClient, recoveryKey, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
@@ -180,16 +180,34 @@ function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M06
-export function ReviewQueueScreen({ fetcher }: ScreenProps) {
+export function ReviewQueueScreen(props: ScreenProps) {
+  const { identity } = props;
+  return <ScopedReviewQueue key={JSON.stringify([identity?.key, identity?.actor_id, identity?.roles])} {...props} />;
+}
+
+function ScopedReviewQueue({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM06Api("/api/v1", fetcher), [fetcher]);
   const [filter, setFilter] = useState("");
-  const [state] = useViewState<M06View<ReviewCase[]>>(
-    () => api.listReviewCases({ state: filter || undefined, limit: 50 }).then((page) => page.items.length
-      ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "沒有覆核案件。" })
+  const pages = useCursorPagination();
+  const plainAnalyst = Boolean(identity?.roles.includes("analyst") && !identity.roles.includes("analyst_reviewer"));
+  const [state, reload] = useViewState<M06View<ReviewCase[]> & { page?: M06Page<ReviewCase> }>(
+    () => api.listReviewCases({
+      state: filter || undefined, limit: 50, assignedToMe: plainAnalyst ? true : undefined, cursor: pages.cursor, asOf: pages.asOf,
+    }).then((page) => page.items.length
+      ? { kind: "ready" as const, value: page.items, page } : { kind: "empty" as const, message: "沒有覆核案件。" })
       .catch((failure) => m06Failed<ReviewCase[]>(failure)),
-    { kind: "loading" }, [api, filter],
+    { kind: "loading" }, [api, filter, plainAnalyst, pages.cursor, pages.asOf],
   );
-  return <ReviewQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/reviews/${id}`)} />;
+  const page = state.page;
+  return <>
+    <ReviewQueue state={state} onSearch={({ state }) => { setFilter(state); pages.reset(); reload(); }}
+      onOpen={(id) => navigate(`/reviews/${id}`)} />
+    {(page?.next_cursor || pages.canGoPrevious) && state.kind !== "denied" && <nav aria-label="研究覆核分頁">
+      <p role="status">覆核案件第 {pages.pageNumber} 頁</p>
+      <button disabled={!pages.canGoPrevious || state.kind === "loading"} onClick={pages.previous}>上一頁</button>
+      <button disabled={!page?.next_cursor} onClick={() => page?.next_cursor && pages.next(page.next_cursor, page.as_of)}>下一頁</button>
+    </nav>}
+  </>;
 }
 
 export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: ScreenProps) {
@@ -255,13 +273,17 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
       {conflict?.id !== id && assignment}
       <ActionError error={error} />
       <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
-      <ReviewCaseWorkspaceView
-        state={state}
-        onOpenConversation={openConversation}
-        onRequestRevision={() => setError("請先開啟 Servant 對話；修訂請求需引用對話 ID。")}
-        onOpenReportVersion={(reportVersionId) => navigate(`/report-versions/${reportVersionId}/sign`)}
-        onReload={reload}
-      />
+      <details className="panel">
+        <summary>Servant 協作（選用）</summary>
+        <p>不需要 Servant 也能完成檢視、退修與編修。</p>
+        <ReviewCaseWorkspaceView
+          state={state}
+          onOpenConversation={openConversation}
+          onRequestRevision={() => setError("Servant 修訂須先開啟對話。也可直接用上方的外部編修上傳新版本，不需要 Servant。")}
+          onOpenReportVersion={(reportVersionId) => navigate(`/report-versions/${reportVersionId}/sign`)}
+          onReload={reload}
+        />
+      </details>
       {conversation?.reviewId === id && conversation.actor === identity?.actor_id &&
         <p role="status">已開啟 Servant 對話 {conversation.reference}</p>}
     </>
@@ -269,7 +291,12 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
 }
 
 // ------------------------------------------------------------------- M07
-export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
+export function ReportVersionsScreen(props: ScreenProps) {
+  const { identity } = props;
+  return <ScopedReportVersions key={JSON.stringify([props.path, identity?.key, identity?.actor_id, identity?.roles])} {...props} />;
+}
+
+function ScopedReportVersions({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
@@ -284,29 +311,44 @@ export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
       : Promise.resolve({ kind: "empty" as const, message: "請從研究案件或既有深連結開啟報告版本。" }),
     { kind: "loading" }, [api, id, versionPagination.cursor],
   );
+  const pending = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    setError(null);
+    return () => { pending.current = null; };
+  }, [api, id, versionPagination.cursor]);
   const freeze = async (versionId: string) => {
+    if (pending.current || state.kind !== "ready" || state.value.report.id !== id) return;
+    const viewed = state.value.versions.find(row => row.id === versionId);
+    if (!viewed?.allowed_actions.includes("freeze_report_version")) return;
+    const attempt = Symbol();
+    pending.current = attempt;
     try {
-      const current = await api.getReportVersion(versionId);
-      await api.freezeReportVersion(versionId, current.etag, {
-        report_content_sha256: current.value.report_content_sha256,
-        bundle_manifest_sha256: current.value.bundle_manifest_sha256,
-        required_review_ids: current.value.required_review_ids,
-        canonicalization: "RFC8785",
-      }, idempotencyKey("freeze_report_version"));
+      const { etag, body } = await prepareFreeze(api, state.value.report, viewed, () => pending.current === attempt);
+      if (pending.current !== attempt) return;
+      await api.freezeReportVersion(versionId, etag, body, idempotencyKey("freeze_report_version"));
+      if (pending.current !== attempt) return;
       setError(null);
       versionPagination.reset();
       reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) {
+      if (pending.current === attempt) setError(describe(failure));
+    } finally {
+      if (pending.current === attempt) pending.current = null;
+    }
   };
-  return <><ActionError error={error} /><ReportWorkbenchView
-    state={state}
-    onReload={reload}
-    onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)}
-    onFreeze={freeze}
-    pageNumber={versionPagination.pageNumber}
-    onNextPage={versionPagination.next}
-    onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}
-  /></>;
+  return <>
+    <ActionError error={error} />
+    {error && <button onClick={() => { setError(null); reload(); }}>重新載入版本並核對</button>}
+    <ReportWorkbenchView
+      state={state}
+      onReload={reload}
+      onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)}
+      onFreeze={freeze}
+      pageNumber={versionPagination.pageNumber}
+      onNextPage={versionPagination.next}
+      onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}
+    />
+  </>;
 }
 
 export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
@@ -314,162 +356,6 @@ export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
   if (!id) return <IdLookup label="報告版本 ID" base="/report-versions" hint="網址格式為 /report-versions/{id}/sign。" />;
   // Another version or signer starts over. No credential, qualification or consent carries across.
   return <SignWorkspace key={JSON.stringify([id, identity?.key, identity?.actor_id])} id={id} fetcher={fetcher} identity={identity} />;
-}
-
-type SignPage = { view: M07View<ReportVersion>; reviewed?: Versioned<ReportVersion> };
-type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" };
-
-function SignWorkspace({ id, fetcher, identity }: Pick<ScreenProps, "fetcher" | "identity"> & { id: string }) {
-  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
-  const actorId = identity?.actor_id;
-  const [credentialId, setCredentialId] = useState("");
-  const [check, setCheck] = useState<SigningCheck>({ kind: "none" });
-  const [pending, setPending] = useState(false);
-  const [unknown, setUnknown] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [{ view, reviewed }, reread, setPage] = useViewState<SignPage>(
-    () => api.getReportVersion(id).then((result) => ({ view: { kind: "ready" as const, value: result.value }, reviewed: result }))
-      .catch((failure) => ({ view: m07Failed<ReportVersion>(failure) })),
-    { view: { kind: "loading" } }, [api, id],
-  );
-  // Replies to a superseded attempt are dropped, and a superseded signature stops before dispatch.
-  const attempt = useRef(0);
-  useLayoutEffect(() => {
-    setCheck({ kind: "none" });
-    setPending(false);
-    return () => { attempt.current++; };
-  }, [api]);
-
-  const drop = (next: SigningCheck = { kind: "none" }) => {
-    attempt.current++;
-    setCheck(next);
-    setCredentialId("");
-    setPending(false);
-  };
-  const reload = () => {
-    drop();
-    setUnknown(false);
-    setError(null);
-    reread();
-  };
-
-  const approved = check.kind === "qualified" ? check : null;
-  const deadline = approved && reviewed
-    ? Math.min(Date.parse(approved.validUntil), Date.parse(reviewed.value.valid_until)) : null;
-  const expired: SigningCheck = { kind: "blocked", reason: "簽署資格或報告期限已到，請重新查詢" };
-  useEffect(() => {
-    if (deadline === null || pending) return;
-    let timer: ReturnType<typeof setTimeout>;
-    const wait = () => {
-      const remaining = deadline - Date.now();
-      if (remaining > 0) timer = setTimeout(wait, Math.min(remaining, 2_147_483_647));
-      else drop(expired);
-    };
-    wait();
-    return () => clearTimeout(timer);
-  }, [deadline, pending]);
-
-  const reviewMissing = view.kind === "ready" && !view.value.required_review_ids.length;
-  const signable = view.kind === "ready" && view.value.state === "ready_to_sign" && !reviewMissing &&
-    view.value.allowed_actions.includes("request_analyst_signature");
-  const query = async () => {
-    if (!reviewed || !actorId) return;
-    // Repeating the lookup takes the credential from the new answer, not from the previous one.
-    const entered = approved ? "" : credentialId.trim();
-    drop({ kind: "loading" });
-    setCredentialId(entered);
-    setError(null);
-    const current = attempt.current;
-    const result = await querySigningQualification(fetcher, reviewed, actorId);
-    if (current !== attempt.current) return;
-    if (result.kind === "qualified" && entered && entered.toLowerCase() !== result.credentialId.toLowerCase()) {
-      setCheck({ kind: "blocked", reason: "輸入的憑證未經核定。請清空後重新查詢，以帶入本人核定憑證" });
-      return;
-    }
-    setCheck(result);
-    if (result.kind === "qualified") setCredentialId(result.credentialId);
-  };
-
-  const sign = async () => {
-    if (!approved || !reviewed || !actorId || deadline === null) return;
-    if (Date.now() >= deadline) return drop(expired);
-    const { value, etag } = reviewed;
-    const current = ++attempt.current;
-    setPending(true);
-    setError(null);
-    try {
-      const latest = await api.getReportVersion(id);
-      if (current !== attempt.current) return;
-      if (JSON.stringify([latest.etag, latest.value]) !== JSON.stringify([etag, value])) {
-        drop();
-        setPage({ view: { kind: "conflict", value, currentVersion: latest.value.version, message: "報告內容或版本已變更，請重載並重新檢視後再確認。" } });
-        return;
-      }
-      const again = await querySigningQualification(fetcher, reviewed, actorId);
-      if (current !== attempt.current) return;
-      if (again.kind !== "qualified" || again.credentialId !== approved.credentialId) {
-        drop(again.kind === "blocked" ? again : { kind: "blocked", reason: "核定憑證已變更，請重新查詢並確認" });
-        return;
-      }
-      // Always the package the signer reviewed. A later version is rejected, never substituted.
-      await api.requestSignature(id, etag, {
-        report_content_sha256: value.report_content_sha256, bundle_manifest_sha256: value.bundle_manifest_sha256,
-        credential_id: approved.credentialId, required_review_ids: value.required_review_ids, signing_intent_confirmed: true,
-      }, idempotencyKey("request_analyst_signature"));
-      if (current === attempt.current) reload();
-    } catch (failure) {
-      if (current !== attempt.current) return;
-      drop();
-      const failed = m07Failed(failure, value);
-      if (failed.kind === "conflict") return setPage({ view: failed });
-      setError(describe(failure));
-      if (failure instanceof SignatureRequestUnknown) setUnknown(true);
-      else if (!(failure instanceof M07ApiError) || failure.problem.status === 412) {
-        setPage({ view: { kind: "stale", value, message: "請重載並重新檢視後再確認。" } });
-      }
-    }
-  };
-  const recover = async () => {
-    const current = ++attempt.current;
-    setPending(true);
-    setError(null);
-    try {
-      const original = await api.recoverSignatureRequest(id);
-      if (current !== attempt.current) return;
-      if (!original || (original.state !== "waiting" && original.state !== "unknown")) return reload();
-      setError("原筆簽署尚待確認，請稍後再查。");
-    } catch (failure) {
-      if (current !== attempt.current) return;
-      setError(describe(failure));
-    }
-    setPending(false);
-  };
-
-  const signer: SigningCredential = {
-    signerDisplayName: identity?.label ?? "未登入",
-    credentialId: approved?.credentialId ?? (credentialId || "（請輸入資格憑證 ID）"),
-    qualificationStatus: approved ? "qualified" : "unknown",
-    validUntil: approved?.validUntil,
-    blockingReason: unknown ? "簽署結果待查，請先查詢原筆" : check.kind === "loading" ? "正在查詢本人簽署資格，暫不能簽署"
-      : check.kind === "blocked" ? check.reason : reviewMissing ? "缺任一必要覆核，暫不能簽署" : undefined,
-  };
-  return (
-    <>
-      <RecoveryLink kind="signature" roles={identity?.roles} />
-      {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
-      <section className="panel">
-        <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown} onChange={(event) => {
-          drop();
-          setCredentialId(event.target.value);
-        }} /></label>
-        {unknown ? <button type="button" disabled={pending} onClick={recover}>查詢原筆簽署</button>
-          : <button type="button" disabled={!signable || !actorId || pending} onClick={query}>
-            {check.kind === "none" ? "查詢本人簽署資格" : "重新查詢簽署資格"}</button>}
-      </section>
-      <ActionError error={error} />
-      <SignatureConfirmation state={view} signer={signer} onConfirmSign={sign} onReload={reload} />
-    </>
-  );
 }
 
 // ------------------------------------------------------------------- M08

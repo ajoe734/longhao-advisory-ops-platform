@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
+from functools import partial
 from typing import Any, Callable
 
 from longhao_platform.types import PlatformError
@@ -15,9 +16,60 @@ from modules.report_signature.domain import ConflictError, DependencyUnavailable
 
 from .intake import SourceAuthorityUnknown
 from .research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE
-from .service import DecisionCase, DecisionInbox
+from .service import DecisionCase, DecisionInbox, ResearchState
 
-GUARDED_OPERATIONS = frozenset({"create_report_version", "freeze_report_version", "request_analyst_signature"})
+GUARDED_OPERATIONS = frozenset({"create_report_version", "record_report_review", "freeze_report_version", "request_analyst_signature"})
+
+
+def hold_research(world: Any, command: Callable[[], Any]) -> Any:
+    """Run a command that needs M06, M07 and the decision to stand still together.
+
+    One order for everyone: event relay, M13, M08, M07, M06, then M05. The relay delivers into every module,
+    M13 asks M08 what was published, M08 checks a package in M07 before it publishes, and M07 asks M06 and
+    M05 before it signs. A command that held M05 first and then asked M07 would wait for a signer that waits
+    for it. A module's own read keeps its writers out until it returns, and what the command commits inside
+    it stays committed."""
+    for module in ("M06", "M07", "M08", "M13"):
+        if (bound := world.modules.get(module)) is not None:
+            command = partial(bound.repository.read, lambda _state, inner=command: inner())
+    with world._lock:
+        return command()
+
+
+class WorldResearchState(ResearchState):
+    """The review case in M06 and the report versions in M07 behind a decision."""
+
+    def __init__(self, world: Any) -> None:
+        self._world = world
+
+    def _read(self, module: str, reader: Callable[[Any], Any], missing: Any) -> Any:
+        bound = self._world.modules.get(module)
+        return missing if bound is None else bound.repository.read(reader)
+
+    def hold(self, command: Callable[[], Any]) -> Any:
+        return hold_research(self._world, command)
+
+    def assignees(self, cases: list[DecisionCase]) -> dict[str, str | None]:
+        def read(state) -> dict[str, str | None]:
+            found = {case.id: state.cases.get((case.source.tenant_id, case.review_case_id)) for case in cases if case.review_case_id}
+            return {key: row.assignee_id for key, row in found.items() if row is not None}
+
+        return {**super().assignees(cases), **(self._read("M06", read, {}) if any(case.review_case_id for case in cases) else {})}
+
+    def decline_block(self, case: DecisionCase) -> str | None:
+        if case.state != "handed_off" or not case.review_case_id:
+            return None
+        tenant = case.source.tenant_id
+
+        def read(state) -> str | None:
+            reports = {row.id for row in state.reports.values() if row.tenant_id == tenant and row.review_case_id == case.review_case_id}
+            versions = [row for row in state.versions.values() if row.tenant_id == tenant and (
+                row.report_id in reports or case.candidate_id is not None and row.source_candidate_id == case.candidate_id)]
+            if any(row.status == "signature_pending" for row in versions):
+                return "signature_pending"
+            return "signed" if any(row.status == "signed" or row.signature_id is not None for row in versions) else None
+
+        return self._read("M07", read, None)
 
 
 class DecisionResearchPort:

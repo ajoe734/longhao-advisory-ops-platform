@@ -12,7 +12,7 @@
   {"id":"UI-11","moduleId":"M05","group":"研究與交付","path":"/research/candidates","title":"研究候選佇列"},
   {"id":"UI-12","moduleId":"M05","group":"研究與交付","path":"/research/candidates/:id","title":"研究候選內容"},
   {"id":"UI-13","moduleId":"M06","group":"研究與交付","path":"/reviews","title":"研究覆核佇列"},
-  {"id":"UI-14","moduleId":"M06","group":"研究與交付","path":"/reviews/:id","title":"Servant 修訂協作"},
+  {"id":"UI-14","moduleId":"M06","group":"研究與交付","path":"/reviews/:id","title":"研究檢視"},
   {"id":"UI-15","moduleId":"M07","group":"研究與交付","path":"/reports/:id/versions","title":"報告版本"},
   {"id":"UI-16","moduleId":"M07","group":"研究與交付","path":"/report-versions/:id/sign","title":"簽章並自動發布"},
   {"id":"UI-17","moduleId":"M08","group":"研究與交付","path":"/publications/:id","title":"發布詳情"},

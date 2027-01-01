@@ -20,6 +20,7 @@ from modules.publication.domain import canonical_hash
 from modules.publication.ports import EventLookupResult, LOOKUP_ACCEPTED, LOOKUP_UNAVAILABLE, receipt_matches
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
+from modules.report_signature.signing import SigningDesk
 
 from . import privacy_ports as personal, security_incident_ports as incident, vendor_ports as vendor
 from .cases import inventory
@@ -117,6 +118,13 @@ def _latest_callback(state: Any, tenant: str, operation: str, event_ids: set[str
 class RecoverySources:
     def __init__(self, world: SyntheticWorld) -> None:
         self.world = world
+
+    def hold_signature(self, execute: Callable[[], Any]) -> Any:
+        """Protect the synthetic signing and review checks before entering the inbox and store."""
+        review = self.world.modules.get("M06")
+        if review is None:
+            return self._repository("signature").read(lambda _: execute())
+        return self._repository("signature").read(lambda _: review.repository.read(lambda _: execute()))
 
     def _repository(self, kind: str):
         binding = self.world.modules.get(MODULES[kind])
@@ -417,7 +425,9 @@ class RecoverySources:
             # Include any secondary receipt read, even if the provider failed.
             repository.read(checked_envelope)
 
-    def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
+    def lookup(
+        self, principal: Principal, original: Original, key: str, correlation_id: str, recheck: Callable[[], Any],
+    ) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
         if original.kind in LOOKUP_ONLY:
             publication = original.kind == "publication"
@@ -464,23 +474,34 @@ class RecoverySources:
                     # Only this M07 recovery operation accepts the original
                     # signer appointment without a fresh signing review.
                     roles = frozenset({SIGNING_ROLE})
+                context = SignatureActor(tenant, actor, roles, purpose="signature_recovery")
                 sessions = service.authorize_signature_recovery(
-                    SignatureActor(tenant, actor, roles, purpose="signature_recovery"), original.id,
+                    context, original.id,
                     report_version_id=original.related_id, for_action=True, correlation_id=correlation_id,
                 )
                 if not sessions:
                     raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
                 row, = sessions
-                if (row.version != original.version or row.signer_id != original.owner_actor_id
+                if (row.id != original.id or row.report_version_id != original.related_id
+                        or row.version != original.version or row.signer_id != original.owner_actor_id
                         or _fingerprint(row.provider_transaction_id) != original.key_fingerprint):
                     raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
                 adapter = self.world.service("M07", "signature_provider")
                 self._require_synthetic(adapter)
-                found = adapter.lookup(row.provider_transaction_id)
+                if adapter is not service.signature_provider or not row.provider_transaction_id:
+                    return Observation("unknown", unavailable=True)
+                # The desk persists the observation with the original request.
+                # A raw provider answer can contradict evidence from S07.2.
+                answer = SigningDesk(service).query_original(
+                    context, row.report_version_id, row.id, idempotency_key=key, correlation_id=correlation_id,
+                    recheck=recheck,
+                ).data
+                if answer["provider_state"] == "unavailable":
+                    return Observation("unknown", unavailable=True)
                 state = {
-                    "signed": "succeeded", "completed": "succeeded", "verified": "succeeded",
-                    "failed": "failed", "rejected": "failed", "pending": "waiting",
-                }.get(found, "unknown")
+                    "established": "succeeded", "waiting": "waiting",
+                    "failed": "failed", "cancelled": "failed", "not_found": "failed",
+                }.get(answer["result"], "unknown")
                 return Observation(state, safe_ref(row.provider_transaction_id))
 
             row = self._repository("refund").read(lambda state: state.refunds.get((tenant, original.id)))

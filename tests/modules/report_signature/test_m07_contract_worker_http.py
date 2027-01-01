@@ -47,10 +47,11 @@ from conftest import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_all_10_openapi_operations_have_http_routes():
+def test_all_openapi_operations_have_http_routes():
     assert {operation for _, _, operation in ROUTES} == {
         "create_report", "get_report", "create_report_version", "list_report_versions", "get_report_version", "record_report_review",
         "freeze_report_version", "request_analyst_signature", "receive_analyst_signature", "revoke_signature",
+        "query_original_signature", "list_signing_candidates", "request_signing_batch", "find_signing_batch", "get_signing_batch",
     }
 
 
@@ -463,11 +464,16 @@ def test_signature_expiry_reconciler_flags_manual_review_when_provider_disagrees
 class _TimingOutProvider:
     is_fake = True
 
+    def __init__(self, failure: Exception) -> None:
+        self.failure = failure
+
     def lookup(self, provider_transaction_id: str) -> str:
-        raise DependencyUnavailableError("provider timed out", code="signature_provider_timeout")
+        raise self.failure
 
 
-def test_signature_expiry_reconciler_skips_requests_when_provider_lookup_times_out(m07, analyst, reviewer_pro, reviewer_compliance, signer):
+@pytest.mark.parametrize("failure", [
+    DependencyUnavailableError("provider timed out", code="signature_provider_timeout"), ConnectionResetError()], ids=["reported", "dropped"])
+def test_signature_expiry_reconciler_skips_requests_when_provider_lookup_times_out(failure, m07, analyst, reviewer_pro, reviewer_compliance, signer):
     """F6(a): a provider lookup failure is a transient dependency error, not evidence
     either way — the reconciler must not guess expired or manual-review from it."""
     result = take_to_ready_to_sign(m07, analyst, reviewer_pro, reviewer_compliance, key_prefix="reconcile-timeout")
@@ -475,7 +481,7 @@ def test_signature_expiry_reconciler_skips_requests_when_provider_lookup_times_o
     service = m07["service"]
     session = service.request_analyst_signature(signer, version["id"], signature_request_body(version, version["required_review_ids"]), expected_version=4, idempotency_key="reconcile-timeout-sign").data
     _expire_signature_request(m07["repository"], session["id"])
-    reconciler = SignatureExpiryReconciler(m07["repository"], _TimingOutProvider())
+    reconciler = SignatureExpiryReconciler(m07["repository"], _TimingOutProvider(failure))
     outcome = reconciler.run_once("m07-reconcile-timeout")
     assert outcome.skipped == 1 and outcome.expired == 0 and outcome.manual_review == 0
     assert m07["repository"].snapshot().signature_requests[(TENANT, session["id"])].status == "pending"
@@ -508,3 +514,38 @@ def test_consumer_applies_review_revision_received_and_marks_stale_candidate_sup
             expected_version=4, idempotency_key="revision-received-sign",
         )
     assert blocked.value.code == "source_candidate_superseded"
+
+
+@pytest.mark.parametrize("source", ["worker", "query"])
+def test_verified_lookup_returning_after_concurrent_cancellation(m07, analyst, reviewer_pro, reviewer_compliance, signer, monkeypatch, source):
+    from modules.report_signature.signing import SigningDesk
+
+    version = take_to_ready_to_sign(m07, analyst, reviewer_pro, reviewer_compliance, key_prefix="race")["version"]
+    service, provider = m07["service"], m07["signature_provider"]
+    session = service.request_analyst_signature(
+        signer, version["id"], signature_request_body(version, version["required_review_ids"]),
+        expected_version=4, idempotency_key="race-reserve").data
+    desk = SigningDesk(service)
+    lookup = provider.lookup
+
+    def delayed(ref):
+        monkeypatch.setattr(provider, "lookup", lookup)
+        provider.settle(ref, "cancelled")
+        cancelled = desk.query_original(signer, version["id"], session["id"], idempotency_key="race-cancel")
+        assert cancelled.data["result"] == "cancelled"
+        return "verified"
+
+    monkeypatch.setattr(provider, "lookup", delayed)
+    if source == "worker":
+        _expire_signature_request(m07["repository"], session["id"])
+        assert SignatureExpiryReconciler(m07["repository"], provider).run_once("expire").manual_review == 1
+    else:
+        result = desk.query_original(signer, version["id"], session["id"], idempotency_key="race-verified")
+        assert result.data["result"] == "unknown"
+    outcome = desk.signature_status(signer, version["id"])
+    assert outcome["state"] == "mismatch" and not outcome["can_retry"]
+    with pytest.raises(ConflictError, match="contradictory"):
+        service.request_analyst_signature(
+            signer, version["id"], signature_request_body(version, version["required_review_ids"]),
+            expected_version=6, idempotency_key="race-resend")
+    assert len(provider._sessions) == 1

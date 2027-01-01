@@ -13,6 +13,18 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 - 登入須為 `longhao_m07` 成員，不得是 superuser、BYPASSRLS、CREATEDB、CREATEROLE 或資料表擁有者。每次連線都重新檢查角色、表權限與強制 RLS。
 - 保留期間必填且大於零，沒有預設值。測試用七天，不代表營運政策。
 
+## UX5-RESEARCH 新增的兩個命令
+
+`query_original_signature` 與 `request_signing_batch` 沿用既有的 `core.idempotency_record` 加 `report.command_response`，沒有新增資料表或欄位。
+
+- 批次先以內部 `reserve_signing_batch` 保存確認清單，逐項處理後再新增 `request_signing_batch` 保存首次 HTTP 202 的完整結果。兩者的 `aggregate_id` 都是批次編號。相同本人、租戶、鍵及摘要重播原結果，最新狀態由 GET 讀取。僅有預約或舊版清單而無原結果時回 409，須查原批次，不再次派送。各項另有自己的 `report.signature_request`。
+- 批次第 n 項的 `report.signature_request.id` 由批次編號與項次以 UUIDv5 決定，在呼叫供應商前的 `reserve` 交易寫入。讀取批次時只查這個編號，不以簽署人、內容摘要或時間推測。因此供應商逾時、沒有冪等收據時仍屬本批（結果未知）；同一人另行送出或由另一批送出的簽署不屬本批，該項顯示 `not_sent`。
+- 每次查詢原筆的結果各留一筆原回應，`aggregate_id` 為原簽署請求編號，重啟後仍可列出查詢歷程。
+- 查詢輸入必填 `signature_request_id`，與版本共同計算冪等摘要。到期對帳 worker 轉人工及隔離回呼的供應商事實以內部 `signature_provider_observation` 回執按請求保存，包含來源、狀態、時間及回呼證據參照。建立回覆之前的成功事件先留存參照與摘要，回 503 供原鍵重送，待建立結果或原筆查詢確認交易。證據讀取暫時失敗時保留待驗成功，原筆查明後可重驗。重載後仍可辨識矛盾。保留期須涵蓋待查與簽署證據留存需求。
+- 共同閱讀條件只存在 `bundle_manifest` 的 `common_reading`，隨簽署包一起簽署，不另存副本。
+
+重啟與跨程序的驗證見 `test_ux5_postgres_recovery.py` 的 `test_batch_and_original_query_survive_a_restart`、`test_batch_items_keep_their_own_request_after_a_restart` 與 `test_common_reading_terms_are_part_of_the_stored_package`。
+
 ## StoreState 對照
 
 「既有」指正式 migration，「001」指 M07/001，「本案」指本提案新增。
@@ -73,8 +85,9 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 ## 兩階段簽署請求與未知結果保護（DEV-13）
 
 - `request_analyst_signature` 先在預檢通過後以第一階段交易（`reserve`）寫入原 `SignatureRequest`（`provider="pending"`、`provider_transaction_id=NULL`、`redirect_url=NULL`）、將版本推進為 `signature_pending` 並寫入唯一一筆 `m07.request_analyst_signature` 稽核與 `report.signature_request_origin`，之後才呼叫 `signature_provider.create_session()`。
-- 第二階段交易（`finalize`）一次性回填供應商參考並寫入冪等收據（`202`）。
-- 若 `create_session()` 逾時或失敗，會 best-effort 標記 `manual_review_flagged_at` 並保留原請求。程序重啟後再以同鍵或新鍵送簽只會被拒絕（412 `stale_version`／409 `report_version_not_ready_to_sign`），不會再次呼叫供應商。
+- 同筆預約交易以內部操作 `reserve_analyst_signature` 寫入不可覆寫的收據，按租戶、本人和原鍵保存含報告版本的命令摘要與原請求 ID。建立中、未知及完成後，同鍵異文均回 409 `idempotency_conflict`。
+- 第二階段交易（`finalize`）核對預約歸屬、摘要和請求後一次性回填供應商參考並新增公開命令收據（202）。舊版已完成的命令仍可只憑原公開收據重播。
+- 若 `create_session()` 逾時或失敗，盡力寫入 `manual_review_flagged_at`、建立結束觀察及 503 收據。重啟後同鍵同文重播已保存結果，僅有預約時回 409 `signature_session_unconfirmed`。待查期間新鍵亦不能重送原版本。舊版未留鍵的未知請求無法反推原鍵，須依原請求對帳。
 - 若 `create_session()` 成功但 `finalize` 尚未提交即失敗，原預約列仍留在 PostgreSQL；重啟後查回原請求並阻止再次送簽，`SignatureExpiryReconciler` 看到 `provider_transaction_id` 為空會直接轉人工對帳且不呼叫 `provider.lookup()`，稽核原因為 `provider_session_unconfirmed`。
 - 預約列的 `expires_at` 是等候供應商回應的期限（五分鐘），回填時換成供應商的到期時間。期限內 worker 不處理該列，避免把進行中的呼叫誤判為結果未知。
 - 供應商參考尚未寫入時收到 callback，回 503 `signature_session_unconfirmed`（可重試），不寫收據、不變更請求，也不重開簽署。回填後以原鍵重送即可正常結案。已轉人工對帳的請求仍回 202 `quarantined`。

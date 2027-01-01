@@ -239,7 +239,7 @@ test("a downloaded historical revision cannot silently become the current upload
   const { posts, reads } = await mount(t, url => {
     if (url.endsWith("/research-artifacts/file1")) return new Response("完整稿1");
     if (url.endsWith("/research-artifacts/file2")) return new Response("完整稿2");
-    if (url.includes("version_id=v1")) return read(2, { selected_version_id: "v1", preview: "完整稿1" });
+    if (url.includes("version_id=v1")) return read(2, { selected_version_id: "v1", preview: "完整稿1", allowed_upload: false }, "100000000000000012");
     return read(2);
   });
   // jsdom cannot save a native download. The real download request still runs.
