@@ -26,7 +26,7 @@ import xml.etree.ElementTree as ET
 import zlib
 
 HERE = Path(__file__).resolve().parent
-PRODUCT_SHA = "562b9208c53ce31f21b87e36b9c8174ebcdab7f2"
+PRODUCT_SHA = "ec5beb8e535639738e1f5df523523993758eb2ae"
 CATALOG_SHA = PRODUCT_SHA
 TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 VIEWPORT = (1440, 900)

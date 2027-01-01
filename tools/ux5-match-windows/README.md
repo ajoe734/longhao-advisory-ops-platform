@@ -1,11 +1,11 @@
-# UX5-MATCH-DEV-24｜UC-03 與 S03.1、S03.2 收證工具
+# UX5-MATCH-DEV-25｜UC-03 與 S03.1、S03.2 收證工具
 
 原卡：`UX5-MATCH`（保留原交付、產品候選與外部驗收）。本卡僅調整本目錄五檔與 `.github/workflows/ux5-match-windows.yml`，不修改產品程式、API／事件契約、既有測試、`ci.yml` 或原卡狀態。兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）由原卡依本卡產出之同版原件自行登錄，本工具不代填。
 
 ## 固定版本與設計基線
 
-- 受測產品（`PRODUCT_SHA`）：`562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（PR #727 合併版）
-- 停售接合產品（`CATALOG_SHA`）：`562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（與產品同版）
+- 受測產品（`PRODUCT_SHA`）：`ec5beb8e535639738e1f5df523523993758eb2ae`（PR #756 合併版）
+- 停售接合產品（`CATALOG_SHA`）：`ec5beb8e535639738e1f5df523523993758eb2ae`（與產品同版）
 - 設計基線：`440793a2` 之 `docs/ux-v5/text/UC_03.txt`、`S03_1.txt`、`S03_2.txt`
 - 租戶 ID：`3e624789-e990-5c6b-bf39-82de2afce2c8`
 - 瀏覽器工具版本（`TOOL_SHA`）：執行時之 PR head 完整 40 碼 SHA（與 `PRODUCT_SHA`、`CATALOG_SHA` 分開核對且不得相同）
@@ -74,18 +74,18 @@ python3 -X utf8 -B -m unittest discover -s tools/ux5-match-windows -p 'test_rece
 ```bash
 # Windows Chrome/Edge 收據（<DIGEST> 取自 Collect 主控台 Receipt SHA256）
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify \
-  --output evidence --channel msedge --product-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
+  --output evidence --channel msedge --product-sha ec5beb8e535639738e1f5df523523993758eb2ae \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 
 # Linux 營運回歸與 PG16 收據
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-operational \
-  --output operational-evidence --product-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
+  --output operational-evidence --product-sha ec5beb8e535639738e1f5df523523993758eb2ae \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 
 # 固定 M 停售接合收據
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-catalog-junction \
-  --output catalog-evidence --product-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
-  --catalog-sha 562b9208c53ce31f21b87e36b9c8174ebcdab7f2 \
+  --output catalog-evidence --product-sha ec5beb8e535639738e1f5df523523993758eb2ae \
+  --catalog-sha ec5beb8e535639738e1f5df523523993758eb2ae \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 ```
 

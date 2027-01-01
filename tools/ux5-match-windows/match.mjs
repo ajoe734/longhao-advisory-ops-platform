@@ -1024,7 +1024,7 @@ async function recoverBoth(page, origin, token, output, phase) {
 }
 
 export function checkBinding(binding) {
-  assert.equal(binding.product_sha, "562b9208c53ce31f21b87e36b9c8174ebcdab7f2");
+  assert.equal(binding.product_sha, "ec5beb8e535639738e1f5df523523993758eb2ae");
   assert.match(binding.tool_sha, /^[a-f0-9]{40}$/);
   assert.notEqual(binding.product_sha, binding.tool_sha);
   assert.match(binding.run_id, /^ci-[1-9][0-9]*-[1-9][0-9]*$/);
