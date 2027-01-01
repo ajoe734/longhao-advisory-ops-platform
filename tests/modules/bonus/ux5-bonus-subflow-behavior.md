@@ -4,7 +4,7 @@
 
 - 本卡分支 `codex/ux5-bonus-dev-10`，基準 `dfb28fdf5a08aae270936507728543cd2ff70bd9`。先在基準實跑六案，再加入兩個尾差入口案例。紅燈測試提交 `901c3a2570868068af871d3cc04e577426f06fc8` 僅動測試，兩個尾差案例可在該版直接重現。
 - 參考 [DEV-8 的修前與退修對照](../../../database/proposals/ux-v5/bonus/complete-flow-verification.md)（`9c7fd41f`）及同目錄 `complete-flow.patch`（舊基準 `8da16ff8`）。只接入七項。DEV-9 的 `8e8ea9e9` 隔離工具沒有參與本次執行。DEV 至 DEV-7 既有證據見下方歷史盤點。UX5-REFUND-DEV-8 另由原卡交付，本次以既有退款鏈及財會 QA 驗證相容性。
-- 本節實跑版本 `a05872b6ca9083184ec76bf74fa7358f530cb843`。後續僅補本檔收證。交審 SHA、PR 與快檢由本卡 handoff 綁定。Claude2 在同一候選首輪列全驗收內發現，完整 CI 與合併由候選流程記錄。
+- 首輪實跑版本 `a05872b6ca9083184ec76bf74fa7358f530cb843`，首輪交審版僅補本檔收證。Claude2 的兩項退修與後續驗證見下方「Claude2 首輪退修與複驗」。
 - M12 指 [apps/api/src/modules/commissions](../../../apps/api/src/modules/commissions/)。[HTTP 六案](test_ux5_bonus_subflow_behavior.py) 沿用原測試名與原斷言，僅移除對應六個 `@product_gap`，另加強 G3、G4。通過正式 FastAPI 路由、合成角色、記憶體交易與 worker，僅在本地模擬財務來源與薪資回執，無真實款項。
 
 | 觸發與接回 | 基準實跑失敗輸出節錄 | 正式實作與驗證結果 |
@@ -36,11 +36,56 @@ python3 scripts/validate_docs.py
 git diff --check dfb28fdf5a08aae270936507728543cd2ff70bd9 HEAD
 ```
 
-- 前兩條 pytest 在修正前均退出 1，六個 SpecGap、兩個 ValidationError。原輸出在本卡工作樹 `.artifacts/UX5-BONUS-DEV-10/before-gaps.log`、`before-rounding.log`，上表保留每項關鍵行。修後六案常態重跑 6 passed、15 deselected，退出 0。
+- 前兩條 pytest 在修正前均退出 1，六個 SpecGap、兩個 ValidationError。首輪工作樹的 `.artifacts/UX5-BONUS-DEV-10/before-gaps.log`、`before-rounding.log` 未入版，上表保留每項關鍵行。本輪另從 Git 匯出基準重驗。修後六案常態重跑 6 passed、15 deselected，退出 0。
 - 四組回歸各退出 0，依序為 69 passed、15 passed 與 6 xfailed、2 passed、11 passed，合計 97 passed、6 xfailed、0 skipped。六個 xfail 僅限 G1、G2、G5、G6、G7、G9，未算通過。TestClient 有 Starlette 對 httpx 的棄用警告。
 - 產生器一致性、文件與空白檢查均退出 0。公開倉庫檢查在派工工作樹退出 1，唯一原因為既有未追蹤的 `apps/admin/node_modules` 絕對路徑連結。保留連結不入版，在同一 SHA 乾淨本機 clone 重跑退出 0，檢查 2,850 檔。原始結果同目錄 `a05872b6-*.log`。
 - 沿用既有 HTTP 欄位、事件及 `CommissionRun.recognition_ids`、`PayoutLine.accepted`。未改 API 產生檔、mocks、config、synthetic_seed、synthetic_projections、finance_control 或 migration。未驗 PostgreSQL 並行與部署，`0001_domains.sql` 的 `payout_line` 仍有租戶與分錄唯一鍵，持久化重編須由資料契約接回。未驗真實外部服務、瀏覽器或正式簽核。費率、品質門檻、尾差仍待具名核定。追溯差額報表需另訂契約。
 - 合併後由母卡等 UX5-SUBSCRIPTION 釋放共用檔，接回其餘六案及 S15.4／S15.5。未代登 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
+
+## Claude2 首輪退修與複驗
+
+[PR #793](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/793) 的首輪候選為 `d38d2d61757aa35edca52465e5aaa708764089d7`。以下按 Claude2 在本卡的 `reopen` 逐項核對。修後實跑版為 `48151ed94240d1aecd30e2b188983393e5a94d48`，交審版只再更新本驗證文件。新候選完整 SHA、快檢及後續獨審以本卡交接紀錄為準。
+
+| 退修情境 | 正式路徑與修正 | 舊版重現 → 修後結果 |
+|---|---|---|
+| F1a，202 後一筆認列離開結算期 | `service.py` 的 `run_calculation_job` 將占用、`_run_policy`、`_compute_lines` 與集合核對納入同一段寫入前檢查。只捕捉 `ConflictError`、`ValidationError`。 | 原為 `queued`，工作持續重試。修後第一輪即記 `failed` 和 `commission_basis_incomplete`，`_settling_recognitions` 釋放整批。 |
+| F1b／c，正常列後才遇到年次 0 或合成淨額 −50 | `calculation.age_coefficient` 與 `compute_split` 保留原驗證。上述固定錯誤均在 `InMemoryRepository.atomic` 內更新批次版本、完成時間、`failure_code` 與拒絕稽核。 | 原為 `queued`，修後分別記 `validation_failed`、`commission_conservation_violated`。a／b／c 均無分錄、無 outbox。正常認列用新冪等鍵重送由 409 改為 202，僅新批有三列及一個 `commission.run_calculated` 事件。負值只測計算邊界。 |
+| F1d，缺少 cohort | `ports.py` 拋出的 `DependencyUnavailableError` 繼續向外傳給 `CommissionJobRunner`。重試及重驅方式見 [M12 README](../../../apps/api/src/modules/commissions/README.md)。 | 兩版均重試。工作進入 `dead_letter` 後批次仍 `queued`，整期重送取回原批，單送正常列回 `recognition_already_settled`。補快照並附原因重驅原工作後有六列、一個計算事件。財務逾時恢復案亦通過。 |
+| F2，明列兩批但第一批被保留或已無可付列 | `M12Controller.handle → create_commission_payout_batch` 在建批前要求 `_available_awards` 的結算批次集合與 `approved_run_ids` 完全相同。 | 第一批待組裝、待核、結果未知或已受理時，原本四案均回 202 且只剩一批。修後均回 409 `entry_already_batched`，無新增批次、工作、付款列或冪等回條。單送第二批仍可受理。明確拒付時兩批可合編，共兩列、合計 30。部分拒付仍只重編拒付列，已受理及未知列不重發。 |
+
+### 重現退修與修後比對
+
+[正式回歸案例](../commissions/test_contract_worker_http.py) 使用合成 M14 認列、M11 快照及薪資回執，經真實模組命令、記憶體交易與工作執行器。僅以可控時鐘推進重試等待。從倉庫根目錄執行，舊版僅在暫存副本換入測試檔。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+suite=tests/modules/commissions/test_contract_worker_http.py
+cases='permanent_calculation_failure or missing_cohort or commission_job_runner or payout_requires_every_requested_run or partial_payout'
+old=$(mktemp -d)
+git archive d38d2d61757aa35edca52465e5aaa708764089d7 | tar -x -C "$old"
+git show "7683821c1e610959c4b1a135dd5015c797089717:$suite" > "$old/$suite"
+(cd "$old" && python3 -m pytest -q --tb=short "$suite" -k "$cases")
+python3 -m pytest -q --tb=short "$suite" -k "$cases"
+```
+
+- 舊版退出 1，7 failed、4 passed、14 deselected。三個固定錯誤均見 `('queued', None, 'retry')`，四個付款案均見 `assert 202 == 409`。修後退出 0，11 passed、14 deselected。F1 可單獨在 `a5a3f030` 與 `2c32689b` 比對，F2 在 `7683821c` 與 `48151ed9` 比對。
+- 補查預設重試上限時，沿用 `_queue_recognition_pair`，每次 `run_once` 回重試就將測試時鐘推進 300 秒。原候選 a／b／c 五次後均為 `dead_letter / queued`，重送正常認列仍 409。修後均為一次 `done / failed`。d 兩版五次後均為 `dead_letter / queued`，可補資料重驅。常態測試把上限設為兩次以驗證 d。
+- 本輪也從 `git archive dfb28fdf` 重跑上節六案及兩個尾差入口，尾差只換入 `901c3a25` 的 `test_rounding_conservation.py`。實得相同六個 SpecGap 與兩個 ValidationError，各命令退出 1。修後六案常態執行 6 passed，兩個入口 2 passed，均退出 0。
+
+### 本輪回歸及驗收邊界
+
+- 上節四組回歸以 Python 3.12.3、pytest 9.2.0 逐組執行，皆退出 0。commissions 78 passed，bonus 15 passed、6 xfailed，退款鏈 2 passed，財務 QA 11 passed。合計 106 passed、6 xfailed、0 skipped。預期失敗仍為母卡 G1、G2、G5、G6、G7、G9。
+- 加跑下列離線測試，合成世界 16 passed，退款模組 29 passed、12 xfailed，UX4 離線回歸 45 passed（含 77 個子測試），均退出 0。六案的單獨前後比對及下列前兩組採用 PyYAML 6.0.3 的安全 C 解析器加速讀取契約，四組主要回歸使用預設解析器。TestClient 仍有 Starlette 的 httpx 棄用警告。
+
+```bash
+python3 -c 'import pytest,sys,yaml; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short qa/test_synthetic_world.py
+python3 -c 'import pytest,sys,yaml; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short tests/modules/refund
+python3 -m pytest -q --tb=short tests/e2e/ux4_uat
+python3 scripts/validate_contracts.py
+```
+
+- 契約產生器一致性、契約驗證（374 個操作、726 個 schema、84 項事件）、文件及 `git diff --check` 均退出 0。工作樹的公開倉庫檢查仍僅因未追蹤的 `apps/admin/node_modules` 絕對連結退出 1。用 `git clone --shared --single-branch --branch codex/ux5-bonus-dev-10 . "$clean"`（`clean` 為空暫存目錄）建立本機暫存副本，核對 HEAD 相同且工作樹乾淨，重跑 `python3 scripts/check_public_repository.py` 退出 0，共 2,850 檔。
+- 本輪僅改 M12 的 `service.py`、`README.md`、上述工作執行器測試及本文件。沿用 `CommissionRun.state=failed` 與既有 HTTP 409，失敗碼留在內部批次與稽核。無契約、worker、migration、`synthetic_projections` 或財會模組變更。未測 PostgreSQL、瀏覽器、真實出款，未變更財務待核定事項或母卡驗收。獨審通過後才由候選流程啟動同 SHA 完整 CI，合併後接回 UX5-BONUS 的 W01、W03–W05。
 
 ---
 
