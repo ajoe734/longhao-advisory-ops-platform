@@ -470,7 +470,11 @@ cd tests/modules/recovery
 { sed '/^test("1440/,$d' ux5-governance-queues.test.mjs
 cat <<'JS'
 import {execFileSync} from 'node:child_process';
-for (const sha of ['c0fdbf2e05f36f2b6aa9fe16201359bbd4086915','0fd77ecdd429e0796a37d72f6a8da3d06f3e32d7']) test(sha, async t=>{
+const fixed='2fd95cb1b9c424be705ccf7c4bbb8d880a798c38';
+const cases=process.env.RECEIPTS
+  ? [['b4303a8f23ba23d7246c04c2d00c7ba1a4a9e25d',true],[fixed,false],[fixed,true]]
+  : [['c0fdbf2e05f36f2b6aa9fe16201359bbd4086915'],['0fd77ecdd429e0796a37d72f6a8da3d06f3e32d7']];
+for (const [sha,mismatch] of cases) test(sha+(mismatch?' wrong check_exit id':''), async t=>{
   const src=execFileSync("git",["show",sha+":apps/admin/tests/ux5/UX5-OPS/journeys.mjs"]);
   const {exercise}=await import('data:text/javascript;base64,'+src.toString('base64'));
   await call({reset:true});
@@ -483,7 +487,12 @@ for (const sha of ['c0fdbf2e05f36f2b6aa9fe16201359bbd4086915','0fd77ecdd429e0796
       if(action) writes.push(action);
       console.log(r.method,url.pathname,action??'',response.status);
     }
-    const reply={request:()=>({method:()=>r.method,postDataJSON:()=>JSON.parse(r.body)}),url:()=>url.href,status:()=>response.status,json:()=>JSON.parse(response.body)};
+    const reply={request:()=>({method:()=>r.method,postDataJSON:()=>JSON.parse(r.body)}),url:()=>url.href,status:()=>response.status,json:()=>{
+      const data=JSON.parse(response.body);
+      if(mismatch && r.body && JSON.parse(r.body).action==='check_exit')
+        data.engagement_id='00000000-0000-4000-8000-000000000001';
+      return data;
+    }};
     waiters=waiters.filter(([p,resolve])=>{if(!p(reply)) return true; resolve(reply);return false});
     return response;
   };
@@ -504,6 +513,9 @@ for (const sha of ['c0fdbf2e05f36f2b6aa9fe16201359bbd4086915','0fd77ecdd429e0796
     await assert.rejects(run,/Timed out waiting for button 啟動退出查證/);
     assert.match(ui.text(),/取用資格尚未查核/);
     assert.deepEqual(writes,['submit','approve']);
+  }else if(mismatch && sha===fixed){
+    await assert.rejects(run,/check_exit engagement_id/);
+    assert.deepEqual(writes,['submit','approve','begin_exit','check_exit']);
   }else{
     await run;
     assert.deepEqual(writes,['submit','approve','begin_exit','check_exit']);
@@ -516,3 +528,35 @@ JS
 ```
 
 </details>
+
+### 2027-01-01　UC-21-F 四筆回執一致性
+
+基底 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`，修正 `2fd95cb1b9c424be705ccf7c4bbb8d880a798c38`。依 `vendor_http.py::act` 的 engagement_id、version，`journeys.mjs::vendorAction` 以送審原案為準，逐筆比對四次寫入 v1 至 v4，並確認查核前讀到核定版 v2。只改測試與證據。產品、API 與 migration 未變。
+
+| 項目 | 實測結果 |
+| --- | --- |
+| check_exit 回執誤連他案 | 在上一節命令前執行 `export RECEIPTS=1`。只替換旅程讀到的最後回執案號，App 仍收到 TestClient 原回覆。舊版 b4303a8f 誤收並記四張，新版在第四張前拒絕，正常回覆仍記四張且停在「僅已停付」。Node 22.23.5 退出 0，3 過。 |
+| 畫面回歸 | 上述 npm build（b4303a8f，後續未改 App）、node --check 與兩支 node --test 退出 0，35 過、0 略過。仍有 chunk 大小與 Starlette 棄用警告。 |
+| #769 舊例外 | 以下離線合成收據探針退出 0。相同逾時在舊摘要 1c98ad3f 登記為已知失敗，新摘要 a2cfcd4d 未登記、禁止合併。兩者 product_ok 均為 false。未改另一分支，待同步清理標記。 |
+| #780 快檢 | 同版重跑上節 pytest -k m14_010 退出 1，1 敗、15 未選，仍是 test_m14_uat.py:679 expired。#760 快檢 53098284621 過，尚待合入 dev。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 均未登錄。G17 重複出款、政策核定、同版 hosted PG16 六列與 Edge 七組人工核圖仍待。 |
+
+```bash
+source ../../../../.venv/bin/activate
+tmp=$(mktemp -d)
+git archive f43a5d97d77bff950b91720c892c976c308f347b tools/ux5-ops-windows | tar -x -C "$tmp"
+PYTHONPATH="$tmp/tools/ux5-ops-windows" python - <<'PY'
+from test_receipt import Receipt, run_ops, hashlib, Path
+for old in (True, False):
+    r=Receipt()
+    r.setUp()
+    digest=run_ops.KNOWN_DEFECTS["vendor"]["journeys_sha256"] if old else hashlib.sha256(Path(run_ops.JOURNEYS_REL_PATH).read_bytes()).hexdigest()
+    r.data["journeys"].update(tool_sha256=digest, product_sha256=digest, same_as_product=True)
+    r.make_case_failed("vendor",message='page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"',keep_steps=2,keep_writes=2,kind="journey_timeout",error_name="TimeoutError",step_labels=["待異人核定 · v1","已核定 · v2"],blocked_reasons=[])
+    r.seal()
+    _,v=r.check()
+    print(digest,v)
+    assert not v["product_ok"] and v["merge_allowed"] is old
+    r.doCleanups()
+PY
+```
