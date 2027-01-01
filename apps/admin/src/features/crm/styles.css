@@ -100,6 +100,23 @@
   gap: .3rem;
 }
 
+.m10-panel .m10-contact-form {
+  align-items: stretch;
+  gap: var(--space-3);
+}
+
+.m10-contact-form > label > :is(input, select, textarea) {
+  min-width: 0;
+}
+
+.m10-contact-form > label > :is(input, select) {
+  min-height: var(--control-height);
+}
+
+.m10-contact-form > button {
+  align-self: flex-start;
+}
+
 .m10-table-scroll {
   overflow-x: auto;
 }

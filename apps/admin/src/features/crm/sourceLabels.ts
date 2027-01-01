@@ -1,9 +1,25 @@
 import type { Candidate, Rule, Source } from "./sourceApi";
+import type { ConversionState, OpportunityState, OpportunityType, SalesActivityType } from "./types";
+
+export const opportunityStates: Record<OpportunityState, string> = {
+  open: "開放", qualified: "已篩選", proposal: "已提案", awaiting_customer: "待客戶回覆",
+  converted: "已轉換", lost: "已流失", suppressed: "已抑制／待重評",
+};
+export const opportunityTypes: Record<OpportunityType, string> = {
+  new_subscription: "新申辦", renewal: "續約", upgrade: "升級", retention: "留存", reactivation: "重新開發",
+};
+export const conversionStates: Record<ConversionState, string> = {
+  claimed: "已認領", under_review: "覆核中", approved: "已核准", rejected: "已駁回", disputed: "有爭議", reversed: "已沖回",
+};
+export const activityTypes: Record<SalesActivityType, string> = {
+  two_way_message: "雙向訊息", completed_call: "完成通話", meeting: "會談",
+  needs_resolution: "需求處理", proposal: "提案（單向）", follow_up: "追蹤（單向）",
+};
 
 export const labels: Record<string, string> = {
   valid_lead: "新客有效留資", event_contact_opt_in: "活動後明確同意聯絡", online_upgrade_signal: "線上會員提出互動需求",
   standard_upgrade_signal: "標準會員提出深度互動需求", renewable_contract: "有效契約可續約", annual_review_due: "契約年度回顧到期",
-  customer_service_request: "客戶主動詢問方案", marketing: "行銷聯絡", event_followup: "活動後聯絡",
+  customer_service_request: "客戶主動詢問方案", support_question: "客服詢問", marketing: "行銷聯絡", event_followup: "活動後聯絡",
   renewal_contact: "續約聯絡", service_review: "履約回顧聯絡", requested_contact: "客戶要求聯絡",
   eligible: "符合條件", assigned: "已分派", source_condition_missing: "來源條件不符",
   contact_consent_required: "缺少有效聯絡同意", contact_consent_revoked: "聯絡同意已撤回",
@@ -77,7 +93,12 @@ const handlers: Record<string, string> = {
   contract_operations: "契約營運", finance: "財會", service_supervisor: "服務主管", sales_supervisor: "業務主管",
 };
 export const handler = (value: string | null) => value === null ? "不需處理" : handlers[value] ?? value;
-export const serviceNames: Record<string, string> = { online: "線上研究訂閱", standard: "標準顧問方案", guided: "親帶顧問方案" };
+// Source snapshots use plan levels. Opportunity.service_code identifies the target entitlement.
+const plans = { online: "線上研究訂閱", standard: "標準顧問方案", guided: "親帶顧問方案" };
+export const serviceNames: Record<string, string> = {
+  ...plans, RESEARCH_ACCESS: plans.online, STANDARD_ADVISORY: plans.standard, GUIDED_ADVISORY: plans.guided,
+};
+export const serviceName = (code: string) => Object.hasOwn(serviceNames, code) ? serviceNames[code] : code;
 export const paymentLabels: Record<string, string> = { none: "沒有續約付款", unknown: "原付款結果待查", failed: "續約款項未收足", settled: "已收款" };
 
 export const label = (value: string) => labels[value] ?? value;
