@@ -39,7 +39,7 @@ from modules.finance_control import domain
 from modules.finance_control.automation import AutomationReview, AutomationRun, LocalReconciliationAssistant, ReconciliationNarrationService
 from modules.finance_control.domain import ActorContext, ConflictError, Job, RefundIntent, canonical_hash
 from modules.finance_control.ports import (
-    FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings, RefundProviderResult, SettlementLine,
+    FakeEvidenceAssets, FakeRefundEligibility, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings, RefundProviderResult, SettlementLine,
 )
 from modules.finance_control.repository import ContractSnapshot, InMemoryRepository, StoreState
 from modules.finance_control.service import FinanceControlService
@@ -176,7 +176,8 @@ class Scenario:
         self.evidence.add(TENANT, ASSET)
         taxes.approve(TENANT, "TW_VAT_5", "tax-v1")
         self.service = FinanceControlService(
-            self.repository, self.provider, self.statements, self.evidence, taxes, clock=lambda: NOW)
+            self.repository, self.provider, self.statements, self.evidence, taxes, clock=lambda: NOW,
+            refund_eligibility=FakeRefundEligibility())
         self.envelopes: list[dict[str, Any]] = []
         self.keys = 0
 
@@ -989,7 +990,8 @@ def test_confirming_takes_two_updates_to_match_the_service_version(pg, unknown, 
     provider._submitted.add("provider-key-unknown")
     repository = InMemoryRepository()
     repository.replace_for_test(scenario.state)
-    service = FinanceControlService(repository, provider, scenario.statements, scenario.evidence, FakeTaxMappings(), clock=lambda: NOW)
+    service = FinanceControlService(repository, provider, scenario.statements, scenario.evidence, FakeTaxMappings(),
+                                    clock=lambda: NOW, refund_eligibility=FakeRefundEligibility())
     result = service.execute_refund(PAYER, unknown.id, {
         "approval_record_id": unknown.id, "original_payment_id": unknown.original_payment_id,
         "provider_idempotency_key": "provider-key-unknown", "last_provider_status": "not_submitted",

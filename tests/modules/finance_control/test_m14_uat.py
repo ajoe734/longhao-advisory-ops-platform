@@ -6,7 +6,7 @@ business defect and the implementation must make them pass.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -673,7 +673,7 @@ def test_uat_m14_010_evidence_export_manifest_traces_audit_chain(m14, operator, 
 
     export = service.create_evidence_export(
         auditor,
-        {"scope": "refund", "subject_id": refund["id"], "purpose": "internal_audit", "include_restricted_aml": False, "approval_record_id": EV4, "expires_at": "2027-01-01T00:00:00Z"},
+        {"scope": "refund", "subject_id": refund["id"], "purpose": "internal_audit", "include_restricted_aml": False, "approval_record_id": EV4, "expires_at": wire_time(utc_now() + timedelta(days=1))},
         idempotency_key="idem-ee-010",
     ).data
     assert export["state"] == "ready"
@@ -805,7 +805,8 @@ def test_uat_m14_012_control_exception_restore_drill_requires_independent_closur
     # --- restore drill: brand new repository + service + worker instances loaded from the backup ---
     restored_repository = InMemoryRepository()
     restored_repository.replace_for_test(pre_restore)
-    restored_service = FinanceControlService(restored_repository, m14["refund_provider"], m14["statements"], m14["evidence"], m14["tax_mappings"], clock=clock)
+    restored_service = FinanceControlService(restored_repository, m14["refund_provider"], m14["statements"], m14["evidence"], m14["tax_mappings"],
+                                             clock=clock, refund_eligibility=m14["service"].refund_eligibility)
     restored_bus = LocalEventBus()
     restored_publisher = OutboxPublisher(restored_repository, restored_bus, clock=clock)
 
