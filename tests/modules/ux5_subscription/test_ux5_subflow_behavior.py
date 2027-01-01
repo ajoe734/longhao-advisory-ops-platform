@@ -3508,7 +3508,9 @@ def test_acceptance_transfer_replay_and_isolation(case):
     after = case.h.m02_state()
     assert after.acceptance_decisions == before.acceptance_decisions
     assert after.contracts == before.contracts
-    assert [e.payload for k, e in after.outbox.items() if k not in before.outbox] == [result]
+    event, = [e for k, e in after.outbox.items() if k not in before.outbox]
+    assert event.payload == result
+    assert (event.aggregate_type, event.aggregate_id, event.sequence_no) == ("acceptance_transfer", body["transfer_id"], 1)
     assert len(after.idempotency) == len(before.idempotency) + 1
     assert sum(a.action == "m02.transfer_company_acceptance" and a.result == "succeeded"
                for a in after.audit_events) == 1

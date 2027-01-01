@@ -1302,11 +1302,11 @@ index 7393d06d2b16bbae7e8989517f3680b3483a9928..1c1d6c2cbdad3ff3be47447eb3715c17
  {
    "openapi_version": "3.1.0",
    "contract_version": "1.0.0",
--  "schema_count": 703,
-+  "schema_count": 716,
+-  "schema_count": 705,
++  "schema_count": 718,
    "schemas": [
-     "AccessTicket",
-     "AccountingExport",
+     "AcceptanceTransfer",
+     "AcceptanceTransferRequest",
 @@ -79,6 +79,7 @@
      "AuditFindingExtensionRequest",
      "AuditFindingExtensions",

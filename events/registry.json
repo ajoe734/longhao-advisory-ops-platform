@@ -89,7 +89,7 @@
     "schema_version": "1.0.0",
     "producer": "M02",
     "consumers": [],
-    "aggregate_type": "application",
+    "aggregate_type": "acceptance_transfer",
     "classification": "customer_confidential",
     "purpose": "公司承接待辦轉派，由 M02 原案查閱。",
     "schema": "schemas/application.acceptance_transferred.v1.schema.json",

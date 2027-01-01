@@ -506,8 +506,9 @@ class ContractsEntitlementsService:
             transfer = {"transfer_id": transfer_id, "application_id": application_id, "application_version": application.version,
                         "assignee_id": assignee, "transferred_by": context.actor_id}
             state.acceptance_transfers[key] = transfer
-            self._emit(state, event_type="application.acceptance_transferred", tenant_id=tenant, aggregate_type="application",
-                       aggregate_id=application_id, aggregate_version=application.version, correlation_id=correlation_id,
+            # M01 and M10 require a contiguous signature/decision stream. Routing has its own identity.
+            self._emit(state, event_type="application.acceptance_transferred", tenant_id=tenant, aggregate_type="acceptance_transfer",
+                       aggregate_id=transfer_id, aggregate_version=1, correlation_id=correlation_id,
                        payload=transfer, now=self._clock())
             return _Outcome(transfer, 200, "application", application_id, application.version)
 

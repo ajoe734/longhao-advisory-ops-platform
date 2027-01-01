@@ -2413,7 +2413,7 @@ evt('customer.identity_linked','M01','M09','customer',{'customer_id':U,'identity
 evt('application.created','M01','M02,M10','application',{'application_id':U,'customer_id':U,'package_version_id':U,'intent':enum('new','renewal','upgrade','reactivation')},'customer_confidential')
 evt('application.revised','M01','M02','application',{'application_id':U,'customer_id':U,'package_version_id':U},'customer_confidential','公司退回後由會員在同一申辦改選條件；原簽署與適合度不再適用。')
 evt('application.customer_signed','M02','M01,M03,M04,M10','application',{'application_id':U,'customer_signature_id':U,'package_version_id':U,'document_sha256':SHA,'customer_signed_at':T},'customer_confidential')
-evt('application.acceptance_transferred','M02','','application',transfer_fields,'customer_confidential','公司承接待辦轉派，由 M02 原案查閱。')
+evt('application.acceptance_transferred','M02','','acceptance_transfer',transfer_fields,'customer_confidential','公司承接待辦轉派，由 M02 原案查閱。')
 evt('application.company_decided','M02','M01,M10,M14','application',{'application_id':U,'acceptance_id':U,'decision':enum('accept','reject','request_changes'),'contract_id':nullable(U)},'customer_confidential')
 evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')
 evt('contract.renewal_instruction_recorded','M02','M10,M11,M14','contract',{
