@@ -606,3 +606,66 @@ def test_production_composition_refuses_fake_adapters():
     evidence = FakeEvidenceStore()
     with pytest.raises(RuntimeError):
         CommissionService(repository, revenue, conversions, ownership, evidence, environment="production")
+
+
+def test_partial_payout_reserves_rejected_line_but_never_retries_unknown_or_accepted(
+    m12, operator, approver, payroll_operator, payroll_adapter,
+):
+    service = m12["service"]
+    policy = approve_policy(service, approver, create_policy(service, operator, "partial-draft"), "partial-policy")
+    for amount in ("100", "200", "300"):
+        customer = str(uuid4())
+        seed_recognition(m12, recognition_id=str(uuid4()), contract_id=str(uuid4()), customer_id=customer, amount=amount)
+        seed_cohort(m12, customer_id=customer, customer_year=1)
+    run = service.create_commission_run(operator, run_request(policy["id"]), idempotency_key="partial-run").data
+    run_jobs(m12)
+    service.approve_commission_run(
+        approver, run["id"], {"decision": "approve", "reason_code": "checked"},
+        expected_version=run["version"], idempotency_key="partial-run-approve",
+    )
+    awards = {e["amount"]["amount"]: e["id"] for e in entries_for_run(m12, run["id"]) if e["recipient_type"] == "marketing"}
+    accepted, rejected, unknown = (awards[value] for value in ("10", "20", "30"))
+
+    def submit(key):
+        return service.create_commission_payout_batch(
+            payroll_operator, {"approved_run_ids": [run["id"]], "payout_period": "2026-01", "payroll_mapping_version": "v1"},
+            idempotency_key=key,
+        ).data
+
+    def approve(batch_id):
+        batch = service.get_commission_payout_batch(approver, batch_id).data
+        return service.approve_commission_payout_batch(
+            approver, batch_id, {"decision": "approve", "reason_code": "checked"},
+            expected_version=batch["version"], idempotency_key=f"approve-{batch_id}",
+        ).data
+
+    def blocked(key):
+        with pytest.raises(ConflictError) as error:
+            submit(key)
+        assert error.value.code == "entry_already_batched"
+
+    first = submit("partial-first")
+    blocked("partial-duplicate-draft")
+    run_jobs(m12)
+    approved = approve(first["id"])
+    service.acknowledge_commission_payout_batch(
+        payroll_adapter, first["id"],
+        {"event_id": str(uuid4()), "external_batch_ref": "synthetic-partial", "control_sha256": approved["control_sha256"],
+         "status": "partial", "accepted_entry_ids": [accepted], "rejected_entry_ids": [rejected],
+         "acknowledgement_evidence_id": EVIDENCE_ACK},
+        idempotency_key="partial-ack",
+    )
+    states = {e["id"]: e["state"] for e in entries_for_run(m12, run["id"])}
+    assert states[accepted] == "exported"
+    assert states[rejected] == states[unknown] == "approved"
+    retry = submit("partial-retry")
+    assert submit("partial-retry") == retry
+    blocked("partial-duplicate-retry")
+    run_jobs(m12)
+    blocked("partial-duplicate-pending")
+    assert approve(retry["id"])["total"]["amount"] == "20"
+    blocked("partial-duplicate-sent")
+    snapshot = m12["repository"].snapshot()
+    assert len(snapshot.payout_batches) == 2
+    assert [line.entry_id for line in snapshot.payout_lines.values() if line.batch_id == retry["id"]] == [rejected]
+    assert snapshot.payout_lines[TENANT, snapshot.payout_line_by_entry[TENANT, unknown]].accepted is None
