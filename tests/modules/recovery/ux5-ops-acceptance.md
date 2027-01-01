@@ -414,3 +414,21 @@ PYTHONPATH=apps/api/src:. python3 -m pytest -q --tb=short tests/modules/recovery
 | CRM、S21.2／S21.3 API、外部未知原筆 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short qa/test_ux_v4_crm.py qa/test_ux_v5_ops.py tests/modules/recovery/test_unknown_originals.py -rx` 退出 0，55 過，無略過，459.45 秒。Starlette TestClient 棄用警告 1 則。 |
 | Windows 收證工具 | `node --test tools/ux5-ops-windows/test_ops.mjs` 1 過，`python3 -B tools/ux5-ops-windows/test_receipt.py` 9 過，均退出 0。未跑瀏覽器。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 兩項均未登錄。上表未解項保留，尤其 G17 approved 換鍵重複退款仍待 M14。新候選仍須獨審、完整 CI、合併及同合併版 PG 和 Windows 原件。 |
+
+## 2027-01-01　UC-21-F 重新開案後查核取用資格
+
+#670 的候選與審查版為 `9142db4b1fbb04bb5963e6b8025c8c12c80ba628`，CI 52663242251 成功，合併版為 `7f6a5ce403f11a540ae6f7ed5ec7c5f29bafea70`。本次從 dev `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 接續，旅程修正版為 `248f1f0afd3efa5e1f36856c2521cee7f68a7ab3`。
+
+| 項目 | 證據與修正 | 驗證範圍與未驗項 |
+| --- | --- | --- |
+| UC-21-F 步驟 4 | Supervisor 複核 Windows 53029938989/1，收據完整，6 過 1 敗。vendor-failure.png 停在已核定 v2、取用資格尚未查核，只送 submit、approve。舊版 journeys.mjs:82 直接按退出，VendorGovernanceWorkbench.tsx 的 nextAction 要求 eligible 為 true。 | [journeys.mjs](../../../apps/admin/tests/ux5/UX5-OPS/journeys.mjs) 的 exercise／vendor 第三段以核定回執案號等原案 GET，確認未查核時退出鈕為零。按查核後核對同案 GET /eligible 的 revision、digest 與原案 target、HTTP 200 和 eligible 為 true。等合格提示才 begin_exit、check_exit。新提示只用 waitFor，保留四次截圖與四次寫入。產品、契約、migration、DOM 測試與收證工具未改。 |
+| operational_acceptance_sha | 未登錄。G17 還原後更換付款鍵可能重複出款，仍待退款工作流修正。 | 兩項修正合併後須於同版重收 hosted PG16 六列及 Windows Edge 七組。 |
+| ux_v5_acceptance_report | 未登錄。VM 禁止啟動瀏覽器測試服務，未跑 Edge。 | #769 同步後須移除 vendor 已知缺陷標記並重跑，兩個退出動作仍待 Edge 驗證。正式驗收須逐張人工核圖，既有政策 TBD 與其他缺口保留。 |
+
+本機使用 Node v22.23.5 及專案 Python 虛擬環境。同步後建置退出 0，有 chunk 超過 500 kB 警告。旅程修正版語法檢查退出 0，兩支 DOM 測試退出 0，35 過、0 敗、0 略過。JSDOM 操作正式元件，透過 TestClient 使用合成案件，未執行 Edge 旅程。
+
+```bash
+npm --prefix apps/admin run build
+node --check apps/admin/tests/ux5/UX5-OPS/journeys.mjs
+node --test tests/modules/recovery/ux5-{governance-queues,vendor-workbench}.test.mjs
+```
