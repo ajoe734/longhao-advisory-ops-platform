@@ -5,15 +5,41 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .domain import DependencyUnavailableError
+from .domain import ActorContext, DependencyUnavailableError
 
 if TYPE_CHECKING:
     from .closing import OpenLedger
 
 
 @dataclass(frozen=True)
+class RefundEligibility:
+    """Only an unlinked payment can be eligible without a dated decision."""
+
+    tenant_id: str
+    original_payment_id: str
+    eligible: bool
+    decided_at: datetime | None = None
+    expires_at: datetime | None = None
+
+
+class RefundEligibilityPort(Protocol):
+    is_fake: bool
+
+    def refund_payment_eligibility(self, context: ActorContext, original_payment_id: str) -> RefundEligibility: ...
+
+
+class FakeRefundEligibility:
+    """Explicit stand-in for isolated M14 tests with no linked reviews."""
+
+    is_fake = True
+
+    def refund_payment_eligibility(self, context: ActorContext, original_payment_id: str) -> RefundEligibility:
+        return RefundEligibility(context.tenant_id, original_payment_id, True)
+
+
+@dataclass(frozen=True)
 class RefundProviderResult:
-    status: str  # confirmed | failed | unknown
+    status: str  # confirmed | failed | unknown | not_submitted (authoritative query only)
     provider_refund_ref: str | None
     occurred_at: datetime | None
 
@@ -29,9 +55,8 @@ class RefundProviderPort(Protocol):
 class FakeRefundProvider:
     """Deterministic refund provider stand-in; outcomes are injected by tests.
 
-    ``not_submitted`` is modeled as ``query`` returning ``None``. ``submit`` is
-    rejected a second time for the same idempotency key so execute_refund must
-    query first instead of re-dispatching money.
+    A missing lookup is inconclusive. Only the provider can explicitly attest
+    that a previous attempt never reached it.
     """
 
     is_fake = True
@@ -39,7 +64,12 @@ class FakeRefundProvider:
     def __init__(self) -> None:
         self._outcomes: dict[str, RefundProviderResult | str] = {}
         self._submitted: set[str] = set()
+        self._not_submitted: set[str] = set()
         self.submit_calls: list[str] = []
+
+    def confirm_not_submitted(self, idempotency_key: str) -> None:
+        assert idempotency_key not in self._submitted
+        self._not_submitted.add(idempotency_key)
 
     def register(self, idempotency_key: str, outcome: RefundProviderResult | str) -> None:
         self._outcomes[idempotency_key] = outcome
@@ -52,6 +82,7 @@ class FakeRefundProvider:
                 code="refund_provider_duplicate_submit",
             )
         self._submitted.add(idempotency_key)
+        self._not_submitted.discard(idempotency_key)
         outcome = self._outcomes.get(idempotency_key)
         if outcome == "timeout":
             return RefundProviderResult("unknown", None, None)
@@ -61,6 +92,8 @@ class FakeRefundProvider:
         return outcome
 
     def query(self, idempotency_key: str) -> RefundProviderResult | None:
+        if idempotency_key in self._not_submitted:
+            return RefundProviderResult("not_submitted", None, None)
         if idempotency_key not in self._submitted:
             return None
         outcome = self._outcomes.get(idempotency_key)

@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 from modules.finance_control.domain import ActorContext, Invoice, InvoiceLine, Payment, RevenueRecognition, ServiceSchedule, utc_now
 from modules.finance_control.ports import (
     FakeEvidenceAssets,
-    FakeRefundProvider,
+    FakeRefundEligibility, FakeRefundProvider,
     FakeSettlementStatements,
     FakeTaxMappings,
 )
@@ -67,7 +67,8 @@ def m14(clock):
     evidence = FakeEvidenceAssets()
     tax_mappings = FakeTaxMappings()
     tax_mappings.approve(TENANT, TAX_CODE, TAX_MAPPING_VERSION)
-    service = FinanceControlService(repository, refund_provider, statements, evidence, tax_mappings, clock=clock)
+    service = FinanceControlService(repository, refund_provider, statements, evidence, tax_mappings, clock=clock,
+                                    refund_eligibility=FakeRefundEligibility())
     return {
         "service": service,
         "repository": repository,
