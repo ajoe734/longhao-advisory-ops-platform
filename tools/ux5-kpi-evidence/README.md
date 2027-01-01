@@ -1,3 +1,7 @@
+# UX5-KPI-DEV-31 · UC-21-H 與 S21.4
+
+產品固定 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`，含 DEV-29 及 DEV-30。工具使用收證 PR head。以下 DEV-28 觀測及收據僅供歷史追溯。
+
 # UX5-KPI-DEV-28 · S21.4 收證與母卡接回
 
 產品與基準固定 `04403c090d633c0a865cdd1f23fa7d3928461351`。工具版本取 PR head 完整 SHA，見 workflow 摘要及 receipt.json。接回 [UX5-KPI W01–W06](../../project/ux-v5-workpackets/UX5-KPI.md) §4–5。只新增本目錄五檔與 [同庫工作流程](../../.github/workflows/ux5-kpi-evidence.yml)。沒有產品、共享 runner、契約或 migration 變更。移除工具即可回退。原卡候選不動。
@@ -172,7 +176,7 @@ A `5372fca8bc66e0adc6d8996082ef5cb9b8787dd1` 的 [52437933923/1](https://github.
 
 以下逐列取自上述兩個 check run 的 KPI_RECORD 公開註記，parse_record 通過。B 的 hosted 紀錄模式另對原始日誌。公開下載 ZIP 需授權（HTTP 401），本機未重算 ZIP 摘要、未執行新輪 --pair 或核圖。請 Claude 取上述 A 的兩包原件與日誌，按本頁命令核對、逐張獨審，並核 A 至 B 僅改本頁。
 
-```kpi-record
+```json
 {"channel":"chrome","round":"52448487990-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5dc8e70165e2b44b7b51c1b0d4ef5fbe56e5871b","receipt":"fe6abed9acce36ea13a6b1eaee0ed3e5f796cf6869fac0b7a6f7eda5b828c8ae","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 {"channel":"msedge","round":"52448487990-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5dc8e70165e2b44b7b51c1b0d4ef5fbe56e5871b","receipt":"27c183193f4ca86a6ed324719da35bee36ee7cf94954cb32db95fcad8ca0f0f9","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 ```

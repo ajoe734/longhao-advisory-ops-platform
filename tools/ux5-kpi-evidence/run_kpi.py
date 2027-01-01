@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PRODUCT = "04403c090d633c0a865cdd1f23fa7d3928461351"
+PRODUCT = "c0fdbf2e05f36f2b6aa9fe16201359bbd4086915"
 EXTENDED = "ux5-analytics-policy-draft-v1+ux5-cost-classification-draft-v1:b889069d"
 PROFILES = {"v4_published": "ux4-kpi-v2", "ux5_extended": EXTENDED}
 DISABLED = "v4_published 擴充契約未啟用"
@@ -136,9 +136,11 @@ def compare_control(ctx, record_id):
     overview = service.view(sales, BASE["start"], BASE["end"], "module_data", BASE["as_of"])
     metric, = [m for m in overview["metrics"] if m["id"] == METRIC]
     group, = metric["groups"]
+    selection = Selection(metric=METRIC, group=GROUP, record_id=record_id, **BASE)
+    preview = ImprovementHandoff(service).preview(sales, selection.model_dump())
     work = ImprovementWorkRecord(
         work_id="control", tenant_id=str(sales.tenant_id), module="M10", owner_id=str(sales.actor_id),
-        selection=Selection(metric=METRIC, group=GROUP, record_id=record_id, **BASE),
+        selection=selection, population_digest=preview.population_digest,
         baseline_value=group["value"], baseline_numerator=group["numerator"],
         baseline_denominator=group["denominator"], unit=metric["unit"], metric_version=overview["metric_version"],
         source_version=metric["source_version"], rule_versions=("S01@1.1",), target="0.5", **OBSERVE)
@@ -152,6 +154,8 @@ def compare_control(ctx, record_id):
     request = dict(work_id=work.work_id, as_of=CLOCKS["after"])
     good = handoff.compare(sales, request)
     require(good.comparable and good.state == "comparable", str(good.reasons))
+    require(good.baseline.population_digest == preview.population_digest != good.followup.population_digest,
+            "comparison population mismatch")
     work = work.model_copy(update=dict(observe_until="2026-12-26"))
     bad = handoff.compare(sales, request)
     require(not bad.comparable and bad.state == "not_comparable" and any("長度" in r for r in bad.reasons),
