@@ -248,4 +248,16 @@ A 依前述重跑命令，KPI_PRODUCT_ROOT 指向固定產品 git archive，來�
 
 ### 退修後 A 的公開工作摘要，待核原件
 
-[53208819380/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/attempts/1) 的 Chrome [164772653584](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653584) 與 Windows Edge [164772653820](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653820) 均完成 Collect、元件及上傳，僅 Verify against console digest 失敗。兩份公開註記經 parse_record 核對通道、產品、工具、輪次與順序，各為 8 passed、5 failed（N01-4、dispatch、replenished、N01-2、N01-5）、3 not_run（conflict、unknown、recover）。公開 API 列出 artifact 18428852751、18429845291，下載 ZIP 回 401、日誌回 403。此處只記公開註記，待派工器提供唯讀原件再核 ZIP、日誌、--pair、截圖及 HTTP，尚未附 B。
+[53208819380/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/attempts/1) 的 Chrome [164772653584](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653584) 與 Windows Edge [164772653820](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653820) 均完成 Collect、元件及上傳，僅 Verify against console digest 失敗。兩份公開註記經 parse_record 核對通道、產品、工具、輪次與順序，各為 8 passed、5 failed（N01-4、dispatch、replenished、N01-2、N01-5）、3 not_run（conflict、unknown、recover）。公開 API 列出 artifact 18428852751、18429845291，下載 ZIP 回 401、日誌回 403。此處只記公開註記，待派工器提供唯讀原件再核 ZIP、日誌、--pair、截圖及 HTTP。
+
+以下兩行由工作註記逐字取出，經 parse_record 及 record_line 往返核對，供 B 的 hosted 與原始日誌比對。表內 SHA256 來自 Actions 的 artifacts 清單，尚未下載重算。
+
+|通道|原件|Actions 列示的 ZIP SHA256|
+|---|---|---|
+|chrome|[18428852751](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/artifacts/18428852751)|`94a9d59fa6821e79cf9020fb80f34d2be65292330d645b469c6947bf31fe6aea`|
+|msedge|[18429845291](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/artifacts/18429845291)|`a85d8526b4f5e151a47832b5efc459c65e8bc647cc7652d6650e5ca721f26306`|
+
+```kpi-record
+{"channel":"chrome","round":"53208819380-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"22de6e70c2f276bb52c154903c61828ec8e6a956","receipt":"58264b7a5b58e18a3de09e6fa531481a1a4fd06c59127548f41364ae0cb0cbe1","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+{"channel":"msedge","round":"53208819380-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"22de6e70c2f276bb52c154903c61828ec8e6a956","receipt":"3443f3b7666add6701718f4c73236dfac72432babee7d5b3f21c187b382d7771","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+```
