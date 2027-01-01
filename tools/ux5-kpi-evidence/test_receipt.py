@@ -17,7 +17,7 @@ class Receipt(unittest.TestCase):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.binding = k.binding("chrome", "123-1", "a"*40)
+        self.binding = k.binding("msedge" if edge else "chrome", "123-1", "a"*40)
         self.rows = [dict(id=name, binding=self.binding, result="not_run", reason="fixture unavailable",
                           assertions=list(checks)) for name, checks in k.PLAN.items()]
 
@@ -253,20 +253,25 @@ class CompleteReceipt(unittest.TestCase):
     def setUp(self):
         self.build("ux5_extended")
 
-    def build(self, profile):
+    def build(self, profile, edge=False):
         self.profile = profile
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.binding = k.binding("chrome", "123-1", "a"*40)
+        self.binding = k.binding("msedge" if edge else "chrome", "123-1", "a"*40)
         self.api = "/api/v1/analytics/"
         self.traces = {phase: dict(profile=self.profile, phase=phase, clock=clock, binding=self.binding, platform="linux",
             headed=False, errors=[], browser=dict(viewport=[1440, 900], locale="zh-TW", zone="Asia/Taipei",
             brands=[dict(brand="Google Chrome", version="1.2.3.4")]), http=[], rows=[])
             for phase, clock in k.CLOCKS.items()}
-        outcomes = dict(zip("abcdef", ["refunded", "declined", "unreachable", "application_failed",
+        if edge:
+            for trace in self.traces.values():
+                trace.update(platform="win32", headed=True)
+                trace["browser"]["brands"][0]["brand"] = "Microsoft Edge"
+        ids = "ABCDEFGHIJKL" if edge else "abcdefghijkl"
+        outcomes = dict(zip(ids[:6], ["refunded", "declined", "unreachable", "application_failed",
                                       "uncontacted", "contacted"]))
-        self.world = dict(binding=self.binding, profile=self.profile, outcomes=outcomes, observation_ids=list("ghijkl"))
+        self.world = dict(binding=self.binding, profile=self.profile, outcomes=outcomes, observation_ids=list(ids[6:]))
         for phase in k.CLOCKS:
             self.world[phase] = self.snapshot(phase, outcomes)
         self.world["after"]["observation"] = self.snapshot("after", self.world["observation_ids"], True)
@@ -274,7 +279,7 @@ class CompleteReceipt(unittest.TestCase):
         self.world["mature"]["extended_service_only"] = dict(
             records=dict(metric_version=k.EXTENDED, records=[dict(r, outcome=outcomes[r["id"]]) for r in rows]),
             before_refund=dict(metric_version=k.EXTENDED, records=[
-                dict(r, outcome="converted" if r["id"] == "a" else outcomes[r["id"]]) for r in rows]),
+                dict(r, outcome="converted" if r["id"] == ids[0] else outcomes[r["id"]]) for r in rows]),
             economics=self.outputs["ux5_extended", k.BASE["start"], "mature"])
         self.posts = {}
         for name in k.PLAN:
@@ -364,6 +369,7 @@ class CompleteReceipt(unittest.TestCase):
             version = 2 if key == "unknown" else 1
             path = "improvements/submit"
             payload = dict(proposal(), expected_version=version, idempotency_key=key)
+            payload["selection"]["record_id"] = next(iter(self.world["outcomes"]))
             result = dict(state="confirmed", work_id="work-"+key)
             if name == "dispatch":
                 path = "data-gaps/dispatch"
@@ -386,14 +392,46 @@ class CompleteReceipt(unittest.TestCase):
                 lost=name=="unknown", lookup="true" if name=="recover" else None, response=result)
             trace["http"].append(self.posts[name])
 
-    def verify(self):
+    def seal(self):
         k.save(self.root/"world.json", self.world)
         for phase, trace in self.traces.items():
             k.save(self.root/(phase+".json"), trace)
         path = self.root/"receipt.json"
         k.save(path, dict(binding=self.binding, files=k.files(self.root),
                           rows=[row for trace in self.traces.values() for row in trace["rows"]]))
-        return k.verify(self.root, self.binding, k.digest(path))[1]
+        return k.digest(path)
+
+    def verify(self):
+        return k.verify(self.root, self.binding, self.seal())[1]
+
+    def test_pair_cli(self):
+        import sys
+        from unittest.mock import patch
+
+        chrome, digest = self.root, self.seal()
+        self.build("ux5_extended", edge=True)
+
+        def check():
+            args = ["run_kpi.py", "--pair", "123-1", "a"*40, str(chrome), digest, str(self.root), self.seal()]
+            with patch.object(sys, "argv", args):
+                k.main()
+
+        check()
+        for field, value in (("product", "04403c090d633c0a865cdd1f23fa7d3928461351"),
+                             ("tool", "b"*40), ("round", "124-1"), ("round", "123-2")):
+            with self.subTest(field=field, value=value), patch.dict(self.binding, {field:value}):
+                with self.assertRaisesRegex(ValueError, "wrong candidate or run"):
+                    check()
+        with patch.dict(self.traces["after"], binding=dict(self.binding, round="123-2")):
+            with self.assertRaisesRegex(ValueError, "after"):
+                check()
+        for image in ("E01.png", "N01-3-heading.png", "N01-5-snapshot.png"):
+            path = self.root/image
+            content = path.read_bytes()
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing evidence file"):
+                check()
+            path.write_bytes(content)
 
     def test_published(self):
         self.build("v4_published")
@@ -429,6 +467,8 @@ class CompleteReceipt(unittest.TestCase):
                 obj.update(original)
 
     def test_write_scopes(self):
+        self.reject(self.posts["recover"], lookup=None)
+        self.reject(self.posts["unknown"], lookup="true")
         for step in ("dispatch","N01-4"):
             post = self.posts[step]
             body = json.loads(post["body"])
