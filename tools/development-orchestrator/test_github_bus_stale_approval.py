@@ -49,21 +49,26 @@ class StaleApprovalTests(test_github_bus.OneCardNeverStopsTheRoundTests):
         self.build()
         self.again, self.moment = None, moment
         self.hand_off_all(middle_status="review")
+        self.original = self.kept()
         self.hubs["MIDDLE"].add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
         for number, state in enumerate(("CHANGES_REQUESTED", *later), 70):
             self.review("MIDDLE", number, state)
 
-    def assert_only_the_new_handoff_counts(self):
+    def assert_only_the_new_handoff_counts(self, *, returned=True):
         """Three rounds leave it in review; then its own approval merges it, once."""
         for _ in range(3):
             self.assertIsNone(self.round())
             self.assertIsNotNone(self.again, "the card was never handed off again")
+            self.assertEqual(self.again[1], self.original[1])
+            self.assertNotEqual(self.again[2], self.original[2])
             self.assertEqual(self.kept(), self.again)
             self.assertEqual(self.card("MIDDLE")["status"], "review")
             self.assertNotIn("reviewed_sha", self.card("MIDDLE"))
-            # The return is all that this batch ever wrote.
+            # Only a return completed before the new handoff may have been written.
             self.assertEqual([row["type"] for row in self.events("reopen", "note", "candidate_approved")
-                              if row["task_id"] == "MIDDLE"], ["reopen"])
+                              if row["task_id"] == "MIDDLE"], ["reopen"] if returned else [])
+            for receipt in self.bus_state()["tasks"]["MIDDLE"].get("board_refusals", {}).values():
+                self.assertEqual(receipt["candidate_generation"], self.original[2])
             self.assertEqual(self.hubs["MIDDLE"].count("pr", "merge", "6"), 0)
             self.assert_other_cards_were_served()
         self.assertEqual(sorted(self.bus_state()["processed_review_ids"]),
@@ -89,6 +94,10 @@ class StaleApprovalTests(test_github_bus.OneCardNeverStopsTheRoundTests):
                 with self.subTest(state=state, moment=moment):
                     self.returned_then(state, "APPROVED", moment=moment)
                     self.assert_only_the_new_handoff_counts()
+
+    def test_a_return_refused_at_write_does_not_leave_the_rest_of_the_batch_for_a_new_handoff(self):
+        self.returned_then("COMMENTED", "APPROVED", moment="before reopen")
+        self.assert_only_the_new_handoff_counts(returned=False)
 
     def test_a_handoff_by_another_process_waits_until_the_review_was_written(self):
         """Workers hand off in processes of their own, also between the look at the card and the write."""
