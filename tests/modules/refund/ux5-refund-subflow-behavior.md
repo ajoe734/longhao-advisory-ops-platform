@@ -172,6 +172,16 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/finance_
 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/finance_control/test_ux5_refund_guards.py tests/modules/finance_control/test_ux5_postgres_persistence.py -k 'retained_payment or duplicate'
 ```
 
+### 證據匯出案例的固定到期日
+
+[快檢 53058145969](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53058145969/job/164296294241) 在 `1f9c4586` 退出 1，唯一失敗是 [`test_uat_m14_010_evidence_export_manifest_traces_audit_chain`](../finance_control/test_m14_uat.py)，預期 `ready` 得 `expired`。測試把到期日寫死為 `2027-01-01T00:00:00Z`，而 `EvidenceExport.to_api` 以系統時間判斷到期，不看夾具的固定時鐘，因此 2027-01-01 起必定失敗。這與退款防護無關。未含本卡變更的 `origin/dev@c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 同日重跑同一案例，也以相同訊息退出 1。
+
+該案例的到期日改為執行時間加一天，斷言與產品程式未改。同目錄另有三處使用相同到期日，都不檢查 `ready`，不受影響，維持原樣。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/finance_control/test_m14_uat.py -k uat_m14_010
+```
+
 ### 母卡待辦
 
 G2 終止後未結負債、G3 至 G5 公式及覆核與受款證據、G7 和 G8 退回與改版、G9 退較晚款的服務保留、G16 明確失敗後的修正、G19 與 G21 和 G22 拒付期限、處置與裁決仍由 UX5-REFUND 接續。G5 有兩個案例，以上合計 12 個預期失敗。另須處理同申辦另案核准與原付款遭拒的隔離，以及復原到核准備份後換鍵的風險。退費公式、替代受款與拒付政策維持 TBD。

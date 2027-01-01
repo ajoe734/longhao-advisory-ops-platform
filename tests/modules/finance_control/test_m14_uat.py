@@ -6,7 +6,7 @@ business defect and the implementation must make them pass.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -673,7 +673,7 @@ def test_uat_m14_010_evidence_export_manifest_traces_audit_chain(m14, operator, 
 
     export = service.create_evidence_export(
         auditor,
-        {"scope": "refund", "subject_id": refund["id"], "purpose": "internal_audit", "include_restricted_aml": False, "approval_record_id": EV4, "expires_at": "2027-01-01T00:00:00Z"},
+        {"scope": "refund", "subject_id": refund["id"], "purpose": "internal_audit", "include_restricted_aml": False, "approval_record_id": EV4, "expires_at": wire_time(utc_now() + timedelta(days=1))},
         idempotency_key="idem-ee-010",
     ).data
     assert export["state"] == "ready"
