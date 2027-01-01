@@ -231,3 +231,21 @@ A 依前述重跑命令，KPI_PRODUCT_ROOT 指向固定產品 git archive，來�
 {"channel":"chrome","round":"53197140044-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"d00ee16ec3b37c2dd249df3be26b707ee5532555","receipt":"8dc6547ad40eb6e391f9485137afe13adb57305a0feb7239042ae00d80b435d7","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 {"channel":"msedge","round":"53197140044-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"d00ee16ec3b37c2dd249df3be26b707ee5532555","receipt":"b213c71bbc4dbf0dc33852fa18619c0e444328b2f49317039cf6f3e3e84cae9e","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 ```
+
+## DEV-31 · Claude 首輪退修與 N01-5 重驗
+
+共同基線 `dfb28fdf5a08aae270936507728543cd2ff70bd9`。Claude 退回 `e47f2e612bf1c1166e52a5438d35ad2f89598b23`。前節 53197140044/1 及其 JSON 僅供歷史追溯。新工具 A `22de6e70c2f276bb52c154903c61828ec8e6a956`，產品仍為 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`，未改產品、契約、migration 或工作流程。移除本輪工具變更時須一併停止使用新版收據。
+
+|觸發情境|依據與修正|舊版 → A|
+|---|---|---|
+|兩期均未知，或回應客訴 90%、貢獻差額 -99999 而畫面未知|AnalyticsComparison.tsx 的 PeriodEvidence 會保留欄名。kpi.mjs 的 comparisonMissing 與 run_kpi.py 的 missing 共用 comparison_missing，按期列留存率、客訴率、已退款、淨服務貢獻，另列全期間差額|三例皆誤收 → 三例皆拒收。空品質清單、null 帳務、缺一項或單期未知均不得通過|
+|畫面 5/9 而回應 0/6，或兩期摘要相同|validate_row、comparison_lines、period_lines 核對畫面、compare、同輪 metrics 及財務快照。基期依原工作 as_of 另讀。核對來源版本、金額、差額、帳務證據摘要與兩期母體摘要，原工作或 preview 有摘要時須相符|兩例誤收 → 兩例拒收。test_comparison_evidence 另以完整實值隔離各變因，包括合法格式的相同摘要、畫面和回應同錯|
+|正式比較區有欄名即算通過|test_kpi.mjs 掛載 AnalyticsImprovementComparison、ImprovementSession，點擊比較並用正式選擇器讀 ComparisonSummary|原無此測試 → 正式 compare_control 回應缺九項，合成有值回應缺零項。jsdom 依區塊取文字，未驗瀏覽器排版|
+
+重現用 Claude 暫存 `/tmp/kpi31rev.iRbGNV/probe2.py`，從工具目錄先載入當版 run_kpi、test_receipt 再執行探針。兩版均退出 0，判決見表，觀察期 99% 負控制皆拒收。可持續重跑用本頁「重跑及證據」三條命令，設定 PYTHONPATH=/tmp/kpi28-deps，KPI_PRODUCT_ROOT 指向固定版 git archive，來源命令從該產品根以工具絕對路徑執行。A 的 Python 20、Node 2、S01 來源與比較正反控制及含元件 Node 5 全通過，退出 0，無跳過。正向收據模擬已核定成本與可見品質，僅驗收證邏輯。
+
+交回 UX5-KPI §4–5 與 UC-21-H 步驟 5。固定版 improvement_handoff.py 的 _period_evidence 僅向 ECON_ROLES 提供帳務，sales-supervisor 不在其中，accounting 必為 null。domain.py 的 complaint_rate 明細角色為 service_supervisor。現行單一角色無法同看四項，接通入口後仍應判 failed。財務獨立讀回只供核對，不能補作主管可見證據。保留原相依與兩項母卡驗收鍵未登錄。
+
+### 退修後 A 的公開工作摘要，待核原件
+
+[53208819380/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/attempts/1) 的 Chrome [164772653584](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653584) 與 Windows Edge [164772653820](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653820) 均完成 Collect、元件及上傳，僅 Verify against console digest 失敗。兩份公開註記經 parse_record 核對通道、產品、工具、輪次與順序，各為 8 passed、5 failed（N01-4、dispatch、replenished、N01-2、N01-5）、3 not_run（conflict、unknown、recover）。公開 API 列出 artifact 18428852751、18429845291，下載 ZIP 回 401、日誌回 403。此處只記公開註記，待派工器提供唯讀原件再核 ZIP、日誌、--pair、截圖及 HTTP，尚未附 B。
