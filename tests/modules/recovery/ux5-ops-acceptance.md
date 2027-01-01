@@ -453,3 +453,66 @@ python -m pytest -q tests/modules/recovery qa/test_ux_v5_ops.py -rs
 | #780 快檢 [53074328131](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53074328131) | test_m14_uat.py:679 固定期限到期，預期 ready 卻得到 expired。#760 將期限改成執行時起算一天，保留 ready 斷言。暫時合併樹 1 過、15 未選。dev 尚未含修正，合併後另驗正式候選。 |
 | UC-21-F 與 ux_v5_acceptance_report | 語法與建置通過，有 chunk 大小警告。JSDOM 35 過、0 略過。未跑 Edge 七組或逐張核圖，報告未登錄。 |
 | operational_acceptance_sha | recovery 與 QA 共 932 過、19 項 hosted PostgreSQL 限定略過、1 項預期失敗、3 則警告。test_ux5_finance_restore_drill.py:58 仍觸發 DuplicateApprovedRefund，核准後還原換鍵可能重複出款。保留 [G17 修正邊界](ux5-finance-restore-drill.md) 與同版 PG16 六列驗收要求，未登錄。 |
+
+### 2027-01-01　UC-21-F 直接重跑新舊 exercise("vendor")
+
+在 `0fd77ecdd429e0796a37d72f6a8da3d06f3e32d7` 執行上節建置（退出 0，仍有 chunk 大小警告）。同一份 App 與 TestClient 分別載入 dev `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 及本機 HEAD 的 journeys.mjs。以下探針原跑用 origin/dev、HEAD，重跑指令已固定當時兩個 SHA。Node 22.23.5 退出 0，2 過、0 略過，Starlette 棄用警告 1 則。
+
+- 舊版符合預期失敗條件。只送 submit、approve，畫面停在已核定 v2、取用資格尚未查核，等不到啟動退出查證按鈕。
+- 新版同一案號的 GET /eligible 與 submit、approve、begin_exit、check_exit 四筆 POST 均為 200。四個標記依序為待異人核定 v1、已核定 v2、退出查證中 v3、僅已停付。未宣告退出完成。
+- 探針以 JSDOM 轉接定位、換頁及回應等待，呼叫正式元件與 API。capture 只記文字，未測 Edge 的定位嚴格性、排版或截圖。兩項 acceptance 仍待上節條件。
+
+<details>
+<summary>從建置後的儲存庫根目錄重跑，需保有兩版 Git 物件</summary>
+
+```bash
+cd tests/modules/recovery
+{ sed '/^test("1440/,$d' ux5-governance-queues.test.mjs
+cat <<'JS'
+import {execFileSync} from 'node:child_process';
+for (const sha of ['c0fdbf2e05f36f2b6aa9fe16201359bbd4086915','0fd77ecdd429e0796a37d72f6a8da3d06f3e32d7']) test(sha, async t=>{
+  const src=execFileSync("git",["show",sha+":apps/admin/tests/ux5/UX5-OPS/journeys.mjs"]);
+  const {exercise}=await import('data:text/javascript;base64,'+src.toString('base64'));
+  await call({reset:true});
+  let ui,waiters=[],writes=[],labels=[];
+  const intercept=async(r,send)=>{
+    const response=await send();
+    const url=new URL(r.url,'https://synthetic.invalid');
+    if(url.pathname.includes("vendor-engagements")){
+      const action=r.body && JSON.parse(r.body).action;
+      if(action) writes.push(action);
+      console.log(r.method,url.pathname,action??'',response.status);
+    }
+    const reply={request:()=>({method:()=>r.method,postDataJSON:()=>JSON.parse(r.body)}),url:()=>url.href,status:()=>response.status,json:()=>JSON.parse(response.body)};
+    waiters=waiters.filter(([p,resolve])=>{if(!p(reply)) return true; resolve(reply);return false});
+    return response;
+  };
+  const root={
+    getByRole:(_,o)=>({click:()=>ui.click(o.name),count:()=>Number(!!ui.button(o.name))}),
+    getByText:s=>({first(){return this},waitFor:()=>ui.see(s)}),
+    locator:s=>({filter:({hasText})=>({click:async()=>{
+      const find=()=>[...ui.document.querySelectorAll('.screen '+s)].find(el=>el.textContent.includes(hasText));
+      await until(find,hasText);find().click();
+    }})})
+  };
+  const page={goto:async url=>{ui=await mount(t,new URL(url).searchParams.get('as'),{intercept})},
+    locator:s=>s==='.screen'?root:{waitFor:()=>until(()=>ui.document.querySelector(s),s),inputValue:()=>ui.document.querySelector(s).value},
+    waitForResponse:p=>new Promise(resolve=>waiters.push([p,resolve]))
+  };
+  const run=exercise('vendor',page,'https://synthetic.invalid',null,async (_,label)=>labels.push(label));
+  if(sha==='c0fdbf2e05f36f2b6aa9fe16201359bbd4086915'){
+    await assert.rejects(run,/Timed out waiting for button 啟動退出查證/);
+    assert.match(ui.text(),/取用資格尚未查核/);
+    assert.deepEqual(writes,['submit','approve']);
+  }else{
+    await run;
+    assert.deepEqual(writes,['submit','approve','begin_exit','check_exit']);
+    assert.equal(labels.length,4);
+  }
+  console.log(labels);
+});
+JS
+} | node --input-type=module
+```
+
+</details>
