@@ -673,9 +673,10 @@ class CommissionService:
                         if tenant == tenant_id and pending.status in {"draft", "approval_pending"}
                         for run_id in pending.run_ids}
             available = self._available_awards(state, tenant_id, requested - reserved)
-            if not available:
-                raise ConflictError("no unclaimed payout entries", code="entry_already_batched")
-            selected = tuple(sorted({entry.run_id for entry, _ in available}))
+            # Filter individual awards on retry, but never drop a requested run.
+            if {entry.run_id for entry, _ in available} != requested:
+                raise ConflictError("a requested run has no unclaimed payout entries", code="entry_already_batched")
+            selected = tuple(sorted(requested))
             currencies = {entry.currency for entry, _ in available}
             if len(currencies) != 1:
                 raise ValidationError("payout entries must use the same currency", field_name="approved_run_ids")

@@ -49,7 +49,9 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition �
 - 付款回執去重且部分成功不重複發放：`acknowledge_commission_payout_batch` 以
   `event_id` 記錄在 `batch.ack_event_ids`，重送直接回放現狀；`control_sha256` 不符即拒絕。
   `PayoutLine.accepted` 為真才顯示已匯出。已受理與結果未知的列都不重編，只有明確拒付的列可重試。
-  建立時先保留所選結算批次，組裝及核准均重算可支付列與淨額。異人核准時才切換
+  建立時逐批檢查 `approved_run_ids`。任一批已被保留或沒有可付列，整筆請求回
+  409 `entry_already_batched`，其餘批次也不會被保留。每批都有可付列才一併保留，
+  組裝及核准均重算可支付列與淨額。異人核准時才切換
   `payout_line_by_entry`，送出前退回即解除保留並沿用前次拒付回執。
 
 ## 已知簡化與待核定項（NOT_CONNECTED / 待 steward 決定）
