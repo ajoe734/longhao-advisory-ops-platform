@@ -1,6 +1,6 @@
 # UX5-CATALOG 差異表與驗收對照（UC-02、S02.1、S02.2）
 
-最新證據見 [#765 恢復條件唯讀時保留原草稿](#post765)。前輪見 [#755 草稿退修](#post755)、[#750 同步競態退修](#post750) 及 [#748 關閉後的乾淨分支複驗](#post748)。
+最新證據見 [#765 同步 dev 與完整檢查失敗定位](#pr765-sync)，產品修正見 [#765 恢復條件唯讀時保留原草稿](#post765)。前輪見 [#755 草稿退修](#post755)、[#750 同步競態退修](#post750) 及 [#748 關閉後的乾淨分支複驗](#post748)。
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
@@ -1892,6 +1892,31 @@ python3 scripts/validate_sql.py
 - 原五例在 `90bbcae2` 與同步後版本均 1 過 4 敗，實測版 5 過。上段擴為 9 例，舊候選 1 過 8 敗，實測版全部通過。舊版 8 敗分別為分類、換版、退修、暫停、研究與恢復離開提示、純風險欄與手動重查。均為實際斷言失敗。
 - 第一版矩陣 28 過 2 敗。重查原件改用同一次 fixture 呼叫取得紀錄，重送後等待舊清單卸載，兩例重跑成功。手動重查反例在 `36e13fd9` 仍見 resume_verified，修後窄測 11 過。實測版 App／元件 208 過，其中草稿 35、同步競態 26。Foundation 首次在建置結束前執行缺 dist，建置後 3 過。另有 Vite 大分塊提示。
 - QA4／QA5、SF 與 sales 在 `f4f95090a038a6f1225f398373f973ab0484321e` 合計 127 過，與實測版相關 Python 程式及測試無差異。實測版離線收據 75 過。兩次 pytest 各有一項 TestClient 棄用警告。上述成功回歸 0 敗、0 略過，退出 0。JS 語法、型別、建置、文件、契約、產生器一致性與 SQL 語法均退出 0。
+
+<a id="pr765-sync"></a>
+
+## #765 同步 dev 與完整檢查失敗定位
+
+候選 `5b42ee134dcf47424f596260ae5657155b8c0747` 經 Antigravity2 核准後，完整檢查 [52995110837](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52995110837) 有兩個 job 失敗。本輪沒有修改產品碼或測試，只以一般合併將 `dev` 的 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 併入，得到 `8f33d0b40822335293026312f0e01832623ce6e5`。
+合併沒有衝突。本卡相對 `dev` 的 11 檔差異，合併前後 `git patch-id --stable` 都是 `c83d0f4e6cf9da7f8a4d0fcb1234630b87c63072`。
+
+| 失敗 | 原因 | 同步後結果 |
+| --- | --- | --- |
+| `ux5-uat`（job 164087197248）：analytics 四檔 25 敗 | 測試取用執行當天的月份，台北時間進入 2027 年 1 月後與合成資料不符。[#772](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/772) 已固定日期 | 四檔 84 過、0 敗 |
+| `contracts-and-documentation`（job 164087197200）：`tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_manual_preserves_replay_scenarios` | 該步驟執行時跨過台北月初零時。測試未帶期間查詢，12 月建立的紀錄不在 1 月。`dev` 以固定時鐘可重現同一失敗 | 不跨月執行，`tests/e2e/ux4_uat` 42 過、0 敗。測試本身未改 |
+| 新發現：`tests/modules/finance_control/test_m14_uat.py::test_uat_m14_010_evidence_export_manifest_traces_audit_chain` | 匯出到期日寫死為 `2027-01-01T00:00:00Z`，該時點後狀態為 `expired`。檔案與 `dev` 相同，[#773 的 job 164286526748](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53055123862/job/164286526748) 也在同一案失敗 | 仍失敗。檔案不在本卡範圍，已請 Supervisor 另派。修正併入 `dev` 前，完整檢查不會通過 |
+
+`8f33d0b4` 的本機結果，環境同下節：
+
+| 範圍 | 通過 | 失敗 | 略過 | 說明 |
+| --- | ---: | ---: | ---: | --- |
+| `ux5-uat` 的整條 Node／DOM 命令，UTC 2027-01-01 00:00 後執行 | 4018 | 0 | 12 | 略過項需 hosted Chrome。本機須設 `NODE_OPTIONS=--max-old-space-size=4096`，預設 2 GB 時 `ux5-cost-conservation.test.mjs` 因記憶體不足中止 |
+| QA4、QA5 | 44 | 0 | 0 | |
+| `tests/modules/catalog` | 427 | 0 | 0 | 含本機 PG 案例 |
+| `tests/e2e/ux5_uat` 離線收據 | 1352 | 0 | 0 | |
+| `tests/modules/finance_control` | 142 | 1 | 0 | 即上表新發現的案例 |
+
+文件、契約、產生器一致性、SQL、`longhao_platform.main --check`、工作樹計畫、mocks 與模組執行器測試、管理端建置均退出 0。瀏覽器、多連線 PG 與合併版驗收未在本機執行，兩項 `required_acceptance` 未登錄。
 
 <a id="post765"></a>
 
