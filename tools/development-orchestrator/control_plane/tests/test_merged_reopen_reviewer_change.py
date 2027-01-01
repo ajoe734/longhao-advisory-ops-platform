@@ -219,6 +219,16 @@ class MergedReopenReviewerChangeTests(ReassignedRepairBoard):
         (archive / "ai-activity-log-20270101T013000000000Z.jsonl.gz").write_bytes(b"truncated")
         self.assert_held(self.before, [e for e in self.events if e["type"] != "acceptance_review_resolved"])
 
+    def test_repeated_reviewer_key_cannot_prove_reassignment(self):
+        lines = []
+        for event in self.events:
+            line = json.dumps(event)
+            if event["type"] == "reassign":
+                line = '{"reviewer": "other", ' + line[1:]
+            lines.append(line)
+        self.log.write_text("\n".join(lines) + "\n")
+        self.assert_refused(self.resume, "independently reviewed")
+
 
 class OriginalAuthorTests(ReassignedRepairBoard):
     def commit(self, name, cwd=None):

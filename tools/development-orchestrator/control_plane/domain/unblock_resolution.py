@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import common
-from control_plane.infra.task_board_repo import parse_single_object
 from .dispatch_policy import (
     acceptance_review_snapshot, parse_timestamp, reopened_with_new_reviewer, review_allows_current_merge,
 )
@@ -49,6 +48,13 @@ def parent_resume_blocker(
 MERGED_RUNTIME_ACCEPTANCE_READY = "merged_runtime_acceptance_ready"
 
 
+def _unique_log_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Ambiguous activity log entry")
+    return fields
+
+
 def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
     """Read just this task's decisions, including the tail duplicated by log rotation."""
     kinds = {"acceptance_review_resolved", "reassign", "candidate_handoff",
@@ -65,7 +71,9 @@ def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
                     for line in stream:
                         if needle not in line or not line.endswith(b"\n") or not any(k in line for k in event_names):
                             continue
-                        row = parse_single_object(line.decode("utf-8"))
+                        row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_log_fields)
+                        if not isinstance(row, dict):
+                            return []
                         if row.get("task_id") == task["id"] and row.get("type") in kinds:
                             segment.append(row)
                 # The live file retains an overlapping suffix of the preceding archive.
