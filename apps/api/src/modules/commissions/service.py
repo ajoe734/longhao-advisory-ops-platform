@@ -30,6 +30,7 @@ from .domain import (
     NotFoundError,
     OutboxEvent,
     PayoutBatch,
+    PayoutLine,
     PreconditionRequiredError,
     StaleVersionError,
     ValidationError,
@@ -546,8 +547,8 @@ class CommissionService:
             else:
                 prepared_by, approved_by = context.actor_id, context.actor_id
             exceeds = abs(amount) > original.award_amount
-            paid_line_id = state.payout_line_by_entry.get((context.tenant_id, original.id))
-            already_paid = paid_line_id is not None and state.payout_lines[(context.tenant_id, paid_line_id)].accepted is True
+            line = self._dispatched_line(state, original)
+            already_paid = line is not None and line.accepted is True
             adjustment = CommissionAdjustment(
                 id=new_id(),
                 tenant_id=context.tenant_id,
@@ -607,31 +608,35 @@ class CommissionService:
         correlation_id = self._correlation(correlation_id)
 
         def mutate(state: StoreState) -> _Outcome:
-            currency = "TWD"
-            for run_id in run_ids:
-                run = self._stored_run(state, context.tenant_id, run_id)
+            tenant_id = context.tenant_id
+            requested = set(run_ids)
+            for run_id in requested:
+                run = self._stored_run(state, tenant_id, run_id)
                 if run.state != "approved":
                     raise ValidationError("referenced run is not approved", code="run_not_approved", field_name="approved_run_ids")
                 self._require_confirmed_splits(state, run)
-                currency = run.currency
-                for (tenant, _), entry in state.entries.items():
-                    if tenant != context.tenant_id or entry.run_id != run_id:
-                        continue
-                    existing_line_id = state.payout_line_by_entry.get((context.tenant_id, entry.id))
-                    if existing_line_id:
-                        existing_batch_id = state.payout_lines[(context.tenant_id, existing_line_id)].batch_id
-                        existing_batch = state.payout_batches.get((context.tenant_id, existing_batch_id))
-                        if existing_batch is not None and existing_batch.status != "reversed":
-                            raise ConflictError("entry already belongs to an active payout batch", code="entry_already_batched")
+
+            # Each request takes all available awards of a run. Reserve those
+            # runs through review, including the gap before the worker starts.
+            reserved = {run_id for (tenant, _), pending in state.payout_batches.items()
+                        if tenant == tenant_id and pending.status in {"draft", "approval_pending"}
+                        for run_id in pending.run_ids}
+            available = self._available_awards(state, tenant_id, requested - reserved)
+            if not available:
+                raise ConflictError("no unclaimed payout entries", code="entry_already_batched")
+            selected = tuple(sorted({entry.run_id for entry, _ in available}))
+            currencies = {entry.currency for entry, _ in available}
+            if len(currencies) != 1:
+                raise ValidationError("payout entries must use the same currency", field_name="approved_run_ids")
             batch = PayoutBatch(
                 id=new_id(),
                 tenant_id=context.tenant_id,
-                run_ids=tuple(sorted(set(run_ids))),
+                run_ids=selected,
                 payout_period=str(body["payout_period"]),
                 payroll_mapping_version=mapping_version,
                 prepared_by=context.actor_id,
-                currency=currency,
-                control_sha256=canonical_hash({"run_ids": sorted(set(run_ids)), "payout_period": body["payout_period"], "stage": "preliminary"}),
+                currency=currencies.pop(),
+                control_sha256=canonical_hash({"run_ids": selected, "payout_period": body["payout_period"], "stage": "preliminary"}),
             )
             state.payout_batches[(context.tenant_id, batch.id)] = batch
             job = Job(id=new_id(), tenant_id=context.tenant_id, kind="assemble_payout_batch", payload={"batch_id": batch.id})
@@ -678,9 +683,21 @@ class CommissionService:
             batch.version += 1
             batch.updated_at = now
             if body["decision"] == "approve":
-                control_total = self._payable_total(state, context.tenant_id, batch.run_ids)
-                if control_total != batch.total_amount:
-                    raise ConflictError("payout batch total no longer matches approved run control totals", code="control_total_mismatch")
+                for run_id in batch.run_ids:
+                    self._require_confirmed_splits(state, self._stored_run(state, context.tenant_id, run_id))
+                lines = [line for (tenant, _), line in state.payout_lines.items()
+                         if tenant == batch.tenant_id and line.batch_id == batch.id]
+                expected = {entry.id: amount for entry, amount in
+                            self._available_awards(state, batch.tenant_id, set(batch.run_ids))}
+                if (not expected or len(lines) != len(expected) or len(lines) != batch.line_count
+                        or {line.entry_id: line.amount for line in lines} != expected
+                        or sum(expected.values()) != batch.total_amount):
+                    raise ConflictError("payout batch no longer matches payable entries", code="control_total_mismatch")
+                # Keep the previous dispatch (including an explicit rejection)
+                # indexed until approval. Returning a draft releases only its
+                # reservation and leaves the exact previous result in force.
+                for line in lines:
+                    state.payout_line_by_entry[(batch.tenant_id, line.entry_id)] = line.id
                 batch.status = "approved"
                 batch.approved_by = context.actor_id
             else:
@@ -846,20 +863,16 @@ class CommissionService:
                 return "already_assembled"
             lines: list[tuple[str, Decimal]] = []
             now = self._clock()
-            for (tenant, entry_id), entry in state.entries.items():
-                if tenant != tenant_id or entry.run_id not in batch.run_ids or entry.beneficiary_type not in {"marketing", "sales"}:
-                    continue
-                net_amount = self._payable_entry_amount(state, entry)
-                if net_amount <= 0:
-                    continue
+            for entry, net_amount in self._available_awards(state, tenant_id, set(batch.run_ids)):
                 adjustment_ids = tuple(
-                    adj.id for adj in state.adjustments.values() if adj.original_entry_id == entry.id
+                    adj.id for adj in state.adjustments.values()
+                    if adj.tenant_id == tenant_id and adj.original_entry_id == entry.id
                 )
-                from .domain import PayoutLine
-
-                line = PayoutLine(id=new_id(), tenant_id=tenant_id, batch_id=batch.id, entry_id=entry.id, amount=net_amount, adjustment_ids=adjustment_ids, created_at=now, updated_at=now)
+                line = PayoutLine(
+                    id=new_id(), tenant_id=tenant_id, batch_id=batch.id, entry_id=entry.id,
+                    amount=net_amount, adjustment_ids=adjustment_ids, created_at=now, updated_at=now,
+                )
                 state.payout_lines[(tenant_id, line.id)] = line
-                state.payout_line_by_entry[(tenant_id, entry.id)] = line.id
                 lines.append((entry.id, net_amount))
             lines.sort(key=lambda row: row[0])
             total = sum((amount for _, amount in lines), Decimal("0"))
@@ -1188,28 +1201,33 @@ class CommissionService:
         )
         return entry.award_amount + offsettable
 
-    def _payable_total(self, state: StoreState, tenant_id: str, run_ids: tuple[str, ...]) -> Decimal:
-        total = Decimal("0")
-        for (tenant, entry_id), entry in state.entries.items():
+    @staticmethod
+    def _dispatched_line(state: StoreState, entry: CommissionEntry) -> PayoutLine | None:
+        line_id = state.payout_line_by_entry.get((entry.tenant_id, entry.id))
+        return state.payout_lines[(entry.tenant_id, line_id)] if line_id else None
+
+    def _available_awards(
+        self, state: StoreState, tenant_id: str, run_ids: set[str],
+    ) -> list[tuple[CommissionEntry, Decimal]]:
+        awards = []
+        for (tenant, _), entry in state.entries.items():
             if tenant != tenant_id or entry.run_id not in run_ids or entry.beneficiary_type not in {"marketing", "sales"}:
                 continue
-            net_amount = self._payable_entry_amount(state, entry)
-            if net_amount <= 0:
+            prior = self._dispatched_line(state, entry)
+            if prior is not None and prior.accepted is not False:
                 continue
-            total += net_amount
-        return total
+            amount = self._payable_entry_amount(state, entry)
+            if amount > 0:
+                awards.append((entry, amount))
+        return awards
 
     def _entry_state(self, state: StoreState, entry: CommissionEntry) -> str:
         run = state.runs.get((entry.tenant_id, entry.run_id))
-        has_adjustment = any(adj.original_entry_id == entry.id for adj in state.adjustments.values())
-        if has_adjustment:
+        if any(adj.tenant_id == entry.tenant_id and adj.original_entry_id == entry.id for adj in state.adjustments.values()):
             return "adjusted"
-        line_id = state.payout_line_by_entry.get((entry.tenant_id, entry.id))
-        if line_id:
-            batch_id = state.payout_lines[(entry.tenant_id, line_id)].batch_id
-            batch = state.payout_batches.get((entry.tenant_id, batch_id))
-            if batch is not None and batch.status in {"exported", "paid"}:
-                return "exported"
+        line = self._dispatched_line(state, entry)
+        if line is not None and line.accepted is True:
+            return "exported"
         if run is not None and run.state == "approved":
             return "approved"
         return "calculated"
