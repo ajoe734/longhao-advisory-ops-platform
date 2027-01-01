@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { PRODUCT, answers, evaluate, judge, operations, plan, respond, sizes } from "./subscription.mjs";
+import { PRODUCT, answers, evaluate, judge, observeState, operations, plan, respond, sizes } from "./subscription.mjs";
 
 const ledger = JSON.parse(readFileSync(new URL("../../project/reviews/2026-12-15-ux5/screen-acceptance.json", import.meta.url), "utf8"));
 
@@ -216,4 +216,48 @@ test("the Python verdict rejects failed and missing observations in either size"
   delete traces["denied-1280"];
   check(1, "incomplete");
   check(1, "passed");
+});
+
+test("a browser context loads the supplied build and keeps the actual response for each viewport", async t => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const out = mkdtempSync(join(tmpdir(), "s04-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const dist = join(out, "product", "dist");
+  for (const size of sizes) {
+    let route, receive, loaded, closed = false;
+    const trace = { ...complete("auto", size), calls: [], shots: [], steps: [] };
+    const request = async path => {
+      const req = { url: () => "https://synthetic.invalid" + path, method: () => "GET", postData: () => null };
+      await route({
+        request: () => req, abort: async () => {},
+        fulfill: async reply => {
+          if (reply.path) loaded = reply.path;
+          else receive({ request: () => req, status: () => reply.status, json: async () => reply.json });
+        },
+      });
+    };
+    const page = {
+      on(name, fn) { if (name === "response") receive = fn; },
+      route(pattern, fn) { route = fn; },
+      async goto(url) {
+        await request(new URL(url).pathname);
+        await request(plan.auto.reads[0]);
+      },
+      locator: () => ({ waitFor() {} }), setDefaultTimeout() {},
+      evaluate: async () => ({}), screenshot: async () => Buffer.from("synthetic"),
+    };
+    const browser = { newContext: async options => {
+      assert.deepEqual(options.viewport, { width: size[0], height: size[1] });
+      assert.equal(options.locale, "zh-TW");
+      return { newPage: async () => page, close: async () => { closed = true; } };
+    } };
+    await observeState(trace, browser, dist, out, [], size);
+    assert.deepEqual(trace.toolErrors, []);
+    assert.equal(loaded, join(dist, "index.html"));
+    assert.deepEqual(trace.calls, plan.auto.calls);
+    assert.deepEqual(trace.steps, plan.auto.steps);
+    assert.equal(closed, true);
+  }
 });

@@ -442,19 +442,19 @@ export function* operations(id, page, world) {
   yield take("cancelled");
 }
 
-async function observeState(trace, browser, dist, out, layout, [width, height]) {
+export async function observeState(trace, browser, dist, out, layout, [width, height]) {
   const { id } = trace, want = plan[id];
   const world = { ...base, ...worlds[id] };
   const context = await browser.newContext({ viewport: { width, height }, locale: "zh-TW", timezoneId: "Asia/Taipei" });
   try {
     const page = await context.newPage();
-    await capture(page, trace, want, world, out, layout);
+    await capture(page, trace, want, world, dist, out, layout);
   } finally {
     await context.close();
   }
 }
 
-async function capture(page, trace, want, world, out, layout) {
+async function capture(page, trace, want, world, dist, out, layout) {
   const key = trace.id + "-" + trace.size.split("x")[0];
   const responses = [];
   const pending = new Map();

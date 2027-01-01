@@ -84,3 +84,7 @@ python3 -B tools/ux5-subscription-windows/run_subscription.py verdict \
 - DEV-8 合併候選的另一輪 [53150370415／1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53150370415) 亦綁舊產品，工具 `1c8b07a660576d803bdfd2c22b83e0dd1db87f47`，產物 18406590355。兩輪各自留存。
 
 本工具只改收證工作流和此目錄，沒有契約或 migration 變更。操作使用合成身分和瀏覽器攔截回應，補拍不送出命令。結果不涵蓋真實後端、正式公司政策、職務目錄、網站或 provider 接線。退款僅觀察 S04.3 既有畫面，退款寫入及 G2 由 UX5-REFUND 負責。
+
+### DEV-9 第一輪工具錯誤與修正
+
+[53186776388／1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53186776388) 綁工具 `7b9ab690675d14d9ec3b3e7f6c112c171c451174`。版面兩案通過，26 列補拍因 `observeState` 呼叫 `capture` 漏傳 `dist` 而無法開頁。三入口均退出 2，產物 18419418818 保留失敗原件，產品無法判定。以 `node --test --test-name-pattern='loads the supplied build' test_subscription.mjs` 在瀏覽器邊界使用替身，實際經過兩個函式與路由。修前重現 `ReferenceError: dist is not defined` 退出 1，補傳同一建置路徑後兩尺寸均取對 index.html，退出 0。後續 Windows 需整輪重收。
