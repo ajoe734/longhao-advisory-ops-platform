@@ -1,9 +1,10 @@
 // node --test tests/diagnostics/ux5-opportunity-presentation.test.mjs
 // Render the checked-out App and stylesheet. The CRM bridge uses TestClient over
-// stdio. Only the read-only vocabulary matrix varies fields in a GET response.
+// stdio. Only the read-only vocabulary cases vary fields in GET responses.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,13 @@ const [bundle] = await require("vite").build({
 const script = bundle.output.find(item => item.type === "chunk").code;
 const css = bundle.output.find(item => item.fileName.endsWith(".css")).source;
 
+// Optional static panels for offline layout inspection. No scripts or request data.
+function snapshot(name, panel) {
+  const directory = process.env.UX5_OPPORTUNITY_HTML;
+  if (directory) writeFileSync(join(directory, name + ".html"),
+    `<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><style>${css}</style><body class="m10-stack">${panel.outerHTML}</body></html>`);
+}
+
 async function until(check, message = String(check)) {
   for (let i = 0; i < 1000; i++) {
     const result = check();
@@ -30,7 +38,7 @@ async function until(check, message = String(check)) {
   assert.fail(message);
 }
 
-function open(t, api, actor, path, varyCase) {
+function open(t, api, actor, path, varyRead) {
   const { window } = new JSDOM(html, {
     url: `https://synthetic.invalid/admin/?as=${actor}#${path}`, runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -52,8 +60,8 @@ function open(t, api, actor, path, varyCase) {
     if (method === "POST") {
       writes.push({ url, body: JSON.parse(init.body), status: result.status,
         version: headers["if-match"], key: headers["idempotency-key"] });
-    } else if (varyCase && url.endsWith("/source-case") && result.status === 200) {
-      varyCase(result.body);
+    } else if (varyRead && result.status === 200) {
+      varyRead(url, result.body);
     }
     return Response.json(result.body, { status: result.status, headers: result.etag ? { ETag: result.etag } : {} });
   };
@@ -77,7 +85,7 @@ async function assigned(t, source) {
   if (source === "S03") await api.control("member", "online");
   await api.generate(source);
   for (const actor of ["sales", "sales-2"]) {
-    const [row] = (await api.api(actor, "/crm/sources/" + source)).body.decisions;
+    const row = (await api.api(actor, "/crm/sources/" + source)).body.decisions.find(item => item.opportunity_id);
     if (!row?.opportunity_id) continue;
     const path = "/crm/opportunities/" + row.opportunity_id;
     const endpoint = path + "/source-case";
@@ -105,8 +113,31 @@ test("S11.1 S07 distinguishes a support question from a sales enquiry in the lis
   assert.equal(writes.length, 0);
 });
 
+test("S11.1 S06 shows annual review exceptions as service work, with no sales links", async t => {
+  const api = await backend(t);
+  const reasons = {
+    annual_obligation_missing: "缺少年度回顧義務資料", annual_obligation_mismatch: "年度回顧義務與契約資料不符",
+    annual_dates_require_clarification: "年度回顧日期待釐清", contract_service_unavailable: "契約服務不在有效期間",
+    annual_review_unclassified: "年度回顧待分類", annual_review_pending: "年度回顧交接待確認",
+    annual_review_received: "已交服務案處理年度回顧",
+  };
+  const { click, find, writes } = open(t, api, "sales-supervisor", "/crm/worklists", (url, body) => {
+    if (!url.endsWith("/crm/sources/S06")) return;
+    body.preview = Object.keys(reasons).map(reason => ({
+      signal_id: crypto.randomUUID(), customer_id: crypto.randomUUID(), source: "S06", reason,
+      campaign: "合成年度回顧", condition: "annual_review_due", occurred_at: body.as_of,
+      current_service: "standard", rule_number: 1, opportunity_id: null, linked_opportunity_id: null,
+    }));
+  });
+  await click("S06 年度回顧");
+  const list = await until(() => find('[aria-label="機會來源清單"] tbody'));
+  assert.deepEqual([...list.rows].map(row => row.cells[5].textContent), Object.values(reasons));
+  assert.equal(list.querySelector("a"), null);
+  assert.equal(writes.length, 0);
+});
+
 test("S11.2 compares both states after 412 and only saves the retained draft on explicit resubmission", async t => {
-  const { api, actor, path, endpoint, read } = await assigned(t, "S01");
+  const { api, actor, path, endpoint, read } = await assigned(t, "S07");
   const { find, fill, click, button, writes } = open(t, api, actor, path);
   const form = await until(() => find('[aria-label="聯絡結果"] form'));
   const next = form.querySelector('input[maxlength="500"]');
@@ -116,11 +147,15 @@ test("S11.2 compares both states after 412 and only saves the retained draft on 
   const other = await api.api(actor, endpoint,
     { action: "record_outcome", outcome: "unreachable", next_step: "另一視窗的紀錄" }, version);
   assert.equal(other.status, 200);
+  const assessed = await api.api(actor, endpoint, { action: "request_assessment" }, other.body.opportunity.version);
+  assert.equal(assessed.status, 200);
+  assert.equal(assessed.body.opportunity.state, "qualified");
   await click("儲存聯絡結果");
   await click("比較差異");
   const table = await until(() => find('[data-state="changed"] table'));
+  snapshot("conflict", table.closest("section"));
   const state = [...table.rows].find(row => row.cells[0].textContent === "狀態");
-  assert.deepEqual([...state.cells].map(cell => cell.textContent), ["狀態", "開放", "開放"]);
+  assert.deepEqual([...state.cells].map(cell => cell.textContent), ["狀態", "開放", "已篩選（已變更）"]);
   assert.match(table.textContent, /另一視窗的紀錄（已變更）/);
   assert.equal(button("儲存聯絡結果").disabled, true);
   await click("重新套入仍有效內容");
@@ -130,7 +165,7 @@ test("S11.2 compares both states after 412 and only saves the retained draft on 
   await click("儲存聯絡結果");
   await until(() => writes.length === 2 && next.value === "");
   assert.deepEqual(writes.map(write => write.status), [412, 200]);
-  assert.deepEqual(writes.map(write => write.version), [`"${version}"`, `"${other.body.opportunity.version}"`]);
+  assert.deepEqual(writes.map(write => write.version), [`"${version}"`, `"${assessed.body.opportunity.version}"`]);
   for (const write of writes) {
     assert.ok(write.key);
     assert.equal(write.url, "/api/v1" + endpoint);
@@ -153,6 +188,7 @@ for (const source of ["S01", "S03"]) {
     await click("檢查結束機會");
     await click("確認結束本次機會");
     const terminal = await until(() => find('[data-state="terminal"]'));
+    snapshot("closed-" + source, terminal);
     assert.deepEqual(writes.map(write => write.body), [{ action: "close_failed", outcome: "declined", withdrawn_at: null }]);
     const closed = await read();
     assert.equal(closed.opportunity.state, "lost");
@@ -167,6 +203,14 @@ test("S11.2 zh-Hant desktop contact controls stretch together and keep validatio
   const { api, actor, path } = await assigned(t, "S03");
   const { window, find, click, writes } = open(t, api, actor, path);
   const form = await until(() => find('[aria-label="聯絡結果"] form'));
+  snapshot("contact", form.closest("section"));
+  const header = await until(() => find("header.m10-panel"));
+  assert.equal(header.querySelector("h1").textContent, "標準顧問方案");
+  assert.equal(header.querySelector(".m10-eyebrow").textContent, "業務機會・升級");
+  const activity = find('select[name="activity_type"]');
+  assert.equal(activity.value, "completed_call");
+  assert.deepEqual([...activity.options].map(item => item.value),
+    ["two_way_message", "completed_call", "meeting", "needs_resolution", "proposal", "follow_up"]);
   await click("儲存聯絡結果");
   await click("前往第一個錯誤：請選擇聯絡結果");
   const fields = [...form.querySelectorAll("input, select, textarea")];
@@ -205,16 +249,19 @@ test("S11.2 renders all opportunity types, states, target services and conversio
   ];
   for (const [index, [type, kind, service_code, service, state, status, decision, verdict]] of cases.entries()) {
     const [condition, description] = conditions[index];
-    const { find, writes } = open(t, api, actor, path, entry => {
+    const { find, writes } = open(t, api, actor, path, (url, entry) => {
+      if (!url.endsWith("/source-case")) return;
       Object.assign(entry.opportunity, { type, service_code, state });
       entry.conversion = { state: decision, claimed_salesperson_id: entry.opportunity.owner_id, allowed_actions: [] };
       entry.sources[0].condition = condition;
+      if (state === "suppressed") entry.outreach_exclusion = "promise_review_pending";
     });
     const header = await until(() => find("header.m10-panel"));
     assert.deepEqual([header.querySelector(".m10-eyebrow").textContent, header.querySelector("h1").textContent,
       header.querySelector(".m10-state").textContent], ["業務機會・" + kind, service, status]);
     assert.equal(find('[aria-labelledby="decision-form"] strong').textContent, verdict);
     assert.ok(find('[aria-label="入選依據"]').textContent.includes(description), condition);
+    if (state === "suppressed") assert.equal(find(".m10-notice h4").textContent, "承諾待覆核，須重新取得同意");
     assert.equal(writes.length, 0);
   }
 });
