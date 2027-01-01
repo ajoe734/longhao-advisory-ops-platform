@@ -406,6 +406,8 @@ class CommissionService:
                 raise ForbiddenError("maker cannot approve the same run", code="segregation_conflict")
             if run.state != "calculated":
                 raise ConflictError("run is not ready for approval", code="run_not_calculated")
+            if body["decision"] == "approve":
+                self._require_confirmed_splits(state, run)
             run.version += 1
             run.updated_at = now
             if body["decision"] == "approve":
@@ -610,6 +612,7 @@ class CommissionService:
                 run = self._stored_run(state, context.tenant_id, run_id)
                 if run.state != "approved":
                     raise ValidationError("referenced run is not approved", code="run_not_approved", field_name="approved_run_ids")
+                self._require_confirmed_splits(state, run)
                 currency = run.currency
                 for (tenant, _), entry in state.entries.items():
                     if tenant != context.tenant_id or entry.run_id != run_id:
@@ -1158,6 +1161,10 @@ class CommissionService:
             if any("fallback" in code for code in trace_codes):
                 exception_recognition_ids.add(entry.recognition_id)
         return totals, entry_count, len(exception_recognition_ids)
+
+    def _require_confirmed_splits(self, state: StoreState, run: CommissionRun) -> None:
+        if self._run_totals(state, run)[2]:
+            raise ValidationError("commission split requires finance confirmation", code="policy_not_approved")
 
     @staticmethod
     def _payable_entry_amount(state: StoreState, entry: CommissionEntry) -> Decimal:

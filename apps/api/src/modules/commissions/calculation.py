@@ -1,10 +1,9 @@
 """Pure decimal commission-split engine shared by preview and the run worker.
 
 No I/O and no randomness: every result is reproducible from ``(policy, fact,
-cohort, conversion)``. Conservation (``marketing + sales + company ==
-base_pool``) is guaranteed by construction: the two rounded shares are
-quantized first and the company share always absorbs the remainder, so
-minor-unit rounding never leaks or invents money (REQ-M12-010).
+cohort, conversion)``. Round the pool and each award independently. The
+company retains any surplus. If rounding alone adds one minor unit to the
+awards, subtract it from sales and flag the split for review (REQ-M12-010).
 """
 from __future__ import annotations
 
@@ -14,6 +13,10 @@ from typing import Any
 
 from .domain import ValidationError, apply_rounding, decimal_str, money
 from .ports import CohortFact, ConversionFact, RecognitionFact
+
+
+ROUNDING_FALLBACK = "rounding:fallback_sales_remainder"
+ROUNDING_ASSUMPTION = "rounding_remainder:taken_from_sales"
 
 
 @dataclass(frozen=True)
@@ -78,39 +81,42 @@ def compute_split(
     assisted = bool(conversion and conversion.approved)
     trace = list(age_trace)
     if not assisted:
-        marketing_award = apply_rounding(base_pool * coefficient, policy.rounding_mode, policy.rounding_scale)
-        sales_award = Decimal("0")
+        marketing_amount = base_pool * coefficient
+        sales_amount = Decimal("0")
         marketing_share = coefficient
         sales_share = Decimal("0")
         trace.append("split:organic_no_sales_share")
     else:
         trace.append("split:assisted_30_70")
-        marketing_pool = base_pool * policy.assisted_marketing_share
-        sales_pool = base_pool * policy.assisted_sales_share
+        marketing_amount = base_pool * policy.assisted_marketing_share * coefficient
+        sales_amount = base_pool * policy.assisted_sales_share
         if policy.allocation_interpretation == "unresolved":
             unapproved.append("allocation_interpretation:unresolved")
         if policy.allocation_interpretation == "whole_pool_decay":
-            marketing_award = apply_rounding(marketing_pool * coefficient, policy.rounding_mode, policy.rounding_scale)
-            sales_award = apply_rounding(sales_pool * coefficient, policy.rounding_mode, policy.rounding_scale)
+            sales_amount *= coefficient
             trace.append("decay:whole_pool_decay")
         else:
             # marketing_decay_only (and the unresolved fallback used only for
             # simulation): sales keeps full assisted credit for the active
             # intervention; only the passive marketing slice decays by cohort age.
-            marketing_award = apply_rounding(marketing_pool * coefficient, policy.rounding_mode, policy.rounding_scale)
-            sales_award = apply_rounding(sales_pool, policy.rounding_mode, policy.rounding_scale)
             trace.append("decay:marketing_decay_only")
         marketing_share = policy.assisted_marketing_share
         sales_share = policy.assisted_sales_share
 
+    if min(marketing_amount, sales_amount) < 0 or marketing_amount + sales_amount > base_pool:
+        raise ValidationError("invalid unrounded commission allocation", code="commission_conservation_violated")
     rounded_base_pool = apply_rounding(base_pool, policy.rounding_mode, policy.rounding_scale)
+    marketing_award = apply_rounding(marketing_amount, policy.rounding_mode, policy.rounding_scale)
+    sales_award = apply_rounding(sales_amount, policy.rounding_mode, policy.rounding_scale)
     company_retained = rounded_base_pool - marketing_award - sales_award
     if company_retained < 0:
-        # Rounding never produces a negative remainder for any supported scale,
-        # but guard explicitly rather than silently clipping a real shortfall.
-        raise ValidationError(
-            "rounded marketing and sales shares exceed the base pool", code="commission_conservation_violated"
-        )
+        unit = Decimal(1).scaleb(-policy.rounding_scale)
+        if not assisted or company_retained != -unit or sales_award < unit:
+            raise ValidationError("rounded shares exceed the base pool", code="commission_conservation_violated")
+        sales_award -= unit
+        company_retained = Decimal("0")
+        trace.append(ROUNDING_FALLBACK)
+        unapproved.append(ROUNDING_ASSUMPTION)
     return CommissionSplit(
         basis=basis,
         base_pool_rate=pool_rate,
