@@ -432,3 +432,24 @@ npm --prefix apps/admin run build
 node --check apps/admin/tests/ux5/UX5-OPS/journeys.mjs
 node --test tests/modules/recovery/ux5-{governance-queues,vendor-workbench}.test.mjs
 ```
+
+### 2027-01-01　#780 與 #760 合併前相容性檢查
+
+共同基底 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`。下列兩個 PR 的暫時合併樹為 `e97525bd31befeca5d7f1aabedf39dbd6147398b`，未建立合併提交。以 git archive 解至空目錄，沿用專案虛擬環境、管理端依賴與 Node 22.23.5。所有命令退出 0。
+
+```bash
+tree=$(git merge-tree --write-tree 43b1789000b458fe0d9349e506dea75f51ce7b40 130ea4ddd238147b85517c5edf33e27a0d39f079)
+# 在該樹解出的根目錄執行
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python -m pytest -q tests/modules/finance_control/test_m14_uat.py -k m14_010
+node --check apps/admin/tests/ux5/UX5-OPS/journeys.mjs
+npm --prefix apps/admin run build
+node --test tests/modules/recovery/ux5-{governance-queues,vendor-workbench}.test.mjs
+python -m pytest -q tests/modules/recovery qa/test_ux_v5_ops.py -rs
+```
+
+| 項目 | 結果及限制 |
+| --- | --- |
+| #780 快檢 [53074328131](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53074328131) | test_m14_uat.py:679 固定期限到期，預期 ready 卻得到 expired。#760 將期限改成執行時起算一天，保留 ready 斷言。暫時合併樹 1 過、15 未選。dev 尚未含修正，合併後另驗正式候選。 |
+| UC-21-F 與 ux_v5_acceptance_report | 語法與建置通過，有 chunk 大小警告。JSDOM 35 過、0 略過。未跑 Edge 七組或逐張核圖，報告未登錄。 |
+| operational_acceptance_sha | recovery 與 QA 共 932 過、19 項 hosted PostgreSQL 限定略過、1 項預期失敗、3 則警告。test_ux5_finance_restore_drill.py:58 仍觸發 DuplicateApprovedRefund，核准後還原換鍵可能重複出款。保留 [G17 修正邊界](ux5-finance-restore-drill.md) 與同版 PG16 六列驗收要求，未登錄。 |
