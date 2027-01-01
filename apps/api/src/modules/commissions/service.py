@@ -339,21 +339,20 @@ class CommissionService:
                 raise ConflictError("missing or duplicate settlement revenue", code="commission_basis_incomplete")
             occupied = self._settling_recognitions(state, tenant_id)
             available = wanted - occupied
-            if not available or (recognition_ids and available != wanted):
-                # Identical requests can still find the original receipt.
-                for (tenant, _), previous in state.runs.items():
-                    if (tenant == tenant_id and previous.state not in _CLOSED_RUNS
-                            and previous.policy_id == policy_id and previous.period_start == period_start
-                            and previous.period_end == period_end and previous.revenue_cutoff_at == revenue_cutoff_at
-                            and set(previous.recognition_ids) == wanted):
-                        return self._run_outcome(state, previous, context, 202)
-                raise ConflictError("recognition already belongs to an active run", code="recognition_already_settled")
-            selected = tuple(sorted(available))
+            # Never silently shorten an explicit list. For whole periods
+            # select new rows only, or look up an identical previous run.
+            selected = tuple(sorted(wanted if recognition_ids or not available else available))
             request_key = canonical_hash(
                 {"policy_id": policy_id, "period_start": str(period_start), "period_end": str(period_end),
                  "revenue_cutoff_at": wire_time(revenue_cutoff_at), "recognition_ids": selected}
             )
             previous_id = state.run_keys.get((tenant_id, request_key))
+            if previous_id:
+                previous = state.runs[(tenant_id, previous_id)]
+                if previous.state not in _CLOSED_RUNS:
+                    return self._run_outcome(state, previous, context, 202)
+            if not available or (recognition_ids and available != wanted):
+                raise ConflictError("recognition already belongs to an active run", code="recognition_already_settled")
             run_key = canonical_hash({"request": request_key, "retry_of": previous_id}) if previous_id else request_key
             run = CommissionRun(
                 id=new_id(),
@@ -851,8 +850,19 @@ class CommissionService:
             reserved = set(run.recognition_ids)
             if not reserved or reserved & self._settling_recognitions(state, tenant_id, excluding=run.id):
                 raise ConflictError("invalid recognition reservation", code="recognition_already_settled")
-            policy = state.policies[(tenant_id, run.policy_id)]
             context = ActorContext(tenant_id, SERVICE_ACTOR_ID, frozenset({"platform_worker"}), principal_type="service", actor_type="service")
+            try:
+                policy = self._run_policy(state, run)
+            except (ConflictError, ValidationError) as error:
+                # A new policy can take effect between the 202 and this job.
+                # Retrying stale terms would keep the recognitions locked.
+                run.state = "failed"
+                run.failure_code = error.code
+                run.version += 1
+                run.updated_at = run.completed_at = self._clock()
+                self._audit(state, context, "run_calculation_job", "commission_run", run.id,
+                            run.version, new_id(), "rejected", error.code)
+                return "failed"
             lines, unapproved, _control_total, currency, customer_years = self._compute_lines(
                 context, policy, run.period_start, run.period_end, run.revenue_cutoff_at, reserved
             )
@@ -1243,12 +1253,17 @@ class CommissionService:
                 exception_recognition_ids.add(entry.recognition_id)
         return totals, entry_count, len(exception_recognition_ids)
 
-    def _require_confirmed_splits(self, state: StoreState, run: CommissionRun) -> None:
+    def _run_policy(self, state: StoreState, run: CommissionRun) -> CommissionPolicy:
         policy = self._stored_policy(state, run.tenant_id, run.policy_id)
         self._require_applicable(state, policy, run.period_start, run.period_end)
         if policy.content_hash() != run.policy_sha256:
             raise ConflictError("calculation policy changed since submission", code="policy_content_mismatch")
-        if self._run_totals(state, run)[2]:
+        return policy
+
+    def _require_confirmed_splits(self, state: StoreState, run: CommissionRun) -> None:
+        self._run_policy(state, run)
+        _, _, exception_count = self._run_totals(state, run)
+        if exception_count:
             raise ValidationError("commission split requires finance confirmation", code="policy_not_approved")
 
     @staticmethod

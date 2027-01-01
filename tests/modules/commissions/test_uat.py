@@ -478,7 +478,8 @@ def test_entire_settlement_interval_must_be_covered(m12, operator, approver, sta
         assert not (snapshot.runs or snapshot.jobs or snapshot.entries or snapshot.outbox)
 
 
-def test_new_version_rechecks_calculated_run_and_allows_return(m12, operator, approver):
+@pytest.mark.parametrize("stage", ["queued", "calculated"])
+def test_new_version_rechecks_and_releases_superseded_run(m12, operator, approver, stage):
     service = m12["service"]
     old = approve_policy(service, approver, create_policy(service, operator, "old-policy"), "approve-old")
     customer = str(uuid4())
@@ -486,18 +487,25 @@ def test_new_version_rechecks_calculated_run_and_allows_return(m12, operator, ap
     seed_recognition(m12, recognition_id=str(uuid4()), contract_id=str(uuid4()), customer_id=customer, amount="100")
     request = run_request(old["id"])
     run = service.create_commission_run(operator, request, idempotency_key="old-run-1").data
-    run_jobs(m12)
+    if stage == "calculated":
+        run_jobs(m12)
     new = approve_policy(service, approver, create_policy(service, operator, "new-policy"), "approve-new")
-    with pytest.raises(ValidationError) as error:
+    if stage == "queued":
+        run_jobs(m12)
+        state = m12["repository"].snapshot()
+        assert state.runs[TENANT, run["id"]].state == "failed"
+        assert not (state.entries or state.outbox)
+    else:
+        with pytest.raises(ValidationError) as error:
+            service.approve_commission_run(
+                approver, run["id"], {"decision": "approve", "reason_code": "reviewed"},
+                expected_version=run["version"], idempotency_key="old-run-approve",
+            )
+        assert error.value.code == "policy_not_approved"
         service.approve_commission_run(
-            approver, run["id"], {"decision": "approve", "reason_code": "reviewed"},
-            expected_version=run["version"], idempotency_key="old-run-approve",
+            approver, run["id"], {"decision": "reject", "reason_code": "superseded"},
+            expected_version=run["version"], idempotency_key="old-run-reject",
         )
-    assert error.value.code == "policy_not_approved"
-    service.approve_commission_run(
-        approver, run["id"], {"decision": "reject", "reason_code": "superseded"},
-        expected_version=run["version"], idempotency_key="old-run-reject",
-    )
     with pytest.raises(ValidationError) as error:
         service.create_commission_run(operator, request, idempotency_key="old-run-2")
     assert error.value.code == "policy_not_approved"
