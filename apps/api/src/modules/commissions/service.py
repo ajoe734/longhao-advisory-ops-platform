@@ -10,7 +10,7 @@ matching the OpenAPI contract's "202 means persisted receipt only" rule.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 import re
 from typing import Any, Callable
@@ -58,6 +58,10 @@ _YEAR3_RULE = {"unresolved", "zero_unless_continuous_auto", "approved_custom_rul
 _ROUNDING_MODES = {"ROUND_HALF_UP", "ROUND_HALF_EVEN"}
 _CLOSED_RUNS = {"rejected", "failed"}
 SERVICE_ACTOR_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def _day_start(day: date) -> datetime:
+    return datetime.combine(day, time.min, timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -227,19 +231,50 @@ class CommissionService:
             if body["decision"] == "reject":
                 policy.state = "retired"
                 return self._policy_outcome(policy, context, 200)
-            if policy.allocation_interpretation == "unresolved" or policy.service_lineage_rule == "unresolved":
-                raise ConflictError(
-                    "allocation_interpretation and service_lineage_rule must be resolved before approval",
-                    code="policy_unresolved_rules",
-                )
-            policy.base_pool_rate = approved_rate
-            policy.effective_from = effective_from
+            missing = policy.unresolved_parameters()
+            if missing:
+                raise ConflictError(f"unresolved policy parameters: {', '.join(missing)}", code="policy_unresolved_rules")
+            if approved_rate != policy.base_pool_rate or effective_from != policy.effective_from:
+                raise ConflictError("approval must match the reviewed rate and start date", code="policy_content_mismatch")
+            if policy.effective_until is not None and effective_from >= policy.effective_until:
+                raise ValidationError("policy effective interval is empty", code="policy_not_approved")
+            self._guard_settled_periods(state, policy, effective_from, policy.effective_until)
             policy.approved_by = context.actor_id
             policy.approved_at = now
             policy.state = "approved"
             return self._policy_outcome(policy, context, 200)
 
         return self._run_command(context, "approve_commission_policy", idempotency_key, {"policy_id": policy_id, **body}, correlation_id, mutate)
+
+    @staticmethod
+    def _guard_settled_periods(
+        state: StoreState, policy: CommissionPolicy, start: datetime, end: datetime | None,
+    ) -> None:
+        # General parameter evidence cannot authorize a retroactive change.
+        for (tenant, _), run in state.runs.items():
+            if (tenant == policy.tenant_id and run.state in {"approved", "exported"}
+                    and run.policy_id != policy.id and start < _day_start(run.period_end)
+                    and (end is None or _day_start(run.period_start) < end)):
+                raise ConflictError("retroactive policy change requires authorization", code="policy_not_approved")
+
+    def _require_applicable(
+        self, state: StoreState, policy: CommissionPolicy, period_start: date, period_end: date,
+    ) -> None:
+        if not policy.live_eligible():
+            raise ValidationError("commission policy is not approved for live calculation", code="policy_not_approved")
+        start, end = _day_start(period_start), _day_start(period_end)
+        # The first later approved version cuts off its predecessors without
+        # rewriting their signed terms. Both intervals are half-open.
+        superseded = any(
+            tenant == policy.tenant_id and later.policy_code == policy.policy_code
+            and later.state == "approved" and later.policy_version > policy.policy_version
+            and later.effective_from < end
+            for (tenant, _), later in state.policies.items()
+        )
+        if (policy.effective_from > start or (policy.effective_until is not None and policy.effective_until < end)
+                or superseded):
+            raise ValidationError("policy must cover the entire settlement period", code="policy_not_approved")
+        self._guard_settled_periods(state, policy, start, end)
 
     # ---- preview / run ------------------------------------------------------
 
@@ -291,11 +326,7 @@ class CommissionService:
 
         def mutate(state: StoreState) -> _Outcome:
             policy = self._stored_policy(state, context.tenant_id, policy_id)
-            if not policy.live_eligible():
-                raise ValidationError(
-                    "commission policy is not approved for live calculation",
-                    code="policy_not_approved",
-                )
+            self._require_applicable(state, policy, period_start, period_end)
             # Resolve a whole-period request once, inside the same transaction
             # as the reservation. An empty ID list means "all" to the port.
             tenant_id = context.tenant_id
@@ -1213,6 +1244,10 @@ class CommissionService:
         return totals, entry_count, len(exception_recognition_ids)
 
     def _require_confirmed_splits(self, state: StoreState, run: CommissionRun) -> None:
+        policy = self._stored_policy(state, run.tenant_id, run.policy_id)
+        self._require_applicable(state, policy, run.period_start, run.period_end)
+        if policy.content_hash() != run.policy_sha256:
+            raise ConflictError("calculation policy changed since submission", code="policy_content_mismatch")
         if self._run_totals(state, run)[2]:
             raise ValidationError("commission split requires finance confirmation", code="policy_not_approved")
 
