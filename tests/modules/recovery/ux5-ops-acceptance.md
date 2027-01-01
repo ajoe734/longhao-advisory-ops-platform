@@ -580,3 +580,4 @@ python -m pytest -q tests/modules/recovery/test_ux5_finance_restore_drill.py --r
 | M14_010 | OPS 單獨執行退出 1，expired。合併樹退出 0，1 過、15 未選。 |
 | G17 與 operational_acceptance_sha | 合併樹退出 1，13 過、1 敗。test_approved_restore_changed_key_must_never_pay_twice 第 67 行拋出 DuplicateApprovedRefund。合成付款端依序查詢並送出 provider-key-1、provider-key-2，結果 accounting_adjusted，僅 1 筆分錄。#760 的 finance_control/service.py 第 1682–1684、1752–1753 行仍允許 approved 無原鍵時將新鍵查無視為首次送出。須由退款模組修正，保留原 G17 邊界與 hosted PG16 六列要求，未登錄。 |
 | UC-21-F 與 ux_v5_acceptance_report | OPS 在缺少 dist/index.html 時兩個測試檔無法載入。依上文建置後，語法、建置、DOM 35 項及 RECEIPTS=1 三項均退出 0，無略過。未跑 Edge 或人工核圖，政策仍待核定，未登錄。 |
+| OPS 回歸 | ae05e836 執行 `python -m pytest -q tests/modules/recovery qa/test_ux_v5_ops.py -rs`，退出 0，932 過、19 項 hosted PostgreSQL 限定略過、1 項預期失敗、3 則警告，耗時 1432.20 秒。測試期間僅補此文件，未改產品、契約或 migration。 |
