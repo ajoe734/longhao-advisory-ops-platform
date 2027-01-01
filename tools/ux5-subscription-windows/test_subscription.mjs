@@ -1,0 +1,117 @@
+// Offline tests of the state plan and its verdicts. No browser is started.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { answers, evaluate, judge, plan, respond } from "./subscription.mjs";
+
+const ledger = JSON.parse(readFileSync(new URL("../../project/reviews/2026-12-15-ux5/screen-acceptance.json", import.meta.url), "utf8"));
+
+/** The observation this image would have if the product showed exactly what is wanted. */
+function shown(want, as, route) {
+  const control = (key, more) => {
+    const [, kind, name] = key.match(/^(\w+):(.*)$/);
+    return { kind, name, enabled: true, checked: null, value: null, ...more };
+  };
+  const rows = new Map();
+  const put = (key, more) => rows.set(key, { ...(rows.get(key) ?? control(key)), ...more });
+  for (const [key, state] of Object.entries(want.controls)) if (state !== "absent") put(key, { enabled: state });
+  for (const [key, value] of Object.entries(want.values)) put(key, { value });
+  for (const key of want.checked) put(key, { checked: true });
+  if (want.offered) put("button:" + want.offered.split("|").at(-1), {});
+  return {
+    texts: want.texts.map(text => ({ text, exposed: true })), text: want.texts.join(" "), page: want.texts.join(" "), controls: [...rows.values()],
+    blocking: want.blocking ?? [], route, role: as, language: "zh-TW", lang: "zh-Hant", zone: "Asia/Taipei", viewport: [1440, 900, 1], width: [1440, 1440],
+  };
+}
+function complete(id) {
+  const want = plan[id];
+  return { id, steps: ["開啟"], errors: [], toolErrors: [], mismatch: "",
+    calls: want.reads.map(path => ({ method: "GET", path, status: 200 })),
+    shots: want.shots.map(item => ({ name: item.name, file: `${id}-${item.name}.png`, sha256: "0".repeat(64), ...shown(item, want.as, want.route) })) };
+}
+const row = (id, trace) => evaluate({ [id]: trace }).find(item => item.id === id);
+
+test("the plan covers the 13 states of S04.1 to S04.3 in the ledger's order", () => {
+  const targets = ledger.screens.filter(screen => screen.owner_task_id === "UX5-SUBSCRIPTION")
+    .flatMap(screen => screen.specific_states.map(state => [screen.screen_id, state.state]));
+  assert.equal(targets.length, 13);
+  assert.deepEqual(Object.values(plan).map(want => [want.screen, want.state]), targets);
+  assert.deepEqual(evaluate({}).map(item => item.status), Array(13).fill("not_run"));
+});
+
+for (const id of Object.keys(plan)) {
+  test(`${id}: a complete observation passes and each missing part fails`, () => {
+    assert.deepEqual([row(id, complete(id)).status, row(id, complete(id)).reason], ["passed", ""]);
+    const broken = mutate => {
+      const trace = complete(id);
+      mutate(trace);
+      const result = row(id, trace);
+      assert.equal(result.status, "failed", String(mutate));
+      assert.notEqual(result.reason, "");
+    };
+    plan[id].shots.forEach((want, i) => {
+      want.texts.forEach((_, n) => {
+        broken(trace => { trace.shots[i].texts[n].exposed = false; });
+        broken(trace => trace.shots[i].texts.splice(n, 1));
+      });
+      for (const text of want.absent) broken(trace => { trace.shots[i].page += text; });
+      for (const [key, state] of Object.entries(want.controls)) {
+        const [, kind, name] = key.match(/^(\w+):(.*)$/);
+        const extra = { kind, name, enabled: true, checked: null, value: null };
+        broken(trace => {
+          const { controls } = trace.shots[i];
+          const found = controls.find(item => item.kind === kind && item.name === name);
+          if (state === "absent") controls.push(extra);
+          else found.enabled = !state;
+        });
+        if (state !== "absent") broken(trace => { trace.shots[i].controls = trace.shots[i].controls.filter(item => item.kind !== kind || item.name !== name); });
+      }
+      for (const key of Object.keys(want.values)) broken(trace => { trace.shots[i].controls.find(item => key.endsWith(":" + item.name)).value = "別的內容"; });
+      for (const key of want.checked) broken(trace => { trace.shots[i].controls.find(item => key === item.kind + ":" + item.name).checked = false; });
+      if (want.forbid) broken(trace => trace.shots[i].controls.push({ kind: "button", name: want.forbid.split("|")[0], enabled: false }));
+      if (want.offered) broken(trace => { trace.shots[i].controls = []; });
+      if (want.blocking) broken(trace => { trace.shots[i].blocking = [...want.blocking, "KYC"]; });
+      if (want.buttons === 0) broken(trace => trace.shots[i].controls.push({ kind: "button", name: "通過", enabled: true }));
+      broken(trace => trace.shots.splice(i, 1));
+      broken(trace => { trace.shots[i].viewport = [1280, 800, 1]; });
+      broken(trace => { trace.shots[i].language = "en-US"; });
+      broken(trace => { trace.shots[i].role = "someone-else"; });
+      broken(trace => { trace.shots[i].width = [1500, 1440]; });
+    });
+    for (const path of plan[id].reads) broken(trace => { trace.calls = trace.calls.filter(call => call.path !== path); });
+    broken(trace => trace.calls.push({ method: "POST", path: "/api/v1/x", status: null }));
+    broken(trace => trace.errors.push("TypeError"));
+    broken(trace => { trace.mismatch = "等到抽屜"; });
+  });
+}
+
+test("another state's observation cannot stand in for this one", () => {
+  for (const id of Object.keys(plan)) {
+    for (const from of Object.keys(plan)) {
+      if (from === id) continue;
+      assert.equal(row(id, complete(from)).status, "tool_error");
+      assert.equal(row(id, { ...complete(from), id }).status, "failed", from + " as " + id);
+    }
+  }
+});
+
+test("a broken tool is told apart from a product that does not show the state", () => {
+  const trace = complete("denied");
+  trace.shots = [];
+  assert.equal(row("denied", { ...trace, toolErrors: ["Error: browser closed"] }).status, "tool_error");
+  assert.equal(row("denied", { ...trace, mismatch: "等到抽屜" }).status, "failed");
+});
+
+test("an unreadable observation fails every check instead of passing by absence", () => {
+  const [want] = plan.payment.shots;
+  assert.ok(Object.values(judge(want, {}, "contract-operator", plan.payment.route)).every(ok => ok === false));
+});
+
+test("synthetic answers never accept a command and name what they do not know", () => {
+  const world = { progress: answers().find(([name]) => name === "SubscriptionProgress")[1] };
+  const path = "/api/v1/subscriptions/applications/" + world.progress.application_id;
+  assert.equal(respond(world, "POST", path), null);
+  assert.equal(respond(world, "GET", path).body, world.progress);
+  assert.equal(respond({ ...world, outage: true }, "GET", path).status, 503);
+  assert.equal(respond(world, "GET", "/api/v1/unknown").unhandled, true);
+});
