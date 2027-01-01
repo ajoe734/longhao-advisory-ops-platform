@@ -464,11 +464,16 @@ def test_signature_expiry_reconciler_flags_manual_review_when_provider_disagrees
 class _TimingOutProvider:
     is_fake = True
 
+    def __init__(self, failure: Exception) -> None:
+        self.failure = failure
+
     def lookup(self, provider_transaction_id: str) -> str:
-        raise DependencyUnavailableError("provider timed out", code="signature_provider_timeout")
+        raise self.failure
 
 
-def test_signature_expiry_reconciler_skips_requests_when_provider_lookup_times_out(m07, analyst, reviewer_pro, reviewer_compliance, signer):
+@pytest.mark.parametrize("failure", [
+    DependencyUnavailableError("provider timed out", code="signature_provider_timeout"), ConnectionResetError()], ids=["reported", "dropped"])
+def test_signature_expiry_reconciler_skips_requests_when_provider_lookup_times_out(failure, m07, analyst, reviewer_pro, reviewer_compliance, signer):
     """F6(a): a provider lookup failure is a transient dependency error, not evidence
     either way — the reconciler must not guess expired or manual-review from it."""
     result = take_to_ready_to_sign(m07, analyst, reviewer_pro, reviewer_compliance, key_prefix="reconcile-timeout")
@@ -476,7 +481,7 @@ def test_signature_expiry_reconciler_skips_requests_when_provider_lookup_times_o
     service = m07["service"]
     session = service.request_analyst_signature(signer, version["id"], signature_request_body(version, version["required_review_ids"]), expected_version=4, idempotency_key="reconcile-timeout-sign").data
     _expire_signature_request(m07["repository"], session["id"])
-    reconciler = SignatureExpiryReconciler(m07["repository"], _TimingOutProvider())
+    reconciler = SignatureExpiryReconciler(m07["repository"], _TimingOutProvider(failure))
     outcome = reconciler.run_once("m07-reconcile-timeout")
     assert outcome.skipped == 1 and outcome.expired == 0 and outcome.manual_review == 0
     assert m07["repository"].snapshot().signature_requests[(TENANT, session["id"])].status == "pending"

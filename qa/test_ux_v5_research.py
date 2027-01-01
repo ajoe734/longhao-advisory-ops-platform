@@ -2992,8 +2992,9 @@ def test_review_recovery_lookup(desk, first, second):
     assert_fenced_attempt(desk, version)
 
 
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError])
 @pytest.mark.parametrize("batch", [False, True])
-def test_review_transport_timeout(desk, monkeypatch, batch):
+def test_review_transport_timeout(desk, monkeypatch, batch, failure):
     a, b = same_text_pair(desk)
     desk.client = TestClient(desk.client.app, raise_server_exceptions=False)
     make, calls = desk.provider.create_session, []
@@ -3001,7 +3002,7 @@ def test_review_transport_timeout(desk, monkeypatch, batch):
     def create(**kw):
         calls.append(kw["signature_request_id"])
         if len(calls) == 1:
-            raise TimeoutError()
+            raise failure()
         return make(**kw)
 
     def send():
@@ -3021,6 +3022,36 @@ def test_review_transport_timeout(desk, monkeypatch, batch):
     else:
         assert original.json()["code"] == replay.json()["code"]
     assert len(calls) == desk.count()[0] == (2 if batch else 1)
+
+
+@pytest.mark.parametrize("item", [0, 1])
+def test_review_qualification_disconnect(desk, monkeypatch, item):
+    """A dropped connection is a pause, never a 500 that strands the rest of a confirmed batch."""
+    a, b = same_text_pair(desk)
+    desk.client = TestClient(desk.client.app, raise_server_exceptions=False)
+    qualifications = desk.world.service("M07", "qualifications")
+    verify, calls = qualifications.verify, []
+
+    def disconnected(*args):
+        calls.append(args)
+        if len(calls) == item + 1:
+            raise ConnectionResetError()
+        return verify(*args)
+
+    def send():
+        return desk.post("/signing-batches", review_batch(desk, a, b), key="qualification-review")
+
+    monkeypatch.setattr(qualifications, "verify", disconnected)
+    original = send()
+    reload_signatures(desk)
+    replay = send()
+    if item == 0:  # Nothing was frozen, so the same key may send the list once.
+        assert (original.status_code, desk.count()[0]) == (503, 2)
+        assert replay.status_code == 202 and replay.headers["Idempotency-Replayed"] == "false"
+    else:  # The first item was never reserved. The second is sent, and a replay adds nothing.
+        assert original.status_code == replay.status_code == 202 and original.json() == replay.json()
+        assert [row["state"] for row in original.json()["items"]] == ["not_sent", "waiting"]
+        assert desk.count()[0] == 1
 
 
 @pytest.mark.parametrize("offline", [False, True])

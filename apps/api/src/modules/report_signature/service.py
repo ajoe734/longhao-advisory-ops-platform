@@ -787,7 +787,7 @@ class ReportSignatureService:
             self._flag_unknown_signature_request(
                 context, reserved_id, correlation_id, reason, reservation_key=reservation_key,
             )
-            if isinstance(exc, (DependencyUnavailableError, TimeoutError)):
+            if isinstance(exc, (DependencyUnavailableError, OSError)):
                 raise DependencyUnavailableError("query the original signature request", code=reason) from exc
             raise
 
@@ -1637,6 +1637,11 @@ class ReportSignatureService:
         except (ForbiddenError, UnauthorizedError, DependencyUnavailableError) as exc:
             self._audit_failure(context, "verify_signer_qualification", correlation_id, exc.code)
             raise
+        except OSError as exc:
+            # A batch handles only domain errors item by item. A raw disconnect would strand the rest.
+            stopped = DependencyUnavailableError("signer qualification is unavailable", code="qualification_unavailable")
+            self._audit_failure(context, "verify_signer_qualification", correlation_id, stopped.code)
+            raise stopped from exc
 
     @staticmethod
     def _reopen_for_retry(request: SignatureRequest, version: ReportVersion, now: datetime) -> None:

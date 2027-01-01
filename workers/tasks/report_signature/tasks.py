@@ -272,7 +272,7 @@ class SignatureExpiryReconciler:
             else:
                 try:
                     lookup = self.provider.lookup(request.provider_transaction_id)
-                except DependencyUnavailableError:
+                except (DependencyUnavailableError, OSError):
                     skipped += 1
                     continue
                 if lookup not in {"pending", "not_found"}:
