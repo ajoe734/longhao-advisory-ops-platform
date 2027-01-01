@@ -238,7 +238,9 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
           <input readOnly={locked} required maxLength={80} value={reasonCode} onChange={event => setReasonCode(event.target.value)} />
         </label>
         {decision && <section aria-label="對客說明預覽"><h3>對客說明預覽</h3>
-          <p>{customerNotice(decision, { items, startsAt: agreedStart && taipeiTime(agreedStart), paid })}</p>
+          <p>{decision === "accept" && (!ready || locked)
+            ? "目前無法確認承接，暫不顯示承接通知。"
+            : customerNotice(decision, { items, startsAt: agreedStart && taipeiTime(agreedStart), paid })}</p>
           <p><small>文案待核定（TBD）。不含理由代碼與審查內部資料。</small></p></section>}
         <button type="submit" disabled={locked || !decision || !ready || !reasonCode.trim()}>{decision ? DECISIONS[decision] : "請先選擇決定"}</button>
       </form>}
