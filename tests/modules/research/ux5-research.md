@@ -2,7 +2,7 @@
 
 對應 [工作包](../../../project/ux-v5-workpackets/UX5-RESEARCH.md) 全部 6 個工作單元、UC-06 與 UC-07 共 8 條子流程、S06.1、S06.2、S07.1、S07.2。設計原文為 `440793a2:docs/ux-v5/`。
 
-差異以 `origin/dev@a09d2b27` 為基準，其中已含 UX5-RESEARCH-DEV-1 至 DEV-17。分支已同步至 `origin/dev@b922c77e`（merge commit `9a85e9f5`，含 UX5-LEDGER、UX5-SUBSCRIPTION、UX5-DELIVERY-DEV-19 #655、UX5-OPPORTUNITY #619）。第十四輪再同步至 `origin/dev@dfaf5237`（merge commit `5d7c1a4b`，無衝突），表中測試編號依該版的 TAP 輸出重排。先前契約檔的衝突以 `api/build_contracts.py` 重建解決，雙方新增或改過的操作與 schema 都沒有遺失。本卡只補差異，沒有重寫上傳、覆核、凍結、簽章、資格查詢或 PostgreSQL 儲存。
+差異以 `origin/dev@a09d2b27` 為基準，其中已含 UX5-RESEARCH-DEV-1 至 DEV-17。分支已同步至 `origin/dev@b922c77e`（merge commit `9a85e9f5`，含 UX5-LEDGER、UX5-SUBSCRIPTION、UX5-DELIVERY-DEV-19 #655、UX5-OPPORTUNITY #619）。第十四輪再同步至 `origin/dev@dfaf5237`（merge commit `5d7c1a4b`，無衝突），表中測試編號依該版的 TAP 輸出重排。交審前再同步至 `origin/dev@9a2f92d4`（merge commit `a910e9c1`），只有產生檔 `api/schema-index.json` 衝突，已重建。先前契約檔的衝突以 `api/build_contracts.py` 重建解決，雙方新增或改過的操作與 schema 都沒有遺失。本卡只補差異，沒有重寫上傳、覆核、凍結、簽章、資格查詢或 PostgreSQL 儲存。
 
 ## 審查時請先看的行為變更
 
@@ -2032,3 +2032,53 @@ pytest 使用主庫 `.venv`，在 `git archive` 隔離副本執行 `tests/module
 在 dev `dd00bfc3` 比較直接套用原補丁與上述做法，產品與契約檔只差 `api/operation-catalog.json`：原補丁因行號漂移，把 `support.case_escalated` 掛到 `assign_service_case`，`scripts/check_contract_generator_parity.py` 失敗；重建後掛在 `escalate_service_case`，檢查通過。原測試沒有檢出這個錯位。
 
 修正合入 dev 後，本分支同步 dev、重跑此案例，快檢通過即可交審。
+
+## #681 第十四輪，同步 dev 後重驗三輪退修
+
+由 Claude 接續 codex2/ux5-research 的 `d130bcf3`。相依的 UX5-KPI-DEV-30 與 DEV-FIX-FE44BBFD88B7AB49 已在 dev。產品修改在 `7c492999`，其後只有同步 dev 的 `a910e9c1` 與本節文件。沒有改 API、事件、schema 或 migration。
+
+### 三輪退修反例
+
+在同步點 `5d7c1a4b` 重跑 `qa/test_ux_v5_research.py` 與 `qa/test_ux_v4_recovery.py` 的下列案例，45 過、0 敗，123 組鎖序 0 成環。`a910e9c1` 整檔重跑時再次全過。
+
+| 退修 | 反例 | 案例數 |
+| --- | --- | --- |
+| `6507a54c` 五項 | `test_repair_original_callback`、`test_direct_review_authority`、`test_candidate_replacement_at_publication`、`test_query_during_creation`、`test_research_rejection_does_not_stop_or_recall_publication` | 4、8、3、3、2 |
+| `514104e3` 1，回呼途中本人新衝突 | `test_late_signer_conflict` | 3 |
+| `514104e3` 2，跨報告重用鍵 | `test_signature_key_reservation` | 3 |
+| `f2f0e3ba` 1，建立途中收到成功回呼 | `test_review_early_success` | 6 |
+| `f2f0e3ba` 2，簽章檔暫時讀不到 | `test_review_evidence_outage` | 2 |
+| `f2f0e3ba` 3，兩個查詢入口 | `test_review_recovery_lookup`、`..._after_s07_success`、`..._confirmed_failure_allows_retry`、`test_bound_member_signature_recovery_lock_order` | 3、1、2、1 |
+| `f2f0e3ba` 4，供應商逾時 | `test_review_transport_timeout` | 2，`7c492999` 起為 4 |
+| `f2f0e3ba` 5，批次收據 | `test_review_batch_receipt` | 2 |
+
+### 同類缺口，`f2f0e3ba` 4 只涵蓋 TimeoutError
+
+舊版為 `a910e9c1` 的隔離副本，把 `report_signature/service.py` 與 `workers/tasks/report_signature/tasks.py` 換回 `5d7c1a4b`。
+
+| 觸發 | 修改位置 | 修前 → 修後 |
+| --- | --- | --- |
+| 供應商建立時連線中斷 | `service.py` 建立簽署的例外轉換 | `test_review_transport_timeout[*-ConnectionResetError]` 2 敗（500）→ 2 過 |
+| 資格服務連線中斷，批次其餘項目不送 | `service.py` `_verify_qualification` 的例外轉換 | `test_review_qualification_disconnect` 2 敗（500）→ 2 過 |
+| 到期 worker 查原筆時連線中斷，整輪中止 | `tasks.py` `SignatureExpiryReconciler` | `skips_requests_when...[dropped]` 1 敗 → 1 過 |
+
+### `a910e9c1` 的回歸
+
+pytest 使用主庫 `.venv`，`PYTHONPATH=.:apps/api/src`，合成供應商與記憶體庫。Node 22.23.5。
+
+| 範圍 | 結果 |
+| --- | --- |
+| `-p tests.modules.research.lock_trace qa/test_ux_v5_research.py qa/test_ux_v4_recovery.py tests/modules/audit/test_ux5_service_referral_integration.py` | 252 過、0 敗、0 略過，131 組鎖序 0 成環，exit 0 |
+| `tests/modules/report_signature/test_m07_contract_worker_http.py` | 20 過，exit 0 |
+| ci.yml 的整套 Node 與 DOM，`--max-old-space-size=4096` | 4110 例：4094 過、14 略過、1 敗、1 逾時取消，exit 1 |
+| 上列未過的兩個檔案原樣單獨重跑 | `commissions/ux5-policy-comparison` 1 過；`pricing/ux5-fixed-quote-workbench` 88 過、1 略過 |
+| 契約產生器比對、`validate_contracts`、`validate_docs`、`validate_sql`、公開檢查（乾淨副本） | 均 exit 0 |
+
+兩個未過的檔案與 dev 相同，本卡沒有改動。當時 8 核負載約 20：前者固定等 30 毫秒就讀畫面，在隔離副本改等 1500 毫秒後，同樣負載下通過。後者超過 300 秒上限，單獨重跑整檔 90 秒。
+
+### 尚未驗證
+
+- 本機沒有跑完 `scripts/run_quick_checks.py`，以候選的 hosted 快檢為準。
+- 14 個 Node 略過都需要 hosted Chrome，其中 2 例是研究與簽署的 1440×900 與 1280×800 畫面。
+- PostgreSQL 與 RLS、完整 CI、合併後的 `operational_acceptance_sha` 與 `ux_v5_acceptance_report`。
+- 正式簽署供應商。合成供應商的結果不代表正式供應商通過。
