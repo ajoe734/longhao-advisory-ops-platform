@@ -20,7 +20,7 @@ from control_plane.tests.test_acceptance_collection_transfer import (
 REPLACEMENT = "Claude"
 
 
-class MergedReopenReviewerChangeTests(AcceptanceCollectionBoard):
+class ReassignedRepairBoard(AcceptanceCollectionBoard):
     """Real board commands and two squash merges. Only the clock and board root are isolated."""
 
     def setUp(self):
@@ -90,6 +90,8 @@ class MergedReopenReviewerChangeTests(AcceptanceCollectionBoard):
                             TASK_RESUME_DEPENDS_ON_JSON="[]", TASK_RESUME_DEPENDENCY_DONE_STATUSES='["done"]',
                             TASK_RESUME_BLOCKER_FINGERPRINT=fingerprint, TASK_RESUME_OPEN_BLOCKER_COUNT=str(count))
 
+
+class MergedReopenReviewerChangeTests(ReassignedRepairBoard):
     def test_reassigned_repair_resumes_without_changing_delivery_or_granting_evidence(self):
         result = self.resume()
         self.assertTrue(result.ok, result.error)
@@ -202,3 +204,31 @@ class MergedReopenReviewerChangeTests(AcceptanceCollectionBoard):
             with self.subTest(event=kind, changes=changes):
                 self.assert_held(self.before, [{**event, **changes} if event["type"] == kind else event
                                                for event in self.events])
+
+    def test_cannot_substitute_another_reachable_merge(self):
+        self.commit("unrelated")
+        self.git("push", "-q", "origin", "dev")
+        wrong = self.git("rev-parse", "HEAD")
+        events = [{**event, "merge_sha": wrong} if event["type"] == "candidate_reconciled" else event
+                  for event in self.events]
+        self.assert_held({**self.before, "merge_sha": wrong}, events, "replacement merges")
+
+    def test_unreadable_archive_cannot_replace_the_ruling(self):
+        archive = common.activity_log_archive_dir(self.log)
+        archive.mkdir()
+        (archive / "ai-activity-log-20270101T013000000000Z.jsonl.gz").write_bytes(b"truncated")
+        self.assert_held(self.before, [e for e in self.events if e["type"] != "acceptance_review_resolved"])
+
+
+class OriginalAuthorTests(ReassignedRepairBoard):
+    def commit(self, name, cwd=None):
+        if name != "candidate":
+            return super().commit(name, cwd)
+        (cwd / "candidate.txt").write_text(name)
+        self.git("add", "candidate.txt", cwd=cwd)
+        self.git("commit", "-q", "-m", "Original", "-m", f"Task-ID: {TASK}\nLLM-Agent: claude (legacy alias)",
+                 cwd=cwd)
+        return self.git("rev-parse", "HEAD", cwd=cwd)
+
+    def test_reviewer_attributed_only_by_original_commit_is_not_independent(self):
+        self.assert_refused(self.resume, "worked on the original delivery")

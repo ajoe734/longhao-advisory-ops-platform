@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import zlib
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,8 @@ def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
     """Read just this task's decisions, including the tail duplicated by log rotation."""
     kinds = {"acceptance_review_resolved", "reassign", "candidate_handoff",
              "candidate_approved", "candidate_reconciled"}
-    needle = task["id"].encode("utf-8")
+    needle = json.dumps(task["id"], ensure_ascii=False).encode("utf-8")
+    event_names = tuple(f'"{kind}"'.encode() for kind in kinds)
     rows: list[dict[str, Any]] = []
     try:
         with common.hold_jsonl_lock(log):
@@ -61,7 +63,7 @@ def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
                 segment = []
                 with (path.open("rb") if path == log else gzip.open(path, "rb")) as stream:
                     for line in stream:
-                        if needle not in line or not line.endswith(b"\n"):
+                        if needle not in line or not line.endswith(b"\n") or not any(k in line for k in event_names):
                             continue
                         row = parse_single_object(line.decode("utf-8"))
                         if row.get("task_id") == task["id"] and row.get("type") in kinds:
@@ -71,7 +73,7 @@ def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
                     segment = segment[:segment.index(rows[0])]
                 rows[:0] = segment
                 if any(row.get("type") == "acceptance_review_resolved"
-                       and row.get("request") == task["acceptance_review_request"] for row in segment):
+                       and row.get("ts") == task["acceptance_review_request"].get("resolved_at") for row in segment):
                     break
     except (OSError, ValueError, TypeError, EOFError, zlib.error):
         return []

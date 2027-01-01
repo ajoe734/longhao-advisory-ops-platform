@@ -805,6 +805,31 @@ def reopened_with_new_reviewer(task: Mapping[str, Any]) -> bool:
             and request.get("reviewer") != handoff.get("reviewer"))
 
 
+def _replacement_reviewer_independent(
+    task: Mapping[str, Any], request: Mapping[str, Any], owners: list[Any],
+) -> bool:
+    """Include owner seats and worker receipts from earlier generations, with board aliases."""
+    reviewer = resolve_agent_name(task["reviewer"]).casefold()
+    previous = task.get("previous_owners", [])
+    moves = task.get("seat_fallbacks", [])
+    if (reviewer == "supervisor" or resolve_agent_name(request["reviewer"]).casefold() in ("supervisor", reviewer)
+            or not isinstance(previous, list) or not isinstance(moves, list)):
+        return False
+    owners = [task["owner"], task["candidate_review_handoff"]["owner"], *previous, *owners]
+    for move in moves:
+        if not isinstance(move, Mapping):
+            return False
+        if move.get("seat") == "owner":
+            owners.extend((move.get("previous"), move.get("current")))
+    for receipt in task["worker_outcomes"].values():
+        if not isinstance(receipt, Mapping):
+            return False
+        if (str(receipt.get("role") or "").strip().casefold() == "owner"
+                or receipt.get("command") == "handoff"):
+            owners.append(receipt.get("agent"))
+    return all(_is_trimmed_non_empty(name) and resolve_agent_name(name).casefold() != reviewer for name in owners)
+
+
 def _verified_replacement_review(
     task: Mapping[str, Any], request: Mapping[str, Any], events: Iterable[Mapping[str, Any]],
 ) -> bool:
@@ -816,38 +841,23 @@ def _verified_replacement_review(
     approval_id = current_approval_id(task)
     if (task.get("status") != "blocked" or not approval_id or not _same_repository_ci(task)
             or acceptance_review_snapshot({**task, "status": "acceptance"}) is None
-            or task.get("full_check_status") != "success"
-            or handoff.get("reviewer") != reviewer
+            or task.get("full_check_status") != "success" or handoff.get("reviewer") != reviewer
             or requested is None or resolved is None or requested > resolved
             or not all(_is_trimmed_non_empty(request.get(k)) for k in
-                       ("reviewer", "requested_by", "reason", "evidence_ref", "resolution"))
+                       ("reviewer", "requested_by", "request_id", "candidate_generation"))
             or not _is_trimmed_non_empty(task["candidate_generation"])):
         return False
     approval = task["worker_outcomes"][approval_id]
     approved = _parse_aware_timestamp(approval.get("at"))
-    if approved is None or approved <= resolved or not _is_trimmed_non_empty(approval.get("summary")):
+    findings = (request.get("reason"), request.get("evidence_ref"), request["resolution"], approval.get("summary"))
+    if approved is None or approved <= resolved or not all(isinstance(v, str) and v.strip() for v in findings):
         return False
-
-    previous = task.get("previous_owners", [])
-    moves = task.get("seat_fallbacks", [])
-    if not isinstance(previous, list) or not isinstance(moves, list):
-        return False
-    owners = [task["owner"], handoff["owner"], *previous]
-    for move in moves:
-        if not isinstance(move, Mapping):
-            return False
-        if move.get("seat") == "owner":
-            owners.extend((move.get("previous"), move.get("current")))
-    for receipt in task["worker_outcomes"].values():
-        if not isinstance(receipt, Mapping):
-            return False
-        if receipt.get("role") == "owner" or receipt.get("command") == "handoff":
-            owners.append(receipt.get("agent"))
 
     # Reassignment during implementation has no candidate-bound seat_fallbacks.
     # Read the structured reassign event, never an assign message or task.next.
     ruled = submitted = reviewed = merged = False
-    assignment = None
+    assigned_at = None
+    owners = []
     for event in events:
         if event.get("task_id") != task["id"]:
             continue
@@ -855,32 +865,32 @@ def _verified_replacement_review(
         at = _parse_aware_timestamp(event.get("ts"))
         if at is None:
             return False
-        if kind == "candidate_handoff":
-            owners.append(actor)
+        if kind == "acceptance_review_resolved":
+            if at == resolved and actor == request["reviewer"] and event.get("request") == request:
+                ruled = True
+            continue
         if kind == "reassign":
             owners.append(event.get("owner"))
-            if resolved < at <= approved:
-                assignment = event if actor == "Supervisor" else None
-                submitted = False
-        if (kind == "acceptance_review_resolved" and at == resolved
-                and actor == request["reviewer"] and event.get("request") == request):
-            ruled = True
+            if ruled and at <= approved:
+                if at <= resolved or actor != "Supervisor":
+                    return False
+                assigned_at = at if (event.get("reviewer") == reviewer
+                                     and event.get("owner") == handoff["owner"]) else None
+                submitted = reviewed = False
+            continue
+        if kind == "candidate_handoff":
+            owners.append(actor)
         if event.get("candidate_sha") != task["candidate_sha"]:
             continue
         if kind == "candidate_handoff":
-            submitted = bool(ruled and assignment and assignment.get("reviewer") == reviewer
-                             and assignment.get("owner") == actor == handoff["owner"]
-                             and _parse_aware_timestamp(assignment["ts"]) <= at <= approved)
+            submitted = (assigned_at is not None and assigned_at <= at <= approved and actor == handoff["owner"])
+            reviewed = False
         elif kind == "candidate_approved" and at == approved:
             reviewed = submitted and actor == reviewer and event.get("message") == approval["summary"]
         elif kind == "candidate_reconciled" and event.get("merge_sha") == task["merge_sha"]:
             merged = reviewed and at >= approved and actor == "Supervisor" and event.get("ci_status") == "success"
 
-    reviewer_id = resolve_agent_name(reviewer).casefold()
-    return (merged and reviewer_id != "supervisor"
-            and resolve_agent_name(request["reviewer"]).casefold() not in ("supervisor", reviewer_id)
-            and all(_is_trimmed_non_empty(name) and resolve_agent_name(name).casefold() != reviewer_id
-                    for name in owners))
+    return merged and _replacement_reviewer_independent(task, request, owners)
 
 
 def review_allows_current_merge(
