@@ -1,33 +1,67 @@
 name: UX5 OPS Windows Edge evidence
+
 on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-ops-windows.yml"
+      - "tools/ux5-ops-windows/**"
   workflow_dispatch:
     inputs:
       product_sha:
-        description: Full merged dev commit after G17 and G18 clearance
+        description: Full merged dev commit SHA for S21.2/S21.3 collection
         required: true
         type: string
+        default: "7f6a5ce403f11a540ae6f7ed5ec7c5f29bafea70"
+
 permissions:
   contents: read
+
+concurrency:
+  group: ux5-ops-windows
+  cancel-in-progress: false
+
 jobs:
   evidence:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     env:
-      PRODUCT_SHA: ${{ inputs.product_sha }}
-      TOOL_SHA: ${{ github.sha }}
+      PRODUCT_SHA: ${{ github.event_name == 'pull_request' && '7f6a5ce403f11a540ae6f7ed5ec7c5f29bafea70' || inputs.product_sha }}
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
     steps:
+      - name: Require full revisions and preserve Windows checkout bytes
+        run: |
+          set -euo pipefail
+          [[ "$PRODUCT_SHA" =~ ^[a-f0-9]{40}$ && "$TOOL_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          echo "product=$PRODUCT_SHA tool=$TOOL_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT" | tee revisions.txt
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.TOOL_SHA }}
           path: tool
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.product_sha }}
+          ref: ${{ env.PRODUCT_SHA }}
           path: product
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify both checkouts before installing
+        run: |
+          set -euo pipefail
+          test "$(git -C tool rev-parse HEAD)" = "$TOOL_SHA"
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          git -C product merge-base --is-ancestor "$PRODUCT_SHA" refs/remotes/origin/dev
+          test -z "$(git -C tool status --porcelain)"
+          test -z "$(git -C product status --porcelain)"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
@@ -35,28 +69,60 @@ jobs:
         with:
           node-version: "22.23.5"
           package-manager-cache: false
-      - name: Verify revisions and receipt checks
-        shell: bash
+      - name: Offline evidence tests
         run: |
           set -euo pipefail
-          [[ "$PRODUCT_SHA" =~ ^[a-f0-9]{40}$ ]]
-          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
-          git -C product merge-base --is-ancestor "$PRODUCT_SHA" origin/dev
-          test "$(git -C tool rev-parse HEAD)" = "$TOOL_SHA"
+          node --check tool/tools/ux5-ops-windows/ops.mjs
           node --test tool/tools/ux5-ops-windows/test_ops.mjs
-          python -B tool/tools/ux5-ops-windows/test_receipt.py
-      - run: python -m pip install -r product/requirements-dev.txt -e product/apps/api
-      - working-directory: product/apps/admin
-        shell: bash
+          python -B tool/tools/ux5-ops-windows/test_receipt.py -v
+      - name: Install synthetic API outside product checkout
         run: |
           set -euo pipefail
-          npm install --ignore-scripts --no-package-lock --no-audit --no-fund
-          npm run build
+          cp -r product/apps/api "$RUNNER_TEMP/ops-api"
+          python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/ops-api"
+      - name: Build unmodified admin app
+        working-directory: product/apps/admin
+        run: |
+          set -euo pipefail
+          npm install --ignore-scripts --no-package-lock --no-audit --no-fund 2>&1 | tee ../../../install.txt
+          npm run build 2>&1 | tee ../../../build.txt
       - name: Collect S21.2 and S21.3 in headed Edge
-        run: python -X utf8 -B tool/tools/ux5-ops-windows/run_ops.py
-      - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: collect
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          python -X utf8 -B tool/tools/ux5-ops-windows/run_ops.py collect \
+            --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --output evidence 2>&1 | tee console.txt
+      - name: Verify receipt against console digest
+        if: always() && steps.collect.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          digest=$(sed -n 's/^OPS receipt SHA-256 \([a-f0-9]\{64\}\)\r\{0,1\}$/\1/p' console.txt | tail -n 1)
+          test -n "$digest"
+          python -X utf8 -B tool/tools/ux5-ops-windows/run_ops.py verify \
+            --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --output evidence --sha256 "$digest" 2>&1 | tee verify.txt
+      - name: Verify both checkouts after collection
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git -C tool rev-parse HEAD)" = "$TOOL_SHA"
+          test -z "$(git -C product status --porcelain)"
+          test -z "$(git -C tool status --porcelain)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
           name: ux5-ops-${{ github.run_id }}-${{ github.run_attempt }}
-          path: evidence/
+          retention-days: 90
           if-no-files-found: error
+          path: |
+            revisions.txt
+            install.txt
+            build.txt
+            console.txt
+            verify.txt
+            evidence/
