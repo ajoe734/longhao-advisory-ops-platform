@@ -9,13 +9,22 @@
 |項目|值|
 |---|---|
 |產品 SHA|`18fa6b77ae42e27f3bc12a7f709d011ba43b42c8`|
-|工具 SHA|`843843bde232473f38c29314714eda9e8923eb81`|
-|執行|[52998614207](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52998614207)，第 1 次|
-|產物|`ux5-subscription-chrome-52998614207-1`，保留到 2027-03-31|
-|收據 SHA-256（取自 Collect 日誌）|`822a111ea65e5939a5d78681907c1bdfb73b8e24ada2a37eef374f43b8a4d214`|
+|工具 SHA|`e25562631ca2e31356bdfcb3aa6e18abac967a5a`|
+|執行|[53121526555](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53121526555)，第 1 次|
+|產物|`ux5-subscription-chrome-53121526555-1`（artifact 18393079854），自 2027-01-01 起保留 90 天|
+|產物 ZIP SHA-256|`8bc55e259233effcfdf672098470d481acaf9bc12c59b8e54b8d2296b071e18d`|
+|收據 SHA-256（取自 Collect 日誌）|`de1cda46df97b04f25f4b9d226d063385c46f87150ef87791ed1973c2c7c9d73`|
 |瀏覽器|託管 Windows，Chrome 159.0.8154.59|
 
-這一輪在 GitHub 顯示紅燈，因為當時最後一步遇到產品失敗就退出 1，還沒有核對登記清單。填寫本頁會產生新的工具 SHA，並自動再收一輪。交審候選那一輪的 run、attempt 與摘要記在 [PR #768](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/768) 和 handoff。兩輪的檔案不可混用。
+收據綁定工具 `e2556263` 與執行 53121526555。填寫本頁的提交只改 README，其餘五檔與 `e2556263` 相同，用下列命令核對，應無輸出：
+
+```sh
+git diff --stat e25562631ca2e31356bdfcb3aa6e18abac967a5a HEAD -- \
+  .github/workflows/ux5-subscription-windows.yml tools/ux5-subscription-windows \
+  ':!tools/ux5-subscription-windows/README.md'
+```
+
+之後的提交會自動再收一輪，那些執行的編號不寫回本頁。不同輪的檔案不可混用。
 
 產物的 `evidence/` 內容：
 
@@ -60,7 +69,8 @@
 
 - `capacity-none`：已選「沒有可行的承接安排」，對客說明預覽仍寫「公司可提供您申辦的服務」。此時確認承接已停用，不會送出。
 - 抽屜往下捲時，內容會從固定標題列上緣露出，例如 `capacity-none`、`S04.2-1440`、`S04.3-instruction-1280`。
-- 契約頁主畫面直接顯示 `effective`、`active` 與 UTC 時間，例如 `consent-waiting`。抽屜內則是繁中與臺北時間。
+- `S04.2-unknown` 兩種尺寸的畫面都停在抽屜底部，只看到欄位與按鈕停用。「決策結果未知，勿重送」在抽屜頂端，不在可見範圍內，送出後須往上捲才看得到。
+- 契約頁主畫面直接顯示 `effective`、`active` 與 UTC 時間，例如 `consent-waiting`。抽屜內多為繁中與臺北時間，但 `S04.3-unknown` 的送出時間仍是 UTC。
 - 抽屜的單選鈕與文字分成兩行，選項不易對應，例如 `undecided-reason`。
 - 產品版面圖的日期欄顯示英文 `mm/dd/yyyy`，因為該測試使用託管 Chrome 的英文介面。補拍已改用繁中介面，日期欄為繁中。
 
