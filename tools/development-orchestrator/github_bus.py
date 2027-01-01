@@ -880,12 +880,8 @@ def known_candidate_pr(bus_state: dict[str, Any], task: dict[str, Any]) -> int |
     return int(found["number"]) if found else None
 
 
-def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
-    """Asked right before a review or command acts on a card.
-
-    The board must still have the handoff that `task` was loaded with, and the
-    PR of that handoff, if any, must be on the branch which it names.
-    """
+def pr_on_its_branch(bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+    """Check GitHub outside the board transaction."""
     number, pr_branch = known_candidate_pr(bus_state, task), ""
     if number:
         try:
@@ -894,10 +890,16 @@ def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo:
             raise
         except GitHubBusError:
             return False
+    return not number or bool(pr_branch) and pr_branch == task.get("candidate_branch")
+
+
+def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+    """Check the branch and handoff before acting on an issue command."""
+    if not pr_on_its_branch(bus_state, repo, task):
+        return False
     card = current_card(config, task)
-    return candidate_identity(card) == candidate_identity(task) and (
-        not number or bool(pr_branch) and pr_branch == card.get("candidate_branch")
-    )
+    return (candidate_identity(card) == candidate_identity(task)
+            and card.get("candidate_branch") == task.get("candidate_branch"))
 
 
 def update_card(
@@ -915,14 +917,14 @@ def update_card(
 
     The refusal is logged once per operation, candidate and reason. Only the
     board's own answer is contained here: GitHubBusOffline still ends the round.
-    With `same_handoff`, a card handed off again since `task` was read is refused
-    too. That look and the write are one transaction, so no handoff fits between.
+    For PR reviews the command re-enters the board lock held across the
+    identity check and write, so another process cannot hand off in between.
     """
     entry = task_bus_entry(bus_state, str(task["id"]))
-    board = (config.get("paths") or {}).get("status_file") if same_handoff else None
+    guard_review = same_handoff and (config.get("paths") or {}).get("status_file")
     try:
-        with task_board_transaction(Path(board)) if board else nullcontext():
-            if board and candidate_identity(current_card(config, task)) != candidate_identity(task):
+        with task_board_transaction(config_path(config, "status_file")) if guard_review else nullcontext():
+            if guard_review and candidate_identity(current_card(config, task)) != candidate_identity(task):
                 raise TaskBoardRejected("the card was handed off again after this review was read")
             run_ai_status(config, command, str(task["id"]), message, **options)
     except TaskBoardRejected as exc:
@@ -3335,7 +3337,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
         if not isinstance(reviews, list):
             continue
-        settled, reopened = bool(candidate_pr), False
+        # A handoff during the fetch may have its own new reviews. Fetch again for
+        # that handoff. Once the batch is bound, every write checks it under lock.
+        if reviews and candidate_identity(current_card(config, task)) != handoff:
+            continue
+        settled = bool(candidate_pr)
         allowed = allowed_logins(config, task)
         for review in reviews:
             review_id = review.get("id")
@@ -3357,9 +3363,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
             acts = state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
-            # After our own reopen only the board can tell, as the review is written: one that finds a
-            # new handoff there is refused, and not kept for that handoff.
-            if acts and not reopened and not still_on_its_branch(config, bus_state, repo, task):
+            if acts and not pr_on_its_branch(bus_state, repo, task):
                 # Unread for this candidate: these reviews come first once the branch is right.
                 settled = False
                 break
@@ -3417,8 +3421,8 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             # Kept when a later card finds GitHub offline, so no review is applied twice.
             bus_state["processed_review_ids"] = list(seen)
             if state_value == "CHANGES_REQUESTED":
-                # The next review of this PR starts from what this one did to the card.
-                task, reopened = reopened_card(config, task), True
+                # Reopen clears the SHA. Never borrow a later handoff's generation for this batch.
+                task = {**reopened_card(config, task), "candidate_generation": handoff["candidate_generation"]}
         if settled and reviews_read is not None:
             reviews_read[task["id"]] = handoff
     bus_state["processed_review_ids"] = list(seen)
