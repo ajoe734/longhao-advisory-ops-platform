@@ -246,11 +246,11 @@ A 依前述重跑命令，KPI_PRODUCT_ROOT 指向固定產品 git archive，來�
 
 交回 UX5-KPI §4–5 與 UC-21-H 步驟 5。固定版 improvement_handoff.py 的 _period_evidence 僅向 ECON_ROLES 提供帳務，sales-supervisor 不在其中，accounting 必為 null。domain.py 的 complaint_rate 明細角色為 service_supervisor。現行單一角色無法同看四項，接通入口後仍應判 failed。財務獨立讀回只供核對，不能補作主管可見證據。保留原相依與兩項母卡驗收鍵未登錄。
 
-### 退修後 A 的公開工作摘要，待核原件
+### 退修後 A 的雙瀏覽器原件核對
 
-[53208819380/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/attempts/1) 的 Chrome [164772653584](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653584) 與 Windows Edge [164772653820](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653820) 均完成 Collect、元件及上傳，僅 Verify against console digest 失敗。兩份公開註記經 parse_record 核對通道、產品、工具、輪次與順序，各為 8 passed、5 failed（N01-4、dispatch、replenished、N01-2、N01-5）、3 not_run（conflict、unknown、recover）。公開 API 列出 artifact 18428852751、18429845291，下載 ZIP 回 401、日誌回 403。此處只記公開註記，待派工器提供唯讀原件再核 ZIP、日誌、--pair、截圖及 HTTP。
+[53208819380/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/attempts/1) 的 Chrome [164772653584](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653584) 與 Windows Edge [164772653820](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653820) 均完成 Collect、元件及上傳，僅 Verify against console digest 失敗。兩份公開註記經 parse_record 核對通道、產品、工具、輪次與順序，各為 8 passed、5 failed（N01-4、dispatch、replenished、N01-2、N01-5）、3 not_run（conflict、unknown、recover）。以 gh api 下載下列兩包及兩份 jobs 日誌，sha256sum 重算 ZIP 與 Actions 清單一致。兩份日誌的 tool_sha、product_sha、Receipt SHA256 皆與下列 kpi-record 相符。followup、check_log 及 verify 核對兩份原件、清單和逐項紀錄一致。以本頁 --pair 命令代入 53208819380-1、新 A 和下列收據摘要，兩份原件通過配對，流程因 incomplete UC-21-H 退出 1。
 
-以下兩行由工作註記逐字取出，經 parse_record 及 record_line 往返核對，供 B 的 hosted 與原始日誌比對。表內 SHA256 來自 Actions 的 artifacts 清單，尚未下載重算。
+本輪逐項結果與前節 53197140044/1 差異表的 Chrome、Edge 兩欄逐列相同。各端重新核對 17 張 PNG 縮圖及 early、mature、after.json 共 31 筆 GET（28 筆 200、銷售 denied 三筆 403），沒有寫入。N01-4 僅有草稿，缺「核對改善來源」，conflict、unknown 缺已建立工作或可競爭版本，recover 缺合法原請求。dispatch 缺「派補資料來源」，replenished 和 N01-2 的 v4_published 未啟用擴充契約。N01-5 缺正式改善工作回讀入口，本輪未在瀏覽器進入兩期比較。請 Claude 以本輪原圖及日誌獨審，母卡接回範圍不變。
 
 |通道|原件|Actions 列示的 ZIP SHA256|
 |---|---|---|
