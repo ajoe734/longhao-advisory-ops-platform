@@ -1227,10 +1227,43 @@ test("Chrome shows and captures every S13 state at 1440 by 900",
 
 // The browser is replaced here. Its waits are the subject: Playwright need not settle a body after navigation.
 async function pageStandIn() {
-  const listeners = {}, visited = [];
-  const area = { count: async () => 1, innerText: async () => "定價工作區" };
+  const listeners = {}, visited = [], shown = { url: "", next: undefined };
+  const { document: content } = new JSDOM('<main id="main"><section aria-label="定價工作區">定價工作區</section></main>').window;
+  const main = content.querySelector("main"), workspace = main.firstChild;
+  // Every question is answered from the page of that moment and in one step, as Playwright does. What it says about
+  // an element stays true only until then: shown.next runs once, directly after the next answer.
+  async function answer(what, find, read, limit = 1000) {
+    for (let waited = 0; ; waited += 10) {
+      const found = find(), value = found === undefined ? undefined : read(found);
+      const next = shown.next;
+      shown.next = undefined;
+      next?.();
+      if (value !== undefined) return value;
+      if (waited >= limit) throw new Error("Timeout exceeded waiting for " + what);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+  function locator(what, all) {
+    const one = read => answer(what, () => all()[0], read);
+    const within = (name, pick) => locator(what + " " + name, () => all().flatMap(root => [...root.querySelectorAll("*")].filter(pick)));
+    return { all,
+      first: () => locator(what, () => all().slice(0, 1)), last: () => locator(what, () => all().slice(-1)),
+      or: other => locator(what, () => [...content.querySelectorAll("*")].filter(node => all().includes(node) || other.all().includes(node))),
+      getByRole: (role, { name, disabled }) => within(role + " " + name, node => node.matches(role) && node.textContent === name
+        && (disabled === undefined || node.disabled === disabled)),
+      getByText: text => within(text, node => !node.children.length && text.test(node.textContent)),
+      count: () => answer(what, () => all().length, count => count),
+      innerText: () => one(node => node.textContent), isDisabled: () => one(node => node.disabled),
+      click: () => one(node => node.click() ?? true),
+      evaluate: run => one(node => { node.scrollIntoView = () => { shown.scrolled = node; }; run(node); return true; }),
+      waitFor: ({ state } = {}) => answer(what, () => !all().length === (state === "detached") || undefined, done => done) };
+  }
   const page = { on: (name, run) => { listeners[name] = run; }, setDefaultTimeout() {}, route: async () => {},
-    goto: async url => { visited.push(url); }, locator: () => area, getByText: () => ({ first: () => ({ waitFor: async () => {} }) }) };
+    goto: async url => { visited.push(url); }, url: () => shown.url,
+    waitForURL: pattern => answer(pattern, () => pattern.test(shown.url) || undefined, done => done),
+    screenshot: async () => { const png = Buffer.alloc(24); png.writeUInt32BE(1440, 16); png.writeUInt32BE(900, 20); return png; },
+    locator: css => locator(css, () => [...content.querySelectorAll(css)]),
+    getByText: text => locator("body", () => [content.body]).getByText(text) };
   const rows = [];
   const driver = await chromeDriver({ origin: "http://127.0.0.1" }, row => rows.push(row), "", {},
     async () => ({ newPage: async () => page }));
@@ -1239,7 +1272,13 @@ async function pageStandIn() {
     listeners.request?.(request);
     return () => listeners.response({ request: () => request, url: request.url, status: () => 200, headers: () => ({}), json });
   };
-  return { driver, rows, visited, send };
+  /** The address changes with the click. The screen for it comes when leave() runs. */
+  function leaving() {
+    workspace.innerHTML = '定價工作區<button>查看申辦</button><button disabled>核准此版</button>';
+    workspace.firstElementChild.addEventListener("click", () => { shown.url = "http://127.0.0.1/admin/#/applications/a1"; });
+    return () => { main.innerHTML = "<p>申請審查</p><p>申辦 a1</p>"; };
+  }
+  return { driver, rows, visited, send, shown, workspace, leaving };
 }
 
 test("a body that never arrives fails its own case by name and not the next one", { timeout: 30_000 }, async () => {
@@ -1263,4 +1302,49 @@ test("the page is left only after its requests have been answered and recorded",
   await leaving;
   assert.deepEqual(rows.map(row => row.response), [{ ok: true }]);
   assert.equal(visited.length, 2);
+});
+
+// Run 53031839330, UC-13-B-D: the application was on the page, and the driver still waited 15 seconds for the
+// workspace it had counted a moment before. Each question below meets a workspace that goes right after the first or the second answer.
+for (const [name, ask] of Object.entries({
+  see: driver => driver.see(/申辦 a1/),
+  lacks: driver => driver.lacks("核准此版"),
+  hides: driver => driver.hides("合成內部理由"),
+  trace: async driver => assert.doesNotMatch((await driver.trace("case")).text, /unreadable/),
+  shot: driver => driver.shot("case"),
+})) {
+  test("a workspace that is left between two questions is not waited for: " + name, async () => {
+    for (const answers of [1, 2]) {
+      const { driver, shown, leaving } = await pageStandIn();
+      const leave = leaving();
+      await driver.click("查看申辦");
+      await driver.see(/定價工作區/);
+      shown.next = answers === 1 ? leave : () => { shown.next = leave; };
+      await ask(driver);
+    }
+  });
+}
+
+test("following a link ends when its screen is there and not when the address changes", async () => {
+  const { driver, workspace, leaving } = await pageStandIn();
+  const leave = leaving();
+  await driver.click("查看申辦");
+  setTimeout(leave, 100);
+  await driver.at(/#\/applications\/a1$/);
+  assert.equal(workspace.isConnected, false);
+  await driver.see(/申辦 a1/);
+});
+
+test("a disabled button counts as missing and an enabled one does not", async () => {
+  const { driver, leaving } = await pageStandIn();
+  leaving();
+  await driver.lacks("核准此版", "撤回此版");
+  await assert.rejects(driver.lacks("查看申辦"), /unexpected button 查看申辦/);
+});
+
+test("a screen is confirmed only after the answer it shows was recorded", async () => {
+  const { driver, rows, send, shown } = await pageStandIn();
+  shown.next = () => send("/api/v1/pricing/late", () => new Promise(resolve => setTimeout(resolve, 100, { ok: true })))();
+  await driver.see(/定價工作區/);
+  assert.deepEqual(rows.map(row => row.response), [{ ok: true }]);
 });

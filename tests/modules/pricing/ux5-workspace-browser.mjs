@@ -23,6 +23,7 @@ const git = (...args) => execFileSync("git", args, { cwd: repo });
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const host = "tests/modules/pricing/test_ux5_workspace_host.py";
 const env = { ...process.env, PYTHONPATH: [".", "apps/api/src"].join(delimiter), PYTHONDONTWRITEBYTECODE: "1" };
+const WORKSPACE = '[aria-label="定價工作區"]';
 const PLAN = "S13.1 服務方案及容量", ASSESS = "S13.2 內部評估", QUOTE = "S13.3 報價與客戶決定";
 const READ = "讀取最新報價", RELOAD = "重新取得原件", LOCATE = "重查原報價與回執";
 const originalReads = new Map([
@@ -762,7 +763,7 @@ async function domDriver(copy, platform, record) {
     return reply;
   };
   let root;
-  const area = () => window.document.querySelector('[aria-label="定價工作區"]') ?? window.document.querySelector("#main");
+  const area = () => window.document.querySelector(WORKSPACE) ?? window.document.querySelector("#main");
   const visible = node => !node.closest("[hidden]");
   function text() {
     const copyOf = area()?.cloneNode(true);
@@ -798,7 +799,8 @@ async function domDriver(copy, platform, record) {
     see: (...patterns) => until(() => !check(patterns, text()).length, () => "missing " + check(patterns, text()).join(" ")),
     async lacks(...names) { for (const name of names) assert.ok(!button(name), "unexpected button " + name); },
     async hides(secret) { assert.ok(!text().includes(secret), "exposed " + secret); },
-    at: pattern => until(() => pattern.test(window.location.href), () => "still at " + window.location.href),
+    at: pattern => until(() => pattern.test(window.location.href) && !window.document.querySelector(WORKSPACE),
+      () => "still at " + window.location.href),
     async shot() {},
     async trace() { return { url: window.location.href, text: text().slice(0, 1500) }; },
     async close() { root?.unmount(); window.close(); },
@@ -845,11 +847,10 @@ export async function chromeDriver(platform, record, folder, images, start = lau
     problems.push("external request");
     return route.abort();
   });
-  async function area() {
-    const workspace = page.locator('[aria-label="定價工作區"]');
-    return await workspace.count() ? workspace : page.locator("#main");
-  }
-  const button = async name => (await area()).getByRole("button", { name, exact: true });
+  // The workspace while it is there, otherwise the page around it. The browser chooses again for every question.
+  // Choosing here first and asking next waits for a workspace that was left in between, until the timeout.
+  const area = page.locator("#main, " + WORKSPACE).last();
+  const button = (name, options) => area.getByRole("button", { name, exact: true, ...options });
   let last;
   return { asked, problems,
     async open(persona, id) {
@@ -859,30 +860,31 @@ export async function chromeDriver(platform, record, folder, images, start = lau
       await page.goto(`${platform.origin}/admin/?as=${persona}#/crm/opportunities/${id}`);
       await page.getByText(/^定價工作區$|無權查閱此案的定價資料/).first().waitFor();
     },
-    click: async name => (await button(name)).click(),
-    pick: async label => (await area()).locator("label").filter({ hasText: new RegExp("^\\s*" + label.replaceAll(".", "\\.")) })
+    click: name => button(name).click(),
+    pick: label => area.locator("label").filter({ hasText: new RegExp("^\\s*" + label.replaceAll(".", "\\.")) })
       .locator("input").first().check(),
     async see(...patterns) {
       for (let i = 0; ; i++) {
         await finished();  // a page can show an answer before its body was recorded
-        const missing = check(patterns, (await (await area()).innerText()).replace(/\s*\n\s*/g, " "));
+        const missing = check(patterns, (await area.innerText()).replace(/\s*\n\s*/g, " "));
         if (!missing.length) break;
         assert.ok(i < 60, "missing " + missing.join(" "));
         await delay(250);
       }
+      await finished();  // a request that started after the first wait can already be on the page
       last = patterns[0];
     },
     async lacks(...names) {
-      for (const name of names) {
-        const found = await button(name);
-        assert.ok(!await found.count() || await found.isDisabled(), "unexpected button " + name);
-      }
+      for (const name of names) assert.equal(await button(name, { disabled: false }).count(), 0, "unexpected button " + name);
     },
-    async hides(secret) { assert.ok(!(await (await area()).innerText()).includes(secret), "exposed " + secret); },
-    at: pattern => page.waitForURL(pattern),
+    async hides(secret) { assert.ok(!(await area.innerText()).includes(secret), "exposed " + secret); },
+    // The address changes before the page does. The step ends when the workspace has gone.
+    async at(pattern) {
+      await page.waitForURL(pattern);
+      await page.locator(WORKSPACE).waitFor({ state: "detached" });
+    },
     async shot(id) {
-      const whole = await area(), found = whole.getByText(last).first();
-      await (await found.count() ? found : whole).evaluate(node => node.scrollIntoView({ block: "center" }));
+      await area.getByText(last).first().or(area).last().evaluate(node => node.scrollIntoView({ block: "center" }));
       const bytes = await page.screenshot({ path: join(folder, `work-${id}.png`) });
       assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [1440, 900]);
       images[id] = sha256(bytes);
@@ -890,8 +892,8 @@ export async function chromeDriver(platform, record, folder, images, start = lau
     /** What the page showed when a case failed. The picture is not evidence and verify() rejects the folder. */
     async trace(id) {
       const waiting = [...unfinished.values()];
-      const shown = await page.screenshot({ path: join(folder, `work-failed-${id}.png`) }).then(() => area())
-        .then(whole => whole.innerText()).catch(error => "unreadable: " + error.message);
+      const shown = await page.screenshot({ path: join(folder, `work-failed-${id}.png`) }).then(() => area.innerText())
+        .catch(error => "unreadable: " + error.message);
       return { url: page.url(), waiting, text: shown.slice(0, 1500) };
     },
     async close() { await browser.close(); },
