@@ -10,7 +10,7 @@ import subprocess
 import sys
 import zlib
 
-PRODUCT = "18fa6b77ae42e27f3bc12a7f709d011ba43b42c8"
+PRODUCT = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28"
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "subscription.mjs"
 LAYOUT_TEST = "apps/admin/tests/subscription-layout.test.mjs"
@@ -23,8 +23,6 @@ IMAGES = ("S04.1-list", "S04.1", "S04.2", "S04.2-unknown", "S04.2-denied", "S04.
 TARGET = dict(os="win32", channel="chrome", sizes=[list(size) for size in SIZES], locale="zh-TW", zone="Asia/Taipei")
 OWN = ("run.json", "driver.json", "browser.json", "layout.tap")
 STATUSES = ("passed", "failed", "not_run", "tool_error")
-# Everything this product is known not to pass, with the exact reason. README.md has the reproduction.
-KNOWN_DEFECTS = {"denied": ("failed", "denied：有操作符合 轉派|轉授權角色接手")}
 
 
 def require(ok, reason):
@@ -304,20 +302,14 @@ def verify(root, meta, expected):
     return receipt
 
 
-def verdict(receipt, known):
-    """0 when the product passed, or when known is set and it failed in exactly the registered way."""
+def verdict(receipt):
+    """Use the same strict result for collection, offline verification and the workflow."""
     if receipt["tool_check"] != "passed":
         return 2
-    found = {row.get("id") or row["size"]: (row["status"], row["reason"])
-             for row in receipt["layout"] + receipt["states"] if row["status"] != "passed"}
-    if not known:
-        return 1 if found else 0
-    if found != KNOWN_DEFECTS:
-        print("::error::產品結果與已登記的缺陷不同", {key: (KNOWN_DEFECTS.get(key), found.get(key))
-              for key in {*KNOWN_DEFECTS, *found} if KNOWN_DEFECTS.get(key) != found.get(key)})
+    if receipt["product_verdict"] != "passed" or any(
+        row["status"] != "passed" for row in receipt["layout"] + receipt["states"]
+    ):
         return 1
-    for key, (status, reason) in found.items():
-        print(f"::warning::產品判決仍為失敗。已登記的缺陷 {key} {WORDS[status]}：{reason}")
     return 0
 
 
@@ -359,7 +351,6 @@ def main():
     parser.add_argument("--attempt", required=True)
     parser.add_argument("--output", type=Path, default=Path("evidence"))
     parser.add_argument("--sha256")
-    parser.add_argument("--check-known-defects", action="store_true")
     args = parser.parse_args()
     meta = identity(args.product_sha, args.tool_sha, args.run, args.attempt)
     if args.command == "collect":
@@ -367,10 +358,7 @@ def main():
     else:
         require(args.sha256, "need console SHA256")
         receipt = verify(args.output.resolve(), meta, args.sha256)
-    # collect and verify only answer for the tool. verdict also answers for the product.
-    if args.command == "verdict":
-        return verdict(receipt, args.check_known_defects)
-    return 0 if receipt["tool_check"] == "passed" else 2
+    return verdict(receipt)
 
 
 if __name__ == "__main__":

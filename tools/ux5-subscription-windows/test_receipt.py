@@ -268,6 +268,7 @@ class Receipt(unittest.TestCase):
         receipt = self.layout(("", "skip"), 0)
         self.assertEqual([row["status"] for row in receipt["layout"]], ["passed", "not_run"])
         self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "incomplete"))
+        self.assertEqual(runner.verdict(receipt), 1)
 
     def test_a_product_failure_is_kept_apart_from_the_tool(self):
         for image in list((self.root / FOLDER).glob("S04.3*-1280.png")):
@@ -332,55 +333,26 @@ class Receipt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate JSON"):
             self.verify()
 
-    def test_exit_codes_answer_for_the_tool_and_the_product_separately(self):
+    def test_all_commands_return_strict_exit_codes(self):
         def run(command):
             arguments = [command, "--tool-sha", "a" * 40, "--run", "42", "--attempt", "1", "--output", str(self.root), "--sha256", self.console]
             with patch.object(sys, "argv", ["run_subscription.py", *arguments]), redirect_stdout(io.StringIO()):
                 return runner.main()
-        self.assertEqual([run("verify"), run("verdict")], [0, 0])
-        self.traces["denied"]["mismatch"] = "等到抽屜"
-        self.write("denied", self.traces["denied"])
-        self.console = self.seal()
-        self.assertEqual([run("verify"), run("verdict")], [0, 1])
-        (self.root / FOLDER / "S04.1-1440.png").unlink()
-        self.console = self.seal()
-        self.assertEqual([run("verify"), run("verdict")], [2, 2])
+        def check(expected):
+            with patch.object(runner, "collect", side_effect=lambda root, meta: runner.verify(root, meta, self.console)):
+                self.assertEqual([run(command) for command in ("collect", "verify", "verdict")], [expected] * 3)
 
-
-    def test_only_the_registered_defect_is_let_through(self):
-        def verdict(known=True):
-            with redirect_stdout(io.StringIO()) as out:
-                return runner.verdict(self.verify(self.seal()), known), out.getvalue()
-        # A product without the defect needs the list updated first.
-        self.assertEqual([verdict(False)[0], verdict()[0]], [0, 1])
+        check(0)
+        # The historical S04.2 failure must fail even as the only defect.
         denied = self.traces["denied"]
         denied["shots"][0]["controls"] = []
         self.write("denied", denied)
-        self.assertEqual(self.verify(self.seal())["product_verdict"], "failed")
-        self.assertEqual(verdict(False)[0], 1)
-        code, text = verdict()
-        self.assertEqual(code, 0)
-        self.assertIn("::warning::產品判決仍為失敗", text)
-        # Another reason, one more failure, a state that did not run and a broken tool all stay red.
-        self.write("denied", {**denied, "mismatch": "等到抽屜"})
-        self.assertEqual(verdict()[0], 1)
-        self.write("denied", denied)
-        self.write("refund", {**self.traces["refund"], "mismatch": "等到抽屜"})
-        self.assertEqual(verdict()[0], 1)
-        (self.root / "refund.json").unlink()
-        (self.root / "refund-timeline.png").unlink()
-        self.assertEqual(verdict()[0], 1)
-        self.write("driver", {**self.driver, "states_exit": 1})
-        self.assertEqual(verdict()[0], 2)
-
-    def test_a_layout_failure_is_not_covered_by_the_registered_defect(self):
-        self.traces["denied"]["shots"][0]["controls"] = []
-        self.write("denied", self.traces["denied"])
-        for image in list((self.root / FOLDER).glob("S04.3*-1280.png")):
-            image.unlink()
-        receipt = self.layout(("", "fail"), 1)
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(runner.verdict(receipt, True), 1)
+        self.console = self.seal()
+        self.assertEqual(self.verify()["counts"]["states"]["failed"], 1)
+        check(1)
+        (self.root / FOLDER / "S04.1-1440.png").unlink()
+        self.console = self.seal()
+        check(2)
 
 
 class Checkout(unittest.TestCase):
@@ -413,6 +385,35 @@ class Checkout(unittest.TestCase):
 
 
 class Contract(unittest.TestCase):
+    def test_workflow_pins_both_checkouts_and_runs_strict_commands_even_on_failure(self):
+        import yaml
+        workflow = runner.HERE.parents[1] / ".github/workflows/ux5-subscription-windows.yml"
+        job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["subscription"]
+        self.assertEqual(runner.PRODUCT, "23ea2716f75d9005f353707b8cdbd6fbc7df1f28")
+        self.assertEqual(job["env"]["PRODUCT_SHA"], runner.PRODUCT)
+        self.assertEqual(job["env"]["TOOL_SHA"], "${{ github.event.pull_request.head.sha || github.sha }}")
+        steps = job["steps"]
+        self.assertEqual({s["with"]["path"]: s["with"]["ref"] for s in steps if s.get("uses", "").startswith("actions/checkout@")},
+                         {"tool": "${{ env.TOOL_SHA }}", "product": "${{ env.PRODUCT_SHA }}"})
+        archive, = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertEqual(archive["if"], "always()")
+        self.assertIn("evidence/", archive["with"]["path"])
+        commands = [s for s in steps if "run_subscription.py " in s.get("run", "")]
+        self.assertEqual(len(commands), 3)
+        self.assertLess(steps.index(archive), steps.index(commands[-1]))
+        for step, cmd in zip(commands, ["collect", "verify", "verdict"], strict=True):
+            script = step["run"]
+            self.assertIn("set -euo pipefail", script)
+            self.assertNotIn("continue-on-error", step)
+            self.assertIn("run_subscription.py " + cmd + " ", script)
+            self.assertIn('--product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA"', script)
+            self.assertIn('--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"', script)
+            flags = ["product-sha", "tool-sha", "run", "attempt"]
+            if cmd != "collect":
+                self.assertIn("always()", step["if"])
+                flags.append("sha256")
+            self.assertEqual(re.findall(r" --([a-z0-9-]+)", script), flags)
+
     def test_every_synthetic_answer_fits_the_product_openapi(self):
         import yaml
         from jsonschema import Draft202012Validator
