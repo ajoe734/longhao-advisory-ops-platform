@@ -74,7 +74,7 @@ from .domain import (
 from . import closing, recognition as recognizing
 from .ports import (
     EvidenceAssetPort, ExportFilePort, FakeRecognitionPolicies, LedgerSourcePort, PayerCheckPort, RecognitionPolicyPort,
-    RefundEligibility, RefundEligibilityPort, RefundProviderPort, RefundProviderResult, SettlementStatementPort, TaxMappingPort,
+    RefundDispatchJournal, RefundEligibility, RefundEligibilityPort, RefundProviderPort, RefundProviderResult, SettlementStatementPort, TaxMappingPort,
 )
 from .repository import ContractSnapshot, Repository, StoreState
 from .traceability import (
@@ -165,20 +165,28 @@ class FinanceControlService:
         export_files: ExportFilePort | None = None,
         recognition_policies: RecognitionPolicyPort | None = None,
         refund_eligibility: RefundEligibilityPort | None = None,
+        refund_journal: RefundDispatchJournal | None = None,
         payer_checks: PayerCheckPort | None = None,
         ledger_sources: LedgerSourcePort | None = None,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
+        if refund_journal is not None:
+            resolved_refund_journal = refund_journal
+        elif repository.is_fake:
+            resolved_refund_journal = getattr(repository, "refund_journal", None) or RefundDispatchJournal(synthetic=True)
+        else:
+            resolved_refund_journal = RefundDispatchJournal(synthetic=False)
         if environment == "production" and any(
             getattr(adapter, "is_fake", False)
             for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings, export_files,
-                            recognition_policies, payer_checks, ledger_sources, refund_eligibility)
+                            recognition_policies, payer_checks, ledger_sources, refund_eligibility, resolved_refund_journal)
         ):
             raise RuntimeError("fake M14 adapters are forbidden in production")
         self.repository = repository
         self.refund_provider = refund_provider
         self.refund_eligibility = refund_eligibility
+        self.refund_journal = resolved_refund_journal
         self.settlement_statements = settlement_statements
         self.evidence = evidence
         self.tax_mappings = tax_mappings
@@ -1593,6 +1601,11 @@ class FinanceControlService:
                 raise ConflictError("no matching retained payment", code="duplicate_payment_unverified")
 
     @staticmethod
+    def _refund_terms_sha256(refund: Refund) -> str:
+        amount = refund.approved_amount or refund.requested_amount
+        return canonical_hash([refund.original_payment_id, format(amount.normalize(), "f"), refund.currency])
+
+    @staticmethod
     def _approval_time(state: StoreState, refund: Refund) -> datetime | None:
         # PostgreSQL touches updated_at on every write, including a submission attempt.
         # The approval response preserves the service timestamp across those writes.
@@ -1622,6 +1635,8 @@ class FinanceControlService:
                     and current.prepared_by != context.actor_id):
                 eligibility = self._payment_eligibility(context, current.original_payment_id)
 
+        approved_terms: list[str] = []
+
         def mutate(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
             self._cas(refund.version, expected_version)
@@ -1636,13 +1651,17 @@ class FinanceControlService:
                 refund.approved_by = context.actor_id
                 refund.approved_amount = refund.requested_amount
                 refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
+                approved_terms.append(self._refund_terms_sha256(refund))
             else:
                 refund.status = "rejected"
             refund.version += 1
             refund.updated_at = self._clock()
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 200, "refund", refund.id, refund.version, classification="customer_confidential")
 
-        return self._run_command(context, "approve_refund", idempotency_key, {"refund_id": refund_id, **body}, correlation_id, mutate)
+        response = self._run_command(context, "approve_refund", idempotency_key, {"refund_id": refund_id, **body}, correlation_id, mutate)
+        if approved_terms:
+            self.refund_journal.reserve(context.tenant_id, refund_id, approved_terms[0])
+        return response
 
     def execute_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         refund_id = require_uuid(refund_id, "refund_id")
@@ -1701,7 +1720,7 @@ class FinanceControlService:
 
         def check_release(eligibility: RefundEligibility | None) -> RefundEligibility:
             if eligibility and eligibility.decided_at and (approved_at is None or eligibility.decided_at > approved_at):
-                if recovered:
+                if prior_attempt:
                     # An existing transfer can only be reconciled, never approved for another payout.
                     raise ConflictError("refund requires reconciliation", code="refund_result_pending")
                 raise _ApprovalSuperseded
@@ -1737,25 +1756,60 @@ class FinanceControlService:
                     raise loaded.error
                 return ServiceResponse(loaded.response_value, loaded.response_status, None, True)
             original, approved_at = loaded
+            terms_sha256 = self._refund_terms_sha256(original)
+            journal_record = self.refund_journal.inspect(context.tenant_id, refund_id)
+            journal_key_owner = self.refund_journal.owner_of_key(context.tenant_id, provider_key)
+            if journal_key_owner is not None and journal_key_owner != refund_id:
+                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
+            durable_key = original.provider_idempotency_key or (journal_record.provider_key if journal_record else None)
+            if durable_key is not None and durable_key != provider_key:
+                raise ConflictError("provider_idempotency_key must stay constant across retries", code="provider_idempotency_key_mismatch")
+
             # A reconciliation can only query. Claim its version before lookup so a
             # callback received during that lookup is part of the recovery history.
             query_only = original.status == "reconciliation_required"
             if query_only:
                 prepared = store.atomic(prepare)
             known = self.refund_provider.query(provider_key)
-            # Only a provider attestation can release a submitted attempt for retry.
-            # Reconciliation is query-only, even if the provider later reports absence.
+            # Only a provider attestation and a matching durable journal entry can
+            # authorize submission. A missing lookup never proves non-submission.
             absent = known is not None and known.status == "not_submitted"
             approved = original.status == "approved"
-            # Reapproval keeps the attempt key. A missing lookup is safe only
-            # for an approval that has never reached the submission step.
-            first_attempt = approved and original.provider_idempotency_key is None
-            dispatch = (first_attempt and known is None) or (absent and not query_only)
+            can_start_first_attempt = (
+                approved
+                and durable_key is None
+                and not self.refund_journal.lookup_only
+                and journal_record is not None
+                and journal_record.provider_key is None
+                and not journal_record.sent
+                and not journal_record.held
+                and journal_record.terms_sha256 == terms_sha256
+            )
+            can_retry_absent = (
+                absent
+                and not query_only
+                and not self.refund_journal.lookup_only
+                and durable_key == provider_key
+                and journal_record is not None
+                and journal_record.provider_key == provider_key
+                and not journal_record.held
+                and journal_record.terms_sha256 == terms_sha256
+            )
             recovered = approved and known is not None and not absent
+            dispatch = (can_start_first_attempt and (known is None or absent)) or can_retry_absent
+            prior_attempt = approved and (recovered or durable_key == provider_key) and not dispatch
+            unproven = approved and durable_key is None and not recovered and not dispatch
+            if unproven:
+                self.refund_journal.hold_unproven(context.tenant_id, refund_id, terms_sha256)
+                raise ConflictError(
+                    "refund execution history is unproven; query the original provider key for reconciliation",
+                    code="refund_reconciliation_required",
+                    current_version=original.version,
+                )
             eligibility = None
             if approved or dispatch:
                 eligibility = self._payment_eligibility(context, original_payment_id)
-                if not recovered:
+                if not prior_attempt:
                     check_release(eligibility)
                     store.read(check_source)
             if dispatch:
@@ -1763,13 +1817,16 @@ class FinanceControlService:
 
             # A possible submission still requires a fresh CAS and a durable key
             # after the external lookups and before the provider call.
-            if not query_only and not recovered:
+            if not query_only and not prior_attempt:
                 prepared = store.atomic(lambda state: prepare(state, eligibility))
             if dispatch:
+                self.refund_journal.claim_for_submit(
+                    context.tenant_id, refund_id, terms_sha256, provider_key, allow_retry_same_key=can_retry_absent
+                )
                 result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount,
                                                      prepared.currency, prepared.original_payment_id)
             else:
-                result = known or RefundProviderResult("unknown", None, None)
+                result = RefundProviderResult("unknown", None, None) if known is None or absent else known
         except _ApprovalSuperseded:
             return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, return_for_review)
         except (TimeoutError, ConnectionError):
@@ -1781,10 +1838,14 @@ class FinanceControlService:
 
         now = self._clock()
 
+        recorded_in_db = False
+        confirmed_ref: list[str | None] = []
+
         def finalize(state: StoreState) -> _Outcome:
+            nonlocal recorded_in_db
             refund = self._stored_refund(state, context.tenant_id, refund_id)
-            if recovered:
-                # The provider remembers an attempt missing from the restored approval.
+            if prior_attempt:
+                # The provider or durable journal remembers an attempt missing from the restored approval.
                 # Record its key even on denial, atomically with the audit and command receipt.
                 self._cas(refund.version, expected_version)
                 check_key(state)
@@ -1792,6 +1853,7 @@ class FinanceControlService:
                 refund.status = "reconciliation_required"
                 refund.version += 1
                 refund.updated_at = now
+                recorded_in_db = True
                 try:
                     self._check_refund_payment(state, refund)
                     check_release(eligibility)
@@ -1806,7 +1868,10 @@ class FinanceControlService:
                 refund.version += 1
                 refund.updated_at = now
                 if result.status == "confirmed":
-                    self._finalize_refund_confirmed(state, refund, result.provider_refund_ref or new_id(), result.occurred_at or now, correlation_id, idempotency_key, now)
+                    ref = result.provider_refund_ref or new_id()
+                    self._finalize_refund_confirmed(state, refund, ref, result.occurred_at or now, correlation_id, idempotency_key, now)
+                    confirmed_ref.append(ref)
+                    recorded_in_db = True
                 elif result.status == "failed":
                     refund.status = "failed"
                 else:
@@ -1814,7 +1879,18 @@ class FinanceControlService:
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 202, "refund", refund.id,
                             refund.version, classification="customer_confidential")
 
-        return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, finalize)
+        try:
+            return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, finalize)
+        finally:
+            if recorded_in_db:
+                self.refund_journal.record_known(
+                    context.tenant_id,
+                    refund_id,
+                    terms_sha256,
+                    provider_key,
+                    provider_refund_ref=confirmed_ref[0] if confirmed_ref else None,
+                    hold=bool(prior_attempt or confirmed_ref),
+                )
 
     def receive_refund_webhook(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {PAYMENT_ADAPTER}, require_service=True)
@@ -1831,6 +1907,8 @@ class FinanceControlService:
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
         fingerprint = canonical_hash(body)
+
+        confirmed_sync: list[tuple[str | None, str, str | None]] = []
 
         def mutate(state: StoreState) -> _Outcome:
             receipt_key = (context.tenant_id, f"refund:{event_id}")
@@ -1857,6 +1935,7 @@ class FinanceControlService:
                     return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version)
                 refund.provider_receipt_asset_id = evidence_asset_id
                 self._finalize_refund_confirmed(state, refund, body["provider_refund_ref"], provider_occurred_at, correlation_id, idempotency_key, now)
+                confirmed_sync.append((refund.provider_idempotency_key, self._refund_terms_sha256(refund), body["provider_refund_ref"]))
             elif body["status"] == "failed":
                 refund.version += 1
                 refund.updated_at = now
@@ -1866,7 +1945,18 @@ class FinanceControlService:
             receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "accepted", "received_at": now, "correlation_id": correlation_id}
             return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version, classification="customer_confidential")
 
-        return self._run_command(context, "receive_refund_webhook", idempotency_key, body, correlation_id, mutate)
+        response = self._run_command(context, "receive_refund_webhook", idempotency_key, body, correlation_id, mutate)
+        if confirmed_sync and confirmed_sync[0][0] is not None:
+            provider_key, terms_sha256, provider_refund_ref = confirmed_sync[0]
+            self.refund_journal.record_known(
+                context.tenant_id,
+                refund_id,
+                terms_sha256,
+                provider_key,
+                provider_refund_ref=provider_refund_ref,
+                hold=True,
+            )
+        return response
 
     def _finalize_refund_confirmed(self, state: StoreState, refund: Refund, provider_refund_ref: str, confirmed_at: datetime, correlation_id: str, idempotency_key: str, now: datetime) -> None:
         refund.version += 1

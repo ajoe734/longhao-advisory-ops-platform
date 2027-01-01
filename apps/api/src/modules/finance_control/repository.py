@@ -133,8 +133,12 @@ class InMemoryRepository:
     is_fake = True
 
     def __init__(self) -> None:
+        from .ports import RefundDispatchJournal
+
         self._state = StoreState()
         self._lock = RLock()
+        # Kept outside ``_state`` so restoring a DB snapshot does not erase the dispatch ledger.
+        self.refund_journal = RefundDispatchJournal(synthetic=True)
 
     def for_tenant(self, tenant_id: str) -> InMemoryRepository:
         return self
