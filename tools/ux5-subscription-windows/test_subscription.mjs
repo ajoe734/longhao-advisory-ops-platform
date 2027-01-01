@@ -2,12 +2,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { answers, evaluate, judge, plan, respond } from "./subscription.mjs";
+import { PRODUCT, answers, evaluate, judge, plan, respond, sizes } from "./subscription.mjs";
 
 const ledger = JSON.parse(readFileSync(new URL("../../project/reviews/2026-12-15-ux5/screen-acceptance.json", import.meta.url), "utf8"));
 
 /** The observation this image would have if the product showed exactly what is wanted. */
-function shown(want, as, route) {
+function shown(want, as, route, [width, height]) {
   const control = (key, more) => {
     const [, kind, name] = key.match(/^(\w+):(.*)$/);
     return { kind, name, enabled: true, checked: null, value: null, ...more };
@@ -17,35 +17,59 @@ function shown(want, as, route) {
   for (const [key, state] of Object.entries(want.controls)) if (state !== "absent") put(key, { enabled: state });
   for (const [key, value] of Object.entries(want.values)) put(key, { value });
   for (const key of want.checked) put(key, { checked: true });
-  if (want.offered) put("button:" + want.offered.split("|").at(-1), {});
   return {
     texts: want.texts.map(text => ({ text, exposed: true })), text: want.texts.join(" "), page: want.texts.join(" "), controls: [...rows.values()],
-    blocking: want.blocking ?? [], route, role: as, language: "zh-TW", lang: "zh-Hant", zone: "Asia/Taipei", viewport: [1440, 900, 1], width: [1440, 1440],
+    blocking: want.blocking ?? [], route, role: as, language: "zh-TW", lang: "zh-Hant", zone: "Asia/Taipei", viewport: [width, height, 1], width: [width, width],
   };
 }
-function complete(id) {
+const meta = { product: PRODUCT, tool: "a".repeat(40), run: "42", attempt: "1",
+  target: { os: "win32", channel: "chrome", locale: "zh-TW", zone: "Asia/Taipei", sizes } };
+
+function complete(id, size = sizes[0]) {
   const want = plan[id];
-  return { id, steps: ["開啟"], errors: [], toolErrors: [], mismatch: "",
-    calls: want.reads.map(path => ({ method: "GET", path, status: 200 })),
-    shots: want.shots.map(item => ({ name: item.name, file: `${id}-${item.name}.png`, sha256: "0".repeat(64), ...shown(item, want.as, want.route) })) };
+  return { id, size: size.join("x"), meta, steps: [...want.steps], errors: [], toolErrors: [], mismatch: "",
+    calls: structuredClone(want.calls),
+    shots: want.shots.map(item => ({ name: item.name, file: `${id}-${size[0]}-${item.name}.png`, sha256: "0".repeat(64), ...shown(item, want.as, want.route, size) })) };
 }
-const row = (id, trace) => evaluate({ [id]: trace }).find(item => item.id === id);
+const row = (id, trace, size = sizes[0]) => {
+  const key = `${id}-${size[0]}`;
+  return evaluate({ [key]: trace }, meta).find(item => item.key === key);
+};
+
+test("fixed product, workflow and both strict CLI paths agree", () => {
+  assert.equal(PRODUCT, "23ea2716f75d9005f353707b8cdbd6fbc7df1f28");
+  const workflow = readFileSync(new URL("../../.github/workflows/ux5-subscription-windows.yml", import.meta.url), "utf8");
+  assert.ok(workflow.includes("PRODUCT_SHA: " + PRODUCT));
+  assert.ok(workflow.includes("TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}"));
+  assert.deepEqual([...workflow.matchAll(/run_subscription\.py (.+?) \\/g)].map(match => match[1]), ["collect", "verify", "verdict"]);
+  for (const flags of ['--product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA"', '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"']) {
+    assert.equal(workflow.split(flags).length - 1, 3);
+  }
+  for (const change of [{ product: "b".repeat(40) }, { tool: PRODUCT }, { tool: "main" }, { attempt: "0" }, { run: "" }, { target: {} }]) {
+    assert.throws(() => evaluate({}, { ...meta, ...change }), /mismatch/);
+  }
+  for (const change of [{ tool: "b".repeat(40) }, { attempt: "2" }, { run: "43" }]) {
+    assert.equal(row("denied", { ...complete("denied"), meta: { ...meta, ...change } }).status, "tool_error");
+  }
+});
 
 test("the plan covers the 13 states of S04.1 to S04.3 in the ledger's order", () => {
   const targets = ledger.screens.filter(screen => screen.owner_task_id === "UX5-SUBSCRIPTION")
     .flatMap(screen => screen.specific_states.map(state => [screen.screen_id, state.state]));
   assert.equal(targets.length, 13);
   assert.deepEqual(Object.values(plan).map(want => [want.screen, want.state]), targets);
-  assert.deepEqual(evaluate({}).map(item => item.status), Array(13).fill("not_run"));
+  assert.deepEqual(sizes, [[1440, 900], [1280, 800]]);
+  assert.deepEqual(evaluate({}, meta).map(item => item.status), Array(26).fill("not_run"));
 });
 
-for (const id of Object.keys(plan)) {
-  test(`${id}: a complete observation passes and each missing part fails`, () => {
-    assert.deepEqual([row(id, complete(id)).status, row(id, complete(id)).reason], ["passed", ""]);
+for (const size of sizes) for (const id of Object.keys(plan)) {
+  test(`${size.join("x")} ${id}: a complete observation passes and each missing part fails`, () => {
+    const good = row(id, complete(id, size), size);
+    assert.deepEqual([good.status, good.reason], ["passed", ""]);
     const broken = mutate => {
-      const trace = complete(id);
+      const trace = complete(id, size);
       mutate(trace);
-      const result = row(id, trace);
+      const result = row(id, trace, size);
       assert.equal(result.status, "failed", String(mutate));
       assert.notEqual(result.reason, "");
     };
@@ -69,15 +93,17 @@ for (const id of Object.keys(plan)) {
       for (const key of Object.keys(want.values)) broken(trace => { trace.shots[i].controls.find(item => key.endsWith(":" + item.name)).value = "別的內容"; });
       for (const key of want.checked) broken(trace => { trace.shots[i].controls.find(item => key === item.kind + ":" + item.name).checked = false; });
       if (want.forbid) broken(trace => trace.shots[i].controls.push({ kind: "button", name: want.forbid.split("|")[0], enabled: false }));
-      if (want.offered) broken(trace => { trace.shots[i].controls = []; });
       if (want.blocking) broken(trace => { trace.shots[i].blocking = [...want.blocking, "KYC"]; });
       if (want.buttons === 0) broken(trace => trace.shots[i].controls.push({ kind: "button", name: "通過", enabled: true }));
       broken(trace => trace.shots.splice(i, 1));
-      broken(trace => { trace.shots[i].viewport = [1280, 800, 1]; });
+      broken(trace => { trace.shots[i].viewport = [...sizes.find(other => other !== size), 1]; });
       broken(trace => { trace.shots[i].language = "en-US"; });
       broken(trace => { trace.shots[i].role = "someone-else"; });
       broken(trace => { trace.shots[i].width = [1500, 1440]; });
     });
+    broken(trace => trace.steps.pop());
+    broken(trace => { trace.calls[0].response = null; });
+    broken(trace => { trace.calls[0].status = 503; });
     for (const path of plan[id].reads) broken(trace => { trace.calls = trace.calls.filter(call => call.path !== path); });
     broken(trace => trace.calls.push({ method: "POST", path: "/api/v1/x", status: null }));
     broken(trace => trace.errors.push("TypeError"));
@@ -104,7 +130,7 @@ test("a broken tool is told apart from a product that does not show the state", 
 
 test("an unreadable observation fails every check instead of passing by absence", () => {
   const [want] = plan.payment.shots;
-  assert.ok(Object.values(judge(want, {}, "contract-operator", plan.payment.route)).every(ok => ok === false));
+  assert.ok(Object.values(judge(want, {}, "contract-operator", plan.payment.route, sizes[0])).every(ok => ok === false));
 });
 
 test("synthetic answers never accept a command and name what they do not know", () => {
@@ -114,4 +140,19 @@ test("synthetic answers never accept a command and name what they do not know", 
   assert.equal(respond(world, "GET", path).body, world.progress);
   assert.equal(respond({ ...world, outage: true }, "GET", path).status, 503);
   assert.equal(respond(world, "GET", "/api/v1/unknown").unhandled, true);
+});
+
+test("only an enabled transfer after the pending application GET 200 proves S04.2 denied", () => {
+  const trace = complete("denied");
+  const review = trace.calls.find(call => call.path.endsWith("/company-acceptance"));
+  assert.equal(review.method, "GET");
+  assert.equal(review.status, 200);
+  assert.match(trace.steps.at(-3), /GET .*company-acceptance 200/);
+  assert.deepEqual(trace.steps.slice(-2), ["等到「轉授權角色接手」可用", "截圖 denied"]);
+  for (const change of [{ status: 403 }, { method: "POST" }, { response: { ...review.response, version: 10 } }]) {
+    assert.equal(row("denied", { ...trace, calls: [trace.calls[0], { ...review, ...change }] }).status, "failed");
+  }
+  trace.shots[0].controls = [{ kind: "button", name: "關閉", enabled: true }];
+  assert.match(row("denied", trace).reason, /可用 button:轉授權角色接手/);
+  assert.equal(row("denied", complete("denied", sizes[1])).status, "tool_error");
 });

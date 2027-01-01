@@ -1,10 +1,21 @@
-// S04.1 to S04.3 screen states at 1440x900 from the built App. All answers are synthetic.
+// S04.1 to S04.3 screen states at both product sizes from the built App. All answers are synthetic.
 // collect records observations in hosted Chrome. evaluate judges them again without a browser.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+
+export const PRODUCT = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28";
+export const sizes = [[1440, 900], [1280, 800]];
+
+function checkMeta(meta) {
+  const target = { os: "win32", channel: "chrome", sizes, locale: "zh-TW", zone: "Asia/Taipei" };
+  if (meta.product !== PRODUCT || typeof meta.tool !== "string" || !/^[a-f0-9]{40}$/.test(meta.tool) || meta.tool === PRODUCT
+    || ![meta.run, meta.attempt].every(value => typeof value === "string" && /^[1-9][0-9]*$/.test(value))
+    || !isDeepStrictEqual(meta.target, target)) throw new Error("product/tool/run/attempt/target mismatch");
+}
 
 const origin = "https://synthetic.invalid";
 const uid = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
@@ -141,10 +152,11 @@ const panel = 'section[aria-labelledby="subscription-progress"]', matrix = "tabl
 const drawer = "dialog[open]", failed = 'section[aria-label="訂閱進度載入失敗"]';
 const decide = "處理公司承接決定", change = "契約變更、續期與終止";
 // texts have to be exposed inside the viewport of this image. controls are "kind:label" in the
-// scope: true enabled, false disabled, "absent" none. offered has to match a control, forbid must not.
+// scope: true enabled, false disabled, "absent" none. forbid must not match a control.
 const shot = (name, scope, texts, more = {}) => ({ name, scope, texts, controls: {}, values: {}, checked: [], absent: [], ...more });
 const spec = (screen, state, as, route, shots, more = {}) => ({ screen, state, as, route, shots, reads: [], ...more });
 const [caseRoute, contractRoute] = ["/applications/" + appId, "/contracts/" + contractId];
+const transfer = "轉授權角色接手";
 const manual = "手動|標記|通過|收款|核准";
 const draft = { values: { "text:理由代碼": "TERMS_REVIEW" }, checked: ["radio:退回補正", "checkbox:方案或契約條款"] };
 
@@ -196,9 +208,9 @@ export const plan = {
   ], { reads: [paths.review] }),
   denied: spec("S04.2", "無權限", "contract-operator", caseRoute, [
     shot("denied", drawer, ["待授權承接人處理", "財會收款確認不能替代承接"], {
-      controls: { "button:確認承接": "absent", "button:退回補正": "absent", "button:不承接": "absent", "radio:確認承接": "absent" },
-      offered: "轉派|轉授權角色接手" }),
-  ]),
+      controls: { [`button:${transfer}`]: true, "button:確認承接": "absent", "button:退回補正": "absent", "button:不承接": "absent",
+        "radio:確認承接": "absent", "radio:退回補正": "absent", "radio:不承接": "absent" } }),
+  ], { reads: [paths.review] }),
   consent: spec("S04.3", "等待客戶同意", "contract-operator", contractRoute, [
     shot("waiting", drawer, ["等待客戶同意：新價尚未生效，原有效服務繼續。", "取消新價，維持原條件"], {
       controls: { "button:取消新價，維持原條件": true, "button:確認變更": false }, values: { "text:固定費用": "1500.00", "text:客戶同意證據 ID": "" } }),
@@ -226,10 +238,10 @@ const named = (controls, key) => {
 };
 
 /** Named checks of one image. Every one has to hold. */
-export function judge(want, seen, as, route) {
+export function judge(want, seen, as, route, [width, height]) {
   const checks = {};
   const say = (name, ok) => { checks[name] = Boolean(ok); };
-  say("1440×900 zh-TW 臺北時區", seen.viewport?.join() === "1440,900,1" && seen.language === "zh-TW" && seen.lang === "zh-Hant" && seen.zone === "Asia/Taipei");
+  say(`${width}×${height} zh-TW 臺北時區`, isDeepStrictEqual(seen.viewport, [width, height, 1]) && seen.language === "zh-TW" && seen.lang === "zh-Hant" && seen.zone === "Asia/Taipei");
   say("操作身分 " + as, seen.role === as);
   say("畫面位置 " + route, seen.route === route);
   say("頁面沒有水平捲動", seen.width?.[0] > 0 && seen.width[0] <= seen.width[1]);
@@ -250,21 +262,38 @@ export function judge(want, seen, as, route) {
     say("已選 " + key, rows.length === 1 && rows[0].checked === true);
   }
   if (want.forbid) say("沒有操作符合 " + want.forbid, seen.controls && !controls.some(row => new RegExp(want.forbid).test(row.name)));
-  if (want.offered) say("有操作符合 " + want.offered, controls.some(row => row.enabled && new RegExp(want.offered).test(row.name)));
   if (want.blocking) say("阻塞項為 " + (want.blocking.join("、") || "無"), JSON.stringify(seen.blocking) === JSON.stringify(want.blocking));
   if (want.buttons === 0) say("此區沒有按鈕", seen.controls && !controls.some(row => row.kind !== "link"));
   return checks;
 }
 
-/** One row for each planned state. A state without its own observation is not run, never passed. */
-export function evaluate(traces) {
-  return Object.entries(plan).map(([id, want]) => {
-    const row = { id, screen: want.screen, state: want.state, status: "not_run", reason: "沒有此狀態的觀察", checks: {}, shots: [], steps: [] };
-    const trace = traces[id];
+// Keep ordering within a resource (not across concurrent requests). A GET alone
+// cannot establish which synthetic state the page received.
+for (const [id, want] of Object.entries(plan)) {
+  want.steps = Array.from(operations(id), step => step.name);
+  want.reads = [...new Set([paths.progress, ...want.reads])];
+  const world = { ...base, ...worlds[id] };
+  want.calls = want.reads.flatMap(path => {
+    const versions = id === "outage" && path === paths.progress ? [world, { ...world, outage: true }, world]
+      : id === "changed" && path === paths.review ? [world, { ...world, review: revised }, { ...world, review: revised }] : [world];
+    return versions.map(source => {
+      const { status, body } = respond(source, "GET", path);
+      return { method: "GET", path, request: null, status, response: body };
+    });
+  });
+}
+
+/** A missing observation is not run, independently for each state and viewport. */
+export function evaluate(traces, meta) {
+  checkMeta(meta);
+  return sizes.flatMap(([width, height]) => Object.entries(plan).map(([id, want]) => {
+    const key = `${id}-${width}`, size = `${width}x${height}`;
+    const row = { id, size, key, screen: want.screen, state: want.state, status: "not_run", reason: "沒有此狀態的觀察", checks: {}, shots: [], steps: [] };
+    const trace = traces[key];
     if (!trace) return row;
     row.steps = trace.steps;
     row.shots = trace.shots.map(({ name, file, sha256 }) => ({ name, file, sha256 }));
-    if (trace.id !== id || trace.toolErrors.length) {
+    if (trace.id !== id || trace.size !== size || !isDeepStrictEqual(trace.meta, meta) || trace.toolErrors.length) {
       return { ...row, status: "tool_error", reason: trace.toolErrors.join(" / ") || "觀察與狀態不符" };
     }
     const names = want.shots.map(item => item.name);
@@ -272,16 +301,22 @@ export function evaluate(traces) {
     for (const item of want.shots) {
       const seen = trace.shots.find(found => found.name === item.name);
       if (!seen) continue;
-      for (const [name, ok] of Object.entries(judge(item, seen, want.as, want.route))) row.checks[item.name + "：" + name] = ok;
+      for (const [name, ok] of Object.entries(judge(item, seen, want.as, want.route, [width, height]))) row.checks[item.name + "：" + name] = ok;
     }
     row.checks["沒有送出命令"] = trace.calls.every(call => call.method === "GET");
     row.checks["沒有頁面錯誤"] = !trace.errors.length;
-    for (const path of want.reads) row.checks["讀取 " + path] = trace.calls.some(call => call.method === "GET" && call.path === path && call.status === 200);
+    row.checks["操作與截圖順序"] = isDeepStrictEqual(trace.steps, want.steps);
+    const api = trace.calls.filter(call => call.path.startsWith("/api/"));
+    row.checks["只有預期的 API"] = api.every(call => want.reads.includes(call.path));
+    for (const path of want.reads) {
+      const calls = api.filter(call => call.path === path);
+      row.checks["讀取 " + path] = isDeepStrictEqual(calls, want.calls.filter(call => call.path === path));
+    }
     const missing = Object.keys(row.checks).filter(name => !row.checks[name]);
     row.status = trace.mismatch || missing.length ? "failed" : "passed";
     row.reason = [trace.mismatch && "停在：" + trace.mismatch, ...missing, ...trace.errors].filter(Boolean).join("；");
     return row;
-  });
+  }));
 }
 
 // ---------------------------------------------------------------- hosted browser
@@ -314,94 +349,122 @@ const observe = ({ scope, texts }) => {
   };
 };
 
-// Each step is recorded, so a failure carries its own way to reproduce it.
-async function execute(id, page, world, act, take) {
-  const dialog = page.locator(drawer);
+// The verifier can enumerate the exact sequence without executing any browser callbacks.
+function* operations(id, page, world) {
+  const want = plan[id];
+  const dialog = page?.locator(drawer);
+  const act = (name, run) => ({ name, run });
+  const take = shot => ({ name: "截圖 " + shot, shot });
+  yield act(`以 ${want.as} 開啟 #${want.route}`, () => page.goto(`${origin}/admin/?as=${want.as}#${want.route}`));
   const button = (name, root = page) => root.getByRole("button", { name, exact: true });
   const press = (name, root) => act("按「" + name + "」", () => button(name, root).click());
   const pick = name => act("選「" + name + "」", () => dialog.getByLabel(name).check());
   const fill = (name, value) => act("填「" + name + "」" + value, () => dialog.getByLabel(name).fill(value));
   const see = (text, root = page) => act("等到「" + text + "」", () => root.getByText(text, { exact: false }).first().waitFor());
-  if (plan[id].route === caseRoute) await act("等到條件矩陣", () => page.locator(matrix).waitFor());
-  else await act("等到契約可操作", () => button(change).and(page.locator("button:enabled")).waitFor());
+  if (plan[id].route === caseRoute) yield act("等到條件矩陣", () => page.locator(matrix).waitFor());
+  else yield act("等到契約可操作", () => button(change).and(page.locator("button:enabled")).waitFor());
   switch (id) {
     case "auto": case "payment":
-      await take("matrix"); await take("summary"); return take("panel");
+      yield take("matrix"); yield take("summary"); yield take("panel"); return;
     case "signature":
-      await take("matrix");
-      await press("查詢原簽署");
-      await see("原簽署事件 synthetic-session-1");
-      return take("lookup");
+      yield take("matrix");
+      yield press("查詢原簽署");
+      yield see("原簽署事件 synthetic-session-1");
+      yield take("lookup"); return;
     case "website":
-      await take("matrix"); return take("notice");
+      yield take("matrix"); yield take("notice"); return;
     case "outage":
-      world.outage = true;
-      await act("訂閱進度改回 503", () => {});
-      await press("重新查詢");
-      await see("目前無法確認訂閱進度");
-      await take("unavailable");
-      world.outage = false;
-      await act("訂閱進度恢復 200", () => {});
-      await press("重新查詢");
-      await act("等到條件矩陣", () => page.locator(matrix).waitFor());
-      return take("restored");
+      yield act("訂閱進度改回 503", () => { world.outage = true; });
+      yield press("重新查詢");
+      yield see("目前無法確認訂閱進度");
+      yield take("unavailable");
+      yield act("訂閱進度恢復 200", () => { world.outage = false; });
+      yield press("重新查詢");
+      yield act("等到條件矩陣", () => page.locator(matrix).waitFor());
+      yield take("restored"); return;
   }
   if (plan[id].screen === "S04.2") {
-    await press(decide);
-    await act("等到抽屜", () => dialog.waitFor());
-    if (id === "denied") return take("denied");
-    await see("請先選擇決定", dialog);
+    if (id === "denied") {
+      // The operator's drawer is lazy. Subscribe before clicking so a fast response cannot be missed.
+      yield act(`按「${decide}」並等到 GET ${paths.review} 200`, () => Promise.all([
+        page.waitForResponse(response => response.url() === origin + paths.review
+          && response.request().method() === "GET" && response.status() === 200),
+        button(decide).click(),
+      ]));
+      yield act(`等到「${transfer}」可用`, () => button(transfer, dialog).and(dialog.locator("button:enabled")).waitFor());
+      yield take("denied");
+      return;
+    }
+    yield press(decide);
+    yield act("等到抽屜", () => dialog.waitFor());
+    yield see("請先選擇決定", dialog);
     if (id === "undecided") {
-      await take("reason"); return take("choices");
+      yield take("reason"); yield take("choices"); return;
     }
     if (id === "changed") {
-      await pick("退回補正");
-      await pick("方案或契約條款");
-      await fill("理由代碼", "TERMS_REVIEW");
-      world.review = revised;
-      await act("承接資料改為版本 10", () => {});
-      await press("退回補正", dialog);
-      await see("申辦內容已改變", dialog);
-      await take("conflict"); await take("kept");
-      await press("重載版本", dialog);
-      await see("版本 10・", dialog);
-      return take("reloaded");
+      yield pick("退回補正");
+      yield pick("方案或契約條款");
+      yield fill("理由代碼", "TERMS_REVIEW");
+      yield act("承接資料改為版本 10", () => { world.review = revised; });
+      yield press("退回補正", dialog);
+      yield see("申辦內容已改變", dialog);
+      yield take("conflict"); yield take("kept");
+      yield press("重載版本", dialog);
+      yield see("版本 10・", dialog);
+      yield take("reloaded"); return;
     }
-    await pick("確認承接");
-    await fill("理由代碼", "CAPACITY");
-    await pick("沒有可行的承接安排");
-    await take("none");
-    await pick("目前無合格容量，客戶已同意較晚起始");
-    await fill("約定服務起始", "2099-02-01T09:00");
-    await take("later");
-    await fill("客戶同意新起始的證據 ID", uid(62));
-    return take("consented");
+    yield pick("確認承接");
+    yield fill("理由代碼", "CAPACITY");
+    yield pick("沒有可行的承接安排");
+    yield take("none");
+    yield pick("目前無合格容量，客戶已同意較晚起始");
+    yield fill("約定服務起始", "2099-02-01T09:00");
+    yield take("later");
+    yield fill("客戶同意新起始的證據 ID", uid(62));
+    yield take("consented"); return;
   }
-  await press(change);
-  await act("等到抽屜", () => dialog.waitFor());
-  await see("RESEARCH_ACCESS・契約", dialog);
+  yield press(change);
+  yield act("等到抽屜", () => dialog.waitFor());
+  yield see("RESEARCH_ACCESS・契約", dialog);
   if (id === "refund") {
-    await see("原退款 " + refundId, dialog);
-    return take("timeline");
+    yield see("原退款 " + refundId, dialog);
+    yield take("timeline"); return;
   }
-  if (id === "upcoming") return take("renewal");
+  if (id === "upcoming") { yield take("renewal"); return; }
   if (id === "parallel") {
-    await pick("單約終止");
-    return take("remaining");
+    yield pick("單約終止");
+    yield take("remaining"); return;
   }
-  await press("接續目前期間", dialog);
-  await fill("固定費用", "1500.00");
-  await take("waiting"); await take("service");
-  await press("取消新價，維持原條件", dialog);
-  return take("cancelled");
+  yield press("接續目前期間", dialog);
+  yield fill("固定費用", "1500.00");
+  yield take("waiting"); yield take("service");
+  yield press("取消新價，維持原條件", dialog);
+  yield take("cancelled");
 }
 
-async function observeState(id, browser, dist, out, layout) {
-  const want = plan[id];
+async function observeState(trace, browser, dist, out, layout, [width, height]) {
+  const { id } = trace, want = plan[id];
   const world = { ...base, ...worlds[id] };
-  const trace = { id, meta: null, steps: [], calls: [], shots: [], errors: [], toolErrors: [], mismatch: "" };
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "zh-TW", timezoneId: "Asia/Taipei" });
-  const page = await context.newPage();
+  const context = await browser.newContext({ viewport: { width, height }, locale: "zh-TW", timezoneId: "Asia/Taipei" });
+  try {
+    const page = await context.newPage();
+    await capture(page, trace, want, world, out, layout);
+  } finally {
+    await context.close();
+  }
+}
+
+async function capture(page, trace, want, world, out, layout) {
+  const key = trace.id + "-" + trace.size.split("x")[0];
+  const responses = [];
+  const pending = new Map();
+  page.on("response", response => {
+    const call = pending.get(response.request());
+    if (!call) return;
+    call.status = response.status();
+    responses.push(response.json().then(body => { call.response = body; })
+      .catch(error => trace.toolErrors.push(`${call.path}：${error}`)));
+  });
   page.setDefaultTimeout(15_000);
   page.on("pageerror", error => trace.errors.push(String(error)));
   await page.route("**/*", async route => {
@@ -410,8 +473,12 @@ async function observeState(id, browser, dist, out, layout) {
       if (url.origin !== origin) throw new Error("unexpected request " + url.origin);
       if (url.pathname.startsWith("/admin/")) return await route.fulfill({ path: join(dist, url.pathname.slice(7) || "index.html") });
       const reply = respond(world, request.method(), url.pathname);
-      trace.calls.push({ method: request.method(), path: url.pathname + url.search, request: request.postData(), status: reply?.status ?? null,
-        response: url.pathname.startsWith("/api/v1/") ? reply?.body ?? null : null, unhandled: reply?.unhandled ?? false });
+      // Record the browser's request and returned body, never identity responses or authorization headers.
+      if (url.pathname.startsWith("/api/") || request.method() !== "GET" || reply?.unhandled) {
+        const call = { method: request.method(), path: url.pathname + url.search, request: request.postData(), status: null, response: null };
+        trace.calls.push(call);
+        pending.set(request, call);
+      }
       if (!reply) return await route.abort("connectionreset");
       return await route.fulfill({ status: reply.status, json: reply.body, headers: reply.headers ?? {} });
     } catch (error) {
@@ -419,56 +486,59 @@ async function observeState(id, browser, dist, out, layout) {
       await route.abort().catch(() => {});
     }
   });
-  let step = "開啟頁面";
-  const act = async (name, run) => {
-    step = name;
-    trace.steps.push(name);
-    await run();
-  };
   const take = async name => {
     const target = want.shots.find(item => item.name === name);
-    await act("截圖 " + name, () => page.locator(target.scope).waitFor());
+    await page.locator(target.scope).waitFor();
     await page.evaluate(() => document.fonts.ready.then(() => true));
     const seen = await page.evaluate(observe, { scope: target.scope, texts: target.texts });
     const image = await page.screenshot(), sha256 = hash(image);
     // The product's own test already kept this very picture, or an earlier step did. Point at it.
     const kept = layout.find(item => item.sha256 === sha256) ?? trace.shots.find(item => item.sha256 === sha256);
-    const file = kept?.file ?? `${id}-${name}.png`;
+    const file = kept?.file ?? `${key}-${name}.png`;
     if (!kept) writeFileSync(join(out, file), image);
     trace.shots.push({ name, file, sha256, ...seen });
   };
-  try {
-    await page.goto(`${origin}/admin/?as=${want.as}#${want.route}`);
-    trace.steps.push(`以 ${want.as} 開啟 #${want.route}`);
-    await execute(id, page, world, act, take);
-  } catch (error) {
-    // Only a wait for the product to show or enable something counts against the product.
-    if (error?.name === "TimeoutError" && step !== "開啟頁面") {
-      trace.mismatch = step;
-      writeFileSync(join(out, id + "-failure.png"), await page.screenshot());
-    } else trace.toolErrors.push(step + "：" + String(error));
-  } finally {
-    await context.close();
+  for (const step of operations(trace.id, page, world)) {
+    trace.steps.push(step.name);
+    try {
+      if (step.shot) await take(step.shot);
+      else await step.run();
+    } catch (error) {
+      if (error?.name === "TimeoutError" && trace.steps.length > 1) trace.mismatch = step.name;
+      else trace.toolErrors.push(step.name + "：" + String(error));
+      await page.screenshot({ path: join(out, key + "-failure.png") });
+      break;
+    }
   }
-  return trace;
+  await Promise.all(responses);
 }
 
 async function collect(out, layoutDir) {
   if (process.platform !== "win32" || process.env.GITHUB_ACTIONS !== "true") throw new Error("hosted Windows only");
   const meta = JSON.parse(readFileSync(join(out, "run.json"), "utf8"));
+  checkMeta(meta);
+  if (basename(layoutDir) !== "layout-" + PRODUCT || meta.run !== process.env.GITHUB_RUN_ID
+    || meta.attempt !== process.env.GITHUB_RUN_ATTEMPT || meta.tool !== process.env.TOOL_SHA) throw new Error("hosted identity mismatch");
   const save = (name, value) => writeFileSync(join(out, name + ".json"), JSON.stringify(value, null, 2) + "\n");
   const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
   // The page locale does not reach native date fields. They follow the language of the browser itself.
   const browser = await chromium.launch({ headless: true, channel: "chrome", args: ["--lang=zh-TW"] });
-  const layout = (existsSync(layoutDir) ? readdirSync(layoutDir) : []).filter(name => name.endsWith("-1440.png"))
+  const layout = (existsSync(layoutDir) ? readdirSync(layoutDir) : []).filter(name => name.endsWith(".png"))
     .map(name => ({ file: basename(layoutDir) + "/" + name, sha256: hash(readFileSync(join(layoutDir, name))) }));
   try {
     const executable = await chromePath(browser);
     save("browser", { meta, os: process.platform, channel: "chrome", executable, version: browser.version() });
-    for (const id of Object.keys(plan)) {
-      const trace = await observeState(id, browser, resolve("apps/admin/dist"), out, layout);
-      save(id, { ...trace, meta });
-      console.log(id, plan[id].state, trace.mismatch || trace.toolErrors.join(" / ") || "observed");
+    for (const [width, height] of sizes) {
+      for (const id of Object.keys(plan)) {
+        const trace = { id, size: `${width}x${height}`, meta, steps: [], calls: [], shots: [], errors: [], toolErrors: [], mismatch: "" };
+        try {
+          await observeState(trace, browser, resolve("apps/admin/dist"), out, layout, [width, height]);
+        } catch (error) {
+          trace.toolErrors.push(String(error));
+        }
+        save(`${id}-${width}`, trace);
+        console.log(trace.size, id, plan[id].state, trace.mismatch || trace.toolErrors.join(" / ") || "observed");
+      }
     }
   } finally {
     await browser.close();
@@ -486,7 +556,10 @@ async function chromePath(browser) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, ...args] = process.argv.slice(2);
   if (command === "collect") await collect(...args.map(path => resolve(path)));
-  else if (command === "evaluate") process.stdout.write(JSON.stringify(evaluate(JSON.parse(readFileSync(0, "utf8")))));
+  else if (command === "evaluate") {
+    const { traces, meta } = JSON.parse(readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify(evaluate(traces, meta)));
+  }
   else if (command === "answers") process.stdout.write(JSON.stringify(answers()));
   else if (command === "plan") process.stdout.write(JSON.stringify(plan));
   else throw new Error("collect, evaluate, answers or plan");
