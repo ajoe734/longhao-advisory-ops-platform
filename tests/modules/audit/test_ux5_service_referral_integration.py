@@ -1,6 +1,7 @@
 """Run the shared patch in a disposable copy. All HTTP uses the mounted ASGI app, no listeners."""
 import json
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -9,6 +10,7 @@ from uuid import uuid4
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
@@ -19,14 +21,144 @@ from qa.test_ux_v4_audit import (
 from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
 
 PATCH = ROOT / "project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch"
+# api/build_contracts.py rebuilds these, so their diff context must not pin one branch's schemas.
+GENERATED_CONTRACT_PATHS = (
+    "api/openapi.yaml",
+    "api/operation-catalog.json",
+    "api/schema-index.json",
+    "events/registry.json",
+    "events/schemas/*",
+    "events/examples/*",
+    "mocks/fixtures.json",
+)
 PATCHED = hasattr(ServiceCaseService, "get_audit_referral_events")
 REF = "/service-referrals"
 SERVICE = "/api/v1/service-cases"
 
 
 if not PATCHED:
-    def test_isolated_host(tmp_path):
+    def _portable_referral_patch(patch_text: str, current_module_case_count: int) -> tuple[str, int]:
+        if isinstance(current_module_case_count, bool) or not isinstance(current_module_case_count, int) or current_module_case_count < 0:
+            raise ValueError("current_module_case_count must be a non-negative integer")
+        headers = list(re.finditer(r"(?m)^diff --git a/(.+?) b/(.+?)$", patch_text))
+        catalog_sections = []
+        for idx, match in enumerate(headers):
+            if match.group(1) == "qa/test-catalog.json" and match.group(2) == "qa/test-catalog.json":
+                end = headers[idx + 1].start() if idx + 1 < len(headers) else len(patch_text)
+                catalog_sections.append((match.start(), end, patch_text[match.start():end]))
+        if len(catalog_sections) != 1:
+            raise ValueError(f"expected exactly 1 qa/test-catalog.json patch section, found {len(catalog_sections)}")
+        start, end, section = catalog_sections[0]
+        removed = re.findall(r'(?m)^-  "module_case_count": (\d+),$', section)
+        added = re.findall(r'(?m)^\+  "module_case_count": (\d+),$', section)
+        if len(removed) != 1 or len(added) != 1:
+            raise ValueError(
+                f"expected exactly 1 removed and 1 added module_case_count line in qa/test-catalog.json, "
+                f"found removed={len(removed)}, added={len(added)}"
+            )
+        pair_pattern = r'(?m)^-  "module_case_count": (\d+),\n\+  "module_case_count": (\d+),$'
+        pairs = list(re.finditer(pair_pattern, section))
+        if len(pairs) != 1:
+            raise ValueError(
+                f"expected exactly 1 adjacent module_case_count replacement pair in qa/test-catalog.json, found {len(pairs)}"
+            )
+        patch_old, patch_new = int(pairs[0].group(1)), int(pairs[0].group(2))
+        delta = patch_new - patch_old
+        added_cases = len(re.findall(r'(?m)^\+      "level": "module_integration",$', section))
+        if delta <= 0 or delta != added_cases:
+            raise ValueError(
+                f"qa/test-catalog.json module_case_count delta {delta} does not match added module_integration cases {added_cases}"
+            )
+        replacement = (
+            f'-  "module_case_count": {current_module_case_count},\n'
+            f'+  "module_case_count": {current_module_case_count + delta},'
+        )
+        updated_section, replaced = re.subn(pair_pattern, replacement, section)
+        if replaced != 1:
+            raise ValueError(f"expected to rewrite 1 module_case_count pair, rewrote {replaced}")
+        return patch_text[:start] + updated_section + patch_text[end:], delta
+
+
+    def _verify_rebuilt_contracts(checkout: Path) -> None:
+        catalog = json.loads((checkout / "api/operation-catalog.json").read_text(encoding="utf-8"))
+        ops = {row["operation_id"]: row for row in catalog}
+        assert ops["escalate_service_case"]["emits"] == "support.case_escalated"
+        assert ops["assign_service_case"]["emits"] is None
+        assert ops["reopen_service_case"]["emits"] == "support.case_reopened"
+        assert [oid for oid, row in ops.items() if row.get("emits") == "support.case_escalated"] == ["escalate_service_case"]
+        assert [oid for oid, row in ops.items() if row.get("emits") == "support.case_reopened"] == ["reopen_service_case"]
+        for oid in ("receive_audit_service_referral", "accept_audit_service_referral", "reject_audit_service_referral"):
+            assert ops[oid]["emits"] == "audit.service_referral_changed"
+
+        spec = yaml.safe_load((checkout / "api/openapi.yaml").read_text(encoding="utf-8"))
+        assert "AuditServiceReferral" in spec["components"]["schemas"]
+        assert "ServiceAuditReferralStatus" in spec["components"]["schemas"]
+
+        schema_index = json.loads((checkout / "api/schema-index.json").read_text(encoding="utf-8"))
+        assert schema_index["schema_count"] == len(schema_index["schemas"])
+        assert "AuditServiceReferral" in schema_index["schemas"]
+        assert "ServiceAuditReferralStatus" in schema_index["schemas"]
+
+        registry = json.loads((checkout / "events/registry.json").read_text(encoding="utf-8"))
+        events = {row["event_type"]: row for row in registry}
+        for event_type in ("support.case_escalated", "support.case_reopened", "audit.service_referral_changed"):
+            assert event_type in events, f"missing event in registry: {event_type}"
+            ev = events[event_type]
+            assert isinstance(json.loads((checkout / "events" / ev["schema"]).read_text(encoding="utf-8")), dict)
+            assert isinstance(json.loads((checkout / "events" / ev["example"]).read_text(encoding="utf-8")), dict)
+        assert {"M13", "M14"}.issubset(set(events["support.case_escalated"]["consumers"]))
+        assert "M14" in events["support.case_reopened"]["consumers"]
+
+
+    def _apply_referral_patch_and_rebuild_contracts(checkout: Path, work_dir: Path, patch_path: Path = PATCH) -> int:
+        before_catalog = json.loads((checkout / "qa/test-catalog.json").read_text(encoding="utf-8"))
+        before_count = before_catalog["module_case_count"]
+        before_ids = {row["id"] for row in before_catalog["tests"]}
+        portable_text, delta = _portable_referral_patch(patch_path.read_text(encoding="utf-8"), before_count)
+        portable = work_dir / "referral.patch"
+        portable.write_text(portable_text, encoding="utf-8")
+        apply_cmd = ["git", "apply", *(f"--exclude={pattern}" for pattern in GENERATED_CONTRACT_PATHS)]
+        subprocess.run([*apply_cmd, "--check", str(portable)], cwd=checkout, check=True)
+        subprocess.run([*apply_cmd, str(portable)], cwd=checkout, check=True)
+        after_catalog = json.loads((checkout / "qa/test-catalog.json").read_text(encoding="utf-8"))
+        assert after_catalog["module_case_count"] == before_count + delta
+        actual_mod_cases = sum(1 for row in after_catalog["tests"] if row.get("level") == "module_integration")
+        assert actual_mod_cases == after_catalog["module_case_count"]
+        added_ids = {row["id"] for row in after_catalog["tests"]} - before_ids
+        assert "UAT-UX5-SERVICE-REFERRAL" in added_ids
+        host_env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(checkout), str(checkout / "apps/api/src")]))
+        subprocess.run([sys.executable, str(checkout / "api/build_contracts.py")], cwd=checkout, env=host_env, check=True)
+        subprocess.run([sys.executable, str(checkout / "scripts/check_contract_generator_parity.py")],
+                       cwd=checkout, env=host_env, check=True)
+        _verify_rebuilt_contracts(checkout)
+        return delta
+
+
+    def _assert_required_junit_cases(junit_xml: Path, *, hosted_ci: bool, has_admin_deps: bool) -> None:
         from xml.etree import ElementTree
+
+        cases = {row.attrib["name"]: row for row in ElementTree.parse(junit_xml).iter("testcase")}
+        required = [
+            "test_mounted_routes",
+            "test_failures_and_recovery",
+            "test_notice_consumers",
+            "test_referral_reads_preserve_service_metrics[escalated]",
+            "test_referral_reads_preserve_service_metrics[reopened]",
+            "test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests",
+        ]
+        if hosted_ci:
+            required.extend(["test_referral_migration", "test_postgres_restart"])
+        if has_admin_deps:
+            required.append("test_mounted_dom")
+        for name in required:
+            assert name in cases, f"missing required case: {name}"
+            assert cases[name].find("skipped") is None, f"required case skipped: {name}"
+            assert cases[name].find("failure") is None and cases[name].find("error") is None, (
+                f"required case failed: {name}"
+            )
+
+
+    def test_isolated_host(tmp_path):
         assert not os.environ.get("REFERRAL_PATCH_APPLIED"), "missing M13 registration in patched host"
         # Copy tracked files only. Never modify another owner's checkout.
         checkout = tmp_path / "host"
@@ -34,8 +166,7 @@ if not PATCHED:
         subprocess.run(["git", "archive", "--format=tar", "-o", str(tmp_path / "host.tar"), "HEAD"],
                        check=True, cwd=ROOT)
         subprocess.run(["tar", "-xf", str(tmp_path / "host.tar"), "-C", checkout], check=True)
-        subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=checkout, check=True)
-        subprocess.run(["git", "apply", str(PATCH)], cwd=checkout, check=True)
+        _apply_referral_patch_and_rebuild_contracts(checkout, tmp_path)
         assert (checkout / "database/migrations/0011_audit_service_referral.sql").read_bytes() == (
             ROOT / "database/proposals/ux-v5/audit/service-referral-integration.sql").read_bytes()
         dependencies = ROOT / "apps/admin/node_modules"
@@ -49,17 +180,186 @@ if not PATCHED:
                         "tests/e2e/ux5_uat/test_ci_integration.py::"
                         "test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests"],
                        env=env, cwd=checkout, check=True)
-        cases = {row.attrib["name"]: row for row in ElementTree.parse(checkout / "referrals.xml").iter("testcase")}
-        required = ["test_mounted_routes", "test_failures_and_recovery", "test_notice_consumers",
-                    "test_referral_reads_preserve_service_metrics[escalated]",
-                    "test_referral_reads_preserve_service_metrics[reopened]",
-                    "test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests"]
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            required.extend(["test_referral_migration", "test_postgres_restart"])
-        if dependencies.is_dir():
-            required.append("test_mounted_dom")
-        for name in required:
-            assert cases[name].find("skipped") is None, name
+        _assert_required_junit_cases(
+            checkout / "referrals.xml",
+            hosted_ci=os.environ.get("GITHUB_ACTIONS") == "true",
+            has_admin_deps=dependencies.is_dir(),
+        )
+
+
+    def test_portable_referral_patch_rejects_structural_mismatches():
+        other_section = (
+            "diff --git a/other/file.json b/other/file.json\n"
+            "--- a/other/file.json\n"
+            "+++ b/other/file.json\n"
+            "@@ -1,2 +1,2 @@\n"
+            '-  "module_case_count": 99,\n'
+            '+  "module_case_count": 100,\n'
+        )
+        valid_catalog = (
+            "diff --git a/qa/test-catalog.json b/qa/test-catalog.json\n"
+            "--- a/qa/test-catalog.json\n"
+            "+++ b/qa/test-catalog.json\n"
+            "@@ -2,4 +2,6 @@\n"
+            '-  "module_case_count": 246,\n'
+            '+  "module_case_count": 247,\n'
+            '+      "level": "module_integration",\n'
+        )
+        valid_patch = other_section + valid_catalog
+        for drifted in (250, 305):
+            updated, delta = _portable_referral_patch(valid_patch, drifted)
+            assert delta == 1
+            assert other_section in updated
+            assert f'-  "module_case_count": {drifted},\n+  "module_case_count": {drifted + 1},' in updated
+
+        with pytest.raises(ValueError):
+            _portable_referral_patch(other_section, 250)
+        with pytest.raises(ValueError):
+            _portable_referral_patch(valid_catalog + valid_catalog, 250)
+        with pytest.raises(ValueError):
+            _portable_referral_patch(valid_catalog.replace('-  "module_case_count": 246,\n', ""), 250)
+        with pytest.raises(ValueError):
+            _portable_referral_patch(valid_catalog.replace('+  "module_case_count": 247,\n', ""), 250)
+        with pytest.raises(ValueError):
+            _portable_referral_patch(
+                valid_catalog.replace(
+                    '-  "module_case_count": 246,\n',
+                    '-  "module_case_count": 245,\n-  "module_case_count": 246,\n',
+                ),
+                250,
+            )
+        with pytest.raises(ValueError):
+            _portable_referral_patch(
+                valid_catalog.replace(
+                    '+  "module_case_count": 247,\n',
+                    '+  "module_case_count": 247,\n+  "module_case_count": 248,\n',
+                ),
+                250,
+            )
+        with pytest.raises(ValueError):
+            _portable_referral_patch(
+                valid_catalog.replace(
+                    '-  "module_case_count": 246,\n+  "module_case_count": 247,\n',
+                    '-  "module_case_count": 246,\n   "end_to_end_case_count": 14,\n+  "module_case_count": 247,\n',
+                ),
+                250,
+            )
+        with pytest.raises(ValueError):
+            _portable_referral_patch(valid_catalog.replace('+  "module_case_count": 247,', '+  "module_case_count": 246,'), 250)
+        with pytest.raises(ValueError):
+            _portable_referral_patch(valid_catalog.replace('+  "module_case_count": 247,', '+  "module_case_count": 248,'), 250)
+        for bad_count in (True, -1, "246"):
+            with pytest.raises(ValueError):
+                _portable_referral_patch(valid_catalog, bad_count)
+
+
+    def test_isolated_host_rebuilds_contracts_across_schema_and_catalog_drift(tmp_path):
+        checkout = tmp_path / "drift-host"
+        checkout.mkdir()
+        subprocess.run(["git", "archive", "--format=tar", "-o", str(tmp_path / "drift.tar"), "HEAD"],
+                       check=True, cwd=ROOT)
+        subprocess.run(["tar", "-xf", str(tmp_path / "drift.tar"), "-C", checkout], check=True)
+        builder_path = checkout / "api/build_contracts.py"
+        builder_text = builder_path.read_text(encoding="utf-8")
+        anchor = "# A receivable balance may reach zero.\n"
+        assert builder_text.count(anchor) == 1
+        drift_block = (
+            "drift_shared_note = string(maxlen=40)\n"
+            "add('SyntheticDriftProbe', {'note': drift_shared_note, 'alt_note': drift_shared_note})\n"
+            "add('SyntheticDriftSummary', {'note': drift_shared_note})\n"
+        )
+        builder_path.write_text(builder_text.replace(anchor, drift_block + anchor, 1), encoding="utf-8")
+        host_env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(checkout), str(checkout / "apps/api/src")]))
+        subprocess.run([sys.executable, str(builder_path)], cwd=checkout, env=host_env, check=True)
+
+        catalog_path = checkout / "qa/test-catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        before_count = catalog["module_case_count"]
+        drift_ids = [f"UAT-SYNTHETIC-DRIFT-{i}" for i in range(4)]
+        for case_id in drift_ids:
+            catalog["tests"].append({"id": case_id, "level": "module_integration"})
+        catalog["module_case_count"] = before_count + len(drift_ids)
+        catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        naive = subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=checkout, capture_output=True, text=True)
+        assert naive.returncode != 0
+
+        delta = _apply_referral_patch_and_rebuild_contracts(checkout, tmp_path)
+        assert delta == 1
+        rebuilt_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        assert rebuilt_catalog["module_case_count"] == before_count + len(drift_ids) + delta
+        rebuilt_ids = {row["id"] for row in rebuilt_catalog["tests"]}
+        assert set(drift_ids).issubset(rebuilt_ids)
+        assert "UAT-UX5-SERVICE-REFERRAL" in rebuilt_ids
+
+        schema_index = json.loads((checkout / "api/schema-index.json").read_text(encoding="utf-8"))
+        assert schema_index["schema_count"] == len(schema_index["schemas"])
+        assert {"SyntheticDriftProbe", "SyntheticDriftSummary", "AuditServiceReferral", "ServiceAuditReferralStatus"}.issubset(
+            set(schema_index["schemas"])
+        )
+
+        op_catalog_path = checkout / "api/operation-catalog.json"
+        op_catalog = json.loads(op_catalog_path.read_text(encoding="utf-8"))
+        by_oid = {row["operation_id"]: row for row in op_catalog}
+        by_oid["assign_service_case"]["emits"] = "support.case_escalated"
+        by_oid["escalate_service_case"]["emits"] = None
+        op_catalog_path.write_text(json.dumps(op_catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(AssertionError):
+            _verify_rebuilt_contracts(checkout)
+        parity = subprocess.run([sys.executable, str(checkout / "scripts/check_contract_generator_parity.py")],
+                                cwd=checkout, env=host_env, capture_output=True, text=True)
+        assert parity.returncode != 0
+
+
+    def test_required_junit_cases_rejects_skipped_or_missing_cases(tmp_path):
+        core = [
+            "test_mounted_routes",
+            "test_failures_and_recovery",
+            "test_notice_consumers",
+            "test_referral_reads_preserve_service_metrics[escalated]",
+            "test_referral_reads_preserve_service_metrics[reopened]",
+            "test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests",
+        ]
+
+        def write_xml(filename: str, statuses: dict[str, str]) -> Path:
+            lines = ['<testsuite tests="' + str(len(statuses)) + '">']
+            for name, status in statuses.items():
+                if status == "passed":
+                    lines.append(f'<testcase name="{name}" />')
+                else:
+                    lines.append(f'<testcase name="{name}"><{status} /></testcase>')
+            lines.append("</testsuite>")
+            target = tmp_path / filename
+            target.write_text("\n".join(lines), encoding="utf-8")
+            return target
+
+        base = {name: "passed" for name in core}
+        local_xml = write_xml("local.xml", {
+            **base,
+            "test_mounted_dom": "passed",
+            "test_referral_migration": "passed",
+            "test_postgres_restart": "skipped",
+        })
+        _assert_required_junit_cases(local_xml, hosted_ci=False, has_admin_deps=True)
+
+        with pytest.raises(AssertionError, match="test_postgres_restart"):
+            _assert_required_junit_cases(local_xml, hosted_ci=True, has_admin_deps=True)
+
+        dom_skipped = write_xml("dom_skipped.xml", {**base, "test_mounted_dom": "skipped"})
+        with pytest.raises(AssertionError, match="test_mounted_dom"):
+            _assert_required_junit_cases(dom_skipped, hosted_ci=False, has_admin_deps=True)
+
+        dom_missing = write_xml("dom_missing.xml", dict(base))
+        with pytest.raises(AssertionError, match="test_mounted_dom"):
+            _assert_required_junit_cases(dom_missing, hosted_ci=False, has_admin_deps=True)
+
+        core_skipped = write_xml("core_skipped.xml", {**base, "test_mounted_routes": "skipped"})
+        with pytest.raises(AssertionError, match="test_mounted_routes"):
+            _assert_required_junit_cases(core_skipped, hosted_ci=False, has_admin_deps=False)
+
+        core_missing = write_xml("core_missing.xml", {k: v for k, v in base.items() if k != "test_mounted_routes"})
+        with pytest.raises(AssertionError, match="test_mounted_routes"):
+            _assert_required_junit_cases(core_missing, hosted_ci=False, has_admin_deps=False)
 
 
 def service_event(client, *, restricted=False, asset=None):
