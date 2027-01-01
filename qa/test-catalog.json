@@ -6788,6 +6788,7 @@
         "list_subscription_applications",
         "get_subscription_progress",
         "get_company_acceptance_review",
+        "transfer_company_acceptance",
         "decide_company_acceptance"
       ],
       "tables": [

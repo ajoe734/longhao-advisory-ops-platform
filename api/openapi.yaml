@@ -1816,6 +1816,12 @@ paths:
         name: application_id
         required: true
         schema: *id001
+      - in: query
+        name: transfer_id
+        schema:
+          type: string
+          format: uuid
+        description: 查原案指定轉派回執，省略時顯示目前版本轉派。
       x-module: M02
       x-allowed-roles:
       - company_acceptor
@@ -1922,6 +1928,71 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CompanyAcceptanceRequest'
+  /applications/{application_id}/company-acceptance/transfers:
+    post:
+      operationId: transfer_company_acceptance
+      summary: 依申辦版本轉派同租戶合格承接人，保留原決策狀態
+      tags:
+      - M02
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: application_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M02
+      x-allowed-roles:
+      - contract_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m02.transfer_company_acceptance
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptanceTransfer'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AcceptanceTransferRequest'
   /contracts/{contract_id}:
     get:
       operationId: get_contract
@@ -25762,10 +25833,36 @@ components:
       - state
       - items
       description: 公司承接人可要求客戶更正的項目代碼與名稱，不含答案。no_registration表示網站尚無收件；unknown表示目前讀不到，不代表沒有項目。
+    AcceptanceTransferRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        transfer_id: *id001
+      required:
+      - transfer_id
+    AcceptanceTransfer:
+      type: object
+      additionalProperties: false
+      properties:
+        transfer_id: *id001
+        application_id: *id001
+        application_version: *id019
+        assignee_id: *id001
+        transferred_by: *id001
+      required:
+      - transfer_id
+      - application_id
+      - application_version
+      - assignee_id
+      - transferred_by
     CompanyAcceptanceReview:
       type: object
       additionalProperties: false
       properties:
+        transfer:
+          anyOf:
+          - $ref: '#/components/schemas/AcceptanceTransfer'
+          - type: 'null'
         id: *id001
         tenant_id: *id001
         version: *id019

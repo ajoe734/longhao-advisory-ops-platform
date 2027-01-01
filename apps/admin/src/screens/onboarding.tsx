@@ -11,6 +11,7 @@ import { canReadRefund } from "../features/subscriptions/refund";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import { instantMicros } from "../features/analytics/AnalyticsTime";
 import type { AcceptanceReview, ChangeLookup, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
+import { useAcceptanceTransfer } from "../features/contracts_entitlements/useAcceptanceTransfer";
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
 import { changeDigest, reconcileChange, reserveChange, useChangeHold, type ChangeOperation } from "../features/contracts_entitlements/contractCommand";
 import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
@@ -308,6 +309,9 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
   const session = useMemo(() => ({ live: false }), [id, actor, identity?.key, m02, revision]);
   const scope = application && actor ? scopeOf(application) : null;
   const hold = useAcceptanceHold(scope, actor);
+  const operator = !actor && identity?.actor_type === "human" && identity.roles.includes("contract_operator")
+    && !identity.roles.some(role => ["finance_operator", "finance_checker"].includes(role)) ? identity.actor_id : "";
+  const transfer = useAcceptanceTransfer(m02, operator, application, checkedApplication, reload);
 
   useLayoutEffect(() => {
     if (!id) return;
@@ -315,15 +319,17 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
     let cancelled = false;
     setError(null);
     setState({ kind: "loading" });
-    if (!actor) {
+    if (!actor) setLoaded(undefined);
+    if (!actor && !operator) {
       setState({ kind: "denied" });
-      return;
+      return () => { session.live = false; };
     }
     m02.getAcceptanceReview(id).then(result => {
       if (cancelled) return;
       const row = checkedApplication(result, id);
-      reconcile(row, actor);
+      if (actor) reconcile(row, actor);
       setLoaded({ source: m02, row });
+      if (!actor) return setState({ kind: "denied" });
       setState({ kind: "empty", message: result.value.company_accepted_at
         ? `申請已於 ${new Date(result.value.company_accepted_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })} 由公司承接。`
         : `申請狀態：${result.value.state}。尚未作出公司承接決策。` });
@@ -331,7 +337,7 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
       if (!cancelled) setState(m02Failed<CompanyAcceptance>(failure));
     });
     return () => { cancelled = true; session.live = false; };
-  }, [session, m02, id, actor]);
+  }, [session, m02, id, actor, operator]);
   const [assessments, reloadAssessments] = useViewState<M03View<SuitabilityAssessment[]>>(
     () => id && identity?.roles.includes("suitability_reviewer") ? m03.listSuitabilityAssessments(id).then((result) => result.items.length
       ? { kind: "ready" as const, value: result.items }
@@ -422,6 +428,7 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
       {!application && state.kind === "loading" ? <p role="status">公司承接決定載入中…</p> : <AcceptanceWorkbench
         key={JSON.stringify([id, identity?.key, actor])}
         hold={hold}
+        transfer={transfer}
         state={state}
         gates={gatesFrom(application)}
         applicationStatus={application ? {

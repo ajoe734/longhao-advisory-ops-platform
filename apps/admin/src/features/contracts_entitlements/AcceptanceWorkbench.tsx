@@ -60,11 +60,12 @@ const HELD: Record<string, string> = {
 const GATE_KEYS = ["kyc", "suitability", "clearance", "payment"] as const;
 const PASSING = new Set(["approved", "suitable", "conditional", "authorized", "paid"]);
 
-export function AcceptanceWorkbench({ state, gates, applicationStatus, review, hold, onDecide, onReload }: {
+export function AcceptanceWorkbench({ state, gates, applicationStatus, review, hold, transfer, onDecide, onReload }: {
   state: ViewState<CompanyAcceptance>;
   gates: GateSummary;
   applicationStatus: ApplicationAcceptanceStatus | null;
   review: AcceptanceReview | null;
+  transfer?: { send?: () => void; status: React.ReactNode };
   hold?: AcceptanceHold | null;
   onDecide: (decision: CompanyAcceptance["decision"], draft: DecisionDraft) => Promise<void>;
   onReload: () => void;
@@ -80,8 +81,8 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
   const [busy, setBusy] = useState(false);
   const [unknown, setUnknown] = useState(false);
   if (state.kind === "loading") return <p role="status">公司承接決定載入中…</p>;
-  if (state.kind === "denied") return <StatePanel kind="denied" title="待授權承接人處理"
-    reference="需公司承接職務，且不可為本契約條款的製作或核准者。財會收款確認不能替代承接" />;
+  if (state.kind === "denied") return <><StatePanel transfer={transfer?.send} kind="denied" title="待授權承接人處理"
+    reference="需公司承接職務，且不可為本契約條款的製作或核准者。財會收款確認不能替代承接" />{transfer?.status}</>;
   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）
     <button type="button" onClick={onReload}>重查申辦</button></p>;
   if (state.kind === "empty" && !applicationStatus) return <p>{state.message}</p>;
@@ -143,6 +144,7 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
 
   return (
     <section className="m02-panel" aria-label="公司承接決定">
+      {review?.transfer && <p>本案轉派承接人：{review.transfer.assignee_id}</p>}
       {state.kind === "conflict" && <div role="alert"><p>{state.message}</p><button type="button" onClick={onReload}>重載版本</button></div>}
       {state.kind === "processing" && <p role="status">決策處理中，收據：{state.receiptId}</p>}
       {unknown && <p role="alert">決策結果未知，請核對原件，勿重送。</p>}
