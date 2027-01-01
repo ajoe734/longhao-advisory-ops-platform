@@ -75,20 +75,56 @@ export async function exercise(name, page, origin, delivery, capture) {
       await see("原業務成立 1 次");
       break;
     }
-    case "vendor":
+    case "vendor": {
+      let engagementId;
+      let version = 0;
+      async function vendorAction(label, action) {
+        const receipt = await act(label, action);
+        if (action === "submit") {
+          assert.ok(receipt.engagement_id);
+          engagementId = receipt.engagement_id;
+        }
+        assert.equal(receipt.engagement_id, engagementId, action + " engagement_id");
+        version += 1;
+        assert.equal(receipt.version, version, action + " version");
+      }
+      const waitForGet = path => page.waitForResponse(r =>
+        r.request().method() === "GET" && new URL(r.url()).pathname === path);
       for (const [actor, label, action, status] of [
         ["contract-operator", "送審供應商方案", "submit", "待異人核定 · v1"],
         ["contract-supervisor", "核定本版方案", "approve", "已核定 · v2"],
         ["contract-operator", "啟動退出查證", "begin_exit", "退出查證中 · v3"],
       ]) {
         await open(actor, "供應商風險與合約");
-        await row("合成文件儲存");
-        await act(label, action);
+        if (action === "begin_exit") {
+          const path = "/api/v1/operations/vendor-engagements/" + engagementId;
+          const [detail] = await Promise.all([waitForGet(path), row("合成文件儲存")]);
+          assert.equal(detail.status(), 200);
+          const { scope, target, version: currentVersion } = await detail.json();
+          assert.equal(scope.engagement_id, engagementId);
+          assert.equal(currentVersion, version);
+          await root.getByText("取用資格尚未查核").waitFor();
+          assert.equal(await button("啟動退出查證").count(), 0);
+          const [eligibility] = await Promise.all([
+            waitForGet(path + "/eligible"),
+            button("查核本版取用資格").click(),
+          ]);
+          const query = new URL(eligibility.url()).searchParams;
+          assert.deepEqual(query.getAll("revision"), [String(target.revision)]);
+          assert.deepEqual(query.getAll("digest"), [target.digest]);
+          assert.equal(eligibility.status(), 200);
+          assert.equal((await eligibility.json()).eligible, true);
+          await root.getByText("本次查核符合取用資格").waitFor();
+        } else {
+          await row("合成文件儲存");
+        }
+        await vendorAction(label, action);
         await see(status);
       }
-      await act("查證未完成項目", "check_exit");
+      await vendorAction("查證未完成項目", "check_exit");
       await see("僅已停付");
       break;
+    }
     case "incident":
       await open("platform-admin", "資安事件");
       await row("監控");

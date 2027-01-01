@@ -414,3 +414,222 @@ PYTHONPATH=apps/api/src:. python3 -m pytest -q --tb=short tests/modules/recovery
 | CRM、S21.2／S21.3 API、外部未知原筆 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short qa/test_ux_v4_crm.py qa/test_ux_v5_ops.py tests/modules/recovery/test_unknown_originals.py -rx` 退出 0，55 過，無略過，459.45 秒。Starlette TestClient 棄用警告 1 則。 |
 | Windows 收證工具 | `node --test tools/ux5-ops-windows/test_ops.mjs` 1 過，`python3 -B tools/ux5-ops-windows/test_receipt.py` 9 過，均退出 0。未跑瀏覽器。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 兩項均未登錄。上表未解項保留，尤其 G17 approved 換鍵重複退款仍待 M14。新候選仍須獨審、完整 CI、合併及同合併版 PG 和 Windows 原件。 |
+
+## 2027-01-01　UC-21-F 重新開案後查核取用資格
+
+#670 的候選與審查版為 `9142db4b1fbb04bb5963e6b8025c8c12c80ba628`，CI 52663242251 成功，合併版為 `7f6a5ce403f11a540ae6f7ed5ec7c5f29bafea70`。本次從 dev `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 接續，旅程修正版為 `248f1f0afd3efa5e1f36856c2521cee7f68a7ab3`。
+
+| 項目 | 證據與修正 | 驗證範圍與未驗項 |
+| --- | --- | --- |
+| UC-21-F 步驟 4 | Supervisor 複核 Windows 53029938989/1，收據完整，6 過 1 敗。vendor-failure.png 停在已核定 v2、取用資格尚未查核，只送 submit、approve。舊版 journeys.mjs:82 直接按退出，VendorGovernanceWorkbench.tsx 的 nextAction 要求 eligible 為 true。 | [journeys.mjs](../../../apps/admin/tests/ux5/UX5-OPS/journeys.mjs) 的 exercise／vendor 第三段以核定回執案號等原案 GET，確認未查核時退出鈕為零。按查核後核對同案 GET /eligible 的 revision、digest 與原案 target、HTTP 200 和 eligible 為 true。等合格提示才 begin_exit、check_exit。新提示只用 waitFor，保留四次截圖與四次寫入。產品、契約、migration、DOM 測試與收證工具未改。 |
+| operational_acceptance_sha | 未登錄。G17 還原後更換付款鍵可能重複出款，仍待退款工作流修正。 | 兩項修正合併後須於同版重收 hosted PG16 六列及 Windows Edge 七組。 |
+| ux_v5_acceptance_report | 未登錄。VM 禁止啟動瀏覽器測試服務，未跑 Edge。 | #769 同步後須移除 vendor 已知缺陷標記並重跑，兩個退出動作仍待 Edge 驗證。正式驗收須逐張人工核圖，既有政策 TBD 與其他缺口保留。 |
+
+本機使用 Node v22.23.5 及專案 Python 虛擬環境。同步後建置退出 0，有 chunk 超過 500 kB 警告。旅程修正版語法檢查退出 0，兩支 DOM 測試退出 0，35 過、0 敗、0 略過。JSDOM 操作正式元件，透過 TestClient 使用合成案件，未執行 Edge 旅程。
+
+```bash
+npm --prefix apps/admin run build
+node --check apps/admin/tests/ux5/UX5-OPS/journeys.mjs
+node --test tests/modules/recovery/ux5-{governance-queues,vendor-workbench}.test.mjs
+```
+
+### 2027-01-01　#780 與 #760 合併前相容性檢查
+
+共同基底 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`。下列兩個 PR 的暫時合併樹為 `e97525bd31befeca5d7f1aabedf39dbd6147398b`，未建立合併提交。以 git archive 解至空目錄，沿用專案虛擬環境、管理端依賴與 Node 22.23.5。所有命令退出 0。
+
+```bash
+tree=$(git merge-tree --write-tree 43b1789000b458fe0d9349e506dea75f51ce7b40 130ea4ddd238147b85517c5edf33e27a0d39f079)
+# 在該樹解出的根目錄執行
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python -m pytest -q tests/modules/finance_control/test_m14_uat.py -k m14_010
+node --check apps/admin/tests/ux5/UX5-OPS/journeys.mjs
+npm --prefix apps/admin run build
+node --test tests/modules/recovery/ux5-{governance-queues,vendor-workbench}.test.mjs
+python -m pytest -q tests/modules/recovery qa/test_ux_v5_ops.py -rs
+```
+
+| 項目 | 結果及限制 |
+| --- | --- |
+| #780 快檢 [53074328131](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53074328131) | test_m14_uat.py:679 固定期限到期，預期 ready 卻得到 expired。#760 將期限改成執行時起算一天，保留 ready 斷言。暫時合併樹 1 過、15 未選。dev 尚未含修正，合併後另驗正式候選。 |
+| UC-21-F 與 ux_v5_acceptance_report | 語法與建置通過，有 chunk 大小警告。JSDOM 35 過、0 略過。未跑 Edge 七組或逐張核圖，報告未登錄。 |
+| operational_acceptance_sha | recovery 與 QA 共 932 過、19 項 hosted PostgreSQL 限定略過、1 項預期失敗、3 則警告。test_ux5_finance_restore_drill.py:58 仍觸發 DuplicateApprovedRefund，核准後還原換鍵可能重複出款。保留 [G17 修正邊界](ux5-finance-restore-drill.md) 與同版 PG16 六列驗收要求，未登錄。 |
+
+### 2027-01-01　UC-21-F 直接重跑新舊 exercise("vendor")
+
+在 `0fd77ecdd429e0796a37d72f6a8da3d06f3e32d7` 執行上節建置（退出 0，仍有 chunk 大小警告）。同一份 App 與 TestClient 分別載入 dev `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 及本機 HEAD 的 journeys.mjs。以下探針原跑用 origin/dev、HEAD，重跑指令已固定當時兩個 SHA。Node 22.23.5 退出 0，2 過、0 略過，Starlette 棄用警告 1 則。
+
+- 舊版符合預期失敗條件。只送 submit、approve，畫面停在已核定 v2、取用資格尚未查核，等不到啟動退出查證按鈕。
+- 新版同一案號的 GET /eligible 與 submit、approve、begin_exit、check_exit 四筆 POST 均為 200。四個標記依序為待異人核定 v1、已核定 v2、退出查證中 v3、僅已停付。未宣告退出完成。
+- 探針以 JSDOM 轉接定位、換頁及回應等待，呼叫正式元件與 API。capture 只記文字，未測 Edge 的定位嚴格性、排版或截圖。兩項 acceptance 仍待上節條件。
+
+<details>
+<summary>從建置後的儲存庫根目錄重跑，需保有兩版 Git 物件</summary>
+
+```bash
+cd tests/modules/recovery
+{ sed '/^test("1440/,$d' ux5-governance-queues.test.mjs
+cat <<'JS'
+import {execFileSync} from 'node:child_process';
+const fixed='2fd95cb1b9c424be705ccf7c4bbb8d880a798c38';
+const cases=process.env.RECEIPTS
+  ? [['b4303a8f23ba23d7246c04c2d00c7ba1a4a9e25d',true],[fixed,false],[fixed,true]]
+  : [['c0fdbf2e05f36f2b6aa9fe16201359bbd4086915'],['0fd77ecdd429e0796a37d72f6a8da3d06f3e32d7']];
+for (const [sha,mismatch] of cases) test(sha+(mismatch?' wrong check_exit id':''), async t=>{
+  const src=execFileSync("git",["show",sha+":apps/admin/tests/ux5/UX5-OPS/journeys.mjs"]);
+  const {exercise}=await import('data:text/javascript;base64,'+src.toString('base64'));
+  await call({reset:true});
+  let ui,waiters=[],writes=[],labels=[];
+  const intercept=async(r,send)=>{
+    const response=await send();
+    const url=new URL(r.url,'https://synthetic.invalid');
+    if(url.pathname.includes("vendor-engagements")){
+      const action=r.body && JSON.parse(r.body).action;
+      if(action) writes.push(action);
+      console.log(r.method,url.pathname,action??'',response.status);
+    }
+    const reply={request:()=>({method:()=>r.method,postDataJSON:()=>JSON.parse(r.body)}),url:()=>url.href,status:()=>response.status,json:()=>{
+      const data=JSON.parse(response.body);
+      if(mismatch && r.body && JSON.parse(r.body).action==='check_exit')
+        data.engagement_id='00000000-0000-4000-8000-000000000001';
+      return data;
+    }};
+    waiters=waiters.filter(([p,resolve])=>{if(!p(reply)) return true; resolve(reply);return false});
+    return response;
+  };
+  const root={
+    getByRole:(_,o)=>({click:()=>ui.click(o.name),count:()=>Number(!!ui.button(o.name))}),
+    getByText:s=>({first(){return this},waitFor:()=>ui.see(s)}),
+    locator:s=>({filter:({hasText})=>({click:async()=>{
+      const find=()=>[...ui.document.querySelectorAll('.screen '+s)].find(el=>el.textContent.includes(hasText));
+      await until(find,hasText);find().click();
+    }})})
+  };
+  const page={goto:async url=>{ui=await mount(t,new URL(url).searchParams.get('as'),{intercept})},
+    locator:s=>s==='.screen'?root:{waitFor:()=>until(()=>ui.document.querySelector(s),s),inputValue:()=>ui.document.querySelector(s).value},
+    waitForResponse:p=>new Promise(resolve=>waiters.push([p,resolve]))
+  };
+  const run=exercise('vendor',page,'https://synthetic.invalid',null,async (_,label)=>labels.push(label));
+  if(sha==='c0fdbf2e05f36f2b6aa9fe16201359bbd4086915'){
+    await assert.rejects(run,/Timed out waiting for button 啟動退出查證/);
+    assert.match(ui.text(),/取用資格尚未查核/);
+    assert.deepEqual(writes,['submit','approve']);
+  }else if(mismatch && sha===fixed){
+    await assert.rejects(run,/check_exit engagement_id/);
+    assert.deepEqual(writes,['submit','approve','begin_exit','check_exit']);
+  }else{
+    await run;
+    assert.deepEqual(writes,['submit','approve','begin_exit','check_exit']);
+    assert.equal(labels.length,4);
+  }
+  console.log(labels);
+});
+JS
+} | node --input-type=module
+```
+
+</details>
+
+### 2027-01-01　UC-21-F 四筆回執一致性
+
+基底 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`，修正 `2fd95cb1b9c424be705ccf7c4bbb8d880a798c38`。依 `vendor_http.py::act` 的 engagement_id、version，`journeys.mjs::vendorAction` 以送審原案為準，逐筆比對四次寫入 v1 至 v4，並確認查核前讀到核定版 v2。只改測試與證據。產品、API 與 migration 未變。
+
+| 項目 | 實測結果 |
+| --- | --- |
+| check_exit 回執誤連他案 | 在上一節命令前執行 `export RECEIPTS=1`。只替換旅程讀到的最後回執案號，App 仍收到 TestClient 原回覆。舊版 b4303a8f 誤收並記四張，新版在第四張前拒絕，正常回覆仍記四張且停在「僅已停付」。Node 22.23.5 退出 0，3 過。 |
+| 畫面回歸 | 上述 npm build（b4303a8f，後續未改 App）、node --check 與兩支 node --test 退出 0，35 過、0 略過。仍有 chunk 大小與 Starlette 棄用警告。 |
+| #769 舊例外 | 以下離線合成收據探針退出 0。相同逾時在舊摘要 1c98ad3f 登記為已知失敗，新摘要 a2cfcd4d 未登記、禁止合併。兩者 product_ok 均為 false。未改另一分支，待同步清理標記。 |
+| #780 快檢 | 同版重跑上節 pytest -k m14_010 退出 1，1 敗、15 未選，仍是 test_m14_uat.py:679 expired。#760 快檢 53098284621 過，尚待合入 dev。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 均未登錄。G17 重複出款、政策核定、同版 hosted PG16 六列與 Edge 七組人工核圖仍待。 |
+
+```bash
+source ../../../../.venv/bin/activate
+tmp=$(mktemp -d)
+git archive f43a5d97d77bff950b91720c892c976c308f347b tools/ux5-ops-windows | tar -x -C "$tmp"
+PYTHONPATH="$tmp/tools/ux5-ops-windows" python - <<'PY'
+from test_receipt import Receipt, run_ops, hashlib, Path
+for old in (True, False):
+    r=Receipt()
+    r.setUp()
+    digest=run_ops.KNOWN_DEFECTS["vendor"]["journeys_sha256"] if old else hashlib.sha256(Path(run_ops.JOURNEYS_REL_PATH).read_bytes()).hexdigest()
+    r.data["journeys"].update(tool_sha256=digest, product_sha256=digest, same_as_product=True)
+    r.make_case_failed("vendor",message='page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"',keep_steps=2,keep_writes=2,kind="journey_timeout",error_name="TimeoutError",step_labels=["待異人核定 · v1","已核定 · v2"],blocked_reasons=[])
+    r.seal()
+    _,v=r.check()
+    print(digest,v)
+    assert not v["product_ok"] and v["merge_allowed"] is old
+    r.doCleanups()
+PY
+```
+
+### 2027-01-01　G17 取消預期失敗標記後的重現
+
+以 dev `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915` 為基底，OPS `ae05e83632250241f564d13059d233c7e2908d02` 與 #760 `130ea4ddd238147b85517c5edf33e27a0d39f079` 的暫時合併樹為 `314f0cf437b4910feaabadf094b45eeb5e6252e4`。使用專案虛擬環境與本機 PostgreSQL 16.2，保留原測試與 strict xfail，僅透過 pytest 參數揭露失敗。
+
+```bash
+tree=$(git merge-tree --write-tree ae05e83632250241f564d13059d233c7e2908d02 130ea4ddd238147b85517c5edf33e27a0d39f079)
+tmp=$(mktemp -d)
+git archive "$tree" | tar -x -C "$tmp"
+cd "$tmp"
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python -m pytest -q tests/modules/finance_control/test_m14_uat.py -k m14_010
+python -m pytest -q tests/modules/recovery/test_ux5_finance_restore_drill.py --runxfail --tb=short
+```
+
+| 核對項目 | 實測與限制 |
+| --- | --- |
+| M14_010 | OPS 單獨執行退出 1，expired。合併樹退出 0，1 過、15 未選。 |
+| G17 與 operational_acceptance_sha | 合併樹退出 1，13 過、1 敗。test_approved_restore_changed_key_must_never_pay_twice 第 67 行拋出 DuplicateApprovedRefund。合成付款端依序查詢並送出 provider-key-1、provider-key-2，結果 accounting_adjusted，僅 1 筆分錄。#760 的 finance_control/service.py 第 1682–1684、1752–1753 行仍允許 approved 無原鍵時將新鍵查無視為首次送出。須由退款模組修正，保留原 G17 邊界與 hosted PG16 六列要求，未登錄。 |
+| UC-21-F 與 ux_v5_acceptance_report | OPS 在缺少 dist/index.html 時兩個測試檔無法載入。依上文建置後，語法、建置、DOM 35 項及 RECEIPTS=1 三項均退出 0，無略過。未跑 Edge 或人工核圖，政策仍待核定，未登錄。 |
+| OPS 回歸 | ae05e836 執行 `python -m pytest -q tests/modules/recovery qa/test_ux_v5_ops.py -rs`，退出 0，932 過、19 項 hosted PostgreSQL 限定略過、1 項預期失敗、3 則警告，耗時 1432.20 秒。測試期間僅補此文件，未改產品、契約或 migration。 |
+
+### 2027-01-01　PR #780 合入 #760 後的正式分支重驗
+
+原工作樹 `codex2/ux5-ops` 的 `418c0b149676a3ca6687d97399e9a5f790585c63` 保留已發布的 `43b1789000b458fe0d9349e506dea75f51ce7b40` 及其後六筆提交。正常合併 dev `efd828345f0b1e9db5bf5160c37717c4bb167c79` 後，以下執行版為 **`4d3b6ddf20e1546e8efd03a3994acd44479317e2`**。相對 dev 僅有 OPS journeys.mjs 與本文，未改產品、契約、正式 migration 或平行卡工具。後續只補本文，交審 SHA 由 #780 與看板鎖定。
+
+從工作樹根目錄使用專案虛擬環境、Node 22.23.5 與隔離 PostgreSQL 16.2。分檔回歸與 G17 揭露命令各自執行，兩者的案例數不可相加。
+
+```bash
+source ../../../../.venv/bin/activate
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+python -m pytest -q tests/modules/finance_control/test_m14_uat.py::test_uat_m14_010_evidence_export_manifest_traces_audit_chain
+npm --prefix apps/admin run build
+node --check apps/admin/tests/ux5/UX5-OPS/journeys.mjs
+node --test tests/modules/recovery/ux5-{governance-queues,vendor-workbench}.test.mjs
+printf '%s\n' tests/modules/recovery/test*.py qa/test_ux_v5_ops.py | xargs -P4 -n1 python -m pytest -q -rs --tb=short
+python -m pytest -q tests/modules/recovery/test_ux5_finance_restore_drill.py --runxfail --tb=short
+```
+
+| 觸發情境 | 結果及核對位置 |
+| --- | --- |
+| #780 的 M14_010 到期 | 舊版 expired，合併後指定節點 1 過，退出 0。解除等待 #760。 |
+| UC-21-F 查核前退出、誤連他案 | build、語法及 DOM 均退出 0，35 過、0 敗、0 略過。沿用上文 RECEIPTS=1 探針，將 const fixed 改為本節完整執行版，退出 0，3 過。b4303a8f 誤收錯案。新版 exercise 的 vendorAction 核對同案及逐版回執，退出前讀取本案明細及符合 revision、digest 的 eligible 回覆。正常四筆寫入、四個狀態至「僅已停付」，錯案在第四張前拒絕。1440×900 正式 App、JSDOM、TestClient 與合成資料。保留建置 chunk 大小及套件棄用警告。 |
+
+#### G17 交 UX5-REFUND 原線
+
+本次揭露命令退出 **1**，13 過、1 敗、0 略過。A、B 為合成端 provider-key-1、provider-key-2，次數包含備份後的首次送出。各列均驗證 forbidden、resource_not_found 拒絕。下表僅計本次本機實跑，沒有沿用暫時合併樹。
+
+| 還原狀態 | 重試鍵 | 查詢順序 | 送出順序 | 本機斷言 | 同版 hosted PG16 |
+| --- | --- | --- | --- | --- | --- |
+| approved | A | A、A | A | 過，已調帳 | 未跑 |
+| approved | B | A、B | A、B | **敗**，已調帳卻只記一張傳票 | 未跑 |
+| submitted | A | A、A | A | 過，已調帳 | 未跑 |
+| submitted | B | A | A | 過，拒絕換鍵 | 未跑 |
+| reconciliation_required | A | A、A | A | 過，已調帳 | 未跑 |
+| reconciliation_required | B | A | A | 過，拒絕換鍵 | 未跑 |
+
+[test_approved_restore_changed_key_must_never_pay_twice](test_ux5_finance_restore_drill.py#L58) 第 67 行仍拋 DuplicateApprovedRefund，outcome=accounting_adjusted、journals=1。核准備份無原鍵時，finance_control/service.py 的 execute_refund.prepare（1682–1684）容許 B，1752–1753 將 B 查無視為首次送出。請退款原線依[原修正邊界](ux5-finance-restore-drill.md)處理並重驗六列。保留 strict xfail。供應商付款三個還原點均只送一次，借貸各 40，無真實出款。
+
+#### 同版驗收缺口
+
+- operational_acceptance_sha 未登錄。G17 仍失敗，須於修正合入後同一合格版本取得 hosted PG16 六列及獨立核驗。
+- ux_v5_acceptance_report 未登錄。DEV-30 的 Windows Edge 七組 denied、delivery、vendor、incident、privacy、returned、drill 本輪各組均未跑，逐圖獨審未做。待 DEV-30 工具及 UAT-DEV-28 定價轉頁回歸，收齊同版七組、負向結果及 PG16 證據。VM 未啟動瀏覽器或產品服務。
+- 權限矩陣、緊急處置、服務水準、備援目標、通報及保存政策仍待具名核定。真實外部接線與 provider 契約驗證另待，合成測試不作核定或外部通過證明。
+
+#### 整體回歸與防重界線
+
+上述分檔命令從本節執行版啟動，執行期間僅提交本文 `33ff407795812da34c4fc07a791d7aac826b01fb`。29 檔各自退出 0，Recovery 908 過、QA 24 過，合計 932 過、0 非預期失敗、1 預期失敗（上列 G17）、19 項 hosted 限定略過（治理 migration 1、持久化 10、還原 8）。`test_ux5_ops_subflow_behavior.py` 40 過、0 略過，含以下兩項。
+
+- test_cross_process_restart_replay_and_g17_side_effect_conservation 在 PG 160002 以 0010 及演練提案驗證合成簽署、出款、交付、開通非空基線不變。跨 PID 重讀與重播取得原報告，過期版本 412、不可用 409、重跑 0 次。
+- test_g_e02_a_restored_delivery_is_checked_with_the_provider_and_never_sent_again 驗證已接受及逾時兩種交付還原後均無重送。以上結果不能排除獨立財務還原的換鍵反例。
+
+在 33ff4077 執行 `python scripts/validate_docs.py` 通過，`python scripts/validate_contracts.py` 通過（359 操作、703 schemas、83 事件）。上述結果供 Claude 對 #780 新候選逐項獨審，非完整 CI 或營運驗收。
