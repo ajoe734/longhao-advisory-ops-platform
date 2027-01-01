@@ -1,3 +1,49 @@
+# UX5-BONUS-DEV-10｜正式模組回歸證據
+
+接回 [UX5-BONUS](../../../project/ux-v5-workpackets/UX5-BONUS.md) 的 UC-15-D、UC-15-G。下方 DEV-7 原始紀錄保留當時的十二項缺口，本節更新其中六項，另補拆分尾差。
+
+- 本卡分支 `codex/ux5-bonus-dev-10`，基準 `dfb28fdf5a08aae270936507728543cd2ff70bd9`。先在基準實跑六案，再加入兩個尾差入口案例。紅燈測試提交 `901c3a2570868068af871d3cc04e577426f06fc8` 僅動測試，兩個尾差案例可在該版直接重現。
+- 參考 [DEV-8 的修前與退修對照](../../../database/proposals/ux-v5/bonus/complete-flow-verification.md)（`9c7fd41f`）及同目錄 `complete-flow.patch`（舊基準 `8da16ff8`）。只接入七項。DEV-9 的 `8e8ea9e9` 隔離工具沒有參與本次執行。DEV 至 DEV-7 既有證據見下方歷史盤點。UX5-REFUND-DEV-8 另由原卡交付，本次以既有退款鏈及財會 QA 驗證相容性。
+- 本節實跑版本 `a05872b6ca9083184ec76bf74fa7358f530cb843`。後續僅補本檔收證。交審 SHA、PR 與快檢由本卡 handoff 綁定。Claude2 在同一候選首輪列全驗收內發現，完整 CI 與合併由候選流程記錄。
+- M12 指 [apps/api/src/modules/commissions](../../../apps/api/src/modules/commissions/)。[HTTP 六案](test_ux5_bonus_subflow_behavior.py) 沿用原測試名與原斷言，僅移除對應六個 `@product_gap`，另加強 G3、G4。通過正式 FastAPI 路由、合成角色、記憶體交易與 worker，僅在本地模擬財務來源與薪資回執，無真實款項。
+
+| 觸發與接回 | 基準實跑失敗輸出節錄 | 正式實作與驗證結果 |
+|---|---|---|
+| USER-11，W03／W05 | `preview_commissions` 及 `create_commission_run → run_calculation_job` 均在 `calculation.py:111` 報 `ValidationError: rounded marketing and sales shares exceed the base pool` | `compute_split` 先驗原分配，只修正一單位捨入超額。[尾差測試](../commissions/test_rounding_conservation.py) 確認 563 × 15% 得 84.45，行銷 25.34、業務 59.11、公司 0。兩種捨入、0／2 位、兩種衰減共 48,000 組守恆，7,544 組扣一單位。A/B 只有受影響側標記，試算無應付，重播與重算固定。 |
+| 例外批次，W03 | 上述錯誤使批次無法進入覆核 | `automation.TRACE_EXPLANATIONS` 解釋尾差。`_run_totals` 按認列計例外，混合批九列一例外。`_require_confirmed_splits` 阻擋核准，回 422 `policy_not_approved`。付款建批回 422 `run_not_approved`，無付款列、無核准事件，仍可檢視與退回。普通批次可由異人核准。[USER-11、BIZ-COM-05](../../../docs/18-decision-register.md) 記錄財務待確認。 |
+| G3，W04 | `rejected_entry_state='exported' despite accepted=False` | `_entry_state` 取該列受理結果，已受理才匯出，拒付與未知仍為 approved，已追調保留 adjusted。 |
+| G4，W04 | `status=409, code=entry_already_batched` | `create_commission_payout_batch` 先保留，`_available_awards` 組裝與覆核核對逐列淨額。第二批 202，只重編拒付列。核准時才更換已送出列索引，送出前退回仍指向第一批拒付列。第三批僅該列，成功回執不改原批。[三列測試](../commissions/test_contract_worker_http.py) 同時驗已受理、拒付及漏列未知，排隊、待核與送出後重建均 409。 |
+| G8，W05 | `status=200, state='approved', unresolved_parameters=['age_anchor', 'year3_assisted_marketing_rule']` | `approve_commission_policy` 檢查 `unresolved_parameters()` 全五項，任缺一項回 409 `policy_unresolved_rules`，保留草案。核准另改日期或池率回 `policy_content_mismatch`。[政策測試](../commissions/test_uat.py) 核對缺率不得以核定值補過。 |
+| G10，W01／W03 | `run2_status=202, entries_for_same_recognition=6 (expected 3)` | `_settling_recognitions` 以租戶和有效批次保留認列，換截止時間重送回 409，仍三列。整期排除已占用認列，明列重疊拒絕，相同輸入取回原批，新增收入不混進排隊批，被拒釋放後可重新結算。 |
+| G11，W05 | `status=202 accepted future policy effective_from=2028-01-01T00:00:00Z for period=2027-01-01..2027-02-01` | `_require_applicable` 比較 UTC 起含迄不含的完整結算期，差一微秒即回 422 `policy_not_approved`。較高版次生效後，舊版排隊批失敗且不寫分錄，已算批不得核准，退回後能改用新版。 |
+| G12，W05 | `status=200, state='approved', effective_from='2026-01-01T00:00:00.000000Z'` | `_guard_settled_periods` 對其他政策重疊已核准或匯出的期間回 409 `policy_not_approved`，禁止以一般參數附件追溯。相鄰期間可核准，不改舊分錄、政策、付款及 outbox。 |
+
+## DEV-10 重跑方式
+
+```bash
+export PYTHONPATH=.:apps/api/src
+gaps='gap_g3_ or gap_g4_ or gap_g8_ or gap_g10_ or gap_g11_ or gap_g12_'
+python3 -m pytest -q tests/modules/bonus --runxfail -k "$gaps" --tb=short
+python3 -m pytest -q tests/modules/commissions/test_rounding_conservation.py -k test_563 --tb=short
+python3 -m pytest -q tests/modules/bonus -k "$gaps" --tb=short
+python3 -m pytest -q --tb=short tests/modules/commissions
+python3 -m pytest -q --tb=short -rx tests/modules/bonus
+python3 -m pytest -q --tb=short tests/diagnostics/test_ux5_bonus_refund_chain.py
+python3 -m pytest -q --tb=short qa/test_ux_v4_finance.py
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/check_public_repository.py
+python3 scripts/validate_docs.py
+git diff --check dfb28fdf5a08aae270936507728543cd2ff70bd9 HEAD
+```
+
+- 前兩條 pytest 在修正前均退出 1，六個 SpecGap、兩個 ValidationError。原輸出在本卡工作樹 `.artifacts/UX5-BONUS-DEV-10/before-gaps.log`、`before-rounding.log`，上表保留每項關鍵行。修後六案常態重跑 6 passed、15 deselected，退出 0。
+- 四組回歸各退出 0，依序為 69 passed、15 passed 與 6 xfailed、2 passed、11 passed，合計 97 passed、6 xfailed、0 skipped。六個 xfail 僅限 G1、G2、G5、G6、G7、G9，未算通過。TestClient 有 Starlette 對 httpx 的棄用警告。
+- 產生器一致性、文件與空白檢查均退出 0。公開倉庫檢查在派工工作樹退出 1，唯一原因為既有未追蹤的 `apps/admin/node_modules` 絕對路徑連結。保留連結不入版，在同一 SHA 乾淨本機 clone 重跑退出 0，檢查 2,850 檔。原始結果同目錄 `a05872b6-*.log`。
+- 沿用既有 HTTP 欄位、事件及 `CommissionRun.recognition_ids`、`PayoutLine.accepted`。未改 API 產生檔、mocks、config、synthetic_seed、synthetic_projections、finance_control 或 migration。未驗 PostgreSQL 並行與部署，`0001_domains.sql` 的 `payout_line` 仍有租戶與分錄唯一鍵，持久化重編須由資料契約接回。未驗真實外部服務、瀏覽器或正式簽核。費率、品質門檻、尾差仍待具名核定。追溯差額報表需另訂契約。
+- 合併後由母卡等 UX5-SUBSCRIPTION 釋放共用檔，接回其餘六案及 S15.4／S15.5。未代登 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
+
+---
+
 # UX5-BONUS-DEV-7｜UC-15-D 與 UC-15-G 逐案行為驗證與缺口對照
 
 接回 [UX5-BONUS](../../../project/ux-v5-workpackets/UX5-BONUS.md) 第 4 節的 UC-15-D（獎金試算、獨立核准、發放及追調）與 UC-15-G（獎金政策 A/B 成本試算、補正與獨立核定），共八案。規格另據 [UC_15.txt](../../../docs/ux-v5/text/UC_15.txt)、[S15_4.txt](../../../docs/ux-v5/text/S15_4.txt) 與 [S15_5.txt](../../../docs/ux-v5/text/S15_5.txt)。
