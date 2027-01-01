@@ -118,3 +118,87 @@ class MergedReopenReviewerChangeTests(AcceptanceCollectionBoard):
         self.assertIsNotNone(merged_acceptance_resume_context(self.state(), self.before))
         result = self.resume()
         self.assertTrue(result.ok, result.error)
+
+    def assert_held(self, task, events, error="independently reviewed"):
+        board = self.state()
+        board["tasks"][0] = task
+        self.path.write_text(json.dumps(board))
+        self.log.write_text("".join(json.dumps(event) + "\n" for event in events))
+        self.assert_refused(self.resume, error)
+
+    def test_incomplete_or_same_delivery_is_never_released(self):
+        request = self.before["acceptance_review_request"]
+        for label, changes in {
+            "same candidate": {"candidate_sha": self.repair, "reviewed_sha": self.repair},
+            "same generation": {"candidate_generation": self.before["candidate_generation"]},
+            "same merge": {"merge_sha": self.before["merge_sha"]},
+            "other task": {"task_id": "OTHER"},
+            "wrong old review": {"reviewed_sha": self.repair},
+            "no ruling": {"state": "pending"},
+            "no resolution": {"resolution": " "},
+            "changed finding": {"reason": "Something else"},
+            "resolution changed": {"resolution": "Already fixed"},
+            "no evidence": {"evidence_ref": ""},
+            "invalid time": {"resolved_at": "yesterday"},
+            "late request": {"requested_at": self.time(5)},
+            "not the deciding reviewer": {"resolved_by": "Claude2"},
+            "Supervisor verdict": {"reviewer": "Supervisor", "resolved_by": "Supervisor"},
+            "failed collection": {"kind": "failed_evidence"},
+        }.items():
+            with self.subTest(label=label):
+                changed = {**request, **changes}
+                events = deepcopy(self.events)
+                if label not in {"changed finding", "resolution changed"}:
+                    for event in events:
+                        if event["type"] == "acceptance_review_resolved":
+                            event.update(request=changed, agent=changed["resolved_by"])
+                error = "pending acceptance review" if label == "no ruling" else "independently reviewed"
+                self.assert_held({**self.before, "acceptance_review_request": changed}, events, error)
+
+    def test_requires_qualified_new_reviewer_and_exact_receipts(self):
+        outcomes = self.before["worker_outcomes"]
+        handoff = self.before["candidate_review_handoff"]
+        for label, changes in {
+            "old owner alias": {"previous_owners": ["claude (legacy alias)"]},
+            "old owner seat": {"seat_fallbacks": [{"seat": "owner", "previous": "Claude", "current": OLD,
+                                                    "candidate_sha": self.candidate}]},
+            "former implementation": {"worker_outcomes": {**outcomes, "earlier": {
+                "role": "owner", "command": "progress", "candidate_sha": self.candidate, "agent": "claude"}}},
+            "no handoff": {"candidate_review_handoff": None},
+            "wrong branch": {"candidate_review_handoff": {**handoff, "candidate_branch": "other"}},
+            "wrong handoff generation": {"candidate_review_handoff": {**handoff, "candidate_generation": "old"}},
+            "CI mismatch": {"ci_sha": self.candidate},
+            "failed CI": {"ci_status": "failure"},
+            "failed full run": {"full_check_status": "failure"},
+            "stale approval": {"reviewed_sha": self.candidate},
+            "no approval": {"worker_outcomes": {"submit": outcomes["submit"]}},
+        }.items():
+            with self.subTest(label=label):
+                self.assert_held({**self.before, **changes}, self.events)
+        for key, value in (("role", "owner"), ("agent", "Supervisor"), ("outcome", "progress"),
+                           ("command", "note"), ("candidate_sha", self.candidate), ("candidate_generation", "old"),
+                           ("at", self.time(1)), ("at", self.time(2)), ("at", "invalid"), ("summary", "")):
+            with self.subTest(approval=(key, value)):
+                task = deepcopy(self.before)
+                task["worker_outcomes"]["approval"][key] = value
+                self.assert_held(task, self.events)
+        self.assert_held({**self.before, "eligible_agents": {"owner": [OLD], "reviewer": [REVIEWER]}},
+                         self.events, "independent reviewer")
+
+    def test_missing_or_unbound_audit_records_refuse_without_writes(self):
+        self.assertIsNotNone(merged_acceptance_resume_context(self.state(), self.before))
+        for kind in ("reassign", "acceptance_review_resolved", "candidate_handoff",
+                     "candidate_approved", "candidate_reconciled"):
+            with self.subTest(missing=kind):
+                self.assert_held(self.before, [event for event in self.events if event["type"] != kind])
+        for kind, changes in (
+            ("reassign", {"agent": OLD}), ("reassign", {"task_id": "OTHER"}),
+            ("reassign", {"type": "note"}), ("reassign", {"reviewer": REVIEWER}),
+            ("reassign", {"owner": "Claude2"}), ("reassign", {"ts": self.time(2)}),
+            ("reassign", {"ts": self.time(7)}), ("candidate_handoff", {"ts": self.time(1)}),
+            ("candidate_approved", {"agent": "Supervisor"}), ("candidate_reconciled", {"ts": self.time(1)}),
+            ("candidate_reconciled", {"ci_status": "failure"}), ("candidate_reconciled", {"merge_sha": self.merge}),
+        ):
+            with self.subTest(event=kind, changes=changes):
+                self.assert_held(self.before, [{**event, **changes} if event["type"] == kind else event
+                                               for event in self.events])
