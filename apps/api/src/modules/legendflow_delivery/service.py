@@ -539,9 +539,7 @@ class LegendflowDeliveryService:
         covered = None
         if not self._has_role(context, {"service_agent", "delivery_operator"}):
             self._authorize_staff(context, {"sales", "delivery_supervisor"})
-            if "delivery_supervisor" not in context.roles and not customer_id:
-                raise ForbiddenError("assigned customer required")
-            if self.history_authority is None:
+            if self.history_authority is None or ("delivery_supervisor" not in context.roles and not customer_id):
                 raise ForbiddenError("actor is not authorized for this operation")
             if customer_id is not None:
                 customer_id = require_uuid(customer_id, "customer_id")
@@ -634,10 +632,14 @@ class LegendflowDeliveryService:
                     items[message.id] = item
                     continue
                 projection = state.publications.get((context.tenant_id, message.publication_id))
-                item.update(purpose=message.purpose, report_version_id=message.rendered_asset_id,
-                            link_check_available=not message.is_notice and grant is None,
-                            publication_state=projection.state if projection else None,
-                            correction_publication_id=projection.correction_publication_id if projection else None)
+                # S08.1 pins the unscoped service-agent advice receipt. Operators
+                # also check original links directly from their delivery queue.
+                if (publication_id or customer_id or check_delivery_id or grant or message.is_notice
+                        or "delivery_operator" in context.roles):
+                    item.update(purpose=message.purpose, report_version_id=message.rendered_asset_id,
+                                link_check_available=not message.is_notice and grant is None,
+                                publication_state=projection.state if projection else None,
+                                correction_publication_id=projection.correction_publication_id if projection else None)
                 if message.id in checks:
                     item["entitlement_checked_at"] = wire_time(checks[message.id])
                 item.update(entitlement_id=message.entitlement_id,

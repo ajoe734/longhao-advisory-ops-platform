@@ -25,6 +25,7 @@ const first = {
 const other = { ...first, id: crypto.randomUUID(), customer_id: "bbb00000-0000-4000-8000-000000000002", state: "delivered", allowed_actions: [],
   last_error_code: null, receipts: [{ id: "receipt-1", state: "read", applied: true, asset_id: "evidence-1" }] };
 const commands = [];
+const receiptReads = [];
 const fetcher = async (url, init) => {
   if (init.method === "POST") {
     commands.push({ url, init });
@@ -32,6 +33,7 @@ const fetcher = async (url, init) => {
   }
   if (url.includes("/publications?")) return Response.json({ items: [publication], as_of: now });
   assert.match(url, /\/deliveries\?/);
+  receiptReads.push(url);
   if (url.includes("cursor=")) {
     assert.equal(new URL(url, window.location).searchParams.get("as_of"), now);
     return Response.json({ items: [other], as_of: now });
@@ -58,6 +60,8 @@ assert.equal(window.location.hash, "#/deliveries?publication=" + publication.id)
 root.render(createElement(DeliveriesScreen, { ...props, search: window.location.hash.split("?")[1] }));
 const detail = "查看原始回執與對帳";
 await wait(() => buttons(detail).length === 2);
+assert.deepEqual(receiptReads, ["/api/v1/deliveries?limit=50",
+  "/api/v1/deliveries?" + new URLSearchParams({ limit: "50", cursor: "next", as_of: now })]);
 assert.doesNotMatch(document.body.textContent, /unrelated/);
 enter(document.querySelector("input"), "bbb");
 await wait(() => buttons(detail).length === 1);

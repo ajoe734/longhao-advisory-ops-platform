@@ -42,6 +42,13 @@ def test_crm_assignment_required_on_each_request(delivery_host):
     assert row["customer_id"] == customer and row["adoption_status"] == "unknown"
     assert row["allowed_actions"] == [] and "receipts" not in row
     assert seed.client.get(URL, headers=_auth("sales")).status_code == 403
+    # After an identity switch on S08.1 even an assigned salesperson needs
+    # an explicit customer. Preserve the public refusal and its reference.
+    for query in ("?limit=50", "?customer_id=", "?publication_id=" + row["publication_id"]):
+        denied = seed.client.get(URL + query, headers=_auth("sales"))
+        assert denied.status_code == 403 and denied.json()["code"] == "forbidden"
+        assert denied.json()["detail"] == "actor is not authorized for this operation"
+        assert denied.json()["correlation_id"] and customer not in denied.text and row["id"] not in denied.text
     assert seed.client.get(url, headers=_auth("sales-2")).status_code == 403
     assert seed.client.get(url + "&check_delivery_id=" + row["id"], headers=_auth("sales")).status_code == 403
     assign_owner(seed, customer, "sales-2")
@@ -104,6 +111,27 @@ def test_adoption_comes_only_from_the_recipient_and_exact_published_version(deli
     for status in ("adopted", "not_adopted"):
         version = seed.call("member-b", "POST", path, {"adoption": status}, etag=version).etag
         assert read()["adoption_status"] == status
+
+
+def test_service_receipt_and_scoped_original_are_distinct(m09, service_agent, operator):
+    set_entitlement(m09)
+    publication = seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    receipt, = service.list_deliveries(service_agent).data["items"]
+    fields = {"purpose", "report_version_id", "link_check_available", "publication_state", "correction_publication_id"}
+    assert fields.isdisjoint(receipt)
+    assert "receipts" in receipt and "entitlement_id" in receipt
+    for actor, scope in ((service_agent, {"customer_id": receipt["customer_id"]}),
+                         (service_agent, {"publication_id": receipt["publication_id"]}), (operator, {})):
+        scoped, = service.list_deliveries(actor, **scope).data["items"]
+        actions = ["reconcile_delivery"] if actor == operator else []
+        assert {key: value for key, value in scoped.items() if key not in fields} == {**receipt, "allowed_actions": actions}
+        assert fields <= scoped.keys() and scoped["link_check_available"] is True
+        assert scoped["report_version_id"] == publication.report_version_id
+    checked, = service.list_deliveries(service_agent, check_delivery_id=receipt["id"]).data["items"]
+    assert checked["link_status"] == "readable" and checked["link_checked_at"] == wire_time(NOW)
+    assert checked["report_version_id"] == publication.report_version_id
 
 
 def test_history_contract_roles_and_query():

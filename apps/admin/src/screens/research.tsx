@@ -447,18 +447,26 @@ const deliverySessions = new WeakMap<object, ReturnType<typeof deliverySession>>
 
 export function DeliveriesScreen(props: ScreenProps) {
   const roles = props.identity?.roles ?? [];
-  if (roles.includes("sales") && !roles.some(role => ["service_agent", "delivery_operator", "delivery_supervisor"].includes(role))
-    && !new URLSearchParams(props.search).get("customer_id")) {
+  const params = new URLSearchParams(props.search);
+  const missingCustomer = roles.includes("sales") && !params.get("customer_id") &&
+    !roles.some(role => ["service_agent", "delivery_operator", "delivery_supervisor"].includes(role));
+  // A role switch within a publication must show the server's refusal reference.
+  // There is no standalone sales queue.
+  if (missingCustomer && !params.get("publication")) {
     return <StatePanel kind="denied" title="請從本人負責的客戶開啟交付紀錄" reference="客戶 360" />;
   }
-  return <DeliveryWorkspace key={JSON.stringify([props.identity?.key, props.identity?.actor_id, props.search])} {...props} />;
+  return <DeliveryWorkspace key={JSON.stringify([props.identity?.key, props.identity?.actor_id, props.search])}
+    {...props} missingCustomer={missingCustomer} />;
 }
 
-function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
+function DeliveryWorkspace({ fetcher, search, identity, missingCustomer }: ScreenProps & { missingCustomer: boolean }) {
   const params = new URLSearchParams(search);
   const publication = params.get("publication");
   const original = params.get("delivery");
-  const customer = params.get("customer_id");
+  // The S08.1 publication route uses the original receipt request and local
+  // publication filter. Scoped reads opt into the server's history projection.
+  const customer = params.get("customer_id") || (identity?.roles.some(role =>
+    role === "delivery_operator" || role === "delivery_supervisor") ? null : undefined);
   const [member, setMember] = useState("");
   const [filter, setFilter] = useState("");
   const [selectedId, setSelectedId] = useState(original);
@@ -475,6 +483,7 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
     setUpdating(true);
     api.listDeliveries(publication, original, customer).then(page => {
       if (!live) return;
+      if (missingCustomer) return setState({ kind: "denied" });
       setState(original && !page.items.length
         ? { kind: "empty", message: "目前查無這筆交付，請返回原工作清單確認。" }
         : { kind: "ready", value: page });
@@ -489,7 +498,7 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
       });
     }).finally(() => { if (live) setUpdating(false); });
     return () => { live = false; };
-  }, [api, original, publication, customer, revision, refresh]);
+  }, [api, original, publication, customer, missingCustomer, revision, refresh]);
 
   const page = state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
   const members = page?.items.filter(row => row.customer_id.toLowerCase().startsWith(member.trim().toLowerCase())) ?? [];
@@ -540,6 +549,11 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
       onClear={() => { setMember(""); setFilter(""); setSelectedId(original); }} />
     {selected?.state === "suppressed" && selected.last_error_code?.startsWith("entitlement_") &&
       <p>權益檢查時點：{formatTime(selected.entitlement_checked_at)}</p>}
+    {selected && !customer && identity?.roles.includes("service_agent") && selected.link_check_available === undefined &&
+      <button type="button" disabled={updating || state.kind !== "ready"}
+        onClick={() => navigate(`/deliveries?${new URLSearchParams({
+          publication: selected.publication_id, customer_id: selected.customer_id, delivery: selected.id,
+        })}`)}>開啟原交付與連結查核</button>}
     {selected && !updating && state.kind === "ready" && checked?.row === selected &&
       <p role="status">原報告連結檢查時點：{formatTime(checked.at)}</p>}
     {selected && <RedriveReconciliation key={JSON.stringify([recoveryKey(selected), selected.version, selected.dead_letter?.event_id])}
