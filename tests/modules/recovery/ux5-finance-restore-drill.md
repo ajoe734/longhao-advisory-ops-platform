@@ -121,7 +121,7 @@
 | `tests/modules/finance`、`contracts_entitlements` | 0 | 183 / 0 / 0 / 0 |
 | `python3 scripts/recovery_drill.py --source finance` | 0 | `status=passed`，`refund_duplicate_detected=false` |
 
-`ux5_ledger` 與 `ux5_subscription` 有同名測試檔，放在同一程序會在收集時報錯，須分開執行。本機未跑 `run_quick_checks.py`，同 SHA 快檢以 PR 的 hosted 結果為準。
+`ux5_ledger` 與 `ux5_subscription` 有同名測試檔，放在同一程序會在收集時報錯，須分開執行。本機另跑 `scripts/run_quick_checks.py --base origin/dev --candidate HEAD`，版本 `ea1e6150c1c112703ccc1abaeea9cfd6139945c6`，**整體退出 1**。34 組中 33 組通過，`finance` 組 91 過、1 敗、2 錯。失敗點是 `test_a_stopped_database_is_an_outage_and_not_an_empty_list` 重啟 PostgreSQL 時 `pg_ctl start` 失敗，另兩個錯誤是資料庫未啟動的連帶結果。該組測試與其產品碼均不在本卡變更內，同 SHA 單獨重跑 94 過、退出 0。當時的伺服器日誌已隨暫存目錄清除，根因未證實。同 SHA 快檢以 PR 的 hosted 結果為準。
 
 退款的 12 項 xfail 是母卡既有待辦（G2 至 G22），本卡未增減。
 
