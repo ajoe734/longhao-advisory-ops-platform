@@ -98,6 +98,22 @@ F1 的兩組預定選案已用 `test_separate_capture_and_verify_without_runtime
 
 重現 F3、F4 使用退修版 `test_shared_journeys` 產生的合成 `journeys-world.json`。F3 在目標節點增加紀錄後，同步後續 before、after、恢復樣本與事件位置，重算各節點摘要再呼叫 `journey_checks`。複製事件時給予新的 event_id，舊版沒有 M12.outbox 時僅同步已存在的計數。F4 在通過摘要檢查後逐列替換 status 或 actor，分別呼叫正式 `JourneyEvidence.check` 後還原。修正版分別由 `test_resealed_extra_commit`、`test_each_extra_effect`、`test_event_replacement_at_constant_total`、`test_one_adjustment_cannot_replace_another` 與 `test_each_http_original` 回歸。
 
+#### DEV-29 續查 F1 的重複款原件（驗收 1 至 6）
+
+基準 `a862e8e7b8a7feaef4324c571fd0a33d3119e39c`。前次推送 `2585587d3de0b2c0eb9a38bc6606157f12fd60c8`，本節程式及測試版 `70557736345ad8044845ceaec69a6b8da67973c8`。這是針對 Claude 首輪 F1 及來源關聯的補驗，尚未再次交審。
+
+| 觸發與依據 | 舊版重現 | 修正與證據 |
+| --- | --- | --- |
+| E2E-05 缺歷史雙收。M14 的 `traceability.has_retained_payment` 先核對全額、發票行、未稅額和稅額，部分金額也會被拒 | `2585587d` 的 `JourneyWorld.dispute` 只申請 1 元，無法區分這兩種拒絕原因 | 在 `subscription` 後、`revenue` 前加 `duplicate_charge`。從付款 trace 讀到原款 36,000 TWD，按發票未稅 34,285.71 及稅 1,714.29 試算，HTTP 200。帶回試算摘要申請時為 409 `duplicate_payment_unverified`。覆核人重讀付款與契約人員重讀權益均為 200，原付款及權益不變，只增加 M14 三筆與 M02 一筆稽核，無退款、分錄、事件或出款。保留後續 1 元拒絕及拒付重播。全額節點和該鏈都為 BLOCKED |
+| 預覽與送件一起換成其他付款、契約、客戶、發票行、金額或稅額，或改掉送件的試算摘要 | 在 `2585587d` 跑 `test_shared_journeys` 保留 `originals0`。以本版 `test_duplicate_rejects_wrong_source` 對舊版 `dispute` 逐項改動，連同試算及節點摘要重算後送舊版 `journey_checks`，七項仍回空，拒收斷言退出 1 | `JourneyEvidence.check_duplicate_request` 從同輪已收款交易及發票重建分配，核對原件、試算摘要和送件。正式 `verify` 拒收兩個節點各七種換件。單選 E2E-05 另依上方 TestClient 方法核對，10 節點、231 筆 HTTP、55 個事件、退款畫面原件 GET 200、無節點違規，退出 0 |
+| 必要 CI 的選案和失敗原件 | 實跑 `test_candidate_matrix_missing_runtime` 的工作流步驟，Chrome 和 Edge refund 均選五項。僅提供 Git 時皆停在 `run.py exit 2`，紀錄缺少獨立重驗 | **F1 仍待 CI 配套**。本卡不改工作流。由 Supervisor 協調上述四項與七鏈分開收證，並同步 `test_runner.py`。現有 `test_ci_integration.py::test_the_merge_gate_lists_exactly_the_full_check_jobs` 會核對每個矩陣名稱，七鏈若新增在同一矩陣，也會成為必要檢查，須另行收證。保留兩個真實退出碼及各輪原件 |
+
+沿用上方環境設定，測試全程未開埠。窄範圍 `python3 -m pytest -q "$U/test_journeys.py" -k 'duplicate or shared_journeys or browser_interrupted' --tb=short -x` 為 80 過，退出 0。七鏈合成宿主加 jsdom 共 28 節點、582 筆 HTTP、135 個事件，無節點違規。以同輪 `test_duplicate_requires_full_invoice_and_preserves_service` 產生的格式樣本和原摘要獨立執行 `receipt.py`（`--channel chrome --run-id offline`，依序指定七鏈，工具與產品皆為本節程式版），4 PASS、0 FAIL、3 BLOCKED、348 NOT_RUN，退出 2。E2E-03、05、07 的限制與模組回交如上。
+
+依上方指令執行 `python3 -m pytest -q "$U" tests/test_verify_ci_same_base.py --tb=short`，JUnit 共 3,298 過、0 敗、0 錯誤、0 略過，退出 0。含 `test_journeys.py` 1,785 過、`test_runner.py` 39 過、`test_receipt.py` 51 過、`test_ci_integration.py` 50 過、同基準 158 過。Foundation 與 UX4 另 33 過，19 個 mjs 語法檢查通過，均退出 0。兩輪 pytest 各有一則 Starlette TestClient 棄用警告。
+
+瀏覽器資訊和 PNG 為離線樣本，完整 hosted CI、Windows 實機、外部依賴、獨審與母卡驗收均未取得。
+
 ## 離線檢查
 
 在 repo 根目錄使用 Python 3.12、requirements-dev.txt、apps/api 的依賴、Node 22.23.5 及 apps/admin 的開發相依（含 Vite、React、jsdom）。CI 接線回歸使用 Linux、Bash 和 Git。下列測試無須瀏覽器或開埠。兩個 UAT 目錄有同名測試檔，分開執行。
