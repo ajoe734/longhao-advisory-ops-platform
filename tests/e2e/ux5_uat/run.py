@@ -2105,6 +2105,68 @@ class JourneyWorld:
         self.events = json.loads(json.dumps(list(world.events), default=str))
         self.failures = len(world.failures)
 
+    def sync_original(self, customer, rid, path):
+        from unittest.mock import patch
+        from tests.modules.customer_identity_application.test_ux5_profile_subflow_behavior import missing
+
+        h = self.h
+        original = h.call
+        ref, files = missing()
+
+        def send(actor, verb, route, body):
+            return original(actor, verb, route, {**body, **files})
+
+        with patch.object(h, "call", send):
+            h.website("member-a", customer, rid, 1, horizon="三年", purpose="五年後退休")
+        event = self.current["http"][-1]["request"]
+        h.call("cms-operator", "POST", path + "/sync-investigations",
+               {"reason_code": "local_copy_missing"}, etag='"1"')
+        for restored in (False, True):
+            if restored:
+                self.world.register_asset("合成原檔還原", asset_id=ref, content="合成原檔")
+            h.call("legendflow-adapter", "POST", "/webhooks/legendflow/registrations", event)
+            h.call("cms-operator", "GET", path + "/review")
+
+    def match_offer(self, member):
+        from unittest.mock import patch
+        from modules.matching.synthetic import SyntheticMatchingInputs
+
+        h = self.h
+        inputs = h.service("M03", "matching_inputs")
+        receipt.require(isinstance(getattr(inputs, "base", inputs), SyntheticMatchingInputs), "matching fixture is not synthetic")
+        catalog, profile = inputs.set_catalog, inputs.set_profile_facts
+        hold = {}
+
+        def options(listings, prices):
+            excluded = replace(listings[0], portfolio_ref="excluded-synthetic", risk_level="high")
+            price = replace(prices[0], portfolio_ref=excluded.portfolio_ref)
+            hold.update(listings=(*listings, excluded), prices=(*prices, price))
+            catalog((excluded,), (price,))
+
+        def facts(*args, **kwargs):
+            profile(*args, **kwargs)
+            self.world.tick()
+            path = "/member/portfolio-matching"
+            view = h.call(member, "GET", path)
+            h.call(member, "POST", path + "/selection", dict(action="select", portfolio_refs=["excluded-synthetic"]),
+                   etag=view.etag, expect=(409,))
+            h.call("contract-operator", "GET", f'/customers/{self.ids["customer"]}/entitlements')
+            catalog(hold["listings"], hold["prices"])
+
+        call = h.call
+
+        def select(actor, method, path, body=None, **kwargs):
+            if path != "/member/portfolio-matching/selection" or body["portfolio_refs"] != [self.ids["portfolio"]]:
+                return call(actor, method, path, body, **kwargs)
+            key = str(uuid4())
+            call(actor, method, path, body, key=key, **kwargs)
+            call(member, "GET", "/member/portfolio-matching")
+            return call(actor, method, path, body, key=key, **kwargs)
+
+        with patch.object(inputs, "set_catalog", options), patch.object(inputs, "set_profile_facts", facts), \
+                patch.object(h, "call", select):
+            return h.start_model_subscription(member, self.primary, (self.ids["portfolio"],))[0]
+
     def registration(self):
         h = self.h
         h.call("entitlement-service", "GET", "/compliance/service-gates")
@@ -2112,7 +2174,7 @@ class JourneyWorld:
         customer = self.ids["customer"] = h.create_customer("member-a", "合成驗收甲", "+886900000516")
         rid = self.ids["registration"] = str(uuid4())
         path = "/legendflow/registrations/" + rid
-        h.website("member-a", customer, rid, 1, horizon="三年", purpose="五年後退休")
+        self.sync_original(customer, rid, path)
         h.call("cms-operator", "GET", path + "/review")
         h.call("cms-operator", "POST", path + "/reviews", dict(conclusion="not_accepted",
                item_codes=["horizon"], reason_code="期限與用途矛盾"), etag='"1"')
@@ -2165,7 +2227,7 @@ class JourneyWorld:
         h, member, customer = self.h, "member-a", self.ids["customer"]
         h.now = datetime.now(timezone.utc)
         if model:
-            initial = h.start_model_subscription(member, self.primary, (self.ids["portfolio"],))[0]
+            initial = self.match_offer(member)
             package, sha = h.model_package_id, h.model_package_sha256
         else:
             initial = h.call(member, "POST", "/subscriptions/applications", {"plan_id": "standard_member"}).body
@@ -2413,6 +2475,26 @@ class JourneyWorld:
         s.call("member-a", "GET", "/member/feed")
         s.call("member-a", "GET", f'/member/reports/{self.ids["report"]}/access')
         s.call("member-b", "GET", f'/member/reports/{self.ids["report"]}/access', expect=(403, 404))
+
+    def common_access(self):
+        from unittest.mock import patch
+        from tests.modules.legendflow_delivery.test_ux5_common_report_access import _version, SyntheticCommonAuthority
+
+        s = self.s
+        secondary = self.h.onboard_active_standard("member-b", "合成驗收乙", "+886900000517")
+        self.ids["reader"] = secondary["customer_id"]
+        s.call("contract-operator", "GET", f'/customers/{self.ids["reader"]}/entitlements')
+        version = _version(s, self.ids["report"])
+        path = f"/member/reports/{version.id}/access"
+        s.call("member-b", "GET", path, expect=(403,))
+        authority = SyntheticCommonAuthority(self.world, version)
+        with patch.dict(self.world.modules["M07"].services, common_report_authority=authority):
+            for actor in ("member-a", "member-b"):
+                s.call(actor, "GET", path)
+                s.call(actor, "GET", "/member/feed")
+        s.call("member-b", "GET", path, expect=(403,))
+        s.call("member-a", "GET", path)
+        s.call("delivery-operator", "GET", "/deliveries")
 
     def service(self):
         from qa.test_ux_v4_service import AGENT, SUPERVISOR, MEMBER, handoff, detail, open_case

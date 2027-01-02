@@ -3151,7 +3151,7 @@ def main():
 # journeys need its originals. A screen probe never supplies a journey node.
 JOURNEYS = {
     "E2E-01": ("registration", "subscription", "matching"),
-    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery"),
+    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery", "common_access"),
     "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "contribution"),
     "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature", "delivery", "service", "advisory"),
     "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
@@ -3161,8 +3161,9 @@ JOURNEYS = {
 }
 # A successful node has a closed transcript, including rejected commands and
 # independent readbacks. Refund adds two POSTs per original commission adjustment.
-EXCHANGES = dict(registration=20, opportunity=20, subscription=39, revenue=20, matching=43,
-                 advice_request=10, research=49, signature=10, delivery=16, service=45, advisory=9, screening=13, control=26,
+EXCHANGES = dict(registration=25, opportunity=20, subscription=39, revenue=20, matching=48,
+                 advice_request=10, research=49, signature=10, delivery=16, common_access=36,
+                 service=45, advisory=9, screening=13, control=26,
                  refund=32, contribution=5, termination=26, dispute=6, material=13, departure=10, audit=16)
 NODE_ORDER = tuple(EXCHANGES)
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
@@ -3330,8 +3331,21 @@ class JourneyEvidence:
 
     def registration(self):
         rid = self.ids["registration"]
-        versions = self.rows("/webhooks/legendflow/registrations")
+        missing, waiting, restored, revision = self.rows("/webhooks/legendflow/registrations")
+        versions = (restored, revision)
         view = self.final
+        opened = self.one(f"/legendflow/registrations/{rid}/sync-investigations", "POST")["body"]
+        resolved, = view["investigations"]
+        original, = missing["request"]["attachments"]
+        require(missing["request"] == waiting["request"] == restored["request"]
+                and all(r["actor"] == "legendflow-adapter" and r["status"] == 202
+                        and r["body"]["state"] == "attachment_unreadable" for r in (missing, waiting))
+                and opened["source_event_id"] == restored["request"]["event_id"]
+                and opened["id"] == resolved["id"] and resolved["state"] == "repaired"
+                and restored["body"]["state"] == "validated"
+                and restored["body"]["attachments"][0]["state"] == "readable"
+                and all(restored["body"]["attachments"][0][k] == original[k] for k in ("asset_id", "sha256")),
+                "missing original attachment recovery")
         require(view["customer_id"] == self.ids["customer"] == self.one("/customers", "POST")["body"]["id"]
                 and view["registration_id"] == rid and view["review_state"] == "checked"
                 and [r["conclusion"] for r in view["reviews"]] == ["not_accepted", "accepted"]
@@ -3356,7 +3370,17 @@ class JourneyEvidence:
         initial = self.one("/subscriptions/applications", "POST")
         app = initial["body"]["application_id"]
         if model:
-            selection = self.one("/member/portfolio-matching/selection", "POST")
+            denied, selection, replay = self.rows("/member/portfolio-matching/selection")
+            unavailable, available, readback = self.rows("/member/portfolio-matching")
+            replay_pair(selection, replay)
+            require(unavailable["body"]["state"] == "no_match" and unavailable["body"]["candidates"] == []
+                    and denied["status"] == 409 and denied["body"]["code"] == "matching_selection_ineligible"
+                    and denied["version"] == unavailable["etag"] and available["etag"] == selection["version"]
+                    and readback["body"]["handoff_id"] == selection["body"]["handoff_id"]
+                    and readback["events"] == replay["events"]
+                    and self.rights() == [{self.ids["contract"]: "active"},
+                                          {self.ids["contract"]: "active", contract: "active"}],
+                    "failed upgrade changed rights or matching replay")
             require(selection["body"]["handoff_id"] == initial["request"]["handoff_id"]
                     and selection["request"]["portfolio_refs"] == [self.ids["portfolio"]]
                     and initial["request"]["preceding_contract_id"] == self.ids["contract"], "wrong matching handoff")
@@ -3681,6 +3705,30 @@ class JourneyEvidence:
                 and access["body"]["content_sha256"] == self.nodes["signature"]["http"][0]["request"]["report_content_sha256"]
                 and feed["report_version_ids"] == [report] and denied["actor"] == "member-b"
                 and denied["status"] in (403, 404) and "content_sha256" not in denied["body"], "wrong recipient or basis")
+
+    def common_access(self):
+        reader, report = self.ids["reader"], self.ids["report"]
+        right, = self.one(f"/customers/{reader}/entitlements")["body"]["items"]
+        denied, a, b, withdrawn, current = self.rows(f"/member/reports/{report}/access")
+        first, second = self.rows("/member/feed")
+        delivered, = self.one("/deliveries")["body"]["items"]
+        publish = self.nodes["signature"]["http"][0]["request"]
+        require(reader == self.one("/customers", "POST")["body"]["id"] == right["customer_id"] != self.ids["customer"]
+                and right["state"] == "active" and right["service_code"] == "RESEARCH_ACCESS"
+                and right["contract_id"] == self.one("/finance/invoices", "POST")["request"]["contract_id"]
+                and a["actor"] == current["actor"] == first["actor"] == "member-a"
+                and denied["actor"] == b["actor"] == withdrawn["actor"] == second["actor"] == "member-b"
+                and all(r["status"] == 403 and r["body"]["code"] == "report_access_not_entitled"
+                        and "content_sha256" not in r["body"] for r in (denied, withdrawn))
+                and all(r["status"] == 200 and r["body"]["report_version_id"] == report
+                        and r["body"]["content_sha256"] == publish["report_content_sha256"] for r in (a, b, current))
+                and len({r["body"]["audit_access_id"] for r in (a, b, current)}) == 3
+                and first["body"]["items"][0]["publication_id"] == self.ids["publication"]
+                and second["status"] == 200 and second["body"]["items"] == []
+                and delivered["id"] == self.ids["delivery"] and delivered["customer_id"] == self.ids["customer"]
+                and delivered["state"] == "delivered", "shared reading confused with private delivery")
+        self.delta(**{"M02.contracts": 1, "M02.entitlements": 1, "M14.payments": 1,
+                      "M07.signatures": 0, "M08.publications": 0})
 
     def service(self):
         case = self.ids["case"]
