@@ -508,7 +508,9 @@ function DeliveryWorkspace({ fetcher, search, identity, missingCustomer }: Scree
   // detail until the operator changes filters or selects another member.
   const selected: DatedDelivery | undefined = members.find(row => row.id === selectedId);
   const [checked, setChecked] = useState<{ row: Delivery; at: string }>();
-  useEffect(() => {
+  // The first click on an enabled check captures the current listeners.
+  // Subscribe before paint, including when a scoped route preselects the row.
+  useLayoutEffect(() => {
     setChecked(undefined);
     if (!selected || updating || state.kind !== "ready") return;
     const observe = (row?: DatedDelivery) => setChecked(row?.link_checked_at && sameDelivery(selected, row) &&

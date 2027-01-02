@@ -24,6 +24,7 @@ const first = {
 };
 const other = { ...first, id: crypto.randomUUID(), customer_id: "bbb00000-0000-4000-8000-000000000002", state: "delivered", allowed_actions: [],
   last_error_code: null, receipts: [{ id: "receipt-1", state: "read", applied: true, asset_id: "evidence-1" }] };
+const scoped = { ...other, purpose: "service", report_version_id: publication.report_version_id, link_check_available: true };
 const commands = [];
 const receiptReads = [];
 const fetcher = async (url, init) => {
@@ -32,8 +33,13 @@ const fetcher = async (url, init) => {
     return Response.json(first);
   }
   if (url.includes("/publications?")) return Response.json({ items: [publication], as_of: now });
+  if (url === "/api/v1/publications/" + publication.id) return Response.json(publication);
   assert.match(url, /\/deliveries\?/);
   receiptReads.push(url);
+  if (url.includes("check_delivery_id=")) {
+    return Response.json({ items: [{ ...scoped, link_status: "not_entitled", link_checked_at: now }], as_of: now });
+  }
+  if (url.includes("customer_id=")) return Response.json({ items: [scoped], as_of: now });
   if (url.includes("cursor=")) {
     assert.equal(new URL(url, window.location).searchParams.get("as_of"), now);
     return Response.json({ items: [other], as_of: now });
@@ -68,6 +74,28 @@ await wait(() => buttons(detail).length === 1);
 buttons(detail)[0].click();
 await wait(() => document.body.textContent.includes("evidence-1"));
 assert.equal(buttons("查詢供應商並對帳")[0].disabled, true);
+// The ordinary receipt has no check grant. Reopen just this delivery,
+// then require an explicit check before showing a result or time.
+assert.equal(buttons("查核原報告連結").length, 0);
+buttons("開啟原交付與連結查核")[0].click();
+assert.equal(window.location.hash, "#/deliveries?" + new URLSearchParams({
+  publication: publication.id, customer_id: other.customer_id, delivery: other.id,
+}));
+root.render(createElement(DeliveriesScreen, { ...props, search: window.location.hash.split("?")[1] }));
+await wait(() => buttons("查核原報告連結").length === 1 && !buttons("查核原報告連結")[0].disabled);
+assert.equal(receiptReads.length, 3);
+assert.equal(receiptReads[2], "/api/v1/deliveries?" + new URLSearchParams({
+  limit: "50", publication_id: publication.id, customer_id: other.customer_id,
+}));
+assert.doesNotMatch(document.body.textContent, /原報告連結檢查時點/);
+buttons("查核原報告連結")[0].click();
+await wait(() => document.body.textContent.includes("舊連結權益不足"));
+assert.match(document.body.textContent, /原報告連結檢查時點/);
+assert.equal(receiptReads.length, 4);
+assert.equal(receiptReads[3], "/api/v1/deliveries?" + new URLSearchParams({
+  check_delivery_id: other.id, publication_id: publication.id,
+}));
+assert.equal(commands.length, 0);
 root.render(createElement(DeliveriesScreen, { ...props, key: "operator", identity: staff("delivery_operator"), search: "?delivery=" + first.id }));
 await wait(() => document.querySelector("#m09-reason") && document.body.textContent.includes(first.id));
 assert.match(document.body.textContent, /provider_result_unknown/);
