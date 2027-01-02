@@ -171,6 +171,34 @@ class Controls:
         port = self.s.service("M11", "restriction")
         (port.restrict if on else port.clear)(self.s.world.tenant_id, customer)
 
+    def redevelopment(self):
+        """Prepare a separate case after claim. Never credit this setup as a UI creation."""
+        cases, desk = self.cases, self.s
+        self.configuration = cases.seed_configuration(desk)
+        self.business = cases.seed_business_configuration(desk)
+        self.first = cases.onboard_customer(desk, self.configuration, "member-a", "合成客戶甲",
+                                            "+886900000101", salesperson="sales")
+        customer = self.first["customer_id"]
+        desk.assign(customer, "sales")
+        self.depart("sales")
+        _, path, etag = desk.available(customer)
+        seller = "sales-2"
+        desk.call(seller, "POST", path, desk.pool_claim(seller), etag=etag)
+        opened = desk.call(seller, "POST", "/crm/opportunities", {
+            "customer_id": customer, "type": "reactivation", "service_code": cases.synthetic_seed.SERVICE_CODE,
+            "reason_code": "pool_redevelopment", "owner_id": desk.actor(seller),
+            "due_at": cases.iso(desk.now + timedelta(days=5))})
+        return dict(customer=customer, seller=seller, opportunity_id=opened.body["id"],
+                    previous=self.first["contract_id"], notes=desk.asset("合成需求面談").asset_id,
+                    reply=desk.asset("合成客戶回應").asset_id)
+
+    def renewal(self):
+        self.s.now = datetime.now(timezone.utc)
+        second = self.cases.onboard_customer(self.s, self.configuration, "member-a", "合成客戶甲", "+886900000101")
+        require(second["customer_id"] == self.first["customer_id"] and
+                second["contract_id"] != self.first["contract_id"], "distinct contract for same customer")
+        return {key: second[key] for key in ("application_id", "contract_id", "contract_service_id", "payment_id")}
+
     def prepare(self, scene):
         desk = self.s
         if scene in ("claim", "race", "coverage", "draftPool", "restricted"):
@@ -185,6 +213,8 @@ class Controls:
             if scene in ("draftPool", "coverage"):
                 desk.assign(customer, "sales")
             return dict(customer=customer, policy="company_pool_lapse:1")
+        if scene == "redevelop":
+            return self.redevelopment()
         if scene == "self":
             return dict(customer=self.member())
         if scene == "compare":
@@ -306,7 +336,7 @@ def bridge():
             message = json.loads(line)
             if "control" in message:
                 require(message["control"] in {"prepare", "next_batch", "pay", "feed", "staffing", "consent",
-                                                "restrict", "comparable", "grow_sample"}, "fixture")
+                                                "restrict", "comparable", "grow_sample", "renewal"}, "fixture")
                 seen = len(desk.log)
                 setup.clear()
                 client.event_hooks["response"].append(record_setup)

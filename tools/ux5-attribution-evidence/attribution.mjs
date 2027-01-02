@@ -22,7 +22,7 @@ const scenes = {
   C: "deal deal dispute award entries rival payment refund",
   D: "mature mature mature mature mature mature mature small",
   E: "compare excluded rule rule schedule compare sample schedule",
-  F: "self coverage draftPool restricted claim claim award coverage draftPool restricted race claim",
+  F: "self coverage draftPool restricted claim redevelop redevelop coverage draftPool restricted race claim",
 };
 const screens = {
   "S12.1": "preview excluded release returnList excluded capacity departure correct outage",
@@ -124,12 +124,12 @@ export function assess(item,t,traces={}) {
     c.method==="GET" && c.status===200 && c.via===via);
   const last = (...args)=>response(reads(...args).at(-1));
   const visible = (...words)=>textAt(shot,...words);
-  check("同一角色、路由與可見錨點",()=>shot.role===role && (shot.path===path || scene==="assign" && shot.path===funnel || scene==="returnList" && shot.path===board) && shots.every((s,i)=>
+  check("同一角色、路由與可見錨點",()=>(shot.role===role || scene==="redevelop" && shot.role===manager) && (shot.path===path || scene==="assign" && shot.path===funnel || scene==="returnList" && shot.path===board) && shots.every((s,i)=>
     (s.path===path || (scene==="release" || scene==="departure") && s.path===detail(f) ||
       scene==="mature" && i===2 && f.rows.some(row=>detail(row)===s.path) ||
       scene==="entries" && s.path==="/commissions" || scene==="assign" && s.path===funnel ||
       (scene==="early" && i<2 && s.path===detail(f.rows[i])) || (scene==="returnList" && s.path===board)) &&
-    s.role===(scene==="entries" && i===0?"commission-operator":scene==="early" && i<2?f.sellers[i]:decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
+    s.role===(scene==="redevelop" && i===4?manager:scene==="entries" && i===0?"commission-operator":scene==="early" && i<2?f.sellers[i]:decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
     (i===0 || s.through>=shots[i-1].through) &&
     s.locale==="zh-TW" && s.lang==="zh-Hant" && s.zone==="Asia/Taipei" && s.exposed &&
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
@@ -186,14 +186,33 @@ export function assess(item,t,traces={}) {
       }
     }
     if(scene==="self" && ui.some(r=>r.path.split("?")[0]===pool && r.status===200 &&
+       response(r).items.some(x=>x.customer_id===f.customer && x.entry_reason==="unassigned_web")) &&
+       visible(f.customer,"unassigned_web") && reads(history(f),manager,"probe").length && !shot.controls.some(x=>x.href?.includes("/contracts/")))
+      return blocked("公司名單只列 unassigned_web，無有效契約或現行服務連結");
+    if(scene==="self" && ui.some(r=>r.path.split("?")[0]===pool && r.status===200 &&
        !response(r).items.some(x=>x.customer_id===f.customer)) && reads(history(f),manager,"probe").length)
       return pending("自助客戶未列於 Pool，未取得服務正常及公司歸屬的可見原案");
     if(scene==="excluded" && key==="E-N01-2" && shots[3] && textAt(shots[3],"必要條件") &&
        textAt(shots[2],f.excluded.slice(0,8)) && !shots[2].controls.some(x=>x.name==="finding"))
       return blocked("排除明細可檢視，沒有抽查判定輸入欄位");
-    if(scene==="award" && key==="F-N01-7")
-      return pending("已走來源核准及歷史，非公司庫再開發後續交易");
-    if(scene==="claim" && key==="F-N01-6") return pending("未建立具體再開發機會，無法填寫事前訪談");
+    if(scene==="redevelop") {
+      if(!a || !b) return pending("尚未完成合成訪談與第二份契約的認領");
+      const second=t.setup.find(x=>x.control==="renewal")?.value;
+      check("新承辦訪談先於新約認領，舊約及計獎不變",()=>a.path==="/api/v1"+detail(f)+"/activities" &&
+        a.via==="ui" && a.status===201 && a.role===f.seller && a.match==='"1"' &&
+        body(a).activity_evidence_asset_id===f.notes && body(a).customer_response_evidence_id===f.reply &&
+        response(a).qualifies_for_attribution && a.before.M12===a.after.M12 && a.before.conversions===a.after.conversions &&
+        b.via==="ui" && b.path==="/api/v1"+detail(f)+"/conversion-claims" && b.status===201 &&
+        b.role===f.seller && b.match==='"2"' && body(b).sales_activity_ids.includes(response(a).id) &&
+        body(b).contract_id===second.contract_service_id && second.contract_id!==f.previous &&
+        body(b).finance_transaction_ref===second.payment_id && b.before.M12===b.after.M12 &&
+        last(history(f),manager,"probe").items.some(x=>x.state==="active" && x.salesperson_id===a.actor));
+      if(key==="F-N01-6" && shots[1].controls.some(x=>x.value===f.reply) && !shots[2].text.includes(response(a).id))
+        return blocked("訪談送出後原案未顯示活動證據編號及合格判斷");
+      if(key==="F-N01-7" && ui.some(r=>r.role===manager && r.path===endpoint(f) && r.status===404) &&
+         !shot.decision) return blocked("主管讀再開發原案 source-case HTTP 404，機會頁沒有裁定表單");
+      return pending("再開發尚未完成活動可見回讀及財會歸屬");
+    }
     if(scene==="deal" && key==="S12.2-state-5" && a?.status===201 && visible("目前狀態或角色不允許裁定") &&
        !shot.enabled.includes("送出裁定") && !shot.decision?.includes("轉交"))
       return blocked("業務裁定區僅提示迴避，未指明轉交對象");
@@ -239,7 +258,7 @@ export function assess(item,t,traces={}) {
     if(scene==="reject" && b?.status===200 && response(b).state==="rejected" &&
        shots[3]?.controls?.some(x=>x.name==="decision") && visible("已駁回"))
       return blocked("裁定只有核准、駁回、列爭議，駁回後未進補證");
-    if(scene==="claim" && key!=="F-E05" && key!=="F-N01-6" && a?.status===201 && visible(f.customer,"claimed") &&
+    if(scene==="claim" && a?.status===201 && visible(f.customer,"claimed") &&
       shot.controls && !shot.controls.some(x=>x.href?.includes("/crm/opportunities") || x.name.includes("開啟機會")))
       return blocked("認領後公司名單沒有連至原案或新機會的控制項");
     if(scene==="undecided" && a?.via==="ui" && body(a).policy_id===f.policy.id && shot.role==="commission-approver" &&
@@ -263,8 +282,10 @@ export function assess(item,t,traces={}) {
     check("拒絕或撤回結案",()=>posts.length===1 && a.via==="ui" && a.role===role && a.path===endpoint(f) &&
       a.status===200 && a.match==='"1"' && body(a).action==="close_failed" && version(response(a),2) &&
       body(a).outcome===(mode==="stop"?"withdrawn":"declined") && row().failure_reason===body(a).outcome &&
-      row().opportunity.state==="lost" && visible(mode==="stop"?"客戶要求停止聯絡":"客戶拒絕") && !shot.enabled.includes(save));
-    if(mode==="stop") check("撤回時間與停止聯絡",()=>row().outreach_exclusion && row().withdrawn_at &&
+      row().opportunity.state==="lost" && visible(mode==="stop"?"客戶撤回要求":"客戶拒絕") && !shot.enabled.includes(save));
+    if(mode==="stop") check("撤回時間與停止聯絡，重給同意保留原拒絕",()=>textAt(shots[1],"客戶要求停止聯絡") &&
+      !shots[1].enabled.includes(save) && t.setup.filter(x=>x.control==="consent").map(x=>x.args[1]).join()==="false,true" &&
+      response(reads(endpoint(f),role,"probe")[0]).failure_reason==="withdrawn" && row().withdrawn_at &&
       Date.parse(body(a).withdrawn_at)===Date.parse(row().withdrawn_at));
   } else if(mode==="decision" || mode==="ownership") {
     if(!b) return pending("未執行主管裁定");
@@ -326,10 +347,13 @@ export function assess(item,t,traces={}) {
       response(r).items.some(x=>x.id===f.month.entries[0].id && x.run_id===f.month.run && visible(x.id,x.run_id,x.amount.amount))));
     check("試算、核准、發放、沖回分列",()=>visible("試算","核准","發放","沖回"));
   } else if(mode==="restricted") {
-    if(!a) return pending("未完成解除後認領");
+    if(!b) return pending("未完成解除後認領");
+    check("限制中拒絕且未變更",()=>a.via==="probe" && a.role===role && a.status===409 && unchanged(a) &&
+      a.path===b.path && response(a).code==="pool_entry_not_available" && !response(reads(history(f),manager,"probe")[0]).items.length);
     check("受限時不可領，解除再查可領",()=>!shots[0].enabled.includes("認領") && textAt(shots[0],f.customer,"受限") &&
-      shots[1].controls.some(x=>x.name==="認領" && !x.disabled) && a.status===201 && a.via==="ui" && a.role==="sales" && noAward(a) &&
-      last(history(f),manager,"probe").items.some(x=>x.salesperson_id===a.actor && x.state==="active") && visible(f.customer,"claimed"));
+      shots[1].controls.some(x=>x.name==="認領" && !x.disabled) && b.status===201 && b.via==="ui" && b.role==="sales" && noAward(b) &&
+      body(b).salesperson_id===b.actor && response(b).commission_entitlement_granted===false &&
+      last(history(f),manager,"probe").items.some(x=>x.salesperson_id===b.actor && x.state==="active") && visible(f.customer,"claimed"));
     check("重新確認聯絡目的與服務狀態",()=>textAt(shots[1],"聯絡目的","服務狀態"));
   } else if(mode==="refund") {
     if(!a) return pending("未送調整");
@@ -843,10 +867,20 @@ async function exercise(browser,python,dir,t) {
           await capture(page,"已送需求評估");
         }
       } else if(scene==="decline" || scene==="stop") {
+        if(scene==="stop") {
+          await control("consent",f.customer,false);
+          await page.reload({waitUntil:"networkidle"});
+          await capture(page,"客戶要求停止聯絡");
+        }
         await closeCase(page,scene==="stop"?"withdrawn":"declined");
-        if(scene==="stop") await control("consent",f.customer,false);
         await page.reload({waitUntil:"networkidle"});
-        await capture(page,scene==="stop"?"客戶要求停止聯絡":"客戶拒絕");
+        await capture(page,scene==="stop"?"客戶撤回要求":"客戶拒絕");
+        if(scene==="stop") {
+          await probe(role,endpoint(f));
+          await control("consent",f.customer,true);
+          await page.reload({waitUntil:"networkidle"});
+          await capture(page,"客戶撤回要求");
+        }
       } else if(scene==="correct") {
         const correction=page.locator('form[aria-label="更正分類"]');
         if(await correction.isVisible()) {
@@ -990,6 +1024,35 @@ async function exercise(browser,python,dir,t) {
       await capture(page,scene==="coverage"?"沒有權限執行政策預演":"沒有權限讀取目前公司 Pool 政策");
       await probe(manager,history(f));
     } else {
+      if(scene==="redevelop") {
+        const activity=page.locator('[aria-labelledby="activity-form"]');
+        await capture(page,"記錄業務活動");
+        await activity.locator('[name="activity_type"]').selectOption("meeting");
+        await activity.locator('[name="outcome"]').selectOption("proposal_requested");
+        for(const [name,value] of Object.entries({occurred_at:taipei(0),activity_evidence_asset_id:f.notes,
+          customer_response_evidence_id:f.reply,needs_summary:"客戶要求重新評估",next_action:"依需求提案",next_action_due_at:taipei(2)}))
+          await activity.locator('[name="'+name+'"]').fill(value);
+        await capture(page,"客戶需求摘要");
+        await submit(page,activity,"記錄活動");
+        await page.reload({waitUntil:"networkidle"});
+        await capture(page,"記錄業務活動");
+        const activityCall=t.calls.find(x=>x.method==="POST");
+        if(activityCall?.status!==201) return;
+        const second=await control("renewal");
+        const claim=page.locator('[aria-labelledby="claim-form"]');
+        if(!await claim.locator("select").isVisible()) return;
+        await claim.locator("select").selectOption("reactivation");
+        for(const [name,value] of Object.entries({application_id:second.application_id,contract_id:second.contract_service_id,
+          finance_transaction_ref:second.payment_id,sales_activity_ids:response(activityCall).id,
+          claimed_salesperson_id:activityCall.actor,reason_code:"synthetic_claim"}))
+          await claim.locator('[name="'+name+'"]').fill(value);
+        await capture(page,"提出轉換認領");
+        await submit(page,claim,"提出認領");
+        await probe(manager,history(f));
+        page=await open(manager,path);
+        await capture(page,"提出轉換認領");
+        return;
+      }
       if(scene==="entries") {
         const original=body(t.setup[0].http.find(r=>r.path==="/api/v1/commissions/runs" && r.method==="POST"));
         const operator=await open("commission-operator","/commissions");
@@ -1042,7 +1105,7 @@ async function exercise(browser,python,dir,t) {
         await click(page,"查詢");
         await see(page,"維護責任時間軸");
       }
-      await capture(page,scene==="departure"?f.customer:scene==="payment"?"收款待確認":f.opportunity_id?"提出轉換認領":"公司");
+      await capture(page,["release","departure"].includes(scene)?"維護責任時間軸":scene==="payment"?"收款待確認":f.opportunity_id?"提出轉換認領":"公司");
       if(scene==="release" || scene==="departure") {
         const original=await open(manager,detail(f));
         const next=original.locator('[aria-labelledby="next-action-form"]');
@@ -1102,7 +1165,6 @@ async function exercise(browser,python,dir,t) {
           }
         }
       }
-      if(f.month) await probe("commission-operator","/api/v1/commissions/runs/"+f.month.run);
       if(scene==="payment") {
         const contract="/api/v1/contracts/"+f.contract_id;
         await probe("contract-operator",contract);
@@ -1114,6 +1176,11 @@ async function exercise(browser,python,dir,t) {
         await capture(page,"收款已確認");
       }
       if(scene==="restricted") {
+        const entry=response(t.calls.find(x=>x.path.split("?")[0]===pool)).items.find(x=>x.customer_id===f.customer);
+        await probe(role,"/api/v1/ownership/pool-entries/"+entry.id+"/claim",{
+          salesperson_id:people.find(x=>x.key===role).actor_id,first_contact_due_at:new Date(Date.now()+432000000).toISOString(),
+          reason_code:"pool_claim"},entry.version);
+        await probe(manager,history(f));
         await control("restrict",f.customer,false);
         await page.reload({waitUntil:"networkidle"});
         const row=page.getByRole("row").filter({hasText:f.customer});
