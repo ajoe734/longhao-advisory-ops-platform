@@ -74,7 +74,7 @@ def test_shared_journeys(sample):
     folder, ctx, rows, selected, data = sample
     report = validate(*sample)
     assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
-    assert report["journeys"] == {key: "PASS" if key == "E2E-01" else "BLOCKED" for key in selected}
+    assert report["journeys"] == {key: "BLOCKED" if key in ("E2E-03", "E2E-05", "E2E-07") else "PASS" for key in selected}
     assert receipt.journey_nodes(selected) == list(receipt.NODE_ORDER)
     for case in report["cases"]:
         if case["case_id"] in selected:
@@ -100,6 +100,7 @@ def reseal(world):
     "denial", "retry", "provider", "authority", "approval", "skipped", "screenshot", "http", "mixed-browser",
     "kyc", "source-repair", "cohort", "complaint", "screening", "common", "material", "withdrawal", "skip-node",
     "reversed", "mixed-signature", "missing-readback", "repeated-callback", "wrong-service",
+    "annual", "post-departure", "unsigned-correction",
 ])
 def test_tamper_rejected_even_with_updated_digests(sample, change):
     folder, ctx, rows, selection, data = sample
@@ -136,6 +137,12 @@ def test_tamper_rejected_even_with_updated_digests(sample, change):
         exchanges[start+7]["body"] = {}
     elif change == "approval":
         nodes["signature"]["http"] = []
+    elif change == "annual":
+        nodes["annual"]["http"][15]["body"]["cycle_id"] = world["ids"]["contract"]
+    elif change == "post-departure":
+        nodes["departure"]["http"][-3]["body"]["status"] = "accepted"
+    elif change == "unsigned-correction":
+        nodes["correction"]["http"][10]["request"]["report_content_sha256"] = "0" * 64
     elif change == "kyc":
         row, = [r for r in nodes["subscription"]["http"] if r["path"].endswith("/company-acceptance")]
         row["request"]["kyc_submission_id"] = world["ids"]["payment"]

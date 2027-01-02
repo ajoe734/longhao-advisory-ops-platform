@@ -3151,20 +3151,23 @@ def main():
 # journeys need its originals. A screen probe never supplies a journey node.
 JOURNEYS = {
     "E2E-01": ("registration", "subscription", "matching", "screening", "control"),
-    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery", "common_access", "correction", "withdrawal"),
+    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery",
+               "common_access", "correction", "withdrawal"),
     "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "contribution"),
-    "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature", "delivery", "annual", "service", "advisory", "complaint"),
+    "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature",
+               "delivery", "annual", "service", "advisory", "complaint"),
     "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
-    "E2E-06": ("registration", "subscription", "matching", "research", "signature", "delivery", "screening", "control", "material", "departure", "audit"),
+    "E2E-06": ("registration", "subscription", "matching", "research", "signature", "delivery",
+               "screening", "control", "material", "departure", "audit"),
     "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
                "delivery", "refund"),
 }
 # A successful node has a closed transcript, including rejected commands and
 # independent readbacks. Refund adds two POSTs per original commission adjustment.
 EXCHANGES = dict(registration=25, opportunity=21, subscription=39, revenue=20, matching=48,
-                 advice_request=10, research=49, signature=10, delivery=16, annual=20, common_access=36,
-                 service=45, advisory=9, complaint=16, correction=25, withdrawal=11, screening=13, control=26,
-                 refund=32, contribution=5, termination=26, dispute=6, material=13, departure=10, audit=16)
+                 advice_request=10, research=49, signature=10, delivery=16, annual=19, common_access=36,
+                 service=45, advisory=9, complaint=16, correction=21, withdrawal=11, screening=13, control=26,
+                 refund=32, contribution=5, termination=26, dispute=6, material=13, departure=24, audit=16)
 NODE_ORDER = tuple(EXCHANGES)
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
                       same_revision=True, world=True, fixture="journeys")
@@ -3709,6 +3712,27 @@ class JourneyEvidence:
                 and feed["report_version_ids"] == [report] and denied["actor"] == "member-b"
                 and denied["status"] in (403, 404) and "content_sha256" not in denied["body"], "wrong recipient or basis")
 
+    def annual(self):
+        first, later = self.rows("/crm/sources/S06/generations", "POST")
+        source, = first["body"]["decisions"]
+        queue, _ = self.rows("/service-cases?queue=advisory")
+        case, = [r for r in queue["body"]["items"] if r["service_origin"] == "annual_review"]
+        path = "/service-cases/" + case["id"]
+        opened, booked, closed = [r["body"] for r in self.rows(path + "/annual-review")]
+        work = self.one(path + "/fulfillments", "POST")["body"]
+        require(source["reason"] == "annual_review_received" and source["opportunity_id"] is None
+                and source["signal_id"] == opened["event_id"] and source["customer_id"] == self.ids["customer"]
+                and source["current_contract_id"] == work["contract_id"] == opened["contract_id"] == self.ids["contract"]
+                and opened["contract_service_id"] == work["contract_service_id"]
+                and [r["status"] for r in (opened, booked, closed)] == ["pending", "scheduled", "completed"]
+                and all(opened[k] == booked[k] == closed[k] for k in
+                        ("case_id", "cycle_id", "obligation_id", "initial_due_at", "event_id"))
+                and closed["case_state"] == "resolved" and closed["history"][-1]["fulfillment_id"] == work["id"]
+                and work["minutes_spent"] == 30 and work["outcome"] == "review_completed"
+                and later["body"]["decisions"] == [], "annual review duplicated or treated as a sale")
+        self.delta(**{"M13.cases": 1, "M13.fulfillments": 1, "M13.case_resolutions": 1,
+                      "M10.opportunities": 0, "M10.conversions": 0})
+
     def common_access(self):
         reader, report = self.ids["reader"], self.ids["report"]
         right, = self.one(f"/customers/{reader}/entitlements")["body"]["items"]
@@ -3829,14 +3853,63 @@ class JourneyEvidence:
                 "complaint closed by author or without notice")
         self.delta(**{"M13.cases": 1, "M13.case_resolutions": 1})
 
+    def revised_scope(self):
+        prior, revised, *reviews = self.node["http"][:8]
+        frozen, package, sent = self.node["http"][8:11]
+        version = frozen["body"]
+        base = prior["body"]["versions"][0]
+        callback = self.one("/webhooks/analyst-signatures", "POST")
+        require(prior["body"]["review_case_id"] == package["body"]["review_case_id"]
+                and base["id"] == revised["request"]["base_version_id"] != version["id"]
+                and base["id"] in (self.ids["report"], self.ids.get("corrected_report"))
+                and [r["actor"] for r in reviews if r["path"].endswith("/review")] ==
+                ["analyst-reviewer", "compliance-reviewer"] * 2
+                and all(r["status"] == 201 and r["request"]["disposition"] == "approve"
+                        for r in reviews if r["path"].endswith("/review"))
+                and frozen["path"] == "/report-versions/" + version["id"] + "/freeze"
+                and version["state"] == "ready_to_sign" and version["decision_scope"]["decision_case_id"] == self.ids["decision"]
+                and package["body"]["report_version_id"] == callback["request"]["report_version_id"] == version["id"]
+                and sent["path"] == "/report-versions/" + version["id"] + "/signature"
+                and sent["actor"] == "analyst-signer" and sent["status"] == 202
+                and sent["body"]["id"] == callback["request"]["signature_request_id"]
+                and sent["body"]["provider_session_ref"] == callback["request"]["provider_session_ref"]
+                and all(version[k] == sent["request"][k] == callback["request"][k] != base[k]
+                        for k in ("report_content_sha256", "bundle_manifest_sha256")),
+                "reused an earlier review, signature or version")
+        return version, callback
+
+    def correction(self):
+        version, callback = self.revised_scope()
+        pub, new = self.ids["publication"], self.ids["replacement"]
+        denied, linked = self.rows("/publications/" + pub + "/correction-links")
+        deliveries = self.one("/deliveries")["body"]["items"]
+        notice, = [r for r in deliveries if r["publication_id"] == pub and r["id"] != self.ids["delivery"]]
+        replacement, = [r for r in deliveries if r["publication_id"] == new]
+        original = self.one(f'/member/reports/{version["id"]}/access')["body"]
+        old, = self.rows(f'/member/reports/{self.ids["report"]}/access')
+        signature = self.event("report.signature_verified", report_version_id=version["id"])
+        published = self.event("publication.created", publication_id=new, report_version_id=version["id"])
+        self.event("publication.corrected", publication_id=pub, replacement_publication_id=new,
+                   replacement_report_version_id=version["id"])
+        require(version["id"] == self.ids["corrected_report"] and callback["body"]["status"] == "accepted"
+                and published["correlation_id"] == signature["correlation_id"] == callback["body"]["correlation_id"]
+                and denied["actor"] == "analyst" and denied["status"] == 403 and denied["request"] == linked["request"]
+                and linked["actor"] == "analyst-reviewer" and linked["body"]["state"] == "corrected"
+                and linked["body"]["correction_publication_id"] == new
+                and all(r["replaces_delivery_id"] == self.ids["delivery"] and r["customer_id"] == self.ids["customer"]
+                        for r in (notice, replacement))
+                and old["status"] == 403 and original["content_sha256"] == version["report_content_sha256"],
+                "correction notification, signature or access")
+        self.delta(**{"M07.signatures": 1, "M07.signature_requests": 1, "M08.publications": 1, "M08.outbox": 2})
+
     def withdrawal(self):
-        path = "/publications/" + self.ids["publication"]
+        path = "/publications/" + self.ids["replacement"]
         prior, read, final = self.rows(path)
         denied, original, repeated = self.rows(path + "/withdrawal")
         replay_pair(original, repeated)
         deliveries = self.one("/deliveries")["body"]["items"]
         delivered, = [item for item in deliveries if item["id"] == self.ids["delivery"]]
-        access = self.rows(f'/member/reports/{self.ids["report"]}/access')
+        access = self.rows(f'/member/reports/{self.ids["corrected_report"]}/access')
         feeds = self.rows("/member/feed")
         require(prior["body"]["state"] == "published" and denied["actor"] == "analyst" and denied["status"] == 403
                 and original["actor"] == "compliance-supervisor" and original["version"] == prior["etag"]
@@ -3846,9 +3919,11 @@ class JourneyEvidence:
                 and delivered["state"] == "delivered" and delivered["publication_id"] == self.ids["publication"]
                 and [r["actor"] for r in access] == [r["actor"] for r in feeds] == ["member-a", "member-b"]
                 and all(r["status"] == 403 and r["body"]["code"] == "report_access_not_entitled" for r in access)
-                and all(r["status"] == 200 and not r["body"]["items"] for r in feeds),
+                and all(r["status"] == 200 for r in feeds) and not feeds[1]["body"]["items"]
+                and [(r["publication_id"], r["state"]) for r in feeds[0]["body"]["items"]]
+                == [(self.ids["publication"], "corrected")],
                 "withdrawal erased history or left access open")
-        self.event("publication.withdrawn", publication_id=self.ids["publication"])
+        self.event("publication.withdrawn", publication_id=self.ids["replacement"])
         self.delta(**{"M08.outbox": 1, "M08.publications": 0, "M07.signatures": 0})
 
     def control(self):
@@ -3968,7 +4043,14 @@ class JourneyEvidence:
                 and use["source_ref"] == "campaign:" + self.ids["payment"], "unapproved material or repeated use")
 
     def departure(self):
-        prior, submit, refused, returned, interim, _, proposal, decision, result, denied = self.node["http"]
+        version, callback = self.revised_scope()
+        prior, submit, refused, returned, interim, _, proposal, decision, result, denied = self.node["http"][11:21]
+        retry, final = self.node["http"][-2:]
+        require(callback["body"]["status"] == "quarantined" and retry["status"] == 403
+                and retry["body"]["code"] == "PRINCIPAL_NOT_ALLOWED" and retry["actor"] == "analyst-signer"
+                and final["body"]["id"] == version["id"] and final["body"]["state"] == "ready_to_sign"
+                and final["body"]["signature_id"] is None, "departed signer retained authority")
+        self.delta(**{"M07.signature_requests": 1, "M07.signatures": 0, "M08.publications": 0})
         original, actual = prior["body"]["staff"], result["body"]["staff"]
         change = decision["body"]
         require(submit["request"]["kind"] == proposal["request"]["kind"] == change["kind"] == "departure"
@@ -4025,7 +4107,10 @@ def journey_subject(key, body, ref, world):
         return body["customer"]["id"] == ids["customer"] == ref and body["customer"]["tenant_id"] == TENANT
     if key == "E2E-02":
         publication, = [r for r in body["items"] if r["id"] == ref]
-        return (publication["report_version_id"] == ids["report"] and publication["state"] == "withdrawn"
+        replacement, = [r for r in body["items"] if r["id"] == ids["replacement"]]
+        return (publication["report_version_id"] == ids["report"] and publication["state"] == "corrected"
+                and publication["correction_publication_id"] == replacement["id"]
+                and replacement["report_version_id"] == ids["corrected_report"] and replacement["state"] == "withdrawn"
                 and publication["tenant_id"] == TENANT)
     if key == "E2E-05":
         refund = body["refund"]
@@ -4133,26 +4218,14 @@ def apply_journeys(folder, context, cases, commands, problem):
             blockers.append(problem)
         if failures.get(key) == "timeout":
             blockers.append("browser timeout")
-        # These acceptance branches need distinct originals. Prior-to-signature
-        # edits, a normal support resolution and loss of directory access are
-        # insufficient evidence of the corresponding downstream decisions.
-        if key == "E2E-02" and not violations.keys() & {"signature", "withdrawal"}:
-            if world["nodes"]["withdrawal"]["after"]["M07.signatures"] == 1:
-                blockers.append("UX5-RESEARCH / UX5-DELIVERY: no signed post-publication correction and notice lineage")
         if key == "E2E-03" and "opportunity" not in violations:
             workspace = world["nodes"]["opportunity"]["http"][-1]
             if workspace["status"] == 404 or not workspace["body"].get("quote"):
                 blockers.append(f"UX5-PRICING: no authoritative quote at {workspace['path']} ({workspace['status']})")
-        if key == "E2E-04" and not any(r["path"].endswith("/annual-review")
-                                      for n in JOURNEYS[key] for r in world["nodes"][n]["http"]):
-            blockers.append("UX5-SERVICE: no annual obligation receipt linked to this contract")
         if key == "E2E-05" and "dispute" not in violations:
             rejected, = [r for r in world["nodes"]["dispute"]["http"] if r["path"] == "/finance/refunds"]
             if rejected["body"]["code"] == "duplicate_payment_unverified":
                 blockers.append("UX5-REFUND: no historical double capture through the synthetic HTTP provider")
-        if key == "E2E-06" and not any(r["path"].endswith("/signature")
-                                      for r in world["nodes"]["departure"]["http"]):
-            blockers.append("UX5-PEOPLE: no signing refusal after departure during an outstanding request")
         if key == "E2E-07" and context["persistence_mode"] == "memory":
             blockers.append("UX5-OPS: memory fixture cannot prove cross-process restart or outstanding website notices")
         result = "FAIL" if failed else "BLOCKED" if blockers else "PASS"
