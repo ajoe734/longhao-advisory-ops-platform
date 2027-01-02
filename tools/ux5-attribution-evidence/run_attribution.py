@@ -191,6 +191,69 @@ class Controls:
         return [[row.event_type, row.target, row.status] for row in self.s.world.deliveries
                 if row.event_type.startswith(("crm.", "ownership."))]
 
+    def prepare(self, scene):
+        desk = self.s
+        if scene in ("claim", "race", "coverage", "draftPool", "restricted"):
+            self.policy(scene != "draftPool")
+            customer = desk.customer()
+            now = datetime.now(timezone.utc)
+            desk.contract_event(customer, now - timedelta(days=40), now - timedelta(days=10))
+            if scene == "coverage":
+                desk.contract_event(customer, now - timedelta(days=40), now + timedelta(days=325))
+            if scene == "restricted":
+                self.restrict(customer, True)
+            if scene in ("draftPool", "coverage"):
+                desk.assign(customer, "sales")
+            return dict(customer=customer, policy="company_pool_lapse:1")
+        if scene == "self":
+            return dict(customer=self.member())
+        if scene == "dispute":
+            return self.rivals()
+        if scene in ("deal", "payment", "refund", "award", "undecided"):
+            if scene == "undecided":
+                self.commission_draft()
+            result = self.deal(scene == "payment")
+            if scene in ("refund", "award"):
+                result["decision"] = self.approve()
+                self.assign(result["customer_id"], result["seller"])
+                result["month"] = self.month(True)
+                if scene == "refund":
+                    result["adjustment"] = self.refund()
+            return result
+        if scene == "outage":
+            desk.read("sales-supervisor", self.cases.S01)
+            self.feed(True)
+        if scene == "capacity":
+            self.staffing(False)
+        if scene == "small":
+            self.start("2030-01-10T00:00:00+00:00")
+            self.leads(2, {"segment": "既有客戶"})
+        if scene in ("mature", "small", "early"):
+            self.start("2030-01-10T00:00:00+00:00")
+            rows = desk.generate()
+            if scene != "early":
+                self.advance(192)
+            return dict(rows=rows)
+        if scene in ("contact", "miss", "denied", "tenant", "stop", "departure", "promise", "unknown"):
+            customer = self.lead()
+            row = next(r for r in desk.generate() if r["customer_id"] == customer)
+            seller = desk.seller(row)
+            if scene == "departure":
+                self.policy(True)
+                self.assign(customer, seller)
+                self.depart(seller)
+            if scene == "stop":
+                self.stop(0)
+            if scene == "tenant":
+                self.outsider()
+            return dict(customer=customer, opportunity_id=row["opportunity_id"], seller=seller,
+                        other=next(x for x in self.cases.SALES if x != seller))
+        return {}
+
+    def snapshot(self):
+        # Compare the actual repositories, including idempotency and outbox.
+        return {module: sha256(repr(state).encode()).hexdigest() for module, state in self.s.books().items()}
+
     def outsider(self):
         """A supervisor of another tenant, known to the synthetic identity provider only."""
         from longhao_platform.types import Principal
@@ -216,6 +279,8 @@ def bridge():
         desk = cases.Desk(client, cases.existing_world(runtime))
         controls = Controls(desk, runtime, cases)
         for line in sys.stdin:
+            if not line.strip():
+                continue
             message = json.loads(line)
             if "control" in message:
                 require(not message["control"].startswith("_"), "fixture")
@@ -225,9 +290,90 @@ def bridge():
             else:
                 path = message["path"]
                 require(path.startswith(("/api/v1/", "/internal/platform/", "/health")) and "://" not in path, "local HTTP")
+                before = controls.snapshot() if message["method"] == "POST" else None
                 response = client.request(message["method"], path, headers=message["headers"],
                                           content=message["body"], follow_redirects=False)
-                result = {"status": response.status_code, "raw": response.content.decode("utf-8"),
+                result = {"before": before, "after": controls.snapshot() if before else None, "status": response.status_code, "raw": response.content.decode("utf-8"),
                           "headers": {k: v for k, v in response.headers.items()
                                       if k in ("etag", "idempotency-replayed", "content-type", "x-correlation-id")}}
             print(json.dumps(result), flush=True)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def png(data):
+    require(data.startswith(b"\x89PNG\r\n\x1a\n"), "PNG signature")
+    pos, pixels, colors = 8, bytearray(), None
+    while pos < len(data):
+        size, tag = struct.unpack(">I4s", data[pos:pos+8])
+        end = pos + 8 + size
+        block = data[pos+8:end]
+        require(zlib.crc32(tag + block) == int.from_bytes(data[end:end+4], "big"), "PNG CRC")
+        if pos == 8:
+            width, height, depth, colors, comp, filt, interlace = struct.unpack(">IIBBBBB", block)
+            require(tag == b"IHDR" and (width, height, depth, comp, filt, interlace) == (1440, 900, 8, 0, 0, 0)
+                    and colors in (2, 6), "PNG viewport")
+        if tag == b"IDAT":
+            pixels.extend(block)
+        pos = end + 4
+        if tag == b"IEND":
+            require(pos == len(data) and not size, "PNG end")
+            break
+    require(tag == b"IEND", "incomplete PNG")
+    stride = 1 + 1440 * (3 if colors == 2 else 4)
+    raw = zlib.decompress(pixels)
+    require(len(raw) == stride * 900 and max(raw[::stride]) <= 4, "PNG pixels")
+
+
+def verify(root, meta, expected):
+    data = (root / "receipt.json").read_bytes()
+    require(digest(data) == expected, "console digest")
+    receipt = json.loads(data)
+    require(receipt["meta"] == meta and receipt["target"] == TARGET, "run identity")
+    for channel, executable in CHANNELS.items():
+        folder = root / channel
+        index = receipt["channels"][channel]
+        require(index["browser"]["executable"] == executable, "browser")
+        for name, checksum in index["files"].items():
+            require(re.fullmatch(r"[A-Za-z0-9_-]+\.(png|json)", name), "filename")
+            content = (folder / name).read_bytes()
+            require(digest(content) == checksum, name)
+            if name.endswith(".png"):
+                png(content)
+    subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta)], check=True)
+    return all(row["totals"]["passed"] == row["totals"]["total"] for row in receipt["channels"].values())
+
+
+def main():
+    if sys.argv[1:] == ["bridge"]:
+        return bridge()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=["collect", "verify"])
+    for field in ("product-sha", "tool-sha", "run", "attempt"):
+        parser.add_argument("--" + field, required=True)
+    parser.add_argument("--sha256")
+    parser.add_argument("--root", type=Path, default=Path("evidence"))
+    args = parser.parse_args()
+    meta = dict(product=args.product_sha, tool=args.tool_sha, run=args.run, attempt=args.attempt)
+    require(meta["product"] == PRODUCT and re.fullmatch("[a-f0-9]{40}", meta["tool"])
+            and PRODUCT != meta["tool"] and all(re.fullmatch("[1-9][0-9]*", meta[x]) for x in ("run", "attempt")), "revisions")
+    root = args.root.resolve()
+    if args.operation == "collect":
+        require(sys.platform == "win32" and os.getenv("GITHUB_ACTIONS") == "true", "Windows Actions only")
+        for path, key in ((HERE, "tool"), ("product", "product")):
+            require(subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip() == meta[key], key)
+        root.mkdir()
+        (root / "run.json").write_text(json.dumps(dict(meta=meta, target=TARGET)))
+        result = subprocess.run(["node", str(DRIVER), "collect", str(root), sys.executable], cwd="product")
+        receipt = root / "receipt.json"
+        if receipt.exists():
+            print("Receipt SHA256", digest(receipt.read_bytes()), flush=True)
+        result.check_returncode()
+    elif not verify(root, meta, args.sha256):
+        raise SystemExit("完整收據含未通過項目，請查逐項結果")
+
+
+if __name__ == "__main__":
+    main()
