@@ -308,7 +308,14 @@ class SalesActivity:
     late_entry_approved_by: str | None = None
     late_entry_approved_at: datetime | None = None
     promise_review: str | None = None
+    #: Every step of an out-of-scope promise: submitted, returned, approved, consented.
+    promise_steps: tuple[dict, ...] = ()
     owner_since: datetime | None = None
+
+    def review_state(self) -> str | None:
+        if not self.promise_review:
+            return None
+        return self.promise_steps[-1]["state"] if self.promise_steps else "pending"
 
     def attribution_review_reason(self) -> str | None:
         if self.qualifies_for_claim:
@@ -331,8 +338,10 @@ class SalesActivity:
             "customer_id": self.customer_id,
             "actor_id": self.actor_id,
             "activity_type": self.activity_type,
-            **({"promise_review": self.promise_review, "review_state": "pending", "review_role": "TBD",
-                "renewed_consent_required": True} if self.promise_review else {}),
+            **({"promise_review": self.promise_review, "review_state": self.review_state(),
+                "review_role": "sales_supervisor" if self.promise_review == "supervisor" else "TBD",
+                "renewed_consent_required": self.review_state() != "consented",
+                "promise_steps": list(self.promise_steps)} if self.promise_review else {}),
             "occurred_at": wire_time(self.occurred_at),
             "evidence_asset_id": self.evidence_asset_id,
             "qualifies_for_attribution": self.qualifies_for_claim,
@@ -389,6 +398,8 @@ class Conversion:
     policy_version: str = "m10-conversion-policy-v1"
     original_decision: dict | None = None
     refund_id: str | None = None
+    #: What a reviewer still needs, who asked and when the claimant answered.
+    evidence_request: dict | None = None
 
     def api_state(self) -> str:
         if self.decision_status == "proposed" and len(self.claim_history) > 1:
@@ -415,6 +426,7 @@ class Conversion:
             "evidence_activity_ids": list(self.evidence_activity_ids),
             "decision_at": wire_time(self.decision_at) if self.decision_at else None,
             "finance_transaction_ref": self.finance_transaction_ref,
+            **({"evidence_request": self.evidence_request} if self.evidence_request else {}),
         }
 
 

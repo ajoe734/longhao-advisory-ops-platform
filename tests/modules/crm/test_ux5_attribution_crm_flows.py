@@ -20,12 +20,12 @@ def actor_context(desk, persona):
 
 
 def cohort_preview(desk, persona=SUPERVISOR):
-    return desk.m10.attribution_preview().source_cohorts(
+    return desk.m10.source_cohorts(
         actor_context(desk, persona), "S01", correlation_id=str(uuid4())).data
 
 
 def create_preview(desk, body):
-    return desk.m10.attribution_preview().create_opportunity(
+    return desk.m10.create_opportunity(
         actor_context(desk, "sales"), body, idempotency_key=str(uuid4()))
 
 
@@ -66,9 +66,6 @@ def test_g14_a_partial_refund_after_termination_keeps_the_original_ruling(desk):
     shown = case["conversion"]["state"], case["facilitator_id"], desk.cohorts()[0]["successes"]
     assert shown == ("approved", desk.actor(deal["seller"]), 1)
     assert case["conversion"]["id"] == ruling.body["id"]
-    assert "refund_adjustment" not in case and "net_successes" not in desk.cohorts()[0]
-    case = desk.m10.attribution_preview().get_source_case(
-        actor_context(desk, SUPERVISOR), deal["opportunity"].split("/")[-1], correlation_id=str(uuid4())).data
     assert case["refund_adjustment"]["refund_id"] == refund
     assert case["refund_adjustment"]["conversion_id"] == ruling.body["id"]
     assert case["refund_adjustment"]["state"] == "reversed"
@@ -163,12 +160,11 @@ def test_g26a_the_opportunity_keeps_its_pool_claim(desk):
     body = {
         "customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS", "reason_code": "pool_redevelopment",
         "owner_id": desk.actor("sales"), "due_at": iso(now()), "source_pool_entry_id": entry["id"]}
-    assert desk.send("sales", "/crm/opportunities", body).status_code == 422
     response = create_preview(desk, body)
     assert response.status == 201
-    assert response.data["source_pool_entry_id"] == entry["id"]
     published = desk.read("sales", "/crm/opportunities/" + response.data["id"])
-    assert {"source_pool_entry_id", "claim_assignment_id"}.isdisjoint(published)
+    assert published["source_pool_entry_id"] == response.data["source_pool_entry_id"] == entry["id"]
+    assert published["claim_assignment_id"]
 
 
 def test_g26b_someone_who_lost_the_claim_cannot_open_a_second_sales_case(desk):
@@ -210,8 +206,6 @@ def test_g18_changed_campaign_explains_the_missing_comparison(desk, clock):
     desk.leads(6, clock.now, campaign="新活動")
     desk.generate()
     clock.advance(days=8)
-    published = desk.read(SUPERVISOR, S01 + "/cohorts")
-    assert published["comparisons"] == [] and "comparison_limits" not in published
     report = cohort_preview(desk)
     assert report["comparisons"] == []
     assert any(row["reason"] == "multiple_changes" and not row["direct_attribution"]

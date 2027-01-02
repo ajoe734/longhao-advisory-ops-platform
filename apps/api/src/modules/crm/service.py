@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
@@ -54,7 +53,7 @@ from .domain import (
 from .ports import EvidencePort
 from .repository import InMemoryRepository, StoreState
 from .source_policy import (
-    RETENTION_KINDS, SOURCE_CONDITIONS, UPGRADE_SOURCES, SourceAssignment, SourceInputs, SourceSignal, same_day,
+    GUIDED_SERVICE, RETENTION_KINDS, SOURCE_CONDITIONS, UPGRADE_SOURCES, SourceAssignment, SourceInputs, SourceSignal, same_day,
 )
 
 
@@ -66,6 +65,8 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 #: only the narrower ``sales_contact``/``all_nonessential_contact`` scopes.
 _SALES_PUSH_BLOCKING_SCOPES = {"marketing_contact", "sales_contact", "all_nonessential_contact"}
 _RENEWAL_WINDOW = timedelta(days=30)
+#: Services a company-owned customer may be approached about again.
+REDEVELOPMENT_SERVICES = ("RESEARCH_ACCESS", "STANDARD_ADVISORY", GUIDED_SERVICE)
 _PENDING_REVIEW_GRACE = timedelta(days=2)
 
 
@@ -120,30 +121,6 @@ class CrmService:
         self._clock = clock
         self.source_inputs = source_inputs
 
-    _attribution_preview = False
-
-    def attribution_preview(self):
-        """Internal UC-12 contract view. Never change the instance mounted on HTTP."""
-        preview = copy(self)
-        preview._attribution_preview = True
-        return preview
-
-    def _published(self, data, *proposal_fields):
-        if self._attribution_preview:
-            return data
-        return {key: value for key, value in data.items() if key not in proposal_fields}
-
-    def _opportunity_data(self, data):
-        return self._published(data, "source_pool_entry_id", "claim_assignment_id")
-
-    def _command_data(self, operation, data):
-        # Project after receipt lookup too, including receipts from earlier releases.
-        if operation == "record_sales_activity":
-            return self._published(data, "promise_review", "review_state", "review_role", "renewed_consent_required")
-        if operation in {"create_opportunity", "set_next_action"}:
-            return self._opportunity_data(data)
-        return data
-
     # ---- create_opportunity ----------------------------------------------
 
     def create_opportunity(
@@ -151,7 +128,7 @@ class CrmService:
     ) -> ServiceResponse:
         self._authorize(context, {"sales"}, operation="create_opportunity", correlation_id=correlation_id)
         required = {"customer_id", "type", "service_code", "reason_code", "owner_id", "due_at"}
-        optional = {"contract_id", "source_pool_entry_id"} if self._attribution_preview else {"contract_id"}
+        optional = {"contract_id", "source_pool_entry_id"}
         self._body(body, required | optional, required)
         customer_id = require_uuid(body["customer_id"], "customer_id")
         if body["type"] not in OPPORTUNITY_KIND_TO_DB:
@@ -257,7 +234,7 @@ class CrmService:
             self._audit(state, context, "list_opportunities", "opportunity", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [self._opportunity_data(item.to_api(self._opportunity_actions(item, context, state))) for item in page],
+                    "items": [item.to_api(self._opportunity_actions(item, context, state)) for item in page],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -275,7 +252,7 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._authorize_opportunity_owner(context, opportunity)
             self._audit(state, context, "get_opportunity", "opportunity", opportunity.id, opportunity.version, correlation_id, "succeeded")
-            return ServiceResponse(self._opportunity_data(opportunity.to_api(self._opportunity_actions(opportunity, context, state))), etag=self._etag(opportunity.version))
+            return ServiceResponse(opportunity.to_api(self._opportunity_actions(opportunity, context, state)), etag=self._etag(opportunity.version))
 
         try:
             return self.repository.atomic(query)
@@ -304,7 +281,7 @@ class CrmService:
         opportunity_id = require_uuid(opportunity_id, "opportunity_id")
         self._body(
             body,
-            ({"promise_review"} if self._attribution_preview else set()) | {"activity_type", "occurred_at", "customer_response_evidence_id", "activity_evidence_asset_id", "needs_summary", "next_action", "next_action_due_at", "outcome"},
+            {"promise_review", "activity_type", "occurred_at", "customer_response_evidence_id", "activity_evidence_asset_id", "needs_summary", "next_action", "next_action_due_at", "outcome"},
             {"activity_type", "occurred_at", "activity_evidence_asset_id", "needs_summary", "next_action", "next_action_due_at", "outcome"},
         )
         review = body.get("promise_review")
@@ -358,6 +335,8 @@ class CrmService:
                 customer_response_evidence_id=customer_response_evidence_id,
                 needs_summary=needs_summary,
                 late_entry=late_entry, promise_review=review,
+                promise_steps=({"state": "pending", "content": needs_summary, "actor_id": context.actor_id, "at": wire_time(now)},)
+                if review else (),
                 # Freeze the authorized owner's interval before any later handover.
                 owner_since=(opportunity.owner_since or opportunity.created_at)
                 if opportunity.owner_actor_id == context.actor_id else None,
@@ -556,7 +535,10 @@ class CrmService:
                 # never silently reset it back to "proposed" and wipe
                 # decided_by/decision_at -- only an undecided ("proposed")
                 # claim can still accept a competing claim (UAT-M10-009).
-                if conversion.decision_status != "proposed":
+                asked = conversion.evidence_request
+                supplement = bool(asked and not asked["answered_at"] and conversion.decision_status in {"proposed", "disputed"}
+                                  and any(row.salesperson_id == claimed_salesperson_id for row in conversion.claim_history))
+                if conversion.decision_status != "proposed" and not supplement:
                     error = ConflictError("this transaction's conversion has already been decided", code="conversion_already_decided")
                     # A rejected re-claim must leave the opportunity untouched
                     # -- bumping its version here would commit (repository.py
@@ -564,6 +546,11 @@ class CrmService:
                     # _Outcome.error) and silently invalidate any CAS/ETag a
                     # caller is holding on the terminal/decided aggregate.
                     return _Outcome({}, error.status, "conversion", conversion.id, conversion.version, error)
+                if supplement:
+                    if not set(activity_ids) - {key for row in conversion.claim_history for key in row.activity_ids}:
+                        raise ValidationError("cite an activity that is not on the claim yet", field_name="sales_activity_ids",
+                                              code="evidence_not_added")
+                    conversion.evidence_request = {**asked, "answered_at": wire_time(now), "answered_by": context.actor_id}
                 conversion.claim_history = (*conversion.claim_history, claim)
                 conversion.evidence_activity_ids = tuple(sorted(set(conversion.evidence_activity_ids) | set(activity_ids)))
                 conversion.version += 1
@@ -641,7 +628,7 @@ class CrmService:
             conversion = self._stored_conversion(state, context.tenant_id, conversion_id)
             self._cas(conversion.version, expected_version)
             claimants = {claim.salesperson_id for claim in conversion.claim_history}
-            if context.actor_id in claimants:
+            if context.actor_id in claimants or context.actor_id == approved_salesperson_id:
                 raise ForbiddenError("the reviewing supervisor may not have claimed this conversion themselves", code="maker_checker_violation")
             if conversion.decision_status in {"approved", "reversed"}:
                 raise ConflictError("conversion has already been decided", code="conversion_already_decided")
@@ -736,6 +723,195 @@ class CrmService:
             return self._conversion_outcome(conversion, context, 200)
 
         return self._run_command(context, "decide_conversion", idempotency_key, {"conversion_id": conversion_id, **body}, correlation_id, mutate)
+
+    # ---- request_conversion_evidence -----------------------------------------
+
+    def request_conversion_evidence(
+        self, context: ActorContext, conversion_id: str, body: dict[str, Any], *, expected_version: int | None,
+        idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Return an undecided claim for named evidence. Nothing is ruled, and a dispute keeps its hold."""
+        self._authorize(context, {"sales_supervisor"}, operation="request_conversion_evidence", correlation_id=correlation_id)
+        conversion_id = require_uuid(conversion_id, "conversion_id")
+        self._body(body, {"missing"}, {"missing"})
+        missing = body["missing"]
+        if not isinstance(missing, list) or not 1 <= len(missing) <= 10:
+            raise ValidationError("name 1 to 10 missing items", field_name="missing")
+        missing = [self._text(item, "missing", 200).strip() for item in missing]
+        if not all(missing):
+            raise ValidationError("name each missing item", field_name="missing")
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+
+        def mutate(state: StoreState) -> _Outcome:
+            conversion = self._stored_conversion(state, context.tenant_id, conversion_id)
+            self._cas(conversion.version, expected_version)
+            if context.actor_id in {claim.salesperson_id for claim in conversion.claim_history}:
+                raise ForbiddenError("a claimant may not review the claim", code="maker_checker_violation")
+            if conversion.decision_status not in {"proposed", "disputed"}:
+                raise ConflictError("conversion has already been decided", code="conversion_already_decided")
+            if conversion.evidence_request and not conversion.evidence_request["answered_at"]:
+                raise ConflictError("the claimant has not answered yet", code="evidence_already_requested")
+            conversion.evidence_request = {
+                "missing": missing, "requested_by": context.actor_id, "requested_at": wire_time(now),
+                "answered_at": None, "answered_by": None,
+            }
+            conversion.version += 1
+            conversion.updated_at = now
+            return self._conversion_outcome(conversion, context, 200)
+
+        return self._run_command(context, "request_conversion_evidence", idempotency_key,
+                                 {"conversion_id": conversion_id, **body}, correlation_id, mutate)
+
+    # ---- review_sales_promise --------------------------------------------------
+
+    def review_sales_promise(
+        self, context: ActorContext, activity_id: str, body: dict[str, Any], *, expected_version: int | None,
+        idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Take a promise beyond the approved service from review to the customer's renewed consent.
+
+        A supervisor other than its author returns or approves it. The author corrects a returned
+        promise and files the customer's answer to the approved wording. Until then no quote goes out.
+        """
+        action = body.get("action") if isinstance(body, dict) else None
+        reviewer = action in {"return", "approve"}
+        self._authorize(context, {"sales_supervisor"} if reviewer else {"sales"}, operation="review_sales_promise",
+                        correlation_id=correlation_id)
+        activity_id = require_uuid(activity_id, "activity_id")
+        shape = {"return": "note", "approve": "content", "correct": "content", "consent": "consent_evidence_id"}
+        if not isinstance(action, str) or action not in shape:
+            raise ValidationError("unknown promise action", field_name="action")
+        self._body(body, {"action", shape[action]}, {"action", shape[action]})
+        if action == "consent":
+            value = require_uuid(body["consent_evidence_id"], "consent_evidence_id")
+            if not self.evidence.exists(context.tenant_id, value):
+                raise ValidationError("consent evidence does not exist", code="evidence_not_found", field_name="consent_evidence_id")
+        else:
+            value = self._text(body[shape[action]], shape[action], 2000).strip()
+            if not value:
+                raise ValidationError(f"{shape[action]} is required", field_name=shape[action])
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+        after = {"return": ("pending", "returned"), "approve": ("pending", "approved"),
+                 "correct": ("returned", "pending"), "consent": ("approved", "consented")}[action]
+
+        def mutate(state: StoreState) -> _Outcome:
+            activity = state.activities.get((context.tenant_id, activity_id))
+            if activity is None or not activity.promise_review:
+                raise NotFoundError("promise was not found")
+            opportunity = self._stored_opportunity(state, context.tenant_id, activity.opportunity_id)
+            self._authorize_opportunity_owner(context, opportunity)
+            self._cas(opportunity.version, expected_version)
+            if opportunity.status not in OPPORTUNITY_OPEN_STATES:
+                raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
+            if reviewer and context.actor_id in {activity.actor_id, opportunity.owner_actor_id}:
+                raise ForbiddenError("another supervisor must review this promise", code="maker_checker_violation")
+            if reviewer and activity.promise_review != "supervisor":
+                raise ConflictError("the compliance review desk is not decided", code="promise_reviewer_undecided")
+            if activity.review_state() != after[0]:
+                raise ConflictError("the promise is at another step", code="promise_step_unavailable")
+            activity.promise_steps += ({"state": after[1], "actor_id": context.actor_id, "at": wire_time(now),
+                                        shape[action]: value},)
+            activity.version += 1
+            activity.updated_at = now
+            opportunity.version += 1
+            opportunity.updated_at = now
+            self._emit_opportunity_changed(state, opportunity, correlation_id)
+            return self._activity_outcome(activity, opportunity, context, 200)
+
+        return self._run_command(context, "review_sales_promise", idempotency_key, {"activity_id": activity_id, **body},
+                                 correlation_id, mutate)
+
+    # ---- get_conversion_context ------------------------------------------------
+
+    def get_conversion_context(self, context: ActorContext, opportunity_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        """Everything a claim or ruling refers to, so nobody types a transaction or activity number."""
+        self._authorize(context, {"sales", "sales_supervisor"}, operation="get_conversion_context", correlation_id=correlation_id)
+        opportunity_id = require_uuid(opportunity_id, "opportunity_id")
+        now = self._clock()
+        tenant = context.tenant_id
+
+        def read(state: StoreState):
+            opportunity = self._stored_opportunity(state, tenant, opportunity_id)
+            self._authorize_opportunity_owner(context, opportunity)
+            related = [row for row in state.conversions.values() if row.tenant_id == tenant and row.opportunity_id == opportunity_id]
+            conversion = max(related, key=lambda row: (row.decision_status in {"approved", "reversed"}, row.created_at), default=None)
+            activities = sorted((row for row in state.activities.values() if row.tenant_id == tenant and row.opportunity_id == opportunity_id),
+                                key=lambda row: (row.occurred_at, row.id), reverse=True)
+            ownership = state.ownership.get((tenant, opportunity.customer_id))
+            claimed = {key[1]: value for key, value in state.conversion_by_contract_service.items() if key[0] == tenant}
+            return opportunity, conversion, activities, ownership, claimed, self._opportunity_actions(opportunity, context, state)
+
+        opportunity, conversion, activities, ownership, claimed, actions = self.repository.read(read)
+        sources = self.source_inputs
+        known = sources is not None and hasattr(sources, "customer_transactions")
+        transactions = [{**row, "conversion_id": claimed.get(row["contract_id"])} for row in (
+            sources.customer_transactions(tenant, opportunity.customer_id, opportunity.target_service_code, now) if known else ())]
+        ruled = conversion if conversion and conversion.decision_status in {"approved", "reversed"} else None
+        claimants = [claim.salesperson_id for claim in conversion.claim_history] if conversion else []
+        review_block = None
+        if "sales_supervisor" not in context.roles:
+            review_block = "supervisor_required"
+        elif conversion is None:
+            review_block = "no_claim"
+        elif context.actor_id in claimants:
+            review_block = "maker_checker_violation"
+        elif ruled or conversion.decision_status == "rejected":
+            review_block = "conversion_already_decided"
+        return ServiceResponse({
+            "opportunity": opportunity.to_api(actions), "as_of": wire_time(now),
+            "transactions_state": "ready" if known else "unavailable", "transactions": transactions,
+            "activities": [row.to_api([]) for row in activities],
+            "conversion": self._conversion_outcome(conversion, context, 200).value if conversion else None,
+            "claims": [claim.to_json() for claim in conversion.claim_history] if conversion else [],
+            "maintenance_owner_id": ownership.salesperson_id if ownership else None,
+            "facilitator_id": ruled.sales_actor_id if ruled else None,
+            "refunds": list(sources.refunds(tenant, conversion.finance_transaction_ref)) if known and conversion else [],
+            "commission": sources.commission_state(tenant, conversion.id) if known and ruled else {"state": "none", "recipient_ids": []},
+            "commission_policy_state": "TBD", "review_block": review_block,
+        }, etag=self._etag(opportunity.version))
+
+    # ---- get_customer_redevelopment --------------------------------------------
+
+    def get_customer_redevelopment(self, context: ActorContext, customer_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        """Whether this company-owned customer may be approached now, and the work that already exists.
+
+        A hold is reported without its reason. Another salesperson's case is counted, not shown.
+        """
+        self._authorize(context, {"sales", "sales_supervisor"}, operation="get_customer_redevelopment", correlation_id=correlation_id)
+        customer_id = require_uuid(customer_id, "customer_id")
+        now = self._clock()
+        tenant = context.tenant_id
+        supervisor = "sales_supervisor" in context.roles
+        claim = self.source_inputs.current_claim(tenant, customer_id, now) if self.source_inputs and hasattr(
+            self.source_inputs, "current_claim") else None
+
+        def read(state: StoreState) -> dict[str, Any]:
+            rows = sorted((row for row in state.opportunities.values() if row.tenant_id == tenant and row.customer_id == customer_id),
+                          key=lambda row: (row.created_at, row.id), reverse=True)
+            seen = [row for row in rows if supervisor or row.owner_actor_id == context.actor_id]
+            complaint = any(case.tenant_id == tenant and case.customer_id == customer_id and case.open and case.category == "complaint"
+                            for case in state.support_cases.values())
+            basis = [code for code in REDEVELOPMENT_SERVICES
+                     if self._has_contact_basis(state, tenant, customer_id, "reactivation", code)]
+            blockers = [code for code, failed in (
+                ("service_restricted", complaint or self._sales_push_blocked(state, tenant, customer_id, now)[0]),
+                ("contact_consent_required", not basis),
+                ("claim_not_current", claim is None or claim[0] != context.actor_id),
+            ) if failed]
+            return {
+                "customer_id": customer_id, "as_of": wire_time(now), "contact_basis": "available" if basis else "missing",
+                "contactable_services": basis, "claimed_by": claim[0] if claim else None,
+                "pool_entry_id": claim[2] if claim else None,
+                "opportunities": [{"id": row.id, "type": OPPORTUNITY_KIND_FROM_DB[row.kind], "service_code": row.target_service_code,
+                                   "state": OPPORTUNITY_STATE_FROM_DB[row.status], "owner_id": row.owner_actor_id,
+                                   "source_pool_entry_id": row.source_pool_entry_id} for row in seen],
+                "other_open": sum(row.status in OPPORTUNITY_OPEN_STATES for row in rows if row not in seen),
+                "blockers": blockers,
+            }
+
+        return ServiceResponse(self.repository.read(read))
 
     # ---- create_crm_suppression ----------------------------------------------
 
@@ -1485,8 +1661,8 @@ class CrmService:
 
     @staticmethod
     def _promise_pending(state, opportunity):
-        return any(row.tenant_id == opportunity.tenant_id and row.opportunity_id == opportunity.id and row.promise_review
-                   for row in state.activities.values())
+        return any(row.tenant_id == opportunity.tenant_id and row.opportunity_id == opportunity.id
+                   and row.promise_review and row.review_state() != "consented" for row in state.activities.values())
 
     def _require_manual_renewal(self, state, tenant, customer, contract_id, now):
         if not self.source_inputs:
@@ -1572,7 +1748,7 @@ class CrmService:
         if outcome.error:
             raise outcome.error
         etag = self._etag(outcome.aggregate_version) if outcome.aggregate_version else None
-        return ServiceResponse(self._command_data(operation, outcome.value), outcome.status, etag, replayed)
+        return ServiceResponse(outcome.value, outcome.status, etag, replayed)
 
     # ---- event emission -----------------------------------------------------
 

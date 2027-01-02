@@ -363,7 +363,7 @@ class PoolEvaluation:
             })
         return rows
 
-    def to_api(self, *, include_candidates: bool = False) -> dict[str, Any]:
+    def to_api(self, *, include_candidates: bool = True) -> dict[str, Any]:
         eligible = sum(1 for row in self.evaluated if row["outcome"] == "eligible")
         blocked = sum(1 for row in self.evaluated if row["outcome"] == "blocked")
         payload: dict[str, Any] = {

@@ -521,6 +521,97 @@ class SyntheticSourceInputs:
 
         return self._read("M02", read)
 
+    def customer_transactions(self, tenant_id, customer_id, service_code, at):
+        """This customer's formal transactions for one service, each with what still keeps it from counting."""
+        if tenant_id != self.world.tenant_id:
+            return ()
+
+        def read(state):
+            rows = []
+            for (owner, _), service in state.contract_services.items():
+                contract = state.contracts.get((tenant_id, service.contract_id)) if owner == tenant_id else None
+                if not contract or contract.customer_id != customer_id or service.service_code != service_code:
+                    continue
+                refs = {row.payment_condition_ref for (t, _), row in state.entitlements.items()
+                        if t == tenant_id and row.contract_service_id == service.id and row.status == "active"
+                        and row.valid_from <= at < row.valid_until}
+                rows.append((contract, service.id, refs))
+            return rows
+
+        contracts = self._read("M02", read) or []
+        payments = self._read("M14", lambda state: [row for (t, _), row in state.payments.items()
+                                                    if t == tenant_id and row.customer_id == customer_id]) or []
+        result = []
+        for contract, service_id, entitled in contracts:
+            own = [row for row in payments if row.application_id == contract.application_id]
+            paid = next((row for row in own if row.status == "paid" and row.paid_at and row.paid_at <= at and row.id in entitled),
+                        None) or next((row for row in own if row.status == "paid"), None)
+            payment = paid or max(own, key=lambda row: row.created_at, default=None)
+            effective = contract.status == "effective" and contract.effective_at is not None and contract.effective_at <= at
+            blockers = [code for code, failed in (
+                ("company_acceptance_pending", not contract.company_acceptance_id),
+                ("payment_result_unknown", not paid and bool(payment) and payment.status != "failed"),
+                ("payment_not_received", not payment or payment.status == "failed"),
+                ("contract_not_effective", not effective),
+                ("entitlement_not_active", bool(paid) and paid.id not in entitled),
+            ) if failed]
+            result.append({
+                "application_id": contract.application_id, "contract_id": service_id,
+                "finance_transaction_ref": payment.id if payment else None, "service_code": service_code,
+                "amount": {"amount": str(payment.amount), "currency": payment.currency} if payment else None,
+                "paid_at": wire_time(paid.paid_at) if paid and paid.paid_at else None,
+                "effective_at": wire_time(contract.effective_at) if contract.effective_at else None,
+                "established": not blockers, "blockers": blockers,
+            })
+        return tuple(sorted(result, key=lambda row: (row["effective_at"] or "", row["contract_id"]), reverse=True))
+
+    def refunds(self, tenant_id, payment_id):
+        rows = self._read("M14", lambda state: [row for (t, _), row in state.refunds.items()
+                                                if t == tenant_id and row.original_payment_id == payment_id]) or []
+        return tuple({
+            "refund_id": row.id, "state": row.status, "confirmed_at": wire_time(row.confirmed_at) if row.confirmed_at else None,
+            "amount": {"amount": str(row.requested_amount if row.approved_amount is None else row.approved_amount), "currency": row.currency},
+        } for row in sorted(rows, key=lambda row: (row.created_at, row.id)))
+
+    def commission_state(self, tenant_id, conversion_id):
+        """Where the commission of one ruling stands. Amounts stay with finance and the recipient."""
+        def read(state):
+            entries = {row.id: row for (t, _), row in state.entries.items()
+                       if t == tenant_id and row.conversion_id == conversion_id and row.beneficiary_type == "sales"}
+            paid = {row.entry_id for (t, _), row in state.payout_lines.items() if t == tenant_id and row.accepted is True}
+            runs = [state.runs[tenant_id, row.run_id] for row in entries.values()]
+            adjusted = any(row.original_entry_id in entries for (t, _), row in state.adjustments.items() if t == tenant_id)
+            stage = ("none" if not entries else "adjusted" if adjusted else "paid" if entries.keys() <= paid
+                     else "approved" if all(run.state in {"approved", "exported"} for run in runs) else "calculated")
+            return {"state": stage, "recipient_ids": sorted({row.beneficiary_actor_id for row in entries.values() if row.beneficiary_actor_id})}
+
+        found = self._read("M12", read) if tenant_id == self.world.tenant_id else None
+        return found or {"state": "none", "recipient_ids": []}
+
+    def realized(self, tenant_id, conversions):
+        """Cash, recognized revenue and refunds of these deals, kept apart. Cost has no source here, so it stays unknown."""
+        payments = {row.finance_transaction_ref for row in conversions}
+        services = {row.contract_service_id for row in conversions}
+
+        def read(state):
+            own = [row for (t, _), row in state.payments.items() if t == tenant_id and row.id in payments and row.status == "paid"]
+            recognized = [row for (t, _), row in state.revenue_recognitions.items()
+                          if t == tenant_id and row.contract_service_id in services]
+            refunded = [row for (t, _), row in state.refunds.items()
+                        if t == tenant_id and row.original_payment_id in payments and row.confirmed_at]
+            currencies = {row.currency for row in (*own, *recognized, *refunded)}
+            if len(currencies) > 1:
+                return None
+            total = lambda values: str(sum(values, Decimal(0)))
+            return {
+                "currency": next(iter(currencies), "TWD"), "collected": total(row.amount for row in own),
+                "recognized": total(row.untaxed_amount for row in recognized),
+                "refunded": total(row.approved_amount or row.requested_amount for row in refunded),
+                "cost": None, "contribution": None, "cost_state": "unsettled", "expected_state": "TBD",
+            }
+
+        return self._read("M14", read) if tenant_id == self.world.tenant_id else None
+
     def conversion_matches(self, tenant_id, assignment, conversion, at):
         return all(self.conversion_progress(tenant_id, assignment, conversion, at).values())
 

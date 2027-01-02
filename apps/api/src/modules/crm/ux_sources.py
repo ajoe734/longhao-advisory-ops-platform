@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from .domain import (
     WORK_ITEM_OPEN_DB_STATUSES, ActorContext, ConflictError, DependencyUnavailableError, ForbiddenError,
-    NotFoundError, OPPORTUNITY_OPEN_STATES, OPPORTUNITY_STATE_FROM_DB, Opportunity, ValidationError, new_id, require_uuid, wire_time,
+    NotFoundError, OPPORTUNITY_KIND_FROM_DB, OPPORTUNITY_OPEN_STATES, OPPORTUNITY_STATE_FROM_DB, Opportunity, ValidationError, new_id, require_uuid, wire_time,
 )
 from .repository import StoreState
 from .service import CrmService, ServiceResponse, _Outcome
@@ -34,34 +34,6 @@ RULE_CLOSED = {"approved", "returned"}
 
 
 class SourceCrmService(CrmService):
-    def _rule_data(self, data):
-        rule = self._published(data, "hypothesis", "stop")
-        if rule.get("simulation") and not self._attribution_preview:
-            rule["simulation"] = self._published(rule["simulation"], "examples")
-        return rule
-
-    def _case_data(self, data):
-        if self._attribution_preview:
-            return data
-        case = self._published(data, "original_owner_id", "transfers", "contact_attempts", "attempt_limit",
-                               "attempt_cooldown_days", "attempt_policy", "refund_adjustment")
-        case["opportunity"] = self._opportunity_data(case["opportunity"])
-        case["allowed_actions"] = [action for action in case["allowed_actions"] if action != "transfer"]
-        case["activities"] = [self._command_data("record_sales_activity", row) for row in case["activities"]]
-        if case["reclassified"] and case["reclassified"]["classification"] == "confirmed_duplicate":
-            # The published enum cannot express the proposed correction.
-            case["reclassified"] = None
-        return case
-
-    def _command_data(self, operation, data):
-        if operation == "change_crm_source_rule":
-            return self._rule_data(data)
-        if operation == "change_crm_source_case":
-            return self._case_data(data)
-        if operation == "generate_crm_source":
-            return self._published(data, "pending_signal_ids")
-        return super()._command_data(operation, data)
-
     def list_source(self, context: ActorContext, source: str, *, correlation_id: str) -> ServiceResponse:
         operation = "get_crm_source"
         self._authorize(context, CASE_ROLES, operation=operation, correlation_id=correlation_id)
@@ -98,16 +70,19 @@ class SourceCrmService(CrmService):
                     preview, loads, feed_state = [], [], "unavailable"
             visible = [self._decision_wire(state, tenant, row) for row in decisions
                        if supervisor or self._owned(state, tenant, row, context.actor_id)]
+            owners = {row["current_owner_id"] for row in visible if row["opportunity_state"] not in {None, "converted", "lost"}} - {None}
             return {
                 "source": source, "as_of": wire_time(now), "policy_state": "TBD",
                 "configuration": "synthetic" if getattr(provider, "is_fake", False) else "configured",
                 "active_rule": active.number if active else None, "feed_state": feed_state,
                 "assignable": bool(active) and not self._rule_blockers(tenant, active, now),
                 "blockers": self._rule_blockers(tenant, active, now) if active else ["rule_not_approved"],
-                "rules": [{**self._rule_data(rule.wire()), "first_batch_at": self._first_batch_at(state, tenant, rule)} for rule in rules],
+                "rules": [{**rule.wire(), "first_batch_at": self._first_batch_at(state, tenant, rule)} for rule in rules],
                 "data_uses": [row.wire() for row in provider.data_uses(tenant, source, now)] if supervisor else [],
-                "preview": preview, **({"workloads": loads} if self._attribution_preview else {}), "decisions": visible,
-                "allowed_actions": (["draft", "revise", "simulate", "submit", "approve", "return", "generate"] if supervisor else []),
+                "preview": preview, "workloads": loads, "decisions": visible,
+                # Their open cases wait for a transfer. Access already ended with the departure.
+                "unavailable_owner_ids": sorted(owner for owner in owners if provider.departed(tenant, owner, now)),
+                "allowed_actions": (["draft", "revise", "simulate", "submit", "approve", "return", "stop", "generate"] if supervisor else []),
             }
 
         return ServiceResponse(self.repository.read(read))
@@ -149,15 +124,13 @@ class SourceCrmService(CrmService):
         self._authorize(context, SUPERVISOR, operation=operation, correlation_id=correlation_id)
         source = self._source(source)
         action = body.get("action") if isinstance(body, dict) else None
-        if not isinstance(action, str) or action not in RULE_ACTIONS or (action == "stop" and not self._attribution_preview):
+        if not isinstance(action, str) or action not in RULE_ACTIONS:
             raise ValidationError("unknown rule action", field_name="action")
         writes = action in {"draft", "revise"}
         required = {"action", "number"} | (
             {"settings", "effective_from"} if writes else {"note", "sample"} if action == "submit"
             else {"reason"} if action == "return" else set())
-        optional = {"data_fields"} if writes else {"reason"} if action == "stop" else set()
-        if writes and self._attribution_preview:
-            optional.add("hypothesis")
+        optional = {"data_fields", "hypothesis"} if writes else {"reason"} if action == "stop" else set()
         self._body(body, required | optional, required)
         hypothesis = None
         if writes and "hypothesis" in body:
@@ -358,7 +331,7 @@ class SourceCrmService(CrmService):
         operation = "generate_crm_source"
         self._authorize(context, SUPERVISOR, operation=operation, correlation_id=correlation_id)
         source = self._source(source)
-        self._body(body, {"number", "capacity"} if self._attribution_preview else {"number"}, {"number"})
+        self._body(body, {"number", "capacity"}, {"number"})
         limits = body.get("capacity")
         if "capacity" in body:
             if not isinstance(limits, dict) or source == "S06":
@@ -448,7 +421,7 @@ class SourceCrmService(CrmService):
             return self._source_case(state, context, opportunity, assignment, self._clock())
 
         result = self.repository.read(read)
-        return ServiceResponse(self._case_data(result), etag=self._etag(result["opportunity"]["version"]))
+        return ServiceResponse(result, etag=self._etag(result["opportunity"]["version"]))
 
     def change_source_case(
         self, context: ActorContext, opportunity_id: str, body: dict[str, Any], *,
@@ -457,14 +430,17 @@ class SourceCrmService(CrmService):
         operation = "change_crm_source_case"
         action = body.get("action") if isinstance(body, dict) else None
         # The assignee cannot take their own case out of the denominator.
-        self._authorize(context, SUPERVISOR if action in ("reclassify", "transfer") else {"sales"}, operation=operation, correlation_id=correlation_id)
+        roles = SUPERVISOR if action in ("reclassify", "reject_correction", "transfer") else CASE_ROLES if action == "request_correction" else {"sales"}
+        self._authorize(context, roles, operation=operation, correlation_id=correlation_id)
         opportunity_id = require_uuid(opportunity_id, "opportunity_id")
         now = self._clock()
         command = self._case_command(body, now)
 
         def mutate(state: StoreState) -> _Outcome:
             opportunity, assignment = self._case(state, context, opportunity_id)
-            if action == "reclassify" and context.actor_id in {assignment.owner_id, opportunity.owner_actor_id}:
+            asked = assignment.correction if assignment.correction and assignment.correction["state"] == "pending" else None
+            if action in {"reclassify", "reject_correction"} and context.actor_id in {
+                    assignment.owner_id, opportunity.owner_actor_id, asked["requested_by"] if asked else None}:
                 raise ForbiddenError("another supervisor must reclassify this case")
             self._cas(opportunity.version, expected_version)
             if assignment.source == "S06":
@@ -486,7 +462,26 @@ class SourceCrmService(CrmService):
                         item.owner_actor_id = target
                         item.version += 1
                         item.updated_at = now
+            elif action == "request_correction":
+                if asked:
+                    raise ConflictError("this correction is waiting for review", code="correction_pending")
+                # The case stays open and counted until an independent supervisor agrees.
+                assignment.correction = {
+                    "classification": command["classification"], "reason": command["reason"], "state": "pending",
+                    "requested_by": context.actor_id, "requested_at": wire_time(now),
+                    "reviewed_by": None, "reviewed_at": None, "review_reason": None,
+                }
+            elif action == "reject_correction":
+                if not asked:
+                    raise ConflictError("no correction is waiting for review", code="correction_not_pending")
+                assignment.correction = {**asked, "state": "rejected", "reviewed_by": context.actor_id,
+                                         "reviewed_at": wire_time(now), "review_reason": command["reason"]}
             elif action in {"close_failed", "reclassify"}:
+                if asked and action == "close_failed":
+                    raise ConflictError("this correction is waiting for review", code="correction_pending")
+                if asked:
+                    assignment.correction = {**asked, "state": "approved", "reviewed_by": context.actor_id,
+                                             "reviewed_at": wire_time(now), "review_reason": command["reason"]}
                 self._close_case(state, context, opportunity, assignment, command, now, correlation_id)
             elif action == "record_outcome":
                 self._record_contact(state, context, opportunity, assignment, command, now)
@@ -521,12 +516,10 @@ class SourceCrmService(CrmService):
             "close_failed": ({"outcome"}, {"withdrawn_at"}),
             "transfer": ({"owner_id", "reason"}, set()),
             "reclassify": ({"classification", "reason"}, set()),
+            "request_correction": ({"classification", "reason"}, set()),
+            "reject_correction": ({"reason"}, set()),
         }
         action = body.get("action") if isinstance(body, dict) else None
-        if not self._attribution_preview:
-            shapes.pop("transfer")
-            if isinstance(body, dict) and body.get("classification") == "confirmed_duplicate":
-                raise ValidationError("unknown classification", field_name="classification")
         if not isinstance(action, str) or action not in shapes:
             raise ValidationError("unknown case action", field_name="action")
         required, optional = shapes[action]
@@ -558,7 +551,7 @@ class SourceCrmService(CrmService):
                 raise ValidationError("a withdrawal carries the time the customer withdrew", field_name="withdrawn_at")
             if command["withdrawn_at"] and command["withdrawn_at"] > now:
                 raise ValidationError("a withdrawal cannot be in the future", field_name="withdrawn_at")
-        elif action == "reclassify" and (
+        elif action in {"reclassify", "request_correction"} and (
                 not isinstance(command["classification"], str) or command["classification"] not in CLASSIFICATIONS):
             raise ValidationError("unknown classification", field_name="classification")
         return command
@@ -703,6 +696,7 @@ class SourceCrmService(CrmService):
                     "salespeople": [{"owner_id": owner, **self._kpi(state, tenant, owner_rows, now, floor)}
                                     for owner, owner_rows in sorted(by_owner.items())] if supervisor else [],
                     "opportunity_ids": [item[0] for item in rows] if supervisor else [],
+                    **self._outcomes(state, tenant, rows, now, supervisor),
                 })
             screening = defaultdict(Counter)
             for (*group, reason), count in sorted(exclusions.items()):
@@ -720,11 +714,45 @@ class SourceCrmService(CrmService):
             return {
                 "source": source, "as_of": wire_time(now), "cohorts": cohorts, "screening": summaries,
                 "comparisons": comparisons,
-                **({"comparison_limits": self._comparison_limits(cohorts) if supervisor else []} if self._attribution_preview else {}),
+                "comparison_limits": self._comparison_limits(cohorts) if supervisor else [],
                 "data_state": "synthetic" if getattr(self._source_provider(), "is_fake", False) else "configured",
             }
 
         return ServiceResponse(self.repository.read(read))
+
+    def _outcomes(self, state, tenant, rows, now, supervisor):
+        """Everyone of the batch once, by what happened. A closed task is never counted as a sale."""
+        provider = self._source_provider()
+        ruled = {row.opportunity_id: row for row in state.conversions.values()
+                 if row.tenant_id == tenant and row.decision_status in {"approved", "reversed"}}
+        cases = []
+        for identifier, assignment in rows:
+            opportunity = state.opportunities[tenant, identifier]
+            kept = provider.current_service_active(tenant, assignment.signal, now) if assignment.signal.current_service else None
+            conversion = ruled.get(identifier)
+            if assignment.reclassified:
+                outcome = "reclassified"
+            elif conversion:
+                outcome = "refunded" if conversion.decision_status == "reversed" else f"converted_{OPPORTUNITY_KIND_FROM_DB[opportunity.kind]}"
+            elif kept is False:
+                outcome = "churned"
+            elif opportunity.status in OPPORTUNITY_OPEN_STATES:
+                outcome = "uncontacted" if not assignment.contacts else "unreachable" if all(
+                    row.outcome == "unreachable" for row in assignment.contacts) else "in_progress"
+            else:
+                outcome = "declined_service_kept" if assignment.failure_reason == "declined" and kept else assignment.failure_reason or "closed"
+            cases.append({"opportunity_id": identifier, "owner_id": assignment.owner_id,
+                          "outcome": outcome, "original_service_active": kept, "mature": assignment.mature_at <= now})
+        counts = Counter(row["outcome"] for row in cases)
+        conversions = tuple(ruled[identifier] for identifier, _ in rows if identifier in ruled)
+        realized = provider.realized(tenant, conversions) if supervisor and hasattr(provider, "realized") else None
+        return {
+            "outcomes": [{"outcome": name, "count": counts[name]} for name in sorted(counts)],
+            # No source reports a retained customer who moved to a lower price.
+            "unreported_outcomes": ["price_reduced_retention"],
+            "cases": cases if supervisor else [], "realized": realized,
+            "matures_through": wire_time(max(assignment.mature_at for _, assignment in rows)),
+        }
 
     @staticmethod
     def _comparison_limits(cohorts):
@@ -784,9 +812,8 @@ class SourceCrmService(CrmService):
         count = len(mature)
         assigned = [a.assigned_at for _, a in rows]
         return {
-            **({"original_denominator": sum(a.mature_at <= now for _, a in rows),
-                "refund_adjustments": results["reversed"], "net_successes": results["approved"]}
-               if self._attribution_preview else {}),
+            "original_denominator": sum(a.mature_at <= now for _, a in rows),
+            "refund_adjustments": results["reversed"], "net_successes": results["approved"],
             "assigned": len(rows), "sample": count, "denominator": count, "immature": len(rows) - misfiled - count,
             "misclassified": misfiled,
             "successes": wins, "valid_demand": len(demand), "minimum_sample": floor,
@@ -805,7 +832,7 @@ class SourceCrmService(CrmService):
                    else self._outreach_exclusion(state, tenant, signal, now, assignment))
         blockers = {step: self._step_blockers(state, opportunity, assignment, step, now) if is_open else []
                     for step in ("request_assessment", "recommend")}
-        actions = []
+        actions, transferees = [], []
         if is_open and "sales" in context.roles and opportunity.owner_actor_id == context.actor_id:
             actions.append("close_failed")
             if blocked in {None, "need_reconfirmation_required"}:
@@ -816,8 +843,17 @@ class SourceCrmService(CrmService):
                 actions.append("recommend")
         if is_open and "sales_supervisor" in context.roles and context.actor_id not in {assignment.owner_id, opportunity.owner_actor_id}:
             actions.append("reclassify")
-            if set(provider.assignees(tenant, now)) - {opportunity.owner_actor_id, context.actor_id}:
+            transferees = sorted(set(provider.assignees(tenant, now)) - {opportunity.owner_actor_id, context.actor_id})
+            if transferees:
                 actions.append("transfer")
+        asked = bool(assignment.correction and assignment.correction["state"] == "pending")
+        if asked:
+            actions = [action for action in actions if action not in {"close_failed", "reclassify"}]
+            if is_open and "sales_supervisor" in context.roles and context.actor_id not in {
+                    assignment.owner_id, opportunity.owner_actor_id, assignment.correction["requested_by"]}:
+                actions += ["reclassify", "reject_correction"]
+        elif is_open and ("sales_supervisor" in context.roles or opportunity.owner_actor_id == context.actor_id):
+            actions.append("request_correction")
         related = [row for row in state.conversions.values()
                    if row.tenant_id == tenant and row.opportunity_id == opportunity.id]
         conversion = max(related, key=lambda row: (row.decision_status in {"approved", "reversed"}, row.created_at), default=None)
@@ -860,6 +896,11 @@ class SourceCrmService(CrmService):
             "need_summary": assignment.need_summary,
             "need_confirmed": self._need_confirmed(state, opportunity, assignment),
             "need_confirmed_at": wire_time(assignment.need_confirmed_at) if assignment.need_confirmed_at else None,
+            "correction": assignment.correction, "transferees": transferees,
+            "owner_available": not provider.departed(tenant, opportunity.owner_actor_id, now) if opportunity.owner_actor_id else None,
+            "open_work": [{"id": row.id, "next_action": row.next_action, "due_at": wire_time(row.due_at), "owner_id": row.owner_actor_id}
+                          for row in sorted(state.work_items.values(), key=lambda row: (row.due_at, row.id))
+                          if row.tenant_id == tenant and row.opportunity_id == opportunity.id and row.status in WORK_ITEM_OPEN_DB_STATUSES],
             "original_owner_id": assignment.owner_id, "transfers": list(assignment.transfers),
             "contact_attempts": sum(row.outcome == "unreachable" for row in assignment.contacts),
             "attempt_limit": None, "attempt_cooldown_days": None, "attempt_policy": "TBD",
@@ -1324,6 +1365,9 @@ class SourceCrmService(CrmService):
             "evaluated_at": wire_time(row.evaluated_at), "reason": row.reason,
             "offer": row.offer.wire() if row.offer else None, "opportunity_id": row.opportunity_id,
             "owner_id": assignment.owner_id if assignment else None,
+            "current_owner_id": opportunity.owner_actor_id if opportunity else None,
+            "maintenance_owner_id": assignment.maintenance_owner_id if assignment else None,
+            "correction_state": assignment.correction["state"] if assignment and assignment.correction else None,
             "assigned_at": wire_time(assignment.assigned_at) if assignment else None,
             "mature_at": wire_time(assignment.mature_at) if assignment else None,
             "outcome": "converted" if opportunity and opportunity.status == "converted" else assignment.outcome if assignment else None,

@@ -850,7 +850,9 @@ class OwnershipPoolService:
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
         try:
-            self._authorize_service(context, {"ownership_service"})
+            supervisor = self._staff(context, {"sales_supervisor"})
+            if not supervisor:
+                self._authorize_service(context, {"ownership_service"})
             self._body(body, {"as_of", "policy_version", "dry_run", "customer_ids"}, {"as_of", "policy_version", "dry_run"})
             as_of = self._parse_time(body["as_of"], "as_of")
             policy_version = str(body["policy_version"])
@@ -868,6 +870,9 @@ class OwnershipPoolService:
                 if not isinstance(customer_ids, list) or len(customer_ids) > 1000:
                     raise ValidationError("customer_ids must contain at most 1000 items", field_name="customer_ids")
                 customer_ids = [require_uuid(value, "customer_ids") for value in customer_ids]
+            if supervisor and not dry_run and not customer_ids:
+                # Only the scheduled sweep covers everyone. A person confirms the customers they reviewed.
+                raise ValidationError("name the customers to return to the company", field_name="customer_ids")
         except DomainError as exc:
             self._audit_failure(context, "evaluate_company_pool", correlation_id, exc.code)
             raise
@@ -961,8 +966,7 @@ class OwnershipPoolService:
     ) -> ServiceResponse:
         """Read one pool evaluation including traceable neutral candidate reasons.
 
-        Supports the proposed G23 contract (database/proposals/ux-v5/attribution/
-        pool-evaluation-contract.md) without altering the published POST wire shape.
+        See database/proposals/ux-v5/attribution/pool-evaluation-contract.md.
         """
         correlation_id = self._correlation(correlation_id)
         try:
@@ -983,7 +987,7 @@ class OwnershipPoolService:
             self._audit(
                 state, context, "get_pool_evaluation", "pool_evaluation", evaluation.id, 1, correlation_id, "succeeded"
             )
-            return ServiceResponse(evaluation.to_api(include_candidates=True), 200)
+            return ServiceResponse(evaluation.to_api(), 200)
 
         try:
             return self.repository.atomic(query)
@@ -1221,9 +1225,22 @@ class OwnershipPoolService:
         return live_state
 
     def _pool_entry_api(self, state: StoreState, entry: PoolEntry, context: ActorContext) -> dict[str, Any]:
-        live_state = self._pool_entry_live_state(state, context, entry)
+        live_state, restriction = self._pool_entry_availability(state, context.tenant_id, entry)
         data = entry.to_api(self._pool_entry_actions(entry, context, live_state=live_state))
         data["state"] = live_state
+        now = self._clock()
+        ends_at, active = self._paid_service_coverage(state, context.tenant_id, entry.customer_id, now)
+        data["coverage"] = {
+            "active": active, "ends_at": wire_time(ends_at) if ends_at else None,
+            "services": [{"contract_id": row.contract_id, "starts_at": wire_time(row.service_starts_at),
+                          "ends_at": wire_time(row.effective_end()), "active": row.service_starts_at <= now < row.effective_end()}
+                         for row in sorted(state.contracts.values(), key=lambda row: (row.service_starts_at, row.contract_id))
+                         if row.tenant_id == context.tenant_id and row.customer_id == entry.customer_id],
+        }
+        # The hold is neutral on purpose: no case, reason or kind of restriction.
+        data["hold"] = None if live_state != "suppressed" else (
+            "restricted" if restriction == "restricted" else "unverified" if restriction == "unknown"
+            else "service_active" if restriction == "clear" else "not_current")
         return data
 
     def _close_dangling_pool_entry(self, state: StoreState, tenant_id: str, assignment_id: str, claimed_by: str, claimed_at: datetime) -> None:

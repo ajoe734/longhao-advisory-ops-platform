@@ -27,6 +27,8 @@ _IDEMPOTENT_OPERATIONS = {
     "set_next_action",
     "claim_conversion",
     "decide_conversion",
+    "request_conversion_evidence",
+    "review_sales_promise",
     "create_crm_suppression",
     "change_crm_source_rule",
     "generate_crm_source",
@@ -139,6 +141,18 @@ class M10Controller:
             return self.service.decide_conversion(
                 context, path["conversion_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id
             )
+        if operation_id == "request_conversion_evidence":
+            return self.service.request_conversion_evidence(
+                context, path["conversion_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id
+            )
+        if operation_id == "review_sales_promise":
+            return self.service.review_sales_promise(
+                context, path["activity_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id
+            )
+        if operation_id == "get_conversion_context":
+            return self.service.get_conversion_context(context, path["opportunity_id"], correlation_id=correlation_id)
+        if operation_id == "get_customer_redevelopment":
+            return self.service.get_customer_redevelopment(context, path["customer_id"], correlation_id=correlation_id)
         if operation_id == "create_crm_suppression":
             return self.service.create_crm_suppression(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_funnel_metrics":
@@ -203,6 +217,10 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/crm/opportunities/{opportunity_id}/next-actions", "set_next_action"),
     ("POST", "/crm/opportunities/{opportunity_id}/conversion-claims", "claim_conversion"),
     ("POST", "/crm/conversions/{conversion_id}/decision", "decide_conversion"),
+    ("POST", "/crm/conversions/{conversion_id}/evidence-requests", "request_conversion_evidence"),
+    ("POST", "/crm/activities/{activity_id}/promise-review", "review_sales_promise"),
+    ("GET", "/crm/opportunities/{opportunity_id}/conversion-context", "get_conversion_context"),
+    ("GET", "/crm/customers/{customer_id}/redevelopment", "get_customer_redevelopment"),
     ("POST", "/crm/suppressions", "create_crm_suppression"),
     ("GET", "/crm/funnel-metrics", "get_funnel_metrics"),
     ("GET", "/crm/sources/{source_code}", "get_crm_source"),
