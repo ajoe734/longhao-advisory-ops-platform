@@ -119,6 +119,11 @@ class Controls:
         self.advance(192)
         return dict(mixed=True)
 
+    def grow_sample(self):
+        self.leads(4, {"segment": "既有客戶"})
+        self.s.generate()
+        self.advance(192)
+
     def comparable(self):
         self.leads(6, {})
         self.s.generate()
@@ -160,7 +165,7 @@ class Controls:
             "assisted_marketing_share": "0.3", "assisted_sales_share": "0.7", "allocation_interpretation": "unresolved",
             "age_anchor": "unresolved", "service_lineage_rule": "unresolved", "year3_assisted_marketing_rule": "unresolved",
             "pool_policy_version": "company_pool_lapse:1", "recognition_policy_version": "service_period_straight_line_v1",
-            "rounding_mode": "ROUND_HALF_UP", "rounding_scale": 2}).body["id"]
+            "rounding_mode": "ROUND_HALF_UP", "rounding_scale": 2}).body
 
     def restrict(self, customer, on):
         port = self.s.service("M11", "restriction")
@@ -184,7 +189,7 @@ class Controls:
             return dict(customer=self.member())
         if scene == "compare":
             return self.compare()
-        if scene in ("dispute", "reject", "award"):
+        if scene in ("dispute", "reject", "award", "rival"):
             result = self.deal(False)
             result.update(customer=result["customer_id"], ruling=desk.ruling("approve", result["seller"]))
             if scene == "award":
@@ -196,7 +201,7 @@ class Controls:
                 claim, path = self.cases.claimed(desk, self.sale)
                 result.update(claim=claim.body, decision_path=path, ruling=desk.ruling("approve", result["seller"]))
             if scene == "undecided":
-                result.update(policy_id=self.commission_draft(), evidence=desk.asset("合成政策證據").asset_id)
+                result.update(policy=self.commission_draft(), evidence=desk.asset("合成政策證據").asset_id)
             if scene in ("refund", "entries"):
                 result["decision"] = self.approve()
                 self.assign(result["customer_id"], result["seller"])
@@ -210,9 +215,6 @@ class Controls:
             key = next(reversed(self.inputs.signal_records))
             self.inputs.signal_records[key] = replace(self.inputs.signal_records[key], consent_evidence_id=None)
             return dict(excluded=key)
-        if scene == "outage":
-            desk.read("sales-supervisor", self.cases.S01)
-
         if scene == "capacity":
             self.staffing(False)
         if scene == "small":
@@ -304,7 +306,7 @@ def bridge():
             message = json.loads(line)
             if "control" in message:
                 require(message["control"] in {"prepare", "next_batch", "pay", "feed", "staffing", "consent",
-                                                "restrict", "comparable"}, "fixture")
+                                                "restrict", "comparable", "grow_sample"}, "fixture")
                 seen = len(desk.log)
                 setup.clear()
                 client.event_hooks["response"].append(record_setup)
