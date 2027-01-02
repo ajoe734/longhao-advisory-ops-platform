@@ -219,6 +219,50 @@ class MergedReopenReviewerChangeTests(ReassignedRepairBoard):
         (archive / "ai-activity-log-20270101T013000000000Z.jsonl.gz").write_bytes(b"truncated")
         self.assert_held(self.before, [e for e in self.events if e["type"] != "acceptance_review_resolved"])
 
+    def test_earlier_owner_cannot_disappear_at_rotation(self):
+        move = next(event for event in self.events if event["type"] == "reassign")
+        self.assert_earlier_history_refused([
+            {**move, "ts": self.time(-2), "owner": REPLACEMENT, "reviewer": REVIEWER},
+            {**move, "ts": self.time(-1), "owner": OLD, "reviewer": REVIEWER},
+        ])
+
+    def test_earlier_start_alone_disqualifies_reviewer(self):
+        self.assert_earlier_history_refused([{"ts": self.time(-1), "type": "start", "task_id": TASK,
+                                              "agent": "claude (legacy alias)"}])
+
+    def test_earlier_progress_alone_disqualifies_reviewer(self):
+        self.assert_earlier_history_refused([{"ts": self.time(-1), "type": "progress", "task_id": TASK,
+                                              "agent": REPLACEMENT}])
+
+    def test_earlier_handoff_alone_disqualifies_reviewer(self):
+        self.assert_earlier_history_refused([{"ts": self.time(-1), "type": "candidate_handoff", "task_id": TASK,
+                                              "agent": REPLACEMENT, "candidate_sha": self.candidate}])
+
+    def test_assignment_alone_can_disqualify_but_never_authorize_a_reviewer(self):
+        self.assert_earlier_history_refused([{
+            "ts": self.time(-1), "type": "assign", "agent": "Supervisor", "task_id": TASK,
+            "message": f"Assigned {TASK} to {REPLACEMENT} with reviewer {REVIEWER}",
+        }])
+
+    def test_bad_earlier_archive_blocks_even_with_complete_live_ruling(self):
+        self.assert_earlier_history_refused(None)
+
+    def assert_earlier_history_refused(self, events):
+        archive = common.activity_log_archive_dir(self.log)
+        archive.mkdir()
+        path = archive / "ai-activity-log-20261228T013000000000Z.jsonl.gz"
+        if events is None:
+            path.write_bytes(b"truncated")
+        else:
+            with gzip.open(path, "wt") as stream:
+                for event in events:
+                    stream.write(json.dumps(event) + "\n")
+        before = path.read_bytes()
+        context = merged_acceptance_resume_context(self.state(), self.before)
+        self.assert_refused(self.resume, "independently reviewed")
+        self.assertIsNone(context)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_repeated_reviewer_key_cannot_prove_reassignment(self):
         lines = []
         for event in self.events:
@@ -231,14 +275,53 @@ class MergedReopenReviewerChangeTests(ReassignedRepairBoard):
 
 
 class OriginalAuthorTests(ReassignedRepairBoard):
+    original_task = TASK
+
     def commit(self, name, cwd=None):
         if name != "candidate":
             return super().commit(name, cwd)
         (cwd / "candidate.txt").write_text(name)
         self.git("add", "candidate.txt", cwd=cwd)
-        self.git("commit", "-q", "-m", "Original", "-m", f"Task-ID: {TASK}\nLLM-Agent: claude (legacy alias)",
+        self.git("commit", "-q", "-m", "Original", "-m", f"Task-ID: {self.original_task}\nLLM-Agent: claude (legacy alias)",
                  cwd=cwd)
         return self.git("rev-parse", "HEAD", cwd=cwd)
 
     def test_reviewer_attributed_only_by_original_commit_is_not_independent(self):
         self.assert_refused(self.resume, "worked on the original delivery")
+
+
+class UnmergedHelperTests(OriginalAuthorTests):
+    original_task = "COLLECT-DEV-1"
+
+
+class EarlierHelperTests(ReassignedRepairBoard):
+    helper_id = "COLLECT-DEV-1"
+
+    def commit(self, name, cwd=None):
+        if name == "candidate":
+            # The original branch inherited a helper commit that landed by squash first.
+            (cwd / "helper.txt").write_text("helper")
+            self.git("add", "helper.txt", cwd=cwd)
+            self.git("commit", "-q", "-m", "Helper", "-m", f"Task-ID: {self.helper_id}\nLLM-Agent: Claude", cwd=cwd)
+            sha = self.git("rev-parse", "HEAD", cwd=cwd)
+            self.git("merge", "-q", "--squash", sha)
+            self.git("commit", "-q", "-m", "merged helper")
+            self.helper = {"id": self.helper_id, "status": "done", "candidate_sha": sha,
+                           "merge_sha": self.git("rev-parse", "HEAD")}
+        return super().commit(name, cwd)
+
+    def test_separate_delivery_must_cover_this_commit_before_the_original_merge(self):
+        state = self.state()
+        for label, changes in (
+            ("unrelated candidate", {"candidate_sha": self.git("rev-parse", f"{self.helper['candidate_sha']}^")}),
+            ("same merge", {"merge_sha": self.merge}),
+            ("wrong tree", {"candidate_sha": self.candidate}),
+            ("abbreviated", {"merge_sha": self.helper["merge_sha"][:10]}),
+        ):
+            with self.subTest(label=label):
+                self.path.write_text(json.dumps({**state, "tasks": [self.before, {**self.helper, **changes}]}))
+                self.assert_refused(self.resume, "worked on the original delivery")
+        self.path.write_text(json.dumps({**state, "tasks": [self.before, self.helper]}))
+        result = self.resume()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.task()["status"], "acceptance")
