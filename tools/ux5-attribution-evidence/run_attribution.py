@@ -307,6 +307,7 @@ def png(data):
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), "PNG signature")
     pos, pixels, colors = 8, bytearray(), None
     while pos < len(data):
+        require(pos + 12 <= len(data), "truncated PNG")
         size, tag = struct.unpack(">I4s", data[pos:pos+8])
         end = pos + 8 + size
         block = data[pos+8:end]
@@ -334,6 +335,7 @@ def verify(root, meta, expected):
     require(receipt["meta"] == meta and receipt["target"] == TARGET, "run identity")
     for channel, executable in CHANNELS.items():
         folder = root / channel
+        require(channel in receipt["channels"], "missing browser")
         index = receipt["channels"][channel]
         require(index["browser"]["executable"] == executable, "browser")
         for name, checksum in index["files"].items():
@@ -342,7 +344,7 @@ def verify(root, meta, expected):
             require(digest(content) == checksum, name)
             if name.endswith(".png"):
                 png(content)
-    subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta)], check=True)
+    subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta)], check=True, stderr=subprocess.PIPE)
     return all(row["totals"]["passed"] == row["totals"]["total"] for row in receipt["channels"].values())
 
 
