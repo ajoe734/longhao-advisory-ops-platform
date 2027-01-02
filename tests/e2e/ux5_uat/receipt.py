@@ -2909,7 +2909,7 @@ PROBES = {
 }
 
 
-REFUND_CASES = ("UX5-UC-16-C-N01", "UX5-UC-16-C-E01", "E2E-05")
+REFUND_CASES = ("UX5-UC-16-C-N01", "UX5-UC-16-C-E01")
 REFUND_CHAIN = ("S16.2", "S21.2", *REFUND_CASES)
 
 
@@ -3033,7 +3033,7 @@ def apply_refund_chain(folder, context, cases, problem):
     recovery = decode(artifact(folder, "effects-recovery-world.json"))
     require(same(original["after"], recovery["before"]), "mixed refund and recovery effects")
     validate_settlement(decode(raw), context, original)
-    for key, scope in zip(REFUND_CASES, ("confirmed_refund", "unknown_investigation", "commission_reversal"), strict=True):
+    for key, scope in zip(REFUND_CASES, ("confirmed_refund", "unknown_investigation"), strict=True):
         if key not in context["selected"]:
             continue
         by_id[key].update(scope="partial_" + scope,

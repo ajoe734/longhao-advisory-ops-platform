@@ -100,7 +100,7 @@ def test_unmapped_cli_roundtrip(tmp_path):
     head = receipt.git("rev-parse", "HEAD").decode().strip()
     output = tmp_path / "unmapped"
     options = [output, "--product-sha", head, "--tool-sha", head, "--run-id", "cli-test",
-               "--case", "UC-01-A", "--case", "E2E-01"]
+               "--case", "UC-01-A", "--case", "UC-11-A"]
 
     def invoke(script, *args):
         return subprocess.run([sys.executable, receipt.HERE / script, *args],
@@ -387,6 +387,9 @@ def test_refund_chain(tmp_path, monkeypatch):
     # Two reads and an earned reversal do not prove termination, duplicate
     # collection, chargeback or the other contract's continuing entitlement.
     assert all(r["result"] != "PASS" for r in checked["cases"] if r["case_id"] == "E2E-05")
+    extra = [*selected, "E2E-05"]
+    with pytest.raises(ValueError):
+        receipt.report(tmp_path, dict(context, selected=extra), rows, extra, commands)
     for fault in ("binding", "duplicate", "offset", "return", "skip", "empty", "missing"):
         broken = json.loads(json.dumps(settlement))
         if fault == "binding":
@@ -427,7 +430,7 @@ def test_candidate_matrix_missing_runtime(tmp_path, suite, channel):
     assert result.returncode == 2
     root = tmp_path / "ux5-browser"
     report = receipt.decode((root / "capture/receipt.json").read_bytes())
-    expected = receipt.REFUND_CHAIN if suite == "refund" else ("S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3")
+    expected = (*receipt.REFUND_CHAIN, "E2E-05") if suite == "refund" else ("S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3")
     assert report["selected"] == list(expected) and report["totals"]["BLOCKED"] == len(expected)
     assert report["binding"]["product_sha"] == report["binding"]["tool_sha"] == head
     assert report["binding"]["channel"] == channel
