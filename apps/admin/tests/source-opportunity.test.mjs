@@ -186,6 +186,7 @@ test("S11.3 drafts, tries out, samples and approves with a second supervisor", a
   await until(form);
   ui.fill(ui.field("生效時間", form()), taipei(2 * DAY));
   ui.fill(ui.field("需求觀察窗口", form()), "");
+  ui.fill(ui.field("改版假設與預期改進指標", form()), "觀察窗口待核定，先試算影響");
   await ui.click("儲存草稿", form);
   await ui.see(/v2・草稿.*尚未生效，名單不會派給業務/s, rules(ui));
   await ui.see(/需求觀察窗口（天）待公司核定（TBD）　v1 為 90/, rules(ui));
@@ -241,6 +242,7 @@ test("S11.3 stops a version that reads data not approved for the purpose", async
   const form = () => rules(ui)().querySelector("form.m10-source-form");
   await until(form);
   ui.fill(ui.field("生效時間", form()), taipei(2 * DAY));
+  ui.fill(ui.field("改版假設與預期改進指標", form()), "比較加入獲利欄位的影響");
   form().querySelector('input[value="portfolio_profit"]').click();
   await ui.click("儲存草稿", form);
   await ui.see(/資料用途不符投資獲利：獲利資料未核准用於篩選業務機會/, rules(ui));

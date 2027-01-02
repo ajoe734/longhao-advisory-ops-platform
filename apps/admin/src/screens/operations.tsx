@@ -195,10 +195,15 @@ function CompanyPoolContent({ fetcher, identity, search }: ScreenProps) {
     setError(null);
     // datetime-local supplies wall time, independent of the browser's timezone.
     const local = firstContactDueAt.length === 16 ? firstContactDueAt + ":00" : firstContactDueAt;
-    // The row explains a refusal next to the customer it concerns.
-    await api.claimPoolCustomer(entry.id, etagOf(entry), {
-      salesperson_id: identity?.actor_id, first_contact_due_at: local + "+08:00", reason_code: "pool_claim",
-    }, idempotencyKey("claim_pool_customer"));
+    try {
+      await api.claimPoolCustomer(entry.id, etagOf(entry), {
+        salesperson_id: identity?.actor_id, first_contact_due_at: local + "+08:00", reason_code: "pool_claim",
+      }, idempotencyKey("claim_pool_customer"));
+    } catch (failure) {
+      // The row names the refusal next to its customer. Another row's reload may have replaced that row.
+      setError(describe(failure));
+      throw failure;
+    }
     reload();
   };
   return <><ActionError error={error} />

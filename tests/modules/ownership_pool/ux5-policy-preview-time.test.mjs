@@ -100,7 +100,7 @@ import json, sys
 from datetime import timedelta
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from conftest import (m11, supervisor, ownership_service, TENANT, NOW, SALES_A, seed_policy,
+from conftest import (m11, supervisor, sales_a, TENANT, NOW, SALES_A, seed_policy,
                       seed_customer_with_contract, current_version, wire_time)
 from modules.ownership_pool.http import create_fastapi_router
 
@@ -123,10 +123,10 @@ app.include_router(create_fastapi_router(service, lambda request: actor), prefix
 with TestClient(app) as client:
     def post():
         return client.post(req["url"], headers=req["headers"], content=req["body"])
-    actor = staff
+    actor = sales_a.__wrapped__()
     denied = post()
     assert denied.status_code == 403, denied.text
-    actor = ownership_service.__wrapped__()
+    actor = staff
     result = post()
 after = snapshot()
 assert after.assignments == before.assignments and after.current_assignment == before.current_assignment
@@ -150,7 +150,7 @@ for (const [value, utc] of [
       if (url === "/api/v1/ownership/company-pool-policies/current") return Response.json(policy);
       const result = replay({ url, ...init });
       posts.push({ url, init, result });
-      return Response.json(result.denied, { status: 403 });
+      return Response.json(result.body, { status: result.status });
     };
     const render = role => act(async () => app.render(createElement(CompanyPoolScreen, {
       fetcher, identity: { roles: [role] }, search: "",
@@ -172,6 +172,6 @@ for (const [value, utc] of [
     assert.deepEqual(JSON.parse(init.body), {
       policy_version: policy.policy_version, dry_run: true, as_of: value + (value.length === 16 ? ":00" : "") + "+08:00",
     });
-    assert.match(main.textContent, /沒有權限執行政策預演/);
+    assert.match(main.textContent, /模擬候選（符合條件）.*全部付費服務已結束且滿評估期間/);
   });
 }
