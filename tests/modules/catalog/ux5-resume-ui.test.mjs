@@ -362,7 +362,14 @@ test("a refused command keeps the entered evidence, and a corrected one gets its
   await ui.server.control("links back");
   await ui.click("重新查詢恢復條件");
   await until(() => ui.panel().querySelector("form"));
-  assert.equal(ui.panel().querySelector('[name="evidence_ref"]').value, fields.evidence_ref);
+  for (const [name, value] of Object.entries(fields)) assert.equal(ui.panel().querySelector(`[name="${name}"]`).value, value);
+  assert.equal(ui.panel().querySelector('[name="existing_services"]').value, "");
+  ui.set("existing_services", "resume_verified");
+  await until(() => ui.panel().querySelector(`[name="service:${active}"]`));
+  for (const id of [active, terminated, unsubscribed]) assert.equal(ui.panel().querySelector(`[name="service:${id}"]`).value, "");
+  ui.set("service:" + active, "resume");
+  ui.set("service:" + terminated, "contract_terminated");
+  ui.set("service:" + unsubscribed, "member_unsubscribed");
   await ui.click("核對恢復內容");
   await ui.click("確認恢復訂閱");
   await until(() => ui.text().includes("恢復完成"));

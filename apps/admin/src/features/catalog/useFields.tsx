@@ -1,17 +1,20 @@
 import { useId, useState } from "react";
+import type { CatalogListRow } from "./types";
+import { useCatalogDraft, type DraftAction, type DraftOptions } from "./catalogDraft";
 import { StatePanel } from "../../shell/states";
 
 export type Issue = { name: string; message: string };
 
 /** One form's values and its field-level errors, wired to labels and to the shared error summary. */
-export function useFields(initial: Record<string, string> = {}) {
+export function useFields(record: CatalogListRow, action: DraftAction | undefined, initial: Record<string, string>, options?: DraftOptions) {
   const prefix = useId();
-  const [form, setForm] = useState(initial);
+  const { form, update, clear, resetDecisions, guard, notice } =
+    useCatalogDraft(record, action, initial, options);
   const [issues, setIssues] = useState<Issue[]>([]);
   const find = (name: string) => issues.find(item => item.name === name);
 
   return {
-    form, prefix, setIssues,
+    form, prefix, setIssues, clear, resetDecisions, guard, notice,
     value: (name: string) => (form[name] ?? "").trim(),
     control(name: string) {
       const issue = find(name);
@@ -20,7 +23,12 @@ export function useFields(initial: Record<string, string> = {}) {
         "aria-describedby": issue && `${prefix}${name}-issue`,
         onChange: (event: { target: { value: string } }) => {
           const { value } = event.target;
-          setForm(current => ({ ...current, [name]: value }));
+          const changes = { [name]: value };
+          if (name === "resume_existing" || (name === "existing_services" && action === "resume")) {
+            // A scope change also invalidates the previously hidden per-service choices.
+            for (const key of Object.keys(form)) if (key.startsWith("service:")) changes[key] = "";
+          }
+          update(changes);
         },
       };
     },

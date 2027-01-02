@@ -7,6 +7,7 @@ import { catalogViews, evidenceGaps, filterRows, noFilter, pauseGuidance, riskLa
 import { actionLabel, formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, sourceGaps } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
 import { CatalogResumePanel, failedResume } from "./CatalogResumePanel";
+import { useClearResumeDraft } from "./catalogDraft";
 import type {
   CatalogListRow, DescriptionDraft, ListingState, PortfolioCatalogRecord, ResumeAttempt, ResumeOutcome, ReviewAction,
   ReviewDraft, RiskConfirmation, SentCommand, ViewState,
@@ -108,6 +109,7 @@ export function CatalogWorkbench({
 }) {
   // Claim the row synchronously, before React commits disabled.
   const reviews = useRef(new Map<string, ReviewStatus>());
+  const clearResumeDraft = useClearResumeDraft();
   const [statuses, setStatuses] = useState<ReadonlyMap<string, ReviewStatus>>(() => new Map());
   const [picked, setPicked] = useState<{ records: PortfolioCatalogRecord[]; id: string } | null>(null);
   const [choice, setChoice] = useState<ReviewChoice | null>(null);
@@ -224,7 +226,10 @@ export function CatalogWorkbench({
     }
     // Another mount may have resent the same request. A receipt is final.
     const latest = attempts.get(key);
-    if (latest?.key === attempt.key && latest.outcome.kind !== "confirmed") attempts.set(key, { ...attempt, outcome });
+    if (latest?.key === attempt.key && latest.outcome.kind !== "confirmed") {
+      attempts.set(key, { ...attempt, outcome });
+      if (outcome.kind === "confirmed") clearResumeDraft(attempt.record);
+    }
     if (active.delete(key)) setStatuses(new Map(active));
   }
 
@@ -269,7 +274,7 @@ export function CatalogWorkbench({
     const held = status?.kind === "pending" || needsRefresh(status, record.version) || !!unanswered(unconfirmed, record);
     const submit = isOffered(record, "product_verified");
     const incomplete = isIncomplete(record);
-    const revise = roles.includes("product_operator") && record.listing_state !== "quarantined" && !!onRevise;
+    const revise = roles.includes("product_operator") && record.listing_state !== "quarantined" && !!reviewBinding(record) && !!onRevise;
     const closed = [
       !submit ? "送出上架審查限產品營運，且版本須待產品核對" : incomplete && "送出上架審查須先補齊來源、風險、揭露與授權",
       !revise && "建立說明新版限產品營運，且來源未遭隔離",
@@ -384,6 +389,7 @@ export function CatalogWorkbench({
       {detailActions(selected, state.value)}
     </PortfolioSourceDetails>}
     {revising && revisingRow && <DescriptionRevision key={revising.sequence} record={revisingRow}
+      sent={!!unanswered(unconfirmed, revisingRow)}
       pending={statuses.get(rowKey(revisingRow))?.kind === "pending"}
       onCancel={() => { dismiss(); revising.trigger?.focus(); }}
       onSubmit={(draft, saved) => {
