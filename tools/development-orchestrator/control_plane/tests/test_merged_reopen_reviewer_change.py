@@ -294,8 +294,8 @@ class OriginalAuthorTests(ReassignedRepairBoard):
             return super().commit(name, cwd)
         (cwd / "candidate.txt").write_text(name)
         self.git("add", "candidate.txt", cwd=cwd)
-        self.git("commit", "-q", "-m", "Original", "-m", f"Task-ID: {self.original_task}\nLLM-Agent: claude (legacy alias)",
-                 cwd=cwd)
+        self.git("commit", "-q", "-m", "Original", "-m",
+                 f"Task-ID: {self.original_task}\nLLM-Agent: claude (legacy alias)", cwd=cwd)
         return self.git("rev-parse", "HEAD", cwd=cwd)
 
     def test_reviewer_attributed_only_by_original_commit_is_not_independent(self):
@@ -325,9 +325,12 @@ class EarlierHelperTests(ReassignedRepairBoard):
 
     def test_separate_delivery_must_cover_this_commit_before_the_original_merge(self):
         state = self.state()
+        sha = self.helper["candidate_sha"]
+        # The same tree can come from a sibling without the attributed commit.
+        sibling = self.git("commit-tree", f"{sha}^{{tree}}", "-p", f"{sha}^", "-m", "parallel delivery")
         for label, changes in (
-            ("unrelated candidate", {"candidate_sha": self.git("rev-parse", f"{self.helper['candidate_sha']}^")}),
-            ("same merge", {"merge_sha": self.merge}),
+            ("unrelated candidate", {"candidate_sha": sibling}),
+            ("same merge", {"candidate_sha": self.candidate, "merge_sha": self.merge}),
             ("wrong tree", {"candidate_sha": self.candidate}),
             ("abbreviated", {"merge_sha": self.helper["merge_sha"][:10]}),
         ):

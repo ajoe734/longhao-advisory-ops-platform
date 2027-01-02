@@ -49,6 +49,9 @@ def parent_resume_blocker(
 # and merged task that was blocked before its acceptance phase. Distinct from
 # chair_policy.CANDIDATE_CI_RECOVERED: nothing is re-reviewed or re-merged.
 MERGED_RUNTIME_ACCEPTANCE_READY = "merged_runtime_acceptance_ready"
+_REOPEN_KINDS = {"acceptance_review_resolved", "assign", "reassign", "start", "progress",
+                 "candidate_handoff", "candidate_approved", "candidate_reconciled"}
+_REOPEN_NAMES = tuple(f'"{kind}"'.encode() for kind in _REOPEN_KINDS)
 
 
 def _unique_log_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -62,7 +65,7 @@ def _activity_lines(stream: BinaryIO, needle: bytes) -> Iterator[bytes]:
     for line in stream:
         if not line.endswith(b"\n"):
             raise ValueError("Incomplete activity log entry")
-        if needle in line:
+        if needle in line and any(name in line for name in _REOPEN_NAMES):
             yield line
 
 
@@ -80,10 +83,7 @@ def _archived_lines(path: Path, needle: bytes, digest: bytes) -> tuple[bytes, ..
 
 def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
     """Include owners before the ruling, even when their worker receipts have expired."""
-    kinds = {"acceptance_review_resolved", "assign", "reassign", "start", "progress", "candidate_handoff",
-             "candidate_approved", "candidate_reconciled"}
     needle = json.dumps(task["id"], ensure_ascii=False).encode("utf-8")
-    event_names = tuple(f'"{kind}"'.encode() for kind in kinds)
     rows: list[dict[str, Any]] = []
     try:
         with common.hold_jsonl_lock(log):
@@ -104,12 +104,10 @@ def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
                     # A filename, size or timestamp cannot attest to prior owners.
                     lines = _archived_lines(path, needle, hashlib.sha256(path.read_bytes()).digest())
                 for line in lines:
-                    if not any(k in line for k in event_names):
-                        continue
                     row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_log_fields)
                     if not isinstance(row, dict):
                         return []
-                    if row.get("task_id") == task["id"] and row.get("type") in kinds:
+                    if row.get("task_id") == task["id"] and row.get("type") in _REOPEN_KINDS:
                         segment.append(row)
                 # Rotation copies a suffix. A single repeated event elsewhere
                 # in the archive must never hide the owners recorded after it.
