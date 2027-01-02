@@ -3475,6 +3475,61 @@ class JourneyEvidence:
                 "wrong mature cohort, conversion, recognition or award")
         self.delta(**{"M10.conversions": 1})
 
+    def contribution(self):
+        early, mature, refusal, drill, after = self.node["http"]
+        require(all(r["method"] == "GET" and r["actor"] == "sales-supervisor" and r["status"] == 200
+                    for r in (early, mature, drill, after)) and refusal["actor"] == "marketing"
+                and refusal["status"] == 403 and refusal["body"]["code"] == "ANALYTICS_ACCESS_DENIED"
+                and refusal["path"] == drill["path"]
+                and drill["path"].startswith("/analytics/metrics/rule_conversion_rate/records?")
+                and all(r["path"].startswith("/analytics/metrics?") for r in (early, mature))
+                and drill["body"]["mode"] == "module_data" and not drill["body"]["gaps"]
+                and drill["body"]["period"] == mature["body"]["period"], "missing KPI originals")
+
+        def group(row):
+            rate, = [m for m in row["body"]["metrics"] if m["id"] == "rule_conversion_rate"]
+            value, = rate["groups"]
+            return value
+
+        pending, actual = group(early), group(mature)
+        source = self.nodes["revenue"]["http"]
+        cohort, = next(r for r in source if r["path"] == "/crm/sources/S01/cohorts")["body"]["cohorts"]
+        conversion, = [r for r in source if r["path"].endswith("/conversion-claims")]
+        records = drill["body"]["records"]
+        links = {"/crm/opportunities/" + oid for oid in cohort["opportunity_ids"]}
+        win, = [r for r in records if r["numerator"] == "1"]
+        require(pending["pending"] == 6 and pending["value"] is None and pending["key"] == actual["key"]
+                and actual["state"] == "complete" and actual["numerator"] == "1" and actual["denominator"] == "6"
+                and actual["value"] == "0.166667" and actual["pending"] == 0
+                and len(records) == len({r["id"] for r in records}) == drill["body"]["total"] == 6
+                and {r["sources"][1]["link"] for r in records} == links
+                and all(r["denominator"] == "1" and r["numerator"] in ("0", "1") and r["group"] == actual["key"]
+                        and r["sources"][0]["resource"] == "source_generation"
+                        and r["sources"][1]["resource"] == "source_assignment"
+                        and r["sources"][1]["id"] == r["id"] for r in records)
+                and win["sources"][2]["resource"] == "approved_conversion"
+                and win["sources"][2]["id"] == conversion["body"]["id"]
+                and after["path"] == win["sources"][1]["link"] + "/source-case"
+                and after["body"]["opportunity"]["id"] == self.ids["opportunity"]
+                and after["body"]["conversion_progress"] == dict(accepted=True, paid=True, active=True),
+                "wrong maturity, attribution or denominator after refund")
+
+    def advice_request(self):
+        case = self.one("/service-cases", "POST")["body"]
+        path = "/service-cases/" + self.ids["advice_case"]
+        denied, unavailable = self.rows(path + "/fulfillments")
+        draft = self.one(path + "/response-drafts", "POST")["body"]
+        refused, = self.rows(f'/service-response-drafts/{draft["id"]}/approval')
+        require(case["id"] == self.ids["advice_case"] == draft["case_id"] and case["customer_id"] == self.ids["customer"]
+                and case["linked_contract_id"] == self.ids["second"]
+                and denied["status"] == 403 and denied["body"]["code"] == "case_fulfillment_not_authorized"
+                and unavailable["status"] == 422 and unavailable["body"]["code"] == "validation_failed"
+                and draft["state"] == "requires_human" and draft["contains_new_investment_judgment"] is True
+                and draft["send_authorized"] is False and refused["status"] == 409
+                and refused["body"]["code"] == "draft_not_ready" and self.rows(path)[-1]["body"]["state"] == "assigned",
+                "unqualified advice or dispatch before publication")
+        self.delta(**{"M13.cases": 1, "M13.fulfillments": 0, "M13.case_resolutions": 0, "M08.publications": 0})
+
     def research(self):
         incoming, repeat, conflict = self.rows("/decision-events")
         decision = self.ids["decision"]
@@ -3624,9 +3679,14 @@ class JourneyEvidence:
         self.delta(**{"M13.cases": 1, "M13.case_resolutions": 2, "M10.conversions": 0})
 
     def advisory(self):
-        case = self.one("/service-cases", "POST")["body"]
+        case = self.nodes["advice_request"]["http"][0]["body"]
         path = "/service-cases/" + case["id"]
         work = self.one(path + "/fulfillments", "POST")["body"]
+        final = self.rows(path)[-1]["body"]
+        require(final["id"] == work["case_id"] == self.ids["advice_case"]
+                and final["state"] == self.one(path + "/resolution", "POST")["body"]["state"] == "resolved"
+                and all(final[k] == case[k] for k in ("created_at", "resolution_due_at", "linked_contract_id")),
+                "adviser detached from original case")
         missing, actual = [r["body"] for r in self.rows(path + "/costs")]
         item, = actual["items"]
         share, = item["allocations"]
@@ -3639,7 +3699,7 @@ class JourneyEvidence:
                 and actual["status"] == "actual" and actual["total"] == "1070" and item["labor"] == "70"
                 and share["share"] == "1000" and share["policy_version"] == "synthetic-policy-v1",
                 "wrong fulfillment, missing rate or double allocation")
-        self.delta(**{"M13.fulfillments": 1, "M10.opportunities": 0, "M10.conversions": 0})
+        self.delta(**{"M13.fulfillments": 1, "M13.case_resolutions": 1, "M10.opportunities": 0, "M10.conversions": 0})
 
     def control(self):
         identifier = self.ids["aml"]
