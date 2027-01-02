@@ -56,9 +56,11 @@ def seeded_workbench(*, matching=False, member=False, delivery=False, finance=Fa
     if member:
         authority.approve(DEDICATED_MEMBER_PORTFOLIO, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
     bootstrap = partial(PlatformRuntime.bootstrap, company_approvals=authority)
-    if finance:
+    if journey:
+        from qa.test_ux_v4_aml import TwoTenantAuthenticator
+        bootstrap = partial(bootstrap, authenticator=TwoTenantAuthenticator())
+    elif finance:
         from qa.test_ux_v4_finance import TwoTenantAuthenticator
-
         bootstrap = partial(bootstrap, authenticator=TwoTenantAuthenticator())
     seed_app, onboard = seed.seed_app, seed.onboard_customer
     summary = {}
@@ -2091,7 +2093,7 @@ class JourneyWorld:
         self.h = SubscriptionHarness(client, world, authority)
         self.provider = self.s.service("M14", "refund_provider")
         self.actors = {p.authorization: p.key for p in PERSONAS}
-        self.actors["Bearer synthetic-other-finance"] = "foreign-finance"
+        self.actors.update({"qa-other-tenant " + p.authorization: "foreign-" + p.key for p in PERSONAS})
         self.send = client.send
         client.send = self.observe
         from modules.crm.synthetic_sources import OFFERS
@@ -2104,6 +2106,15 @@ class JourneyWorld:
                 self.node(name, getattr(self, name))
         self.events = json.loads(json.dumps(list(world.events), default=str))
         self.failures = len(world.failures)
+
+    def foreign(self, actor, path):
+        from qa.test_ux_v4_aml import auth
+        self.s.client.get("/api/v1" + path, headers=auth(actor, other_tenant=True))
+
+    def isolation(self):
+        for actor, path in receipt.tenant_reads(self.ids):
+            self.s.call(actor, "GET", path)
+            self.foreign(actor, path)
 
     def sync_original(self, customer, rid, path):
         from unittest.mock import patch
@@ -2249,8 +2260,7 @@ class JourneyWorld:
         if not model:
             h.call("finance-operator", "POST", "/finance/payment-intents", original["request"], expect=(409,))
             h.call("finance-operator", "GET", f"/finance/payments/{intent}/trace")
-            h.client.get(f"/api/v1/finance/payments/{intent}/trace",
-                         headers={"Authorization": "Bearer synthetic-other-finance"})
+            self.foreign("finance-operator", f"/finance/payments/{intent}/trace")
         h.call(member, "GET", path)
         provider = h.service("M02", "legendflow_subscriptions")
         if model:
@@ -2676,6 +2686,50 @@ class JourneyWorld:
         self.current["settlement"] = settle_refund(refund, self.binding, client=s.client)
         get(s.client, "refund", refund.identifier, actor)
 
+    def non_submission(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from modules.finance_control.domain import DependencyUnavailableError
+        from modules.finance_control.ports import RefundProviderResult
+        from qa.test_ux_v4_finance import refund_body
+
+        s = self.s
+        request = refund_body(s, self.primary, 2, unearned=2)
+        preview = s.call("finance-operator", "POST", "/finance/refunds/preview", request)
+        made = s.call("finance-operator", "POST", "/finance/refunds",
+                      dict(request, preview_sha256=preview.body["preview_sha256"]))
+        identifier = made.body["id"]
+        path = "/finance/refunds/" + identifier
+        approved = s.call("finance-checker", "POST", path + "/approval", dict(
+            decision="approve", reason_code="synthetic_review", evidence_asset_ids=[s.asset("合成覆核").asset_id]),
+            etag=made.etag)
+        key = "absent-" + identifier
+        body = dict(approval_record_id=identifier, original_payment_id=self.ids["payment"],
+                    provider_idempotency_key=key, last_provider_status="not_submitted")
+        samples = self.current["samples"] = [self.counters()]
+
+        def down(*_):
+            raise DependencyUnavailableError("synthetic connection refused", code="refund_provider_timeout")
+
+        with patch.object(self.provider, "submit", down):
+            s.call("refund-service", "POST", path + "/execution", body, etag=approved.etag,
+                   headers={"Idempotency-Key": key}, expect=(503,))
+        unknown = s.call("finance-operator", "GET", path)
+        samples.append(self.counters())
+        s.call("refund-service", "POST", path + "/execution", dict(body, provider_idempotency_key=str(uuid4())),
+               etag=unknown.etag, expect=(409,))
+        s.call("finance-operator", "GET", path + "/impact")
+        self.current["queries"] = [dict(key=key, result=self.provider.query(key))]
+        self.provider.confirm_not_submitted(key)
+        self.current["queries"].append(dict(key=key, result=self.provider.query(key).status))
+        self.provider.register(key, RefundProviderResult("confirmed", "synthetic-" + identifier, datetime.now(timezone.utc)))
+        for _ in range(2):
+            s.call("refund-service", "POST", path + "/execution", dict(body, last_provider_status="confirmed_absent"),
+                   etag=unknown.etag, headers={"Idempotency-Key": key})
+            s.call("finance-operator", "GET", path + "/impact")
+            samples.append(self.counters())
+        self.world.tick()
+
     def termination(self):
         from datetime import datetime, timedelta, timezone
         from decimal import Decimal
@@ -2749,6 +2803,7 @@ class JourneyWorld:
         identifier = self.ids["aml"] = case["id"]
         path = "/aml/cases/" + identifier
         s.call("sales", "GET", path, expect=(403, 404))
+        self.foreign("aml-supervisor", path)
         act(s, identifier, "escalate", recommendation="restrict", restriction_scope=["payment_refund"])
         decide(s, identifier, "request_information", requested_items=["source_of_funds"])
         act(s, identifier, "escalate", recommendation="restrict", restriction_scope=["payment_refund"])

@@ -30,7 +30,7 @@ test "$capture" -eq 0 && test "$verify" -eq 0
 保留原始輸出目錄及執行時另存的 SHA256。下載後用同一版 checkout、同一組選案及原摘要重驗。不要從待驗的下載檔重新產生信任值。
 
 - `journeys-world.json` 保存各節點的前後計數、原始 HTTP JSON、業務鍵、版本、授權角色、事件、關聯識別及供應商執行紀錄。下載檔以雜湊及長度記錄，移除下載 URL，不儲存授權標頭。原始回應遺失測試會在合成端完成命令後丟棄呼叫端回應，先取權威狀態，再用原鍵重放，核對兩次讀回及無新增副作用。
-- `journeys.json` 及 `E2E-0*-{1280,1440,1600}-{navigate,reload}.png` 記錄各鏈對應畫面、身分、品牌版本、鍵盤焦點、首次載入與重載。每次 GET 必須對上同輪 ASGI 觀測及資源欄位。只涵蓋指定原件頁的讀回，完整操作及 60 畫面鍵盤矩陣仍由母卡驗收。
+- `journeys.json` 及 `E2E-0*-{1280,1440,1600}-{navigate,reload}.png` 記錄各鏈對應畫面、身分、品牌版本、鍵盤焦點、首次載入與重載。每次 GET 必須對上同輪 ASGI 觀測及資源欄位。另由工作台以相同角色跨租戶讀取同一客戶、契約、付款和受限案件。對照本戶回應，異戶必須收到不含原件識別的 404。只涵蓋指定原件頁的讀回，完整操作及 60 畫面鍵盤矩陣仍由母卡驗收。
 - `receipt.json` 由正式 `receipt.py` 重建所有 355 列。先看 `journeys`，再看該列的 `nodes`、`reason`、`blockers` 及原件。產品行為或瀏覽器操作失敗為 FAIL，缺條件為 BLOCKED，未選為 NOT_RUN。未選的 UC 不因共用步驟取得通過。全域仍為 `coverage=PARTIAL`、`acceptance=NOT_RUN`，`--require-full` 不會給整體通過。
 
 ### 同輪核驗與回交位置
@@ -43,7 +43,7 @@ test "$capture" -eq 0 && test "$verify" -eq 0
 | E2E-04 | 同一客服案件跨通路、技術交接、未解拒結、原問題重開、雙人覆核與回執。顧問案自新建議阻擋接回正式發布及成本。年度履約與申訴分別核對不生銷售、不得自行結案 | UX5-SERVICE 接回。以合成年度條款、行事曆、資格與費率測試，未核定成本保留未知 |
 | E2E-05 | 兩個契約、兩張發票與原款，終止和退款各自獨立。錯契約、超額、未證實重複款、拒付、退回重審、未知出款、回調重播、分錄平衡與獎金追調 | **BLOCKED**。第二次建款先後回 409 `invoice_payment_unresolved` 和 `invoice_not_payable`，單筆不能充作重複款。UX5-REFUND、LEDGER 接回可由正常入口提供的歷史雙收原件 |
 | E2E-06 | AML 新查詢失敗時舊 clear 不得解鎖，恢復後業務僅見中性狀態。交易轉介、補件、解除、素材退回與核版、離職撤權、遲到簽章隔離、稽核獨立複查 | UX5-AML、COMPLIANCE、PEOPLE、AUDIT 接回。抽樣母體和公司授權為合成來源 |
-| E2E-07 | 同一請求識別、403、412、重新讀取、提交後回應遺失與同鍵重送。涵蓋研究上傳、匹配、簽署、付款、權益、交付與退款的原始回應及副作用 | **BLOCKED**。記憶體宿主無法證明跨程序恢復。UX5-OPS、PROFILE 接回可持久重查的網站通知、確定未成立後的安全恢復及重啟證據 |
+| E2E-07 | 同一請求識別、403、412、重新讀取、提交後回應遺失與同鍵重送。涵蓋研究上傳、匹配、簽署、付款、權益、交付與退款的原始回應及副作用。退款另驗 503 後查無結果、換鍵被拒、供應商確認未受理、同鍵恢復及重放，僅一次入帳 | **BLOCKED**。記憶體宿主無法證明跨程序恢復。UX5-OPS、PROFILE 接回可持久重查的網站通知及重啟證據 |
 
 **CI 接回**。現有 `ux5-browser-evidence` 的 refund 選案仍指定 E2E-05，故遇到上述缺條件會以 2 退出。現有流程上傳清單缺少 `journeys.json`、`journeys-world.json` 和 `E2E-*.png`，且 runner 非零時工作流會在執行獨立 CLI 前停止。請由 CI 維護者保留完整原件及失敗輪次。這張卡沒有修改工作流，沒有把失敗退出改成成功。
 
@@ -57,6 +57,7 @@ test "$capture" -eq 0 && test "$verify" -eq 0
 | 研究退修問題仍開啟 | `0cafe452` 重現 409 `RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED`。 `b5adcfaa` 以上傳逐題回覆與原處理角色複核結案 | 新舊檔雜湊、來源修訂、退回及簽署範圍必須同案 |
 | 核對完整七鏈時，拒付後的畫面與早期成交讀回相異 | `9d0a8e26` 重現錯誤讀回比對。 `138f5fa6` 分別檢查 KPI 原時點和拒付後的同一交易 | 拒付前成立的原轉換留存，拒付後付款及生效條件顯示變化 |
 | 缺節點、錯關聯、錯版、混輪、跳過或重複效果 | `663a95d7b085d8f23c33d794c9442e953e908a70` 執行 `python3 -m pytest -q tests/e2e/ux5_uat/test_journeys.py -x --tb=short` | 40 過。測試中禁用 socket bind。使用真實合成 HTTP，格式測試自行產生的瀏覽器外殼及 PNG 不得當作瀏覽器證據 |
+| 同鍵恢復、跨租戶隔離及頁面原件 | `d2b2607e5ccf48f7c8d36add122583cebf27c7e3` 完整離線套件 1,391 過後，追加 `JourneyWorld.isolation`、`non_submission`、受限案件異租戶 GET 及 `journeys.mjs` 的指定列文字核對 | 合成宿主 27 節點、578 筆 HTTP。測試中每條鏈均比對本戶 200 與異戶 404。以最新 PR head 的實際測試輸出為準，實機尚待授權環境 |
 
 同輪回查已交付的 UX5-UAT-DEV-22／25／26／27／28 及 UX5-OPS-DEV-25。另核對 UX5-ATTRIBUTION-DEV-18、UX5-KPI-DEV-31、UX5-RESEARCH-DEV-19、UX5-MEMBER-DEV-15 和 UX5-SUBSCRIPTION-DEV-10 的既有分工。沒有更動上述工具、在途候選或母卡。真供應商、正式授權及政策、候選 CI、獨立審查與最終驗收仍須另取證。母卡的 89 流程、60 畫面、三寬度、鍵盤、`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 要求不變。
 

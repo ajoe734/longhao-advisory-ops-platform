@@ -3150,24 +3150,32 @@ def main():
 # UX5-UAT W02. Each ordered operation is run only once even when several
 # journeys need its originals. A screen probe never supplies a journey node.
 JOURNEYS = {
-    "E2E-01": ("registration", "subscription", "matching", "screening", "control"),
-    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery",
+    "E2E-01": ("registration", "subscription", "matching", "isolation", "screening", "control"),
+    "E2E-02": ("registration", "subscription", "matching", "isolation", "research", "signature", "delivery",
                "common_access", "correction", "withdrawal"),
-    "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "contribution"),
-    "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature",
+    "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "isolation", "refund", "contribution"),
+    "E2E-04": ("registration", "subscription", "matching", "isolation", "advice_request", "research", "signature",
                "delivery", "annual", "service", "advisory", "complaint"),
-    "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
-    "E2E-06": ("registration", "subscription", "matching", "research", "signature", "delivery",
+    "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "isolation", "refund",
+               "termination", "dispute"),
+    "E2E-06": ("registration", "subscription", "matching", "isolation", "research", "signature", "delivery",
                "screening", "control", "material", "departure", "audit"),
-    "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
-               "delivery", "refund"),
+    "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "isolation", "research", "signature",
+               "delivery", "refund", "non_submission"),
 }
+def tenant_reads(ids):
+    return (("cms-operator", f'/customers/{ids["customer"]}/360'),
+            ("contract-operator", f'/contracts/{ids["contract"]}'),
+            ("finance-operator", f'/finance/payments/{ids["payment"]}/trace'))
+
+
 # A successful node has a closed transcript, including rejected commands and
 # independent readbacks. Refund adds two POSTs per original commission adjustment.
-EXCHANGES = dict(registration=25, opportunity=21, subscription=39, revenue=20, matching=48,
+EXCHANGES = dict(registration=25, opportunity=21, subscription=39, revenue=20, matching=48, isolation=6,
                  advice_request=10, research=49, signature=10, delivery=16, annual=19, common_access=36,
-                 service=45, advisory=9, complaint=16, correction=21, withdrawal=11, screening=13, control=26,
-                 refund=32, contribution=5, termination=26, dispute=6, material=13, departure=24, audit=16)
+                 service=45, advisory=9, complaint=16, correction=21, withdrawal=11, screening=13, control=27,
+                 refund=32, contribution=5, non_submission=11, termination=26, dispute=6,
+                 material=13, departure=24, audit=16)
 NODE_ORDER = tuple(EXCHANGES)
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
                       same_revision=True, world=True, fixture="journeys")
@@ -3323,7 +3331,9 @@ class JourneyEvidence:
             "missing or extra HTTP exchange")
         for row in self.node["http"]:
             require(row["body"].get("tenant_id", TENANT) == TENANT and (row["status"] < 500
-                    or name == "signature" and row["status"] == 503 and row["path"].endswith("/signature")),
+                    or name == "signature" and row["status"] == 503 and row["path"].endswith("/signature")
+                    or name == "non_submission" and row["status"] == 503 and row["path"].endswith("/execution")
+                    and row["body"]["code"] == "refund_provider_timeout"),
                     "foreign record or unexpected server failure")
         if name in CHALLENGES:
             self.sent, self.final = validate_challenge(name, self.node, self.ids)
@@ -3460,10 +3470,8 @@ class JourneyEvidence:
                     and len({r["key"] for r in intents}) == 3
                     and pending_trace["body"]["payment_id"] == payment
                     and pending_trace["body"]["payment_state"] == "pending"
-                    and foreign["actor"] == "foreign-finance" and foreign["status"] == 404
-                    and foreign["body"]["code"] == "resource_not_found"
-                    and not any(v in json.dumps(foreign["body"]) for v in (payment, customer, contract)),
-                    "unresolved payment or tenant isolation")
+                    and pending_trace["actor"] == "finance-operator", "unresolved payment")
+            self.verify_foreign(foreign, "finance-operator", pending_trace["path"])
         trace = traces[-1]["body"]
         inv = trace["invoice"]
         self.callbacks("payments", "finance.payment_confirmed", payment_id=payment, invoice_id=inv["id"], application_id=app)
@@ -3926,9 +3934,37 @@ class JourneyEvidence:
         self.event("publication.withdrawn", publication_id=self.ids["replacement"])
         self.delta(**{"M08.outbox": 1, "M08.publications": 0, "M07.signatures": 0})
 
+    def verify_foreign(self, row, actor, path):
+        body = row["body"]
+        require(row["actor"] == "foreign-" + actor and row["method"] == "GET" and row["path"] == path
+                and row["status"] == body["status"] == 404 and body["code"] == "resource_not_found"
+                and body["instance"] == "urn:longhao:correlation:" + str(UUID(body["correlation_id"]))
+                and body["current_version"] is None
+                and body["field_errors"] == [] and row["etag"] is None
+                and set(body) == {"type", "title", "status", "detail", "instance", "code", "correlation_id",
+                                  "retryable", "field_errors", "current_version"}
+                and not any(v in json.dumps(body) for v in self.ids.values()), "foreign tenant disclosure")
+
+    def isolation(self):
+        rows = self.node["http"]
+        for (actor, path), local, foreign in zip(tenant_reads(self.ids), rows[::2], rows[1::2], strict=True):
+            require(local["actor"] == actor and local["path"] == path and local["method"] == "GET"
+                    and local["status"] == 200, "missing authorized read")
+            self.verify_foreign(foreign, actor, path)
+        customer, contract, payment = [r["body"] for r in rows[::2]]
+        require(customer["customer"]["id"] == contract["customer_id"] == payment["invoice"]["customer_id"]
+                == self.ids["customer"] and customer["customer"]["tenant_id"] == TENANT
+                and contract["id"] == payment["invoice"]["contract_id"] == self.ids["contract"]
+                and payment["payment_id"] == self.ids["payment"] and payment["payment_state"] == "paid"
+                and contract["application_id"] == payment["application_id"] == self.ids["application"],
+                "unrelated protected records")
+        require(all(same(self.node["after"][k], v) for k, v in self.node["before"].items()
+                    if not k.endswith(".audit_events")), "read changed business state")
+
     def control(self):
         identifier = self.ids["aml"]
         case = "/aml/cases/" + identifier
+        self.verify_foreign(self.rows(case)[1], "aml-supervisor", case)
         original = self.rows(case)[-1]["body"]
         review = self.sent["body"]["id"]
         released = self.rows("/aml/cases/" + review)[-1]["body"]
@@ -3981,6 +4017,59 @@ class JourneyEvidence:
     def rights(self):
         return [{r["contract_id"]: r["state"] for r in row["body"]["items"]}
                 for row in self.rows(f'/customers/{self.ids["customer"]}/entitlements')]
+
+    def non_submission(self):
+        preview, made, approved, timeout, unknown, wrong, pending, paid, posted, again, final = self.node["http"]
+        identifier = made["body"]["id"]
+        path = "/finance/refunds/" + identifier
+        key, amount = "absent-" + identifier, dict(amount="2", currency="TWD")
+        ids = self.ids
+        require([r["status"] for r in self.node["http"]] == [200, 201, 200, 503, 200, 409, 200, 202, 200, 202, 200]
+                and preview["path"] == "/finance/refunds/preview" and made["path"] == "/finance/refunds"
+                and made["request"] == dict(preview["request"], preview_sha256=preview["body"]["preview_sha256"])
+                and all(r["actor"] == "finance-operator" for r in (preview, made, unknown, pending, posted, final))
+                and approved["path"] == path + "/approval" and approved["actor"] == "finance-checker"
+                and approved["request"]["decision"] == "approve" and approved["version"] == made["etag"] == '"1"'
+                and approved["etag"] == timeout["version"] == '"2"' and unknown["path"] == path
+                and unknown["etag"] == wrong["version"] == paid["version"] == pending["etag"] == '"3"'
+                and [r["body"]["state"] for r in (made, approved, unknown, paid)] ==
+                ["approval_pending", "approved", "submitted", "accounting_adjusted"]
+                and all(r["body"]["id"] == identifier for r in (approved, unknown, paid))
+                and all(r["customer_id"] == ids["customer"] and r["contract_id"] == ids["contract"]
+                        and r["original_payment_id"] == ids["payment"] and r["requested_amount"] == amount
+                        for r in (made["request"], made["body"], approved["body"], unknown["body"], paid["body"])),
+                "unbound submission or approval")
+        require(all(r["path"] == path + "/execution" and r["actor"] == "refund-service"
+                    for r in (timeout, wrong, paid, again))
+                and timeout["body"]["code"] == "refund_provider_timeout"
+                and timeout["key"] == key == paid["key"] and timeout["request"] == dict(
+                    approval_record_id=identifier, original_payment_id=ids["payment"],
+                    provider_idempotency_key=key, last_provider_status="not_submitted")
+                and wrong["request"]["provider_idempotency_key"] != key
+                and wrong["body"]["code"] == "provider_idempotency_key_mismatch"
+                and self.node["queries"] == [dict(key=key, result=None), dict(key=key, result="not_submitted")]
+                and paid["request"] == dict(timeout["request"], last_provider_status="confirmed_absent"),
+                "missing provider confirmation or changed recovery key")
+        replay_pair(paid, again)
+        event = self.event("finance.refund_confirmed", refund_id=identifier, contract_id=ids["contract"],
+                           original_payment_id=ids["payment"], allocation_snapshot_id=posted["body"]["allocation_snapshot_id"])
+        journal = posted["body"]["journal"]
+        require(all(r["method"] == "GET" and r["path"] == path + "/impact" for r in (pending, posted, final))
+                and pending["body"]["journal"] is None and same(pending["body"]["refund"], unknown["body"])
+                and same(posted["body"]["refund"], paid["body"]) and same(posted["body"], final["body"])
+                and paid["body"]["version"] == event["aggregate_version"]
+                and journal["source_id"] == identifier == event["aggregate_id"]
+                and sum(Decimal(line["debit"]["amount"]) for line in journal["lines"]) ==
+                sum(Decimal(line["credit"]["amount"]) for line in journal["lines"]) == 2,
+                "incorrect recovery readback")
+        self.delta(**{"M14.refunds": 1, "M14.journals": 1, "M14.outbox": 1, "events": 1})
+        before, after = self.node["before"], self.node["after"]
+        prior = {**before, "M14.refunds": before["M14.refunds"] + 1}
+        require(key not in before["provider"] and after["provider"] == [*before["provider"], key],
+                "unexpected provider submissions")
+        for actual, expected in zip(self.node["samples"], (prior, prior, after, after), strict=True):
+            require(actual.keys() == expected.keys() and all(same(actual[k], v) for k, v in expected.items()
+                    if not k.endswith(".audit_events")), "unexpected recovery side effects")
 
     def termination(self):
         other, contract = self.ids["contract"], self.ids["second"]
@@ -4140,6 +4229,19 @@ def journey_subject(key, body, ref, world):
     return linked and record["id"] == ref and record["customer_id"] == ids["customer"] and record["tenant_id"] == TENANT
 
 
+def journey_text(key, body, ref):
+    if key == "E2E-01":
+        return body["customer"]["display_name"]
+    if key == "E2E-02":
+        original, = [row for row in body["items"] if row["id"] == ref]
+        return "報告版本 " + original["report_version_id"]
+    if key == "E2E-03":
+        return "成交已由契約與歸屬覆核確認。"
+    if key == "E2E-04":
+        return body["subject"]
+    return {"E2E-05": "退款 ", "E2E-06": "案件 ", "E2E-07": ""}[key] + ref
+
+
 def journey_browser(folder, context, world, evidence, code):
     raw = artifact(folder, "journeys.json")
     trace = decode(raw)
@@ -4169,6 +4271,7 @@ def journey_browser(folder, context, world, evidence, code):
             require(correlation not in seen and originals.get(correlation) == canonical(http)
                     and http["actor"] == view["actor"] and http["method"] == "GET" and http["path"] == view["path"]
                     and http["status"] == 200 and journey_subject(key, http["body"], view["ref"], world)
+                    and step["rendered"] == journey_text(key, http["body"], view["ref"])
                     and step["entry"] == view["entry"] and step["navigation"] == step["phase"] == phase
                     and step["focus"] not in ("", "BODY") and step["sha256"] == evidence[name]
                     and step["width"] == width and step["height"] == 900 and step["locale"] == "zh-TW"

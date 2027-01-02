@@ -50,6 +50,7 @@ def originals(tmp_path_factory):
                     data = png(width, i * 6 + j)
                     (folder / f"{key}-{width}-{phase}.png").write_bytes(data)
                     steps.append(dict(phase=phase, navigation=phase, entry=view["entry"], http=http,
+                                      rendered=receipt.journey_text(key, http["body"], view["ref"]),
                                       focus="BUTTON", width=width, height=900, locale="zh-TW", timezone="Asia/Taipei",
                                       brand="Google Chrome", version="123.0.0.0", sha256=receipt.digest(data)))
         world = app.evidence(ctx)
@@ -89,6 +90,25 @@ def test_shared_journeys(sample):
         validate(*sample)
 
 
+def test_offline_cli_recomputes_blocked_and_rejects_promoted_row(sample, capsys):
+    folder, ctx, _, selected, data = sample
+    argv = ["receipt.py", str(folder), "--product-sha", ctx["product_sha"], "--tool-sha", ctx["tool_sha"],
+            "--run-id", ctx["run_id"], "--require-full"]
+    for key in selected:
+        argv.extend(("--case", key))
+
+    def check():
+        pin = write_json(folder / "receipt.json", data)
+        with patch.object(sys, "argv", [*argv, "--receipt-sha256", pin]):
+            assert receipt.main() == 2
+        return capsys.readouterr()
+
+    result = check()
+    assert "BLOCKED" in result.out and "NOT_RUN" in result.out and not result.err
+    data["journeys"]["E2E-05"] = "PASS"
+    assert "receipt differs from ledger or evidence" in check().err
+
+
 def reseal(world):
     for key, node in world["nodes"].items():
         node.pop("digest")
@@ -100,7 +120,8 @@ def reseal(world):
     "denial", "retry", "provider", "authority", "approval", "skipped", "screenshot", "http", "mixed-browser",
     "kyc", "source-repair", "cohort", "complaint", "screening", "common", "material", "withdrawal", "skip-node",
     "reversed", "mixed-signature", "missing-readback", "repeated-callback", "wrong-service",
-    "annual", "post-departure", "unsigned-correction",
+    "annual", "post-departure", "unsigned-correction", "not-submitted", "extra-attempt", "wrong-original",
+    "wrong-tenant", "leaked-case", "wrong-screen",
 ])
 def test_tamper_rejected_even_with_updated_digests(sample, change):
     folder, ctx, rows, selection, data = sample
@@ -133,6 +154,17 @@ def test_tamper_rejected_even_with_updated_digests(sample, change):
         exchanges.pop(start+6)
     elif change == "provider":
         nodes["matching"]["activations"] *= 2
+    elif change == "wrong-tenant":
+        nodes["isolation"]["http"][1]["actor"] = "sales"
+    elif change == "leaked-case":
+        denied, = [r for r in nodes["control"]["http"] if r["actor"] == "foreign-aml-supervisor"]
+        denied["body"]["detail"] = world["ids"]["customer"]
+    elif change == "not-submitted":
+        nodes["non_submission"]["queries"][-1]["result"] = None
+    elif change == "extra-attempt":
+        nodes["non_submission"]["samples"][1]["provider"].append("extra")
+    elif change == "wrong-original":
+        nodes["non_submission"]["http"][3]["key"] = "different"
     elif change == "authority":
         exchanges[start+7]["body"] = {}
     elif change == "approval":
@@ -182,6 +214,8 @@ def test_tamper_rejected_even_with_updated_digests(sample, change):
         case = trace["journeys"]["E2E-03"]
         if change == "skipped":
             case["skipped"] = True
+        elif change == "wrong-screen":
+            trace["journeys"]["E2E-02"]["steps"][-1]["rendered"] = "報告版本 " + world["ids"]["corrected_report"]
         elif change == "screenshot":
             (folder / "E2E-03-1440-reload.png").unlink()
         elif change == "http":

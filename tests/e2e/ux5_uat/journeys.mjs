@@ -50,8 +50,11 @@ async function visit(browser, origin, folder, view, actor, key, trace, width) {
     page.setDefaultTimeout(12000);
     for (const phase of ["navigate", "reload"]) {
       const [res] = await Promise.all([
-        page.waitForResponse(async r => r.url() === origin + view.path &&
-          (await r.request().allHeaders()).authorization === actor.authorization),
+        page.waitForResponse(async r => {
+          const url = new URL(r.url());
+          return url.origin === origin && url.pathname + url.search === view.path &&
+            (await r.request().allHeaders()).authorization === actor.authorization;
+        }),
         phase === "navigate" ? page.goto(origin + view.entry) : page.reload(),
       ]);
       const headers = res.headers();
@@ -66,10 +69,22 @@ async function visit(browser, origin, folder, view, actor, key, trace, width) {
       assert.ok(JSON.stringify(http.body).includes(view.ref));
       const screen = page.locator(".screen").first();
       await screen.waitFor();
-      if (key === "E2E-01") await screen.getByRole("heading", { name: http.body.customer.display_name, exact: true }).waitFor();
-      if (key === "E2E-02") await screen.locator("summary").first().press("Enter");
-      if (key === "E2E-04") await screen.getByText(http.body.subject, { exact: true }).first().waitFor();
-      if (key === "E2E-05") await screen.getByRole("heading", { name: "退款 " + view.ref, exact: true }).waitFor();
+      let target;
+      const heading = name => screen.getByRole("heading", { name, exact: true });
+      if (key === "E2E-01") target = heading(http.body.customer.display_name);
+      if (key === "E2E-02") {
+        const row = screen.getByRole("table", { name: "發布清單" }).locator("tbody tr").filter({ hasText: view.ref });
+        await row.locator("summary").press("Enter");
+        const original = http.body.items.find(item => item.id === view.ref);
+        target = row.getByText("報告版本 " + original.report_version_id, { exact: true });
+      }
+      if (key === "E2E-03") target = screen.getByText("成交已由契約與歸屬覆核確認。", { exact: true });
+      if (key === "E2E-04") target = heading(http.body.subject);
+      if (key === "E2E-05") target = heading("退款 " + view.ref);
+      if (key === "E2E-06") target = heading("案件 " + view.ref);
+      if (key === "E2E-07") target = screen.locator("button.recovery-link small").filter({ hasText: view.ref });
+      await target.waitFor({ state: "visible" });
+      step.rendered = (await target.innerText()).trim();
       await page.locator(".identity select").focus();
       await page.keyboard.press("Tab");
       Object.assign(step, await page.evaluate(async () => ({
