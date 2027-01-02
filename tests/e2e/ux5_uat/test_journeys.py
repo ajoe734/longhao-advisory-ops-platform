@@ -504,18 +504,27 @@ def test_one_adjustment_cannot_replace_another(source):
     ("annual", "support.case_opened", "causation_id"),
     ("advisory", "support.service_fulfilled", "idempotency_key"),
     ("service", "support.response_status_changed", "payload_sha256"),
+    ("service", "support.response_status_changed", "case_id"),
+    ("service", "support.response_status_changed", "missing_receipt"),
     ("research", "report.version_frozen", "schema_version"),
+    ("research", "research.candidate_received", "artifact_content_sha256"),
+    ("research", "research.candidate_validated", "review_case_id"),
     ("signature", "report.signature_verified", "aggregate_id"),
     ("signature", "publication.created", "causation_id"),
     ("signature", "publication.created", "audience_snapshot_id"),
     ("signature", "delivery.status_changed", "causation_id"),
     ("delivery", "delivery.status_changed", "customer_id"),
     ("delivery", "delivery.status_changed", "receipt_id"),
+    ("delivery", "delivery.status_changed", "missing_receipt"),
     ("common_access", "ownership.pool_entered", "causation_id"),
     ("correction", "publication.created", "signature_id"),
     ("correction", "publication.created", "causation_id"),
     ("correction", "delivery.status_changed", "publication_id"),
     ("revenue", "commission.run_approved", "idempotency_key"),
+    ("opportunity", "crm.opportunity_changed", "customer_id"),
+    ("revenue", "crm.conversion_decided", "contract_id"),
+    ("revenue", "finance.revenue_recognized", "contract_service_id"),
+    ("revenue", "finance.revenue_recognized", "posted_journal_id"),
     ("refund", "commission.adjustment_recorded", "idempotency_key"),
     ("refund", "finance.refund_confirmed", "allocation_snapshot_id"),
     ("termination", "finance.refund_confirmed", "aggregate_version"),
@@ -529,7 +538,7 @@ def test_event_source_at_constant_total(sample, name, kind, field):
     node = world["nodes"][name]
     events = world["events"][node["before"]["events"]:node["after"]["events"]]
     event = next(e for e in events if e["event_type"] == kind
-                 and (field != "receipt_id" or e["payload"]["receipt_id"]))
+                 and (field not in ("receipt_id", "missing_receipt") or e["payload"]["receipt_id"]))
     if field in ("sequence_no", "aggregate_version"):
         event[field] += 1
     elif field == "causation_id":
@@ -539,7 +548,10 @@ def test_event_source_at_constant_total(sample, name, kind, field):
     elif field in event:
         event[field] = str(uuid4())
     else:
-        event["payload"][field] = str(uuid4())
+        if field == "missing_receipt":
+            event["payload"]["receipt_id"] = None
+        else:
+            event["payload"][field] = "0" * 64 if field.endswith("_sha256") else str(uuid4())
         event["payload_sha256"] = receipt.canonical(event["payload"])
     world["outbox"][event["producer"]][event["event_id"]] = receipt.canonical(event)
     pin = write_json(path, world)

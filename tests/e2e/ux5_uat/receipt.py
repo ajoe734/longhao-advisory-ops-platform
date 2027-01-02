@@ -3683,9 +3683,10 @@ class JourneyEvidence:
                 and all(e["tenant_id"] == TENANT and e["aggregate_id"] and e["aggregate_version"] > 0
                         and e["correlation_id"] for e in events), "missing, mixed or duplicate events")
         self.registry = journey_registry(context["product_sha"])
-        self.outbox = world["outbox"]
-        require(self.outbox.keys() == JOURNEY_RECORDS.keys()
-                and all(len(records) == previous[module + ".outbox"] for module, records in self.outbox.items()),
+        self.outbox = world.get("outbox")
+        require(isinstance(self.outbox, dict) and self.outbox.keys() == JOURNEY_RECORDS.keys()
+                and all(isinstance(records, dict) and len(records) == previous[module + ".outbox"]
+                        for module, records in self.outbox.items()),
                 "incomplete producer outbox")
 
     def rows(self, path, method=None):
@@ -3785,6 +3786,9 @@ class JourneyEvidence:
         elif producer == "M04":
             require(key == f"{command}:{kind}:{subject}" and event["correlation_id"] == row["correlation"],
                     "wrong screening origin")
+        elif producer == "M05":
+            require(subject == body["candidate_id"] and event["correlation_id"] == row["correlation"]
+                    and body["id"] == self.ids["decision"], "wrong decision intake")
         elif kind == "publication.created":
             signature = self.event("report.signature_verified", report_version_id=payload["report_version_id"])
             require(cause == signature["event_id"] and event["correlation_id"] == signature["correlation_id"]
@@ -3799,12 +3803,31 @@ class JourneyEvidence:
             else:
                 require(cause is None and key == f'status-changed:{subject}:{event["aggregate_version"]}',
                         "wrong delivery transition")
+        elif kind == "crm.opportunity_changed":
+            if "decisions" in body:
+                original, = [item for item in body["decisions"] if item["opportunity_id"] == subject]
+                state, owner = original["opportunity_state"], original["owner_id"]
+            elif "opportunity" in body:
+                original = body["opportunity"]
+                require(original["id"] == subject, "wrong updated opportunity")
+                state, owner = original["state"], original["owner_id"]
+            else:
+                original = body
+                require(original["opportunity_id"] == subject and original["state"] == "approved", "missing conversion")
+                state, owner = "converted", original["approved_salesperson_id"]
+            require(payload["customer_id"] == original["customer_id"] and payload["state"] == state
+                    and payload["owner_id"] == owner, "wrong CRM decision source")
         elif producer == "M11" and name == "common_access":
             contract = self.event("contract.effective", customer_id=customer)
             require(cause == contract["event_id"] and event["correlation_id"] == contract["correlation_id"],
                     "wrong pool entry origin")
         elif kind == "support.response_status_changed":
-            suffix = "response-queued" if payload["state"] == "queued" else "receipt-" + request["event_id"]
+            if payload["state"] == "queued":
+                suffix = "response-queued"
+                require(subject == body["id"] and payload["case_id"] == body["case_id"], "wrong response case")
+            else:
+                suffix = "receipt-" + request["event_id"]
+                self.event(kind, response_id=subject, case_id=payload["case_id"], state="queued")
             require(key == f"{command}:{suffix}", "wrong response origin")
         elif producer == "M14":
             suffix = {"finance.payment_confirmed": "payment-confirmed", "finance.refund_confirmed": "refund-confirmed",
@@ -3812,10 +3835,14 @@ class JourneyEvidence:
             require(key == canonical([f"{command}:{suffix}", subject, event["sequence_no"]]),
                     "wrong financial event key")
 
-        if kind in ("delivery.status_changed", "support.response_status_changed") and payload["receipt_id"]:
-            require(payload["receipt_id"] == body["receipt_id"] and payload["state"] == request["provider_status"]
-                    and subject == request[EVENT_SUBJECT.get(event["aggregate_type"], "delivery_id")]
-                    and event["correlation_id"] == body["correlation_id"], "wrong delivery receipt")
+        if kind in ("delivery.status_changed", "support.response_status_changed"):
+            if payload["state"] in ("sent", "delivered"):
+                field = "delivery_id" if kind == "delivery.status_changed" else "response_id"
+                require(payload["receipt_id"] == body["receipt_id"] and payload["state"] == request["provider_status"]
+                        and subject == request[field] and body["event_id"] == request["event_id"]
+                        and event["correlation_id"] == body["correlation_id"], "wrong delivery receipt")
+            else:
+                require(payload["receipt_id"] is None, "receipt before delivery")
 
     def check_http(self, name):
         plan = HTTP_PLAN[name]
@@ -4045,8 +4072,14 @@ class JourneyEvidence:
         award = self.rows("/commissions/runs/" + run)[-1]["body"]
         trace = self.one(f"/finance/payments/{payment}/trace")["body"]
         earned, = trace["recognitions"]
-        self.event("crm.conversion_decided", conversion_id=claim["body"]["id"], decision="approved")
-        self.event("finance.revenue_recognized", recognition_id=earned["recognition_id"], contract_id=self.ids["contract"])
+        # M10 publishes the claimed service as contract_id. M14 carries both references.
+        self.event("crm.conversion_decided", conversion_id=claim["body"]["id"], decision="approved",
+                   contract_id=earned["contract_service_id"], approved_salesperson_id=source["facilitator_id"])
+        approval = self.one(f'/finance/revenue-runs/{earned["run_id"]}/approval', "POST")["body"]
+        journal, = approval["journal_ids"]
+        self.event("finance.revenue_recognized", recognition_id=earned["recognition_id"], contract_id=self.ids["contract"],
+                   contract_service_id=earned["contract_service_id"], posted_journal_id=journal,
+                   policy_version=approval["recognition_policy_version"])
         self.event("commission.run_approved", run_id=run)
         require(claim["request"]["finance_transaction_ref"] == trace["payment_id"] == payment
                 and claim["request"]["application_id"] == self.ids["application"]
@@ -4126,6 +4159,10 @@ class JourneyEvidence:
         path = "/review-cases/" + assigned["review_case_id"]
         work = self.rows(path + "/research-workbench")
         source = work[0]["body"]["source_artifact"]
+        self.event("research.candidate_received", candidate_id=assigned["candidate_id"], external_event_id=decision,
+                   artifact_content_sha256=source["sha256"])
+        self.event("research.candidate_validated", candidate_id=assigned["candidate_id"],
+                   review_case_id=assigned["review_case_id"], artifact_content_sha256=source["sha256"])
         downloaded = self.one(path + "/research-artifacts/" + source["id"])["body"]
         first, replay, unchanged, revised, stale = self.rows(path + "/research-versions")
         replay_pair(first, replay)
