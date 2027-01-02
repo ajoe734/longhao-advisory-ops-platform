@@ -102,7 +102,8 @@ class RefundDispatchJournal:
     Both need lookup-only mode.
 
     ``held`` on an unsent refund means it may have been sent since. The provider's word that
-    the original key never arrived still releases it. On a sent refund it rules out any retry.
+    the original key never arrived still releases it. On a sent refund it means the payout was
+    confirmed and rules out any retry, also when the provider gave no receipt for it.
 
     SQLite supplies the durability and the locks, so the file needs a local volume that all processes share.
     """
@@ -431,7 +432,7 @@ class RefundDispatchJournal:
         with self._transaction() as db:
             row = self._load(db, tenant_id, refund_id)
             row = row or RefundDispatchRecord(tenant_id, refund_id, terms, None, False, True)
-            if row.provider_key in (None, provider_key) and row.provider_refund_ref is None:
+            if row.provider_key in (None, provider_key) and not (row.sent and row.held):
                 self._save(db, replace(row, provider_key=provider_key, sent=False, held=False))
 
     def record_known(
@@ -441,15 +442,16 @@ class RefundDispatchJournal:
         terms: RefundTerms,
         provider_key: str,
         *,
-        provider_refund_ref: str | None = None,
+        paid: bool,
+        provider_refund_ref: str | None,
     ) -> None:
-        """Take over what the store knows. A payout with a receipt is never sent again."""
+        """Take over what the store knows. A confirmed payout is never sent again, with or without a receipt."""
         with self._transaction() as db:
             row = self._load(db, tenant_id, refund_id)
             self._check_key(row, provider_key)
             row = row or RefundDispatchRecord(tenant_id, refund_id, terms, None, True, False)
             self._save(db, replace(row, provider_key=provider_key, sent=True,
-                                   held=row.held and row.sent or provider_refund_ref is not None,
+                                   held=row.held and row.sent or paid,
                                    provider_refund_ref=row.provider_refund_ref or provider_refund_ref))
 
 

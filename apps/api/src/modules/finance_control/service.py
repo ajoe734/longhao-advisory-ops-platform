@@ -1666,10 +1666,15 @@ class FinanceControlService:
 
     @staticmethod
     def _fits_receipt(entry: RefundDispatchRecord | None, result: RefundProviderResult) -> bool:
-        """Whether the result agrees with the receipt already known for this refund, which a restored store may have lost."""
-        known = entry.provider_refund_ref if entry else None
-        return known is None or result.status != "failed" and (
-            result.status != "confirmed" or result.provider_refund_ref in (None, known))
+        """Whether the result agrees with the payout already known for this refund, which a restored store may have lost.
+
+        The provider may have confirmed it without a receipt. Then any receipt fits, but no failure does.
+        """
+        if entry is None or not (entry.sent and entry.held):
+            return True
+        return result.status != "failed" and (
+            result.status != "confirmed" or entry.provider_refund_ref is None
+            or result.provider_refund_ref in (None, entry.provider_refund_ref))
 
     def _note_refund_result(self, tenant_id: str, refund_id: str) -> None:
         """Bring the journal up to the store. A replay does it again, in case the journal was unavailable."""
@@ -1677,7 +1682,8 @@ class FinanceControlService:
         if (refund is not None and refund.provider_idempotency_key is not None
                 and refund.status not in _REFUND_UNSENT_STATUSES | {"submitted"}):
             self.refund_journal.record_known(tenant_id, refund_id, self._refund_terms(refund),
-                                             refund.provider_idempotency_key, provider_refund_ref=refund.provider_refund_ref)
+                                             refund.provider_idempotency_key, paid=refund.confirmed_at is not None,
+                                             provider_refund_ref=refund.provider_refund_ref)
 
     @staticmethod
     def _approval_time(state: StoreState, refund: Refund) -> datetime | None:
@@ -1719,13 +1725,17 @@ class FinanceControlService:
             entry = self.refund_journal.inspect(context.tenant_id, refund_id)
             may_have_been_sent = entry is None or entry.sent or entry.held
             if body["decision"] == "approve":
-                # A transfer that may exist has to be looked up, also in a dispute. The execution checks any new payout.
-                if not may_have_been_sent:
+                refund.approved_amount = refund.requested_amount
+                try:
                     self._check_refund_payment(state, refund)
-                self._require_eligibility(eligibility)
+                    self._require_eligibility(eligibility)
+                except ConflictError:
+                    if not may_have_been_sent:
+                        raise
+                    # A transfer that may exist has to be looked up. No amount is approved, so nothing new can be sent.
+                    refund.approved_amount = None
                 refund.status = "approved"
                 refund.approved_by = context.actor_id
-                refund.approved_amount = refund.requested_amount
                 refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
                 # Before the commit: a crash leaves an unused note, never an approval without one.
                 self.refund_journal.reserve(context.tenant_id, refund_id, self._refund_terms(refund),
@@ -1869,8 +1879,10 @@ class FinanceControlService:
             # original key, from the store or the journal, and the provider's attestation about
             # that key. A missing lookup never proves non-submission.
             approved = original.status == "approved"
+            may_pay = original.approved_amount is not None
             can_start_first_attempt = (
                 approved
+                and may_pay
                 and durable_key is None
                 and not self.refund_journal.lookup_only
                 and journal_record is not None
@@ -1889,6 +1901,7 @@ class FinanceControlService:
                 prepared = store.atomic(prepare)
             known = self.refund_provider.query(provider_key)
             absent = known is not None and known.status == "not_submitted"
+            names_this_refund = known is not None and known.reference == self._provider_reference(original)
             if known is not None and not absent and not (
                     self._fits_terms(original, known) and self._fits_receipt(journal_record, known)):
                 self._audit_failure(context, "execute_refund", correlation_id, "refund_evidence_conflict")
@@ -1901,6 +1914,9 @@ class FinanceControlService:
                 and (journal_record is None
                      or not (journal_record.held and journal_record.sent) and journal_record.terms == terms)
             )
+            if can_retry_absent and not may_pay:
+                # The approval was for a lookup, and there is nothing to find. Paying needs a new one.
+                raise _ApprovalSuperseded
             # Without a remembered key, only the provider's own reference can tie the transfer to this refund.
             recovered = approved and known is not None and not absent and (
                 durable_key == provider_key or self._names_refund(original, known))
@@ -1908,7 +1924,9 @@ class FinanceControlService:
             prior_attempt = approved and (recovered or durable_key == provider_key) and not dispatch
             unproven = approved and durable_key is None and not recovered and not dispatch
             if unproven:
-                self.refund_journal.hold_unproven(context.tenant_id, refund_id, terms)
+                # A journal that proves nothing was sent still does, when the key merely belongs to another transfer.
+                if not can_start_first_attempt or names_this_refund:
+                    self.refund_journal.hold_unproven(context.tenant_id, refund_id, terms)
                 raise ConflictError(
                     "refund execution history is unproven; query the original provider key for reconciliation",
                     code="refund_reconciliation_required",
@@ -1993,7 +2011,7 @@ class FinanceControlService:
                 refund.version += 1
                 refund.updated_at = now
                 if answer.status == "confirmed":
-                    ref = answer.provider_refund_ref or (journal_record and journal_record.provider_refund_ref) or new_id()
+                    ref = answer.provider_refund_ref or (journal_record.provider_refund_ref if journal_record else None)
                     self._finalize_refund_confirmed(state, refund, ref, answer.occurred_at or now, correlation_id, idempotency_key, now)
                 elif answer.status == "failed":
                     refund.status = "failed"
@@ -2074,12 +2092,14 @@ class FinanceControlService:
         self._note_refund_result(context.tenant_id, refund_id)
         return response
 
-    def _finalize_refund_confirmed(self, state: StoreState, refund: Refund, provider_refund_ref: str, confirmed_at: datetime, correlation_id: str, idempotency_key: str, now: datetime) -> None:
+    def _finalize_refund_confirmed(self, state: StoreState, refund: Refund, provider_refund_ref: str | None, confirmed_at: datetime, correlation_id: str, idempotency_key: str, now: datetime) -> None:
         refund.version += 1
         refund.updated_at = now
         refund.status = "confirmed"
         refund.provider_refund_ref = provider_refund_ref
         refund.confirmed_at = confirmed_at
+        # An approval for a lookup names no amount. The provider has now confirmed the one that was asked for.
+        refund.approved_amount = refund.approved_amount or refund.requested_amount
 
         lines: list[JournalLine] = []
         line_no = 1

@@ -1488,3 +1488,228 @@ def test_a_refund_that_was_never_sent_is_not_approved_during_a_dispute():
     assert dispute(s, refund) == "accepted"
     assert decide(s, refund) == "payment_not_refundable"
     assert decide(s, refund, REJECT) == "rejected"
+
+
+# ---- fourth review, of f9ef3de7: a payout without a receipt, a payer no longer eligible, a mistaken key ----
+
+
+def stored_journal(s, tmp_path, storage):
+    return _on_disk(s, tmp_path) if storage == "disk" else s.service.refund_journal
+
+
+@pytest.mark.parametrize("later", ["query", "callback", "query without a receipt"])
+@pytest.mark.parametrize("storage", ["memory", "disk"])
+def test_a_payout_confirmed_without_a_receipt_is_booked_once_after_a_restore(tmp_path, storage, later):
+    s = Scenario()
+    journal = stored_journal(s, tmp_path, storage)
+    invoice, payment, refund = _approved(s)
+    store = deepcopy(s.state)
+    s.provider.register("provider-a", _confirmed(None))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    # Nothing stands in for the receipt the provider did not give.
+    assert s.state.refunds[TENANT, refund["id"]].provider_refund_ref is None
+    entry = journal.inspect(TENANT, refund["id"])
+    assert (entry.provider_key, entry.sent, entry.held, entry.provider_refund_ref) == ("provider-a", True, True, None)
+
+    s.repository.replace_for_test(store)
+    receipt = None if later == "query without a receipt" else "receipt-a"
+    s.provider.register("provider-a", _confirmed(receipt))
+    assert pay(s, refund, "provider-b") == "provider_idempotency_key_mismatch"
+    if later == "callback":
+        assert confirm(s, refund, "receipt-a") == "accepted"
+    else:
+        assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert pay(s, refund, "provider-a") == "refund_not_executable"
+    assert confirm(s, refund, "receipt-a") == "quarantined"
+    assert s.state.refunds[TENANT, refund["id"]].provider_refund_ref == receipt
+    assert journal.inspect(TENANT, refund["id"]).provider_refund_ref == receipt
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+def test_a_receipt_the_provider_gave_later_is_fixed_and_belongs_to_one_refund():
+    s = Scenario()
+    _, _, refund = _approved(s)
+    _, _, other = _approved(s)
+    store = deepcopy(s.state)
+    s.provider.register("provider-a", _confirmed(None))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    s.repository.replace_for_test(store)
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    s.provider.register("provider-b", _confirmed("receipt-a"))
+    assert pay(s, other, "provider-b") == "reconciliation_required" and _posted(s) == [(40, 40)]
+    s.repository.replace_for_test(store)
+    s.provider.register("provider-a", _confirmed("receipt-changed"))
+    assert pay(s, refund, "provider-a") == "reconciliation_required"
+    assert confirm(s, refund, "receipt-changed") == "quarantined" and not s.state.journals
+    assert confirm(s, refund, "receipt-a") == "accepted" and _posted(s) == [(40, 40)]
+    assert s.provider.submit_calls == ["provider-a", "provider-b"]
+
+
+def test_a_payout_confirmed_without_a_receipt_cannot_fail_after_a_restore():
+    """Otherwise its amount would be free for a second payout."""
+    s = Scenario()
+    invoice, payment, refund = _approved(s)
+    store = deepcopy(s.state)
+    s.provider.register("provider-a", _confirmed(None))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    s.repository.replace_for_test(store)
+    s.provider.register("provider-a", RefundProviderResult("failed", None, NOW))
+    assert confirm(s, refund, "receipt-a", status="failed") == "quarantined"
+    assert pay(s, refund, "provider-a") == "reconciliation_required"
+    assert ask(s, s.draft(invoice, payment, [(0, None, "40", "0", "0")])) == "refund_result_pending"
+    assert s.provider.submit_calls == ["provider-a"] and not s.state.journals
+
+
+def payer_is(s, state):
+    """``denied`` and ``expired`` are two ways of being no longer eligible. ``cleared`` has no dated decision."""
+    now = s.service._clock()
+    answers = {"denied": (False,), "expired": (True, now - timedelta(days=1), now), "cleared": (True,)}
+
+    def answer(context, payment_id):
+        if state == "outage":
+            raise RuntimeError("synthetic outage")
+        return RefundEligibility(context.tenant_id, payment_id, *answers[state])
+
+    s.service.refund_eligibility = SimpleNamespace(is_fake=True, refund_payment_eligibility=answer)
+
+
+def _pending(s, ref="psp-pending"):
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", ref)
+    draft = s.draft(invoice, payment, [(0, None, "40", "0", "0")])
+    refund = ask(s, draft)
+    for key in "ab":
+        s.provider.register(f"provider-{key}", _confirmed(f"receipt-{key}"))
+    return refund, draft, deepcopy(s.state)
+
+
+@pytest.mark.parametrize("storage", ["memory", "disk"])
+@pytest.mark.parametrize("journal", ["kept", "lost"])
+@pytest.mark.parametrize("payer", ["denied", "expired"])
+def test_a_payer_no_longer_eligible_does_not_hide_the_payout_of_a_restored_request(tmp_path, payer, journal, storage):
+    s = Scenario()
+    stored_journal(s, tmp_path, storage)
+    refund, draft, store = _pending(s)
+    assert (decide(s, refund), pay(s, refund, "provider-a")) == ("approved", "accounting_adjusted")
+    s.repository.replace_for_test(store)
+    if journal == "lost":
+        s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+        stored_journal(s, tmp_path / "new", storage)
+    payer_is(s, payer)
+    assert decide(s, refund, REJECT) == ask(s, draft) == "refund_result_pending"
+    assert decide(s, refund) == "approved"
+    row = s.state.refunds[TENANT, refund["id"]]
+    assert (row.approved_by, row.approved_amount) == (REVIEWER.actor_id, None)
+    assert pay(s, refund, "provider-b") in REFUSED and not s.state.journals
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert pay(s, refund, "provider-a") == "refund_not_executable"
+    row = s.state.refunds[TENANT, refund["id"]]
+    assert (row.provider_refund_ref, row.approved_amount) == ("receipt-a", Decimal("40"))
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+def test_a_callback_settles_a_restored_request_once_it_may_be_looked_up():
+    s = Scenario()
+    refund, _, store = _pending(s)
+    assert (decide(s, refund), pay(s, refund, "provider-a")) == ("approved", "accounting_adjusted")
+    s.repository.replace_for_test(store)
+    payer_is(s, "denied")
+    assert confirm(s, refund, "receipt-a") == "quarantined"  # the entry would have no approver
+    assert decide(s, refund) == "approved"
+    assert (confirm(s, refund, "receipt-a"), confirm(s, refund, "receipt-a")) == ("accepted", "quarantined")
+    assert s.state.refunds[TENANT, refund["id"]].approved_amount == Decimal("40")
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("decision", ["reject", "approve"])
+@pytest.mark.parametrize("why", ["denied", "disputed"])
+def test_an_approval_to_look_up_never_pays_even_when_the_payer_is_cleared_again(why, decision):
+    """The original key never arrived. Sending it now needs an approval given while the payer was eligible."""
+    s = Scenario()
+    refund, draft, store = _pending(s)
+    assert decide(s, refund) == "approved"
+
+    def lost(*args):
+        raise ConnectionError("synthetic drop")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(s.provider, "submit", lost)
+        assert pay(s, refund, "provider-a") == "refund_provider_unavailable"
+    s.repository.replace_for_test(store)
+    status = s.state.payments[TENANT, refund["original_payment_id"]].status
+    if why == "denied":
+        payer_is(s, "denied")
+    else:
+        assert dispute(s, refund) == "accepted"
+    assert decide(s, refund) == "approved"
+    payer_is(s, "cleared")
+    s.repository.atomic(lambda state: setattr(state.payments[TENANT, refund["original_payment_id"]], "status", status))
+    s.provider.confirm_not_submitted("provider-a")
+    assert pay(s, refund, "provider-b") == "provider_idempotency_key_mismatch"
+    assert pay(s, refund, "provider-a", "confirmed_absent") == "refund_reapproval_required"
+    assert s.provider.submit_calls == [] and not s.state.journals
+    if decision == "reject":
+        assert decide(s, refund, REJECT) == "rejected"
+        assert ask(s, draft)["state"] == "approval_pending"
+        return
+    payer_is(s, "denied")
+    assert decide(s, refund) == "payment_not_refundable"  # now it is known that nothing was sent
+    payer_is(s, "cleared")
+    assert decide(s, refund) == "approved"
+    assert pay(s, refund, "provider-a", "confirmed_absent") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("journal", ["kept", "lost"])
+def test_an_eligibility_outage_is_no_reason_to_approve_only_a_lookup(journal):
+    s = Scenario()
+    refund, _, store = _pending(s)
+    assert (decide(s, refund), pay(s, refund, "provider-a")) == ("approved", "accounting_adjusted")
+    s.repository.replace_for_test(store)
+    if journal == "lost":
+        s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    payer_is(s, "outage")
+    assert _code(decide, s, refund) == "refund_eligibility_unavailable"
+    assert s.state.refunds[TENANT, refund["id"]].status == "approval_pending"
+
+
+@pytest.mark.parametrize("payer", ["denied", "expired"])
+def test_a_refund_that_was_never_sent_is_not_approved_for_an_ineligible_payer(payer):
+    s = Scenario()
+    refund, _, _ = _pending(s)
+    payer_is(s, payer)
+    assert decide(s, refund) == "payment_not_refundable"
+    assert s.state.refunds[TENANT, refund["id"]].status == "approval_pending"
+    assert decide(s, refund, REJECT) == "rejected" and s.provider.submit_calls == []
+
+
+@pytest.mark.parametrize("answer", ["confirmed", "unknown", "failed"])
+@pytest.mark.parametrize("storage", ["memory", "disk"])
+def test_a_key_of_another_transfer_does_not_block_the_first_payout(tmp_path, storage, answer):
+    s = Scenario()
+    journal = stored_journal(s, tmp_path, storage)
+    _, _, refund = _approved(s)
+    s.provider.register("foreign-key", RefundProviderResult(answer, "receipt-foreign" if answer == "confirmed" else None, NOW))
+    s.provider.submit("foreign-key", Decimal("40"), "TWD", "another system")
+    for _ in range(2):
+        assert pay(s, refund, "foreign-key") == "refund_reconciliation_required"
+    entry = journal.inspect(TENANT, refund["id"])
+    assert (entry.provider_key, entry.sent, entry.held) == (None, False, False)
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["foreign-key", "provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("doubt", ["the journal is lost", "the provider names this refund"])
+def test_a_refused_key_still_blocks_a_refund_that_may_have_been_sent(doubt):
+    s = Scenario()
+    _, payment, refund = _approved(s)
+    lost = doubt == "the journal is lost"
+    if lost:
+        s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    s.provider.register("foreign-key", _confirmed("receipt-foreign"))
+    s.provider.submit("foreign-key", Decimal("39"), "TWD", "another system" if lost else f"{payment['id']}/{refund['id']}")
+    assert pay(s, refund, "foreign-key") == "refund_reconciliation_required"
+    assert s.service.refund_journal.inspect(TENANT, refund["id"]).held
+    assert pay(s, refund, "provider-a") == "refund_reconciliation_required"
+    assert s.provider.submit_calls == ["foreign-key"] and not s.state.journals
