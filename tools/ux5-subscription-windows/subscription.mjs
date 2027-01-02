@@ -7,8 +7,13 @@ import { basename, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-export const PRODUCT = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28";
+export const PRODUCT = "72ec973a42b4e3a4f9af4533e1ce490bb896a286";
 export const sizes = [[1440, 900], [1280, 800]];
+export const layoutImages = [
+  "S04.1-list", "S04.1", "S04.2", "S04.2-unknown", "S04.2-denied", "S04.1-website-unknown",
+  "S04.3-instruction-denied", "S04.3-instruction", "S04.3-rights-unavailable", "S04.3",
+  "S04.3-termination", "S04.3-unknown", "S04.3-recovered",
+];
 
 function checkMeta(meta) {
   const target = { os: "win32", channel: "chrome", sizes, locale: "zh-TW", zone: "Asia/Taipei" };
@@ -153,12 +158,16 @@ const drawer = "dialog[open]", failed = 'section[aria-label="訂閱進度載入�
 const decide = "處理公司承接決定", change = "契約變更、續期與終止";
 // texts have to be exposed inside the viewport of this image. controls are "kind:label" in the
 // scope: true enabled, false disabled, "absent" none. forbid must not match a control.
-const shot = (name, scope, texts, more = {}) => ({ name, scope, texts, controls: {}, values: {}, checked: [], absent: [], ...more });
+const shot = (name, scope, texts, more = {}) => ({ name, scope, texts, controls: {}, values: {}, checked: [], absent: [], layout: [], ...more });
 const spec = (screen, state, as, route, shots, more = {}) => ({ screen, state, as, route, shots, reads: [], ...more });
 const [caseRoute, contractRoute] = ["/applications/" + appId, "/contracts/" + contractId];
 const transfer = "轉授權角色接手";
 const manual = "手動|標記|通過|收款|核准";
 const draft = { values: { "text:理由代碼": "TERMS_REVIEW" }, checked: ["radio:退回補正", "checkbox:方案或契約條款"] };
+const capacityPromises = ["公司可提供您申辦的服務", "服務自", "服務自約定條件完成後開始", "服務自 2099年2月1日"];
+const capacityExclusiveForbid = ["公司可提供您申辦的服務", "服務自"];
+const capacityBlocked = "目前無法確認承接，暫不顯示承接通知。";
+const capacityConsented = "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。";
 
 export const plan = {
   auto: spec("S04.1", "正常自動推進", "contract-operator", caseRoute, [
@@ -178,9 +187,9 @@ export const plan = {
       controls: { "button:查詢原簽署": true }, forbid: "建立契約客簽|重新簽署|重簽" }),
   ], { reads: [paths.signature] }),
   website: spec("S04.1", "前台未開通", "contract-operator", caseRoute, [
-    shot("matrix", matrix, ["待查原回執", "已開通", "查原開通事件"], { blocking: ["LegendFlow 同步"], buttons: 0 }),
+    shot("matrix", matrix, ["待查原回執", "已開通", "查原開通事件"], { blocking: ["LegendFlow 同步"], buttons: 0, layout: ["S04.1-website-unknown"] }),
     shot("notice", panel, ["內部權益有效，網站可用性待確認。不需再次付款或簽署。", "負責 資訊維運"], {
-      controls: { "button:恢復原開通事件": true }, forbid: "付款|收款|簽署|重簽" }),
+      controls: { "button:恢復原開通事件": true }, forbid: "付款|收款|簽署|重簽", layout: ["S04.1-website-unknown"] }),
   ]),
   outage: spec("S04.1", "資料載入錯誤", "contract-operator", caseRoute, [
     shot("unavailable", failed, ["目前無法確認訂閱進度", "舊資料・最後成功載入", "申辦版本 7"], {
@@ -199,17 +208,26 @@ export const plan = {
     shot("reloaded", drawer, ["版本 10・審核中", uid(71)], { controls: { "button:退回補正": true, "button:重載版本": "absent" }, ...draft }),
   ], { reads: [paths.review] }),
   capacity: spec("S04.2", "暫無合格容量", "company-acceptor", caseRoute, [
-    shot("none", drawer, ["無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。", "沒有可行的承接安排"], {
-      controls: { "button:確認承接": false, "radio:退回補正": true, "radio:不承接": true }, checked: ["radio:沒有可行的承接安排"] }),
-    shot("later", drawer, ["客戶同意新起始的證據 ID", "目前無合格容量，客戶已同意較晚起始"], {
-      controls: { "button:確認承接": false }, values: { "text:客戶同意新起始的證據 ID": "" } }),
-    shot("consented", drawer, ["服務自 2099年2月1日", "客戶同意新起始的證據 ID"], {
-      controls: { "button:確認承接": true }, values: { "text:客戶同意新起始的證據 ID": uid(62) } }),
+    shot("none", drawer, ["無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。", "沒有可行的承接安排", capacityBlocked], {
+      controls: { "button:確認承接": false, "radio:退回補正": true, "radio:不承接": true },
+      checked: ["radio:沒有可行的承接安排"],
+      absent: capacityPromises }),
+    shot("later", drawer, ["客戶同意新起始的證據 ID", "目前無合格容量，客戶已同意較晚起始", capacityBlocked], {
+      controls: { "button:確認承接": false },
+      checked: ["radio:目前無合格容量，客戶已同意較晚起始"],
+      values: { "text:約定服務起始": "2099-02-01T09:00", "text:客戶同意新起始的證據 ID": "" },
+      absent: capacityPromises }),
+    shot("consented", drawer, [capacityConsented, "客戶同意新起始的證據 ID"], {
+      controls: { "button:確認承接": true },
+      checked: ["radio:目前無合格容量，客戶已同意較晚起始"],
+      values: { "text:約定服務起始": "2099-02-01T09:00", "text:客戶同意新起始的證據 ID": uid(62) },
+      absent: [capacityBlocked],
+      exclusive: { text: capacityConsented, forbid: capacityExclusiveForbid } }),
   ], { reads: [paths.review] }),
   denied: spec("S04.2", "無權限", "contract-operator", caseRoute, [
     shot("denied", drawer, ["待授權承接人處理", "財會收款確認不能替代承接"], {
       controls: { [`button:${transfer}`]: true, "button:確認承接": "absent", "button:退回補正": "absent", "button:不承接": "absent",
-        "radio:確認承接": "absent", "radio:退回補正": "absent", "radio:不承接": "absent" } }),
+        "radio:確認承接": "absent", "radio:退回補正": "absent", "radio:不承接": "absent" }, layout: ["S04.2-denied"] }),
   ], { reads: [paths.review] }),
   consent: spec("S04.3", "等待客戶同意", "contract-operator", contractRoute, [
     shot("waiting", drawer, ["等待客戶同意：新價尚未生效，原有效服務繼續。", "取消新價，維持原條件"], {
@@ -227,7 +245,7 @@ export const plan = {
   ], { reads: [paths.contract, paths.rights] }),
   parallel: spec("S04.3", "原契約仍並行", "contract-operator", contractRoute, [
     shot("remaining", drawer, ["RESEARCH_ACCESS・契約 " + otherId + "・使用中", "變更後仍保留的其他契約權益", "只影響這一份契約"], {
-      checked: ["radio:單約終止"], absent: ["此客戶沒有其他有效契約權益"] }),
+      checked: ["radio:單約終止"], absent: ["此客戶沒有其他有效契約權益"], layout: ["S04.3-termination"] }),
   ], { reads: [paths.contract, paths.rights] }),
 };
 
@@ -235,6 +253,13 @@ export const plan = {
 const named = (controls, key) => {
   const [, kind, label] = key.match(/^(\w+):(.*)$/);
   return controls.filter(row => row.kind === kind && (["button", "link"].includes(kind) ? row.name === label : row.name.startsWith(label)));
+};
+
+const exposedText = (seen, text) => {
+  const rows = Array.isArray(seen.texts) ? seen.texts.filter(row => row?.text === text) : [];
+  return rows.length === 1 && rows[0].exposed === true
+    && typeof seen.text === "string" && seen.text.includes(text)
+    && typeof seen.page === "string" && seen.page.includes(text);
 };
 
 /** Named checks of one image. Every one has to hold. */
@@ -245,8 +270,21 @@ export function judge(want, seen, as, route, [width, height]) {
   say("操作身分 " + as, seen.role === as);
   say("畫面位置 " + route, seen.route === route);
   say("頁面沒有水平捲動", seen.width?.[0] > 0 && seen.width[0] <= seen.width[1]);
-  for (const text of want.texts) say("看得到「" + text + "」", seen.texts?.some(row => row.text === text && row.exposed === true));
-  for (const text of want.absent) say("沒有「" + text + "」", typeof seen.page === "string" && seen.page && !seen.page.includes(text));
+  for (const text of want.texts) say("看得到「" + text + "」", exposedText(seen, text));
+  for (const text of want.absent) {
+    say("沒有「" + text + "」",
+      typeof seen.text === "string" && seen.text && !seen.text.includes(text)
+      && typeof seen.page === "string" && seen.page && !seen.page.includes(text));
+  }
+  if (want.exclusive) {
+    const { text, forbid } = want.exclusive;
+    const cleanOnly = source => {
+      if (typeof source !== "string" || !source) return false;
+      const parts = source.split(text);
+      return parts.length === 2 && forbid.every(phrase => !parts[0].includes(phrase) && !parts[1].includes(phrase));
+    };
+    say("沒有額外承諾「" + forbid.join("、") + "」", cleanOnly(seen.text) && cleanOnly(seen.page));
+  }
   const controls = seen.controls ?? [];
   for (const [key, state] of Object.entries(want.controls)) {
     const rows = named(controls, key);
@@ -269,8 +307,25 @@ export function judge(want, seen, as, route, [width, height]) {
 
 // Keep ordering within a resource (not across concurrent requests). A GET alone
 // cannot establish which synthetic state the page received.
+const layoutImageSet = new Set(layoutImages);
 for (const [id, want] of Object.entries(plan)) {
   want.steps = Array.from(operations(id), step => step.name);
+  let group = 0, prevWasShot = false;
+  want.shotGroups = {};
+  for (const step of operations(id)) {
+    if (step.shot) {
+      if (!prevWasShot) group += 1;
+      want.shotGroups[step.shot] = group;
+      prevWasShot = true;
+    } else {
+      prevWasShot = false;
+    }
+  }
+  for (const item of want.shots) {
+    for (const image of item.layout) {
+      if (!layoutImageSet.has(image)) throw new Error(`unknown layout image ${image} for ${id}:${item.name}`);
+    }
+  }
   want.reads = [...new Set([paths.progress, ...want.reads])];
   const world = { ...base, ...worlds[id] };
   want.calls = want.reads.flatMap(path => {
@@ -286,37 +341,96 @@ for (const [id, want] of Object.entries(plan)) {
 /** A missing observation is not run, independently for each state and viewport. */
 export function evaluate(traces, meta) {
   checkMeta(meta);
-  return sizes.flatMap(([width, height]) => Object.entries(plan).map(([id, want]) => {
-    const key = `${id}-${width}`, size = `${width}x${height}`;
-    const row = { id, size, key, screen: want.screen, state: want.state, status: "not_run", reason: "沒有此狀態的觀察", checks: {}, shots: [], steps: [] };
-    const trace = traces[key];
-    if (!trace) return row;
-    row.steps = trace.steps;
-    row.shots = trace.shots.map(({ name, file, sha256 }) => ({ name, file, sha256 }));
-    if (trace.id !== id || trace.size !== size || !isDeepStrictEqual(trace.meta, meta) || trace.toolErrors.length) {
-      return { ...row, status: "tool_error", reason: trace.toolErrors.join(" / ") || "觀察與狀態不符" };
-    }
-    const names = want.shots.map(item => item.name);
-    row.checks["截圖步驟 " + names.join("、")] = JSON.stringify(trace.shots.map(item => item.name)) === JSON.stringify(names);
-    for (const item of want.shots) {
-      const seen = trace.shots.find(found => found.name === item.name);
-      if (!seen) continue;
-      for (const [name, ok] of Object.entries(judge(item, seen, want.as, want.route, [width, height]))) row.checks[item.name + "：" + name] = ok;
-    }
-    row.checks["沒有送出命令"] = trace.calls.every(call => call.method === "GET");
-    row.checks["沒有頁面錯誤"] = !trace.errors.length;
-    row.checks["操作與截圖順序"] = isDeepStrictEqual(trace.steps, want.steps);
-    const api = trace.calls.filter(call => call.path.startsWith("/api/"));
-    row.checks["只有預期的 API"] = api.every(call => want.reads.includes(call.path));
-    for (const path of want.reads) {
-      const calls = api.filter(call => call.path === path);
-      row.checks["讀取 " + path] = isDeepStrictEqual(calls, want.calls.filter(call => call.path === path));
-    }
-    const missing = Object.keys(row.checks).filter(name => !row.checks[name]);
-    row.status = trace.mismatch || missing.length ? "failed" : "passed";
-    row.reason = [trace.mismatch && "停在：" + trace.mismatch, ...missing, ...trace.errors].filter(Boolean).join("；");
-    return row;
-  }));
+  const claims = new Map();
+  const owners = new Map();
+  return sizes.flatMap(([width, height]) => {
+    return Object.entries(plan).map(([id, want]) => {
+      const key = `${id}-${width}`, size = `${width}x${height}`;
+      const row = { id, size, key, screen: want.screen, state: want.state, status: "not_run", reason: "沒有此狀態的觀察", checks: {}, shots: [], steps: [] };
+      const trace = traces[key];
+      if (!trace) return row;
+      row.steps = Array.isArray(trace.steps) ? trace.steps : [];
+      row.shots = Array.isArray(trace.shots) ? trace.shots.map(item => ({ name: item?.name, file: item?.file, sha256: item?.sha256 })) : [];
+      if (trace.id !== id || trace.size !== size || !isDeepStrictEqual(trace.meta, meta) || !Array.isArray(trace.toolErrors) || trace.toolErrors.length) {
+        return { ...row, status: "tool_error", reason: (Array.isArray(trace.toolErrors) && trace.toolErrors.join(" / ")) || "觀察與狀態不符" };
+      }
+      const shotErrors = [];
+      if (!Array.isArray(trace.shots)) {
+        shotErrors.push("缺少截圖清單");
+      } else {
+        const specByName = new Map(want.shots.map(item => [item.name, item]));
+        const saved = new Map();
+        for (const item of trace.shots) {
+          if (!item || typeof item !== "object") {
+            shotErrors.push("無效截圖項目");
+            continue;
+          }
+          const { name, file, sha256 } = item;
+          if (typeof name !== "string" || !/^[a-z]+$/.test(name)) {
+            shotErrors.push("無效步驟名 " + String(name));
+            continue;
+          }
+          if (typeof file !== "string" || !file) {
+            shotErrors.push("缺圖名 " + name);
+            continue;
+          }
+          if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) {
+            shotErrors.push("無效摘要 " + file);
+            continue;
+          }
+          const specShot = specByName.get(name);
+          const group = want.shotGroups[name] ?? null;
+          const allowedShared = new Set((specShot?.layout ?? []).map(image => `layout-${meta.product}/${image}-${width}.png`));
+          const own = file === `${key}-${name}.png`;
+          const shared = allowedShared.has(file);
+          const prior = saved.get(file);
+          const dedup = group !== null && prior !== undefined && prior.group === group;
+          if (!own && !shared && !dedup) {
+            shotErrors.push(prior !== undefined ? `不相容共圖 ${name} 不可沿用 ${file}` : "圖名不符 " + file);
+            continue;
+          }
+          if (dedup && prior.sha256 !== sha256) {
+            shotErrors.push("重複圖摘要不符 " + file);
+            continue;
+          }
+          if (claims.has(file) && claims.get(file) !== key) {
+            shotErrors.push(`${file} 已是 ${claims.get(file)} 的原件`);
+            continue;
+          }
+          if (owners.has(sha256) && owners.get(sha256) !== file) {
+            shotErrors.push(`重複圖摘要 ${file} 與 ${owners.get(sha256)}`);
+            continue;
+          }
+          if (group !== null && !saved.has(file)) saved.set(file, { group, sha256 });
+          claims.set(file, key);
+          owners.set(sha256, file);
+        }
+      }
+      if (shotErrors.length) {
+        return { ...row, status: "tool_error", reason: shotErrors.join("；") };
+      }
+      const names = want.shots.map(item => item.name);
+      row.checks["截圖步驟 " + names.join("、")] = JSON.stringify(trace.shots.map(item => item.name)) === JSON.stringify(names);
+      for (const item of want.shots) {
+        const seen = trace.shots.find(found => found.name === item.name);
+        if (!seen) continue;
+        for (const [name, ok] of Object.entries(judge(item, seen, want.as, want.route, [width, height]))) row.checks[item.name + "：" + name] = ok;
+      }
+      row.checks["沒有送出命令"] = trace.calls.every(call => call.method === "GET");
+      row.checks["沒有頁面錯誤"] = !trace.errors.length;
+      row.checks["操作與截圖順序"] = isDeepStrictEqual(trace.steps, want.steps);
+      const api = trace.calls.filter(call => call.path.startsWith("/api/"));
+      row.checks["只有預期的 API"] = api.every(call => want.reads.includes(call.path));
+      for (const path of want.reads) {
+        const calls = api.filter(call => call.path === path);
+        row.checks["讀取 " + path] = isDeepStrictEqual(calls, want.calls.filter(call => call.path === path));
+      }
+      const missing = Object.keys(row.checks).filter(name => !row.checks[name]);
+      row.status = trace.mismatch || missing.length ? "failed" : "passed";
+      row.reason = [trace.mismatch && "停在：" + trace.mismatch, ...missing, ...trace.errors].filter(Boolean).join("；");
+      return row;
+    });
+  });
 }
 
 // ---------------------------------------------------------------- hosted browser
@@ -492,8 +606,12 @@ async function capture(page, trace, want, world, dist, out, layout) {
     await page.evaluate(() => document.fonts.ready.then(() => true));
     const seen = await page.evaluate(observe, { scope: target.scope, texts: target.texts });
     const image = await page.screenshot(), sha256 = hash(image);
-    // The product's own test already kept this very picture, or an earlier step did. Point at it.
-    const kept = layout.find(item => item.sha256 === sha256) ?? trace.shots.find(item => item.sha256 === sha256);
+    // Only reuse a semantically compatible layout image, or an earlier shot in the same phase group.
+    const width = Number(trace.size.split("x")[0]);
+    const allowedShared = new Set((target.layout ?? []).map(image => `layout-${trace.meta.product}/${image}-${width}.png`));
+    const group = want.shotGroups[name];
+    const kept = layout.find(item => allowedShared.has(item.file) && item.sha256 === sha256)
+      ?? trace.shots.find(item => want.shotGroups[item.name] === group && item.sha256 === sha256);
     const file = kept?.file ?? `${key}-${name}.png`;
     if (!kept) writeFileSync(join(out, file), image);
     trace.shots.push({ name, file, sha256, ...seen });
