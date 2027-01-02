@@ -69,7 +69,7 @@ python3 tools/ux5-member-browser/run_member.py record "$EVIDENCE" \
 
 #### G1–G6 正式重現步驟與第一個失敗斷言（固定版 `72ec973a`）
 
-| 缺口 | 角色 | 前置 | 正式操作／API | 預期 | 實際 | 第一個失敗斷言（`run 53237737881` 原件基準） |
+| 缺口 | 角色 | 前置 | 正式操作／API | 預期 | 實際 | 第一個失敗斷言（`run 53266181018` 原件基準） |
 |---|---|---|---|---|---|---|
 | G1 | `member-a` / `member-portfolio-advisor` | 啟用契約、建立決策並綁定會員投組（`consumer`、`delivery_stages`、`executions` 皆未接線） | 1. `GET /api/v1/member-portfolio-workspaces/{contract}`（`10-B-N01.deliveryUnknown`、`10-B-E02.unread`）<br>2. `GET .../decisions/{decision}/execution-outcome`（`10-B-E03.unverified`、`10-C-*`） | 1. 回傳 `delivery_state`／`delivery_id`／`accepted_at`／`delivered_at`<br>2. 未授權／未驗證回 `unavailable="access_denied"`；已接假來源回 `verified_execution=true` | 1. 決策列無交付分階欄位<br>2. `10-B-E03` 回 `unavailable="no_provider"`；`10-C-*` 回 `verified_execution=null` | - `10-B-N01.deliveryUnknown`：`Expected values to be strictly equal: undefined !== 'unknown'`<br>- `10-B-E02.unread`：`assert.ok(row.delivery_state && row.delivery_id && row.accepted_at && row.delivered_at)`<br>- `10-B-E03.unverified`：`Expected values to be strictly equal: 'no_provider' !== 'access_denied'`<br>- `10-C-N01.verified`／`10-C-E01.incomplete`／`10-C-E02.service`／`10-C-E03.original`：`Expected values to be strictly equal: null !== true` |
 | G2 | `contract-operator` | 已建立會員專屬契約（`09-A-N01` 未啟用；`09-C-N01` 已撤回授權） | 開啟 `#/entitlements`（`EntitlementsScreen`） | 導向 `MemberPortfolioScreen` 並發出 `GET /api/v1/member-portfolio-workspaces` | 落入 `EntitlementDirectory`（全客戶服務權限一覽），未發出會員工作區請求 | `09-A-N01.contract` / `09-C-N01.remaining`：`page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response"` |
@@ -207,19 +207,19 @@ PY
 
 ## 收證紀錄（固定產品版 72ec973a）
 
-以下為收證提交 A（`671d49e4564e470dfc6c96e695a98a37dec84779`）於 GitHub Actions run [`53237737881`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53237737881) / attempt `1` 產出並以乾淨 `72ec973a42b4e3a4f9af4533e1ce490bb896a286` 副本核驗的原文紀錄區塊（與 CI 日誌摘要逐位元組相符，不含 ANSI 控制碼）。雙瀏覽器版本與視窗：`linux-chrome`（`chrome 158.0.8127.88`）、`windows-edge`（`msedge 159.0.4402.55`），皆為 `1440×900`、`zh-TW`（`zh-Hant`）。嚴格 `verify` 在兩平台皆退出 `1`（`ValueError: not a successful run`）；`inspect` 皆退出 `0`（`product_failed_integrity_only`）。**紀錄提交 B 略過重複收集不算通過。**
+以下為收證提交 A（`291b6bdedbc53608cd4694e21d4314c9b8f4aa7e`）於 GitHub Actions run [`53266181018`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53266181018) / attempt `1` 產出並以乾淨 `72ec973a42b4e3a4f9af4533e1ce490bb896a286` 副本核驗的原文紀錄區塊（與 CI 日誌摘要逐位元組相符，不含 ANSI 控制碼）。雙瀏覽器版本與視窗：`linux-chrome`（`chrome 158.0.8127.88`）、`windows-edge`（`msedge 159.0.4402.55`），皆為 `1440×900`、`zh-TW`（`zh-Hant`）。嚴格 `verify` 在兩平台皆退出 `1`（`ValueError: not a successful run`）；`inspect` 皆退出 `0`（`product_failed_integrity_only`）。**紀錄提交 B 略過重複收集不算通過。**
 
-<!-- evidence linux-chrome 9f4337e67502b0f6f520be68f5af2ac77f60b6ee96884759787b4be90f1203cf -->
+<!-- evidence linux-chrome 2aa84fcccdf9d69aeb9df41c9897d9106491b5ab686ba1d11fc11bbed802c424 -->
 #### linux-chrome
 
 | 欄位 | 值 |
 | --- | --- |
-| 工具 SHA（A） | `671d49e4564e470dfc6c96e695a98a37dec84779` |
+| 工具 SHA（A） | `291b6bdedbc53608cd4694e21d4314c9b8f4aa7e` |
 | 產品 SHA | `72ec973a42b4e3a4f9af4533e1ce490bb896a286` |
-| run | `53237737881` |
+| run | `53266181018` |
 | attempt | `1` |
 | 平台／瀏覽器 | `linux / chrome` |
-| 收據 SHA-256 | `e4e7e88ac4b115492b7e4d628558ec790c5ad3cc6a5680f7b85182ce71fb82f7` |
+| 收據 SHA-256 | `5c12780bb5cbd2c7dd6f8c143f61c2f383f545b48294c8f11f09f667797f991a` |
 | 產品狀態 | `failed` |
 | verify 退出碼 | `1` |
 | 副作用增量（signatures/publications/sent） | `0 / 0 / 0` |
@@ -239,9 +239,9 @@ PY
 | `UX5-UC-09-B-E01` | passed | 4/4 | - |
 | `UX5-UC-09-B-E02` | passed | 5/5 | - |
 | `UX5-UC-09-C-N01` | failed | 5/6 | remaining: page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response" |
-| `UX5-UC-09-C-E01` | failed | 2/2 | AssertionError: {"type":"https://example.invalid/problems/privacy_access_denied","title":"PRIVACY_ACCESS_DENIED","status":403,"code":"PRIVACY_ACCESS_DENIED","detail":"","correlation_id":"75c63302-0d20-472e-b576-211b28e51a15","retryable":fa… |
+| `UX5-UC-09-C-E01` | failed | 2/2 | AssertionError: {"type":"https://example.invalid/problems/privacy_access_denied","title":"PRIVACY_ACCESS_DENIED","status":403,"code":"PRIVACY_ACCESS_DENIED","detail":"","correlation_id":"90057113-2d1a-4ff6-8b39-737a5e87cd9a","retryable":fa… |
 | `UX5-UC-09-C-E02` | passed | 2/2 | - |
-| `UX5-UC-10-A-N01` | failed | 1/3 | snapshot: Expected values to be strictly equal: + actual - expected + undefined - '2eaf6424-ada0-41b0-8d62-06b37cfc5264' |
+| `UX5-UC-10-A-N01` | failed | 1/3 | snapshot: Expected values to be strictly equal: + actual - expected + undefined - '4070f0ab-35bf-471b-b02b-1f8f75122876' |
 | `UX5-UC-10-A-E01` | failed | 1/2 | revision: locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
 | `UX5-UC-10-A-E02` | failed | 1/2 | changed: stale decision still offers research handoff |
 | `UX5-UC-10-B-N01` | failed | 3/6 | deliveryUnknown: Expected values to be strictly equal: + actual - expected + undefined - 'unknown' |
@@ -265,7 +265,7 @@ PY
 | `S09.2` | 授權不足 | passed | `UX5-UC-09-A-E01.insufficient.png` | 已於實測步驟通過（UX5-UC-09-A-E01.insufficient） |
 | `S09.2` | 建立結果未知 | passed | `UX5-UC-09-A-E02.pending.png` | 已於實測步驟通過（UX5-UC-09-A-E02.pending） |
 | `S09.2` | 撤回待處理 | passed | `UX5-UC-09-C-N01.withdrawn.png` | 已於實測步驟通過（UX5-UC-09-C-N01.withdrawn） |
-| `S10.1` | 可覆核 | failed | `UX5-UC-10-A-N01.supported.png` | Expected values to be strictly equal: + actual - expected + undefined - '2eaf6424-ada0-41b0-8d62-06b37cfc5264' |
+| `S10.1` | 可覆核 | failed | `UX5-UC-10-A-N01.supported.png` | Expected values to be strictly equal: + actual - expected + undefined - '4070f0ab-35bf-471b-b02b-1f8f75122876' |
 | `S10.1` | 研究支持不足 | passed | `UX5-UC-10-A-E01.unsupported.png` | 已於實測步驟通過（UX5-UC-10-A-E01.unsupported） |
 | `S10.1` | 客戶資料已更新 | failed | `UX5-UC-10-A-E02.changed.png` | stale decision still offers research handoff |
 | `S10.1` | 外部編修回傳 | failed | `UX5-UC-10-A-E01.revision.png` | locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
@@ -277,17 +277,17 @@ PY
 | `S10.2` | 私人建議權限不符 | passed | `UX5-UC-10-B-N01.denied.png`, `UX5-UC-10-B-E01.denied.png` | 已於實測步驟通過（UX5-UC-10-B-N01.denied、UX5-UC-10-B-E01.denied） |
 <!-- /evidence linux-chrome -->
 
-<!-- evidence windows-edge e99ba986c7030d783b8aae1dbf1166e68aa8e448409a96464fb37ec26aa5e59b -->
+<!-- evidence windows-edge c6a8af2b41fffa0dc9865fc2fffd0c5bc76401cd063388ff149917a607a81622 -->
 #### windows-edge
 
 | 欄位 | 值 |
 | --- | --- |
-| 工具 SHA（A） | `671d49e4564e470dfc6c96e695a98a37dec84779` |
+| 工具 SHA（A） | `291b6bdedbc53608cd4694e21d4314c9b8f4aa7e` |
 | 產品 SHA | `72ec973a42b4e3a4f9af4533e1ce490bb896a286` |
-| run | `53237737881` |
+| run | `53266181018` |
 | attempt | `1` |
 | 平台／瀏覽器 | `windows / msedge` |
-| 收據 SHA-256 | `f0c1e287cecf29479c814a32f2cf7a2c4b96f44e7bb823bcb5c34270f4783667` |
+| 收據 SHA-256 | `0b4a34b097c0ae4dd7de257d15b16917f7ab8631743c6f15b72256130724346e` |
 | 產品狀態 | `failed` |
 | verify 退出碼 | `1` |
 | 副作用增量（signatures/publications/sent） | `0 / 0 / 0` |
@@ -307,9 +307,9 @@ PY
 | `UX5-UC-09-B-E01` | passed | 4/4 | - |
 | `UX5-UC-09-B-E02` | passed | 5/5 | - |
 | `UX5-UC-09-C-N01` | failed | 5/6 | remaining: page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response" |
-| `UX5-UC-09-C-E01` | failed | 2/2 | AssertionError: {"type":"https://example.invalid/problems/privacy_access_denied","title":"PRIVACY_ACCESS_DENIED","status":403,"code":"PRIVACY_ACCESS_DENIED","detail":"","correlation_id":"426faae1-0d4b-46e0-8980-ec52a75d4788","retryable":fa… |
+| `UX5-UC-09-C-E01` | failed | 2/2 | AssertionError: {"type":"https://example.invalid/problems/privacy_access_denied","title":"PRIVACY_ACCESS_DENIED","status":403,"code":"PRIVACY_ACCESS_DENIED","detail":"","correlation_id":"c4cfe495-8e82-404d-af87-f65a64e49f7d","retryable":fa… |
 | `UX5-UC-09-C-E02` | passed | 2/2 | - |
-| `UX5-UC-10-A-N01` | failed | 1/3 | snapshot: Expected values to be strictly equal: + actual - expected + undefined - '792560bd-c271-474f-9a3f-7ad9fafe570d' |
+| `UX5-UC-10-A-N01` | failed | 1/3 | snapshot: Expected values to be strictly equal: + actual - expected + undefined - '668b80ef-dd61-4720-919d-316bfbf4de84' |
 | `UX5-UC-10-A-E01` | failed | 1/2 | revision: locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
 | `UX5-UC-10-A-E02` | failed | 1/2 | changed: stale decision still offers research handoff |
 | `UX5-UC-10-B-N01` | failed | 3/6 | deliveryUnknown: Expected values to be strictly equal: + actual - expected + undefined - 'unknown' |
@@ -333,7 +333,7 @@ PY
 | `S09.2` | 授權不足 | passed | `UX5-UC-09-A-E01.insufficient.png` | 已於實測步驟通過（UX5-UC-09-A-E01.insufficient） |
 | `S09.2` | 建立結果未知 | passed | `UX5-UC-09-A-E02.pending.png` | 已於實測步驟通過（UX5-UC-09-A-E02.pending） |
 | `S09.2` | 撤回待處理 | passed | `UX5-UC-09-C-N01.withdrawn.png` | 已於實測步驟通過（UX5-UC-09-C-N01.withdrawn） |
-| `S10.1` | 可覆核 | failed | `UX5-UC-10-A-N01.supported.png` | Expected values to be strictly equal: + actual - expected + undefined - '792560bd-c271-474f-9a3f-7ad9fafe570d' |
+| `S10.1` | 可覆核 | failed | `UX5-UC-10-A-N01.supported.png` | Expected values to be strictly equal: + actual - expected + undefined - '668b80ef-dd61-4720-919d-316bfbf4de84' |
 | `S10.1` | 研究支持不足 | passed | `UX5-UC-10-A-E01.unsupported.png` | 已於實測步驟通過（UX5-UC-10-A-E01.unsupported） |
 | `S10.1` | 客戶資料已更新 | failed | `UX5-UC-10-A-E02.changed.png` | stale decision still offers research handoff |
 | `S10.1` | 外部編修回傳 | failed | `UX5-UC-10-A-E01.revision.png` | locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
