@@ -26,7 +26,7 @@ const scenes = {
 };
 const screens = {
   "S12.1": "preview excluded release returnList excluded capacity departure correct outage",
-  "S12.2": "deal reject dispute entries payment dispute reject refund deal undecided",
+  "S12.2": "dispute reject dispute entries payment dispute reject refund deal undecided",
   "S12.3": "mature compare rule mature early mature small mature",
   "S12.4": "draftPool coverage claim claim self draftPool coverage restricted race",
 };
@@ -80,6 +80,7 @@ const uuid = value => typeof value==="string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}
 // FetchM12Api uses viewState.newIdempotencyKey, unlike the UUID suffix
 // used by the CRM source command and the direct synthetic probes.
 function commandKey(call) {
+  if(call.via==="ui" && call.path==="/api/v1/commissions/adjustments") return call.key?.startsWith("finance:") && uuid(call.key.slice(8));
   if(call.via==="ui" && call.path.startsWith("/api/v1/commissions/"))
     return /^m12-[0-9a-f]{32}$/.test(call.key);
   return uuid(call.key?.split(":").at(-1));
@@ -92,6 +93,7 @@ const noAward = c => c.before.M12===c.after.M12 && c.before.conversions===c.afte
     "pending_adjustment_drafts","conversions"].every(key=>s.counts[key]===0));
 const textAt = (shot,...words) => words.every(word=>shot.text.includes(word));
 const checksFor = {
+  "S12.2-action-1":"submit","S12.2-state-6":"undecided",
   "UX5-UC-12-C-N01-5":"commission","UX5-UC-12-F-E04":"race",
   "UX5-UC-12-D-N01-1":"cohort","UX5-UC-12-E-N01-4":"simulation",
   "UX5-UC-12-E-N01-1":"compare","UX5-UC-12-F-N01-4":"restricted",
@@ -272,9 +274,6 @@ export function assess(item,t,traces={}) {
     if(scene==="claim" && a?.status===201 && visible(f.customer,"claimed") &&
       shot.controls && !shot.controls.some(x=>x.href?.includes("/crm/opportunities") || x.name.includes("開啟機會")))
       return blocked("認領後公司名單沒有連至原案或新機會的控制項");
-    if(scene==="undecided" && a?.via==="ui" && body(a).policy_id===f.policy.id && shot.role==="commission-approver" &&
-      shot.controls?.some(x=>x.name==="建立草案") && !shot.enabled.includes("開始核定"))
-      return blocked("試算 HTTP "+a.status+"，核定人頁面無載入既有政策的入口，核定 API "+b?.status);
     if(scene==="correct" && a?.status===200 && body(a).action==="reclassify" &&
        last(endpoint(f),role,"probe").reclassified && !shot.enabled.includes("送更正覆核"))
       return blocked("更正分類直接生效，未經獨立覆核");
@@ -298,7 +297,7 @@ export function assess(item,t,traces={}) {
       !shots[1].enabled.includes(save) && t.setup.filter(x=>x.control==="consent").map(x=>x.args[1]).join()==="false,true" &&
       response(reads(endpoint(f),role,"probe")[0]).failure_reason==="withdrawn" && row().withdrawn_at &&
       Date.parse(body(a).withdrawn_at)===Date.parse(row().withdrawn_at));
-  } else if(mode==="decision" || mode==="ownership") {
+  } else if(["decision","ownership","submit"].includes(mode)) {
     if(!b) return pending("未執行主管裁定");
     const dispute=scene==="dispute";
     check("原案業務提出來源與事前活動",()=>a.role===f.seller && a.via==="ui" && a.status===201 &&
@@ -309,6 +308,7 @@ export function assess(item,t,traces={}) {
       body(a).finance_transaction_ref===f.payment_id && body(a).sales_activity_ids.includes(f.activity_id) &&
       body(a).claimed_salesperson_id===a.actor && response(a).state==="claimed" &&
       response(reads(endpoint(f))[0]).conversion.allowed_actions.includes("decide_conversion") && textAt(shots[3],"已認領","送出裁定"));
+    if(mode!=="submit") {
     const decisions=dispute?["dispute","approve"]:["approve"];
     check("同一主管逐版裁定與讀回",()=>posts.length===1+decisions.length && decisions.every((action,i)=>{
       const r=posts[i+1],state=action==="approve"?"approved":"disputed";
@@ -334,6 +334,7 @@ export function assess(item,t,traces={}) {
       last(endpoint(f)).conversion.approved_salesperson_id===a.actor && last(endpoint(f)).conversion.version===3 &&
       last(endpoint(f)).conversion.finance_transaction_ref===f.payment_id && visible("已核准","促成人"));
     else if(dispute) check("可見爭議計獎凍結",()=>textAt(shots[4],"凍結") && b.after.counts.entries===0);
+    }
   } else if(mode==="partial" || mode==="exclusion") {
     if(!a || !shots[2]) return pending("未展開排除或送分派");
     check("排除客戶、原因與篩選說明",()=>response(reads(source)[0]).preview.some(x=>x.signal_id===f.excluded &&
@@ -365,7 +366,24 @@ export function assess(item,t,traces={}) {
     });
     check("明細連原批次、收受人及金額",()=>ui.some(r=>r.status===200 && r.path.includes("/commissions/entries") &&
       response(r).items.some(x=>x.id===f.month.entries[0].id && x.run_id===f.month.run && visible(x.id,x.run_id,x.amount.amount))));
-    check("試算、核准、發放、沖回分列",()=>visible("試算","核准","發放","沖回"));
+    for(const title of ["試算（純比較","月結批次","退款調整","發放批次"])
+      check("工作台區塊 "+title,()=>textAt(shots[0],title));
+    for(const state of ["calculated","approved","exported","adjusted"])
+      check("明細狀態篩選 "+state,()=>shot.controls.some(x=>x.name.split("\n").includes(state)));
+    check("非零試算含原認列",()=>response(a).lines.some(x=>x.recognition_id===f.month.recognition) &&
+      Number(response(a).control_total.amount)>0 && textAt(shots[0],f.month.recognition,"control_total："+response(a).control_total.amount));
+  } else if(mode==="undecided") {
+    if(!c) return pending("未取得並排試算及核准回應");
+    check("未核定政策拒絕核准",()=>c.role==="commission-approver" && c.via==="probe" &&
+      c.path==="/api/v1/commissions/policies/"+f.policy.id+"/approval" && body(c).decision==="approve" &&
+      c.match==='"'+f.policy.version+'"' && c.status===409 && response(c).code==="policy_unresolved_rules" && unchanged(c));
+    check("試算 A 原認列",()=>a.status===201 && body(a).policy_id===f.policy.id && response(a).live_payable===false &&
+      response(a).lines.some(x=>x.recognition_id===f.month.recognition) && textAt(shots[1],f.month.recognition,"試算不可付款"));
+    check("A/B 同一收入與促成業務",()=>[a,b].every(x=>x.via==="ui" && x.role===role && x.path==="/api/v1/commissions/previews") &&
+      b.status===201 && body(b).policy_id===f.policy.id && body(b).compare_policy_id===body(t.setup[0].http.find(r=>r.path==="/api/v1/commissions/runs" && r.method==="POST")).policy_id &&
+      response(b).snapshot.rows.some(x=>x.recognition_id===f.month.recognition && x.conversion_id===f.decision.id &&
+        x.salesperson_id===f.decision.approved_salesperson_id && visible(x.recognition_id,x.conversion_id,x.salesperson_id,x.basis.amount)));
+    check("並排顯示差額且不可付款",()=>response(b).live_payable===false && visible("試算不可付款","獎金池差額",response(b).delta.amount,f.policy.id,body(b).compare_policy_id));
   } else if(mode==="restricted") {
     if(!b) return pending("未完成解除後認領");
     check("限制中拒絕且未變更",()=>a.via==="probe" && a.role===role && a.status===409 && unchanged(a) &&
@@ -382,12 +400,16 @@ export function assess(item,t,traces={}) {
       a.path==="/api/v1/commissions/adjustments" && body(a).original_entry_id===adj.entry &&
       body(a).refund_id===adj.refund && body(a).attributable_recognition_id===adj.recognition &&
       body(a).evidence_asset_id===adj.evidence && response(a).original_recipient_id===adj.recipient &&
-      response(a).amount.amount===adj.amount && Number(adj.amount)<0 && visible("調整已建立",adj.entry));
-    check("追溯原批與原績效",()=>reads(trace,role,"probe").length===2 &&
-      last("/api/v1/commissions/entries",role,"probe").items.some(x=>x.id===adj.entry && x.state==="adjusted" && x.run_id===f.month.run) &&
-      last(endpoint(f),manager,"probe").conversion.id===f.decision.id &&
-      last(source+"/cohorts",manager,"probe").cohorts.some(x=>x.opportunity_ids.includes(f.opportunity_id)) &&
-      visible(f.month.run,adj.refund));
+      response(a).amount.amount===adj.amount && Number(adj.amount)<0 && visible(response(a).id,"approved",adj.entry));
+    check("原批次調整前顯示擬調整",()=>textAt(shots[0],adj.entry,f.month.run,adj.recipient,adj.amount,"建立原批次調整") &&
+      response(reads(trace)[0]).items.some(x=>x.original_entry_id===adj.entry && !x.adjustment));
+    check("原批次調整後再查",()=>["ui","probe"].every(v=>reads(trace,role,v).length===2 &&
+      last(trace,role,v).items.some(x=>x.original_entry_id===adj.entry && x.adjustment.id===response(a).id)) &&
+      visible(f.month.run));
+    check("原分錄已調整",()=>
+      last("/api/v1/commissions/entries",role,"probe").items.some(x=>x.id===adj.entry && x.state==="adjusted" && x.run_id===f.month.run));
+    check("原績效保留成交",()=>last(endpoint(f),manager,"probe").conversion.id===f.decision.id &&
+      last(source+"/cohorts",manager,"probe").cohorts.some(x=>x.opportunity_ids.includes(f.opportunity_id)));
   } else if(mode==="small") {
     if(reads(source+"/cohorts").length<2) return pending("尚未補齊可比樣本");
     const batch=i=>response(reads(source+"/cohorts")[i]).cohorts.find(x=>x.segment==="既有客戶");
@@ -529,7 +551,8 @@ export function assess(item,t,traces={}) {
       r.assigned===6 && !r.successes && r.rule_number===1 && response(a).decisions.every(x=>r.opportunity_ids.includes(x.opportunity_id))));
   } else if (mode==="rule" || mode==="simulation") {
     if(mode==="simulation") check("新舊試算條件及限制",()=>response(b).simulation.baseline.length &&
-      response(b).simulation.draft.length && visible("可比","沒有分派"));
+      response(b).simulation.draft.length && visible("僅供審閱","沒有分派","生效版本 v1：符合條件 "+response(b).simulation.baseline.length,
+        "這個版本：符合條件 "+response(b).simulation.draft.length) && !/證實有效|證明有效|成效提升|新規則有效/.test(shot.text));
     check("試算草稿且不派案",()=>posts.length===2 && [a,b].every((r,i)=>r.via==="ui" && r.role===manager &&
       r.path===source+"/rules" && r.status===200 && r.match==='"1"' && body(r).number===2 &&
       body(r).action===["draft","simulate"][i] && response(r).revision===i+1 && response(r).maker_id===r.actor) &&
@@ -537,11 +560,14 @@ export function assess(item,t,traces={}) {
       last(source,manager,"probe").active_rule===1 && !last(source,manager,"probe").decisions.length);
   } else if (mode==="outage") {
     if(shots.length<3) return pending("未操作故障前分派草稿或恢復");
-    check("重載保留原批次未送分派預覽",()=>[shots[0],shot].every(s=>s.enabled.includes("產生名單並公平分派")) &&
+    const confirm="產生名單並公平分派";
+    check("故障前預覽確認鍵可用",()=>shots[0].enabled.includes(confirm));
+    check("故障時待派不可計算",()=>textAt(shots[1],"候選數不可計算","待派 不可計算") && response(reads(source)[1]).feed_state==="unavailable");
+    check("故障時停用分派確認鍵",()=>!shots[1].enabled.includes(confirm));
+    check("未送分派",()=>posts.every(r=>r.path===source+"/rules" && r.status===200 && r.role===manager && body(r).action==="draft"));
+    check("恢復後預覽確認鍵可用",()=>shot.enabled.includes(confirm));
+    check("恢復原六筆預覽",()=>visible("可分派 6 筆","待派 6") && last(source).preview.length===6 && last(source).active_rule===1 &&
       same(response(reads(source)[0]).preview.map(x=>x.signal_id),last(source).preview.map(x=>x.signal_id)));
-    check("讀取失敗停送並恢復",()=>!posts.length && textAt(shots[1],"候選數不可計算","待派 不可計算") &&
-      !shots[1].enabled.includes("產生名單並公平分派") && response(reads(source)[1]).feed_state==="unavailable" &&
-      visible("可分派 6 筆","待派 6") && last(source).preview.length===6 && last(source).active_rule===1);
   } else {
     if(mode==="unearned") check("未成交前無計獎依據",()=>!last("/api/v1/commissions/entries","commission-operator","probe").items.length &&
       textAt(shots[0],"先點不代表先得獎金") && response(a).commission_entitlement_granted===false);
@@ -812,7 +838,11 @@ async function exercise(browser,python,dir,t) {
         await click(area,"預覽可分派名單");
         await capture(page,"可分派 6 筆");
         await control("feed",true);
-        await page.reload({waitUntil:"networkidle"});
+        await click(page,"建立下一版草稿");
+        const draft=page.locator("form.m10-source-form");
+        await draft.locator('[name="effective_from"]').fill(taipei(2));
+        await submit(page,draft,"儲存草稿");
+        await see(area,"候選數不可計算");
         await capture(page,"候選數不可計算");
         await control("feed",false);
         await click(area,"重新載入");
@@ -1104,7 +1134,7 @@ async function exercise(browser,python,dir,t) {
         const operator=await open("commission-operator","/commissions");
         const area=operator.locator("form").filter({hasText:"試算 A"}).first();
         for(const [label,value] of [["policy_id",original.policy_id],["期間起",original.period_start],["期間迄",original.period_end],
-          ["收入截止時間",new Date(Date.parse(original.revenue_cutoff_at)+8*3600000).toISOString().slice(0,16)]])
+          ["收入截止時間",new Date(Date.parse(original.revenue_cutoff_at)+60000+8*3600000).toISOString().slice(0,16)]])
           await area.getByLabel(label).fill(value);
         await submit(operator,area,"試算 A");
         await capture(operator,"試算不可付款");
@@ -1115,14 +1145,17 @@ async function exercise(browser,python,dir,t) {
         return;
       }
       if(scene==="refund") {
-        const a=f.adjustment,area=page.locator('[aria-label="建立退款調整"]');
-        const trace="/api/v1/commissions/refunds/"+a.refund+"/trace";
+        const a=f.adjustment,trace="/api/v1/commissions/refunds/"+a.refund+"/trace";
         await probe(role,trace);
-        for(const [index,value] of [a.entry,a.refund,a.recognition,a.amount,"TWD","confirmed_refund",a.evidence].entries())
-          await area.locator("input").nth(index).fill(String(value));
-        await capture(page,"退款調整");
-        await submit(page,area,"建立調整");
-        await capture(page,"調整已建立");
+        await page.getByLabel("已確認退款 ID").fill(a.refund);
+        await click(page.locator("form").filter({hasText:"已確認退款 ID"}),"查詢");
+        const row=page.locator('[aria-label="退款與原獎金明細"] tbody tr').filter({hasText:a.entry});
+        await row.locator('[name="reason"]').fill("confirmed_refund");
+        await row.locator('[name="evidence"]').fill(a.evidence);
+        await capture(page,a.entry);
+        await submit(page,row,"建立原批次調整");
+        await see(row,"approved");
+        await capture(page,"approved");
         await probe(role,trace);
         await probe(role,"/api/v1/commissions/entries");
         await probe(manager,endpoint(f));
@@ -1131,14 +1164,18 @@ async function exercise(browser,python,dir,t) {
       }
       if(scene==="undecided") {
         const area=page.locator("form").filter({hasText:"試算 A"}).first();
-        for(const [label,value] of [["policy_id",f.policy.id],["期間起",taipei(-1).slice(0,10)],
-          ["期間迄",taipei(1).slice(0,10)],["收入截止時間",taipei(2)]])
+        const run=body(t.setup[0].http.find(r=>r.path==="/api/v1/commissions/runs" && r.method==="POST"));
+        for(const [label,value] of [["policy_id",f.policy.id],["期間起",run.period_start],
+          ["期間迄",run.period_end],["收入截止時間",new Date(Date.parse(run.revenue_cutoff_at)+60000+8*3600000).toISOString().slice(0,16)]])
           await area.getByLabel(label).fill(value);
         await capture(page,"試算 A");
         await submit(page,area,"試算 A");
         await capture(page,"試算不可付款");
-        const approver=await open("commission-approver","/commissions");
-        await capture(approver,"建立草案");
+        await area.getByLabel("政策 B").fill(run.policy_id);
+        await submit(page,area,"執行 A/B 並排試算");
+        const evidence=page.getByText("來源與責任證據").first();
+        if(await evidence.isVisible()) await evidence.click();
+        await capture(page,"共同收入與歸因");
         await probe("commission-approver","/api/v1/commissions/policies/"+f.policy.id+"/approval",{
           decision:"approve",policy_sha256:f.policy.policy_sha256,approved_base_pool_rate:"0.03",
           parameter_decision_evidence_asset_id:f.evidence,effective_from:f.policy.effective_from,

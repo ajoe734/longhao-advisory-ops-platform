@@ -141,6 +141,7 @@ class Controls:
             closed, self.entries = self.s.month_close(business)
         batch = self.s.read("commission-approver", f"/commissions/payout-batches/{closed['payout_batch_id']}")
         return {"run": closed["commission_run_id"], "batch": batch["state"],
+                "recognition": self.entries[0]["calculation"]["recognition_id"],
                 "entries": [{"id": row["id"], "state": row["state"], "type": row["recipient_type"], "recipient": row["recipient_id"],
                              "amount": row["amount"]["amount"], "conversion": row["calculation"]["conversion_id"]} for row in self.entries]}
 
@@ -232,7 +233,7 @@ class Controls:
                 result.update(claim=claim.body, decision_path=path, ruling=desk.ruling("approve", result["seller"]))
             if scene == "undecided":
                 result.update(policy=self.commission_draft(), evidence=desk.asset("合成政策證據").asset_id)
-            if scene in ("refund", "entries"):
+            if scene in ("refund", "entries", "undecided"):
                 result["decision"] = self.approve()
                 self.assign(result["customer_id"], result["seller"])
                 result["month"] = self.month(True)
