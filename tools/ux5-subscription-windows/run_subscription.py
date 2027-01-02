@@ -11,11 +11,39 @@ import sys
 import zlib
 
 PRODUCT = "72ec973a42b4e3a4f9af4533e1ce490bb896a286"
-CAPACITY_PROMISES = ("公司可提供您申辦的服務", "服務自約定條件完成後開始", "服務自 2099年2月1日")
+CAPACITY_APP_ID = "00000000-0000-4000-8000-000000000001"
+CAPACITY_ROUTE = f"/applications/{CAPACITY_APP_ID}"
+CAPACITY_ROLE = "company-acceptor"
+CAPACITY_READS = (
+    f"/api/v1/subscriptions/applications/{CAPACITY_APP_ID}",
+    f"/api/v1/applications/{CAPACITY_APP_ID}/company-acceptance",
+)
+CAPACITY_PROMISES = ("公司可提供您申辦的服務", "服務自", "服務自約定條件完成後開始", "服務自 2099年2月1日")
+CAPACITY_EXCLUSIVE_FORBID = ("公司可提供您申辦的服務", "服務自")
 CAPACITY_BLOCKED = "目前無法確認承接，暫不顯示承接通知。"
 CAPACITY_CONSENTED = "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。"
+CAPACITY_NONE_WARNING = "無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。"
+CAPACITY_NONE_LABEL = "沒有可行的承接安排"
+CAPACITY_LATER_LABEL = "目前無合格容量，客戶已同意較晚起始"
+CAPACITY_CONSENT_LABEL = "客戶同意新起始的證據 ID"
 CAPACITY_CONSENT_ID = "00000000-0000-4000-8000-000000000062"
 CAPACITY_START = "2099-02-01T09:00"
+CAPACITY_STEPS = [
+    f"以 {CAPACITY_ROLE} 開啟 #{CAPACITY_ROUTE}",
+    "等到條件矩陣",
+    "按「處理公司承接決定」",
+    "等到抽屜",
+    "等到「請先選擇決定」",
+    "選「確認承接」",
+    "填「理由代碼」CAPACITY",
+    f"選「{CAPACITY_NONE_LABEL}」",
+    "截圖 none",
+    f"選「{CAPACITY_LATER_LABEL}」",
+    f"填「約定服務起始」{CAPACITY_START}",
+    "截圖 later",
+    f"填「{CAPACITY_CONSENT_LABEL}」{CAPACITY_CONSENT_ID}",
+    "截圖 consented",
+]
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "subscription.mjs"
 LAYOUT_TEST = "apps/admin/tests/subscription-layout.test.mjs"
@@ -151,7 +179,13 @@ def _named_controls(shot, kind, label):
 
 def _shot_exposed(shot, text):
     texts = shot.get("texts")
-    return isinstance(texts, list) and any(item.get("text") == text and item.get("exposed") is True for item in texts)
+    scoped, page = shot.get("text"), shot.get("page")
+    if not isinstance(texts, list):
+        return False
+    rows = [item for item in texts if isinstance(item, dict) and item.get("text") == text]
+    return (len(rows) == 1 and rows[0].get("exposed") is True
+            and isinstance(scoped, str) and text in scoped
+            and isinstance(page, str) and text in page)
 
 
 def _shot_absent(shot, text):
@@ -160,48 +194,147 @@ def _shot_absent(shot, text):
             and isinstance(page, str) and bool(page) and text not in page)
 
 
+def _shot_exclusive(shot, keep, forbid):
+    for field in ("text", "page"):
+        value = shot.get(field)
+        if not isinstance(value, str) or not value:
+            return False
+        parts = value.split(keep)
+        if len(parts) != 2 or any(phrase in part for phrase in forbid for part in parts):
+            return False
+    return True
+
+
 def check_capacity_passed(row, trace):
     checks = row["checks"]
     key = row["key"]
+    size = row.get("size", "")
+    require(isinstance(size, str) and re.fullmatch(r"\d+x\d+", size), "capacity size " + key)
+    width, height = map(int, size.split("x"))
+    require((width, height) in SIZES and trace.get("size") == size, "capacity size binding " + key)
+
     shots = trace.get("shots")
-    require(isinstance(shots, list) and [shot.get("name") for shot in shots] == ["none", "later", "consented"],
+    require(checks.get("截圖步驟 none、later、consented") is True
+            and isinstance(shots, list) and [shot.get("name") for shot in shots] == ["none", "later", "consented"],
             "capacity shots " + key)
+    calls = trace.get("calls")
+    require(checks.get("沒有送出命令") is True and isinstance(calls, list)
+            and all(isinstance(call, dict) and call.get("method") == "GET" for call in calls),
+            "unexpected write command " + key)
+    require(checks.get("沒有頁面錯誤") is True and trace.get("errors") == []
+            and not trace.get("mismatch") and trace.get("toolErrors") == [],
+            "capacity page error " + key)
+    require(checks.get("操作與截圖順序") is True and trace.get("steps") == CAPACITY_STEPS
+            and row.get("steps") == CAPACITY_STEPS,
+            "capacity steps mismatch " + key)
+    api_calls = [call for call in calls if isinstance(call.get("path"), str) and call["path"].startswith("/api/")]
+    require(checks.get("只有預期的 API") is True and all(call["path"] in CAPACITY_READS for call in api_calls),
+            "capacity unexpected api " + key)
+    for path in CAPACITY_READS:
+        matched = [call for call in api_calls if call["path"] == path]
+        require(checks.get(f"讀取 {path}") is True and len(matched) == 1
+                and matched[0].get("method") == "GET" and matched[0].get("status") == 200
+                and isinstance(matched[0].get("response"), dict),
+                f"capacity api read missing {key} {path}")
+
     by_name = {shot["name"]: shot for shot in shots}
-    for name in ("none", "later"):
+    for name in ("none", "later", "consented"):
         shot = by_name[name]
-        require(checks.get(f"{name}：看得到「{CAPACITY_BLOCKED}」") is True and _shot_exposed(shot, CAPACITY_BLOCKED),
-                f"capacity blocked notice missing {key} {name}")
-        buttons = _named_controls(shot, "button", "確認承接")
-        require(checks.get(f"{name}：停用 button:確認承接") is True and len(buttons) == 1 and buttons[0].get("enabled") is False,
-                f"capacity accept button not disabled {key} {name}")
-        for phrase in CAPACITY_PROMISES:
-            require(checks.get(f"{name}：沒有「{phrase}」") is True and _shot_absent(shot, phrase),
-                    f"capacity affirmative promise present {key} {name}: {phrase}")
+        require(checks.get(f"{name}：{width}×{height} zh-TW 臺北時區") is True
+                and shot.get("viewport") == [width, height, 1]
+                and shot.get("language") == "zh-TW" and shot.get("lang") == "zh-Hant"
+                and shot.get("zone") == "Asia/Taipei",
+                f"capacity locale/viewport mismatch {key} {name}")
+        require(checks.get(f"{name}：操作身分 {CAPACITY_ROLE}") is True and shot.get("role") == CAPACITY_ROLE,
+                f"capacity role mismatch {key} {name}")
+        require(checks.get(f"{name}：畫面位置 {CAPACITY_ROUTE}") is True and shot.get("route") == CAPACITY_ROUTE,
+                f"capacity route mismatch {key} {name}")
+        page_width = shot.get("width")
+        require(checks.get(f"{name}：頁面沒有水平捲動") is True
+                and isinstance(page_width, list) and len(page_width) == 2
+                and all(isinstance(v, (int, float)) for v in page_width)
+                and 0 < page_width[0] <= page_width[1],
+                f"capacity horizontal scroll {key} {name}")
+
+    none = by_name["none"]
+    for text, label in (
+        (CAPACITY_NONE_WARNING, "none warning"),
+        (CAPACITY_NONE_LABEL, "none label"),
+        (CAPACITY_BLOCKED, "blocked notice"),
+    ):
+        require(checks.get(f"none：看得到「{text}」") is True and _shot_exposed(none, text),
+                f"capacity {label} missing {key} none")
+    for phrase in CAPACITY_PROMISES:
+        require(checks.get(f"none：沒有「{phrase}」") is True and _shot_absent(none, phrase),
+                f"capacity affirmative promise present {key} none: {phrase}")
+    buttons = _named_controls(none, "button", "確認承接")
+    require(checks.get("none：停用 button:確認承接") is True and len(buttons) == 1 and buttons[0].get("enabled") is False,
+            f"capacity accept button not disabled {key} none")
+    for radio_label in ("退回補正", "不承接"):
+        radios = _named_controls(none, "radio", radio_label)
+        require(checks.get(f"none：可用 radio:{radio_label}") is True
+                and len(radios) == 1 and radios[0].get("enabled") is True,
+                f"capacity radio {radio_label} not enabled {key} none")
+    none_checked = _named_controls(none, "radio", CAPACITY_NONE_LABEL)
+    require(checks.get(f"none：已選 radio:{CAPACITY_NONE_LABEL}") is True
+            and len(none_checked) == 1 and none_checked[0].get("checked") is True,
+            f"capacity radio not checked {key} none")
+
     later = by_name["later"]
-    consent_inputs = _named_controls(later, "text", "客戶同意新起始的證據 ID")
-    require(checks.get("later：text:客戶同意新起始的證據 ID 為「」") is True
+    for text, label in (
+        (CAPACITY_CONSENT_LABEL, "consent label"),
+        (CAPACITY_LATER_LABEL, "later label"),
+        (CAPACITY_BLOCKED, "blocked notice"),
+    ):
+        require(checks.get(f"later：看得到「{text}」") is True and _shot_exposed(later, text),
+                f"capacity {label} missing {key} later")
+    for phrase in CAPACITY_PROMISES:
+        require(checks.get(f"later：沒有「{phrase}」") is True and _shot_absent(later, phrase),
+                f"capacity affirmative promise present {key} later: {phrase}")
+    buttons = _named_controls(later, "button", "確認承接")
+    require(checks.get("later：停用 button:確認承接") is True and len(buttons) == 1 and buttons[0].get("enabled") is False,
+            f"capacity accept button not disabled {key} later")
+    consent_inputs = _named_controls(later, "text", CAPACITY_CONSENT_LABEL)
+    require(checks.get(f"later：text:{CAPACITY_CONSENT_LABEL} 為「」") is True
             and len(consent_inputs) == 1 and consent_inputs[0].get("value") == "",
             f"capacity later consent not empty {key}")
     later_starts = _named_controls(later, "text", "約定服務起始")
     require(checks.get(f"later：text:約定服務起始 為「{CAPACITY_START}」") is True
             and len(later_starts) == 1 and later_starts[0].get("value") == CAPACITY_START,
             f"capacity later start mismatch {key}")
+    later_checked = _named_controls(later, "radio", CAPACITY_LATER_LABEL)
+    require(checks.get(f"later：已選 radio:{CAPACITY_LATER_LABEL}") is True
+            and len(later_checked) == 1 and later_checked[0].get("checked") is True,
+            f"capacity radio not checked {key} later")
+
     consented = by_name["consented"]
-    require(checks.get(f"consented：看得到「{CAPACITY_CONSENTED}」") is True and _shot_exposed(consented, CAPACITY_CONSENTED),
-            f"capacity consented notice missing {key}")
+    for text, label in (
+        (CAPACITY_CONSENTED, "consented notice"),
+        (CAPACITY_CONSENT_LABEL, "consent label"),
+    ):
+        require(checks.get(f"consented：看得到「{text}」") is True and _shot_exposed(consented, text),
+                f"capacity {label} missing {key}")
     require(checks.get(f"consented：沒有「{CAPACITY_BLOCKED}」") is True and _shot_absent(consented, CAPACITY_BLOCKED),
             f"capacity blocked notice leaked into consented {key}")
+    exclusive_key = f"consented：沒有額外承諾「{'、'.join(CAPACITY_EXCLUSIVE_FORBID)}」"
+    require(checks.get(exclusive_key) is True
+            and _shot_exclusive(consented, CAPACITY_CONSENTED, CAPACITY_EXCLUSIVE_FORBID),
+            f"capacity extra affirmative promise present {key} consented")
     buttons = _named_controls(consented, "button", "確認承接")
     require(checks.get("consented：可用 button:確認承接") is True and len(buttons) == 1 and buttons[0].get("enabled") is True,
             f"capacity consented accept button not enabled {key}")
-    consent_inputs = _named_controls(consented, "text", "客戶同意新起始的證據 ID")
-    require(checks.get(f"consented：text:客戶同意新起始的證據 ID 為「{CAPACITY_CONSENT_ID}」") is True
+    consent_inputs = _named_controls(consented, "text", CAPACITY_CONSENT_LABEL)
+    require(checks.get(f"consented：text:{CAPACITY_CONSENT_LABEL} 為「{CAPACITY_CONSENT_ID}」") is True
             and len(consent_inputs) == 1 and consent_inputs[0].get("value") == CAPACITY_CONSENT_ID,
             f"capacity consented evidence mismatch {key}")
     consented_starts = _named_controls(consented, "text", "約定服務起始")
     require(checks.get(f"consented：text:約定服務起始 為「{CAPACITY_START}」") is True
             and len(consented_starts) == 1 and consented_starts[0].get("value") == CAPACITY_START,
             f"capacity consented start mismatch {key}")
+    consented_checked = _named_controls(consented, "radio", CAPACITY_LATER_LABEL)
+    require(checks.get(f"consented：已選 radio:{CAPACITY_LATER_LABEL}") is True
+            and len(consented_checked) == 1 and consented_checked[0].get("checked") is True,
+            f"capacity radio not checked {key} consented")
 
 
 def evaluate(traces, meta):
@@ -306,16 +439,25 @@ def summarize(root, meta):
         key = row["key"]
         saved = set()
         for shot in row["shots"]:
-            name = shot["file"]
-            shared = name in {f"{folder}/{image}-{width}.png" for image in IMAGES}
-            fault = "圖名 " + name
-            if shared or name in saved or (re.fullmatch("[a-z]+", shot["name"]) and name == f"{key}-{shot['name']}.png"):
-                fault = original(name, width, height)
-                if fault is None and files[name] != shot["sha256"]:
-                    fault = "摘要不符 " + name
-                elif claims.setdefault(name, key) != key:
-                    fault = f"{name} 已是 {claims[name]} 的原件"
-                saved.add(name)
+            shot_name = shot.get("name")
+            name = shot.get("file")
+            shot_sha = shot.get("sha256")
+            if not isinstance(shot_name, str) or not re.fullmatch("[a-z]+", shot_name):
+                fault = f"無效步驟名 {shot_name!r}"
+            elif not isinstance(name, str) or not name:
+                fault = f"缺圖名 {key} {shot_name}"
+            elif not isinstance(shot_sha, str) or not re.fullmatch("[a-f0-9]{64}", shot_sha):
+                fault = f"無效摘要 {name}"
+            else:
+                shared = name in {f"{folder}/{image}-{width}.png" for image in IMAGES}
+                fault = "圖名 " + name
+                if shared or name in saved or name == f"{key}-{shot_name}.png":
+                    fault = original(name, width, height)
+                    if fault is None and files[name] != shot_sha:
+                        fault = "摘要不符 " + name
+                    elif claims.setdefault(name, key) != key:
+                        fault = f"{name} 已是 {claims[name]} 的原件"
+                    saved.add(name)
             if fault:
                 errors.append(fault)
                 tool_error(row, fault)
@@ -364,7 +506,10 @@ def report(receipt):
         lines.append(f"|{row['size']}|{WORDS[row['status']]}|{links}|{cell(row['reason'])}|")
     lines += ["", "|尺寸|畫面|狀態|結果|操作及 HTTP|原圖|未符合處|", "|---|---|---|---|---|---|---|"]
     for row in receipt["states"]:
-        links = [f"[{shot['name']}]({shot['file']})" for shot in row["shots"]] + ([f"[失敗畫面]({row['failure']})"] if "failure" in row else [])
+        links = [
+            f"[{shot.get('name') or '缺'}]({shot['file']})" if shot.get("file") else f"{shot.get('name') or '缺'}（缺）"
+            for shot in row["shots"]
+        ] + ([f"[失敗畫面]({row['failure']})"] if "failure" in row else [])
         trace = row["key"] + ".json"
         calls = f"[{trace}]({trace})" if trace in receipt["files"] else "缺"
         lines.append(f"|{row['size']}|{row['screen']}|{row['state']}|{WORDS[row['status']]}|{calls}|{' '.join(links)}|{cell(row['reason'])}|")

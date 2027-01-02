@@ -71,10 +71,10 @@ python3 -B tools/ux5-subscription-windows/run_subscription.py verdict \
 |觸發情境|依據與修正|離線重驗|
 |---|---|---|
 |固定產品仍指向 #782|工作流、`run_subscription.py`、`subscription.mjs` 一次改綁 M=`72ec973a42b4e3a4f9af4533e1ce490bb896a286`，不保留舊版備用路徑；分列產品與工具完整 SHA|JS 與 Python 均拒絕 `23ea2716f75d9005f353707b8cdbd6fbc7df1f28`、跨版目錄、錯工具 SHA 與混輪 run/attempt|
-|S04.2 容量 `none` 與 `later`（空同意證據）誤顯示肯定服務承諾|`subscription.mjs` 的 `capacity` 與 `judge` 在 `none`/`later` 要求可見「目前無法確認承接，暫不顯示承接通知。」並同時於抽屜範圍 `text` 與整頁 `page` 禁止「公司可提供您申辦的服務」等肯定承諾，按鈕停用；`consented` 驗證完整起始通知、同意證據與可用按鈕；三步零 POST。`run_subscription.py` 的 `evaluate` 獨立複核上述不變量與零寫入|JS 重放 #782 缺陷（按鈕停用但含肯定承諾）、`text` 單側洩漏、空白/缺欄位、破壞 `consented` 正例與 POST 副作用均判敗；Python 驗證器同時拒絕竄改的 `passed` 結果與缺斷言|
+|S04.2 容量 `none` 與 `later`（空同意證據）誤顯示肯定服務承諾或 `consented` 預覽不符／並存額外承諾|`subscription.mjs` 的 `capacity` 與 `judge` 在 `none`/`later` 要求可見「目前無法確認承接，暫不顯示承接通知。」並同時於抽屜範圍 `text` 與整頁 `page` 禁止「公司可提供您申辦的服務」、「服務自」等肯定承諾，按鈕停用；所有 `want.texts` 須在 `texts[]` 唯一採樣為 `exposed: true` 且同時出現在 `text` 與 `page`；`consented` 額外啟用 `exclusive` 排他檢查，禁止並存第二則起始承諾，並驗證完整起始通知、同意證據與可用按鈕；三步零 POST。`run_subscription.py` 的 `_shot_exposed`、`_shot_exclusive`、`check_capacity_passed` 獨立複核全部 49 項必要斷言與原始觀察（含三步 radio 選中、`none` 警示、`退回補正`/`不承接` radio 可用、環境、步驟、API 與零寫入）|JS 與 Python 重放 #782 缺陷、保留 `texts[]` 但竄改 `text`/`page` 阻擋或起始日期、並存額外起始承諾、破壞 `consented` 正例、POST 副作用及逐項刪除 49 個斷言鍵與原觀察竄改均拒收|
 |舊收據 12 過 1 敗仍獲放行|工作流與 `run_subscription.py` 的 `identity`、`main`、`verdict` 統一嚴格判決|歷史收據重現。新模擬包只有轉派缺失或容量缺陷時三入口均退出 1，見 `test_all_commands_return_strict_exit_codes` 與容量回歸案例|
 |抽屜出現時仍在載入|M 的 `SubscriptionApplicationScreen` 延遲掛載 `AcceptanceScreen`，經 `useAcceptanceTransfer` 和 `StatePanel` 顯示操作。`subscription.mjs` 的 `operations` 先監聽正確申辦的 company-acceptance，再點擊，等 GET 200 及按鈕可用才截圖|JS 驗等待順序、錯誤方法、狀態、路徑、按鈕缺失或停用。Python 重算兩尺寸 HTTP 與操作紀錄|
-|缺少小尺寸、混用原件或竄改斷言|`observeState`、`evaluate`、`summarize`、`verify` 逐尺寸核對清單、原圖與摘要|JS 逐欄移除必要觀察。Python `Receipt` 驗混版、跨尺寸、缺圖、缺斷言、異常 TAP、略過、錯摘要與失敗封存。兩側核對工作流參數與退出碼|
+|JS `evaluate` 原圖引用缺乏綁定、缺少小尺寸、混用原件或竄改斷言|`subscription.mjs` 的 `evaluate` 同步核對 `name`、`file`、`sha256` 格式、同尺寸版面圖清單（`layoutImages`）、同狀態去重摘要一致與跨狀態原圖獨佔（不改 trace 身分僅換圖亦回 `tool_error`）。`run_subscription.py` 的 `summarize` 另防禦缺/無效 `name`/`file`/`sha256` 避免例外，並與 `observeState`/`verify` 逐尺寸核對清單、實體原圖與摘要|JS 與 Python 均拒絕刪 `file`、刪/錯 `sha256`、跨尺寸、跨狀態、錯產品版面圖及重複圖摘要不符，同時保留合法同尺寸版面圖與同狀態去重；`Receipt` 驗混版、缺圖、缺斷言、異常 TAP、略過、錯摘要與失敗封存。兩側核對工作流參數與退出碼|
 
 ### DEV-9 歷史原件
 

@@ -9,6 +9,11 @@ import { isDeepStrictEqual } from "node:util";
 
 export const PRODUCT = "72ec973a42b4e3a4f9af4533e1ce490bb896a286";
 export const sizes = [[1440, 900], [1280, 800]];
+export const layoutImages = [
+  "S04.1-list", "S04.1", "S04.2", "S04.2-unknown", "S04.2-denied", "S04.1-website-unknown",
+  "S04.3-instruction-denied", "S04.3-instruction", "S04.3-rights-unavailable", "S04.3",
+  "S04.3-termination", "S04.3-unknown", "S04.3-recovered",
+];
 
 function checkMeta(meta) {
   const target = { os: "win32", channel: "chrome", sizes, locale: "zh-TW", zone: "Asia/Taipei" };
@@ -159,7 +164,8 @@ const [caseRoute, contractRoute] = ["/applications/" + appId, "/contracts/" + co
 const transfer = "轉授權角色接手";
 const manual = "手動|標記|通過|收款|核准";
 const draft = { values: { "text:理由代碼": "TERMS_REVIEW" }, checked: ["radio:退回補正", "checkbox:方案或契約條款"] };
-const capacityPromises = ["公司可提供您申辦的服務", "服務自約定條件完成後開始", "服務自 2099年2月1日"];
+const capacityPromises = ["公司可提供您申辦的服務", "服務自", "服務自約定條件完成後開始", "服務自 2099年2月1日"];
+const capacityExclusiveForbid = ["公司可提供您申辦的服務", "服務自"];
 const capacityBlocked = "目前無法確認承接，暫不顯示承接通知。";
 const capacityConsented = "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。";
 
@@ -215,7 +221,8 @@ export const plan = {
       controls: { "button:確認承接": true },
       checked: ["radio:目前無合格容量，客戶已同意較晚起始"],
       values: { "text:約定服務起始": "2099-02-01T09:00", "text:客戶同意新起始的證據 ID": uid(62) },
-      absent: [capacityBlocked] }),
+      absent: [capacityBlocked],
+      exclusive: { text: capacityConsented, forbid: capacityExclusiveForbid } }),
   ], { reads: [paths.review] }),
   denied: spec("S04.2", "無權限", "contract-operator", caseRoute, [
     shot("denied", drawer, ["待授權承接人處理", "財會收款確認不能替代承接"], {
@@ -248,6 +255,13 @@ const named = (controls, key) => {
   return controls.filter(row => row.kind === kind && (["button", "link"].includes(kind) ? row.name === label : row.name.startsWith(label)));
 };
 
+const exposedText = (seen, text) => {
+  const rows = Array.isArray(seen.texts) ? seen.texts.filter(row => row?.text === text) : [];
+  return rows.length === 1 && rows[0].exposed === true
+    && typeof seen.text === "string" && seen.text.includes(text)
+    && typeof seen.page === "string" && seen.page.includes(text);
+};
+
 /** Named checks of one image. Every one has to hold. */
 export function judge(want, seen, as, route, [width, height]) {
   const checks = {};
@@ -256,11 +270,20 @@ export function judge(want, seen, as, route, [width, height]) {
   say("操作身分 " + as, seen.role === as);
   say("畫面位置 " + route, seen.route === route);
   say("頁面沒有水平捲動", seen.width?.[0] > 0 && seen.width[0] <= seen.width[1]);
-  for (const text of want.texts) say("看得到「" + text + "」", seen.texts?.some(row => row.text === text && row.exposed === true));
+  for (const text of want.texts) say("看得到「" + text + "」", exposedText(seen, text));
   for (const text of want.absent) {
     say("沒有「" + text + "」",
       typeof seen.text === "string" && seen.text && !seen.text.includes(text)
       && typeof seen.page === "string" && seen.page && !seen.page.includes(text));
+  }
+  if (want.exclusive) {
+    const { text, forbid } = want.exclusive;
+    const cleanOnly = source => {
+      if (typeof source !== "string" || !source) return false;
+      const parts = source.split(text);
+      return parts.length === 2 && forbid.every(phrase => !parts[0].includes(phrase) && !parts[1].includes(phrase));
+    };
+    say("沒有額外承諾「" + forbid.join("、") + "」", cleanOnly(seen.text) && cleanOnly(seen.page));
   }
   const controls = seen.controls ?? [];
   for (const [key, state] of Object.entries(want.controls)) {
@@ -301,37 +324,86 @@ for (const [id, want] of Object.entries(plan)) {
 /** A missing observation is not run, independently for each state and viewport. */
 export function evaluate(traces, meta) {
   checkMeta(meta);
-  return sizes.flatMap(([width, height]) => Object.entries(plan).map(([id, want]) => {
-    const key = `${id}-${width}`, size = `${width}x${height}`;
-    const row = { id, size, key, screen: want.screen, state: want.state, status: "not_run", reason: "沒有此狀態的觀察", checks: {}, shots: [], steps: [] };
-    const trace = traces[key];
-    if (!trace) return row;
-    row.steps = trace.steps;
-    row.shots = trace.shots.map(({ name, file, sha256 }) => ({ name, file, sha256 }));
-    if (trace.id !== id || trace.size !== size || !isDeepStrictEqual(trace.meta, meta) || trace.toolErrors.length) {
-      return { ...row, status: "tool_error", reason: trace.toolErrors.join(" / ") || "觀察與狀態不符" };
-    }
-    const names = want.shots.map(item => item.name);
-    row.checks["截圖步驟 " + names.join("、")] = JSON.stringify(trace.shots.map(item => item.name)) === JSON.stringify(names);
-    for (const item of want.shots) {
-      const seen = trace.shots.find(found => found.name === item.name);
-      if (!seen) continue;
-      for (const [name, ok] of Object.entries(judge(item, seen, want.as, want.route, [width, height]))) row.checks[item.name + "：" + name] = ok;
-    }
-    row.checks["沒有送出命令"] = trace.calls.every(call => call.method === "GET");
-    row.checks["沒有頁面錯誤"] = !trace.errors.length;
-    row.checks["操作與截圖順序"] = isDeepStrictEqual(trace.steps, want.steps);
-    const api = trace.calls.filter(call => call.path.startsWith("/api/"));
-    row.checks["只有預期的 API"] = api.every(call => want.reads.includes(call.path));
-    for (const path of want.reads) {
-      const calls = api.filter(call => call.path === path);
-      row.checks["讀取 " + path] = isDeepStrictEqual(calls, want.calls.filter(call => call.path === path));
-    }
-    const missing = Object.keys(row.checks).filter(name => !row.checks[name]);
-    row.status = trace.mismatch || missing.length ? "failed" : "passed";
-    row.reason = [trace.mismatch && "停在：" + trace.mismatch, ...missing, ...trace.errors].filter(Boolean).join("；");
-    return row;
-  }));
+  const claims = new Map();
+  return sizes.flatMap(([width, height]) => {
+    const allowedLayout = new Set(layoutImages.map(image => `layout-${meta.product}/${image}-${width}.png`));
+    return Object.entries(plan).map(([id, want]) => {
+      const key = `${id}-${width}`, size = `${width}x${height}`;
+      const row = { id, size, key, screen: want.screen, state: want.state, status: "not_run", reason: "沒有此狀態的觀察", checks: {}, shots: [], steps: [] };
+      const trace = traces[key];
+      if (!trace) return row;
+      row.steps = Array.isArray(trace.steps) ? trace.steps : [];
+      row.shots = Array.isArray(trace.shots) ? trace.shots.map(item => ({ name: item?.name, file: item?.file, sha256: item?.sha256 })) : [];
+      if (trace.id !== id || trace.size !== size || !isDeepStrictEqual(trace.meta, meta) || !Array.isArray(trace.toolErrors) || trace.toolErrors.length) {
+        return { ...row, status: "tool_error", reason: (Array.isArray(trace.toolErrors) && trace.toolErrors.join(" / ")) || "觀察與狀態不符" };
+      }
+      const shotErrors = [];
+      if (!Array.isArray(trace.shots)) {
+        shotErrors.push("缺少截圖清單");
+      } else {
+        const saved = new Map();
+        for (const item of trace.shots) {
+          if (!item || typeof item !== "object") {
+            shotErrors.push("無效截圖項目");
+            continue;
+          }
+          const { name, file, sha256 } = item;
+          if (typeof name !== "string" || !/^[a-z]+$/.test(name)) {
+            shotErrors.push("無效步驟名 " + String(name));
+            continue;
+          }
+          if (typeof file !== "string" || !file) {
+            shotErrors.push("缺圖名 " + name);
+            continue;
+          }
+          if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) {
+            shotErrors.push("無效摘要 " + file);
+            continue;
+          }
+          const own = file === `${key}-${name}.png`;
+          const shared = allowedLayout.has(file);
+          const dedup = saved.has(file);
+          if (!own && !shared && !dedup) {
+            shotErrors.push("圖名不符 " + file);
+            continue;
+          }
+          if (dedup && saved.get(file) !== sha256) {
+            shotErrors.push("重複圖摘要不符 " + file);
+            continue;
+          }
+          if (claims.has(file) && claims.get(file) !== key) {
+            shotErrors.push(`${file} 已是 ${claims.get(file)} 的原件`);
+            continue;
+          }
+          saved.set(file, sha256);
+          claims.set(file, key);
+        }
+      }
+      if (shotErrors.length) {
+        return { ...row, status: "tool_error", reason: shotErrors.join("；") };
+      }
+      const names = want.shots.map(item => item.name);
+      row.checks["截圖步驟 " + names.join("、")] = JSON.stringify(trace.shots.map(item => item.name)) === JSON.stringify(names);
+      for (const item of want.shots) {
+        const seen = trace.shots.find(found => found.name === item.name);
+        if (!seen) continue;
+        for (const [name, ok] of Object.entries(judge(item, seen, want.as, want.route, [width, height]))) row.checks[item.name + "：" + name] = ok;
+      }
+      row.checks["沒有送出命令"] = trace.calls.every(call => call.method === "GET");
+      row.checks["沒有頁面錯誤"] = !trace.errors.length;
+      row.checks["操作與截圖順序"] = isDeepStrictEqual(trace.steps, want.steps);
+      const api = trace.calls.filter(call => call.path.startsWith("/api/"));
+      row.checks["只有預期的 API"] = api.every(call => want.reads.includes(call.path));
+      for (const path of want.reads) {
+        const calls = api.filter(call => call.path === path);
+        row.checks["讀取 " + path] = isDeepStrictEqual(calls, want.calls.filter(call => call.path === path));
+      }
+      const missing = Object.keys(row.checks).filter(name => !row.checks[name]);
+      row.status = trace.mismatch || missing.length ? "failed" : "passed";
+      row.reason = [trace.mismatch && "停在：" + trace.mismatch, ...missing, ...trace.errors].filter(Boolean).join("；");
+      return row;
+    });
+  });
 }
 
 // ---------------------------------------------------------------- hosted browser

@@ -444,6 +444,164 @@ class Receipt(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected write command"):
                 runner.evaluate(traces, self.meta)
 
+    def test_capacity_preview_mismatch_and_extra_promise_rejected_even_when_texts_untouched(self):
+        extra = "服務自 2099年3月1日 上午9:00（臺北） 起。"
+        good_rows = runner.evaluate(self.traces, self.meta)
+        for width, height in runner.SIZES:
+            key = f"capacity-{width}"
+            original = json.loads(json.dumps(self.traces[key]))
+            for shot_name in ("none", "later"):
+                for mode, mutate in (
+                    ("replace_both", lambda s: s.update(
+                        text=s["text"].replace(runner.CAPACITY_BLOCKED, extra),
+                        page=s["page"].replace(runner.CAPACITY_BLOCKED, extra),
+                    )),
+                    ("append_both", lambda s: s.update(
+                        text=s["text"] + " " + extra,
+                        page=s["page"] + " " + extra,
+                    )),
+                ):
+                    with self.subTest(size=f"{width}x{height}", shot=shot_name, mode=mode):
+                        trace = json.loads(json.dumps(original))
+                        shot = next(item for item in trace["shots"] if item["name"] == shot_name)
+                        mutate(shot)
+                        self.write(key, trace)
+                        receipt = self.verify(self.seal())
+                        self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "failed"))
+                        self.assertEqual(runner.verdict(receipt), 1)
+                        self.assertEqual([row["key"] for row in receipt["states"] if row["status"] == "failed"], [key])
+                        tampered = {**self.traces, key: trace}
+                        with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(good_rows).encode())):
+                            with self.assertRaises(ValueError):
+                                runner.evaluate(tampered, self.meta)
+            for mode, mutate in (
+                ("replace_date_both", lambda s: s.update(
+                    text=s["text"].replace("2099年2月1日", "2099年3月1日"),
+                    page=s["page"].replace("2099年2月1日", "2099年3月1日"),
+                )),
+                ("append_extra_text", lambda s: s.update(text=s["text"] + " " + extra)),
+                ("append_extra_page", lambda s: s.update(page=s["page"] + " " + extra)),
+                ("append_generic_promise", lambda s: s.update(
+                    text=s["text"] + " 服務自約定條件完成後開始。",
+                    page=s["page"] + " 服務自約定條件完成後開始。",
+                )),
+            ):
+                with self.subTest(size=f"{width}x{height}", shot="consented", mode=mode):
+                    trace = json.loads(json.dumps(original))
+                    consented = next(item for item in trace["shots"] if item["name"] == "consented")
+                    mutate(consented)
+                    self.write(key, trace)
+                    receipt = self.verify(self.seal())
+                    self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "failed"))
+                    self.assertEqual(runner.verdict(receipt), 1)
+                    self.assertEqual([row["key"] for row in receipt["states"] if row["status"] == "failed"], [key])
+                    tampered = {**self.traces, key: trace}
+                    with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(good_rows).encode())):
+                        with self.assertRaises(ValueError):
+                            runner.evaluate(tampered, self.meta)
+            self.write(key, original)
+            self.console = self.seal()
+
+    def test_capacity_check_passed_rejects_every_deleted_assertion_and_raw_mutation(self):
+        good_rows = {row["key"]: row for row in runner.evaluate(self.traces, self.meta)}
+        good_list = list(good_rows.values())
+        for width, height in runner.SIZES:
+            key = f"capacity-{width}"
+            row = good_rows[key]
+            trace = self.traces[key]
+            self.assertEqual(len(row["checks"]), 49)
+            runner.check_capacity_passed(row, trace)
+            # Exhaustively delete each single assertion key (mirrors line 422).
+            for check_key in list(row["checks"]):
+                with self.subTest(size=f"{width}x{height}", dropped=check_key):
+                    mutated_row = json.loads(json.dumps(row))
+                    mutated_row["checks"].pop(check_key)
+                    with self.assertRaises(ValueError):
+                        runner.check_capacity_passed(mutated_row, trace)
+                    mutated_rows = [mutated_row if item["key"] == key else item for item in good_list]
+                    with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(mutated_rows).encode())):
+                        with self.assertRaises(ValueError):
+                            runner.evaluate(self.traces, self.meta)
+            # Raw trace mutations while JS claims passed.
+            raw_mutations = [
+                ("none_radio_unchecked", lambda t: next(c for c in t["shots"][0]["controls"] if c["kind"] == "radio" and c["name"] == runner.CAPACITY_NONE_LABEL).update(checked=False)),
+                ("later_radio_unchecked", lambda t: next(c for c in t["shots"][1]["controls"] if c["kind"] == "radio" and c["name"] == runner.CAPACITY_LATER_LABEL).update(checked=False)),
+                ("consented_radio_unchecked", lambda t: next(c for c in t["shots"][2]["controls"] if c["kind"] == "radio" and c["name"] == runner.CAPACITY_LATER_LABEL).update(checked=False)),
+                ("return_radio_disabled", lambda t: next(c for c in t["shots"][0]["controls"] if c["kind"] == "radio" and c["name"] == "退回補正").update(enabled=False)),
+                ("reject_radio_disabled", lambda t: next(c for c in t["shots"][0]["controls"] if c["kind"] == "radio" and c["name"] == "不承接").update(enabled=False)),
+                ("none_warning_removed", lambda t: t["shots"][0].update(text=t["shots"][0]["text"].replace(runner.CAPACITY_NONE_WARNING, ""))),
+                ("none_label_removed", lambda t: t["shots"][0].update(page=t["shots"][0]["page"].replace(runner.CAPACITY_NONE_LABEL, ""))),
+                ("later_label_unexposed", lambda t: next(x for x in t["shots"][1]["texts"] if x["text"] == runner.CAPACITY_LATER_LABEL).update(exposed=False)),
+                ("consented_label_removed", lambda t: t["shots"][2].update(text=t["shots"][2]["text"].replace(runner.CAPACITY_CONSENT_LABEL, ""))),
+                ("bad_viewport", lambda t: t["shots"][0].update(viewport=[999, height, 1])),
+                ("bad_language", lambda t: t["shots"][1].update(language="en-US")),
+                ("bad_role", lambda t: t["shots"][2].update(role="contract-operator")),
+                ("bad_route", lambda t: t["shots"][0].update(route="/contracts/x")),
+                ("horizontal_scroll", lambda t: t["shots"][1].update(width=[width + 10, width])),
+                ("steps_tampered", lambda t: t["steps"].pop()),
+                ("page_error", lambda t: t["errors"].append("TypeError")),
+                ("extra_api", lambda t: t["calls"].append(dict(method="GET", path="/api/v1/extra", status=200, response={}))),
+            ]
+            for label, mutate in raw_mutations:
+                with self.subTest(size=f"{width}x{height}", raw=label):
+                    mutated_trace = json.loads(json.dumps(trace))
+                    mutate(mutated_trace)
+                    with self.assertRaises(ValueError):
+                        runner.check_capacity_passed(row, mutated_trace)
+                    with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(good_list).encode())):
+                        with self.assertRaises(ValueError):
+                            runner.evaluate({**self.traces, key: mutated_trace}, self.meta)
+
+    def test_shot_binding_missing_invalid_cross_size_and_cross_state_rejected(self):
+        for width, height in runner.SIZES:
+            other_width = 1280 if width == 1440 else 1440
+            key = f"capacity-{width}"
+            original = json.loads(json.dumps(self.traces[key]))
+            for label, mutate in (
+                ("del_file", lambda s: s.pop("file")),
+                ("del_sha256", lambda s: s.pop("sha256")),
+                ("bad_sha256", lambda s: s.update(sha256="not-a-digest")),
+                ("other_size_file", lambda s: s.update(file=f"capacity-{other_width}-none.png")),
+                ("other_state_file", lambda s: s.update(file=f"denied-{width}-denied.png")),
+            ):
+                with self.subTest(size=f"{width}x{height}", case=label):
+                    trace = json.loads(json.dumps(original))
+                    mutate(trace["shots"][0])
+                    self.write(key, trace)
+                    self.rejected("圖名|缺圖名|無效摘要")
+            self.write(key, original)
+            self.console = self.seal()
+
+            # Positive checks: same-size layout image and same-state dedup still pass.
+            denied_key = f"denied-{width}"
+            denied_orig = json.loads(json.dumps(self.traces[denied_key]))
+            denied_file = denied_orig["shots"][0]["file"]
+            denied_bytes = (self.root / denied_file).read_bytes()
+            shared = f"{FOLDER}/S04.2-denied-{width}.png"
+            (self.root / denied_file).unlink()
+            denied_mod = json.loads(json.dumps(denied_orig))
+            denied_mod["shots"][0].update(file=shared, sha256=runner.digest(self.root / shared))
+            self.write(denied_key, denied_mod)
+
+            undecided_key = f"undecided-{width}"
+            undecided_orig = json.loads(json.dumps(self.traces[undecided_key]))
+            undecided_file = undecided_orig["shots"][1]["file"]
+            undecided_bytes = (self.root / undecided_file).read_bytes()
+            (self.root / undecided_file).unlink()
+            undecided_mod = json.loads(json.dumps(undecided_orig))
+            undecided_mod["shots"][1].update(file=undecided_orig["shots"][0]["file"], sha256=undecided_orig["shots"][0]["sha256"])
+            self.write(undecided_key, undecided_mod)
+
+            receipt = self.verify(self.seal())
+            self.assertEqual((receipt["tool_check"], receipt["product_verdict"], runner.verdict(receipt)), ("passed", "passed", 0))
+
+            # Restore for next iteration.
+            (self.root / denied_file).write_bytes(denied_bytes)
+            self.write(denied_key, denied_orig)
+            (self.root / undecided_file).write_bytes(undecided_bytes)
+            self.write(undecided_key, undecided_orig)
+            self.console = self.seal()
+
     def test_capacity_cross_size_mixed_run_and_tampered_receipt_rejected(self):
         self.write("capacity-1280", self.traces["capacity-1440"])
         with self.assertRaisesRegex(ValueError, "state binding"):

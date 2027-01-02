@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { PRODUCT, answers, evaluate, judge, observeState, operations, plan, respond, sizes } from "./subscription.mjs";
+import { PRODUCT, answers, evaluate, judge, layoutImages, observeState, operations, plan, respond, sizes } from "./subscription.mjs";
 
 const ledger = JSON.parse(readFileSync(new URL("../../project/reviews/2026-12-15-ux5/screen-acceptance.json", import.meta.url), "utf8"));
 
@@ -63,6 +63,10 @@ test("the plan covers the 13 states of S04.1 to S04.3 in the ledger's order", ()
   assert.deepEqual(Object.values(plan).map(want => [want.screen, want.state]), targets);
   assert.deepEqual(sizes, [[1440, 900], [1280, 800]]);
   assert.deepEqual(evaluate({}, meta).map(item => item.status), Array(26).fill("not_run"));
+  const layoutSource = readFileSync(new URL("../../apps/admin/tests/subscription-layout.test.mjs", import.meta.url), "utf8");
+  const expectedImages = [...layoutSource.matchAll(/await check\([\w.]+, (.+?)\);/g)]
+    .flatMap(match => [...match[1].matchAll(/"([^"]+)"/g)].map(item => item[1]));
+  assert.deepEqual([...layoutImages].sort(), [...expectedImages].sort());
 });
 
 for (const size of sizes) for (const id of Object.keys(plan)) {
@@ -77,9 +81,11 @@ for (const size of sizes) for (const id of Object.keys(plan)) {
       assert.notEqual(result.reason, "");
     };
     plan[id].shots.forEach((want, i) => {
-      want.texts.forEach((_, n) => {
+      want.texts.forEach((text, n) => {
         broken(trace => { trace.shots[i].texts[n].exposed = false; });
         broken(trace => trace.shots[i].texts.splice(n, 1));
+        broken(trace => { trace.shots[i].text = trace.shots[i].text.replaceAll(text, ""); });
+        broken(trace => { trace.shots[i].page = trace.shots[i].page.replaceAll(text, ""); });
       });
       for (const text of want.absent) {
         broken(trace => { trace.shots[i].page += text; });
@@ -168,6 +174,34 @@ test("capacity none/later forbid affirmative promises, consented stays positive,
       consented.text += " " + blocked;
       consented.page += " " + blocked;
     }, /沒有「目前無法確認承接，暫不顯示承接通知。」/);
+    // Codex2 #800 Finding 1: texts[] untouched while text/page preview contradicts or adds extra promise.
+    const mar1Promise = "服務自 2099年3月1日 上午9:00（臺北） 起。";
+    const consentedNotice = "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。";
+    for (const name of ["none", "later"]) {
+      mutate(trace => {
+        const s = shotOf(trace, name);
+        s.text = s.text.replace(blocked, mar1Promise);
+        s.page = s.page.replace(blocked, mar1Promise);
+      }, /看得到「目前無法確認承接，暫不顯示承接通知。」.*沒有「服務自」/);
+      mutate(trace => { shotOf(trace, name).text = shotOf(trace, name).text.replace(blocked, mar1Promise); }, /看得到「目前無法確認承接/);
+      mutate(trace => { shotOf(trace, name).page = shotOf(trace, name).page.replace(blocked, mar1Promise); }, /看得到「目前無法確認承接/);
+      mutate(trace => {
+        const s = shotOf(trace, name);
+        s.text += " " + mar1Promise;
+        s.page += " " + mar1Promise;
+      }, /沒有「服務自」/);
+    }
+    mutate(trace => {
+      const c = shotOf(trace, "consented");
+      c.text = c.text.replace("2099年2月1日", "2099年3月1日");
+      c.page = c.page.replace("2099年2月1日", "2099年3月1日");
+    }, /看得到「公司可提供您申辦的服務，服務自 2099年2月1日/);
+    mutate(trace => { shotOf(trace, "consented").text = shotOf(trace, "consented").text.replace("2099年2月1日", "2099年3月1日"); }, /看得到「公司可提供您申辦的服務/);
+    mutate(trace => { shotOf(trace, "consented").page = shotOf(trace, "consented").page.replace("2099年2月1日", "2099年3月1日"); }, /看得到「公司可提供您申辦的服務/);
+    for (const extra of [mar1Promise, "服務自約定條件完成後開始。", consentedNotice]) {
+      mutate(trace => { shotOf(trace, "consented").text += " " + extra; }, /沒有額外承諾/);
+      mutate(trace => { shotOf(trace, "consented").page += " " + extra; }, /沒有額外承諾/);
+    }
     // Zero POST side effect across the capacity preview flow.
     mutate(trace => { trace.calls.push({ method: "POST", path: "/api/v1/applications/00000000-0000-4000-8000-000000000001/company-acceptance", status: 200 }); },
       /沒有送出命令/);
@@ -181,12 +215,62 @@ test("capacity none/later forbid affirmative promises, consented stays positive,
   }
 });
 
+test("JS evaluate rejects missing, invalid, cross-size and cross-state shot references without altering trace identity", () => {
+  const oldProduct = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28";
+  for (const size of sizes) {
+    const [width] = size;
+    const otherWidth = sizes.find(item => item !== size)[0];
+    const bad = mutate => {
+      const trace = complete("capacity", size);
+      mutate(trace);
+      assert.equal(row("capacity", trace, size).status, "tool_error", String(mutate));
+    };
+    bad(trace => { delete trace.shots[0].file; });
+    bad(trace => { trace.shots[0].file = ""; });
+    bad(trace => { delete trace.shots[0].sha256; });
+    bad(trace => { trace.shots[0].sha256 = "abc"; });
+    bad(trace => { trace.shots[0].sha256 = "A".repeat(64); });
+    bad(trace => { trace.shots[0].sha256 = "z".repeat(64); });
+    bad(trace => { trace.shots[0].file = `capacity-${otherWidth}-none.png`; });
+    bad(trace => { trace.shots[0].file = `denied-${width}-denied.png`; });
+    bad(trace => { trace.shots[0].file = `capacity-${width}-later.png`; });
+    bad(trace => { trace.shots[0].file = `layout-${PRODUCT}/S04.2-denied-${otherWidth}.png`; });
+    bad(trace => { trace.shots[0].file = `layout-${oldProduct}/S04.2-denied-${width}.png`; });
+
+    // Legal positive cases: same-size layout image and same-state dedup.
+    const shared = `layout-${PRODUCT}/S04.2-denied-${width}.png`;
+    const denied = complete("denied", size);
+    denied.shots[0].file = shared;
+    assert.equal(row("denied", denied, size).status, "passed");
+
+    const undecided = complete("undecided", size);
+    undecided.shots[1].file = undecided.shots[0].file;
+    undecided.shots[1].sha256 = undecided.shots[0].sha256;
+    assert.equal(row("undecided", undecided, size).status, "passed");
+
+    // Same-state dedup with mismatched digest must be tool_error.
+    undecided.shots[1].sha256 = "1".repeat(64);
+    assert.equal(row("undecided", undecided, size).status, "tool_error");
+
+    // Two states claiming the same layout image in one evaluate() call must be tool_error.
+    // In plan order, undecided precedes denied, so undecided claims shared first and denied is rejected.
+    const second = complete("undecided", size);
+    second.shots[0].file = shared;
+    const both = evaluate({ [`denied-${width}`]: denied, [`undecided-${width}`]: second }, meta);
+    assert.equal(both.find(item => item.key === `undecided-${width}`).status, "passed");
+    assert.equal(both.find(item => item.key === `denied-${width}`).status, "tool_error");
+    assert.match(both.find(item => item.key === `denied-${width}`).reason, new RegExp(`已是 undecided-${width} 的原件`));
+  }
+});
+
 test("another state's observation cannot stand in for this one", () => {
   for (const id of Object.keys(plan)) {
     for (const from of Object.keys(plan)) {
       if (from === id) continue;
       assert.equal(row(id, complete(from)).status, "tool_error");
-      assert.equal(row(id, { ...complete(from), id }).status, "failed", from + " as " + id);
+      assert.equal(row(id, { ...complete(from), id }).status, "tool_error", from + " wrong shot file as " + id);
+      const renamed = { ...complete(from), id, shots: complete(from).shots.map(item => ({ ...item, file: `${id}-${sizes[0][0]}-${item.name}.png` })) };
+      assert.equal(row(id, renamed).status, "failed", from + " as " + id);
     }
   }
 });
