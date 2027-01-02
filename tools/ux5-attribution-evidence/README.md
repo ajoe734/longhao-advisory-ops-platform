@@ -6,16 +6,16 @@
 
 ## 清單與差異
 
-[流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)的正常案例按步驟拆成 32 列，加 20 例外。[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)依原順序編 15 動作及 21 專屬狀態，保留欄位、顯示及恢復條件。另列 7 個 probe。每瀏覽器 95 列，共 190 列。30 組情境各自重建合成世界，同一情境的前後圖可供不同列核對。列數不等同獨立交易數。完整清單在 receipt.json 的 plan，正常步驟 ID 在 N01 後加步號。
+[流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)的正常案例按步驟拆成 32 列，加 20 例外。[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)依原順序編 15 動作及 21 專屬狀態，保留欄位、顯示及恢復條件。另列 7 個 probe。每瀏覽器 95 列，共 190 列。41 組情境各自重建合成世界，同一情境的前後圖可供不同列核對。列數不等同獨立交易數。完整清單在 receipt.json 的 plan，正常步驟 ID 在 N01 後加步號。
 
 | 流程及接回 | 情境原件 | 本版實作與仍待核實事項 |
 | --- | --- | --- |
-| A1–5、E01–03 · S12.1、S12.4 · G01–06 | preview、assign、capacity、departure、contact、outage | 預覽、六筆分派、無承辦拒絕與同批恢復、讀取失敗重載、離職後選原客戶及歷史。分層負荷、代理、未完事項、更正前後分母與異人覆核交 PEOPLE、OPPORTUNITY、母卡 |
-| B1–5、E01–03 · S11.2、S12.1/3 · G07–09 | contact、miss、early、stop、promise | 查看上次互動、三次未接、暫緩重開、撤回及重給同意、未核定條件拒絕。停止原因、必要通知、承諾送審、冷卻上限與原批完整分布待 OPPORTUNITY |
-| C1–5、E01–03 · S12.2、UC-15 · G10–14、27 | deal、dispute、award、payment、refund、undecided | 合成成交、爭議、付款待查拒絕裁定及查原款、月結退款讀回。原案仍需手填引用，即使送出成功也不認列選取。補件、利益迴避、歷史歸屬、未核政策及調整連結交 BONUS、LEDGER、母卡 |
+| A1–5、E01–03 · S12.1、S12.4 · G01–06 | preview、excluded、assign、capacity、release、departure、correct、returnList、contact、outage | 預覽、六筆分派、無承辦拒絕與同批恢復、讀取失敗重載、離職後選原客戶及歷史。分層負荷、代理、未完事項、更正前後分母與異人覆核交 PEOPLE、OPPORTUNITY、母卡 |
+| B1–5、E01–03 · S11.2、S12.1/3 · G07–09 | contact、miss、interested、decline、early、stop、promise | 查看上次互動、三次未接、暫緩重開、撤回及重給同意、未核定條件拒絕。停止原因、必要通知、承諾送審、冷卻上限與原批完整分布待 OPPORTUNITY |
+| C1–5、E01–03 · S12.2、UC-15 · G10–14、27 | deal、dispute、rival、reject、award、entries、payment、refund、undecided | 合成成交、爭議、付款待查拒絕裁定及查原款、月結退款讀回。原案仍需手填引用，即使送出成功也不認列選取。補件、利益迴避、歷史歸屬、未核政策及調整連結交 BONUS、LEDGER、母卡 |
 | D1–5、E01–03 · S12.3 · G15–16 | mature、early、small | 整批成熟與未成熟分母、展開六筆機會、小客群分組。成本、客戶實績缺口與改善工作責任待 KPI，無可靠來源時不補零 |
-| E1–5、E01–03 · S12.3、S11.3 · G17–20 | small、rule、sample、schedule | 建草稿、試算、誤判再修訂、異人核准、跨生效點新舊批次。多重變動、假設、停派與回復待正式入口 |
-| F1–7、E01–05 · S12.4、S11.2、S12.2 · G21–27 | self、coverage、draftPool、restricted、claim、race、award | 自助、月約失效仍有年約、草案與核定預演、限制解除、兩頁競爭及唯一承辦。政策只用合成值。聯集、復訂、解除後重查、認領後真實訪談及後續交易仍待 SERVICE、SUBSCRIPTION、BONUS、母卡 |
+| E1–5、E01–03 · S12.3、S11.3 · G17–20 | compare、excluded、rule、sample、schedule | 建草稿、試算、誤判再修訂、異人核准、跨生效點新舊批次。多重變動、假設、停派與回復待正式入口 |
+| F1–7、E01–05 · S12.4、S11.2、S12.2 · G21–27 | self、coverage、draftPool、restricted、claim、race、redevelop | 自助、月約失效仍有年約、草案與核定預演、限制解除、兩頁競爭及唯一承辦。政策只用合成值。聯集、復訂、解除後重查、認領後真實訪談及後續交易仍待 SERVICE、SUBSCRIPTION、BONUS、母卡 |
 
 實際入口依 [operations.tsx](../../apps/admin/src/screens/operations.tsx) 的 WorklistScreen、OpportunityRoute、SalesFunnel、CompanyPoolContent、OwnershipTransfersScreen。路由依序為 `/crm/worklists`、`/crm/opportunities/:id`、`/crm/funnel`、`/ownership/pool`、`/ownership/transfers`。注意 OpportunityForms 僅在 source 有 conversion 時提供裁定，CompanyPoolContent.claim 的 catch 可能阻止下層辨識 412。這些差異由原產品責任卡判定。
 
@@ -23,7 +23,7 @@
 
 - `run_attribution.py` 以 [Desk 和正式 TestClient](../../tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py) 準備資料，僅使用合成供應者。靜態檔來自產品 build，Playwright 攔截請求轉到同一正式 App，無對外服務。權限取自合成身分與正式 handler，另租戶由合成身分提供者加入。記錄 actor、roles，不封存 authorization。
 - `attribution.mjs` 的 exercise 操作頁面，assess 重算每列。probe-denied、tenant、unknown、claim、race、assign、rule 各核對其對應的讀寫、角色、版本與可見結果。未知結果在正式寫入後才截斷回應，查原筆須同鍵、同本文與同版本。Desk.books 比對 M10、M11、M12 含冪等與 outbox 的狀態摘要，排除嘗試稽核。認領還需回應明示不計獎與唯一歷史承辦。
-- 缺正式操作的列由 prerequisite 核對必要欄位或動作。缺失為 failed，出現文字但無完整後續讀回仍為 not_run。此類列只驗到阻擋點，不能推論後續動作已跑或把候選文字當唯一合法文案。工具例外另列 toolErrors，無畫面不算實跑。實跑為 passed 加 failed，除以總列數。只有完整正向斷言全過才列 passed。
+- 無操作或工具失敗記 not_run，實跑分母只計 passed 加 failed。產品拒絕須有實際請求，查無入口時需核對業務區、角色與控制項。讀到文字或只有 API 成功都不能通過。多情境列按 dependencies 重算每個分支，缺一不算完整。每列的 evidence 依序列出前置、路由、角色、錨點、HTTP 來源、方法、路徑、版本和狀態。按同序號回情境 JSON 查請求及回讀全文。
 - 每個 `evidence/{chrome,msedge}/` 內 browser.json 記錄 CDP 執行檔與版本，情境 JSON 有 setup、calls、shots、errors。setup.http 保存所選領域準備請求，calls 區分正式 UI 與直接 probe 的 HTTP 本文、狀態及必要標頭。shots 記錄路由、錨點、頁面文字、控制項及拍攝時請求數。原圖為 `情境-序號.png`。視窗 1440×900、zh-TW、Asia/Taipei，同頁文字可能需要捲動。
 - `evidence/report.md` 逐列連到原件，receipt.json 含雙 SHA、清單、檔案摘要、結果與分母。Python 核對控制台摘要、PNG 與索引，再呼叫同一 JS 重算入口。兩者退出 0 表示全過，1 表示收據有效但有失敗或未跑，2 表示工具或完整性錯誤。任何失敗仍由 always 上傳已取得檔案，若宿主或建置中斷可能只有日誌或部分原件。
 
@@ -47,10 +47,10 @@ python3 -B run_attribution.py verify --root "$OUT/evidence" \
 
 | 驗收 | 證據與限制 |
 | --- | --- |
-| 1–4 | plan、report、run.json、browser.json，離線清單與分母測試。VM 實跑瀏覽器 0/190，待 hosted 同輪重算 |
-| 5–6 | assess、calls、shots、before/after。行程內前置 15 組，另驗跨租戶讀寫 404、非承辦 403、合法 POST 200。原件攔截後另驗付款、撤回、退款、認領、小樣本。尚需 Windows 可見操作核對 |
+| 1–4 | plan、report、run.json、browser.json，離線清單與分母測試。Windows 來源及退修界線見下節，VM 未啟動瀏覽器 |
+| 5–6 | assess、calls、shots、before/after。行程內前置抽查，另驗跨租戶讀寫 404、非承辦 403、合法 POST 200。原件攔截後另驗付款、撤回、退款、認領、小樣本。尚需 Windows 可見操作核對 |
 | 7–8 | test_attribution.mjs 與 test_receipt.py 重算摘要後再測缺項、重複、刪斷言、偽造狀態、跨版跨輪、換圖及截斷 PNG。初版缺瀏覽器與短 PNG 拋出未分類例外，c372963e 改為明確拒收。離線影像只測格式 |
-| 9 | PR 同 SHA 快檢、Claude 獨審、核准後完整 CI 分列。Claude2 為草稿作者，Claude 需按既有獨立性規則核對歷任作者。尚無審查或合併結論 |
+| 9 | PR 同 SHA 快檢、Claude 獨審、核准後完整 CI 分列。Claude2 為草稿作者，Claude 需按既有獨立性規則核對歷任作者。a9bc1644 已退回，下一版必須另審 |
 
 Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義、操作前後、角色與原始資料。摘要只能鎖定檔案組合。請一次列完驗收內問題，按同一列 ID 在原審查紀錄保留相鄰 SHA、重現、修正及重跑。任何缺口不得以其他卡的成功或單瀏覽器結果替代。
 
@@ -78,3 +78,17 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 `e9a6a6e5` 在上方重驗命令以 `audit` 取代 `verify` 測 PR 的工具責任。兩者共用 Python 與 Node 全量重算。audit 另外逐情境要求無工具例外、逾時或頁面錯誤，有繁中原圖及 UI 的 HTTP 回應。缺證退出 2。PR 摘要列明全部結果，有產品缺口時另發警告。手動產品驗收及母卡仍須使用 verify，只有 190 項全過才會退出 0。不得以 PR 收證成功登錄產品驗收。
 
 舊輪原件回歸 audit 退出 0、verify 退出 1，數字不變。上述離線命令 Node 6、Python 5 全過，新增反例涵蓋工具例外、逾時、缺圖、語系、缺 HTTP 和僅有 probe。新候選須另取同輪原件，舊輪僅供重現。
+
+
+## PR #799 退修 F1–F6
+
+退修版 `a9bc16441e558bbc71024ab4dca3a98223a480c6` 的 [run 53241202391 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53241202391/artifacts/18443051813) 收據為 `06330e51eada46f7f0fb82647bc8eb9256ccb77a5deeea1974efedb8671c0fa3`。原報表各 94/95、20 過、74 敗及 1 未跑。Claude 發現 72 列僅以文字推斷，原分母作廢。原審查目錄為主庫 `.artifacts/ux5-attribution-dev-18-review-a9bc1644/`，含 review.md、repro2.py 與突變紀錄。
+
+| 問題 | 原件及修正邊界 |
+| --- | --- |
+| F1、驗收 1、4、8 | 在 a9bc1644 根目錄執行 python3 -B 加上述 repro2.py 的絕對路徑，退出 0。同主管 decide_conversion 從 claimed 到 disputed、approved 兩次 200，原案 converted。dispute 用來源案 UI 認領及逐版裁定，reject 另走駁回，award 查核准前後歷史。rival 另查第二業務讀取權。entries 開試算及明細，refund 送調整再讀原交易。控制項及授權不足都要保留。 |
+| F2、驗收 4 | capture 取 .screen 或開啟的 dialog，身分選單只取目前角色。績效另存原批欄名、列與下鑽連結。無法建立的成本、客戶實績及跨來源分布保留 not_run，不以 KPI 標題認列。 |
+| F3、驗收 5 | B-N01-2/3 同查回覆、需求及送評估，另查未接、暫緩、拒絕。S12.1-action-4 以清單連結進出。S12.1-action-2 用六筆可派加一筆缺同意。S12.1-state-5 先預覽、故障、再重載，禁止重新按預覽冒充保留。S12.4-action-3 同查競爭、目前負責人及機會。redevelop 用已開案前置續測訪談及第二份契約，不抵認領後開案的 UI 要求。 |
+| F4、驗收 6–7 | 每筆聯絡、規則、衝突及重播比較 M12 與 conversions 摘要及計數。對舊版解壓的 chrome 和 msedge 目錄分別指定 ATTRIBUTION_REPLAY 後執行 node --test test_attribution.mjs。只為隔離突變而模擬缺少的語系觀測及更新提示，舊版 outage 缺前置必須未跑。不得將此測試當成新收據。 |
+| F5、驗收 3 | Windows 設定 Culture 及 UI override，Chrome、Edge 以 --lang=zh-TW 啟動，保留實際啟動旗標、原生必要欄位訊息、日期控制項及螢幕原件。Windows 覆寫可能需重新登入。請逐圖核對日期及午別，若仍有 mm/dd/yyyy 或 AM/PM，不得認定繁中已完成。 |
+| F6、驗收 2、8、9 | draftPool 的主管讀取 company-pool-policies/current 回 404，政策面板顯示「沒有權限讀取目前公司 Pool 政策」。coverage 預演為 sales-supervisor 403。兩者不可混同。交審版以 PR head、revisions.txt、run.json 與同輪上傳原件交叉確認。 |
