@@ -114,6 +114,29 @@ F1 的兩組預定選案已用 `test_separate_capture_and_verify_without_runtime
 
 瀏覽器資訊和 PNG 為離線樣本，完整 hosted CI、Windows 實機、外部依賴、獨審與母卡驗收均未取得。
 
+#### DEV-29 事件與原始命令核對（驗收 1 至 7）
+
+接回 UX5-UAT W02。沿用 Claude 首輪 F3、F4 的查核方法，另檢查事件筆數及類型相同但來源錯綁的情況。基準 `a862e8e7b8a7feaef4324c571fd0a33d3119e39c`。修正前為 `1f8cb1f48fbdce1e530ab62a06b9a626cb8257fb`，第一組反例 `fcfafdf3762cf4567bd19328bbb9db61f3020f68`，第一組修正 `d74ba33103f4b821969c21eb8984f453ab8e49c5`，第二組修正及下列回歸版 `023c135f0479026264ac94d7c13f9d5b4f29b3b9`。
+
+| 觸發及正式來源 | 修正前的實際結果 | 修正與重驗 |
+| --- | --- | --- |
+| 只換事件主體、內容摘要或序號。依 `docs/09-api-events.md` §7、`events/registry.json`、各模組 `OutboxEvent.envelope` 與 `SyntheticWorld.relay` | `1f8cb1f4` 逐筆送 `journey_checks`，135 筆中 134 筆換主體仍通過，換摘要或序號各 135 筆仍通過 | `JourneyWorld.execute` 用各模組的唯讀介面從十四模組各自的 outbox 取事件 ID 與摘要。`JourneyEvidence.check_events` 對照同版 registry、原始轉送內容、每個 producer 的主體、序號和 HTTP 當下的事件位置。`test_each_event_source` 逐事件同步重算 outbox 摘要，三組替換都拒收。`test_relay_must_match_committed_envelope` 另驗同筆付款事件換 ID |
+| 改發布事件的上游為客戶建立事件，或換綁簽章、受眾、交付、獎金與退款等原件 | `1f8cb1f4` 重算收據後，正式 `verify` 仍判 E2E-02 PASS。第一組 23 案均錯收，拒收斷言退出 1 | `event_origin`、`publication_origin`、`refund_effects` 核對原鍵、簽章與發布因果、交付回調、權威退款快照與版本。`d74ba331` 的 46 項窄測全過，退出 0 |
+| 清空已送達回執，或改客服案、CRM 客戶、成交契約、研究來源、認列服務與分錄 | `d74ba331` 同步重算內容、outbox 及收據摘要，另 9 案均錯收，拒收斷言退出 1 | `023c135f` 同一批 9 案均拒收，退出 0。`research` 對照 M05 來源檔和審查案。`revenue` 依 M10 `_emit_conversion_decided`，用成交所指的服務 ID 對照 M14 的 `contract_service_id`，另查所屬契約與核准分錄。客服與建議送達均須有原回執 |
+| F1、母卡及外部邊界 | `origin/dev` 的 `10ef84add0cadbf3ca23d3c4bbd629c80aec5bef` 已含 #797、#800，`ci.yml` 仍選 E2E-05 且在非零時中止 | 仍待上節 CI 配套。保留 409 及退出 2。未修改產品、API、事件契約、遷移、工作流、母卡或其他專案 |
+
+重現使用上方環境。先在舊版跑 `test_shared_journeys` 保留 `originals0`，以 `test_event_source_at_constant_total` 的變更逐筆改原件，若舊版沒有 outbox 則只重算其既有摘要，再由該版 `receipt.verify` 重驗。第一組窄測指令如下。
+
+```bash
+python3 -m pytest -q "$U/test_journeys.py" -k 'event_source or relay_must or shared_journeys or resealed_extra or event_replacement or one_adjustment or browser_interrupted or product_failure' --tb=short -x
+```
+
+依前述 TestClient 方法單選 E2E-01 至 07，節點數依序 6、10、8、12、10、12、11，HTTP 筆數 158、261、200、292、231、286、281。每鏈事件及 outbox 筆數相等，依序 50、66、51、66、55、61、62，指定角色查原皆為 200。無節點違規或轉送錯誤，退出 0。
+
+`023c135f` 執行 `python3 -m pytest -q "$U" tests/test_verify_ci_same_base.py --tb=short` 加 JUnit 輸出，**3,334 過，0 敗、0 錯誤、0 略過**。其中 `test_journeys.py` 1,821 過，含 `test_event_source_at_constant_total` 全 32 種錯綁。`test_runner.py` 39 過，`test_receipt.py` 51 過，`test_ci_integration.py` 50 過，同基準 158 過。另依上方指令重跑現役矩陣及分組測試 7 過、Foundation 與 UX4 共 33 過、19 個 mjs 語法通過，均退出 0。完整離線測試及 Foundation 與 UX4 各有一則 Starlette TestClient 棄用警告。
+
+同輪七鏈 28 節點、582 筆 HTTP、135 筆轉送事件與 135 筆 outbox 相符。禁用 socket bind，jsdom 掛載正式 App。以 `originals0` 產生離線格式收據後，沿用 `--run-id offline --channel chrome`、七鏈原選案及產生時的摘要獨立執行 `receipt.py`，4 PASS、0 FAIL、3 BLOCKED、348 NOT_RUN，退出 2。把發布上游換成客戶建立事件並同步重算所有摘要，獨立 CLI 以 `journey validation differs from capture` 拒收，退出 2，節點違規為 `signature: wrong publication origin`。畫面外殼與 PNG 為格式樣本。未執行實機瀏覽器、完整 hosted CI、持久化重啟或外部驗收，未重交獨審。
+
 ## 離線檢查
 
 在 repo 根目錄使用 Python 3.12、requirements-dev.txt、apps/api 的依賴、Node 22.23.5 及 apps/admin 的開發相依（含 Vite、React、jsdom）。CI 接線回歸使用 Linux、Bash 和 Git。下列測試無須瀏覽器或開埠。兩個 UAT 目錄有同名測試檔，分開執行。
