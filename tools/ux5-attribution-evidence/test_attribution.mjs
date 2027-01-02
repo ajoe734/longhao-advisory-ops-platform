@@ -285,7 +285,8 @@ if(process.env.ATTRIBUTION_CAPTURE) {
     const item=plan.find(x=>x.id==="S12.4-state-5"),t=loadTrace("race");
     t.shots[2].text=t.shots[2].text.replaceAll("重新整理","");
     const verdict=assess(item,t);
-    assert.match(verdict.reason,/提示重新整理/);
+    assert.match(verdict.reason,/提示重新整理.*實際為.*stale_version.*race-2.png/);
+    assert.equal(assess(plan.find(x=>x.id==="probe-race"),t).status,"passed");
     assert.doesNotMatch(verdict.reason,/保留首次聯絡期限|舊版拒絕/);
   });
   test("本輪缺分支與改動裁定必須被拒",()=>{
@@ -298,5 +299,52 @@ if(process.env.ATTRIBUTION_CAPTURE) {
     const decided=trace.calls.filter(c=>c.method==="POST").at(-1);
     decided.match='"1"';
     assert.ok(assess(item,trace).checks.some(x=>x.label.includes("逐版裁定") && !x.ok));
+  });
+}
+
+if(process.env.ATTRIBUTION_CAPTURE) {
+  const load=name=>JSON.parse(readFileSync(join(process.env.ATTRIBUTION_CAPTURE,name+".json")));
+  const evaluate=(id,t)=>assess(plan.find(x=>x.id===id),t);
+  test("每項失敗保留當時畫面及觀察值",()=>{
+    assert.match(evaluate("S12.2-state-2",load("dispute")).reason,/未見.*實際為.*有爭議.*dispute-4.png/);
+    assert.match(evaluate("UX5-UC-12-C-N01-4",load("award")).reason,/有效維護人 e6627c56.*award-4.png/);
+  });
+  for(const scene of ["deal","reject","rival","redevelop","promise","departure","release","coverage"]) {
+    test(scene+" 每次寫入都核對獎金",()=>{
+      const t=load(scene),item=plan.find(x=>x.scene===scene);
+      const posts=t.calls.filter(r=>r.method==="POST");
+      assert.ok(posts.length);
+      posts.forEach((r,i)=>{
+        const valid=()=>assess(item,t).checks.find(x=>x.label==="第 "+(i+1)+" 次寫入未計獎")?.ok;
+        assert.ok(valid());
+        const saved=r.after.M12;
+        r.after.M12="f".repeat(64);
+        assert.equal(valid(),false);
+        r.after.M12=saved;
+        r.after.counts.entries++;
+        assert.equal(valid(),false);
+        r.after.counts.entries--;
+      });
+    });
+  }
+  test("抽樣、歷史草案、舊版批次與預覽須有畫面",()=>{
+    for(const [id,scene,index] of [["UX5-UC-12-E-N01-2","sampling",4],["S12.3-action-3","rule",0],
+      ["UX5-UC-12-E-N01-5","schedule",6],["S12.1-state-1","excluded",0]]) {
+      const t=load(scene),good=evaluate(id,t);
+      assert.equal(good.status,"passed",good.reason);
+      const shot=t.shots[index];
+      shot.text=shot.anchor;
+      shot.cohorts=[];
+      shot.controls=[];
+      shot.enabled=[];
+      assert.notEqual(evaluate(id,t).status,"passed",id);
+    }
+  });
+  test("原批次調整不等於績效回寫",()=>{
+    const t=load("refund");
+    assert.equal(evaluate("S12.2-state-4",t).status,"passed");
+    const result=evaluate("UX5-UC-12-C-E03",t);
+    assert.ok(result.checks.find(x=>x.label.includes("原明細金額"))?.ok,result.reason);
+    assert.match(result.reason,/淨額 26.32.*refund-2.png.*調整回寫原績效.*refund-3.png/);
   });
 }

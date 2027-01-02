@@ -6,16 +6,16 @@
 
 ## 清單與差異
 
-[流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)的正常案例按步驟拆成 32 列，加 20 例外。[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)依原順序編 15 動作及 21 專屬狀態，保留欄位、顯示及恢復條件。另列 7 個 probe。每瀏覽器 95 列，共 190 列。41 組情境各自重建合成世界，同一情境的前後圖可供不同列核對。列數不等同獨立交易數。完整清單在 receipt.json 的 plan，正常步驟 ID 在 N01 後加步號。
+[流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)的正常案例按步驟拆成 32 列，加 20 例外。[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)依原順序編 15 動作及 21 專屬狀態，保留欄位、顯示及恢復條件。另列 7 個 probe。每瀏覽器 95 列，共 190 列。43 組情境各自重建合成世界，同一情境的前後圖可供不同列核對。列數不等同獨立交易數。完整清單在 receipt.json 的 plan，正常步驟 ID 在 N01 後加步號。
 
 | 流程及接回 | 情境原件 | 本版實作與仍待核實事項 |
 | --- | --- | --- |
 | A1–5、E01–03 · S12.1、S12.4 · G01–06 | preview、excluded、assign、capacity、release、departure、correct、returnList、contact、outage | 預覽、六筆分派、無承辦拒絕與同批恢復、讀取失敗重載、離職後選原客戶及歷史。分層負荷、代理、未完事項、更正前後分母與異人覆核交 PEOPLE、OPPORTUNITY、母卡 |
 | B1–5、E01–03 · S11.2、S12.1/3 · G07–09 | contact、miss、interested、decline、early、stop、promise | 查看上次互動、三次未接、暫緩重開、撤回及重給同意、未核定條件拒絕。停止原因、必要通知、承諾送審、冷卻上限與原批完整分布待 OPPORTUNITY |
-| C1–5、E01–03 · S12.2、UC-15 · G10–14、27 | deal、dispute、rival、reject、award、entries、payment、refund、undecided | 合成成交、爭議、付款待查拒絕裁定及查原款、月結退款讀回。原案仍需手填引用，即使送出成功也不認列選取。補件、利益迴避、歷史歸屬、未核政策及調整連結交 BONUS、LEDGER、母卡 |
+| C1–5、E01–03 · S12.2、UC-15 · G10–14、27 | deal、dispute、rival、reject、award、entries、payment、refund、undecided | 合成成交、爭議、付款待查拒絕裁定及查原款、月結退款讀回。原案仍需手填引用，即使送出成功也不認列選取。補件、利益迴避、歷史歸屬、未核政策、調整回寫績效及原始與淨額追溯交 BONUS、LEDGER、母卡 |
 | D1–5、E01–03 · S12.3 · G15–16 | mature、early、small | 整批成熟與未成熟分母、展開六筆機會、小客群分組。成本、客戶實績缺口與改善工作責任待 KPI，無可靠來源時不補零 |
-| E1–5、E01–03 · S12.3、S11.3 · G17–20 | compare、excluded、rule、sample、schedule | 建草稿、試算、誤判再修訂、異人核准、跨生效點新舊批次。多重變動、假設、停派與回復待正式入口 |
-| F1–7、E01–05 · S12.4、S11.2、S12.2 · G21–27 | self、coverage、draftPool、restricted、claim、race、redevelop | 自助、月約失效仍有年約、草案與核定預演、限制解除、兩頁競爭及唯一承辦。政策只用合成值。聯集、復訂、解除後重查、認領後真實訪談及後續交易仍待 SERVICE、SUBSCRIPTION、BONUS、母卡 |
+| E1–5、E01–03 · S12.3、S11.3 · G17–20 | compare、sampling、rule、sample、schedule | 從績效頁進草稿、試算命中與排除各一、誤判再修訂、v1 分派六筆後異人核准、v2 分派一筆並下鑽兩批。多重變動、假設、停派與回復待正式入口 |
+| F1–7、E01–05 · S12.4、S11.2、S12.2 · G21–27 | self、coverage、draftPool、restricted、claim、existing、race、redevelop | 自助、月約失效仍有年約、草案與核定預演、限制解除、兩頁競爭及唯一承辦。政策只用合成值。聯集、復訂、解除後重查、認領後真實訪談及後續交易仍待 SERVICE、SUBSCRIPTION、BONUS、母卡 |
 
 實際入口依 [operations.tsx](../../apps/admin/src/screens/operations.tsx) 的 WorklistScreen、OpportunityRoute、SalesFunnel、CompanyPoolContent、OwnershipTransfersScreen。路由依序為 `/crm/worklists`、`/crm/opportunities/:id`、`/crm/funnel`、`/ownership/pool`、`/ownership/transfers`。注意 OpportunityForms 僅在 source 有 conversion 時提供裁定，CompanyPoolContent.claim 的 catch 可能阻止下層辨識 412。這些差異由原產品責任卡判定。
 
@@ -120,3 +120,15 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 ### 同版原件發現的收證錯誤
 
 [51b20b4a，run 53280272936 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53280272936) 收據 18a179e64bc8e29130b373797c279a3886eada7d28a9a95326b9458eda984804。Chrome excluded-4 圖文間已分派由 0 變 6，audit 拒收，兩端突變工作通過。補等待 6 筆，截圖期間變動時丟棄記憶體圖片並重新定位，最多重取兩次，仍變動就拒收。refund-0 折行連結中心 exposed=false，改對準同列建立原批次調整按鈕。undecided-0 原先 through=0，補讀同月結原批次核對政策及期間。rival 最後一圖核對實際第二業務，保留 403 判定。此輪不交審。
+
+## 第三輪退修
+
+上輪候選 8d9d1b81972a84a6bf22dd585f884ef7a7995f93，Windows 53281870369 / 1。主庫 .artifacts/ux5-attribution-dev-18-review-8d9d1b81/review.md 記錄前兩版重現與修正邊界。從候選根目錄以 node 執行該目錄 rows.mjs 加 evidence 目錄參數、net.mjs、sampling.mjs。後兩者用正式元件與行程內 bridge，不啟動服務。rows 的固定標題「未斷言」只列各次寫入觀察值，須配合突變測試判斷是否有斷言。
+
+| 驗收 | 舊版重現與本輪核對 |
+| --- | --- |
+| T1／1、4、8 | 舊版誤判四列。SourceRules.SampleForm 在命中與排除均能送出 200。sampling 核對兩種判定、原因及抽樣紀錄。SourcePerformance 的連結進草稿後比對原規則。假設只屬 E-N01-3。S12.1-state-1 核對預覽，競爭提示只屬 F-E04、S12.4-state-5。 |
+| T2／5、8 | 原 refund 兩圖未見原額或淨額。C-E03 另看原明細 61.32 及績效，調整 -35 後缺淨額 26.32 或回寫均失敗，接 BONUS、LEDGER。S12.2-state-4 保留調整與原交易檢查。schedule 原為單一 POST，現依 generate_source 在生效前後分派兩次，逐筆核對績效下鑽及 UI、probe 的 cohort。 |
+| T3／4、7 | 舊版 dispute-5 掩蓋爭議，race-3 掩蓋衝突。assess 保留失敗檢查的圖名及實際值，分支失敗沿用來源圖。原件反例核對 dispute-4、race-2 與有效維護人。 |
+| T4／1、6、7 | 對認領、裁定及拒絕逐次改動 M12 與筆數。直接建立再開發機會回 409 claim_not_current，Controls.prepare 先用正式合成認領，再建立同客戶 reactivation 並讀回。只有 S12.4-action-4 使用此前置。 |
+| 2、3、9 | 產品仍固定 72ec973a，無 API、migration、政策或外部整合改動。兩端逐列結果見同 SHA 的 report.md、receipt.json 與任務交接。快檢、獨審、完整 CI、母卡 UX5-ATTRIBUTION 外部驗收分列。 |
