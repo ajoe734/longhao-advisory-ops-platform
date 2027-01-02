@@ -236,7 +236,15 @@ class Controls:
 
     def snapshot(self):
         # Compare the actual repositories, including idempotency and outbox.
-        return {module: sha256(repr(state).encode()).hexdigest() for module, state in self.s.books().items()}
+        books = self.s.books()
+        # M12 also acknowledges the ownership event. Preserve this receipt separately.
+        books["inbox"] = books["M12"].pop("inbox")
+        books["conversions"] = books["M10"]["conversions"]
+        result = {name: digest(repr(value).encode()) for name, value in books.items()}
+        result["counts"] = {key: len(books["M12"][key]) for key in
+                            ("entries", "adjustments", "runs", "payout_batches", "payout_lines", "pending_adjustment_drafts")}
+        result["counts"]["conversions"] = len(books["conversions"])
+        return result
 
     def outsider(self):
         """A supervisor of another tenant, known to the synthetic identity provider only."""

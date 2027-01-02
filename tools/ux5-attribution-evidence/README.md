@@ -1,0 +1,59 @@
+# UX5-ATTRIBUTION-DEV-18 · UC-12 與 S12 雙瀏覽器原件
+
+交回 [UX5-ATTRIBUTION 工作包 §3–5](../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) 與 [G01–G27、母卡接回表](../../tests/modules/crm/ux5-attribution-crm-flows.md)。本卡只改本目錄五檔和 [Windows workflow](../../.github/workflows/ux5-attribution-evidence.yml)。不改產品、契約、資料庫或母卡候選。E2E-03/06、外部身分及來源、正式委任、政策核定與財會對帳仍由母卡安排。
+
+產品和分支起點為同庫 dev 的 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`。Claude2 封存原稿 SHA256 `0978b87b1ec1a135b4f461b655603be7d4122846b837687af5634cb99e435617`，保留於 `274c203b`。Codex2 接續收證。工具完整 SHA 以 PR head、派工 handoff 及同輪 revisions.txt 的 tool 為準。換任一 SHA、run 或 attempt 就整輪重收。
+
+## 清單與差異
+
+[流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)的正常案例按步驟拆成 32 列，加 20 例外。[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)依原順序編 15 動作及 21 專屬狀態，保留欄位、顯示及恢復條件。另列 7 個 probe。每瀏覽器 95 列，共 190 列。30 組情境各自重建合成世界，同一情境的前後圖可供不同列核對。列數不等同獨立交易數。完整清單在 receipt.json 的 plan，正常步驟 ID 在 N01 後加步號。
+
+| 流程及接回 | 情境原件 | 本版實作與仍待核實事項 |
+| --- | --- | --- |
+| A1–5、E01–03 · S12.1、S12.4 · G01–06 | preview、assign、capacity、departure、contact、outage | 預覽、六筆分派、無承辦拒絕與同批恢復、讀取失敗重載、離職後選原客戶及歷史。分層負荷、代理、未完事項、更正前後分母與異人覆核交 PEOPLE、OPPORTUNITY、母卡 |
+| B1–5、E01–03 · S11.2、S12.1/3 · G07–09 | contact、miss、early、stop、promise | 查看上次互動、三次未接、暫緩重開、撤回及重給同意、未核定條件拒絕。停止原因、必要通知、承諾送審、冷卻上限與原批完整分布待 OPPORTUNITY |
+| C1–5、E01–03 · S12.2、UC-15 · G10–14、27 | deal、dispute、award、payment、refund、undecided | 合成成交、爭議、付款待查拒絕裁定及查原款、月結退款讀回。原案仍需手填引用，即使送出成功也不認列選取。補件、利益迴避、歷史歸屬、未核政策及調整連結交 BONUS、LEDGER、母卡 |
+| D1–5、E01–03 · S12.3 · G15–16 | mature、early、small | 整批成熟與未成熟分母、展開六筆機會、小客群分組。成本、客戶實績缺口與改善工作責任待 KPI，無可靠來源時不補零 |
+| E1–5、E01–03 · S12.3、S11.3 · G17–20 | small、rule、sample、schedule | 建草稿、試算、誤判再修訂、異人核准、跨生效點新舊批次。多重變動、假設、停派與回復待正式入口 |
+| F1–7、E01–05 · S12.4、S11.2、S12.2 · G21–27 | self、coverage、draftPool、restricted、claim、race、award | 自助、月約失效仍有年約、草案與核定預演、限制解除、兩頁競爭及唯一承辦。政策只用合成值。聯集、復訂、解除後重查、認領後真實訪談及後續交易仍待 SERVICE、SUBSCRIPTION、BONUS、母卡 |
+
+實際入口依 [operations.tsx](../../apps/admin/src/screens/operations.tsx) 的 WorklistScreen、OpportunityRoute、SalesFunnel、CompanyPoolContent、OwnershipTransfersScreen。路由依序為 `/crm/worklists`、`/crm/opportunities/:id`、`/crm/funnel`、`/ownership/pool`、`/ownership/transfers`。注意 OpportunityForms 僅在 source 有 conversion 時提供裁定，CompanyPoolContent.claim 的 catch 可能阻止下層辨識 412。這些差異由原產品責任卡判定。
+
+## 判讀與檔案
+
+- `run_attribution.py` 以 [Desk 和正式 TestClient](../../tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py) 準備資料，僅使用合成供應者。靜態檔來自產品 build，Playwright 攔截請求轉到同一正式 App，無對外服務。權限取自合成身分與正式 handler，另租戶由合成身分提供者加入。記錄 actor、roles，不封存 authorization。
+- `attribution.mjs` 的 exercise 操作頁面，assess 重算每列。probe-denied、tenant、unknown、claim、race、assign、rule 各核對其對應的讀寫、角色、版本與可見結果。未知結果在正式寫入後才截斷回應，查原筆須同鍵、同本文與同版本。Desk.books 比對 M10、M11、M12 含冪等與 outbox 的狀態摘要，排除嘗試稽核。認領還需回應明示不計獎與唯一歷史承辦。
+- 缺正式操作的列由 prerequisite 核對必要欄位或動作。缺失為 failed，出現文字但無完整後續讀回仍為 not_run。此類列只驗到阻擋點，不能推論後續動作已跑或把候選文字當唯一合法文案。工具例外另列 toolErrors，無畫面不算實跑。實跑為 passed 加 failed，除以總列數。只有完整正向斷言全過才列 passed。
+- 每個 `evidence/{chrome,msedge}/` 內 browser.json 記錄 CDP 執行檔與版本，情境 JSON 有 setup、calls、shots、errors。setup.http 保存所選領域準備請求，calls 區分正式 UI 與直接 probe 的 HTTP 本文、狀態及必要標頭。shots 記錄路由、錨點、頁面文字、控制項及拍攝時請求數。原圖為 `情境-序號.png`。視窗 1440×900、zh-TW、Asia/Taipei，同頁文字可能需要捲動。
+- `evidence/report.md` 逐列連到原件，receipt.json 含雙 SHA、清單、檔案摘要、結果與分母。Python 核對控制台摘要、PNG 與索引，再呼叫同一 JS 重算入口。兩者退出 0 表示全過，1 表示收據有效但有失敗或未跑，2 表示工具或完整性錯誤。任何失敗仍由 always 上傳已取得檔案，若宿主或建置中斷可能只有日誌或部分原件。
+
+## 重跑及審查
+
+在本目錄以 Node 22 和 Python 3.12 執行離線檢查。
+
+~~~sh
+node --check attribution.mjs
+node --test test_attribution.mjs
+python3 -B -m unittest -v test_receipt
+~~~
+
+只在同庫 dev PR 的 Windows job 或授權 workflow_dispatch 收圖。兩份 checkout 於安裝前及收證後核對，固定產品必須是 origin/dev 祖先。取得 `ux5-attribution-chrome-edge-RUN-ATTEMPT` 原始壓縮檔。從同輪 Actions 的 Collect 日誌抄錄 Receipt SHA256，從工作頁核實兩 SHA 及 run、attempt。在相同工具版執行下列命令，OUT 指向解壓目錄。
+
+~~~sh
+python3 -B run_attribution.py verify --root "$OUT/evidence" \
+  --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+  --run "$RUN" --attempt "$ATTEMPT" --sha256 "$CONSOLE_SHA256"
+~~~
+
+| 驗收 | 證據與限制 |
+| --- | --- |
+| 1–4 | plan、report、run.json、browser.json，離線清單與分母測試。VM 實跑瀏覽器 0/190，待 hosted 同輪重算 |
+| 5–6 | assess、calls、shots、before/after。行程內前置 15 組，另驗跨租戶讀寫 404、非承辦 403、合法 POST 200。原件攔截後另驗付款、撤回、退款、認領、小樣本。尚需 Windows 可見操作核對 |
+| 7–8 | test_attribution.mjs 與 test_receipt.py 重算摘要後再測缺項、重複、刪斷言、偽造狀態、跨版跨輪、換圖及截斷 PNG。初版缺瀏覽器與短 PNG 拋出未分類例外，c372963e 改為明確拒收。離線影像只測格式 |
+| 9 | PR 同 SHA 快檢、Claude 獨審、核准後完整 CI 分列。Claude2 為草稿作者，Claude 需按既有獨立性規則核對歷任作者。尚無審查或合併結論 |
+
+Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義、操作前後、角色與原始資料。摘要只能鎖定檔案組合。請一次列完驗收內問題，按同一列 ID 在原審查紀錄保留相鄰 SHA、重現、修正及重跑。任何缺口不得以其他卡的成功或單瀏覽器結果替代。
+
+### 認領回歸
+
+在 `d580b1e9` 以 prepare("claim") 取得 available v1，sales 依 If-Match 1 認領回 201 且 commission_entitlement_granted 為 false，原先比整份 M12 會誤判。重跑同一路徑後確認只有 M10、M11 與 M12.inbox 變更。修正後保留收件摘要，對拒絕及重播仍比較全部狀態。對成功認領另驗成交、獎金分錄、調整、月結、付款批次、付款列及待調整稿都為零。離線 claim 反例分別更動分錄、成交摘要與權利旗標，均須拒收。

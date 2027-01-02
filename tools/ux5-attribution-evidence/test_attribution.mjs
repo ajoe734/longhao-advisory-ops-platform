@@ -73,7 +73,8 @@ function example(scene) {
   t.scene=scene;
   t.tenant=ids[5];
   t.fixture={seller:"sales",other:"sales-2",customer:ids[2],opportunity_id:ids[3],tenant:ids[4]};
-  const ledger={M10:"a".repeat(64),M11:"b".repeat(64),M12:"c".repeat(64)};
+  const ledger={M10:"a".repeat(64),M11:"b".repeat(64),M12:"c".repeat(64),inbox:"d".repeat(64),conversions:"e".repeat(64),
+    counts:{entries:0,runs:0,payout_batches:0,payout_lines:0,adjustments:0,pending_adjustment_drafts:0,conversions:0}};
   t.calls=[];
   for(const [i,key] of ["sales","sales-2","other-tenant"].entries())
     t.people.push({key,roles:["sales"],actor_id:ids[i]});
@@ -91,6 +92,7 @@ function example(scene) {
     call("sales",path,200,{items:[{customer_id:ids[2],state:"available",id:ids[1],version:1}]});
     call("sales","/api/v1/ownership/pool-entries/"+ids[1]+"/claim",201,
       {source_pool_entry_id:ids[1],commission_entitlement_granted:false},{salesperson_id:ids[0]}).after.M11="e".repeat(64);
+    t.calls[1].after.inbox="9".repeat(64);
     call("sales",path,200,{items:[]});
     call(role,"/api/v1/customers/"+ids[2]+"/ownership-history",200,
       {items:[{state:"active",salesperson_id:ids[0]}]}).via="probe";
@@ -116,7 +118,7 @@ if(process.argv[2]!=="fixture") for(const scene of ["claim","denied","tenant"]) 
     const mutations=[t=>t.calls.pop(),t=>t.calls[1].match='"3"',t=>t.calls[1].after.M12="f".repeat(64),
       t=>t.calls[1].key=null,t=>t.shots[0].text="空白",t=>t.calls[1].actor=ids[5]];
     if(scene==="tenant") mutations.push(t=>t.fixture.tenant=t.tenant);
-    if(scene==="claim") mutations.push(t=>t.calls[1].raw=t.calls[1].raw.replace("false","true"));
+    if(scene==="claim") mutations.push(t=>t.calls[1].after.counts.entries=1,t=>t.calls[1].after.conversions="8".repeat(64),t=>t.calls[1].raw=t.calls[1].raw.replace("false","true"));
     for(const change of mutations) {
       const t=example(scene);change(t);
       assert.equal(assess(item,t).status,"failed",String(change));

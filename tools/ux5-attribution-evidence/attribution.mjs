@@ -72,7 +72,9 @@ const uuid = value => typeof value==="string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}
 const response = call => JSON.parse(call.raw);
 const body = call => JSON.parse(call.body);
 const unchanged = call => same(call.before,call.after);
-const noAward = c => c.before.M12===c.after.M12;
+const noAward = c => c.before.M12===c.after.M12 && c.before.conversions===c.after.conversions &&
+  [c.before,c.after].every(s=>["entries","adjustments","runs","payout_batches","payout_lines",
+    "pending_adjustment_drafts","conversions"].every(key=>s.counts[key]===0));
 const textAt = (shot,...words) => words.every(word=>shot.text.includes(word));
 const checksFor = {
   "UX5-UC-12-B-N01-1":"context","UX5-UC-12-B-N01-2":"miss","UX5-UC-12-C-E02":"payment","S12.2-state-1":"payment",
@@ -146,7 +148,7 @@ export function assess(item,t) {
     Number.isInteger(c.status) && typeof c.raw==="string" && c.headers));
   check("寫入原件與副作用快照",()=>posts.every(c=>uuid(c.key?.split(":").at(-1)) &&
     (c.match || c.path==="/api/v1/ownership/pool-evaluations") && body(c) &&
-    ["M10","M11","M12"].every(k=>[c.before,c.after].every(x=>/^[a-f0-9]{64}$/.test(x[k])))));
+    ["M10","M11","M12","inbox","conversions"].every(k=>[c.before,c.after].every(x=>/^[a-f0-9]{64}$/.test(x[k])))));
   check("畫面無例外",()=>!t.errors.length && !t.failure);
   const mode = item.expect ? scene : checksFor[item.id];
   if (!mode) {
