@@ -462,12 +462,15 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
         assert.deepEqual(data.decisions, []);
         assert.deepEqual(data.source_history, []);
         return text("契約 " + s.contract);
-      case "active":
+      case "active": {
         assert.equal(data.status, "active");
         assert.equal(data.portfolio.source_snapshot_id, s.source);
         await text(data.portfolio.agent_ref).waitFor();
-        await text(data.portfolio.source_as_of).waitFor();
+        const asOf = panel.locator("dt").filter({ hasText: /^資料時點$/ }).locator("+ dd");
+        await asOf.waitFor();
+        assert.equal((await asOf.innerText()).trim(), data.portfolio.source_as_of);
         return text("專屬投組可使用・工作區版本 " + version);
+      }
       case "unmapped":
         assert.equal(data.status, "source_required");
         await button("確認資料並申請參照", drawer).waitFor();
@@ -489,12 +492,15 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
         assert.equal(data.fresh_source_notice.usable, false);
         assert.equal(data.status, "authorization_required");
         return text("資料新鮮但使用權限不足");
-      case "stale":
+      case "stale": {
         assert.equal(data.status, "source_stale");
         assert.equal(data.portfolio.source_snapshot_id, s.snapshot);
         assert.deepEqual(data.decisions, []);
-        await text(data.portfolio.source_as_of).waitFor();
+        const asOf = panel.locator("dt").filter({ hasText: /^資料時點$/ }).locator("+ dd");
+        await asOf.waitFor();
+        assert.equal((await asOf.innerText()).trim(), data.portfolio.source_as_of);
         return text("來源已到期，待更新・工作區版本 " + version);
+      }
       case "conflict":
         assert.equal(data.status, "source_conflict");
         assert.deepEqual(new Set(data.source_conflict.source_snapshot_ids), new Set(s.conflict));
