@@ -4,16 +4,17 @@ from __future__ import annotations
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import re
 from threading import RLock
 from typing import Protocol
+from uuid import UUID
 
-from longhao_platform.types import PlatformError, utc_now
+from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.contracts_entitlements.domain import ActorContext as ContractActor
-from modules.contracts_entitlements.domain import Contract, ContractService, canonical_hash, wire_time
+from modules.contracts_entitlements.domain import ConflictError, Contract, ContractService, canonical_hash, wire_time
 from modules.customer_identity_application.domain import ActorContext
 from modules.matching.domain import Inputs
 from modules.matching.rules import evaluate
@@ -61,7 +62,29 @@ WORK_VIEWS = {
     "kyc": "review", "suitability": "review", "business_clearance": "review", "entitlement": "review",
     "company_acceptance": "company", "service_start": "upcoming", "activation": "technical", "website": "technical", None: "settled",
 }
+
+
 RESTRICTED_CODES = {plan.capability for plan in PLANS.values() if plan.capability}
+# How the accepted quote relates to the current contract, as the M01 intent.
+QUOTE_INTENTS = {"next_term": "renewal", "replace": "upgrade", "parallel": "new"}
+
+
+def one_charge(terms) -> bool:
+    """A contract service has one amount for its whole window, so the quoted window has to be one billing period."""
+    months = {"month": 1, "year": 12}.get(terms.billing_interval)
+    if months is None:
+        return True
+    start, end = terms.service_start, terms.service_end
+    return (end.year - start.year) * 12 + end.month - start.month == months and (
+        end.day == start.day or (end.day < start.day and (end + timedelta(days=1)).day == 1))
+
+
+class QuotePort(Protocol):
+    """UC-13 quotes, read from their own records. Every read checks the case and its owner again."""
+
+    def get(self, principal: Principal, quote_id: UUID): ...
+
+    def accepted_for_application(self, principal: Principal, quote_id: UUID, *, expected_version: int): ...
 
 
 class MatchingPort(Protocol):
@@ -80,10 +103,16 @@ class Selection:
     handoff_id: str | None
     evaluation_version: int | None
     preceding_contract_id: str | None
+    # The one accepted quote these terms come from. None means the public fixed plan.
+    quote: dict | None = None
 
     @property
     def total(self) -> Decimal:
         return sum((Decimal(row["quoted_price"]["amount"]) * row["quantity"] for row in self.selections), Decimal(0))
+
+    @property
+    def currency(self) -> str:
+        return self.selections[0]["quoted_price"]["currency"]
 
 
 # Sorted entitlement IDs identify one activation period within an application.
@@ -150,6 +179,7 @@ class Subscriptions:
         self.runtime = runtime
         self.legendflow = legendflow
         self.matching: MatchingPort | None = None
+        self.quotes: QuotePort | None = None
         self.records: dict[tuple[str, str], Selection] = {}
         # What the customer chose before each revision, oldest first.
         self.replaced: dict[tuple[str, str], tuple[Selection, ...]] = {}
@@ -240,6 +270,85 @@ class Subscriptions:
                 raise PlatformError(409, "match_terms_unavailable", "模型交接的固定方案版本或價格不一致。")
         return match["package_version_id"], tuple(selections), tuple(portfolios), match["evaluation_version"]
 
+    @staticmethod
+    def _quote_reader(tenant: str, actor: str) -> Principal:
+        # The quote module checks the case itself. This identity only says for whom and for which tenant.
+        return Principal(UUID(actor), UUID(tenant), "subscription-quote", frozenset({"contract_operator", "sales_supervisor"}))
+
+    def _accepted_quote(self, tenant: str, customer: str, actor: str, plan: Plan, preceding: str | None,
+                        handoff: str | None, reference: tuple[str, int]):
+        """The company-approved version this customer accepted. The request names it and never its price."""
+        quote_id, number = reference
+        if self.quotes is None:
+            raise PlatformError(503, "accepted_quote_unavailable", "目前無法查證報價，請稍後再試。", retryable=True)
+        reader = self._quote_reader(tenant, actor)
+        try:
+            current = self.quotes.get(reader, UUID(quote_id))
+            if current.snapshot.customer_id != customer:
+                raise PlatformError(404, "QUOTE_NOT_FOUND")
+            # The customer knows the version printed on the document, not the record version behind it.
+            accepted = self.quotes.accepted_for_application(reader, UUID(quote_id), expected_version=current.version)
+        except PlatformError as error:
+            if error.status == 404:
+                raise PlatformError(404, "accepted_quote_not_found", "找不到這份報價。") from error
+            if error.status >= 500:
+                raise PlatformError(503, "accepted_quote_unavailable", "目前無法查證報價，請稍後再試。", retryable=True) from error
+            # Why the company cannot take it now stays inside. The customer is told who to ask.
+            raise PlatformError(409, "accepted_quote_not_open", "此報價目前無法接續申辦，請與服務人員確認。") from error
+        if accepted is None or accepted.snapshot.number != number:
+            raise PlatformError(409, "accepted_quote_not_open", "此報價目前無法接續申辦，請與服務人員確認。")
+        snapshot, terms = accepted.snapshot, accepted.snapshot.terms
+        if handoff or plan.id == "model_signal":
+            # M03 prices each model itself, so a quoted amount could not pass its review.
+            raise PlatformError(409, "quoted_plan_unsupported", "模型訊號方案依模型匹配計價，目前不能以個別報價申辦。")
+        if terms.service_code != plan.service_code or snapshot.preceding_contract_id != preceding:
+            raise PlatformError(409, "accepted_quote_mismatch", "申辦的方案或原契約與已同意的報價不同。")
+        if not one_charge(terms):
+            raise PlatformError(409, "quoted_period_unsupported", "報價期間與計費週期不同，尚無法建立一致的契約，請與服務人員確認。")
+        if not self._permits(tenant, plan, "customer_display") or not self._permits(tenant, plan, "service_activation"):
+            raise PlatformError(409, "company_capability_not_approved", "此服務尚未獲得對客顯示與啟用核定。")
+        if self.package(tenant, plan, terms.package_version_id) is None:
+            raise PlatformError(409, "subscription_package_unavailable", "無可用的核准契約包。")
+        selection = {
+            "service_code": terms.service_code, "offer_version": terms.offer_version, "quantity": 1,
+            "billing_interval": terms.billing_interval, "quoted_price": {"amount": terms.amount, "currency": terms.currency},
+            "tax_mapping_version": terms.tax_mapping_version,
+        }
+        bound = {"id": snapshot.quote_id, "number": snapshot.number, "digest": snapshot.digest,
+                 "opportunity_id": snapshot.opportunity_id, "consent_id": accepted.consent.evidence_id,
+                 "relationship": terms.relationship, "service_start": terms.service_start.isoformat(),
+                 "service_end": terms.service_end.isoformat()}
+        return terms.package_version_id, (selection,), bound
+
+    def _quote_holds(self, record: Selection) -> bool:
+        """The consent still stands. It may expire once the case is open, but not be withdrawn or replaced."""
+        if record.quote is None:
+            return True
+        if self.quotes is None:
+            return False
+        try:
+            current = self.quotes.get(self._quote_reader(record.tenant_id, record.customer_id), UUID(record.quote["id"]))
+        except PlatformError:
+            return False
+        return (current.snapshot.digest == record.quote["digest"] and current.consented and current.withdrawal is None
+                and all(row.outcome != "rejected" for row in current.receipts))
+
+    def application_for(self, tenant: str, customer: str, opportunity: str, quote_id: str, digest: str) -> str | None:
+        """The application that took this exact consent. S13.3 only links to this one."""
+        return next((app_id for (owner, app_id), row in tuple(self._reader().records.items())
+                     if owner == tenant and row.customer_id == customer and row.quote
+                     and (row.quote["opportunity_id"], row.quote["id"], row.quote["digest"])
+                     == (opportunity, quote_id, digest)), None)
+
+    def agreed_period(self, tenant: str, application_id: str) -> tuple[date, date] | None:
+        """The service window in the quote the customer accepted, or None for the public plans."""
+        record = self.binding(tenant, application_id)
+        if record is None or record.quote is None:
+            return None
+        if not self._quote_holds(record):
+            raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
+        return date.fromisoformat(record.quote["service_start"]), date.fromisoformat(record.quote["service_end"])
+
     def _sale_inputs(self, record: Selection) -> Inputs | None:
         source = self.world.service("M03", "matching_inputs")
         if source is None:
@@ -264,8 +373,10 @@ class Subscriptions:
             raise PlatformError(409, "match_handoff_unavailable", "模型選擇已變更、失效或尚未同步。")
 
     def create(self, tenant: str, customer: str, actor: str, *, plan_id: str, handoff: str | None,
-               preceding: str | None, key: str, correlation: str) -> tuple[str, bool]:
-        fingerprint = (plan_id, handoff, preceding)
+               preceding: str | None, key: str, correlation: str,
+               accepted_quote: tuple[str, int] | None = None) -> tuple[str, bool]:
+        choice = (plan_id, handoff, preceding)
+        fingerprint = (*choice, *(accepted_quote or ()))
         request_key = (tenant, actor, customer, key)
         with self._lock, self._transaction():
             previous = self.requests.get(request_key)
@@ -286,26 +397,42 @@ class Subscriptions:
                 contract = self._read("M02", lambda state: state.contracts.get((tenant, preceding)))
                 if contract is None or contract.customer_id != customer or contract.status != "effective":
                     raise PlatformError(404, "preceding_contract_unavailable", "找不到可升級的現有契約。")
-            package, selections, portfolios, evaluation = self._terms(tenant, customer, PLANS[plan_id], handoff)
+            quote = None
+            if accepted_quote:
+                taken = next((app for (owner, app), row in self.records.items() if owner == tenant and row.customer_id == customer
+                              and row.quote and (row.quote["id"], row.quote["number"]) == accepted_quote), None)
+                if taken:
+                    # One consent opens one case. Asking again returns that case, even after it has closed.
+                    record = self.records[(tenant, taken)]
+                    if (record.plan_id, record.handoff_id, record.preceding_contract_id) != choice:
+                        raise PlatformError(409, "accepted_quote_already_used", "此報價已用於另一項申辦。")
+                    self.requests[request_key] = (fingerprint, taken)
+                    return taken, True
+                package, selections, quote = self._accepted_quote(
+                    tenant, customer, actor, PLANS[plan_id], preceding, handoff, accepted_quote)
+                portfolios, evaluation = (), None
+            else:
+                package, selections, portfolios, evaluation = self._terms(tenant, customer, PLANS[plan_id], handoff)
             stable_key = "subscription:" + sha256(repr((tenant, customer, fingerprint, key)).encode()).hexdigest()
             m01 = self.world.service("M01", "service")
             result = m01.create_application(
                 ActorContext(tenant, actor, frozenset(), principal_type="customer", customer_id=customer), {
                     "customer_id": customer, "package_version_id": package, "service_selections": list(selections),
-                    "intent": "upgrade" if preceding else "new", "preceding_contract_id": preceding,
+                    "intent": QUOTE_INTENTS[quote["relationship"]] if quote else "upgrade" if preceding else "new",
+                    "preceding_contract_id": preceding,
                 }, idempotency_key=stable_key, correlation_id=correlation,
             )
             app_id = result.data["id"]
             bound = self.records.get((tenant, app_id))
             if bound:
-                if (bound.plan_id, bound.handoff_id, bound.preceding_contract_id) != fingerprint:
+                if (bound.plan_id, bound.handoff_id, bound.preceding_contract_id) != choice or bound.quote != quote:
                     raise PlatformError(409, "subscription_draft_in_progress", "請先結束既有草稿，再建立其他申辦。")
             else:
                 application = self._read("M01", lambda state: state.applications[(tenant, app_id)])
                 if tuple(application.service_selections) != selections or application.preceding_contract_id != preceding:
                     raise PlatformError(409, "subscription_draft_in_progress", "請先結束既有草稿，再建立其他申辦。")
                 bound = Selection(tenant, customer, app_id, plan_id, package, deepcopy(selections),
-                                  deepcopy(portfolios), handoff, evaluation, preceding)
+                                  deepcopy(portfolios), handoff, evaluation, preceding, quote)
                 self.records[(tenant, app_id)] = bound
             self.requests[request_key] = (fingerprint, app_id)
             if handoff:
@@ -331,8 +458,16 @@ class Subscriptions:
                 raise PlatformError(409, "application_not_revisable", "公司沒有要求重新簽署，此申辦目前不可變更方案。")
             if handoff and self.handoffs.get((tenant, customer, handoff), application_id) != application_id:
                 raise PlatformError(409, "match_handoff_already_used", "此模型選擇已用於另一項申辦。")
-            # The price and the models come from the company's current terms, never from the customer.
-            package, selections, portfolios, evaluation = self._terms(tenant, customer, PLANS[plan_id], handoff)
+            if record.quote:
+                # The accepted conditions can be signed again. Any other condition needs a new quote and a new consent.
+                if (plan_id, handoff) != (record.plan_id, None):
+                    raise PlatformError(409, "quoted_terms_fixed", "此申辦依已同意的報價辦理，變更方案需先取得新報價。")
+                if not self._quote_holds(record):
+                    raise PlatformError(409, "accepted_quote_not_open", "此報價目前無法接續申辦，請與服務人員確認。")
+                package, selections, portfolios, evaluation = record.package_version_id, record.selections, (), None
+            else:
+                # The price and the models come from the company's current terms, never from the customer.
+                package, selections, portfolios, evaluation = self._terms(tenant, customer, PLANS[plan_id], handoff)
             self.world.service("M01", "service").revise_application(
                 ActorContext(tenant, actor, frozenset(), principal_type="customer", customer_id=customer), application_id,
                 {"package_version_id": package, "service_selections": list(selections)}, expected_version=expected_version,
@@ -422,6 +557,9 @@ class Subscriptions:
         plan = PLANS[record.plan_id]
         live = self._read("M01", lambda state: state.applications.get((app.tenant_id, app.id)))
         if live is None or live.version != app.version or live.state in {"withdrawn", "rejected"}:
+            return False
+        # The acceptance checks the quote in agreed_period, before it holds the M02 state.
+        if permission == "customer_display" and not self._quote_holds(record):
             return False
         if permission == "service_activation" and record.handoff_id and not self._eligible_after_review(record):
             return False
@@ -518,7 +656,8 @@ class Subscriptions:
             suitability = replace(suitability, state=suitability.acceptance_status())
         result = {
             "application_id": app.id, "state": app.state, "application_version": app.version,
-            "relation": "upgrade" if record.preceding_contract_id else
+            "relation": "parallel" if record.quote and record.quote["relationship"] == "parallel" else
+                        "upgrade" if record.preceding_contract_id else
                         "parallel" if any(row["created_at"] < app.created_at for row in contracts) else "new",
             "plan_title": plan.title if can_display else None,
             "billing_interval": terms.selections[0]["billing_interval"] if can_display else None,
@@ -531,7 +670,7 @@ class Subscriptions:
             } if decision else None,
             "plan_id": plan.id, "policy_status": "TBD", "package_version_id": record.package_version_id,
             "package_sha256": package.package_sha256 if package else None,
-            "fixed_total": {"amount": format(terms.total, "f"), "currency": "TWD"} if can_display else None,
+            "fixed_total": {"amount": format(terms.total, "f"), "currency": terms.currency} if can_display else None,
             "portfolios": list(record.portfolios) if can_display else [],
             "shared_model_ref": plan.shared_model_ref if can_display else None,
             "preceding_contract_id": record.preceding_contract_id, "handoff_id": record.handoff_id,
@@ -1083,7 +1222,7 @@ class Subscriptions:
 
         def query(state):
             payment = state.payments.get((tenant, payment_id))
-            if not payment or payment.status != "paid" or payment.currency != "TWD" or payment.amount != record.total:
+            if not payment or payment.status != "paid" or payment.currency != record.currency or payment.amount != record.total:
                 return False
             invoice = state.invoices.get((tenant, payment.invoice_id))
             covered = self._invoice_periods(contract, first, payment, invoice)

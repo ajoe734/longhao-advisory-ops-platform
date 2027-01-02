@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import re
 from typing import Any, Callable, Iterable
 
@@ -137,6 +137,8 @@ class ContractsEntitlementsService:
         self.renewal_review_clear: Callable[[Contract], bool] | None = None
         self.subscription_terms_guard: Callable[[Any, str, str], bool] | None = None
         self.subscription_renewal_guard: Callable[[Contract, list[dict]], bool] | None = None
+        # The service window the customer accepted in a fixed quote. Refuses once that quote no longer stands.
+        self.subscription_agreed_period: Callable[[str, str], tuple[date, date] | None] | None = None
         self.service_capabilities = service_capabilities or ServiceCapabilityGate()
 
     def _capabilities_available(self, tenant_id: str, codes: Iterable[str], permission: Permission) -> bool:
@@ -614,6 +616,9 @@ class ContractsEntitlementsService:
             raise ForbiddenError("the package drafter or approver cannot also decide company acceptance", code="segregation_conflict")
         correlation_id = self._correlation(correlation_id)
         linked = self._linked_customers(application, now)
+        # The quote is read from M10 and M02 records, so ask before this command holds the M02 state.
+        agreed = (self.subscription_agreed_period(context.tenant_id, application_id)
+                  if self.subscription_agreed_period and body["decision"] == "accept" and not replay else None)
 
         def mutate(state: StoreState) -> _Outcome:
             signature = state.signatures.get((context.tenant_id, customer_signature_id))
@@ -692,6 +697,10 @@ class ContractsEntitlementsService:
                 raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
             if customer_signature_id in self._returned_signatures(state, context.tenant_id):
                 raise ConflictError("the customer has to sign again after this signature was returned", code="customer_signature_superseded")
+            # Contract windows are compared by UTC date everywhere, as the quote compared it with the current contract.
+            if agreed and not consent and intended_effective_at.date() != agreed[0]:
+                raise ConflictError(f"客戶同意的服務起日是 {agreed[0]}。請選該日上午 8:00（臺北）起 24 小時內的時間，或先取得客戶對新起日的同意。",
+                                    code="agreed_start_mismatch")
             decision = AcceptanceDecision(
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
                 decision="accept", decided_by=context.actor_id, decided_at=now, safe_reason_code=reason_code,
@@ -722,7 +731,7 @@ class ContractsEntitlementsService:
             chain_id = new_id()
             for selection in application.service_selections:
                 starts_at = intended_effective_at
-                ends_at = self._billing_period_end(starts_at, selection["billing_interval"])
+                ends_at = starts_at + (agreed[1] - agreed[0]) if agreed else self._billing_period_end(starts_at, selection["billing_interval"])
                 contract_service = ContractService(
                     id=new_id(), tenant_id=context.tenant_id, contract_id=contract.id, service_code=selection["service_code"],
                     service_chain_id=chain_id, starts_at=starts_at, ends_at=ends_at,

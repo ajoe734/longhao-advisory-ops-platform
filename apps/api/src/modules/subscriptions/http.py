@@ -17,11 +17,19 @@ from modules.customer_identity_application.domain import DomainError as M01Error
 from .service import Subscriptions, SyntheticLegendFlow
 
 
+class AcceptedQuoteRef(BaseModel):
+    """The document the customer accepted. No price or period is taken from the request."""
+    model_config = ConfigDict(extra="forbid")
+    id: UUID
+    version: int = Field(strict=True, ge=1, lt=2**31)
+
+
 class SubscriptionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_id: Literal["model_signal", "standard_member", "dedicated_member"]
     handoff_id: UUID | None = None
     preceding_contract_id: UUID | None = None
+    accepted_quote: AcceptedQuoteRef | None = None
 
 
 class SubscriptionRevision(BaseModel):
@@ -72,8 +80,11 @@ def install(runtime, world) -> APIRouter:
         m02.services["service"].subscription_terms_guard = service.guard_terms
         m02.services["service"].subscription_renewal_guard = service.guard_renewal
         m02.services["service"].renewal_review_clear = service.renewal_review_clear
+        m02.services["service"].subscription_agreed_period = service.agreed_period
         world.add_worker("M02.legendflow_subscription", service.sync_active)
 
+    pricing = getattr(runtime, "_pricing_host", None)
+    service.quotes = pricing.services.quotes if pricing else None
     router = APIRouter(tags=["M02"])
 
     def authorize(request: Request, *, member_only: bool = False):
@@ -110,6 +121,7 @@ def install(runtime, world) -> APIRouter:
                 handoff=str(body.handoff_id) if body.handoff_id else None,
                 preceding=str(body.preceding_contract_id) if body.preceding_contract_id else None,
                 key=key, correlation=request.state.correlation_id,
+                accepted_quote=(str(body.accepted_quote.id), body.accepted_quote.version) if body.accepted_quote else None,
             )
         except (M01Error, M02Error) as error:
             raise PlatformError(error.status, error.code, error.detail, retryable=error.retryable) from error
