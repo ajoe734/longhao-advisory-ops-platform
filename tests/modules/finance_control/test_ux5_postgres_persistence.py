@@ -1486,3 +1486,33 @@ def test_a_key_of_another_transfer_does_not_block_the_first_payout_after_a_resta
     assert identity.pay(desk, refund, "provider-a") == "accounting_adjusted"
     assert desk.provider.submit_calls == ["foreign-key", "provider-a"]
     assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+def test_one_command_key_pays_one_of_two_refunds_in_two_processes(desk):
+    """Nothing is shared but the database, the journal and the provider."""
+    services = [desk.new_service(PostgresRepository(desk.dsn)) for _ in range(2)]
+    assert services[0].refund_journal is not services[1].refund_journal
+    identity.check_one_command_key_in_two_commands(desk, services)
+    desk.restart(crash=True)
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(2, 80, 80)]
+
+
+def test_an_interrupted_command_keeps_its_key_across_a_crash(desk):
+    first, second = (_approved_refund(desk, f"psp-command-{number}") for number in range(2))
+    submit = desk.provider.submit
+    for key in ("provider-a", "provider-b"):
+        desk.provider.register(key, RefundProviderResult("confirmed", f"receipt-{key}", NOW))
+
+    def cut_off(*args):
+        submit(*args)
+        raise ConnectionError("synthetic drop after the provider accepted")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(desk.provider, "submit", cut_off)
+        assert identity.pay(desk, first, "provider-a", command="command-shared") == "refund_provider_unavailable"
+    for refund, key, result in ((second, "provider-b", "idempotency_conflict"), (first, "provider-a", "accounting_adjusted"),
+                                (first, "provider-a", "accounting_adjusted"), (second, "provider-b", "idempotency_conflict")):
+        desk.restart(crash=True)
+        assert identity.pay(desk, refund, key, command="command-shared") == result
+    assert desk.provider.submit_calls == ["provider-a"] and desk.provider.query_calls == ["provider-a", "provider-a"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]

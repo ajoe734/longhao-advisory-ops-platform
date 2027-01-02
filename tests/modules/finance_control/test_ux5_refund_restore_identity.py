@@ -811,10 +811,9 @@ def test_a_receipt_already_booked_for_another_refund_is_not_taken_from_the_provi
     assert _exec(s, first["id"], first_payment["id"], "provider-a", first["version"])["state"] == "accounting_adjusted"
     held = _exec(s, second["id"], second_payment["id"], "provider-b", second["version"])
     assert held["state"] == "reconciliation_required" and _posted(s) == [(40, 40)]
-    # A callback names its refund and its amount itself.
-    assert s.call("receive_refund_webhook", PSP, {
-        "event_id": str(uuid4()), "refund_id": second["id"], "provider_refund_ref": "receipt-shared", "status": "confirmed",
-        "amount": second["approved_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})["status"] == "accepted"
+    # A callback names its refund itself, and still cannot use the receipt of another one.
+    assert confirm(s, second, "receipt-shared") == "quarantined" and _posted(s) == [(40, 40)]
+    assert confirm(s, second, "receipt-b") == "accepted"
     assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(40, 40), (40, 40)]
 
 
@@ -863,10 +862,10 @@ def decide(s, refund, decision=APPROVE):
         return refused.code
 
 
-def pay(s, refund, key, status="not_submitted"):
+def pay(s, refund, key, status="not_submitted", command=None):
     version = s.state.refunds[TENANT, refund["id"]].version
     try:
-        return _exec(s, refund["id"], refund["original_payment_id"], key, version, status=status)["state"]
+        return _exec(s, refund["id"], refund["original_payment_id"], key, version, status=status, idem=command)["state"]
     except (ConflictError, DependencyUnavailableError) as refused:
         return refused.code
 
@@ -1712,3 +1711,403 @@ def test_a_refused_key_still_blocks_a_refund_that_may_have_been_sent(doubt):
     assert s.service.refund_journal.inspect(TENANT, refund["id"]).held
     assert pay(s, refund, "provider-a") == "refund_reconciliation_required"
     assert s.provider.submit_calls == ["foreign-key"] and not s.state.journals
+
+
+# ---- fifth review, of d26b5603: callbacks that do not fit, both charges of a duplicate, one command key
+# ---- for two refunds, and an attested key after lookup-only mode. Each ``check`` also runs on restored PostgreSQL dumps.
+
+
+POINTS = ["approved", "submitted", "reconciliation_required"]
+
+
+class Rewindable(Scenario):
+    """``save`` and ``rewind`` back up and restore the store alone. The journal and the provider stay as they are."""
+
+    def save(self):
+        return deepcopy(self.state)
+
+    def rewind(self, image):
+        self.repository.replace_for_test(image)
+
+
+@pytest.fixture(params=["memory", "disk"])
+def desk(request, tmp_path):
+    s = Rewindable()
+    stored_journal(s, tmp_path, request.param)
+    return s
+
+
+def _stored(s, refund):
+    row = s.state.refunds[TENANT, refund["id"]]
+    return row.status, row.provider_idempotency_key
+
+
+def _register(s, *keys):
+    for key in keys:
+        s.provider.register(f"provider-{key}", _confirmed(f"receipt-{key}"))
+
+
+def _dropped(s, refund, key, command=None):
+    """The request is lost on its way. The store and the journal have noted the key."""
+    def lost(*args):
+        raise ConnectionError("synthetic drop")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(s.provider, "submit", lost)
+        assert pay(s, refund, key, command=command) == "refund_provider_unavailable"
+
+
+def _timed_out(s, point):
+    """A reached the provider without an answer. The store is as it was at ``point``."""
+    invoice, payment, refund = _approved(s)
+    images, submit = {"approved": s.save()}, s.provider.submit
+    s.provider.register("provider-a", "timeout")
+
+    def accepted(*args):
+        images["submitted"] = s.save()
+        return submit(*args)
+
+    with pytest.MonkeyPatch.context() as watched:
+        watched.setattr(s.provider, "submit", accepted)
+        assert pay(s, refund, "provider-a") == "reconciliation_required"
+    images["reconciliation_required"] = s.save()
+    s.rewind(images[point])
+    _register(s, "a", "b")
+    return refund, s.draft(invoice, payment, [(0, None, "40", "0", "0")])
+
+
+def check_a_callback_that_names_other_terms(s, point, status):
+    refund, draft = _timed_out(s, point)
+    before = s.state.refunds[TENANT, refund["id"]]
+    assert before.status == point
+    for amount, currency in (("10", "TWD"), ("40", "USD"), ("10", "USD")):
+        assert confirm(s, refund, "receipt-a", status=status, amount=money_to_api(Decimal(amount), currency)) == "quarantined"
+    after = s.state.refunds[TENANT, refund["id"]]
+    assert (after.status, after.provider_idempotency_key, after.version) == (point, before.provider_idempotency_key, before.version)
+    assert ask(s, draft) == "refund_result_pending" and not s.state.journals
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("status", ["failed", "pending", "confirmed"])
+@pytest.mark.parametrize("point", POINTS)
+def test_a_callback_that_names_other_terms_changes_nothing(desk, point, status):
+    check_a_callback_that_names_other_terms(desk, point, status)
+
+
+def check_a_matching_failure(s, point):
+    refund, draft = _timed_out(s, point)
+    s.provider.register("provider-a", RefundProviderResult("failed", None, NOW))
+    assert confirm(s, refund, "receipt-a", status="pending") == "accepted"
+    assert ask(s, draft) == "refund_result_pending"
+    assert confirm(s, refund, "receipt-a", status="failed") == "accepted"
+    assert _stored(s, refund) == ("failed", "provider-a")
+    again = ask(s, draft)
+    assert (decide(s, again), pay(s, again, "provider-b")) == ("approved", "accounting_adjusted")
+    assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_a_matching_failure_still_frees_the_amount(desk, point):
+    check_a_matching_failure(desk, point)
+
+
+def check_a_receipt_of_another_refund(s, second_was, booked):
+    """``booked``: the restored store already has the first payout again, or only the journal remembers its receipt."""
+    first, second = (_approved(s)[2] for _ in range(2))
+    store = s.save()
+    _register(s, "a", "b")
+    assert pay(s, first, "provider-a") == "accounting_adjusted"
+    if second_was == "never sent":
+        _dropped(s, second, "provider-b")
+        s.provider.confirm_not_submitted("provider-b")
+    else:
+        s.provider.register("provider-b", _confirmed(None))
+        assert pay(s, second, "provider-b") == "accounting_adjusted"
+    s.rewind(store)
+    if booked:
+        assert pay(s, first, "provider-a") == "accounting_adjusted"
+    for status in ("confirmed", "failed", "pending"):
+        assert confirm(s, second, "receipt-a", status=status) == "quarantined"
+    assert _stored(s, second) == ("approved", None) and len(s.state.journals) == int(booked)
+    if not booked:
+        assert pay(s, first, "provider-a") == "accounting_adjusted"
+    sent = list(s.provider.submit_calls)
+    if second_was == "never sent":
+        assert sent == ["provider-a"]
+        assert pay(s, second, "provider-b", "confirmed_absent") == "accounting_adjusted"
+        assert s.provider.submit_calls == ["provider-a", "provider-b"]
+    else:
+        # Its own receipt settles it, and repeating the event does nothing.
+        event = str(uuid4())
+        assert [confirm(s, second, "receipt-b", event_id=event) for _ in range(2)] == ["accepted", "duplicate"]
+        assert s.provider.submit_calls == sent == ["provider-a", "provider-b"]
+    assert [s.state.refunds[TENANT, row["id"]].provider_refund_ref for row in (first, second)] == ["receipt-a", "receipt-b"]
+    assert _posted(s) == [(40, 40), (40, 40)]
+
+
+@pytest.mark.parametrize("booked", [False, True])
+@pytest.mark.parametrize("second_was", ["never sent", "confirmed without a receipt"])
+def test_a_callback_cannot_book_the_receipt_of_another_refund(desk, second_was, booked):
+    check_a_receipt_of_another_refund(desk, second_was, booked)
+
+
+def charged(s, times=2):
+    """One invoice of 105, captured more than once."""
+    from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import historical_checkout
+
+    invoice, first = s.paid([(1, "100", "5")], "TWD", "psp-charge-1")
+    payments = [first]
+    for number in range(2, times + 1):
+        payments.append(historical_checkout(getattr(s, "tenant", s.repository), TENANT, first["id"]))
+        assert s.call("receive_payment_webhook", PSP, {
+            "event_id": str(uuid4()), "provider_transaction_ref": f"psp-charge-{number}", "payment_intent_id": payments[-1]["id"],
+            "status": "paid", "amount": invoice["total_amount"], "provider_occurred_at": wire_time(NOW),
+            "evidence_asset_id": ASSET})["status"] == "accepted"
+    return [s.draft(invoice, payment, [(0, None, "100", "0", "5")]) | {"reason_code": "duplicate_charge"} for payment in payments]
+
+
+UNVERIFIED = "duplicate_payment_unverified"
+
+
+def check_the_last_charge_stays(s, answer, point):
+    """``point``: what the store knows of the second refund when the payout of the first one is lost."""
+    first, second = charged(s)
+    _register(s, "a", "b")
+    other, image = None, s.save()
+    if point != "paid":
+        other = ask(s, second)
+        image = s.save()
+        if point == "approved":
+            assert decide(s, other) == "approved"
+            image = s.save()
+            ask_again(s)
+            assert pay(s, other, "provider-b") == "refund_reapproval_required"
+        assert decide(s, other, REJECT) == "rejected"
+    returned = s.request(*s.reserve(first))
+    if answer == "unknown":
+        s.provider.register("provider-a", "timeout")
+    assert (decide(s, returned), pay(s, returned, "provider-a")) == (
+        "approved", "reconciliation_required" if answer == "unknown" else "accounting_adjusted")
+    assert ask(s, second) == UNVERIFIED
+
+    s.rewind(image)
+    payer_is(s, "cleared")
+    if point == "paid":
+        assert ask(s, first) == EXCEEDS
+        assert _code(s.reserve, second) == ask(s, second) == UNVERIFIED
+    elif point == "approval_pending":
+        assert decide(s, other) == UNVERIFIED
+    else:
+        assert pay(s, other, "provider-b") == UNVERIFIED
+        assert _stored(s, other) == ("approved", None)
+    assert s.provider.submit_calls == ["provider-a"] and not s.state.journals
+
+
+@pytest.mark.parametrize("answer", ["confirmed", "unknown"])
+@pytest.mark.parametrize("point", ["paid", "approval_pending", "approved"])
+def test_the_last_charge_of_a_duplicate_stays_after_a_restore(desk, answer, point):
+    check_the_last_charge_stays(desk, answer, point)
+
+
+def check_a_third_charge_allows_another_return(s):
+    first, second, third = charged(s, 3)
+    _register(s, "a", "b")
+    image, returned = s.save(), ask(s, first)
+    assert (decide(s, returned), pay(s, returned, "provider-a")) == ("approved", "accounting_adjusted")
+    s.rewind(image)
+    again = s.request(*s.reserve(second))
+    assert (decide(s, again), pay(s, again, "provider-b")) == ("approved", "accounting_adjusted")
+    assert ask(s, third) == UNVERIFIED
+    assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(105, 105)]
+
+
+def test_another_charge_that_really_stays_still_allows_the_return(desk):
+    check_a_third_charge_allows_another_return(desk)
+
+
+def test_a_doubtful_refund_of_the_other_charge_is_no_retained_payment(desk):
+    """The journal was restored as well. It knows the first refund only as unsent, so it cannot rule the payout out."""
+    first, second = charged(desk)
+    _register(desk, "a", "b")
+    image, returned = desk.save(), ask(desk, first)
+    journal = _image(desk.service.refund_journal)
+    assert (decide(desk, returned), pay(desk, returned, "provider-a")) == ("approved", "accounting_adjusted")
+    desk.rewind(image)
+    restore_journal(desk, journal, "lookup_only")
+    assert ask(desk, second) == UNVERIFIED and desk.provider.submit_calls == ["provider-a"]
+
+
+def check_one_command_key_in_two_commands(s, services):
+    """Both have looked up their own refund before either of them sends."""
+    refunds, keys = [_approved(s)[2] for _ in range(2)], ("provider-a", "provider-b")
+    _register(s, "a", "b")
+    gate, query = Barrier(2, timeout=60), s.provider.query
+
+    def looked_up(key):
+        answer = query(key)
+        gate.wait()
+        return answer
+
+    def command(service, refund, key):
+        try:
+            return service.execute_refund(PAYER, refund["id"], {
+                "approval_record_id": refund["id"], "original_payment_id": refund["original_payment_id"],
+                "provider_idempotency_key": key, "last_provider_status": "not_submitted",
+            }, expected_version=refund["version"], idempotency_key="command-shared").data["state"]
+        except ConflictError as refused:
+            return refused.code
+
+    with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(2) as pool:
+        patch.setattr(s.provider, "query", looked_up)
+        states = list(pool.map(command, services, refunds, keys))
+    assert sorted(states) == ["accounting_adjusted", "idempotency_conflict"]
+    won, lost = (states.index(state) for state in sorted(states))
+    assert s.provider.submit_calls == [keys[won]] and _posted(s) == [(40, 40)]
+    assert _stored(s, refunds[lost]) == ("approved", None)
+    assert [command(s.service, refund, key) for refund, key in zip(refunds, keys, strict=True)] == states
+    assert pay(s, refunds[lost], keys[lost]) == "accounting_adjusted"
+    assert s.provider.submit_calls == [keys[won], keys[lost]] and _posted(s) == [(40, 40), (40, 40)]
+
+
+def test_one_command_key_pays_one_of_two_concurrent_refunds(desk):
+    check_one_command_key_in_two_commands(desk, [desk.service] * 2)
+
+
+def check_a_command_key_after_an_interruption(s, restored):
+    first, second = (_approved(s)[2] for _ in range(2))
+    store = s.save()
+    _register(s, "a", "b")
+    submit = s.provider.submit
+
+    def cut_off(*args):
+        submit(*args)
+        raise ConnectionError("synthetic drop after the provider accepted")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(s.provider, "submit", cut_off)
+        assert pay(s, first, "provider-a", command="command-shared") == "refund_provider_unavailable"
+    if restored:
+        s.rewind(store)
+    queries = list(s.provider.query_calls)
+    for _ in range(2):
+        assert pay(s, second, "provider-b", command="command-shared") == "idempotency_conflict"
+    assert s.provider.query_calls == queries and _stored(s, second) == ("approved", None)
+    # The same request goes on under its own key, and its replay repeats the result.
+    assert [pay(s, first, "provider-a", command="command-shared") for _ in range(2)] == ["accounting_adjusted"] * 2
+    assert s.provider.query_calls == [*queries, "provider-a"]
+    assert pay(s, second, "provider-b", command="command-other") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(40, 40), (40, 40)]
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_an_interrupted_command_keeps_its_key(desk, restored):
+    check_a_command_key_after_an_interruption(desk, restored)
+
+
+def test_a_refused_command_that_changed_nothing_leaves_its_key_free(desk):
+    _, _, refund = _approved(desk)
+    _register(desk, "a")
+    desk.provider.register("foreign-key", _confirmed("receipt-foreign"))
+    desk.provider.submit("foreign-key", Decimal("40"), "TWD", "another system")
+    assert pay(desk, refund, "foreign-key", command="command-corrected") == "refund_reconciliation_required"
+    assert pay(desk, refund, "provider-a", command="command-corrected") == "accounting_adjusted"
+
+
+def check_an_attested_key_after_the_mode(s, approval, decision):
+    """``approval``: only to look up, to pay but restored, or to pay and still known to be submitted."""
+    refund, draft, pending = _pending(s)
+    if approval == "lookup":
+        pending = s.save()
+    assert decide(s, refund) == "approved"
+    approved = s.save()
+    _dropped(s, refund, "provider-a")
+    s.provider.confirm_not_submitted("provider-a")
+    if approval != "submitted":
+        s.rewind(pending if approval == "lookup" else approved)
+
+    with pytest.MonkeyPatch.context() as mode:
+        mode.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+        if approval == "lookup":
+            payer_is(s, "denied")
+            assert decide(s, refund) == "approved"
+            assert s.state.refunds[TENANT, refund["id"]].approved_amount is None
+        for _ in range(2):
+            pay(s, refund, "provider-a", "confirmed_absent")
+            assert _stored(s, refund) == ("reconciliation_required", "provider-a")
+    assert s.provider.submit_calls == [] and not s.state.journals
+
+    payer_is(s, "cleared")
+    assert ask(s, draft) == "refund_result_pending"
+    assert pay(s, refund, "provider-b") == "provider_idempotency_key_mismatch"
+    assert pay(s, refund, "provider-a", "confirmed_absent") == "refund_reapproval_required"
+    row = s.state.refunds[TENANT, refund["id"]]
+    assert (row.status, row.approved_by, row.approved_amount) == ("approval_pending", None, None)
+    if decision == "reject":
+        assert decide(s, refund, REJECT) == "rejected"
+        again = ask(s, draft)
+        assert (decide(s, again), pay(s, again, "provider-b")) == ("approved", "accounting_adjusted")
+    else:
+        payer_is(s, "denied")
+        assert decide(s, refund) == "payment_not_refundable"
+        payer_is(s, "cleared")
+        with pytest.raises(ForbiddenError):
+            s.call("approve_refund", replace(REVIEWER, actor_id=OPERATOR.actor_id), refund["id"], APPROVE,
+                   expected_version=s.state.refunds[TENANT, refund["id"]].version)
+        assert decide(s, refund) == "approved"
+        assert pay(s, refund, "provider-a", "confirmed_absent") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-b" if decision == "reject" else "provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("decision", ["reject", "approve"])
+@pytest.mark.parametrize("approval", ["lookup", "restored", "submitted"])
+def test_an_attested_key_goes_back_to_its_reviewer_once_lookup_only_mode_ends(desk, approval, decision):
+    check_an_attested_key_after_the_mode(desk, approval, decision)
+
+
+def check_an_unknown_result_after_the_mode(s):
+    """No answer is not a proof, in the mode or after it. The provider's word about the key is."""
+    refund, draft, pending = _pending(s)
+    assert decide(s, refund) == "approved"
+    _dropped(s, refund, "provider-a")
+    s.rewind(pending)
+    payer_is(s, "denied")
+    with pytest.MonkeyPatch.context() as mode:
+        mode.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+        assert decide(s, refund) == "approved"
+        pay(s, refund, "provider-a", "confirmed_absent")
+    payer_is(s, "cleared")
+    for _ in range(2):
+        assert pay(s, refund, "provider-a", "confirmed_absent") == "reconciliation_required"
+    assert decide(s, refund, REJECT) == "refund_not_pending" and ask(s, draft) == "refund_result_pending"
+    assert s.provider.submit_calls == []
+    s.provider.confirm_not_submitted("provider-a")
+    assert pay(s, refund, "provider-a", "confirmed_absent") == "refund_reapproval_required"
+    assert decide(s, refund, REJECT) == "rejected" and s.provider.submit_calls == [] and not s.state.journals
+
+
+def test_an_unknown_result_stays_a_lookup_after_lookup_only_mode(desk):
+    check_an_unknown_result_after_the_mode(desk)
+
+
+def test_a_confirmation_during_the_lookup_comes_before_the_way_back(desk, monkeypatch):
+    refund, _, pending = _pending(desk)
+    assert decide(desk, refund) == "approved"
+    _dropped(desk, refund, "provider-a")
+    desk.rewind(pending)
+    payer_is(desk, "denied")
+    assert decide(desk, refund) == "approved"
+    assert pay(desk, refund, "provider-a") == "payment_not_refundable"
+    desk.provider.confirm_not_submitted("provider-a")
+    query = desk.provider.query
+
+    def confirmed_meanwhile(key):
+        assert confirm(desk, refund, "receipt-a") == "accepted"
+        return query(key)
+
+    monkeypatch.setattr(desk.provider, "query", confirmed_meanwhile)
+    with pytest.raises(StaleVersionError):
+        pay(desk, refund, "provider-a", "confirmed_absent")
+    entry = desk.service.refund_journal.inspect(TENANT, refund["id"])
+    assert (entry.sent, entry.held, entry.provider_refund_ref) == (True, True, "receipt-a")
+    assert _stored(desk, refund) == ("accounting_adjusted", "provider-a") and _posted(desk) == [(40, 40)]

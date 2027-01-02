@@ -1395,7 +1395,7 @@ class FinanceControlService:
                 raise ValidationError("allocation amounts must sum to requested_amount", field_name="allocations")
 
             duplicate = body["reason_code"] == "duplicate_charge"
-            retained = duplicate and has_retained_payment(state, invoice, payment, requested_amount, allocations)
+            retained = duplicate and self._has_retained_payment(state, invoice, payment, requested_amount, allocations)
             if duplicate and not retained and (not preview or intent_key is not None):
                 raise ConflictError("no matching retained payment", code="duplicate_payment_unverified")
             validate_refund_allocations(state, invoice, allocations,
@@ -1588,15 +1588,23 @@ class FinanceControlService:
             raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
         return result
 
-    @staticmethod
-    def _check_refund_payment(state: StoreState, refund: Refund) -> None:
+    def _has_retained_payment(self, state: StoreState, invoice: Invoice, payment: Payment, amount: Decimal,
+                              allocations: list[RefundAllocation]) -> bool:
+        """A duplicate goes back only while another payment stays, also counting payouts a restore took out of the store."""
+        kept = {key: row for key, row in state.payments.items()
+                if row.id == payment.id or row.invoice_id != invoice.id or not any(
+                    self._lost_payout(state, entry)
+                    for entry in self.refund_journal.of_payment(row.tenant_id, row.id).values())}
+        return has_retained_payment(replace(state, payments=kept), invoice, payment, amount, allocations)
+
+    def _check_refund_payment(self, state: StoreState, refund: Refund) -> None:
         payment = state.payments.get((refund.tenant_id, refund.original_payment_id))
         if payment is None or payment.status not in {"paid", "refund_pending"}:
             raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
 
         if refund.reason_code == "duplicate_charge":
             invoice = state.invoices.get((refund.tenant_id, payment.invoice_id))
-            if invoice is None or not has_retained_payment(state, invoice, payment, refund.requested_amount, refund.allocations):
+            if invoice is None or not self._has_retained_payment(state, invoice, payment, refund.requested_amount, refund.allocations):
                 raise ConflictError("no matching retained payment", code="duplicate_payment_unverified")
 
     @staticmethod
@@ -1608,7 +1616,13 @@ class FinanceControlService:
         return f"{refund.original_payment_id}/{refund.id}"
 
     @staticmethod
-    def _check_remaining(state: StoreState, payment: Payment, noted: dict[str, RefundDispatchRecord], amount: Decimal, *,
+    def _lost_payout(state: StoreState, entry: RefundDispatchRecord) -> bool:
+        """Whether the journal knows of a payout, or cannot rule one out, that the store has no open or settled refund for."""
+        refund = state.refunds.get((entry.tenant_id, entry.refund_id))
+        return entry.sent and (refund is None or refund.status == "rejected") or entry.held and refund is None
+
+    @classmethod
+    def _check_remaining(cls, state: StoreState, payment: Payment, noted: dict[str, RefundDispatchRecord], amount: Decimal, *,
                          own_id: str | None = None) -> Decimal:
         """What other refunds already take of this payment. ``amount`` has to fit into the rest.
 
@@ -1620,7 +1634,7 @@ class FinanceControlService:
             if tenant == tenant_id and refund.original_payment_id == payment.id and refund.status != "rejected":
                 taken[uid] = refund.requested_amount
         for uid, entry in noted.items():
-            if uid not in taken and (entry.sent or entry.held and (tenant_id, uid) not in state.refunds):
+            if cls._lost_payout(state, entry):
                 taken[uid] = entry.terms.amount
         taken.pop(own_id, None)
         total = sum(taken.values(), Decimal("0"))
@@ -1675,6 +1689,14 @@ class FinanceControlService:
         return result.status != "failed" and (
             result.status != "confirmed" or entry.provider_refund_ref is None
             or result.provider_refund_ref in (None, entry.provider_refund_ref))
+
+    @staticmethod
+    def _receipt_is_free(state: StoreState, refund: Refund, result: RefundProviderResult, of_others: set[str]) -> bool:
+        """One receipt stands for one payout. ``of_others`` are those the journal knows, which a restore took from the store."""
+        ref = result.provider_refund_ref
+        return ref is None or ref not in of_others and not any(
+            row.tenant_id == refund.tenant_id and row.id != refund.id and row.provider_refund_ref == ref
+            for row in state.refunds.values())
 
     def _note_refund_result(self, tenant_id: str, refund_id: str) -> None:
         """Bring the journal up to the store. A replay does it again, in case the journal was unavailable."""
@@ -1785,6 +1807,7 @@ class FinanceControlService:
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
         fingerprint = canonical_hash(request)
         receipt_key = (context.tenant_id, context.actor_id, "execute_refund", idempotency_key)
+        command = (context.tenant_id, context.actor_id, idempotency_key, fingerprint)
         store = self.repository.for_tenant(context.tenant_id)
 
         def load(state: StoreState) -> tuple[Refund, datetime | None] | IdempotencyReceipt:
@@ -1810,7 +1833,12 @@ class FinanceControlService:
 
         def return_for_review(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
-            self._cas(refund.version, expected_version)
+            # A lookup has claimed the version before. Whatever arrived since then comes first.
+            self._cas(refund.version, prepared.version if query_only else expected_version)
+            self.refund_journal.claim_command(*command)
+            if durable_key is not None:
+                # Only an attested key gets here, so the reviewer may also reject the refund.
+                self.refund_journal.withdraw(context.tenant_id, refund_id, terms, durable_key)
             refund.status = "approval_pending"
             refund.approved_by = None
             refund.approved_amount = None
@@ -1864,6 +1892,7 @@ class FinanceControlService:
                     raise loaded.error
                 return ServiceResponse(loaded.response_value, loaded.response_status, None, True)
             original, approved_at = loaded
+            self.refund_journal.check_command(*command)
             terms = self._refund_terms(original)
             journal_record = self.refund_journal.inspect(context.tenant_id, refund_id)
             journal_key_owner = self.refund_journal.owner_of_key(context.tenant_id, provider_key)
@@ -1899,6 +1928,7 @@ class FinanceControlService:
             # callback received during that lookup is part of the recovery history.
             query_only = original.status == "reconciliation_required"
             if query_only:
+                self.refund_journal.claim_command(*command)
                 prepared = store.atomic(prepare)
             known = self.refund_provider.query(provider_key)
             absent = known is not None and known.status == "not_submitted"
@@ -1907,17 +1937,20 @@ class FinanceControlService:
                     self._fits_terms(original, known) and self._fits_receipt(journal_record, known)):
                 self._audit_failure(context, "execute_refund", correlation_id, "refund_evidence_conflict")
                 known = RefundProviderResult("unknown", None, None)
-            can_retry_absent = (
+            never_arrived = (
                 absent
-                and not query_only
-                and not self.refund_journal.lookup_only
                 and durable_key == provider_key
                 and (journal_record is None
                      or not (journal_record.held and journal_record.sent) and journal_record.terms == terms)
             )
-            if can_retry_absent and not may_pay:
+            lookup_only = self.refund_journal.lookup_only
+            if never_arrived and not may_pay and not lookup_only:
                 # The approval was for a lookup, and there is nothing to find. Paying needs a new one.
                 raise _ApprovalSuperseded
+            can_retry_absent = never_arrived and not query_only and not lookup_only
+            # Only the mode holds this payout back, not an unknown result. What is left of the approval is the lookup,
+            # so the same proof sends the refund back to its reviewer once the mode has ended.
+            held_by_mode = never_arrived and not query_only and lookup_only
             # Without a remembered key, only the provider's own reference can tie the transfer to this refund.
             recovered = approved and known is not None and not absent and (
                 durable_key == provider_key or self._names_refund(original, known))
@@ -1942,6 +1975,10 @@ class FinanceControlService:
             if dispatch:
                 eligibility = check_release(self._payment_eligibility(context, original_payment_id))
 
+            # From here on this command changes something, so its key can no longer stand for another request.
+            # The receipt in the store comes only after the provider call, too late for a second command.
+            self.refund_journal.claim_command(*command)
+
             # A possible submission still requires a fresh CAS and a durable key
             # after the external lookups and before the provider call.
             if not query_only and not prior_attempt:
@@ -1958,9 +1995,6 @@ class FinanceControlService:
             else:
                 result = RefundProviderResult("unknown", None, None) if known is None or absent else known
         except _ApprovalSuperseded:
-            if durable_key is not None:
-                # Only an attested retry gets here with a key, so the reviewer may also reject the refund.
-                self.refund_journal.withdraw(context.tenant_id, refund_id, terms, durable_key)
             return self._run_command(context, "execute_refund", idempotency_key, request, correlation_id, return_for_review)
         except (TimeoutError, ConnectionError):
             self._audit_failure(context, "execute_refund", correlation_id, "refund_provider_unavailable")
@@ -1971,22 +2005,16 @@ class FinanceControlService:
 
         now = self._clock()
 
-        def receipt_is_free(state: StoreState) -> bool:
-            """A receipt belongs to one refund. Only a callback names its refund itself, so its receipt was taken over as known."""
-            ref = result.provider_refund_ref
-            return ref is None or journal_record is not None and ref == journal_record.provider_refund_ref or (
-                ref not in receipts_of_others
-                and not any(tenant == context.tenant_id and row.id != refund_id and row.provider_refund_ref == ref
-                            for (tenant, _), row in state.refunds.items()))
-
         def finalize(state: StoreState) -> _Outcome:
             refund = self._stored_refund(state, context.tenant_id, refund_id)
             # Nobody else books between this check and the commit.
             answer = result
-            if not receipt_is_free(state):
+            if not self._receipt_is_free(state, refund, result, receipts_of_others):
                 self._audit(state, context, "execute_refund", "security", None, correlation_id, "denied", "internal",
                             "refund_evidence_conflict")
                 answer = RefundProviderResult("unknown", None, None)
+            if held_by_mode and refund.status in {"approved", "submitted"}:
+                refund.approved_amount = None
             if prior_attempt:
                 # The provider or durable journal remembers an attempt missing from the restored approval.
                 # Record its key even on denial, atomically with the audit and command receipt.
@@ -2066,9 +2094,11 @@ class FinanceControlService:
                 return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version)
 
             confirmed = body["status"] == "confirmed"
-            result = RefundProviderResult(body["status"], body["provider_refund_ref"], provider_occurred_at,
-                                          *((amount, currency) if confirmed else ()))
-            if not (self._fits_terms(refund, result) and self._fits_receipt(entry, result)):
+            # A failure frees the amount, so it has to name the right transfer just like a confirmation.
+            result = RefundProviderResult(body["status"], body["provider_refund_ref"], provider_occurred_at, amount, currency)
+            others = self.refund_journal.receipts_of_others(context.tenant_id, refund_id)
+            if not (self._fits_terms(refund, result) and self._fits_receipt(entry, result)
+                    and self._receipt_is_free(state, refund, result, others)):
                 state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "quarantined", "refund_id": refund.id}
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": now, "correlation_id": correlation_id}
                 return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version)

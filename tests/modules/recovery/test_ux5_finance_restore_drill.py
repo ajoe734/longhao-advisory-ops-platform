@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -538,3 +539,86 @@ def test_a_payer_no_longer_eligible_does_not_hide_the_payout_of_a_restored_reque
     assert (_row(desk, first).provider_refund_ref, _row(desk, first).approved_amount) == ("receipt-a", Decimal("40"))
     assert desk.provider.submit_calls == ["provider-a"]
     assert finance._posted(unnumbered.cluster, desk.pg.name) == BOOKED
+
+
+# ---- fifth review: the cases of the identity suite, each restore being a real dump into an empty database ----
+
+
+class Rewound(control.Durable):
+    """``rewind`` restores the store alone. The journal and the provider stay as they are."""
+
+    def save(self):
+        return finance._backup(self.pg.cluster, self.pg.name, uuid4().hex)
+
+    def rewind(self, image):
+        name, _ = finance._restore(self.pg.cluster, image)
+        self.pg = SimpleNamespace(cluster=self.pg.cluster, name=name, admin=None)
+        self.dsn = f"host={self.pg.cluster.root} port=5432 user=fixture_m14 dbname={name}"
+        return self.restart(crash=True)
+
+
+@pytest.fixture(scope="module")
+def server():
+    with finance._cluster() as (cluster, _):
+        yield cluster
+
+
+@pytest.fixture
+def desk(server, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    return Rewound(unwrap(control.desk)(unwrap(finance.ledger.pg)(server)).pg)
+
+
+@pytest.fixture
+def booked(desk):
+    """What the last restored database really holds, read by a role that is not the module."""
+    yield lambda: finance._posted(desk.pg.cluster, desk.pg.name)
+
+
+@pytest.mark.parametrize("status", ["failed", "pending", "confirmed"])
+@pytest.mark.parametrize("point", identity.POINTS)
+def test_a_callback_that_names_other_terms_changes_nothing_after_a_restore(desk, booked, point, status):
+    identity.check_a_callback_that_names_other_terms(desk, point, status)
+    assert booked() == BOOKED
+
+
+@pytest.mark.parametrize("point", identity.POINTS)
+def test_a_matching_failure_still_frees_the_amount_after_a_restore(desk, booked, point):
+    identity.check_a_matching_failure(desk, point)
+    assert booked() == BOOKED
+
+
+@pytest.mark.parametrize("settled", [False, True])
+@pytest.mark.parametrize("second_was", ["never sent", "confirmed without a receipt"])
+def test_a_callback_cannot_book_the_receipt_of_another_refund_after_a_restore(desk, booked, second_was, settled):
+    identity.check_a_receipt_of_another_refund(desk, second_was, settled)
+    assert booked() == {"journals": 2, "debit": "80", "credit": "80"}
+
+
+@pytest.mark.parametrize("answer", ["confirmed", "unknown"])
+@pytest.mark.parametrize("point", ["paid", "approval_pending", "approved"])
+def test_the_last_charge_of_a_duplicate_stays_after_a_restore(desk, booked, answer, point):
+    identity.check_the_last_charge_stays(desk, answer, point)
+    assert booked() == NOTHING
+
+
+def test_another_charge_that_really_stays_still_allows_the_return_after_a_restore(desk, booked):
+    identity.check_a_third_charge_allows_another_return(desk)
+    assert booked() == {"journals": 1, "debit": "105", "credit": "105"}
+
+
+def test_an_interrupted_command_keeps_its_key_after_a_restore(desk, booked):
+    identity.check_a_command_key_after_an_interruption(desk, True)
+    assert booked() == {"journals": 2, "debit": "80", "credit": "80"}
+
+
+@pytest.mark.parametrize("decision", ["reject", "approve"])
+@pytest.mark.parametrize("approval", ["lookup", "restored", "submitted"])
+def test_an_attested_key_goes_back_to_its_reviewer_once_lookup_only_mode_ends(desk, booked, approval, decision):
+    identity.check_an_attested_key_after_the_mode(desk, approval, decision)
+    assert booked() == BOOKED
+
+
+def test_an_unknown_result_stays_a_lookup_after_lookup_only_mode(desk, booked):
+    identity.check_an_unknown_result_after_the_mode(desk)
+    assert booked() == NOTHING

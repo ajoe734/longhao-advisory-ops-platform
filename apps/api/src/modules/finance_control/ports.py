@@ -92,7 +92,7 @@ class RefundDispatchJournal:
     ``provider_idempotency_key`` after an attempt already reached the provider.
     This journal notes every refund when it is requested, binds the first submitted
     provider key, and holds unproven histories so callers cannot swap keys and
-    trigger a second payout.
+    trigger a second payout. It also binds the command key of an execution to its request.
 
     The journal can be restored as well. Each commit replaces a mark beside it, and the
     two name each other by inode and change time, which the system sets and no copy can
@@ -180,6 +180,17 @@ class RefundDispatchJournal:
             """
         )
         db.execute("CREATE TABLE IF NOT EXISTS refund_dispatch_mark (mark_identity TEXT NOT NULL)")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS refund_command (
+                tenant_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                command_key TEXT NOT NULL,
+                request_sha256 TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, actor_id, command_key)
+            )
+            """
+        )
 
     @staticmethod
     def _hold_unsent(db: sqlite3.Connection) -> None:
@@ -295,6 +306,30 @@ class RefundDispatchJournal:
             else:
                 with self._lock:
                     self._memory_senders.discard(name)
+
+    # ---- one request per command key -----------------------------------------
+
+    def check_command(self, tenant_id: str, actor_id: str, command_key: str, request_sha256: str) -> None:
+        with self._transaction() as db:
+            self._check_command(db, tenant_id, actor_id, command_key, request_sha256)
+
+    def claim_command(self, tenant_id: str, actor_id: str, command_key: str, request_sha256: str) -> None:
+        """Bind an execution's Idempotency-Key to its request before anything happens under it.
+
+        The store keeps its receipt together with the result, so it cannot stop a second request with the same
+        key that started earlier, nor one that follows an interrupted command.
+        """
+        with self._transaction() as db:
+            if not self._check_command(db, tenant_id, actor_id, command_key, request_sha256):
+                db.execute("INSERT INTO refund_command VALUES (?, ?, ?, ?)", (tenant_id, actor_id, command_key, request_sha256))
+
+    @staticmethod
+    def _check_command(db: sqlite3.Connection, tenant_id: str, actor_id: str, command_key: str, request_sha256: str) -> bool:
+        row = db.execute("SELECT request_sha256 FROM refund_command WHERE tenant_id = ? AND actor_id = ? AND command_key = ?",
+                         (tenant_id, actor_id, command_key)).fetchone()
+        if row is not None and row[0] != request_sha256:
+            raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+        return row is not None
 
     # ---- what is known about a refund ----------------------------------------
 
