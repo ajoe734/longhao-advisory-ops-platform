@@ -2888,7 +2888,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     append_log(log_entry)
 
 
-def _verify_reassigned_repair(task: dict[str, Any]) -> None:
+def _verify_reassigned_repair(state: dict[str, Any], task: dict[str, Any]) -> None:
     """Recheck the reviewed changes against both Git deliveries under the board lock."""
     request = task["acceptance_review_request"]
     reviewer = canonical_agent_name(task["reviewer"])
@@ -2908,16 +2908,30 @@ def _verify_reassigned_repair(task: dict[str, Any]) -> None:
         times = git("show", "-s", "--format=%ct", task["candidate_sha"], task["merge_sha"]).split()
         if len(times) != 2 or min(map(int, times)) <= parse_timestamp(request["resolved_at"]).timestamp():
             raise SystemExit("Both the repair and its merge must follow the reopen decision")
-        # Older branches can carry commits from separate helper tasks. Identify
-        # this task by its exact trailer, never a prefix of another task ID.
-        messages = git("log", "--format=%B%x00", f'{request["merge_sha"]}^..{request["candidate_sha"]}')
-        for message in messages.split("\0"):
-            tasks = re.findall(r"^Task-ID:[ \t]*(.+?)\s*$", message, re.I | re.M)
-            if tasks and task["id"] not in tasks:
+        # A stacked branch can still contain a helper's commits after a separate
+        # squash. Only the locked board and Git together can prove that delivery.
+        before = f'{request["merge_sha"]}^1'
+        history = git("log", "-z", "--format=%H%n%B", f'{before}..{request["candidate_sha"]}')
+        verified_helpers: dict[str, str] = {}
+        for entry in history.split("\0"):
+            commit, _, message = entry.partition("\n")
+            agents = re.findall(r"^LLM-Agent:[ \t]*(.+?)\s*$", message, re.I | re.M)
+            if not any(canonical_agent_name(name).casefold() == reviewer.casefold() for name in agents):
                 continue
-            for name in re.findall(r"^LLM-Agent:[ \t]*(.+?)\s*$", message, re.I | re.M):
-                if canonical_agent_name(name) == reviewer:
+            tasks = re.findall(r"^Task-ID:[ \t]*(.+?)\s*$", message, re.I | re.M)
+            if len(tasks) != 1 or tasks[0] == task["id"]:
+                raise SystemExit("The reviewer worked on the original delivery")
+            helper_id = tasks[0]
+            if helper_id not in verified_helpers:
+                helper = get_task(state, helper_id)
+                if (not helper or not all(isinstance(helper.get(key), str) and re.fullmatch("[0-9a-f]{40}", helper[key])
+                                          for key in ("candidate_sha", "merge_sha"))
+                        or git("merge-base", helper["merge_sha"], before).strip() != helper["merge_sha"]
+                        or not merge_contains_candidate(helper, ROOT)):
                     raise SystemExit("The reviewer worked on the original delivery")
+                verified_helpers[helper_id] = helper["candidate_sha"]
+            if git("merge-base", commit, verified_helpers[helper_id]).strip() != commit:
+                raise SystemExit("The reviewer worked on the original delivery")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit("Cannot verify the history of the merged repair") from exc
 
@@ -2945,7 +2959,7 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
     if parse_json_env("TASK_RESUME_ACCEPTANCE_IDENTITY_JSON") != identity:
         raise SystemExit("Merged candidate identity changed before acceptance resume")
     if reopened_with_new_reviewer(task):
-        _verify_reassigned_repair(task)
+        _verify_reassigned_repair(state, task)
     try:
         observed_depends_on = json.loads(os.environ.get("TASK_RESUME_DEPENDS_ON_JSON", ""))
         done_statuses = set(json.loads(os.environ.get("TASK_RESUME_DEPENDENCY_DONE_STATUSES", "")))
