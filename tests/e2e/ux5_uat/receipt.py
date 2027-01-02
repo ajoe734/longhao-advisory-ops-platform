@@ -3155,12 +3155,12 @@ JOURNEYS = {
     "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund"),
     "E2E-04": ("registration", "subscription", "matching", "research", "signature", "delivery", "service", "advisory"),
     "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
-    "E2E-06": ("registration", "subscription", "control", "audit"),
+    "E2E-06": ("registration", "subscription", "control", "material", "departure", "audit"),
     "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
                "delivery", "refund"),
 }
 NODE_ORDER = ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
-              "delivery", "service", "advisory", "control", "refund", "termination", "dispute", "audit")
+              "delivery", "service", "advisory", "control", "refund", "termination", "dispute", "material", "departure", "audit")
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
                       same_revision=True, world=True, fixture="journeys")
 

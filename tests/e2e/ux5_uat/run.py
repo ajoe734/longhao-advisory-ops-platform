@@ -76,6 +76,8 @@ def seeded_workbench(*, matching=False, member=False, delivery=False, finance=Fa
             receipt.require(isinstance(channel, FakeChannelSendPort), "synthetic channel required")
             with TestClient(app) as client, patch.object(channel, "send", FakeChannelSendPort.send.__get__(channel)):
                 journey.execute(client, world, authority)
+            if world.failures:
+                journey.save_failure()
             return {"failures": world.failures}
         if delivery:
             # serve-workbench forces every send to time out. Use the existing
@@ -1971,12 +1973,16 @@ class JourneyWorld:
     def __init__(self, directory):
         from qa.test_ux_v4_finance import earned_refund_window
 
+        self.directory = directory
         self.binding = receipt.decode((directory / "journeys-binding.json").read_bytes())
         self.nodes, self.browser, self.ids = {}, [], {}
         with earned_refund_window():
             self.app, _ = seeded_workbench(finance=True, journey=self)
         views = receipt.journey_views(self.binding["selected"], self.ids)
         (directory / "journey-subjects.json").write_text(json.dumps(views), encoding="utf-8")
+
+    def save_failure(self):
+        (self.directory / "journeys-world.json").write_text(json.dumps(self.evidence(self.binding)), encoding="utf-8")
 
     def counters(self):
         # Count the committed records, not requests, including the provider's
@@ -1999,12 +2005,17 @@ class JourneyWorld:
         if request.url.path.startswith("/api/v1/"):
             headers = request.headers
             actor = self.actors.get(headers.get("authorization"), "signed-webhook")
+            if "/research-artifacts/" in request.url.path and response.is_success:
+                body = dict(sha256=receipt.digest(response.content), size=len(response.content),
+                            attachment=response.headers.get("content-disposition", "").startswith("attachment"))
+            else:
+                body = journey_json(response.json())
             row = dict(actor=actor, method=request.method, path=request.url.raw_path.decode()[7:],
                        key=headers.get("idempotency-key"), version=headers.get("if-match"),
                        request=receipt.decode(request.content) if request.content else None,
                        status=response.status_code, correlation=response.headers.get("x-correlation-id"),
                        etag=response.headers.get("etag"), replay=response.headers.get("idempotency-replayed"),
-                       body=journey_json(response.json()), events=len(self.world.events))
+                       body=body, events=len(self.world.events))
             self.current["http"].append(row)
         return response
 
@@ -2012,7 +2023,8 @@ class JourneyWorld:
         self.current = self.nodes[name] = dict(before=self.counters(), http=[])
         try:
             operation()
-        except (AssertionError, ValueError, KeyError, RuntimeError, IndexError, StopIteration) as error:
+        except (AssertionError, ValueError, KeyError, RuntimeError, IndexError, StopIteration, AttributeError,
+                TypeError) as error:
             # Keep the original request/response even when a shared QA helper asserts.
             # Exceptions may contain headers. Keep the exception type and source line only.
             frame = error.__traceback__
@@ -2071,6 +2083,7 @@ class JourneyWorld:
         self.h = SubscriptionHarness(client, world, authority)
         self.provider = self.s.service("M14", "refund_provider")
         self.actors = {p.authorization: p.key for p in PERSONAS}
+        self.actors["Bearer synthetic-other-finance"] = "foreign-finance"
         self.send = client.send
         client.send = self.observe
         from modules.crm.synthetic_sources import OFFERS
@@ -2116,6 +2129,11 @@ class JourneyWorld:
         seller, path = actor_for(s, row), case_path(row)
         self.seller = seller
         self.ids["opportunity"] = row["opportunity_id"]
+        refused = next(r for r in batch.body["decisions"] if r["opportunity_id"] and r != row)
+        other, route = actor_for(s, refused), case_path(refused)
+        opened = call(s, other, "GET", route)
+        call(s, other, "POST", route, dict(action="close_failed", outcome="declined"), opened.etag)
+        call(s, other, "GET", route)
         view = call(s, seller, "GET", path)
         call(s, seller, "POST", path, {"action": "recommend"}, view.etag, expect=(409,))
         self.challenge(seller, path, dict(action="record_outcome", outcome="interested", channel="phone",
@@ -2154,6 +2172,12 @@ class JourneyWorld:
         total = "1200.00" if model else "36000.00"
         invoice = h.prepare_payment(customer, app, contract, total=total)
         intent = invoice["payment_intent_id"]
+        original = self.current["http"][-1]
+        if not model:
+            h.call("finance-operator", "POST", "/finance/payment-intents", original["request"], expect=(409,))
+            h.call("finance-operator", "GET", f"/finance/payments/{intent}/trace")
+            h.client.get(f"/api/v1/finance/payments/{intent}/trace",
+                         headers={"Authorization": "Bearer synthetic-other-finance"})
         h.call(member, "GET", path)
         provider = h.service("M02", "legendflow_subscriptions")
         if model:
@@ -2175,6 +2199,8 @@ class JourneyWorld:
         service = h.call("contract-operator", "GET", "/contracts/" + contract).body["services"][0]
         h.call("contract-operator", "GET", f"/customers/{customer}/entitlements")
         h.call("finance-operator", "GET", f"/finance/payments/{intent}/trace")
+        if not model:
+            h.call("finance-operator", "POST", "/finance/payment-intents", original["request"], expect=(409,))
         return dict(member=member, customer_id=customer, contract_id=contract, application_id=app, payment_id=intent,
                     contract_service_id=service["contract_service_id"], **invoice, **gates)
 
@@ -2217,8 +2243,10 @@ class JourneyWorld:
 
     def research(self):
         from modules.compliance.gate import MODEL_SIGNAL_SUBSCRIPTION
+        from qa.test_ux_v4_research import auth, upload, review, workspace
         from qa.test_ux_v4_decision import post_event
-        from qa.test_ux_v5_decision import handed_off
+        from qa.test_ux_v5_decision import (handed_off, SUPERVISOR, confirm, isolate, read, refuse, commit,
+                                             fresh_evidence, review_path)
         from qa.test_ux_v5_research import Desk
 
         client = self.s.client
@@ -2226,9 +2254,34 @@ class JourneyWorld:
         self.ids["decision"] = accepted["decision_case_id"]
         post_event(client, self.event)
         desk = self.desk = Desk(client, self.world)
-        path, version = desk.ready(assignment.json(), freeze=False, audience_policy=dict(
+        path = review_path(assignment)
+        first = workspace(client, path)
+        source = first.json()["source_artifact"]
+        client.get(path + "/research-artifacts/" + source["id"], headers=auth("analyst"))
+        code = self.event["instrument"]["instrument_code"]
+        key, text = str(uuid4()), "合成估值 120。待補流動性風險。"
+        draft = upload(client, path, first, text, key=key, instrument=code).json()["versions"][0]
+        workspace(client, path)
+        upload(client, path, first, text, key=key, instrument=code)
+        review(client, path, draft, "return", ready=False)
+        revised = dict(self.event, event_version=2, rationale="來源更正後的理由（合成）",
+                       evidence=[*self.event["evidence"], fresh_evidence(self.world, "revised")])
+        confirm(self.world, revised)
+        isolate(client, self.world, revised)
+        record = read(client, self.ids["decision"], SUPERVISOR)
+        refuse(client, self.world, record, "adopt_version", 403, "DECISION_SUPERVISOR_REQUIRED")
+        commit(client, self.world, record, "adopt_version", SUPERVISOR, reason="核對原始資料與更正內容")
+        ready = workspace(client, path)
+        upload(client, path, ready, text, base=draft["id"])
+        revision = upload(client, path, ready, "合成估值 145。補入流動性風險及依據。", base=draft["id"])
+        upload(client, path, ready, "過時修訂", base=draft["id"])
+        current = revision.json()["versions"][0]
+        scoped = desk.scope(path, current, desk.approve(path, current),
+                            f"【{code}】{self.ids['portfolio']} 合成對客訊號", audience_policy=dict(
             policy_id=str(uuid4()), policy_version="v5-audience-1", service_codes=[MODEL_SIGNAL_SUBSCRIPTION],
             restriction_policy_version="v5-restriction-1"))
+        desk.approve(path, scoped.json()["versions"][0])
+        version = workspace(client, path).json()["versions"][0]
         self.ids["report"] = version["id"]
         route = "/report-versions/" + version["id"]
         self.frozen = self.challenge("analyst", route + "/freeze", dict(
@@ -2428,6 +2481,42 @@ class JourneyWorld:
         decide(s, review["id"], "approve")
         read_case(s, review["id"])
         read_case(s, identifier)
+
+    def material(self):
+        from qa.test_ux_v4_compliance import draft, write, read, target, use, decision
+
+        client = self.s.client
+        first = write(client, "/materials", dict(draft(client), source_ref="campaign:" + self.ids["payment"])).json()
+        path = "/materials/" + first["id"]
+        original = first["versions"][0]
+        old = use(client, original)
+        write(client, path + "/uses", old, version=1)
+        write(client, path + "/submissions", target(original), version=1)
+        decision(client, path + "/decisions", original, 2, "return")
+        revised = write(client, path + "/versions", dict(draft(client, "合成補正稿"),
+                        source_ref="campaign:" + self.ids["payment"]), version=3).json()["versions"][1]
+        write(client, path + "/submissions", target(revised), version=4)
+        decision(client, path + "/decisions", revised, 5, "approve")
+        write(client, path + "/uses", old, version=6)
+        current, key = use(client, revised), str(uuid4())
+        for _ in range(2):
+            write(client, path + "/uses", current, key=key, version=6)
+        read(client, path)
+        read(client, "/service-gates", "entitlement-service")
+        read(client, "/service-gates", "member-a")
+
+    def departure(self):
+        from qa.test_ux_v4_people import propose, decide, staff, SIGNER
+
+        s = self.s
+        proposed = propose(s, "departure", {}, maker="hr-maker-checker")
+        decide(s, proposed, reviewer="hr-maker-checker", expect=(403,))
+        decide(s, proposed, outcome="return")
+        staff(s)
+        submitted = propose(s, "departure", {})
+        decide(s, submitted)
+        staff(s)
+        s.call(SIGNER, "GET", "/people/staff", expect=(403,))
 
     def audit(self):
         from datetime import timedelta
