@@ -117,6 +117,10 @@ def seeded_workbench(*, matching=False, member=False, delivery=False, finance=Fa
     with ExitStack() as setup:
         setup.enter_context(patch.object(PlatformRuntime, "bootstrap", bootstrap))
         setup.enter_context(patch.object(seed, "seed_app", remember))
+        if journey:
+            from longhao_platform import http
+            setup.enter_context(patch.object(http, "AnalyticsService",
+                                             partial(http.AnalyticsService, clock=journey.analytics_now)))
         if member:
             setup.enter_context(patch.object(seed, "onboard_customer", onboard_dedicated))
         app = build_fixture()
@@ -1984,6 +1988,10 @@ class JourneyWorld:
     def save_failure(self):
         (self.directory / "journeys-world.json").write_text(json.dumps(self.evidence(self.binding)), encoding="utf-8")
 
+    def analytics_now(self):
+        from longhao_platform.types import utc_now
+        return getattr(self, "mature_at", None) or utc_now()
+
     def counters(self):
         # Count the committed records, not requests, including the provider's
         # submit log. Audit can increase on a denied request or read.
@@ -2235,12 +2243,64 @@ class JourneyWorld:
         assigned = next(row["assigned_at"] for row in self.nodes["opportunity"]["http"]
                         if row["path"].endswith("/generations") for row in row["body"]["decisions"]
                         if row["opportunity_id"] == deal["opportunity_id"])
-        with patch.object(service, "_clock", lambda: datetime.fromisoformat(assigned) + timedelta(days=8)):
+        self.assigned = datetime.fromisoformat(assigned)
+        self.mature_at = self.assigned + timedelta(days=8)
+        with patch.object(service, "_clock", self.analytics_now):
             s.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts")
         self.month = seed.close_month(s, business)
         self.ids["commission"] = self.month["commission_run_id"]
         s.call("commission-operator", "GET", "/commissions/runs/" + self.ids["commission"])
         s.call("finance-operator", "GET", f'/finance/payments/{deal["payment_id"]}/trace')
+
+    def contribution(self):
+        from datetime import timedelta
+        from modules.analytics.domain import TAIPEI
+        from qa.test_ux_v4_analytics import auth, index
+
+        date = self.assigned.astimezone(TAIPEI).date()
+        query = dict(period_start=date.isoformat(), period_end=(date + timedelta(days=1)).isoformat())
+        path = "/api/v1/analytics/metrics"
+        client = self.s.client
+        metric = "rule_conversion_rate"
+        for cutoff in (self.assigned + timedelta(days=6), self.mature_at):
+            query["as_of"] = cutoff.isoformat()
+            metrics = client.get(path, params=query, headers=auth("sales-supervisor"))
+        group, = index(metrics.json())[metric]["groups"]
+        for actor in ("marketing", "sales-supervisor"):
+            client.get(path + "/" + metric + "/records", params=dict(query, group=group["key"]), headers=auth(actor))
+        self.s.call("sales-supervisor", "GET", "/crm/opportunities/" + self.ids["opportunity"] + "/source-case")
+
+    def advice_request(self):
+        from datetime import timedelta
+        from qa.test_ux_v4_service import ANALYST, AGENT, open_case, detail
+        from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
+
+        s = self.s
+        flow.qualify(s, ANALYST)
+        case = open_case(s, self.ids["customer"], "research_question", service_origin="contract_service",
+                         contract_id=self.ids["second"]).body["id"]
+        self.ids["advice_case"] = case
+        assigned = flow.to_adviser(s, case)
+        path = "/service-cases/" + case
+        flow.qualify(s, ANALYST, until=s.now - timedelta(days=1))
+        s.call(ANALYST, "POST", path + "/fulfillments", flow.explained(str(uuid4())),
+               etag=assigned.etag, expect=(403,))
+        flow.qualify(s, ANALYST)
+        s.call(ANALYST, "POST", path + "/fulfillments", flow.explained(str(uuid4())),
+               etag=detail(s, case).etag, expect=(422,))
+        source = s.asset("合成核准知識").asset_id
+        s.service("M13", "knowledge_base").approve(s.world.tenant_id, "kb-dev20", source)
+        draft = s.call(AGENT, "POST", path + "/response-drafts", {
+            "knowledge_version": "kb-dev20", "approved_source_refs": [source], "intent": "approved_report_explanation",
+            "requested_tone": "professional", "model_policy_version": "policy-v1",
+        }, etag=detail(s, case).etag)
+        approval = f"/service-response-drafts/{draft.body['id']}/approval"
+        s.call("service-agent-2", "POST", approval, {
+            "draft_content_sha256": "0" * 64, "decision": "approve", "approval_mode": "human_reviewed",
+            "template_version": "manual", "policy_version": "policy-v1", "reason_code": "urgent",
+            "publication_reference_ids": [], "valid_until": (s.now + timedelta(days=1)).isoformat(),
+        }, etag=draft.etag, expect=(409,))
+        detail(s, case)
 
     def research(self):
         from modules.compliance.gate import MODEL_SIGNAL_SUBSCRIPTION
@@ -2381,20 +2441,20 @@ class JourneyWorld:
         s.call(SUPERVISOR, "GET", path + "/costs")
 
     def advisory(self):
-        from qa.test_ux_v4_service import ANALYST, open_case
+        from qa.test_ux_v4_service import ANALYST, detail
         from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
 
         s = self.s
-        flow.qualify(s, ANALYST)
         pub = self.ids["publication"]
-        case = open_case(s, self.ids["customer"], "research_question", service_origin="contract_service",
-                         contract_id=self.ids["second"], publication_id=pub).body["id"]
-        assigned = flow.to_adviser(s, case)
+        case = self.ids["advice_case"]
+        assigned = detail(s, case)
         path = "/service-cases/" + case
         work = s.call(ANALYST, "POST", path + "/fulfillments", flow.explained(pub), etag=assigned.etag)
         s.call("service-supervisor", "GET", path + "/costs")
         flow.activity_costs(s, work.body, amount="1000")
         s.call("service-supervisor", "GET", path + "/costs")
+        flow.resolve(s, case, flow.phone_notice(s, case), persona=ANALYST)
+        detail(s, case)
 
     def refund(self):
         from qa.test_ux_v4_finance import refund_body

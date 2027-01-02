@@ -3152,8 +3152,8 @@ def main():
 JOURNEYS = {
     "E2E-01": ("registration", "subscription", "matching"),
     "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery"),
-    "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund"),
-    "E2E-04": ("registration", "subscription", "matching", "research", "signature", "delivery", "service", "advisory"),
+    "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "contribution"),
+    "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature", "delivery", "service", "advisory"),
     "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
     "E2E-06": ("registration", "subscription", "control", "material", "departure", "audit"),
     "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
@@ -3162,8 +3162,8 @@ JOURNEYS = {
 # A successful node has a closed transcript, including rejected commands and
 # independent readbacks. Refund adds two POSTs per original commission adjustment.
 EXCHANGES = dict(registration=20, opportunity=20, subscription=39, revenue=20, matching=43,
-                 research=49, signature=10, delivery=16, service=45, advisory=6, control=26,
-                 refund=32, termination=26, dispute=6, material=13, departure=10, audit=16)
+                 advice_request=10, research=49, signature=10, delivery=16, service=45, advisory=9, control=26,
+                 refund=32, contribution=5, termination=26, dispute=6, material=13, departure=10, audit=16)
 NODE_ORDER = tuple(EXCHANGES)
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
                       same_revision=True, world=True, fixture="journeys")
@@ -3179,7 +3179,7 @@ def journey_views(selected, ids):
     for key, actor, route, path, field in (
         ("E2E-01", "cms-operator", "/customers/{}", "/customers/{}/360", "customer"),
         ("E2E-02", "service-agent", "/publications/{}", "/publications?limit=50", "publication"),
-        ("E2E-03", "sales-supervisor", "/crm/opportunities/{}", "/crm/opportunities/{}", "opportunity"),
+        ("E2E-03", "sales-supervisor", "/crm/opportunities/{}", "/crm/opportunities/{}/source-case", "opportunity"),
         ("E2E-04", "service-agent", "/support/{}", "/service-cases/{}", "case"),
         ("E2E-05", "finance-operator", "/finance/refunds/{}", "/finance/refunds/{}/impact", "full_refund"),
         ("E2E-06", "aml-officer", "/aml/cases/{}", "/aml/cases/{}", "aml"),
