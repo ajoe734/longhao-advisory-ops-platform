@@ -202,11 +202,19 @@ class Controls:
 
     def prepare(self, scene):
         desk = self.s
-        if scene in ("claim", "race", "coverage", "draftPool", "restricted"):
+        if scene in ("existing", "claim", "race", "coverage", "draftPool", "restricted"):
             self.policy(scene != "draftPool")
             customer = desk.customer()
             now = datetime.now(timezone.utc)
             desk.contract_event(customer, now - timedelta(days=40), now - timedelta(days=10))
+            if scene == "existing":
+                _, path, etag = desk.available(customer)
+                desk.call("sales", "POST", path, desk.pool_claim("sales"), etag=etag)
+                opened = desk.call("sales", "POST", "/crm/opportunities", {
+                    "customer_id": customer, "type": "reactivation", "service_code": self.cases.synthetic_seed.SERVICE_CODE,
+                    "reason_code": "pool_redevelopment", "owner_id": desk.actor("sales"),
+                    "due_at": self.cases.iso(desk.now + timedelta(days=5))})
+                return dict(customer=customer, existing=opened.body["id"])
             if scene == "coverage":
                 desk.contract_event(customer, now - timedelta(days=40), now + timedelta(days=325))
             if scene == "restricted":
@@ -240,7 +248,7 @@ class Controls:
                 if scene == "refund":
                     result["adjustment"] = self.refund()
             return result
-        if scene == "excluded":
+        if scene in ("excluded", "sampling"):
             self.start("2030-01-10T00:00:00+00:00")
             self.leads(1, {})
             key = next(reversed(self.inputs.signal_records))
