@@ -247,6 +247,18 @@ class MergedReopenReviewerChangeTests(ReassignedRepairBoard):
     def test_bad_earlier_archive_blocks_even_with_complete_live_ruling(self):
         self.assert_earlier_history_refused(None)
 
+    def test_locked_resume_reads_changed_archive_after_successful_projection(self):
+        archive = common.activity_log_archive_dir(self.log)
+        archive.mkdir()
+        path = archive / "ai-activity-log-20261228T013000000000Z.jsonl.gz"
+        event = {"ts": self.time(-1), "type": "start", "task_id": TASK}
+        path.write_bytes(gzip.compress(json.dumps({**event, "agent": OLD}).encode() + b"\n"))
+        self.assertIsNotNone(merged_acceptance_resume_context(self.state(), self.before))
+        changed = gzip.compress(json.dumps({**event, "agent": REPLACEMENT}).encode() + b"\n")
+        path.write_bytes(changed)
+        self.assert_refused(self.resume, "independently reviewed")
+        self.assertEqual(path.read_bytes(), changed)
+
     def assert_earlier_history_refused(self, events):
         archive = common.activity_log_archive_dir(self.log)
         archive.mkdir()
