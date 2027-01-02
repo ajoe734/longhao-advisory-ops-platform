@@ -204,7 +204,7 @@ test("S12.2 claims from listed records, survives a lost answer, and is returned 
   assert.ok(!review.region("裁定歸屬"));
 });
 
-test("S12.2 lists an unconfirmed deal, a dispute and a refund of the original batch", async t => {
+test("S12.2 lists an unconfirmed deal and freezes a disputed one", async t => {
   const server = await host(t);
   const deal = await server.control("deal", true);
   const ui = await open(t, server, deal.seller, deal.path);
@@ -219,6 +219,12 @@ test("S12.2 lists an unconfirmed deal, a dispute and a refund of the original ba
   review.fill(ruling().querySelector('select[name="decision"]'), "dispute");
   await review.click("送出裁定", ruling);
   await review.see(/爭議中.*有爭議的獎金已凍結。客戶服務不中止/s);
+});
+
+test("S12.2 shows a refund beside the original deal and batch", async t => {
+  const server = await host(t);
+  const deal = await server.control("deal", false);
+  await server.control("claim");
   await server.control("approve");
   const amount = await server.control("refund");
   const after = await open(t, server, "sales-supervisor", deal.path);
@@ -267,7 +273,7 @@ test("S12.4 separates served, lapsed and held customers, and one claim opens one
   await until(() => ui.button("有效自助客戶 1") && ui.button("待再開發 1") && ui.button("受限待處理 1"));
   await ui.click("受限待處理 1");
   await ui.see(/受限（不可促銷）/);
-  assert.doesNotMatch(ui.text(), /aml|AML|投訴/);
+  assert.doesNotMatch(ui.document.querySelector(".m11-panel").textContent, /aml|申訴|退款|法遵/i);
   await ui.click("有效自助客戶 1");
   await ui.see(/官網自助，公司維護.*已結束.*合併後仍有涵蓋，不可回收為流失/s);
 
@@ -299,7 +305,7 @@ test("S12.4 separates served, lapsed and held customers, and one claim opens one
   assert.equal(made[0].body.source_pool_entry_id, pool.lapsed);
 });
 
-test("S12.4 lets a supervisor preview a draft policy only, then return a named customer under an approved one", async t => {
+test("S12.4 previews an approved policy, then returns only the customer the supervisor named", async t => {
   const server = await host(t);
   await server.control("lapsing");
   const ui = await open(t, server, "sales-supervisor", "/ownership/pool");

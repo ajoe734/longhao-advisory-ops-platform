@@ -6,6 +6,7 @@ and the contract events M11 consumes. They use the same commands as the UC-12 be
 from datetime import datetime, timedelta, timezone
 import json
 import sys
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -82,8 +83,8 @@ class Controls:
         served = onboard_customer(desk, seed_configuration(desk), "member-a", "合成客戶甲", "+886900000101")["customer_id"]
         desk.contract_event(served, now - timedelta(days=40), now - timedelta(days=10))
         ids = {}
-        for key, member in (("lapsed", "member-b"), ("held", "member-c")):
-            customer = desk.customer(member, f"合成客戶{key}")
+        # The held customer is known to M11 only, so nothing but the list can name them.
+        for key, customer in (("lapsed", desk.customer("member-b", "合成客戶乙")), ("held", str(uuid4()))):
             desk.contract_event(customer, now - timedelta(days=40), now - timedelta(days=10))
             ids[key], = [row["id"] for row in desk.entries(customer)]
             if key == "held":
@@ -91,15 +92,19 @@ class Controls:
         return ids
 
     def lapsing(self):
+        """A lapsed customer whom a salesperson has kept since before the time the page evaluates."""
         desk, now = self.desk, utc()
+        consumer = desk.world.modules["M11"].consumer
+        clocks = [(row, row._clock) for row in (desk.m11, consumer) if hasattr(row, "_clock")]
+        for row, _clock in clocks:
+            row._clock = lambda: now - timedelta(hours=2)
         desk.policy()
         customer = desk.customer()
         desk.contract_event(customer, now - timedelta(days=40), now - timedelta(days=10))
-        # Kept by a salesperson since before the chosen evaluation time.
-        desk.m11._clock = lambda: now - timedelta(days=5)
+        desk.m11._clock = lambda: now - timedelta(hours=1)
         desk.assign(customer, "sales")
-        del desk.m11._clock
-        desk.m11._clock = utc
+        for row, clock in clocks:
+            row._clock = clock
 
 
 with TestClient(create_app(runtime)) as client:
