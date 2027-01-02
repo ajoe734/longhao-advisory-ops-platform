@@ -56,33 +56,43 @@ def _unique_log_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _reopen_activity(task: dict[str, Any], log: Path) -> list[dict[str, Any]]:
-    """Read just this task's decisions, including the tail duplicated by log rotation."""
-    kinds = {"acceptance_review_resolved", "reassign", "candidate_handoff",
+    """Include owners before the ruling, even when their worker receipts have expired."""
+    kinds = {"acceptance_review_resolved", "assign", "reassign", "start", "progress", "candidate_handoff",
              "candidate_approved", "candidate_reconciled"}
     needle = json.dumps(task["id"], ensure_ascii=False).encode("utf-8")
     event_names = tuple(f'"{kind}"'.encode() for kind in kinds)
     rows: list[dict[str, Any]] = []
     try:
         with common.hold_jsonl_lock(log):
-            archives = common.activity_log_archive_dir(log).glob(f"{log.stem}-*{log.suffix}.gz")
-            for path in [log, *sorted(archives, reverse=True)]:
+            # glob can silently omit an unreadable directory. Only an absent
+            # archive directory is normal for a log that has never rotated.
+            try:
+                archives = sorted(path for path in common.activity_log_archive_dir(log).iterdir()
+                                  if path.match(f"{log.stem}-*{log.suffix}.gz"))
+            except FileNotFoundError:
+                archives = []
+            for path in [*archives, log]:
                 segment = []
                 with (path.open("rb") if path == log else gzip.open(path, "rb")) as stream:
+                    if path != log and not stream.peek(1):
+                        return []
                     for line in stream:
-                        if needle not in line or not line.endswith(b"\n") or not any(k in line for k in event_names):
+                        if not line.endswith(b"\n"):
+                            return []
+                        if needle not in line or not any(k in line for k in event_names):
                             continue
                         row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_log_fields)
                         if not isinstance(row, dict):
                             return []
                         if row.get("task_id") == task["id"] and row.get("type") in kinds:
                             segment.append(row)
-                # The live file retains an overlapping suffix of the preceding archive.
-                if rows and rows[0] in segment:
-                    segment = segment[:segment.index(rows[0])]
-                rows[:0] = segment
-                if any(row.get("type") == "acceptance_review_resolved"
-                       and row.get("ts") == task["acceptance_review_request"].get("resolved_at") for row in segment):
-                    break
+                # Rotation copies a suffix. A single repeated event elsewhere
+                # in the archive must never hide the owners recorded after it.
+                for overlap in range(min(len(rows), len(segment)), 0, -1):
+                    if rows[-overlap] == segment[0] and rows[-overlap:] == segment[:overlap]:
+                        segment = segment[overlap:]
+                        break
+                rows.extend(segment)
     except (OSError, ValueError, TypeError, EOFError, zlib.error):
         return []
     return rows

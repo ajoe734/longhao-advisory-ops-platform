@@ -869,8 +869,19 @@ def _verified_replacement_review(
             if at == resolved and actor == request["reviewer"] and event.get("request") == request:
                 ruled = True
             continue
+        if kind == "assign":
+            # command_assign records the owner only in this generated message.
+            # It can disqualify a former owner, never prove a reviewer change.
+            assignment = re.fullmatch(rf"Assigned {re.escape(task['id'])} to (.+?) with reviewer .+",
+                                      str(event.get("message") or ""))
+            if not assignment:
+                return False
+            owners.append(assignment[1])
+            continue
         if kind == "reassign":
             owners.append(event.get("owner"))
+            if "previous_owner" in event:
+                owners.append(event["previous_owner"])
             if ruled and at <= approved:
                 if at <= resolved or actor != "Supervisor":
                     return False
@@ -878,7 +889,7 @@ def _verified_replacement_review(
                                      and event.get("owner") == handoff["owner"]) else None
                 submitted = reviewed = False
             continue
-        if kind == "candidate_handoff":
+        if kind in {"candidate_handoff", "start", "progress"}:
             owners.append(actor)
         if event.get("candidate_sha") != task["candidate_sha"]:
             continue
