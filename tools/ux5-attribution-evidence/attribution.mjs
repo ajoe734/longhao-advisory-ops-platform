@@ -68,7 +68,7 @@ function locationFor(scene,f) {
   if (["claim","race","self","draftPool","coverage","restricted"].includes(scene))
     return [["claim","race","restricted"].includes(scene)?"sales":manager,"/ownership/pool"];
   if (["refund","undecided"].includes(scene)) return ["commission-operator","/commissions"];
-  if (scene==="entries") return ["commission-approver","/commissions/"+f.month.run];
+  if (scene==="entries") return ["commission-approver","/commissions/"+f.month?.entries?.[0]?.id];
   if (["release","departure"].includes(scene)) return [manager,"/ownership/transfers"];
   if (f.opportunity_id) return [
     scene==="denied"?f.other:scene==="tenant"?"other-tenant":
@@ -85,7 +85,13 @@ const noAward = c => c.before.M12===c.after.M12 && c.before.conversions===c.afte
 const textAt = (shot,...words) => words.every(word=>shot.text.includes(word));
 const checksFor = {
   "UX5-UC-12-B-N01-1":"context","UX5-UC-12-B-N01-2":"miss","UX5-UC-12-C-E02":"payment","S12.2-state-1":"payment",
-  "S12.1-state-1":"preview","S12.1-action-2":"assign",
+  "S12.1-state-1":"exclusion","S12.1-action-2":"partial",
+  "UX5-UC-12-C-N01-3":"decision","S12.2-action-3":"decision","S12.2-state-2":"decision",
+  "UX5-UC-12-C-N01-4":"ownership","S12.2-action-4":"entries",
+  "UX5-UC-12-A-N01-3":"allocation","UX5-UC-12-B-E01":"stop",
+  "UX5-UC-12-E-E01":"compare","S12.3-action-2":"compare",
+  "UX5-UC-12-F-E03":"restricted","S12.4-state-4":"restricted",
+  "S12.3-state-2":"early",
   "UX5-UC-12-A-E02":"capacity","S12.1-state-2":"capacity",
   "UX5-UC-12-E-E02":"sample","UX5-UC-12-E-N01-5":"schedule",
   "UX5-UC-12-B-N01-3":"contact", "S12.1-action-4":"contact",
@@ -112,20 +118,21 @@ export function assess(item,t,traces={}) {
     c.method==="GET" && c.status===200 && c.via===via);
   const last = (...args)=>response(reads(...args).at(-1));
   const visible = (...words)=>textAt(shot,...words);
-  check("同一角色、路由與可見錨點",()=>shot.role===role && shot.path===path && shots.every((s,i)=>
-    (s.path===path || (scene==="returnList" && s.path===board)) &&
-    s.role===(decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
+  check("同一角色、路由與可見錨點",()=>shot.role===role && (shot.path===path || scene==="returnList" && shot.path===board) && shots.every((s,i)=>
+    (s.path===path || (scene==="early" && i<2 && s.path===detail(f.rows[i])) || (scene==="returnList" && s.path===board)) &&
+    s.role===(scene==="early" && i<2?f.sellers[i]:decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
     (i===0 || s.through>=shots[i-1].through) &&
     s.locale==="zh-TW" && s.lang==="zh-Hant" && s.zone==="Asia/Taipei" && s.exposed &&
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
     s.through>0 && s.through<=calls.length));
+  check("原生瀏覽器繁中驗證訊息",()=>shots.every(s=>/請.*(填|輸入)/.test(s.nativeMessage)));
   check("畫面 HTTP 與身分",()=>ui.some(c=>c.role===role) && calls.every(c=>uuid(c.actor) &&
     (c.role===manager || c.role==="sales-supervisor-2" ? c.roles.includes("sales_supervisor") :
       !["sales","sales-2","other-tenant"].includes(c.role) || c.roles.includes("sales")) &&
     t.people.some(p=>p.key===c.role && p.actor_id===c.actor && same(p.roles,c.roles) && c.roles.length) &&
     Number.isInteger(c.status) && typeof c.raw==="string" && c.headers));
   check("寫入原件與副作用快照",()=>posts.every(c=>uuid(c.key?.split(":").at(-1)) &&
-    (c.match || c.path==="/api/v1/ownership/pool-evaluations") && body(c) &&
+    (c.match || ["/api/v1/ownership/pool-evaluations","/api/v1/commissions/adjustments","/api/v1/commissions/preview"].includes(c.path)) && body(c) &&
     ["M10","M11","M12","inbox","conversions"].every(k=>[c.before,c.after].every(x=>/^[a-f0-9]{64}$/.test(x[k])))));
   check("畫面無例外",()=>!t.errors.length && !t.failure);
   if (["contact","miss","unknown","rule","schedule","sample","assign","capacity","outage",
@@ -150,8 +157,109 @@ export function assess(item,t,traces={}) {
   const writeCase = (row,v,status) => row.path===endpoint(f) && row.role===f.seller && row.via==="ui" &&
     row.match==='"'+v+'"' && row.status===status && body(row).action==="record_outcome" &&
     (status!==200 || version(response(row),v+1));
-  if (!mode) {
+  const blocked=why=>result("failed",role+" "+path+"，"+why+"。待核 "+expected);
+  if(!mode) {
+    if(scene==="coverage" && a?.via==="ui" && a.role===manager && a.status===403 &&
+       a.path==="/api/v1/ownership/pool-evaluations" && visible("沒有權限執行政策預演"))
+      return key==="S12.4-action-2"?pending("預演 403 後未執行確認回收"):blocked("政策預演 HTTP 403");
+    if(scene==="draftPool" && ui.some(c=>c.status===404 && c.path.endsWith("/company-pool-policies/current")) &&
+       visible("沒有權限讀取目前公司 Pool 政策")) return blocked("讀取政策 HTTP 404，畫面誤示沒有權限，預演不可用");
+    if(scene==="deal" && a?.status===201 && a.via==="ui" && shots.some(s=>
+      ["contract_id","finance_transaction_ref","sales_activity_ids"].every(name=>s.inputs?.some(x=>x.name===name && x.editable))))
+      return key==="S12.2-state-5"?pending("尚未驗證裁定轉交"):blocked("認領表單要求手填交易、財務與活動編號");
+    if(scene==="promise" && a?.path==="/api/v1"+detail(f)+"/activities" && body(a).promise_review==="compliance" &&
+      shot.controls?.some(x=>x.name==="activity_type") && !shot.controls.some(x=>x.name==="promise_review"))
+      return blocked("記錄活動表單無 promise_review，合規送審 API 回 "+a.status);
+    if(scene==="reject" && b?.status===200 && response(b).state==="rejected" &&
+       shots[3]?.controls?.some(x=>x.name==="decision") && visible("已駁回"))
+      return blocked("裁定只有核准、駁回、列爭議，駁回後未進補證");
+    if(scene==="claim" && key!=="F-E05" && a?.status===201 && visible(f.customer,"claimed") &&
+      shot.controls && !shot.controls.some(x=>x.href?.includes("/crm/opportunities") || x.name.includes("開啟機會")))
+      return blocked("認領後公司名單沒有連至原案或新機會的控制項");
+    if(scene==="undecided" && a?.via==="ui" && body(a).policy_id===f.policy_id && shot.role==="commission-approver" &&
+      shot.controls?.some(x=>x.name==="建立草案") && !shot.enabled.includes("開始核定"))
+      return blocked("試算 HTTP "+a.status+"，核定人頁面無載入既有政策的入口");
+    if(scene==="correct" && a?.status===200 && body(a).action==="reclassify" &&
+       last(endpoint(f),role,"probe").reclassified && !shot.enabled.includes("送更正覆核"))
+      return blocked("更正分類直接生效，未經獨立覆核");
     return pending("尚未核對完整操作與回讀");
+  } else if (mode==="interested") {
+    if(!a) return pending("未送出需求");
+    check("實際回覆時間、通路及需求",()=>writeCase(a,1,200) && body(a).channel==="phone" &&
+      body(a).outcome==="interested" && Date.parse(body(a).contacted_at) && response(a).need_confirmed &&
+      body(a).need_summary==="客戶要求投資評估" && textAt(shots[1],body(a).need_summary));
+    check("送需求評估並回讀",()=>posts.length===2 && b.role===role && b.via==="ui" && b.path===endpoint(f) &&
+      b.status===200 && b.match==='"2"' && body(b).action==="request_assessment" && visible("已送需求評估") &&
+      version(last(endpoint(f),role,"probe"),3) && last(endpoint(f),role,"probe").assessment_requested_at);
+  } else if (mode==="decline" || mode==="stop") {
+    if(!a) return pending("未送出結案");
+    const row=()=>last(endpoint(f),role,"probe");
+    check("拒絕或撤回結案",()=>posts.length===1 && a.via==="ui" && a.role===role && a.path===endpoint(f) &&
+      a.status===200 && a.match==='"1"' && body(a).action==="close_failed" && version(response(a),2) &&
+      body(a).outcome===(mode==="stop"?"withdrawn":"declined") && row().failure_reason===body(a).outcome &&
+      row().opportunity.state==="lost" && visible(mode==="stop"?"客戶要求停止聯絡":"客戶拒絕") && !shot.enabled.includes(save));
+    if(mode==="stop") check("撤回時間與停止聯絡",()=>row().outreach_exclusion && row().withdrawn_at &&
+      Date.parse(body(a).withdrawn_at)===Date.parse(row().withdrawn_at));
+  } else if(mode==="decision" || mode==="ownership") {
+    if(!b) return pending("未執行主管裁定");
+    const dispute=scene==="dispute";
+    check("原案業務提出來源與事前活動",()=>a.role===f.seller && a.via==="ui" && a.status===201 &&
+      a.path==="/api/v1"+detail(f)+"/conversion-claims" && body(a).application_id===f.application_id &&
+      body(a).finance_transaction_ref===f.payment_id && body(a).sales_activity_ids.includes(f.activity_id) &&
+      body(a).claimed_salesperson_id===a.actor && response(a).state==="claimed" &&
+      response(reads(endpoint(f))[0]).conversion.allowed_actions.includes("decide_conversion") && textAt(shots[3],"已認領","送出裁定"));
+    const decisions=dispute?["dispute","approve"]:["approve"];
+    check("同一主管逐版裁定與讀回",()=>posts.length===1+decisions.length && decisions.every((action,i)=>{
+      const r=posts[i+1],state=action==="approve"?"approved":"disputed";
+      const row=response(reads(endpoint(f),manager,"probe")[i]);
+      return r.via==="ui" && r.role===manager && r.actor!==a.actor && r.status===200 &&
+        r.path==="/api/v1/crm/conversions/"+response(a).id+"/decision" && r.match==='"'+(i+1)+'"' &&
+        body(r).decision===action && body(r).causality_evidence_asset_id===f.ruling.causality_evidence_asset_id &&
+        response(r).state===state && row.conversion.id===response(a).id && row.conversion.state===state &&
+        row.conversion.version===i+2 && r.before.M12===r.after.M12 && textAt(shots[i+4],i===0 && dispute?"有爭議":"已核准");
+    }));
+    check("歸屬與促成人",()=>last(endpoint(f)).opportunity.state==="converted" &&
+      last(endpoint(f)).facilitator_id===a.actor && visible("核准歸因："+a.actor.slice(0,8)));
+    if(mode==="ownership") check("舊任歷史與現任有效歸屬",()=>{
+      const [old,current]=reads(history(f),manager,"probe").map(response);
+      return old.items.length && old.items.every(x=>current.items.some(y=>y.id===x.id)) &&
+        current.items.some(x=>x.salesperson_id===a.actor && x.state==="active") && visible("促成人","承辦");
+    });
+    if(key==="S12.2-action-3") check("財會接收版本與交易來源",()=>posts.at(-1).before.inbox!==posts.at(-1).after.inbox);
+    else if(dispute) check("可見爭議計獎凍結",()=>textAt(shots[4],"凍結") && b.after.counts.entries===0);
+  } else if(mode==="partial" || mode==="exclusion") {
+    if(!a || !shots[2]) return pending("未展開排除或送分派");
+    check("排除客戶、原因與篩選說明",()=>response(reads(source)[0]).preview.some(x=>x.signal_id===f.excluded &&
+      x.reason!=="eligible") && textAt(shots[2],f.excluded.slice(0,8),"沒有依據") && textAt(shots[3],"必要條件","排除條件"));
+    if(mode==="partial") check("六筆分派及一筆未派理由與凍結批次",()=>a.via==="ui" && a.path===source+"/generations" &&
+      a.role===manager && a.match==='"1"' && body(a).number===1 && a.status===201 && noAward(a) &&
+      visible("已處理 7 筆，分派 6 筆。") && response(a).decisions.some(x=>x.signal_id===f.excluded && !x.opportunity_id && x.reason!=="eligible") &&
+      last(source+"/cohorts",manager,"probe").cohorts.some(x=>x.assigned===6 && response(a).decisions.filter(r=>r.opportunity_id).every(r=>x.opportunity_ids.includes(r.opportunity_id))));
+    else check("調整可用容量",()=>shots[0].inputs.some(x=>x.name==="capacity" && x.editable));
+  } else if(mode==="compare") {
+    if(reads(source+"/cohorts").length<2) return pending("尚未取得同條件的第二批");
+    check("改價與活動同變時排除比較",()=>!response(reads(source+"/cohorts")[0]).comparisons.length &&
+      textAt(shots[2],"新活動","目前缺少相同方案"));
+    check("同月方案客群活動與觀察期",()=>last(source+"/cohorts").comparisons.some(x=>x.baseline_number===1 &&
+      x.current_number===2 && visible(x.month,x.segment,x.campaign,"v1 → v2") &&
+      [1,2].every(n=>last(source+"/cohorts").cohorts.some(r=>r.rule_number===n && !r.immature &&
+        ["month","segment","campaign","offer"].every(k=>r[k]===x[k])))));
+    if(key==="S12.3-action-2") check("顯示價格及分派差異",()=>visible("價格","分派差異"));
+  } else if(mode==="entries") {
+    if(!ui.some(r=>r.path.includes("/commissions/entries"))) return pending("明細未查詢");
+    check("明細連原批次、收受人及金額",()=>ui.some(r=>r.status===200 && r.path.includes("/commissions/entries") &&
+      response(r).items.some(x=>x.id===f.month.entries[0].id && x.run_id===f.month.run && visible(x.id,x.run_id,x.amount.amount))));
+    check("試算、核准、發放、沖回分列",()=>visible("試算","核准","發放","沖回"));
+  } else if(mode==="restricted") {
+    if(!a) return pending("未完成解除後認領");
+    check("受限時不可領，解除再查可領",()=>!shots[0].enabled.includes("認領") && textAt(shots[0],f.customer,"受限") &&
+      shots[1].enabled.includes("認領") && a.status===201 && a.via==="ui" && a.role==="sales" && noAward(a) &&
+      last(history(f),manager,"probe").items.some(x=>x.salesperson_id===a.actor && x.state==="active") && visible(f.customer,"claimed"));
+    check("重新確認聯絡目的與服務狀態",()=>textAt(shots[1],"聯絡目的","服務狀態"));
+  } else if(mode==="early") {
+    if(posts.length!==2) return pending("尚未記錄同批未接通及拒絕");
+    check("未成熟批次不作最終排名",()=>last(source+"/cohorts").cohorts.some(x=>x.immature===6 && x.success_rate===null &&
+      x.successes===0 && f.rows.every(y=>x.opportunity_ids.includes(y.opportunity_id))) && visible("不可計算","觀察期"));
   } else if (mode==="context") {
     check("入選事實及上次互動",()=>textAt(shots[0],"入選依據","需求與服務差距","上次聯絡","尚未聯絡","待聯絡") &&
       shots[0].anchor.includes("待聯絡") && version(response(reads(endpoint(f))[0]),1) &&
@@ -244,8 +352,13 @@ export function assess(item,t,traces={}) {
       last(source+"/cohorts",manager,"probe").cohorts.some(x=>x.rule_number===1 && x.assigned===6 &&
         x.opportunity_ids.includes(f.opportunity_id) && x.valid_demand===0 && x.successes===0));
   } else if (mode==="contact") {
+    if(scene==="returnList") {
+      if(!a) return pending("未從清單開啟原案");
+      check("從清單開啟並返回同一列",()=>shots[0].path===board && shots[1].path===path && shot.path===board &&
+        [shots[0],shot].every(s=>s.controls.some(x=>x.href==="#"+path)) && reads(source).length>=2);
+    }
     check("暫緩與原案約定",()=>posts.length===1 && writeCase(a,1,200) && body(a).outcome==="deferred" &&
-      visible("等客戶回覆","約定時間","客戶約定下週再談") && version(last(endpoint(f)),2) &&
+      textAt(scene==="returnList"?shots[2]:shot,"等客戶回覆","約定時間","客戶約定下週再談") && version(last(endpoint(f)),2) &&
       last(endpoint(f)).next_step==="客戶約定下週再談" &&
       Date.parse(body(a).next_step_due_at)===Date.parse(last(endpoint(f)).next_step_due_at));
   } else if (mode==="mature") {
@@ -254,7 +367,7 @@ export function assess(item,t,traces={}) {
         r.immature===0 && r.successes===0 && r.assigned_from && r.assigned_through &&
         new Set(r.opportunity_ids).size===6 && f.rows.length===6 &&
         f.rows.every(x=>r.opportunity_ids.includes(x.opportunity_id) && visible(x.opportunity_id.slice(0,8)))));
-  } else if (mode==="assign") {
+  } else if (mode==="assign" || mode==="allocation") {
     check("六筆唯一分派",()=>posts.length===1 && a.via==="ui" && a.path===source+"/generations" &&
       a.role===manager && a.status===201 && a.match==='"1"' && body(a).number===1 &&
       visible("已處理 6 筆，分派 6 筆。","已分派 6 筆") && noAward(a) && response(a).decisions.length===6 &&
@@ -269,10 +382,15 @@ export function assess(item,t,traces={}) {
       visible("試算結果","沒有分派") && response(b).status==="simulated" &&
       last(source,manager,"probe").active_rule===1 && !last(source,manager,"probe").decisions.length);
   } else if (mode==="outage") {
-    check("讀取失敗停送並恢復",()=>!posts.length && textAt(shots[0],"候選數不可計算","待派 不可計算") &&
-      !shots[0].enabled.includes("產生名單並公平分派") && response(reads(source)[0]).feed_state==="unavailable" &&
+    if(shots.length<3) return pending("未操作故障前分派草稿或恢復");
+    check("重載保留原批次未送分派預覽",()=>[shots[0],shot].every(s=>s.enabled.includes("產生名單並公平分派")) &&
+      same(response(reads(source)[0]).preview.map(x=>x.signal_id),last(source).preview.map(x=>x.signal_id)));
+    check("讀取失敗停送並恢復",()=>!posts.length && textAt(shots[1],"候選數不可計算","待派 不可計算") &&
+      !shots[1].enabled.includes("產生名單並公平分派") && response(reads(source)[1]).feed_state==="unavailable" &&
       visible("可分派 6 筆","待派 6") && last(source).preview.length===6 && last(source).active_rule===1);
   } else {
+    if(mode==="claim" && !item.expect) check("認領建立具體機會及顯示負責人",()=>uuid(response(a).opportunity_id) &&
+      shot.controls.some(x=>x.href==="#/crm/opportunities/"+response(a).opportunity_id) && visible(a.actor.slice(0,8)));
     const entry = ()=>response(ui.find(r=>r.path.split("?")[0]===pool && r.role==="sales")).items.find(x=>x.customer_id===f.customer);
     check("原可用版本及唯一認領",()=>posts.length===(mode==="race"?2:1) && entry().state==="available" &&
       a.via==="ui" && a.role==="sales" && a.status===201 && a.match==='"'+entry().version+'"' &&
@@ -301,8 +419,8 @@ export function summarize(traces) {
     return {...assess(item,t,traces),trace:item.scene+".json",
       evidence:[item.scene,...dependencies[item.id]??[]].map(name=>{
         const {shots,calls,setup}=traces[name];
-        return {name,preparation:setup?.map(s=>s.control),screens:shots.map(s=>[s.role,s.path,s.anchor]),
-          http:calls.map(c=>[c.via,c.role,c.method,c.path,c.match,c.status])};
+        return {name,preparation:setup?.map(s=>s.control)??[],screens:shots.map(s=>[s.role,s.path,s.anchor]),
+          http:calls.map(c=>[c.via,c.role,c.method,c.path,c.match??null,c.status])};
       }),pictures:[item.scene,...dependencies[item.id]??[]].flatMap(name=>traces[name].shots.map(s=>s.file))};
   });
   const count = status=>results.filter(x=>x.status===status).length;
@@ -459,6 +577,21 @@ async function exercise(browser,python,dir,t) {
   const click=(root,name)=>root.getByRole("button",{name,exact:true}).click();
   const see=(root,label)=>root.getByText(label,{exact:false}).first().waitFor();
   const taipei=days=>new Date(Date.now()+(days*24+8)*3600000).toISOString().slice(0,16);
+  async function submit(tab,area,name) {
+    const sent=tab.waitForResponse(r=>r.request().method()==="POST").catch(()=>null);
+    await click(area,name);
+    const res=await sent;
+    if(!res) throw new Error(name+" 未取得 POST");
+    await res.finished();
+    await tab.waitForLoadState("networkidle");
+  }
+  async function closeCase(tab,outcome) {
+    const area=tab.locator('form[aria-label="結束本次機會"]');
+    await area.locator("select").selectOption(outcome);
+    if(outcome==="withdrawn") await area.locator("input").fill(taipei(0));
+    await click(area,"檢查結束機會");
+    await submit(tab,tab,"確認結束本次機會");
+  }
   try {
     const f=t.fixture=await control("prepare",scene);
     const info=response(await api.send({method:"GET",path:"/internal/platform/dev-identities",headers:{},body:null}));
@@ -466,17 +599,53 @@ async function exercise(browser,python,dir,t) {
     t.tenant=info.tenant_id;
     t.people=people.map(({key,roles,actor_id})=>({key,roles,actor_id}));
     const [role,path]=locationFor(scene,f);
-    page=await open(scene==="schedule"?manager:role,path);
-    if(["assign","preview","capacity","outage"].includes(scene)) {
+    if(scene==="early") {
+      for(const [i,row] of f.rows.slice(0,2).entries()) {
+        page=await open(f.sellers[i],detail(row));
+        if(i===0) {
+          const form=page.locator('[aria-label="聯絡結果"]');
+          await form.locator("select").first().selectOption("unreachable");
+          await form.getByLabel(/^下一步/).fill("同批未接通");
+          await submit(page,form,save);
+        } else await closeCase(page,"declined");
+        await capture(page,i?"客戶拒絕":"同批未接通");
+        await probe(f.sellers[i],endpoint(row));
+      }
+    }
+    page=await open(scene==="schedule"?manager:role,scene==="returnList"?board:path);
+    if(["assign","preview","capacity","outage","excluded"].includes(scene)) {
       const area=page.locator('[aria-label="機會來源清單"]');
       if(scene==="outage") {
+        await click(area,"預覽可分派名單");
+        await capture(page,"可分派 6 筆");
+        await control("feed",true);
+        await page.reload({waitUntil:"networkidle"});
         await capture(page,"候選數不可計算");
         await control("feed",false);
         await click(area,"重新載入");
       }
-      await click(area,"預覽可分派名單");
-      await see(area,"可分派 6 筆");
+      if(scene!=="outage") {
+        await click(area,"預覽可分派名單");
+        await see(area,"可分派 6 筆");
+      } else await see(area,"待派 6");
       await capture(page,"可分派 6 筆");
+      if(scene==="excluded") {
+        await click(area,"查看排除原因");
+        const drawer=page.getByRole("dialog");
+        await capture(page,"排除與暫緩原因");
+        const group=drawer.locator("button[aria-expanded]").first();
+        if(await group.isVisible()) {
+          await group.click();
+          await capture(page,"負責");
+        }
+        await click(drawer,"關閉");
+        await area.getByRole("button",{name:"篩選說明"}).first().click();
+        await capture(page,"必要條件");
+        await click(drawer,"關閉");
+        await submit(page,area,"產生名單並公平分派");
+        await capture(page,"已處理");
+        await probe(manager,source+"/cohorts");
+      }
       if(scene==="capacity") {
         await click(area,"產生名單並公平分派");
         await see(page,"目前沒有可承接的業務");
@@ -501,14 +670,21 @@ async function exercise(browser,python,dir,t) {
       await capture(page,scene==="tenant"?"此機會不存在":"此資源超出你的授權範圍");
       await probe(role,endpoint(f),{action:"record_outcome",outcome:"unreachable",next_step:"明天再撥"},1);
       await probe(f.seller,endpoint(f));
-    } else if(["contact","miss","unknown","promise"].includes(scene)) {
+    } else if(["contact","miss","unknown","promise","interested","decline","stop","correct","returnList"].includes(scene)) {
       const form=tab=>tab.locator('[aria-label="聯絡結果"]');
       const fill=async(tab,msg,outcome="unreachable")=>{
         const area=form(tab);
         await area.locator("select").first().selectOption(outcome);
         await area.getByLabel(/^下一步/).fill(msg);
       };
-      await capture(page,"待聯絡");
+      if(scene==="returnList") {
+        const link=page.locator('a[href="#'+path+'"]').first();
+        await capture(page,"開啟 "+f.opportunity_id.slice(0,8));
+        if(!await link.isVisible()) return;
+        await link.click();
+        await see(page,"儲存聯絡結果");
+      }
+      await capture(page,scene==="promise"?"記錄活動":"待聯絡");
       if(scene==="unknown") {
         await fill(page,"明天再撥");
         const other=await open(role,path);
@@ -527,7 +703,33 @@ async function exercise(browser,python,dir,t) {
         await page.getByRole("button",{name:"查詢原筆"}).waitFor({state:"hidden"});
         await see(page,"明天再撥");
         await capture(page,"明天再撥");
-      } else if(scene==="contact") {
+      } else if(scene==="interested") {
+        await fill(page,"安排評估","interested");
+        await form(page).getByLabel(/^聯絡時間/).fill(taipei(0));
+        await form(page).getByLabel(/^通路/).selectOption("phone");
+        await form(page).getByLabel(/^主要需求/).fill("客戶要求投資評估");
+        await submit(page,form(page),save);
+        await capture(page,"客戶要求投資評估");
+        if(await page.getByRole("button",{name:"送需求評估"}).isEnabled()) {
+          await submit(page,page,"送需求評估");
+          await capture(page,"已送需求評估");
+        }
+      } else if(scene==="decline" || scene==="stop") {
+        await closeCase(page,scene==="stop"?"withdrawn":"declined");
+        if(scene==="stop") await control("consent",f.customer,false);
+        await page.reload({waitUntil:"networkidle"});
+        await capture(page,scene==="stop"?"客戶要求停止聯絡":"客戶拒絕");
+      } else if(scene==="correct") {
+        const correction=page.locator('form[aria-label="更正分類"]');
+        if(await correction.isVisible()) {
+          await correction.locator("select").selectOption("source_corrected");
+          await correction.locator("input").fill("重複來源事件");
+          await click(correction,"檢查更正分類");
+          await submit(page,page,"確認結束本次機會");
+          await capture(page,"分類已更正");
+          await probe(manager,source+"/cohorts");
+        }
+      } else if(scene==="contact" || scene==="returnList") {
         await fill(page,"客戶約定下週再談","deferred");
         await form(page).getByLabel(/^約定再接洽時間/).fill(taipei(7));
         await click(form(page),save);
@@ -544,9 +746,18 @@ async function exercise(browser,python,dir,t) {
         }
         await probe(manager,source+"/cohorts");
       } else {
-        await probe(role,endpoint(f),{action:"recommend",terms:"加送專屬投組"},1);
+        await probe(role,"/api/v1"+detail(f)+"/activities",{
+          activity_type:"meeting",occurred_at:new Date().toISOString(),activity_evidence_asset_id:f.evidence,
+          customer_response_evidence_id:f.evidence,needs_summary:"超出報價的承諾",next_action:"覆核",
+          next_action_due_at:new Date(Date.now()+86400000).toISOString(),outcome:"proposal_requested",promise_review:"compliance"
+        },1);
       }
       await probe(role,endpoint(f));
+      if(scene==="returnList") {
+        await page.goBack();
+        await page.locator('[aria-label="機會來源清單"]').waitFor();
+        await capture(page,"開啟 "+f.opportunity_id.slice(0,8));
+      }
     } else if(["rule","sample","schedule"].includes(scene)) {
       await click(page,"建立下一版草稿");
       const form=page.locator("form.m10-source-form"), article=page.locator('article[aria-label="規則 v2"]');
@@ -591,13 +802,18 @@ async function exercise(browser,python,dir,t) {
         }
       }
       await probe(role,source);
-    } else if(["mature","early","small"].includes(scene)) {
+    } else if(["mature","early","small","compare"].includes(scene)) {
       const report=page.locator('[aria-label="原型 07 業務績效與篩選品質"]');
       await see(report,"樣本／分母");
       await capture(page,"樣本／分母");
       await report.locator("summary").first().click();
       await capture(page,"下鑽");
       await capture(page,"規則版本比較");
+      if(scene==="compare") {
+        await control("comparable");
+        await page.reload({waitUntil:"networkidle"});
+        await capture(page,"v1 → v2");
+      }
     } else if(["claim","race"].includes(scene)) {
       const second=scene==="race"?await open("sales-2",path):null;
       await capture(page,"首次聯絡期限");
@@ -624,12 +840,53 @@ async function exercise(browser,python,dir,t) {
       await capture(page,scene==="coverage"?"沒有權限執行政策預演":"沒有權限讀取目前公司 Pool 政策");
       await probe(manager,history(f));
     } else {
-      if(scene==="departure") {
+      if(scene==="entries") {
+        await click(page,"重新查詢");
+        await page.waitForLoadState("networkidle");
+        await capture(page,f.month.entries[0].id);
+        await probe("commission-operator","/api/v1/commissions/runs/"+f.month.run);
+        return;
+      }
+      if(scene==="refund") {
+        const a=f.adjustment,area=page.locator('[aria-label="建立退款調整"]');
+        const trace="/api/v1/commissions/refunds/"+a.refund+"/trace";
+        await probe(role,trace);
+        for(const [index,value] of [a.entry,a.refund,a.recognition,a.amount,"TWD","confirmed_refund",a.evidence].entries())
+          await area.locator("input").nth(index).fill(String(value));
+        await capture(page,"退款調整");
+        await submit(page,area,"建立調整");
+        await capture(page,"調整已建立");
+        await probe(role,trace);
+        return;
+      }
+      if(scene==="undecided") {
+        const area=page.locator("form").filter({hasText:"試算 A"}).first();
+        for(const [label,value] of [["policy_id",f.policy_id],["期間起",taipei(-1).slice(0,10)],
+          ["期間迄",taipei(1).slice(0,10)],["收入截止時間",taipei(2)]])
+          await area.getByLabel(label).fill(value);
+        await capture(page,"試算 A");
+        await submit(page,area,"試算 A");
+        await capture(page,"試算 A");
+        const approver=await open("commission-approver","/commissions");
+        await capture(approver,"建立草案");
+        await probe("commission-approver","/api/v1/commissions/policies/"+f.policy_id);
+        return;
+      }
+      if(["release","departure"].includes(scene)) {
         await click(page,f.customer);
         await see(page,"維護責任時間軸");
       }
       await capture(page,scene==="departure"?f.customer:scene==="payment"?"收款待確認":f.opportunity_id?"提出轉換認領":"公司");
-      if(scene==="deal") {
+      if(scene==="release") {
+        await probe(manager,history(f));
+        const release=page.getByRole("button",{name:"釋出維護關係"}).first();
+        if(await release.isVisible() && await release.isEnabled()) {
+          await submit(page,page,"釋出維護關係");
+          await capture(page,"維護責任時間軸");
+          await probe(manager,history(f));
+        }
+      }
+      if(["deal","dispute","reject","award"].includes(scene)) {
         const form=page.locator('[aria-labelledby="claim-form"]');
         if(await form.locator('[name="application_id"]').isVisible()) {
           const seller=people.find(x=>x.key===role).actor_id;
@@ -641,9 +898,25 @@ async function exercise(browser,python,dir,t) {
           await click(form,"提出認領");
           await see(page,"申辦查核");
           await capture(page,"申辦查核");
+          if(scene!=="deal") {
+            page=await open(manager,path);
+            await capture(page,"轉換歸因裁定");
+            await probe(manager,history(f));
+            for(const decision of scene==="dispute"?["dispute","approve"]:scene==="reject"?["reject"]:["approve"]) {
+              const area=page.locator('[aria-labelledby="decision-form"]');
+              if(!await area.locator("select").isVisible()) break;
+              await area.locator("select").selectOption(decision);
+              for(const [name,value] of Object.entries(f.ruling))
+                if(name!=="decision" && (decision!=="reject" || name!=="approved_salesperson_id"))
+                  await area.locator('[name="'+name+'"]').fill(value);
+              await submit(page,area,"送出裁定");
+              await page.reload({waitUntil:"networkidle"});
+              await capture(page,"轉換歸因裁定");
+              await probe(manager,endpoint(f));
+            }
+          }
         }
       }
-      if(scene==="refund") await probe("commission-operator","/api/v1/commissions/refunds/"+f.adjustment.refund+"/trace");
       if(f.month) await probe("commission-operator","/api/v1/commissions/runs/"+f.month.run);
       if(scene==="payment") {
         const contract="/api/v1/contracts/"+f.contract_id;
@@ -658,13 +931,15 @@ async function exercise(browser,python,dir,t) {
       if(scene==="restricted") {
         await control("restrict",f.customer,false);
         await page.reload({waitUntil:"networkidle"});
-        await capture(page,"公司");
+        await capture(page,f.customer);
+        const row=page.getByRole("row").filter({hasText:f.customer});
+        if(await row.getByRole("button",{name:"認領"}).isVisible()) {
+          await row.getByLabel("首次聯絡期限").fill(taipei(5));
+          await submit(page,row,"認領");
+          await capture(page,"claimed");
+        }
       }
-      if(scene==="stop") {
-        await control("consent",f.customer,true);
-        await page.reload({waitUntil:"networkidle"});
-        await capture(page,"聯絡");
-      }
+
       if(f.opportunity_id) await probe(manager,"/api/v1"+detail(f));
       if(f.customer) await probe(manager,history(f));
     }

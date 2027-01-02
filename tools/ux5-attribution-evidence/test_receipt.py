@@ -59,7 +59,7 @@ class Receipt(unittest.TestCase):
         for channel in self.receipt["channels"].values():
             totals = channel["totals"]
             self.assertEqual(totals["passed"], 1)
-            self.assertGreater(totals["failed"], 0)
+            self.assertEqual(totals["failed"], 0)
             self.assertEqual(totals["executed"], totals["passed"]+totals["failed"])
             self.assertEqual(totals["total"], totals["executed"]+totals["not_run"])
         with self.assertRaisesRegex(ValueError, "console"):

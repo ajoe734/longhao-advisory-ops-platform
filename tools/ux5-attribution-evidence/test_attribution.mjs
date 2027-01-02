@@ -13,7 +13,7 @@ function mature() {
   return {scene:"mature",errors:[],people:[{key:role,actor_id:actor,roles}],
     fixture:{rows:ids.map(opportunity_id=>({opportunity_id}))},
     shots:[{path:"/crm/funnel",role,anchor:"指派時間",text,x:120,y:250,exposed:true,through:1,
-      locale:"zh-TW",lang:"zh-Hant",zone:"Asia/Taipei",enabled:[]}],
+      nativeMessage:"請填寫這個欄位。",locale:"zh-TW",lang:"zh-Hant",zone:"Asia/Taipei",enabled:[]}],
     calls:[{via:"ui",role,roles,actor,path:"/api/v1/crm/sources/S01/cohorts",method:"GET",headers:{},status:200,
       raw:JSON.stringify({cohorts:[{rule_number:1,denominator:6,assigned:6,immature:0,successes:0,
         assigned_from:"2030-01-10",assigned_through:"2030-01-10",opportunity_ids:ids}]})}]};
@@ -122,6 +122,52 @@ if(process.argv[2]!=="fixture") for(const scene of ["claim","denied","tenant"]) 
     for(const change of mutations) {
       const t=example(scene);change(t);
       assert.equal(assess(item,t).status,"failed",String(change));
+    }
+  });
+}
+
+if(process.argv[2]!=="fixture") {
+  test("缺操作與選單文字不能冒充業務結果",()=>{
+    const t=mature();
+    t.shots[0].text+=" 樣本不足 規則版本比較";
+    t.shots[0].identityMenu="獎金試算員 承諾";
+    for(const id of ["S12.3-state-4","UX5-UC-12-C-N01-5","S12.2-action-4","S12.1-state-5",
+      "UX5-UC-12-B-N01-2","UX5-UC-12-B-N01-3","S12.4-action-3"]) {
+      const item=plan.find(x=>x.id===id);
+      const r=assess(item,{...t,scene:item.scene});
+      assert.equal(r.status,"not_run",id);
+      assert.doesNotMatch(r.reason,/缺少樣本不足|缺少規則版本比較/);
+    }
+    t.shots[0].nativeMessage="Please fill out this field.";
+    assert.equal(assess(row,t).status,"failed");
+  });
+  test("未跑分支不可假借其他情境的通過",()=>{
+    const t=example("claim");
+    assert.equal(assess(plan.find(x=>x.id==="probe-claim"),t).status,"passed");
+    assert.equal(assess(plan.find(x=>x.id==="S12.4-action-3"),t).status,"not_run");
+  });
+  // The historical capture predates native validation logging. Supply a synthetic
+  // locale observation for mutation isolation only. Never reissue its receipt.
+  if(process.env.ATTRIBUTION_REPLAY) for(const scene of [
+    "unknown","race","assign","capacity","payment","miss","contact","sample","schedule","outage","rule"
+  ]) test("原件突變 "+scene,()=>{
+    const t=JSON.parse(readFileSync(join(process.env.ATTRIBUTION_REPLAY,scene+".json")));
+    for(const s of t.shots) s.nativeMessage??="請填寫此欄位";
+    const item={id:"mutation-"+scene,expect:scene};
+    if(scene==="outage") {
+      assert.equal(assess(item,t).status,"not_run");
+      return;
+    }
+    if(scene==="race") t.shots.at(-1).text+=" 重新整理";
+    const good=assess(item,t);
+    assert.equal(good.status,"passed",good.reason);
+    for(const [i,c] of t.calls.entries()) if(c.method==="POST") {
+      for(const field of ["M12","conversions","status","role","match"]) {
+        const changed=structuredClone(t),r=changed.calls[i];
+        if(field==="M12" || field==="conversions") r.after[field]="f".repeat(64);
+        else r[field]=field==="status"?500:null;
+        assert.notEqual(assess(item,changed).status,"passed",scene+" "+i+" "+field);
+      }
     }
   });
 }

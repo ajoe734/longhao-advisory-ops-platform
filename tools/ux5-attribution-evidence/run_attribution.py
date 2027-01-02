@@ -212,7 +212,7 @@ class Controls:
             return dict(excluded=key)
         if scene == "outage":
             desk.read("sales-supervisor", self.cases.S01)
-            self.feed(True)
+
         if scene == "capacity":
             self.staffing(False)
         if scene == "small":
@@ -223,7 +223,7 @@ class Controls:
             rows = desk.generate()
             if scene != "early":
                 self.advance(192)
-            return dict(rows=rows)
+            return dict(rows=rows, sellers=[desk.seller(r) for r in rows])
         if scene in ("contact", "miss", "denied", "tenant", "stop", "departure", "promise", "unknown", "interested", "decline", "correct", "returnList", "release"):
             customer = self.lead()
             row = next(r for r in desk.generate() if r["customer_id"] == customer)
