@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import subprocess
 import sys
 from copy import deepcopy
 from unittest.mock import patch
@@ -11,6 +12,96 @@ import pytest
 import receipt
 import run
 from test_receipt import png, validate, write_json
+
+
+# Like service-flow-dom.mjs, build the real App in memory and answer its GETs
+# via TestClient. No browser, listener, static HTML or hand-written API replies.
+MOUNT = r"""
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { journeyTarget } from "./tests/e2e/ux5_uat/journeys.mjs";
+
+const load = createRequire(resolve("apps/admin/package.json"));
+const { JSDOM } = load("jsdom");
+const [bundle] = await load("vite").build({
+  root: resolve("apps/admin"), configFile: false, logLevel: "error",
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  build: { write: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "App" } },
+});
+const code = bundle.output.find(item => item.type === "chunk").code;
+const lines = createInterface({ input: process.stdin });
+let next = 0;
+const pending = new Map();
+lines.on("line", line => {
+  const { id, ...reply } = JSON.parse(line);
+  pending.get(id)(reply);
+  pending.delete(id);
+});
+const send = data => process.stdout.write(JSON.stringify(data) + "\n");
+const rendered = {};
+for (const [key, view] of Object.entries(JSON.parse(process.argv[1]))) {
+  const { window } = new JSDOM('<div id="root"></div>', {
+    url: "http://localhost" + view.entry, runScripts: "outside-only", pretendToBeVisual: true,
+  });
+  try {
+    Object.assign(window, { Headers, Request, Response, TextEncoder });
+    Object.defineProperty(window, "crypto", { value: crypto });
+    let body;
+    window.fetch = async (input, init = {}) => {
+      const url = new URL(input, window.location.href);
+      const path = url.pathname + url.search;
+      const actor = new Headers(init.headers).get("authorization");
+      const reply = await new Promise(done => {
+        pending.set(++next, done);
+        send({ id: next, method: init.method ?? "GET", origin: url.origin, path, actor });
+      });
+      if (path === view.path && reply.actor === view.actor && reply.status === 200) body = JSON.parse(reply.body);
+      return new Response(reply.body, { status: reply.status, headers: reply.headers });
+    };
+    window.eval(code);
+    for (let attempt = 0; attempt < 250; attempt++) {
+      await delay(10);
+      if (!body) continue;
+      const find = expand => journeyTarget({ key, ref: view.ref, body, expand }, window.document);
+      if (key === "E2E-02" && !find(false)) find(true)?.click();
+      const target = find(false);
+      if (!target) continue;
+      assert.equal(window.document.querySelector(".identity select").value, view.actor);
+      rendered[key] = target.textContent.trim();
+      break;
+    }
+    assert.ok(rendered[key], key + " " + view.entry + (body ? " missing DOM target" : " missing authorized GET"));
+  } finally {
+    window.close();
+  }
+}
+send({ rendered });
+lines.close();
+"""
+
+
+def mounted_views(client, views, actors):
+    identities = {row["authorization"]: key for key, row in actors.items()}
+    with subprocess.Popen(["node", "--input-type=module", "-e", MOUNT, json.dumps(views)], cwd=receipt.ROOT,
+                          text=True, encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE) as page:
+        rendered = None
+        for line in page.stdout:
+            request = json.loads(line)
+            if "rendered" in request:
+                rendered = request["rendered"]
+                break
+            assert request["method"] == "GET" and request["origin"] == "http://localhost"
+            actor = identities[request["actor"]] if request["actor"] else None
+            answer = client.get(request["path"], headers={"Authorization": request["actor"]} if actor else {})
+            reply = dict(id=request["id"], body=answer.text, actor=actor, status=answer.status_code,
+                         headers=dict(answer.headers))
+            page.stdin.write(json.dumps(reply) + "\n")
+            page.stdin.flush()
+    assert page.returncode == 0 and rendered and rendered.keys() == views.keys()
+    return rendered
 
 
 @pytest.fixture(scope="module")
@@ -37,6 +128,7 @@ def originals(tmp_path_factory):
             actors = {a["key"]: a for a in client.get("/internal/platform/dev-identities").json()["items"]}
             views = json.loads((folder / "journey-subjects.json").read_bytes())
             assert list(views) == selected, [(k, v.get("failure")) for k, v in app.nodes.items()]
+            rendered = mounted_views(client, views, actors)
             for i, (key, view) in enumerate(views.items()):
                 steps = []
                 trace["journeys"][key] = dict(view=view, errors=0, steps=steps)
@@ -50,7 +142,7 @@ def originals(tmp_path_factory):
                     data = png(width, i * 6 + j)
                     (folder / f"{key}-{width}-{phase}.png").write_bytes(data)
                     steps.append(dict(phase=phase, navigation=phase, entry=view["entry"], http=http,
-                                      rendered=receipt.journey_text(key, http["body"], view["ref"]),
+                                      rendered=rendered[key],
                                       focus="BUTTON", width=width, height=900, locale="zh-TW", timezone="Asia/Taipei",
                                       brand="Google Chrome", version="123.0.0.0", sha256=receipt.digest(data)))
         world = app.evidence(ctx)

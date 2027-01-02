@@ -26,6 +26,32 @@ async function ready(origin, binding) {
   throw Error("synthetic fixture unavailable");
 }
 
+// Run this same DOM lookup in the browser and the listener-free mounted App test.
+// Keep it self-contained so Playwright can serialize it into the page.
+export function journeyTarget({ key, ref, body, expand }, root = document) {
+  const screen = root.querySelector(".screen");
+  if (!screen) return null;
+  function only(parent, selector, match) {
+    const hits = [...parent.querySelectorAll(selector)].filter(match);
+    if (hits.length > 1) throw Error("ambiguous journey target " + key);
+    return hits[0];
+  }
+  const exact = text => node => node.textContent.trim() === text;
+  if (key === "E2E-02") {
+    const row = only(screen, 'table[aria-label="發布清單"] tbody tr',
+      tr => tr.cells[0].firstChild.textContent.trim() === ref);
+    if (!row) return null;
+    if (expand) return only(row, "summary", exact("簽署與受眾快照"));
+    const original = body.items.find(item => item.id === ref);
+    return only(row, "details[open] p", exact("報告版本 " + original.report_version_id));
+  }
+  if (key === "E2E-03") return only(screen, 'p[role="status"]', exact("成交已由契約與歸屬覆核確認。"));
+  if (key === "E2E-07") return only(screen, "button.recovery-link small", exact(ref));
+  const title = { "E2E-01": body.customer?.display_name, "E2E-04": body.subject,
+    "E2E-05": "退款 " + ref, "E2E-06": "案件 " + ref }[key];
+  return only(screen, "h1,h2,h3,h4,h5,h6", exact(title));
+}
+
 async function visit(browser, origin, folder, view, actor, key, trace, width) {
   const context = await browser.newContext({ locale: "zh-TW", timezoneId: "Asia/Taipei",
     viewport: { width, height: 900 }, serviceWorkers: "block", acceptDownloads: false });
@@ -67,23 +93,14 @@ async function visit(browser, origin, folder, view, actor, key, trace, width) {
       assert.equal(step.entry, view.entry);
       assert.equal(await page.locator(".identity select").inputValue(), actor.key);
       assert.ok(JSON.stringify(http.body).includes(view.ref));
-      const screen = page.locator(".screen").first();
-      await screen.waitFor();
-      let target;
-      const heading = name => screen.getByRole("heading", { name, exact: true });
-      if (key === "E2E-01") target = heading(http.body.customer.display_name);
-      if (key === "E2E-02") {
-        const row = screen.getByRole("table", { name: "發布清單" }).locator("tbody tr").filter({ hasText: view.ref });
-        await row.locator("summary").press("Enter");
-        const original = http.body.items.find(item => item.id === view.ref);
-        target = row.getByText("報告版本 " + original.report_version_id, { exact: true });
-      }
-      if (key === "E2E-03") target = screen.getByText("成交已由契約與歸屬覆核確認。", { exact: true });
-      if (key === "E2E-04") target = heading(http.body.subject);
-      if (key === "E2E-05") target = heading("退款 " + view.ref);
-      if (key === "E2E-06") target = heading("案件 " + view.ref);
-      if (key === "E2E-07") target = screen.locator("button.recovery-link small").filter({ hasText: view.ref });
-      await target.waitFor({ state: "visible" });
+      const find = async expand => {
+        const handle = await page.waitForFunction(journeyTarget, { key, ref: view.ref, body: http.body, expand });
+        const element = handle.asElement();
+        await element.waitForElementState("visible");
+        return element;
+      };
+      if (key === "E2E-02") await (await find(true)).press("Enter");
+      const target = await find(false);
       step.rendered = (await target.innerText()).trim();
       await page.locator(".identity select").focus();
       await page.keyboard.press("Tab");
