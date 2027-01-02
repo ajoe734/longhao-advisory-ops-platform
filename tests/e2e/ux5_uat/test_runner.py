@@ -384,6 +384,9 @@ def test_refund_chain(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["exit_code"] == 0 and checked["acceptance"] == "NOT_RUN"
     assert {r["case_id"] for r in checked["cases"] if r["result"] == "PASS"} == set(selected)
+    # Two reads and an earned reversal do not prove termination, duplicate
+    # collection, chargeback or the other contract's continuing entitlement.
+    assert all(r["result"] != "PASS" for r in checked["cases"] if r["case_id"] == "E2E-05")
     for fault in ("binding", "duplicate", "offset", "return", "skip", "empty", "missing"):
         broken = json.loads(json.dumps(settlement))
         if fault == "binding":
