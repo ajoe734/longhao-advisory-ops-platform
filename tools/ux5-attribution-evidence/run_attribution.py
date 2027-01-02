@@ -62,13 +62,6 @@ class Controls:
     def leads(self, count, fields):
         self.s.leads(count, self.now, **fields)
 
-    def stop(self, index):
-        signal = list(self.inputs.signal_records.values())[index]
-        self.s.call("service-agent", "POST", "/crm/suppressions", {
-            "customer_id": signal.customer_id, "scope": "sales_contact", "reason_category": "customer_request",
-            "reason_ref": self.s.asset("合成停止聯絡要求", customer_id=signal.customer_id).asset_id, "expires_at": None})
-        return signal.customer_id
-
     def consent(self, customer, granted):
         proof = self.s.asset("合成聯絡意願", customer_id=customer)
         current = self.s.call("cms-operator", "GET", f"/customers/{customer}")
@@ -85,10 +78,6 @@ class Controls:
 
     def staffing(self, available):
         self.inputs.assignees = self.original["assignees"] if available else lambda tenant, at: ()
-
-    def offer(self, version, amount):
-        offers = self.cases.OFFERS
-        offers["online"] = replace(offers["online"], version=version, amount=amount)
 
     def assign(self, customer, person):
         return self.s.assign(customer, person).body["id"]
@@ -135,7 +124,7 @@ class Controls:
         return {"opportunity_id": deal["opportunity_id"], "conversion_id": claim["id"], "state": claim["state"],
                 "claimants": [desk.actor(person) for person in cases.SALES]}
 
-    def member(self, seller=None):
+    def member(self):
         """A customer with an effective contract. Without a seller nobody followed the application up."""
         self.configuration = self.cases.seed_configuration(self.s)
         self.business = self.cases.seed_business_configuration(self.s)
@@ -173,23 +162,9 @@ class Controls:
             "pool_policy_version": "company_pool_lapse:1", "recognition_policy_version": "service_period_straight_line_v1",
             "rounding_mode": "ROUND_HALF_UP", "rounding_scale": 2}).body["id"]
 
-    def coverage(self, customer):
-        """M02 reports a monthly plan that has ended and an annual plan still in force."""
-        now = datetime.now(timezone.utc)
-        self.s.contract_event(customer, now - timedelta(days=40), now - timedelta(days=10))
-        self.s.contract_event(customer, now - timedelta(days=40), now + timedelta(days=325))
-
     def restrict(self, customer, on):
         port = self.s.service("M11", "restriction")
         (port.restrict if on else port.clear)(self.s.world.tenant_id, customer)
-
-    def asset(self, label):
-        return self.s.asset(label).asset_id
-
-    def deliveries(self):
-        """Which module received which event, from the synthetic relay."""
-        return [[row.event_type, row.target, row.status] for row in self.s.world.deliveries
-                if row.event_type.startswith(("crm.", "ownership."))]
 
     def prepare(self, scene):
         desk = self.s
@@ -307,7 +282,7 @@ def bridge():
             message = json.loads(line)
             if "control" in message:
                 require(message["control"] in {"prepare", "next_batch", "pay", "feed", "staffing", "consent",
-                                                "restrict", "asset"}, "fixture")
+                                                "restrict"}, "fixture")
                 seen = len(desk.log)
                 setup.clear()
                 client.event_hooks["response"].append(record_setup)
@@ -375,7 +350,7 @@ def verify(root, meta, expected):
             require(digest(content) == checksum, name)
             if name.endswith(".png"):
                 png(content)
-    subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta)], check=True, stderr=subprocess.PIPE)
+    subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta), expected], check=True, stderr=subprocess.PIPE)
     return all(row["totals"]["passed"] == row["totals"]["total"] for row in receipt["channels"].values())
 
 

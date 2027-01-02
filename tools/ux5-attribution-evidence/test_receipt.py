@@ -34,7 +34,7 @@ class Receipt(unittest.TestCase):
         self.receipt = json.loads(self.file.read_bytes())
 
     def check_both(self, valid=False):
-        result = subprocess.run(["node", str(run.DRIVER), "verify", str(self.root), json.dumps(self.meta)], capture_output=True)
+        result = subprocess.run(["node", str(run.DRIVER), "verify", str(self.root), json.dumps(self.meta), run.digest(self.file.read_bytes())], capture_output=True)
         self.assertEqual(result.returncode == 0, valid)
         digest = run.digest(self.file.read_bytes())
         if valid:

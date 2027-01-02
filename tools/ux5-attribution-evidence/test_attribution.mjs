@@ -65,3 +65,59 @@ else {
       assert.notEqual(assess(item,{...mature(),scene:item.scene}).status,"passed");
   });
 }
+
+function example(scene) {
+  const t=mature();
+  t.scene=scene;
+  t.tenant=ids[5];
+  t.fixture={seller:"sales",other:"sales-2",customer:ids[2],opportunity_id:ids[3],tenant:ids[4]};
+  const ledger={M10:"a".repeat(64),M11:"b".repeat(64),M12:"c".repeat(64)};
+  t.calls=[];
+  for(const [i,key] of ["sales","sales-2","other-tenant"].entries())
+    t.people.push({key,roles:["sales"],actor_id:ids[i]});
+  function call(role,path,status,raw,data) {
+    const p=t.people.find(x=>x.key===role);
+    const c={role,path,via:"ui",method:data?"POST":"GET",actor:p.actor_id,roles:p.roles,status,
+      raw:JSON.stringify(raw),headers:{},...(data?{body:JSON.stringify(data),match:'"1"',key:ids[0],
+        before:{...ledger},after:{...ledger}}:{})};
+    t.calls.push(c);
+    return c;
+  }
+  const shot=t.shots[0];
+  if(scene==="claim") {
+    const path="/api/v1/ownership/company-pool";
+    call("sales",path,200,{items:[{customer_id:ids[2],state:"available",id:ids[1],version:1}]});
+    call("sales","/api/v1/ownership/pool-entries/"+ids[1]+"/claim",201,
+      {source_pool_entry_id:ids[1],commission_entitlement_granted:false},{salesperson_id:ids[0]}).after.M11="e".repeat(64);
+    call("sales",path,200,{items:[]});
+    call(role,"/api/v1/customers/"+ids[2]+"/ownership-history",200,
+      {items:[{state:"active",salesperson_id:ids[0]}]}).via="probe";
+    Object.assign(shot,{role:"sales",path:"/ownership/pool",text:"首次聯絡期限 認領 先點不代表先得獎金",anchor:"首次聯絡期限"});
+    t.shots.push({...shot,through:3,text:"公司Pool",anchor:"公司Pool"});
+  } else {
+    const who=scene==="tenant"?"other-tenant":"sales-2";
+    const status=scene==="tenant"?404:403;
+    const raw={code:scene==="tenant"?"resource_not_found":"opportunity_not_owned"};
+    const path="/crm/opportunities/"+ids[3],url="/api/v1"+path+"/source-case";
+    call(who,url,status,raw);
+    call(who,url,status,raw,{action:"record_outcome",outcome:"unreachable",next_step:"明天再撥"}).via="probe";
+    call("sales",url,200,{opportunity:{id:ids[3],owner_id:ids[0],version:1},contacts:[]}).via="probe";
+    Object.assign(shot,{role:who,path,text:"此資源超出你的授權範圍",anchor:"此資源超出你的授權範圍"});
+  }
+  return t;
+}
+if(process.argv[2]!=="fixture") for(const scene of ["claim","denied","tenant"]) {
+  test(scene+" 的業務副作用、身分及讀回必須一致",()=>{
+    const item=plan.find(x=>x.id==="probe-"+scene);
+    const good=assess(item,example(scene));
+    assert.equal(good.status,"passed",good.reason);
+    const mutations=[t=>t.calls.pop(),t=>t.calls[1].match='"3"',t=>t.calls[1].after.M12="f".repeat(64),
+      t=>t.calls[1].key=null,t=>t.shots[0].text="空白",t=>t.calls[1].actor=ids[5]];
+    if(scene==="tenant") mutations.push(t=>t.fixture.tenant=t.tenant);
+    if(scene==="claim") mutations.push(t=>t.calls[1].raw=t.calls[1].raw.replace("false","true"));
+    for(const change of mutations) {
+      const t=example(scene);change(t);
+      assert.equal(assess(item,t).status,"failed",String(change));
+    }
+  });
+}

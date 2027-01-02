@@ -75,7 +75,7 @@ const unchanged = call => same(call.before,call.after);
 const noAward = c => c.before.M12===c.after.M12;
 const textAt = (shot,...words) => words.every(word=>shot.text.includes(word));
 const checksFor = {
-  "UX5-UC-12-B-N01-1":"context","UX5-UC-12-C-E02":"payment","S12.2-state-1":"payment",
+  "UX5-UC-12-B-N01-1":"context","UX5-UC-12-B-N01-2":"miss","UX5-UC-12-C-E02":"payment","S12.2-state-1":"payment",
   "S12.1-state-1":"preview","S12.1-action-2":"assign",
   "UX5-UC-12-A-E02":"capacity","S12.1-state-2":"capacity",
   "UX5-UC-12-E-E02":"sample","UX5-UC-12-E-N01-5":"schedule",
@@ -89,7 +89,7 @@ const prerequisite = {
   "A-N01-1":["需求分層","可用容量"], "A-N01-2":["承接數","難度"], "A-N01-3":["已分派","分母"],
   "A-N01-4":["未完成工作","承辦／維護人"], "A-N01-5":["轉交原因","未完事項"],
   "A-E01":["代理","交接清單"], "A-E03":["分母更正","重複"],
-  "B-N01-2":["未接通","嘗試次數"], "B-N01-4":["待辦","約定時間"], "B-N01-5":["未接通","未聯絡","拒絕"],
+  "B-N01-4":["待辦","約定時間"], "B-N01-5":["未接通","未聯絡","拒絕"],
   "B-E01":["停止原因","必要通知"], "B-E02":["承諾","送審"], "B-E03":["冷卻期","上限"],
   "C-N01-1":["正式契約","財務交易"], "C-N01-2":["選取交易","活動證據"],
   "C-N01-3":["補證","裁定"], "C-N01-4":["促成人","前任"], "C-N01-5":["獎金試算","發放"],
@@ -133,14 +133,19 @@ export function assess(item,t) {
     c.method==="GET" && c.status===200 && c.via===via);
   const last = (...args)=>response(reads(...args).at(-1));
   const visible = (...words)=>textAt(shot,...words);
-  check("同一角色、路由與可見錨點",()=>shot.role===role && shot.path===path && shots.every(s=>
+  check("同一角色、路由與可見錨點",()=>shot.role===role && shot.path===path && shots.every((s,i)=>
+    s.path===path && s.role===((scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
+    (i===0 || s.through>=shots[i-1].through) &&
     s.locale==="zh-TW" && s.lang==="zh-TW" && s.zone==="Asia/Taipei" && s.exposed &&
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
     s.through>0 && s.through<=calls.length));
   check("畫面 HTTP 與身分",()=>ui.some(c=>c.role===role) && calls.every(c=>uuid(c.actor) &&
+    (c.role===manager || c.role==="sales-supervisor-2" ? c.roles.includes("sales_supervisor") :
+      !["sales","sales-2","other-tenant"].includes(c.role) || c.roles.includes("sales")) &&
     t.people.some(p=>p.key===c.role && p.actor_id===c.actor && same(p.roles,c.roles) && c.roles.length) &&
     Number.isInteger(c.status) && typeof c.raw==="string" && c.headers));
-  check("寫入原件與副作用快照",()=>posts.every(c=>c.key && c.match && body(c) &&
+  check("寫入原件與副作用快照",()=>posts.every(c=>uuid(c.key?.split(":").at(-1)) &&
+    (c.match || c.path==="/api/v1/ownership/pool-evaluations") && body(c) &&
     ["M10","M11","M12"].every(k=>[c.before,c.after].every(x=>/^[a-f0-9]{64}$/.test(x[k])))));
   check("畫面無例外",()=>!t.errors.length && !t.failure);
   const mode = item.expect ? scene : checksFor[item.id];
@@ -194,11 +199,11 @@ export function assess(item,t) {
   } else if (mode==="denied" || mode==="tenant") {
     check("阻擋畫面及無編輯權",()=>(visible("此資源超出你的授權範圍") ||
       (mode==="tenant" && (visible("resource_not_found") || visible("此機會不存在")))) && !shot.enabled.includes(save));
-    check("原角色與隔離身分",()=>role!==f.seller && (mode!=="tenant" || (uuid(f.tenant) && f.tenant!==t.tenant)));
+    check("原角色與隔離身分",()=>role!==f.seller && (mode!=="tenant" || (uuid(f.tenant) && uuid(t.tenant) && f.tenant!==t.tenant)));
     check("拒絕讀寫且無事件",()=>posts.length===1 && a.via==="probe" && a.role===role &&
       a.path===endpoint(f) && a.match==='"1"' && body(a).action==="record_outcome" &&
-      [403,404].includes(a.status) && response(a).code && unchanged(a) &&
-      ui.some(r=>r.path===a.path && r.role===role && r.method==="GET" && [403,404].includes(r.status)));
+      a.status===(mode==="tenant"?404:403) && response(a).code===(mode==="tenant"?"resource_not_found":"opportunity_not_owned") && unchanged(a) &&
+      ui.some(r=>r.path===a.path && r.role===role && r.method==="GET" && r.status===a.status && response(r).code===response(a).code));
     check("原承辦讀回原版",()=>version(last(endpoint(f),f.seller,"probe"),1) &&
       !last(endpoint(f),f.seller,"probe").contacts.length && calls.indexOf(a)<calls.indexOf(reads(endpoint(f),f.seller,"probe").at(-1)));
   } else if (mode==="unknown") {
@@ -248,6 +253,15 @@ export function assess(item,t) {
         last(source,role,"probe").active_rule===2 && [6,1].every((n,i)=>
           last(source+"/cohorts",role,"probe").cohorts.filter(x=>x.rule_number===i+1).reduce((sum,x)=>sum+x.assigned,0)===n));
     }
+  } else if (mode==="miss") {
+    check("未接通只累計嘗試，原指派不變",()=>posts.length===3 && new Set(posts.map(x=>x.key)).size===3 &&
+      posts.every((r,i)=>writeCase(r,i+1,200) && body(r).outcome==="unreachable" && !body(r).need_summary &&
+        !body(r).contacted_at && !response(r).need_confirmed && response(r).contacts.length===i+1 &&
+        response(r).assigned_at===response(reads(endpoint(f))[0]).assigned_at &&
+        textAt(shots[i+1],"未接通","第 "+(i+1)+" 次未接")) &&
+      version(last(endpoint(f),role,"probe"),4) && last(endpoint(f),role,"probe").contacts.length===3 &&
+      last(source+"/cohorts",manager,"probe").cohorts.some(x=>x.rule_number===1 && x.assigned===6 &&
+        x.opportunity_ids.includes(f.opportunity_id) && x.valid_demand===0 && x.successes===0));
   } else if (mode==="contact") {
     check("暫緩與原案約定",()=>posts.length===1 && writeCase(a,1,200) && body(a).outcome==="deferred" &&
       visible("等客戶回覆","約定時間","客戶約定下週再談") && version(last(endpoint(f)),2) &&
@@ -265,7 +279,7 @@ export function assess(item,t) {
       visible("已處理 6 筆，分派 6 筆") && noAward(a) && response(a).decisions.length===6 &&
       new Set(response(a).decisions.map(r=>r.opportunity_id)).size===6 &&
       response(a).decisions.every(r=>uuid(r.owner_id) && uuid(r.opportunity_id) && r.rule_number===1 && r.assigned_at));
-    check("批次零成交讀回",()=>last(source+"/cohorts",manager,"probe").cohorts.some(r=>
+    check("批次零成交讀回",()=>calls.indexOf(a)<shot.through && calls.indexOf(reads(source+"/cohorts",manager,"probe").at(-1))>calls.indexOf(a) && last(source+"/cohorts",manager,"probe").cohorts.some(r=>
       r.assigned===6 && !r.successes && r.rule_number===1 && response(a).decisions.every(x=>r.opportunity_ids.includes(x.opportunity_id))));
   } else if (mode==="rule") {
     check("試算草稿且不派案",()=>posts.length===2 && [a,b].every((r,i)=>r.via==="ui" && r.role===manager &&
@@ -289,7 +303,7 @@ export function assess(item,t) {
       calls.indexOf(reads(history(f),manager,"probe").at(-1))>calls.indexOf(posts.at(-1)));
     if (mode==="race") check("另一視窗舊版拒絕並提示更新",()=>b.role==="sales-2" && b.via==="ui" &&
       b.path===a.path && b.status===412 && b.match===a.match && b.key!==a.key && unchanged(b) && visible("重新整理"));
-    else check("重新載入不再可領",()=>!shot.enabled.includes("認領") &&
+    else check("重新載入不再可領",()=>!shot.enabled.includes("認領") && !visible(f.customer) &&
       ui.some(r=>calls.indexOf(r)>calls.indexOf(a) && r.path.split("?")[0]===pool && r.status===200 &&
         !response(r).items.some(x=>x.customer_id===f.customer && x.state==="available")));
   }
@@ -304,7 +318,8 @@ export function summarize(traces) {
   const count = status=>results.filter(x=>x.status===status).length;
   const totals = {total:results.length,executed:count("passed")+count("failed"),
     passed:count("passed"),failed:count("failed"),not_run:count("not_run")};
-  return {results,totals};
+  const toolErrors=Object.values(traces).filter(x=>x.error).map(x=>({scene:x.scene,error:x.error}));
+  return {results,totals,toolErrors};
 }
 function channelIndex(dir,meta,channel) {
   const browser = read(join(dir,"browser.json")), files={}, traces={};
@@ -691,6 +706,7 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
   if(action==="collect") await collect(root,arg);
   else {
     assert.equal(action,"verify");
+    assert.equal(hash(readFileSync(join(root,"receipt.json"))),process.argv[5],"缺少或不符本輪主控台摘要");
     verify(root,JSON.parse(arg));
   }
 }
