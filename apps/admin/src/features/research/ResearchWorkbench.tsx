@@ -102,7 +102,8 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
             {workspace.preview === null ? <p>原模組目前未提供此文件的合成內容。</p>
               : <pre className="research-preview" tabIndex={0}>{workspace.preview}</pre>}
             {displayedFile && <button type="button" onClick={() => void download(displayedFile, selected?.id)}>下載目前預覽</button>}
-            {selected && <VersionEvidence version={selected} />}
+            {selected && <VersionEvidence version={selected}
+              active={selected.id === workspace.report?.current_version_id && !workspace.closure && workspace.stage !== "closed"} />}
           </section>
         </div>
         {selected && <section className="panel">
@@ -171,10 +172,10 @@ function Origin({ workspace }: { workspace: Workspace }) {
   </dl>;
 }
 
-function VersionEvidence({ version }: { version: Revision }) {
+function VersionEvidence({ version, active }: { version: Revision; active: boolean }) {
   return <>
     <p><strong>v{version.version_number}</strong> · {time(version.created_at)} · {stateLabels[version.state] ?? version.state}</p>
-    {version.publication_scope_pending && <p role="status">發布範圍待整合驗證，此版可編修及覆核。</p>}
+    {active && version.publication_scope_pending && <p role="status">發布範圍待整合驗證，此版可編修及覆核。</p>}
     {!version.publication_scope_pending && version.decision_scope && <p role="status">正式簽章包已固定決策事件 {version.decision_scope.event_id}、Portfolio {version.decision_scope.portfolio_ref} 與對客範圍；實質變更須重新覆核。</p>}
     <details>
       <summary>訊號、版次與覆核證據</summary>
