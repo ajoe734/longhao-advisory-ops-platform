@@ -2,7 +2,7 @@
 
 接回 `UX5-REFUND`（W01、W03、W04、W05）與 `UX5-OPS`（G17）。備份還原後，同一筆已核准退款不會再因換鍵而第二次出款。本卡不登錄母卡驗收。無 migration、OpenAPI 或 CI 設定變更。
 
-分支 `claude/ux5-refund-dev-8`，基準 `e0506c1a83d43fb87cde634cbc2c8ef03eae5601`（含 #760 的 `efd828345f0b1e9db5bf5160c37717c4bb167c79`）。以 merge 承接 `antigravity2/ux5-refund-dev-8` 的 `53a6304762070d682f322ad50fd6620552e9ff3c`（#788）。首輪候選 `43efdc34c6c925f9d17e2c5fa3e6a35a610dfd23`（PR #790）由 Codex 退修五項，修正在 `0c214542`、`b473c8a8` 與 `e4f9b6cf4f299a8f7dcab32c509defefd3a08779`。第二輪候選 `1aa2c4e7f972fac5244b60fc1c5af747aa8ec994` 由 Claude2 退修兩項缺陷與一項紀錄，修正在 `6e2a7a98`。第三輪候選 `b642a72073a397e16ce7a0e6f10f4a9d848d5805` 由 Codex 退修六項，修正在 `32a26ec66a90baed905f71a8fd919c5637e7cb59`。程式與測試固定於該版，其後只補本紀錄。
+分支 `claude/ux5-refund-dev-8`，基準 `e0506c1a83d43fb87cde634cbc2c8ef03eae5601`（含 #760 的 `efd828345f0b1e9db5bf5160c37717c4bb167c79`）。以 merge 承接 `antigravity2/ux5-refund-dev-8` 的 `53a6304762070d682f322ad50fd6620552e9ff3c`（#788）。首輪候選 `43efdc34c6c925f9d17e2c5fa3e6a35a610dfd23`（PR #790）由 Codex 退修五項，修正在 `0c214542`、`b473c8a8` 與 `e4f9b6cf4f299a8f7dcab32c509defefd3a08779`。第二輪候選 `1aa2c4e7f972fac5244b60fc1c5af747aa8ec994` 由 Claude2 退修兩項缺陷與一項紀錄，修正在 `6e2a7a98`。第三輪候選 `b642a72073a397e16ce7a0e6f10f4a9d848d5805` 由 Codex 退修六項，修正在 `32a26ec66a90baed905f71a8fd919c5637e7cb59`。第四輪候選 `f9ef3de765f5a15eb39008200f8c8b55e6432f87` 由 Claude2 退修三項缺陷與一項紀錄，修正在 `75979214631a92a2b4b7b73e39884ba9689e12b1`。程式與測試固定於該版，其後只補本紀錄。
 
 ## 原因與修正
 
@@ -12,6 +12,36 @@
 - 申請退款時就記一列，核准時確認，兩者都在業務庫提交前寫入。`execute_refund` 在呼叫付款端前把鍵綁進該列。
 - 首次出款須有一列從未用過的紀錄。原鍵重送須付款端明確回覆 `not_submitted`，且鍵與業務庫或日誌所存相同。已知原鍵時，換鍵在查詢前就拒絕。
 - 沒有紀錄、條款不符、日誌不可信或設了 `LONGHAO_REFUND_LOOKUP_ONLY=1` 時，回 `409 refund_reconciliation_required`，不出款、不入帳，並保留待查標記。原鍵仍可查回並入帳。
+
+## 第四輪退修
+
+同一份新測試先在 `f9ef3de7` 的獨立副本執行，再跑修正版。舊版結果：記憶體與磁碟日誌 26 敗 7 過，PG 16.2 為 15 敗 2 過。修正版 33 過、17 過。記憶體測試在 `test_ux5_refund_restore_identity.py`。PG 測試中，第 1、2 項用真實 dump 還原，在 `test_ux5_finance_restore_drill.py`；重啟與第 3 項在 `test_ux5_postgres_persistence.py`。
+
+| 退修項 | 修正位置與做法 | 回歸（記憶體與磁碟；PG） | `f9ef3de7` | 修正後 |
+| --- | --- | --- | --- | --- |
+| 1 自製回執使已出款無法入帳 | `service.finalize` 不再以 `new_id()` 補回執，付款端沒給就留空。`ports.record_known` 改以「已確認」標記不得重送，不再依賴有無回執。`_fits_receipt` 只比對付款端真正給過的回執 | `confirmed_without_a_receipt_is_booked_once`（查詢、回呼、仍無回執 × 記憶體、磁碟）、`gave_later_is_fixed`；同名（× 日誌保留、遺失） | 日誌保留時，查回 `receipt-a` 仍 `reconciliation_required`，回呼被隔離，分錄 0。日誌遺失時可入帳 | 查回或回呼後入帳一次，記 `receipt-a`。仍無回執時也只入帳一次，回執留空。之後換回執、或他筆用同一回執，都不入帳 |
+| 1 的保留行為 | 已確認但無回執的退款，還原後付款端改稱 `failed` 仍視為矛盾，不釋放金額 | `without_a_receipt_cannot_fail` | 通過 | 通過 |
+| 2 核准前資格不符，原筆查不回 | `service.approve_refund`。可能已送出的退款遇資格不符、過期或付款不可退時，可核准「只查原」，`approved_amount` 留空。`_execute_refund` 見到空的核准金額就不出款 | `payer_no_longer_eligible`（不符、過期 × 日誌保留、遺失 × 記憶體、磁碟）、`callback_settles_a_restored_request`；同名（再 × 查詢、回呼） | 核准回 `payment_not_refundable`，查詢 0 次、分錄 0 | 換 B 被拒。A 查回並入帳一次，核准金額補為 40 |
+| 2 不授權新出款 | 付款端證明原鍵未送達時，退回重新覆核，不沿用只查原的核准 | `approval_to_look_up_never_pays`（4 種）、`eligibility_outage`、`never_sent_is_not_approved_for`；`approval_to_look_up_survives_a_restart`（2 種） | 資格不符 2 種停在核准，爭議 2 種以原核准送出 A | 資格恢復後 A 仍零送出，回 `refund_reapproval_required`。可駁回，或資格符合時重新核准後送出一次 |
+| 3 誤用鍵使首次退款永久待查 | `service._execute_refund` 的 `unproven`。日誌已證明從未送出時，只拒絕該鍵。日誌不可信、無紀錄，或付款端指明該鍵就是本筆時，仍標待查 | `key_of_another_transfer`（3 種回覆 × 2）、`refused_key_still_blocks`（2 種）；`key_of_another_transfer_..._after_a_restart` | 該列 `held=True`，正確的新鍵也被拒 | 該鍵回 `refund_reconciliation_required`，新鍵可首送一次 |
+| 4 紀錄補正 | 見「限制與待接回」 | 不適用 | 漏列 | 已列入 |
+
+舊版失敗有兩處不代表審查所述的同一結果。「仍無回執」的 4 種在舊版也只入帳一次，失敗點是回執欄留有自製值。爭議的 2 種由測試把付款狀態改回可退款，正式流程的 `disputed` 沒有這條轉換，此案例只驗只查原的核准不會出款。
+
+另以記憶體版隨機序列核對：核准、駁回、出款、斷線、資格變動、備份、還原與日誌遺失混合，每輪 8 至 30 步。修正版 1500 輪無雙付、錯帳或卡住，也沒有在資格不符或只查原核准時出款。同一程式在 `f9ef3de7` 有 114 輪查不回原筆。程式為一次性探測，未納入候選。
+
+### 第 2 項核准語意差異，請 steward 核定
+
+| 項目 | 原本 | 現在 |
+| --- | --- | --- |
+| 適用範圍 | 可能已送出的退款，資格不符一律不能核准 | 只限日誌記為已送出、待查或無紀錄者，可核准只查原 |
+| 核准的意義 | 授權出款 | 只查原時 `approved_amount` 為空，只授權以原鍵查回並入帳 |
+| 新出款 | 執行時重查資格 | 只查原的核准一律不得出款，即使資格後來恢復 |
+| 從未送出的退款 | 資格不符不得核准 | 不變 |
+| 資格來源暫時不可用 | `503 refund_eligibility_unavailable` | 不變，稍後重試 |
+| 覆核、執行分離 | 覆核人須異於製單人，執行者須為服務且異於覆核人 | 不變，傳票仍記實際覆核人 |
+
+`approved_amount` 在 OpenAPI 與資料庫原本就可空，無契約或 migration 變更。需要覆核步驟，是因為還原到核准前已遺失原覆核人，而傳票須有異於製單人的覆核人。若 steward 不同意，退回 `approve_refund` 的例外處理即可，代價是這類退款在資格恢復前無法入帳。
 
 ## 第三輪獨審退修
 
@@ -29,7 +59,7 @@
 | 5 已明確未送出仍不能駁回 | `ports.withdraw`。日誌遺失時，依業務庫原鍵與付款端對該鍵的 `not_submitted` 補記撤回 | `attested_key_can_be_decided_on`（reject、request_changes、approve）、`without_the_providers_word`；同名 3 種 | `refund_result_pending` | 可駁回後重新申請，或重核後以 A 合法送出一次，換 B 被拒。沒有證明時仍不得駁回 |
 | 6 拒付後原筆查不回 | `service._execute_refund`、`finalize`、`receive_refund_webhook`。拒付只擋新出款。已有送出紀錄或無法證明未送出時，先查原 | `dispute_after_a_restore`、`callback_settles`、`disputed_payment_gets_no_new_payout`；`dispute_before_the_first_lookup`（日誌保留、遺失 × 查詢、回呼） | `payment_not_refundable`，零查詢，回呼被隔離 | A 查回並只入帳一次，付款仍為 `disputed`，B 被拒。日誌記得原鍵時，正確回呼也可入帳 |
 
-盤點第 6 項同類路徑時另修一項。業務庫還原到**核准前**，接著收到拒付，舊版既不能核准也不能駁回，原案永遠查不回。現在可能已送出的退款仍可核准以便查原，任何新出款在執行時再擋。從未送出的退款遇拒付，核准仍回 `payment_not_refundable`。回歸為 `before_the_approval_does_not_hide`（2 種）與 `never_sent_is_not_approved`。
+盤點第 6 項同類路徑時另修一項。業務庫還原到**核准前**，接著收到拒付，舊版既不能核准也不能駁回，原案永遠查不回。現在可能已送出的退款遇拒付仍可核准以便查原，任何新出款在執行時再擋。該輪未涵蓋付款人資格不符，由第四輪第 2 項補上。從未送出的退款遇拒付，核准仍回 `payment_not_refundable`。回歸為 `before_the_approval_does_not_hide`（2 種）與 `never_sent_is_not_approved`。
 
 沿用測試有三處調整：
 
@@ -94,10 +124,10 @@
 | 驗收項 | 測試與修改位置 | 結果 |
 | --- | --- | --- |
 | 基準重現 | `pytest --runxfail tests/modules/recovery/test_ux5_finance_restore_drill.py::test_approved_restore_changed_key_must_never_pay_twice`，在 `e0506c1a` | 退出 1，`DuplicateApprovedRefund`，查詢與送出均為 A、B。`scripts/recovery_drill.py --source finance` 的 `refund_duplicate_detected` 為 true |
-| 六列最多出款一次 | `test_ux5_finance_restore_drill.py`；記憶體版 `test_six_row_restore_matrix_in_memory` | 檔案共 50 過；六列全過，每列使用獨立日誌並核對借貸 |
+| 六列最多出款一次 | `test_ux5_finance_restore_drill.py`；記憶體版 `test_six_row_restore_matrix_in_memory` | 檔案共 64 過；六列全過，每列使用獨立日誌並核對借貸 |
 | 查無不等於未送出 | `test_approved_restore_without_journal_or_lookup_only_stops_changed_key`、`test_a_new_approval_carries_the_stored_key_into_a_lost_journal` | 通過，零次新送出 |
 | 正常首次、查原、未送出恢復、AML 重查、職責分離 | `test_a_stored_key_the_provider_never_received_can_be_sent_once_more`、`test_ux5_refund_guards.py`、`test_explicit_failure_and_dispute_and_sod_regressions` | 通過 |
-| 重啟、並行、同鍵重播 | `test_ux5_postgres_persistence.py`，各命令用獨立 repository，重啟為 PG immediate stop | 52 過，出款與分錄各一次 |
+| 重啟、並行、同鍵重播 | `test_ux5_postgres_persistence.py`，各命令用獨立 repository，重啟為 PG immediate stop | 55 過，出款與分錄各一次 |
 | 移除 strict xfail | `test_ux5_finance_restore_drill.py` 已無 `DuplicateApprovedRefund` | 原防重斷言實跑通過 |
 | 同候選快檢、完整 CI、Codex 獨審 | 候選流程 | 待交審後執行，本紀錄不代填 |
 
@@ -105,10 +135,10 @@
 
 每列獨立程序執行，`PYTHONPATH="$PWD/apps/api/src:$PWD" python3 -B -m pytest -p no:cacheprovider -q --tb=short <範圍>`。
 
-| 範圍（均在 `32a26ec6`） | 退出碼 | 通過 / 失敗 / 略過 / xfail |
+| 範圍（均在 `75979214`） | 退出碼 | 通過 / 失敗 / 略過 / xfail |
 | --- | --- | --- |
-| `tests/modules/finance_control`，含 PG 持久化 | 0 | 361 / 0 / 0 / 0 |
-| `tests/modules/recovery`，含財務還原 | 0 | 945 / 0 / 19 / 0 |
+| `tests/modules/finance_control`，含 PG 持久化 | 0 | 397 / 0 / 0 / 0 |
+| `tests/modules/recovery`，含財務還原 | 0 | 959 / 0 / 19 / 0 |
 | `tests/modules/refund`、`tests/modules/bonus` | 0 | 38 / 0 / 0 / 24 |
 | `tests/diagnostics/*financ*.py` | 0 | 76 / 0 / 0 / 0 |
 | `qa` 的 v4 finance、v4 recovery、v4 analytics、v5 ledger、UI registry | 0 | 86 / 0 / 0 / 0 |
@@ -121,7 +151,7 @@
 | `tests/modules/finance`、`contracts_entitlements` | 0 | 183 / 0 / 0 / 0 |
 | `python3 scripts/recovery_drill.py --source finance` | 0 | `status=passed`，`refund_duplicate_detected=false` |
 
-`ux5_ledger` 與 `ux5_subscription` 有同名測試檔，放在同一程序會在收集時報錯，須分開執行。本機另跑 `scripts/run_quick_checks.py --base origin/dev --candidate HEAD`，版本 `ea1e6150c1c112703ccc1abaeea9cfd6139945c6`，**整體退出 1**。34 組中 33 組通過，`finance` 組 91 過、1 敗、2 錯。失敗點是 `test_a_stopped_database_is_an_outage_and_not_an_empty_list` 重啟 PostgreSQL 時 `pg_ctl start` 失敗，另兩個錯誤是資料庫未啟動的連帶結果。該組測試與其產品碼均不在本卡變更內，同 SHA 單獨重跑 94 過、退出 0。當時的伺服器日誌已隨暫存目錄清除，根因未證實。同 SHA 快檢以 PR 的 hosted 結果為準。
+`ux5_ledger` 與 `ux5_subscription` 有同名測試檔，放在同一程序會在收集時報錯，須分開執行。第三輪另在本機跑 `scripts/run_quick_checks.py --base origin/dev --candidate HEAD`，版本 `ea1e6150c1c112703ccc1abaeea9cfd6139945c6`，**整體退出 1**。34 組中 33 組通過，`finance` 組 91 過、1 敗、2 錯。失敗點是 `test_a_stopped_database_is_an_outage_and_not_an_empty_list` 重啟 PostgreSQL 時 `pg_ctl start` 失敗，另兩個錯誤是資料庫未啟動的連帶結果。該組測試與其產品碼均不在本卡變更內，同 SHA 單獨重跑 94 過、退出 0。當時的伺服器日誌已隨暫存目錄清除，根因未證實。同 SHA 快檢以 PR 的 hosted 結果為準。
 
 退款的 12 項 xfail 是母卡既有待辦（G2 至 G22），本卡未增減。
 
@@ -129,8 +159,10 @@
 
 - **上線前須把日誌放在持久的本機磁碟區**，連同 `.mark` 與 `.senders` 由所有 API 程序共用，並與業務庫分開備份。
 - **兩種還原偵測不到**：整個區塊裝置的快照，以及把原目錄改名移開、之後再改名移回。兩者都保留原檔的 inode 與變更時間。這類還原須先設 `LONGHAO_REFUND_LOOKUP_ONLY=1` 再啟動任何程序。
+- 程序若在 SQLite 寫入日誌檔的途中終止，會留下 hot journal，下次開啟時的回復會改變日誌檔的 ctime。此時所有未送出的退款都轉為待查，正常首次出款也回 `refund_reconciliation_required`（第四輪審查以 cache spill 加強制結束模擬）。只有提交前或提交後終止的程序可以自證。
 - 複製日誌、以備份覆寫，或變更日誌、標記檔的權限，都會被當成還原。已核准未送出的退款會全部待查，屬刻意的保守處理。
 - **業務庫與日誌一起還原到退款申請之前，不在防重範圍。** 兩邊都沒有原案的紀錄，以相同內容重新申請會再出款，實測送出 A、B 各 40。這種還原須先以付款端紀錄核對還原時點之後的退款，再開放申請。
+- 已確認出款的退款，若業務庫還原到申請之前，日誌會扣住該金額，但原案已不存在，無法以原鍵查回或補記分錄，須人工補帳。沒有系統入口，請 steward 決定。
 - 付款端已明確回覆 `failed` 的退款，若業務庫還原到申請之前，日誌仍記為已送出，同額申請會一直回 `refund_result_pending`，該金額也會一直從可退餘額扣除，沒有解除入口。請 steward 一併決定。
 - 日誌先於業務庫寫入。申請在兩者之間中斷會留下沒有原案的紀錄，日誌可信時不影響。之後若日誌被還原或開過只查模式，該付款的同額申請也會待查，金額同樣從可退餘額扣除，解除方式同上。
 - 已駁回案若日誌還原到鍵仍記為已送出的時點，仍占用同額，因為日誌明記已送出。
@@ -138,6 +170,9 @@
 - **付款端契約請 steward 核定**：`reference` 的內容由原付款識別改為「原付款識別/退款識別」，共 73 字元。付款端須保存，並在查詢結果原樣帶回，連同金額與幣別。`RefundProviderResult` 的三個欄位仍為選填，`submit` 簽章與 OpenAPI 均不變。付款端若不帶回，日誌遺失後連原鍵也不能入帳，只能待查。若付款端有長度限制，須另定可逆的短識別。
 - 付款端對不同退款回覆同一回執時，後到者停在 `reconciliation_required`，須由付款端更正或以具名回呼確認。具名回呼沿用既有規則，不因回執與他筆相同而隔離。
 - 同一付款的退款一次只處理一筆，不同金額同時執行時，後到者會收到 `refund_result_pending`，稍後可重試。
+- 業務庫還原到核准前時，退款回呼仍會隔離，因為傳票還沒有覆核人。覆核人核准（含只查原）後，可用原鍵查回；日誌保留時，新的回呼也可入帳。
+- 只查原的核准若沒有人知道原鍵，會停在待查，與其他無紀錄的退款相同。
+- 付款端沒有給回執的退款，`provider_refund_ref` 留空，畫面顯示「—」。部署前已以自製識別入帳的舊資料無法與真回執區分，未回頭修改。
 - 以上均為合成身分與假付款端。S16.1 至 S16.3 畫面、UC-16 營運驗收、Windows 原件、政策核定及兩項 required_acceptance 仍屬母卡。
 
 ---
