@@ -29,7 +29,7 @@ jobs:
       run:
         shell: bash
     env:
-      PRODUCT_SHA: 04403c090d633c0a865cdd1f23fa7d3928461351
+      PRODUCT_SHA: c0fdbf2e05f36f2b6aa9fe16201359bbd4086915
       TOOL_SHA: ${{ github.event.pull_request.head.sha }}
       PYTHONUTF8: "1"
     steps:
@@ -132,4 +132,4 @@ jobs:
           name: kpi-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             console.txt
-            product/evidence/
+            product/kpi-evidence/

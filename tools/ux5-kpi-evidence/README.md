@@ -1,3 +1,7 @@
+# UX5-KPI-DEV-31 · UC-21-H 與 S21.4
+
+產品固定 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`，含 DEV-29 及 DEV-30。工具使用收證 PR head。以下 DEV-28 觀測及收據僅供歷史追溯。
+
 # UX5-KPI-DEV-28 · S21.4 收證與母卡接回
 
 產品與基準固定 `04403c090d633c0a865cdd1f23fa7d3928461351`。工具版本取 PR head 完整 SHA，見 workflow 摘要及 receipt.json。接回 [UX5-KPI W01–W06](../../project/ux-v5-workpackets/UX5-KPI.md) §4–5。只新增本目錄五檔與 [同庫工作流程](../../.github/workflows/ux5-kpi-evidence.yml)。沒有產品、共享 runner、契約或 migration 變更。移除工具即可回退。原卡候選不動。
@@ -28,10 +32,10 @@ python3 -B tools/ux5-kpi-evidence/run_kpi.py --sources --component
 
 本機以上依序 Python 14 項、Node 2 項通過，另有 S01 synthetic source controls passed 與含正式元件的 Node 3 項通過，退出 0。來源使用 DEV-25 的 _build_s01_six_outcome_cohort，拒絕替換宿主 constructor。固定建置起點 12/10 04:00 UTC，建置期間保留事件先後（全凍結導致 M10 422 evidence_insufficient）。三次查詢各凍在 CLOCKS 所示時間。正式 create_app、TestClient、記憶體合成來源。DEV-24 成本 port 保持宿主原狀。DEV-26/27 的 _extended_service 用於擴充政策、沖回前後對照及正式比較控制，未套 remaining-contracts.patch。v4_published 為 ux4-kpi-v2，擴充版本見 EXTENDED。沒有正式外部供應端或 PG 驗證。
 
-同庫 PR 觸發 Chrome 與 Windows headed Edge 各自獨立世界。下載同輪 kpi-chrome-* 及 kpi-msedge-*，各保留 console.txt、product/evidence 下 world.json、early/mature/after.json、原始 PNG 與 receipt.json。用 Actions 日誌的 Receipt SHA256 各自作外部錨點。逐列看 result、reason、missing、controls、text、before/after 及 http 的身分、路徑、查詢、版本、鍵、本文與回應，不存授權標頭。failed 或 not_run 皆退出非零，即使原件完整。配對驗證命令如下。
+同庫 PR 觸發 Chrome 與 Windows headed Edge 各自獨立世界。下載同輪 kpi-chrome-* 及 kpi-msedge-*，各保留 console.txt、product/kpi-evidence 下 world.json、early/mature/after.json、原始 PNG 與 receipt.json。用 Actions 日誌的 Receipt SHA256 各自作外部錨點。逐列看 result、reason、missing、controls、text、before/after 及 http 的身分、路徑、查詢、版本、鍵、本文與回應，不存授權標頭。failed 或 not_run 皆退出非零，即使原件完整。配對驗證命令如下。
 
 ```sh
-python3 -B tools/ux5-kpi-evidence/run_kpi.py --pair "$RUN_ID-$ATTEMPT" "$TOOL_SHA" chrome/product/evidence "$CHROME_DIGEST" edge/product/evidence "$EDGE_DIGEST"
+python3 -B tools/ux5-kpi-evidence/run_kpi.py --pair "$RUN_ID-$ATTEMPT" "$TOOL_SHA" chrome/product/kpi-evidence "$CHROME_DIGEST" edge/product/kpi-evidence "$EDGE_DIGEST"
 ```
 
 請 Claude 同 SHA 首輪逐圖核對遮擋、可讀性、欄位、按鈕及原件，集中列全缺陷。保留 UX5-FOUNDATION、ATTRIBUTION、SERVICE、LEDGER、BONUS 及母卡其他相依。正式來源、派補、改善、讀回交既有責任卡。qa/test_ux_v5_analytics.py 或 apps/admin/tests/ 的正式測試位置仍由原責任人完成。兩項 required_acceptance 保留，合併、完整 CI、獨審及治理核定前不登錄。權限矩陣、緊急處置、服務水準、備援目標、通報及保存政策仍缺具名核定。
@@ -172,7 +176,88 @@ A `5372fca8bc66e0adc6d8996082ef5cb9b8787dd1` 的 [52437933923/1](https://github.
 
 以下逐列取自上述兩個 check run 的 KPI_RECORD 公開註記，parse_record 通過。B 的 hosted 紀錄模式另對原始日誌。公開下載 ZIP 需授權（HTTP 401），本機未重算 ZIP 摘要、未執行新輪 --pair 或核圖。請 Claude 取上述 A 的兩包原件與日誌，按本頁命令核對、逐張獨審，並核 A 至 B 僅改本頁。
 
-```kpi-record
+```json
 {"channel":"chrome","round":"52448487990-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5dc8e70165e2b44b7b51c1b0d4ef5fbe56e5871b","receipt":"fe6abed9acce36ea13a6b1eaee0ed3e5f796cf6869fac0b7a6f7eda5b828c8ae","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 {"channel":"msedge","round":"52448487990-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5dc8e70165e2b44b7b51c1b0d4ef5fbe56e5871b","receipt":"27c183193f4ca86a6ed324719da35bee36ee7cf94954cb32db95fcad8ca0f0f9","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+```
+
+## DEV-31 · PR #792 工具接合與差異
+
+基線 `dfb28fdf5a08aae270936507728543cd2ff70bd9`，固定產品 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`。git merge-base --is-ancestor 6eb2caec8fa13ac4345576ffcc0f17b4c2007bb3 c0fdbf2e 退出 0。收證 A `d00ee16ec3b37c2dd249df3be26b707ee5532555`。紀錄 B 僅更新此檔，以 PR head 和 handoff 核對。#789 MATCH、#791 SUBSCRIPTION 不提供本卡原件。
+
+|重現與依據|修正與重驗|
+|---|---|
+|六檔搜尋，workflow PRODUCT_SHA 及 run_kpi.PRODUCT 指向 DEV-28 產品|兩處固定 DEV-30。歷史 JSON 僅供追溯，舊產品只在負例輸入出現。工具及產品分別驗 checkout、binding、日誌。|
+|基線在指定產品 unittest 18、Node 2 通過，--sources --component 退出 1，兩期母體與原工作不符|compare_control 取 ImprovementHandoff.preview 的 population_digest，核回基期與觀察期摘要。6fbc0532 等長 comparable、不等長 not_comparable，隨後元件舊預期 If-Match 為 null 退出 1。|
+|AnalyticsImprovementHttpPort.command 送版本、原鍵，recover 僅查回。ComparisonSummary 改為多段|kpi.mjs、test_kpi.mjs 及 write_evidence 查 If-Match、Idempotency-Key、Analytics-Lookup-Only，保留原鍵原文與副作用斷言。jsdom 固定預設日期。N01-5 限定既有改善結果區，validate_row 另核 selection、兩期名單、時間、分母與版本。|
+|雙端錯版、混輪與缺圖|test_receipt.CompleteReceipt.test_pair_cli 從 main --pair 讀兩份完整合成原件，改產品、工具、run、attempt、單期 binding 或移除主圖、標題圖、快照，重算清單和摘要仍拒收。30c98f8c 夾具變數誤用造成 8 errors，1369dfc4 修正。|
+|[53196911084/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53196911084) 工具 1369dfc499569274da1923c0917741f4638baac2 兩端 Collect 退出 1|產品已有 evidence/ux5-dev-preview.md，mkdir 遇 FileExistsError。失敗包 18423979358、18425030344 已核 ZIP，無瀏覽器判決。改由 collect、verify、upload 共用獨立 product/kpi-evidence，仍拒絕重用目錄。|
+
+A 依前述重跑命令，KPI_PRODUCT_ROOT 指向固定產品 git archive，來源命令從該產品根執行並指定 A 的腳本絕對路徑。Python 19、Node 2、S01 來源與比較正反例、含元件 Node 3 全部退出 0。元件模擬寫入回應，正式宿主沒有安裝產品補丁或替換服務。未修改產品、契約或 migration。
+
+### DEV-31 同輪原件與母卡接回
+
+[53197140044/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53197140044/attempts/1) 正式 /crm/funnel、合成身分及來源，三階段 browser exit 0。兩端僅 Verify against console digest 失敗。下載 ZIP 重算 SHA256 與 Actions 摘要相符，日誌兩個 checkout、Receipt SHA256、check_log、parse_record、verify 均一致。以本頁 --pair 命令、53197140044-1、A 及下列摘要核對，兩份原件通過配對，因 incomplete UC-21-H 退出 1。Windows 關閉監聽時出現 WinError 995，三段及上傳已完成。
+
+|通道與 job|ZIP 原件|ZIP SHA256|
+|---|---|---|
+|[Chrome 164735642551](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53197140044/job/164735642551)|[18423289420](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53197140044/artifacts/18423289420)|`d3639768e2d7e501d8b47f70c67efa7b0751f2cff0c635384aa65cfc7f57ed15`|
+|[Windows Edge 164735642129](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53197140044/job/164735642129)|[18424851384](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53197140044/artifacts/18424851384)|`c6e87c59dc668b1e3a273443b98ea90cf46d300d9d03027721e905134c74e5aa`|
+
+下表舊觀測取 DEV-28 最後一輪 52448487990/1，新實測兩端各 8 passed、5 failed、3 not_run。每端 17 張 PNG 已核摘要及縮圖。各列圖名為項目 ID，另有 N01-3-heading 及三張 after 階段 -snapshot。身分欄遮罩，日期格式依平台，ISO 值見 controls。HTTP 見 early、mature、after.json 的同名 step，來源見 world.json。無成功寫入，未證明寫入效果。
+
+|項目|舊兩端|新 Chrome|新 Edge|本輪畫面與讀回|
+|---|---|---|---|---|
+|E01|passed|passed|passed|主管 metrics 200，六筆待結果，門檻 3，僅供觀察|
+|N01-1|passed|passed|passed|主管 metrics 200，S01 同組成熟 0/6|
+|N01-3|passed|passed|passed|records 200，六筆 M10 來源與版本|
+|N01-4|failed|failed|failed|有草稿，缺核對改善來源，無 submit|
+|conflict|not_run|not_run|not_run|沒有既有工作可競爭|
+|unknown|not_run|not_run|not_run|沒有已建立工作可發第二筆請求|
+|recover|not_run|not_run|not_run|沒有遺失回應的合法原請求|
+|E02|passed|passed|passed|財務 service-economics 200，缺同期成本，貢獻不可計算|
+|dispatch|failed|failed|failed|已開缺口清單，缺派補按鈕，無 dispatch|
+|control|passed|passed|passed|財務合成 124.175 元，service-economics 200，貢獻 4999.99|
+|cost-drill|passed|passed|passed|records 200，248.35 / 2，六個 MOCK 來源|
+|restricted|passed|passed|passed|服務角色 metrics 200，成本無下鑽|
+|denied|passed|passed|passed|銷售 metrics 403，重試仍拒絕，無明細|
+|replenished|failed|failed|failed|12/28 財務讀回 200，v4_published 擴充契約未啟用|
+|N01-2|failed|failed|failed|另查財務 200，仍未啟用實績及預測，未證實淨貢獻|
+|N01-5|failed|failed|failed|主管 metrics 200，無比較入口及同輪工作，無 compare|
+
+請 Claude 核對 A 至 B 只有本頁、逐張檢閱兩包原圖與 HTTP，首輪集中列出工具問題。UX5-KPI §4–5 接回上述入口、正式資料來源與契約啟用，保留全數原相依。operational_acceptance_sha、ux_v5_acceptance_report 仍須另行收證及獨審。具名權限、服務水準、備援、通報與保存政策未核定。
+
+```json
+{"channel":"chrome","round":"53197140044-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"d00ee16ec3b37c2dd249df3be26b707ee5532555","receipt":"8dc6547ad40eb6e391f9485137afe13adb57305a0feb7239042ae00d80b435d7","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+{"channel":"msedge","round":"53197140044-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"d00ee16ec3b37c2dd249df3be26b707ee5532555","receipt":"b213c71bbc4dbf0dc33852fa18619c0e444328b2f49317039cf6f3e3e84cae9e","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+```
+
+## DEV-31 · Claude 首輪退修與 N01-5 重驗
+
+共同基線 `dfb28fdf5a08aae270936507728543cd2ff70bd9`。Claude 退回 `e47f2e612bf1c1166e52a5438d35ad2f89598b23`。前節 53197140044/1 及其 JSON 僅供歷史追溯。新工具 A `22de6e70c2f276bb52c154903c61828ec8e6a956`，產品仍為 `c0fdbf2e05f36f2b6aa9fe16201359bbd4086915`，未改產品、契約、migration 或工作流程。移除本輪工具變更時須一併停止使用新版收據。
+
+|觸發情境|依據與修正|舊版 → A|
+|---|---|---|
+|兩期均未知，或回應客訴 90%、貢獻差額 -99999 而畫面未知|AnalyticsComparison.tsx 的 PeriodEvidence 會保留欄名。kpi.mjs 的 comparisonMissing 與 run_kpi.py 的 missing 共用 comparison_missing，按期列留存率、客訴率、已退款、淨服務貢獻，另列全期間差額|三例皆誤收 → 三例皆拒收。空品質清單、null 帳務、缺一項或單期未知均不得通過|
+|畫面 5/9 而回應 0/6，或兩期摘要相同|validate_row、comparison_lines、period_lines 核對畫面、compare、同輪 metrics 及財務快照。基期依原工作 as_of 另讀。核對來源版本、金額、差額、帳務證據摘要與兩期母體摘要，原工作或 preview 有摘要時須相符|兩例誤收 → 兩例拒收。test_comparison_evidence 另以完整實值隔離各變因，包括合法格式的相同摘要、畫面和回應同錯|
+|正式比較區有欄名即算通過|test_kpi.mjs 掛載 AnalyticsImprovementComparison、ImprovementSession，點擊比較並用正式選擇器讀 ComparisonSummary|原無此測試 → 正式 compare_control 回應缺九項，合成有值回應缺零項。jsdom 依區塊取文字，未驗瀏覽器排版|
+
+重現用 Claude 暫存 `/tmp/kpi31rev.iRbGNV/probe2.py`，從工具目錄先載入當版 run_kpi、test_receipt 再執行探針。兩版均退出 0，判決見表，觀察期 99% 負控制皆拒收。可持續重跑用本頁「重跑及證據」三條命令，設定 PYTHONPATH=/tmp/kpi28-deps，KPI_PRODUCT_ROOT 指向固定版 git archive，來源命令從該產品根以工具絕對路徑執行。A 的 Python 20、Node 2、S01 來源與比較正反控制及含元件 Node 5 全通過，退出 0，無跳過。正向收據模擬已核定成本與可見品質，僅驗收證邏輯。
+
+交回 UX5-KPI §4–5 與 UC-21-H 步驟 5。固定版 improvement_handoff.py 的 _period_evidence 僅向 ECON_ROLES 提供帳務，sales-supervisor 不在其中，accounting 必為 null。domain.py 的 complaint_rate 明細角色為 service_supervisor。現行單一角色無法同看四項，接通入口後仍應判 failed。財務獨立讀回只供核對，不能補作主管可見證據。保留原相依與兩項母卡驗收鍵未登錄。
+
+### 退修後 A 的雙瀏覽器原件核對
+
+[53208819380/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/attempts/1) 的 Chrome [164772653584](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653584) 與 Windows Edge [164772653820](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/job/164772653820) 均完成 Collect、元件及上傳，僅 Verify against console digest 失敗。兩份公開註記經 parse_record 核對通道、產品、工具、輪次與順序，各為 8 passed、5 failed（N01-4、dispatch、replenished、N01-2、N01-5）、3 not_run（conflict、unknown、recover）。以 gh api 下載下列兩包及兩份 jobs 日誌，sha256sum 重算 ZIP 與 Actions 清單一致。兩份日誌的 tool_sha、product_sha、Receipt SHA256 皆與下列 kpi-record 相符。followup、check_log 及 verify 核對兩份原件、清單和逐項紀錄一致。以本頁 --pair 命令代入 53208819380-1、新 A 和下列收據摘要，兩份原件通過配對，流程因 incomplete UC-21-H 退出 1。
+
+本輪逐項結果與前節 53197140044/1 差異表的 Chrome、Edge 兩欄逐列相同。各端重新核對 17 張 PNG 縮圖及 early、mature、after.json 共 31 筆 GET（28 筆 200、銷售 denied 三筆 403），沒有寫入。N01-4 僅有草稿，缺「核對改善來源」，conflict、unknown 缺已建立工作或可競爭版本，recover 缺合法原請求。dispatch 缺「派補資料來源」，replenished 和 N01-2 的 v4_published 未啟用擴充契約。N01-5 缺正式改善工作回讀入口，本輪未在瀏覽器進入兩期比較。請 Claude 以本輪原圖及日誌獨審，母卡接回範圍不變。
+
+|通道|原件|Actions 列示的 ZIP SHA256|
+|---|---|---|
+|chrome|[18428852751](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/artifacts/18428852751)|`94a9d59fa6821e79cf9020fb80f34d2be65292330d645b469c6947bf31fe6aea`|
+|msedge|[18429845291](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53208819380/artifacts/18429845291)|`a85d8526b4f5e151a47832b5efc459c65e8bc647cc7652d6650e5ca721f26306`|
+
+```kpi-record
+{"channel":"chrome","round":"53208819380-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"22de6e70c2f276bb52c154903c61828ec8e6a956","receipt":"58264b7a5b58e18a3de09e6fa531481a1a4fd06c59127548f41364ae0cb0cbe1","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+{"channel":"msedge","round":"53208819380-1","product":"c0fdbf2e05f36f2b6aa9fe16201359bbd4086915","tool":"22de6e70c2f276bb52c154903c61828ec8e6a956","receipt":"3443f3b7666add6701718f4c73236dfac72432babee7d5b3f21c187b382d7771","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
 ```

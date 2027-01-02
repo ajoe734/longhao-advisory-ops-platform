@@ -4,7 +4,15 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+export const comparisonSelector = 'section[aria-label="既有改善觀察期比較"] > div[aria-live="polite"]';
+export function comparisonMissing(python, text, result) {
+  // Use the receipt verifier itself so that collection and replay agree on unknown fields.
+  return JSON.parse(execFileSync(python,[fileURLToPath(new URL("./run_kpi.py",import.meta.url)),"--comparison-missing"],
+    {input:JSON.stringify([text,result ?? {}]),encoding:"utf8"}));
+}
 
 const group = "S01／online@offer-2026.11／1／2026-12／初次接觸／合成來源批次";
 const api = "/api/v1/analytics/";
@@ -32,6 +40,8 @@ export function checkHeaders(request) {
 export function checkReplay(first, next) {
   checkHeaders(first);
   checkHeaders(next);
+  assert.equal(first.lookup,null);
+  assert.equal(next.lookup,"true");
   for (const field of ["method", "path", "key", "match", "body"]) {
     assert.ok(first[field]);
     assert.equal(first[field], next[field]);
@@ -72,7 +82,7 @@ export async function recover(ui) {
 }
 
 async function main() {
-  const {origin, folder, phase, clock, binding, profile, disabled, plan} = JSON.parse(readFileSync(0, "utf8"));
+  const {python, origin, folder, phase, clock, binding, profile, disabled, plan} = JSON.parse(readFileSync(0, "utf8"));
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d{4,5}$/);
   const load = createRequire(resolve("apps/admin/package.json"));
   const edge = binding.channel === "msedge";
@@ -116,6 +126,7 @@ async function main() {
       const headers = await req.allHeaders();
       const entry = {step:current.id,method,path,query:Object.fromEntries(url.searchParams),
         actor:items.find(a=>a.authorization===headers.authorization)?.key,
+        lookup:headers["analytics-lookup-only"] ?? null,
         match:headers["if-match"] ?? null,key:headers["idempotency-key"] ?? null,body:req.postData()};
       trace.http.push(entry);
       try {
@@ -191,7 +202,10 @@ async function main() {
         current.before = await effects();
         await action();
         const write = trace.http.find(r=>r.step===id && /\/(submit|dispatch)$/.test(r.path));
-        if (write) checkHeaders(write);
+        if (write) {
+          checkHeaders(write);
+          assert.equal(write.lookup,id==="recover" ? "true" : null);
+        }
         current.result = "passed";
         delete current.reason;
       } catch (error) {
@@ -208,11 +222,14 @@ async function main() {
         current.controls = await panel.locator("button,select,input").evaluateAll(nodes =>
           nodes.map(n=>[n.name,n.innerText,n.value,n.disabled]));
         if (id==="N01-2") current.finance_table = (await panel.locator(".analytics-economics table").allInnerTexts())[0] ?? "";
-        if (id==="N01-5") current.comparison = (await summary.allInnerTexts()).join("\n");
-        current.missing = plan[id].filter(s=>!(current.comparison ?? current.text).includes(s));
+        if (id==="N01-5") {
+          current.comparison = (await summary.allInnerTexts()).join("\n");
+          const response = trace.http.find(r=>r.step===id && r.path===api+"improvements/compare")?.response;
+          current.missing = comparisonMissing(python,current.comparison,response);
+        } else current.missing = plan[id].filter(s=>!current.text.includes(s));
         if (current.missing.length && current.result==="passed") {
           current.result="failed";
-          current.reason="缺少畫面文字 "+current.missing.join("、");
+          current.reason=(id==="N01-5" ? "缺少比較實值 " : "缺少畫面文字 ")+current.missing.join("、");
         }
         current.png = await capture(id);
         save();
@@ -221,7 +238,7 @@ async function main() {
     const fill = async fields => {
       for (const [key,value] of Object.entries(fields)) await panel.locator('input[name="'+key+'"]').fill(value);
     };
-    const summary = panel.locator('section[aria-label="既有改善觀察期比較"] > p').filter({hasText:/^可比較 · 基期/});
+    const summary = panel.locator(comparisonSelector).filter({hasText:/^可比較 · 基期/});
     const drillGroup = async ()=>{
       await rule.getByRole("button",{name:"查看分層來源"}).click();
       await drill.locator("tbody tr").nth(5).waitFor();

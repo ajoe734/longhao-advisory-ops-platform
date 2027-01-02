@@ -1,4 +1,5 @@
 """Socket-free source controls and hosted-only S21.4 browser evidence."""
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PRODUCT = "04403c090d633c0a865cdd1f23fa7d3928461351"
+PRODUCT = "c0fdbf2e05f36f2b6aa9fe16201359bbd4086915"
 EXTENDED = "ux5-analytics-policy-draft-v1+ux5-cost-classification-draft-v1:b889069d"
 PROFILES = {"v4_published": "ux4-kpi-v2", "ux5_extended": EXTENDED}
 DISABLED = "v4_published 擴充契約未啟用"
@@ -36,7 +37,7 @@ PLAN = {
     "denied": ["目前身分無權查看此資料。", "重試"],
     "replenished": ["客戶授權實績", "獨立預測", "服務貢獻"],
     "N01-2": ["已認列收入", "實收", "已退款", "共用研究", "履約", "服務貢獻", "客戶授權實績", "獨立預測"],
-    "N01-5": ["基期", "觀察期", "留存", "客訴", "退款", "貢獻"],
+    "N01-5": ["兩期留存率", "兩期客訴率", "兩期已退款", "兩期淨服務貢獻", "全期間淨服務貢獻差額"],
 }
 
 
@@ -136,9 +137,11 @@ def compare_control(ctx, record_id):
     overview = service.view(sales, BASE["start"], BASE["end"], "module_data", BASE["as_of"])
     metric, = [m for m in overview["metrics"] if m["id"] == METRIC]
     group, = metric["groups"]
+    selection = Selection(metric=METRIC, group=GROUP, record_id=record_id, **BASE)
+    preview = ImprovementHandoff(service).preview(sales, selection.model_dump())
     work = ImprovementWorkRecord(
         work_id="control", tenant_id=str(sales.tenant_id), module="M10", owner_id=str(sales.actor_id),
-        selection=Selection(metric=METRIC, group=GROUP, record_id=record_id, **BASE),
+        selection=selection, population_digest=preview.population_digest,
         baseline_value=group["value"], baseline_numerator=group["numerator"],
         baseline_denominator=group["denominator"], unit=metric["unit"], metric_version=overview["metric_version"],
         source_version=metric["source_version"], rule_versions=("S01@1.1",), target="0.5", **OBSERVE)
@@ -152,11 +155,14 @@ def compare_control(ctx, record_id):
     request = dict(work_id=work.work_id, as_of=CLOCKS["after"])
     good = handoff.compare(sales, request)
     require(good.comparable and good.state == "comparable", str(good.reasons))
+    require(good.baseline.population_digest == preview.population_digest != good.followup.population_digest,
+            "comparison population mismatch")
     work = work.model_copy(update=dict(observe_until="2026-12-26"))
     bad = handoff.compare(sales, request)
     require(not bad.comparable and bad.state == "not_comparable" and any("長度" in r for r in bad.reasons),
             "unequal periods accepted")
     print("ImprovementHandoff.compare", good.state, "unequal", bad.state, flush=True)
+    return good.model_dump(mode="json")
 
 
 def sources(ctx, phase):
@@ -174,7 +180,11 @@ def sources(ctx, phase):
                 economics=get("service-economics", "finance-operator"))
     if phase == "after":
         period = dict(period_start=OBSERVE["observe_from"], period_end=OBSERVE["observe_until"])
+        # compare() uses the original as_of, even when read after the observation window.
+        data["baseline_economics"] = get("service-economics", "finance-operator", as_of=BASE["as_of"])
+        data["baseline_finance"] = get("metrics", "finance-operator", as_of=BASE["as_of"])
         data["observation"] = dict(
+            finance=get("metrics", "finance-operator", **period),
             summary=get("metrics", **period),
             records=get("metrics/rule_conversion_rate/records", group=GROUP, offset=0, **period),
             economics=get("service-economics", "finance-operator", **period))
@@ -250,6 +260,7 @@ def write_evidence(name, row, exchanges, trace, outcomes):
     require(request.get("key") and request["key"] == payload.get("idempotency_key"), "missing or wrong Idempotency-Key")
     require(request["actor"] == ("finance-operator" if dispatch else "sales-supervisor"), name)
     require(request.get("lost", False) == (name == "unknown"), "unexpected response loss")
+    require(request["lookup"] == ("true" if name == "recover" else None), "wrong lookup mode")
     if dispatch:
         require(all(payload.get(k) == v for k, v in BASE.items()), "wrong gap period")
         require(payload.get("scope") == "economics" and payload.get("module") == "M14"
@@ -295,17 +306,54 @@ def denial(exchanges):
             and requests[0]["correlation"] != requests[1]["correlation"], "wrong retry")
 
 
-def missing(row):
+QUALITY = {"complaint_rate": "客訴率", "first_contact_resolution_rate": "一次解決率",
+           "obligation_completion_rate": "服務義務完成率", "retention_rate": "留存率"}
+FLOWS = {"recognized": "已認列收入", "collected": "實收", "refunded": "已退款", "commission_paid": "已付佣金"}
+COSTS = {"direct_cost": "直接成本", "shared_cost": "共同分攤成本", "total_cost": "總成本", "contribution": "淨服務貢獻"}
+PERIODS = (("baseline", "基期"), ("followup", "觀察期"))
+
+
+def visible_lines(text):
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def comparison_missing(text, result):
+    lines = visible_lines(text)
+    issues = []
+    sections = [i for i, line in enumerate(lines) if line.startswith(("基期 · ", "觀察期 · "))]
+    for index, (side, label) in enumerate(PERIODS):
+        block = []
+        if len(sections) == 2 and lines[sections[index]].startswith(label + " · "):
+            block = lines[sections[index]:sections[1] if index == 0 else None]
+        period = result.get(side) or {}
+        ledger = period.get("accounting") or {}
+        for metric in ("retention_rate", "complaint_rate"):
+            title = QUALITY[metric]
+            values = [q for q in period.get("quality") or [] if q["metric"] == metric]
+            rows = [line for line in block if line.startswith(title + " ")]
+            if (not values or any(not all(q.get(k) for k in ("value", "numerator", "denominator", "source_version")) for q in values) or len(rows) != 1
+                    or "未知" in rows[0] or not re.search(r"[0-9]%（", rows[0])):
+                issues.append(label + title)
+        for field, title in (("refunded", "已退款"), ("contribution", "淨服務貢獻")):
+            if not ledger.get(field) or not any(re.search(title + r" -?[0-9,.]+ TWD$", line) for line in block):
+                issues.append(label + title)
+    if not result.get("contribution_delta") or not any(
+            re.match(r"全期間淨服務貢獻差額 -?[0-9,.]+ TWD。", line) for line in lines):
+        issues.append("全期間淨服務貢獻差額")
+    return issues
+
+
+def missing(row, result=None):
     text = row["text"]
     if row["id"] == "N01-5":
         text = row["comparison"]
         require(text in row["text"] and (not text or text.startswith("可比較 · 基期")), "wrong comparison scope")
+        return comparison_missing(text, result or {})
     return [s for s in PLAN[row["id"]] if s not in text]
 
 
 def accounting(money):
     from datetime import datetime, timedelta, timezone
-    from decimal import Decimal
     require(money["state"] == "complete" and money["contribution"] is not None
             and money["entries"] and money["allocations"] and money["policy_state"] in ("TBD", "approved"),
             "incomplete accounting")
@@ -350,6 +398,91 @@ def finance_screen(row, money):
         require(cells == [amount(value)], "wrong finance value " + label)
 
 
+def ledger_digest(tenant, money, statement):
+    evidence = dict(tenant=tenant, period=money["period"], version=statement, metric_version=money["metric_version"],
+                    entries=money["entries"], allocations=money["allocations"])
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def period_lines(label, period, summary, money, finance, tenant):
+    for body in (money, finance):
+        require(all(body[key] == summary[key] for key in ("period", "metric_version", "mode")), label + "帳務期間")
+    cost, = [m for m in finance["metrics"] if m["id"] == "service_cost_per_customer"]
+    statement = cost["source_version"]
+    require(statement and statement.strip().lower() not in ("tbd", "unknown", "n/a")
+            and money["policy_state"] == "approved" and not money["gaps"] and money["currency"] == "TWD",
+            label + "成本清冊或政策")
+    ledger = period["accounting"]
+    fields = {key: money["consolidated"][key] for key in FLOWS}
+    fields.update({key: money[key] for key in COSTS})
+    require(ledger == dict(fields, currency="TWD", policy_state="approved", statement_version=statement,
+                           gaps=[], evidence_digest=ledger_digest(tenant, money, statement)), label + "帳務來源不符")
+    expected = []
+    for metric in summary["metrics"]:
+        if metric["id"] not in QUALITY:
+            continue
+        for group in metric["groups"] or [metric]:
+            if group["state"] == "complete" and not group["pending"] and not group["gaps"]:
+                require(metric["source_version"] and metric["source_version"].strip().lower() not in
+                        ("tbd", "unknown", "n/a"), label + "品質來源版本")
+                expected.append(dict(metric=metric["id"], group=group.get("key"), source_version=metric["source_version"],
+                                     value=group["value"], numerator=group["numerator"], denominator=group["denominator"]))
+    require(period["quality"] == expected, label + "品質來源不符")
+    lines = [
+        f"{label} · {period['start']} 至 {period['end']}（台北，迄日不含）",
+        f"快照 {period['as_of']} · 群組 {period['group']} · 分子 / 分母 {amount(period['numerator'])} / {amount(period['denominator'])}",
+        f"指標版本 {period['metric_version']} · 來源版本 {period['source_version']} · 規則 {'、'.join(period['rule_versions'])}",
+        f"母體 {len(period['record_ids'])} 筆",
+        f"全期間三鏈帳務 · 清冊 {statement} · 政策已核定",
+    ]
+    titles = FLOWS | COSTS
+    for keys in (("recognized", "collected", "refunded"), ("direct_cost", "shared_cost", "total_cost"),
+                 ("commission_paid", "contribution")):
+        lines.append(" · ".join(f"{titles[key]} {amount(ledger[key])} TWD" for key in keys))
+    lines.append("帳務證據摘要")
+    for key, title in QUALITY.items():
+        values = []
+        for q in expected:
+            if q["metric"] == key:
+                amount(q["numerator"])
+                amount(q["denominator"])
+                require(Decimal(q["denominator"]) > 0, label + title)
+                values.append(f"{q['group'] or ''} {amount(q['value'], True)}（{q['numerator']} / {q['denominator']}，來源 {q['source_version']}）".strip())
+        lines.append(title + " " + (" ".join(values) or "未知"))
+    return lines
+
+
+def comparison_lines(row, result, world, created, mature):
+    base, follow = result["baseline"], result["followup"]
+    for period in (base, follow):
+        require(re.fullmatch("[0-9a-f]{64}", period.get("population_digest") or ""), "invalid population digest")
+    require(base["population_digest"] != follow["population_digest"], "reused population digest")
+    for source in [created["response"], json.loads(created["body"])] + [
+            r["response"] for r in mature["http"] if r["step"] == "N01-4" and r["status"] == 200
+            and r["path"] == "/api/v1/analytics/improvements/preview"]:
+        if "population_digest" in source:
+            require(source["population_digest"] == base["population_digest"], "different original population")
+    data = world["after"]
+    obs = data["observation"]
+    tenant = row["before"]["tenant"]
+    original, = [item for item in mature["rows"] if item["id"] == "N01-4"]
+    require(tenant and original["result"] == "passed" and original["after"]["tenant"] == tenant, "comparison tenant")
+    require(base["accounting"]["statement_version"] == follow["accounting"]["statement_version"],
+            "different cost statements")
+    first = period_lines("基期", base, world["mature"]["summary"], data["baseline_economics"],
+                         data["baseline_finance"], tenant)
+    second = period_lines("觀察期", follow, obs["summary"], obs["economics"], obs["finance"], tenant)
+    delta = result["contribution_delta"]
+    displayed = amount(delta)
+    require(Decimal(delta) == Decimal(obs["economics"]["contribution"]) -
+            Decimal(data["baseline_economics"]["contribution"]), "wrong contribution delta")
+    return [
+        f"工作 {result['work_id']} · 原紀錄 {result['selection']['record_id']} · 來源 全部 · 服務 全部 · 規則篩選 全部",
+        f"全期間淨服務貢獻差額 {displayed} TWD。單項指標不能代表整體改善成效。",
+        *first, *second,
+    ]
+
+
 def validate_row(root, row, trace, world):
     name = row["id"]
     after = name in ("replenished", "N01-2", "N01-5")
@@ -367,7 +500,9 @@ def validate_row(root, row, trace, world):
         png = root / (stem + ".png")
         require(row[key] == digest(png) and png.read_bytes()[:24] ==
                 bytes.fromhex("89504e470d0a1a0a0000000d49484452000005a000000384"), "wrong screenshot " + stem)
-    require(row["missing"] == missing(row), "missing assertions")
+    comparisons = [r for r in trace["http"] if r["step"] == name and r["path"] == "/api/v1/analytics/improvements/compare"]
+    result = comparisons[0].get("response") if comparisons else None
+    require(row["missing"] == missing(row, result), "missing assertions")
     if row["result"] != "passed":
         return
     require(not row["missing"] and row["controls"], name)
@@ -433,15 +568,31 @@ def validate_row(root, row, trace, world):
         if name == "N01-2":
             finance_screen(row, money)
     elif name == "N01-5":
-        comparison, = [r for r in exchanges if r["path"] == "/api/v1/analytics/improvements/compare"]
-        created, = [r for r in read(root / "mature.json")["http"] if r["step"] == "N01-4"
+        comparison, = comparisons
+        mature = read(root / "mature.json")
+        created, = [r for r in mature["http"] if r["step"] == "N01-4"
                     and r["path"] == "/api/v1/analytics/improvements/submit" and r["status"] == 200]
         result = comparison["response"]
+        original = json.loads(created["body"])["selection"]
+        require({key: value for key, value in result["selection"].items() if value is not None} == original,
+                "different comparison selection")
+        for side, snapshot in (("baseline", world["mature"]), ("followup", data["observation"])):
+            period = result[side]
+            page = snapshot["records"]
+            require(all(period[key] == page["period"][key] for key in ("start", "end", "as_of"))
+                    and period["group"] == GROUP and period["rule_versions"] == ["S01@1.1"]
+                    and period["metric_version"] == page["metric_version"]
+                    and period["source_version"] == page["source_version"]
+                    and period["numerator"] == "0" and period["denominator"] == "6"
+                    and sorted(period["record_ids"]) == sorted(r["id"] for r in page["records"]),
+                    "different comparison population " + side)
         baseline = data["economics"]
         follow = data["observation"]["economics"]
-        require(accounting(baseline).isdisjoint(accounting(follow)), "reused M14 entry")
+        documents = accounting(follow)
+        require(accounting(baseline).isdisjoint(documents)
+                and accounting(data["baseline_economics"]).isdisjoint(documents), "reused M14 entry")
         require(baseline["policy_state"] == follow["policy_state"] and baseline["currency"] == follow["currency"]
-                and result.get("policy_state") in (None, follow["policy_state"]), "wrong accounting policy")
+                and result["policy_state"] == follow["policy_state"], "wrong accounting policy")
         require(get(sales) == data["summary"] and row["before"] == row["after"], "comparison snapshot")
         work = created["response"]["work_id"]
         require(created["actor"] == comparison["actor"] == sales and created["response"]["state"] == "confirmed"
@@ -454,7 +605,10 @@ def validate_row(root, row, trace, world):
                 and result["delta"] == "0" and not result["reasons"], name)
         before, after_value, delta = (amount(result[key], True) for key in ("baseline_value", "followup_value", "delta"))
         prefix = f"可比較 · 基期 {before} → 觀察期 {after_value} · 差額 {delta}"
-        require(re.match(re.escape(prefix) + r"(?=\s|$)", row["comparison"]), "wrong comparison values")
+        if result.get("target_met") is not None:
+            prefix += " · 指標已達標" if result["target_met"] else " · 指標未達標"
+        require(visible_lines(row["comparison"]) == [prefix, *comparison_lines(row, result, world, created, mature)],
+                "wrong comparison values")
         return
     else:
         raise ValueError(name)
@@ -530,7 +684,7 @@ def collect(root, expected, offline):
                     world["observation_ids"] = observation_wave(ctx)
                 tm.move_to(clock, tick=False)
                 if phase == "after" and offline:
-                    compare_control(ctx, next(iter(world["outcomes"])))
+                    control = compare_control(ctx, next(iter(world["outcomes"])))
                 world[phase] = sources(ctx, phase)
                 if phase == "early":
                     version = world[phase]["summary"]["metric_version"]
@@ -541,7 +695,7 @@ def collect(root, expected, offline):
                 if offline:
                     continue
                 save(root / "world.json", world)
-                spec = dict(binding=expected, profile=world["profile"], disabled=DISABLED, phase=phase, clock=clock, origin=origin, folder=str(root), plan=PLAN)
+                spec = dict(python=sys.executable, binding=expected, profile=world["profile"], disabled=DISABLED, phase=phase, clock=clock, origin=origin, folder=str(root), plan=PLAN)
                 result = subprocess.run(["node", HERE / "kpi.mjs"], input=json.dumps(spec).encode(), timeout=360)
                 print(phase, "browser exit", result.returncode, flush=True)
                 require(result.returncode == 0, "browser failure")
@@ -553,7 +707,7 @@ def collect(root, expected, offline):
                 finance = ctx["client"].get("/api/v1/analytics/metrics", headers=auth("finance-operator"),
                                             params=ctx["period"])
                 finance.raise_for_status()
-                fixture = dict(world["mature"], finance=finance.json())
+                fixture = dict(world["mature"], finance=finance.json(), comparison=control, python=sys.executable)
                 subprocess.run(["node", HERE / "test_kpi.mjs", "--component"],
                                input=json.dumps(fixture).encode(), check=True, timeout=90)
         finally:
@@ -670,7 +824,10 @@ def decide(head):
 
 def main():
     mode, *args = sys.argv[1:]
-    root = Path("evidence").resolve()
+    root = Path("kpi-evidence").resolve()
+    if mode == "--comparison-missing":
+        print(json.dumps(comparison_missing(*json.load(sys.stdin.buffer))))
+        return
     if mode == "--decide":
         return decide(*args)
     if mode == "--verify":

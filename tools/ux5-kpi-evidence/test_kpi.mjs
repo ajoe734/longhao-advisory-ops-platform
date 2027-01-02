@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkGroup, checkReplay, checkHeaders, dispatchGap, propose, recover } from "./kpi.mjs";
+import { comparisonSelector, comparisonMissing, checkGroup, checkReplay, checkHeaders, dispatchGap, propose, recover } from "./kpi.mjs";
 
 test("maturity keeps the entire denominator and the source", () => {
   const group = { key: "S01／online@offer-2026.11／1／2026-12／初次接觸／合成來源批次",
@@ -12,12 +12,14 @@ test("maturity keeps the entire denominator and the source", () => {
 });
 
 test("unknown recovery must preserve original wire request", () => {
-  const request = {method:"POST", path:"/api/v1/analytics/improvements/submit",
+  const request = {lookup:null,method:"POST", path:"/api/v1/analytics/improvements/submit",
     key:"kpi-original-001", match:'"1"', body:'{"expected_version":1,"idempotency_key":"kpi-original-001"}'};
-  checkReplay(request, {...request});
-  for (const field of Object.keys(request)) {
-    assert.throws(() => checkReplay(request, {...request,[field]:"changed"}));
-    assert.throws(() => checkReplay({...request,[field]:null}, {...request,[field]:null}));
+  const replay = {...request,lookup:"true"};
+  checkReplay(request,replay);
+  assert.throws(()=>checkReplay(request,request));
+  for (const field of Object.keys(replay)) {
+    assert.throws(() => checkReplay(request, {...replay,[field]:"changed"}));
+    assert.throws(() => checkReplay({...request,[field]:null}, {...replay,[field]:null}));
   }
 });
 
@@ -42,17 +44,78 @@ if (process.argv.includes("--component")) {
     plugins:[{name:"component-probe", resolveId:id=>isEntry(id) ? entry : null,
       load:id=>isEntry(id) ? `
         import { createRoot } from "react-dom/client";
+        import { useEffect } from "react";
         import { AnalyticsWorkbench } from "./features/analytics/AnalyticsWorkbench";
         import { createImprovementHttpPort, createDataGapHttpPort } from "./features/analytics/AnalyticsImprovementHttpPort";
+        import { AnalyticsImprovementComparison } from "./features/analytics/AnalyticsImprovementHandoff";
+        import { ImprovementSession } from "./features/analytics/AnalyticsImprovementSession";
+        window.mountComparison = (result, compare) => new Promise(ready => {
+          const view = {column:{data:{period:{as_of:result.as_of},metrics:[],can_view_economics:!!result.baseline.accounting}}};
+          const port = {works:[{work_id:result.work_id,selection:result.selection}],compare};
+          function Probe() {
+            useEffect(()=>{ ready(); },[]);
+            return <AnalyticsImprovementComparison
+              view={view} port={port} session={new ImprovementSession()} />;
+          }
+          createRoot(document.querySelector("main")).render(<Probe />);
+        });
         window.mount = (fetcher, expected_version) => {
           const target = {expected_version};
-          const port = createImprovementHttpPort(fetcher, target, {sendIdempotencyHeader:true});
+          const port = createImprovementHttpPort(fetcher, target);
           createRoot(document.querySelector("main")).render(<AnalyticsWorkbench fetcher={fetcher}
             improvementPort={port} dataGapPort={createDataGapHttpPort(fetcher,target)} />);
         };` : null}],
     build:{write:false, lib:{entry,formats:["iife"],name:"Probe"}}
   });
   const code = [output].flat()[0].output.find(o=>o.type==="chunk").code;
+  for (const complete of [false,true]) {
+    test("existing work comparison with "+(complete ? "values" : "unknown outcomes"), async t=>{
+      const result = structuredClone(data.comparison);
+      assert.equal(result.contribution_delta,null);
+      for (const period of [result.baseline,result.followup]) {
+        assert.equal(period.accounting,null);
+        assert.deepEqual(period.quality,[]);
+        if (complete) {
+          period.accounting = {currency:"TWD",statement_version:"cost-v1",policy_state:"approved",
+            evidence_digest:"a".repeat(64),gaps:[],recognized:"104000",collected:"109200",refunded:"0",
+            direct_cost:"360",shared_cost:"540.01",total_cost:"900.01",commission_paid:"0",contribution:"103099.99"};
+          period.quality = ["complaint_rate","retention_rate"].map((metric,i)=>({metric,group:null,
+            source_version:"quality-v1",numerator:i?"8":"1",denominator:"10",value:i?"0.8":"0.1"}));
+        }
+      }
+      if (complete) result.contribution_delta="0";
+      const dom = new JSDOM("<main></main>",{runScripts:"outside-only"});
+      const w = dom.window;
+      t.after(()=>w.close());
+      w.eval(code);
+      const requests = [];
+      await w.mountComparison(result,async (...args)=>{ requests.push(args); return result; });
+      async function find(selector) {
+        for (let n=0;n<100;n++) {
+          const el = w.document.querySelector(selector);
+          if (el) return el;
+          await delay(10);
+        }
+        assert.fail(selector+" "+w.document.body.textContent);
+      }
+      (await find("button")).click();
+      const panel = await find(comparisonSelector);
+      assert.deepEqual(requests,[[result.work_id,result.as_of]]);
+      assert.match(panel.textContent,/^可比較 · 基期/);
+      // jsdom has no innerText. Use visible block boundaries and closed detail summaries.
+      const text = [...panel.querySelectorAll("h5,p,summary")]
+        .filter(el=>el.tagName==="SUMMARY" || !el.closest("details")).map(el=>el.textContent).join("\n");
+      const missing = comparisonMissing(data.python,text,result);
+      assert.equal(missing.length,complete ? 0 : 9,JSON.stringify(missing));
+      assert.equal(text.split("分子 / 分母 0 / 6").length,3);
+      if (complete) {
+        assert.match(text,/淨服務貢獻 103,099.99 TWD/);
+        assert.deepEqual(comparisonMissing(data.python,text.replace("已退款 0 TWD","已退款 未知"),result),["基期已退款"]);
+        result.followup.quality=[];
+        assert.deepEqual(comparisonMissing(data.python,text,result),["觀察期留存率","觀察期客訴率"]);
+      } else assert.match(text,/客訴率 未知/);
+    });
+  }
   const owner = "c7b09a9f-7a1f-56f5-9f27-000000000001";
   test("wired AnalyticsWorkbench opens gaps, submits stale and refreshed drafts, and replays", async t=>{
     const posts = [];
@@ -64,6 +127,9 @@ if (process.argv.includes("--component")) {
       Object.assign(w,{AbortSignal, Response, TextEncoder, TextDecoder, structuredClone});
       w.HTMLElement.prototype.scrollIntoView = ()=>{};
       w.eval("Date.now=()=>Date.parse('2026-12-18T06:00:00Z')");
+      const formatter = w.Intl.DateTimeFormat.prototype;
+      const parts = formatter.formatToParts;
+      formatter.formatToParts = function(date=w.Date.now()) { return parts.call(this,date); };
       w.eval(code);
       w.mount(async (url,init={})=>{
         const path = new URL(url,w.location.href).pathname;
@@ -78,7 +144,7 @@ if (process.argv.includes("--component")) {
             fingerprint:"a".repeat(64),evidence:row.sources.map(({module,resource,id,version,at})=>({module,resource,id,version,at}))});
         }
         const h = new Headers(init.headers);
-        const post = {path,method:init.method,body:init.body,match:h.get("if-match"),key:h.get("idempotency-key")};
+        const post = {lookup:h.get("analytics-lookup-only"),path,method:init.method,body:init.body,match:h.get("if-match"),key:h.get("idempotency-key")};
         posts.push(post);
         const receipt = id=>Response.json({state:"confirmed",work_id:id});
         if (finance) return receipt("gap");
@@ -141,12 +207,13 @@ if (process.argv.includes("--component")) {
     }
     assert.deepEqual(posts.map(p=>JSON.parse(p.body).expected_version),[1,1,1,2,2]);
     assert.equal(new Set(posts.slice(1).map(p=>p.key)).size,3);
-    assert.deepEqual(posts[4],lost);
+    assert.deepEqual(posts[4],{...lost,lookup:"true"});
+    assert.deepEqual(posts.map(p=>p.lookup),[null,null,null,null,"true"]);
     for (const post of posts) {
       assert.ok(post.key);
-      assert.equal(post.match,null);
-      assert.throws(()=>checkHeaders(post),/If-Match/);
+      checkHeaders(post);
+      assert.throws(()=>checkHeaders({...post,match:null}),/If-Match/);
     }
-    assert.throws(()=>checkReplay(lost,posts[4]),/If-Match/);
+    checkReplay(lost,posts[4]);
   });
 }
