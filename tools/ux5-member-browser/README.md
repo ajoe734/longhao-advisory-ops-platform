@@ -36,17 +36,18 @@ python3 tools/ux5-member-browser/run_member.py inspect "$EVIDENCE" \
 - `receipt.json` 為分項報告，列出 `summary`（案例／步驟／專屬狀態各分母與 `passed/failed/not_run` 計數及副作用總計）、六條流程、20 案、四畫面各五個專屬狀態（`status` 僅 `passed`/`failed`/`not_run` 並附 `reason` 與 `images`），以及 66 項操作與原件索引。`binding.json` 獨立記錄 `product_sha/product_tree/tool_sha/tool_tree/run/attempt/lane/platform/browser`。逐案 `UX5-UC-*.json` 含樣本、版本、副作用及失敗資訊（含產品失敗時仍記錄 `effects` 與第一個失敗原因）。每步 `<案例>.<操作>.json` 記錄瀏覽器種類與版本並對應同名 PNG。另保留 `build.log`、`product.log`、`product.xml`。失敗也上傳全部已取得原件，保留 14 天。
 - `verify` 逐案重建報告。產品測試須逐 ID 各通過一次，缺案例、skip、空樣本、錯版、混輪、錯瀏覽器、失敗、異常副作用、原件增減、錯圖摘要或損壞 PNG 均不通過。`inspect` 僅驗證原件完整性並輸出分項摘要（含 `verdict: "product_failed_integrity_only"`），不得寫成驗收通過。原件來源須另核對同次 Actions run、job 結論及 artifact。不得把格式測試、HTTP 回讀或未經檢視的圖片當成畫面通過。
 
-### 固定產品版 `72ec973a` 五項基準缺口重測狀態（DEV-15）
+### 固定產品版 `72ec973a` 基準與實測缺口狀態（DEV-15）
 
-在 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`（已含 UX5-RESEARCH `7038daa9` 與 UX5-SUBSCRIPTION `72ec973a`）核讀並重測 DEV-14 所列五項基準缺口。五項缺口皆仍存在；本工具不在工具層補接產品服務，亦不放寬斷言，保留失敗供原負責人整批接回：
+在 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`（已含 UX5-RESEARCH `7038daa9` 與 UX5-SUBSCRIPTION `72ec973a`）核讀並實測 DEV-14 所列五項基準缺口，另於實測發現一項隱私收件授權缺口（G6）。全部缺口皆仍存在；本工具不在工具層補接產品服務，亦不放寬斷言，保留失敗供原負責人整批接回：
 
 | 缺口 | 固定版 `72ec973a` 核查位置 | 影響案例／步驟／狀態 | 接回卡號 |
 |---|---|---|---|
-| G1 M02 會員服務與消費者未接線 | `apps/api/src/modules/contracts_entitlements/plugin.py` 建立 `MemberPortfolioService` 未注入 `executions`/`benchmarks`/`delivery_stages`，`world.bind(...)` 未登錄 `member_portfolio_service` 與 `member_portfolio_consumer` | `10-A-N01`、`10-B-N01`、`10-B-E02`、`10-B-E03`、`10-C-N01`、`10-C-E01`、`10-C-E02`、`10-C-E03`（`S10.2` 送達未讀／未提供執行資料／本人自述已採納／資料不完整） | `UX5-SUBSCRIPTION` |
+| G1 M02 會員服務與消費者未接線 | `apps/api/src/modules/contracts_entitlements/plugin.py` 建立 `MemberPortfolioService` 未注入 `executions`/`benchmarks`/`delivery_stages`，`world.bind(...)` 未登錄 `member_portfolio_service` 與 `member_portfolio_consumer` | `10-A-N01`、`10-B-N01`、`10-B-E02`、`10-B-E03`、`10-C-N01`、`10-C-E01`、`10-C-E02`、`10-C-E03`（`S10.2` 送達未讀／未提供執行資料／資料不完整） | `UX5-SUBSCRIPTION` |
 | G2 `EntitlementsScreen` 未將契約營運導向會員模式 | `apps/admin/src/screens/onboarding.tsx::EntitlementsScreen` 僅導向 `member`、`member_portfolio_advisor`、`member_portfolio_supervisor`，未含 `contract_operator` | `09-A-N01`（`contract`）、`09-C-N01`（`remaining`） | `UX5-SUBSCRIPTION` |
 | G3 決策 API 與 S10.1 缺會員快照 | `apps/api/src/modules/decision/member_portfolio.py::MemberPortfolioBinding.versions()` 未回傳 `source_snapshot_id`；`apps/admin/src/features/decision/DecisionDetails.tsx` 未顯示「會員資料快照」 | `10-A-N01`（`snapshot`、`supported`；`S10.1` 可覆核） | `UX5-DECISION` / `UX5-MEMBER` |
-| G4 Profile 變更後仍提供補研／引用動作 | `apps/api/src/modules/decision/service.py::DecisionInbox._actions` 在 `/source-status` 回報 `changed`（「來源綁定已變更」）後仍回傳 `link_research`、`supplement` | `10-A-E02`（`changed`；`S10.1` 客戶資料已更新） | `UX5-DECISION` |
+| G4 來源過期／Profile 變更後仍提供補研／引用動作 | `apps/api/src/modules/decision/service.py::DecisionInbox._actions` 在過期或 `/source-status` 回報 `changed`（「來源綁定已變更」）後仍回傳 `link_research`、`supplement` | `09-B-N01`、`10-A-E02`（`changed`；`S10.1` 客戶資料已更新） | `UX5-DECISION` |
 | G5 S10.1 缺原稿與新版比較元件 | `7038daa9` 僅在 `#/reviews/:id` 新增 `ResearchWorkbench`/`Difference` 處理上傳編修，未處理 S10.1 的 `WorkspaceRevision`；`DecisionDetails.tsx` 未掛載 `RevisionCompare`，且 `apps/admin/src/screens/research.tsx::ReviewWorkspaceScreen` 仍寫死 `revisions: []` | `10-A-E01`（`revision`；`S10.1` 外部編修回傳） | `UX5-RESEARCH` |
+| G6 隱私刪除收件回傳 `403 PRIVACY_ACCESS_DENIED` | `apps/api/src/modules/recovery/privacy.py` 拒絕 `cms-operator` 執行 `POST /operations/privacy-requests/{id}/actions`（`{"action": "receive"}`） | `09-C-E01` | `UX5-OPS` / `UX5-MEMBER` |
 
 DEV-15 實測 run/attempt、雙瀏覽器（`linux-chrome`、`windows-edge`）各分母與通過／失敗／未跑數、逐張原圖與缺口第一個失敗斷言見本卡 PR 說明與交接證據。本卡不修改 `UX5-MEMBER`，亦不登錄 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
 

@@ -71,7 +71,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$TOOL_SHA"
           python -m pip install -r requirements-dev.txt -e apps/api
-          npm install --prefix apps/admin --ignore-scripts --no-package-lock --no-audit --no-fund
+          (cd apps/admin && npm install --ignore-scripts --no-package-lock --no-audit --no-fund)
           node --test tools/ux5-member-browser/test_member.mjs
           SEP=$(python -c "import os; print(os.pathsep)")
           PYTHONPATH=".${SEP}apps/api/src${SEP}tests/modules/member_portfolio" python -m pytest -q tools/ux5-member-browser/test_receipt.py
@@ -96,8 +96,7 @@ jobs:
             PRODUCT_PY=".product-env/bin/python"
           fi
           "$PRODUCT_PY" -m pip install -r product/requirements-dev.txt -e product/apps/api
-          npm install --prefix product/apps/admin --ignore-scripts --no-package-lock --no-audit --no-fund
-          npm run build --prefix product/apps/admin 2>&1 | tee evidence/build.log
+          (cd product/apps/admin && npm install --ignore-scripts --no-package-lock --no-audit --no-fund && npm run build) 2>&1 | tee evidence/build.log
       - name: Collect synthetic browser operations
         run: |
           if [[ "${RUNNER_OS:-}" == "Windows" ]]; then

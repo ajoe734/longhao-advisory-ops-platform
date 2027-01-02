@@ -1035,11 +1035,14 @@ def test_workflow_dispatch_and_artifact_policy():
     for needle in (
         "run_member.py init evidence",
         "run_member.py bind evidence --product product",
-        "npm run build --prefix product/apps/admin",
+        "cd product/apps/admin",
         "run_member.py capture evidence --product product",
     ):
         found = [s for s in steps if needle in s.get("run", "")]
         assert len(found) == 1 and "if" not in found[0], f"step must run unconditionally: {needle}"
+    build_step = next(s for s in steps if "cd product/apps/admin" in s.get("run", ""))
+    assert "npm run build" in build_step["run"]
+    assert "npm install --prefix" not in "\n".join(x.get("run", "") for x in steps)
     verify_step = next(s for s in steps if "run_member.py verify evidence --product product" in s.get("run", ""))
     assert verify_step.get("if") == "always()"
     upload = actions[-1]
