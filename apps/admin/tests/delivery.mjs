@@ -12,13 +12,17 @@ const { createElement } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { PublicationScreen, DeliveriesScreen } = await import("../src/screens/research.tsx");
 const root = createRoot(document.querySelector("main"));
-const publication = { id: crypto.randomUUID(), allowed_actions: [], state: "published", recipient_count: 2 };
+const tenant_id = crypto.randomUUID();
+const staff = role => ({ actor_type: "human", actor_id: crypto.randomUUID(), roles: [role] });
+const publication = { id: crypto.randomUUID(), tenant_id, report_version_id: crypto.randomUUID(),
+  signature_id: crypto.randomUUID(), audience_snapshot_id: crypto.randomUUID(), allowed_actions: [], state: "published", recipient_count: 2 };
 const now = new Date().toISOString();
 const first = {
-  id: crypto.randomUUID(), publication_id: publication.id, customer_id: "aaa", version: 4,
+  id: crypto.randomUUID(), publication_id: publication.id, customer_id: "aaa00000-0000-4000-8000-000000000001", version: 4,
+  tenant_id, content_sha256: "a".repeat(64), attempt_count: 1, created_at: now, updated_at: now,
   state: "unknown", channel: "legendflow", allowed_actions: ["reconcile_delivery"], last_error_code: "provider_result_unknown",
 };
-const other = { ...first, id: crypto.randomUUID(), customer_id: "bbb", state: "delivered", allowed_actions: [],
+const other = { ...first, id: crypto.randomUUID(), customer_id: "bbb00000-0000-4000-8000-000000000002", state: "delivered", allowed_actions: [],
   last_error_code: null, receipts: [{ id: "receipt-1", state: "read", applied: true, asset_id: "evidence-1" }] };
 const commands = [];
 const fetcher = async (url, init) => {
@@ -46,7 +50,7 @@ function enter(input, value) {
   Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, value);
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
 }
-const props = { fetcher, identity: { roles: ["service_agent"] }, path: "/publications", template: "/publications" };
+const props = { fetcher, identity: staff("service_agent"), path: "/publications", template: "/publications" };
 root.render(createElement(PublicationScreen, props));
 await wait(() => buttons("追蹤逐會員交付").length);
 buttons("追蹤逐會員交付")[0].click();
@@ -60,7 +64,7 @@ await wait(() => buttons(detail).length === 1);
 buttons(detail)[0].click();
 await wait(() => document.body.textContent.includes("evidence-1"));
 assert.equal(buttons("查詢供應商並對帳")[0].disabled, true);
-root.render(createElement(DeliveriesScreen, { ...props, key: "operator", identity: { roles: ["delivery_operator"] }, search: "?delivery=" + first.id }));
+root.render(createElement(DeliveriesScreen, { ...props, key: "operator", identity: staff("delivery_operator"), search: "?delivery=" + first.id }));
 await wait(() => document.querySelector("#m09-reason") && document.body.textContent.includes(first.id));
 assert.match(document.body.textContent, /provider_result_unknown/);
 enter(document.querySelector("#m09-reason"), "check original");
@@ -73,14 +77,14 @@ assert.equal(commands[0].init.headers["If-Match"], '"4"');
 assert.ok(commands[0].init.headers["Idempotency-Key"]);
 assert.deepEqual(JSON.parse(commands[0].init.body), { reason_code: "check original" });
 const original = { ...publication, version: 3, allowed_actions: ["link_publication_correction"] };
-const replacement = { ...publication, id: crypto.randomUUID(), report_version_id: crypto.randomUUID() };
+const replacement = { ...publication, signature_id: crypto.randomUUID(), id: crypto.randomUUID(), report_version_id: crypto.randomUUID() };
 const lookup = async (url, init) => {
   if (init.method === "POST") commands.push({ url, init });
   if (url.includes("limit=")) return Response.json({ items: [original], as_of: now });
   return Response.json(url.endsWith(replacement.id) ? replacement : original);
 };
 root.render(createElement(PublicationScreen, { ...props, fetcher: lookup, template: "/publications/:id",
-  identity: { roles: ["analyst", "analyst_reviewer"] }, path: "/publications/" + original.id }));
+  identity: { ...staff("analyst"), roles: ["analyst", "analyst_reviewer"] }, path: "/publications/" + original.id }));
 await wait(() => document.querySelector("#replacement-publication-id"));
 const field = document.querySelector("#replacement-publication-id");
 enter(field, replacement.id);

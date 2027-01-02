@@ -11,10 +11,14 @@ const url = "https://synthetic.invalid/admin/?as=delivery#/deliveries";
 const entry = '.screen a[href="#/operations/jobs"]';
 const region = '.m09-table-scroll';
 const now = "2026-01-01T00:00:00Z";
+const actor_id = crypto.randomUUID();
 const row = {
+  tenant_id: crypto.randomUUID(), content_sha256: "b".repeat(64), created_at: now, updated_at: now,
   id: crypto.randomUUID(), publication_id: crypto.randomUUID(), customer_id: crypto.randomUUID(),
   state: "unknown", channel: "legendflow", version: 1, allowed_actions: ["reconcile_delivery"],
-  last_error_code: "provider_result_unknown", provider_message_ref: null, attempt_count: 1,
+  // Exercise the schema's 100-character error code independently of the
+  // provider reference. Even an absent reference must leave a scrollable row.
+  last_error_code: "provider_result_unknown_".padEnd(100, "w"), provider_message_ref: null, attempt_count: 1,
 };
 const original = {
   id: row.id, related_id: row.publication_id, version: 1, kind: "delivery", state: "unknown",
@@ -26,7 +30,7 @@ function fixture(path, delivery = row) {
   switch (path) {
     case "/health/ready": return { status: "ready", modules: [{ module_id: "M09", status: "loaded" }] };
     case "/internal/platform/dev-identities": return { items: [{
-      key: "delivery", label: "delivery", actor_id: "delivery", roles: ["delivery_operator"],
+      key: "delivery", label: "delivery", actor_id, actor_type: "human", roles: ["delivery_operator"],
       group: "test", authorization: "synthetic-delivery",
     }] };
     case "/api/v1/deliveries": return { items: [delivery], as_of: now };
@@ -120,6 +124,9 @@ for (const [name, ref] of [
     await tabTo(entry);
     await tabTo(region);
     assert.ok(await scroll.evaluate(el => getComputedStyle(el).outlineStyle !== "none"));
+    const widths = await scroll.evaluate(el => ({ width: el.clientWidth, content: el.scrollWidth }));
+    t.diagnostic(JSON.stringify(widths));
+    assert.ok(widths.content > widths.width, JSON.stringify(widths));
     await press("ArrowRight");
     await page.waitForFunction(selector => document.querySelector(selector).scrollLeft > 0, region);
     await press("Tab");
