@@ -87,8 +87,12 @@ class RefundDispatchJournal:
 
     The journal can be restored as well. A mark beside it names its last generation and
     the change time the system gave the file, which no copy can bring back. When they
-    disagree, or in lookup-only mode, every refund without a key is held. Only a
-    snapshot of the whole block device goes unnoticed, so that needs lookup-only mode.
+    disagree, or in lookup-only mode, every refund noted as unsent is held, also one whose
+    key was withdrawn. Only a snapshot of the whole block device goes unnoticed, so that
+    needs lookup-only mode.
+
+    ``held`` on an unsent refund means it may have been sent since. The provider's word that
+    the original key never arrived still releases it. On a sent refund it rules out any retry.
 
     SQLite supplies the durability and the locks, so the file needs a local volume that all processes share.
     """
@@ -165,7 +169,7 @@ class RefundDispatchJournal:
 
     @staticmethod
     def _hold_unsent(db: sqlite3.Connection) -> None:
-        db.execute("UPDATE refund_dispatch SET held = 1 WHERE provider_key IS NULL AND held = 0")
+        db.execute("UPDATE refund_dispatch SET held = 1 WHERE sent = 0 AND held = 0")
 
     @contextmanager
     def _change(self, db: sqlite3.Connection):
@@ -355,13 +359,9 @@ class RefundDispatchJournal:
         """Confirm the terms before the store commits an approval, with the key of an attempt it still remembers."""
         with self._transaction() as db:
             row = self._load(db, tenant_id, refund_id)
-            if row is None:
-                held = self.lookup_only or provider_key is None
-                row = RefundDispatchRecord(tenant_id, refund_id, terms_sha256, provider_key, provider_key is not None, held)
-            else:
-                if row.provider_key is None and provider_key is not None:
-                    row = replace(row, provider_key=provider_key, sent=True)
-                row = replace(row, held=row.held or self.lookup_only)
+            row = row or RefundDispatchRecord(tenant_id, refund_id, terms_sha256, None, False, True)
+            if row.provider_key is None and provider_key is not None:
+                row = replace(row, provider_key=provider_key, sent=True, held=False)
             self._save(db, row)
 
     def hold_unproven(self, tenant_id: str, refund_id: str, terms_sha256: str) -> None:
@@ -390,7 +390,8 @@ class RefundDispatchJournal:
             row = self._load(db, tenant_id, refund_id)
             self._check_key(row, provider_key)
             unproven = self.lookup_only or (
-                not allow_retry_same_key if row is None else row.held or row.terms_sha256 != terms_sha256
+                not allow_retry_same_key if row is None
+                else row.held and (row.sent or not allow_retry_same_key) or row.terms_sha256 != terms_sha256
             )
             repeated = row is not None and row.provider_key == provider_key and not allow_retry_same_key
             if unproven:
@@ -408,8 +409,8 @@ class RefundDispatchJournal:
         """The provider attested that this key never arrived and the refund goes back to its reviewer. The key stays."""
         with self._transaction() as db:
             row = self._load(db, tenant_id, refund_id)
-            if row is not None and row.provider_key == provider_key and row.provider_refund_ref is None:
-                self._save(db, replace(row, sent=False))
+            if row is not None and row.provider_key in (None, provider_key) and row.provider_refund_ref is None:
+                self._save(db, replace(row, provider_key=provider_key, sent=False, held=False))
 
     def record_known(
         self,
@@ -426,7 +427,7 @@ class RefundDispatchJournal:
             self._check_key(row, provider_key)
             row = row or RefundDispatchRecord(tenant_id, refund_id, terms_sha256, None, True, False)
             self._save(db, replace(row, provider_key=provider_key, sent=True,
-                                   held=row.held or provider_refund_ref is not None,
+                                   held=row.held and row.sent or provider_refund_ref is not None,
                                    provider_refund_ref=row.provider_refund_ref or provider_refund_ref))
 
 

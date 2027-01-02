@@ -1616,15 +1616,18 @@ class FinanceControlService:
         """The same amount of a payment waits while another refund of it may still have been paid.
 
         A restore can take the attempt out of the store, even the whole refund, so the journal is asked as well.
+        A rejection is final and needed proof that nothing was sent, so only a payout the journal knows of counts.
         """
         noted = self.refund_journal.same_terms(tenant_id, self._terms_sha256(payment_id, amount, currency))
-        pending = {uid for uid, entry in noted.items() if entry.sent and (tenant_id, uid) not in state.refunds}
+        pending = {uid for uid, entry in noted.items() if (entry.sent or entry.held) and (tenant_id, uid) not in state.refunds}
         for (tenant, uid), prior in state.refunds.items():
             if tenant != tenant_id or prior.original_payment_id != payment_id or prior.requested_amount != amount:
                 continue
             entry = noted.get(uid)
             if (prior.status in _REFUND_EXECUTABLE_CALLBACK_STATUSES
-                    or prior.status in _REFUND_UNSENT_STATUSES and (entry is None or entry.sent or entry.held)):
+                    or prior.status in _REFUND_UNSENT_STATUSES and (
+                        entry is not None and entry.sent
+                        or prior.status != "rejected" and (entry is None or entry.held))):
                 pending.add(uid)
         if pending - {own_id}:
             raise ConflictError(f"refund {min(pending - {own_id})} is awaiting a provider result", code="refund_result_pending")
@@ -1880,7 +1883,7 @@ class FinanceControlService:
                 and not self.refund_journal.lookup_only
                 and durable_key == provider_key
                 and (journal_record is None
-                     or not journal_record.held and journal_record.terms_sha256 == terms_sha256)
+                     or not (journal_record.held and journal_record.sent) and journal_record.terms_sha256 == terms_sha256)
             )
             # Without a remembered key, only the provider's own terms can tie the transfer to this refund.
             recovered = approved and known is not None and not absent and (

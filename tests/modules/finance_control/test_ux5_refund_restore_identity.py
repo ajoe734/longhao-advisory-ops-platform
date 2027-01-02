@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from datetime import timedelta
 from decimal import Decimal
 import shutil
+import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -20,7 +23,7 @@ import pytest
 from modules.finance_control.domain import (
     ConflictError, DependencyUnavailableError, ForbiddenError, StaleVersionError, canonical_hash, wire_time,
 )
-from modules.finance_control.ports import RefundDispatchJournal, RefundProviderResult
+from modules.finance_control.ports import RefundDispatchJournal, RefundEligibility, RefundProviderResult
 from tests.diagnostics.test_ux5_finance_control_persistence import (
     ASSET, NOW, OPERATOR, PAYER, PSP, REVIEWER, TENANT, Scenario,
 )
@@ -787,3 +790,232 @@ def test_a_receipt_already_booked_for_another_refund_is_not_taken_from_the_provi
         "event_id": str(uuid4()), "refund_id": second["id"], "provider_refund_ref": "receipt-shared", "status": "confirmed",
         "amount": second["approved_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})["status"] == "accepted"
     assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(40, 40), (40, 40)]
+
+
+# ---- second independent review, of 1aa2c4e7: a withdrawn key and a rejected refund --------------
+
+
+REJECT = {"decision": "reject", "reason_code": "no"}
+
+
+def ask_again(s):
+    """A newer decision about the payer reaches the refund, so its approval no longer counts."""
+    decided = s.service._clock() + timedelta(seconds=1)
+    s.service.refund_eligibility = SimpleNamespace(is_fake=True, refund_payment_eligibility=lambda context, payment_id: (
+        RefundEligibility(context.tenant_id, payment_id, True, decided, decided + timedelta(days=1))))
+    s.service._clock = lambda: decided + timedelta(seconds=1)
+
+
+def withdrawn(s, ref="psp-withdrawn"):
+    """The request was lost on its way. The provider attests that, and the refund goes back to its reviewer."""
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", ref)
+    draft = s.draft(invoice, payment, [(0, None, "40", "0", "0")])
+    refund = s.call("request_refund", OPERATOR, draft)
+    s.call("approve_refund", REVIEWER, refund["id"], APPROVE, expected_version=refund["version"])
+
+    def lost(*args):
+        raise ConnectionError("synthetic drop")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(s.provider, "submit", lost)
+        assert pay(s, refund, "provider-a") == "refund_provider_unavailable"
+    s.provider.confirm_not_submitted("provider-a")
+    ask_again(s)
+    assert pay(s, refund, "provider-a", status="confirmed_absent") == "refund_reapproval_required"
+    row = s.state.refunds[TENANT, refund["id"]]
+    assert (row.status, row.provider_idempotency_key) == ("approval_pending", "provider-a")
+    assert s.provider.submit_calls == []
+    return refund, draft
+
+
+def decide(s, refund, decision=APPROVE):
+    """The new state, or the code of the refusal."""
+    version = s.state.refunds[TENANT, refund["id"]].version
+    try:
+        return s.call("approve_refund", REVIEWER, refund["id"], decision, expected_version=version)["state"]
+    except ConflictError as refused:
+        return refused.code
+
+
+def pay(s, refund, key, status="not_submitted"):
+    version = s.state.refunds[TENANT, refund["id"]].version
+    try:
+        return _exec(s, refund["id"], refund["original_payment_id"], key, version, status=status)["state"]
+    except (ConflictError, DependencyUnavailableError) as refused:
+        return refused.code
+
+
+def ask(s, draft, command="request_refund"):
+    try:
+        return s.call(command, OPERATOR, draft)
+    except ConflictError as refused:
+        return refused.code
+
+
+def lookup_only_once(s):
+    with pytest.MonkeyPatch.context() as mode:
+        mode.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+        s.service.refund_journal.inspect(TENANT, str(uuid4()))
+
+
+def _image(journal):
+    return journal._memory.serialize() if journal._memory is not None else journal.path.read_bytes()
+
+
+def restore_journal(s, image, noticed_by):
+    """``lookup_only`` stands for a snapshot of the whole device, whose mark still fits."""
+    journal = s.service.refund_journal
+    if journal._memory is not None:
+        journal._memory.deserialize(image)
+    else:
+        journal.path.write_bytes(image)
+    if noticed_by == "lookup_only":
+        with sqlite3.connect(":memory:") as db:
+            db.deserialize(image)
+            journal._write_mark(journal._generation(db), journal._changed_at())
+        lookup_only_once(s)
+
+
+@pytest.mark.parametrize("first", ["request again", "reject"])
+@pytest.mark.parametrize("noticed_by", ["mark", "lookup_only"])
+@pytest.mark.parametrize("storage", ["memory", "disk"])
+def test_a_withdrawn_key_may_have_been_sent_once_the_journal_was_restored(tmp_path, storage, noticed_by, first):
+    s = Scenario()
+    if storage == "disk":
+        _on_disk(s, tmp_path)
+    refund, draft = withdrawn(s)
+    store, image = deepcopy(s.state), _image(s.service.refund_journal)
+    s.provider.register("provider-a", "timeout")
+    s.provider.register("provider-b", _confirmed("psp-b"))
+    assert (decide(s, refund), pay(s, refund, "provider-a", "confirmed_absent")) == ("approved", "reconciliation_required")
+
+    s.repository.replace_for_test(store)
+    restore_journal(s, image, noticed_by)
+    if first == "reject":
+        assert decide(s, refund, REJECT) == "refund_result_pending"
+    assert ask(s, draft, "preview_refund") == ask(s, draft) == "refund_result_pending"
+    assert decide(s, refund) == "approved"
+    assert pay(s, refund, "provider-b") == "provider_idempotency_key_mismatch"
+    assert s.provider.submit_calls == ["provider-a"] and not s.state.journals
+
+    # The original key finds the transfer, and the amount is free again.
+    s.provider.register("provider-a", _confirmed("psp-a"))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert ask(s, draft)["state"] == "approval_pending"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("journal", ["restored", "lookup_only", "older", "lost"])
+@pytest.mark.parametrize("approved_during", [False, True])
+def test_a_withdrawn_key_that_never_arrived_can_still_be_sent_or_rejected(monkeypatch, journal, approved_during):
+    """The provider's word about the original key settles it, whatever became of the journal."""
+    s = Scenario()
+    noted, note = [], s.service.refund_journal.note
+    monkeypatch.setattr(s.service.refund_journal, "note", lambda *args: (note(*args), noted.append(_image(s.service.refund_journal))))
+    refund, draft = withdrawn(s)
+    monkeypatch.undo()
+    if journal == "restored":
+        decide(s, refund)
+        image = _image(s.service.refund_journal)
+        s.service.refund_journal.note(TENANT, str(uuid4()), "other")
+        restore_journal(s, image, "mark")
+    elif journal == "older":
+        restore_journal(s, noted[0], "mark")
+    elif journal == "lost":
+        s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    else:
+        lookup_only_once(s)
+
+    def approve():
+        with pytest.MonkeyPatch.context() as mode:
+            mode.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1" if approved_during else "0")
+            assert decide(s, refund) in {"approved", "refund_not_pending"}
+
+    approve()
+    # Another newer decision. The attested key goes back to the reviewer, who may reject this time.
+    ask_again(s)
+    assert pay(s, refund, "provider-a", "confirmed_absent") == "refund_reapproval_required"
+    store, image = deepcopy(s.state), _image(s.service.refund_journal)
+    approve()
+    s.provider.register("provider-a", _confirmed("psp-a"))
+    assert pay(s, refund, "provider-a", "confirmed_absent") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+    other = Scenario()
+    other.repository.replace_for_test(store)
+    other.service.refund_journal._memory.deserialize(image)
+    other.service.refund_journal._memory_mark = (other.service.refund_journal._generation(other.service.refund_journal._memory), 0)
+    assert decide(other, refund, REJECT) == "rejected"
+    again = ask(other, draft)
+    other.provider.register("provider-b", _confirmed("psp-b"))
+    assert (decide(other, again), pay(other, again, "provider-b")) == ("approved", "accounting_adjusted")
+    assert other.provider.submit_calls == ["provider-b"] and _posted(other) == [(40, 40)]
+
+
+@pytest.mark.parametrize("decision", ["reject", "request_changes"])
+@pytest.mark.parametrize("before", ["never sent", "withdrawn"])
+@pytest.mark.parametrize("journal", ["kept", "lost", "lookup_only", "moved"])
+def test_a_rejected_refund_keeps_its_amount_free_whatever_becomes_of_the_journal(tmp_path, journal, before, decision):
+    s = Scenario()
+    _on_disk(s, tmp_path)
+    if before == "withdrawn":
+        refund, draft = withdrawn(s)
+    else:
+        invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-never-sent")
+        draft = s.draft(invoice, payment, [(0, None, "40", "0", "0")])
+        refund = ask(s, draft)
+    assert decide(s, refund, {"decision": decision, "reason_code": "no"}) == "rejected"
+    if journal == "lost":
+        s.service.refund_journal = RefundDispatchJournal(path=tmp_path / "new" / "refund-dispatch.sqlite3")
+    elif journal == "moved":
+        shutil.copytree(tmp_path / "volume", tmp_path / "moved")
+        s.service.refund_journal = RefundDispatchJournal(path=tmp_path / "moved" / "refund-dispatch.sqlite3")
+    elif journal == "lookup_only":
+        lookup_only_once(s)
+    again = ask(s, draft)
+    assert again != "refund_result_pending"
+    s.provider.register("provider-b", _confirmed("psp-b"))
+    assert (decide(s, again), pay(s, again, "provider-b")) == ("approved", "accounting_adjusted")
+    assert s.provider.submit_calls == ["provider-b"] and _posted(s) == [(40, 40)]
+
+
+def test_a_rejected_refund_the_journal_knows_as_sent_still_occupies_its_amount():
+    s = Scenario()
+    withdraw, sent = s.service.refund_journal.withdraw, []
+    s.service.refund_journal.withdraw = lambda *args: (sent.append(_image(s.service.refund_journal)), withdraw(*args))
+    refund, draft = withdrawn(s)
+    assert decide(s, refund, REJECT) == "rejected"
+    restore_journal(s, sent[0], "mark")
+    assert ask(s, draft) == "refund_result_pending"
+
+
+@pytest.mark.parametrize("noticed_by", ["mark", "lookup_only"])
+@pytest.mark.parametrize("point", ["noted", "withdrawn"])
+def test_a_refund_only_a_restored_journal_remembers_still_occupies_its_amount(point, noticed_by):
+    """The store went back to before the request, the journal to before the payout."""
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-only-noted")
+    draft, before = s.draft(invoice, payment, [(0, None, "40", "0", "0")]), deepcopy(s.state)
+    if point == "withdrawn":
+        s.paid = lambda *args: (invoice, payment)
+        refund, _ = withdrawn(s)
+    else:
+        refund = ask(s, draft)
+    image = _image(s.service.refund_journal)
+    s.provider.register("provider-a", "timeout")
+    status = "confirmed_absent" if point == "withdrawn" else "not_submitted"
+    assert (decide(s, refund), pay(s, refund, "provider-a", status)) == ("approved", "reconciliation_required")
+    s.repository.replace_for_test(before)
+    restore_journal(s, image, noticed_by)
+    assert ask(s, draft, "preview_refund") == ask(s, draft) == "refund_result_pending"
+    assert s.provider.submit_calls == ["provider-a"] and not s.state.journals
+    assert ask(s, s.draft(invoice, payment, [(0, None, "30", "0", "0")]))["state"] == "approval_pending"
+
+
+def test_a_refund_that_was_noted_but_never_stored_leaves_its_amount_free():
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-unstored")
+    draft, before = s.draft(invoice, payment, [(0, None, "40", "0", "0")]), deepcopy(s.state)
+    ask(s, draft)
+    s.repository.replace_for_test(before)
+    assert ask(s, draft)["state"] == "approval_pending"

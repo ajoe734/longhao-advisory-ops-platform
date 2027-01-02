@@ -15,6 +15,7 @@ import pytest
 from scripts import recovery_drill as drill
 from scripts import recovery_finance_drill as finance
 from tests.modules.finance_control import test_ux5_postgres_persistence as control
+from tests.modules.finance_control import test_ux5_refund_restore_identity as identity
 
 BOOKED = {"journals": 1, "debit": "40", "credit": "40"}
 NOTHING = {"journals": 0, "debit": "0", "credit": "0"}
@@ -228,3 +229,107 @@ def test_a_receipt_of_another_refund_is_not_booked_after_the_journal_is_lost(pay
         assert _row(desk, refund).provider_refund_ref == receipt
     assert desk.provider.submit_calls == [finance.ORIGINAL, finance.CHANGED]
     assert finance._posted(payouts.cluster, desk.pg.name) == {"journals": 2, "debit": "50", "credit": "50"}
+
+
+# ---- a withdrawn key and a rejected refund, second review --------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def withdrawals():
+    """Each refund is backed up, with its journal, before its key reached the rail without an answer."""
+    with finance._cluster() as (cluster, _):
+        desk = unwrap(control.desk)(unwrap(finance.ledger.pg)(cluster))
+        desk.service.refund_provider = desk.provider = provider = finance.Provider()
+        volume, images, drafts = Path(cluster.root) / "longhao", {}, {}
+
+        def backup(label):
+            shutil.copytree(volume, Path(cluster.root) / f"volume_{label}" / "longhao")
+            images[label] = finance._backup(cluster, desk.pg.name, label)
+
+        draft = desk.draft(*desk.paid([(1, "100", "5")], "TWD", "psp-noted"), [(0, None, "40", "0", "0")])
+        store = finance._backup(cluster, desk.pg.name, "before_request")
+        noted, drafts["noted"] = desk.call("request_refund", control.OPERATOR, draft), draft
+        backup("noted")
+        images["noted"] = store
+        refund, drafts["withdrawn"] = identity.withdrawn(desk)
+        backup("withdrawn")
+        for row, key, status in ((noted, "provider-noted", "not_submitted"), (refund, "provider-a", "confirmed_absent")):
+            provider.register(key, "timeout")
+            assert identity.decide(desk, row) == "approved"
+            assert identity.pay(desk, row, key, status) == "reconciliation_required"
+        provider.register("provider-a", finance.ledger.RefundProviderResult("confirmed", "receipt-a", control.NOW))
+        provider.register("provider-b", finance.ledger.RefundProviderResult("confirmed", "receipt-b", control.NOW))
+        yield SimpleNamespace(cluster=cluster, images=images, drafts=drafts, refund=refund, provider=provider)
+
+
+@pytest.fixture
+def restore_both(withdrawals, tmp_path, monkeypatch):
+    def run(point, noticed_by):
+        name, _ = finance._restore(withdrawals.cluster, withdrawals.images[point])
+        shutil.copytree(Path(withdrawals.cluster.root) / f"volume_{point}" / "longhao", tmp_path / "longhao")
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        desk = control.Durable(SimpleNamespace(cluster=withdrawals.cluster, name=name, admin=None))
+        desk.service.refund_provider = desk.provider = deepcopy(withdrawals.provider)
+        desk.keys = 1000  # the restored store remembers the command keys used before the backup
+        journal = desk.service.refund_journal
+        if noticed_by == "lookup_only":
+            identity.restore_journal(desk, journal.path.read_bytes(), noticed_by)
+        desk.restart()
+        return desk
+
+    return run
+
+
+@pytest.mark.parametrize("first", ["request again", "reject"])
+@pytest.mark.parametrize("noticed_by", ["mark", "lookup_only"])
+def test_a_withdrawn_key_restored_with_its_journal_still_occupies_the_amount(withdrawals, restore_both, noticed_by, first):
+    desk, refund, draft = restore_both("withdrawn", noticed_by), withdrawals.refund, withdrawals.drafts["withdrawn"]
+    sent = list(desk.provider.submit_calls)
+    if first == "reject":
+        assert identity.decide(desk, refund, identity.REJECT) == "refund_result_pending"
+    assert identity.ask(desk, draft, "preview_refund") == identity.ask(desk, draft) == "refund_result_pending"
+    assert identity.decide(desk, refund) == "approved"
+    desk.restart()
+    assert identity.pay(desk, refund, "provider-b") == "provider_idempotency_key_mismatch"
+    assert finance._posted(withdrawals.cluster, desk.pg.name) == NOTHING
+    assert identity.pay(desk, refund, "provider-a") == "accounting_adjusted"
+    assert identity.ask(desk, draft)["state"] == "approval_pending"
+    assert desk.provider.submit_calls == sent == ["provider-noted", "provider-a"]
+    assert finance._posted(withdrawals.cluster, desk.pg.name) == BOOKED
+
+
+@pytest.mark.parametrize("noticed_by", ["mark", "lookup_only"])
+def test_a_refund_only_the_restored_journal_remembers_still_occupies_the_amount(withdrawals, restore_both, noticed_by):
+    desk, draft = restore_both("noted", noticed_by), withdrawals.drafts["noted"]
+    assert not desk.state.refunds
+    assert identity.ask(desk, draft, "preview_refund") == identity.ask(desk, draft) == "refund_result_pending"
+    assert desk.provider.submit_calls == ["provider-noted", "provider-a"]
+    assert finance._posted(withdrawals.cluster, desk.pg.name) == NOTHING
+
+
+@pytest.mark.parametrize("before", ["never sent", "withdrawn"])
+@pytest.mark.parametrize("decision", ["reject", "request_changes"])
+@pytest.mark.parametrize("journal", ["lost", "lookup_only", "moved"])
+def test_a_rejected_refund_keeps_its_amount_free(withdrawals, restore_both, tmp_path, monkeypatch, journal, decision, before):
+    desk = restore_both("noted", "mark")
+    desk.provider = desk.service.refund_provider = finance.Provider()
+    if before == "withdrawn":
+        refund, draft = identity.withdrawn(desk)
+    else:
+        draft = desk.draft(*desk.paid([(1, "100", "5")], "TWD", "psp-never-sent"), [(0, None, "40", "0", "0")])
+        refund = identity.ask(desk, draft)
+    assert identity.decide(desk, refund, {"decision": decision, "reason_code": "no"}) == "rejected"
+    if journal == "lookup_only":
+        identity.lookup_only_once(desk)
+    else:
+        if journal == "moved":
+            shutil.copytree(tmp_path / "longhao", tmp_path / "elsewhere" / "longhao")
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "elsewhere"))
+    desk.restart()
+    again = identity.ask(desk, draft)
+    assert again != "refund_result_pending"
+    desk.provider.register("provider-b", finance.ledger.RefundProviderResult("confirmed", "receipt-b", control.NOW))
+    assert identity.decide(desk, again) == "approved"
+    assert identity.pay(desk, again, "provider-b") == "accounting_adjusted"
+    assert desk.provider.submit_calls == ["provider-b"]
+    assert finance._posted(withdrawals.cluster, desk.pg.name) == BOOKED
