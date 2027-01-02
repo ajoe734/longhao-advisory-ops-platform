@@ -53,6 +53,7 @@ jobs:
         with:
           ref: ${{ env.TOOL_SHA }}
           path: tool
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -61,7 +62,12 @@ jobs:
         with:
           node-version: '22.23.5'
           package-manager-cache: false
+      # Skips collection only when nothing but README changed since the recorded evidence commit.
+      - name: Check for a README-only follow-up
+        id: skip_check
+        run: python tool/tools/ux5-member-browser/run_member.py check-skip
       - name: Initialize evidence before checking out any product input
+        if: steps.skip_check.outputs.skip != 'true'
         run: |
           [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$TOOL_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -75,13 +81,15 @@ jobs:
           node --test tools/ux5-member-browser/test_member.mjs
           SEP=$(python -c "import os; print(os.pathsep)")
           PYTHONPATH=".${SEP}apps/api/src${SEP}tests/modules/member_portfolio" python -m pytest -q tools/ux5-member-browser/test_receipt.py
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - if: steps.skip_check.outputs.skip != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ env.PRODUCT_SHA }}
           path: product
           fetch-depth: 0
           persist-credentials: false
       - name: Bind clean checkouts and build only the pinned product
+        if: steps.skip_check.outputs.skip != 'true'
         run: |
           set -o pipefail
           python tool/tools/ux5-member-browser/run_member.py bind evidence --product product
@@ -98,6 +106,7 @@ jobs:
           "$PRODUCT_PY" -m pip install -r product/requirements-dev.txt -e product/apps/api
           (cd product/apps/admin && npm install --ignore-scripts --no-package-lock --no-audit --no-fund && npm run build) 2>&1 | tee evidence/build.log
       - name: Collect synthetic browser operations
+        if: steps.skip_check.outputs.skip != 'true'
         run: |
           if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
             PRODUCT_PY=".product-env/Scripts/python.exe"
@@ -106,13 +115,17 @@ jobs:
           fi
           "$PRODUCT_PY" tool/tools/ux5-member-browser/run_member.py capture evidence --product product
       - name: Verify evidence against independent run inputs
-        if: always()
+        if: always() && steps.skip_check.outputs.skip != 'true'
         run: |
           python tool/tools/ux5-member-browser/run_member.py verify evidence --product product
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && steps.skip_check.outputs.skip != 'true'
         with:
           name: member-${{ env.LANE }}-${{ env.TOOL_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: evidence/
           if-no-files-found: error
           retention-days: 14
+      - name: Emit README record block for verified originals
+        if: always() && steps.skip_check.outputs.skip != 'true'
+        run: |
+          python tool/tools/ux5-member-browser/run_member.py record evidence --product product

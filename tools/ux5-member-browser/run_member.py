@@ -22,10 +22,29 @@ HERE = Path(__file__).resolve().parent
 TOOL = HERE.parents[1]
 REPO = "ajoe734/longhao-advisory-ops-platform"
 PINNED_PRODUCT_SHA = "72ec973a42b4e3a4f9af4533e1ce490bb896a286"
+README_REL = "tools/ux5-member-browser/README.md"
+LANES = ("linux-chrome", "windows-edge")
 TARGETS = {
     "linux-chrome": ("linux", "chrome"),
     "windows-edge": ("windows", "msedge"),
 }
+RECORD_FIELDS = (
+    "工具 SHA（A）",
+    "產品 SHA",
+    "run",
+    "attempt",
+    "平台／瀏覽器",
+    "收據 SHA-256",
+    "產品狀態",
+    "verify 退出碼",
+    "副作用增量（signatures/publications/sent）",
+)
+RECORD_HEADS = (
+    ["欄位", "值"],
+    ["統計", "總數", "通過", "失敗", "未執行"],
+    ["案例", "結果", "步驟通過／總數", "第一個失敗"],
+    ["畫面", "專屬狀態", "結果", "原圖", "原因"],
+)
 BROWSER_LABELS = {
     ("linux", "chrome"): "Linux Chrome",
     ("windows", "msedge"): "Windows Edge",
@@ -610,16 +629,294 @@ def run_product(args, b):
     verify(folder, b)
 
 
+def _cell(value, limit=240):
+    text = re.sub(r"\s+", " ", str(value)).strip().replace("|", "｜")
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    return text or "-"
+
+
+def _unquote(cell):
+    return cell[1:-1] if len(cell) >= 2 and cell[0] == "`" and cell[-1] == "`" else cell
+
+
+def _render_table(rows):
+    header, *body = rows
+    sep = ["---"] * len(header)
+    return "\n".join(["| " + " | ".join(row) + " |" for row in (header, sep, *body)])
+
+
+def record_digest(lane, tables):
+    return digest(json.dumps([lane, tables], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def read_tables(lane, body):
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", body.strip()) if b.strip()]
+    require(len(blocks) == 5 and blocks[0] == f"#### {lane}", f"{lane}: malformed record structure")
+    tables = []
+    for block in blocks[1:]:
+        lines = [line.strip() for line in block.splitlines()]
+        require(len(lines) >= 3 and all(line.startswith("|") and line.endswith("|") for line in lines),
+                f"{lane}: malformed table")
+        parsed = [[cell.strip() for cell in line[1:-1].split("|")] for line in lines]
+        width = len(parsed[0])
+        require(width >= 2 and all(len(row) == width for row in parsed), f"{lane}: inconsistent table width")
+        require(all(re.fullmatch(r":?-{3,}:?", cell) for cell in parsed[1]), f"{lane}: missing table separator")
+        tables.append([parsed[0], *parsed[2:]])
+    return tables
+
+
+def read_record(lane, sig, body):
+    require(lane in LANES and re.fullmatch(DIGEST, sig), "record header")
+    tables = read_tables(lane, body)
+    require(record_digest(lane, tables) == sig, f"{lane}: record digest")
+    require([t[0] for t in tables] == list(RECORD_HEADS), f"{lane}: table headers")
+
+    field_rows = tables[0][1:]
+    require([r[0] for r in field_rows] == list(RECORD_FIELDS), f"{lane}: fields")
+    vals = [_unquote(r[1]) for r in field_rows]
+    tool_sha, product_sha, run, attempt, platform_browser, receipt_sha, product_status, verify_exit, effects = vals
+    require(re.fullmatch(SHA, tool_sha), f"{lane}: tool SHA")
+    require(product_sha == PINNED_PRODUCT_SHA, f"{lane}: product SHA")
+    require(re.fullmatch(r"[1-9][0-9]*", run) and re.fullmatch(r"[1-9][0-9]*", attempt), f"{lane}: run/attempt")
+    require(platform_browser == f"{TARGETS[lane][0]} / {TARGETS[lane][1]}", f"{lane}: platform/browser")
+    require(re.fullmatch(DIGEST, receipt_sha), f"{lane}: receipt SHA-256")
+    require(product_status in ("passed", "failed"), f"{lane}: product status")
+    require(verify_exit in ("0", "1") and (verify_exit == "0") == (product_status == "passed"),
+            f"{lane}: verify exit code")
+    require(effects == "0 / 0 / 0", f"{lane}: unexpected side effects")
+
+    expected_totals = {
+        "案例": len(PLAN),
+        "步驟": sum(len(steps) for steps in PLAN.values()),
+        "專屬狀態": sum(len(states) for states in STATES.values()),
+    }
+    count_rows = tables[1][1:]
+    require([r[0] for r in count_rows] == list(expected_totals), f"{lane}: count rows")
+    counts = {}
+    for label, total_s, passed_s, failed_s, not_run_s in count_rows:
+        require(all(re.fullmatch(r"\d+", x) for x in (total_s, passed_s, failed_s, not_run_s)),
+                f"{lane}: invalid counts")
+        total, passed, failed, not_run = map(int, (total_s, passed_s, failed_s, not_run_s))
+        require(total == expected_totals[label] and passed + failed + not_run == total, f"{lane}: count sum")
+        counts[label] = dict(total=total, passed=passed, failed=failed, not_run=not_run)
+
+    case_rows = tables[2][1:]
+    require(len(case_rows) == len(PLAN), f"{lane}: case rows")
+    case_counter = Counter()
+    step_passed_total = 0
+    failed_cases = []
+    for (expected_cid, steps), row in zip(PLAN.items(), case_rows):
+        cid, status, ratio, first_failure = _unquote(row[0]), row[1], row[2], row[3]
+        require(cid == expected_cid and status in ("passed", "failed", "not_run"), f"{lane}: case row {cid}")
+        m = re.fullmatch(r"(\d+)/(\d+)", ratio)
+        require(m is not None, f"{lane}: step ratio {cid}")
+        p, n = int(m.group(1)), int(m.group(2))
+        require(n == len(steps) and 0 <= p <= n, f"{lane}: step ratio bounds {cid}")
+        if status == "passed":
+            require(p == n and first_failure == "-", f"{lane}: passed case mismatch {cid}")
+        else:
+            require(first_failure.strip() and first_failure.strip() != "-", f"{lane}: missing failure reason {cid}")
+            failed_cases.append(dict(id=cid, status=status, reason=first_failure))
+        case_counter[status] += 1
+        step_passed_total += p
+
+    state_keys = [(scr, st) for scr, mapping in STATES.items() for st in mapping]
+    state_rows = tables[3][1:]
+    require(len(state_rows) == len(state_keys), f"{lane}: state rows")
+    state_counter = Counter()
+    failed_states = []
+    for (expected_scr, expected_st), row in zip(state_keys, state_rows):
+        scr, st_name, status, images, reason = _unquote(row[0]), row[1], row[2], row[3], row[4]
+        require(scr == expected_scr and st_name == expected_st, f"{lane}: state key {scr}/{st_name}")
+        require(status in ("passed", "failed", "not_run"), f"{lane}: state status {scr}/{st_name}")
+        require(reason.strip() and reason.strip() != "-", f"{lane}: missing state reason {scr}/{st_name}")
+        if status == "passed":
+            require(images.strip() and images.strip() != "-", f"{lane}: missing state images {scr}/{st_name}")
+        else:
+            failed_states.append(dict(screen=scr, state=st_name, status=status, reason=reason))
+        state_counter[status] += 1
+
+    for status in ("passed", "failed", "not_run"):
+        require(counts["案例"][status] == case_counter[status], f"{lane}: case tally mismatch")
+        require(counts["專屬狀態"][status] == state_counter[status], f"{lane}: state tally mismatch")
+    require(counts["步驟"]["passed"] == step_passed_total
+            and counts["步驟"]["failed"] + counts["步驟"]["not_run"] == expected_totals["步驟"] - step_passed_total,
+            f"{lane}: step tally mismatch")
+    all_passed = all(
+        counts[k]["failed"] == 0 and counts[k]["not_run"] == 0 for k in ("案例", "步驟", "專屬狀態")
+    )
+    require((product_status == "passed") == all_passed, f"{lane}: product status disagrees with counts")
+    return dict(
+        lane=lane,
+        tool_sha=tool_sha,
+        product_sha=product_sha,
+        run=run,
+        attempt=attempt,
+        receipt_sha256=receipt_sha,
+        product_status=product_status,
+        verify_exit=verify_exit,
+        counts=counts,
+        failed_cases=failed_cases,
+        failed_states=failed_states,
+    )
+
+
+def build_record(receipt, receipt_sha256):
+    b = receipt["binding"]
+    check_binding(b)
+    lane = b["lane"]
+    require(lane in LANES, "record lane")
+    require(b["product_sha"] == PINNED_PRODUCT_SHA, "record product SHA")
+    require(re.fullmatch(DIGEST, receipt_sha256), "record receipt SHA-256")
+    require(receipt["product_status"] in ("passed", "failed"), "record product status")
+    effects = receipt["summary"]["effects"]
+    require(effects == {"signatures": 0, "publications": 0, "sent": 0}, "unexpected side effects")
+
+    verify_exit = "0" if receipt["result"] == "passed" else "1"
+    fields_table = [
+        list(RECORD_HEADS[0]),
+        ["工具 SHA（A）", f"`{b['tool_sha']}`"],
+        ["產品 SHA", f"`{b['product_sha']}`"],
+        ["run", f"`{b['run']}`"],
+        ["attempt", f"`{b['attempt']}`"],
+        ["平台／瀏覽器", f"`{b['platform']} / {b['browser']}`"],
+        ["收據 SHA-256", f"`{receipt_sha256}`"],
+        ["產品狀態", f"`{receipt['product_status']}`"],
+        ["verify 退出碼", f"`{verify_exit}`"],
+        ["副作用增量（signatures/publications/sent）", "`0 / 0 / 0`"],
+    ]
+    summary = receipt["summary"]
+    counts_table = [
+        list(RECORD_HEADS[1]),
+        *[[label, str(summary[key]["total"]), str(summary[key]["passed"]),
+           str(summary[key]["failed"]), str(summary[key]["not_run"])]
+          for label, key in (("案例", "cases"), ("步驟", "steps"), ("專屬狀態", "states"))],
+    ]
+    cases_table = [list(RECORD_HEADS[2])]
+    for cid, steps in PLAN.items():
+        row = receipt["cases"][cid]
+        step_passed = sum(1 for a in row["steps"] if a["status"] == "passed")
+        reason = "-" if row["status"] == "passed" else _cell(row.get("first_failure") or row.get("reason") or "未提供原因")
+        cases_table.append([f"`{cid}`", row["status"], f"{step_passed}/{len(steps)}", reason])
+    states_table = [list(RECORD_HEADS[3])]
+    for screen, mapping in STATES.items():
+        for state_name in mapping:
+            entry = receipt["screens"][screen]["states"][state_name]
+            imgs = ", ".join(f"`{img}`" for img in entry.get("images", [])) or "-"
+            states_table.append([f"`{screen}`", state_name, entry["status"], imgs, _cell(entry["reason"])])
+
+    tables = [fields_table, counts_table, cases_table, states_table]
+    sig = record_digest(lane, tables)
+    inner = "\n\n".join([f"#### {lane}", *(_render_table(t) for t in tables)])
+    read_record(lane, sig, inner)
+    return f"<!-- evidence {lane} {sig} -->\n{inner}\n<!-- /evidence {lane} -->"
+
+
+def parse_readme(text):
+    blocks = re.findall(
+        r"^<!-- evidence ([a-z0-9-]+) ([0-9a-f]{64}) -->\s*$(.*?)^<!-- /evidence \1 -->\s*$",
+        text,
+        re.S | re.M,
+    )
+    markers = re.findall(r"^<!-- /?evidence\b", text, re.M)
+    require(sorted(b[0] for b in blocks) == sorted(LANES) and len(markers) == 4,
+            "README needs exactly one record for each lane")
+    lanes = {lane: read_record(lane, sig, body) for lane, sig, body in blocks}
+    require(all(len({r[k] for r in lanes.values()}) == 1 for k in ("tool_sha", "product_sha", "run", "attempt")),
+            "records of different runs")
+    require(len({r["receipt_sha256"] for r in lanes.values()}) == len(LANES), "repeated receipt")
+    first = lanes[LANES[0]]
+    return dict(
+        tool_sha=first["tool_sha"],
+        product_sha=first["product_sha"],
+        run=first["run"],
+        attempt=first["attempt"],
+        lanes={lane: lanes[lane] for lane in LANES},
+    )
+
+
+def skip_decision(repo, head, event):
+    """Skip product collection only on a PR head whose diff from recorded commit A is README-only."""
+    def git_run(*args):
+        return subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+
+    def out(*args):
+        result = git_run(*args)
+        require(result.returncode == 0, "git " + " ".join(args) + " failed")
+        return result.stdout.decode("utf-8")
+
+    try:
+        require(event == "pull_request", f"event {event!r} always collects")
+        require(re.fullmatch(SHA, head), "head SHA")
+        require(out("rev-parse", "--is-shallow-repository").strip() == "false", "shallow checkout")
+        require(out("rev-parse", "HEAD").strip() == head, "checkout is not the head")
+        found = parse_readme(out("show", f"{head}:{README_REL}"))
+        base = found["tool_sha"]
+        require(out("cat-file", "-t", base).strip() == "commit", "recorded SHA is not a commit")
+        require(base != head and git_run("merge-base", "--is-ancestor", base, head).returncode == 0,
+                "recorded commit is not an ancestor")
+        changed = [f for f in out("diff", "--name-only", "--no-renames", "-z", base, head).split("\0") if f]
+        require(changed == [README_REL], f"changed since the recorded commit: {changed}")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return dict(skip=False, head=head, reason=str(exc))
+    return dict(skip=True, head=head, reason="only README changed since the recorded commit", record=found)
+
+
+def skip_summary(decision):
+    found = decision["record"]
+    lines = [
+        "### UX5 member browser 已略過重複收證",
+        "",
+        "**略過不算通過。** 本次只改 README，下列是收證提交 A 的原結果。",
+        "",
+        f"- head（B）：`{decision['head']}`",
+        f"- 收證提交（A）：`{found['tool_sha']}`",
+        f"- 產品 SHA：`{found['product_sha']}`",
+        f"- A 的 run／attempt：`{found['run']}`／`{found['attempt']}`",
+        "",
+    ]
+    for lane, r in found["lanes"].items():
+        c = r["counts"]
+        lines.append(
+            f"- `{lane}`：產品狀態 `{r['product_status']}`，verify 退出碼 `{r['verify_exit']}`，"
+            f"收據 SHA-256 `{r['receipt_sha256']}`，"
+            f"案例 {c['案例']['passed']}/{c['案例']['failed']}/{c['案例']['not_run']}、"
+            f"步驟 {c['步驟']['passed']}/{c['步驟']['failed']}/{c['步驟']['not_run']}、"
+            f"專屬狀態 {c['專屬狀態']['passed']}/{c['專屬狀態']['failed']}/{c['專屬狀態']['not_run']}"
+        )
+        for item in r["failed_cases"]:
+            lines.append(f"  - `{item['id']}` {item['status']}：{item['reason']}")
+        for item in r["failed_states"]:
+            lines.append(f"  - `{item['screen']}` {item['state']} {item['status']}：{item['reason']}")
+    return "\n".join(lines) + "\n"
+
+
+def _append_env_file(var, text):
+    target = os.getenv(var, "")
+    if target:
+        with open(target, "a", encoding="utf-8", newline="\n") as out:
+            out.write(text)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["init", "bind", "capture", "verify", "inspect"])
-    parser.add_argument("folder", type=lambda path: Path(path).resolve())
+    parser.add_argument("action", choices=["init", "bind", "capture", "verify", "inspect", "record", "check-skip"])
+    parser.add_argument("folder", nargs="?", type=lambda path: Path(path).resolve())
     parser.add_argument("--product", type=lambda path: Path(path).resolve(), default=Path.cwd())
     for flag, env in (("product-sha", "PRODUCT_SHA"), ("tool-sha", "TOOL_SHA"),
                       ("run", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT"),
                       ("lane", "LANE"), ("browser", "BROWSER_CHANNEL"), ("platform", "TARGET_PLATFORM")):
         parser.add_argument("--" + flag, default=os.getenv(env, ""))
     args = parser.parse_args()
+    if args.action == "check-skip":
+        decision = skip_decision(TOOL, args.tool_sha, os.getenv("GITHUB_EVENT_NAME", ""))
+        print(json.dumps(decision, ensure_ascii=False, indent=2))
+        if decision["skip"]:
+            _append_env_file("GITHUB_STEP_SUMMARY", skip_summary(decision))
+        _append_env_file("GITHUB_OUTPUT", f"skip={'true' if decision['skip'] else 'false'}\n")
+        return
+    require(args.folder is not None, "evidence folder required")
     folder = args.folder
     if args.action == "init":
         lane, platform, browser = resolve_target(args.lane, args.browser, args.platform)
@@ -649,6 +946,12 @@ def main():
                            for scr, info in receipt["screens"].items()},
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif args.action == "record":
+        receipt = check_integrity(folder, b)
+        receipt_sha = digest((folder / "receipt.json").read_bytes())
+        block = build_record(receipt, receipt_sha)
+        print(block)
+        _append_env_file("GITHUB_STEP_SUMMARY", f"### {b['lane']} 收證紀錄，原樣貼入 README\n\n````markdown\n{block}\n````\n")
     else:
         verify(folder, b)
         print("Verified synthetic UX5-MEMBER originals", b)

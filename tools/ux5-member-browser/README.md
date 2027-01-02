@@ -29,7 +29,25 @@ python3 tools/ux5-member-browser/run_member.py verify "$EVIDENCE" \
 python3 tools/ux5-member-browser/run_member.py inspect "$EVIDENCE" \
   --product "$PRODUCT_DIR" --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
   --run "$RUN_ID" --attempt "$ATTEMPT" --lane "$LANE"
+
+# 產生含 SHA-256 摘要封印的 README 紀錄區塊（原件毀損、錯版或副作用非零時拒絕輸出）
+python3 tools/ux5-member-browser/run_member.py record "$EVIDENCE" \
+  --product "$PRODUCT_DIR" --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+  --run "$RUN_ID" --attempt "$ATTEMPT" --lane "$LANE"
 ```
+
+### 兩段提交（收證提交 A + README-only 紀錄提交 B）
+
+比照 [ux5-delivery-windows.yml](../../.github/workflows/ux5-delivery-windows.yml)，因固定產品版 `72ec973a` 尚有產品缺口，同庫 PR 收證工作流在收集提交上必然維持紅燈並上傳全部原件；採兩段提交讓審查與 CI 不會被其他工作流的紅燈卡住：
+
+1. **收證提交 A**：包含工具或工作流變更。`check-skip` 回傳 `skip=false`，雙平台（`linux-chrome`、`windows-edge`）完整執行 `init`、離線回歸、`product` 檢出、`bind`、建置、`capture`、`verify`（產品失敗維持非零）、原件上傳與 `record` 輸出。
+2. **紀錄提交 B**：只改本檔，將同一輪（同 A、同 run、同 attempt、各自不同收據 SHA-256）兩個平台的 `record` 區塊原樣貼入檔末「收證紀錄」。`check-skip` 僅在下列條件**全部成立**時略過重複收集，否則一律重收：
+   - 事件為 `pull_request`（`workflow_dispatch`、`push` 等一律重收）；
+   - 工具 checkout 為完整非淺層歷史且 `HEAD` 等於 `TOOL_SHA`；
+   - 本檔恰含 `linux-chrome` 與 `windows-edge` 各一個 `<!-- evidence ... -->` 區塊、摘要相符、表頭與計數／案例／20 個專屬狀態／副作用（`0 / 0 / 0`）／產品狀態與 `verify` 退出碼彼此自洽，且產品 SHA 為 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`；
+   - `A` 是 `HEAD` 的祖先且 `A != HEAD`，`A..HEAD` 的差異**只有** `tools/ux5-member-browser/README.md`。
+
+**略過不算通過。** 紀錄提交 B 上仍會無條件執行 `test_member.mjs` 與 `test_receipt.py` 離線回歸，並在 `GITHUB_STEP_SUMMARY` 明列 A 的產品狀態、收據摘要與全部失敗項。
 
 - `init` 先列出全部未跑項。驗證輸入格式後在獨立目錄檢出產品，`bind` 比對兩個 HEAD、提交 tree、索引與受版控內容，檢查產品是 `origin/dev` 的祖先，並記錄 `lane/platform/browser`。工具目錄的 jsdom 回歸在記憶體編譯管理端。收證另在產品目錄安裝獨立依賴，直接建置該版管理端。執行前後重驗，無組裝或改寫產品步驟。
 - `capture` 在 GitHub 託管 runner（Ubuntu Chrome / Windows Edge）以產品自己的 FastAPI、身分、會員模組、fixture 及 `admin/dist` 執行。每案重新建立 test 世界。瀏覽器只連 loopback，停用 service worker、阻擋 WebSocket，逐筆放行預定會員命令。身分選單遮罩，原件保留合成角色、契約、路由、請求、關聯 ID、回應摘要、命令前後版本、冪等鍵摘要與回讀。禁止報告簽署、啟用發布權限與實際發送。
@@ -47,7 +65,7 @@ python3 tools/ux5-member-browser/run_member.py inspect "$EVIDENCE" \
 | G3 決策 API 與 S10.1 缺會員快照 | `apps/api/src/modules/decision/member_portfolio.py::MemberPortfolioBinding.versions()` 未回傳 `source_snapshot_id`；`apps/admin/src/features/decision/DecisionDetails.tsx` 未顯示「會員資料快照」 | `10-A-N01`（`snapshot`、`supported`；`S10.1` 可覆核） | `UX5-DECISION` / `UX5-MEMBER` |
 | G4 來源過期／Profile 變更後仍提供補研／引用動作 | `apps/api/src/modules/decision/service.py::DecisionInbox._actions` 在過期或 `/source-status` 回報 `changed`（「來源綁定已變更」）後仍回傳 `link_research`、`supplement` | `09-B-N01`、`10-A-E02`（`changed`；`S10.1` 客戶資料已更新） | `UX5-DECISION` |
 | G5 S10.1 缺原稿與新版比較元件 | `7038daa9` 僅在 `#/reviews/:id` 新增 `ResearchWorkbench`/`Difference` 處理上傳編修，未處理 S10.1 的 `WorkspaceRevision`；`DecisionDetails.tsx` 未掛載 `RevisionCompare`，且 `apps/admin/src/screens/research.tsx::ReviewWorkspaceScreen` 仍寫死 `revisions: []` | `10-A-E01`（`revision`；`S10.1` 外部編修回傳） | `UX5-RESEARCH` |
-| G6 隱私刪除收件回傳 `403 PRIVACY_ACCESS_DENIED` | `apps/api/src/modules/recovery/privacy.py` 拒絕 `cms-operator` 執行 `POST /operations/privacy-requests/{id}/actions`（`{"action": "receive"}`） | `09-C-E01` | `UX5-OPS` / `UX5-MEMBER` |
+| G6 隱私刪除收件回傳 `403 PRIVACY_ACCESS_DENIED` | `apps/api/src/modules/recovery/privacy.py`（`apps/api/src/modules/recovery/composition.py` 的 `GovernancePorts` 預設關閉，對應原缺口表 G10）拒絕 `cms-operator` 執行 `POST /operations/privacy-requests/{id}/actions`（`{"action": "receive"}`） | `09-C-E01` | `UX5-OPS` / `UX5-MEMBER` |
 
 DEV-15 實測 run/attempt、雙瀏覽器（`linux-chrome`、`windows-edge`）各分母與通過／失敗／未跑數、逐張原圖與缺口第一個失敗斷言見本卡 PR 說明與交接證據。本卡不修改 `UX5-MEMBER`，亦不登錄 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
 

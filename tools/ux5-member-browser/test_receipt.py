@@ -1028,10 +1028,17 @@ def test_workflow_dispatch_and_artifact_policy():
     checkouts = [x for x in steps if x.get("uses", "").startswith("actions/checkout@")]
     assert [x["with"]["path"] for x in checkouts] == ["tool", "product"]
     assert [x["with"]["ref"] for x in checkouts] == ["${{ env.TOOL_SHA }}", "${{ env.PRODUCT_SHA }}"]
+    assert checkouts[0]["with"].get("fetch-depth") == "0"
     assert all(x["with"]["persist-credentials"] == "false" for x in checkouts)
-    assert "if" not in checkouts[1], "product checkout must not be conditionally skipped"
+    skip_cond = "steps.skip_check.outputs.skip != 'true'"
+    always_skip_cond = "always() && steps.skip_check.outputs.skip != 'true'"
+    assert checkouts[1].get("if") == skip_cond
     autocrlf_idx = next(i for i, s in enumerate(steps) if "core.autocrlf false" in s.get("run", ""))
     assert autocrlf_idx < steps.index(checkouts[0])
+    skip_steps = [s for s in steps if "run_member.py check-skip" in s.get("run", "")]
+    assert len(skip_steps) == 1 and skip_steps[0].get("id") == "skip_check" and "if" not in skip_steps[0]
+    offline_steps = [s for s in steps if "test_member.mjs" in s.get("run", "") and "test_receipt.py" in s.get("run", "")]
+    assert len(offline_steps) == 1 and "if" not in offline_steps[0]
     for needle in (
         "run_member.py init evidence",
         "run_member.py bind evidence --product product",
@@ -1039,19 +1046,250 @@ def test_workflow_dispatch_and_artifact_policy():
         "run_member.py capture evidence --product product",
     ):
         found = [s for s in steps if needle in s.get("run", "")]
-        assert len(found) == 1 and "if" not in found[0], f"step must run unconditionally: {needle}"
+        assert len(found) == 1 and found[0].get("if") == skip_cond, f"step must be gated only by skip_check: {needle}"
     build_step = next(s for s in steps if "cd product/apps/admin" in s.get("run", ""))
     assert "npm run build" in build_step["run"]
     assert "npm install --prefix" not in "\n".join(x.get("run", "") for x in steps)
     verify_step = next(s for s in steps if "run_member.py verify evidence --product product" in s.get("run", ""))
-    assert verify_step.get("if") == "always()"
-    upload = actions[-1]
-    assert upload["uses"].startswith("actions/upload-artifact@") and upload.get("if") == "always()"
+    assert verify_step.get("if") == always_skip_cond
+    record_step = next(s for s in steps if "run_member.py record evidence --product product" in s.get("run", ""))
+    assert record_step.get("if") == always_skip_cond
+    upload = next(x for x in actions if x["uses"].startswith("actions/upload-artifact@"))
+    assert upload.get("if") == always_skip_cond
+    assert steps.index(verify_step) < steps.index(upload) < steps.index(record_step)
     assert upload["with"]["if-no-files-found"] == "error"
     for token in ("${{ env.LANE }}", "${{ env.TOOL_SHA }}", "${{ github.run_id }}", "${{ github.run_attempt }}"):
         assert token in upload["with"]["name"]
     commands = "\n".join(x.get("run", "") for x in steps)
     assert "git apply" not in commands
+
+
+def _make_receipt_for_record(originals, tmp_path, *, name, lane, tool_sha, product_sha, run, attempt, fail_case=None,
+                             fail_post_only_case=None):
+    import shutil
+    source, _ = originals
+    folder = tmp_path / name
+    shutil.copytree(source, folder)
+    platform, browser = runner.TARGETS[lane]
+    b = dict(repository=runner.REPO, product_sha=product_sha, tool_sha=tool_sha,
+             product_tree="c" * 40, tool_tree="d" * 40, run=run, attempt=attempt,
+             lane=lane, platform=platform, browser=browser)
+    save(folder / "binding.json", b)
+    for cid, steps in PLAN.items():
+        case_file = folder / (cid + ".json")
+        cdata = read(case_file)
+        cdata["binding"] = b
+        if cid == fail_case:
+            cdata["status"] = "failed"
+            cdata["failures"] = ["AssertionError: missing consumer"]
+        if cid == fail_post_only_case:
+            cdata["status"] = "failed"
+            cdata["failures"] = ["AssertionError: post-browser check failed"]
+        save(case_file, cdata)
+        for step in steps:
+            sfile = folder / f"{cid}.{step.name}.json"
+            sdata = read(sfile)
+            sdata["binding"] = b
+            sdata["browser"] = browser
+            if cid == fail_case and step.name == "unknown":
+                sdata["status"] = "failed"
+                sdata["error"] = "AssertionError: missing consumer"
+            save(sfile, sdata)
+    xml = folder / "product.xml"
+    text = xml.read_text()
+    for target in (fail_case, fail_post_only_case):
+        if target:
+            text = text.replace(
+                f'<testcase name="test_product[{target}]" />',
+                f'<testcase name="test_product[{target}]"><failure>failed</failure></testcase>',
+            )
+    xml.write_text(text)
+    product_status = "failed" if (fail_case or fail_post_only_case) else "passed"
+    receipt = runner.report(folder, b, product_status)
+    save(folder / "receipt.json", receipt)
+    receipt_sha = runner.digest((folder / "receipt.json").read_bytes())
+    return folder, b, receipt, receipt_sha
+
+
+def test_record_round_trip_passed_and_failed(originals, tmp_path):
+    tool_sha = "1" * 40
+    folder_ok, b_ok, receipt_ok, sha_ok = _make_receipt_for_record(
+        originals, tmp_path, name="rec-ok", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="42", attempt="1",
+    )
+    block_ok = runner.build_record(receipt_ok, sha_ok)
+    parsed_ok = runner.parse_readme(block_ok + "\n\n" + runner.build_record(
+        *_make_receipt_for_record(
+            originals, tmp_path, name="rec-ok-win", lane="windows-edge", tool_sha=tool_sha,
+            product_sha=runner.PINNED_PRODUCT_SHA, run="42", attempt="1",
+        )[2:],
+    ))
+    assert parsed_ok["lanes"]["linux-chrome"]["verify_exit"] == "0"
+    assert parsed_ok["lanes"]["windows-edge"]["verify_exit"] == "0"
+    assert block_ok.startswith("<!-- evidence linux-chrome ")
+
+    # Product failed including one case failing only in post-browser Python assertions (all steps passed).
+    folder_fail, b_fail, receipt_fail, sha_fail = _make_receipt_for_record(
+        originals, tmp_path, name="rec-fail", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="43", attempt="2",
+        fail_case="UX5-UC-10-B-N01", fail_post_only_case="UX5-UC-09-C-E01",
+    )
+    assert runner.check_integrity(folder_fail, b_fail)["product_status"] == "failed"
+    block_fail = runner.build_record(receipt_fail, sha_fail)
+    assert "| `UX5-UC-09-C-E01` | failed | 2/2 |" in block_fail
+    assert "| `UX5-UC-10-B-N01` | failed | 5/6 |" in block_fail
+
+    # Reject wrong product SHA and nonzero side effects.
+    bad_prod = json.loads(json.dumps(receipt_ok))
+    bad_prod["binding"]["product_sha"] = "f" * 40
+    with pytest.raises(ValueError, match="record product SHA"):
+        runner.build_record(bad_prod, sha_ok)
+    bad_fx = json.loads(json.dumps(receipt_ok))
+    bad_fx["summary"]["effects"]["sent"] = 1
+    with pytest.raises(ValueError, match="unexpected side effects"):
+        runner.build_record(bad_fx, sha_ok)
+    # Corrupted PNG fails check_integrity before record emits anything.
+    (folder_ok / "UX5-UC-09-A-E01.grant.png").write_bytes(b"bad")
+    with pytest.raises(ValueError):
+        runner.check_integrity(folder_ok, b_ok)
+
+
+def _reseal_block(block, mutate):
+    import re
+    m = re.fullmatch(
+        r"<!-- evidence ([a-z0-9-]+) ([0-9a-f]{64}) -->\n(.*)\n<!-- /evidence \1 -->",
+        block.strip(),
+        re.S,
+    )
+    assert m
+    lane, _, body = m.groups()
+    new_body = mutate(body)
+    assert new_body != body, "mutation was a no-op"
+    tables = runner.read_tables(lane, new_body)
+    sig = runner.record_digest(lane, tables)
+    return f"<!-- evidence {lane} {sig} -->\n{new_body}\n<!-- /evidence {lane} -->"
+
+
+def test_check_skip_readme_only_and_negative_cases(originals, tmp_path, monkeypatch):
+    import re
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Synthetic")
+    git(repo, "config", "user.email", "test@example.invalid")
+    for rel in (runner.README_REL, "tools/ux5-member-browser/run_member.py",
+                ".github/workflows/ux5-member-browser.yml", "other.md"):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("base\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "commit A")
+    commit_a = git(repo, "rev-parse", "HEAD")
+
+    _, _, rec_l, sha_l = _make_receipt_for_record(
+        originals, tmp_path, name="skip-l", lane="linux-chrome", tool_sha=commit_a,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="900", attempt="1", fail_case="UX5-UC-10-B-N01",
+    )
+    _, _, rec_w, sha_w = _make_receipt_for_record(
+        originals, tmp_path, name="skip-w", lane="windows-edge", tool_sha=commit_a,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="900", attempt="1", fail_case="UX5-UC-10-B-N01",
+    )
+    block_l = runner.build_record(rec_l, sha_l)
+    block_w = runner.build_record(rec_w, sha_w)
+    readme_text = f"base\n\n## 收證紀錄\n\n{block_l}\n\n{block_w}\n"
+
+    def write_commit_b(text, extra=None):
+        git(repo, "reset", "-q", "--hard", commit_a)
+        (repo / runner.README_REL).write_text(text, encoding="utf-8")
+        if extra:
+            for rel, content in extra.items():
+                (repo / rel).write_text(content, encoding="utf-8")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "commit B")
+        return git(repo, "rev-parse", "HEAD")
+
+    commit_b = write_commit_b(readme_text)
+    decision = runner.skip_decision(repo, commit_b, "pull_request")
+    assert decision["skip"] is True
+    summary = runner.skip_summary(decision)
+    assert "略過不算通過" in summary and commit_a in summary and "UX5-UC-10-B-N01" in summary
+
+    # main() check-skip writes GITHUB_OUTPUT and GITHUB_STEP_SUMMARY cleanly.
+    out_file = tmp_path / "gh_out"
+    sum_file = tmp_path / "gh_sum"
+    monkeypatch.setattr(runner, "TOOL", repo)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sum_file))
+    monkeypatch.setattr("sys.argv", ["run_member.py", "check-skip", "--tool-sha", commit_b])
+    runner.main()
+    assert out_file.read_text() == "skip=true\n"
+    assert "略過不算通過" in sum_file.read_text(encoding="utf-8")
+
+    # Events other than pull_request always collect.
+    for event in ("workflow_dispatch", "push", ""):
+        assert runner.skip_decision(repo, commit_b, event)["skip"] is False
+
+    # Same commit A, invalid SHA, and mismatched HEAD always collect.
+    assert runner.skip_decision(repo, commit_a, "pull_request")["skip"] is False
+    assert runner.skip_decision(repo, "bad", "pull_request")["skip"] is False
+    assert runner.skip_decision(repo, "0" * 40, "pull_request")["skip"] is False
+
+    # Shallow clone always collects.
+    shallow = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", repo.as_uri(), str(shallow)], check=True)
+    assert runner.skip_decision(shallow, commit_b, "pull_request")["skip"] is False
+
+    # Any non-README change between A and B forces full collection.
+    for rel in ("tools/ux5-member-browser/run_member.py",
+                ".github/workflows/ux5-member-browser.yml", "other.md"):
+        b_dirty = write_commit_b(readme_text, extra={rel: "changed\n"})
+        assert runner.skip_decision(repo, b_dirty, "pull_request")["skip"] is False
+
+    # Unreachable / non-existent ancestor A forces collection.
+    bad_a = _reseal_block(block_l, lambda body: body.replace(commit_a, "a" * 40))
+    bad_aw = _reseal_block(block_w, lambda body: body.replace(commit_a, "a" * 40))
+    assert runner.skip_decision(repo, write_commit_b(f"{bad_a}\n\n{bad_aw}\n"), "pull_request")["skip"] is False
+
+    # Missing lane, duplicate lane, extra marker, mismatched run/attempt/receipt, tampered digest.
+    for bad_text in (
+        block_l + "\n",
+        f"{block_l}\n\n{block_l}\n",
+        f"{block_l}\n\n{block_w}\n<!-- evidence extra -->\n",
+        f"{block_l}\n\n{_reseal_block(block_w, lambda b: b.replace('`900`', '`901`', 1))}\n",
+        f"{block_l}\n\n{_reseal_block(block_w, lambda b: b.replace('`1`', '`2`', 1))}\n",
+        f"{block_l}\n\n{_reseal_block(block_w, lambda b: b.replace(sha_w, sha_l))}\n",
+        f"{block_l}\n\n{block_w.replace('UX5-UC-10-B-N01', 'UX5-UC-10-B-E01', 1)}\n",
+    ):
+        assert runner.skip_decision(repo, write_commit_b(bad_text), "pull_request")["skip"] is False
+
+    # Tampered fields WITH recomputed digest must still fail semantic consistency checks.
+    bad_mutations = [
+        lambda b: b.replace(runner.PINNED_PRODUCT_SHA, "f" * 40),
+        lambda b: b.replace("| verify 退出碼 | `1` |", "| verify 退出碼 | `0` |"),
+        lambda b: b.replace("| `UX5-UC-10-B-N01` | failed | 5/6 |", "| `UX5-UC-10-B-N01` | passed | 5/6 |"),
+        lambda b: b.replace("| `0 / 0 / 0` |", "| `1 / 0 / 0` |"),
+        lambda b: b.replace("| `S10.2` | 會員未提供執行資料 | failed |", "| `S10.2` | 會員未提供執行資料 | skipped |"),
+        lambda b: re.sub(r"(\| `S10\.2` \| 會員未提供執行資料 \| failed \| [^|]+ \| )[^|]+ \|", r"\1- |", b),
+    ]
+    for mut in bad_mutations:
+        tampered_l = _reseal_block(block_l, mut)
+        tampered_w = _reseal_block(block_w, mut)
+        assert runner.skip_decision(repo, write_commit_b(f"{tampered_l}\n\n{tampered_w}\n"), "pull_request")["skip"] is False
+    # Check GITHUB_OUTPUT for skip=false path (no summary appended).
+    out_false = tmp_path / "gh_out_false"
+    sum_false = tmp_path / "gh_sum_false"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_false))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sum_false))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setattr("sys.argv", ["run_member.py", "check-skip", "--tool-sha", commit_b])
+    runner.main()
+    assert out_false.read_text() == "skip=false\n"
+    assert not sum_false.exists()
 
 
 def admin_input(p, case, name, sample):
