@@ -35,6 +35,10 @@ def unresolved(issues: list[dict[str, Any]], raised_as: str | None = None) -> li
     return [row for row in issues if row["state"] != "resolved" and raised_as in (None, row["raised_as"])]
 
 
+def needs_response(issues: Iterable[dict[str, Any]]) -> bool:
+    return any(row["state"] == "open" for row in issues)
+
+
 def raised(issues: list[dict[str, Any]], asked: list[dict[str, Any]], raised_as: str, version: Any) -> list[dict[str, Any]]:
     """New issues, or another round of one this side already raised."""
     own = {row["id"] for row in unresolved(issues, raised_as)}

@@ -6,7 +6,7 @@ import type { Issue, IssueCategory, IssueInput, IssueOwner, ResearchApi, Revisio
 import { useCommand } from "./command";
 import { Difference } from "./Difference";
 import {
-  attachmentRoles, denialLabels, issueCategories, issueOwners, issueSides, issueStates, reviewLabels, stages, time,
+  attachmentRoles, denialLabels, issueCategories, issueOwners, issueSides, issueStates, reviewLabels, time, workStage,
 } from "./view";
 
 type Panel = { api: ResearchApi; snapshot: Snapshot; onChanged: (text: string) => void };
@@ -16,13 +16,13 @@ const may = (workspace: Workspace, action: NonNullable<Workspace["allowed_action
 
 /** Object, state, owner, next step, deadline and data time, in the order of the design. */
 export function WorkSummary({ workspace, selected }: { workspace: Workspace; selected?: Revision }) {
-  if (!workspace.stage) return null;
-  const stage = stages[workspace.stage];
+  const stage = workStage(workspace);
+  if (!stage) return null;
   const current = workspace.versions.find((row) => row.id === workspace.report?.current_version_id);
   const rows: Array<[string, ReactNode]> = [
     ["物件", `${workspace.report?.title ?? "研究原稿"}${current ? ` v${current.version_number}` : ""}`],
     ["狀態", <strong key="state">{stage.label}</strong>],
-    ["負責人", workspace.stage === "closed" ? "無" : stage.owner],
+    ["負責人", stage.owner],
     ["下一步", stage.next],
     ["期限", workspace.due_at ? time(workspace.due_at) : "尚未核定"],
     ["資料時點", workspace.decision ? time(workspace.decision.data_at) : workspace.adoption ? time(workspace.adoption.available_at) : "見來源"],
