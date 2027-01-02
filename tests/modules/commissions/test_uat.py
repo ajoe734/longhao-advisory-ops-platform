@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 
-from modules.commissions.domain import ActorContext, ForbiddenError, ValidationError
+from modules.commissions.domain import ActorContext, ConflictError, ForbiddenError, ValidationError
 
 from conftest import (
     APPROVER,
@@ -20,6 +21,7 @@ from conftest import (
     approve_policy,
     create_policy,
     entries_for_run,
+    policy_body,
     run_jobs,
     run_request,
     sales_context,
@@ -413,3 +415,130 @@ def test_uat_m12_012_a_paid_entrys_reversal_is_flagged_for_manual_recovery_not_a
         idempotency_key="m12-012-adjustment",
     ).data
     assert adjustment["payroll_offset_allowed"] is False
+
+
+@pytest.mark.parametrize("field", [
+    "base_pool_rate", "allocation_interpretation", "age_anchor", "service_lineage_rule", "year3_assisted_marketing_rule",
+])
+def test_unresolved_parameter_blocks_approval_even_with_evidence(m12, operator, approver, field):
+    service = m12["service"]
+    draft = create_policy(service, operator, "unresolved-policy", **{field: None if field == "base_pool_rate" else "unresolved"})
+    assert draft["unresolved_parameters"] == [field]
+    with pytest.raises(ConflictError) as error:
+        approve_policy(service, approver, draft, "incomplete-approval")
+    assert error.value.code == "policy_unresolved_rules"
+    assert field in error.value.detail
+    stored = m12["repository"].snapshot().policies[TENANT, draft["id"]]
+    assert stored.state == "draft" and stored.version == draft["version"]
+    with pytest.raises(ValidationError) as error:
+        service.create_commission_run(operator, run_request(draft["id"]), idempotency_key="unresolved-run")
+    assert error.value.code == "policy_not_approved"
+
+
+def test_policy_approval_cannot_change_reviewed_terms_or_confirm_an_empty_interval(m12, operator, approver):
+    service = m12["service"]
+    draft = create_policy(service, operator, "reviewed-policy")
+    with pytest.raises(ConflictError) as rate:
+        approve_policy(service, approver, draft, "changed-rate", approved_base_pool_rate="0.15")
+    assert rate.value.code == "policy_content_mismatch"
+    with pytest.raises(ConflictError) as start:
+        approve_policy(service, approver, dict(draft, effective_from="2025-01-01T00:00:00Z"), "changed-start")
+    assert start.value.code == "policy_content_mismatch"
+    invalid = service.create_commission_policy(
+        operator, dict(policy_body(), effective_until=draft["effective_from"]), idempotency_key="empty-interval",
+    ).data
+    with pytest.raises(ValidationError) as empty:
+        approve_policy(service, approver, invalid, "empty-interval-approve")
+    assert empty.value.code == "policy_not_approved"
+
+
+@pytest.mark.parametrize("start,end,covered", [
+    ("2026-01-01T08:00:00+08:00", "2026-02-01T00:00:00Z", True),
+    ("2026-01-01T00:00:00.000001Z", None, False),
+    ("2025-12-31T00:00:00Z", "2026-01-31T23:59:59.999999Z", False),
+])
+def test_entire_settlement_interval_must_be_covered(m12, operator, approver, start, end, covered):
+    service = m12["service"]
+    draft = service.create_commission_policy(
+        operator, dict(policy_body(effective_from=start), effective_until=end), idempotency_key="period-draft",
+    ).data
+    policy = approve_policy(service, approver, draft, "period-approval")
+    customer = str(uuid4())
+    seed_cohort(m12, customer_id=customer, customer_year=1)
+    seed_recognition(m12, recognition_id=str(uuid4()), contract_id=str(uuid4()), customer_id=customer, amount="100")
+    request = run_request(policy["id"])
+    assert service.preview_commissions(operator, request, idempotency_key="period-preview").data["lines"]
+    if covered:
+        assert service.create_commission_run(operator, request, idempotency_key="period-run").status == 202
+    else:
+        with pytest.raises(ValidationError) as error:
+            service.create_commission_run(operator, request, idempotency_key="period-run")
+        assert error.value.code == "policy_not_approved"
+        snapshot = m12["repository"].snapshot()
+        assert not (snapshot.runs or snapshot.jobs or snapshot.entries or snapshot.outbox)
+
+
+@pytest.mark.parametrize("stage", ["queued", "calculated"])
+def test_new_version_rechecks_and_releases_superseded_run(m12, operator, approver, stage):
+    service = m12["service"]
+    old = approve_policy(service, approver, create_policy(service, operator, "old-policy"), "approve-old")
+    customer = str(uuid4())
+    seed_cohort(m12, customer_id=customer, customer_year=1)
+    seed_recognition(m12, recognition_id=str(uuid4()), contract_id=str(uuid4()), customer_id=customer, amount="100")
+    request = run_request(old["id"])
+    run = service.create_commission_run(operator, request, idempotency_key="old-run-1").data
+    if stage == "calculated":
+        run_jobs(m12)
+    new = approve_policy(service, approver, create_policy(service, operator, "new-policy"), "approve-new")
+    if stage == "queued":
+        run_jobs(m12)
+        state = m12["repository"].snapshot()
+        assert state.runs[TENANT, run["id"]].state == "failed"
+        assert not (state.entries or state.outbox)
+    else:
+        with pytest.raises(ValidationError) as error:
+            service.approve_commission_run(
+                approver, run["id"], {"decision": "approve", "reason_code": "reviewed"},
+                expected_version=run["version"], idempotency_key="old-run-approve",
+            )
+        assert error.value.code == "policy_not_approved"
+        service.approve_commission_run(
+            approver, run["id"], {"decision": "reject", "reason_code": "superseded"},
+            expected_version=run["version"], idempotency_key="old-run-reject",
+        )
+    with pytest.raises(ValidationError) as error:
+        service.create_commission_run(operator, request, idempotency_key="old-run-2")
+    assert error.value.code == "policy_not_approved"
+    assert service.create_commission_run(operator, run_request(new["id"]), idempotency_key="new-run-1").status == 202
+
+
+def test_settled_period_blocks_retroactive_policy_and_alternate_run_but_allows_adjacency(m12, operator, approver):
+    service = m12["service"]
+    policy = approve_policy(service, approver, create_policy(service, operator, "original-policy"), "approve-original")
+    alternate = approve_policy(
+        service, approver, create_policy(service, operator, "alternate-policy", policy_code="different"), "approve-other",
+    )
+    customer, rid = str(uuid4()), str(uuid4())
+    seed_cohort(m12, customer_id=customer, customer_year=1)
+    seed_recognition(m12, recognition_id=rid, contract_id=str(uuid4()), customer_id=customer, amount="100")
+    seed_recognition(m12, recognition_id=str(uuid4()), contract_id=str(uuid4()), customer_id=customer, amount="200")
+    run = service.create_commission_run(operator, run_request(policy["id"], [rid]), idempotency_key="settled-run").data
+    run_jobs(m12)
+    service.approve_commission_run(
+        approver, run["id"], {"decision": "approve", "reason_code": "checked"},
+        expected_version=run["version"], idempotency_key="settled-approve",
+    )
+    retro = create_policy(service, operator, "retro-policy", effective_from="2026-01-31T23:59:59.999999Z")
+    before = m12["repository"].snapshot()
+    with pytest.raises(ConflictError) as error:
+        approve_policy(service, approver, retro, "retro-approve")
+    assert error.value.code == "policy_not_approved"
+    with pytest.raises(ConflictError) as error:
+        service.create_commission_run(operator, run_request(alternate["id"]), idempotency_key="alternate-run")
+    assert error.value.code == "policy_not_approved"
+    after = m12["repository"].snapshot()
+    for field in ("policies", "runs", "entries", "jobs", "idempotency", "outbox"):
+        assert getattr(before, field) == getattr(after, field)
+    future = create_policy(service, operator, "adjacent-policy", effective_from="2026-02-01T00:00:00Z")
+    approve_policy(service, approver, future, "adjacent-approve")
+    assert service.create_commission_run(operator, run_request(policy["id"]), idempotency_key="other-revenue").status == 202

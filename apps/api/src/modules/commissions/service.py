@@ -10,7 +10,7 @@ matching the OpenAPI contract's "202 means persisted receipt only" rule.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 import re
 from typing import Any, Callable
@@ -30,6 +30,7 @@ from .domain import (
     NotFoundError,
     OutboxEvent,
     PayoutBatch,
+    PayoutLine,
     PreconditionRequiredError,
     StaleVersionError,
     ValidationError,
@@ -55,7 +56,12 @@ _AGE_ANCHOR = {"unresolved", "first_paid_effective_start"}
 _LINEAGE = {"unresolved", "sticky_assisted_share", "transaction_only_share"}
 _YEAR3_RULE = {"unresolved", "zero_unless_continuous_auto", "approved_custom_rule"}
 _ROUNDING_MODES = {"ROUND_HALF_UP", "ROUND_HALF_EVEN"}
+_CLOSED_RUNS = {"rejected", "failed"}
 SERVICE_ACTOR_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def _day_start(day: date) -> datetime:
+    return datetime.combine(day, time.min, timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -225,19 +231,50 @@ class CommissionService:
             if body["decision"] == "reject":
                 policy.state = "retired"
                 return self._policy_outcome(policy, context, 200)
-            if policy.allocation_interpretation == "unresolved" or policy.service_lineage_rule == "unresolved":
-                raise ConflictError(
-                    "allocation_interpretation and service_lineage_rule must be resolved before approval",
-                    code="policy_unresolved_rules",
-                )
-            policy.base_pool_rate = approved_rate
-            policy.effective_from = effective_from
+            missing = policy.unresolved_parameters()
+            if missing:
+                raise ConflictError(f"unresolved policy parameters: {', '.join(missing)}", code="policy_unresolved_rules")
+            if approved_rate != policy.base_pool_rate or effective_from != policy.effective_from:
+                raise ConflictError("approval must match the reviewed rate and start date", code="policy_content_mismatch")
+            if policy.effective_until is not None and effective_from >= policy.effective_until:
+                raise ValidationError("policy effective interval is empty", code="policy_not_approved")
+            self._guard_settled_periods(state, policy, effective_from, policy.effective_until)
             policy.approved_by = context.actor_id
             policy.approved_at = now
             policy.state = "approved"
             return self._policy_outcome(policy, context, 200)
 
         return self._run_command(context, "approve_commission_policy", idempotency_key, {"policy_id": policy_id, **body}, correlation_id, mutate)
+
+    @staticmethod
+    def _guard_settled_periods(
+        state: StoreState, policy: CommissionPolicy, start: datetime, end: datetime | None,
+    ) -> None:
+        # General parameter evidence cannot authorize a retroactive change.
+        for (tenant, _), run in state.runs.items():
+            if (tenant == policy.tenant_id and run.state in {"approved", "exported"}
+                    and run.policy_id != policy.id and start < _day_start(run.period_end)
+                    and (end is None or _day_start(run.period_start) < end)):
+                raise ConflictError("retroactive policy change requires authorization", code="policy_not_approved")
+
+    def _require_applicable(
+        self, state: StoreState, policy: CommissionPolicy, period_start: date, period_end: date,
+    ) -> None:
+        if not policy.live_eligible():
+            raise ValidationError("commission policy is not approved for live calculation", code="policy_not_approved")
+        start, end = _day_start(period_start), _day_start(period_end)
+        # The first later approved version cuts off its predecessors without
+        # rewriting their signed terms. Both intervals are half-open.
+        superseded = any(
+            tenant == policy.tenant_id and later.policy_code == policy.policy_code
+            and later.state == "approved" and later.policy_version > policy.policy_version
+            and later.effective_from < end
+            for (tenant, _), later in state.policies.items()
+        )
+        if (policy.effective_from > start or (policy.effective_until is not None and policy.effective_until < end)
+                or superseded):
+            raise ValidationError("policy must cover the entire settlement period", code="policy_not_approved")
+        self._guard_settled_periods(state, policy, start, end)
 
     # ---- preview / run ------------------------------------------------------
 
@@ -289,19 +326,34 @@ class CommissionService:
 
         def mutate(state: StoreState) -> _Outcome:
             policy = self._stored_policy(state, context.tenant_id, policy_id)
-            if not policy.live_eligible():
-                raise ValidationError(
-                    "commission policy is not approved for live calculation",
-                    code="policy_not_approved",
-                )
-            run_key = canonical_hash(
-                {"policy_id": policy_id, "period_start": str(period_start), "period_end": str(period_end),
-                 "revenue_cutoff_at": wire_time(revenue_cutoff_at), "recognition_ids": sorted(recognition_ids)}
+            self._require_applicable(state, policy, period_start, period_end)
+            # Resolve a whole-period request once, inside the same transaction
+            # as the reservation. An empty ID list means "all" to the port.
+            tenant_id = context.tenant_id
+            facts = self.revenue.eligible_recognitions(
+                tenant_id, period_start=period_start, period_end=period_end, revenue_cutoff_at=revenue_cutoff_at,
+                recognition_ids=tuple(sorted(recognition_ids)),
             )
-            existing_id = state.run_keys.get((context.tenant_id, run_key))
-            if existing_id:
-                run = state.runs[(context.tenant_id, existing_id)]
-                return self._run_outcome(state, run, context, 202)
+            wanted = {fact.recognition_id for fact in facts}
+            if not wanted or len(wanted) != len(facts) or (recognition_ids and wanted != recognition_ids):
+                raise ConflictError("missing or duplicate settlement revenue", code="commission_basis_incomplete")
+            occupied = self._settling_recognitions(state, tenant_id)
+            available = wanted - occupied
+            # Never silently shorten an explicit list. For whole periods
+            # select new rows only, or look up an identical previous run.
+            selected = tuple(sorted(wanted if recognition_ids or not available else available))
+            request_key = canonical_hash(
+                {"policy_id": policy_id, "period_start": str(period_start), "period_end": str(period_end),
+                 "revenue_cutoff_at": wire_time(revenue_cutoff_at), "recognition_ids": selected}
+            )
+            previous_id = state.run_keys.get((tenant_id, request_key))
+            if previous_id:
+                previous = state.runs[(tenant_id, previous_id)]
+                if previous.state not in _CLOSED_RUNS:
+                    return self._run_outcome(state, previous, context, 202)
+            if not available or (recognition_ids and available != wanted):
+                raise ConflictError("recognition already belongs to an active run", code="recognition_already_settled")
+            run_key = canonical_hash({"request": request_key, "retry_of": previous_id}) if previous_id else request_key
             run = CommissionRun(
                 id=new_id(),
                 tenant_id=context.tenant_id,
@@ -310,13 +362,13 @@ class CommissionService:
                 period_end=period_end,
                 revenue_cutoff_at=revenue_cutoff_at,
                 run_key=run_key,
-                recognition_ids=tuple(sorted(recognition_ids)),
+                recognition_ids=selected,
                 prepared_by=context.actor_id,
                 policy_sha256=policy.content_hash(),
                 started_at=now,
             )
             state.runs[(context.tenant_id, run.id)] = run
-            state.run_keys[(context.tenant_id, run_key)] = run.id
+            state.run_keys[(tenant_id, request_key)] = run.id
             job = Job(id=new_id(), tenant_id=context.tenant_id, kind="calculate_commission_run", payload={"run_id": run.id})
             state.jobs[(context.tenant_id, job.id)] = job
             return self._run_outcome(state, run, context, 202)
@@ -406,6 +458,8 @@ class CommissionService:
                 raise ForbiddenError("maker cannot approve the same run", code="segregation_conflict")
             if run.state != "calculated":
                 raise ConflictError("run is not ready for approval", code="run_not_calculated")
+            if body["decision"] == "approve":
+                self._require_confirmed_splits(state, run)
             run.version += 1
             run.updated_at = now
             if body["decision"] == "approve":
@@ -544,8 +598,8 @@ class CommissionService:
             else:
                 prepared_by, approved_by = context.actor_id, context.actor_id
             exceeds = abs(amount) > original.award_amount
-            paid_line_id = state.payout_line_by_entry.get((context.tenant_id, original.id))
-            already_paid = paid_line_id is not None and state.payout_lines[(context.tenant_id, paid_line_id)].accepted is True
+            line = self._dispatched_line(state, original)
+            already_paid = line is not None and line.accepted is True
             adjustment = CommissionAdjustment(
                 id=new_id(),
                 tenant_id=context.tenant_id,
@@ -605,30 +659,36 @@ class CommissionService:
         correlation_id = self._correlation(correlation_id)
 
         def mutate(state: StoreState) -> _Outcome:
-            currency = "TWD"
-            for run_id in run_ids:
-                run = self._stored_run(state, context.tenant_id, run_id)
+            tenant_id = context.tenant_id
+            requested = set(run_ids)
+            for run_id in requested:
+                run = self._stored_run(state, tenant_id, run_id)
                 if run.state != "approved":
                     raise ValidationError("referenced run is not approved", code="run_not_approved", field_name="approved_run_ids")
-                currency = run.currency
-                for (tenant, _), entry in state.entries.items():
-                    if tenant != context.tenant_id or entry.run_id != run_id:
-                        continue
-                    existing_line_id = state.payout_line_by_entry.get((context.tenant_id, entry.id))
-                    if existing_line_id:
-                        existing_batch_id = state.payout_lines[(context.tenant_id, existing_line_id)].batch_id
-                        existing_batch = state.payout_batches.get((context.tenant_id, existing_batch_id))
-                        if existing_batch is not None and existing_batch.status != "reversed":
-                            raise ConflictError("entry already belongs to an active payout batch", code="entry_already_batched")
+                self._require_confirmed_splits(state, run)
+
+            # Each request takes all available awards of a run. Reserve those
+            # runs through review, including the gap before the worker starts.
+            reserved = {run_id for (tenant, _), pending in state.payout_batches.items()
+                        if tenant == tenant_id and pending.status in {"draft", "approval_pending"}
+                        for run_id in pending.run_ids}
+            available = self._available_awards(state, tenant_id, requested - reserved)
+            # Filter individual awards on retry, but never drop a requested run.
+            if {entry.run_id for entry, _ in available} != requested:
+                raise ConflictError("a requested run has no unclaimed payout entries", code="entry_already_batched")
+            selected = tuple(sorted(requested))
+            currencies = {entry.currency for entry, _ in available}
+            if len(currencies) != 1:
+                raise ValidationError("payout entries must use the same currency", field_name="approved_run_ids")
             batch = PayoutBatch(
                 id=new_id(),
                 tenant_id=context.tenant_id,
-                run_ids=tuple(sorted(set(run_ids))),
+                run_ids=selected,
                 payout_period=str(body["payout_period"]),
                 payroll_mapping_version=mapping_version,
                 prepared_by=context.actor_id,
-                currency=currency,
-                control_sha256=canonical_hash({"run_ids": sorted(set(run_ids)), "payout_period": body["payout_period"], "stage": "preliminary"}),
+                currency=currencies.pop(),
+                control_sha256=canonical_hash({"run_ids": selected, "payout_period": body["payout_period"], "stage": "preliminary"}),
             )
             state.payout_batches[(context.tenant_id, batch.id)] = batch
             job = Job(id=new_id(), tenant_id=context.tenant_id, kind="assemble_payout_batch", payload={"batch_id": batch.id})
@@ -675,9 +735,21 @@ class CommissionService:
             batch.version += 1
             batch.updated_at = now
             if body["decision"] == "approve":
-                control_total = self._payable_total(state, context.tenant_id, batch.run_ids)
-                if control_total != batch.total_amount:
-                    raise ConflictError("payout batch total no longer matches approved run control totals", code="control_total_mismatch")
+                for run_id in batch.run_ids:
+                    self._require_confirmed_splits(state, self._stored_run(state, context.tenant_id, run_id))
+                lines = [line for (tenant, _), line in state.payout_lines.items()
+                         if tenant == batch.tenant_id and line.batch_id == batch.id]
+                expected = {entry.id: amount for entry, amount in
+                            self._available_awards(state, batch.tenant_id, set(batch.run_ids))}
+                if (not expected or len(lines) != len(expected) or len(lines) != batch.line_count
+                        or {line.entry_id: line.amount for line in lines} != expected
+                        or sum(expected.values()) != batch.total_amount):
+                    raise ConflictError("payout batch no longer matches payable entries", code="control_total_mismatch")
+                # Keep the previous dispatch (including an explicit rejection)
+                # indexed until approval. Returning a draft releases only its
+                # reservation and leaves the exact previous result in force.
+                for line in lines:
+                    state.payout_line_by_entry[(batch.tenant_id, line.entry_id)] = line.id
                 batch.status = "approved"
                 batch.approved_by = context.actor_id
             else:
@@ -776,11 +848,28 @@ class CommissionService:
                 raise NotFoundError("commission run was not found")
             if run.state != "queued":
                 return "already_processed"
-            policy = state.policies[(tenant_id, run.policy_id)]
             context = ActorContext(tenant_id, SERVICE_ACTOR_ID, frozenset({"platform_worker"}), principal_type="service", actor_type="service")
-            lines, unapproved, _control_total, currency, customer_years = self._compute_lines(
-                context, policy, run.period_start, run.period_end, run.revenue_cutoff_at, set(run.recognition_ids)
-            )
+            # Finish all business checks before writing any ledger rows. A
+            # dependency outage must escape this transaction for worker retry.
+            try:
+                reserved = set(run.recognition_ids)
+                if not reserved or reserved & self._settling_recognitions(state, tenant_id, excluding=run.id):
+                    raise ConflictError("invalid recognition reservation", code="recognition_already_settled")
+                policy = self._run_policy(state, run)
+                lines, unapproved, _control_total, currency, customer_years = self._compute_lines(
+                    context, policy, run.period_start, run.period_end, run.revenue_cutoff_at, reserved
+                )
+                if len(lines) != len(reserved) or set(customer_years) != reserved:
+                    raise ConflictError("settlement revenue changed after reservation", code="commission_basis_incomplete")
+            except (ConflictError, ValidationError) as error:
+                # Closing the run releases its recognitions for a new request.
+                run.state = "failed"
+                run.failure_code = error.code
+                run.version += 1
+                run.updated_at = run.completed_at = self._clock()
+                self._audit(state, context, "run_calculation_job", "commission_run", run.id,
+                            run.version, new_id(), "rejected", error.code)
+                return "failed"
             run.currency = currency
             now = self._clock()
             for line in lines:
@@ -843,20 +932,16 @@ class CommissionService:
                 return "already_assembled"
             lines: list[tuple[str, Decimal]] = []
             now = self._clock()
-            for (tenant, entry_id), entry in state.entries.items():
-                if tenant != tenant_id or entry.run_id not in batch.run_ids or entry.beneficiary_type not in {"marketing", "sales"}:
-                    continue
-                net_amount = self._payable_entry_amount(state, entry)
-                if net_amount <= 0:
-                    continue
+            for entry, net_amount in self._available_awards(state, tenant_id, set(batch.run_ids)):
                 adjustment_ids = tuple(
-                    adj.id for adj in state.adjustments.values() if adj.original_entry_id == entry.id
+                    adj.id for adj in state.adjustments.values()
+                    if adj.tenant_id == tenant_id and adj.original_entry_id == entry.id
                 )
-                from .domain import PayoutLine
-
-                line = PayoutLine(id=new_id(), tenant_id=tenant_id, batch_id=batch.id, entry_id=entry.id, amount=net_amount, adjustment_ids=adjustment_ids, created_at=now, updated_at=now)
+                line = PayoutLine(
+                    id=new_id(), tenant_id=tenant_id, batch_id=batch.id, entry_id=entry.id,
+                    amount=net_amount, adjustment_ids=adjustment_ids, created_at=now, updated_at=now,
+                )
                 state.payout_lines[(tenant_id, line.id)] = line
-                state.payout_line_by_entry[(tenant_id, entry.id)] = line.id
                 lines.append((entry.id, net_amount))
             lines.sort(key=lambda row: row[0])
             total = sum((amount for _, amount in lines), Decimal("0"))
@@ -870,6 +955,17 @@ class CommissionService:
         return self.repository.atomic(mutate)
 
     # ---- calculation helpers -------------------------------------------------
+
+    @staticmethod
+    def _settling_recognitions(state: StoreState, tenant_id: str, *, excluding: str | None = None) -> set[str]:
+        active = {key: run for (tenant, key), run in state.runs.items()
+                  if tenant == tenant_id and key != excluding and run.state not in _CLOSED_RUNS}
+        occupied = {rid for run in active.values() for rid in run.recognition_ids}
+        # Earlier whole-period runs kept an empty request list. Their ledger
+        # rows still establish which recognitions have already been settled.
+        occupied.update(entry.recognition_id for (tenant, _), entry in state.entries.items()
+                        if tenant == tenant_id and entry.run_id in active)
+        return occupied
 
     def _compare_policies(
         self, context: ActorContext, left: CommissionPolicy, right: CommissionPolicy,
@@ -1159,6 +1255,19 @@ class CommissionService:
                 exception_recognition_ids.add(entry.recognition_id)
         return totals, entry_count, len(exception_recognition_ids)
 
+    def _run_policy(self, state: StoreState, run: CommissionRun) -> CommissionPolicy:
+        policy = self._stored_policy(state, run.tenant_id, run.policy_id)
+        self._require_applicable(state, policy, run.period_start, run.period_end)
+        if policy.content_hash() != run.policy_sha256:
+            raise ConflictError("calculation policy changed since submission", code="policy_content_mismatch")
+        return policy
+
+    def _require_confirmed_splits(self, state: StoreState, run: CommissionRun) -> None:
+        self._run_policy(state, run)
+        _, _, exception_count = self._run_totals(state, run)
+        if exception_count:
+            raise ValidationError("commission split requires finance confirmation", code="policy_not_approved")
+
     @staticmethod
     def _payable_entry_amount(state: StoreState, entry: CommissionEntry) -> Decimal:
         """Net amount owed for ``entry``: award plus only the adjustments payroll is
@@ -1181,28 +1290,33 @@ class CommissionService:
         )
         return entry.award_amount + offsettable
 
-    def _payable_total(self, state: StoreState, tenant_id: str, run_ids: tuple[str, ...]) -> Decimal:
-        total = Decimal("0")
-        for (tenant, entry_id), entry in state.entries.items():
+    @staticmethod
+    def _dispatched_line(state: StoreState, entry: CommissionEntry) -> PayoutLine | None:
+        line_id = state.payout_line_by_entry.get((entry.tenant_id, entry.id))
+        return state.payout_lines[(entry.tenant_id, line_id)] if line_id else None
+
+    def _available_awards(
+        self, state: StoreState, tenant_id: str, run_ids: set[str],
+    ) -> list[tuple[CommissionEntry, Decimal]]:
+        awards = []
+        for (tenant, _), entry in state.entries.items():
             if tenant != tenant_id or entry.run_id not in run_ids or entry.beneficiary_type not in {"marketing", "sales"}:
                 continue
-            net_amount = self._payable_entry_amount(state, entry)
-            if net_amount <= 0:
+            prior = self._dispatched_line(state, entry)
+            if prior is not None and prior.accepted is not False:
                 continue
-            total += net_amount
-        return total
+            amount = self._payable_entry_amount(state, entry)
+            if amount > 0:
+                awards.append((entry, amount))
+        return awards
 
     def _entry_state(self, state: StoreState, entry: CommissionEntry) -> str:
         run = state.runs.get((entry.tenant_id, entry.run_id))
-        has_adjustment = any(adj.original_entry_id == entry.id for adj in state.adjustments.values())
-        if has_adjustment:
+        if any(adj.tenant_id == entry.tenant_id and adj.original_entry_id == entry.id for adj in state.adjustments.values()):
             return "adjusted"
-        line_id = state.payout_line_by_entry.get((entry.tenant_id, entry.id))
-        if line_id:
-            batch_id = state.payout_lines[(entry.tenant_id, line_id)].batch_id
-            batch = state.payout_batches.get((entry.tenant_id, batch_id))
-            if batch is not None and batch.status in {"exported", "paid"}:
-                return "exported"
+        line = self._dispatched_line(state, entry)
+        if line is not None and line.accepted is True:
+            return "exported"
         if run is not None and run.state == "approved":
             return "approved"
         return "calculated"

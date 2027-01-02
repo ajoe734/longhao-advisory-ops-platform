@@ -989,10 +989,6 @@ def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batc
     )
 
 
-@product_gap(
-    "G3",
-    "partial payout acknowledgement transitions the whole batch to paid and reports rejected entry as exported",
-)
 def test_uc15_d_e03_gap_g3_partial_payout_rejection_marks_rejected_entry_as_exported(env: BonusPlatform):
     env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
     period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
@@ -1011,16 +1007,13 @@ def test_uc15_d_e03_gap_g3_partial_payout_rejection_marks_rejected_entry_as_expo
     )
     assert ack_resp.status_code == 202
     entries_after = {e["id"]: e for e in env.entries_for_run(run["id"])}
+    assert entries_after[accepted_entry["id"]]["state"] == "exported"
     require_spec(
         entries_after[rejected_entry["id"]]["state"] != "exported",
         f"rejected_entry_state={entries_after[rejected_entry['id']]['state']!r} despite accepted=False",
     )
 
 
-@product_gap(
-    "G4",
-    "after partial payout rejection, rejected entry stays blocked by entry_already_batched and cannot be re-batched",
-)
 def test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_entry_without_repaying_accepted(env: BonusPlatform):
     env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
     period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
@@ -1052,6 +1045,38 @@ def test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_ent
         retry_batch.status_code == 202,
         f"status={retry_batch.status_code}, code={retry_batch.json().get('code')}",
     )
+    env.world.tick()
+    retry_id = retry_batch.json()["id"]
+    snapshot = env.m12_snapshot()
+    retry = snapshot.payout_batches[env.tenant_id, retry_id]
+    assert retry.status == "approval_pending" and retry.line_count == 1
+    assert retry.total_amount == Decimal(rejected_entry["amount"]["amount"])
+    assert [line.entry_id for line in snapshot.payout_lines.values()
+            if line.batch_id == retry_id] == [rejected_entry["id"]]
+
+    returned = env.raw(
+        "POST", f"/commissions/payout-batches/{retry_id}/approval",
+        authorization=auth("commission-approver"),
+        body={"decision": "reject", "reason_code": "revise_mapping"},
+        if_match=f'"{retry.version}"',
+    )
+    assert returned.status_code == 200
+    released = env.m12_snapshot()
+    for entry, accepted in ((accepted_entry, True), (rejected_entry, False)):
+        line_id = released.payout_line_by_entry[env.tenant_id, entry["id"]]
+        line = released.payout_lines[env.tenant_id, line_id]
+        assert line.batch_id == batch["id"] and line.accepted is accepted
+
+    third, etag = env.create_payout_batch([run["id"]], period_start)
+    assert third["line_count"] == 1 and third["total"] == rejected_entry["amount"]
+    approved, _ = env.approve_payout_batch(third["id"], etag)
+    receipt, _, _ = env.acknowledge_payout_batch(
+        approved, status="accepted", accepted_entry_ids=[rejected_entry["id"]], rejected_entry_ids=[],
+    )
+    assert receipt.status_code == 202
+    assert all(e["state"] == "exported" for e in env.entries_for_run(run["id"])
+               if e["recipient_type"] in {"marketing", "sales"})
+    assert env.m12_snapshot().payout_batches[env.tenant_id, batch["id"]] == snapshot.payout_batches[env.tenant_id, batch["id"]]
 
 
 # ---------------------------------------------------------------------------
@@ -1748,10 +1773,6 @@ def test_uc15_g_e03_new_policy_version_preserves_old_run_policy_snapshot_and_pai
         assert item["proposed_adjustment"] == money(expected)
 
 
-@product_gap(
-    "G8",
-    "approve_commission_policy permits approving policies with age_anchor='unresolved' and year3_assisted_marketing_rule='unresolved'",
-)
 def test_uc15_g_n01_gap_g8_policy_approval_allows_unresolved_age_anchor_and_year3_rule(env: BonusPlatform):
     draft, etag = env.create_policy(
         policy_code="trial-unresolved-cohort",
@@ -1806,10 +1827,6 @@ def test_uc15_g_e01_gap_g9_policy_return_for_revision_not_supported(env: BonusPl
     )
 
 
-@product_gap(
-    "G10",
-    "create_commission_run allows settling the exact same recognition_id twice across two runs with a slightly different revenue_cutoff_at",
-)
 def test_uc15_g_e02_gap_g10_same_recognition_can_be_settled_twice_across_runs(env: BonusPlatform):
     env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
     period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
@@ -1848,10 +1865,6 @@ def test_uc15_g_e02_gap_g10_same_recognition_can_be_settled_twice_across_runs(en
     )
 
 
-@product_gap(
-    "G11",
-    "create_commission_run does not enforce policy effective_from against the run period or cutoff",
-)
 def test_uc15_g_e03_gap_g11_new_policy_effective_from_not_enforced_against_run_period(env: BonusPlatform):
     env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
     period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
@@ -1884,10 +1897,6 @@ def test_uc15_g_e03_gap_g11_new_policy_effective_from_not_enforced_against_run_p
     )
 
 
-@product_gap(
-    "G12",
-    "approve_commission_policy allows retroactive effective_from overlapping already-paid runs without authorization guard or batch diff",
-)
 def test_uc15_g_e03_gap_g12_retroactive_policy_approval_overlapping_settled_period_is_not_guarded(env: BonusPlatform):
     env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
     period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()

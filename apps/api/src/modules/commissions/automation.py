@@ -13,10 +13,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
+from .calculation import ROUNDING_FALLBACK
 from .domain import ActorContext, ForbiddenError, ValidationError, canonical_hash, new_id, utc_now
 
 
 TRACE_EXPLANATIONS = {
+    ROUNDING_FALLBACK: "行銷與業務分別取整後超出獎金池一個最小單位，已從業務份額扣回。財務確認前不得核准或付款。",
     "age:year1": "客戶為合作第一年，行銷係數 1.00。",
     "age:year2": "客戶為合作第二年，行銷係數 0.50。",
     "age:year3_continuous_auto": "客戶進入第三年且持續自動續約，適用尾佣係數 0.25。",

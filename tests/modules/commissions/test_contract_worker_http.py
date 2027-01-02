@@ -455,6 +455,90 @@ def test_commission_job_runner_retries_dead_letters_and_manual_redrive_recovers(
     assert calculated_run["state"] == "calculated"
 
 
+def _queue_recognition_pair(m12, operator, approver, *, second_amount="200"):
+    service = m12["service"]
+    policy = approve_policy(service, approver, create_policy(service, operator, "pair-draft"), "pair-approve")
+    # The port orders by ID. Always calculate the valid row before the problem row.
+    first, second = sorted((str(uuid4()), str(uuid4())))
+    customer = str(uuid4())
+    seed_recognition(m12, recognition_id=first, contract_id=str(uuid4()), customer_id=customer, amount="100")
+    seed_cohort(m12, customer_id=customer, customer_year=1)
+    other = dict(recognition_id=second, contract_id=str(uuid4()), customer_id=str(uuid4()), amount=second_amount)
+    seed_recognition(m12, **other)
+    queued = service.create_commission_run(operator, run_request(policy["id"]), idempotency_key="pair-whole-period")
+    assert queued.status == 202
+    return queued.data, first, other
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("no_longer_eligible", "commission_basis_incomplete"),
+    ("invalid_year", "validation_failed"),
+    ("negative_basis", "commission_conservation_violated"),
+])
+def test_permanent_calculation_failure_releases_recognitions(m12, operator, approver, case, code):
+    service, repository = m12["service"], m12["repository"]
+    run, first, other = _queue_recognition_pair(
+        m12, operator, approver, second_amount="-50" if case == "negative_basis" else "200",
+    )
+    seed_cohort(m12, customer_id=other["customer_id"], customer_year=0 if case == "invalid_year" else 1)
+    if case == "no_longer_eligible":
+        seed_recognition(m12, **other, occurred_at=NOW)  # outside the submitted period
+
+    runner = CommissionJobRunner(repository, service)
+    result = runner.run_once("calculation-worker")
+    snapshot = repository.snapshot()
+    failed = snapshot.runs[TENANT, run["id"]]
+    job, = snapshot.jobs.values()
+    assert (failed.state, failed.failure_code, job.status) == ("failed", code, "done")
+    assert result.processed == 1 and job.attempt_count == 0
+    assert failed.version == run["version"] + 1 and failed.completed_at == m12["clock"]()
+    audit, = [a for a in snapshot.audit_events if a.action == "m12.run_calculation_job"]
+    assert (audit.aggregate_id, audit.aggregate_version, audit.result, audit.reason_code) == (
+        run["id"], failed.version, "rejected", code,
+    )
+    assert not snapshot.entries and not snapshot.outbox
+    assert service.get_commission_run(operator, run["id"]).data["state"] == "failed"
+
+    retry = service.create_commission_run(
+        operator, run_request(run["policy_id"], [first]), idempotency_key="pair-retry-valid",
+    ).data
+    assert retry["id"] != run["id"]
+    assert runner.run_once("calculation-worker").processed == 1
+    entries = entries_for_run(m12, retry["id"])
+    assert len(entries) == 3 and {e["calculation"]["recognition_id"] for e in entries} == {first}
+    event, = repository.snapshot().outbox.values()
+    assert (event.event_type, event.aggregate_id) == ("commission.run_calculated", retry["id"])
+
+
+def test_missing_cohort_preserves_recognitions_until_redrive(m12, operator, approver, monkeypatch):
+    service, repository = m12["service"], m12["repository"]
+    run, first, other = _queue_recognition_pair(m12, operator, approver)
+    monkeypatch.setattr("workers.tasks.commissions.tasks.utc_now", m12["clock"])
+    runner = CommissionJobRunner(repository, service, max_attempts=2)
+    assert runner.run_once("cohort-worker").retried == 1
+    m12["clock"].advance(60)
+    assert runner.run_once("cohort-worker").dead_lettered == 1
+    snapshot = repository.snapshot()
+    job, = snapshot.jobs.values()
+    assert job.last_error_code == "cohort_snapshot_unavailable"
+    queued = snapshot.runs[TENANT, run["id"]]
+    assert queued.state == "queued" and queued.failure_code is None
+    assert not snapshot.entries and not snapshot.outbox
+    whole = service.create_commission_run(operator, run_request(run["policy_id"]), idempotency_key="cohort-whole")
+    assert whole.data["id"] == run["id"]
+    with pytest.raises(ConflictError) as caught:
+        service.create_commission_run(operator, run_request(run["policy_id"], [first]), idempotency_key="cohort-first")
+    assert caught.value.code == "recognition_already_settled"
+
+    seed_cohort(m12, customer_id=other["customer_id"], customer_year=1)
+    runner.redrive(TENANT, job.id, "cohort snapshot restored")
+    assert runner.run_once("cohort-worker").processed == 1
+    calculated = service.get_commission_run(operator, run["id"]).data
+    assert calculated["state"] == "calculated" and calculated["entry_count"] == 6
+    event, = repository.snapshot().outbox.values()
+    assert (event.event_type, event.aggregate_id) == ("commission.run_calculated", run["id"])
+
+
 def test_payout_assembly_and_approval_agree_on_control_total_when_an_adjustment_is_not_offsettable(m12, operator, approver, payroll_operator):
     """Regression for F2: assemble_payout_batch_job and _payable_total used to diverge
     whenever an adjustment exceeded the original award (payroll_offset_allowed=False).
@@ -606,3 +690,186 @@ def test_production_composition_refuses_fake_adapters():
     evidence = FakeEvidenceStore()
     with pytest.raises(RuntimeError):
         CommissionService(repository, revenue, conversions, ownership, evidence, environment="production")
+
+
+def test_partial_payout_reserves_rejected_line_but_never_retries_unknown_or_accepted(
+    m12, operator, approver, payroll_operator, payroll_adapter,
+):
+    service = m12["service"]
+    policy = approve_policy(service, approver, create_policy(service, operator, "partial-draft"), "partial-policy")
+    for amount in ("100", "200", "300"):
+        customer = str(uuid4())
+        seed_recognition(m12, recognition_id=str(uuid4()), contract_id=str(uuid4()), customer_id=customer, amount=amount)
+        seed_cohort(m12, customer_id=customer, customer_year=1)
+    run = service.create_commission_run(operator, run_request(policy["id"]), idempotency_key="partial-run").data
+    run_jobs(m12)
+    service.approve_commission_run(
+        approver, run["id"], {"decision": "approve", "reason_code": "checked"},
+        expected_version=run["version"], idempotency_key="partial-run-approve",
+    )
+    awards = {e["amount"]["amount"]: e["id"] for e in entries_for_run(m12, run["id"]) if e["recipient_type"] == "marketing"}
+    accepted, rejected, unknown = (awards[value] for value in ("10", "20", "30"))
+
+    def submit(key):
+        return service.create_commission_payout_batch(
+            payroll_operator, {"approved_run_ids": [run["id"]], "payout_period": "2026-01", "payroll_mapping_version": "v1"},
+            idempotency_key=key,
+        ).data
+
+    def approve(batch_id):
+        batch = service.get_commission_payout_batch(approver, batch_id).data
+        return service.approve_commission_payout_batch(
+            approver, batch_id, {"decision": "approve", "reason_code": "checked"},
+            expected_version=batch["version"], idempotency_key=f"approve-{batch_id}",
+        ).data
+
+    def blocked(key):
+        with pytest.raises(ConflictError) as error:
+            submit(key)
+        assert error.value.code == "entry_already_batched"
+
+    first = submit("partial-first")
+    blocked("partial-duplicate-draft")
+    run_jobs(m12)
+    approved = approve(first["id"])
+    service.acknowledge_commission_payout_batch(
+        payroll_adapter, first["id"],
+        {"event_id": str(uuid4()), "external_batch_ref": "synthetic-partial", "control_sha256": approved["control_sha256"],
+         "status": "partial", "accepted_entry_ids": [accepted], "rejected_entry_ids": [rejected],
+         "acknowledgement_evidence_id": EVIDENCE_ACK},
+        idempotency_key="partial-ack",
+    )
+    states = {e["id"]: e["state"] for e in entries_for_run(m12, run["id"])}
+    assert states[accepted] == "exported"
+    assert states[rejected] == states[unknown] == "approved"
+    retry = submit("partial-retry")
+    assert submit("partial-retry") == retry
+    blocked("partial-duplicate-retry")
+    run_jobs(m12)
+    blocked("partial-duplicate-pending")
+    assert approve(retry["id"])["total"]["amount"] == "20"
+    blocked("partial-duplicate-sent")
+    snapshot = m12["repository"].snapshot()
+    assert len(snapshot.payout_batches) == 2
+    assert [line.entry_id for line in snapshot.payout_lines.values() if line.batch_id == retry["id"]] == [rejected]
+    assert snapshot.payout_lines[TENANT, snapshot.payout_line_by_entry[TENANT, unknown]].accepted is None
+
+
+@pytest.mark.parametrize("stage", ["draft", "approval_pending", "unknown", "accepted", "rejected"])
+def test_payout_requires_every_requested_run(m12, operator, approver, payroll_operator, payroll_adapter, stage):
+    service, repository = m12["service"], m12["repository"]
+    controller = M12Controller(service)
+    policy = approve_policy(service, approver, create_policy(service, operator, "multi-draft"), "multi-policy")
+
+    def approved_run(amount):
+        rid, customer = str(uuid4()), str(uuid4())
+        seed_recognition(m12, recognition_id=rid, contract_id=str(uuid4()), customer_id=customer, amount=amount)
+        seed_cohort(m12, customer_id=customer, customer_year=1)
+        run = service.create_commission_run(
+            operator, run_request(policy["id"], [rid]), idempotency_key=f"multi-run-{rid}",
+        ).data
+        run_jobs(m12)
+        service.approve_commission_run(
+            approver, run["id"], {"decision": "approve", "reason_code": "checked"},
+            expected_version=run["version"], idempotency_key=f"multi-approve-{rid}",
+        )
+        return run["id"]
+
+    def submit(ids):
+        return controller.handle(
+            "create_commission_payout_batch", payroll_operator,
+            body={"approved_run_ids": ids, "payout_period": "2026-02", "payroll_mapping_version": "v1"},
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+
+    first, second = approved_run("100"), approved_run("200")
+    original = submit([first])
+    assert original.status == 202
+    batch_id = original.body["id"]
+    if stage != "draft":
+        run_jobs(m12)
+    if stage in {"unknown", "accepted", "rejected"}:
+        assembled = service.get_commission_payout_batch(approver, batch_id).data
+        approved = service.approve_commission_payout_batch(
+            approver, batch_id, {"decision": "approve", "reason_code": "checked"},
+            expected_version=assembled["version"], idempotency_key="multi-batch-approve",
+        ).data
+        if stage != "unknown":
+            entry = next(e["id"] for e in entries_for_run(m12, first) if e["recipient_type"] == "marketing")
+            service.acknowledge_commission_payout_batch(
+                payroll_adapter, batch_id,
+                {"event_id": str(uuid4()), "external_batch_ref": "synthetic-multi", "status": stage,
+                 "control_sha256": approved["control_sha256"], "acknowledgement_evidence_id": EVIDENCE_ACK,
+                 "accepted_entry_ids": [entry] if stage == "accepted" else [],
+                 "rejected_entry_ids": [entry] if stage == "rejected" else []},
+                idempotency_key="multi-batch-ack",
+            )
+
+    before = repository.snapshot()
+    response = submit([first, second])
+    if stage == "rejected":
+        assert response.status == 202 and set(response.body["run_ids"]) == {first, second}
+        run_jobs(m12)
+        batch = service.get_commission_payout_batch(approver, response.body["id"]).data
+        assert batch["line_count"] == 2 and batch["total"]["amount"] == "30"
+    else:
+        assert response.status == 409, response.body.get("run_ids")
+        assert response.body["code"] == "entry_already_batched"
+        after = repository.snapshot()
+        assert after.payout_batches == before.payout_batches and after.jobs == before.jobs
+        assert after.payout_lines == before.payout_lines and after.idempotency == before.idempotency
+        assert submit([second]).status == 202
+
+
+def test_queued_and_calculated_runs_reserve_recognitions_until_return(m12, operator, approver):
+    service = m12["service"]
+    policy = approve_policy(service, approver, create_policy(service, operator, "dedupe-policy"), "dedupe-approve")
+    other = approve_policy(
+        service, approver, create_policy(service, operator, "dedupe-other", policy_code="other"), "dedupe-other-approve",
+    )
+
+    def add():
+        rid, customer = str(uuid4()), str(uuid4())
+        seed_recognition(m12, recognition_id=rid, contract_id=str(uuid4()), customer_id=customer, amount="100")
+        seed_cohort(m12, customer_id=customer, customer_year=1)
+        return rid
+
+    def submit(body):
+        return service.create_commission_run(operator, body, idempotency_key=str(uuid4())).data
+
+    first_id = add()
+    body = run_request(policy["id"])
+    first = submit(body)
+    assert submit(body)["id"] == first["id"]
+    second_id = add()
+    for request in (run_request(other["id"], [first_id]), run_request(policy["id"], [first_id, second_id])):
+        with pytest.raises(ConflictError) as caught:
+            submit(request)
+        assert caught.value.code == "recognition_already_settled"
+    second = submit(body)
+    assert second["id"] != first["id"]
+    late_id = add()
+    run_jobs(m12)
+    for run, rid in ((first, first_id), (second, second_id)):
+        entries = entries_for_run(m12, run["id"])
+        assert len(entries) == 3 and {e["calculation"]["recognition_id"] for e in entries} == {rid}
+    assert len(m12["repository"].snapshot().entries) == 6
+    with pytest.raises(ConflictError) as caught:
+        submit(dict(run_request(policy["id"], [first_id]), revenue_cutoff_at="2026-02-01T00:00:00Z"))
+    assert caught.value.code == "recognition_already_settled"
+
+    service.approve_commission_run(
+        approver, first["id"], {"decision": "reject", "reason_code": "recheck"},
+        expected_version=first["version"], idempotency_key="dedupe-return",
+    )
+    retry = submit(run_request(policy["id"], [first_id]))
+    assert retry["id"] != first["id"]
+    assert submit(run_request(policy["id"], [first_id]))["id"] == retry["id"]
+    late = submit(body)
+    run_jobs(m12)
+    snapshot = m12["repository"].snapshot()
+    assert snapshot.runs[TENANT, late["id"]].recognition_ids == (late_id,)
+    assert len({run.run_key for run in snapshot.runs.values()}) == 4
+    assert len(snapshot.jobs) == 4
+    assert len(entries_for_run(m12, retry["id"])) == 3
+    assert len(entries_for_run(m12, first["id"])) == 3
