@@ -1,0 +1,142 @@
+name: UX5 Attribution Windows Chrome and Edge evidence
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-attribution-evidence.yml"
+      - "tools/ux5-attribution-evidence/**"
+  workflow_dispatch:
+    inputs:
+      product_sha:
+        description: "Pinned UC-12 product on dev"
+        type: string
+        required: true
+        default: "72ec973a42b4e3a4f9af4533e1ce490bb896a286"
+
+permissions:
+  contents: read
+
+jobs:
+  attribution:
+    name: ${{ github.event_name == 'pull_request' && 'Attribution capture integrity' || 'Attribution product verification' }}
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: ${{ inputs.product_sha || '72ec973a42b4e3a4f9af4533e1ce490bb896a286' }}
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Require full revisions and preserve Windows checkout bytes
+        run: |
+          set -euo pipefail
+          [[ "$PRODUCT_SHA" =~ ^[a-f0-9]{40}$ && "$TOOL_SHA" =~ ^[a-f0-9]{40}$ && "$PRODUCT_SHA" != "$TOOL_SHA" ]]
+          test "$PRODUCT_SHA" = "72ec973a42b4e3a4f9af4533e1ce490bb896a286"
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          echo "product=$PRODUCT_SHA tool=$TOOL_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT" | tee revisions.txt
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind product and tool before installing
+        run: |
+          set -euo pipefail
+          test "$(git -C tool rev-parse HEAD)" = "$TOOL_SHA"
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          git -C product merge-base --is-ancestor "$PRODUCT_SHA" refs/remotes/origin/dev
+          test -z "$(git -C product status --porcelain)"
+          test -z "$(git -C tool status --porcelain)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+      - name: Offline evidence tests
+        working-directory: tool/tools/ux5-attribution-evidence
+        run: |
+          set -euo pipefail
+          node --check attribution.mjs
+          node --test test_attribution.mjs
+          python -B -m unittest -v test_receipt
+      - name: Install synthetic API outside the checkout
+        run: |
+          set -euo pipefail
+          cp -r product/apps/api "$RUNNER_TEMP/attribution-api"
+          python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/attribution-api"
+      - name: Build the unmodified admin application
+        working-directory: product/apps/admin
+        run: |
+          set -euo pipefail
+          npm install --ignore-scripts --no-package-lock --no-audit --no-fund 2>&1 | tee ../../../install.txt
+          npm run build 2>&1 | tee ../../../build.txt
+      - name: Set and record Windows regional preferences
+        shell: pwsh
+        run: |
+          Set-Culture zh-TW
+          Set-WinUILanguageOverride -Language zh-TW
+          Get-Culture
+          Get-UICulture
+          Get-WinUILanguageOverride
+      - name: Collect
+        id: collect
+        timeout-minutes: 95
+        run: |
+          set -euo pipefail
+          python -B tool/tools/ux5-attribution-evidence/run_attribution.py collect \
+            --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" 2>&1 | tee console.txt
+      - name: Verify against the console, including failed runs
+        if: always() && steps.collect.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          digest=$(sed -n 's/^Receipt SHA256 \([a-f0-9]\{64\}\)\r\{0,1\}$/\1/p' console.txt)
+          test -n "$digest"
+          operation=verify
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then operation=audit; fi
+          python -B tool/tools/ux5-attribution-evidence/run_attribution.py "$operation" \
+            --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha256 "$digest" 2>&1 | tee verify.txt
+          cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Mutate actual browser observations in memory
+        if: always() && steps.collect.outcome == 'success'
+        run: |
+          set -euo pipefail
+          for channel in chrome msedge; do
+            ATTRIBUTION_CAPTURE="evidence/$channel" node --test tool/tools/ux5-attribution-evidence/test_attribution.mjs
+          done
+      - name: Check both checkouts after collection
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git -C tool rev-parse HEAD)" = "$TOOL_SHA"
+          test -z "$(git -C product status --porcelain)"
+          test -z "$(git -C tool status --porcelain)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ux5-attribution-chrome-edge-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            revisions.txt
+            install.txt
+            build.txt
+            console.txt
+            verify.txt
+            evidence/
