@@ -57,3 +57,12 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 ### 認領回歸
 
 在 `d580b1e9` 以 prepare("claim") 取得 available v1，sales 依 If-Match 1 認領回 201 且 commission_entitlement_granted 為 false，原先比整份 M12 會誤判。重跑同一路徑後確認只有 M10、M11 與 M12.inbox 變更。修正後保留收件摘要，對拒絕及重播仍比較全部狀態。對成功認領另驗成交、獎金分錄、調整、月結、付款批次、付款列及待調整稿都為零。離線 claim 反例分別更動分錄、成交摘要與權利旗標，均須拒收。
+
+### Windows 首輪定位與重跑界線
+
+[工具 ee2e423408966a1bafbcb347fce50fb0e1b97af8，run 53231965061 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53231965061) 的 [原件](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53231965061/artifacts/18438478665) 摘要為 `bb20ca103d31a3bbbce5e5cb4a93a6e68b22d21241f735f16eaef9c12d2940fd`。Chrome、Edge 各 95/95，0 過、95 敗、0 未跑。這輪有工具誤判，不可認作產品失敗率。
+
+- denied-0、mature-1 實測 navigator.language 為 zh-TW，正式 apps/admin/index.html 的 lang 為 zh-Hant。原判定混用兩者，新版分別嚴格核對，並保留簡體與英文反例。
+- assign-1、capacity-2 的「已處理」誤中排除條件。改等完整筆數回條及已分派數。deal-2 與 coverage-1 原圖仍在送出，改等申辦查核或預演結果。主管預演實收 403，交母卡核權限，不替換操作者。
+- claim-1 原圖仍在處理，實際 reload 保留同列 claimed v2。新版等待原客戶列 claimed、不可再領、同一勝方及版本遞增。race-2 實回 stale_version 而無更新引導，保留提示斷言。
+- 新工具另跑同庫 PR。不得用重算舊原件的數字交付新版。最終兩 SHA、每瀏覽器實跑、失敗及未跑數由同版 report、PR 與派工紀錄接回。

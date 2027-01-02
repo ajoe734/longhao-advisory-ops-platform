@@ -13,7 +13,7 @@ function mature() {
   return {scene:"mature",errors:[],people:[{key:role,actor_id:actor,roles}],
     fixture:{rows:ids.map(opportunity_id=>({opportunity_id}))},
     shots:[{path:"/crm/funnel",role,anchor:"指派時間",text,x:120,y:250,exposed:true,through:1,
-      locale:"zh-TW",lang:"zh-TW",zone:"Asia/Taipei",enabled:[]}],
+      locale:"zh-TW",lang:"zh-Hant",zone:"Asia/Taipei",enabled:[]}],
     calls:[{via:"ui",role,roles,actor,path:"/api/v1/crm/sources/S01/cohorts",method:"GET",headers:{},status:200,
       raw:JSON.stringify({cohorts:[{rule_number:1,denominator:6,assigned:6,immature:0,successes:0,
         assigned_from:"2030-01-10",assigned_through:"2030-01-10",opportunity_ids:ids}]})}]};
@@ -55,7 +55,7 @@ else {
       t=>t.shots[0].text="指派時間", t=>t.shots[0].exposed=false,t=>t.shots[0].path="/",
       t=>t.calls[0].actor="unknown",t=>t.calls[0].role="marketing",t=>t.calls[0].via="probe",
       t=>t.calls[0].raw=t.calls[0].raw.replace("rule_number\":1","rule_number\":2"),
-      t=>t.fixture.rows.pop(),t=>t.calls[0].status=403,t=>t.shots[0].locale="en-US",
+      t=>t.fixture.rows.pop(),t=>t.calls[0].status=403,t=>t.shots[0].locale="en-US",t=>t.shots[0].lang="zh-Hans",
     ]) {
       const t=mature(); change(t);
       assert.equal(assess(row,t).status,"failed",String(change));
@@ -93,11 +93,11 @@ function example(scene) {
     call("sales","/api/v1/ownership/pool-entries/"+ids[1]+"/claim",201,
       {source_pool_entry_id:ids[1],commission_entitlement_granted:false},{salesperson_id:ids[0]}).after.M11="e".repeat(64);
     t.calls[1].after.inbox="9".repeat(64);
-    call("sales",path,200,{items:[]});
+    call("sales",path,200,{items:[{id:ids[1],customer_id:ids[2],version:2,claimed_by:ids[0],state:"claimed",allowed_actions:[]}]});
     call(role,"/api/v1/customers/"+ids[2]+"/ownership-history",200,
       {items:[{state:"active",salesperson_id:ids[0]}]}).via="probe";
     Object.assign(shot,{role:"sales",path:"/ownership/pool",text:"首次聯絡期限 認領 先點不代表先得獎金",anchor:"首次聯絡期限"});
-    t.shots.push({...shot,through:3,text:"公司Pool",anchor:"公司Pool"});
+    t.shots.push({...shot,through:3,text:ids[2]+" claimed",anchor:"claimed"});
   } else {
     const who=scene==="tenant"?"other-tenant":"sales-2";
     const status=scene==="tenant"?404:403;
@@ -118,7 +118,7 @@ if(process.argv[2]!=="fixture") for(const scene of ["claim","denied","tenant"]) 
     const mutations=[t=>t.calls.pop(),t=>t.calls[1].match='"3"',t=>t.calls[1].after.M12="f".repeat(64),
       t=>t.calls[1].key=null,t=>t.shots[0].text="空白",t=>t.calls[1].actor=ids[5]];
     if(scene==="tenant") mutations.push(t=>t.fixture.tenant=t.tenant);
-    if(scene==="claim") mutations.push(t=>t.calls[1].after.counts.entries=1,t=>t.calls[1].after.conversions="8".repeat(64),t=>t.calls[1].raw=t.calls[1].raw.replace("false","true"));
+    if(scene==="claim") mutations.push(t=>t.shots[1].text="認領處理中",t=>t.calls[2].raw=t.calls[0].raw,t=>t.calls[1].after.counts.entries=1,t=>t.calls[1].after.conversions="8".repeat(64),t=>t.calls[1].raw=t.calls[1].raw.replace("false","true"));
     for(const change of mutations) {
       const t=example(scene);change(t);
       assert.equal(assess(item,t).status,"failed",String(change));

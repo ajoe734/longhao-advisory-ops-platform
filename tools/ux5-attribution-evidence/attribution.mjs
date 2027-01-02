@@ -138,7 +138,7 @@ export function assess(item,t) {
   check("同一角色、路由與可見錨點",()=>shot.role===role && shot.path===path && shots.every((s,i)=>
     s.path===path && s.role===((scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
     (i===0 || s.through>=shots[i-1].through) &&
-    s.locale==="zh-TW" && s.lang==="zh-TW" && s.zone==="Asia/Taipei" && s.exposed &&
+    s.locale==="zh-TW" && s.lang==="zh-Hant" && s.zone==="Asia/Taipei" && s.exposed &&
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
     s.through>0 && s.through<=calls.length));
   check("畫面 HTTP 與身分",()=>ui.some(c=>c.role===role) && calls.every(c=>uuid(c.actor) &&
@@ -305,9 +305,10 @@ export function assess(item,t) {
       calls.indexOf(reads(history(f),manager,"probe").at(-1))>calls.indexOf(posts.at(-1)));
     if (mode==="race") check("另一視窗舊版拒絕並提示更新",()=>b.role==="sales-2" && b.via==="ui" &&
       b.path===a.path && b.status===412 && b.match===a.match && b.key!==a.key && unchanged(b) && visible("重新整理"));
-    else check("重新載入不再可領",()=>!shot.enabled.includes("認領") && !visible(f.customer) &&
+    else check("重新載入不再可領",()=>!shot.enabled.includes("認領") && visible(f.customer,"claimed") &&
       ui.some(r=>calls.indexOf(r)>calls.indexOf(a) && r.path.split("?")[0]===pool && r.status===200 &&
-        !response(r).items.some(x=>x.customer_id===f.customer && x.state==="available")));
+        response(r).items.some(x=>x.customer_id===f.customer && x.id===entry().id && x.state==="claimed" &&
+          x.version===entry().version+1 && x.claimed_by===a.actor && !x.allowed_actions.includes("claim_pool_customer"))));
   }
   const failed = checks.filter(x=>!x.ok);
   return result(failed.length?"failed":"passed",failed.map(x=>x.label).join("、") || "可見結果及原件一致");
@@ -465,10 +466,6 @@ async function exercise(browser,python,dir,t) {
   const click=(root,name)=>root.getByRole("button",{name,exact:true}).click();
   const see=(root,label)=>root.getByText(label,{exact:false}).first().waitFor();
   const taipei=days=>new Date(Date.now()+(days*24+8)*3600000).toISOString().slice(0,16);
-  const settle=async tab=>{
-    await tab.waitForFunction(()=>document.readyState==="complete");
-    await tab.waitForLoadState("networkidle");
-  };
   try {
     const f=t.fixture=await control("prepare",scene);
     const info=response(await api.send({method:"GET",path:"/internal/platform/dev-identities",headers:{},body:null}));
@@ -485,8 +482,8 @@ async function exercise(browser,python,dir,t) {
         await click(area,"重新載入");
       }
       await click(area,"預覽可分派名單");
-      await settle(page);
-      await capture(page,"可分派");
+      await see(area,"可分派 6 筆");
+      await capture(page,"可分派 6 筆");
       if(scene==="capacity") {
         await click(area,"產生名單並公平分派");
         await see(page,"目前沒有可承接的業務");
@@ -498,12 +495,13 @@ async function exercise(browser,python,dir,t) {
       }
       if(scene==="assign" || scene==="capacity") {
         await click(area,"產生名單並公平分派");
-        await see(page,"已處理");
-        await capture(page,"已處理");
+        await see(area,"已處理 6 筆，分派 6 筆。");
+        await see(area,"已分派 6 筆");
+        await capture(page,"已處理 6 筆，分派 6 筆。");
         await probe(manager,source+"/cohorts");
       }
     } else if(scene==="denied" || scene==="tenant") {
-      await capture(page,"此資源超出你的授權範圍");
+      await capture(page,scene==="tenant"?"此機會不存在":"此資源超出你的授權範圍");
       await probe(role,endpoint(f),{action:"record_outcome",outcome:"unreachable",next_step:"明天再撥"},1);
       await probe(f.seller,endpoint(f));
     } else if(["contact","miss","unknown","promise"].includes(scene)) {
@@ -581,7 +579,7 @@ async function exercise(browser,python,dir,t) {
           await see(page,"生效規則 v2");
           await click(page,"預覽可分派名單");
           await click(page,"產生名單並公平分派");
-          await see(page,"已處理");
+          await see(page,"已處理 7 筆，分派 7 筆。");
           await probe(role,source+"/cohorts");
         }
         await capture(page,scene==="sample"?"抽樣不合格":"生效規則 v2");
@@ -609,22 +607,29 @@ async function exercise(browser,python,dir,t) {
       for(const tab of pages) {
         await tab.getByLabel("首次聯絡期限").first().fill(taipei(5));
         await click(tab,"認領");
-        await settle(tab);
-        await capture(tab,tab===second?"重新整理":"公司Pool");
+        if(tab===second) {
+          await tab.getByText(/stale_version|名單版本已更新/).first().waitFor();
+          await capture(tab,await tab.getByText("stale_version",{exact:false}).count()?"stale_version":"名單版本已更新");
+        } else {
+          await tab.getByRole("row").filter({hasText:f.customer}).getByText("claimed",{exact:true}).waitFor();
+          await capture(tab,"claimed");
+        }
       }
       await probe(manager,history(f));
     } else if(["coverage","draftPool"].includes(scene)) {
       await capture(page,"政策預演");
       await page.getByLabel(/^評估時間/).fill(taipei(0));
       const button=page.getByRole("button",{name:"預演（dry_run）"});
-      if(await button.isEnabled()) await button.click();
-      await settle(page);
-      await capture(page,"政策版本");
+      if(await button.isEnabled()) {
+        await button.click();
+        await page.getByText(/預演政策版本|沒有權限執行政策預演|forbidden|讀取失敗|無法確認預演結果/).first().waitFor();
+      }
+      await capture(page,scene==="coverage"?"沒有權限執行政策預演":"沒有權限讀取目前公司 Pool 政策");
       await probe(manager,history(f));
     } else {
       if(scene==="departure") {
         await click(page,f.customer);
-        await settle(page);
+        await see(page,"維護責任時間軸");
       }
       await capture(page,scene==="departure"?f.customer:scene==="payment"?"收款待確認":f.opportunity_id?"提出轉換認領":"公司");
       if(scene==="deal") {
@@ -637,8 +642,8 @@ async function exercise(browser,python,dir,t) {
           await form.locator("select").selectOption("new_subscription");
           await capture(page,"申辦編號");
           await click(form,"提出認領");
-          await settle(page);
-          await capture(page,"裁定");
+          await see(page,"申辦查核");
+          await capture(page,"申辦查核");
         }
       }
       if(scene==="refund") await probe("commission-operator","/api/v1/commissions/refunds/"+f.adjustment.refund+"/trace");
