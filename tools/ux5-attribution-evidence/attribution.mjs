@@ -75,6 +75,8 @@ const unchanged = call => same(call.before,call.after);
 const noAward = c => c.before.M12===c.after.M12;
 const textAt = (shot,...words) => words.every(word=>shot.text.includes(word));
 const checksFor = {
+  "UX5-UC-12-A-E02":"capacity","S12.1-state-2":"capacity",
+  "UX5-UC-12-E-E02":"sample","UX5-UC-12-E-N01-5":"schedule",
   "UX5-UC-12-B-N01-3":"contact", "S12.1-action-4":"contact",
   "S12.3-state-1":"mature", "S12.4-action-3":"claim",
   "S12.4-state-5":"race", "S12.1-state-5":"outage",
@@ -122,7 +124,8 @@ export function assess(item,t) {
     row.match==='"'+v+'"' && row.status===status && body(row).action==="record_outcome" &&
     (status!==200 || version(response(row),v+1));
   if (mode==="denied" || mode==="tenant") {
-    check("阻擋畫面及無編輯權",()=>visible("此資源超出你的授權範圍") && !shot.enabled.includes(save));
+    check("阻擋畫面及無編輯權",()=>(visible("此資源超出你的授權範圍") ||
+      (mode==="tenant" && (visible("resource_not_found") || visible("此機會不存在")))) && !shot.enabled.includes(save));
     check("原角色與隔離身分",()=>role!==f.seller && (mode!=="tenant" || (uuid(f.tenant) && f.tenant!==t.tenant)));
     check("拒絕讀寫且無事件",()=>posts.length===1 && a.via==="probe" && a.role===role &&
       a.path===endpoint(f) && a.match==='"1"' && body(a).action==="record_outcome" &&
@@ -142,6 +145,41 @@ export function assess(item,t) {
       d.headers["idempotency-replayed"]==="true" && visible("明天再撥","另一視窗已記錄","聯絡紀錄") &&
       version(last(endpoint(f),role,"probe"),3) &&
       same(last(endpoint(f),role,"probe").contacts.map(x=>x.next_step),["明天再撥","另一視窗已記錄"]));
+  } else if (mode==="capacity") {
+    check("容量不足原批待派",()=>posts.length===2 && a.status===409 && response(a).code==="no_assignee" &&
+      unchanged(a) && textAt(shots[1],"目前沒有可承接的業務","待派 6") && last(source,manager,"probe").decisions.length===0);
+    check("同六筆恢復並只派一次",()=>[a,b].every(r=>r.path===source+"/generations" && r.via==="ui" &&
+      r.role===manager && r.match==='"1"' && body(r).number===1) && b.status===201 && a.key!==b.key && noAward(b) &&
+      visible("已處理 6 筆，分派 6 筆") && new Set(response(b).decisions.map(r=>r.opportunity_id)).size===6 &&
+      same(last(source,manager,"probe").preview.map(x=>x.signal_id),response(b).decisions.map(x=>x.signal_id)) &&
+      last(source+"/cohorts",manager,"probe").cohorts[0].assigned===6);
+  } else if (mode==="sample" || mode==="schedule") {
+    const actions=mode==="sample"?["draft","simulate","submit","revise","simulate"]:["draft","simulate","submit","approve"];
+    check("逐次版本、角色與指令",()=>posts.length===5 && new Set(posts.map(r=>r.key)).size===5 &&
+      actions.every((action,i)=>{
+        const r=posts[i];
+        return r.via==="ui" && r.status===200 && r.role===(action==="approve"?role:manager) &&
+          r.path===source+"/rules" && body(r).number===2 && body(r).action===action &&
+          r.match==='"'+Math.max(i,1)+'"' && response(r).revision===i+1 && response(r).number===2;
+      }));
+    if(mode==="sample") {
+      check("誤判樣本退回再試算",()=>textAt(shots[2],"抽樣不合格","客戶只索取簡章") &&
+        response(c).status==="sample_failed" && body(c).sample[0].finding==="misjudged" &&
+        response(c).sample_review.rows[0].signal_id===body(c).sample[0].signal_id &&
+        body(d).settings.minimum_signals===2 && response(d).simulation===null &&
+        visible("試算結果") && response(posts[4]).status==="simulated" &&
+        last(source,manager,"probe").active_rule===1 && !last(source,manager,"probe").decisions.length);
+    } else {
+      const run=posts[4];
+      check("異人核准未來生效",()=>textAt(shots[2],"已送覆核") && textAt(shots[3],"已核准，待生效") &&
+        response(d).maker_id===a.actor && response(d).checker_id===d.actor && a.actor!==d.actor &&
+        response(d).status==="approved" && visible("生效規則 v2"));
+      check("前後兩批原版本",()=>run.via==="ui" && run.role===role && run.status===201 &&
+        run.path===source+"/generations" && run.match==='"4"' && body(run).number===2 &&
+        response(run).decisions.some(x=>x.signal_id===t.event && x.rule_number===2 && uuid(x.opportunity_id)) &&
+        last(source,role,"probe").active_rule===2 && [6,1].every((n,i)=>
+          last(source+"/cohorts",role,"probe").cohorts.filter(x=>x.rule_number===i+1).reduce((sum,x)=>sum+x.assigned,0)===n));
+    }
   } else if (mode==="contact") {
     check("暫緩與原案約定",()=>posts.length===1 && writeCase(a,1,200) && body(a).outcome==="deferred" &&
       visible("等客戶回覆","約定時間","客戶約定下週再談") && version(last(endpoint(f)),2) &&
@@ -326,6 +364,7 @@ async function exercise(browser,python,dir,t) {
         text:document.body.innerText,role:document.querySelector(".identity select")?.value??null,
         path:location.hash.slice(1),locale:navigator.language,lang:document.documentElement.lang,
         zone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+        inputs:[...document.querySelectorAll("input[name]")].filter(b=>b.getClientRects().length).map(b=>({name:b.name,type:b.type,editable:!b.disabled&&!b.readOnly})),
         enabled:[...document.querySelectorAll("button:enabled")].filter(b=>b.getClientRects().length).map(b=>b.innerText.trim())};
     });
     const through=t.calls.length;
@@ -336,7 +375,10 @@ async function exercise(browser,python,dir,t) {
   const click=(root,name)=>root.getByRole("button",{name,exact:true}).click();
   const see=(root,label)=>root.getByText(label,{exact:false}).first().waitFor();
   const taipei=days=>new Date(Date.now()+(days*24+8)*3600000).toISOString().slice(0,16);
-  const settle=tab=>tab.waitForLoadState("networkidle");
+  const settle=async tab=>{
+    await tab.waitForFunction(()=>document.readyState==="complete");
+    await tab.waitForLoadState("networkidle");
+  };
   try {
     const f=t.fixture=await control("prepare",scene);
     const info=response(await api.send({method:"GET",path:"/internal/platform/dev-identities",headers:{},body:null}));
@@ -355,9 +397,18 @@ async function exercise(browser,python,dir,t) {
       await click(area,"預覽可分派名單");
       await settle(page);
       await capture(page,"可分派");
+      if(scene==="capacity") {
+        await click(area,"產生名單並公平分派");
+        await see(page,"目前沒有可承接的業務");
+        await capture(page,"目前沒有可承接的業務");
+        await probe(manager,source);
+        await control("staffing",true);
+        await page.reload({waitUntil:"networkidle"});
+        await click(area,"預覽可分派名單");
+      }
       if(scene==="assign" || scene==="capacity") {
         await click(area,"產生名單並公平分派");
-        await see(area,"已處理");
+        await see(page,"已處理");
         await capture(page,"已處理");
         await probe(manager,source+"/cohorts");
       }
@@ -388,6 +439,7 @@ async function exercise(browser,python,dir,t) {
         await see(page,"結果未知");
         await capture(page,"結果未知");
         await click(page,"查詢原筆");
+        await page.getByRole("button",{name:"查詢原筆"}).waitFor({state:"hidden"});
         await see(page,"明天再撥");
         await capture(page,"明天再撥");
       } else if(scene==="contact") {
@@ -426,13 +478,32 @@ async function exercise(browser,python,dir,t) {
         if(scene==="sample") await sample.locator("input").first().fill("客戶只索取簡章");
         await sample.locator("textarea").fill("合成人工核對");
         await click(sample,"送規則覆核");
-        await settle(page);
+        await see(article,scene==="sample"?"抽樣不合格":"已送覆核");
         if(scene==="schedule") {
+          await capture(page,"已送覆核");
           page=await open(role,path);
           await click(articleFor(page),"核准生效排程");
-          await settle(page);
+          await see(page,"已核准，待生效");
+          await capture(page,"已核准，待生效");
+          const approval=t.calls.filter(c=>c.method==="POST").at(-1);
+          t.event=await control("next_batch",response(approval).effective_from);
+          await page.reload({waitUntil:"networkidle"});
+          await see(page,"生效規則 v2");
+          await click(page,"預覽可分派名單");
+          await click(page,"產生名單並公平分派");
+          await see(page,"已處理");
+          await probe(role,source+"/cohorts");
         }
-        await capture(page,scene==="sample"?"抽樣不合格":"生效");
+        await capture(page,scene==="sample"?"抽樣不合格":"生效規則 v2");
+        if(scene==="sample") {
+          await click(article,"修改草稿");
+          await form.locator('[name="minimum_signals"]').fill("2");
+          await click(form,"儲存修改");
+          await see(article,"v2・草稿");
+          await click(article,"試算這個版本");
+          await see(article,"試算結果");
+          await capture(page,"試算結果");
+        }
       }
       await probe(role,source);
     } else if(["mature","early","small"].includes(scene)) {
@@ -461,7 +532,27 @@ async function exercise(browser,python,dir,t) {
       await capture(page,"政策版本");
       await probe(manager,history(f));
     } else {
-      await capture(page,scene==="departure"?"轉交":f.opportunity_id?"認領":"公司");
+      if(scene==="departure") {
+        await click(page,f.customer);
+        await settle(page);
+      }
+      await capture(page,scene==="departure"?f.customer:f.opportunity_id?"提出轉換認領":"公司");
+      if(scene==="deal") {
+        const form=page.locator('[aria-labelledby="claim-form"]');
+        if(await form.locator('[name="application_id"]').isVisible()) {
+          const seller=people.find(x=>x.key===role).actor_id;
+          for(const [name,value] of Object.entries({application_id:f.application_id,contract_id:f.contract_service_id,
+            finance_transaction_ref:f.payment_id,sales_activity_ids:f.activity_id,claimed_salesperson_id:seller,reason_code:"synthetic_claim"}))
+            await form.locator('[name="'+name+'"]').fill(value);
+          await form.locator("select").selectOption("new_subscription");
+          await capture(page,"申辦編號");
+          await click(form,"提出認領");
+          await settle(page);
+          await capture(page,"裁定");
+        }
+      }
+      if(scene==="refund") await probe("commission-operator","/api/v1/commissions/refunds/"+f.adjustment.refund+"/trace");
+      if(f.month) await probe("commission-operator","/api/v1/commissions/runs/"+f.month.run);
       if(scene==="payment") {
         await control("pay");
         await page.reload({waitUntil:"networkidle"});

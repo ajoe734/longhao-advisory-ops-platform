@@ -17,10 +17,10 @@ import zlib
 PRODUCT = "72ec973a42b4e3a4f9af4533e1ce490bb896a286"
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "attribution.mjs"
-LEDGER = HERE.parents[1] / "project/reviews/2026-12-15-ux5"
+
 CHANNELS = {"chrome": "chrome.exe", "msedge": "msedge.exe"}
 TARGET = dict(os="win32", channels=list(CHANNELS), width=1440, height=900, locale="zh-TW", zone="Asia/Taipei")
-STATUSES = {"passed": "通過", "failed": "失敗", "not_run": "未執行", "tool_error": "工具錯誤"}
+
 
 
 def require(ok, reason):
@@ -250,6 +250,12 @@ class Controls:
                         other=next(x for x in self.cases.SALES if x != seller))
         return {}
 
+    def next_batch(self, effective):
+        self.start(effective)
+        self.advance(1)
+        self.leads(1, {"campaign": "合成新批次"})
+        return next(reversed(self.inputs.signal_records))
+
     def snapshot(self):
         # Compare the actual repositories, including idempotency and outbox.
         return {module: sha256(repr(state).encode()).hexdigest() for module, state in self.s.books().items()}
@@ -283,7 +289,8 @@ def bridge():
                 continue
             message = json.loads(line)
             if "control" in message:
-                require(not message["control"].startswith("_"), "fixture")
+                require(message["control"] in {"prepare", "next_batch", "pay", "feed", "staffing", "consent",
+                                                "restrict", "asset"}, "fixture")
                 seen = len(desk.log)
                 value = getattr(controls, message["control"])(*message["args"])
                 result = {"value": value, "requests": desk.log[seen:]}
