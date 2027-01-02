@@ -68,6 +68,7 @@ function locationFor(scene,f) {
   if (["claim","race","self","draftPool","coverage","restricted"].includes(scene))
     return [["claim","race","restricted"].includes(scene)?"sales":manager,"/ownership/pool"];
   if (["refund","undecided"].includes(scene)) return ["commission-operator","/commissions"];
+  if (scene==="correct") return [manager,detail(f)];
   if (scene==="entries") return ["commission-approver","/commissions/"+f.month?.entries?.[0]?.id];
   if (["release","departure"].includes(scene)) return [manager,"/ownership/transfers"];
   if (f.opportunity_id) return [
@@ -342,7 +343,7 @@ export function assess(item,t,traces={}) {
     check("獎金試算沿用月結政策及期間且不可付款",()=>{
       const basis=body(t.setup[0].http.find(r=>r.path==="/api/v1/commissions/runs" && r.method==="POST"));
       return a.via==="ui" && a.role==="commission-operator" && a.path==="/api/v1/commissions/previews" &&
-        a.status===200 && ["period_start","period_end","policy_id"].every(k=>basis[k]===body(a)[k]) &&
+        a.status===201 && ["period_start","period_end","policy_id"].every(k=>basis[k]===body(a)[k]) &&
         response(a).live_payable===false && textAt(shots[0],"試算不可付款") && f.month.batch==="approval_pending";
     });
     check("明細連原批次、收受人及金額",()=>ui.some(r=>r.status===200 && r.path.includes("/commissions/entries") &&
@@ -708,12 +709,19 @@ async function exercise(browser,python,dir,t) {
     await tab.evaluate(()=>document.fonts.ready.then(()=>true));
     const index=t.shots.length, file=scene+"-"+index+".png";
     const business=tab.locator(".screen");
-    const loc=anchor && business.getByText(anchor,{exact:false}).first();
+    const dialog=business.locator("dialog[open]");
+    const scope=await dialog.count()?dialog:business;
+    const loc=anchor && scope.getByText(anchor,{exact:false}).first();
     const element=loc && await loc.isVisible()?loc:tab.locator(".screen h1,.screen h2,.screen [role=alert],.screen h3").first();
     const chosen=await element.isVisible()?element:business;
     const obs=await chosen.evaluate(el=>{
       el.scrollIntoView({block:"center",behavior:"instant"});
-      const r=el.getBoundingClientRect(), x=r.x+r.width/2,y=r.y+r.height/2;
+      const r=el.getBoundingClientRect();
+      let x=r.x+r.width/2,y=r.y+r.height/2;
+      for(const fraction of [0.5,0.25,0.75,0.05]) {
+        const point=r.x+r.width*fraction;
+        if(el.contains(document.elementFromPoint(point,y))) {x=point;break;}
+      }
       const root=document.querySelector(".screen");
       const region=root.querySelector("dialog[open]")??root;
       const date=root.querySelector('input[type="datetime-local"],input[type="date"]');
@@ -796,7 +804,7 @@ async function exercise(browser,python,dir,t) {
         await click(area,"預覽可分派名單");
         await see(area,"可分派 6 筆");
       } else await see(area,"待派 6");
-      await capture(page,"可分派 6 筆");
+      await capture(page,scene==="outage"?"待派 6":"可分派 6 筆");
       if(scene==="excluded") {
         await click(area,"查看排除原因");
         const drawer=page.getByRole("dialog");
@@ -804,14 +812,14 @@ async function exercise(browser,python,dir,t) {
         const group=drawer.locator("button[aria-expanded]").first();
         if(await group.isVisible()) {
           await group.click();
-          await capture(page,"負責");
+          await capture(page,f.excluded.slice(0,8));
         }
         await click(drawer,"關閉");
         await area.getByRole("button",{name:"篩選說明"}).first().click();
-        await capture(page,"必要條件");
+        await capture(page,"規則與觀察窗口");
         await click(drawer,"關閉");
         await submit(page,area,"產生名單並公平分派");
-        await capture(page,"已處理");
+        await capture(page,"已處理 7 筆");
         await probe(manager,source+"/cohorts");
       }
       if(scene==="capacity") {
@@ -938,7 +946,7 @@ async function exercise(browser,python,dir,t) {
       await probe(role,endpoint(f));
       if(scene==="contact") await probe(role,"/api/v1/crm/worklists");
       if(scene==="returnList") {
-        await page.goBack();
+        await page.getByRole("link",{name:"返回業務機會中心"}).click();
         await page.locator('[aria-label="機會來源清單"]').waitFor();
         await capture(page,"開啟 "+f.opportunity_id.slice(0,8));
       }
@@ -1111,7 +1119,7 @@ async function exercise(browser,python,dir,t) {
           await area.getByLabel(label).fill(value);
         await capture(page,"試算 A");
         await submit(page,area,"試算 A");
-        await capture(page,"試算 A");
+        await capture(page,"試算不可付款");
         const approver=await open("commission-approver","/commissions");
         await capture(approver,"建立草案");
         await probe("commission-approver","/api/v1/commissions/policies/"+f.policy.id+"/approval",{
@@ -1123,7 +1131,7 @@ async function exercise(browser,python,dir,t) {
       }
       if(["release","departure"].includes(scene)) {
         await page.locator('[name="customer"]').fill(f.customer);
-        await click(page,"查詢");
+        await click(page.locator("form.lookup").filter({has:page.locator('[name="customer"]')}),"查詢");
         await see(page,"維護責任時間軸");
       }
       await capture(page,["release","departure"].includes(scene)?"維護責任時間軸":scene==="payment"?"收款待確認":f.opportunity_id?"提出轉換認領":"公司");

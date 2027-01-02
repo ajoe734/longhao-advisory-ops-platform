@@ -92,3 +92,7 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 | F4、驗收 6–7 | 每筆聯絡、規則、衝突及重播比較 M12 與 conversions 摘要及計數。對舊版解壓的 chrome 和 msedge 目錄分別指定 ATTRIBUTION_REPLAY 後執行 node --test test_attribution.mjs。只為隔離突變而模擬缺少的語系觀測及更新提示，舊版 outage 缺前置必須未跑。不得將此測試當成新收據。 |
 | F5、驗收 3 | Windows 設定 Culture 及 UI override，Chrome、Edge 以 --lang=zh-TW 啟動，保留實際啟動旗標、原生必要欄位訊息、日期控制項及螢幕原件。Windows 覆寫可能需重新登入。請逐圖核對日期及午別，若仍有 mm/dd/yyyy 或 AM/PM，不得認定繁中已完成。 |
 | F6、驗收 2、8、9 | draftPool 的主管讀取 company-pool-policies/current 回 404，政策面板顯示「沒有權限讀取目前公司 Pool 政策」。coverage 預演為 sales-supervisor 403。兩者不可混同。交審版以 PR head、revisions.txt、run.json 與同輪上傳原件交叉確認。 |
+
+### 退修檢查點
+
+工具 `545a909de1acaaa68811ec5609fb869abd399fc0` 的 [run 53265464015 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53265464015/artifacts/18451829285) 收據為 `3d1a63deb31814d9f686485a22a5f2c405d53f5645891814ed775816f443ff74`，兩端各 52/95、21 過、31 敗、43 未跑。audit 退出 2，release 等待清單不存在的客戶按鈕，改用 OwnershipTransfersScreen 的客戶 ID 查詢。excluded 的「負責」誤中抽屜後方表頭，改定位開啟的 dialog 內的事件 ID。correct 依 change_source_case 授權換主管。兩端 dispute.json 的主管裁定均有 200、200。promise_review 在正式活動 API 回 422 unsupported fields。兩端瀏覽器原生驗證訊息為繁中，Chrome coverage-1 顯示年／月／日及下午。較新版本需另核原生欄位及新原件。
