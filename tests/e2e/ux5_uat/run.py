@@ -1,5 +1,5 @@
 """Run registered UX5 probes only in an authorized browser environment."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 import os
@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import receipt
 
@@ -38,7 +38,7 @@ def build_fixture():
     return app
 
 
-def seeded_workbench(*, matching=False, member=False, delivery=False, finance=False):
+def seeded_workbench(*, matching=False, member=False, delivery=False, finance=False, journey=None):
     """Compose the selected QA inputs before the single workbench bootstrap."""
     from contextlib import ExitStack
     from functools import partial
@@ -66,6 +66,17 @@ def seeded_workbench(*, matching=False, member=False, delivery=False, finance=Fa
     def remember(app, runtime):
         receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers,
                         "synthetic workbench required")
+        if journey:
+            from fastapi.testclient import TestClient
+            from longhao_platform.synthetic_world import existing_world
+            from modules.legendflow_delivery.ports import FakeChannelSendPort
+
+            world = existing_world(runtime)
+            channel = world.service("M09", "channel_send")
+            receipt.require(isinstance(channel, FakeChannelSendPort), "synthetic channel required")
+            with TestClient(app) as client, patch.object(channel, "send", FakeChannelSendPort.send.__get__(channel)):
+                journey.execute(client, world, authority)
+            return {"failures": world.failures}
         if delivery:
             # serve-workbench forces every send to time out. Use the existing
             # synthetic channel for this seed only, as in UX4 manual_workbench.
@@ -667,7 +678,7 @@ class FinanceWorld:
 class UnknownRefund(FinanceWorld):
     """Create one timed-out M14 refund. Observe the original, never execute from the UI."""
 
-    def __init__(self, app, summary):
+    def __init__(self, app, summary, *, client=None):
         from fastapi.testclient import TestClient
         from longhao_platform.synthetic_seed import Seeder
         from qa.test_ux_v4_finance import approve_and_send, refund_body
@@ -680,7 +691,7 @@ class UnknownRefund(FinanceWorld):
         entry, = (row for row in summary["customers"] if row["member"] == "member-a")
         self.payment_id = entry["payment_id"]
         self.entry = entry
-        with TestClient(app) as client:
+        with (nullcontext(client) if client else TestClient(app)) as client:
             seed = Seeder(client, world)
             payment = seed.call("finance-operator", "GET", f"/finance/payments/{self.payment_id}/trace").body
             body = refund_body(seed, entry, 500, recognition=payment["recognitions"][0]["recognition_id"], earned=500)
@@ -1655,6 +1666,9 @@ def build_worlds(directory):
     from contextlib import ExitStack
     from unittest.mock import patch
 
+    if (directory / "journeys-binding.json").is_file():
+        world = JourneyWorld(directory)
+        return world, {"journeys": world}
     names = {probe.command for probe in receipt.PROBES.values()
              if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
     for name, factory in (("research", ResearchWorld), ("aml", AmlWorld), ("profile", ProfileWorld),
@@ -1735,7 +1749,7 @@ def return_for_correction(seed, refund):
                 effects=refund.facts(refund.repository.snapshot()))
 
 
-def settle_refund(refund, binding):
+def settle_refund(refund, binding, *, client=None):
     """After freezing both UI observations, continue in the same in-memory app."""
     from decimal import Decimal
     from fastapi.testclient import TestClient
@@ -1744,7 +1758,7 @@ def settle_refund(refund, binding):
 
     identifier = refund.identifier
     path = f"/commissions/refunds/{identifier}/trace"
-    with TestClient(refund.product) as client:
+    with (nullcontext(client) if client else TestClient(refund.product)) as client:
         seed = Seeder(client, refund.world)
         missing = seed.call("commission-operator", "GET", path, expect=(404,))
         callback, asset = confirmed_callback(seed, identifier, 500)
@@ -1816,7 +1830,7 @@ def fixture(repo, env, commands):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         listener = repo / "listener.port"
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + (420 if (repo / "journeys-binding.json").exists() else 120)
         while not listener.exists():
             receipt.require(server.poll() is None and time.monotonic() < deadline,
                             "synthetic fixture failed or timed out, check product Python dependencies")
@@ -1939,6 +1953,533 @@ def main():
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
         print("UX5 setup failed:", error, file=sys.stderr)
         return 2
+
+
+
+class JourneyWorld:
+    """One workbench and one set of originals. No store setters or HTTP response fixtures."""
+
+    def __init__(self, directory):
+        from qa.test_ux_v4_finance import earned_refund_window
+
+        self.binding = receipt.decode((directory / "journeys-binding.json").read_bytes())
+        self.nodes, self.browser, self.ids = {}, [], {}
+        with earned_refund_window():
+            self.app, _ = seeded_workbench(finance=True, journey=self)
+        (directory / "journey-subjects.json").write_text(json.dumps(self.ids), encoding="utf-8")
+
+    def counters(self):
+        # Count the committed records, not requests, including the provider's
+        # submit log. Audit can increase on a denied request or read.
+        totals = {"events": len(self.world.events), "provider": list(self.provider.submit_calls)}
+        for module, fields in {
+            "M01": ("applications",), "M02": ("contracts", "entitlements"),
+            "M04": ("cases",), "M07": ("signature_requests", "signatures"), "M08": ("publications",),
+            "M10": ("opportunities", "conversions"), "M13": ("cases", "fulfillments", "case_resolutions"),
+            "M14": ("payments", "refunds", "journals"),
+        }.items():
+            state = self.world.modules[module].repository.snapshot()
+            for field in (*fields, "audit_events", "outbox"):
+                totals[module + "." + field] = len(getattr(state, field))
+        return totals
+
+    def observe(self, request, **kwargs):
+        """Record only synthetic API JSON and selected protocol fields, never authorization or webhook headers."""
+        response = self.send(request, **kwargs)
+        if request.url.path.startswith("/api/v1/"):
+            headers = request.headers
+            actor = self.actors.get(headers.get("authorization"), "signed-webhook")
+            row = dict(actor=actor, method=request.method, path=request.url.raw_path.decode()[7:],
+                       key=headers.get("idempotency-key"), version=headers.get("if-match"),
+                       request=receipt.decode(request.content) if request.content else None,
+                       status=response.status_code, correlation=response.headers.get("x-correlation-id"),
+                       etag=response.headers.get("etag"), replay=response.headers.get("idempotency-replayed"),
+                       body=response.json(), events=len(self.world.events))
+            self.current["http"].append(row)
+        return response
+
+    def node(self, name, operation):
+        self.current = self.nodes[name] = dict(before=self.counters(), http=[])
+        try:
+            operation()
+        except (AssertionError, ValueError, KeyError, RuntimeError, IndexError, StopIteration) as error:
+            # Keep the original request/response even when a shared QA helper asserts.
+            # Exceptions may contain headers. Keep the exception type and source line only.
+            frame = error.__traceback__
+            while frame.tb_next:
+                frame = frame.tb_next
+            self.current["failure"] = dict(kind=type(error).__name__, line=frame.tb_lineno,
+                                           source=Path(frame.tb_frame.f_code.co_filename).name)
+        self.current["after"] = self.counters()
+        self.current["digest"] = receipt.canonical([self.binding, name, self.current])
+
+    def challenge(self, actor, path, body, etag, reader, read_path, denied="sales"):
+        """Drop the caller's successful reply. Compare the authoritative GET before exact-key transport replay."""
+        from httpx import ReadTimeout
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+
+        client = self.s.client
+        key = "journey-" + str(uuid4())
+        samples = []
+        self.current["recovery"] = dict(start=len(self.current["http"]), samples=samples)
+
+        def send(who, tag, token):
+            return client.post("/api/v1" + path, json=body, headers={
+                "Authorization": PERSONAS_BY_KEY[who].authorization, "If-Match": tag, "Idempotency-Key": token})
+
+        def read():
+            return self.s.call(reader, "GET", read_path)
+
+        read()
+        samples.append(self.counters())
+        send(denied, etag, str(uuid4()))
+        samples.append(self.counters())
+        send(actor, '"99999"', str(uuid4()))
+        samples.append(self.counters())
+        read()
+        try:
+            response = send(actor, etag, key)
+            if not response.is_success:
+                raise AssertionError("original command failed")
+            raise ReadTimeout("synthetic lost response", request=response.request)
+        except ReadTimeout:
+            samples.append(self.counters())
+            read()
+            # Replay the identical HTTP request, never start another provider submission.
+            reply = send(actor, etag, key)
+            samples.append(self.counters())
+            read()
+        return reply.json()
+
+    def execute(self, client, world, authority):
+        from longhao_platform.synthetic_identities import PERSONAS
+        from longhao_platform.synthetic_seed import Seeder
+        from tests.modules.ux5_subscription.test_ux5_subflow_behavior import SubscriptionHarness
+
+        receipt.require(world.tenant_id == receipt.TENANT, "wrong journey tenant")
+        self.world, self.s = world, Seeder(client, world)
+        self.h = SubscriptionHarness(client, world, authority)
+        self.provider = self.s.service("M14", "refund_provider")
+        self.actors = {p.authorization: p.key for p in PERSONAS}
+        self.send = client.send
+        client.send = self.observe
+        from modules.crm.synthetic_sources import OFFERS
+        from unittest.mock import patch
+
+        # One price list for the synthetic source and the subscription catalogue.
+        offer = replace(OFFERS["online"], amount="36000.00", version="ux4-fixed-standard_member-1")
+        with patch.dict(OFFERS, online=offer):
+            for name in receipt.journey_nodes(self.binding["selected"]):
+                self.node(name, getattr(self, name))
+        self.events = json.loads(json.dumps(list(world.events), default=str))
+        self.failures = len(world.failures)
+
+    def registration(self):
+        h = self.h
+        h.seed_configuration()
+        customer = self.ids["customer"] = h.create_customer("member-a", "合成驗收甲", "+886900000516")
+        rid = self.ids["registration"] = str(uuid4())
+        path = "/legendflow/registrations/" + rid
+        h.website("member-a", customer, rid, 1, horizon="三年", purpose="五年後退休")
+        h.call("cms-operator", "GET", path + "/review")
+        h.call("cms-operator", "POST", path + "/reviews", dict(conclusion="not_accepted",
+               item_codes=["horizon"], reason_code="期限與用途矛盾"), etag='"1"')
+        h.call("cms-operator", "POST", path + "/correction-requests", dict(
+            requested_fields=["horizon"], reason_code="請回網站確認期限"), etag='"1"')
+        h.website("member-a", customer, rid, 2, horizon="五年", purpose="五年後退休")
+        self.challenge("cms-operator", path + "/reviews", {"conclusion": "accepted"},
+                       '"2"', "cms-operator", path + "/review")
+        h.call("cms-operator", "GET", f"/customers/{customer}/360")
+
+    def opportunity(self):
+        from datetime import datetime, timedelta, timezone
+        from longhao_platform.synthetic_seed import iso
+        from qa.test_ux_v4_crm import actor_for, call, case_path, generate
+
+        s = self.s
+        # Only the CRM upstream synthetic signal port is configured.
+        source = s.service("M10", "service").source_inputs
+        signal = next(iter(source.signal_records.values()))
+        source.signal_records[signal.id] = replace(signal, customer_id=self.ids["customer"])
+        batch = generate(s, "S01")
+        row = next(r for r in batch.body["decisions"] if r["customer_id"] == self.ids["customer"])
+        seller, path = actor_for(s, row), case_path(row)
+        self.seller = seller
+        self.ids["opportunity"] = row["opportunity_id"]
+        view = call(s, seller, "GET", path)
+        call(s, seller, "POST", path, {"action": "recommend"}, view.etag, expect=(409,))
+        self.challenge(seller, path, dict(action="record_outcome", outcome="interested", channel="phone",
+                       need_summary="合成每月研究說明", contacted_at=iso(datetime.now(timezone.utc)),
+                       next_step="評估"), view.etag, seller, path, denied="service-agent")
+        view = call(s, seller, "GET", path)
+        recommended = call(s, seller, "POST", path, {"action": "recommend"}, view.etag)
+        now = datetime.now(timezone.utc)
+        activity = call(s, seller, "POST", path.removesuffix("/source-case") + "/activities", {
+            "activity_type": "meeting", "occurred_at": iso(now), "activity_evidence_asset_id": s.asset("會議").asset_id,
+            "customer_response_evidence_id": s.asset("回覆").asset_id, "needs_summary": "合成研究訂閱需求",
+            "next_action": "客戶自行申辦", "next_action_due_at": iso(now + timedelta(days=1)),
+            "outcome": "proposal_requested"}, recommended.etag)
+        self.ids["activity"] = activity.body["id"]
+
+    def checkout(self, model):
+        from datetime import datetime, timezone
+        from tests.modules.ux5_subscription.test_ux5_subflow_behavior import STD_SERVICE_CODE, MODEL_SERVICE_CODE
+
+        h, member, customer = self.h, "member-a", self.ids["customer"]
+        h.now = datetime.now(timezone.utc)
+        if model:
+            initial = h.start_model_subscription(member, self.primary, (self.ids["portfolio"],))[0]
+            package, sha = h.model_package_id, h.model_package_sha256
+        else:
+            initial = h.call(member, "POST", "/subscriptions/applications", {"plan_id": "standard_member"}).body
+            package, sha = h.std_package_id, h.std_package_sha256
+        app = initial["application_id"]
+        path = "/subscriptions/applications/" + app
+        sig = h.sign_application(member, customer, app, package, sha)
+        h.call(member, "GET", path)
+        codes = [MODEL_SERVICE_CODE] if model else [STD_SERVICE_CODE, MODEL_SERVICE_CODE]
+        gates = h.complete_reviews(member, customer, app, sig, service_codes=codes, sync_matching_profile=model)
+        contract = h.accept_app(app, package, sig, gates).body["contract_id"]
+        h.call(member, "GET", path)
+        total = "1200.00" if model else "36000.00"
+        invoice = h.prepare_payment(customer, app, contract, total=total)
+        intent = invoice["payment_intent_id"]
+        h.call(member, "GET", path)
+        provider = h.service("M02", "legendflow_subscriptions")
+        if model:
+            provider.mode = "unknown"
+        h.confirm_payment(intent, total)
+        if model:
+            pending = h.call(member, "GET", path).body
+            h.world.tick()
+            h.call(member, "GET", path)
+            provider.acknowledge(h.world.tenant_id, app, tuple(pending["entitlement"]["active_ids"]),
+                                 (self.ids["portfolio"],))
+            provider.mode = "success"
+        callback = next(row["request"] for row in reversed(self.current["http"]) if row["path"] == "/webhooks/payments")
+        h.call("payment-adapter", "POST", "/webhooks/payments", callback, headers=h.webhook_headers("payment-provider-01"))
+        h.world.tick()
+        h.call(member, "GET", path)
+        self.current["activations"] = json.loads(json.dumps(h.submissions_for(app)))
+        h.call("sales", "GET", path, expect=(403,))
+        service = h.call("contract-operator", "GET", "/contracts/" + contract).body["services"][0]
+        h.call("contract-operator", "GET", f"/customers/{customer}/entitlements")
+        h.call("finance-operator", "GET", f"/finance/payments/{intent}/trace")
+        return dict(member=member, customer_id=customer, contract_id=contract, application_id=app, payment_id=intent,
+                    contract_service_id=service["contract_service_id"], **invoice, **gates)
+
+    def subscription(self):
+        self.primary = self.checkout(False)
+        self.ids.update(contract=self.primary["contract_id"], payment=self.primary["payment_id"],
+                        application=self.primary["application_id"])
+
+    def matching(self):
+        from qa.test_ux_v4_decision import event_from
+
+        self.event = event_from(self.s.client, "model")
+        self.ids["portfolio"] = self.event["portfolio"]["portfolio_ref"]
+        self.secondary = self.checkout(True)
+        self.ids.update(second=self.secondary["contract_id"], other_payment=self.secondary["payment_id"])
+        self.h.call("cms-operator", "GET", f'/customers/{self.ids["customer"]}/360')
+
+    def revenue(self):
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        from longhao_platform import synthetic_seed as seed
+
+        s = self.s
+        deal = dict(self.primary, opportunity_id=self.ids["opportunity"], sales_activity_id=self.ids["activity"])
+        business = seed.seed_business_configuration(s)
+        seed._claim_conversion(s, deal, self.seller)
+        seed.assign_owner(s, deal["customer_id"], self.seller)
+        path = "/crm/opportunities/" + deal["opportunity_id"] + "/source-case"
+        s.call("sales-supervisor", "GET", path)
+        service = s.service("M10", "service")
+        assigned = next(row["assigned_at"] for row in self.nodes["opportunity"]["http"]
+                        if row["path"].endswith("/generations") for row in row["body"]["decisions"]
+                        if row["opportunity_id"] == deal["opportunity_id"])
+        with patch.object(service, "_clock", lambda: datetime.fromisoformat(assigned) + timedelta(days=8)):
+            s.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts")
+        self.month = seed.close_month(s, business)
+        self.ids["commission"] = self.month["commission_run_id"]
+        s.call("commission-operator", "GET", "/commissions/runs/" + self.ids["commission"])
+        s.call("finance-operator", "GET", f'/finance/payments/{deal["payment_id"]}/trace')
+
+    def research(self):
+        from modules.compliance.gate import MODEL_SIGNAL_SUBSCRIPTION
+        from qa.test_ux_v4_decision import post_event
+        from qa.test_ux_v5_decision import handed_off
+        from qa.test_ux_v5_research import Desk
+
+        client = self.s.client
+        accepted, assignment = handed_off(client, self.world, self.event)
+        self.ids["decision"] = accepted["decision_case_id"]
+        post_event(client, self.event)
+        desk = self.desk = Desk(client, self.world)
+        path, version = desk.ready(assignment.json(), freeze=False, audience_policy=dict(
+            policy_id=str(uuid4()), policy_version="v5-audience-1", service_codes=[MODEL_SIGNAL_SUBSCRIPTION],
+            restriction_policy_version="v5-restriction-1"))
+        self.ids["report"] = version["id"]
+        route = "/report-versions/" + version["id"]
+        self.frozen = self.challenge("analyst", route + "/freeze", dict(
+            report_content_sha256=version["report_content_sha256"],
+            bundle_manifest_sha256=version["bundle_manifest_sha256"],
+            required_review_ids=[r["id"] for r in version["reviews"]], canonicalization="RFC8785"),
+            f'"{version["version"]}"', "analyst", route)
+        desk.get(route + "/signing-package")
+
+    def signature(self):
+        from unittest.mock import patch
+        from modules.legendflow_delivery.ports import SendOutcome
+
+        desk, frozen = self.desk, self.frozen
+        desk.provider.failure_mode = "lost_response"
+        desk.sign(frozen)
+        desk.outcome(frozen)
+        desk.provider.failure_mode = "timeout"
+        desk.ask(frozen)
+        desk.outcome(frozen)
+        desk.provider.failure_mode = None
+        session, = desk.provider._sessions
+        desk.provider.settle(session, "verified")
+        key = str(uuid4())
+        desk.ask(frozen, key=key)
+        desk.ask(frozen, key=key)
+        attempt = desk.outcome(frozen)["signature"]["attempts"][0]
+        request = dict(id=attempt["signature_request_id"], provider_session_ref=attempt["provider_ref"])
+        channel = self.s.service("M09", "channel_send")
+        calls = self.current["sends"] = []
+
+        def timeout(channel, destination_fingerprint, idempotency_key, content_sha256):
+            calls.append(idempotency_key)
+            return SendOutcome("timeout")
+
+        with patch.object(channel, "send", timeout):
+            desk.answer(frozen, request)
+        done = desk.outcome(frozen)
+        self.ids["publication"], = done["reading"]["publication_ids"]
+        self.s.call("service-agent", "GET", "/publications/" + self.ids["publication"])
+
+    def delivery(self):
+        from qa.test_ux_v4_recovery import get, act
+        from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _send_signed_receipt
+
+        s = self.s
+        rows = s.call("delivery-operator", "GET", "/deliveries").body["items"]
+        row, = [r for r in rows if r["publication_id"] == self.ids["publication"]]
+        identifier = self.ids["delivery"] = row["id"]
+        actor = "delivery-operator"
+        pending = get(s.client, "delivery", identifier, actor)
+        first = act(s.client, "delivery", pending, actor)
+        moved = act(s.client, "delivery", first, actor, "handoff", reason="provider_confirmation_required")
+        get(s.client, "delivery", identifier, actor)
+        key, = self.nodes["signature"]["sends"]
+        s.service("M09", "channel_send").seed_accepted(key, "synthetic-original-message")
+        lookup = str(uuid4())
+        for _ in range(2):
+            act(s.client, "delivery", moved, actor, key=lookup)
+        get(s.client, "delivery", identifier, actor)
+        for state in ("sent", "delivered"):
+            rows = s.call(actor, "GET", "/deliveries").body["items"]
+            _send_signed_receipt(s, next(r for r in rows if r["id"] == identifier), provider_status=state)
+        self.desk.outcome(self.frozen)
+        s.call("member-a", "GET", "/member/feed")
+        s.call("member-a", "GET", f'/member/reports/{self.ids["report"]}/access')
+        s.call("member-b", "GET", f'/member/reports/{self.ids["report"]}/access', expect=(403, 404))
+
+    def service(self):
+        from qa.test_ux_v4_service import AGENT, SUPERVISOR, MEMBER, handoff, detail, open_case
+        from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
+
+        s = self.s
+        opened = open_case(s, self.ids["customer"], "access", persona=MEMBER, contract_id=self.ids["contract"])
+        case = self.ids["case"] = opened.body["id"]
+        path = "/service-cases/" + case
+        self.challenge(SUPERVISOR, path + "/assignment", dict(assignee_id=s.actor(AGENT), reason_code="access_queue"),
+                       opened.etag, AGENT, path)
+        body, _ = flow.interaction(s, case, "合成來電", channel="phone", external_message_id="synthetic-call-1")
+        s.call(AGENT, "POST", path + "/interactions", body, etag=detail(s, case).etag)
+        for index in range(2):
+            handoff(s, case, detail(s, case).etag, "technical", s.asset("合成處理紀錄").asset_id)
+            reply = flow.send_reply(s, case, "status")
+            proof = flow.delivery_receipt(s, reply)
+            s.call(AGENT, "GET", "/service-responses/" + reply["id"])
+            s.call(AGENT, "POST", path + "/resolution", flow.closing(proof), etag=detail(s, case).etag, expect=(409,))
+            flow.technical_result(s, case)
+            flow.resolve(s, case, proof)
+            if index == 0:
+                s.call(MEMBER, "POST", path + "/reopen", dict(reason_code="same_problem", note="仍無法登入"),
+                       etag=detail(s, case).etag)
+        detail(s, case)
+        s.call(SUPERVISOR, "GET", path + "/costs")
+
+    def advisory(self):
+        from qa.test_ux_v4_service import ANALYST, open_case
+        from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
+
+        s = self.s
+        flow.qualify(s, ANALYST)
+        pub = self.ids["publication"]
+        case = open_case(s, self.ids["customer"], "research_question", service_origin="contract_service",
+                         contract_id=self.ids["second"], publication_id=pub).body["id"]
+        assigned = flow.to_adviser(s, case)
+        path = "/service-cases/" + case
+        s.call(ANALYST, "POST", path + "/fulfillments", flow.explained(pub), etag=assigned.etag)
+        s.call("service-supervisor", "GET", path + "/costs")
+
+    def refund(self):
+        from qa.test_ux_v4_finance import refund_body
+        from qa.test_ux_v4_recovery import get, act
+
+        s = self.s
+        payment = self.ids["payment"]
+        path = f"/finance/payments/{payment}/trace"
+        trace = s.call("finance-operator", "GET", path).body
+        recognition = trace["recognitions"][0]["recognition_id"]
+        for total, changed in ((999999, {}), (1, dict(contract_id=self.ids["second"]))):
+            request = refund_body(s, self.primary, total, recognition=recognition, earned=total)
+            s.call("finance-operator", "POST", "/finance/refunds/preview", {**request, **changed}, expect=(409, 422))
+        summary = dict(month_close=self.month, customers=[self.primary])
+        refund = UnknownRefund(s.client.app, summary, client=s.client)
+        self.ids["refund"] = refund.identifier
+        actor = "finance-operator"
+        pending = get(s.client, "refund", refund.identifier, actor)
+        act(s.client, "refund", pending, actor)
+        get(s.client, "refund", refund.identifier, actor)
+        self.current["original"] = dict(impact=refund.impact, after=refund.facts(refund.repository.snapshot()))
+        self.current["settlement"] = settle_refund(refund, self.binding, client=s.client)
+        get(s.client, "refund", refund.identifier, actor)
+
+    def termination(self):
+        from datetime import datetime, timedelta, timezone
+        from decimal import Decimal
+        from longhao_platform.synthetic_seed import iso
+        from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
+        from tests.modules.contracts_entitlements.termination import termination_request
+
+        s, entry = self.s, self.secondary
+        now = datetime.now(timezone.utc)
+        path = "/contracts/" + self.ids["second"]
+        rights = f'/customers/{self.ids["customer"]}/entitlements'
+        actor = "contract-operator"
+        s.call(actor, "GET", rights)
+        body = termination_request(s, self.ids["customer"], self.ids["second"], requested_at=iso(now-timedelta(days=1)),
+                                   effective_at=iso(now), reason_code="customer_request", refund_evaluation_required=True)
+        self.challenge(actor, path + "/termination", body, s.call(actor, "GET", path).etag, actor, path)
+        s.world.tick()
+        s.call(actor, "GET", rights)
+        net, tax = Decimal(entry["untaxed"]), Decimal(entry["tax"])
+        request = refund_body(s, entry, net + tax, unearned=net, tax=tax)
+        route, identifier, key = approve_and_send(s, request)
+        self.ids["full_refund"] = identifier
+        s.call(actor, "GET", path)
+        callback, _ = confirmed_callback(s, identifier, net + tax)
+        for _ in range(2):
+            send_callback(s, callback)
+            s.call("finance-checker", "GET", route + "/impact")
+        s.call(actor, "GET", rights)
+
+    def dispute(self):
+        from qa.test_ux_v4_finance import refund_body
+
+        s = self.s
+        body = refund_body(s, self.primary, 1, unearned=1)
+        body["reason_code"] = "duplicate_charge"
+        preview = s.call("finance-operator", "POST", "/finance/refunds/preview", body)
+        s.call("finance-operator", "POST", "/finance/refunds", dict(body, preview_sha256=preview.body["preview_sha256"]),
+               expect=(409,))
+        callback = next(r["request"] for r in self.nodes["subscription"]["http"] if r["path"] == "/webhooks/payments")
+        disputed = dict(callback, event_id=str(uuid4()), status="disputed", evidence_asset_id=s.asset("爭議").asset_id)
+        for _ in range(2):
+            s.call("payment-adapter", "POST", "/webhooks/payments", disputed, headers=s.webhook_headers("payment-provider-01"))
+        s.call("finance-checker", "GET", f'/finance/payments/{self.ids["payment"]}/trace')
+        s.call("contract-operator", "GET", f'/customers/{self.ids["customer"]}/entitlements')
+
+    def control(self):
+        from qa.test_ux_v5_aml import act, cases_for, decide, read_case, refer, restricted, CONDITIONS
+
+        s = self.s
+        refer(s, self.ids["payment"])
+        case, = cases_for(s, self.ids["payment"])
+        identifier = self.ids["aml"] = case["id"]
+        path = "/aml/cases/" + identifier
+        s.call("sales", "GET", path, expect=(403, 404))
+        act(s, identifier, "escalate", recommendation="restrict", restriction_scope=["payment_refund"])
+        decide(s, identifier, "request_information", requested_items=["source_of_funds"])
+        act(s, identifier, "escalate", recommendation="restrict", restriction_scope=["payment_refund"])
+        decide(s, identifier, "deny", restriction_scope=["payment_refund"], release_conditions=CONDITIONS)
+        original = read_case(s, identifier)
+        review = self.challenge("aml-officer", path + "/actions", dict(action="open_related_review",
+            reason_code="synthetic_open_related_review", restricted_note_asset_id=restricted(s, "合成新證據")),
+            original.etag, "aml-supervisor", path)
+        act(s, review["id"], "escalate", recommendation="unable_to_complete")
+        decide(s, review["id"], "approve")
+        read_case(s, review["id"])
+        read_case(s, identifier)
+
+    def audit(self):
+        from datetime import timedelta
+        from qa.test_ux_v4_audit import (LEAD, OWNER, REVIEWER, get, identity, internal_asset,
+                                        operating_proof, plan_body, post)
+        from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
+        client = self.s.client
+        owner = identity(client, OWNER)
+
+        def write(path, data, version=None, actor=LEAD):
+            response = post(client, path, data, actor, version=version)
+            receipt.require(response.is_success, "audit command failed")
+            return response.json()
+
+        control = write("/control-exceptions", dict(control_code="SYNTHETIC-AUDIT-CONTROL",
+            description="合成款項查核 " + self.ids["payment"], severity="medium",
+            evidence_asset_ids=[internal_asset(client)], remediation_owner_id=owner,
+            due_at=(self.s.now + timedelta(days=4)).isoformat()))
+        subject = control["id"]
+        source = next(row for row in get(client, "/events", limit=200).json()["items"] if row["aggregate_id"] == subject)
+        draft = plan_body(client, source)
+        with synthetic_control_population(client, draft, source, selected_outcome="success") as chosen:
+            plan = write("/plans", draft)
+            path = "/plans/" + plan["id"]
+            write(path + "/approval", dict(note="核定抽樣範圍"), 1, REVIEWER)
+            sampled = write(path + "/samples", dict(source_event_id=chosen["id"], selection_reason="原款項查核",
+                                                      collection_minutes=10), 2)
+            write(path + "/evidence-pack", dict(note="封存"), 3)
+        paper = write(path + "/workpapers", dict(title="原款項底稿", procedure="付款覆核", conclusion="補充證據",
+                                                 sample_ids=[sampled["samples"][0]["id"]]), 4)
+        found = write(path + "/findings", dict(title="合成抽查缺失", description="須補運作證明", severity="high",
+                      due_on=(self.s.now.date()+timedelta(days=10)).isoformat(), workpaper_id=paper["workpapers"][0]["id"],
+                      responsible_unit="finance", owner_id=owner), 5)
+        route = path + "/findings/" + found["findings"][0]["id"]
+        weak = write(route + "/remediation", dict(summary="已宣導", evidence_text="寄信提醒"), 6, OWNER)
+        write(route + "/review", dict(decision="return", submission_sha256=weak["finding"]["submissions"][0]["sha256"],
+              note="退回補證", unmet_conditions=["缺少運作樣本"]), 7, REVIEWER)
+        proof = internal_asset(client, OWNER)
+        strong = write(route + "/remediation", dict(summary="核決抽測", evidence_text="附運作樣本",
+                       evidence_asset_ids=[proof], **operating_proof()), 8, OWNER)
+        write(f"/control-exceptions/{subject}/actions", dict(action="add_remediation_evidence",
+              reason_code="new_synthetic_evidence", evidence_asset_ids=[proof]), 1, OWNER)
+        fresh = next(row for row in get(client, "/events", limit=200).json()["items"]
+                     if row["aggregate_id"] == subject and row["action"] == "m14.act_on_control_exception")
+        close = dict(decision="close", submission_sha256=strong["finding"]["submissions"][-1]["sha256"],
+                     note="獨立複查", recheck_sample_ids=[fresh["id"]])
+        post(client, route + "/review", close, OWNER, version=9)
+        write(route + "/review", close, 9, REVIEWER)
+        get(client, path)
+
+    def evidence(self, binding):
+        receipt.require(receipt.same(binding, self.binding), "changed journey binding")
+        return dict(binding=binding, ids=self.ids, events=self.events, nodes=self.nodes,
+                    failures=self.failures, browser=self.browser)
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] == "http" and scope["path"].startswith("/api/v1/"):
+            actor = self.actors.get(Headers(scope=scope).get("authorization"))
+            if actor:
+                return await observe_http(self.app, scope, receive, send, (actor, self.s.actor(actor)), self.browser)
+        await self.app(scope, receive, send)
 
 
 if __name__ == "__main__":
