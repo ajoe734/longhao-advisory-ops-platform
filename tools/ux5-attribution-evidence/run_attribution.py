@@ -245,8 +245,8 @@ class Controls:
             if scene == "stop":
                 self.stop(0)
             if scene == "tenant":
-                self.outsider()
-            return dict(customer=customer, opportunity_id=row["opportunity_id"], seller=seller,
+                tenant = self.outsider()
+            return dict(customer=customer, tenant=tenant if scene == "tenant" else None, opportunity_id=row["opportunity_id"], seller=seller,
                         other=next(x for x in self.cases.SALES if x != seller))
         return {}
 

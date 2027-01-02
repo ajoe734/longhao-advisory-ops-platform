@@ -90,7 +90,7 @@ export function assess(item,t) {
   const shot = shots.at(-1);
   const result = (status,reason) => ({id:item.id,scene,status,reason,checks});
   if (t.error || !shot) return result("not_run",t.error || "未取得畫面");
-  const [role,path] = locationFor(scene,f);
+  const [role,path] = scene==="race"?["sales-2","/ownership/pool"]:locationFor(scene,f);
   const ui = calls.filter(c=>c.via==="ui");
   const posts = calls.filter(c=>c.method==="POST");
   const reads = (path,who=role,via="ui") => calls.filter(c=>c.path===path && c.role===who &&
@@ -132,11 +132,11 @@ export function assess(item,t) {
       !last(endpoint(f),f.seller,"probe").contacts.length && calls.indexOf(a)<calls.indexOf(reads(endpoint(f),f.seller,"probe").at(-1)));
   } else if (mode==="unknown") {
     check("衝突比較及未寫入",()=>posts.length===4 && writeCase(a,1,200) && writeCase(b,1,412) &&
-      response(b).code==="stale_version" && unchanged(b) && textAt(shots[0],"他人已修改此物件","另一視窗已記錄") &&
-      shots[0].through>calls.indexOf(b) && shots[0].through<=calls.indexOf(c));
+      response(b).code==="stale_version" && unchanged(b) && textAt(shots[1],"他人已修改此物件","另一視窗已記錄") &&
+      shots[1].through>calls.indexOf(b) && shots[1].through<=calls.indexOf(c));
     check("結果未知且停送",()=>writeCase(c,2,200) && c.lost && b.body===c.body &&
-      textAt(shots[1],"結果未知","查詢沿用原操作編號") && !shots[1].enabled.includes(save) &&
-      shots[1].enabled.includes("查詢原筆") && shots[1].through>calls.indexOf(c) && shots[1].through<=calls.indexOf(d));
+      textAt(shots[2],"結果未知","查詢沿用原操作編號") && !shots[2].enabled.includes(save) &&
+      shots[2].enabled.includes("查詢原筆") && shots[2].through>calls.indexOf(c) && shots[2].through<=calls.indexOf(d));
     check("原鍵查詢及唯一結果",()=>writeCase(d,2,200) && c.key===d.key && c.body===d.body &&
       new Set([a.key,b.key,c.key]).size===3 && same(response(c),response(d)) && unchanged(d) &&
       d.headers["idempotency-replayed"]==="true" && visible("明天再撥","另一視窗已記錄","聯絡紀錄") &&
@@ -189,4 +189,343 @@ export function assess(item,t) {
   }
   const failed = checks.filter(x=>!x.ok);
   return result(failed.length?"failed":"passed",failed.map(x=>x.label).join("、") || "可見結果及原件一致");
+}
+
+const target = {os:"win32",channels:["chrome","msedge"],width:1440,height:900,locale:"zh-TW",zone:"Asia/Taipei"};
+const product = "72ec973a42b4e3a4f9af4533e1ce490bb896a286";
+export function summarize(traces) {
+  const results = plan.map(item=>assess(item,traces[item.scene]));
+  const count = status=>results.filter(x=>x.status===status).length;
+  const totals = {total:results.length,executed:count("passed")+count("failed"),
+    passed:count("passed"),failed:count("failed"),not_run:count("not_run")};
+  return {results,totals};
+}
+function channelIndex(dir,meta,channel) {
+  const browser = read(join(dir,"browser.json")), files={}, traces={};
+  assert.deepEqual(browser.meta,meta);
+  assert.equal(browser.executable,channel+".exe");
+  assert.equal(browser.os,target.os);
+  assert.match(browser.version,/^\d+\.\d+\.\d+\.\d+$/);
+  function include(name) {
+    assert.ok(!Object.hasOwn(files,name));
+    return files[name]=hash(readFileSync(join(dir,name)));
+  }
+  include("browser.json");
+  for (const scene of names) {
+    const name=scene+".json";
+    include(name);
+    const t=traces[scene]=read(join(dir,name));
+    assert.deepEqual(t.meta,meta);
+    assert.equal(t.scene,scene);
+    assert.equal(t.channel,channel);
+    assert.ok(t.error || t.shots.length);
+    for(const [i,s] of t.shots.entries()) {
+      assert.equal(s.file,scene+"-"+i+".png");
+      assert.equal(s.sha256,include(s.file));
+      assert.equal(s.binding,hash(JSON.stringify([meta,channel,scene,i,s.sha256,s.path,s.role,s.through,s.text])));
+    }
+  }
+  assert.deepEqual(readdirSync(dir).sort(),Object.keys(files).sort());
+  return {browser,files,...summarize(traces)};
+}
+export function rebuild(root,meta) {
+  assert.equal(meta.product,product);
+  assert.match(meta.tool,/^[a-f0-9]{40}$/);
+  assert.notEqual(meta.tool,product);
+  for(const key of ["run","attempt"]) assert.match(meta[key],/^[1-9]\d*$/);
+  assert.deepEqual(read(join(root,"run.json")),{meta,target});
+  const channels={};
+  for(const channel of target.channels) channels[channel]=channelIndex(join(root,channel),meta,channel);
+  return {meta,target,plan,channels};
+}
+export function verify(root,meta) {
+  const expected = rebuild(root,meta);
+  assert.ok(same(read(join(root,"receipt.json")),expected),"收據與原件重算不符");
+  return expected;
+}
+
+function bridge(python) {
+  const child = spawn(python,["-B",fileURLToPath(new URL("./run_attribution.py",import.meta.url)),"bridge"],
+    {stdio:["pipe","pipe","inherit"],env:{...process.env,PYTHONUTF8:"1"}});
+  let queue=Promise.resolve(),error;
+  child.on("error",e=>error=e);
+  child.stdin.on("error",e=>error=e);
+  const closed=new Promise(done=>child.once("close",done));
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  function send(message) {
+    const pending=queue.then(async()=>{
+      if (error) throw error;
+      child.stdin.write(JSON.stringify(message)+"\n");
+      const line=await lines.next();
+      if(line.done) throw new Error("正式 TestClient 提前結束");
+      return JSON.parse(line.value);
+    });
+    queue=pending.catch(()=>{});
+    return pending;
+  }
+  return {send,async close(){await queue;child.stdin.end();assert.equal(await closed,0);}};
+}
+async function exercise(browser,python,dir,t) {
+  const api=bridge(python), pages=[], scene=t.scene;
+  let page,people,drop=false;
+  const control=async(control,...args)=>{
+    const record=await api.send({control,args});
+    t.setup.push({control,args,...record});
+    return record.value;
+  };
+  async function http(via,path,method,headers,body) {
+    const request={path,method,headers,body};
+    if(!path.startsWith("/api/v1/")) return api.send(request);
+    const person=people.find(x=>x.authorization===headers.authorization);
+    const call={via,path,method,body,role:person?.key,actor:person?.actor_id,roles:person?.roles,
+      match:headers["if-match"]??null,key:headers["idempotency-key"]??null};
+    t.calls.push(call);
+    Object.assign(call,await api.send(request));
+    return call;
+  }
+  async function probe(role,path,data,version) {
+    const headers={authorization:people.find(p=>p.key===role).authorization};
+    if(data) Object.assign(headers,{"content-type":"application/json","idempotency-key":randomUUID(),"if-match":'"'+version+'"'});
+    return http("probe",path,data?"POST":"GET",headers,data?JSON.stringify(data):null);
+  }
+  async function open(role,path) {
+    const tab=await browser.newPage({viewport:{width:1440,height:900},locale:target.locale,timezoneId:target.zone,serviceWorkers:"block"});
+    pages.push(tab);
+    tab.setDefaultTimeout(9000);
+    tab.on("pageerror",e=>t.errors.push(String(e)));
+    await tab.route("**/*",async route=>{
+      const req=route.request(),url=new URL(req.url());
+      try {
+        assert.equal(url.origin,origin);
+        if(url.pathname.startsWith("/admin/"))
+          return await route.fulfill({path:join(resolve("apps/admin/dist"),url.pathname.slice(7)||"index.html")});
+        const c=await http("ui",url.pathname+url.search,req.method(),req.headers(),req.postData());
+        if(drop && c.method==="POST" && c.path===endpoint(t.fixture)) {
+          c.lost=true; drop=false;
+          return await route.abort("connectionfailed");
+        }
+        await route.fulfill({status:c.status,headers:c.headers,body:c.raw});
+      } catch(e) {
+        t.error=String(e);
+        await route.abort().catch(()=>{});
+      }
+    });
+    await tab.goto(origin+"/admin/?as="+role+"#"+path,{waitUntil:"networkidle"});
+    return tab;
+  }
+  async function capture(tab,anchor) {
+    await tab.evaluate(()=>document.fonts.ready.then(()=>true));
+    const index=t.shots.length, file=scene+"-"+index+".png";
+    const loc=anchor && tab.getByText(anchor,{exact:false}).first();
+    const element=loc && await loc.isVisible()?loc:tab.locator(".screen h1,.screen h2,.screen [role=alert],.screen h3").first();
+    const chosen=await element.isVisible()?element:tab.locator("body");
+    const obs=await chosen.evaluate(el=>{
+      el.scrollIntoView({block:"center",behavior:"instant"});
+      const r=el.getBoundingClientRect(), x=r.x+r.width/2,y=r.y+r.height/2;
+      return {x,y,exposed:el.contains(document.elementFromPoint(x,y)),anchor:el.innerText.trim(),
+        text:document.body.innerText,role:document.querySelector(".identity select")?.value??null,
+        path:location.hash.slice(1),locale:navigator.language,lang:document.documentElement.lang,
+        zone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+        enabled:[...document.querySelectorAll("button:enabled")].filter(b=>b.getClientRects().length).map(b=>b.innerText.trim())};
+    });
+    const through=t.calls.length;
+    const sha256=hash(await tab.screenshot({path:join(dir,file),animations:"disabled"}));
+    const binding=hash(JSON.stringify([t.meta,t.channel,scene,index,sha256,obs.path,obs.role,through,obs.text]));
+    t.shots.push({...obs,file,through,sha256,binding});
+  }
+  const click=(root,name)=>root.getByRole("button",{name,exact:true}).click();
+  const see=(root,label)=>root.getByText(label,{exact:false}).first().waitFor();
+  const taipei=days=>new Date(Date.now()+(days*24+8)*3600000).toISOString().slice(0,16);
+  const settle=tab=>tab.waitForLoadState("networkidle");
+  try {
+    const f=t.fixture=await control("prepare",scene);
+    const info=response(await api.send({method:"GET",path:"/internal/platform/dev-identities",headers:{},body:null}));
+    people=info.items;
+    t.tenant=info.tenant_id;
+    t.people=people.map(({key,roles,actor_id})=>({key,roles,actor_id}));
+    const [role,path]=locationFor(scene,f);
+    page=await open(scene==="schedule"?manager:role,path);
+    if(["assign","preview","capacity","outage"].includes(scene)) {
+      const area=page.locator('[aria-label="機會來源清單"]');
+      if(scene==="outage") {
+        await capture(page,"候選數不可計算");
+        await control("feed",false);
+        await click(area,"重新載入");
+      }
+      await click(area,"預覽可分派名單");
+      await settle(page);
+      await capture(page,"可分派");
+      if(scene==="assign" || scene==="capacity") {
+        await click(area,"產生名單並公平分派");
+        await see(area,"已處理");
+        await capture(page,"已處理");
+        await probe(manager,source+"/cohorts");
+      }
+    } else if(scene==="denied" || scene==="tenant") {
+      await capture(page,"此資源超出你的授權範圍");
+      await probe(role,endpoint(f),{action:"record_outcome",outcome:"unreachable",next_step:"明天再撥"},1);
+      await probe(f.seller,endpoint(f));
+    } else if(["contact","miss","unknown","promise"].includes(scene)) {
+      const form=tab=>tab.locator('[aria-label="聯絡結果"]');
+      const fill=async(tab,msg,outcome="unreachable")=>{
+        const area=form(tab);
+        await area.locator("select").first().selectOption(outcome);
+        await area.getByLabel(/^下一步/).fill(msg);
+      };
+      await capture(page,"待聯絡");
+      if(scene==="unknown") {
+        await fill(page,"明天再撥");
+        const other=await open(role,path);
+        await fill(other,"另一視窗已記錄");
+        await click(form(other),save);
+        await see(other,"另一視窗已記錄");
+        await click(form(page),save);
+        await click(page,"比較差異");
+        await capture(page,"他人已修改此物件");
+        await click(page,"重新套入仍有效內容");
+        drop=true;
+        await click(form(page),save);
+        await see(page,"結果未知");
+        await capture(page,"結果未知");
+        await click(page,"查詢原筆");
+        await see(page,"明天再撥");
+        await capture(page,"明天再撥");
+      } else if(scene==="contact") {
+        await fill(page,"客戶約定下週再談","deferred");
+        await form(page).getByLabel(/^約定再接洽時間/).fill(taipei(7));
+        await click(form(page),save);
+        await see(page,"等客戶回覆");
+        await page.reload({waitUntil:"networkidle"});
+        await capture(page,"客戶約定下週再談");
+      } else if(scene==="miss") {
+        for(let i=1;i<=3;i++) {
+          const msg="第 "+i+" 次未接";
+          await fill(page,msg);
+          await click(form(page),save);
+          await see(page,msg);
+          await capture(page,msg);
+        }
+        await probe(manager,source+"/cohorts");
+      } else {
+        await probe(role,endpoint(f),{action:"recommend",terms:"加送專屬投組"},1);
+      }
+      await probe(role,endpoint(f));
+    } else if(["rule","sample","schedule"].includes(scene)) {
+      await click(page,"建立下一版草稿");
+      const form=page.locator("form.m10-source-form"), article=page.locator('article[aria-label="規則 v2"]');
+      await form.locator('[name="effective_from"]').fill(taipei(2));
+      await click(form,"儲存草稿");
+      await see(article,"v2・草稿");
+      await capture(page,"v2・草稿");
+      await click(article,"試算這個版本");
+      await see(article,"試算結果");
+      await capture(page,"試算結果");
+      if(scene!=="rule") {
+        const sample=article.locator('[aria-label="抽樣與送覆核"]');
+        await sample.locator("select").first().selectOption(scene==="sample"?"misjudged":"valid");
+        if(scene==="sample") await sample.locator("input").first().fill("客戶只索取簡章");
+        await sample.locator("textarea").fill("合成人工核對");
+        await click(sample,"送規則覆核");
+        await settle(page);
+        if(scene==="schedule") {
+          page=await open(role,path);
+          await click(articleFor(page),"核准生效排程");
+          await settle(page);
+        }
+        await capture(page,scene==="sample"?"抽樣不合格":"生效");
+      }
+      await probe(role,source);
+    } else if(["mature","early","small"].includes(scene)) {
+      const report=page.locator('[aria-label="原型 07 業務績效與篩選品質"]');
+      await see(report,"樣本／分母");
+      await capture(page,"樣本／分母");
+      await report.locator("summary").first().click();
+      await capture(page,"下鑽");
+      await capture(page,"規則版本比較");
+    } else if(["claim","race"].includes(scene)) {
+      const second=scene==="race"?await open("sales-2",path):null;
+      await capture(page,"首次聯絡期限");
+      for(const tab of pages) {
+        await tab.getByLabel("首次聯絡期限").first().fill(taipei(5));
+        await click(tab,"認領");
+        await settle(tab);
+        await capture(tab,tab===second?"重新整理":"公司Pool");
+      }
+      await probe(manager,history(f));
+    } else if(["coverage","draftPool"].includes(scene)) {
+      await capture(page,"政策預演");
+      await page.getByLabel(/^評估時間/).fill(taipei(0));
+      const button=page.getByRole("button",{name:"預演（dry_run）"});
+      if(await button.isEnabled()) await button.click();
+      await settle(page);
+      await capture(page,"政策版本");
+      await probe(manager,history(f));
+    } else {
+      await capture(page,scene==="departure"?"轉交":f.opportunity_id?"認領":"公司");
+      if(scene==="payment") {
+        await control("pay");
+        await page.reload({waitUntil:"networkidle"});
+        await capture(page,"認領");
+      }
+      if(scene==="restricted") {
+        await control("restrict",f.customer,false);
+        await page.reload({waitUntil:"networkidle"});
+        await capture(page,"公司");
+      }
+      if(scene==="stop") {
+        await control("consent",f.customer,true);
+        await page.reload({waitUntil:"networkidle"});
+        await capture(page,"聯絡");
+      }
+      if(f.opportunity_id) await probe(manager,"/api/v1"+detail(f));
+      if(f.customer) await probe(manager,history(f));
+    }
+  } catch(e) {
+    if(page && e.name==="TimeoutError") t.failure=e.message;
+    else t.error=String(e);
+    if(page) await capture(page).catch(err=>t.error=String(err));
+  } finally {
+    for(const tab of pages) await tab.close().catch(err=>t.error=String(err));
+    await api.close().catch(err=>t.error=String(err));
+  }
+}
+function articleFor(page) {return page.locator('article[aria-label="規則 v2"]');}
+
+async function collect(root,python) {
+  assert.equal(process.platform,"win32");
+  assert.equal(process.env.GITHUB_ACTIONS,"true");
+  const {chromium}=createRequire(resolve("apps/admin/package.json"))("playwright");
+  const {meta}=read(join(root,"run.json"));
+  for(const channel of target.channels) {
+    const dir=join(root,channel);
+    mkdirSync(dir);
+    let browser;
+    try {
+      browser=await chromium.launch({channel});
+      const cdp=await browser.newBrowserCDPSession();
+      const args=await cdp.send("Browser.getBrowserCommandLine");
+      const executable=win32.basename(args.arguments[0]).toLowerCase();
+      assert.equal(executable,channel+".exe");
+      write(join(dir,"browser.json"),{meta,executable,os:process.platform,version:browser.version()});
+      for(const scene of names) {
+        const t={meta,channel,scene,setup:[],calls:[],shots:[],errors:[]};
+        try {await exercise(browser,python,dir,t);} catch(e) {t.error=String(e);}
+        write(join(dir,scene+".json"),t);
+        console.log(channel,scene,t.error||t.failure||t.shots.length);
+      }
+    } catch(e) {
+      write(join(dir,"failure.json"),{meta,error:String(e)});
+    } finally {await browser?.close();}
+  }
+  const receipt=rebuild(root,meta);
+  write(join(root,"receipt.json"),receipt);
+  for(const channel of target.channels) console.log(channel,receipt.channels[channel].totals);
+}
+if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+  const [, ,action,root,arg]=process.argv;
+  if(action==="collect") await collect(root,arg);
+  else {
+    assert.equal(action,"verify");
+    verify(root,JSON.parse(arg));
+  }
 }
