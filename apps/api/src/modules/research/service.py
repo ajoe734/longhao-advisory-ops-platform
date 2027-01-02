@@ -952,8 +952,9 @@ class ResearchWorkbench:
             return current.status
         if value["takeover"]["required"]:
             return "takeover_required"
-        if value["open_issues"]:
-            return "source_insufficient"
+        if pending := value["open_issues"]:
+            # Answers still need confirmation by the raising duty, including before adoption.
+            return "source_insufficient" if issue_log.needs_response(pending) else "review_required"
         if current is None:
             return "original_available"
         if value["review_requirement"]["missing"]:
@@ -985,7 +986,7 @@ class ResearchWorkbench:
         side = {"analyst"} if writer else {kind for kind, role in REVIEW_ROLES.items() if role in principal.roles}
         return [name for name, allowed in (
             ("return_to_source", writer),
-            ("respond_issues", writer and any(row["state"] == "open" for row in value["open_issues"])),
+            ("respond_issues", writer and issue_log.needs_response(value["open_issues"])),
             ("resolve_issues", bool(raised & side) and self._editable(scope)
              and (writer or not value["eligibility"]["own_denial"])),
             ("confirm_takeover", writer and value["takeover"]["required"] and value["selected_version_id"] == current.id),

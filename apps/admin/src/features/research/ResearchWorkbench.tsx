@@ -24,7 +24,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
   const result = useWorkspace(load);
   // The screen keys this workbench by case and actor. Keep the native file input
   // mounted within that boundary across reads, including a failed refresh.
-  const [uploadBase, setUploadBase] = useState<UploadBase | null>(null);
+  const [pinnedBase, setPinnedBase] = useState<UploadBase | null>(null);
   const snapshot = result.state === "ready" ? result.snapshot : null;
   const workspace = snapshot?.value;
   const selected = workspace?.versions.find((row) => row.id === workspace.selected_version_id);
@@ -32,10 +32,12 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     && [401, 403, 404].includes(result.error.status);
   const current = workspace?.report && selected?.id !== workspace.report.current_version_id ? null : snapshot;
   const canKeepDraft = !denied && (!current || current.value.allowed_upload);
+  // Idle uploads follow the latest read. A download (including the original, id null)
+  // or the first edit pins both the document and the case ETag.
+  const uploadBase: UploadBase | null = pinnedBase ?? current;
   useEffect(() => {
-    if (!canKeepDraft) setUploadBase(null);
-    else if (current) setUploadBase((previous) => previous ?? current);
-  }, [canKeepDraft, current]);
+    if (!canKeepDraft && pinnedBase) setPinnedBase(null);
+  }, [canKeepDraft, pinnedBase]);
 
   function reload(message: string, compareFrom = "") {
     setNotice(message);
@@ -55,9 +57,9 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-      if (snapshot) {
+      if (snapshot && canKeepDraft) {
         // A later reference download cannot change the base of an existing edit.
-        setUploadBase((previous) => !previous || previous.editing
+        setPinnedBase((previous) => previous?.editing
           ? previous : { ...snapshot, downloadedVersion: versionId });
       }
     } catch (error) {
@@ -102,7 +104,8 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
             {workspace.preview === null ? <p>原模組目前未提供此文件的合成內容。</p>
               : <pre className="research-preview" tabIndex={0}>{workspace.preview}</pre>}
             {displayedFile && <button type="button" onClick={() => void download(displayedFile, selected?.id)}>下載目前預覽</button>}
-            {selected && <VersionEvidence version={selected} />}
+            {selected && <VersionEvidence version={selected}
+              active={selected.id === workspace.report?.current_version_id && !workspace.closure && workspace.stage !== "closed"} />}
           </section>
         </div>
         {selected && <section className="panel">
@@ -126,17 +129,17 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     {snapshot && workspace?.adoption && !workspace.report && !uploadBase?.editing &&
       <AdoptSourceForm key={workspace.adoption.digest} api={api} source={workspace.adoption}
         decision={workspace.decision} issues={workspace.open_issues} etag={snapshot.etag} onLock={setAdopting}
-        onChanged={(message) => { setAdopting(false); setUploadBase(null); reload(message); }} />}
+        onChanged={(message) => { setAdopting(false); setPinnedBase(null); reload(message); }} />}
     {canKeepDraft && uploadBase && <details className="research-revise" hidden={!current || adopting}
-      open={!workspace?.adoption || uploadBase.editing || !!uploadBase.downloadedVersion || undefined}
-      onChangeCapture={() => { if (!uploadBase.editing) setUploadBase({ ...uploadBase, editing: true }); }}>
+      open={!workspace?.adoption || !!pinnedBase || undefined}
+      onChangeCapture={() => { if (!uploadBase.editing) setPinnedBase({ ...uploadBase, editing: true }); }}>
       <summary>外部編修、上傳新版本與差異（選用）</summary>
       {workspace && <DownloadScope workspace={workspace} />}
       <UploadForm api={api} workspace={uploadBase.value} etag={uploadBase.etag} baseId={uploadBase.downloadedVersion}
-        discard={workspace?.adoption && uploadBase.editing ? () => { setUploadBase(null); reload(""); } : undefined}
+        discard={workspace?.adoption && uploadBase.editing ? () => { setPinnedBase(null); reload(""); } : undefined}
         comparison={{ current, reload: (assetId) => reload("", assetId),
-          accept: (next) => setUploadBase({ ...next, editing: true }) }}
-        onChanged={(message) => { setUploadBase(null); reload(message); }} />
+          accept: (next) => setPinnedBase({ ...next, editing: true }) }}
+        onChanged={(message) => { setPinnedBase(null); reload(message); }} />
     </details>}
     {current && selected && workspace && workspace.allowed_reviews.length > 0 &&
       <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
@@ -171,10 +174,10 @@ function Origin({ workspace }: { workspace: Workspace }) {
   </dl>;
 }
 
-function VersionEvidence({ version }: { version: Revision }) {
+function VersionEvidence({ version, active }: { version: Revision; active: boolean }) {
   return <>
     <p><strong>v{version.version_number}</strong> · {time(version.created_at)} · {stateLabels[version.state] ?? version.state}</p>
-    {version.publication_scope_pending && <p role="status">發布範圍待整合驗證，此版可編修及覆核。</p>}
+    {active && version.publication_scope_pending && <p role="status">發布範圍待整合驗證，此版可編修及覆核。</p>}
     {!version.publication_scope_pending && version.decision_scope && <p role="status">正式簽章包已固定決策事件 {version.decision_scope.event_id}、Portfolio {version.decision_scope.portfolio_ref} 與對客範圍；實質變更須重新覆核。</p>}
     <details>
       <summary>訊號、版次與覆核證據</summary>

@@ -195,6 +195,49 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     assert.ok(await page.getByRole("button", { name: /確認簽署/ }).isDisabled());
     await fits("S07.2");
     assert.deepEqual(posts, [`/api/v1/report-versions/${versionId}/freeze`, signPath, queryPath]);
+
+    // A separate returned draft. Exercise the real command, refreshed summary and history selector.
+    const returnedId = uid(13), returnedPath = `/api/v1/review-cases/${returnedId}`;
+    const issue = workspace.resolved_issues[0];
+    let answered = false;
+    await page.route(url => url.pathname === returnedPath || url.pathname.startsWith(returnedPath + "/"), route => {
+      const request = route.request();
+      const { pathname, searchParams } = new URL(request.url());
+      if (pathname === returnedPath) {
+        return route.fulfill({ json: { ...answer(`/api/v1/review-cases/${caseId}`, state), id: returnedId } });
+      }
+      const submitting = request.method() === "POST";
+      if (submitting) {
+        assert.equal(pathname, returnedPath + "/issue-responses");
+        assert.equal(request.headers()["if-match"], '"11"');
+        assert.deepEqual(request.postDataJSON(), { responses: [{ issue_id: issue.id, response: "已於第 2 行補入" }] });
+        answered = true;
+      } else if (pathname !== returnedPath + "/research-workbench") return route.fallback();
+      const history = searchParams.get("version_id") === draftId;
+      return route.fulfill({ status: submitting ? 201 : 200, headers: { ETag: history ? '"100000000000000012"' : answered ? '"12"' : '"11"' },
+        json: { ...workspace, review_case_id: returnedId, stage: answered ? "review_required" : "source_insufficient",
+          case_version: answered ? 6 : 5, selected_version_id: history ? draftId : versionId, allowed_upload: !history,
+          versions: [revision(versionId, 2, { state: "draft", reviews: [], publication_scope_pending: true }), workspace.versions[1]],
+          allowed_actions: history ? [] : [...workspace.allowed_actions, ...(answered ? [] : ["respond_issues"])],
+          signing: null, resolved_issues: [],
+          open_issues: [{ ...issue, state: answered ? "answered" : "open", rounds: issue.rounds.slice(0, answered ? 2 : 1) }] } });
+    });
+    await page.goto(`https://synthetic.invalid/admin/?as=analyst-signer#/reviews/${returnedId}`);
+    await bench.getByLabel("回覆與變更位置").fill("已於第 2 行補入");
+    await bench.getByRole("button", { name: "送回覆核" }).click();
+    const summary = bench.locator(".research-brief");
+    await summary.getByText("已回覆，待原提出職務確認", { exact: true }).waitFor();
+    assert.ok(answered);
+    assert.equal(await summary.locator("dd").nth(2).textContent(), "專業覆核");
+    assert.match(await summary.locator("dd").nth(3).textContent(), /確認.*退回/);
+    assert.equal(await bench.getByRole("button", { name: "送回覆核" }).count(), 0);
+    assert.equal(await bench.getByText("基底版本過舊").count(), 0);
+    assert.ok(await bench.getByLabel("編修文件").isEnabled());
+    await fits("S06.1-answered");
+    await bench.getByLabel("查看報告版本").selectOption(draftId);
+    await bench.getByText(/目前檢視歷史版本 v1/).waitFor();
+    assert.equal(await bench.getByText(/此版可編修及覆核/).count(), 0);
+    await fits("S06.1-history");
     assert.deepEqual(failures, []);
   });
 }

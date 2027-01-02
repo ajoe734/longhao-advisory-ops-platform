@@ -2082,3 +2082,79 @@ pytest 使用主庫 `.venv`，`PYTHONPATH=.:apps/api/src`，合成供應商與�
 - 14 個 Node 略過都需要 hosted Chrome，其中 2 例是研究與簽署的 1440×900 與 1280×800 畫面。
 - PostgreSQL 與 RLS、完整 CI、合併後的 `operational_acceptance_sha` 與 `ux_v5_acceptance_report`。
 - 正式簽署供應商。合成供應商的結果不代表正式供應商通過。
+
+## #681 驗收退修 D1–D3（UC-06-C、UC-06-B-E02）
+
+Antigravity2 於 2027-01-02 退回驗收請求 `48239dbdb1754aecb3c5f46d16d2ceda`。前一候選 `e6a2357f287780886eb1893ff7bb010e08d29410` 合併成 `7038daa9aab7cccf21764dd733e3baec71106b9c`。原件來自 [Windows 53216566590 第一次執行](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53216566590)，包括兩端的 `answer`、`irrelevant`、`closed`、`takeover`、`scope`。該批只用來定位舊問題。
+
+### 接回與比對
+
+- 此分支由 `dev@a862e8e7b8a7feaef4324c571fd0a33d3119e39c` 新建。接手時只有 Codex 在本卡執行。原 Claude 工作樹已不在磁碟及工作樹清單，無從確認當時是否有未提交的修改。
+- 本地與遠端 `claude/ux5-research` 均保留在 `bfbc0361b3a775b5fa6f165b7f766cb887a4f48d`。因 #681 壓縮合併，`git merge --ff-only bfbc0361` 拒絕快轉，`git merge origin/dev` 已是最新版。以下核對確認原提交已經由 #681 交付，不重播舊提交。
+
+```bash
+git merge-base --is-ancestor bfbc0361 e6a2357f
+git merge-base --is-ancestor 7038daa9 a862e8e7
+test "$(git merge-tree --write-tree 7038daa9^ e6a2357f)" = "$(git rev-parse 7038daa9^{tree})"
+git diff --name-only 7038daa9^ 7038daa9 | xargs git diff --exit-code e6a2357f a862e8e7 --
+```
+
+以上核對均為 exit 0。合併樹為 `db8ff090bd9d72afdc3f91e68bd6edf8c1509600`，#681 的 89 個檔案在原候選、受驗版與本輪基準一致。
+
+### 逐項證據
+
+原有子流程、例外及畫面差異表見本文開頭。本輪只補下列差異。測試先行提交 `8b617e60edeccfc073c75b5e6b8cbc167bd1708f`（API）及 `a972f552736b3c9657f0b217ae0053023acc5368`（工作頁）都保留原產品碼。產品修正截止 `a805baee93008f6f19db4c0d0f28ec771bc9be30`，Chrome 測試在 `52c951cd56de4db979b680e6a38b1f7b40a9e39c`。最終候選完整 SHA 以 PR head 與同版 handoff 為準。
+
+| 項目 | 原始碼依據和修正 | 修前輸出與修後結果 | 驗證與限制 |
+| --- | --- | --- | --- |
+| D1，S06.1 退修步驟 3–4 | `56cd02ea` 在 `research/issues.py` 的 `needs_response` 供 `service.py` 的 `_stage`、`_case_actions` 共用。仍有 open 時由承辦分析師回覆。全數 answered 時沿用 review_required。前端 `view.ts` 的 `workStage` 與 `ResearchPanels.tsx` 的 `WorkSummary` 依 open_issues 的 raised_as 列出去重的職務。原有停止、接手及簽署狀態優先。 | A 的兩案原為 source_insufficient。B 的第 24 案重現「來源不足／承辦分析師」，第 4、17、18、23 案顯示一般第二覆核。修後回到專業、法遵或分析師原提出職務。部分回覆仍可補答，全部回覆後不得重送，無權者不可確認，自提可退回同一題。 | A、B、C。原提出職務取自問題紀錄，補件負責對象 responsible_role 不等同確認職務。授權仍由正式服務判定。 |
+| D2，S06.1 結案及歷史版 | `f89624a1` 在 `ResearchWorkbench.tsx` 將現行版 ID、closure 與 stage 一起核對，僅未結案的現行版由 `VersionEvidence` 顯示待整合的編修提示。 | B 第 7、20、25、26 案原仍顯示「發布範圍待整合驗證，此版可編修及覆核。」修後皆不顯示，採用原稿所建的現行草稿仍有提示。 | B、C，含單獨 closure、單獨 closed、未解題與終態並存。 |
+| D3，S06.1／S06.2 閒置基底 | `a805baee` 在 `ResearchWorkbench` 使用 pinnedBase，首次更動或成功下載才固定，閒置時直接用 current。保留 `UploadForm` 的 ETag 與版本比對。原稿下載的版次 ID 為 null，仍屬已下載。 | B 第 27–29 案原在 issue-responses、takeover-confirmation 後顯示「基底版本過舊 … 基底 v1 ／ 目前 v1」，publication-scope 後為 v1 ／ v2。修後均可送出，實際 If-Match 為 `"12"`，依序送 v1、v1、v2 及對應訊號。 | A、B。已改摘要、已下載目前預覽、原稿或歷史稿仍鎖住舊基底。412 及 RESEARCH_BASE_MISMATCH 須先比較再重新套入，禁止直接覆寫。 |
+| operational_acceptance_sha | 需新合併 SHA | 待獨審、完整 CI、合併後在固定版本重驗 | 未登錄。 |
+| ux_v5_acceptance_report | 需同版 Chrome、Edge 原件與報告 | 待同版重收並由 Antigravity2 核對全部相關截圖 | 未登錄。舊的 Edge 有 41 張僅經前任 owner 查看。 |
+
+### 可重跑命令
+
+使用 Python 3.12 的專案虛擬環境、Node 22.23.5 及既有 admin 相依套件。A 走掛載的 FastAPI 與合成身分。B 用 JSDOM 執行正式工作頁與用戶端，模擬 HTTP 回覆、原生檔案及儲存下載的瀏覽器邊界。A、B 可在上列測試先行版與修正版分別重跑。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+run_research_tests() {
+  python3 -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider -q --tb=short "$@"
+}
+# A
+run_research_tests qa/test_ux_v5_research.py tests/modules/research/test_ux5_review_subflow_behavior.py -k 'answered_issues_return or analyst_adjudicates_existing or analyst_returns_an_unadopted or gap_g5_return or stale_base_conflict'
+# B
+node --test tests/modules/research/ux5-{research-page,upload-recovery}.test.mjs
+# C
+node --test --test-name-pattern='reviewer confirms|analyst adjudicates|answered return|earlier source_insufficient|sends the answers|the page opens' tests/modules/research/ux5-research-page.test.mjs
+node --test --test-name-pattern='not adopting|historical preview|a stop in|assigned analyst rechecks' tests/modules/research/ux5-{research-page,adopt-source}.test.mjs
+# D
+run_research_tests -p tests.modules.research.lock_trace qa/test_ux_v5_research.py tests/modules/research/test_ux5_review_subflow_behavior.py tests/modules/research/test_ux5_upload_recovery.py -k 'test_uc06 or test_uc07 or test_analyst_adjudicates or history_cannot or test_ux5_upload_recovery'
+# E，分兩個行程
+run_research_tests tests/modules/agora_review/test_{contract_worker_http,round2_review_regressions,security_automation,uat,ui_contract,ux5_agora_review_host}.py
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+# F
+node --test --test-concurrency=2 tests/modules/research/*.test.mjs tests/modules/report_signature/*.test.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs apps/admin/tests/research-layout.test.mjs
+node --check apps/admin/tests/research-layout.test.mjs
+apps/admin/node_modules/.bin/tsc -b apps/admin --noEmit
+npm run build --prefix apps/admin
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_sql.py
+python3 scripts/validate_docs.py
+git diff --check a862e8e7...HEAD
+```
+
+| 檢查 | 實際結果 |
+| --- | --- |
+| A | 原產品碼加 `8b617e60` 的 QA，exit 1，2 敗、3 過、247 未選。兩處均為 `AssertionError: assert 'source_insufficient' == 'review_required'`。修後 `56cd02ea` exit 0，5 過、247 未選。 |
+| B | `a972f552` exit 1，32 過、12 敗、0 略過。相同命令在 `a805baee` exit 0，44 過、0 敗、0 略過。失敗序號及文字見上表。 |
+| C | `56cd02ea` 的退修頁 7 過，`f89624a1` 的結案、歷史與未結案原稿 5 過，均 exit 0。 |
+| D | `56cd02ea` 的後端與 QA，61 過、195 未選，97 組鎖序 0 成環，exit 0。後續只改前端、前端測試與本文。 |
+| E | `52c951cd` 初次合跑因兩套同名 conftest 匯入衝突，收集 5 錯，exit 2。依專案慣例分行程後 M06 89 過（含測試套件的拋棄式 PostgreSQL host fixture），M07 74 過，均 exit 0。 |
+| F | `52c951cd` 的 Node 378 過、0 敗、2 略過，exit 0。Chrome 1440×900 與 1280×800 僅語法檢查通過，新增回覆後頁首、上傳可用及歷史唯讀檢查待 hosted CI。TypeScript、建置、契約 374 操作、產生器一致性、SQL 語法 14 檔 2819 敘述均 exit 0。Vite 提醒 JS 分塊大於 500 kB。 |
+
+本輪沿用 ResearchWorkbench、ResearchIssue 與既有字串列舉，沒有事件、資料表、migration、授權、簽署或發布變更。保留 #798 的共用檔和交付測試。V1 同租戶可見範圍未核可。正式供應商、BIZ-RES-01 與 BIZ-SIG-01 仍待核定。完整 CI、資料庫隔離及新版雙瀏覽器外部驗收仍待執行。
+
+[會員流程報告 #797](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/797) 的 G5 指向 [UX5-MEMBER 的 UC-10-A-E01／S10.1](../../../project/ux-v5-workpackets/UX5-MEMBER.md)。其失敗位置為決策收件匣的 `DecisionDetails` 未掛載 M06 的 `RevisionCompare`。`ReviewWorkspaceScreen` 的 Servant 投影另有空 revisions，屬不同入口。已回報由 MEMBER 與 DECISION 協調，本輪不更動兩處或代驗 S10.1。

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ResearchProblem } from "./api";
-import type { AttachmentRole, Disposition, IssueCategory, IssueOwner, IssueSide, ReviewType, Snapshot, Stage, Topic } from "./api";
+import type { AttachmentRole, Disposition, IssueCategory, IssueOwner, IssueSide, ReviewType, Snapshot, Stage, Topic, Workspace } from "./api";
 
 export const reviewLabels: Record<ReviewType, string> = { professional: "專業覆核", compliance: "法遵覆核" };
 export const dispositionLabels: Record<Disposition, string> = {
@@ -19,7 +19,7 @@ export const attachmentRoles: Record<AttachmentRole, string> = {
   internal_source: "內部來源", common_research: "共用正式研究", member_private: "本人私密補充",
 };
 /** What S06.1 shows first, who acts next and what they do. */
-export const stages: Record<Stage, { label: string; owner: string; next: string }> = {
+const stages: Record<Stage, { label: string; owner: string; next: string }> = {
   original_available: { label: "原稿可用", owner: "承辦分析師", next: "核對後直接採用原稿" },
   source_insufficient: { label: "來源不足", owner: "承辦分析師", next: "逐項回覆退修問題" },
   review_required: { label: "需第二覆核", owner: "指定覆核人", next: "完成必要覆核" },
@@ -33,6 +33,19 @@ export const stages: Record<Stage, { label: string; owner: string; next: string 
   eligibility_blocked: { label: "資格／衝突阻擋", owner: "研究主管", next: "改派合格分析師" },
   closed: { label: "已結束", owner: "無", next: "無待辦" },
 };
+
+export function workStage({ stage, closure, open_issues: issues = [] }: Workspace) {
+  if (closure) return stages.closed;
+  if (!stage) return null;
+  // The next duty is the same for all viewers. Only the server grants actions to the current actor.
+  if ((stage === "review_required" || stage === "source_insufficient") && issues.length) {
+    if (issues.some(issue => issue.state === "open")) return stages.source_insufficient;
+    const owners = new Set(issues.map(issue => issueSides[issue.raised_as]));
+    return { label: issueStates.answered, owner: [...owners].join("、"), next: "逐項確認補件，未解決則退回同一問題" };
+  }
+  return stages[stage];
+}
+
 export const denialLabels: Record<string, string> = {
   RESEARCH_INSTRUMENT_CONFLICT: "您已揭露與本標的相關的利益衝突，尚未解除。",
   RESEARCH_DUTY_INACTIVE: "您目前沒有有效的研究職務。",

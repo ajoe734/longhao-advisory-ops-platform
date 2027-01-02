@@ -67,6 +67,7 @@ async function mount(t, first, answer = () => Response.json(workspace(), { heade
   return server;
 }
 const page = () => document.body.textContent;
+const brief = () => Object.fromEntries([...document.querySelectorAll(".research-brief div")].map(row => [row.firstChild.textContent, row.lastChild.textContent]));
 const button = text => [...document.querySelectorAll("button")].find(b => b.textContent === text);
 const labelled = text => [...document.querySelectorAll("label")].find(l => l.textContent.startsWith(text))?.querySelector("input, select, textarea");
 const settle = () => act(async () => { await new Promise(done => setTimeout(done)); });
@@ -86,9 +87,9 @@ async function type(target, value) {
 
 test("the page opens with object, state, owner, next step, deadline and data time", async t => {
   await mount(t, workspace());
-  const brief = Object.fromEntries([...document.querySelectorAll(".research-brief div")].map(row => [row.firstChild.textContent, row.lastChild.textContent]));
-  assert.deepEqual(Object.keys(brief), ["物件", "狀態", "負責人", "下一步", "期限", "資料時點"]);
-  assert.deepEqual([brief["物件"], brief["狀態"], brief["負責人"], brief["期限"]], ["合成研究 v1", "需第二覆核", "指定覆核人", "尚未核定"]);
+  const summary = brief();
+  assert.deepEqual(Object.keys(summary), ["物件", "狀態", "負責人", "下一步", "期限", "資料時點"]);
+  assert.deepEqual([summary["物件"], summary["狀態"], summary["負責人"], summary["期限"]], ["合成研究 v1", "需第二覆核", "指定覆核人", "尚未核定"]);
   assert.match(page(), /方向與理由增持 · 合成決策理由/);
 });
 
@@ -106,6 +107,7 @@ test("UC-06-C sends the answers only when every open issue has one", async t => 
   const answered = issue("風險說明", { state: "answered" });
   const server = await mount(t, workspace({ stage: "source_insufficient", allowed_actions: ["respond_issues"], open_issues: [issue("來源"), issue("假設"), answered], resolved_issues: [issue("舊問題", { state: "resolved" })] }));
   assert.match(page(), /退修問題（未解決 3，已解決 1）/);
+  assert.deepEqual([brief().狀態, brief().負責人, brief().下一步], ["來源不足", "承辦分析師", "逐項回覆退修問題"]);
   const fields = document.querySelectorAll(".research-issues textarea");
   assert.equal(fields.length, 2);
   await type(fields[0], "見第 2 頁");
@@ -117,7 +119,11 @@ test("UC-06-C sends the answers only when every open issue has one", async t => 
 
 test("UC-06-C a reviewer confirms each answered issue, or returns the same one again", async t => {
   const own = issue("現金流依據", { state: "answered" }), other = issue("法遵文字", { raised_as: "compliance", state: "answered" });
-  const server = await mount(t, workspace({ allowed_reviews: ["professional"], open_issues: [own, other] }));
+  const server = await mount(t, workspace({ allowed_actions: ["resolve_issues"], allowed_reviews: ["professional"], open_issues: [own, other] }));
+  assert.equal(brief().狀態, "已回覆，待原提出職務確認");
+  assert.equal(brief().負責人, "專業覆核、法遵覆核");
+  assert.match(brief().下一步, /確認.*退回/);
+  assert.ok(!button("送回覆核"));
   await type(labelled("覆核結果"), "approve");
   assert.ok(button("送出覆核").disabled);
   assert.match(page(), /問題未逐項解決前不能確認/);
@@ -170,6 +176,8 @@ test("UC-06-C-E02 not adopting names the consequence, can be cancelled, and ends
   await click(button("不採用並結束研究"));
   assert.deepEqual(server.posts[0].body, { reason: "決策已失效" });
   assert.match(page(), /不採用.*停止 1 個未簽署版本，沒有發布.*理由：決策已失效/);
+  assert.doesNotMatch(page(), /此版可編修及覆核/);
+  assert.deepEqual([brief().狀態, brief().負責人, brief().下一步], ["已結束", "無", "無待辦"]);
   assert.equal(document.querySelector('a[href*="decision-inbox"]').getAttribute("href"), "#/research/candidates/decision-inbox?case=decision");
   assert.ok(!button("送出覆核") && !button("不採用並結束研究") && !button("上傳並建立新版本"));
 });
@@ -275,19 +283,23 @@ test("S06.2 lists what may leave, marks what stays, and puts a changed direction
   assert.match(rows[1], /5：風險低5：風險高/);
 });
 
-test("S06.2 private content is refused by place, and the draft and summary stay", async t => {
-  const server = await mount(t, workspace({ allowed_upload: true, privacy_check: { kinds: ["手機號碼", "會員識別碼"], policy_version: "synthetic-format-1", policy_status: "pending_approval" } }), () => Response.json({ status: 422, code: "RESEARCH_PRIVATE_CONTENT", detail: "共用研究不可含會員個人資料。文件第 2 行：手機號碼。", correlation_id: "ref-2" }, { status: 422 }));
-  assert.match(page(), /共用研究不可含手機號碼、會員識別碼.*synthetic-format-1（待核定）只比對格式/);
+async function submitRevision() {
   const input = document.querySelector('[name="file"]');
   Object.defineProperty(input, "files", { configurable: true, value: [new File(["正文"], "修訂.md")] });
+  await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
   globalThis.FormData = class extends window.FormData {
     constructor(form) { super(form); this.file = form.elements.file?.files[0]; }
     get(name) { return name === "file" ? this.file : super.get(name); }
   };
-  document.querySelector('[name="change_summary"]').value = "補充";
-  document.querySelector('[name="signal_text"]').value = "訊號";
+  await type(input.form.elements.change_summary, "補充");
   await act(async () => input.form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
   await settle();
+}
+
+test("S06.2 private content is refused by place, and the draft and summary stay", async t => {
+  const server = await mount(t, workspace({ allowed_upload: true, privacy_check: { kinds: ["手機號碼", "會員識別碼"], policy_version: "synthetic-format-1", policy_status: "pending_approval" } }), () => Response.json({ status: 422, code: "RESEARCH_PRIVATE_CONTENT", detail: "共用研究不可含會員個人資料。文件第 2 行：手機號碼。", correlation_id: "ref-2" }, { status: 422 }));
+  assert.match(page(), /共用研究不可含手機號碼、會員識別碼.*synthetic-format-1（待核定）只比對格式/);
+  await submitRevision();
   assert.equal(server.posts.length, 1);
   assert.match(page(), /文件第 2 行：手機號碼/);
   assert.equal(document.querySelector('[name="change_summary"]').value, "補充");
@@ -296,8 +308,10 @@ test("S06.2 private content is refused by place, and the draft and summary stay"
 
 for (const resolve of [true, false]) test("analyst adjudicates a reply on an existing report: " + resolve, async t => {
   const own = issue("來源", { raised_as: "analyst", state: "answered", responsible_role: "research_ops" });
-  const server = await mount(t, workspace({ allowed_upload: true, stage: "source_insufficient",
+  const server = await mount(t, workspace({ allowed_upload: true, stage: "review_required",
     allowed_actions: ["resolve_issues", "return_to_source"], open_issues: [own, issue("其他", { state: "answered" })] }));
+  assert.equal(brief().負責人, "承辦分析師、專業覆核");
+  assert.match(brief().下一步, /確認.*退回/);
   const fields = document.querySelectorAll(".research-issues textarea");
   assert.equal(fields.length, 1);
   assert.ok(button("確認本題已解決").disabled);
@@ -329,6 +343,7 @@ test("UC-06-C historical preview cannot change the current case, even with stale
     allowed_actions: ["return_to_source", "not_adopt", "respond_issues"], open_issues: [issue("來源")],
   }));
   assert.match(page(), /目前檢視歷史版本/);
+  assert.doesNotMatch(page(), /此版可編修及覆核/);
   assert.ok(!button("要求補充") && !button("不採用並結束研究"));
   assert.equal(document.querySelectorAll(".research-issues textarea").length, 0);
   assert.deepEqual(server.posts, []);
@@ -343,7 +358,7 @@ test("UC-06-C historical preview cannot change the current case, even with stale
 test("UC-06-C returns the same unanswered concern before adopting a source", async t => {
   const own = issue("營收", { raised_as: "analyst", state: "answered", version_id: null, version_number: null });
   const server = await mount(t, workspace({ report: null, versions: [], selected_version_id: null,
-    stage: "source_insufficient", allowed_upload: true, allowed_actions: ["resolve_issues", "return_to_source"],
+    stage: "review_required", allowed_upload: true, allowed_actions: ["resolve_issues", "return_to_source"],
     open_issues: [own, issue("他人", { state: "answered" })] }));
   const choices = labelled("對應問題");
   assert.deepEqual([...choices.options].map(option => option.value), ["", "營收"]);
@@ -373,3 +388,95 @@ test("UC-06-D frozen compliance conflict stops navigation and explains recovery"
   assert.ok(document.querySelector('a[href="#/report-versions/v2/sign"]'));
   assert.equal(server.posts.length, 0);
 });
+
+test("UC-06-C an analyst's own answered return goes back to that analyst before adoption", async t => {
+  await mount(t, workspace({ report: null, versions: [], selected_version_id: null, allowed_upload: true,
+    allowed_actions: ["resolve_issues", "return_to_source"],
+    open_issues: [issue("營收", { state: "answered", raised_as: "analyst", version_id: null, version_number: null })] }));
+  assert.deepEqual([brief().狀態, brief().負責人], ["已回覆，待原提出職務確認", "承辦分析師"]);
+  assert.match(brief().下一步, /確認.*退回/);
+  assert.ok(!button("送回覆核") && button("要求補充"));
+});
+
+test("UC-06-C an earlier source_insufficient snapshot with all answers still names the original reviewer", async t => {
+  await mount(t, workspace({ stage: "source_insufficient", allowed_upload: true, allowed_actions: ["return_to_source"],
+    open_issues: [issue("營收", { state: "answered" }), issue("獲利", { state: "answered" })] }));
+  assert.deepEqual([brief().狀態, brief().負責人], ["已回覆，待原提出職務確認", "專業覆核"]);
+  assert.ok(!button("送回覆核") && !button("確認本題已解決"));
+});
+
+for (const stop of [{ stage: "closed" }, { closure: { status: "source_ended", effective_at: at, stopped_version_ids: [] } }]) {
+  test("S06.1 a stop in " + Object.keys(stop)[0] + " takes priority over answered issues and pending scope", async t => {
+    await mount(t, workspace({ ...stop, open_issues: [issue("來源", { state: "answered" })] }));
+    assert.doesNotMatch(page(), /此版可編修及覆核/);
+    assert.equal(brief().下一步, "無待辦");
+  });
+}
+
+for (const command of ["issue-responses", "takeover-confirmation", "publication-scope"]) {
+  test("S06.2 idle upload follows " + command + " and submits the new base", async t => {
+    const initial = {
+      "issue-responses": { stage: "source_insufficient", allowed_actions: ["respond_issues"], open_issues: [issue("來源")] },
+      "takeover-confirmation": { stage: "takeover_required", allowed_actions: ["confirm_takeover"], takeover: { required: true } },
+      "publication-scope": { stage: "scope_required", allowed_publication_scope: true },
+    }[command];
+    const next = command === "publication-scope" ? 2 : 1;
+    const after = workspace({ allowed_upload: true, case_version: 8,
+      report: { id: "report", title: "合成研究", current_version_id: "v" + next }, selected_version_id: "v" + next,
+      versions: next === 2 ? [version(2, { publication_scope_pending: false }), version(1)] : [version(1)],
+      open_issues: command === "issue-responses" ? [issue("來源", { state: "answered" })] : [] });
+    const server = await mount(t, workspace({ allowed_upload: true, ...initial }), () => {
+      server.value = after;
+      server.etag = '"12"';
+      return Response.json(after, { status: 201, headers: { ETag: server.etag } });
+    });
+    if (command === "issue-responses") {
+      await type(labelled("回覆與變更位置"), "年報第 12 頁");
+      await click(button("送回覆核"));
+    } else if (command === "takeover-confirmation") {
+      await type(labelled("專業判斷"), "重新核對現行版本");
+      await click(button("確認目前版本"));
+    } else {
+      const submit = button("建立正式簽章包");
+      for (const [name, value] of Object.entries({ rationale: "核對受眾", policy_id: "12345678-1234-4123-8123-123456789abc",
+        policy_version: "1", service_codes: "SYNTHETIC_RESEARCH", restriction_policy_version: "1", signal_text: "訊號2" })) {
+        await type(submit.form.elements[name], value);
+      }
+      await click(submit);
+    }
+    const route = command === "publication-scope" ? "research-versions/v1/publication-scope" : command;
+    assert.deepEqual(server.posts.map(p => [p.url, p.etag]), [["/review-cases/case/" + route, '"11"']]);
+    assert.doesNotMatch(page(), /基底版本過舊|他人已修改此物件/);
+    assert.ok(!labelled("編修文件").matches(":disabled"));
+    if (command === "issue-responses") {
+      assert.deepEqual([brief().狀態, brief().負責人], ["已回覆，待原提出職務確認", "專業覆核"]);
+      assert.ok(!button("送回覆核"));
+    }
+    await submitRevision();
+    const upload = server.posts[1];
+    assert.deepEqual([upload.url, upload.etag, upload.body.base_version_id, upload.body.signal_text],
+      ["/review-cases/case/research-versions", '"12"', "v" + next, "訊號" + next]);
+  });
+}
+
+for (const start of ["修改摘要", "下載目前預覽", "下載原研究文件"]) {
+  test("UC-06-B-E02 keeps the actual base after " + start, async t => {
+    const server = await mount(t, workspace({ allowed_upload: true }));
+    if (start === "修改摘要") {
+      await type(labelled(start), "保留我的摘要");
+    } else {
+      // jsdom cannot save a native download.
+      t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
+      await click(button(start));
+    }
+    server.value = workspace({ allowed_upload: true, selected_version_id: "v2",
+      report: { id: "report", title: "合成研究", current_version_id: "v2" }, versions: [version(2), version(1)] });
+    server.etag = '"12"';
+    await type(labelled("比較基準"), "source");
+    assert.match(page(), /基底版本過舊/);
+    assert.match(page(), start === "下載原研究文件" ? /基底 原稿.*目前 v2/ : /基底 v1.*目前 v2/);
+    if (start === "修改摘要") assert.equal(labelled(start).value, "保留我的摘要");
+    assert.ok(labelled("編修文件").matches(":disabled"));
+    assert.equal(server.posts.length, 0);
+  });
+}
