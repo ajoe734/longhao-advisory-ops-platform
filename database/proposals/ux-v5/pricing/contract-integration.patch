@@ -1,0 +1,370 @@
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 30bf901..3366eb7 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -1027,7 +1027,8 @@ op('M02','get','/subscriptions/applications/{application_id}','get_subscription_
+ op('M02','post','/subscriptions/applications/{application_id}/activation-sync/retry','retry_subscription_activation','SubscriptionActivationRetry','SubscriptionProgress','來源確認未執行且權益仍有效時，以原開通事件重送一次','contract_operator',status=202,etag=False)
+ subscription_plan = enum('model_signal','standard_member','dedicated_member')
+ subscription_check = enum('pending','passed','failed')
+-add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
++add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U),
++    'accepted_quote':nullable(obj({'id':U,'version':POS},desc='客戶已同意的固定報價及其文件版本。費用、期間與服務由伺服器依該版本取得，不收請求中的金額。一份同意只開一個申辦。'))},['plan_id'])
+ add('SubscriptionRevision',{'plan_id':subscription_plan,'handoff_id':nullable(U)},['plan_id'])
+ add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80),
+     'event_ref':{**string('申辦進度所示的原開通事件。若與目前權益不符，回傳 409 並要求重新查詢。',128),'minLength':1}},['reason_code'])
+@@ -1074,6 +1075,145 @@ add('SubscriptionWorkItem',{
+ add('SubscriptionWorkPage',{'items':arr(ref('SubscriptionWorkItem'),0,200),
+     'counts':obj({name:{'type':'integer','minimum':0} for name in subscription_views}),'as_of':T,'next_cursor':nullable(U)})
+ 
++# UC-13 fixed quotes, service plans and internal assessment. Requests carry references only. Prices, policies,
++# decisions and receipts are read from their own originals, so no amount or approval can be sent in.
++pricing_time = {'type':'string','format':'date-time','description':'RFC3339，含時區位移。'}
++pricing_ref = {'type':'string','minLength':1,'maxLength':128,'pattern':'^[A-Za-z0-9._:-]+$'}
++pricing_text = string(maxlen=2000)
++pricing_interval = enum('month','year','one_time')
++pricing_relation = enum('parallel','replace','next_term')
++pricing_currency = {'type':'string','pattern':'^[A-Z]{3}$'}
++pricing_create = [{'in':'header','name':'If-Match','required':True,'schema':{'type':'string','const':'"0"'},'description':'建立時只接受強 ETag "0"。'}]
++pricing_version = [{'$ref':'#/components/parameters/IfMatch'}]
++pricing_revision = [{'in':'header','name':'If-Match','required':True,'schema':{'type':'string','pattern':'^"[A-Za-z0-9._:-]{1,128}"$'},
++    'description':'工作區所示的評估來源版次。來源已更新回 412，須重新讀取。'}]
++pricing_reads = [400,401,403,404,422,503]
++pricing_writes = [400,401,403,404,409,412,415,422,428,503]
++pricing_staff = 'sales,sales_supervisor'
++
++op('M02','get','/pricing/workspaces/{opportunity_id}','read_pricing_workspace',None,'PricingWorkspace',
++   '從原業務機會讀取方案、內部評估與固定報價工作區','sales,sales_supervisor,contract_operator',codes=pricing_reads,etag=False,
++   description='業務限本人承辦。契約作業員只取得報價區，不含授權帶、評估與內部理由。單一來源失敗列在 unavailable，不影響其他區。')
++op('M02','get','/pricing/plans/{plan_id}','read_service_plan',None,'PricingPlan','讀取服務方案版本、核准、容量與歷史',pricing_staff,codes=pricing_reads)
++for oid, role, request, summary in (
++    ('create_service_plan','sales','PricingTermsRef','依公司建檔原件建立方案草案'),
++    ('edit_service_plan','sales','PricingTermsRef','依公司建檔原件修改未送核的草案'),
++    ('revise_service_plan','sales','PricingTermsRef','依公司建檔原件建立修訂版，已成立契約仍引用原版'),
++    ('submit_service_plan','sales','PricingPlanSubmission','內容、成本、容量與契約依據齊備後送核准'),
++    ('decide_service_plan','sales_supervisor','PricingEvidenceRef','依核決原件核准或退回指定版本'),
++    ('suspend_service_plan','sales_supervisor','PricingEvidenceRef','依核決原件暫停新承接，不影響既有契約'),
++    ('resume_service_plan','sales_supervisor','PricingEvidenceRef','依核決原件恢復承接')):
++    op('M02','post','/pricing/plans/{plan_id}/'+oid,oid,request,'PricingPlanReceipt',summary,role,
++       status=201 if oid=='create_service_plan' else 200,cas=oid!='create_service_plan',codes=pricing_writes,
++       extra_params=pricing_create if oid=='create_service_plan' else [])
++op('M02','get','/pricing/opportunities/{opportunity_id}/assessment','read_pricing_assessment',None,'PricingAssessment','讀取同期間的原價與提案內部試算',
++   pricing_staff,codes=pricing_reads+[412,428],etag=False,extra_params=pricing_revision,
++   description='試算不是報價、收入或業績。用途未涵蓋商業評估時不回傳數值。')
++op('M02','post','/pricing/opportunities/{opportunity_id}/assessment','save_pricing_assessment','PricingAssessmentSave','PricingAssessmentSaved','保存本次試算的選擇，不改價、不送客',
++   pricing_staff,codes=pricing_writes,etag=False,extra_params=pricing_revision)
++for suffix, oid, role, request, summary in (
++    ('','create_quote','sales','PricingQuoteCreate','為原機會建立第一版固定報價'),
++    ('/revisions','revise_quote','sales','PricingTermsRef','依公司建檔原件提出新版本'),
++    ('/decisions','decide_quote','sales_supervisor','PricingEvidenceRef','由提案人以外的主管核准、退回或撤回此版'),
++    ('/send','send_quote','contract_operator','PricingDigestRef','將核准版交既有 LegendFlow 流程，只交付一次'),
++    ('/receipts','receive_quote_receipt','legendflow_adapter','PricingEvidenceRef','登錄已驗證的送達與客戶決定原件')):
++    op('M02','post','/pricing/quotes/{quote_id}'+suffix,oid,request,'PricingQuoteReceipt',summary,role,
++       'service' if role=='legendflow_adapter' else 'staff',201 if not suffix else 200,bool(suffix),codes=pricing_writes,
++       extra_params=[] if suffix else pricing_create)
++op('M02','get','/pricing/quotes/{quote_id}','read_quote',None,'PricingQuote','讀取報價的內部版本與歷史',pricing_staff,codes=pricing_reads,
++   extra_params=[{'in':'query','name':'version','required':False,'schema':POS,'description':'歷史狀態版，省略時讀最新。'}])
++op('M02','get','/pricing/quotes/{quote_id}/preview','preview_quote',None,'PricingQuotePreview','核對收件人與對客完整條件','contract_operator',codes=pricing_reads+[409],etag=False)
++op('M02','get','/pricing/quotes/{quote_id}/acceptance','check_accepted_quote',None,'PricingQuoteAcceptance','重查客戶同意與申辦尚缺條件','contract_operator',
++   codes=pricing_reads+[412,428],extra_params=pricing_version,description='同意不等於契約生效或已付款。查詢不建立申辦、契約、應收或權益。')
++
++pricing_status = enum('internal_simulation','policy_unavailable','pending_approval','scheduled','awaiting_customer','delivery_requested','accepted','rejected',
++    'unknown','conflict','returned','withdrawn','expired')
++pricing_outcome = enum('sent','delivered','read','unknown','accepted','rejected')
++pricing_block = {**string('穩定代碼，方案條件不符時後接欄位名稱。',300)}
++pricing_impact = enum('no_application','application_review','application_closed','contract_review','verify_before_action')
++pricing_conditions = arr(enum('signature','kyc','suitability','business_clearance','company','payment','contract','application','unknown'),0,9)
++pricing_hold = enum('reply_unknown','delivery_unknown','contract_exists','application_unknown','application_open','accepted_open')
++pricing_fields = arr(string(maxlen=80),0,40)
++pricing_diff = arr(obj({'field':string(maxlen=80),'before':pricing_text,'after':pricing_text}),0,40)
++pricing_document = {'quote_id':U,'version':POS,'service_code':string(maxlen=80),'service_scope':pricing_text,'fixed_price':ref('Money'),
++    'billing_interval':pricing_interval,'relationship':pricing_relation,'service_start':D,'service_end':D,'start_condition':pricing_text,
++    'withdrawal_condition':pricing_text,'valid_from':pricing_time,'valid_until':pricing_time}
++pricing_application = {'application_conditions':pricing_conditions,'contract_impact':pricing_impact,'application_id':U}
++add('PricingTermsRef',{'terms_ref':pricing_ref})
++add('PricingEvidenceRef',{'evidence_id':pricing_ref})
++add('PricingDigestRef',{'digest':SHA})
++add('PricingPlanSubmission',{})
++add('PricingQuoteCreate',{'opportunity_id':U,'terms_ref':pricing_ref})
++add('PricingAssessmentSave',{'choice':enum('original','proposal','trial'),'version':{'type':'string','minLength':1,'maxLength':10,'description':'已保存筆數的十進位字串，首次為 "0"。'}})
++add('PricingAssessmentSaved',{'version':POS,'choice':enum('original','proposal','trial')})
++add('PricingQuoteReceipt',{'quote_id':U,'version':POS,'number':POS,'digest':SHA,'status':pricing_status})
++add('PricingQuoteDocument',pricing_document,d='客戶看到的固定條件。version 是條件版，不是狀態版。')
++add('PricingQuotePreview',{'customer_id':U,**pricing_document})
++add('PricingQuoteAcceptance',{'quote_id':U,'version':POS,'accepted':B,'status':pricing_status,'blocked':pricing_block,**pricing_application},
++    ['quote_id','version','accepted','status'])
++add('PricingPeriodConflict',{'status':enum('overlap','break','unknown'),'relationship':enum('replace','next_term'),'preceding_service_end':nullable(D),
++    'service_start':D,'affected_start':nullable(D),'affected_end':nullable(D),'affected_days':nullable(POS),'fee_impact':enum('pending_approval')})
++add('PricingQuote',{'quote_id':U,'version':POS,'number':POS,'digest':SHA,'review':nullable(enum('approve','return')),'reason':nullable(pricing_text),
++    'withdrawn':B,'returned_fields':pricing_fields,'status':pricing_status,'changes':pricing_fields,'delivery_requested':B,
++    'clarifications':arr(obj({'version':POS,'evidence_id':pricing_ref}),0,200),'diff':pricing_diff,'customer_reason':nullable(pricing_text),
++    'receipts':arr(pricing_outcome,0,500),'period_conflict':ref('PricingPeriodConflict'),**pricing_application},
++    ['quote_id','version','number','digest','review','reason','withdrawn','status','changes','delivery_requested','clarifications','receipts'])
++pricing_cost = obj({'category':string(maxlen=80),'amount':DEC,'currency':pricing_currency,'source_ref':pricing_text,'allocation_ref':nullable(pricing_text)})
++add('PricingPlanTerms',{'name':string(maxlen=200),'service_code':string(maxlen=80),'offer_version':string(maxlen=40),
++    **{name:nullable(pricing_text) for name in ('service_scope','frequency','service_hours','response_scope','response_time','suitability_requirement','required_data',
++        'capacity_unit','capacity_source_ref','waitlist_rule','suspension_condition','package_version_id','contract_template_ref','contract_start_condition',
++        'payment_condition','activation_condition','relationship_terms','consent_method')},
++    'amount':nullable(DEC),'currency':nullable(pricing_currency),'billing_interval':nullable(pricing_interval),'tax_mapping_version':nullable(string(maxlen=40)),
++    'costs':arr(pricing_cost,0,100),'capacity_limit':nullable(POS),'term_months':nullable(POS),'relationship':nullable(pricing_relation),
++    'effective_from':nullable(pricing_time),'valid_until':nullable(pricing_time)},d='null 表示尚未核定，不是預設值。')
++pricing_plan_status = enum('draft','pending_approval','returned','superseded','expired','suspended','scheduled','source_unavailable','capacity_insufficient','effective')
++pricing_capacity = obj({'committed':{'type':'integer','minimum':0},'overloaded':B,'next_available_on':nullable(D),'observed_at':pricing_time,'valid_until':pricing_time})
++pricing_review = obj({'actor_id':U,'decided_at':pricing_time,'reason':nullable(pricing_text)})
++pricing_plan_ops = enum('create_service_plan','edit_service_plan','revise_service_plan','submit_service_plan','decide_service_plan','suspend_service_plan','resume_service_plan')
++add('PricingPlan',{'plan_id':U,'version':POS,'number':POS,'digest':SHA,'terms':ref('PricingPlanTerms'),
++    'changes':arr(enum('service','suitability','fee','cost','capacity','contract'),0,6),'status':pricing_plan_status,
++    'history':arr(obj({'aggregate_version':POS,'number':POS,'operation':pricing_plan_ops,'actor_id':U,'evidence_id':nullable(pricing_ref),'occurred_at':pricing_time}),0,500),
++    'as_of':pricing_time,'capacity':pricing_capacity,'gaps':pricing_fields,'review':pricing_review,
++    'selling':obj({'number':POS,'terms':ref('PricingPlanTerms'),'status':pricing_plan_status,'review':pricing_review,'capacity':pricing_capacity},['number','terms','status'],
++        '修訂中仍銷售的生效版。容量不得與修訂版混用。')},
++    ['plan_id','version','number','digest','terms','changes','status','history','as_of'])
++add('PricingPlanReceipt',{'plan_id':U,'version':POS,'number':POS,'digest':SHA,'status':pricing_plan_status})
++pricing_amount = nullable(string('十進位字串，保留來源精度。',4096))
++pricing_forecast = obj({'scenario':obj({'start':D,'end':D,'currency':pricing_currency,'fixed_fee':pricing_amount,'retention_probability':pricing_amount,
++    'costs':arr(obj({'ref':pricing_text,'kind':enum('on_renewal','already_weighted','contact','shared_fixed','other_unconditional'),'amount':pricing_amount}),0,200),
++    'allocation_basis':nullable(pricing_text),'assumptions_version':pricing_text}),'expected_contribution':pricing_amount,'missing_inputs':pricing_fields})
++add('PricingAssessment',{'kind':enum('unknown','authorized'),'case_id':U,'identity_scope':string(maxlen=200),'revision':pricing_ref,'source_version':pricing_ref,
++    'saved_version':{'type':'integer','minimum':0},'saved_choice':nullable(enum('original','proposal','trial')),
++    'result':obj({'mode':enum('internal_simulation'),'policy_version':pricing_text,'original':pricing_forecast,'proposal':pricing_forecast,'delta':pricing_amount,
++        'evidence':obj({'source':enum('verified_customer','self_reported','pool','model','unknown'),'purpose':enum('commercial_assessment'),'as_of':pricing_time})})},['kind'],
++    'unknown 表示沒有可用來源，不可用模型池績效代替。')
++pricing_target = obj({'number':POS,'digest':nullable(SHA),'name':string(maxlen=200),'offer_version':string(maxlen=40),'amount':nullable(DEC),'currency':nullable(pricing_currency),
++    'effective_from':nullable(pricing_time),'valid_until':nullable(pricing_time)})
++add('PricingPlanWork',{'scope':pricing_ref,'id':U,'service_code':string(maxlen=80),'version':{'type':'integer','minimum':0},'summary':pricing_text,
++    'operation':pricing_plan_ops,'reference':pricing_ref,'target':pricing_target},['scope','id','service_code','version','summary'])
++pricing_policy = {'policy':enum('approved','pending'),'band':obj({'approver':string(maxlen=200),'exceeds':B})}
++add('PricingQuoteOption',{'kind':enum('next_term','new_service'),'refused':enum('terms_mismatch'),'unchanged':pricing_fields,'document':ref('PricingQuoteDocument'),
++    'work':obj({'operation':enum('create_quote','revise_quote'),'opportunity_id':U,'terms_ref':pricing_ref,'document':ref('PricingQuoteDocument')},['operation','terms_ref','document']),
++    'diff':pricing_diff,**pricing_policy},['kind'])
++add('PricingQuoteStanding',{'document':ref('PricingQuoteDocument'),'delivery':nullable(enum('queued','unconfirmed','confirmed')),'valid_from':pricing_time,'valid_until':pricing_time,
++    'receipts':arr(obj({'outcome':pricing_outcome,'at':pricing_time}),0,500),'customer_reason':nullable(pricing_text),'blocked':nullable(pricing_block),
++    'clarifications':arr(obj({'version':POS,'evidence_id':pricing_ref,'at':pricing_time,'reason':enum('superseded','withdrawn','expired'),
++        'document':ref('PricingQuoteDocument')}),0,200)},d='所有授權角色都可見的現況，不含內部理由、授權帶、成本與試算。')
++pricing_quote_actions = enum('read_quote','create_quote','revise_quote','decide_quote','preview_quote','send_quote','check_accepted_quote')
++add('PricingWorkspaceQuote',{'blocked':pricing_block,'scope':pricing_ref,'quote_id':U,'actor_type':enum('human'),'allowed_actions':arr(pricing_quote_actions,0,7),'customer_id':U,
++    'current':obj({'quote_id':U,'version':POS,'etag':string(maxlen=20),'number':POS,'digest':SHA}),'status':pricing_status,'standing':ref('PricingQuoteStanding'),
++    'contract_impact':pricing_impact,'application_id':U,'refused':B,'hold':pricing_hold,'returned':obj({'reason':nullable(pricing_text),'fields':pricing_fields}),
++    'options':arr(ref('PricingQuoteOption'),0,100),
++    'work':obj({'operation':enum('decide_quote','send_quote'),'digest':SHA,'evidence_id':pricing_ref,'action':enum('approve','return','withdraw'),
++        'document':ref('PricingQuoteDocument'),'reason':pricing_text,'fields':pricing_fields,'hold':pricing_hold},['operation','digest','document']),**pricing_policy},[])
++add('PricingWorkspace',{'opportunity_id':U,
++    'case':obj({'kind':string(maxlen=80),'state':string(maxlen=80),'service_code':string(maxlen=80),'contact_block':nullable(string(maxlen=80)),
++        'active_services':arr(string(maxlen=80),0,100),'quote_kind':enum('next_term','new_service'),
++        'preceding_contract':nullable(obj({'id':U,'state':nullable(string(maxlen=80)),'service_start':nullable(pricing_time),'service_end':nullable(pricing_time)}))}),
++    'plans':nullable(arr(ref('PricingPlanWork'),0,100)),
++    'assessment':nullable(obj({'allowed':B,'case_id':U,'identity_scope':string(maxlen=200),'revision':pricing_ref,'save':B,'stale':B,'need_only':B},['allowed'])),
++    'quote':nullable(ref('PricingWorkspaceQuote')),'unavailable':arr(enum('plans','assessment','quote'),0,3)})
++
+ # Member-only withdrawal discovery remains available when service display is suspended.
+ op('M02','get','/member-portfolio-workspaces/withdrawable-authorizations','list_member_portfolio_withdrawable_authorizations',None,'MemberWithdrawableAuthorizations','列出本人仍可撤回的資料授權版本','member','customer',etag=False,
+    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
+@@ -2504,6 +2644,8 @@ spending_creates = {oid for oid in spending_writes if oid.startswith('create_')}
+ parameters['PayableCreateIfMatch'] = {**parameters['IfMatch'],'schema':{'type':'string','const':'"0"'},
+                                       'description':'建立時只接受強 ETag "0"。'}
+ parameters['PayableIfMatch'] = {**parameters['IfMatch'],'schema':{'type':'string','pattern':'^"[1-9][0-9]{0,17}"$'}}
++responses['Error415'] = {'description':'只接受單一 application/json 內容。','headers':{'X-Correlation-Id':{'schema':U}},
++                         'content':{'application/problem+json':{'schema':ref('Problem')}}}
+ responses['Error500'] = {'description':'事件契約缺漏或驗證失敗，整筆命令回滾。',
+                          'headers':{'X-Correlation-Id':{'schema':U}},
+                          'content':{'application/problem+json':{'schema':ref('Problem')}}}
+diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
+index 3f9f1b9..398739d 100644
+--- a/config/rbac-matrix.csv
++++ b/config/rbac-matrix.csv
+@@ -373,3 +373,22 @@ M13,list_service_activities,GET,/service-activities,service_agent|service_superv
+ M13,create_service_activity,POST,/service-activities,service_agent,tenant_and_scope,tenant + active contract service + published research
+ M13,record_activity_attendance,POST,/service-activities/{activity_id}/attendance,service_agent,tenant_and_scope,tenant + attendance evidence + current contact consent
+ M13,cancel_service_activity,POST,/service-activities/{activity_id}/cancellation,service_agent,tenant_and_scope,tenant + no recorded attendance
++M02,read_pricing_workspace,GET,/pricing/workspaces/{opportunity_id},sales|sales_supervisor|contract_operator,tenant_and_scope,tenant + assigned opportunity for sales + operator sees quote only
++M02,read_service_plan,GET,/pricing/plans/{plan_id},sales|sales_supervisor,tenant_and_scope,tenant + plan read grant
++M02,create_service_plan,POST,/pricing/plans/{plan_id}/create_service_plan,sales,tenant_and_scope,tenant + company original + expected version
++M02,edit_service_plan,POST,/pricing/plans/{plan_id}/edit_service_plan,sales,tenant_and_scope,tenant + company original + expected version
++M02,revise_service_plan,POST,/pricing/plans/{plan_id}/revise_service_plan,sales,tenant_and_scope,tenant + company original + expected version
++M02,submit_service_plan,POST,/pricing/plans/{plan_id}/submit_service_plan,sales,tenant_and_scope,tenant + company original + expected version
++M02,decide_service_plan,POST,/pricing/plans/{plan_id}/decide_service_plan,sales_supervisor,tenant_and_scope,tenant + supervisor decision original + expected version
++M02,suspend_service_plan,POST,/pricing/plans/{plan_id}/suspend_service_plan,sales_supervisor,tenant_and_scope,tenant + supervisor decision original + expected version
++M02,resume_service_plan,POST,/pricing/plans/{plan_id}/resume_service_plan,sales_supervisor,tenant_and_scope,tenant + supervisor decision original + expected version
++M02,read_pricing_assessment,GET,/pricing/opportunities/{opportunity_id}/assessment,sales|sales_supervisor,tenant_and_scope,tenant + owner or supervisor + commercial assessment purpose
++M02,save_pricing_assessment,POST,/pricing/opportunities/{opportunity_id}/assessment,sales|sales_supervisor,tenant_and_scope,tenant + purpose grant + source revision
++M02,create_quote,POST,/pricing/quotes/{quote_id},sales,tenant_and_scope,tenant + assigned opportunity + approved plan and capacity + company original
++M02,revise_quote,POST,/pricing/quotes/{quote_id}/revisions,sales,tenant_and_scope,tenant + assigned opportunity + no open consent or unresolved delivery
++M02,decide_quote,POST,/pricing/quotes/{quote_id}/decisions,sales_supervisor,tenant_and_scope,tenant + not the proposer + approval band original
++M02,send_quote,POST,/pricing/quotes/{quote_id}/send,contract_operator,tenant_and_scope,tenant + exact approved digest + one delivery
++M02,receive_quote_receipt,POST,/pricing/quotes/{quote_id}/receipts,legendflow_adapter,tenant_and_scope,tenant + verified provider original + service identity
++M02,read_quote,GET,/pricing/quotes/{quote_id},sales|sales_supervisor,tenant_and_scope,tenant + owner or supervisor
++M02,preview_quote,GET,/pricing/quotes/{quote_id}/preview,contract_operator,tenant_and_scope,tenant + approved and current version
++M02,check_accepted_quote,GET,/pricing/quotes/{quote_id}/acceptance,contract_operator,tenant_and_scope,tenant + current consent recheck
+diff --git a/qa/test-catalog.json b/qa/test-catalog.json
+index af1f5a5..af7b965 100644
+--- a/qa/test-catalog.json
++++ b/qa/test-catalog.json
+@@ -2,7 +2,7 @@
+   "schema_version": "1.0.0",
+   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
+   "scope": "all_fourteen_modules",
+-  "module_case_count": 250,
++  "module_case_count": 255,
+   "end_to_end_case_count": 14,
+   "tests": [
+     {
+@@ -7385,6 +7385,160 @@
+         "qa/test_ux_v5_research.py 與模組測試結果",
+         "任務合併 SHA 與 1440×900 瀏覽器驗收"
+       ]
++    },
++    {
++      "id": "UAT-UX5-PRICING-A",
++      "requirement_id": "UC-13-A",
++      "task_id": "UX5-PRICING",
++      "module": "M02",
++      "title": "方案內容、成本、容量與固定費用核准",
++      "given": "公司方案原件與核決為合成替身",
++      "when": "建立、補件、送核、退回、修訂、核准、暫停及恢復",
++      "expected": "缺項停在草案並逐項列出；修訂不改既有契約；超量或暫停時停止新報價",
++      "operation_ids": [
++        "create_service_plan",
++        "edit_service_plan",
++        "revise_service_plan",
++        "submit_service_plan",
++        "decide_service_plan",
++        "suspend_service_plan",
++        "resume_service_plan",
++        "read_service_plan"
++      ],
++      "tables": [
++        "contract.contract"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "方案版本、核定人、成本與容量依據",
++        "既有契約前後讀回"
++      ]
++    },
++    {
++      "id": "UAT-UX5-PRICING-B",
++      "requirement_id": "UC-13-B",
++      "task_id": "UX5-PRICING",
++      "module": "M02",
++      "title": "內部價值評估只做試算",
++      "given": "用途授權與評估來源為合成替身",
++      "when": "比較原價、提案與不接受，保存選擇後需求改變",
++      "expected": "不改價、不送客；未知或用途未涵蓋時不顯示數值；舊評估不可支持新報價",
++      "operation_ids": [
++        "read_pricing_workspace",
++        "read_pricing_assessment",
++        "save_pricing_assessment"
++      ],
++      "tables": [
++        "crm.opportunity"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "來源時點、假設與差額",
++        "報價與契約前後讀回"
++      ]
++    },
++    {
++      "id": "UAT-UX5-PRICING-C",
++      "requirement_id": "UC-13-C",
++      "task_id": "UX5-PRICING",
++      "module": "M02",
++      "title": "固定報價核決、交付一次與客戶同意",
++      "given": "已核准方案及公司條件原件",
++      "when": "退回修訂後核准、預覽、送出，再收到未知與接受回執",
++      "expected": "核准與接受指向同一版本；舊版、過期或未知回執不成立交易；不重複交付",
++      "operation_ids": [
++        "create_quote",
++        "revise_quote",
++        "decide_quote",
++        "preview_quote",
++        "send_quote",
++        "receive_quote_receipt",
++        "read_quote",
++        "check_accepted_quote"
++      ],
++      "tables": [
++        "crm.opportunity"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "同一摘要的核決、交付與同意原件",
++        "供應端收到次數"
++      ]
++    },
++    {
++      "id": "UAT-UX5-PRICING-D",
++      "requirement_id": "UC-13-D",
++      "task_id": "UX5-PRICING",
++      "module": "M02",
++      "title": "同意由原申辦接續到契約、權益、款項與歸屬",
++      "given": "客戶已接受有效固定報價",
++      "when": "會員以報價編號與版本建立申辦，完成簽署、檢核、承接與付款",
++      "expected": "一份同意只開一個申辦與契約；起迄日依同意條件；付款前沒有權益、收入或業績；原契約不變",
++      "operation_ids": [
++        "create_subscription_application",
++        "revise_subscription_application",
++        "decide_company_acceptance",
++        "get_contract",
++        "receive_payment_webhook",
++        "decide_conversion"
++      ],
++      "tables": [
++        "customer.application",
++        "contract.contract",
++        "contract.entitlement",
++        "finance.payment"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "報價摘要、申辦、契約與付款引用",
++        "原契約及業績前後讀回"
++      ]
++    },
++    {
++      "id": "UAT-UX5-PRICING-E",
++      "requirement_id": "UC-13-E",
++      "task_id": "UX5-PRICING",
++      "module": "M02",
++      "title": "拒絕、過期、撤回與保留原價",
++      "given": "已送出或已接受的固定報價",
++      "when": "客戶拒絕、版本過期、公司撤回，或契約成立後才要求取消",
++      "expected": "提案有清楚終點；原契約與權益保留；撤回後不可簽署；已成立契約不能以撤回報價代替終止",
++      "operation_ids": [
++        "receive_quote_receipt",
++        "decide_quote",
++        "revise_quote",
++        "read_pricing_workspace",
++        "withdraw_application"
++      ],
++      "tables": [
++        "contract.contract",
++        "contract.entitlement"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "拒絕原因與回執",
++        "原契約及權益前後讀回"
++      ]
+     }
+   ]
+ }

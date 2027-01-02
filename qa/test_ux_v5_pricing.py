@@ -207,7 +207,7 @@ def desk(tmp_path_factory):
     assert not desk.world.failures
 
 
-def test_one_deal_forms_one_contract_right_payment_and_duty(tmp_path):
+def test_one_deal_forms_one_contract_right_payment_and_credit(tmp_path):
     desk = DealDesk(tmp_path / "quotes.sqlite3")
     with desk.client:
         check_one_deal(desk)
@@ -376,7 +376,7 @@ def test_returned_terms_are_signed_again_as_accepted_or_not_at_all(desk):
     current = desk.seed.call("cms-operator", "GET", f"/applications/{application}")
     desk.seed.call("company-acceptor", "POST", f"/applications/{application}/company-acceptance", {
         "decision": "request_changes", "package_version_id": desk.dedicated["package_id"], "customer_signature_id": signature,
-        "reason_code": "capacity", "correction_items": ["service_capacity"]}, etag=current.etag)
+        "reason_code": "terms_unclear", "correction_items": ["contract_terms"]}, etag=current.etag)
     desk.world.tick()
 
     def revise(**body):

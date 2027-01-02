@@ -1,0 +1,106 @@
+diff --git a/apps/api/src/modules/pricing/host.py b/apps/api/src/modules/pricing/host.py
+index e536249..661f81a 100644
+--- a/apps/api/src/modules/pricing/host.py
++++ b/apps/api/src/modules/pricing/host.py
+@@ -262,6 +262,10 @@ class WorldApplications:
+     def __init__(self, world):
+         self._world = world
+ 
++    def application_for(self, *consent):
++        """UC-04 records which application took this exact consent."""
++        return self._world.service("M02", "subscriptions").application_for(*consent)
++
+     def progress(self, tenant_id, application_id, *, customer):
+         return self._world.service("M02", "subscriptions").progress(tenant_id, application_id, customer=customer)
+ 
+@@ -689,7 +693,7 @@ def install_pricing(runtime: PlatformRuntime, sources: PricingSources | None = N
+     applications = sources.applications or (
+         WorldApplications(world) if world is not None and {"M01", "M02"} <= world.modules.keys() else None)
+     # Without either source the application is reported as unknown. It never reads as "no application yet".
+-    linked = sources.application_for if applications else None
++    linked = (sources.application_for or getattr(applications, "application_for", None)) if applications else None
+     authority, plans = _QuoteAuthority(cases, sources), _PlanAuthority(sources.plans)
+     assessments = _AssessmentAuthority(cases, sources.assessment_authority)
+     services = compose_pricing(
+diff --git a/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py b/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py
+index 0ec3b49..41f1e2a 100644
+--- a/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py
++++ b/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py
+@@ -698,16 +698,18 @@ def test_d_n01_an_accepted_quote_changes_no_contract_receivable_revenue_or_credi
+         assert not tells(case.read(), "contract", "effective", "paid", "revenue", "entitlement")
+ 
+ 
+-@gap("G9: UC-04 cannot take an accepted quote")
+-def test_gap_d_n01_an_accepted_quote_opens_the_original_application(host, case):
++def test_gap_d_n01_an_accepted_quote_opens_the_original_application(host, case, monkeypatch):
++    # install_pricing makes this link on the platform. This host composes the commands by itself.
++    monkeypatch.setattr(host.world.service("M02", "subscriptions"), "quotes", host.services.quotes)
+     quote_member_service(case, relationship="next_term")
+     ok(case.approved().receipt("accepted"))
+     if not case.accepted():
+         raise BrokenSetup(case.read())
+     response = case.send("member-a", "POST", "/subscriptions/applications", {
+         "plan_id": "standard_member", "preceding_contract_id": case.contract,
+-        "accepted_quote": {"id": case.id, "version": case.version}})
++        "accepted_quote": {"id": case.id, "version": case.read()["number"]}})
+     assert response.is_success, (response.status_code, response.text)
++    assert response.json()["preceding_contract_id"] == case.contract
+ 
+ 
+ @gap("G10: finance bills a quote number as if it were a contract")
+diff --git a/tests/modules/pricing/test_ux5_workspace_host.py b/tests/modules/pricing/test_ux5_workspace_host.py
+index b380297..2a3abae 100644
+--- a/tests/modules/pricing/test_ux5_workspace_host.py
++++ b/tests/modules/pricing/test_ux5_workspace_host.py
+@@ -243,7 +243,7 @@ class ExistingApplication(SubscriptionSeeder):
+ class Desk:
+     """One running platform and the steps people take on it."""
+ 
+-    def __init__(self, path, *, sources=True, admin_root=None):
++    def __init__(self, path, *, sources=True, admin_root=None, own_links=True):
+         self.authority = CompanyAuthorityFixture()
+         # API and DOM cases must never probe another module's concurrent admin build.
+         config = PlatformConfig(environment="test", admin_root=admin_root or path.parent / "no-admin")
+@@ -256,7 +256,7 @@ class Desk:
+         supplied = PricingSources(
+             quote_repository=self.quotes, plan_repository=self.books, quotes=c, plans=PlanDesk(c),
+             assessment_authority=assessments, assessment_source=assessments, delivery=self.provider,
+-            application_for=c.application_for, clock=c.now) if sources else None
++            application_for=c.application_for if own_links else None, clock=c.now) if sources else None
+         # With pricing-host.patch applied, create_app is the only caller of install_pricing.
+         self.formal = hasattr(PlatformRuntime, "pricing_sources")
+         if self.formal:
+@@ -461,7 +461,8 @@ class Desk:
+             repository.replace_for_test(original)
+ 
+     def apply_for(self, case):
+-        """The member opens a real UC-04 application. SUBSCRIPTION owns recording this link."""
++        """The member opens a real UC-04 application from the public plan. The link is stated, so a test can also state a
++        wrong one. An application opened from the quote itself is in qa/test_ux_v5_pricing.py."""
+         if not self.member.get("next_application"):
+             self.member["next_application"] = self.seed.call("member-a", "POST", "/subscriptions/applications", {
+                 "plan_id": "standard_member", "preceding_contract_id": self.member["contract_id"]}).body["application_id"]
+@@ -1023,6 +1024,23 @@ def test_an_accepted_version_makes_room_for_new_terms_only_once_it_has_ended(des
+     assert desk.send(SALES, "GET", f"/quotes/{case.quote}?version={accepted.version}").json()["receipts"] == ["accepted"]
+ 
+ 
++def test_the_platform_links_the_application_that_took_the_consent(tmp_path):
++    desk = Desk(tmp_path / "linked.sqlite3", own_links=False)
++    with desk.client:
++        case = desk.renewal("linked", service_start=desk.seed.now.date(), service_end=_months_after(desk.seed.now.date(), 12))
++        desk.receipt(case, "accepted")
++        assert desk.view(case, OPS)["quote"]["contract_impact"] == "no_application"
++        plain = desk.seed.call("member-a", "POST", "/subscriptions/applications", {
++            "plan_id": "standard_member", "preceding_contract_id": desk.member["contract_id"]}).body["application_id"]
++        # The same terms from the public plan are another application. Only the named consent makes the link.
++        assert desk.view(case, OPS)["quote"]["contract_impact"] == "no_application"
++        linked = desk.seed.call("member-a", "POST", "/subscriptions/applications", {
++            "plan_id": "standard_member", "preceding_contract_id": desk.member["contract_id"],
++            "accepted_quote": {"id": case.quote, "version": 1}}).body["application_id"]
++        view = desk.view(case, OPS)["quote"]
++        assert linked != plain and (view["application_id"], view["contract_impact"]) == (linked, "application_review")
++
++
+ def test_a_signed_contract_is_ended_by_uc04_and_never_by_withdrawing_the_quote(desk):
+     case = desk.renewal("signed")
+     desk.receipt(case, "accepted")

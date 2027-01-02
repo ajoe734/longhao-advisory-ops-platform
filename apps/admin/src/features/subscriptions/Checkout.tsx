@@ -17,6 +17,7 @@ export function Checkout({ fetcher, member, revising }: {
   const [plans, setPlans] = useState<Plan[] | null>(null);
   const [choice, setChoice] = useState<Plan | null>(null);
   const [preceding, setPreceding] = useState("");
+  const [quote, setQuote] = useState({ id: "", version: "" });
   const [matching, setMatching] = useState<{ value: MatchingChoice; etag: string } | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -101,6 +102,10 @@ export function Checkout({ fetcher, member, revising }: {
     Number(offer.amount) === Number(choice.fixed_price.amount) && offer.term_months === 1 &&
     offer.billing_interval === choice.billing_interval;
 
+  // M03 prices each model, so only the other plans can follow an individual quote.
+  const quotable = !revising && !!choice && choice.plan_id !== "model_signal";
+  const quoted = quotable && !!(quote.id.trim() || quote.version);
+
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!choice || busy) return;
@@ -109,7 +114,8 @@ export function Checkout({ fetcher, member, revising }: {
         matching?.value.handoff_id ?? await chooseModels("select") : null;
       if (choice.plan_id === "model_signal" && !handoff) return;
       const body = { plan_id: choice.plan_id, handoff_id: handoff,
-        ...(revising ? {} : { preceding_contract_id: preceding.trim() || null }) };
+        ...(revising ? {} : { preceding_contract_id: preceding.trim() || null }),
+        ...(quoted ? { accepted_quote: { id: quote.id.trim(), version: Number(quote.version) } } : {}) };
       const fingerprint = JSON.stringify(body);
       const key = retry?.request === fingerprint ? retry.key
         : idempotencyKey(revising ? "revise_subscription_application" : "create_subscription_application");
@@ -151,6 +157,16 @@ export function Checkout({ fetcher, member, revising }: {
             onChange={event => { setPreceding(event.target.value); setPrecedingError(null); setError(null); }} />
         </label>}
         {precedingError && <p id="preceding-contract-error" role="alert" className="action-error">{precedingError}</p>}
+        {quotable && <>
+          <label>已同意的報價編號（依個別報價申辦時填寫）
+            <input name="quote-id" value={quote.id} required={quoted} onChange={event => { setQuote({ ...quote, id: event.target.value }); setError(null); }} />
+          </label>
+          <label>報價文件版本
+            <input name="quote-version" type="number" min={1} step={1} value={quote.version} required={quoted}
+              onChange={event => { setQuote({ ...quote, version: event.target.value }); setError(null); }} />
+          </label>
+          {quoted && <p role="status">費用、期間與服務內容以您同意的報價為準，不採用上方方案價格。建立後仍需簽署、公司承接與付款條件。</p>}
+        </>}
         {choice.plan_id === "model_signal" && matching && <section>
           {matching.value.handoff_id ? <>
             <p>模型選擇已確認 · {matching.value.handoff_id}</p>

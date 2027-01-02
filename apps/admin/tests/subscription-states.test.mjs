@@ -285,3 +285,41 @@ test("a paid contract waits for its start date instead of looking unopened", asy
   assert.match(text(), /前置條件已完成，等待服務起始/);
   assert.doesNotMatch(text(), /尚未開通/);
 });
+
+test("an accepted quote is named by its number and version, never by a price", async t => {
+  const model = { ...plan, plan_id: "model_signal", title: "模型訊號訂閱" };
+  const { window, document, button, alert, posts } = checkout(t, (method, path, attempt) => {
+    if (path.startsWith("/api/v1/member/")) return Response.json({ handoff_id: null, declined: false, candidates: [] }, { headers: { ETag: '"1"' } });
+    if (method === "GET") return Response.json({ items: [plan, model] });
+    return attempt === 1 ? problem(409, "accepted_quote_not_open") : Response.json({ application_id: uuid(7) }, { status: 201 });
+  });
+  const field = name => document.querySelector(`input[name="${name}"]`);
+  const fill = (name, value) => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field(name), value);
+    field(name).dispatchEvent(new window.Event("input", { bubbles: true }));
+  };
+  await until(() => button("選擇模型訊號訂閱"));
+  button("選擇模型訊號訂閱").click();
+  await until(() => button("建立申辦"));
+  assert.equal(field("quote-id"), null); // Models are priced by matching.
+
+  button("選擇標準會員").click();
+  await until(() => field("quote-id"));
+  fill("quote-id", ` ${uuid(5)} `);
+  await until(() => document.body.textContent.includes("不採用上方方案價格"));
+  button("建立申辦").click();
+  await delay(30);
+  assert.equal(posts.length, 0); // The version is needed too.
+  fill("quote-version", "2");
+  await until(() => field("quote-version").value === "2");
+  button("建立申辦").click();
+  await until(alert);
+  assert.match(alert().textContent, /accepted_quote_not_open/);
+  assert.equal(field("quote-id").value, ` ${uuid(5)} `); // What the member typed stays for the next try.
+  button("建立申辦").click();
+  await until(() => window.location.hash === "#/applications/" + uuid(7));
+  const body = { plan_id: "standard_member", handoff_id: null, preceding_contract_id: null,
+    accepted_quote: { id: uuid(5), version: 2 } };
+  assert.deepEqual(posts.map(post => JSON.parse(post.body)), [body, body]);
+  assert.equal(posts[0].key, posts[1].key);
+});
