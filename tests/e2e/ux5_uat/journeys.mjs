@@ -26,11 +26,10 @@ async function ready(origin, binding) {
   throw Error("synthetic fixture unavailable");
 }
 
-async function visit(browser, origin, folder, view, actor, key, trace) {
-  const width = 1440;
+async function visit(browser, origin, folder, view, actor, key, trace, width) {
   const context = await browser.newContext({ locale: "zh-TW", timezoneId: "Asia/Taipei",
     viewport: { width, height: 900 }, serviceWorkers: "block", acceptDownloads: false });
-  const check = trace.journeys[key] = { view, steps: [], errors: 0 };
+  const check = trace.journeys[key] ??= { view, steps: [], errors: 0 };
   try {
     await context.routeWebSocket("**/*", socket => socket.close());
     await context.route("**/*", async route => {
@@ -67,8 +66,11 @@ async function visit(browser, origin, folder, view, actor, key, trace) {
       assert.ok(JSON.stringify(http.body).includes(view.ref));
       const screen = page.locator(".screen").first();
       await screen.waitFor();
+      if (key === "E2E-01") await screen.getByRole("heading", { name: http.body.customer.display_name, exact: true }).waitFor();
       if (key === "E2E-02") await screen.locator("summary").first().press("Enter");
+      if (key === "E2E-04") await screen.getByText(http.body.subject, { exact: true }).first().waitFor();
       if (key === "E2E-05") await screen.getByRole("heading", { name: "退款 " + view.ref, exact: true }).waitFor();
+      await page.locator(".identity select").focus();
       await page.keyboard.press("Tab");
       Object.assign(step, await page.evaluate(async () => ({
         width: innerWidth, height: innerHeight, locale: navigator.language,
@@ -83,7 +85,8 @@ async function visit(browser, origin, folder, view, actor, key, trace) {
       step.version = step.brands.find(b => b.brand === step.brand).version;
       delete step.brands;
       await page.evaluate(() => document.fonts.ready);
-      const image = await page.screenshot({ path: join(folder, key + "-" + phase + ".png") });
+      const image = await page.screenshot({ path: join(folder, key + "-" + width + "-" + phase + ".png"),
+        mask: [page.locator(".identity")] });
       step.sha256 = createHash("sha256").update(image).digest("hex");
       assert.equal(check.errors, 0);
     }
@@ -99,7 +102,7 @@ async function main(origin, folder) {
   assert.equal(load("playwright/package.json").version, load("./package.json").devDependencies.playwright);
   const { chromium } = load("playwright");
   if (origin === "--preflight") return;
-  const { binding } = JSON.parse(readFileSync(0, "utf8"));
+  const { binding, widths } = JSON.parse(readFileSync(0, "utf8"));
   assert.equal(binding.product_sha, binding.tool_sha);
   const views = JSON.parse(readFileSync("journey-subjects.json", "utf8"));
   const actors = await ready(origin, binding);
@@ -111,7 +114,11 @@ async function main(origin, folder) {
     for (const [key, view] of Object.entries(views)) {
       assert.match(key, /^E2E-0[1-7]$/);
       assert.ok(binding.selected.includes(key));
-      await visit(browser, origin, folder, view, actors[view.actor], key, trace);
+      assert.deepEqual(widths, [1280, 1440, 1600]);
+      for (const width of widths) {
+        await visit(browser, origin, folder, view, actors[view.actor], key, trace, width);
+        if (trace.journeys[key].failure) break;
+      }
     }
     if (Object.values(trace.journeys).some(row => row.failure)) process.exitCode = 1;
     writeFileSync(join(folder, "journeys.json"), JSON.stringify(trace));

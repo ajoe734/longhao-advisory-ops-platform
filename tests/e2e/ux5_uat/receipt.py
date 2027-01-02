@@ -3808,6 +3808,33 @@ def journey_checks(context, world):
     return violations
 
 
+def journey_subject(key, body, ref, ids):
+    """Use the resource fields. A UUID appearing in unrelated text proves nothing."""
+    if key == "E2E-01":
+        return body["customer"]["id"] == ids["customer"] == ref and body["customer"]["tenant_id"] == TENANT
+    if key == "E2E-02":
+        publication, = [r for r in body["items"] if r["id"] == ref]
+        return (publication["report_version_id"] == ids["report"] and publication["state"] == "published"
+                and publication["tenant_id"] == TENANT)
+    if key == "E2E-05":
+        refund = body["refund"]
+        return (refund["id"] == body["journal"]["source_id"] == ref and refund["contract_id"] == ids["second"]
+                and refund["customer_id"] == ids["customer"] and refund["original_payment_id"] == ids["other_payment"])
+    if key == "E2E-07":
+        entry, = [r for r in body["items"] if r["id"] == ref]
+        return entry["kind"] == "refund" and entry["state"] == "succeeded"
+    if key == "E2E-03":
+        record = body["opportunity"]
+        linked = record["state"] == "converted" and all(body["conversion_progress"].values())
+    elif key == "E2E-04":
+        record = body
+        linked = record["linked_contract_id"] == ids["contract"] and record["state"] == "resolved"
+    else:
+        record = body
+        linked = record["application_id"] == ids["application"] and record["state"] == "rejected"
+    return linked and record["id"] == ref and record["customer_id"] == ids["customer"] and record["tenant_id"] == TENANT
+
+
 def journey_browser(folder, context, world, evidence, code):
     raw = artifact(folder, "journeys.json")
     trace = decode(raw)
@@ -3828,17 +3855,18 @@ def journey_browser(folder, context, world, evidence, code):
             failures[key] = check["failure"]
             continue
         require(same(check["errors"], 0), "journey browser errors")
-        for phase, step in zip(("navigate", "reload"), check["steps"], strict=True):
+        phases = ((w, p) for w in WIDTHS for p in ("navigate", "reload"))
+        for (width, phase), step in zip(phases, check["steps"], strict=True):
             http = step["http"]
             correlation = http["correlation"]
-            name = key + "-" + phase + ".png"
-            evidence[name] = screenshot(folder, name, 1440)
+            name = f"{key}-{width}-{phase}.png"
+            evidence[name] = screenshot(folder, name, width)
             require(correlation not in seen and originals.get(correlation) == canonical(http)
                     and http["actor"] == view["actor"] and http["method"] == "GET" and http["path"] == view["path"]
-                    and http["status"] == 200 and view["ref"] in json.dumps(http["body"])
+                    and http["status"] == 200 and journey_subject(key, http["body"], view["ref"], world["ids"])
                     and step["entry"] == view["entry"] and step["navigation"] == step["phase"] == phase
                     and step["focus"] not in ("", "BODY") and step["sha256"] == evidence[name]
-                    and step["width"] == 1440 and step["height"] == 900 and step["locale"] == "zh-TW"
+                    and step["width"] == width and step["height"] == 900 and step["locale"] == "zh-TW"
                     and step["timezone"] == "Asia/Taipei" and step["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
                     and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", step["version"]) and version in (None, step["version"])
                     and "skip" not in step and "skipped" not in step, "mixed browser original or reload")

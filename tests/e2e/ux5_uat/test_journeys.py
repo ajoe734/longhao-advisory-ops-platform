@@ -41,16 +41,16 @@ def originals(tmp_path_factory):
                 steps = []
                 trace["journeys"][key] = dict(view=view, errors=0, steps=steps)
                 actor = actors[view["actor"]]
-                for j, phase in enumerate(("navigate", "reload")):
+                for j, (width, phase) in enumerate((w, p) for w in receipt.WIDTHS for p in ("navigate", "reload")):
                     r = client.get(view["path"], headers={"Authorization": actor["authorization"]})
                     r.raise_for_status()
                     http = dict(actor=actor["key"], actor_id=actor["actor_id"], method="GET", path=view["path"],
                                 status=r.status_code, correlation=r.headers["x-correlation-id"],
                                 etag=r.headers.get("etag"), body=r.json())
-                    data = png(1440, i * 2 + j)
-                    (folder / f"{key}-{phase}.png").write_bytes(data)
+                    data = png(width, i * 6 + j)
+                    (folder / f"{key}-{width}-{phase}.png").write_bytes(data)
                     steps.append(dict(phase=phase, navigation=phase, entry=view["entry"], http=http,
-                                      focus="BUTTON", width=1440, height=900, locale="zh-TW", timezone="Asia/Taipei",
+                                      focus="BUTTON", width=width, height=900, locale="zh-TW", timezone="Asia/Taipei",
                                       brand="Google Chrome", version="123.0.0.0", sha256=receipt.digest(data)))
         world = app.evidence(ctx)
         assert not world["violations"], world["violations"]
@@ -140,7 +140,7 @@ def test_tamper_rejected_even_with_updated_digests(sample, change):
         if change == "skipped":
             case["skipped"] = True
         elif change == "screenshot":
-            (folder / "E2E-03-reload.png").unlink()
+            (folder / "E2E-03-1440-reload.png").unlink()
         elif change == "http":
             case["steps"][1]["http"]["body"]["id"] = world["ids"]["customer"]
         else:
