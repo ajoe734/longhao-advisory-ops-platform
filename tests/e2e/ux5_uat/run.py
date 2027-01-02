@@ -2481,8 +2481,10 @@ class JourneyWorld:
 
     def evidence(self, binding):
         receipt.require(receipt.same(binding, self.binding), "changed journey binding")
-        return dict(binding=binding, ids=self.ids, events=self.events, nodes=self.nodes,
-                    failures=self.failures, browser=self.browser)
+        world = dict(binding=binding, ids=self.ids, events=self.events, nodes=self.nodes,
+                     failures=self.failures, browser=self.browser)
+        world["violations"] = receipt.journey_checks(binding, world)
+        return world
 
     async def __call__(self, scope, receive, send):
         from starlette.datastructures import Headers

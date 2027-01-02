@@ -3187,3 +3187,585 @@ def journey_views(selected, ids):
                               path="/api/v1" + path.format(ref), ref=ref)
     return views
 
+
+# For each lost response, require the actual command and both independent
+# readbacks. The exact replay is at the HTTP boundary, not at the provider.
+CHALLENGES = {
+    "registration": ("cms-operator", "/legendflow/registrations/{registration}/reviews",
+                     "/legendflow/registrations/{registration}/review", "M01", 0),
+    "opportunity": (None, "/crm/opportunities/{opportunity}/source-case",
+                    "/crm/opportunities/{opportunity}/source-case", "M10", 1),
+    "research": ("analyst", "/report-versions/{report}/freeze", "/report-versions/{report}", "M07", 1),
+    "service": ("service-supervisor", "/service-cases/{case}/assignment", "/service-cases/{case}", "M13", 0),
+    "control": ("aml-officer", "/aml/cases/{aml}/actions", "/aml/cases/{aml}", "M04", 1),
+    "termination": ("contract-operator", "/contracts/{second}/termination", "/contracts/{second}", "M02", 3),
+}
+
+
+def replay_pair(sent, replay):
+    require(sent["key"] and sent["replay"] == "false" and replay["replay"] == "true"
+            and all(same(sent[k], replay[k]) for k in ("actor", "path", "key", "version", "request", "status", "body"))
+            and 200 <= sent["status"] < 300, "changed command or missing replay receipt")
+
+
+def validate_challenge(name, node, ids):
+    recovery = node["recovery"]
+    index = recovery["start"]
+    actor, path, read, module, emitted = CHALLENGES[name]
+    first, denied, stale, reread, sent, recovered, replay, final = node["http"][index:index + 8]
+    require(all(row["method"] == "GET" and row["path"] == read.format(**ids) and row["status"] == 200
+                and row["actor"] == first["actor"] for row in (first, reread, recovered, final))
+            and all(row["method"] == "POST" and row["path"] == path.format(**ids) and row["request"] == sent["request"]
+                    for row in (denied, stale, sent, replay))
+            and denied["actor"] != sent["actor"] == stale["actor"]
+            and (sent["actor"] == actor if actor else sent["actor"] in ("sales", "sales-2"))
+            and (denied["status"], stale["status"]) == (403, 412)
+            and (denied["body"]["code"], stale["body"]["code"]) == ("forbidden", "stale_version")
+            and first["etag"] == reread["etag"] == denied["version"] == sent["version"] != stale["version"]
+            and stale["body"]["current_version"] == int(sent["version"].strip('"'))
+            and len({denied["key"], stale["key"], sent["key"]}) == 3
+            and same(first["body"], reread["body"]) and same(recovered["body"], final["body"])
+            and recovered["etag"] == final["etag"], f"{name} rejection, version or readback")
+    replay_pair(sent, replay)
+    before, refused, conflict, committed, after = recovery["samples"]
+
+    def effects(row):
+        return {k: v for k, v in row.items() if not k.endswith(".audit_events")}
+
+    expected = effects(before)
+    expected["events"] += emitted
+    expected[module + ".outbox"] += emitted
+    if name == "control":
+        expected["M04.cases"] += 1
+    require(all(same(effects(before), effects(row)) for row in (refused, conflict))
+            and all(same(effects(row), expected) for row in (committed, after))
+            and after[module + ".audit_events"] > before[module + ".audit_events"],
+            f"{name} non-unique side effects")
+    return sent, final["body"]
+
+
+class JourneyEvidence:
+    """Recompute joins from the HTTP transcript, not a submitted pass flag."""
+
+    def __init__(self, context, world):
+        self.context, self.world = context, world
+        self.ids, self.nodes = world["ids"], world["nodes"]
+        require(same(context, world["binding"]) and context["tenant_id"] == TENANT
+                and context["provider_mode"] == "synthetic" and context["persistence_mode"] == "memory"
+                and list(self.nodes) == journey_nodes(context["selected"]), "mixed journey or missing node")
+        require(len(set(self.ids.values())) == len(self.ids) and all(
+            str(UUID(value)) == value for key, value in self.ids.items() if key != "portfolio"), "invalid journey subjects")
+        previous, seen = None, set()
+        for name, node in self.nodes.items():
+            require(node["digest"] == canonical([context, name, {k: v for k, v in node.items() if k != "digest"}]),
+                    f"{name} digest mismatch")
+            before, after = node["before"], node["after"]
+            require((previous is None or same(previous, before)) and before.keys() == after.keys()
+                    and all(type(after[k]) is int and type(before[k]) is int and after[k] >= before[k] >= 0
+                            for k in before if k != "provider"), "inconsistent journey counters")
+            previous = after
+            cursor = before["events"]
+            for row in node["http"]:
+                require(set(row) == {"method", "actor", "path", "key", "version", "request", "status", "correlation",
+                                     "etag", "replay", "body", "events"}
+                        and row["actor"] and row["path"].startswith("/") and type(row["status"]) is int
+                        and (row["method"] == "GET" and row["key"] is None and row["request"] is None
+                             or row["method"] == "POST" and row["key"] and isinstance(row["request"], dict))
+                        and row["correlation"] not in seen and str(UUID(row["correlation"])) == row["correlation"]
+                        and cursor <= row["events"] <= after["events"], "invalid journey exchange")
+                cursor = row["events"]
+                seen.add(row["correlation"])
+        events = world["events"]
+        require(len(events) == previous["events"] == len({e["event_id"] for e in events})
+                and all(e["tenant_id"] == TENANT and e["aggregate_id"] and e["aggregate_version"] > 0
+                        and e["correlation_id"] for e in events), "missing, mixed or duplicate events")
+
+    def rows(self, path, method=None):
+        return [r for r in self.node["http"] if r["path"] == path and (not method or r["method"] == method)]
+
+    def one(self, path, method="GET"):
+        row, = self.rows(path, method)
+        require(200 <= row["status"] < 300, "unexpected response " + path)
+        return row
+
+    def event(self, kind, **fields):
+        entries = self.world["events"][self.node["before"]["events"]:self.node["after"]["events"]]
+        match, = [row for row in entries if row["event_type"] == kind
+                  and all(row["payload"].get(k) == v for k, v in fields.items())]
+        return match
+
+    def delta(self, **fields):
+        for key, count in fields.items():
+            require(self.node["after"][key] - self.node["before"][key] == count, "wrong effect count " + key)
+
+    def check(self, name):
+        self.node = self.nodes[name]
+        if name in CHALLENGES:
+            self.sent, self.final = validate_challenge(name, self.node, self.ids)
+        if name in ("matching", "subscription"):
+            self.checkout(name == "matching")
+        else:
+            getattr(self, name)()
+
+    def registration(self):
+        rid = self.ids["registration"]
+        versions = self.rows("/webhooks/legendflow/registrations")
+        view = self.final
+        require(view["customer_id"] == self.ids["customer"] == self.one("/customers", "POST")["body"]["id"]
+                and view["registration_id"] == rid and view["review_state"] == "checked"
+                and [r["conclusion"] for r in view["reviews"]] == ["not_accepted", "accepted"]
+                and [r["resolution"] for r in view["corrections"]] == ["resolved"]
+                and self.sent["body"]["id"] == view["reviews"][-1]["id"]
+                and self.one(f"/legendflow/registrations/{rid}/correction-requests", "POST")["version"] == '"1"',
+                "profile return or correction missing")
+        for version, row in enumerate(versions, 1):
+            source, = [r for r in view["versions"] if r["event_version"] == version]
+            request = row["request"]
+            require(row["actor"] == "legendflow-adapter" and row["status"] == 202
+                    and request["registration_id"] == rid and request["event_version"] == version
+                    and source["customer_id"] == request["customer_id"] == self.ids["customer"]
+                    and all(source[k] == request[k] for k in ("event_id", "answer_sha256", "answer_snapshot_asset_id")),
+                    "wrong registration version")
+        require(len(versions) == len(view["versions"]) == 2, "missing profile version")
+
+    def checkout(self, model):
+        customer = self.ids["customer"]
+        contract = self.ids["second" if model else "contract"]
+        payment = self.ids["other_payment" if model else "payment"]
+        initial = self.one("/subscriptions/applications", "POST")
+        app = initial["body"]["application_id"]
+        if model:
+            selection = self.one("/member/portfolio-matching/selection", "POST")
+            require(selection["body"]["handoff_id"] == initial["request"]["handoff_id"]
+                    and selection["request"]["portfolio_refs"] == [self.ids["portfolio"]]
+                    and initial["request"]["preceding_contract_id"] == self.ids["contract"], "wrong matching handoff")
+        else:
+            require(app == self.ids["application"], "wrong application")
+        progress = self.rows("/subscriptions/applications/" + app)
+        signed, accepted, pending, *waiting, active, denied = [r["body"] for r in progress]
+        rights = active["entitlement"]["active_ids"]
+        right, = rights
+        sync = active["legendflow"]["receipt"]
+        decision = self.one(f"/applications/{app}/company-acceptance", "POST")
+        signature = signed["customer_signature"]["id"]
+        self.event("application.customer_signed", application_id=app, customer_signature_id=signature)
+        require(signed["customer_signature"]["state"] == "verified" and signed["company_acceptance"] == "pending"
+                and signed["contract_id"] is None and decision["request"]["customer_signature_id"] == signature
+                and decision["actor"] == "company-acceptor" and decision["body"]["contract_id"] == contract
+                and accepted["company_acceptance"] == "accepted" and accepted["contract_id"] == contract
+                and all(not r["entitlement"]["active_ids"] for r in (signed, accepted, pending))
+                and pending["payment"] == dict(state="pending", id=payment)
+                and active["payment"] == dict(state="confirmed", id=payment) and active["contract_state"] == "effective"
+                and active["contract_id"] == contract and active["entitlement"]["state"] == "active"
+                and len(waiting) == (2 if model else 0) and all(r["legendflow"] == dict(state="unknown", receipt=None)
+                and r["entitlement"]["active_ids"] == rights for r in waiting)
+                and active["legendflow"]["state"] == "acknowledged" and sync["application_id"] == app
+                and sync["entitlement_ids"] == rights and sync["receipt_ref"]
+                and (not model or sync["portfolio_refs"] == [self.ids["portfolio"]])
+                and self.node["activations"] == [[TENANT, app, rights]]
+                and progress[-1]["status"] == denied["status"] == 403, "wrong signature, approval, payment or activation")
+        self.event("contract.effective", contract_id=contract, customer_id=customer)
+        self.event("entitlement.changed", contract_id=contract, customer_id=customer, entitlement_id=right, state="active")
+        trace = self.one(f"/finance/payments/{payment}/trace")["body"]
+        inv = trace["invoice"]
+        self.callbacks("payments", "finance.payment_confirmed", payment_id=payment, invoice_id=inv["id"], application_id=app)
+        require(trace["payment_id"] == payment and trace["application_id"] == app and trace["payment_state"] == "paid"
+                and inv["contract_id"] == contract and inv["customer_id"] == customer
+                and self.one("/finance/payment-intents", "POST")["body"]["id"] == payment
+                and self.one("/finance/invoices", "POST")["body"]["id"] == inv["id"]
+                and Decimal(trace["original_payment"]["amount"]) == Decimal(active["fixed_total"]["amount"]),
+                "wrong original payment")
+        self.delta(**{"M01.applications": 1, "M02.contracts": 1, "M02.entitlements": 1, "M14.payments": 1})
+
+    def callbacks(self, route, event, **fields):
+        first, second = self.rows("/webhooks/" + route)
+        require(first["request"] == second["request"] and [r["body"]["status"] for r in (first, second)] ==
+                ["accepted", "duplicate"] and first["body"]["receipt_id"] != second["body"]["receipt_id"]
+                and all(r["actor"] == "payment-adapter" and r["status"] == 202
+                        and r["body"]["event_id"] == first["request"]["event_id"] for r in (first, second))
+                and self.event(event, **fields)["correlation_id"] == first["body"]["correlation_id"],
+                "wrong callback or duplicate effect")
+
+    def opportunity(self):
+        oid = self.ids["opportunity"]
+        generation = self.one("/crm/sources/S01/generations", "POST")
+        source, = [r for r in generation["body"]["decisions"] if r["opportunity_id"] == oid]
+        rows = self.rows(f"/crm/opportunities/{oid}/source-case", "POST")
+        require(source["customer_id"] == self.ids["customer"] and self.final["need_confirmed"]
+                and rows[0]["status"] == 409 and rows[0]["body"]["code"] == "need_confirmation_required"
+                and rows[-1]["body"]["offer"]["status"] == "approved"
+                and self.one(f"/crm/opportunities/{oid}/activities", "POST")["body"]["id"] == self.ids["activity"],
+                "missing need, source or approved offer")
+
+    def revenue(self):
+        oid, payment = self.ids["opportunity"], self.ids["payment"]
+        claim = self.one(f"/crm/opportunities/{oid}/conversion-claims", "POST")
+        source = self.one(f"/crm/opportunities/{oid}/source-case")["body"]
+        cohort, = self.one("/crm/sources/S01/cohorts")["body"]["cohorts"]
+        assignment = self.one(f'/customers/{self.ids["customer"]}/maintenance-assignments', "POST")
+        run = self.ids["commission"]
+        award = self.rows("/commissions/runs/" + run)[-1]["body"]
+        trace = self.one(f"/finance/payments/{payment}/trace")["body"]
+        earned, = trace["recognitions"]
+        self.event("crm.conversion_decided", conversion_id=claim["body"]["id"], decision="approved")
+        require(claim["request"]["finance_transaction_ref"] == trace["payment_id"] == payment
+                and claim["request"]["application_id"] == self.ids["application"]
+                and claim["request"]["contract_id"] == earned["contract_service_id"]
+                and claim["request"]["sales_activity_ids"] == [self.ids["activity"]]
+                and source["conversion_progress"] == dict(accepted=True, paid=True, active=True)
+                and source["facilitator_id"] == assignment["request"]["salesperson_id"]
+                and oid in cohort["opportunity_ids"] and len(set(cohort["opportunity_ids"])) == cohort["denominator"]
+                == cohort["sample"] == cohort["assigned"] == 6 and cohort["successes"] == 1
+                and cohort["success_rate"] == 1 / 6 and cohort["immature"] == 0
+                and self.one("/finance/revenue-runs", "POST")["body"]["id"] == earned["run_id"]
+                and award["id"] == run and award["state"] == "approved" and award["prepared_by"] != award["approved_by"]
+                and award["basis_total"] == earned["original_untaxed"] and Decimal(award["basis_total"]["amount"]) > 0
+                and self.one("/commissions/payout-batches", "POST")["request"]["approved_run_ids"] == [run],
+                "wrong mature cohort, conversion, recognition or award")
+        self.delta(**{"M10.conversions": 1})
+
+    def research(self):
+        incoming, repeat = self.rows("/decision-events")
+        decision = self.ids["decision"]
+        actions = self.rows(f"/decision-cases/{decision}/actions")
+        assigned = actions[-1]["body"]
+        frozen = self.final
+        package = self.one(f'/report-versions/{self.ids["report"]}/signing-package')["body"]
+        require(incoming["request"] == repeat["request"] and incoming["body"]["status"] == "accepted"
+                and repeat["body"] == dict(incoming["body"], status="duplicate")
+                and repeat["body"]["decision_case_id"] == assigned["id"] == decision
+                and assigned["event"]["event_id"] == incoming["request"]["event_id"]
+                and incoming["request"]["portfolio"]["portfolio_ref"] == self.ids["portfolio"]
+                and [r["request"]["action"] for r in actions] == ["take", "supplement", "assign_research"]
+                and package["review_case_id"] == assigned["review_case_id"]
+                and frozen["source_candidate_id"] == assigned["candidate_id"]
+                and frozen["id"] == package["report_version_id"] == self.ids["report"]
+                and frozen["state"] == package["state"] == "ready_to_sign"
+                and self.sent["body"]["bundle_manifest_sha256"] == frozen["bundle_manifest_sha256"]
+                and package["decisions"][0]["messages"][0]["body"] == frozen["channel_texts"][0]["body"]
+                and len([r for r in self.node["http"] if r["path"].endswith("/review")
+                         and r["actor"] in ("analyst-reviewer", "compliance-reviewer")]) == 4,
+                "wrong decision, review scope or report")
+        self.event("report.version_frozen", report_version_id=frozen["id"],
+                   bundle_manifest_sha256=frozen["bundle_manifest_sha256"])
+        self.delta(**{"M07.signature_requests": 0, "M08.publications": 0})
+
+    def signature(self):
+        report, pub = self.ids["report"], self.ids["publication"]
+        path = "/report-versions/" + report
+        original, = self.rows(path + "/signature")
+        queries = self.rows(path + "/signature-query")
+        replay_pair(queries[1], queries[2])
+        outcomes = [r["body"] for r in self.rows(path + "/signing-outcome")]
+        callback = self.one("/webhooks/analyst-signatures", "POST")
+        publication = self.one("/publications/" + pub)["body"]
+        signature = self.event("report.signature_verified", report_version_id=report)
+        published = self.event("publication.created", report_version_id=report, publication_id=pub)
+        frozen = self.nodes["research"]["http"][-2]["body"]
+        for k in ("report_content_sha256", "bundle_manifest_sha256"):
+            require(frozen[k] == original["request"][k] == callback["request"][k] == signature["payload"][k]
+                    == outcomes[-1][k], "stale signature")
+        request = callback["request"]["signature_request_id"]
+        require(original["actor"] == "analyst-signer" and original["status"] == 503
+                and original["body"]["code"] == "signature_provider_timeout"
+                and original["request"]["signing_intent_confirmed"] is True
+                and [row["body"]["result"] for row in queries] == ["unknown", "established", "established"]
+                and all(row["request"]["signature_request_id"] == request for row in queries)
+                and all(len(row["signature"]["attempts"]) == 1
+                        and row["signature"]["attempts"][0]["signature_request_id"] == request for row in outcomes)
+                and [row["signature"]["state"] for row in outcomes] == ["unknown", "unknown", "established", "verified"]
+                and [row["reading"]["state"] for row in outcomes] == ["not_ready"] * 3 + ["readable"]
+                and callback["body"]["status"] == "accepted" and callback["request"]["report_version_id"] == report
+                and callback["body"]["correlation_id"] == signature["correlation_id"] == published["correlation_id"]
+                and signature["event_id"] == publication["created_from_signature_event_id"]
+                and signature["payload"]["signature_id"] == published["payload"]["signature_id"] == publication["signature_id"]
+                and publication["report_version_id"] == report and publication["id"] == pub
+                and publication["bundle_manifest_sha256"] == frozen["bundle_manifest_sha256"]
+                and publication["state"] == "published" and publication["recipient_count"] == 1
+                and len(self.node["sends"]) == 1, "wrong signature, publication or dispatch")
+        self.delta(**{"M07.signature_requests": 1, "M07.signatures": 1, "M08.publications": 1})
+
+    def delivery(self):
+        identifier, report, pub = self.ids["delivery"], self.ids["report"], self.ids["publication"]
+        path = f"/operations/recovery/{identifier}"
+        lookups = self.rows(path + "/actions?kind=delivery")
+        replay_pair(lookups[2], lookups[3])
+        snapshots = [r["body"] for r in self.rows(path + "?kind=delivery")]
+        key, = self.nodes["signature"]["sends"]
+        delivered, = self.one(f"/report-versions/{report}/signing-outcome")["body"]["delivery"]["items"]
+        feed, = self.one("/member/feed")["body"]["items"]
+        access, denied = self.rows(f"/member/reports/{report}/access")
+        messages = [r["body"]["items"][0] for r in self.rows("/deliveries")]
+        require([r["request"]["action"] for r in lookups] == ["query_original", "handoff", "query_original", "query_original"]
+                and [r["state"] for r in snapshots] == ["unknown", "unknown", "succeeded"]
+                and all(r["lookup_key_sha256"] == digest(key.encode()) and r["related_id"] == pub
+                        and r["id"] == identifier for r in snapshots)
+                and [r["state"] for r in messages] == ["unknown", "accepted", "sent"]
+                and all(r["customer_id"] == self.ids["customer"] and r["id"] == identifier and r["publication_id"] == pub
+                        and r["content_sha256"] == feed["body_sha256"] for r in messages)
+                and messages[0]["attempt_count"] == 1 and delivered["delivered"] == 1
+                and delivered["state"] == "delivered" and delivered["publication_id"] == feed["publication_id"] == pub
+                and delivered["recommendation_version_id"] == feed["recommendation_version_id"]
+                and access["actor"] == "member-a" and access["body"]["report_version_id"] == report
+                and access["body"]["content_sha256"] == self.nodes["signature"]["http"][0]["request"]["report_content_sha256"]
+                and feed["report_version_ids"] == [report] and denied["actor"] == "member-b"
+                and denied["status"] in (403, 404) and "content_sha256" not in denied["body"], "wrong recipient or basis")
+
+    def service(self):
+        case = self.ids["case"]
+        path = "/service-cases/" + case
+        opened = self.one("/service-cases", "POST")["body"]
+        done = self.rows(path)[-1]["body"]
+        interactions = self.rows(path + "/interactions")
+        responses = self.rows(path + "/responses")
+        require(opened["id"] == case and opened["customer_id"] == self.ids["customer"]
+                and opened["linked_contract_id"] == self.ids["contract"]
+                and self.final["assignee_id"] == self.sent["request"]["assignee_id"]
+                and len(interactions) == 2 and interactions[0]["body"]["id"] == interactions[1]["body"]["id"]
+                and [r["status"] for r in self.rows(path + "/resolution")] == [409, 200, 409, 200]
+                and self.one(path + "/reopen", "POST")["body"]["state"] == "reopened"
+                and done["state"] == "resolved" and len(responses) == 2
+                and all(opened[k] == done[k] for k in ("id", "created_at", "first_response_due_at", "resolution_due_at")),
+                "lost original case or reset deadline")
+        for response, callback in zip(responses, self.rows("/webhooks/service-response-receipts"), strict=True):
+            draft = response["request"]["draft_id"]
+            approval = self.one(f"/service-response-drafts/{draft}/approval", "POST")
+            reply = response["body"]
+            require(approval["actor"] == "service-agent-2" and response["actor"] == "service-agent"
+                    and approval["body"]["id"] == reply["approval_id"] and reply["draft_id"] == draft
+                    and approval["body"]["draft_content_sha256"] == reply["content_sha256"]
+                    and reply["case_id"] == case and callback["request"]["response_id"] == reply["id"]
+                    and [r["body"]["state"] for r in self.rows("/service-responses/" + reply["id"])] ==
+                    ["accepted", "delivered"], "unapproved or unconfirmed response")
+        self.delta(**{"M13.cases": 1, "M13.case_resolutions": 2, "M10.conversions": 0})
+
+    def advisory(self):
+        case = self.one("/service-cases", "POST")["body"]
+        path = "/service-cases/" + case["id"]
+        work = self.one(path + "/fulfillments", "POST")["body"]
+        missing, actual = [r["body"] for r in self.rows(path + "/costs")]
+        item, = actual["items"]
+        share, = item["allocations"]
+        require(case["customer_id"] == actual["customer_id"] == self.ids["customer"]
+                and work["contract_id"] == item["contract_id"] == self.ids["second"]
+                and work["contract_service_id"] == item["contract_service_id"]
+                and work["publication_id"] == self.ids["publication"] and work["report_version_id"] == self.ids["report"]
+                and work["id"] == item["fulfillment_id"] and work["minutes_spent"] == item["minutes_spent"] == 35
+                and missing["status"] == "unknown" and missing["total"] is None
+                and actual["status"] == "actual" and actual["total"] == "1070" and item["labor"] == "70"
+                and share["share"] == "1000" and share["policy_version"] == "synthetic-policy-v1",
+                "wrong fulfillment, missing rate or double allocation")
+        self.delta(**{"M13.fulfillments": 1, "M10.opportunities": 0, "M10.conversions": 0})
+
+    def control(self):
+        identifier = self.ids["aml"]
+        case = "/aml/cases/" + identifier
+        original = self.rows(case)[-1]["body"]
+        review = self.sent["body"]["id"]
+        released = self.rows("/aml/cases/" + review)[-1]["body"]
+        require(self.one("/aml/payment-referrals", "POST")["request"]["original_payment_id"] == self.ids["payment"]
+                and self.rows(case)[0]["status"] == 403
+                and original["customer_id"] == self.ids["customer"] and original["application_id"] == self.ids["application"]
+                and original["triggers"] == ["payment_exception"] and original["state"] == "rejected"
+                and [r["request"]["decision"] for r in self.rows(case + "/decision")] == ["request_information", "deny"]
+                and released["original_decision"]["case_id"] == identifier != review and released["state"] == "cleared"
+                and released["original_decision"]["release_conditions"] and released["original_decision"]["decision"] == "deny"
+                and self.one(f"/aml/cases/{review}/decision", "POST")["actor"] == "aml-supervisor",
+                "wrong referral, restriction or release")
+        self.delta(**{"M04.cases": 2})
+
+    def refund_effects(self, identifier, payment, contract):
+        path = "/finance/refunds/" + identifier
+        first, check = self.rows(path + "/execution")
+        key = first["request"]["provider_idempotency_key"]
+        approvals = self.one(path + "/approval", "POST")
+        require(first["actor"] == check["actor"] == "refund-service" and approvals["actor"] == "finance-checker"
+                and first["request"]["original_payment_id"] == payment
+                and check["request"]["provider_idempotency_key"] == key
+                and all(r["body"]["state"] == "reconciliation_required" for r in (first, check))
+                and self.node["after"]["provider"] == [*self.node["before"]["provider"], key],
+                "changed provider key or repeated submission")
+        self.callbacks("refunds", "finance.refund_confirmed", refund_id=identifier, contract_id=contract,
+                       original_payment_id=payment)
+        self.delta(**{"M14.journals": 1, "M14.outbox": 1})
+        impact, replay = [r["body"] for r in self.rows(path + "/impact")[-2:]]
+        require(same(impact, replay) and impact["refund"]["id"] == identifier
+                and impact["refund"]["original_payment_id"] == payment and impact["refund"]["contract_id"] == contract
+                and impact["refund"]["customer_id"] == self.ids["customer"] and impact["journal"]["source_id"] == identifier,
+                "wrong refund receipt or journal")
+        return impact
+
+    def refund(self):
+        original, settlement = self.node["original"], self.node["settlement"]
+        validate_settlement(settlement, self.context, original)
+        identifier = self.ids["refund"]
+        impact = self.refund_effects(identifier, self.ids["payment"], self.ids["contract"])
+        status = self.rows(f"/operations/recovery/{identifier}?kind=refund")
+        require([r["body"]["state"] for r in status] == ["unknown", "unknown", "succeeded"]
+                and all(r["body"]["lookup_key_sha256"] == original["after"]["key_sha256"] for r in status)
+                and same(impact, settlement["samples"][0]["impact"]) and settlement["commission_run"] == self.ids["commission"]
+                and same(self.rows(f"/commissions/refunds/{identifier}/trace")[-1]["body"], settlement["posted"])
+                and [r["body"]["code"] for r in self.rows("/finance/refunds/preview")[:2]] ==
+                ["refund_amount_exceeds_payment", "refund_contract_mismatch"], "wrong settlement or recovery")
+        self.delta(**{"M14.refunds": 2})
+
+    def rights(self):
+        return [{r["contract_id"]: r["state"] for r in row["body"]["items"]}
+                for row in self.rows(f'/customers/{self.ids["customer"]}/entitlements')]
+
+    def termination(self):
+        other, contract = self.ids["contract"], self.ids["second"]
+        prior = {other: "active", contract: "active"}
+        ended = {other: "active", contract: "revoked"}
+        self.event("contract.terminated", customer_id=self.ids["customer"], contract_id=contract)
+        identifier = self.ids["full_refund"]
+        impact = self.refund_effects(identifier, self.ids["other_payment"], contract)
+        lines = impact["journal"]["lines"]
+        require(self.rights() == [prior, ended, ended] and self.final["state"] == "terminated"
+                and self.rows(f"/contracts/{contract}")[-1]["body"]["state"] == "terminated"
+                and impact["source"]["payment_state"] == "refunded"
+                and Decimal(impact["source"]["earned_reversed"]["amount"]) == 0
+                and [r["account_code"] for r in lines] == ["unearned_prepayment_liability", "tax_payable", "cash_refunded"]
+                and sum(Decimal(r["debit"]["amount"]) for r in lines) ==
+                sum(Decimal(r["credit"]["amount"]) for r in lines) ==
+                Decimal(self.rows("/webhooks/refunds")[0]["request"]["amount"]["amount"]) == 1200,
+                "termination changed unrelated rights or unbalanced refund")
+        self.delta(**{"M14.refunds": 1})
+
+    def dispute(self):
+        payment = self.ids["payment"]
+        rejected, = self.rows("/finance/refunds")
+        first, again = self.rows("/webhooks/payments")
+        require(rejected["request"]["reason_code"] == "duplicate_charge" and rejected["status"] == 409
+                and rejected["body"]["code"] == "duplicate_payment_unverified"
+                and first["request"] == again["request"] and first["request"]["payment_intent_id"] == payment
+                and first["request"]["status"] == "disputed" and first["body"]["status"] == "accepted"
+                and again["body"]["status"] == "duplicate"
+                and self.one(f"/finance/payments/{payment}/trace")["body"]["payment_state"] == "disputed"
+                and self.rights() == [{self.ids["contract"]: "active", self.ids["second"]: "revoked"}],
+                "duplicate or dispute changed service")
+        self.delta(**{"M14.journals": 0, "M14.refunds": 0})
+
+    def audit(self):
+        control = self.one("/audit/control-exceptions", "POST")
+        plan = self.one("/audit/plans", "POST")
+        path = "/audit/plans/" + plan["body"]["id"]
+        final = self.one(path)["body"]
+        finding, = final["findings"]
+        review = self.rows(path + "/findings/" + finding["id"] + "/review")
+        require(control["request"]["description"].endswith(self.ids["payment"])
+                and plan["request"]["scopes"][0]["aggregate_id"] == control["body"]["id"]
+                and final["samples"] and final["workpapers"] and finding["state"] == "closed"
+                and [r["status"] for r in review] == [200, 403, 200]
+                and [r["actor"] for r in review] == ["audit-reviewer", "audit-finance-owner", "audit-reviewer"]
+                and [r["decision"] for r in finding["reviews"]] == ["return", "close"]
+                and finding["reviews"][0]["unmet_conditions"] and finding["reviews"][-1]["recheck_sample_ids"]
+                and len(finding["submissions"]) == 2 and all(
+                    row["submission_sha256"] == submission["sha256"]
+                    for row, submission in zip(finding["reviews"], finding["submissions"], strict=True)),
+                "missing independent recheck")
+
+
+def journey_checks(context, world):
+    """Compute violations at capture and again offline. A changed finding is invalid evidence."""
+    source = JourneyEvidence(context, world)
+    violations = {}
+    for name, node in source.nodes.items():
+        if "failure" in node:
+            error = node["failure"]
+            violations[name] = f'{error["kind"]} at {error["source"]}:{error["line"]}'
+        else:
+            try:
+                source.check(name)
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError, ArithmeticError) as error:
+                violations[name] = str(error) or type(error).__name__
+    return violations
+
+
+def journey_browser(folder, context, world, evidence, code):
+    raw = artifact(folder, "journeys.json")
+    trace = decode(raw)
+    evidence["journeys.json"] = digest(raw)
+    edge = context["channel"] == "msedge"
+    views = journey_views(context["selected"], world["ids"])
+    require(same(trace["binding"], context) and trace["platform"] in ("linux", "darwin", "win32")
+            and trace["os_version"] and trace["headed"] is edge and (not edge or trace["platform"] == "win32")
+            and list(trace["journeys"]) == list(views), "wrong journey browser run")
+    failures, seen, version = {}, set(), None
+    originals = {r["correlation"]: r["sha256"] for r in world["browser"]}
+    require(len(originals) == len(world["browser"]), "duplicate browser observations")
+    for key, view in views.items():
+        check = trace["journeys"][key]
+        require(same(check["view"], view) and "skip" not in check and "skipped" not in check, "wrong journey view")
+        if "failure" in check:
+            require(check["failure"] in ("timeout", "interaction"), "invalid browser interruption")
+            failures[key] = check["failure"]
+            continue
+        require(same(check["errors"], 0), "journey browser errors")
+        for phase, step in zip(("navigate", "reload"), check["steps"], strict=True):
+            http = step["http"]
+            correlation = http["correlation"]
+            name = key + "-" + phase + ".png"
+            evidence[name] = screenshot(folder, name, 1440)
+            require(correlation not in seen and originals.get(correlation) == canonical(http)
+                    and http["actor"] == view["actor"] and http["method"] == "GET" and http["path"] == view["path"]
+                    and http["status"] == 200 and view["ref"] in json.dumps(http["body"])
+                    and step["entry"] == view["entry"] and step["navigation"] == step["phase"] == phase
+                    and step["focus"] not in ("", "BODY") and step["sha256"] == evidence[name]
+                    and step["width"] == 1440 and step["height"] == 900 and step["locale"] == "zh-TW"
+                    and step["timezone"] == "Asia/Taipei" and step["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
+                    and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", step["version"]) and version in (None, step["version"])
+                    and "skip" not in step and "skipped" not in step, "mixed browser original or reload")
+            version = step["version"]
+            seen.add(correlation)
+    require(code == int(bool(failures)), "journey browser exit mismatch")
+    return failures
+
+
+def apply_journeys(folder, context, cases, commands, problem):
+    selected = [r for r in cases if r["case_id"] in context["selected"]]
+    for case in selected:
+        key = case["case_id"]
+        case.update(test_id="journeys.mjs::" + key, scope="journey", reason=problem or "awaiting originals",
+                    nodes=[dict(name=name, result="NOT_RUN") for name in JOURNEYS[key]])
+    if problem:
+        return
+    raw = artifact(folder, "journeys-world.json")
+    world = decode(raw)
+    evidence = {"journeys-world.json": digest(raw)}
+    violations = journey_checks(context, world)
+    require(same(violations, world["violations"]), "journey validation differs from capture")
+    failures = journey_browser(folder, context, world, evidence, commands["journeys"])
+    views = journey_views(context["selected"], world["ids"])
+    for case in selected:
+        key = case["case_id"]
+        failed = []
+        for row in case["nodes"]:
+            name = row["name"]
+            node = world["nodes"][name]
+            row.update(result="PASS", exchanges=len(node["http"]), sha256=node["digest"],
+                       before=node["before"], after=node["after"])
+            if name in violations:
+                row.update(result="FAIL" if node["http"] else "BLOCKED", reason=violations[name])
+                if node["http"]:
+                    failed.append(name + " " + violations[name])
+        require(key in views or any(n["result"] != "PASS" for n in case["nodes"]), "missing browser subject")
+        if world["failures"]:
+            failed.append("synthetic event relay failed")
+        if failures.get(key) == "interaction":
+            failed.append("browser interaction")
+        blockers = [n["reason"] for n in case["nodes"] if n["result"] == "BLOCKED"]
+        if failures.get(key) == "timeout":
+            blockers.append("browser timeout")
+        if key == "E2E-05":
+            blockers.append("UX5-REFUND: no historical double capture through the synthetic HTTP provider")
+        if key == "E2E-07" and context["persistence_mode"] == "memory":
+            blockers.append("UX5-OPS: memory fixture cannot prove cross-process restart")
+        result = "FAIL" if failed else "BLOCKED" if blockers else "PASS"
+        case.update(entry=views.get(key, {}).get("entry"), result=result, executed=int(result != "BLOCKED"),
+                    reason=", ".join(failed + blockers) or "synthetic journey verified",
+                    evidence={k: v for k, v in evidence.items() if k.startswith(("journeys", key))})
+
+
+if __name__ == "__main__":
+    sys.exit(main())
