@@ -1,30 +1,54 @@
 # UX5-MEMBER 固定產品版收證
 
-本工具接回 [UX5-MEMBER 工作包第 4 節](../../project/ux-v5-workpackets/UX5-MEMBER.md) 與 [流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)、[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json) 清單。DEV-14 只改本目錄五個檔案及 [workflow](../../.github/workflows/ux5-member-browser.yml)。產品、資料庫、共用測試、API、事件與權限契約均無變更，無 migration。
+本工具接回 [UX5-MEMBER 工作包第 4 節](../../project/ux-v5-workpackets/UX5-MEMBER.md) 與 [流程](../../project/reviews/2026-12-15-ux5/flow-acceptance.json)、[畫面](../../project/reviews/2026-12-15-ux5/screen-acceptance.json) 清單。DEV-15 只改本目錄五個檔案及 [workflow](../../.github/workflows/ux5-member-browser.yml)（接續 DEV-14 合併版 `42f437e2a5eee1d2d60ac67533b2b80d7e1fadfd`）。產品、資料庫、共用測試、API、事件與權限契約均無變更，無 migration。
 
 ## 唯一正式入口
 
-只有同庫的 `workflow_dispatch` 會收集畫面。往 dev 的同庫工具 PR 在 PR head 上執行離線回歸。工作流只有 `contents: read` 權限，actions 固定完整 SHA，兩次 checkout 都不留認證。須先由既有發版流程讓預設分支可 dispatch 此工作流。2026-12-29 核讀時 main 尚未包含此檔。不得為收證直接改 main。
+同庫往 `dev` 的 PR 與 `workflow_dispatch` 皆會執行完整收證流程（`init`、`bind`、管理端建置、`capture`、`verify` 與原件上傳）；fork PR 不執行。工作流只有 `contents: read` 權限，所有 actions 固定完整 SHA，不使用 secrets，兩次 checkout 都不留認證。
 
-母卡在研究整合後選定同庫 dev 歷史上的完整產品 commit。以已審工具 ref 派送，從 Actions run 詳情另取實際工具 SHA、run ID 及 attempt，勿從待驗收據反推預期值。
+- **固定產品版（`PRODUCT_SHA`）**：`72ec973a42b4e3a4f9af4533e1ce490bb896a286`（#794，已確認 `7038daa9aab7cccf21764dd733e3baec71106b9c` 與 `72ec973a42b4e3a4f9af4533e1ce490bb896a286` 皆在 `origin/dev` 歷史內），與工具 SHA（`TOOL_SHA`）分開記錄與核對。`workflow_dispatch` 預設使用此版，亦可明確指定其他已在 `origin/dev` 歷史上的完整 40 碼 SHA。
+- **雙瀏覽器矩陣（各自成包、不混輪）**：
+  - `linux-chrome`：`ubuntu-24.04` + Google Chrome，1440×900，`zh-TW`，artifact 名稱 `member-linux-chrome-$TOOL_SHA-$RUN_ID-$ATTEMPT`。
+  - `windows-edge`：`windows-latest` + Microsoft Edge，1440×900，`zh-TW`，artifact 名稱 `member-windows-edge-$TOOL_SHA-$RUN_ID-$ATTEMPT`。
+- 兩平台共用同一份 20 案、66 步清單與四畫面共 20 個專屬狀態判定；每個專屬狀態僅允許 `passed`、`failed` 或 `not_run` 且必附原因。
 
 ```sh
 gh workflow run ux5-member-browser.yml --ref "$TOOL_REF" -f product_sha="$PRODUCT_SHA"
-gh run download "$RUN_ID" -n "member-$TOOL_SHA-$RUN_ID-$ATTEMPT" -D "$EVIDENCE"
+gh run download "$RUN_ID" -n "member-$LANE-$TOOL_SHA-$RUN_ID-$ATTEMPT" -D "$EVIDENCE"
 ```
 
-在對應工具 checkout 核驗下載原件。另備乾淨的同庫產品 checkout，HEAD 必須等於指定產品 SHA，且要有包含此版的 origin/dev 歷史。核驗不啟動服務。
+在對應工具 checkout 核驗下載原件。另備乾淨的同庫產品 checkout，HEAD 必須等於指定產品 SHA，且要有包含此版的 `origin/dev` 歷史。核驗不啟動服務。
 
 ```sh
+# 嚴格核驗：產品失敗、缺件、錯版、混輪、略過、副作用非零或圖檔損壞均退出非零
 python3 tools/ux5-member-browser/run_member.py verify "$EVIDENCE" \
   --product "$PRODUCT_DIR" --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
-  --run "$RUN_ID" --attempt "$ATTEMPT"
+  --run "$RUN_ID" --attempt "$ATTEMPT" --lane "$LANE"
+
+# 完整性與缺口摘要：驗證原件完整性、圖檔、綁定與副作用為零，但不將產品失敗寫成驗收通過
+python3 tools/ux5-member-browser/run_member.py inspect "$EVIDENCE" \
+  --product "$PRODUCT_DIR" --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
+  --run "$RUN_ID" --attempt "$ATTEMPT" --lane "$LANE"
 ```
 
-- `init` 先列出全部未跑項。驗證輸入格式後在獨立目錄檢出產品，`bind` 比對兩個 HEAD、提交 tree、索引與受版控內容，檢查產品是 origin/dev 的祖先。工具目錄的 jsdom 回歸在記憶體編譯管理端。收證另在產品目錄安裝獨立依賴，直接建置該版管理端。執行前後重驗，無組裝或改寫產品步驟。
-- `capture` 在 GitHub 託管 Ubuntu 以產品自己的 FastAPI、身分、會員模組、fixture 及 admin/dist 執行。每案重新建立 test 世界。Chrome 只連 loopback，停用 service worker、阻擋 WebSocket，逐筆放行預定會員命令。身分選單遮罩，原件保留合成角色、契約、路由、請求、關聯 ID、回應摘要、命令前後版本、冪等鍵摘要與回讀。禁止報告簽署、啟用發布權限與實際發送。
-- `receipt.json` 為分項報告，列出六條流程、20 案、四畫面各五個專屬狀態，以及 66 項操作與原件索引。`binding.json` 獨立記錄 `product_sha/product_tree/tool_sha/tool_tree/run/attempt`。逐案 `UX5-UC-*.json` 含樣本、版本、副作用及失敗資訊。每步 `<案例>.<操作>.json` 對應同名 PNG。另保留 `build.log`、`product.log`、`product.xml`。失敗也上傳已取得的原件，保留 14 天。若 checkout 或建置中止，先查工作流失敗步驟與未跑清單。
-- `verify` 逐案重建報告。產品測試須逐 ID 各通過一次，缺案例、skip、空樣本、錯版、混輪、失敗、異常副作用、原件增減、錯圖摘要或損壞 PNG 均不通過。驗證器檢查格式、關聯及完整性，原件來源須另核對同次 Actions run、job 結論及 artifact。不得把格式測試、HTTP 回讀或未經檢視的圖片當成畫面通過。
+- `init` 先列出全部未跑項。驗證輸入格式後在獨立目錄檢出產品，`bind` 比對兩個 HEAD、提交 tree、索引與受版控內容，檢查產品是 `origin/dev` 的祖先，並記錄 `lane/platform/browser`。工具目錄的 jsdom 回歸在記憶體編譯管理端。收證另在產品目錄安裝獨立依賴，直接建置該版管理端。執行前後重驗，無組裝或改寫產品步驟。
+- `capture` 在 GitHub 託管 runner（Ubuntu Chrome / Windows Edge）以產品自己的 FastAPI、身分、會員模組、fixture 及 `admin/dist` 執行。每案重新建立 test 世界。瀏覽器只連 loopback，停用 service worker、阻擋 WebSocket，逐筆放行預定會員命令。身分選單遮罩，原件保留合成角色、契約、路由、請求、關聯 ID、回應摘要、命令前後版本、冪等鍵摘要與回讀。禁止報告簽署、啟用發布權限與實際發送。
+- `receipt.json` 為分項報告，列出 `summary`（案例／步驟／專屬狀態各分母與 `passed/failed/not_run` 計數及副作用總計）、六條流程、20 案、四畫面各五個專屬狀態（`status` 僅 `passed`/`failed`/`not_run` 並附 `reason` 與 `images`），以及 66 項操作與原件索引。`binding.json` 獨立記錄 `product_sha/product_tree/tool_sha/tool_tree/run/attempt/lane/platform/browser`。逐案 `UX5-UC-*.json` 含樣本、版本、副作用及失敗資訊（含產品失敗時仍記錄 `effects` 與第一個失敗原因）。每步 `<案例>.<操作>.json` 記錄瀏覽器種類與版本並對應同名 PNG。另保留 `build.log`、`product.log`、`product.xml`。失敗也上傳全部已取得原件，保留 14 天。
+- `verify` 逐案重建報告。產品測試須逐 ID 各通過一次，缺案例、skip、空樣本、錯版、混輪、錯瀏覽器、失敗、異常副作用、原件增減、錯圖摘要或損壞 PNG 均不通過。`inspect` 僅驗證原件完整性並輸出分項摘要（含 `verdict: "product_failed_integrity_only"`），不得寫成驗收通過。原件來源須另核對同次 Actions run、job 結論及 artifact。不得把格式測試、HTTP 回讀或未經檢視的圖片當成畫面通過。
+
+### 固定產品版 `72ec973a` 五項基準缺口重測狀態（DEV-15）
+
+在 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`（已含 UX5-RESEARCH `7038daa9` 與 UX5-SUBSCRIPTION `72ec973a`）核讀並重測 DEV-14 所列五項基準缺口。五項缺口皆仍存在；本工具不在工具層補接產品服務，亦不放寬斷言，保留失敗供原負責人整批接回：
+
+| 缺口 | 固定版 `72ec973a` 核查位置 | 影響案例／步驟／狀態 | 接回卡號 |
+|---|---|---|---|
+| G1 M02 會員服務與消費者未接線 | `apps/api/src/modules/contracts_entitlements/plugin.py` 建立 `MemberPortfolioService` 未注入 `executions`/`benchmarks`/`delivery_stages`，`world.bind(...)` 未登錄 `member_portfolio_service` 與 `member_portfolio_consumer` | `10-A-N01`、`10-B-N01`、`10-B-E02`、`10-B-E03`、`10-C-N01`、`10-C-E01`、`10-C-E02`、`10-C-E03`（`S10.2` 送達未讀／未提供執行資料／本人自述已採納／資料不完整） | `UX5-SUBSCRIPTION` |
+| G2 `EntitlementsScreen` 未將契約營運導向會員模式 | `apps/admin/src/screens/onboarding.tsx::EntitlementsScreen` 僅導向 `member`、`member_portfolio_advisor`、`member_portfolio_supervisor`，未含 `contract_operator` | `09-A-N01`（`contract`）、`09-C-N01`（`remaining`） | `UX5-SUBSCRIPTION` |
+| G3 決策 API 與 S10.1 缺會員快照 | `apps/api/src/modules/decision/member_portfolio.py::MemberPortfolioBinding.versions()` 未回傳 `source_snapshot_id`；`apps/admin/src/features/decision/DecisionDetails.tsx` 未顯示「會員資料快照」 | `10-A-N01`（`snapshot`、`supported`；`S10.1` 可覆核） | `UX5-DECISION` / `UX5-MEMBER` |
+| G4 Profile 變更後仍提供補研／引用動作 | `apps/api/src/modules/decision/service.py::DecisionInbox._actions` 在 `/source-status` 回報 `changed`（「來源綁定已變更」）後仍回傳 `link_research`、`supplement` | `10-A-E02`（`changed`；`S10.1` 客戶資料已更新） | `UX5-DECISION` |
+| G5 S10.1 缺原稿與新版比較元件 | `7038daa9` 僅在 `#/reviews/:id` 新增 `ResearchWorkbench`/`Difference` 處理上傳編修，未處理 S10.1 的 `WorkspaceRevision`；`DecisionDetails.tsx` 未掛載 `RevisionCompare`，且 `apps/admin/src/screens/research.tsx::ReviewWorkspaceScreen` 仍寫死 `revisions: []` | `10-A-E01`（`revision`；`S10.1` 外部編修回傳） | `UX5-RESEARCH` |
+
+DEV-15 實測 run/attempt、雙瀏覽器（`linux-chrome`、`windows-edge`）各分母與通過／失敗／未跑數、逐張原圖與缺口第一個失敗斷言見本卡 PR 說明與交接證據。本卡不修改 `UX5-MEMBER`，亦不登錄 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
 
 ## 差異與收證對照
 

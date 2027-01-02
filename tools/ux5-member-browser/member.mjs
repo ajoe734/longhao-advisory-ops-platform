@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -236,7 +236,7 @@ async function original(response) {
   return record;
 }
 
-async function journey(page, origin, folder, { binding, case_id, steps, sample: s }) {
+async function journey(page, origin, folder, { binding, case_id, steps, sample: s }, browserInfo) {
   const base = list + "/" + s.contract;
   const panel = page.getByRole("region", { name: "會員專屬 Portfolio", exact: true });
   const drawer = panel.locator(".member-drawer");
@@ -556,7 +556,9 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
   for (const step of steps) {
     const key = case_id + "." + step.name;
     current = { binding, case_id, step: step.name, screen: step.screen, method: step.method,
-      kind: "browser", status: "failed", contract: s.contract, before: version, after: version, writes: 0,
+      kind: "browser", browser: browserInfo.browser, browser_version: browserInfo.browser_version,
+      viewport: [viewport.width, viewport.height], locale: "zh-TW",
+      status: "failed", contract: s.contract, before: version, after: version, writes: 0,
       expectedRole: step.role, expectedPath: step.path.replace(/\{(\w+)\}/g, (_, k) => s[k]) };
     try {
       const data = await open(step);
@@ -573,7 +575,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       assert.equal(current.writes, Number(step.method === "POST"));
       current.status = "passed";
     } catch (err) {
-      current.error = String(err.message).slice(0, 450);
+      current.error = String(err.message).slice(0, 600);
       errors.push(step.name);
     } finally {
       current.route ??= new URL(page.url()).hash;
@@ -594,8 +596,12 @@ async function main(origin, folder) {
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(process.env.GITHUB_ACTIONS, "true");
   assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
-  assert.equal(process.env.GITHUB_EVENT_NAME, "workflow_dispatch");
+  assert.ok(["workflow_dispatch", "pull_request"].includes(process.env.GITHUB_EVENT_NAME));
+  assert.equal(process.env.GITHUB_REPOSITORY, "ajoe734/longhao-advisory-ops-platform");
   const input = JSON.parse(readFileSync(0, "utf8"));
+  const channel = input.binding?.browser;
+  assert.ok(["chrome", "msedge"].includes(channel));
+  assert.equal(process.platform, channel === "msedge" ? "win32" : "linux");
   for (let i = 0; i < 60; i++) {
     const status = await fetch(origin + "/health/ready", { redirect: "error", signal: AbortSignal.timeout(2000) })
       .then(res => res.json()).catch(() => null);
@@ -609,15 +615,19 @@ async function main(origin, folder) {
     await delay(250);
   }
   const load = createRequire(join(process.cwd(), "apps/admin/package.json"));
-  const browser = await load("playwright").chromium.launch({ channel: "chrome", args: ["--no-proxy-server"] });
+  const browser = await load("playwright").chromium.launch({ channel, args: ["--no-proxy-server"] });
   try {
+    const browserInfo = { browser: channel, browser_version: browser.version() };
     const page = await browser.newPage({ locale: "zh-TW", timezoneId: "Asia/Taipei",
       serviceWorkers: "block", viewport });
     page.setDefaultTimeout(10000);
-    await journey(page, origin, folder, input);
+    await journey(page, origin, folder, input, browserInfo);
   } finally {
     await browser.close();
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) await main(...process.argv.slice(2));
+const sameEntry = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+if (process.argv[1] && sameEntry(resolve(fileURLToPath(import.meta.url)), resolve(process.argv[1]))) {
+  await main(...process.argv.slice(2));
+}

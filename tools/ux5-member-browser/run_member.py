@@ -1,6 +1,8 @@
 """UX5-MEMBER. Bind two Git checkouts and verify the hosted browser originals offline."""
 import argparse
+import asyncio
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -12,12 +14,22 @@ import struct
 import subprocess
 import sys
 from threading import Thread
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import zlib
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE.parents[1]
 REPO = "ajoe734/longhao-advisory-ops-platform"
+PINNED_PRODUCT_SHA = "72ec973a42b4e3a4f9af4533e1ce490bb896a286"
+TARGETS = {
+    "linux-chrome": ("linux", "chrome"),
+    "windows-edge": ("windows", "msedge"),
+}
+BROWSER_LABELS = {
+    ("linux", "chrome"): "Linux Chrome",
+    ("windows", "msedge"): "Windows Edge",
+}
 MEMBER, OTHER = "member-a", "member-b"
 SUP, ADVISOR = "member-portfolio-supervisor", "member-portfolio-advisor"
 WORK = "/api/v1/member-portfolio-workspaces/{contract}"
@@ -116,18 +128,40 @@ def checkout(root, expected, product=False):
     return tree
 
 
+def resolve_target(lane="", browser="", platform=""):
+    if lane:
+        require(lane in TARGETS, "browser target")
+        target_platform, target_browser = TARGETS[lane]
+        require(not browser or browser == target_browser, "browser mismatch")
+        require(not platform or platform == target_platform, "platform mismatch")
+        return lane, target_platform, target_browser
+    if browser or platform:
+        matches = [
+            (name, p, br) for name, (p, br) in TARGETS.items()
+            if (not browser or br == browser) and (not platform or p == platform)
+        ]
+        require(len(matches) == 1, "browser target")
+        return matches[0]
+    return "linux-chrome", "linux", "chrome"
+
+
 def check_binding(b):
     require(b["repository"] == REPO, "repository")
     for key in ("product_sha", "tool_sha", "product_tree", "tool_tree"):
         require(re.fullmatch(SHA, b[key]), key)
     for key in ("run", "attempt"):
         require(re.fullmatch("[1-9][0-9]*", b[key]), key)
+    lane = b.get("lane")
+    pair = (b.get("platform"), b.get("browser"))
+    require(lane in TARGETS and TARGETS[lane] == pair and pair in BROWSER_LABELS, "browser target")
 
 
 def binding(args):
+    lane, platform, browser = resolve_target(args.lane, args.browser, args.platform)
     b = dict(repository=REPO, product_sha=args.product_sha, tool_sha=args.tool_sha,
              product_tree=checkout(args.product, args.product_sha, True),
-             tool_tree=checkout(TOOL, args.tool_sha), run=args.run, attempt=args.attempt)
+             tool_tree=checkout(TOOL, args.tool_sha), run=args.run, attempt=args.attempt,
+             lane=lane, platform=platform, browser=browser)
     check_binding(b)
     return b
 
@@ -231,12 +265,28 @@ def check_research(row, name, sample):
                         (base["external_id"], revised["external_id"], *sample["diff_summary"])), "revision comparison")
 
 
+def check_step_metadata(folder, b, case, step):
+    key = case + "." + step.name
+    row = read(folder / (key + ".json"))
+    require(row["binding"] == b and row["case_id"] == case and row["step"] == step.name, key)
+    require(row["status"] in ("passed", "failed") and row["kind"] == "browser" and row["screen"] == step.screen, key)
+    require(row.get("expectedRole", row.get("role")) == step.role, key)
+    require(row["browser"] == b["browser"]
+            and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", str(row.get("browser_version", ""))), "browser metadata")
+    require(row["viewport"] == [1440, 900] and row["locale"] == "zh-TW", key)
+    require(row["image"] == key + ".png", key)
+    check_png(folder / row["image"], row["sha256"])
+    return row
+
+
 def check_step(folder, b, case, step, sample):
     key = case + "." + step.name
     row = read(folder / (key + ".json"))
     require(row["binding"] == b and row["case_id"] == case and row["step"] == step.name, key)
     require(row["status"] == "passed" and row["kind"] == "browser" and row["screen"] == step.screen
             and row["role"] == step.role and row["contract"] == sample["contract"], key)
+    require(row["browser"] == b["browser"]
+            and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", str(row.get("browser_version", ""))), "browser metadata")
     require(row["viewport"] == [1440, 900] and row["locale"] == "zh-TW"
             and row["language"] in ("zh-Hant", "zh-TW") and re.search("[一-鿿]", row["visible"]), key)
     require(row["route"] == ("#/research/candidates/decision-inbox?case=" + sample["case"]
@@ -331,33 +381,55 @@ def index(folder):
 
 
 def report(folder, b, product_status):
-    rows, screens, flows = {}, {}, {}
+    rows, screens, flows, step_reasons = {}, {}, {}, {}
     for case, steps in PLAN.items():
         file = folder / (case + ".json")
         status, reason = "not_run", "無產品實測原件"
+        case_data = None
+        case_gap = None
+        effects = None
         if file.exists():
             try:
-                reason = read(file)["sample"].get("gap") or "檢查失敗，詳見產品記錄與逐步原件"
+                case_data = read(file)
+                if isinstance(case_data, dict):
+                    case_gap = (case_data.get("sample") or {}).get("gap")
+                    effects = case_data.get("effects")
+                reason = case_gap or "檢查失敗，詳見產品記錄與逐步原件"
                 check_case(folder, b, case)
                 status, reason = "passed", None
             except (AttributeError, OSError, ValueError, KeyError, TypeError, struct.error, zlib.error):
                 status = "failed"
         actions = []
+        first_failure = None
         for step in steps:
             key = case + "." + step.name
             raw = folder / (key + ".json")
             state = "not_run"
+            step_reason = case_gap or "尚無實測原件"
             if raw.exists():
                 try:
-                    check_step(folder, b, case, step, read(file)["sample"])
-                    state = "passed"
-                except (OSError, ValueError, KeyError, TypeError, struct.error, zlib.error):
+                    raw_data = read(raw)
+                    sample = case_data["sample"] if isinstance(case_data, dict) else {}
+                    check_step(folder, b, case, step, sample)
+                    state, step_reason = "passed", None
+                except (AttributeError, OSError, ValueError, KeyError, TypeError, struct.error, zlib.error) as exc:
                     state = "failed"
+                    raw_error = raw_data.get("error") if "raw_data" in locals() and isinstance(raw_data, dict) else None
+                    step_reason = raw_error or case_gap or f"檢查失敗：{exc}"
+            if state == "failed" and first_failure is None:
+                first_failure = f"{step.name}: {step_reason}"
+            step_reasons[key] = step_reason
             actions.append(dict(step=step.name, role=step.role, screen=step.screen, status=state,
+                                reason=step_reason,
                                 original=raw.name if raw.exists() else None,
                                 image=key + ".png" if (folder / (key + ".png")).exists() else None))
             screens.setdefault(step.screen, {})[key] = state
-        rows[case] = dict(status=status, reason=reason, steps=actions, original=file.name if file.exists() else None)
+        if status == "failed":
+            if first_failure is None and isinstance(case_data, dict) and case_data.get("failures"):
+                first_failure = str(case_data["failures"][0])
+            reason = case_gap or first_failure or "檢查失敗，詳見產品記錄與逐步原件"
+        rows[case] = dict(status=status, reason=reason, first_failure=first_failure, effects=effects,
+                          steps=actions, original=file.name if file.exists() else None)
         flows.setdefault(case.rsplit("-", 1)[0], {})[case] = status
 
     def group(items):
@@ -366,36 +438,112 @@ def report(folder, b, product_status):
 
     screen_report = group(screens)
     for screen, states in STATES.items():
-        screen_report[screen]["states"] = group({
-            state: {key: result for key, result in screens[screen].items() if key.endswith("." + step)}
-            for state, step in states.items()
-        })
+        state_entries = {}
+        for state_name, step_name in states.items():
+            items = {key: result for key, result in screens[screen].items() if key.endswith("." + step_name)}
+            images = [key + ".png" for key in items if (folder / (key + ".png")).exists()]
+            if items and set(items.values()) == {"passed"}:
+                st_status = "passed"
+                st_reason = f"已於實測步驟通過（{'、'.join(items)}）"
+            elif "failed" in items.values():
+                st_status = "failed"
+                bad_key = next(key for key, result in items.items() if result == "failed")
+                st_reason = step_reasons.get(bad_key) or "檢查失敗，詳見逐步原件"
+            else:
+                st_status = "not_run"
+                missing_key = next(iter(items), None)
+                st_reason = (step_reasons.get(missing_key) if missing_key else None) or "尚無實測原件"
+            state_entries[state_name] = dict(status=st_status, reason=st_reason, items=items, images=images)
+        screen_report[screen]["states"] = state_entries
+
+    case_counts = Counter(x["status"] for x in rows.values())
+    step_counts = Counter(a["status"] for x in rows.values() for a in x["steps"])
+    state_counts = Counter(st["status"] for scr in screen_report.values() for st in scr["states"].values())
+    effect_rows = [x["effects"] for x in rows.values() if isinstance(x["effects"], dict)]
+    effects_total = ({k: sum(e.get(k, 0) for e in effect_rows) for k in ("signatures", "publications", "sent")}
+                     if effect_rows else None)
+    summary = dict(
+        cases=dict(total=len(PLAN), passed=case_counts["passed"],
+                   failed=case_counts["failed"], not_run=case_counts["not_run"]),
+        steps=dict(total=sum(len(s) for s in PLAN.values()), passed=step_counts["passed"],
+                   failed=step_counts["failed"], not_run=step_counts["not_run"]),
+        states=dict(total=sum(len(s) for s in STATES.values()), passed=state_counts["passed"],
+                    failed=state_counts["failed"], not_run=state_counts["not_run"]),
+        effects=effects_total,
+    )
+    label = BROWSER_LABELS.get((b.get("platform"), b.get("browser")), "Chrome/Edge")
     passed = product_status == "passed" and all(x["status"] == "passed" for x in rows.values())
     return dict(binding=b, task="UX5-MEMBER", environment="test", provider="synthetic",
-                scope="1440×900 zh-TW Chrome 合成操作，正式政策及母卡驗收另核",
+                scope=f"1440×900 zh-TW {label} 合成操作，正式政策及母卡驗收另核",
                 product_status=product_status, result="passed" if passed else "not_passed",
-                flows=group(flows), screens=screen_report, cases=rows, originals=index(folder))
+                summary=summary, flows=group(flows), screens=screen_report, cases=rows, originals=index(folder))
+
+
+def check_product_xml_structure(folder):
+    results = ET.parse(folder / "product.xml").findall(".//testcase")
+    require(Counter(x.attrib["name"] for x in results) == Counter(f"test_product[{k}]" for k in PLAN),
+            "duplicate or missing product case")
+    require(not any(child.tag == "skipped" for tc in results for child in tc), "skipped product case")
+    return results
 
 
 def check_product_log(folder):
-    results = ET.parse(folder / "product.xml").findall(".//testcase")
-    require(Counter(x.attrib["name"] for x in results) == Counter(f"test_product[{k}]" for k in PLAN)
-            and not any(list(x) for x in results), "failed, skipped, duplicate or missing product case")
+    results = check_product_xml_structure(folder)
+    require(not any(list(x) for x in results), "failed, skipped, duplicate or missing product case")
 
 
-def verify(folder, expected):
-    check_binding(expected)
-    require(read(folder / "binding.json") == expected, "checkout binding")
-    receipt = read(folder / "receipt.json")
-    require(receipt["binding"] == expected and receipt["result"] == "passed", "not a successful run")
-    require(receipt["originals"] == index(folder) and all(p.is_file() and not p.is_symlink()
-            for p in folder.iterdir()), "changed originals")
+def expected_files():
     files = {"binding.json", "product.xml", "product.log", "build.log"}
     for case, steps in PLAN.items():
         files.add(case + ".json")
         files.update(f"{case}.{step.name}.{ext}" for step in steps for ext in ("json", "png"))
-    require(set(receipt["originals"]) == files and all((folder / f).stat().st_size for f in files),
+    return files
+
+
+def check_integrity(folder, expected):
+    check_binding(expected)
+    require(read(folder / "binding.json") == expected, "checkout binding")
+    receipt = read(folder / "receipt.json")
+    require(receipt["binding"] == expected, "binding mismatch")
+    require(receipt["originals"] == index(folder) and all(p.is_file() and not p.is_symlink()
+            for p in folder.iterdir()), "changed originals")
+    allowed = expected_files()
+    present = set(receipt["originals"])
+    required_base = {"binding.json", "product.xml", "product.log", "build.log", *(f"{c}.json" for c in PLAN)}
+    require(required_base <= present <= allowed and all((folder / f).stat().st_size for f in present),
             "missing or foreign originals")
+    check_product_xml_structure(folder)
+    for case, steps in PLAN.items():
+        case_data = read(folder / (case + ".json"))
+        require(case_data["binding"] == expected and case_data["case_id"] == case, case)
+        require(case_data["status"] in ("passed", "failed"), case)
+        sample = case_data["sample"]
+        require(sample.get("contract") and sample.get("customer"), "empty sample")
+        if case_data.get("effects") is not None:
+            require(case_data["effects"] == {"signatures": 0, "publications": 0, "sent": 0}, "unexpected side effects")
+        for step in steps:
+            key = case + "." + step.name
+            step_json = folder / (key + ".json")
+            step_png = folder / (key + ".png")
+            require(step_json.exists() == step_png.exists(), f"unpaired step artifact {key}")
+            if step_json.exists():
+                check_step_metadata(folder, expected, case, step)
+            elif case_data["status"] == "passed":
+                raise ValueError(f"missing step artifact {key}")
+    for screen, states in STATES.items():
+        recorded_states = receipt["screens"][screen]["states"]
+        require(set(recorded_states) == set(states), f"missing screen states for {screen}")
+        for state_name, entry in recorded_states.items():
+            require(entry["status"] in ("passed", "failed", "not_run"), f"invalid state status {state_name}")
+            require(isinstance(entry.get("reason"), str) and entry["reason"].strip(), f"missing state reason {state_name}")
+    require(receipt == report(folder, expected, receipt["product_status"]), "receipt mismatch")
+    return receipt
+
+
+def verify(folder, expected):
+    receipt = check_integrity(folder, expected)
+    require(receipt["result"] == "passed" and receipt["product_status"] == "passed", "not a successful run")
+    require(set(receipt["originals"]) == expected_files(), "missing or foreign originals")
     check_product_log(folder)
     require(receipt == report(folder, expected, "passed"), "incomplete browser or product evidence")
     return receipt
@@ -403,31 +551,44 @@ def verify(folder, expected):
 
 def hosted():
     require(os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
-            and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            and os.getenv("GITHUB_REPOSITORY") == REPO, "hosted dispatch only")
+            and os.getenv("GITHUB_EVENT_NAME") in ("workflow_dispatch", "pull_request")
+            and os.getenv("GITHUB_REPOSITORY") == REPO, "hosted run only")
+
+
+@contextmanager
+def fixture_loop(config):
+    if sys.platform != "win32":
+        yield
+        return
+    # Uvicorn on Windows defaults to ProactorEventLoop, which can hang during shutdown.
+    with patch.object(config, "get_loop_factory", lambda self: asyncio.SelectorEventLoop):
+        yield
 
 
 def capture(app, folder, b, case, sample, steps):
     """Only the product test app listens. Node loads Playwright from that same product checkout."""
     hosted()
     import uvicorn
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        server = uvicorn.Server(uvicorn.Config(app, access_log=False, lifespan="off"))
-        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-        thread.start()
-        try:
-            payload = dict(binding=b, case_id=case, sample=sample, steps=[vars(s) for s in steps])
-            subprocess.run(["node", HERE / "member.mjs", f"http://127.0.0.1:{sock.getsockname()[1]}", folder],
-                           input=json.dumps(payload), text=True, check=True, timeout=155)
-        finally:
-            server.should_exit = True
-            thread.join(10)
-            require(not thread.is_alive(), "test listener shutdown")
+    with fixture_loop(uvicorn.Config):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            server = uvicorn.Server(uvicorn.Config(app, access_log=False, lifespan="off"))
+            thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+            thread.start()
+            try:
+                payload = dict(binding=b, case_id=case, sample=sample, steps=[vars(s) for s in steps])
+                subprocess.run(["node", str(HERE / "member.mjs"), f"http://127.0.0.1:{sock.getsockname()[1]}", str(folder)],
+                               input=json.dumps(payload), text=True, encoding="utf-8", check=True, timeout=155)
+            finally:
+                server.should_exit = True
+                thread.join(10)
+                require(not thread.is_alive(), "test listener shutdown")
 
 
 def run_product(args, b):
     hosted()
+    expected_sys = "win32" if b["platform"] == "windows" else "linux"
+    require(sys.platform == expected_sys, "runner platform mismatch")
     folder, product = args.folder, args.product
     require(read(folder / "binding.json") == b and not (folder / "product.xml").exists(), "stale run")
     require((product / "apps/admin/dist/index.html").is_file(), "admin build")
@@ -436,9 +597,9 @@ def run_product(args, b):
                                           (".", "apps/api/src", "tests/modules/member_portfolio")))
     status = "failed"
     try:
-        with (folder / "product.log").open("x") as log:
+        with (folder / "product.log").open("x", encoding="utf-8") as log:
             result = subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", "-ra",
-                                     "--junitxml", folder / "product.xml", str(HERE / "test_receipt.py") + "::test_product"],
+                                     "--junitxml", str(folder / "product.xml"), str(HERE / "test_receipt.py") + "::test_product"],
                                     env=env, cwd=product, stdout=log, stderr=subprocess.STDOUT)
         result.check_returncode()
         check_product_log(folder)
@@ -451,18 +612,20 @@ def run_product(args, b):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["init", "bind", "capture", "verify"])
+    parser.add_argument("action", choices=["init", "bind", "capture", "verify", "inspect"])
     parser.add_argument("folder", type=lambda path: Path(path).resolve())
     parser.add_argument("--product", type=lambda path: Path(path).resolve(), default=Path.cwd())
     for flag, env in (("product-sha", "PRODUCT_SHA"), ("tool-sha", "TOOL_SHA"),
-                      ("run", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT")):
+                      ("run", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT"),
+                      ("lane", "LANE"), ("browser", "BROWSER_CHANNEL"), ("platform", "TARGET_PLATFORM")):
         parser.add_argument("--" + flag, default=os.getenv(env, ""))
     args = parser.parse_args()
     folder = args.folder
     if args.action == "init":
+        lane, platform, browser = resolve_target(args.lane, args.browser, args.platform)
         folder.mkdir()
         requested = dict(repository=REPO, product_sha=args.product_sha, tool_sha=args.tool_sha,
-                         run=args.run, attempt=args.attempt)
+                         run=args.run, attempt=args.attempt, lane=lane, platform=platform, browser=browser)
         save(folder / "receipt.json", report(folder, requested, "not_run"))
         return
     b = binding(args)
@@ -472,6 +635,20 @@ def main():
         save(folder / "receipt.json", report(folder, b, "not_run"))
     elif args.action == "capture":
         run_product(args, b)
+    elif args.action == "inspect":
+        receipt = check_integrity(folder, b)
+        out = dict(
+            verdict="passed" if receipt["result"] == "passed" else "product_failed_integrity_only",
+            product_status=receipt["product_status"],
+            binding=b,
+            summary=receipt["summary"],
+            failed_cases={cid: dict(reason=c["reason"], first_failure=c["first_failure"])
+                          for cid, c in receipt["cases"].items() if c["status"] != "passed"},
+            screen_states={scr: {name: dict(status=st["status"], reason=st["reason"], images=st["images"])
+                                 for name, st in info["states"].items()}
+                           for scr, info in receipt["screens"].items()},
+        )
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         verify(folder, b)
         print("Verified synthetic UX5-MEMBER originals", b)

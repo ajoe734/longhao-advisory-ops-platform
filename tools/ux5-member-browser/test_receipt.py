@@ -558,8 +558,9 @@ if os.getenv("MEMBER_BROWSER_DIR"):
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 record["failures"].append(dict(steps=[step.name for step in batch], error=type(exc).__name__))
 
+        before = None
         try:
-            assert ROOT.resolve() == Path.cwd() and p.runtime.config.admin_root == ROOT / "apps/admin/dist"
+            assert ROOT.resolve() == Path.cwd().resolve() and p.runtime.config.admin_root == ROOT / "apps/admin/dist"
             assert runner.checkout(ROOT, b["product_sha"], True) == b["product_tree"]
             sample.update(sample_for(p))
             before = p.footprint()
@@ -575,9 +576,17 @@ if os.getenv("MEMBER_BROWSER_DIR"):
             check_case(folder, b, case_id)
         except Exception as exc:
             record["status"] = "failed"
-            record["failures"].append(type(exc).__name__)
+            record["failures"].append(f"{type(exc).__name__}: {str(exc)[:400]}")
             raise
         finally:
+            if before is not None and "effects" not in record:
+                after = p.footprint()
+                record["effects"] = {k: after[k] - before[k] for k in ("signatures", "publications", "sent")}
+            if "final_version" not in record:
+                try:
+                    record["final_version"] = p.version()
+                except Exception:
+                    pass
             save(file, record)
 
 
@@ -693,7 +702,7 @@ def originals(tmp_path_factory):
     """Format-only positive control, independent of any CLI/hosted evidence path."""
     folder = tmp_path_factory.mktemp("format")
     b = dict(repository=runner.REPO, product_sha="a" * 40, tool_sha="b" * 40, product_tree="c" * 40,
-             tool_tree="d" * 40, run="712", attempt="3")
+             tool_tree="d" * 40, run="712", attempt="3", lane="linux-chrome", platform="linux", browser="chrome")
     save(folder / "binding.json", b)
     for log in ("build.log", "product.log"):
         (folder / log).write_text("format only")
@@ -758,8 +767,9 @@ def originals(tmp_path_factory):
             route = "#/research/candidates/decision-inbox?case=test-case" if step.screen == "S10.1" else "#/entitlements"
             (folder / (key + ".png")).write_bytes(image)
             save(folder / (key + ".json"), dict(
-                binding=b, case_id=case, step=step.name, screen=step.screen, role=step.role, contract=case,
-                kind="browser", status="passed", viewport=[1440, 900], locale="zh-TW", language="zh-Hant",
+                binding=b, case_id=case, step=step.name, screen=step.screen, role=step.role, expectedRole=step.role,
+                contract=case, kind="browser", browser="chrome", browser_version="140.0.0.0",
+                status="passed", viewport=[1440, 900], locale="zh-TW", language="zh-Hant",
                 visible=visible, route=route, before=before, after=version, initial=workspace(before), **extra,
                 request=req, writes=int(post), readback={**workspace(version), "version": version},
                 image=key + ".png", sha256=runner.digest(image)))
@@ -774,9 +784,86 @@ def test_complete_format_and_external_binding(originals):
     folder, b = originals
     result = verify(folder, b)
     assert len(result["flows"]) == 6 and len(result["screens"]) == 4 and len(result["cases"]) == 20
-    for key in ("product_sha", "product_tree", "tool_sha", "tool_tree", "run", "attempt"):
+    assert result["summary"]["cases"] == {"total": 20, "passed": 20, "failed": 0, "not_run": 0}
+    assert result["summary"]["steps"] == {"total": 66, "passed": 66, "failed": 0, "not_run": 0}
+    assert result["summary"]["states"] == {"total": 20, "passed": 20, "failed": 0, "not_run": 0}
+    assert result["summary"]["effects"] == {"signatures": 0, "publications": 0, "sent": 0}
+    for scr, info in result["screens"].items():
+        for state_name, entry in info["states"].items():
+            assert entry["status"] == "passed" and entry["reason"].strip(), (scr, state_name)
+    for key in ("product_sha", "product_tree", "tool_sha", "tool_tree", "run", "attempt",
+                "lane", "platform", "browser"):
+        bad = "9" if key in ("run", "attempt") else "msedge" if key == "browser" else \
+            "windows" if key == "platform" else "windows-edge" if key == "lane" else "9" * 40
         with pytest.raises(ValueError):
-            verify(folder, {**b, key: "9" if key in ("run", "attempt") else "9" * 40})
+            verify(folder, {**b, key: bad})
+
+
+def test_browser_target_resolution_and_mismatch(originals, tmp_path):
+    import shutil
+    assert runner.resolve_target() == ("linux-chrome", "linux", "chrome")
+    assert runner.resolve_target(lane="windows-edge") == ("windows-edge", "windows", "msedge")
+    assert runner.resolve_target(browser="msedge") == ("windows-edge", "windows", "msedge")
+    assert runner.resolve_target(platform="windows") == ("windows-edge", "windows", "msedge")
+    for kwargs in (
+        dict(lane="unknown"),
+        dict(lane="linux-chrome", browser="msedge"),
+        dict(lane="windows-edge", platform="linux"),
+        dict(browser="firefox"),
+    ):
+        with pytest.raises(ValueError):
+            runner.resolve_target(**kwargs)
+    source, b = originals
+    folder = tmp_path / "wrong-browser"
+    shutil.copytree(source, folder)
+    step_file = folder / "UX5-UC-10-B-N01.unknown.json"
+    step_data = read(step_file)
+    step_data["browser"] = "msedge"
+    save(step_file, step_data)
+    receipt = read(folder / "receipt.json")
+    save(folder / "receipt.json", {**receipt, "originals": runner.index(folder)})
+    with pytest.raises(ValueError, match="browser metadata"):
+        runner.check_integrity(folder, b)
+    with pytest.raises(ValueError):
+        verify(folder, b)
+
+
+def test_failed_product_bundle_integrity_vs_strict_verify(originals, tmp_path):
+    import shutil
+    source, b = originals
+    folder = tmp_path / "product-failed"
+    shutil.copytree(source, folder)
+    case = "UX5-UC-10-B-N01"
+    step_file = folder / (case + ".unknown.json")
+    step_data = read(step_file)
+    step_data["status"] = "failed"
+    step_data["error"] = "AssertionError: missing consumer"
+    save(step_file, step_data)
+    case_file = folder / (case + ".json")
+    case_data = read(case_file)
+    case_data["status"] = "failed"
+    case_data["failures"] = ["AssertionError: missing consumer"]
+    save(case_file, case_data)
+    xml = folder / "product.xml"
+    xml.write_text(xml.read_text().replace(
+        f'<testcase name="test_product[{case}]" />',
+        f'<testcase name="test_product[{case}]"><failure>missing consumer</failure></testcase>',
+    ))
+    save(folder / "receipt.json", runner.report(folder, b, "failed"))
+    receipt = runner.check_integrity(folder, b)
+    assert receipt["product_status"] == "failed" and receipt["result"] == "not_passed"
+    assert receipt["summary"]["cases"] == {"total": 20, "passed": 19, "failed": 1, "not_run": 0}
+    assert receipt["summary"]["states"] == {"total": 20, "passed": 19, "failed": 1, "not_run": 0}
+    assert receipt["summary"]["effects"] == {"signatures": 0, "publications": 0, "sent": 0}
+    state_entry = receipt["screens"]["S10.2"]["states"]["會員未提供執行資料"]
+    assert state_entry["status"] == "failed" and "missing consumer" in state_entry["reason"]
+    with pytest.raises(ValueError, match="not a successful run"):
+        verify(folder, b)
+    # Corrupted PNG on a failed step must still fail integrity verification.
+    (folder / (case + ".unknown.png")).write_bytes(b"corrupted")
+    save(folder / "receipt.json", runner.report(folder, b, "failed"))
+    with pytest.raises(ValueError):
+        runner.check_integrity(folder, b)
 
 
 @pytest.mark.parametrize("suffix,step,field,value", [
@@ -889,31 +976,78 @@ def test_partial_report_never_promotes_an_unrun_case(tmp_path):
 
 def test_no_listener_outside_hosted_dispatch(monkeypatch):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    with pytest.raises(ValueError, match="hosted dispatch"):
+    with pytest.raises(ValueError, match="hosted run"):
         runner.capture(None, None, {}, "", {}, [])
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    monkeypatch.setenv("GITHUB_REPOSITORY", runner.REPO)
+    for event in ("workflow_dispatch", "pull_request"):
+        monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+        runner.hosted()
+    for key, bad in (
+        ("GITHUB_EVENT_NAME", "push"),
+        ("RUNNER_ENVIRONMENT", "self-hosted"),
+        ("GITHUB_REPOSITORY", "other/repo"),
+    ):
+        monkeypatch.setenv(key, bad)
+        with pytest.raises(ValueError, match="hosted run"):
+            runner.hosted()
+        monkeypatch.setenv(key, "pull_request" if key == "GITHUB_EVENT_NAME" else
+                           "github-hosted" if key == "RUNNER_ENVIRONMENT" else runner.REPO)
 
 
 def test_workflow_dispatch_and_artifact_policy():
     import re
     import yaml
-    workflow = yaml.load((runner.TOOL / ".github/workflows/ux5-member-browser.yml").read_text(),
-                         Loader=yaml.BaseLoader)
+    wf_dir = runner.TOOL / ".github/workflows"
+    assert [p.name for p in wf_dir.glob("ux5-member*.yml")] == ["ux5-member-browser.yml"]
+    raw_text = (wf_dir / "ux5-member-browser.yml").read_text(encoding="utf-8")
+    assert "secrets." not in raw_text
+    workflow = yaml.load(raw_text, Loader=yaml.BaseLoader)
     assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["on"]["workflow_dispatch"]["inputs"]["product_sha"]["required"] == "true"
+    pr = workflow["on"]["pull_request"]
+    assert pr["branches"] == ["dev"]
+    assert ".github/workflows/ux5-member-browser.yml" in pr["paths"]
+    assert "tools/ux5-member-browser/**" in pr["paths"]
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["product_sha"]["default"] == runner.PINNED_PRODUCT_SHA
     job = workflow["jobs"]["member"]
-    assert runner.REPO in job["if"] and "head.repo.full_name == github.repository" in job["if"]
-    actions = [step for step in job["steps"] if "uses" in step]
+    assert runner.REPO in job["if"] and "github.event.pull_request.head.repo.full_name == github.repository" in job["if"]
+    assert "github.event_name == 'workflow_dispatch'" in job["if"]
+    assert job["strategy"]["fail-fast"] == "false"
+    matrix = {(row["os"], row["lane"], row["browser"]) for row in job["strategy"]["matrix"]["include"]}
+    assert matrix == {("ubuntu-24.04", "linux-chrome", "chrome"), ("windows-latest", "windows-edge", "msedge")}
+    assert runner.PINNED_PRODUCT_SHA in job["env"]["PRODUCT_SHA"]
+    assert "github.event.pull_request.head.sha" in job["env"]["TOOL_SHA"]
+    steps = job["steps"]
+    # No step may be skipped based on event type (e.g. workflow_dispatch-only gates).
+    for step in steps:
+        cond = step.get("if", "")
+        assert "workflow_dispatch" not in cond and "github.event_name" not in cond, f"event gate on step: {step}"
+    actions = [step for step in steps if "uses" in step]
     assert all(re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40}", x["uses"]) for x in actions)
-    checkouts = [x["with"] for x in actions if x["uses"].startswith("actions/checkout@")]
-    assert [x["path"] for x in checkouts] == ["tool", "product"]
-    assert [x["ref"] for x in checkouts] == ["${{ env.TOOL_SHA }}", "${{ env.PRODUCT_SHA }}"]
-    assert all(x["persist-credentials"] == "false" for x in checkouts)
-    assert "always()" in actions[-1]["if"] and actions[-1]["uses"].startswith("actions/upload-artifact@")
-    assert actions[-1]["with"]["if-no-files-found"] == "error"
-    commands = "\n".join(x.get("run", "") for x in job["steps"])
-    assert "npm run build --prefix product/apps/admin" in commands
-    assert "run_member.py capture evidence --product product" in commands
-    assert "run_member.py verify evidence --product product" in commands
+    checkouts = [x for x in steps if x.get("uses", "").startswith("actions/checkout@")]
+    assert [x["with"]["path"] for x in checkouts] == ["tool", "product"]
+    assert [x["with"]["ref"] for x in checkouts] == ["${{ env.TOOL_SHA }}", "${{ env.PRODUCT_SHA }}"]
+    assert all(x["with"]["persist-credentials"] == "false" for x in checkouts)
+    assert "if" not in checkouts[1], "product checkout must not be conditionally skipped"
+    autocrlf_idx = next(i for i, s in enumerate(steps) if "core.autocrlf false" in s.get("run", ""))
+    assert autocrlf_idx < steps.index(checkouts[0])
+    for needle in (
+        "run_member.py init evidence",
+        "run_member.py bind evidence --product product",
+        "npm run build --prefix product/apps/admin",
+        "run_member.py capture evidence --product product",
+    ):
+        found = [s for s in steps if needle in s.get("run", "")]
+        assert len(found) == 1 and "if" not in found[0], f"step must run unconditionally: {needle}"
+    verify_step = next(s for s in steps if "run_member.py verify evidence --product product" in s.get("run", ""))
+    assert verify_step.get("if") == "always()"
+    upload = actions[-1]
+    assert upload["uses"].startswith("actions/upload-artifact@") and upload.get("if") == "always()"
+    assert upload["with"]["if-no-files-found"] == "error"
+    for token in ("${{ env.LANE }}", "${{ env.TOOL_SHA }}", "${{ github.run_id }}", "${{ github.run_attempt }}"):
+        assert token in upload["with"]["name"]
+    commands = "\n".join(x.get("run", "") for x in steps)
     assert "git apply" not in commands
 
 
@@ -937,8 +1071,8 @@ def admin_input(p, case, name, sample):
 
 
 def compiled_admin(*inputs):
-    subprocess.run(["node", runner.HERE / "test_member.mjs", "--dom"], check=True, timeout=90,
-                   input=json.dumps(inputs), text=True, cwd=ROOT)
+    subprocess.run(["node", runner.HERE / "test_member.mjs", "--dom"], check=True, timeout=180,
+                   input=json.dumps(inputs), text=True, encoding="utf-8", cwd=ROOT)
 
 
 def test_offline_terminated_list_and_other_member(portfolio):
