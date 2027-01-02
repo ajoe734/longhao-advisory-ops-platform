@@ -3190,7 +3190,8 @@ def journey_views(selected, ids):
     views = {}
     for key, actor, route, path, field in (
         ("E2E-01", "cms-operator", "/customers/{}", "/customers/{}/360", "customer"),
-        ("E2E-02", "service-agent", "/publications", "/publications?limit=50", "publication"),
+        # UI-17 requires :id. routeParam treats the shell’s synthetic-id as the list, like S08.1.
+        ("E2E-02", "service-agent", "/publications/synthetic-id", "/publications?limit=50", "publication"),
         ("E2E-03", "sales-supervisor", "/crm/opportunities/{}", "/crm/opportunities/{}/source-case", "opportunity"),
         ("E2E-04", "service-agent", "/support/{}", "/service-cases/{}", "case"),
         ("E2E-05", "finance-operator", "/finance/refunds/{}", "/finance/refunds/{}/impact", "full_refund"),
