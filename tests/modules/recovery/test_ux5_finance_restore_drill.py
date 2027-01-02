@@ -333,3 +333,132 @@ def test_a_rejected_refund_keeps_its_amount_free(withdrawals, restore_both, tmp_
     assert identity.pay(desk, again, "provider-b") == "accounting_adjusted"
     assert desk.provider.submit_calls == ["provider-b"]
     assert finance._posted(withdrawals.cluster, desk.pg.name) == BOOKED
+
+
+# ---- third review: copies of the journal from any moment, lost payouts, mixed-up refunds, a dispute ----
+
+
+@pytest.fixture(scope="module")
+def two_payouts():
+    """One payment of 105, two refunds of 40 sent as provider-a and provider-b. The backups know none, or the first approval."""
+    with finance._cluster() as (cluster, _):
+        desk = unwrap(control.desk)(unwrap(finance.ledger.pg)(cluster))
+        desk.service.refund_provider = desk.provider = provider = finance.Provider()
+        journal, copies, images = desk.service.refund_journal, Path(cluster.root) / "copies", {}
+        invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-two-payouts")
+        neighbour = desk.draft(*desk.paid([(1, "100", "5")], "TWD", "psp-neighbour"), [(0, None, "10", "0", "0")])
+
+        def draft(desk, amount):
+            return desk.draft(invoice, payment, [(0, None, amount, "0", "0")])
+
+        images["paid"] = finance._backup(cluster, desk.pg.name, "paid")
+        first = identity.ask(desk, draft(desk, "40"))
+        assert identity.decide(desk, first) == "approved"
+        images["approved"] = finance._backup(cluster, desk.pg.name, "approved")
+        identity.logical_copy(journal.path, copies / "dump" / "longhao" / journal.path.name)
+        for name in ("note", "claim"):
+            (copies / name).mkdir()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(journal, "note", identity.copied_around_a_commit(journal, "note", copies / "note"))
+            identity.ask(desk, neighbour)
+            patch.undo()
+            patch.setattr(journal, "claim_for_submit", identity.copied_around_a_commit(journal, "claim_for_submit", copies / "claim"))
+            provider.register("provider-a", "timeout")
+            assert identity.pay(desk, first, "provider-a") == "reconciliation_required"
+        for key in "abc":
+            provider.register(f"provider-{key}", finance.ledger.RefundProviderResult("confirmed", f"receipt-{key}", control.NOW))
+        assert identity.pay(desk, first, "provider-a") == "accounting_adjusted"
+        second = identity.ask(desk, draft(desk, "40"))
+        assert (identity.decide(desk, second), identity.pay(desk, second, "provider-b")) == ("approved", "accounting_adjusted")
+        journals = {"kept": journal.path.parent, "dump": copies / "dump" / "longhao", "before the claim is committed": copies / "claim/before",
+                    "after another commit": copies / "note/after"}
+        yield SimpleNamespace(cluster=cluster, images=images, journals=journals, first=first, draft=draft, provider=provider)
+
+
+@pytest.fixture
+def restore_one(two_payouts, tmp_path, monkeypatch):
+    def run(point, journal):
+        name, _ = finance._restore(two_payouts.cluster, two_payouts.images[point])
+        if journal == "dump":  # imported into a new file, not copied as one
+            identity.logical_copy(next(two_payouts.journals["dump"].iterdir()), tmp_path / "longhao" / "refund-dispatch.sqlite3")
+        elif journal != "lost":
+            shutil.copytree(two_payouts.journals[journal], tmp_path / "longhao")
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        desk = control.Durable(SimpleNamespace(cluster=two_payouts.cluster, name=name, admin=None))
+        desk.service.refund_provider = desk.provider = deepcopy(two_payouts.provider)
+        desk.keys = 1000
+        return desk.restart()
+
+    return run
+
+
+@pytest.mark.parametrize("copy", identity.DOUBTFUL)
+def test_a_journal_copied_at_any_moment_is_no_proof_after_a_restore(two_payouts, restore_one, copy):
+    desk, first = restore_one("approved", copy), two_payouts.first
+    for _ in range(2):
+        assert identity.pay(desk, first, "provider-c") == REASON
+        desk.restart()
+    assert desk.provider.submit_calls == ["provider-a", "provider-b"]
+    assert finance._posted(two_payouts.cluster, desk.pg.name) == NOTHING
+    assert identity.pay(desk, first, "provider-a") == "accounting_adjusted"
+    assert desk.provider.submit_calls == ["provider-a", "provider-b"]
+    assert finance._posted(two_payouts.cluster, desk.pg.name) == BOOKED
+
+
+def test_payouts_the_restored_store_lost_still_reduce_what_can_be_refunded(two_payouts, restore_one):
+    desk = restore_one("paid", "kept")
+    assert not desk.state.refunds
+    for amount in ("90", "65", "26"):
+        draft = two_payouts.draft(desk, amount)
+        assert identity.ask(desk, draft, "preview_refund") == identity.ask(desk, draft) == identity.EXCEEDS
+    draft = two_payouts.draft(desk, "25")
+    assert identity.ask(desk, draft, "preview_refund")["available_payment_amount"]["amount"] == "25"
+    refund = identity.ask(desk, draft)
+    assert (identity.decide(desk, refund), identity.pay(desk, refund, "provider-c")) == ("approved", "accounting_adjusted")
+    desk.restart()
+    assert identity.ask(desk, two_payouts.draft(desk, "1")) == identity.EXCEEDS
+    assert desk.provider.submit_calls == ["provider-a", "provider-b", "provider-c"]
+    assert finance._posted(two_payouts.cluster, desk.pg.name) == {"journals": 1, "debit": "25", "credit": "25"}
+
+
+@pytest.mark.parametrize("answer", ["confirmed", "failed"])
+def test_the_transfer_of_a_lost_refund_never_settles_the_restored_one(two_payouts, restore_one, monkeypatch, answer):
+    desk, first = restore_one("approved", "lost"), two_payouts.first
+    if answer == "failed":
+        desk.provider.register("provider-b", finance.ledger.RefundProviderResult("failed", None, control.NOW))
+    monkeypatch.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+    assert identity.pay(desk, first, "provider-b") == REASON
+    row = _row(desk, first)
+    assert (row.status, row.provider_idempotency_key) == ("approved", None)
+    monkeypatch.delenv("LONGHAO_REFUND_LOOKUP_ONLY")
+    desk.restart()
+    assert identity.ask(desk, two_payouts.draft(desk, "40")) == "refund_result_pending"
+    assert identity.pay(desk, first, "provider-c") == REASON
+    assert finance._posted(two_payouts.cluster, desk.pg.name) == NOTHING
+    assert identity.pay(desk, first, "provider-a") == "accounting_adjusted"
+    assert _row(desk, first).provider_refund_ref == "receipt-a"
+    assert desk.provider.submit_calls == ["provider-a", "provider-b"]
+    assert finance._posted(two_payouts.cluster, desk.pg.name) == BOOKED
+
+
+@pytest.mark.parametrize("entry", ["query", "callback"])
+@pytest.mark.parametrize("journal", ["kept", "lost"])
+def test_a_dispute_before_the_first_lookup_does_not_hide_the_payout(two_payouts, restore_one, journal, entry):
+    desk, first = restore_one("approved", journal), two_payouts.first
+    assert identity.dispute(desk, first) == "accepted"
+    desk.restart()
+    assert identity.pay(desk, first, "provider-c") in identity.REFUSED
+    assert finance._posted(two_payouts.cluster, desk.pg.name) == NOTHING
+    if entry == "callback" and journal == "kept":
+        assert identity.confirm(desk, first, "receipt-a") == "accepted"
+    else:
+        if entry == "callback":  # only the journal can tell that the approval was already paid out
+            assert identity.confirm(desk, first, "receipt-a") == "quarantined"
+        assert identity.pay(desk, first, "provider-a") == "accounting_adjusted"
+    desk.restart()
+    assert identity.pay(desk, first, "provider-a") == "refund_not_executable"
+    row = _row(desk, first)
+    assert (row.status, row.provider_idempotency_key, row.provider_refund_ref) == ("accounting_adjusted", "provider-a", "receipt-a")
+    assert desk.state.payments[control.TENANT, row.original_payment_id].status == "disputed"
+    assert desk.provider.submit_calls == ["provider-a", "provider-b"]
+    assert finance._posted(two_payouts.cluster, desk.pg.name) == BOOKED

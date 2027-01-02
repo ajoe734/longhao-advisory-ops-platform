@@ -9,21 +9,23 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 import shutil
 import sqlite3
 import subprocess
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from modules.finance_control.domain import (
-    ConflictError, DependencyUnavailableError, ForbiddenError, StaleVersionError, canonical_hash, wire_time,
+    ConflictError, DependencyUnavailableError, ForbiddenError, StaleVersionError, money_to_api, wire_time,
 )
-from modules.finance_control.ports import RefundDispatchJournal, RefundEligibility, RefundProviderResult
+from modules.finance_control.ports import RefundDispatchJournal, RefundEligibility, RefundProviderResult, RefundTerms
 from tests.diagnostics.test_ux5_finance_control_persistence import (
     ASSET, NOW, OPERATOR, PAYER, PSP, REVIEWER, TENANT, Scenario,
 )
@@ -48,14 +50,14 @@ def _exec(s: Scenario, refund_id: str, payment_id: str, key: str, version: int, 
 
 def test_dispatch_journal_disk_persistence_conflict_and_hold(tmp_path, monkeypatch):
     path = tmp_path / "refund-dispatch.sqlite3"
-    terms = canonical_hash(["pay-1", "40", "TWD"])
+    terms = RefundTerms("pay-1", Decimal("40"), "TWD")
     j1 = RefundDispatchJournal(path=path)
     for uid in ("ref-1", "ref-2", "ref-3"):
         j1.note(TENANT, uid, terms)
         j1.reserve(TENANT, uid, terms)
     # Re-reserving never clears an existing binding or hold.
     j1.claim_for_submit(TENANT, "ref-1", terms, "prov-key-1")
-    j1.reserve(TENANT, "ref-1", canonical_hash(["pay-1", "99", "TWD"]))
+    j1.reserve(TENANT, "ref-1", terms._replace(amount=Decimal("99")))
 
     j2 = RefundDispatchJournal(path=path)
     rec = j2.inspect(TENANT, "ref-1")
@@ -71,7 +73,7 @@ def test_dispatch_journal_disk_persistence_conflict_and_hold(tmp_path, monkeypat
     assert taken.value.code == "provider_idempotency_key_mismatch"
 
     with pytest.raises(ConflictError) as bad_terms:
-        j2.claim_for_submit(TENANT, "ref-2", canonical_hash(["pay-1", "50", "TWD"]), "prov-key-2")
+        j2.claim_for_submit(TENANT, "ref-2", terms._replace(amount=Decimal("50")), "prov-key-2")
     assert bad_terms.value.code == "refund_reconciliation_required"
     assert j2.inspect(TENANT, "ref-2").held is True
 
@@ -530,34 +532,57 @@ def test_a_journal_restored_to_before_the_payout_is_no_proof_of_a_first_payout(t
 @pytest.mark.parametrize("stopped", ["before the commit", "after the commit"])
 def test_a_process_that_stops_around_a_journal_commit_does_not_look_like_a_restore(tmp_path, stopped):
     journal = RefundDispatchJournal(path=tmp_path / "volume" / "refund-dispatch.sqlite3")
-    terms = canonical_hash(["pay-1", "40", "TWD"])
+    terms = RefundTerms("pay-1", Decimal("40"), "TWD")
     journal.note(TENANT, "ref-1", terms)
-    generation, sealed = journal._read_mark()
-    assert sealed == journal.path.stat().st_ctime_ns
-    journal._write_mark(generation + (stopped == "before the commit"), None)
+    script = f"""
+import os, sqlite3, sys
+sys.path[:0] = {sys.path!r}
+from decimal import Decimal
+from modules.finance_control.ports import RefundDispatchJournal, RefundTerms
+from pathlib import Path
+connect, commits = sqlite3.connect, []
+class Stopping(sqlite3.Connection):
+    def execute(self, statement, *args):
+        commits.extend([None] * (statement == "COMMIT"))
+        if {stopped == "before the commit"} and len(commits) == 2:
+            os._exit(9)
+        result = super().execute(statement, *args)
+        if len(commits) == 2:
+            os._exit(9)
+        return result
+sqlite3.connect = lambda *args, **kwargs: connect(*args, **kwargs, factory=Stopping)
+RefundDispatchJournal(path=Path({str(journal.path)!r})).note({TENANT!r}, "ref-stopped", {terms!r})
+"""
+    assert subprocess.run([sys.executable, "-c", script], timeout=120).returncode == 9
+    shutil.copytree(journal.path.parent, tmp_path / "as it stopped")
     journal.note(TENANT, "ref-2", terms)
-    assert not any(row.held for row in journal.same_terms(TENANT, terms).values())
-    # The mark is complete again, so a copy is still recognized.
+    rows = journal.of_payment(TENANT, "pay-1")
+    assert set(rows) == {"ref-1", "ref-2"} | ({"ref-stopped"} if stopped == "after the commit" else set())
+    assert not any(row.held for row in rows.values())
+    # A copy of either moment is recognized all the same.
+    stopped_copy = RefundDispatchJournal(path=tmp_path / "as it stopped" / journal.path.name)
+    assert all(row.held for row in stopped_copy.of_payment(TENANT, "pay-1").values())
     shutil.copytree(journal.path.parent, tmp_path / "copy")
     copy = RefundDispatchJournal(path=tmp_path / "copy" / journal.path.name)
-    assert all(row.held for row in copy.same_terms(TENANT, terms).values())
+    assert all(row.held for row in copy.of_payment(TENANT, "pay-1").values())
     copy.note(TENANT, "ref-3", terms)
-    assert [row.held for row in copy.same_terms(TENANT, terms).values()] == [True, True, False]
+    assert [uid for uid, row in copy.of_payment(TENANT, "pay-1").items() if not row.held] == ["ref-3"]
 
 
 def test_many_processes_share_one_journal_without_distrusting_it(tmp_path):
-    path, terms = tmp_path / "refund-dispatch.sqlite3", canonical_hash(["pay-1", "40", "TWD"])
+    path, terms = tmp_path / "refund-dispatch.sqlite3", RefundTerms("pay-1", Decimal("40"), "TWD")
     script = f"""
 import sys
 sys.path[:0] = {sys.path!r}
-from modules.finance_control.ports import RefundDispatchJournal
+from decimal import Decimal
+from modules.finance_control.ports import RefundDispatchJournal, RefundTerms
 from pathlib import Path
 for number in range(15):
     RefundDispatchJournal(path=Path({str(path)!r})).note({TENANT!r}, f"{{sys.argv[1]}}-{{number}}", {terms!r})
 """
     running = [subprocess.Popen([sys.executable, "-c", script, name]) for name in "abcd"]
     assert [process.wait(timeout=120) for process in running] == [0] * 4
-    rows = RefundDispatchJournal(path=path).same_terms(TENANT, terms)
+    rows = RefundDispatchJournal(path=path).of_payment(TENANT, "pay-1")
     assert len(rows) == 60 and not any(row.held for row in rows.values())
 
 
@@ -649,10 +674,11 @@ def test_two_unkeyed_refunds_of_one_amount_cannot_share_a_found_transfer():
     _exec(s, first["id"], payment["id"], "provider-a", first["version"])
     s.repository.replace_for_test(store)
     s.service.refund_journal = RefundDispatchJournal(synthetic=True)
-    for refund in (second, first):
-        assert _code(_exec, s, refund["id"], payment["id"], "provider-a",
-                     refund["version"]) == "refund_reconciliation_required"
-    assert s.provider.submit_calls == ["provider-a"] and not s.state.journals
+    assert _code(_exec, s, second["id"], payment["id"], "provider-a", second["version"]) == "refund_reconciliation_required"
+    assert not s.state.journals
+    # The provider names the refund it was sent for.
+    assert _exec(s, first["id"], payment["id"], "provider-a", first["version"])["state"] == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
 
 
 @pytest.mark.parametrize("point", ["approved", "submitted"])
@@ -872,7 +898,7 @@ def restore_journal(s, image, noticed_by):
     if noticed_by == "lookup_only":
         with sqlite3.connect(":memory:") as db:
             db.deserialize(image)
-            journal._write_mark(journal._generation(db), journal._changed_at())
+            journal._write_mark(journal._generation(db), journal._identity(journal.path))
         lookup_only_once(s)
 
 
@@ -917,7 +943,7 @@ def test_a_withdrawn_key_that_never_arrived_can_still_be_sent_or_rejected(monkey
     if journal == "restored":
         decide(s, refund)
         image = _image(s.service.refund_journal)
-        s.service.refund_journal.note(TENANT, str(uuid4()), "other")
+        s.service.refund_journal.note(TENANT, str(uuid4()), RefundTerms(str(uuid4()), Decimal("1"), "TWD"))
         restore_journal(s, image, "mark")
     elif journal == "older":
         restore_journal(s, noted[0], "mark")
@@ -944,7 +970,7 @@ def test_a_withdrawn_key_that_never_arrived_can_still_be_sent_or_rejected(monkey
     other = Scenario()
     other.repository.replace_for_test(store)
     other.service.refund_journal._memory.deserialize(image)
-    other.service.refund_journal._memory_mark = (other.service.refund_journal._generation(other.service.refund_journal._memory), 0)
+    other.service.refund_journal._memory_mark = (other.service.refund_journal._generation(other.service.refund_journal._memory), "memory")
     assert decide(other, refund, REJECT) == "rejected"
     again = ask(other, draft)
     other.provider.register("provider-b", _confirmed("psp-b"))
@@ -1019,3 +1045,446 @@ def test_a_refund_that_was_noted_but_never_stored_leaves_its_amount_free():
     ask(s, draft)
     s.repository.replace_for_test(before)
     assert ask(s, draft)["state"] == "approval_pending"
+
+
+# ---- third independent review, of b642a720: six more ways around the guard ----------------------------
+
+
+EXCEEDS = "refund_amount_exceeds_payment"
+REFUSED = {"payment_not_refundable", "provider_idempotency_key_mismatch", "refund_reconciliation_required"}
+
+
+def copied_around_a_commit(journal, method, folder, number=1):
+    """Copy the volume right before and right after a commit of ``method``, wherever its process could have stopped.
+
+    Each command commits twice. The first only finds the journal in order, the second writes.
+    """
+    connect, run, commits = sqlite3.connect, getattr(journal, method), []
+
+    class Watched(sqlite3.Connection):
+        def execute(self, statement, *args):
+            if statement != "COMMIT":
+                return super().execute(statement, *args)
+            commits.append(None)
+            wanted = len(commits) == number + 1
+            if wanted:
+                shutil.copytree(journal.path.parent, folder / "before")
+            result = super().execute(statement, *args)
+            if wanted:
+                shutil.copytree(journal.path.parent, folder / "after")
+            return result
+
+    def watched(*args, **kwargs):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **k, factory=Watched))
+            return run(*args, **kwargs)
+
+    return watched
+
+
+def logical_copy(path, target):
+    """A text dump keeps every row. It drops the file's own counters and everything beside the file."""
+    target.parent.mkdir(parents=True)
+    with sqlite3.connect(path) as source, sqlite3.connect(target) as copy:
+        copy.executescript("\n".join(source.iterdump()))
+
+
+def doubtful_journal(s, tmp_path, copy, prepare):
+    """Pay with provider-a and return an approved backup's store, next to a journal copied before that payout."""
+    journal, backup = _on_disk(s, tmp_path), tmp_path / "backup"
+    backup.mkdir()
+    refund, draft = prepare()
+    if copy == "after another commit":
+        invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-neighbour")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(journal, "note", copied_around_a_commit(journal, "note", backup))
+            ask(s, s.draft(invoice, payment, [(0, None, "10", "0", "0")]))
+    elif copy == "dump":
+        logical_copy(journal.path, backup / "after" / journal.path.name)
+    s.provider.register("provider-a", "timeout")
+    with pytest.MonkeyPatch.context() as patch:
+        if copy == "before the claim is committed":
+            patch.setattr(journal, "claim_for_submit", copied_around_a_commit(journal, "claim_for_submit", backup))
+        assert pay(s, refund, "provider-a") == "reconciliation_required"
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    s.provider.register("provider-b", _confirmed("receipt-b"))
+    folder = backup / ("before" if copy == "before the claim is committed" else "after")
+    assert (folder / journal.path.name).exists()
+    return refund, draft, folder / journal.path.name
+
+
+DOUBTFUL = ["dump", "before the claim is committed", "after another commit"]
+
+
+@pytest.mark.parametrize("copy", DOUBTFUL)
+def test_a_journal_copied_at_any_moment_is_no_proof_of_a_first_payout(tmp_path, copy):
+    s, store = Scenario(), []
+
+    def prepare():
+        invoice, payment, approved = _approved(s)
+        store.append(deepcopy(s.state))
+        return approved, s.draft(invoice, payment, [(0, None, "40", "0", "0")])
+
+    refund, draft, path = doubtful_journal(s, tmp_path, copy, prepare)
+    s.repository.replace_for_test(store[0])
+    s.service.refund_journal = RefundDispatchJournal(path=path)
+    for _ in range(2):
+        assert pay(s, refund, "provider-b") == "refund_reconciliation_required"
+    assert ask(s, draft) == "refund_result_pending"
+    assert s.provider.submit_calls == ["provider-a"] and not s.state.journals
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+    # What is asked for from now on is a first payout like any other.
+    _, _, later = _approved(s, "10")
+    assert pay(s, later, "provider-b") == "accounting_adjusted"
+
+
+def _unrecorded_payout(s, amount="40"):
+    """The store is as it was after the payment and before the request. The journal knows of the payout."""
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-unrecorded")
+    before = deepcopy(s.state)
+
+    def draft(value):
+        return s.draft(invoice, payment, [(0, None, value, "0", "0")])
+
+    refund = ask(s, draft(amount))
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    s.provider.register("provider-b", _confirmed("receipt-b"))
+    assert (decide(s, refund), pay(s, refund, "provider-a")) == ("approved", "accounting_adjusted")
+    s.repository.replace_for_test(before)
+    return draft
+
+
+def test_a_payout_the_store_lost_still_reduces_what_can_be_refunded():
+    s = Scenario()
+    draft = _unrecorded_payout(s)
+    assert ask(s, draft("90"), "preview_refund") == ask(s, draft("90")) == ask(s, draft("65.01")) == EXCEEDS
+    assert ask(s, draft("30"), "preview_refund")["available_payment_amount"]["amount"] == "65"
+    refund = ask(s, draft("30"))
+    assert (decide(s, refund), pay(s, refund, "provider-b")) == ("approved", "accounting_adjusted")
+    # The refund the store holds is counted once, not again from the journal.
+    assert ask(s, draft("36")) == EXCEEDS
+    assert ask(s, draft("35"))["state"] == "approval_pending"
+    assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(30, 30)]
+
+
+@pytest.mark.parametrize("noticed_by", ["mark", "lookup_only"])
+def test_a_doubtful_refund_the_store_lost_also_reduces_what_can_be_refunded(noticed_by):
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-doubtful")
+    before = deepcopy(s.state)
+    refund = ask(s, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    image = _image(s.service.refund_journal)
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    assert (decide(s, refund), pay(s, refund, "provider-a")) == ("approved", "accounting_adjusted")
+    s.repository.replace_for_test(before)
+    restore_journal(s, image, noticed_by)
+    assert ask(s, s.draft(invoice, payment, [(0, None, "90", "0", "0")])) == EXCEEDS
+    assert ask(s, s.draft(invoice, payment, [(0, None, "65", "0", "0")]))["state"] == "approval_pending"
+
+
+def test_a_restored_approval_is_not_paid_beyond_the_payment():
+    """90 was approved, sent back and rejected. Then 40 was paid. The backup only knows the approved 90."""
+    s = Scenario()
+    invoice, payment, large = _approved(s, "90")
+    store = deepcopy(s.state)
+    ask_again(s)
+    assert pay(s, large, "provider-b") == "refund_reapproval_required"
+    assert decide(s, large, REJECT) == "rejected"
+    small = ask(s, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    s.provider.register("provider-b", _confirmed("receipt-b"))
+    assert (decide(s, small), pay(s, small, "provider-a")) == ("approved", "accounting_adjusted")
+
+    s.repository.replace_for_test(store)
+    s.service.refund_eligibility = Scenario().service.refund_eligibility
+    assert pay(s, large, "provider-b") == EXCEEDS
+    assert s.provider.submit_calls == ["provider-a"] and not s.state.journals
+
+
+@pytest.mark.parametrize("answer", ["confirmed", "failed"])
+def test_the_transfer_of_a_lost_refund_never_settles_another_of_the_same_terms(monkeypatch, answer):
+    s = Scenario()
+    invoice, payment, first = _approved(s)
+    store, draft = deepcopy(s.state), s.draft(invoice, payment, [(0, None, "40", "0", "0")])
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    s.provider.register("provider-b", _confirmed("receipt-b") if answer == "confirmed" else RefundProviderResult("failed", None, NOW))
+    s.provider.register("provider-c", _confirmed("receipt-c"))
+    assert pay(s, first, "provider-a") == "accounting_adjusted"
+    second = ask(s, draft)
+    assert (decide(s, second), pay(s, second, "provider-b")) == (
+        "approved", "accounting_adjusted" if answer == "confirmed" else "failed")
+
+    s.repository.replace_for_test(store)
+    s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    monkeypatch.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+    assert pay(s, first, "provider-b") == "refund_reconciliation_required"
+    row = s.state.refunds[TENANT, first["id"]]
+    assert (row.status, row.provider_idempotency_key) == ("approved", None) and not s.state.journals
+    monkeypatch.delenv("LONGHAO_REFUND_LOOKUP_ONLY")
+    assert ask(s, draft) == "refund_result_pending"
+    assert pay(s, first, "provider-c") == "refund_reconciliation_required"
+    # The first refund's own transfer is still found.
+    assert pay(s, first, "provider-a") == "accounting_adjusted"
+    assert s.state.refunds[TENANT, first["id"]].provider_refund_ref == "receipt-a"
+    assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(40, 40)]
+
+
+def test_a_provider_that_only_repeats_the_terms_does_not_identify_a_refund(monkeypatch):
+    """Without the refund's own reference the answer could belong to another refund of this payment."""
+    s = Scenario()
+    _, payment, refund = _approved(s)
+    store = deepcopy(s.state)
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    s.repository.replace_for_test(store)
+    s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    query = s.provider.query
+    for said in (None, payment["id"]):
+        with monkeypatch.context() as patch:
+            patch.setattr(s.provider, "query", lambda key: replace(query(key), reference=said))
+            assert pay(s, refund, "provider-a") == "refund_reconciliation_required"
+    assert not s.state.journals
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+
+
+def _shared_receipt(s):
+    refunds = [_approved(s)[2] for _ in range(2)]
+    for key in ("provider-a", "provider-b"):
+        s.provider.register(key, _confirmed("receipt-shared"))
+    return refunds
+
+
+def test_a_receipt_is_booked_once_although_the_journal_was_gone_after_the_submission(monkeypatch):
+    s = Scenario()
+    first, second = _shared_receipt(s)
+    assert pay(s, first, "provider-a") == "accounting_adjusted"
+    submit = s.provider.submit
+
+    def unavailable(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    def command():
+        return _exec(s, second["id"], second["original_payment_id"], "provider-b", second["version"], idem="shared-once")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(s.provider, "submit", lambda *args: (
+            broken.setattr(s.service.refund_journal, "_transaction", unavailable), submit(*args))[1])
+        assert _code(command) == "refund_journal_unavailable"
+    assert command()["state"] == "reconciliation_required" and _posted(s) == [(40, 40)]
+    assert s.service.refund_journal.inspect(TENANT, second["id"]).provider_refund_ref is None
+    assert pay(s, second, "provider-b") == "reconciliation_required" and _posted(s) == [(40, 40)]
+    # Its own receipt settles it.
+    s.provider.register("provider-b", _confirmed("receipt-b"))
+    assert pay(s, second, "provider-b") == "accounting_adjusted"
+    assert s.provider.submit_calls == ["provider-a", "provider-b"] and _posted(s) == [(40, 40), (40, 40)]
+
+
+def test_a_receipt_only_the_journal_remembers_is_not_booked_during_an_outage(monkeypatch):
+    """The store lost the refund that owns the receipt, and the journal stops right after the submission."""
+    s = Scenario()
+    _, _, second = _approved(s)
+    before = deepcopy(s.state)
+    _, _, first = _approved(s)
+    for key in ("provider-a", "provider-b"):
+        s.provider.register(key, _confirmed("receipt-shared"))
+    assert pay(s, first, "provider-a") == "accounting_adjusted"
+    s.repository.replace_for_test(before)
+    submit = s.provider.submit
+
+    def unavailable(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(s.provider, "submit", lambda *args: (
+            broken.setattr(s.service.refund_journal, "_transaction", unavailable), submit(*args))[1])
+        assert pay(s, second, "provider-b") == "refund_journal_unavailable"
+    assert s.state.refunds[TENANT, second["id"]].status == "reconciliation_required" and not s.state.journals
+
+
+def together_at_the_last_step(monkeypatch, *services):
+    """Hold both commands between their last check and their final transaction."""
+    gate = Barrier(2, timeout=60)
+    for service in services:
+        def finish(context, operation, *args, run=service._run_command, **kwargs):
+            if operation == "execute_refund":
+                gate.wait()
+            return run(context, operation, *args, **kwargs)
+        monkeypatch.setattr(service, "_run_command", finish)
+
+
+@pytest.mark.parametrize("looked_up", [False, True])
+def test_two_commands_with_one_receipt_book_it_once(monkeypatch, looked_up):
+    s = Scenario()
+    refunds = _shared_receipt(s)
+    if looked_up:
+        for refund, key in zip(refunds, ("provider-a", "provider-b"), strict=True):
+            s.provider.register(key, "timeout")
+            assert pay(s, refund, key) == "reconciliation_required"
+            s.provider.register(key, _confirmed("receipt-shared"))
+    with monkeypatch.context() as patch:
+        together_at_the_last_step(patch, s.service)
+        with ThreadPoolExecutor(2) as pool:
+            states = list(pool.map(lambda pair: pay(s, *pair), zip(refunds, ("provider-a", "provider-b"), strict=True)))
+    assert sorted(states) == ["accounting_adjusted", "reconciliation_required"] and _posted(s) == [(40, 40)]
+    assert sorted(s.provider.submit_calls) == ["provider-a", "provider-b"]
+
+
+def stored_but_never_sent(s):
+    """The store kept the original key. The request was lost on its way, and then the journal as well."""
+    invoice, payment, refund = _approved(s)
+
+    def lost(*args):
+        raise ConnectionError("synthetic drop")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(s.provider, "submit", lost)
+        assert pay(s, refund, "provider-a") == "refund_provider_unavailable"
+    return refund, s.draft(invoice, payment, [(0, None, "40", "0", "0")])
+
+
+def sent_back_without_a_journal(s, refund):
+    s.provider.confirm_not_submitted("provider-a")
+    ask_again(s)
+    assert pay(s, refund, "provider-a", "confirmed_absent") == "refund_reapproval_required"
+
+
+@pytest.mark.parametrize("decision", ["reject", "request_changes", "approve"])
+def test_an_attested_key_can_be_decided_on_although_the_journal_was_lost(decision):
+    s = Scenario()
+    refund, draft = stored_but_never_sent(s)
+    s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    sent_back_without_a_journal(s, refund)
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    s.provider.register("provider-b", _confirmed("receipt-b"))
+    if decision == "approve":
+        assert decide(s, refund) == "approved"
+        assert pay(s, refund, "provider-b") == "provider_idempotency_key_mismatch"
+        assert pay(s, refund, "provider-a", "confirmed_absent") == "accounting_adjusted"
+        assert s.provider.submit_calls == ["provider-a"]
+    else:
+        assert decide(s, refund, {"decision": decision, "reason_code": "no"}) == "rejected"
+        again = ask(s, draft)
+        assert (decide(s, again), pay(s, again, "provider-b")) == ("approved", "accounting_adjusted")
+        assert s.provider.submit_calls == ["provider-b"]
+    assert _posted(s) == [(40, 40)]
+
+
+def test_a_stored_key_without_the_providers_word_cannot_be_rejected_when_the_journal_was_lost():
+    s = Scenario()
+    refund, draft = stored_but_never_sent(s)
+    s.repository.atomic(lambda state: setattr(state.refunds[TENANT, refund["id"]], "status", "approval_pending"))
+    s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    for decision in ("reject", "request_changes"):
+        assert decide(s, refund, {"decision": decision, "reason_code": "no"}) == "refund_result_pending"
+    assert ask(s, draft) == "refund_result_pending" and s.provider.submit_calls == []
+
+
+def dispute(s, refund):
+    payment = s.state.payments[TENANT, refund["original_payment_id"]]
+    return s.call("receive_payment_webhook", PSP, {
+        "event_id": str(uuid4()), "payment_intent_id": payment.id, "status": "disputed",
+        "provider_transaction_ref": payment.provider_transaction_id, "amount": money_to_api(payment.amount, payment.currency),
+        "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET})["status"]
+
+
+def confirm(s, refund, ref, **changes):
+    return s.call("receive_refund_webhook", PSP, {
+        "event_id": str(uuid4()), "refund_id": refund["id"], "provider_refund_ref": ref, "status": "confirmed",
+        "amount": refund["requested_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET, **changes})["status"]
+
+
+@pytest.mark.parametrize("journal", ["kept", "lost"])
+def test_a_dispute_after_a_restore_does_not_hide_the_payout_that_was_made(journal):
+    s = Scenario()
+    _, _, refund = _approved(s)
+    store = deepcopy(s.state)
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    s.provider.register("provider-b", _confirmed("receipt-b"))
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    s.repository.replace_for_test(store)
+    if journal == "lost":
+        s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    assert dispute(s, refund) == "accepted"
+    assert pay(s, refund, "provider-b") in REFUSED and not s.state.journals
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert pay(s, refund, "provider-a") == "refund_not_executable"
+    assert confirm(s, refund, "receipt-a") == "quarantined"
+    assert s.state.payments[TENANT, refund["original_payment_id"]].status == "disputed"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("disputed", [False, True])
+def test_a_callback_settles_the_payout_the_restored_approval_forgot(disputed):
+    s = Scenario()
+    _, _, refund = _approved(s)
+    store = deepcopy(s.state)
+    s.provider.register("provider-a", "timeout")
+    assert confirm(s, refund, "receipt-a") == "quarantined"  # nothing was sent yet
+    assert pay(s, refund, "provider-a") == "reconciliation_required"
+    s.repository.replace_for_test(store)
+    if disputed:
+        assert dispute(s, refund) == "accepted"
+    wrong = {"amount": money_to_api(Decimal("39"), "TWD")}
+    assert confirm(s, refund, "receipt-a", **wrong) == "quarantined"
+    row = s.state.refunds[TENANT, refund["id"]]
+    assert (row.status, row.provider_idempotency_key, row.version) == ("approved", None, refund["version"])
+    assert (confirm(s, refund, "receipt-a"), confirm(s, refund, "receipt-a")) == ("accepted", "quarantined")
+    row = s.state.refunds[TENANT, refund["id"]]
+    assert (row.status, row.provider_idempotency_key, row.provider_refund_ref) == ("accounting_adjusted", "provider-a", "receipt-a")
+    assert s.state.payments[TENANT, refund["original_payment_id"]].status == ("disputed" if disputed else "paid")
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+@pytest.mark.parametrize("attested", [False, True])
+def test_a_disputed_payment_gets_no_new_payout_after_a_restore(attested):
+    """The original key never arrived. The dispute came first, so it is not sent now."""
+    s = Scenario()
+    _, _, refund = _approved(s)
+    store = deepcopy(s.state)
+
+    def lost(*args):
+        raise ConnectionError("synthetic drop")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(s.provider, "submit", lost)
+        assert pay(s, refund, "provider-a") == "refund_provider_unavailable"
+    s.repository.replace_for_test(store)
+    assert dispute(s, refund) == "accepted"
+    if attested:
+        s.provider.confirm_not_submitted("provider-a")
+    for _ in range(2):
+        pay(s, refund, "provider-a", "confirmed_absent")
+    assert pay(s, refund, "provider-b") in REFUSED
+    assert s.provider.submit_calls == [] and not s.state.journals
+
+
+@pytest.mark.parametrize("journal", ["kept", "lost"])
+def test_a_dispute_after_a_restore_to_before_the_approval_does_not_hide_the_payout_either(journal):
+    """It cannot be rejected, because it may have been sent. So it has to be approvable, or nobody can look it up."""
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-before-approval-disputed")
+    refund = ask(s, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    store = deepcopy(s.state)
+    s.provider.register("provider-a", _confirmed("receipt-a"))
+    s.provider.register("provider-b", _confirmed("receipt-b"))
+    assert (decide(s, refund), pay(s, refund, "provider-a")) == ("approved", "accounting_adjusted")
+    s.repository.replace_for_test(store)
+    if journal == "lost":
+        s.service.refund_journal = RefundDispatchJournal(synthetic=True)
+    assert dispute(s, refund) == "accepted"
+    assert decide(s, refund, REJECT) == "refund_result_pending"
+    assert decide(s, refund) == "approved"
+    assert pay(s, refund, "provider-b") in REFUSED and not s.state.journals
+    assert pay(s, refund, "provider-a") == "accounting_adjusted"
+    assert s.state.payments[TENANT, payment["id"]].status == "disputed"
+    assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+
+
+def test_a_refund_that_was_never_sent_is_not_approved_during_a_dispute():
+    s = Scenario()
+    invoice, payment = s.paid([(1, "100", "5")], "TWD", "psp-never-sent-disputed")
+    refund = ask(s, s.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    assert dispute(s, refund) == "accepted"
+    assert decide(s, refund) == "payment_not_refundable"
+    assert decide(s, refund, REJECT) == "rejected"
