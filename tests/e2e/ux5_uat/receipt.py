@@ -3190,7 +3190,7 @@ def journey_views(selected, ids):
     views = {}
     for key, actor, route, path, field in (
         ("E2E-01", "cms-operator", "/customers/{}", "/customers/{}/360", "customer"),
-        ("E2E-02", "service-agent", "/publications/{}", "/publications?limit=50", "publication"),
+        ("E2E-02", "service-agent", "/publications", "/publications?limit=50", "publication"),
         ("E2E-03", "sales-supervisor", "/crm/opportunities/{}", "/crm/opportunities/{}/source-case", "opportunity"),
         ("E2E-04", "service-agent", "/support/{}", "/service-cases/{}", "case"),
         ("E2E-05", "finance-operator", "/finance/refunds/{}", "/finance/refunds/{}/impact", "full_refund"),
@@ -4314,13 +4314,13 @@ def apply_journeys(folder, context, cases, commands, problem):
         require(key in views or any(n["result"] != "PASS" for n in case["nodes"]), "missing browser subject")
         if world["failures"]:
             failed.append("synthetic event relay failed")
-        if failures.get(key) == "interaction":
-            failed.append("browser interaction")
+        # The synthetic host and browser were ready before visit(). Missing
+        # a required response or target in an attempted step is a failure.
+        if key in failures:
+            failed.append("browser " + failures[key])
         blockers = [n["reason"] for n in case["nodes"] if n["result"] == "BLOCKED"]
         if problem:
             blockers.append(problem)
-        if failures.get(key) == "timeout":
-            blockers.append("browser timeout")
         if key == "E2E-03" and "opportunity" not in violations:
             workspace = world["nodes"]["opportunity"]["http"][-1]
             if workspace["status"] == 404 or not workspace["body"].get("quote"):

@@ -49,16 +49,18 @@ for (const [key, view] of Object.entries(JSON.parse(process.argv[1]))) {
   try {
     Object.assign(window, { Headers, Request, Response, TextEncoder });
     Object.defineProperty(window, "crypto", { value: crypto });
-    let body;
+    let body, identities;
     window.fetch = async (input, init = {}) => {
       const url = new URL(input, window.location.href);
       const path = url.pathname + url.search;
-      const actor = new Headers(init.headers).get("authorization");
+      const authorization = new Headers(init.headers).get("authorization");
+      const actor = identities?.find(row => row.authorization === authorization)?.key;
       const reply = await new Promise(done => {
         pending.set(++next, done);
         send({ id: next, method: init.method ?? "GET", origin: url.origin, path, actor });
       });
-      if (path === view.path && reply.actor === view.actor && reply.status === 200) body = JSON.parse(reply.body);
+      if (path === "/internal/platform/dev-identities") identities = JSON.parse(reply.body).items;
+      if (path === view.path && actor === view.actor && reply.status === 200) body = JSON.parse(reply.body);
       return new Response(reply.body, { status: reply.status, headers: reply.headers });
     };
     window.eval(code);
@@ -84,7 +86,6 @@ lines.close();
 
 
 def mounted_views(client, views, actors):
-    identities = {row["authorization"]: key for key, row in actors.items()}
     with subprocess.Popen(["node", "--input-type=module", "-e", MOUNT, json.dumps(views)], cwd=receipt.ROOT,
                           text=True, encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE) as page:
         rendered = None
@@ -94,9 +95,9 @@ def mounted_views(client, views, actors):
                 rendered = request["rendered"]
                 break
             assert request["method"] == "GET" and request["origin"] == "http://localhost"
-            actor = identities[request["actor"]] if request["actor"] else None
-            answer = client.get(request["path"], headers={"Authorization": request["actor"]} if actor else {})
-            reply = dict(id=request["id"], body=answer.text, actor=actor, status=answer.status_code,
+            actor = actors.get(request.get("actor"))
+            answer = client.get(request["path"], headers={"Authorization": actor["authorization"]} if actor else {})
+            reply = dict(id=request["id"], body=answer.text, status=answer.status_code,
                          headers=dict(answer.headers))
             page.stdin.write(json.dumps(reply) + "\n")
             page.stdin.flush()
@@ -340,12 +341,13 @@ def test_product_failure_keeps_http_and_does_not_promote(sample):
         validate(folder, ctx, rows, selected, report)
 
 
-@pytest.mark.parametrize("error,expected", [("interaction", "FAIL"), ("timeout", "BLOCKED")])
-def test_browser_interrupted(sample, error, expected):
+@pytest.mark.parametrize("error", ["interaction", "timeout"])
+def test_browser_interrupted(sample, error):
     folder, ctx, rows, selected, data = sample
     path = folder / "journeys.json"
     trace = json.loads(path.read_bytes())
     trace["journeys"]["E2E-02"].update(failure=error, steps=[])
     write_json(path, trace)
     report = receipt.report(folder, ctx, rows, selected, dict(data["commands"], journeys=1))
-    assert validate(folder, ctx, rows, selected, report)["journeys"]["E2E-02"] == expected
+    assert validate(folder, ctx, rows, selected, report)["journeys"]["E2E-02"] == "FAIL"
+    assert report["exit_code"] == 1
