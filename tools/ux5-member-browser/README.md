@@ -193,3 +193,143 @@ PY
 第三版依上列四條測試命令執行，工具 pytest **56 通過**、工具 Node **6 通過**、既有會員 Node **145 通過**、會員 API **11 通過、60 未選**。另跑 `python3 -m pytest -q --tb=short tests/modules/agora_review/test_contract_worker_http.py tests/modules/agora_review/test_uat.py`，**20 通過**。各命令退出 0，工具與會員 API 各有一則 Starlette TestClient 棄用警告。固定產品副本不套補丁。首次副本仍指向工具 SHA，`bind` 拒絕，改以確實檢出基準的副本重測，離線 run 101、attempt 2 的 `init`、`bind` 退出 0，無原件的 `verify` 退出 1，跨目錄收集 20 案，產品 `git diff --exit-code HEAD` 及工具 `git diff --check 59835aaa..HEAD` 均退出 0。
 
 本次沒有啟動服務、瀏覽器或 hosted dispatch。六子流程、四畫面與 20 案 66 步的實測及像素核對仍由 UX5-MEMBER 在整合版完成。既有唯讀工作流、固定 actions 及失敗原件保存規則未變。獨審與完整 CI 都須對應新候選。
+
+## 收證紀錄（固定產品版 72ec973a）
+
+以下為收證提交 A（`671d49e4564e470dfc6c96e695a98a37dec84779`）於 GitHub Actions run [`53237737881`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53237737881) / attempt `1` 產出並以乾淨 `72ec973a42b4e3a4f9af4533e1ce490bb896a286` 副本核驗的原文紀錄區塊（與 CI 日誌摘要逐位元組相符，不含 ANSI 控制碼）。雙瀏覽器版本與視窗：`linux-chrome`（`chrome 158.0.8127.88`）、`windows-edge`（`msedge 159.0.4402.55`），皆為 `1440×900`、`zh-TW`（`zh-Hant`）。嚴格 `verify` 在兩平台皆退出 `1`（`ValueError: not a successful run`）；`inspect` 皆退出 `0`（`product_failed_integrity_only`）。**紀錄提交 B 略過重複收集不算通過。**
+
+<!-- evidence linux-chrome 9f4337e67502b0f6f520be68f5af2ac77f60b6ee96884759787b4be90f1203cf -->
+#### linux-chrome
+
+| 欄位 | 值 |
+| --- | --- |
+| 工具 SHA（A） | `671d49e4564e470dfc6c96e695a98a37dec84779` |
+| 產品 SHA | `72ec973a42b4e3a4f9af4533e1ce490bb896a286` |
+| run | `53237737881` |
+| attempt | `1` |
+| 平台／瀏覽器 | `linux / chrome` |
+| 收據 SHA-256 | `e4e7e88ac4b115492b7e4d628558ec790c5ad3cc6a5680f7b85182ce71fb82f7` |
+| 產品狀態 | `failed` |
+| verify 退出碼 | `1` |
+| 副作用增量（signatures/publications/sent） | `0 / 0 / 0` |
+
+| 統計 | 總數 | 通過 | 失敗 | 未執行 |
+| --- | --- | --- | --- | --- |
+| 案例 | 20 | 6 | 14 | 0 |
+| 步驟 | 66 | 46 | 20 | 0 |
+| 專屬狀態 | 20 | 14 | 6 | 0 |
+
+| 案例 | 結果 | 步驟通過／總數 | 第一個失敗 |
+| --- | --- | --- | --- |
+| `UX5-UC-09-A-N01` | failed | 4/5 | contract: page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response" |
+| `UX5-UC-09-A-E01` | passed | 3/3 | - |
+| `UX5-UC-09-A-E02` | passed | 5/5 | - |
+| `UX5-UC-09-B-N01` | failed | 5/5 | AssertionError: assert 'supplement' not in ['link_research', 'supplement', 'request_evidence', 'return_to_source', 'decline'] |
+| `UX5-UC-09-B-E01` | passed | 4/4 | - |
+| `UX5-UC-09-B-E02` | passed | 5/5 | - |
+| `UX5-UC-09-C-N01` | failed | 5/6 | remaining: page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response" |
+| `UX5-UC-09-C-E01` | failed | 2/2 | AssertionError: {"type":"https://example.invalid/problems/privacy_access_denied","title":"PRIVACY_ACCESS_DENIED","status":403,"code":"PRIVACY_ACCESS_DENIED","detail":"","correlation_id":"75c63302-0d20-472e-b576-211b28e51a15","retryable":fa… |
+| `UX5-UC-09-C-E02` | passed | 2/2 | - |
+| `UX5-UC-10-A-N01` | failed | 1/3 | snapshot: Expected values to be strictly equal: + actual - expected + undefined - '2eaf6424-ada0-41b0-8d62-06b37cfc5264' |
+| `UX5-UC-10-A-E01` | failed | 1/2 | revision: locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
+| `UX5-UC-10-A-E02` | failed | 1/2 | changed: stale decision still offers research handoff |
+| `UX5-UC-10-B-N01` | failed | 3/6 | deliveryUnknown: Expected values to be strictly equal: + actual - expected + undefined - 'unknown' |
+| `UX5-UC-10-B-E01` | passed | 3/3 | - |
+| `UX5-UC-10-B-E02` | failed | 0/2 | unread: The expression evaluated to a falsy value: assert.ok(row.delivery_state && row.delivery_id && row.accepted_at && row.delivered_at) |
+| `UX5-UC-10-B-E03` | failed | 1/2 | unverified: Expected values to be strictly equal: + actual - expected + 'no_provider' - 'access_denied' |
+| `UX5-UC-10-C-N01` | failed | 0/3 | verified: Expected values to be strictly equal: null !== true |
+| `UX5-UC-10-C-E01` | failed | 0/2 | incomplete: Expected values to be strictly equal: null !== true |
+| `UX5-UC-10-C-E02` | failed | 1/2 | service: Expected values to be strictly equal: null !== true |
+| `UX5-UC-10-C-E03` | failed | 0/2 | original: Expected values to be strictly equal: null !== true |
+
+| 畫面 | 專屬狀態 | 結果 | 原圖 | 原因 |
+| --- | --- | --- | --- | --- |
+| `S09.1` | 運作中 | passed | `UX5-UC-09-A-N01.active.png`, `UX5-UC-09-A-E02.active.png`, `UX5-UC-09-B-N01.active.png`, `UX5-UC-09-B-E01.active.png`, `UX5-UC-09-B-E02.active.png`, `UX5-UC-09-C-N01.active.png` | 已於實測步驟通過（UX5-UC-09-A-N01.active、UX5-UC-09-A-E02.active、UX5-UC-09-B-N01.active、UX5-UC-09-B-E01.active、UX5-UC-09-B-E02.active、UX5-UC-09-C-N01.active） |
+| `S09.1` | 沒有專屬服務 | passed | `UX5-UC-09-C-E02.terminated.png` | 已於實測步驟通過（UX5-UC-09-C-E02.terminated） |
+| `S09.1` | 來源不完整 | passed | `UX5-UC-09-B-E02.sourceNeeded.png` | 已於實測步驟通過（UX5-UC-09-B-E02.sourceNeeded） |
+| `S09.1` | 資料撤回或過期 | passed | `UX5-UC-09-B-N01.stale.png` | 已於實測步驟通過（UX5-UC-09-B-N01.stale） |
+| `S09.1` | 映射待查 | passed | `UX5-UC-09-A-E02.lost.png` | 已於實測步驟通過（UX5-UC-09-A-E02.lost） |
+| `S09.2` | 尚未申請參照 | passed | `UX5-UC-09-A-N01.unmapped.png`, `UX5-UC-09-A-E01.unmapped.png` | 已於實測步驟通過（UX5-UC-09-A-N01.unmapped、UX5-UC-09-A-E01.unmapped） |
+| `S09.2` | 可啟用 | passed | `UX5-UC-09-A-N01.create.png` | 已於實測步驟通過（UX5-UC-09-A-N01.create） |
+| `S09.2` | 授權不足 | passed | `UX5-UC-09-A-E01.insufficient.png` | 已於實測步驟通過（UX5-UC-09-A-E01.insufficient） |
+| `S09.2` | 建立結果未知 | passed | `UX5-UC-09-A-E02.pending.png` | 已於實測步驟通過（UX5-UC-09-A-E02.pending） |
+| `S09.2` | 撤回待處理 | passed | `UX5-UC-09-C-N01.withdrawn.png` | 已於實測步驟通過（UX5-UC-09-C-N01.withdrawn） |
+| `S10.1` | 可覆核 | failed | `UX5-UC-10-A-N01.supported.png` | Expected values to be strictly equal: + actual - expected + undefined - '2eaf6424-ada0-41b0-8d62-06b37cfc5264' |
+| `S10.1` | 研究支持不足 | passed | `UX5-UC-10-A-E01.unsupported.png` | 已於實測步驟通過（UX5-UC-10-A-E01.unsupported） |
+| `S10.1` | 客戶資料已更新 | failed | `UX5-UC-10-A-E02.changed.png` | stale decision still offers research handoff |
+| `S10.1` | 外部編修回傳 | failed | `UX5-UC-10-A-E01.revision.png` | locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
+| `S10.1` | 權限／資格不足 | passed | `UX5-UC-10-A-E02.researchDenied.png` | 已於實測步驟通過（UX5-UC-10-A-E02.researchDenied） |
+| `S10.2` | 送達未讀 | failed | `UX5-UC-10-B-E02.unread.png` | The expression evaluated to a falsy value: assert.ok(row.delivery_state && row.delivery_id && row.accepted_at && row.delivered_at) |
+| `S10.2` | 會員未提供執行資料 | failed | `UX5-UC-10-B-N01.unknown.png` | Expected values to be strictly equal: + actual - expected + 'no_provider' - 'access_denied' |
+| `S10.2` | 本人自述已採納 | passed | `UX5-UC-10-B-N01.adopt.png` | 已於實測步驟通過（UX5-UC-10-B-N01.adopt） |
+| `S10.2` | 資料不完整／來源異常 | failed | `UX5-UC-10-C-E01.incomplete.png` | Expected values to be strictly equal: null !== true |
+| `S10.2` | 私人建議權限不符 | passed | `UX5-UC-10-B-N01.denied.png`, `UX5-UC-10-B-E01.denied.png` | 已於實測步驟通過（UX5-UC-10-B-N01.denied、UX5-UC-10-B-E01.denied） |
+<!-- /evidence linux-chrome -->
+
+<!-- evidence windows-edge e99ba986c7030d783b8aae1dbf1166e68aa8e448409a96464fb37ec26aa5e59b -->
+#### windows-edge
+
+| 欄位 | 值 |
+| --- | --- |
+| 工具 SHA（A） | `671d49e4564e470dfc6c96e695a98a37dec84779` |
+| 產品 SHA | `72ec973a42b4e3a4f9af4533e1ce490bb896a286` |
+| run | `53237737881` |
+| attempt | `1` |
+| 平台／瀏覽器 | `windows / msedge` |
+| 收據 SHA-256 | `f0c1e287cecf29479c814a32f2cf7a2c4b96f44e7bb823bcb5c34270f4783667` |
+| 產品狀態 | `failed` |
+| verify 退出碼 | `1` |
+| 副作用增量（signatures/publications/sent） | `0 / 0 / 0` |
+
+| 統計 | 總數 | 通過 | 失敗 | 未執行 |
+| --- | --- | --- | --- | --- |
+| 案例 | 20 | 6 | 14 | 0 |
+| 步驟 | 66 | 46 | 20 | 0 |
+| 專屬狀態 | 20 | 14 | 6 | 0 |
+
+| 案例 | 結果 | 步驟通過／總數 | 第一個失敗 |
+| --- | --- | --- | --- |
+| `UX5-UC-09-A-N01` | failed | 4/5 | contract: page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response" |
+| `UX5-UC-09-A-E01` | passed | 3/3 | - |
+| `UX5-UC-09-A-E02` | passed | 5/5 | - |
+| `UX5-UC-09-B-N01` | failed | 5/5 | AssertionError: assert 'supplement' not in ['link_research', 'supplement', 'request_evidence', 'return_to_source', 'decline'] |
+| `UX5-UC-09-B-E01` | passed | 4/4 | - |
+| `UX5-UC-09-B-E02` | passed | 5/5 | - |
+| `UX5-UC-09-C-N01` | failed | 5/6 | remaining: page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response" |
+| `UX5-UC-09-C-E01` | failed | 2/2 | AssertionError: {"type":"https://example.invalid/problems/privacy_access_denied","title":"PRIVACY_ACCESS_DENIED","status":403,"code":"PRIVACY_ACCESS_DENIED","detail":"","correlation_id":"426faae1-0d4b-46e0-8980-ec52a75d4788","retryable":fa… |
+| `UX5-UC-09-C-E02` | passed | 2/2 | - |
+| `UX5-UC-10-A-N01` | failed | 1/3 | snapshot: Expected values to be strictly equal: + actual - expected + undefined - '792560bd-c271-474f-9a3f-7ad9fafe570d' |
+| `UX5-UC-10-A-E01` | failed | 1/2 | revision: locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
+| `UX5-UC-10-A-E02` | failed | 1/2 | changed: stale decision still offers research handoff |
+| `UX5-UC-10-B-N01` | failed | 3/6 | deliveryUnknown: Expected values to be strictly equal: + actual - expected + undefined - 'unknown' |
+| `UX5-UC-10-B-E01` | passed | 3/3 | - |
+| `UX5-UC-10-B-E02` | failed | 0/2 | unread: The expression evaluated to a falsy value: assert.ok(row.delivery_state && row.delivery_id && row.accepted_at && row.delivered_at) |
+| `UX5-UC-10-B-E03` | failed | 1/2 | unverified: Expected values to be strictly equal: + actual - expected + 'no_provider' - 'access_denied' |
+| `UX5-UC-10-C-N01` | failed | 0/3 | verified: Expected values to be strictly equal: null !== true |
+| `UX5-UC-10-C-E01` | failed | 0/2 | incomplete: Expected values to be strictly equal: null !== true |
+| `UX5-UC-10-C-E02` | failed | 1/2 | service: Expected values to be strictly equal: null !== true |
+| `UX5-UC-10-C-E03` | failed | 0/2 | original: Expected values to be strictly equal: null !== true |
+
+| 畫面 | 專屬狀態 | 結果 | 原圖 | 原因 |
+| --- | --- | --- | --- | --- |
+| `S09.1` | 運作中 | passed | `UX5-UC-09-A-N01.active.png`, `UX5-UC-09-A-E02.active.png`, `UX5-UC-09-B-N01.active.png`, `UX5-UC-09-B-E01.active.png`, `UX5-UC-09-B-E02.active.png`, `UX5-UC-09-C-N01.active.png` | 已於實測步驟通過（UX5-UC-09-A-N01.active、UX5-UC-09-A-E02.active、UX5-UC-09-B-N01.active、UX5-UC-09-B-E01.active、UX5-UC-09-B-E02.active、UX5-UC-09-C-N01.active） |
+| `S09.1` | 沒有專屬服務 | passed | `UX5-UC-09-C-E02.terminated.png` | 已於實測步驟通過（UX5-UC-09-C-E02.terminated） |
+| `S09.1` | 來源不完整 | passed | `UX5-UC-09-B-E02.sourceNeeded.png` | 已於實測步驟通過（UX5-UC-09-B-E02.sourceNeeded） |
+| `S09.1` | 資料撤回或過期 | passed | `UX5-UC-09-B-N01.stale.png` | 已於實測步驟通過（UX5-UC-09-B-N01.stale） |
+| `S09.1` | 映射待查 | passed | `UX5-UC-09-A-E02.lost.png` | 已於實測步驟通過（UX5-UC-09-A-E02.lost） |
+| `S09.2` | 尚未申請參照 | passed | `UX5-UC-09-A-N01.unmapped.png`, `UX5-UC-09-A-E01.unmapped.png` | 已於實測步驟通過（UX5-UC-09-A-N01.unmapped、UX5-UC-09-A-E01.unmapped） |
+| `S09.2` | 可啟用 | passed | `UX5-UC-09-A-N01.create.png` | 已於實測步驟通過（UX5-UC-09-A-N01.create） |
+| `S09.2` | 授權不足 | passed | `UX5-UC-09-A-E01.insufficient.png` | 已於實測步驟通過（UX5-UC-09-A-E01.insufficient） |
+| `S09.2` | 建立結果未知 | passed | `UX5-UC-09-A-E02.pending.png` | 已於實測步驟通過（UX5-UC-09-A-E02.pending） |
+| `S09.2` | 撤回待處理 | passed | `UX5-UC-09-C-N01.withdrawn.png` | 已於實測步驟通過（UX5-UC-09-C-N01.withdrawn） |
+| `S10.1` | 可覆核 | failed | `UX5-UC-10-A-N01.supported.png` | Expected values to be strictly equal: + actual - expected + undefined - '792560bd-c271-474f-9a3f-7ad9fafe570d' |
+| `S10.1` | 研究支持不足 | passed | `UX5-UC-10-A-E01.unsupported.png` | 已於實測步驟通過（UX5-UC-10-A-E01.unsupported） |
+| `S10.1` | 客戶資料已更新 | failed | `UX5-UC-10-A-E02.changed.png` | stale decision still offers research handoff |
+| `S10.1` | 外部編修回傳 | failed | `UX5-UC-10-A-E01.revision.png` | locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible |
+| `S10.1` | 權限／資格不足 | passed | `UX5-UC-10-A-E02.researchDenied.png` | 已於實測步驟通過（UX5-UC-10-A-E02.researchDenied） |
+| `S10.2` | 送達未讀 | failed | `UX5-UC-10-B-E02.unread.png` | The expression evaluated to a falsy value: assert.ok(row.delivery_state && row.delivery_id && row.accepted_at && row.delivered_at) |
+| `S10.2` | 會員未提供執行資料 | failed | `UX5-UC-10-B-N01.unknown.png` | Expected values to be strictly equal: + actual - expected + 'no_provider' - 'access_denied' |
+| `S10.2` | 本人自述已採納 | passed | `UX5-UC-10-B-N01.adopt.png` | 已於實測步驟通過（UX5-UC-10-B-N01.adopt） |
+| `S10.2` | 資料不完整／來源異常 | failed | `UX5-UC-10-C-E01.incomplete.png` | Expected values to be strictly equal: null !== true |
+| `S10.2` | 私人建議權限不符 | passed | `UX5-UC-10-B-N01.denied.png`, `UX5-UC-10-B-E01.denied.png` | 已於實測步驟通過（UX5-UC-10-B-N01.denied、UX5-UC-10-B-E01.denied） |
+<!-- /evidence windows-edge -->
