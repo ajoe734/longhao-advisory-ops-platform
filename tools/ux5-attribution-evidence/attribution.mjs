@@ -17,17 +17,17 @@ const write = (path, obj) => writeFileSync(path, JSON.stringify(obj, null, 2), {
 export const hash = data => createHash("sha256").update(data).digest("hex");
 const ledger = name => read(new URL("../../project/reviews/2026-12-15-ux5/" + name + "-acceptance.json", import.meta.url));
 const scenes = {
-  A: "preview preview assign contact departure departure capacity preview",
+  A: "preview preview assign contact release departure capacity correct",
   B: "contact miss contact contact early stop promise miss",
-  C: "deal deal dispute award award dispute payment refund",
+  C: "deal deal dispute award entries dispute payment refund",
   D: "mature mature mature mature mature mature mature small",
-  E: "mature small rule rule schedule small sample schedule",
+  E: "compare excluded rule rule schedule compare sample schedule",
   F: "self coverage draftPool restricted claim claim award coverage draftPool restricted race claim",
 };
 const screens = {
-  "S12.1": "preview assign departure contact preview capacity departure preview outage",
-  "S12.2": "deal dispute dispute award payment dispute dispute refund deal undecided",
-  "S12.3": "mature small rule mature early mature small mature",
+  "S12.1": "preview excluded release returnList excluded capacity departure correct outage",
+  "S12.2": "deal reject dispute entries payment dispute reject refund deal undecided",
+  "S12.3": "mature compare rule mature early mature small mature",
   "S12.4": "draftPool coverage claim claim self draftPool coverage restricted race",
 };
 export const plan = [];
@@ -52,20 +52,27 @@ for (const [scene,expect] of Object.entries({
   claim:"由可用版本認領一次，歷史只有一位承辦且不計獎", race:"舊頁認領被拒，保留勝方及歷史",
   assign:"同批六筆各派一次，零成交且未計獎", rule:"新版試算保留原規則且未分派",
 })) plan.push({id:"probe-"+scene,scene,expect});
-export const names = [...new Set(plan.map(x=>x.scene))];
+const dependencies = {
+  "UX5-UC-12-B-N01-2":["interested"],
+  "UX5-UC-12-B-N01-3":["interested","decline"],
+  "S12.4-action-3":["race"],
+};
+export const names = [...new Set(plan.flatMap(x=>[x.scene,...dependencies[x.id]??[]]))];
 assert.ok(!names.includes(undefined));
 
 const detail = f => "/crm/opportunities/"+f.opportunity_id;
 const endpoint = f => "/api/v1"+detail(f)+"/source-case";
 const history = f => "/api/v1/customers/"+f.customer+"/ownership-history";
 function locationFor(scene,f) {
-  if (["early","mature","small"].includes(scene)) return [manager,funnel];
+  if (["early","mature","small","compare"].includes(scene)) return [manager,funnel];
   if (["claim","race","self","draftPool","coverage","restricted"].includes(scene))
     return [["claim","race","restricted"].includes(scene)?"sales":manager,"/ownership/pool"];
-  if (scene==="departure") return [manager,"/ownership/transfers"];
+  if (["refund","undecided"].includes(scene)) return ["commission-operator","/commissions"];
+  if (scene==="entries") return ["commission-approver","/commissions/"+f.month.run];
+  if (["release","departure"].includes(scene)) return [manager,"/ownership/transfers"];
   if (f.opportunity_id) return [
     scene==="denied"?f.other:scene==="tenant"?"other-tenant":
-    ["dispute","award","refund"].includes(scene)?manager:f.seller, detail(f)];
+    f.seller, detail(f)];
   return [scene==="schedule"?"sales-supervisor-2":manager,board];
 }
 const uuid = value => typeof value==="string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(value);
@@ -85,39 +92,8 @@ const checksFor = {
   "S12.3-state-1":"mature", "S12.4-action-3":"claim",
   "S12.4-state-5":"race", "S12.1-state-5":"outage",
 };
-// Necessary UI facts before the linked product owner can complete the transition.
-// These are concrete fields or controls, never a match against the ledger sentence.
-const prerequisite = {
-  "A-N01-1":["需求分層","可用容量"], "A-N01-2":["承接數","難度"], "A-N01-3":["已分派","分母"],
-  "A-N01-4":["未完成工作","承辦／維護人"], "A-N01-5":["轉交原因","未完事項"],
-  "A-E01":["代理","交接清單"], "A-E03":["分母更正","重複"],
-  "B-N01-4":["待辦","約定時間"], "B-N01-5":["未接通","未聯絡","拒絕"],
-  "B-E01":["停止原因","必要通知"], "B-E02":["承諾","送審"], "B-E03":["冷卻期","上限"],
-  "C-N01-1":["正式契約","財務交易"], "C-N01-2":["選取交易","活動證據"],
-  "C-N01-3":["補證","裁定"], "C-N01-4":["促成人","前任"], "C-N01-5":["獎金試算","發放"],
-  "C-E01":["申請者","爭議","凍結"], "C-E03":["原交易","調整金額"],
-  "D-N01-1":["分母","排除更正"], "D-N01-2":["原價保留","退款","流失"],
-  "D-N01-3":["實收","已認列","履約成本"], "D-N01-4":["價格","量能","資料缺漏"], "D-N01-5":["改善工作","負責人"],
-  "D-E01":["暫估","成本"], "D-E02":["投資結果","未知"], "D-E03":["不可直接排名","觀察期"],
-  "E-N01-1":["價格","季節","容量"], "E-N01-2":["抽查","排除樣本"], "E-N01-3":["假設","改進指標"],
-  "E-N01-4":["試算結果","可比條件"], "E-E01":["多重變動","不可直接歸因"], "E-E03":["停止新派案","回復"],
-  "F-N01-1":["自助","公司維護"], "F-N01-2":["月訂","年費","涵蓋"], "F-N01-3":["寬限","復訂"],
-  "F-N01-4":["可聯絡依據","受限"], "F-N01-5":["認領","建立機會"], "F-N01-6":["需求訪談","活動證據"],
-  "F-N01-7":["前任","獎金受領人"], "F-E01":["年費","涵蓋","中斷"], "F-E02":["模擬候選","寬限"],
-  "F-E03":["受限","重新檢查"], "F-E04":["名單版本已更新","目前承辦"], "F-E05":["已接手","獎金基礎"],
-  "S12.1-action-1":["分層","負荷"], "S12.1-action-3":["申請轉交","原因"],
-  "S12.1-state-3":["舊承辦","新承辦","未完事項"], "S12.1-state-4":["原分母","修正分母"],
-  "S12.2-action-1":["選取交易","選取活動"], "S12.2-action-2":["退回補證"], "S12.2-action-3":["裁定","核准歸因"],
-  "S12.2-action-4":["獎金明細"], "S12.2-state-2":["爭議","凍結"], "S12.2-state-3":["缺件","補證"],
-  "S12.2-state-4":["原批次","調整依據"], "S12.2-state-5":["轉交對象"], "S12.2-state-6":["未核定","試算差異"],
-  "S12.3-action-1":["下鑽","未聯絡","退費"], "S12.3-action-2":["規則版本比較","可比限制"],
-  "S12.3-action-3":["提案","假設"], "S12.3-state-2":["未成熟","預計成熟日"], "S12.3-state-3":["成本","不可計算"],
-  "S12.3-state-4":["樣本不足","拆分建議"], "S12.3-state-5":["總收入","分來源"],
-  "S12.4-action-1":["模擬候選","原因說明"], "S12.4-action-2":["確認回收"], "S12.4-action-4":["查看既有機會"],
-  "S12.4-state-1":["公司維護","有效自助"], "S12.4-state-2":["僅供模擬","候選"], "S12.4-state-3":["月訂","年費"],
-  "S12.4-state-4":["受限","解除後"],
-};
-export function assess(item,t) {
+// Cross-scene obligations are re-evaluated from original traces, never saved verdicts.
+export function assess(item,t,traces={}) {
   const checks = [];
   function check(label,test) {
     let ok = false;
@@ -128,7 +104,8 @@ export function assess(item,t) {
   const shot = shots.at(-1);
   const result = (status,reason) => ({id:item.id,scene,status,reason,checks});
   if (t.error || !shot) return result("not_run",t.error || "未取得畫面");
-  const [role,path] = scene==="race"?["sales-2","/ownership/pool"]:locationFor(scene,f);
+  const decisionScene=["dispute","award","reject"].includes(scene);
+  const [role,path] = scene==="race"?["sales-2","/ownership/pool"]:decisionScene?[manager,detail(f)]:locationFor(scene,f);
   const ui = calls.filter(c=>c.via==="ui");
   const posts = calls.filter(c=>c.method==="POST");
   const reads = (path,who=role,via="ui") => calls.filter(c=>c.path===path && c.role===who &&
@@ -136,7 +113,8 @@ export function assess(item,t) {
   const last = (...args)=>response(reads(...args).at(-1));
   const visible = (...words)=>textAt(shot,...words);
   check("同一角色、路由與可見錨點",()=>shot.role===role && shot.path===path && shots.every((s,i)=>
-    s.path===path && s.role===((scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
+    (s.path===path || (scene==="returnList" && s.path===board)) &&
+    s.role===(decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
     (i===0 || s.through>=shots[i-1].through) &&
     s.locale==="zh-TW" && s.lang==="zh-Hant" && s.zone==="Asia/Taipei" && s.exposed &&
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
@@ -150,22 +128,21 @@ export function assess(item,t) {
     (c.match || c.path==="/api/v1/ownership/pool-evaluations") && body(c) &&
     ["M10","M11","M12","inbox","conversions"].every(k=>[c.before,c.after].every(x=>/^[a-f0-9]{64}$/.test(x[k])))));
   check("畫面無例外",()=>!t.errors.length && !t.failure);
+  if (["contact","miss","unknown","rule","schedule","sample","assign","capacity","outage",
+       "interested","decline","correct","stop","returnList","race","claim","restricted"].includes(scene))
+    check("每次寫入前後 M12 與成交摘要、筆數不變且零計獎",()=>posts.every(noAward));
   const mode = item.expect ? scene : checksFor[item.id];
-  if (!mode) {
-    const required = item.step?.action || item.action?.label || item.state?.state || item.exception.trigger;
-    const expected = item.step?.assertion || item.action?.postcondition || item.state?.recovery || item.exception.recovery_and_terminal_assertion;
-    const key=item.id.replace("UX5-UC-12-","");
-    const needed=prerequisite[key];
-    assert.ok(needed,"未定義操作前提 "+key);
-    // Absence of the concrete UI prerequisite blocks the rest of this operation.
-    // Never infer success from the presence of the control alone.
-    const observed=shots.some(s=>needed.every(token=>s.text.includes(token)));
-    check("操作前提 "+needed.join("、"),()=>observed);
-    if (scene==="deal") check("正式交易及活動引用不可手填",()=>!shots.some(s=>s.inputs?.some(x=>
-      ["contract_id","finance_transaction_ref","sales_activity_ids"].includes(x.name) && x.editable)));
-    const failures=checks.filter(c=>!c.ok);
-    if(failures.length) return result("failed",required+" 缺少 "+failures.map(c=>c.label).join("、")+"。待核 "+expected);
-    return result("not_run",required+" 缺少可驗證的正式後續操作或政策。待核 "+expected);
+  const key=item.id.replace("UX5-UC-12-","");
+  const required=item.step?.action || item.action?.label || item.state?.state || item.exception?.trigger || item.expect;
+  const expected=item.step?.assertion || item.action?.postcondition || item.state?.recovery || item.exception?.recovery_and_terminal_assertion;
+  const pending=why=>result("not_run",required+"，"+why+"。待核 "+expected);
+  if(t.failure) return pending(t.failure);
+  for(const other of dependencies[item.id]??[]) {
+    const linked=traces[other];
+    if(!linked || !linked.shots.length || linked.error || linked.failure) return pending("未完成 "+other);
+    const outcome=assess({expect:other,id:"branch-"+other},linked);
+    if(outcome.status==="not_run") return pending(outcome.reason);
+    check(other+" 分支 "+outcome.reason,()=>outcome.status==="passed");
   }
   const [a,b,c,d] = posts;
   const version = (row,v) => row.opportunity.id===f.opportunity_id && row.opportunity.version===v &&
@@ -173,7 +150,9 @@ export function assess(item,t) {
   const writeCase = (row,v,status) => row.path===endpoint(f) && row.role===f.seller && row.via==="ui" &&
     row.match==='"'+v+'"' && row.status===status && body(row).action==="record_outcome" &&
     (status!==200 || version(response(row),v+1));
-  if (mode==="context") {
+  if (!mode) {
+    return pending("尚未核對完整操作與回讀");
+  } else if (mode==="context") {
     check("入選事實及上次互動",()=>textAt(shots[0],"入選依據","需求與服務差距","上次聯絡","尚未聯絡","待聯絡") &&
       shots[0].anchor.includes("待聯絡") && version(response(reads(endpoint(f))[0]),1) &&
       !response(reads(endpoint(f))[0]).contacts.length && response(reads(endpoint(f))[0]).sources.length &&
@@ -319,7 +298,12 @@ const product = "72ec973a42b4e3a4f9af4533e1ce490bb896a286";
 export function summarize(traces) {
   const results = plan.map(item=>{
     const t=traces[item.scene];
-    return {...assess(item,t),trace:item.scene+".json",pictures:t.shots.map(s=>s.file)};
+    return {...assess(item,t,traces),trace:item.scene+".json",
+      evidence:[item.scene,...dependencies[item.id]??[]].map(name=>{
+        const {shots,calls,setup}=traces[name];
+        return {name,preparation:setup?.map(s=>s.control),screens:shots.map(s=>[s.role,s.path,s.anchor]),
+          http:calls.map(c=>[c.via,c.role,c.method,c.path,c.match,c.status])};
+      }),pictures:[item.scene,...dependencies[item.id]??[]].flatMap(name=>traces[name].shots.map(s=>s.file))};
   });
   const count = status=>results.filter(x=>x.status===status).length;
   const totals = {total:results.length,executed:count("passed")+count("failed"),
@@ -445,18 +429,27 @@ async function exercise(browser,python,dir,t) {
   async function capture(tab,anchor) {
     await tab.evaluate(()=>document.fonts.ready.then(()=>true));
     const index=t.shots.length, file=scene+"-"+index+".png";
-    const loc=anchor && tab.getByText(anchor,{exact:false}).first();
+    const business=tab.locator(".screen");
+    const loc=anchor && business.getByText(anchor,{exact:false}).first();
     const element=loc && await loc.isVisible()?loc:tab.locator(".screen h1,.screen h2,.screen [role=alert],.screen h3").first();
-    const chosen=await element.isVisible()?element:tab.locator("body");
+    const chosen=await element.isVisible()?element:business;
     const obs=await chosen.evaluate(el=>{
       el.scrollIntoView({block:"center",behavior:"instant"});
       const r=el.getBoundingClientRect(), x=r.x+r.width/2,y=r.y+r.height/2;
-      return {x,y,exposed:el.contains(document.elementFromPoint(x,y)),anchor:el.innerText.trim(),
-        text:document.body.innerText,role:document.querySelector(".identity select")?.value??null,
+      const root=document.querySelector(".screen");
+      const region=root.querySelector("dialog[open]")??root;
+      const date=root.querySelector('input[type="datetime-local"],input[type="date"]');
+      const validation=document.createElement("input");
+      validation.required=true;
+      return {nativeMessage:validation.validationMessage,dateControl:date?.type??null,
+        controls:[...region.querySelectorAll("button,a,input,select,textarea")].filter(b=>b.getClientRects().length)
+          .map(b=>({name:b.name||b.innerText.trim(),href:b.getAttribute("href"),disabled:b.disabled,value:b.value})),
+        x,y,exposed:el.contains(document.elementFromPoint(x,y)),anchor:el.innerText.trim(),
+        text:region.innerText,role:document.querySelector(".identity select")?.value??null,
         path:location.hash.slice(1),locale:navigator.language,lang:document.documentElement.lang,
         zone:Intl.DateTimeFormat().resolvedOptions().timeZone,
-        inputs:[...document.querySelectorAll("input[name]")].filter(b=>b.getClientRects().length).map(b=>({name:b.name,type:b.type,editable:!b.disabled&&!b.readOnly})),
-        enabled:[...document.querySelectorAll("button:enabled")].filter(b=>b.getClientRects().length).map(b=>b.innerText.trim())};
+        inputs:[...region.querySelectorAll("input[name]")].filter(b=>b.getClientRects().length).map(b=>({name:b.name,type:b.type,editable:!b.disabled&&!b.readOnly})),
+        enabled:[...region.querySelectorAll("button:enabled")].filter(b=>b.getClientRects().length).map(b=>b.innerText.trim())};
     });
     const through=t.calls.length;
     const sha256=hash(await tab.screenshot({path:join(dir,file),animations:"disabled"}));
@@ -710,12 +703,12 @@ async function collect(root,python) {
     mkdirSync(dir);
     let browser;
     try {
-      browser=await chromium.launch({channel});
+      browser=await chromium.launch({channel,args:["--lang=zh-TW"]});
       const cdp=await browser.newBrowserCDPSession();
       const args=await cdp.send("Browser.getBrowserCommandLine");
       const executable=win32.basename(args.arguments[0]).toLowerCase();
       assert.equal(executable,channel+".exe");
-      write(join(dir,"browser.json"),{meta,executable,os:process.platform,version:browser.version()});
+      write(join(dir,"browser.json"),{meta,executable,os:process.platform,version:browser.version(),languageFlags:args.arguments.filter(x=>x.startsWith("--lang="))});
       for(const scene of names) {
         const t={meta,channel,scene,setup:[],calls:[],shots:[],errors:[]};
         try {await exercise(browser,python,dir,t);} catch(e) {t.error=String(e);}

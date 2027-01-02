@@ -105,24 +105,24 @@ class Controls:
         decided = self.s.call("sales-supervisor", "POST", path, self.s.ruling("approve", self.sale["seller"]), etag=claim.etag)
         return decided.body
 
-    def rivals(self):
-        """One deal on a manually opened case. The published API accepts a claim from each salesperson."""
-        cases, desk = self.cases, self.s
-        configuration = cases.seed_configuration(desk)
-        cases.seed_business_configuration(desk)
-        original = cases.synthetic_seed._claim_conversion
-        cases.synthetic_seed._claim_conversion = lambda *args: {}
-        try:
-            deal = cases.onboard_customer(desk, configuration, "member-a", "合成客戶甲", "+886900000101", salesperson="sales")
-        finally:
-            cases.synthetic_seed._claim_conversion = original
-        path = f"/crm/opportunities/{deal['opportunity_id']}"
-        for person in cases.SALES:
-            etag = desk.call("sales-supervisor", "GET", path).etag
-            claim = desk.call(person, "POST", path + "/conversion-claims",
-                              desk.claim_body(person, deal, deal["sales_activity_id"]), etag=etag).body
-        return {"opportunity_id": deal["opportunity_id"], "conversion_id": claim["id"], "state": claim["state"],
-                "claimants": [desk.actor(person) for person in cases.SALES]}
+    def compare(self):
+        from unittest.mock import patch
+
+        desk, cases = self.s, self.cases
+        self.start("2030-01-10T00:00:00+00:00")
+        desk.generate()
+        cases.enact(desk, self, 2, '"1"')
+        desk.generate()
+        with patch.dict(cases.OFFERS, online=replace(cases.OFFERS["online"], version="offer-next", amount="9000.00")):
+            self.leads(6, {"campaign": "新活動"})
+            desk.generate()
+        self.advance(192)
+        return dict(mixed=True)
+
+    def comparable(self):
+        self.leads(6, {})
+        self.s.generate()
+        self.advance(192)
 
     def member(self):
         """A customer with an effective contract. Without a seller nobody followed the application up."""
@@ -182,22 +182,34 @@ class Controls:
             return dict(customer=customer, policy="company_pool_lapse:1")
         if scene == "self":
             return dict(customer=self.member())
-        if scene == "dispute":
-            return self.rivals()
-        if scene in ("deal", "payment", "refund", "award", "undecided"):
-            if scene == "undecided":
-                self.commission_draft()
+        if scene == "compare":
+            return self.compare()
+        if scene in ("dispute", "reject", "award"):
+            result = self.deal(False)
+            result.update(customer=result["customer_id"], ruling=desk.ruling("approve", result["seller"]))
+            if scene == "award":
+                self.assign(result["customer"], result["other"])
+            return result
+        if scene in ("deal", "payment", "refund", "entries", "undecided"):
             result = self.deal(scene == "payment")
             if scene == "payment":
                 claim, path = self.cases.claimed(desk, self.sale)
                 result.update(claim=claim.body, decision_path=path, ruling=desk.ruling("approve", result["seller"]))
-            if scene in ("refund", "award"):
+            if scene == "undecided":
+                result.update(policy_id=self.commission_draft(), evidence=desk.asset("合成政策證據").asset_id)
+            if scene in ("refund", "entries"):
                 result["decision"] = self.approve()
                 self.assign(result["customer_id"], result["seller"])
                 result["month"] = self.month(True)
                 if scene == "refund":
                     result["adjustment"] = self.refund()
             return result
+        if scene == "excluded":
+            self.start("2030-01-10T00:00:00+00:00")
+            self.leads(1, {})
+            key = next(reversed(self.inputs.signal_records))
+            self.inputs.signal_records[key] = replace(self.inputs.signal_records[key], consent_evidence_id=None)
+            return dict(excluded=key)
         if scene == "outage":
             desk.read("sales-supervisor", self.cases.S01)
             self.feed(True)
@@ -212,16 +224,18 @@ class Controls:
             if scene != "early":
                 self.advance(192)
             return dict(rows=rows)
-        if scene in ("contact", "miss", "denied", "tenant", "stop", "departure", "promise", "unknown"):
+        if scene in ("contact", "miss", "denied", "tenant", "stop", "departure", "promise", "unknown", "interested", "decline", "correct", "returnList", "release"):
             customer = self.lead()
             row = next(r for r in desk.generate() if r["customer_id"] == customer)
             seller = desk.seller(row)
-            if scene == "departure":
+            if scene in ("departure", "release"):
                 self.policy(True)
                 self.assign(customer, seller)
-                self.depart(seller)
-            if scene == "stop":
-                self.consent(customer, False)
+                if scene == "departure":
+                    self.depart(seller)
+            if scene == "promise":
+                return dict(customer=customer, opportunity_id=row["opportunity_id"], seller=seller,
+                            evidence=desk.asset("合成承諾覆核").asset_id)
             if scene == "tenant":
                 tenant = self.outsider()
             return dict(customer=customer, tenant=tenant if scene == "tenant" else None, opportunity_id=row["opportunity_id"], seller=seller,
@@ -290,7 +304,7 @@ def bridge():
             message = json.loads(line)
             if "control" in message:
                 require(message["control"] in {"prepare", "next_batch", "pay", "feed", "staffing", "consent",
-                                                "restrict"}, "fixture")
+                                                "restrict", "comparable"}, "fixture")
                 seen = len(desk.log)
                 setup.clear()
                 client.event_hooks["response"].append(record_setup)
