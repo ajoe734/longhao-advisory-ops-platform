@@ -14,7 +14,17 @@ import multiprocessing
 import os
 from uuid import uuid4
 
+from pathlib import Path
+from unittest.mock import Mock
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 import pytest
+
+from conftest import send_receipt
+from modules.legendflow_delivery.domain import ActorContext, wire_time
+from test_ux5_remaining_delivery_flows import decision
 
 from conftest import (
     ENTITLEMENT_A1, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT,
@@ -239,3 +249,83 @@ def test_unknown_outcome_after_restart_looks_up_the_original_record_before_resen
 
     row = pg.db.execute("SELECT status, attempt_count, provider_message_ref FROM delivery.message WHERE id=%s", (message_id,)).fetchone()
     assert row == {"status": "accepted", "attempt_count": 2, "provider_message_ref": provider_message_id}
+
+
+def test_notice_after_restore_has_separate_receipt(pg, cluster):
+    pg.db.execute(Path("database/proposals/ux-v5/delivery/notice.sql").read_text())
+    host = _host(pg.dsn)
+    port = host.channel_send
+    port.send, port.lookup = Mock(wraps=port.send), Mock(wraps=port.lookup)
+    assert host.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
+    source = pg.db.info.dbname
+    pg.db.close()
+    uri, _ = cluster
+    with psycopg.connect(uri, dbname="template1", autocommit=True) as db:
+        db.execute(sql.SQL("CREATE DATABASE backup TEMPLATE {}").format(sql.Identifier(source)))
+    assert host.dispatch_worker(environment="test").run_once("first", TENANT).accepted == 1
+    restored = _host(make_conninfo(pg.dsn, dbname="backup"), channel_send=port)
+    worker = restored.dispatch_worker(environment="test")
+    assert worker.run_once("restored", TENANT).accepted == 1
+    assert (port.lookup.call_count, port.send.call_count) == (1, 1)
+    actor = ActorContext(TENANT, OPERATOR, frozenset({"delivery_operator"}))
+    service = restored.service(environment="test")
+    def confirm(row):
+        send_receipt({"service": service, "clock": restored.clock}, {
+            "delivery_id": row["id"], "provider_message_ref": row["provider_message_ref"],
+            "event_id": str(uuid4()), "provider_status": "delivered", "provider_occurred_at": wire_time(NOW),
+            "provider_receipt_asset_id": "71000000-0000-0000-0000-000000000001",
+        }, idempotency_key=str(uuid4()), nonce=str(uuid4()))
+    original, = service.list_deliveries(actor).data["items"]
+    confirm(original)
+    event = decision("withdrawn")
+    event.update(sequence_no=2, aggregate_version=2, event_id=str(uuid4()))
+    assert restored.consumer(tenant_id=TENANT, environment="test").consume(event).status == "applied"
+    assert worker.run_once("notice", TENANT).accepted == 1
+    notice, before = service.list_deliveries(actor).data["items"]
+    assert notice["replaces_delivery_id"] == before["id"] == original["id"]
+    confirm(notice)
+    rows = restored.service(environment="test").list_deliveries(actor).data["items"]
+    assert {row["state"] for row in rows} == {"delivered"}
+    assert len({row["receipts"][0]["id"] for row in rows}) == 2
+
+
+@pytest.mark.parametrize("restore", ["blank", "rebuild", "both"])
+def test_pg_consumer_restore_per_channel(pg, cluster, member_a, operator, monkeypatch, tmp_path, restore):
+    from types import SimpleNamespace
+    from test_ux5_postgres_repository import BIND, KEYS, _instance
+
+    host = _instance(pg)
+    host.service(environment="test").bind_member_channel(member_a, BIND, idempotency_key="bind-line-0001")
+    event = _created()
+
+    def enqueue(target):
+        consumer = target.consumer(tenant_id=TENANT, environment="test")
+        assert consumer.consume(event).status == "applied"
+        assert consumer.consume(event).status == "duplicate"
+
+    def ids(target):
+        return {item["id"] for item in target.service(environment="test").list_deliveries(operator).data["items"]}
+
+    if restore == "blank":
+        enqueue(host)
+    source = pg.db.info.dbname
+    pg.db.close()
+    backup = "backup_" + uuid4().hex
+    with psycopg.connect(cluster[0], dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(backup), sql.Identifier(source)))
+    if restore != "blank":
+        enqueue(host)
+    original = ids(host)
+    assert host.dispatch_worker(environment="test").run_once("initial", TENANT).accepted == 3
+    if restore != "rebuild":
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "replacement"))
+    if restore == "both":
+        monkeypatch.setenv("LONGHAO_DELIVERY_LOOKUP_ONLY", "1")
+    restored = _instance(SimpleNamespace(dsn=make_conninfo(pg.dsn, dbname=backup)), like=host)
+    if restore != "blank":
+        enqueue(restored)
+        assert ids(restored).isdisjoint(original)
+    else:
+        assert ids(restored) == original
+    assert restored.dispatch_worker(environment="test").run_once("restart", TENANT).accepted == 3
+    assert sorted(host.channel_send.sent) == sorted(host.channel_send.looked_up) == sorted(KEYS)
