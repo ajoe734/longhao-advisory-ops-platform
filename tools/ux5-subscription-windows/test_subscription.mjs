@@ -38,18 +38,20 @@ const row = (id, trace, size = sizes[0]) => {
 };
 
 test("fixed product, workflow and strict CLI commands agree", () => {
-  assert.equal(PRODUCT, "23ea2716f75d9005f353707b8cdbd6fbc7df1f28");
+  const oldProduct = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28";
+  assert.equal(PRODUCT, "72ec973a42b4e3a4f9af4533e1ce490bb896a286");
   const workflow = readFileSync(new URL("../../.github/workflows/ux5-subscription-windows.yml", import.meta.url), "utf8");
   assert.ok(workflow.includes("PRODUCT_SHA: " + PRODUCT));
+  assert.ok(!workflow.includes(oldProduct));
   assert.ok(workflow.includes("TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}"));
   assert.deepEqual([...workflow.matchAll(/run_subscription\.py (.+?) \\/g)].map(match => match[1]), ["collect", "verify", "verdict"]);
   for (const flags of ['--product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA"', '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"']) {
     assert.equal(workflow.split(flags).length - 1, 3);
   }
-  for (const change of [{ product: "b".repeat(40) }, { tool: PRODUCT }, { tool: "main" }, { attempt: "0" }, { run: "" }, { target: {} }]) {
+  for (const change of [{ product: oldProduct }, { product: "b".repeat(40) }, { tool: PRODUCT }, { tool: "main" }, { attempt: "0" }, { run: "" }, { target: {} }]) {
     assert.throws(() => evaluate({}, { ...meta, ...change }), /mismatch/);
   }
-  for (const change of [{ tool: "b".repeat(40) }, { attempt: "2" }, { run: "43" }]) {
+  for (const change of [{ product: oldProduct }, { tool: "b".repeat(40) }, { attempt: "2" }, { run: "43" }]) {
     assert.equal(row("denied", { ...complete("denied"), meta: { ...meta, ...change } }).status, "tool_error");
   }
 });
@@ -79,7 +81,10 @@ for (const size of sizes) for (const id of Object.keys(plan)) {
         broken(trace => { trace.shots[i].texts[n].exposed = false; });
         broken(trace => trace.shots[i].texts.splice(n, 1));
       });
-      for (const text of want.absent) broken(trace => { trace.shots[i].page += text; });
+      for (const text of want.absent) {
+        broken(trace => { trace.shots[i].page += text; });
+        broken(trace => { trace.shots[i].text += text; });
+      }
       for (const [key, state] of Object.entries(want.controls)) {
         const [, kind, name] = key.match(/^(\w+):(.*)$/);
         const extra = { kind, name, enabled: true, checked: null, value: null };
@@ -111,6 +116,70 @@ for (const size of sizes) for (const id of Object.keys(plan)) {
     broken(trace => { trace.mismatch = "等到抽屜"; });
   });
 }
+
+test("capacity none/later forbid affirmative promises, consented stays positive, and all three have zero POST", () => {
+  const oldProduct = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28";
+  const nonePromise = "公司可提供您申辦的服務，服務自約定條件完成後開始。";
+  const laterPromise = "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。";
+  const blocked = "目前無法確認承接，暫不顯示承接通知。";
+  const consentId = "00000000-0000-4000-8000-000000000062";
+  for (const size of sizes) {
+    const good = row("capacity", complete("capacity", size), size);
+    assert.deepEqual([good.status, good.reason], ["passed", ""]);
+    assert.equal(good.checks["沒有送出命令"], true);
+
+    const mutate = (fn, pattern) => {
+      const trace = complete("capacity", size);
+      fn(trace);
+      const result = row("capacity", trace, size);
+      assert.equal(result.status, "failed", String(fn));
+      assert.match(result.reason, pattern);
+    };
+    const shotOf = (trace, name) => trace.shots.find(item => item.name === name);
+    const controlOf = (shot, kind, label) => shot.controls.find(item => item.kind === kind && item.name.startsWith(label));
+
+    // Historical #782 bug: disabled button with affirmative promise in none/later.
+    mutate(trace => {
+      const none = shotOf(trace, "none");
+      none.text += " " + nonePromise;
+      none.page += " " + nonePromise;
+    }, /沒有「公司可提供您申辦的服務」/);
+    mutate(trace => {
+      const later = shotOf(trace, "later");
+      later.text += " " + laterPromise;
+      later.page += " " + laterPromise;
+    }, /沒有「公司可提供您申辦的服務」.*沒有「服務自 2099年2月1日」/);
+    // Scoped text-only leak, empty/missing text or page, and enabled button.
+    for (const name of ["none", "later"]) {
+      mutate(trace => { shotOf(trace, name).text += " " + nonePromise; }, /沒有「公司可提供您申辦的服務」/);
+      mutate(trace => { shotOf(trace, name).text = ""; }, /沒有「公司可提供您申辦的服務」/);
+      mutate(trace => { delete shotOf(trace, name).text; }, /沒有「公司可提供您申辦的服務」/);
+      mutate(trace => { shotOf(trace, name).page = ""; }, /沒有「公司可提供您申辦的服務」/);
+      mutate(trace => { delete shotOf(trace, name).page; }, /沒有「公司可提供您申辦的服務」/);
+      mutate(trace => { controlOf(shotOf(trace, name), "button", "確認承接").enabled = true; }, /停用 button:確認承接/);
+    }
+    // Positive case requirements on consented.
+    mutate(trace => { controlOf(shotOf(trace, "consented"), "button", "確認承接").enabled = false; }, /可用 button:確認承接/);
+    mutate(trace => { controlOf(shotOf(trace, "consented"), "text", "客戶同意新起始的證據 ID").value = ""; }, new RegExp(consentId));
+    mutate(trace => { controlOf(shotOf(trace, "consented"), "text", "客戶同意新起始的證據 ID").value = "wrong-id"; }, new RegExp(consentId));
+    mutate(trace => { shotOf(trace, "consented").texts[0].exposed = false; }, /看得到「公司可提供您申辦的服務/);
+    mutate(trace => {
+      const consented = shotOf(trace, "consented");
+      consented.text += " " + blocked;
+      consented.page += " " + blocked;
+    }, /沒有「目前無法確認承接，暫不顯示承接通知。」/);
+    // Zero POST side effect across the capacity preview flow.
+    mutate(trace => { trace.calls.push({ method: "POST", path: "/api/v1/applications/00000000-0000-4000-8000-000000000001/company-acceptance", status: 200 }); },
+      /沒有送出命令/);
+
+    // Cross-size and mixed run/attempt/old product SHA must be tool_error.
+    const otherSize = sizes.find(item => item !== size);
+    assert.equal(row("capacity", complete("capacity", otherSize), size).status, "tool_error");
+    for (const change of [{ product: oldProduct }, { tool: "b".repeat(40) }, { run: "99" }, { attempt: "2" }]) {
+      assert.equal(row("capacity", { ...complete("capacity", size), meta: { ...meta, ...change } }, size).status, "tool_error");
+    }
+  }
+});
 
 test("another state's observation cannot stand in for this one", () => {
   for (const id of Object.keys(plan)) {

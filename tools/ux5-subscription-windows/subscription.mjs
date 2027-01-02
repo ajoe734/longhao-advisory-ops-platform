@@ -7,7 +7,7 @@ import { basename, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-export const PRODUCT = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28";
+export const PRODUCT = "72ec973a42b4e3a4f9af4533e1ce490bb896a286";
 export const sizes = [[1440, 900], [1280, 800]];
 
 function checkMeta(meta) {
@@ -159,6 +159,9 @@ const [caseRoute, contractRoute] = ["/applications/" + appId, "/contracts/" + co
 const transfer = "轉授權角色接手";
 const manual = "手動|標記|通過|收款|核准";
 const draft = { values: { "text:理由代碼": "TERMS_REVIEW" }, checked: ["radio:退回補正", "checkbox:方案或契約條款"] };
+const capacityPromises = ["公司可提供您申辦的服務", "服務自約定條件完成後開始", "服務自 2099年2月1日"];
+const capacityBlocked = "目前無法確認承接，暫不顯示承接通知。";
+const capacityConsented = "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。";
 
 export const plan = {
   auto: spec("S04.1", "正常自動推進", "contract-operator", caseRoute, [
@@ -199,12 +202,20 @@ export const plan = {
     shot("reloaded", drawer, ["版本 10・審核中", uid(71)], { controls: { "button:退回補正": true, "button:重載版本": "absent" }, ...draft }),
   ], { reads: [paths.review] }),
   capacity: spec("S04.2", "暫無合格容量", "company-acceptor", caseRoute, [
-    shot("none", drawer, ["無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。", "沒有可行的承接安排"], {
-      controls: { "button:確認承接": false, "radio:退回補正": true, "radio:不承接": true }, checked: ["radio:沒有可行的承接安排"] }),
-    shot("later", drawer, ["客戶同意新起始的證據 ID", "目前無合格容量，客戶已同意較晚起始"], {
-      controls: { "button:確認承接": false }, values: { "text:客戶同意新起始的證據 ID": "" } }),
-    shot("consented", drawer, ["服務自 2099年2月1日", "客戶同意新起始的證據 ID"], {
-      controls: { "button:確認承接": true }, values: { "text:客戶同意新起始的證據 ID": uid(62) } }),
+    shot("none", drawer, ["無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。", "沒有可行的承接安排", capacityBlocked], {
+      controls: { "button:確認承接": false, "radio:退回補正": true, "radio:不承接": true },
+      checked: ["radio:沒有可行的承接安排"],
+      absent: capacityPromises }),
+    shot("later", drawer, ["客戶同意新起始的證據 ID", "目前無合格容量，客戶已同意較晚起始", capacityBlocked], {
+      controls: { "button:確認承接": false },
+      checked: ["radio:目前無合格容量，客戶已同意較晚起始"],
+      values: { "text:約定服務起始": "2099-02-01T09:00", "text:客戶同意新起始的證據 ID": "" },
+      absent: capacityPromises }),
+    shot("consented", drawer, [capacityConsented, "客戶同意新起始的證據 ID"], {
+      controls: { "button:確認承接": true },
+      checked: ["radio:目前無合格容量，客戶已同意較晚起始"],
+      values: { "text:約定服務起始": "2099-02-01T09:00", "text:客戶同意新起始的證據 ID": uid(62) },
+      absent: [capacityBlocked] }),
   ], { reads: [paths.review] }),
   denied: spec("S04.2", "無權限", "contract-operator", caseRoute, [
     shot("denied", drawer, ["待授權承接人處理", "財會收款確認不能替代承接"], {
@@ -246,7 +257,11 @@ export function judge(want, seen, as, route, [width, height]) {
   say("畫面位置 " + route, seen.route === route);
   say("頁面沒有水平捲動", seen.width?.[0] > 0 && seen.width[0] <= seen.width[1]);
   for (const text of want.texts) say("看得到「" + text + "」", seen.texts?.some(row => row.text === text && row.exposed === true));
-  for (const text of want.absent) say("沒有「" + text + "」", typeof seen.page === "string" && seen.page && !seen.page.includes(text));
+  for (const text of want.absent) {
+    say("沒有「" + text + "」",
+      typeof seen.text === "string" && seen.text && !seen.text.includes(text)
+      && typeof seen.page === "string" && seen.page && !seen.page.includes(text));
+  }
   const controls = seen.controls ?? [];
   for (const [key, state] of Object.entries(want.controls)) {
     const rows = named(controls, key);

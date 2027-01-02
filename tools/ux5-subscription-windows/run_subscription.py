@@ -10,7 +10,12 @@ import subprocess
 import sys
 import zlib
 
-PRODUCT = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28"
+PRODUCT = "72ec973a42b4e3a4f9af4533e1ce490bb896a286"
+CAPACITY_PROMISES = ("公司可提供您申辦的服務", "服務自約定條件完成後開始", "服務自 2099年2月1日")
+CAPACITY_BLOCKED = "目前無法確認承接，暫不顯示承接通知。"
+CAPACITY_CONSENTED = "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。"
+CAPACITY_CONSENT_ID = "00000000-0000-4000-8000-000000000062"
+CAPACITY_START = "2099-02-01T09:00"
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "subscription.mjs"
 LAYOUT_TEST = "apps/admin/tests/subscription-layout.test.mjs"
@@ -136,6 +141,69 @@ def layout_rows(text, code):
     return rows, errors
 
 
+def _named_controls(shot, kind, label):
+    controls = shot.get("controls")
+    require(isinstance(controls, list), "missing controls list")
+    if kind in ("button", "link"):
+        return [ctrl for ctrl in controls if ctrl.get("kind") == kind and ctrl.get("name") == label]
+    return [ctrl for ctrl in controls if ctrl.get("kind") == kind and isinstance(ctrl.get("name"), str) and ctrl["name"].startswith(label)]
+
+
+def _shot_exposed(shot, text):
+    texts = shot.get("texts")
+    return isinstance(texts, list) and any(item.get("text") == text and item.get("exposed") is True for item in texts)
+
+
+def _shot_absent(shot, text):
+    scoped, page = shot.get("text"), shot.get("page")
+    return (isinstance(scoped, str) and bool(scoped) and text not in scoped
+            and isinstance(page, str) and bool(page) and text not in page)
+
+
+def check_capacity_passed(row, trace):
+    checks = row["checks"]
+    key = row["key"]
+    shots = trace.get("shots")
+    require(isinstance(shots, list) and [shot.get("name") for shot in shots] == ["none", "later", "consented"],
+            "capacity shots " + key)
+    by_name = {shot["name"]: shot for shot in shots}
+    for name in ("none", "later"):
+        shot = by_name[name]
+        require(checks.get(f"{name}：看得到「{CAPACITY_BLOCKED}」") is True and _shot_exposed(shot, CAPACITY_BLOCKED),
+                f"capacity blocked notice missing {key} {name}")
+        buttons = _named_controls(shot, "button", "確認承接")
+        require(checks.get(f"{name}：停用 button:確認承接") is True and len(buttons) == 1 and buttons[0].get("enabled") is False,
+                f"capacity accept button not disabled {key} {name}")
+        for phrase in CAPACITY_PROMISES:
+            require(checks.get(f"{name}：沒有「{phrase}」") is True and _shot_absent(shot, phrase),
+                    f"capacity affirmative promise present {key} {name}: {phrase}")
+    later = by_name["later"]
+    consent_inputs = _named_controls(later, "text", "客戶同意新起始的證據 ID")
+    require(checks.get("later：text:客戶同意新起始的證據 ID 為「」") is True
+            and len(consent_inputs) == 1 and consent_inputs[0].get("value") == "",
+            f"capacity later consent not empty {key}")
+    later_starts = _named_controls(later, "text", "約定服務起始")
+    require(checks.get(f"later：text:約定服務起始 為「{CAPACITY_START}」") is True
+            and len(later_starts) == 1 and later_starts[0].get("value") == CAPACITY_START,
+            f"capacity later start mismatch {key}")
+    consented = by_name["consented"]
+    require(checks.get(f"consented：看得到「{CAPACITY_CONSENTED}」") is True and _shot_exposed(consented, CAPACITY_CONSENTED),
+            f"capacity consented notice missing {key}")
+    require(checks.get(f"consented：沒有「{CAPACITY_BLOCKED}」") is True and _shot_absent(consented, CAPACITY_BLOCKED),
+            f"capacity blocked notice leaked into consented {key}")
+    buttons = _named_controls(consented, "button", "確認承接")
+    require(checks.get("consented：可用 button:確認承接") is True and len(buttons) == 1 and buttons[0].get("enabled") is True,
+            f"capacity consented accept button not enabled {key}")
+    consent_inputs = _named_controls(consented, "text", "客戶同意新起始的證據 ID")
+    require(checks.get(f"consented：text:客戶同意新起始的證據 ID 為「{CAPACITY_CONSENT_ID}」") is True
+            and len(consent_inputs) == 1 and consent_inputs[0].get("value") == CAPACITY_CONSENT_ID,
+            f"capacity consented evidence mismatch {key}")
+    consented_starts = _named_controls(consented, "text", "約定服務起始")
+    require(checks.get(f"consented：text:約定服務起始 為「{CAPACITY_START}」") is True
+            and len(consented_starts) == 1 and consented_starts[0].get("value") == CAPACITY_START,
+            f"capacity consented start mismatch {key}")
+
+
 def evaluate(traces, meta):
     result = subprocess.run(["node", DRIVER, "evaluate"], input=encoded(dict(traces=traces, meta=meta)), stdout=subprocess.PIPE, check=True)
     rows = json.loads(result.stdout)
@@ -147,8 +215,16 @@ def evaluate(traces, meta):
     require(len({row["key"] for row in rows}) == len(expected), "duplicate state")
     for row in rows:
         if row["status"] == "passed":
+            trace = traces.get(row["key"])
+            require(isinstance(trace, dict), "missing trace " + row["key"])
             require(row["steps"] and row["shots"] and row["checks"] and all(v is True for v in row["checks"].values()),
                     "missing state evidence " + row["key"])
+            calls = trace.get("calls")
+            require(row["checks"].get("沒有送出命令") is True and isinstance(calls, list)
+                    and all(call.get("method") == "GET" for call in calls),
+                    "unexpected write command " + row["key"])
+            if row["id"] == "capacity":
+                check_capacity_passed(row, trace)
     return rows
 
 

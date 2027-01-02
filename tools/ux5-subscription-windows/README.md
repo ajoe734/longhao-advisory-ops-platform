@@ -1,8 +1,8 @@
-# UX5-SUBSCRIPTION-DEV-9 · S04 雙尺寸 Windows Chrome 收證
+# UX5-SUBSCRIPTION-DEV-10 · S04 雙尺寸 Windows Chrome 收證
 
-受測產品固定為 [#782 合併版](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/23ea2716f75d9005f353707b8cdbd6fbc7df1f28) `23ea2716f75d9005f353707b8cdbd6fbc7df1f28`（M）。[工作流](../../.github/workflows/ux5-subscription-windows.yml) 分開 checkout 產品和工具。工具取同庫 PR 的 head 或手動派送的完整 SHA。每次執行分列產品、工具、run 和 attempt，核對兩個工作樹的 HEAD 與乾淨狀態，並在版面測試前後、補拍後核對同一份建置摘要。
+受測產品固定為 [#794 合併版](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/72ec973a42b4e3a4f9af4533e1ce490bb896a286) `72ec973a42b4e3a4f9af4533e1ce490bb896a286`（M）。[工作流](../../.github/workflows/ux5-subscription-windows.yml) 分開 checkout 產品和工具。工具取同庫 PR 的 head 或手動派送的完整 SHA。每次執行分列產品、工具、run 和 attempt，核對兩個工作樹的 HEAD 與乾淨狀態，並在版面測試前後、補拍後核對同一份建置摘要。
 
-接回 [UX5-SUBSCRIPTION 工作包](../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 和[母卡 §11.83](../../tests/modules/ux5_subscription/ux5-subflow-behavior.md)。工具候選、同輪 Windows 原件、退出碼及快檢結果見本卡 PR 與 handoff。審查時以該候選和該次執行的原件為準。原卡分工仍須核對 M 並正式登錄 `operational_acceptance_sha`、`ux_v5_acceptance_report`，本卡不代登錄。
+接回 [UX5-SUBSCRIPTION 工作包](../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 和[母卡 §11.84](../../tests/modules/ux5_subscription/ux5-subflow-behavior.md)。工具候選、同輪 Windows 原件、退出碼及快檢結果見本卡 PR 與 handoff。審查時以該候選和該次執行的原件為準。原卡分工仍須核對 M 並正式登錄 `operational_acceptance_sha`、`ux_v5_acceptance_report`，本卡不代登錄。
 
 ## 如何判讀
 
@@ -34,7 +34,7 @@
 |S04.1|資料載入錯誤 `outage`|同一申辦由 200 轉 503 再恢復 200，錯誤時保留最後成功時點|
 |S04.2|待決定 `undecided`|待決原因、三種選擇，未選不能送出|
 |S04.2|客戶更新條件 `changed`|版本 7 轉 10，保留草稿，重載前禁止送出|
-|S04.2|暫無合格容量 `capacity`|沒有安排禁止承接，較晚起始須填同意證據|
+|S04.2|暫無合格容量 `capacity`|沒有可行安排與較晚起始空同意證據時均顯示「目前無法確認承接，暫不顯示承接通知。」、禁止「公司可提供您申辦的服務」等肯定承諾且停用承接鈕；填妥未來起始與同意證據後顯示完整起始通知且按鈕可用；三步零 POST|
 |S04.2|無權限 `denied`|等待原案 GET 200 和「轉授權角色接手」可用，無決定權，財會不得替代承接|
 |S04.3|等待客戶同意 `consent`|新費用尚未生效，原服務有效，可取消新價|
 |S04.3|終止已生效，退款待查 `refund`|權益截止，退款可查，沒有恢復服務操作|
@@ -55,7 +55,7 @@ python3 -B -m unittest -v test_receipt
 瀏覽器僅由託管 Windows 工作流執行。同庫對 dev 的 PR 改動本目錄或工作流會自動觸發，也可在 Actions 手動派送。獨立重驗時，在同一工具 SHA 的儲存庫根目錄，從該輪 Actions 記錄取得 `TOOL`、`RUN`、`ATTEMPT` 和 Collect 印出的 `Receipt SHA256`（`DIGEST`）。下載時只選該輪產物，另核對 GitHub 回報的 ZIP 摘要。
 
 ```sh
-M=23ea2716f75d9005f353707b8cdbd6fbc7df1f28
+M=72ec973a42b4e3a4f9af4533e1ce490bb896a286
 test "$(git rev-parse HEAD)" = "$TOOL" || exit 2
 OUT=$(mktemp -d)
 gh run download "$RUN" -n "ux5-subscription-chrome-$RUN-$ATTEMPT" -D "$OUT"
@@ -66,13 +66,23 @@ python3 -B tools/ux5-subscription-windows/run_subscription.py verdict \
 
 ## 修復及證據對照
 
-基底 `7f86d7d1756df72b064076a643eed4cac95ded2c` 含 DEV-8 合併 `132eebcc6e3500fcffbb3bcc6a40b5c05a5e31a3`。下表的離線案例驗工具邏輯，Windows 結果另由同候選原件確認。
+接續 DEV-9 合併 `5f0687d5f4ccc0529e8927d68167ec2ec7a3a50d` 與產品 #794 合併 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`（M）。下表的離線案例驗工具邏輯，Windows 結果另由同候選原件確認。
 
 |觸發情境|依據與修正|離線重驗|
 |---|---|---|
-|舊收據 12 過 1 敗仍獲放行|工作流與 `run_subscription.py` 的 `identity`、`main`、`verdict` 統一嚴格判決|下方歷史收據重現。新模擬包只有轉派缺失時三入口均退出 1，見 `test_all_commands_return_strict_exit_codes`|
+|固定產品仍指向 #782|工作流、`run_subscription.py`、`subscription.mjs` 一次改綁 M=`72ec973a42b4e3a4f9af4533e1ce490bb896a286`，不保留舊版備用路徑；分列產品與工具完整 SHA|JS 與 Python 均拒絕 `23ea2716f75d9005f353707b8cdbd6fbc7df1f28`、跨版目錄、錯工具 SHA 與混輪 run/attempt|
+|S04.2 容量 `none` 與 `later`（空同意證據）誤顯示肯定服務承諾|`subscription.mjs` 的 `capacity` 與 `judge` 在 `none`/`later` 要求可見「目前無法確認承接，暫不顯示承接通知。」並同時於抽屜範圍 `text` 與整頁 `page` 禁止「公司可提供您申辦的服務」等肯定承諾，按鈕停用；`consented` 驗證完整起始通知、同意證據與可用按鈕；三步零 POST。`run_subscription.py` 的 `evaluate` 獨立複核上述不變量與零寫入|JS 重放 #782 缺陷（按鈕停用但含肯定承諾）、`text` 單側洩漏、空白/缺欄位、破壞 `consented` 正例與 POST 副作用均判敗；Python 驗證器同時拒絕竄改的 `passed` 結果與缺斷言|
+|舊收據 12 過 1 敗仍獲放行|工作流與 `run_subscription.py` 的 `identity`、`main`、`verdict` 統一嚴格判決|歷史收據重現。新模擬包只有轉派缺失或容量缺陷時三入口均退出 1，見 `test_all_commands_return_strict_exit_codes` 與容量回歸案例|
 |抽屜出現時仍在載入|M 的 `SubscriptionApplicationScreen` 延遲掛載 `AcceptanceScreen`，經 `useAcceptanceTransfer` 和 `StatePanel` 顯示操作。`subscription.mjs` 的 `operations` 先監聽正確申辦的 company-acceptance，再點擊，等 GET 200 及按鈕可用才截圖|JS 驗等待順序、錯誤方法、狀態、路徑、按鈕缺失或停用。Python 重算兩尺寸 HTTP 與操作紀錄|
 |缺少小尺寸、混用原件或竄改斷言|`observeState`、`evaluate`、`summarize`、`verify` 逐尺寸核對清單、原圖與摘要|JS 逐欄移除必要觀察。Python `Receipt` 驗混版、跨尺寸、缺圖、缺斷言、異常 TAP、略過、錯摘要與失敗封存。兩側核對工作流參數與退出碼|
+
+### DEV-9 歷史原件
+
+保留 [run 53187262766，attempt 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53187262766)，Chrome 159.0.8154.59。產品 `23ea2716f75d9005f353707b8cdbd6fbc7df1f28`，工具 `9667b6c758a3484f2decf06940d9a659a22a784e`。產物 `ux5-subscription-chrome-53187262766-1`（18419933012，保留 90 天）。
+
+- ZIP SHA-256 為 `07660a9e7e6d5deb9f9a9a176775cd895608e91e9b44edba051b1a704a9d2b33`。
+- 收據 SHA-256 為 `be850f5e682882b720f759c1c3c90f0f9f7cad9b00316b2831647f7bb8d16b8e`。
+- 該輪收齊 #782 雙尺寸 26 列，但 `capacity-{1280,1440}.json` 的 `none` 與 `later`（同意證據空白）在舊工具未檢查承諾文字的情況下仍含「公司可提供您申辦的服務」肯定承諾。以本卡工具重驗舊產物因產品版本不符退出 2；以新版 `judge` 複核舊 `capacity` 兩尺寸原件時，`none`/`later` 因缺少阻擋文案且含肯定承諾而判敗，`consented` 舊 `text` 雖含完整起始通知與可用承接鈕，但因舊 `texts` 僅採樣短字串而同樣判敗（證明未採樣斷言不可放行）。歷史結果不轉算至 M。
 
 ### DEV-8 歷史原件
 

@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zlib
@@ -173,7 +174,9 @@ class Receipt(unittest.TestCase):
 
     # ---- mixed versions
     def test_product_is_fixed_and_every_sha_is_complete(self):
-        for product, tool, run, attempt in (("b" * 40, "a" * 40, "42", "1"), (runner.PRODUCT[:12], "a" * 40, "42", "1"),
+        old_product = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28"
+        for product, tool, run, attempt in ((old_product, "a" * 40, "42", "1"), ("b" * 40, "a" * 40, "42", "1"),
+                                            (runner.PRODUCT[:12], "a" * 40, "42", "1"),
                                             (runner.PRODUCT, "HEAD", "42", "1"), (runner.PRODUCT, runner.PRODUCT, "42", "1"),
                                             (runner.PRODUCT, "a" * 40, "0", "1"), (runner.PRODUCT, "a" * 40, "42", "")):
             with self.assertRaises(ValueError):
@@ -192,7 +195,11 @@ class Receipt(unittest.TestCase):
                     self.write(name, data)
 
     def test_images_in_a_folder_of_another_product(self):
-        (self.root / FOLDER).rename(self.root / ("layout-" + "c" * 40))
+        old_folder = "layout-23ea2716f75d9005f353707b8cdbd6fbc7df1f28"
+        (self.root / FOLDER).rename(self.root / old_folder)
+        with self.assertRaisesRegex(ValueError, "file type"):
+            self.seal()
+        (self.root / old_folder).rename(self.root / ("layout-" + "c" * 40))
         with self.assertRaisesRegex(ValueError, "file type"):
             self.seal()
 
@@ -349,6 +356,124 @@ class Receipt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt differs"):
             self.verify(runner.digest(self.root / "receipt.json"))
 
+    def test_capacity_rejects_affirmative_promise_in_none_and_later_and_retains_originals(self):
+        promises = {
+            "none": "公司可提供您申辦的服務，服務自約定條件完成後開始。",
+            "later": "公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起。",
+        }
+        for width, height in runner.SIZES:
+            key = f"capacity-{width}"
+            original = json.loads(json.dumps(self.traces[key]))
+            for shot_name, promise in promises.items():
+                for mode in ("both", "text_only"):
+                    with self.subTest(size=f"{width}x{height}", shot=shot_name, mode=mode):
+                        trace = json.loads(json.dumps(original))
+                        shot = next(item for item in trace["shots"] if item["name"] == shot_name)
+                        shot["text"] += " " + promise
+                        if mode == "both":
+                            shot["page"] += " " + promise
+                        self.write(key, trace)
+                        receipt = self.verify(self.seal())
+                        self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "failed"))
+                        self.assertEqual(runner.verdict(receipt), 1)
+                        self.assertEqual([row["key"] for row in receipt["states"] if row["status"] == "failed"], [key])
+                        self.assertEqual(receipt["counts"]["states"]["passed"], 25)
+                        self.assertEqual(receipt["counts"]["layout"]["passed"], 2)
+                        self.assertIn(key + ".json", receipt["files"])
+                        for saved_shot in trace["shots"]:
+                            self.assertIn(saved_shot["file"], receipt["files"])
+                        self.assertIn(f"重現 S04.2 暫無合格容量 {width}x{height}", (self.root / "report.md").read_text(encoding="utf-8"))
+            self.write(key, original)
+            restored = self.verify(self.seal())
+            self.assertEqual((restored["tool_check"], restored["product_verdict"]), ("passed", "passed"))
+            self.assertEqual(runner.verdict(restored), 0)
+
+    def test_capacity_rejects_post_side_effect_and_broken_consented(self):
+        for width, height in runner.SIZES:
+            key = f"capacity-{width}"
+            original = json.loads(json.dumps(self.traces[key]))
+            with self.subTest(size=f"{width}x{height}", case="post"):
+                trace = json.loads(json.dumps(original))
+                trace["calls"].append(dict(method="POST", path="/api/v1/applications/00000000-0000-4000-8000-000000000001/company-acceptance", status=200))
+                self.write(key, trace)
+                receipt = self.verify(self.seal())
+                self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "failed"))
+                self.assertEqual(runner.verdict(receipt), 1)
+                self.assertIn("沒有送出命令", next(row for row in receipt["states"] if row["key"] == key)["reason"])
+            for case, mutate in (
+                ("disabled_button", lambda s: next(c for c in s["controls"] if c["kind"] == "button" and c["name"] == "確認承接").update(enabled=False)),
+                ("empty_consent", lambda s: next(c for c in s["controls"] if c["kind"] == "text" and c["name"].startswith("客戶同意新起始的證據 ID")).update(value="")),
+                ("wrong_consent", lambda s: next(c for c in s["controls"] if c["kind"] == "text" and c["name"].startswith("客戶同意新起始的證據 ID")).update(value="bad-id")),
+                ("blocked_leaked", lambda s: s.update(text=s["text"] + " " + runner.CAPACITY_BLOCKED, page=s["page"] + " " + runner.CAPACITY_BLOCKED)),
+                ("unexposed_notice", lambda s: s["texts"][0].update(exposed=False)),
+            ):
+                with self.subTest(size=f"{width}x{height}", case=case):
+                    trace = json.loads(json.dumps(original))
+                    consented = next(item for item in trace["shots"] if item["name"] == "consented")
+                    mutate(consented)
+                    self.write(key, trace)
+                    receipt = self.verify(self.seal())
+                    self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("passed", "failed"))
+                    self.assertEqual(runner.verdict(receipt), 1)
+                    self.assertEqual([row["key"] for row in receipt["states"] if row["status"] == "failed"], [key])
+            self.write(key, original)
+            self.console = self.seal()
+
+    def test_python_evaluator_rejects_deleted_capacity_assertions_even_if_js_passes(self):
+        good_rows = runner.evaluate(self.traces, self.meta)
+        # (a) Deleted capacity assertion check while JS reports passed.
+        missing_check = json.loads(json.dumps(good_rows))
+        cap_row = next(row for row in missing_check if row["key"] == "capacity-1440")
+        cap_row["checks"].pop("none：沒有「公司可提供您申辦的服務」")
+        with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(missing_check).encode())):
+            with self.assertRaisesRegex(ValueError, "capacity affirmative promise"):
+                runner.evaluate(self.traces, self.meta)
+        # (b) Underlying trace contains affirmative promise in none/later while JS claims passed.
+        for shot_name in ("none", "later"):
+            traces = json.loads(json.dumps(self.traces))
+            shot = next(item for item in traces["capacity-1440"]["shots"] if item["name"] == shot_name)
+            shot["text"] += " 公司可提供您申辦的服務"
+            shot["page"] += " 公司可提供您申辦的服務"
+            with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(good_rows).encode())):
+                with self.assertRaisesRegex(ValueError, "capacity affirmative promise"):
+                    runner.evaluate(traces, self.meta)
+        # (c) Underlying trace contains a POST call while JS claims passed.
+        traces = json.loads(json.dumps(self.traces))
+        traces["capacity-1440"]["calls"].append(dict(method="POST", path="/api/v1/x", status=200))
+        with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(good_rows).encode())):
+            with self.assertRaisesRegex(ValueError, "unexpected write command"):
+                runner.evaluate(traces, self.meta)
+
+    def test_capacity_cross_size_mixed_run_and_tampered_receipt_rejected(self):
+        self.write("capacity-1280", self.traces["capacity-1440"])
+        with self.assertRaisesRegex(ValueError, "state binding"):
+            self.seal()
+        old_product = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28"
+        for key, value in (("product", old_product), ("run", "99"), ("attempt", "2")):
+            self.write("capacity-1280", {**self.traces["capacity-1280"], "meta": {**self.meta, key: value}})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "state binding"):
+                self.seal()
+        self.write("capacity-1280", self.traces["capacity-1280"])
+        receipt = self.verify(self.seal())
+        cap = next(row for row in receipt["states"] if row["key"] == "capacity-1280")
+        cap["checks"].pop("none：沒有「公司可提供您申辦的服務」")
+        self.write("receipt", receipt)
+        with self.assertRaisesRegex(ValueError, "receipt differs"):
+            self.verify(runner.digest(self.root / "receipt.json"))
+        # Edit a failed capacity row to passed in receipt.json.
+        bad_trace = json.loads(json.dumps(self.traces["capacity-1280"]))
+        none_shot = next(item for item in bad_trace["shots"] if item["name"] == "none")
+        none_shot["text"] += " 公司可提供您申辦的服務"
+        none_shot["page"] += " 公司可提供您申辦的服務"
+        self.write("capacity-1280", bad_trace)
+        failed_receipt = self.verify(self.seal())
+        cap_failed = next(row for row in failed_receipt["states"] if row["key"] == "capacity-1280")
+        self.assertEqual(cap_failed["status"], "failed")
+        cap_failed.update(status="passed", reason="")
+        self.write("receipt", failed_receipt)
+        with self.assertRaisesRegex(ValueError, "receipt differs"):
+            self.verify(runner.digest(self.root / "receipt.json"))
+
     def test_state_size_cannot_be_swapped(self):
         self.write("denied-1280", self.traces["denied-1440"])
         with self.assertRaisesRegex(ValueError, "state binding"):
@@ -446,7 +571,11 @@ class Contract(unittest.TestCase):
         import yaml
         workflow = runner.HERE.parents[1] / ".github/workflows/ux5-subscription-windows.yml"
         job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["subscription"]
-        self.assertEqual(runner.PRODUCT, "23ea2716f75d9005f353707b8cdbd6fbc7df1f28")
+        self.assertEqual(runner.PRODUCT, "72ec973a42b4e3a4f9af4533e1ce490bb896a286")
+        old_product = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28"
+        self.assertNotIn(old_product, workflow.read_text(encoding="utf-8"))
+        self.assertNotIn(old_product, (runner.HERE / "run_subscription.py").read_text(encoding="utf-8"))
+        self.assertNotIn(old_product, (runner.HERE / "subscription.mjs").read_text(encoding="utf-8"))
         self.assertEqual(job["env"]["PRODUCT_SHA"], runner.PRODUCT)
         self.assertEqual(job["env"]["TOOL_SHA"], "${{ github.event.pull_request.head.sha || github.sha }}")
         steps = job["steps"]
