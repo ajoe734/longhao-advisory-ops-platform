@@ -1,27 +1,35 @@
 """History grants must survive the actual plugin, HTTP and service boundaries."""
+import csv
 from dataclasses import replace
 from datetime import datetime, timedelta
-from uuid import UUID
-import csv
 import json
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+
+from conftest import (
+    MEMBER_A, NOW, OPERATOR, PUBLICATION_X, REPORT_VERSION_X, TENANT,
+    dispatch, seed_publication, set_entitlement,
+)
+from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import assign_owner, onboard_customer, publish_research, seed_business_configuration
+from longhao_platform.types import utc_now
+from modules.crm.domain import OwnershipProjection
 from modules.legendflow_delivery import plugin
+from modules.legendflow_delivery.composition import ScopedHistoryAuthority
 from modules.legendflow_delivery.domain import wire_time
 from modules.legendflow_delivery.http import ROUTES
-from qa import test_ux_v4_member_portfolio as private
-from qa.test_ux_v4_decision import CASES, action, identity, post_event
-from qa.test_ux_v4_research import publish_decision
-from tests.e2e.ux4_uat.test_bound_receipts import bound_event
 from modules.legendflow_delivery.ports import HistoryGrant
-from test_ux5_delivery_subflow_behavior import _auth, _send_signed_receipt, delivery_host
-from test_ux5_host_composition import _Upstream, _configured, _deliver, _as, create_app
-from test_ux5_persistent_composition import cluster, pg
-from conftest import MEMBER_A, NOW, OPERATOR, PUBLICATION_X, REPORT_VERSION_X, TENANT, dispatch, seed_publication, set_entitlement
+from qa import test_ux_v4_member_portfolio as private
+from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event
+from qa.test_ux_v4_research import publish_decision
+from qa.test_ux_v4_uat import DedicatedSeeder
+from test_ux5_delivery_subflow_behavior import _auth, _send_signed_receipt, delivery_host  # noqa: F401
+from test_ux5_host_composition import _Upstream, _as, _configured, _deliver, create_app
+from test_ux5_persistent_composition import cluster, pg  # noqa: F401
 from test_ux5_remaining_delivery_flows import decision
 from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
 
@@ -37,7 +45,8 @@ def test_crm_assignment_required_on_each_request(delivery_host):
     seed_business_configuration(seed)
     assign_owner(seed, customer, "sales")
     # The same GET as DEV-15 G2, now with a real assignment in M10.
-    assert seed.client.get(URL, headers=_auth("delivery-supervisor")).status_code == 200
+    supervisor = seed.client.get(URL, headers=_auth("delivery-supervisor"))
+    assert supervisor.status_code == 200 and supervisor.json()["items"][0]["customer_id"] == customer
     response = seed.client.get(url, headers=_auth("sales"))
     assert response.status_code == 200, response.json()
     row = response.json()["items"][0]
@@ -54,10 +63,27 @@ def test_crm_assignment_required_on_each_request(delivery_host):
 def test_adoption_comes_only_from_the_recipient_and_exact_published_version(delivery_host, monkeypatch):
     seed, _, _, config = delivery_host
     onboard_customer(seed, config, "member-a", "合成會員甲", "+886900008601")
-    route, binding, event = bound_event(seed, monkeypatch)
+    # Maintenance changes the customer version. Bind the portfolio only
+    # after assignment, so authorization covers the current profile.
     seed_business_configuration(seed)
-    assign_owner(seed, str(binding.customer_id), "sales")
+    demo = DedicatedSeeder(seed.client, seed.world)
+    with monkeypatch.context() as patch:
+        patch.setattr(synthetic_seed, "SERVICE_CODE", private.SYNTHETIC_MEMBER_SERVICE_CODE)
+        entry = onboard_customer(demo, synthetic_seed.seed_configuration(demo), "member-b", "合成會員乙", "+886900008602")
+        assign_owner(seed, entry["customer_id"], "sales")
+        route = private.workspace(entry)
+        patch.setattr(private, "MEMBER", "member-b")
+        consent = private.consent(seed, route, seed.call("member-b", "GET", route).etag)
+    private.bind(seed, route, consent.etag, private.source_for(seed, entry))
+    ref = seed.call("member-b", "GET", route).body["member_portfolio_ref"]
+    binding = private.get_binding(seed, ref)
+    event = event_from(seed.client, "member")
+    event["portfolio"].update(portfolio_ref=ref, owner_ref=entry["customer_id"],
+                              agent_ref=binding.agent_ref, agent_ref_version="1")
+    proof = seed.asset("member decision", classification="customer_confidential", customer_id=entry["customer_id"])
+    event.update(decided_at=wire_time(utc_now()), evidence=[{"asset_id": proof.asset_id, "sha256": proof.sha256}])
     accepted = post_event(seed.client, event)
+    assert accepted.status_code == 202, accepted.json()
     case = seed.client.get(f"{CASES}/{accepted.json()['decision_case_id']}", headers=identity())
     assigned = action(seed.client, action(seed.client, action(seed.client, case, "take"), "supplement"),
                       "assign_research", actor="research-supervisor", analyst_id=seed.actor("analyst"))
@@ -80,7 +106,8 @@ def test_adoption_comes_only_from_the_recipient_and_exact_published_version(deli
 
     original, = seed.call("delivery-operator", "GET", url).body["items"]
     _send_signed_receipt(seed, original, provider_status="read")
-    assert read()["read_at"] and read()["adoption_status"] == "unknown"
+    seen = read()
+    assert seen["read_at"] and seen["adoption_status"] == "unknown"
     path = f"{route}/decisions/{event['event_id']}/adoption-reports"
     version = seed.call("member-b", "GET", route).etag
     seed.call("member-a", "POST", path, {"adoption": "adopted"}, etag=version, expect=(404,))
@@ -112,6 +139,7 @@ def test_configured_history_scope(pg):
     with TestClient(create_app(runtime)) as client:
         delivery_id, _ = _deliver(runtime.m09_host, client)
         params = {"customer_id": MEMBER_A}
+
         def read(role="sales", **query):
             return client.get(URL, headers=_as(role), params={**params, **query})
 
@@ -126,12 +154,65 @@ def test_configured_history_scope(pg):
         assert read("delivery_supervisor", check_delivery_id=delivery_id).status_code == 403
 
 
+def test_configured_resolver_uses_live_crm_and_rejects_untrusted_sources(pg):
+    upstream = _Upstream()
+    upstream.principals["sales"] = replace(upstream.principals["operator"], roles=frozenset({"sales"}))
+    runtime = _configured(pg.dsn, upstream)
+    host = runtime.m09_host
+    current = OwnershipProjection(TENANT, MEMBER_A, OPERATOR, "active", NOW, assignment_id="assignment", effective_at=NOW)
+
+    class Sources:
+        is_fake = True
+        owner = current
+        reassigned = False
+
+        def ownership(self, tenant, customer):
+            assert (tenant, customer) == (TENANT, MEMBER_A)
+            return self.owner
+
+        def self_reports(self, context, customer):
+            if self.reassigned:
+                self.owner = replace(current, salesperson_id=MEMBER_A)
+            return {(PUBLICATION_X, REPORT_VERSION_X): "not_adopted"}
+
+        def supervisor_grant(self, context, customer):
+            return None
+
+    sources = Sources()
+    authority = ScopedHistoryAuthority(host.repository, sources, host.clock)
+    runtime.m09_host = replace(host, history_authority=authority)
+    with pytest.raises(RuntimeError, match="trusted"):
+        plugin.register(runtime)
+    assert not runtime.routers
+    sources.is_fake = False  # Synthetic upstream standing in at the trusted host boundary.
+    plugin.register(runtime)
+    with TestClient(create_app(runtime)) as client:
+        _deliver(runtime.m09_host, client)
+
+        def read():
+            return client.get(URL, params={"customer_id": MEMBER_A}, headers=_as("sales"))
+
+        assert read().json()["items"][0]["adoption_status"] == "not_adopted"
+        for sources.owner in (None, replace(current, tenant_id=MEMBER_A), replace(current, customer_id=OPERATOR),
+                              replace(current, effective_at=NOW + timedelta(seconds=1)),
+                              replace(current, in_company_pool=True), replace(current, state="superseded")):
+            assert read().status_code == 403
+        sources.owner = current
+        sources.reassigned = True
+        assert read().status_code == 403
+
+    missing = _configured(pg.dsn, upstream)
+    plugin.register(missing)
+    with TestClient(create_app(missing)) as client:
+        assert client.get(URL, params={"customer_id": MEMBER_A}, headers=_as("sales")).status_code == 403
+
+
 def test_history_contract_roles_and_query():
-    spec = yaml.safe_load(Path("api/openapi.yaml").read_text())
+    spec = yaml.safe_load(Path("api/openapi.yaml").read_text(encoding="utf-8"))
     operation = spec["paths"]["/deliveries"]["get"]
-    catalog, = (row for row in json.loads(Path("api/operation-catalog.json").read_text())
+    catalog, = (row for row in json.loads(Path("api/operation-catalog.json").read_text(encoding="utf-8"))
                 if row["operation_id"] == "list_deliveries")
-    with Path("config/rbac-matrix.csv").open() as stream:
+    with Path("config/rbac-matrix.csv").open(encoding="utf-8") as stream:
         matrix, = (row for row in csv.DictReader(stream) if row["operation_id"] == "list_deliveries")
     assert ("GET", "/deliveries", operation["operationId"]) in ROUTES
     assert operation["operationId"] == matrix["operation_id"] == catalog["operation_id"]
