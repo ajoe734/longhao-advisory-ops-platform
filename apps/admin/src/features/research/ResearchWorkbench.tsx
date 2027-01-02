@@ -24,7 +24,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
   const result = useWorkspace(load);
   // The screen keys this workbench by case and actor. Keep the native file input
   // mounted within that boundary across reads, including a failed refresh.
-  const [uploadBase, setUploadBase] = useState<UploadBase | null>(null);
+  const [pinnedBase, setPinnedBase] = useState<UploadBase | null>(null);
   const snapshot = result.state === "ready" ? result.snapshot : null;
   const workspace = snapshot?.value;
   const selected = workspace?.versions.find((row) => row.id === workspace.selected_version_id);
@@ -32,10 +32,12 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     && [401, 403, 404].includes(result.error.status);
   const current = workspace?.report && selected?.id !== workspace.report.current_version_id ? null : snapshot;
   const canKeepDraft = !denied && (!current || current.value.allowed_upload);
+  // Idle uploads follow the latest read. A download (including the original, id null)
+  // or the first edit pins both the document and the case ETag.
+  const uploadBase: UploadBase | null = pinnedBase ?? current;
   useEffect(() => {
-    if (!canKeepDraft) setUploadBase(null);
-    else if (current) setUploadBase((previous) => previous ?? current);
-  }, [canKeepDraft, current]);
+    if (!canKeepDraft && pinnedBase) setPinnedBase(null);
+  }, [canKeepDraft, pinnedBase]);
 
   function reload(message: string, compareFrom = "") {
     setNotice(message);
@@ -55,9 +57,9 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-      if (snapshot) {
+      if (snapshot && canKeepDraft) {
         // A later reference download cannot change the base of an existing edit.
-        setUploadBase((previous) => !previous || previous.editing
+        setPinnedBase((previous) => previous?.editing
           ? previous : { ...snapshot, downloadedVersion: versionId });
       }
     } catch (error) {
@@ -127,17 +129,17 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     {snapshot && workspace?.adoption && !workspace.report && !uploadBase?.editing &&
       <AdoptSourceForm key={workspace.adoption.digest} api={api} source={workspace.adoption}
         decision={workspace.decision} issues={workspace.open_issues} etag={snapshot.etag} onLock={setAdopting}
-        onChanged={(message) => { setAdopting(false); setUploadBase(null); reload(message); }} />}
+        onChanged={(message) => { setAdopting(false); setPinnedBase(null); reload(message); }} />}
     {canKeepDraft && uploadBase && <details className="research-revise" hidden={!current || adopting}
-      open={!workspace?.adoption || uploadBase.editing || !!uploadBase.downloadedVersion || undefined}
-      onChangeCapture={() => { if (!uploadBase.editing) setUploadBase({ ...uploadBase, editing: true }); }}>
+      open={!workspace?.adoption || !!pinnedBase || undefined}
+      onChangeCapture={() => { if (!uploadBase.editing) setPinnedBase({ ...uploadBase, editing: true }); }}>
       <summary>外部編修、上傳新版本與差異（選用）</summary>
       {workspace && <DownloadScope workspace={workspace} />}
       <UploadForm api={api} workspace={uploadBase.value} etag={uploadBase.etag} baseId={uploadBase.downloadedVersion}
-        discard={workspace?.adoption && uploadBase.editing ? () => { setUploadBase(null); reload(""); } : undefined}
+        discard={workspace?.adoption && uploadBase.editing ? () => { setPinnedBase(null); reload(""); } : undefined}
         comparison={{ current, reload: (assetId) => reload("", assetId),
-          accept: (next) => setUploadBase({ ...next, editing: true }) }}
-        onChanged={(message) => { setUploadBase(null); reload(message); }} />
+          accept: (next) => setPinnedBase({ ...next, editing: true }) }}
+        onChanged={(message) => { setPinnedBase(null); reload(message); }} />
     </details>}
     {current && selected && workspace && workspace.allowed_reviews.length > 0 &&
       <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
