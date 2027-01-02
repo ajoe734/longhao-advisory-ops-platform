@@ -1135,9 +1135,11 @@ def test_record_round_trip_passed_and_failed(originals, tmp_path):
         fail_case="UX5-UC-10-B-N01", fail_post_only_case="UX5-UC-09-C-E01",
     )
     assert runner.check_integrity(folder_fail, b_fail)["product_status"] == "failed"
+    receipt_fail["cases"]["UX5-UC-10-B-N01"]["first_failure"] = "unknown: Call log: \x1b[2mwaiting\x1b[22m"
     block_fail = runner.build_record(receipt_fail, sha_fail)
+    assert "\x1b" not in block_fail
     assert "| `UX5-UC-09-C-E01` | failed | 2/2 |" in block_fail
-    assert "| `UX5-UC-10-B-N01` | failed | 5/6 |" in block_fail
+    assert "| `UX5-UC-10-B-N01` | failed | 5/6 | unknown: Call log: waiting |" in block_fail
 
     # Reject wrong product SHA and nonzero side effects.
     bad_prod = json.loads(json.dumps(receipt_ok))

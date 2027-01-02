@@ -630,7 +630,8 @@ def run_product(args, b):
 
 
 def _cell(value, limit=240):
-    text = re.sub(r"\s+", " ", str(value)).strip().replace("|", "｜")
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(value))
+    text = re.sub(r"\s+", " ", text).strip().replace("|", "｜")
     if len(text) > limit:
         text = text[:limit - 1] + "…"
     return text or "-"
