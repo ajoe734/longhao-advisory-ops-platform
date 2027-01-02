@@ -1,6 +1,7 @@
 // Offline tests of the state plan and its verdicts. No browser is started.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PRODUCT, answers, evaluate, judge, layoutImages, observeState, operations, plan, respond, sizes } from "./subscription.mjs";
@@ -30,7 +31,7 @@ function complete(id, size = sizes[0]) {
   const want = plan[id];
   return { id, size: size.join("x"), meta, steps: [...want.steps], errors: [], toolErrors: [], mismatch: "",
     calls: structuredClone(want.calls),
-    shots: want.shots.map(item => ({ name: item.name, file: `${id}-${size[0]}-${item.name}.png`, sha256: "0".repeat(64), ...shown(item, want.as, want.route, size) })) };
+    shots: want.shots.map(item => ({ name: item.name, file: `${id}-${size[0]}-${item.name}.png`, sha256: createHash("sha256").update(`${id}-${size[0]}-${item.name}`).digest("hex"), ...shown(item, want.as, want.route, size) })) };
 }
 const row = (id, trace, size = sizes[0]) => {
   const key = `${id}-${size[0]}`;
@@ -67,6 +68,22 @@ test("the plan covers the 13 states of S04.1 to S04.3 in the ledger's order", ()
   const expectedImages = [...layoutSource.matchAll(/await check\([\w.]+, (.+?)\);/g)]
     .flatMap(match => [...match[1].matchAll(/"([^"]+)"/g)].map(item => item[1]));
   assert.deepEqual([...layoutImages].sort(), [...expectedImages].sort());
+  assert.deepEqual(plan.capacity.shotGroups, { none: 1, later: 2, consented: 3 });
+  assert.ok(plan.capacity.shots.every(item => Array.isArray(item.layout) && item.layout.length === 0));
+  const layoutUsers = new Map();
+  for (const [id, want] of Object.entries(plan)) {
+    for (const item of want.shots) {
+      for (const image of item.layout) {
+        assert.ok(layoutImages.includes(image), `${id}:${item.name} unknown layout image ${image}`);
+        const users = layoutUsers.get(image) ?? new Set();
+        users.add(id);
+        layoutUsers.set(image, users);
+      }
+    }
+  }
+  for (const [image, users] of layoutUsers.entries()) {
+    assert.equal(users.size, 1, `layout image ${image} mapped to multiple states: ${[...users].join(",")}`);
+  }
 });
 
 for (const size of sizes) for (const id of Object.keys(plan)) {
@@ -215,15 +232,16 @@ test("capacity none/later forbid affirmative promises, consented stays positive,
   }
 });
 
-test("JS evaluate rejects missing, invalid, cross-size and cross-state shot references without altering trace identity", () => {
+test("JS evaluate rejects missing, invalid, cross-size, cross-state, and semantically incompatible shot references", () => {
   const oldProduct = "23ea2716f75d9005f353707b8cdbd6fbc7df1f28";
+  const digest = value => createHash("sha256").update(value).digest("hex");
   for (const size of sizes) {
     const [width] = size;
     const otherWidth = sizes.find(item => item !== size)[0];
-    const bad = mutate => {
-      const trace = complete("capacity", size);
+    const bad = (mutate, id = "capacity") => {
+      const trace = complete(id, size);
       mutate(trace);
-      assert.equal(row("capacity", trace, size).status, "tool_error", String(mutate));
+      assert.equal(row(id, trace, size).status, "tool_error", `${id}-${width}: ${String(mutate)}`);
     };
     bad(trace => { delete trace.shots[0].file; });
     bad(trace => { trace.shots[0].file = ""; });
@@ -237,29 +255,91 @@ test("JS evaluate rejects missing, invalid, cross-size and cross-state shot refe
     bad(trace => { trace.shots[0].file = `layout-${PRODUCT}/S04.2-denied-${otherWidth}.png`; });
     bad(trace => { trace.shots[0].file = `layout-${oldProduct}/S04.2-denied-${width}.png`; });
 
-    // Legal positive cases: same-size layout image and same-state dedup.
+    // Codex2 #800 Round-2 Repro #1: S04.3-termination layout image cannot stand in for capacity consented.
+    bad(trace => { trace.shots[2].file = `layout-${PRODUCT}/S04.3-termination-${width}.png`; });
+    bad(trace => {
+      trace.shots[2].file = `layout-${PRODUCT}/S04.3-termination-${width}.png`;
+      trace.shots[2].sha256 = digest("synthetic-termination-" + width);
+    });
+    // Incompatible layout images for capacity none/later/consented.
+    for (const i of [0, 1, 2]) {
+      for (const img of ["S04.2-denied", "S04.2", "S04.3-termination"]) {
+        bad(trace => { trace.shots[i].file = `layout-${PRODUCT}/${img}-${width}.png`; });
+      }
+    }
+    // Codex2 #800 Round-2 Repro #2 & mutual reuse across capacity steps.
+    bad(trace => {
+      trace.shots[2].file = trace.shots[0].file;
+      trace.shots[2].sha256 = trace.shots[0].sha256;
+    });
+    bad(trace => {
+      trace.shots[1].file = trace.shots[0].file;
+      trace.shots[1].sha256 = trace.shots[0].sha256;
+    });
+    bad(trace => {
+      trace.shots[2].file = trace.shots[1].file;
+      trace.shots[2].sha256 = trace.shots[1].sha256;
+    });
+    // Own filename with duplicate sha256 from another step must also be tool_error.
+    bad(trace => { trace.shots[2].sha256 = trace.shots[0].sha256; });
+    bad(trace => { trace.shots[1].sha256 = trace.shots[0].sha256; });
+
+    // Cross-phase dedup inside one state (intervening action occurred) must be tool_error.
+    bad(trace => {
+      trace.shots[1].file = trace.shots[0].file;
+      trace.shots[1].sha256 = trace.shots[0].sha256;
+    }, "signature");
+    bad(trace => {
+      trace.shots[1].file = trace.shots[0].file;
+      trace.shots[1].sha256 = trace.shots[0].sha256;
+    }, "outage");
+    bad(trace => {
+      trace.shots[2].file = trace.shots[0].file;
+      trace.shots[2].sha256 = trace.shots[0].sha256;
+    }, "changed");
+    bad(trace => {
+      trace.shots[2].file = trace.shots[0].file;
+      trace.shots[2].sha256 = trace.shots[0].sha256;
+    }, "consent");
+
+    // Legal positive cases: compatible layout images and same-phase dedup.
     const shared = `layout-${PRODUCT}/S04.2-denied-${width}.png`;
     const denied = complete("denied", size);
     denied.shots[0].file = shared;
     assert.equal(row("denied", denied, size).status, "passed");
 
-    const undecided = complete("undecided", size);
-    undecided.shots[1].file = undecided.shots[0].file;
-    undecided.shots[1].sha256 = undecided.shots[0].sha256;
-    assert.equal(row("undecided", undecided, size).status, "passed");
+    const website = complete("website", size);
+    website.shots[0].file = `layout-${PRODUCT}/S04.1-website-unknown-${width}.png`;
+    assert.equal(row("website", website, size).status, "passed");
+
+    const parallel = complete("parallel", size);
+    parallel.shots[0].file = `layout-${PRODUCT}/S04.3-termination-${width}.png`;
+    assert.equal(row("parallel", parallel, size).status, "passed");
+
+    // Incompatible layout image for denied must be tool_error.
+    bad(trace => { trace.shots[0].file = `layout-${PRODUCT}/S04.3-termination-${width}.png`; }, "denied");
+
+    for (const [id, srcIdx, dstIdx] of [["undecided", 0, 1], ["changed", 0, 1], ["consent", 0, 1]]) {
+      const trace = complete(id, size);
+      trace.shots[dstIdx].file = trace.shots[srcIdx].file;
+      trace.shots[dstIdx].sha256 = trace.shots[srcIdx].sha256;
+      assert.equal(row(id, trace, size).status, "passed", `${id}-${width} same-phase dedup`);
+    }
 
     // Same-state dedup with mismatched digest must be tool_error.
+    const undecided = complete("undecided", size);
+    undecided.shots[1].file = undecided.shots[0].file;
     undecided.shots[1].sha256 = "1".repeat(64);
     assert.equal(row("undecided", undecided, size).status, "tool_error");
 
-    // Two states claiming the same layout image in one evaluate() call must be tool_error.
-    // In plan order, undecided precedes denied, so undecided claims shared first and denied is rejected.
-    const second = complete("undecided", size);
-    second.shots[0].file = shared;
-    const both = evaluate({ [`denied-${width}`]: denied, [`undecided-${width}`]: second }, meta);
-    assert.equal(both.find(item => item.key === `undecided-${width}`).status, "passed");
-    assert.equal(both.find(item => item.key === `denied-${width}`).status, "tool_error");
-    assert.match(both.find(item => item.key === `denied-${width}`).reason, new RegExp(`已是 undecided-${width} 的原件`));
+    // undecided must NOT steal S04.2-denied layout image, whether alone or alongside denied.
+    const thief = complete("undecided", size);
+    thief.shots[0].file = shared;
+    assert.equal(row("undecided", thief, size).status, "tool_error");
+    const both = evaluate({ [`denied-${width}`]: denied, [`undecided-${width}`]: thief }, meta);
+    assert.equal(both.find(item => item.key === `undecided-${width}`).status, "tool_error");
+    assert.match(both.find(item => item.key === `undecided-${width}`).reason, /圖名不符/);
+    assert.equal(both.find(item => item.key === `denied-${width}`).status, "passed");
   }
 });
 
@@ -413,4 +493,68 @@ test("a browser context loads the supplied build and keeps the actual response f
     assert.deepEqual(trace.steps, plan.auto.steps);
     assert.equal(closed, true);
   }
+});
+
+test("capture.take only reuses compatible layout images and same-phase shots", async t => {
+  const { existsSync, mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const out = mkdtempSync(join(tmpdir(), "s04-dedup-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const dist = join(out, "product", "dist");
+  const sameBytes = Buffer.from("identical-synthetic-png");
+  const sameSha = createHash("sha256").update(sameBytes).digest("hex");
+  const runCapture = async (id, layout) => {
+    const size = sizes[0];
+    const trace = { ...complete(id, size), calls: [], shots: [], steps: [] };
+    const noopLocator = {
+      waitFor: async () => {},
+      click: async () => {},
+      check: async () => {},
+      fill: async () => {},
+      and: () => noopLocator,
+      first: () => noopLocator,
+      getByRole: () => noopLocator,
+      getByLabel: () => noopLocator,
+      getByText: () => noopLocator,
+      locator: () => noopLocator,
+    };
+    const page = {
+      on() {},
+      route() {},
+      goto: async () => {},
+      waitForResponse: async () => ({}),
+      locator: () => noopLocator,
+      getByRole: () => noopLocator,
+      getByText: () => noopLocator,
+      setDefaultTimeout() {},
+      evaluate: async () => ({}),
+      screenshot: async () => sameBytes,
+    };
+    const browser = { newContext: async () => ({ newPage: async () => page, close: async () => {} }) };
+    await observeState(trace, browser, dist, out, layout, size);
+    assert.deepEqual(trace.toolErrors, []);
+    return trace;
+  };
+  const width = sizes[0][0];
+  const wrongLayout = [{ file: `layout-${PRODUCT}/S04.3-termination-${width}.png`, sha256: sameSha }];
+  const cap = await runCapture("capacity", wrongLayout);
+  assert.deepEqual(cap.shots.map(item => item.file), [
+    `capacity-${width}-none.png`,
+    `capacity-${width}-later.png`,
+    `capacity-${width}-consented.png`,
+  ]);
+  for (const file of cap.shots.map(item => item.file)) {
+    assert.equal(existsSync(join(out, file)), true);
+  }
+
+  const deniedLayout = [{ file: `layout-${PRODUCT}/S04.2-denied-${width}.png`, sha256: sameSha }];
+  const denied = await runCapture("denied", deniedLayout);
+  assert.deepEqual(denied.shots.map(item => item.file), [`layout-${PRODUCT}/S04.2-denied-${width}.png`]);
+
+  const undecided = await runCapture("undecided", deniedLayout);
+  assert.deepEqual(undecided.shots.map(item => item.file), [
+    `undecided-${width}-reason.png`,
+    `undecided-${width}-reason.png`,
+  ]);
 });

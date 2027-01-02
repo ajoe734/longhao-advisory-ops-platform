@@ -235,16 +235,40 @@ class Receipt(unittest.TestCase):
             self.console = self.seal()
 
     def test_two_states_cannot_claim_one_layout_image(self):
-        shared = FOLDER + "/S04.2-denied-1440.png"
-        for name in ("denied-1440", "undecided-1440"):
-            trace = self.traces[name]
-            (self.root / trace["shots"][0]["file"]).unlink()
-            trace["shots"][0].update(file=shared, sha256=runner.digest(self.root / shared))
-            self.write(name, trace)
-            if name == "denied-1440":
+        for width, height in runner.SIZES:
+            with self.subTest(size=f"{width}x{height}"):
+                shared = f"{FOLDER}/S04.2-denied-{width}.png"
+                denied_key = f"denied-{width}"
+                denied_orig = json.loads(json.dumps(self.traces[denied_key]))
+                denied_file = denied_orig["shots"][0]["file"]
+                denied_bytes = (self.root / denied_file).read_bytes()
+                (self.root / denied_file).unlink()
+                denied_mod = json.loads(json.dumps(denied_orig))
+                denied_mod["shots"][0].update(file=shared, sha256=runner.digest(self.root / shared))
+                self.write(denied_key, denied_mod)
                 self.console = self.seal()
-                self.assertEqual(self.verify()["product_verdict"], "passed")
-        self.rejected("已是 undecided-1440 的原件")
+                good = self.verify()
+                self.assertEqual((good["tool_check"], good["product_verdict"], runner.verdict(good)), ("passed", "passed", 0))
+
+                undecided_key = f"undecided-{width}"
+                undecided_orig = json.loads(json.dumps(self.traces[undecided_key]))
+                undecided_file = undecided_orig["shots"][0]["file"]
+                undecided_bytes = (self.root / undecided_file).read_bytes()
+                (self.root / undecided_file).unlink()
+                undecided_mod = json.loads(json.dumps(undecided_orig))
+                undecided_mod["shots"][0].update(file=shared, sha256=runner.digest(self.root / shared))
+                self.write(undecided_key, undecided_mod)
+                receipt = self.rejected("圖名")
+                by_key = {row["key"]: row for row in receipt["states"]}
+                self.assertEqual(by_key[denied_key]["status"], "passed")
+                self.assertEqual(by_key[undecided_key]["status"], "tool_error")
+
+                # Restore for next size.
+                (self.root / denied_file).write_bytes(denied_bytes)
+                self.write(denied_key, denied_orig)
+                (self.root / undecided_file).write_bytes(undecided_bytes)
+                self.write(undecided_key, undecided_orig)
+                self.console = self.seal()
 
     def test_a_state_cannot_use_the_smaller_layout_image(self):
         trace = self.traces["denied-1440"]
@@ -602,6 +626,139 @@ class Receipt(unittest.TestCase):
             self.write(undecided_key, undecided_orig)
             self.console = self.seal()
 
+    def test_semantic_layout_and_dedup_compatibility_and_capacity_independence(self):
+        good_rows = runner.evaluate(self.traces, self.meta)
+        for width, height in runner.SIZES:
+            key = f"capacity-{width}"
+            original = json.loads(json.dumps(self.traces[key]))
+            shot_files = [s["file"] for s in original["shots"]]
+            shot_bytes = {f: (self.root / f).read_bytes() for f in shot_files}
+            termination = f"{FOLDER}/S04.3-termination-{width}.png"
+            term_sha = runner.digest(self.root / termination)
+            denied_layout = f"{FOLDER}/S04.2-denied-{width}.png"
+            denied_sha = runner.digest(self.root / denied_layout)
+            s042_layout = f"{FOLDER}/S04.2-{width}.png"
+            s042_sha = runner.digest(self.root / s042_layout)
+
+            def restore():
+                for f, data in shot_bytes.items():
+                    (self.root / f).write_bytes(data)
+                self.write(key, original)
+                self.console = self.seal()
+
+            def assert_rejected_both_and_independent(trace, target_file_to_remove, pattern):
+                if target_file_to_remove is not None:
+                    (self.root / target_file_to_remove).unlink(missing_ok=True)
+                self.write(key, trace)
+                # (1) Formal runner.evaluate() must reject as tool_error.
+                ev_rows = runner.evaluate({**self.traces, key: trace}, self.meta)
+                cap_row = next(r for r in ev_rows if r["key"] == key)
+                self.assertEqual(cap_row["status"], "tool_error")
+                # (2) Formal runner.summarize() / verify() must reject.
+                receipt = self.rejected(pattern)
+                self.assertEqual(next(r for r in receipt["states"] if r["key"] == key)["status"], "tool_error")
+                # (3) Python independent check must reject even if JS subprocess claims passed.
+                with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(good_rows).encode())):
+                    with self.assertRaises(ValueError):
+                        runner.evaluate({**self.traces, key: trace}, self.meta)
+                restore()
+
+            # Codex2 #800 Round-2 Repro #1: consented -> S04.3-termination-{w}.png
+            with self.subTest(size=f"{width}x{height}", case="repro1_termination"):
+                t = json.loads(json.dumps(original))
+                t["shots"][2].update(file=termination, sha256=term_sha)
+                assert_rejected_both_and_independent(t, shot_files[2], "圖名")
+
+            # Codex2 #800 Round-2 Repro #2: consented -> none file & sha256
+            with self.subTest(size=f"{width}x{height}", case="repro2_consented_uses_none"):
+                t = json.loads(json.dumps(original))
+                t["shots"][2].update(file=t["shots"][0]["file"], sha256=t["shots"][0]["sha256"])
+                assert_rejected_both_and_independent(t, shot_files[2], "不相容共圖")
+
+            # Mutual reuse: later -> none, consented -> later
+            for src_idx, dst_idx, label in ((0, 1, "later_uses_none"), (1, 2, "consented_uses_later")):
+                with self.subTest(size=f"{width}x{height}", case=label):
+                    t = json.loads(json.dumps(original))
+                    t["shots"][dst_idx].update(file=t["shots"][src_idx]["file"], sha256=t["shots"][src_idx]["sha256"])
+                    assert_rejected_both_and_independent(t, shot_files[dst_idx], "不相容共圖")
+
+            # Wrong layout image for none/later
+            for idx, layout_file, layout_sha, label in (
+                (0, denied_layout, denied_sha, "none_uses_denied_layout"),
+                (1, s042_layout, s042_sha, "later_uses_s042_layout"),
+            ):
+                with self.subTest(size=f"{width}x{height}", case=label):
+                    t = json.loads(json.dumps(original))
+                    t["shots"][idx].update(file=layout_file, sha256=layout_sha)
+                    assert_rejected_both_and_independent(t, shot_files[idx], "圖名")
+
+            # Duplicate PNG bytes under consented's own filename
+            with self.subTest(size=f"{width}x{height}", case="consented_duplicate_bytes_of_none"):
+                t = json.loads(json.dumps(original))
+                (self.root / shot_files[2]).write_bytes(shot_bytes[shot_files[0]])
+                t["shots"][2]["sha256"] = runner.digest(self.root / shot_files[0])
+                assert_rejected_both_and_independent(t, None, "重複圖")
+
+            # Cross-phase reuse in changed and consent must be rejected.
+            for state_id, src_idx, dst_idx in (("changed", 0, 2), ("consent", 0, 2)):
+                with self.subTest(size=f"{width}x{height}", case=f"{state_id}_cross_phase"):
+                    s_key = f"{state_id}-{width}"
+                    s_orig = json.loads(json.dumps(self.traces[s_key]))
+                    dst_file = s_orig["shots"][dst_idx]["file"]
+                    dst_bytes = (self.root / dst_file).read_bytes()
+                    (self.root / dst_file).unlink()
+                    s_mod = json.loads(json.dumps(s_orig))
+                    s_mod["shots"][dst_idx].update(file=s_mod["shots"][src_idx]["file"], sha256=s_mod["shots"][src_idx]["sha256"])
+                    self.write(s_key, s_mod)
+                    self.rejected("不相容共圖")
+                    (self.root / dst_file).write_bytes(dst_bytes)
+                    self.write(s_key, s_orig)
+                    self.console = self.seal()
+
+            # Positive checks: denied layout share, undecided choices->reason, changed kept->conflict.
+            denied_key = f"denied-{width}"
+            denied_orig = json.loads(json.dumps(self.traces[denied_key]))
+            denied_file = denied_orig["shots"][0]["file"]
+            denied_bytes = (self.root / denied_file).read_bytes()
+            (self.root / denied_file).unlink()
+            denied_mod = json.loads(json.dumps(denied_orig))
+            denied_mod["shots"][0].update(file=denied_layout, sha256=denied_sha)
+            self.write(denied_key, denied_mod)
+
+            saved_states = [(denied_key, denied_orig, denied_file, denied_bytes)]
+            for state_id, src_idx, dst_idx in (("undecided", 0, 1), ("changed", 0, 1)):
+                s_key = f"{state_id}-{width}"
+                s_orig = json.loads(json.dumps(self.traces[s_key]))
+                dst_file = s_orig["shots"][dst_idx]["file"]
+                dst_bytes = (self.root / dst_file).read_bytes()
+                (self.root / dst_file).unlink()
+                s_mod = json.loads(json.dumps(s_orig))
+                s_mod["shots"][dst_idx].update(file=s_mod["shots"][src_idx]["file"], sha256=s_mod["shots"][src_idx]["sha256"])
+                self.write(s_key, s_mod)
+                saved_states.append((s_key, s_orig, dst_file, dst_bytes))
+
+            ok = self.verify(self.seal())
+            self.assertEqual((ok["tool_check"], ok["product_verdict"], runner.verdict(ok)), ("passed", "passed", 0))
+            for s_key, s_orig, dst_file, dst_bytes in saved_states:
+                (self.root / dst_file).write_bytes(dst_bytes)
+                self.write(s_key, s_orig)
+            self.console = self.seal()
+
+            # Tampered JS row["shots"] while trace stays untouched must be caught:
+            # capacity by check_capacity_passed (ValueError), non-capacity by summarize (tool_error).
+            tampered_rows = json.loads(json.dumps(good_rows))
+            next(r for r in tampered_rows if r["key"] == key)["shots"][2]["file"] = termination
+            with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(tampered_rows).encode())):
+                with self.assertRaisesRegex(ValueError, "capacity shot binding mismatch"):
+                    runner.summarize(self.root, self.meta)
+            tampered_other = json.loads(json.dumps(good_rows))
+            next(r for r in tampered_other if r["key"] == f"denied-{width}")["shots"][0]["file"] = termination
+            with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(tampered_other).encode())):
+                receipt = runner.summarize(self.root, self.meta)
+                self.assertEqual((receipt["tool_check"], receipt["product_verdict"]), ("failed", "not_judged"))
+                self.assertEqual(runner.verdict(receipt), 2)
+                self.assertRegex(" ".join(receipt["errors"]), "截圖清單與觀察不符")
+
     def test_capacity_cross_size_mixed_run_and_tampered_receipt_rejected(self):
         self.write("capacity-1280", self.traces["capacity-1440"])
         with self.assertRaisesRegex(ValueError, "state binding"):
@@ -773,6 +930,27 @@ class Contract(unittest.TestCase):
         source = (REPO / runner.LAYOUT_TEST).read_text(encoding="utf-8")
         names = [name for call in re.findall(r"await check\([\w.]+, (.+?)\);", source) for name in re.findall(r'"([^"]+)"', call)]
         self.assertEqual(sorted(names), sorted(runner.IMAGES))
+
+    def test_js_and_python_shot_compatibility_maps_match(self):
+        js_layout = {
+            (state_id, shot["name"]): tuple(shot["layout"])
+            for state_id, state in PLAN.items()
+            for shot in state["shots"]
+            if shot["layout"]
+        }
+        self.assertEqual(js_layout, runner.SHOT_LAYOUT_IMAGES)
+        for images in runner.SHOT_LAYOUT_IMAGES.values():
+            for image in images:
+                self.assertIn(image, runner.IMAGES)
+        js_groups = {
+            (state_id, shot_name): group
+            for state_id, state in PLAN.items()
+            for shot_name, group in state["shotGroups"].items()
+        }
+        self.assertEqual(js_groups, runner.SHOT_GROUP_BY_NAME)
+        self.assertEqual(len(runner.SHOT_DEDUP_GROUPS["capacity"]), 3)
+        for shot_name in ("none", "later", "consented"):
+            self.assertNotIn(("capacity", shot_name), runner.SHOT_LAYOUT_IMAGES)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,33 @@ CASE = "case matrix, decision drawer and change drawer stay readable and keyboar
 IMAGES = ("S04.1-list", "S04.1", "S04.2", "S04.2-unknown", "S04.2-denied", "S04.1-website-unknown",
           "S04.3-instruction-denied", "S04.3-instruction", "S04.3-rights-unavailable", "S04.3", "S04.3-termination",
           "S04.3-unknown", "S04.3-recovered")
+SHOT_LAYOUT_IMAGES = {
+    ("website", "matrix"): ("S04.1-website-unknown",),
+    ("website", "notice"): ("S04.1-website-unknown",),
+    ("denied", "denied"): ("S04.2-denied",),
+    ("parallel", "remaining"): ("S04.3-termination",),
+}
+SHOT_DEDUP_GROUPS = {
+    "auto": (("matrix", "summary", "panel"),),
+    "payment": (("matrix", "summary", "panel"),),
+    "signature": (("matrix",), ("lookup",)),
+    "website": (("matrix", "notice"),),
+    "outage": (("unavailable",), ("restored",)),
+    "undecided": (("reason", "choices"),),
+    "changed": (("conflict", "kept"), ("reloaded",)),
+    "capacity": (("none",), ("later",), ("consented",)),
+    "denied": (("denied",),),
+    "consent": (("waiting", "service"), ("cancelled",)),
+    "refund": (("timeline",),),
+    "upcoming": (("renewal",),),
+    "parallel": (("remaining",),),
+}
+SHOT_GROUP_BY_NAME = {
+    (state_id, shot_name): index
+    for state_id, groups in SHOT_DEDUP_GROUPS.items()
+    for index, group in enumerate(groups, 1)
+    for shot_name in group
+}
 TARGET = dict(os="win32", channel="chrome", sizes=[list(size) for size in SIZES], locale="zh-TW", zone="Asia/Taipei")
 OWN = ("run.json", "driver.json", "browser.json", "layout.tap")
 STATUSES = ("passed", "failed", "not_run", "tool_error")
@@ -217,6 +244,19 @@ def check_capacity_passed(row, trace):
     require(checks.get("截圖步驟 none、later、consented") is True
             and isinstance(shots, list) and [shot.get("name") for shot in shots] == ["none", "later", "consented"],
             "capacity shots " + key)
+    row_shots = row.get("shots")
+    require(isinstance(row_shots, list) and len(row_shots) == 3
+            and [(s.get("name"), s.get("file"), s.get("sha256")) for s in row_shots]
+            == [(s.get("name"), s.get("file"), s.get("sha256")) for s in shots],
+            "capacity shot binding mismatch " + key)
+    for shot in shots:
+        shot_name = shot["name"]
+        require(shot.get("file") == f"{key}-{shot_name}.png",
+                f"capacity shot must use own original {key} {shot_name}: {shot.get('file')}")
+        require(isinstance(shot.get("sha256"), str) and re.fullmatch("[a-f0-9]{64}", shot["sha256"]),
+                f"capacity shot invalid digest {key} {shot_name}")
+    require(len({shot["sha256"] for shot in shots}) == 3,
+            "capacity shots must have distinct digests " + key)
     calls = trace.get("calls")
     require(checks.get("沒有送出命令") is True and isinstance(calls, list)
             and all(isinstance(call, dict) and call.get("method") == "GET" for call in calls),
@@ -436,8 +476,18 @@ def summarize(root, meta):
     require(set(traces) <= {row["key"] for row in states}, "unknown state")
     for row in states:
         width, height = map(int, row["size"].split("x"))
+        state_id = row["id"]
         key = row["key"]
-        saved = set()
+        if key in traces and row["status"] == "passed":
+            trace_shots = traces[key].get("shots")
+            if not isinstance(trace_shots, list) or (
+                [(s.get("name"), s.get("file"), s.get("sha256")) for s in row["shots"]]
+                != [(s.get("name"), s.get("file"), s.get("sha256")) for s in trace_shots if isinstance(s, dict)]
+            ):
+                fault = f"截圖清單與觀察不符 {key}"
+                errors.append(fault)
+                tool_error(row, fault)
+        saved_groups = {}
         for shot in row["shots"]:
             shot_name = shot.get("name")
             name = shot.get("file")
@@ -449,15 +499,28 @@ def summarize(root, meta):
             elif not isinstance(shot_sha, str) or not re.fullmatch("[a-f0-9]{64}", shot_sha):
                 fault = f"無效摘要 {name}"
             else:
-                shared = name in {f"{folder}/{image}-{width}.png" for image in IMAGES}
+                group = SHOT_GROUP_BY_NAME.get((state_id, shot_name))
+                allowed_shared = {
+                    f"{folder}/{image}-{width}.png"
+                    for image in SHOT_LAYOUT_IMAGES.get((state_id, shot_name), ())
+                }
+                own = name == f"{key}-{shot_name}.png"
+                shared = name in allowed_shared
+                prior = saved_groups.get(name)
+                dedup = group is not None and prior is not None and prior[0] == group
                 fault = "圖名 " + name
-                if shared or name in saved or name == f"{key}-{shot_name}.png":
+                if own or shared or dedup:
                     fault = original(name, width, height)
                     if fault is None and files[name] != shot_sha:
                         fault = "摘要不符 " + name
-                    elif claims.setdefault(name, key) != key:
+                    elif fault is None and dedup and prior[1] != shot_sha:
+                        fault = "重複圖摘要不符 " + name
+                    elif fault is None and claims.setdefault(name, key) != key:
                         fault = f"{name} 已是 {claims[name]} 的原件"
-                    saved.add(name)
+                    if fault is None and group is not None:
+                        saved_groups.setdefault(name, (group, shot_sha))
+                elif prior is not None:
+                    fault = f"不相容共圖 {key}:{shot_name} 不可沿用 {name}"
             if fault:
                 errors.append(fault)
                 tool_error(row, fault)

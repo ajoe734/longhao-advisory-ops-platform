@@ -158,7 +158,7 @@ const drawer = "dialog[open]", failed = 'section[aria-label="訂閱進度載入�
 const decide = "處理公司承接決定", change = "契約變更、續期與終止";
 // texts have to be exposed inside the viewport of this image. controls are "kind:label" in the
 // scope: true enabled, false disabled, "absent" none. forbid must not match a control.
-const shot = (name, scope, texts, more = {}) => ({ name, scope, texts, controls: {}, values: {}, checked: [], absent: [], ...more });
+const shot = (name, scope, texts, more = {}) => ({ name, scope, texts, controls: {}, values: {}, checked: [], absent: [], layout: [], ...more });
 const spec = (screen, state, as, route, shots, more = {}) => ({ screen, state, as, route, shots, reads: [], ...more });
 const [caseRoute, contractRoute] = ["/applications/" + appId, "/contracts/" + contractId];
 const transfer = "轉授權角色接手";
@@ -187,9 +187,9 @@ export const plan = {
       controls: { "button:查詢原簽署": true }, forbid: "建立契約客簽|重新簽署|重簽" }),
   ], { reads: [paths.signature] }),
   website: spec("S04.1", "前台未開通", "contract-operator", caseRoute, [
-    shot("matrix", matrix, ["待查原回執", "已開通", "查原開通事件"], { blocking: ["LegendFlow 同步"], buttons: 0 }),
+    shot("matrix", matrix, ["待查原回執", "已開通", "查原開通事件"], { blocking: ["LegendFlow 同步"], buttons: 0, layout: ["S04.1-website-unknown"] }),
     shot("notice", panel, ["內部權益有效，網站可用性待確認。不需再次付款或簽署。", "負責 資訊維運"], {
-      controls: { "button:恢復原開通事件": true }, forbid: "付款|收款|簽署|重簽" }),
+      controls: { "button:恢復原開通事件": true }, forbid: "付款|收款|簽署|重簽", layout: ["S04.1-website-unknown"] }),
   ]),
   outage: spec("S04.1", "資料載入錯誤", "contract-operator", caseRoute, [
     shot("unavailable", failed, ["目前無法確認訂閱進度", "舊資料・最後成功載入", "申辦版本 7"], {
@@ -227,7 +227,7 @@ export const plan = {
   denied: spec("S04.2", "無權限", "contract-operator", caseRoute, [
     shot("denied", drawer, ["待授權承接人處理", "財會收款確認不能替代承接"], {
       controls: { [`button:${transfer}`]: true, "button:確認承接": "absent", "button:退回補正": "absent", "button:不承接": "absent",
-        "radio:確認承接": "absent", "radio:退回補正": "absent", "radio:不承接": "absent" } }),
+        "radio:確認承接": "absent", "radio:退回補正": "absent", "radio:不承接": "absent" }, layout: ["S04.2-denied"] }),
   ], { reads: [paths.review] }),
   consent: spec("S04.3", "等待客戶同意", "contract-operator", contractRoute, [
     shot("waiting", drawer, ["等待客戶同意：新價尚未生效，原有效服務繼續。", "取消新價，維持原條件"], {
@@ -245,7 +245,7 @@ export const plan = {
   ], { reads: [paths.contract, paths.rights] }),
   parallel: spec("S04.3", "原契約仍並行", "contract-operator", contractRoute, [
     shot("remaining", drawer, ["RESEARCH_ACCESS・契約 " + otherId + "・使用中", "變更後仍保留的其他契約權益", "只影響這一份契約"], {
-      checked: ["radio:單約終止"], absent: ["此客戶沒有其他有效契約權益"] }),
+      checked: ["radio:單約終止"], absent: ["此客戶沒有其他有效契約權益"], layout: ["S04.3-termination"] }),
   ], { reads: [paths.contract, paths.rights] }),
 };
 
@@ -307,8 +307,25 @@ export function judge(want, seen, as, route, [width, height]) {
 
 // Keep ordering within a resource (not across concurrent requests). A GET alone
 // cannot establish which synthetic state the page received.
+const layoutImageSet = new Set(layoutImages);
 for (const [id, want] of Object.entries(plan)) {
   want.steps = Array.from(operations(id), step => step.name);
+  let group = 0, prevWasShot = false;
+  want.shotGroups = {};
+  for (const step of operations(id)) {
+    if (step.shot) {
+      if (!prevWasShot) group += 1;
+      want.shotGroups[step.shot] = group;
+      prevWasShot = true;
+    } else {
+      prevWasShot = false;
+    }
+  }
+  for (const item of want.shots) {
+    for (const image of item.layout) {
+      if (!layoutImageSet.has(image)) throw new Error(`unknown layout image ${image} for ${id}:${item.name}`);
+    }
+  }
   want.reads = [...new Set([paths.progress, ...want.reads])];
   const world = { ...base, ...worlds[id] };
   want.calls = want.reads.flatMap(path => {
@@ -325,8 +342,8 @@ for (const [id, want] of Object.entries(plan)) {
 export function evaluate(traces, meta) {
   checkMeta(meta);
   const claims = new Map();
+  const owners = new Map();
   return sizes.flatMap(([width, height]) => {
-    const allowedLayout = new Set(layoutImages.map(image => `layout-${meta.product}/${image}-${width}.png`));
     return Object.entries(plan).map(([id, want]) => {
       const key = `${id}-${width}`, size = `${width}x${height}`;
       const row = { id, size, key, screen: want.screen, state: want.state, status: "not_run", reason: "沒有此狀態的觀察", checks: {}, shots: [], steps: [] };
@@ -341,6 +358,7 @@ export function evaluate(traces, meta) {
       if (!Array.isArray(trace.shots)) {
         shotErrors.push("缺少截圖清單");
       } else {
+        const specByName = new Map(want.shots.map(item => [item.name, item]));
         const saved = new Map();
         for (const item of trace.shots) {
           if (!item || typeof item !== "object") {
@@ -360,14 +378,18 @@ export function evaluate(traces, meta) {
             shotErrors.push("無效摘要 " + file);
             continue;
           }
+          const specShot = specByName.get(name);
+          const group = want.shotGroups[name] ?? null;
+          const allowedShared = new Set((specShot?.layout ?? []).map(image => `layout-${meta.product}/${image}-${width}.png`));
           const own = file === `${key}-${name}.png`;
-          const shared = allowedLayout.has(file);
-          const dedup = saved.has(file);
+          const shared = allowedShared.has(file);
+          const prior = saved.get(file);
+          const dedup = group !== null && prior !== undefined && prior.group === group;
           if (!own && !shared && !dedup) {
-            shotErrors.push("圖名不符 " + file);
+            shotErrors.push(prior !== undefined ? `不相容共圖 ${name} 不可沿用 ${file}` : "圖名不符 " + file);
             continue;
           }
-          if (dedup && saved.get(file) !== sha256) {
+          if (dedup && prior.sha256 !== sha256) {
             shotErrors.push("重複圖摘要不符 " + file);
             continue;
           }
@@ -375,8 +397,13 @@ export function evaluate(traces, meta) {
             shotErrors.push(`${file} 已是 ${claims.get(file)} 的原件`);
             continue;
           }
-          saved.set(file, sha256);
+          if (owners.has(sha256) && owners.get(sha256) !== file) {
+            shotErrors.push(`重複圖摘要 ${file} 與 ${owners.get(sha256)}`);
+            continue;
+          }
+          if (group !== null && !saved.has(file)) saved.set(file, { group, sha256 });
           claims.set(file, key);
+          owners.set(sha256, file);
         }
       }
       if (shotErrors.length) {
@@ -579,8 +606,12 @@ async function capture(page, trace, want, world, dist, out, layout) {
     await page.evaluate(() => document.fonts.ready.then(() => true));
     const seen = await page.evaluate(observe, { scope: target.scope, texts: target.texts });
     const image = await page.screenshot(), sha256 = hash(image);
-    // The product's own test already kept this very picture, or an earlier step did. Point at it.
-    const kept = layout.find(item => item.sha256 === sha256) ?? trace.shots.find(item => item.sha256 === sha256);
+    // Only reuse a semantically compatible layout image, or an earlier shot in the same phase group.
+    const width = Number(trace.size.split("x")[0]);
+    const allowedShared = new Set((target.layout ?? []).map(image => `layout-${trace.meta.product}/${image}-${width}.png`));
+    const group = want.shotGroups[name];
+    const kept = layout.find(item => allowedShared.has(item.file) && item.sha256 === sha256)
+      ?? trace.shots.find(item => want.shotGroups[item.name] === group && item.sha256 === sha256);
     const file = kept?.file ?? `${key}-${name}.png`;
     if (!kept) writeFileSync(join(out, file), image);
     trace.shots.push({ name, file, sha256, ...seen });
