@@ -1,5 +1,6 @@
 """Source-bound UX5 coverage and offline verification. No product acceptance authority."""
 import argparse
+from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
@@ -3268,6 +3269,119 @@ def validate_challenge(name, node, ids):
     return sent, final["body"]
 
 
+# The synthetic host starts empty. Keep the capture fields and the receipt's
+# required schema together. Every module contributes its audit and outbox totals.
+JOURNEY_RECORDS = {
+    "M01": ("applications",), "M02": ("contracts", "entitlements"), "M03": (),
+    "M04": ("cases",), "M05": (), "M06": (), "M07": ("signature_requests", "signatures"),
+    "M08": ("publications",), "M09": ("deliveries", "attempts", "receipts", "jobs"),
+    "M10": ("opportunities", "conversions"), "M11": (),
+    "M12": ("runs", "entries", "adjustments", "payout_batches", "payout_lines"),
+    "M13": ("cases", "fulfillments", "case_resolutions"),
+    "M14": ("payments", "refunds", "journals", "revenue_runs", "revenue_recognitions", "invoices"),
+}
+JOURNEY_COUNTERS = {"events", "provider", "channel_sends"} | {
+    module + "." + field for module, fields in JOURNEY_RECORDS.items()
+    for field in (*fields, "audit_events", "outbox")
+}
+
+
+def effects(audits, records=None, **emissions):
+    """Only declared increments are legal. One outbox row per producer event."""
+    counts = {module + ".audit_events": count for module, count in audits.items()}
+    counts.update(records or {})
+    events = {}
+    for producer, kinds in emissions.items():
+        counts[producer + ".outbox"] = sum(kinds.values())
+        events.update({(producer, kind): count for kind, count in kinds.items()})
+    counts["events"] = sum(events.values())
+    return counts, events
+
+
+CUSTOMER_EVENTS = {"customer.created": 1, "customer.identity_linked": 1}
+CHECKOUT_RECORDS = {"M01.applications": 1, "M02.contracts": 1, "M02.entitlements": 1,
+                    "M14.invoices": 1, "M14.payments": 1}
+CHECKOUT_AUDITS = dict(M01=16, M02=12, M03=7, M04=6, M08=1, M09=4, M10=9, M11=1, M14=8)
+CHECKOUT_EVENTS = dict(
+    M01={"application.created": 1, "customer.consent_changed": 3},
+    M02={"application.customer_signed": 1, "application.company_decided": 1, "contract.effective": 1,
+         "entitlement.changed": 1},
+    M03={"kyc.decision_recorded": 1, "suitability.assessed": 1, "portfolio_matching.action_recorded": 1},
+    M04={"business_clearance.changed": 1}, M14={"finance.payment_confirmed": 1})
+COMMON_AUDITS = dict(CHECKOUT_AUDITS, M01=17, M02=11, M09=13, M10=10, M13=1, M14=3)
+COMMON_EVENTS = dict(CHECKOUT_EVENTS, M01={**CUSTOMER_EVENTS, **CHECKOUT_EVENTS["M01"]})
+SIGNED_RECORDS = {"M07.signature_requests": 1, "M07.signatures": 1, "M08.publications": 1}
+REFUND_RECORDS = {"M14.refunds": 1, "M14.journals": 1, "provider": 1}
+REFUND_EVENT = {"finance.refund_confirmed": 1}
+# The revenue node installs the approved M11 pool policy before onboarding
+# member-b. Only that selection produces the additional assignment and pool entry.
+COMMON_WITH_POOL = effects(
+    dict(COMMON_AUDITS, M01=18, M10=12, M12=1, M13=2), CHECKOUT_RECORDS,
+    M11={"ownership.assignment_changed": 1, "ownership.pool_entered": 1}, **COMMON_EVENTS)
+
+NODE_EFFECTS = {
+    "registration": effects(dict(M01=18, M02=4, M09=1, M10=1, M13=1), M01=CUSTOMER_EVENTS),
+    "opportunity": effects(dict(M10=18), {"M10.opportunities": 6},
+                           M10={"crm.opportunity_changed": 9, "crm.source_generation_recorded": 1}),
+    "subscription": effects(CHECKOUT_AUDITS, CHECKOUT_RECORDS, **CHECKOUT_EVENTS),
+    "revenue": effects(
+        dict(M01=1, M10=5, M11=4, M12=11, M13=1, M14=4),
+        {"M10.conversions": 1, "M12.runs": 1, "M12.entries": 3, "M12.payout_batches": 1,
+         "M12.payout_lines": 2, "M14.revenue_runs": 1, "M14.revenue_recognitions": 1, "M14.journals": 1},
+        M10={"crm.opportunity_changed": 1, "crm.conversion_decided": 1},
+        M11={"ownership.assignment_changed": 1}, M14={"finance.revenue_recognized": 1},
+        M12={"commission.run_calculated": 1, "commission.run_approved": 1}),
+    "matching": effects(dict(CHECKOUT_AUDITS, M01=17, M02=13, M03=12, M14=5), CHECKOUT_RECORDS,
+                        **dict(CHECKOUT_EVENTS, M03={**CHECKOUT_EVENTS["M03"], "portfolio_matching.action_recorded": 5})),
+    "isolation": effects(dict(M01=1, M02=1, M14=1)),
+    "advice_request": effects(dict(M10=1, M13=12), {"M13.cases": 1},
+                              M13={"support.case_opened": 1, "support.case_escalated": 1}),
+    "research": effects(dict(M05=3, M06=3, M07=17, M08=2), M07={"report.version_frozen": 1},
+                        M05={"research.candidate_received": 1, "research.candidate_validated": 1}),
+    "signature": effects(
+        dict(M07=9, M08=5, M09=1, M13=2),
+        {**SIGNED_RECORDS, "M09.deliveries": 1, "M09.attempts": 1, "M09.jobs": 1, "channel_sends": 1},
+        M07={"report.signature_verified": 1}, M08={"publication.created": 1}, M09={"delivery.status_changed": 2}),
+    "delivery": effects(dict(M07=1, M08=3, M09=10, M13=3), {"M09.attempts": 2, "M09.receipts": 2},
+                        M09={"delivery.status_changed": 3}),
+    "annual": effects(dict(M02=1, M10=6, M13=18), {"M13.cases": 1, "M13.fulfillments": 1, "M13.case_resolutions": 1},
+                      M10={"crm.source_generation_recorded": 2},
+                      M13={"support.case_opened": 1, "support.case_escalated": 1, "support.service_fulfilled": 1,
+                           "support.case_resolved": 1}),
+    "common_access": effects(COMMON_AUDITS, CHECKOUT_RECORDS, **COMMON_EVENTS),
+    "service": effects(dict(M10=3, M13=51), {"M13.cases": 1, "M13.case_resolutions": 2},
+                       M13={"support.case_opened": 1, "support.case_escalated": 2,
+                            "support.response_status_changed": 4, "support.case_resolved": 2}),
+    "advisory": effects(dict(M10=1, M13=10), {"M13.fulfillments": 1, "M13.case_resolutions": 1},
+                        M13={"support.service_fulfilled": 1, "support.case_resolved": 1}),
+    "complaint": effects(dict(M10=2, M13=20), {"M13.cases": 1, "M13.case_resolutions": 1},
+                         M13={"support.case_opened": 1, "support.case_escalated": 1,
+                              "support.response_status_changed": 2, "support.case_resolved": 1}),
+    "correction": effects(
+        dict(M07=12, M08=12, M09=6, M13=5),
+        {**SIGNED_RECORDS, "M09.deliveries": 2, "M09.attempts": 2, "M09.jobs": 2, "channel_sends": 2},
+        M07={"report.version_frozen": 1, "report.signature_verified": 1},
+        M08={"publication.created": 1, "publication.corrected": 1}, M09={"delivery.status_changed": 4}),
+    "withdrawal": effects(dict(M08=5, M09=6, M13=1), M08={"publication.withdrawn": 1}),
+    "screening": effects(dict(M01=2, M02=4, M04=16, M08=2, M09=2, M10=2),
+                         M02={"entitlement.changed": 2}, M04={"business_clearance.changed": 2}),
+    "control": effects(dict(M01=4, M02=8, M04=34, M08=2, M09=2, M10=2), {"M04.cases": 2},
+                       M02={"entitlement.changed": 2}, M04={"aml.case_changed": 8, "business_clearance.changed": 4}),
+    "refund": effects(dict(M02=3, M10=1, M12=7, M13=1, M14=24),
+                      {**REFUND_RECORDS, "M14.refunds": 2, "M12.adjustments": 2},
+                      M14=REFUND_EVENT, M12={"commission.adjustment_recorded": 2}),
+    "contribution": effects({}),
+    "non_submission": effects(dict(M02=2, M10=1, M12=1, M13=1, M14=10), REFUND_RECORDS, M14=REFUND_EVENT),
+    "termination": effects(dict(M02=13, M08=1, M09=2, M10=4, M11=2, M12=1, M13=1, M14=13), REFUND_RECORDS,
+                           M02={"contract.service_ended": 1, "entitlement.changed": 1, "contract.terminated": 1},
+                           M14=REFUND_EVENT),
+    "dispute": effects(dict(M02=1, M14=5)),
+    "material": effects({}),
+    "departure": effects(dict(M07=13, M08=2), {"M07.signature_requests": 1}, M07={"report.version_frozen": 1}),
+    "audit": effects(dict(M14=9)),
+}
+
+
 class JourneyEvidence:
     """Recompute joins from the HTTP transcript, not a submitted pass flag."""
 
@@ -3286,7 +3400,12 @@ class JourneyEvidence:
             require(node["digest"] == canonical([context, name, {k: v for k, v in node.items() if k != "digest"}]),
                     f"{name} digest mismatch")
             before, after = node["before"], node["after"]
-            require((previous is None or same(previous, before)) and before.keys() == after.keys()
+            require(before.keys() == after.keys() == JOURNEY_COUNTERS
+                    and (same(previous, before) if previous is not None else not any(before.values()))
+                    and isinstance(before["provider"], list) and isinstance(after["provider"], list)
+                    and after["provider"][:len(before["provider"])] == before["provider"]
+                    and all(isinstance(key, str) and key for key in after["provider"])
+                    and len(set(after["provider"])) == len(after["provider"])
                     and all(type(after[k]) is int and type(before[k]) is int and after[k] >= before[k] >= 0
                             for k in before if k != "provider"), "inconsistent journey counters")
             previous = after
@@ -3321,12 +3440,27 @@ class JourneyEvidence:
                   and all(row["payload"].get(k) == v for k, v in fields.items())]
         return match
 
-    def delta(self, **fields):
-        for key, count in fields.items():
-            require(self.node["after"][key] - self.node["before"][key] == count, "wrong effect count " + key)
+    def delta(self, name):
+        counts, expected = (COMMON_WITH_POOL if name == "common_access" and "revenue" in self.nodes
+                            else NODE_EFFECTS[name])
+        before, after = self.node["before"], self.node["after"]
+        for key in JOURNEY_COUNTERS:
+            if key == "provider":
+                # Each permitted provider append also has to match its HTTP
+                # execution key in refund_effects() or non_submission().
+                actual = len(after[key]) - len(before[key])
+            else:
+                actual = after[key] - before[key]
+            require(actual == counts.get(key, 0), f"wrong effect count {key}: {actual}")
+        events = self.world["events"][before["events"]:after["events"]]
+        require(Counter((e["producer"], e["event_type"]) for e in events) == expected,
+                "wrong producer or event multiplicity")
+        require(len(events) == len({(e["event_type"], e["aggregate_id"], e["aggregate_version"]) for e in events}),
+                "repeated business event")
 
     def check(self, name):
         self.node = self.nodes[name]
+        self.delta(name)
         require(len(self.node["http"]) == EXCHANGES[name] + (
             2 * len(self.node["settlement"]["adjustments"]) if name == "refund" else 0),
             "missing or extra HTTP exchange")
@@ -3483,7 +3617,6 @@ class JourneyEvidence:
                 and self.one("/finance/invoices", "POST")["body"]["id"] == inv["id"]
                 and Decimal(trace["original_payment"]["amount"]) == Decimal(active["fixed_total"]["amount"]),
                 "wrong original payment")
-        self.delta(**{"M01.applications": 1, "M02.contracts": 1, "M02.entitlements": 1, "M14.payments": 1})
 
     def callbacks(self, route, event, **fields):
         first, second = self.rows("/webhooks/" + route)
@@ -3530,6 +3663,8 @@ class JourneyEvidence:
         trace = self.one(f"/finance/payments/{payment}/trace")["body"]
         earned, = trace["recognitions"]
         self.event("crm.conversion_decided", conversion_id=claim["body"]["id"], decision="approved")
+        self.event("finance.revenue_recognized", recognition_id=earned["recognition_id"], contract_id=self.ids["contract"])
+        self.event("commission.run_approved", run_id=run)
         require(claim["request"]["finance_transaction_ref"] == trace["payment_id"] == payment
                 and claim["request"]["application_id"] == self.ids["application"]
                 and claim["request"]["contract_id"] == earned["contract_service_id"]
@@ -3544,7 +3679,6 @@ class JourneyEvidence:
                 and award["basis_total"] == earned["original_untaxed"] and Decimal(award["basis_total"]["amount"]) > 0
                 and self.one("/commissions/payout-batches", "POST")["request"]["approved_run_ids"] == [run],
                 "wrong mature cohort, conversion, recognition or award")
-        self.delta(**{"M10.conversions": 1})
 
     def contribution(self):
         early, mature, refusal, drill, after = self.node["http"]
@@ -3599,7 +3733,6 @@ class JourneyEvidence:
                 and draft["send_authorized"] is False and refused["status"] == 409
                 and refused["body"]["code"] == "draft_not_ready" and self.rows(path)[-1]["body"]["state"] == "assigned",
                 "unqualified advice or dispatch before publication")
-        self.delta(**{"M13.cases": 1, "M13.fulfillments": 0, "M13.case_resolutions": 0, "M08.publications": 0})
 
     def research(self):
         incoming, repeat, conflict = self.rows("/decision-events")
@@ -3658,7 +3791,6 @@ class JourneyEvidence:
                 "wrong decision, review scope or report")
         self.event("report.version_frozen", report_version_id=frozen["id"],
                    bundle_manifest_sha256=frozen["bundle_manifest_sha256"])
-        self.delta(**{"M07.signature_requests": 0, "M08.publications": 0})
 
     def signature(self):
         report, pub = self.ids["report"], self.ids["publication"]
@@ -3693,7 +3825,6 @@ class JourneyEvidence:
                 and publication["bundle_manifest_sha256"] == frozen["bundle_manifest_sha256"]
                 and publication["state"] == "published" and publication["recipient_count"] == 1
                 and len(self.node["sends"]) == 1, "wrong signature, publication or dispatch")
-        self.delta(**{"M07.signature_requests": 1, "M07.signatures": 1, "M08.publications": 1})
 
     def delivery(self):
         identifier, report, pub = self.ids["delivery"], self.ids["report"], self.ids["publication"]
@@ -3739,8 +3870,6 @@ class JourneyEvidence:
                 and closed["case_state"] == "resolved" and closed["history"][-1]["fulfillment_id"] == work["id"]
                 and work["minutes_spent"] == 30 and work["outcome"] == "review_completed"
                 and later["body"]["decisions"] == [], "annual review duplicated or treated as a sale")
-        self.delta(**{"M13.cases": 1, "M13.fulfillments": 1, "M13.case_resolutions": 1,
-                      "M10.opportunities": 0, "M10.conversions": 0})
 
     def common_access(self):
         reader, report = self.ids["reader"], self.ids["report"]
@@ -3763,8 +3892,6 @@ class JourneyEvidence:
                 and second["status"] == 200 and second["body"]["items"] == []
                 and delivered["id"] == self.ids["delivery"] and delivered["customer_id"] == self.ids["customer"]
                 and delivered["state"] == "delivered", "shared reading confused with private delivery")
-        self.delta(**{"M02.contracts": 1, "M02.entitlements": 1, "M14.payments": 1,
-                      "M07.signatures": 0, "M08.publications": 0})
 
     def service(self):
         case = self.ids["case"]
@@ -3792,7 +3919,6 @@ class JourneyEvidence:
                     and reply["case_id"] == case and callback["request"]["response_id"] == reply["id"]
                     and [r["body"]["state"] for r in self.rows("/service-responses/" + reply["id"])] ==
                     ["accepted", "delivered"], "unapproved or unconfirmed response")
-        self.delta(**{"M13.cases": 1, "M13.case_resolutions": 2, "M10.conversions": 0})
 
     def advisory(self):
         case = self.nodes["advice_request"]["http"][0]["body"]
@@ -3815,7 +3941,6 @@ class JourneyEvidence:
                 and actual["status"] == "actual" and actual["total"] == "1070" and item["labor"] == "70"
                 and share["share"] == "1000" and share["policy_version"] == "synthetic-policy-v1",
                 "wrong fulfillment, missing rate or double allocation")
-        self.delta(**{"M13.fulfillments": 1, "M13.case_resolutions": 1, "M10.opportunities": 0, "M10.conversions": 0})
 
     def screening(self):
         app = self.ids["application"]
@@ -3860,7 +3985,6 @@ class JourneyEvidence:
                 and resolved["body"]["state"] == final["state"] == "resolved"
                 and final["id"] == opened["id"] and final["resolution_due_at"] == opened["resolution_due_at"],
                 "complaint closed by author or without notice")
-        self.delta(**{"M13.cases": 1, "M13.case_resolutions": 1})
 
     def revised_scope(self):
         prior, revised, *reviews = self.node["http"][:8]
@@ -3909,7 +4033,6 @@ class JourneyEvidence:
                         for r in (notice, replacement))
                 and old["status"] == 403 and original["content_sha256"] == version["report_content_sha256"],
                 "correction notification, signature or access")
-        self.delta(**{"M07.signatures": 1, "M07.signature_requests": 1, "M08.publications": 1, "M08.outbox": 2})
 
     def withdrawal(self):
         path = "/publications/" + self.ids["replacement"]
@@ -3933,7 +4056,6 @@ class JourneyEvidence:
                 == [(self.ids["publication"], "corrected")],
                 "withdrawal erased history or left access open")
         self.event("publication.withdrawn", publication_id=self.ids["replacement"])
-        self.delta(**{"M08.outbox": 1, "M08.publications": 0, "M07.signatures": 0})
 
     def verify_foreign(self, row, actor, path):
         body = row["body"]
@@ -3978,7 +4100,6 @@ class JourneyEvidence:
                 and released["original_decision"]["release_conditions"] and released["original_decision"]["decision"] == "deny"
                 and self.one(f"/aml/cases/{review}/decision", "POST")["actor"] == "aml-supervisor",
                 "wrong referral, restriction or release")
-        self.delta(**{"M04.cases": 2})
 
     def refund_effects(self, identifier, payment, contract):
         path = "/finance/refunds/" + identifier
@@ -3993,7 +4114,6 @@ class JourneyEvidence:
                 "changed provider key or repeated submission")
         self.callbacks("refunds", "finance.refund_confirmed", refund_id=identifier, contract_id=contract,
                        original_payment_id=payment)
-        self.delta(**{"M14.journals": 1, "M14.outbox": 1})
         impact, replay = [r["body"] for r in self.rows(path + "/impact")[-2:]]
         require(same(impact, replay) and impact["refund"]["id"] == identifier
                 and impact["refund"]["original_payment_id"] == payment and impact["refund"]["contract_id"] == contract
@@ -4005,6 +4125,12 @@ class JourneyEvidence:
         original, settlement = self.node["original"], self.node["settlement"]
         validate_settlement(settlement, self.context, original)
         identifier = self.ids["refund"]
+        require(len(settlement["adjustments"]) == NODE_EFFECTS["refund"][0]["M12.adjustments"],
+                "missing commission adjustment")
+        for pair in settlement["adjustments"]:
+            posted = pair["replies"][0]
+            self.event("commission.adjustment_recorded", adjustment_id=posted["id"], refund_id=identifier,
+                       original_entry_id=posted["original_entry_id"], original_recipient_id=posted["original_recipient_id"])
         impact = self.refund_effects(identifier, self.ids["payment"], self.ids["contract"])
         status = self.rows(f"/operations/recovery/{identifier}?kind=refund")
         require([r["body"]["state"] for r in status] == ["unknown", "unknown", "succeeded"]
@@ -4013,7 +4139,6 @@ class JourneyEvidence:
                 and same(self.rows(f"/commissions/refunds/{identifier}/trace")[-1]["body"], settlement["posted"])
                 and [r["body"]["code"] for r in self.rows("/finance/refunds/preview")[:2]] ==
                 ["refund_amount_exceeds_payment", "refund_contract_mismatch"], "wrong settlement or recovery")
-        self.delta(**{"M14.refunds": 2})
 
     def rights(self):
         return [{r["contract_id"]: r["state"] for r in row["body"]["items"]}
@@ -4063,7 +4188,6 @@ class JourneyEvidence:
                 and sum(Decimal(line["debit"]["amount"]) for line in journal["lines"]) ==
                 sum(Decimal(line["credit"]["amount"]) for line in journal["lines"]) == 2,
                 "incorrect recovery readback")
-        self.delta(**{"M14.refunds": 1, "M14.journals": 1, "M14.outbox": 1, "events": 1})
         before, after = self.node["before"], self.node["after"]
         prior = {**before, "M14.refunds": before["M14.refunds"] + 1}
         require(key not in before["provider"] and after["provider"] == [*before["provider"], key],
@@ -4089,7 +4213,6 @@ class JourneyEvidence:
                 sum(Decimal(r["credit"]["amount"]) for r in lines) ==
                 Decimal(self.rows("/webhooks/refunds")[0]["request"]["amount"]["amount"]) == 1200,
                 "termination changed unrelated rights or unbalanced refund")
-        self.delta(**{"M14.refunds": 1})
 
     def dispute(self):
         payment = self.ids["payment"]
@@ -4103,7 +4226,6 @@ class JourneyEvidence:
                 and self.one(f"/finance/payments/{payment}/trace")["body"]["payment_state"] == "disputed"
                 and self.rights() == [{self.ids["contract"]: "active", self.ids["second"]: "revoked"}],
                 "duplicate or dispute changed service")
-        self.delta(**{"M14.journals": 0, "M14.refunds": 0})
 
     def material(self):
         initial = self.nodes["registration"]["http"][0]
@@ -4140,7 +4262,6 @@ class JourneyEvidence:
                 and retry["body"]["code"] == "PRINCIPAL_NOT_ALLOWED" and retry["actor"] == "analyst-signer"
                 and final["body"]["id"] == version["id"] and final["body"]["state"] == "ready_to_sign"
                 and final["body"]["signature_id"] is None, "departed signer retained authority")
-        self.delta(**{"M07.signature_requests": 1, "M07.signatures": 0, "M08.publications": 0})
         original, actual = prior["body"]["staff"], result["body"]["staff"]
         change = decision["body"]
         require(submit["request"]["kind"] == proposal["request"]["kind"] == change["kind"] == "departure"

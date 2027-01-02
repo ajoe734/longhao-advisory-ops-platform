@@ -6,6 +6,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
@@ -351,3 +352,87 @@ def test_browser_interrupted(sample, error):
     report = receipt.report(folder, ctx, rows, selected, dict(data["commands"], journeys=1))
     assert validate(folder, ctx, rows, selected, report)["journeys"]["E2E-02"] == "FAIL"
     assert report["exit_code"] == 1
+
+
+def extra_effect(world, name, field, event_type=None):
+    """Carry the extra commit into subsequent nodes and recovery checkpoints."""
+    nodes = world["nodes"]
+    start = list(nodes).index(name)
+    target = nodes[name]
+    if event_type:
+        end = target["after"]["events"]
+        event = next(r for r in world["events"][target["before"]["events"]:end] if r["event_type"] == event_type)
+        world["events"].insert(end, dict(event, event_id=str(uuid4())))
+        field = event["producer"] + ".outbox"
+
+    def increment(counts):
+        counts[field] += ["extra"] if field == "provider" else 1
+        if event_type:
+            counts["events"] += 1
+
+    increment(target["after"])
+    for node in list(nodes.values())[start + 1:]:
+        for sample in (node["before"], node["after"], *node.get("samples", []),
+                       *node.get("recovery", {}).get("samples", [])):
+            increment(sample)
+        if event_type:
+            for row in node["http"]:
+                row["events"] += 1
+    reseal(world)
+
+
+@pytest.mark.parametrize("name,field,event_type", [
+    ("contribution", "M14.journals", None), ("contribution", "M14.refunds", None),
+    ("delivery", "M07.signature_requests", None), ("delivery", "M07.signatures", None),
+    ("delivery", "M08.publications", None), ("termination", "M14.payments", None),
+    ("dispute", "provider", None), ("revenue", None, "finance.revenue_recognized"),
+    ("revenue", None, "commission.run_approved"), ("refund", None, "commission.adjustment_recorded"),
+    ("screening", None, "entitlement.changed"),
+])
+def test_resealed_extra_commit(sample, name, field, event_type):
+    folder, ctx, rows, selected, data = sample
+    path = folder / "journeys-world.json"
+    world = json.loads(path.read_bytes())
+    extra_effect(world, name, field, event_type)
+    assert name in receipt.journey_checks(ctx, world)
+    write_json(path, world)
+    with pytest.raises(ValueError, match="journey validation differs"):
+        validate(*sample)
+
+
+@pytest.fixture(scope="module")
+def source(originals):
+    folder, ctx, *_ = originals
+    return receipt.JourneyEvidence(ctx, json.loads((folder / "journeys-world.json").read_bytes()))
+
+
+@pytest.mark.parametrize("name", receipt.NODE_ORDER)
+@pytest.mark.parametrize("field", sorted(receipt.JOURNEY_COUNTERS))
+def test_each_extra_effect(source, name, field):
+    # Exercise the same node validator without relying on a digest or adjacent
+    # snapshot mismatch. test_resealed_extra_commit also goes through verify().
+    after = source.nodes[name]["after"]
+    with patch.dict(after, {field: after[field] + (["extra"] if field == "provider" else 1)}):
+        with pytest.raises(ValueError, match="wrong effect count"):
+            source.check(name)
+
+
+@pytest.mark.parametrize("name", ["revenue", "screening", "refund"])
+def test_event_replacement_at_constant_total(source, name):
+    node = source.nodes[name]
+    events = source.world["events"]
+    start = node["before"]["events"]
+    first, second = events[start:start+2]
+    with patch.dict(second, event_type=first["event_type"], producer=first["producer"]):
+        with pytest.raises(ValueError, match="event multiplicity"):
+            source.check(name)
+
+
+def test_one_adjustment_cannot_replace_another(source):
+    node = source.nodes["refund"]
+    events = [e for e in source.world["events"][node["before"]["events"]:node["after"]["events"]]
+              if e["event_type"] == "commission.adjustment_recorded"]
+    first, second = events
+    with patch.dict(second, dict(first, event_id=str(uuid4()))):
+        with pytest.raises(ValueError, match="repeated business event"):
+            source.check("refund")

@@ -76,7 +76,9 @@ def seeded_workbench(*, matching=False, member=False, delivery=False, finance=Fa
             world = existing_world(runtime)
             channel = world.service("M09", "channel_send")
             receipt.require(isinstance(channel, FakeChannelSendPort), "synthetic channel required")
-            with TestClient(app) as client, patch.object(channel, "send", FakeChannelSendPort.send.__get__(channel)):
+            with TestClient(app) as client, patch.object(
+                    channel, "send", wraps=FakeChannelSendPort.send.__get__(channel)) as sender:
+                journey.channel_sender = sender
                 journey.execute(client, world, authority)
             if world.failures:
                 journey.save_failure()
@@ -1997,13 +1999,9 @@ class JourneyWorld:
     def counters(self):
         # Count the committed records, not requests, including the provider's
         # submit log. Audit can increase on a denied request or read.
-        totals = {"events": len(self.world.events), "provider": list(self.provider.submit_calls)}
-        for module, fields in {
-            "M01": ("applications",), "M02": ("contracts", "entitlements"),
-            "M04": ("cases",), "M07": ("signature_requests", "signatures"), "M08": ("publications",),
-            "M10": ("opportunities", "conversions"), "M13": ("cases", "fulfillments", "case_resolutions"),
-            "M14": ("payments", "refunds", "journals"),
-        }.items():
+        totals = {"events": len(self.world.events), "provider": list(self.provider.submit_calls),
+                  "channel_sends": self.channel_sender.call_count}
+        for module, fields in receipt.JOURNEY_RECORDS.items():
             state = self.world.modules[module].repository.snapshot()
             for field in (*fields, "audit_events", "outbox"):
                 totals[module + "." + field] = len(getattr(state, field))
@@ -2449,14 +2447,13 @@ class JourneyWorld:
         desk.ask(frozen, key=key)
         attempt = desk.outcome(frozen)["signature"]["attempts"][0]
         request = dict(id=attempt["signature_request_id"], provider_session_ref=attempt["provider_ref"])
-        channel = self.s.service("M09", "channel_send")
         calls = self.current["sends"] = []
 
         def timeout(channel, destination_fingerprint, idempotency_key, content_sha256):
             calls.append(idempotency_key)
             return SendOutcome("timeout")
 
-        with patch.object(channel, "send", timeout):
+        with patch.object(self.channel_sender, "side_effect", timeout):
             desk.answer(frozen, request)
         done = desk.outcome(frozen)
         self.ids["publication"], = done["reading"]["publication_ids"]
