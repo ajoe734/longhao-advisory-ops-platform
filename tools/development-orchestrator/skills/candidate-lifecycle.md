@@ -176,11 +176,14 @@ of the returned version. Run the command in the refusal row above on each versio
 | F2, owners before rotation | `unblock_resolution._reopen_activity` supplies the complete history to `dispatch_policy._verified_replacement_review`. The returned command ignored earlier reassignments, an isolated start, progress, handoff or assignment, a broken archive and an archive changed after projection. All seven now block. The tests compare board, live log and archived bytes before and after refusal. |
 | Formal command and adjacent paths | The identical 19-test module produced 12 failed assertions including subtests on the returned code, exit 1. All 19 passed on the repair. At `c215c32c`, the module plus `test_acceptance_reviewer_handover`, `test_acceptance_collection_transfer`, `test_runtime_module_boundaries` and `test_development_dependencies` passed 190 tests, exit 0. After adding the archive replacement case, the repair module and the last two modules passed 46 tests, exit 0. |
 | Read-only projection and validation | Used `show` copies of UX5-MATCH, UX5-MATCH-DEV-21 and UX5-CATALOG with an empty blocker list and copies of nine archives plus the live log. At `5f0687d5` both were refused. At `4039779e`, five calls to `merged_acceptance_resume_context` for MATCH took 3.418, 0.513, 0.483, 0.396 and 0.420 seconds. Each call reads every archive and reuses matching lines only for identical compressed content and task ID. `validate_merged_acceptance_resume` passed in 0.873 seconds. CATALOG remained ineligible. Input checksums and in-memory task fields were unchanged. Actual resumption requires a fresh blocker fingerprint. |
+| Full orchestrator suite | In a clean checkout at `4039779e`, the first run passed 2,493 with no failures and two skips, exit 1. The isolated shell had dropped `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`. Restoring both from the user session let `python3 -m unittest -v test_worker_unit_cwd` pass all five tests. The full rerun below passed all **2,495** in 1,082.349 seconds with zero failures or skips, exit 0. Only this document changed after that code revision. |
 
 ```sh
 export ORCH_STATUS_ROOT="$PWD"
 cd tools/development-orchestrator
-python3 bin/run_test_suite.py
+env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+  XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+  ORCH_STATUS_ROOT="$ORCH_STATUS_ROOT" python3 bin/run_test_suite.py
 ```
 
 Earlier discovery runs exposed three test environment differences. The worker's
