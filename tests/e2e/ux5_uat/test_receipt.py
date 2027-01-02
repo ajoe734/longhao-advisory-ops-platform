@@ -208,11 +208,11 @@ def test_reject_invalid_observation_before_credit(tmp_path, fault):
 
 def test_all_unmapped_block_even_if_probe_passes(tmp_path):
     binding, rows, commands = sample(tmp_path)
-    unmapped = rows.keys() - receipt.PROBES.keys()
+    unmapped = rows.keys() - receipt.PROBES.keys() - receipt.JOURNEYS.keys()
     selected = [receipt.SCREEN, *sorted(unmapped)]
     report = receipt.report(tmp_path, binding, rows, selected, commands)
     assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": len(unmapped),
-                                "NOT_RUN": len(receipt.PROBES) - 1}
+                                "NOT_RUN": len(receipt.PROBES) + len(receipt.JOURNEYS) - 1}
     assert report["exit_code"] == 2 and report["result"] == "BLOCKED"
 
 

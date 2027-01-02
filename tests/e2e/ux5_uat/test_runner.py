@@ -100,7 +100,7 @@ def test_unmapped_cli_roundtrip(tmp_path):
     head = receipt.git("rev-parse", "HEAD").decode().strip()
     output = tmp_path / "unmapped"
     options = [output, "--product-sha", head, "--tool-sha", head, "--run-id", "cli-test",
-               "--case", "UC-01-A", "--case", "E2E-01"]
+               "--case", "UC-01-A", "--case", "UC-11-A"]
 
     def invoke(script, *args):
         return subprocess.run([sys.executable, receipt.HERE / script, *args],
@@ -180,7 +180,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     repo.mkdir()
     output.mkdir()
     observed = []
-    active = receipt.probes(context["selected"])
+    active = receipt.active_probes(context["selected"])
     names = {p.command for p in active if p.world}
     assert {"people", "delivery", "refund", "reconciliation", "recovery"} <= names and "analytics" not in names
     batches = []
@@ -211,8 +211,8 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     failures = {"matching", *FAILURE_PROBES}
     commands = {}
     run.capture(repo, output, context, commands)
-    assert batches == [names - {"aml", "research", "profile", "compliance", "revenue"},
-                       {"profile"}, {"aml"}, {"research"}, {"compliance"}, {"revenue"}]
+    assert batches == [names - {"aml", "research", "profile", "compliance", "revenue", "journeys"},
+                       {"profile"}, {"aml"}, {"research"}, {"compliance"}, {"revenue"}, {"journeys"}]
     assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery") < observed.index("recovery")
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
@@ -235,7 +235,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     active = receipt.probes(selected)
     assert selected == list(rows) and active == list(receipt.PROBES.values())
     # These probes explicitly reject offline format samples as browser evidence.
-    browser_required = {"S00.2", "S18.3", "S15.2"}
+    browser_required = {"S00.2", "S18.3", "S15.2", *receipt.JOURNEYS}
     blocked = receipt.report(tmp_path, context, rows, selected, {}, "offline")
     for screen in browser_required:
         assert next(r for r in blocked["cases"] if r["case_id"] == screen)["result"] == "BLOCKED"
@@ -384,6 +384,12 @@ def test_refund_chain(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["exit_code"] == 0 and checked["acceptance"] == "NOT_RUN"
     assert {r["case_id"] for r in checked["cases"] if r["result"] == "PASS"} == set(selected)
+    # Two reads and an earned reversal do not prove termination, duplicate
+    # collection, chargeback or the other contract's continuing entitlement.
+    assert all(r["result"] != "PASS" for r in checked["cases"] if r["case_id"] == "E2E-05")
+    extra = [*selected, "E2E-05"]
+    with pytest.raises(ValueError):
+        receipt.report(tmp_path, dict(context, selected=extra), rows, extra, commands)
     for fault in ("binding", "duplicate", "offset", "return", "skip", "empty", "missing"):
         broken = json.loads(json.dumps(settlement))
         if fault == "binding":
@@ -424,12 +430,43 @@ def test_candidate_matrix_missing_runtime(tmp_path, suite, channel):
     assert result.returncode == 2
     root = tmp_path / "ux5-browser"
     report = receipt.decode((root / "capture/receipt.json").read_bytes())
-    expected = receipt.REFUND_CHAIN if suite == "refund" else ("S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3")
+    expected = (*receipt.REFUND_CHAIN, "E2E-05") if suite == "refund" else ("S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3")
     assert report["selected"] == list(expected) and report["totals"]["BLOCKED"] == len(expected)
     assert report["binding"]["product_sha"] == report["binding"]["tool_sha"] == head
     assert report["binding"]["channel"] == channel
     assert report["problem"] == ("visible Edge requires Windows" if channel == "msedge" else "Node and npm required")
     assert "run.py exit 2" in (root / "commands.log").read_text()
+
+
+@pytest.mark.parametrize("channel", ["chrome", "msedge"])
+@pytest.mark.parametrize("cases", [receipt.REFUND_CHAIN, tuple(receipt.JOURNEYS)], ids=["refund", "journeys"])
+def test_separate_capture_and_verify_without_runtime(tmp_path, channel, cases):
+    """Exercise both selections independently, even on a nonzero capture."""
+    import shutil
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    (tmp_path / "git").symlink_to(shutil.which("git"))
+    env = dict(run.environment(), PATH=str(tmp_path))
+    folder = tmp_path / "capture"
+    args = [folder, "--channel", channel, "--product-sha", head, "--tool-sha", head, "--run-id", "offline"]
+    for case in cases:
+        args.extend(["--case", case])
+
+    def invoke(script, *extra):
+        result = subprocess.run([sys.executable, receipt.HERE / script, *args, *extra],
+                                cwd=receipt.ROOT, env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 2 and result.stdout.startswith("BLOCKED"), result.stderr
+        return result.stdout
+
+    pin = invoke("run.py").split("receipt SHA256 ")[1].strip()
+    raw = (folder / "receipt.json").read_bytes()
+    assert receipt.digest(raw) == pin
+    invoke("receipt.py", "--receipt-sha256", pin)
+    report = receipt.decode(raw)
+    assert report["selected"] == list(cases) and report["totals"]["BLOCKED"] == len(cases)
+    assert report["journeys"] == {key: "BLOCKED" if key in cases else "NOT_RUN" for key in receipt.JOURNEYS}
+    assert report["acceptance"] == "NOT_RUN" and report["exit_code"] == 2
+
 
 @pytest.mark.parametrize("case", receipt.REFUND_CASES)
 def test_business_case_cli_dependencies(case, monkeypatch, tmp_path):
