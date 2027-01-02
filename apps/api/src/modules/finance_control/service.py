@@ -1725,7 +1725,7 @@ class FinanceControlService:
             entry = self.refund_journal.inspect(context.tenant_id, refund_id)
             may_have_been_sent = entry is None or entry.sent or entry.held
             if body["decision"] == "approve":
-                refund.approved_amount = refund.requested_amount
+                approved_amount = refund.requested_amount
                 try:
                     self._check_refund_payment(state, refund)
                     self._require_eligibility(eligibility)
@@ -1733,9 +1733,10 @@ class FinanceControlService:
                     if not may_have_been_sent:
                         raise
                     # A transfer that may exist has to be looked up. No amount is approved, so nothing new can be sent.
-                    refund.approved_amount = None
+                    approved_amount = None
                 refund.status = "approved"
                 refund.approved_by = context.actor_id
+                refund.approved_amount = approved_amount
                 refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
                 # Before the commit: a crash leaves an unused note, never an approval without one.
                 self.refund_journal.reserve(context.tenant_id, refund_id, self._refund_terms(refund),

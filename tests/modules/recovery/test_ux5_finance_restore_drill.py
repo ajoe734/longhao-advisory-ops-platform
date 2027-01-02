@@ -462,3 +462,79 @@ def test_a_dispute_before_the_first_lookup_does_not_hide_the_payout(two_payouts,
     assert desk.state.payments[control.TENANT, row.original_payment_id].status == "disputed"
     assert desk.provider.submit_calls == ["provider-a", "provider-b"]
     assert finance._posted(two_payouts.cluster, desk.pg.name) == BOOKED
+
+
+# ---- fourth review: a payout without a receipt, a payer no longer eligible ------------------------------
+
+
+@pytest.fixture(scope="module")
+def unnumbered():
+    """One refund of 40, confirmed as provider-a without a receipt. The backups know the request, or the approval."""
+    with finance._cluster() as (cluster, _):
+        desk = unwrap(control.desk)(unwrap(finance.ledger.pg)(cluster))
+        desk.service.refund_provider = desk.provider = provider = finance.Provider()
+        draft, images = desk.draft(*desk.paid([(1, "100", "5")], "TWD", "psp-unnumbered"), [(0, None, "40", "0", "0")]), {}
+        refund = identity.ask(desk, draft)
+        images["approval_pending"] = finance._backup(cluster, desk.pg.name, "approval_pending")
+        assert identity.decide(desk, refund) == "approved"
+        images["approved"] = finance._backup(cluster, desk.pg.name, "approved")
+        provider.register("provider-a", finance.ledger.RefundProviderResult("confirmed", None, control.NOW))
+        provider.register("provider-b", finance.ledger.RefundProviderResult("confirmed", "receipt-b", control.NOW))
+        assert identity.pay(desk, refund, "provider-a") == "accounting_adjusted"
+        yield SimpleNamespace(cluster=cluster, images=images, journals={"kept": desk.service.refund_journal.path.parent},
+                              first=refund, draft=draft, provider=provider)
+
+
+@pytest.fixture
+def restore_unnumbered(unnumbered, tmp_path, monkeypatch):
+    return unwrap(restore_one)(unnumbered, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("later", ["query", "callback", "query without a receipt"])
+@pytest.mark.parametrize("journal", ["kept", "lost"])
+def test_a_payout_confirmed_without_a_receipt_is_booked_once_after_a_restore(unnumbered, restore_unnumbered, journal, later):
+    desk, first = restore_unnumbered("approved", journal), unnumbered.first
+    receipt = None if later == "query without a receipt" else "receipt-a"
+    desk.provider.register("provider-a", finance.ledger.RefundProviderResult("confirmed", receipt, control.NOW))
+    assert identity.pay(desk, first, "provider-b") in identity.REFUSED
+    if later == "callback" and journal == "kept":
+        assert identity.confirm(desk, first, receipt) == "accepted"
+    else:
+        assert identity.pay(desk, first, "provider-a") == "accounting_adjusted"
+    desk.restart()
+    assert identity.pay(desk, first, "provider-a") == "refund_not_executable"
+    assert identity.confirm(desk, first, "receipt-a") == "quarantined"
+    assert _row(desk, first).provider_refund_ref == receipt
+    assert desk.provider.submit_calls == ["provider-a"]
+    assert finance._posted(unnumbered.cluster, desk.pg.name) == BOOKED
+
+
+@pytest.mark.parametrize("entry", ["query", "callback"])
+@pytest.mark.parametrize("journal", ["kept", "lost"])
+@pytest.mark.parametrize("payer", ["denied", "expired"])
+def test_a_payer_no_longer_eligible_does_not_hide_the_payout_of_a_restored_request(
+        unnumbered, restore_unnumbered, payer, journal, entry):
+    desk, first = restore_unnumbered("approval_pending", journal), unnumbered.first
+    desk.provider.register("provider-a", finance.ledger.RefundProviderResult("confirmed", "receipt-a", control.NOW))
+
+    def restart():
+        desk.restart()
+        identity.payer_is(desk, payer)
+
+    restart()
+    assert identity.decide(desk, first, identity.REJECT) == "refund_result_pending"
+    assert identity.ask(desk, unnumbered.draft) == "refund_result_pending"
+    assert identity.decide(desk, first) == "approved"
+    restart()
+    assert (_row(desk, first).approved_by, _row(desk, first).approved_amount) == (control.REVIEWER.actor_id, None)
+    assert identity.pay(desk, first, "provider-b") in identity.REFUSED
+    assert finance._posted(unnumbered.cluster, desk.pg.name) == NOTHING
+    if entry == "callback" and journal == "kept":
+        assert identity.confirm(desk, first, "receipt-a") == "accepted"
+    else:
+        assert identity.pay(desk, first, "provider-a") == "accounting_adjusted"
+    restart()
+    assert identity.pay(desk, first, "provider-a") == "refund_not_executable"
+    assert (_row(desk, first).provider_refund_ref, _row(desk, first).approved_amount) == ("receipt-a", Decimal("40"))
+    assert desk.provider.submit_calls == ["provider-a"]
+    assert finance._posted(unnumbered.cluster, desk.pg.name) == BOOKED

@@ -1442,3 +1442,47 @@ def test_an_attested_key_can_be_decided_on_after_a_restart_without_the_journal(d
         assert (identity.decide(desk, again), identity.pay(desk, again, "provider-b")) == ("approved", "accounting_adjusted")
     assert desk.provider.submit_calls == ["provider-a" if decision == "approve" else "provider-b"]
     assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+@pytest.mark.parametrize("decision", ["reject", "approve"])
+def test_an_approval_to_look_up_survives_a_restart_and_never_pays(desk, decision):
+    """The key never arrived, and the payer was not eligible when the lookup was approved."""
+    refund, draft = identity.stored_but_never_sent(desk)
+    with desk.pg.cluster.connect(desk.pg.name) as db:  # as a backup from before the approval has it
+        db.execute("UPDATE finance.refund SET status='approval_pending', approved_by=NULL, approved_amount=NULL,"
+                   " provider_idempotency_key=provider_idempotency_key WHERE id=%s", (refund["id"],))
+    desk.restart(crash=True)
+    identity.payer_is(desk, "denied")
+    assert identity.decide(desk, refund) == "approved"
+    desk.restart(crash=True)
+    saved = desk.state.refunds[TENANT, refund["id"]]
+    assert (saved.status, saved.approved_by, saved.approved_amount) == ("approved", REVIEWER.actor_id, None)
+    desk.provider.confirm_not_submitted("provider-a")
+    for key in ("provider-a", "provider-b"):
+        desk.provider.register(key, RefundProviderResult("confirmed", f"receipt-{key}", NOW))
+    assert identity.pay(desk, refund, "provider-b") == "provider_idempotency_key_mismatch"
+    assert identity.pay(desk, refund, "provider-a", "confirmed_absent") == "refund_reapproval_required"
+    desk.restart(crash=True)
+    assert desk.provider.submit_calls == [] and not desk.state.journals
+    if decision == "approve":
+        assert identity.decide(desk, refund) == "approved"
+        assert identity.pay(desk, refund, "provider-a", "confirmed_absent") == "accounting_adjusted"
+    else:
+        assert identity.decide(desk, refund, identity.REJECT) == "rejected"
+        again = identity.ask(desk, draft)
+        assert (identity.decide(desk, again), identity.pay(desk, again, "provider-b")) == ("approved", "accounting_adjusted")
+    assert desk.provider.submit_calls == ["provider-a" if decision == "approve" else "provider-b"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+def test_a_key_of_another_transfer_does_not_block_the_first_payout_after_a_restart(desk):
+    refund = _approved_refund(desk, "psp-mistaken-key")
+    desk.provider.register("foreign-key", RefundProviderResult("confirmed", "receipt-foreign", NOW))
+    desk.provider.submit("foreign-key", Decimal("40"), "TWD", "another system")
+    assert identity.pay(desk, refund, "foreign-key") == "refund_reconciliation_required"
+    desk.restart(crash=True)
+    assert not desk.service.refund_journal.inspect(TENANT, refund["id"]).held
+    desk.provider.register("provider-a", RefundProviderResult("confirmed", "receipt-a", NOW))
+    assert identity.pay(desk, refund, "provider-a") == "accounting_adjusted"
+    assert desk.provider.submit_calls == ["foreign-key", "provider-a"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]

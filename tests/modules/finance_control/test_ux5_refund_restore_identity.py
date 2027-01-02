@@ -1506,10 +1506,7 @@ def test_a_payout_confirmed_without_a_receipt_is_booked_once_after_a_restore(tmp
     store = deepcopy(s.state)
     s.provider.register("provider-a", _confirmed(None))
     assert pay(s, refund, "provider-a") == "accounting_adjusted"
-    # Nothing stands in for the receipt the provider did not give.
-    assert s.state.refunds[TENANT, refund["id"]].provider_refund_ref is None
-    entry = journal.inspect(TENANT, refund["id"])
-    assert (entry.provider_key, entry.sent, entry.held, entry.provider_refund_ref) == ("provider-a", True, True, None)
+    booked, entry = s.state.refunds[TENANT, refund["id"]].provider_refund_ref, journal.inspect(TENANT, refund["id"])
 
     s.repository.replace_for_test(store)
     receipt = None if later == "query without a receipt" else "receipt-a"
@@ -1524,6 +1521,8 @@ def test_a_payout_confirmed_without_a_receipt_is_booked_once_after_a_restore(tmp
     assert s.state.refunds[TENANT, refund["id"]].provider_refund_ref == receipt
     assert journal.inspect(TENANT, refund["id"]).provider_refund_ref == receipt
     assert s.provider.submit_calls == ["provider-a"] and _posted(s) == [(40, 40)]
+    # Nothing ever stood in for the receipt the provider had not given.
+    assert booked is None and (entry.provider_key, entry.sent, entry.held, entry.provider_refund_ref) == ("provider-a", True, True, None)
 
 
 def test_a_receipt_the_provider_gave_later_is_fixed_and_belongs_to_one_refund():
