@@ -53,6 +53,7 @@ def originals(tmp_path_factory):
                                       focus="BUTTON", width=width, height=900, locale="zh-TW", timezone="Asia/Taipei",
                                       brand="Google Chrome", version="123.0.0.0", sha256=receipt.digest(data)))
         world = app.evidence(ctx)
+        assert "Bearer " not in json.dumps(world) and "download_url" not in json.dumps(world)
         assert not world["violations"], world["violations"]
         write_json(folder / "journeys-world.json", world)
         write_json(folder / "journeys.json", trace)
@@ -73,7 +74,7 @@ def test_shared_journeys(sample):
     folder, ctx, rows, selected, data = sample
     report = validate(*sample)
     assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
-    assert report["journeys"] == {key: "BLOCKED" if key in ("E2E-05", "E2E-07") else "PASS" for key in selected}
+    assert report["journeys"] == {key: "PASS" if key == "E2E-01" else "BLOCKED" for key in selected}
     assert receipt.journey_nodes(selected) == list(receipt.NODE_ORDER)
     for case in report["cases"]:
         if case["case_id"] in selected:
@@ -97,6 +98,8 @@ def reseal(world):
 @pytest.mark.parametrize("change", [
     "missing", "run", "revision", "tenant", "relation", "event", "duplicate", "lost", "original-key", "stale",
     "denial", "retry", "provider", "authority", "approval", "skipped", "screenshot", "http", "mixed-browser",
+    "kyc", "source-repair", "cohort", "complaint", "screening", "common", "material", "withdrawal", "skip-node",
+    "reversed", "mixed-signature", "missing-readback", "repeated-callback", "wrong-service",
 ])
 def test_tamper_rejected_even_with_updated_digests(sample, change):
     folder, ctx, rows, selection, data = sample
@@ -133,6 +136,39 @@ def test_tamper_rejected_even_with_updated_digests(sample, change):
         exchanges[start+7]["body"] = {}
     elif change == "approval":
         nodes["signature"]["http"] = []
+    elif change == "kyc":
+        row, = [r for r in nodes["subscription"]["http"] if r["path"].endswith("/company-acceptance")]
+        row["request"]["kyc_submission_id"] = world["ids"]["payment"]
+    elif change == "source-repair":
+        attempts = [r for r in nodes["registration"]["http"] if r["path"] == "/webhooks/legendflow/registrations"]
+        attempts[2]["request"]["attachments"][0]["sha256"] = "0" * 64
+    elif change == "cohort":
+        nodes["contribution"]["http"][3]["body"]["records"].pop()
+    elif change == "complaint":
+        nodes["complaint"]["http"][-1]["body"]["state"] = "assigned"
+    elif change == "screening":
+        status = next(r for r in nodes["screening"]["http"] if r["path"].endswith("/business-clearance"))
+        status["body"]["decision"] = "approved"
+    elif change == "common":
+        feeds = [r for r in nodes["common_access"]["http"] if r["path"] == "/member/feed"]
+        feeds[-1]["body"] = feeds[0]["body"]
+    elif change == "material":
+        nodes["material"]["http"][-3]["body"]["uses"] *= 2
+    elif change == "withdrawal":
+        nodes["withdrawal"]["http"][-1]["body"]["items"] = [{}]
+    elif change == "skip-node":
+        nodes["delivery"]["skipped"] = True
+    elif change == "reversed":
+        world["nodes"] = dict(reversed(nodes.items()))
+    elif change == "mixed-signature":
+        nodes["signature"]["http"][0]["request"]["bundle_manifest_sha256"] = "a" * 64
+    elif change == "missing-readback":
+        nodes["advisory"]["http"].pop()
+    elif change == "repeated-callback":
+        hooks = [r for r in nodes["refund"]["http"] if r["path"] == "/webhooks/refunds"]
+        hooks[-1]["body"]["status"] = "accepted"
+    elif change == "wrong-service":
+        world["ids"]["advice_case"], world["ids"]["case"] = world["ids"]["case"], world["ids"]["advice_case"]
     else:
         path = folder / "journeys.json"
         trace = json.loads(path.read_bytes())

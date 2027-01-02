@@ -3484,6 +3484,9 @@ class JourneyEvidence:
 
     def opportunity(self):
         oid = self.ids["opportunity"]
+        workspace, = self.rows("/pricing/workspaces/" + oid, "GET")
+        require(workspace["actor"] in ("sales", "sales-2") and workspace["status"] in (200, 404),
+                "wrong pricing subject")
         generation = self.one("/crm/sources/S01/generations", "POST")
         source, = [r for r in generation["body"]["decisions"] if r["opportunity_id"] == oid]
         declined, = [r for r in self.node["http"] if (r["request"] or {}).get("action") == "close_failed"]
@@ -3805,6 +3808,49 @@ class JourneyEvidence:
                         for state in ("approved", "pending", "pending", "approved")],
                 "screening failure or stale clearance leaked through")
 
+    def complaint(self):
+        opened = self.one("/service-cases", "POST")["body"]
+        path = "/service-cases/" + opened["id"]
+        author, premature, resolved = self.rows(path + "/resolution")
+        final = self.rows(path)[-1]["body"]
+        reply = self.one(path + "/responses", "POST")
+        notice = self.one("/webhooks/service-response-receipts", "POST")
+        require(opened["category"] == "complaint" and opened["customer_id"] == self.ids["customer"]
+                and opened["linked_contract_id"] == self.ids["contract"]
+                and author["actor"] == reply["actor"] == "service-agent" and author["status"] == 403
+                and author["body"]["code"] == "case_resolution_not_authorized"
+                and premature["actor"] == resolved["actor"] == "service-supervisor" and premature["status"] == 409
+                and premature["body"]["code"] == "customer_notice_mismatch"
+                and author["request"] == premature["request"] != resolved["request"]
+                and notice["request"]["response_id"] == reply["body"]["id"]
+                and self.node["http"].index(premature) < self.node["http"].index(notice) < self.node["http"].index(resolved)
+                and resolved["body"]["state"] == final["state"] == "resolved"
+                and final["id"] == opened["id"] and final["resolution_due_at"] == opened["resolution_due_at"],
+                "complaint closed by author or without notice")
+        self.delta(**{"M13.cases": 1, "M13.case_resolutions": 1})
+
+    def withdrawal(self):
+        path = "/publications/" + self.ids["publication"]
+        prior, read, final = self.rows(path)
+        denied, original, repeated = self.rows(path + "/withdrawal")
+        replay_pair(original, repeated)
+        deliveries = self.one("/deliveries")["body"]["items"]
+        delivered, = [item for item in deliveries if item["id"] == self.ids["delivery"]]
+        access = self.rows(f'/member/reports/{self.ids["report"]}/access')
+        feeds = self.rows("/member/feed")
+        require(prior["body"]["state"] == "published" and denied["actor"] == "analyst" and denied["status"] == 403
+                and original["actor"] == "compliance-supervisor" and original["version"] == prior["etag"]
+                and original["request"] == denied["request"] and original["request"]["notify_recipients"] is True
+                and read["body"]["state"] == final["body"]["state"] == "withdrawn"
+                and read["body"]["version"] == final["body"]["version"] == prior["body"]["version"] + 1
+                and delivered["state"] == "delivered" and delivered["publication_id"] == self.ids["publication"]
+                and [r["actor"] for r in access] == [r["actor"] for r in feeds] == ["member-a", "member-b"]
+                and all(r["status"] == 403 and r["body"]["code"] == "report_access_not_entitled" for r in access)
+                and all(r["status"] == 200 and not r["body"]["items"] for r in feeds),
+                "withdrawal erased history or left access open")
+        self.event("publication.withdrawn", publication_id=self.ids["publication"])
+        self.delta(**{"M08.outbox": 1, "M08.publications": 0, "M07.signatures": 0})
+
     def control(self):
         identifier = self.ids["aml"]
         case = "/aml/cases/" + identifier
@@ -3979,7 +4025,7 @@ def journey_subject(key, body, ref, world):
         return body["customer"]["id"] == ids["customer"] == ref and body["customer"]["tenant_id"] == TENANT
     if key == "E2E-02":
         publication, = [r for r in body["items"] if r["id"] == ref]
-        return (publication["report_version_id"] == ids["report"] and publication["state"] == "published"
+        return (publication["report_version_id"] == ids["report"] and publication["state"] == "withdrawn"
                 and publication["tenant_id"] == TENANT)
     if key == "E2E-05":
         refund = body["refund"]
@@ -4056,14 +4102,14 @@ def apply_journeys(folder, context, cases, commands, problem):
         key = case["case_id"]
         case.update(test_id="journeys.mjs::" + key, scope="journey", reason=problem or "awaiting originals",
                     nodes=[dict(name=name, result="NOT_RUN") for name in JOURNEYS[key]])
-    if problem:
+    if problem and not (folder / "journeys-world.json").is_file():
         return
     raw = artifact(folder, "journeys-world.json")
     world = decode(raw)
     evidence = {"journeys-world.json": digest(raw)}
     violations = journey_checks(context, world)
     require(same(violations, world["violations"]), "journey validation differs from capture")
-    failures = journey_browser(folder, context, world, evidence, commands["journeys"])
+    failures = {} if problem else journey_browser(folder, context, world, evidence, commands["journeys"])
     views = journey_views(context["selected"], world["ids"])
     for case in selected:
         key = case["case_id"]
@@ -4083,13 +4129,34 @@ def apply_journeys(folder, context, cases, commands, problem):
         if failures.get(key) == "interaction":
             failed.append("browser interaction")
         blockers = [n["reason"] for n in case["nodes"] if n["result"] == "BLOCKED"]
+        if problem:
+            blockers.append(problem)
         if failures.get(key) == "timeout":
             blockers.append("browser timeout")
-        if key == "E2E-05":
-            blockers.append("UX5-REFUND: no historical double capture through the synthetic HTTP provider")
+        # These acceptance branches need distinct originals. Prior-to-signature
+        # edits, a normal support resolution and loss of directory access are
+        # insufficient evidence of the corresponding downstream decisions.
+        if key == "E2E-02" and not violations.keys() & {"signature", "withdrawal"}:
+            if world["nodes"]["withdrawal"]["after"]["M07.signatures"] == 1:
+                blockers.append("UX5-RESEARCH / UX5-DELIVERY: no signed post-publication correction and notice lineage")
+        if key == "E2E-03" and "opportunity" not in violations:
+            workspace = world["nodes"]["opportunity"]["http"][-1]
+            if workspace["status"] == 404 or not workspace["body"].get("quote"):
+                blockers.append(f"UX5-PRICING: no authoritative quote at {workspace['path']} ({workspace['status']})")
+        if key == "E2E-04" and not any(r["path"].endswith("/annual-review")
+                                      for n in JOURNEYS[key] for r in world["nodes"][n]["http"]):
+            blockers.append("UX5-SERVICE: no annual obligation receipt linked to this contract")
+        if key == "E2E-05" and "dispute" not in violations:
+            rejected, = [r for r in world["nodes"]["dispute"]["http"] if r["path"] == "/finance/refunds"]
+            if rejected["body"]["code"] == "duplicate_payment_unverified":
+                blockers.append("UX5-REFUND: no historical double capture through the synthetic HTTP provider")
+        if key == "E2E-06" and not any(r["path"].endswith("/signature")
+                                      for r in world["nodes"]["departure"]["http"]):
+            blockers.append("UX5-PEOPLE: no signing refusal after departure during an outstanding request")
         if key == "E2E-07" and context["persistence_mode"] == "memory":
-            blockers.append("UX5-OPS: memory fixture cannot prove cross-process restart")
+            blockers.append("UX5-OPS: memory fixture cannot prove cross-process restart or outstanding website notices")
         result = "FAIL" if failed else "BLOCKED" if blockers else "PASS"
+        case["blockers"] = blockers
         case.update(entry=views.get(key, {}).get("entry"), result=result, executed=int(result != "BLOCKED"),
                     reason=", ".join(failed + blockers) or "synthetic journey verified",
                     evidence={k: v for k, v in evidence.items() if k.startswith(("journeys", key))})

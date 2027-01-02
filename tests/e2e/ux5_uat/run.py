@@ -2566,7 +2566,8 @@ class JourneyWorld:
         s.call("analyst", "POST", path + "/withdrawal", request, etag=original.etag, expect=(403,))
         key = str(uuid4())
         for _ in range(2):
-            s.call("compliance-supervisor", "POST", path + "/withdrawal", request, etag=original.etag, key=key)
+            s.call("compliance-supervisor", "POST", path + "/withdrawal", request, etag=original.etag,
+                   headers={"Idempotency-Key": key})
             s.call("analyst", "GET", path)
         self.world.tick()
         s.call("delivery-operator", "GET", "/deliveries")
