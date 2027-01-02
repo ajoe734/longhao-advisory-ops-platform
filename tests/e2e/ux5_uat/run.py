@@ -76,9 +76,8 @@ def seeded_workbench(*, matching=False, member=False, delivery=False, finance=Fa
             world = existing_world(runtime)
             channel = world.service("M09", "channel_send")
             receipt.require(isinstance(channel, FakeChannelSendPort), "synthetic channel required")
-            with TestClient(app) as client, patch.object(
-                    channel, "send", wraps=FakeChannelSendPort.send.__get__(channel)) as sender:
-                journey.channel_sender = sender
+            journey.channel_send = FakeChannelSendPort.send.__get__(channel)
+            with TestClient(app) as client, patch.object(channel, "send", journey.observe_channel_send):
                 journey.execute(client, world, authority)
             if world.failures:
                 journey.save_failure()
@@ -1984,6 +1983,7 @@ class JourneyWorld:
         self.directory = directory
         self.binding = receipt.decode((directory / "journeys-binding.json").read_bytes())
         self.nodes, self.browser, self.ids = {}, [], {}
+        self.channel_sends = 0
         with earned_refund_window():
             self.app, _ = seeded_workbench(finance=True, journey=self)
         views = receipt.journey_views(self.binding["selected"], self.ids)
@@ -1996,15 +1996,22 @@ class JourneyWorld:
         from longhao_platform.types import utc_now
         return getattr(self, "mature_at", None) or utc_now()
 
+    def observe_channel_send(self, *args, **kwargs):
+        self.channel_sends += 1
+        return self.channel_send(*args, **kwargs)
+
     def counters(self):
         # Count the committed records, not requests, including the provider's
         # submit log. Audit can increase on a denied request or read.
         totals = {"events": len(self.world.events), "provider": list(self.provider.submit_calls),
-                  "channel_sends": self.channel_sender.call_count}
+                  "channel_sends": self.channel_sends}
         for module, fields in receipt.JOURNEY_RECORDS.items():
-            state = self.world.modules[module].repository.snapshot()
-            for field in (*fields, "audit_events", "outbox"):
-                totals[module + "." + field] = len(getattr(state, field))
+            # Project lengths under the repository read lock. Copying the
+            # entire history at every checkpoint makes late nodes expensive.
+            repository = self.world.modules[module].repository
+            totals.update(repository.read(lambda state: {
+                module + "." + field: len(getattr(state, field)) for field in (*fields, "audit_events", "outbox")
+            }))
         return totals
 
     def observe(self, request, **kwargs):
@@ -2453,7 +2460,7 @@ class JourneyWorld:
             calls.append(idempotency_key)
             return SendOutcome("timeout")
 
-        with patch.object(self.channel_sender, "side_effect", timeout):
+        with patch.object(self, "channel_send", timeout):
             desk.answer(frozen, request)
         done = desk.outcome(frozen)
         self.ids["publication"], = done["reading"]["publication_ids"]
