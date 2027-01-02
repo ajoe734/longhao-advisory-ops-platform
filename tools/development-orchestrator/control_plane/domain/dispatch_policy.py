@@ -796,14 +796,124 @@ def _verified_reviewer_seat_chain(
     return reviewer_hops > 0 and expected == to_reviewer
 
 
+def reopened_with_new_reviewer(task: Mapping[str, Any]) -> bool:
+    """A new submission after a ruling, distinct from moving the current review seat."""
+    request = task.get("acceptance_review_request")
+    handoff = task.get("candidate_review_handoff")
+    return (isinstance(request, Mapping) and request.get("state") == "reopened"
+            and not is_failed_evidence_request(request) and isinstance(handoff, Mapping)
+            and request.get("reviewer") != handoff.get("reviewer"))
+
+
+def _replacement_reviewer_independent(
+    task: Mapping[str, Any], request: Mapping[str, Any], owners: list[Any],
+) -> bool:
+    """Include owner seats and worker receipts from earlier generations, with board aliases."""
+    reviewer = resolve_agent_name(task["reviewer"]).casefold()
+    previous = task.get("previous_owners", [])
+    moves = task.get("seat_fallbacks", [])
+    if (reviewer == "supervisor" or resolve_agent_name(request["reviewer"]).casefold() in ("supervisor", reviewer)
+            or not isinstance(previous, list) or not isinstance(moves, list)):
+        return False
+    owners = [task["owner"], task["candidate_review_handoff"]["owner"], *previous, *owners]
+    for move in moves:
+        if not isinstance(move, Mapping):
+            return False
+        if move.get("seat") == "owner":
+            owners.extend((move.get("previous"), move.get("current")))
+    for receipt in task["worker_outcomes"].values():
+        if not isinstance(receipt, Mapping):
+            return False
+        if (str(receipt.get("role") or "").strip().casefold() == "owner"
+                or receipt.get("command") == "handoff"):
+            owners.append(receipt.get("agent"))
+    return all(_is_trimmed_non_empty(name) and resolve_agent_name(name).casefold() != reviewer for name in owners)
+
+
+def _verified_replacement_review(
+    task: Mapping[str, Any], request: Mapping[str, Any], events: Iterable[Mapping[str, Any]],
+) -> bool:
+    """Corroborate the frozen ruling and the new generation with the board's audit trail."""
+    reviewer = task["reviewer"]
+    handoff = task["candidate_review_handoff"]
+    resolved = _parse_aware_timestamp(request.get("resolved_at"))
+    requested = _parse_aware_timestamp(request.get("requested_at"))
+    approval_id = current_approval_id(task)
+    if (task.get("status") != "blocked" or not approval_id or not _same_repository_ci(task)
+            or acceptance_review_snapshot({**task, "status": "acceptance"}) is None
+            or task.get("full_check_status") != "success" or handoff.get("reviewer") != reviewer
+            or requested is None or resolved is None or requested > resolved
+            or not all(_is_trimmed_non_empty(request.get(k)) for k in
+                       ("reviewer", "requested_by", "request_id", "candidate_generation"))
+            or not _is_trimmed_non_empty(task["candidate_generation"])):
+        return False
+    approval = task["worker_outcomes"][approval_id]
+    approved = _parse_aware_timestamp(approval.get("at"))
+    findings = (request.get("reason"), request.get("evidence_ref"), request["resolution"], approval.get("summary"))
+    if approved is None or approved <= resolved or not all(isinstance(v, str) and v.strip() for v in findings):
+        return False
+
+    # Reassignment during implementation has no candidate-bound seat_fallbacks.
+    # Read the structured reassign event, never an assign message or task.next.
+    ruled = submitted = reviewed = merged = False
+    assigned_at = None
+    owners = []
+    for event in events:
+        if event.get("task_id") != task["id"]:
+            continue
+        kind, actor = event.get("type"), event.get("agent")
+        at = _parse_aware_timestamp(event.get("ts"))
+        if at is None:
+            return False
+        if kind == "acceptance_review_resolved":
+            if at == resolved and actor == request["reviewer"] and event.get("request") == request:
+                ruled = True
+            continue
+        if kind == "assign":
+            # command_assign records the owner only in this generated message.
+            # It can disqualify a former owner, never prove a reviewer change.
+            assignment = re.fullmatch(rf"Assigned {re.escape(task['id'])} to (.+?) with reviewer .+",
+                                      str(event.get("message") or ""))
+            if not assignment:
+                return False
+            owners.append(assignment[1])
+            continue
+        if kind == "reassign":
+            owners.append(event.get("owner"))
+            if "previous_owner" in event:
+                owners.append(event["previous_owner"])
+            if ruled and at <= approved:
+                if at <= resolved or actor != "Supervisor":
+                    return False
+                assigned_at = at if (event.get("reviewer") == reviewer
+                                     and event.get("owner") == handoff["owner"]) else None
+                submitted = reviewed = False
+            continue
+        if kind in {"candidate_handoff", "start", "progress"}:
+            owners.append(actor)
+        if event.get("candidate_sha") != task["candidate_sha"]:
+            continue
+        if kind == "candidate_handoff":
+            submitted = (assigned_at is not None and assigned_at <= at <= approved and actor == handoff["owner"])
+            reviewed = False
+        elif kind == "candidate_approved" and at == approved:
+            reviewed = submitted and actor == reviewer and event.get("message") == approval["summary"]
+        elif kind == "candidate_reconciled" and event.get("merge_sha") == task["merge_sha"]:
+            merged = reviewed and at >= approved and actor == "Supervisor" and event.get("ci_status") == "success"
+
+    return merged and _replacement_reviewer_independent(task, request, owners)
+
+
 def review_allows_current_merge(
-    task: Mapping[str, Any], *, allow_reviewer_seat_chain: bool = False
+    task: Mapping[str, Any], *, allow_reviewer_seat_chain: bool = False,
+    reopen_events: Iterable[Mapping[str, Any]] = (),
 ) -> bool:
     """A reopened source stays rejected; only a later independent merge clears it.
 
     Shared by development receipts and merged-acceptance resume. Callers still
-    verify the current candidate's review, CI and merge themselves. When
-    ``allow_reviewer_seat_chain`` is enabled (merged-acceptance resume only), a
+    verify the current candidate's review, CI and merge themselves. Only a
+    blocked acceptance resume supplies the audit trail for a new reviewer.
+    When ``allow_reviewer_seat_chain`` is enabled, a
     current reviewer that differs from the handoff reviewer must additionally be
     linked by an unbroken Supervisor-recorded reviewer chain for this candidate.
     """
@@ -820,7 +930,7 @@ def review_allows_current_merge(
             if not (
                 request.get("state") == "reopened"
                 and request.get("task_id") == task.get("id")
-                and request.get("reviewer") == request.get("resolved_by") == reviewer
+                and request.get("reviewer") == request.get("resolved_by")
                 and reopened_at is not None
                 and all(isinstance(request.get(k), str) and request[k].strip()
                         for k in ("request_id", "resolution", "candidate_generation"))
@@ -830,6 +940,9 @@ def review_allows_current_merge(
                 and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
             ):
                 return False
+            if request.get("reviewer") != reviewer:
+                return (allow_reviewer_seat_chain and reopened_with_new_reviewer(task)
+                        and _verified_replacement_review(task, request, reopen_events))
     if reviewer != task.get("reviewer"):
         if not allow_reviewer_seat_chain:
             return False

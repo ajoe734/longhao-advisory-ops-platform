@@ -56,6 +56,7 @@ from control_plane.domain.dispatch_policy import (
     is_failed_evidence_request,
     parse_timestamp,
     pending_acceptance_review,
+    reopened_with_new_reviewer,
     resolve_agent_name,
     review_request_snapshot,
     unsettled_failed_evidence_history_entry,
@@ -74,8 +75,10 @@ from control_plane.infra.runtime_repo import (
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     OwnerTransfer,
     _attribute_runs,
+    _is_settled_review,
     _may_still_act,
     _named_tasks,
+    _source_author_conflict,
     acceptance_review_handover_block,
     acceptance_transfer_block,
     append_log_entry,
@@ -86,6 +89,7 @@ from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E40
     evidence_of_another_commit,
     guard_acceptance_review_handover,
     guard_acceptance_transfer,
+    merge_contains_candidate,
     prepare_owner_transfer,
     prepare_reviewer_handover,
     reviewed_by,
@@ -2884,6 +2888,54 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     append_log(log_entry)
 
 
+def _verify_reassigned_repair(state: dict[str, Any], task: dict[str, Any]) -> None:
+    """Recheck the reviewed changes against both Git deliveries under the board lock."""
+    request = task["acceptance_review_request"]
+    reviewer = canonical_agent_name(task["reviewer"])
+    if (not _is_settled_review(task, request) or not reviewer_eligible(task, reviewer)
+            or worked_on_it(task, reviewer, canonical_agent_name)
+            or _source_author_conflict(task, reviewer, ROOT, canonical_agent_name)):
+        raise SystemExit("Merged repair requires an independent reviewer")
+    if (merge_reachability(task["merge_sha"]) != "verified"
+            or not merge_contains_candidate(task, ROOT) or not merge_contains_candidate(request, ROOT)):
+        raise SystemExit("Cannot verify the original and replacement merges")
+    try:
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "--no-replace-objects", *args], cwd=ROOT, check=True,
+                                  capture_output=True, text=True, timeout=30).stdout
+
+        git("merge-base", "--is-ancestor", request["merge_sha"], task["merge_sha"])
+        times = git("show", "-s", "--format=%ct", task["candidate_sha"], task["merge_sha"]).split()
+        if len(times) != 2 or min(map(int, times)) <= parse_timestamp(request["resolved_at"]).timestamp():
+            raise SystemExit("Both the repair and its merge must follow the reopen decision")
+        # A stacked branch can still contain a helper's commits after a separate
+        # squash. Only the locked board and Git together can prove that delivery.
+        before = f'{request["merge_sha"]}^1'
+        history = git("log", "-z", "--format=%H%n%B", f'{before}..{request["candidate_sha"]}')
+        verified_helpers: dict[str, str] = {}
+        for entry in history.split("\0"):
+            commit, _, message = entry.partition("\n")
+            agents = re.findall(r"^LLM-Agent:[ \t]*(.+?)\s*$", message, re.I | re.M)
+            if not any(canonical_agent_name(name).casefold() == reviewer.casefold() for name in agents):
+                continue
+            tasks = re.findall(r"^Task-ID:[ \t]*(.+?)\s*$", message, re.I | re.M)
+            if len(tasks) != 1 or tasks[0] == task["id"]:
+                raise SystemExit("The reviewer worked on the original delivery")
+            helper_id = tasks[0]
+            if helper_id not in verified_helpers:
+                helper = get_task(state, helper_id)
+                if (not helper or not all(isinstance(helper.get(key), str) and re.fullmatch("[0-9a-f]{40}", helper[key])
+                                          for key in ("candidate_sha", "merge_sha"))
+                        or git("merge-base", helper["merge_sha"], before).strip() != helper["merge_sha"]
+                        or not merge_contains_candidate(helper, ROOT)):
+                    raise SystemExit("The reviewer worked on the original delivery")
+                verified_helpers[helper_id] = helper["candidate_sha"]
+            if git("merge-base", commit, verified_helpers[helper_id]).strip() != commit:
+                raise SystemExit("The reviewer worked on the original delivery")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise SystemExit("Cannot verify the history of the merged repair") from exc
+
+
 def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any]) -> None:
     """Admit a blocked, already merged task back into its acceptance phase.
 
@@ -2897,7 +2949,7 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         raise SystemExit("Merged acceptance resume cannot use a helper or new candidate observations")
     if task.get("external_gate") or (task.get("task_class") == "release" and task.get("mutates_canonical") is False):
         raise SystemExit("Merged acceptance resume cannot resume an external release gate")
-    identity = merged_acceptance_resume_identity(task)
+    identity = merged_acceptance_resume_identity(task, activity_log=LOG_FILE)
     if identity is None:
         raise SystemExit(
             "Merged acceptance resume requires an independently reviewed, same-SHA green and merged candidate"
@@ -2906,6 +2958,8 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         raise SystemExit("Merged acceptance resume requires outstanding required acceptance evidence")
     if parse_json_env("TASK_RESUME_ACCEPTANCE_IDENTITY_JSON") != identity:
         raise SystemExit("Merged candidate identity changed before acceptance resume")
+    if reopened_with_new_reviewer(task):
+        _verify_reassigned_repair(state, task)
     try:
         observed_depends_on = json.loads(os.environ.get("TASK_RESUME_DEPENDS_ON_JSON", ""))
         done_statuses = set(json.loads(os.environ.get("TASK_RESUME_DEPENDENCY_DONE_STATUSES", "")))
@@ -4141,6 +4195,8 @@ def command_record_acceptance(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     actor = current_actor()
+    if actor == "Supervisor" and reopened_with_new_reviewer(task):
+        raise SystemExit("Supervisor cannot record acceptance for a reassigned repair")
     allowed = {canonical_agent_name(task.get("owner")), canonical_agent_name(task.get("reviewer")), "Supervisor"}
     if actor not in allowed:
         raise SystemExit(f"Only the owner, reviewer, or Supervisor can record acceptance for {task_id}")
