@@ -3369,6 +3369,38 @@ class JourneyEvidence:
         sync = active["legendflow"]["receipt"]
         decision = self.one(f"/applications/{app}/company-acceptance", "POST")
         signature = signed["customer_signature"]["id"]
+        initiated = self.one(f"/applications/{app}/customer-signature", "POST")
+        signed_hook = self.one("/webhooks/customer-signatures", "POST")
+        submission = self.one(f"/applications/{app}/kyc-submissions", "POST")
+        kyc = self.one(f'/kyc-submissions/{submission["body"]["id"]}/decision', "POST")
+        fit = self.one(f"/applications/{app}/suitability-assessments", "POST")
+        screening = self.one("/aml/screenings", "POST")
+        cleared = self.one("/webhooks/aml-screenings", "POST")
+        sequence = [self.node["http"].index(row) for row in
+                    (initiated, signed_hook, submission, kyc, fit, screening, cleared, decision)]
+        require(sequence == sorted(sequence)
+                and signed_hook["request"]["application_id"] == app and initiated["body"]["subject_id"] == customer
+                and signed_hook["request"]["provider_session_ref"] == initiated["body"]["provider_session_ref"]
+                and signed_hook["request"]["package_version_id"] == initiated["request"]["package_version_id"]
+                == decision["request"]["package_version_id"]
+                and signed_hook["request"]["result"] == "signed" and signed_hook["actor"] == "signature-adapter"
+                and submission["request"]["customer_signature_id"] == signature
+                and kyc["actor"] == "kyc-reviewer" and kyc["body"]["state"] == "approved"
+                and kyc["body"]["id"] == fit["request"]["kyc_submission_id"] == screening["request"]["kyc_submission_id"]
+                == decision["request"]["kyc_submission_id"]
+                and fit["body"]["id"] == decision["request"]["suitability_assessment_id"]
+                and fit["body"]["state"] == "suitable" and fit["actor"] == "suitability-reviewer"
+                and all(r["body"]["application_id"] == app and r["body"]["customer_id"] == customer
+                        for r in (submission, kyc, fit, screening))
+                and cleared["actor"] == "aml-adapter" and cleared["request"]["result"] == "clear"
+                and cleared["request"]["screening_id"] == screening["body"]["id"]
+                and cleared["body"]["status"] == signed_hook["body"]["status"] == "accepted",
+                "signature, KYC, suitability or AML evidence")
+        self.event("kyc.decision_recorded", submission_id=kyc["body"]["id"], application_id=app, decision="approved")
+        self.event("suitability.assessed", assessment_id=fit["body"]["id"], application_id=app, state="suitable")
+        self.event("business_clearance.changed", clearance_id=decision["request"]["business_clearance_id"],
+                   application_id=app, decision="approved")
+        self.event("application.company_decided", application_id=app, contract_id=contract, decision="accept")
         self.event("application.customer_signed", application_id=app, customer_signature_id=signature)
         require(signed["customer_signature"]["state"] == "verified" and signed["company_acceptance"] == "pending"
                 and signed["contract_id"] is None and decision["request"]["customer_signature_id"] == signature
@@ -3868,8 +3900,9 @@ def journey_checks(context, world):
     return violations
 
 
-def journey_subject(key, body, ref, ids):
+def journey_subject(key, body, ref, world):
     """Use the resource fields. A UUID appearing in unrelated text proves nothing."""
+    ids = world["ids"]
     if key == "E2E-01":
         return body["customer"]["id"] == ids["customer"] == ref and body["customer"]["tenant_id"] == TENANT
     if key == "E2E-02":
@@ -3885,7 +3918,16 @@ def journey_subject(key, body, ref, ids):
         return entry["kind"] == "refund" and entry["state"] == "succeeded"
     if key == "E2E-03":
         record = body["opportunity"]
-        linked = record["state"] == "converted" and all(body["conversion_progress"].values())
+        # E2E-05 disputes this payment *after* the E2E-03 drilldown. The
+        # browser must show the resulting change without rewriting the award.
+        nodes = world["nodes"]
+        paid = "dispute" not in nodes
+        claim = nodes["contribution"]["http"][-1]["body"]["conversion"]
+        linked = (record["state"] == "converted" and body["conversion"]["id"] == claim["id"]
+                  and body["conversion"]["state"] == "approved"
+                  and body["conversion"]["finance_transaction_ref"] == ids["payment"]
+                  and body["conversion_progress"] == dict(accepted=True, paid=paid, active=paid)
+                  and (paid or nodes["dispute"]["http"][-2]["body"]["payment_state"] == "disputed"))
     elif key == "E2E-04":
         record = body
         linked = record["linked_contract_id"] == ids["contract"] and record["state"] == "resolved"
@@ -3923,7 +3965,7 @@ def journey_browser(folder, context, world, evidence, code):
             evidence[name] = screenshot(folder, name, width)
             require(correlation not in seen and originals.get(correlation) == canonical(http)
                     and http["actor"] == view["actor"] and http["method"] == "GET" and http["path"] == view["path"]
-                    and http["status"] == 200 and journey_subject(key, http["body"], view["ref"], world["ids"])
+                    and http["status"] == 200 and journey_subject(key, http["body"], view["ref"], world)
                     and step["entry"] == view["entry"] and step["navigation"] == step["phase"] == phase
                     and step["focus"] not in ("", "BODY") and step["sha256"] == evidence[name]
                     and step["width"] == width and step["height"] == 900 and step["locale"] == "zh-TW"
