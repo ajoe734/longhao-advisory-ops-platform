@@ -180,7 +180,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     repo.mkdir()
     output.mkdir()
     observed = []
-    active = receipt.probes(context["selected"])
+    active = receipt.active_probes(context["selected"])
     names = {p.command for p in active if p.world}
     assert {"people", "delivery", "refund", "reconciliation", "recovery"} <= names and "analytics" not in names
     batches = []
@@ -211,8 +211,8 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     failures = {"matching", *FAILURE_PROBES}
     commands = {}
     run.capture(repo, output, context, commands)
-    assert batches == [names - {"aml", "research", "profile", "compliance", "revenue"},
-                       {"profile"}, {"aml"}, {"research"}, {"compliance"}, {"revenue"}]
+    assert batches == [names - {"aml", "research", "profile", "compliance", "revenue", "journeys"},
+                       {"profile"}, {"aml"}, {"research"}, {"compliance"}, {"revenue"}, {"journeys"}]
     assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery") < observed.index("recovery")
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
@@ -235,7 +235,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     active = receipt.probes(selected)
     assert selected == list(rows) and active == list(receipt.PROBES.values())
     # These probes explicitly reject offline format samples as browser evidence.
-    browser_required = {"S00.2", "S18.3", "S15.2"}
+    browser_required = {"S00.2", "S18.3", "S15.2", *receipt.JOURNEYS}
     blocked = receipt.report(tmp_path, context, rows, selected, {}, "offline")
     for screen in browser_required:
         assert next(r for r in blocked["cases"] if r["case_id"] == screen)["result"] == "BLOCKED"

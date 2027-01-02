@@ -1,0 +1,125 @@
+// The existing runner starts the isolated workbench. Only read the originals
+// from that instance, including the mounted App's own requests after reload.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { release } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+
+async function ready(origin, binding) {
+  assert.match(origin, /^http:\/\/127\.0\.0\.1:[1-9]\d{3,4}$/);
+  assert.equal(new URL(origin).origin, origin);
+  for (let i = 0; i < 60; i++) {
+    const status = await fetch(origin + "/health/ready", { redirect: "error",
+      signal: AbortSignal.timeout(5000) }).catch(() => null);
+    if (!status) { await delay(250); continue; }
+    const info = await status.json();
+    assert.ok(info.status === "ready" && info.environment === "test" &&
+      info.loaded_modules === 14 && info.provider_mode === "synthetic");
+    const data = await (await fetch(origin + "/internal/platform/dev-identities", { redirect: "error" })).json();
+    assert.equal(data.tenant_id, binding.tenant_id);
+    return Object.fromEntries(data.items.map(row => [row.key, row]));
+  }
+  throw Error("synthetic fixture unavailable");
+}
+
+async function visit(browser, origin, folder, view, actor, key, trace) {
+  const width = 1440;
+  const context = await browser.newContext({ locale: "zh-TW", timezoneId: "Asia/Taipei",
+    viewport: { width, height: 900 }, serviceWorkers: "block", acceptDownloads: false });
+  const check = trace.journeys[key] = { view, steps: [], errors: 0 };
+  try {
+    await context.routeWebSocket("**/*", socket => socket.close());
+    await context.route("**/*", async route => {
+      const req = route.request();
+      try {
+        assert.equal(new URL(req.url()).origin, origin);
+        assert.equal(req.method(), "GET");
+        const result = await route.fetch({ maxRedirects: 0 });
+        assert.ok(result.status() < 300 || result.status() >= 400);
+        await route.fulfill({ response: result });
+      } catch {
+        check.errors++;
+        await route.abort().catch(() => {});
+      }
+    });
+    const page = await context.newPage();
+    page.on("pageerror", () => check.errors++);
+    page.setDefaultTimeout(12000);
+    for (const phase of ["navigate", "reload"]) {
+      const [res] = await Promise.all([
+        page.waitForResponse(async r => r.url() === origin + view.path &&
+          (await r.request().allHeaders()).authorization === actor.authorization),
+        phase === "navigate" ? page.goto(origin + view.entry) : page.reload(),
+      ]);
+      const headers = res.headers();
+      const http = { actor: actor.key, actor_id: actor.actor_id, method: res.request().method(),
+        path: view.path, status: res.status(), etag: headers.etag ?? null,
+        correlation: headers["x-correlation-id"], body: await res.json() };
+      const step = { phase, http, entry: page.url().slice(origin.length) };
+      check.steps.push(step);
+      assert.equal(http.status, 200);
+      assert.equal(step.entry, view.entry);
+      assert.equal(await page.locator(".identity select").inputValue(), actor.key);
+      assert.ok(JSON.stringify(http.body).includes(view.ref));
+      const screen = page.locator(".screen").first();
+      await screen.waitFor();
+      if (key === "E2E-02") await screen.locator("summary").first().press("Enter");
+      if (key === "E2E-05") await screen.getByRole("heading", { name: "退款 " + view.ref, exact: true }).waitFor();
+      await page.keyboard.press("Tab");
+      Object.assign(step, await page.evaluate(async () => ({
+        width: innerWidth, height: innerHeight, locale: navigator.language,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        navigation: performance.getEntriesByType("navigation")[0].type,
+        focus: document.activeElement.tagName,
+        brands: (await navigator.userAgentData.getHighEntropyValues(["fullVersionList"])).fullVersionList,
+      })));
+      assert.equal(step.navigation, phase);
+      assert.notEqual(step.focus, "BODY");
+      step.brand = trace.headed ? "Microsoft Edge" : "Google Chrome";
+      step.version = step.brands.find(b => b.brand === step.brand).version;
+      delete step.brands;
+      await page.evaluate(() => document.fonts.ready);
+      const image = await page.screenshot({ path: join(folder, key + "-" + phase + ".png") });
+      step.sha256 = createHash("sha256").update(image).digest("hex");
+      assert.equal(check.errors, 0);
+    }
+  } catch (error) {
+    check.failure = error.name === "TimeoutError" ? "timeout" : "interaction";
+  } finally {
+    await context.close();
+  }
+}
+
+async function main(origin, folder) {
+  const load = createRequire(resolve("apps/admin/package.json"));
+  assert.equal(load("playwright/package.json").version, load("./package.json").devDependencies.playwright);
+  const { chromium } = load("playwright");
+  if (origin === "--preflight") return;
+  const { binding } = JSON.parse(readFileSync(0, "utf8"));
+  assert.equal(binding.product_sha, binding.tool_sha);
+  const views = JSON.parse(readFileSync("journey-subjects.json", "utf8"));
+  const actors = await ready(origin, binding);
+  const headed = binding.channel === "msedge";
+  if (headed) assert.equal(process.platform, "win32");
+  const trace = { binding, platform: process.platform, os_version: release(), headed, journeys: {} };
+  const browser = await chromium.launch({ channel: binding.channel, headless: !headed, args: ["--no-proxy-server"] });
+  try {
+    for (const [key, view] of Object.entries(views)) {
+      assert.match(key, /^E2E-0[1-7]$/);
+      assert.ok(binding.selected.includes(key));
+      await visit(browser, origin, folder, view, actors[view.actor], key, trace);
+    }
+    if (Object.values(trace.journeys).some(row => row.failure)) process.exitCode = 1;
+    writeFileSync(join(folder, "journeys.json"), JSON.stringify(trace));
+  } finally {
+    await browser.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(...process.argv.slice(2)).catch(() => { console.error("Journey setup failed"); process.exitCode = 2; });
+}

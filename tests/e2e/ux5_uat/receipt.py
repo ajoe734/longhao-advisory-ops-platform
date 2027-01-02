@@ -95,7 +95,7 @@ def ledger(raw):
     require(len(flow["flows"]) == flow["normal_case_count"] == flow["flow_count"] == 89
             and sum(len(item["exception_cases"]) for item in flow["flows"]) == flow["exception_count"] == 199
             and len(screen["screens"]) == screen["screen_mode_count"] == 60 and PROBES.keys() <= rows.keys()
-            and len(ids) == 7 and len(rows) == 355, "incomplete ledger")
+            and ids == list(JOURNEYS) and len(rows) == 355, "incomplete ledger")
     return rows
 
 
@@ -121,7 +121,7 @@ def binding(product_sha, tool_sha, run_id, channel, negative):
     require(channel in ("chrome", "msedge") and type(negative) is bool, "invalid browser mode")
     raw = sources()
     paths = {HERE / name: (HERE / name).read_bytes()
-             for name in ("receipt.py", "run.py", "test_runner.py", *(p.script for p in PROBES.values()))}
+             for name in ("receipt.py", "run.py", "test_runner.py", "journeys.mjs", *(p.script for p in PROBES.values()))}
     paths.update({PLAN / name: data for name, data in raw.items()})
     for path, data in paths.items():
         expected = git("show", f"{tool_sha}:{path.relative_to(ROOT).as_posix()}")
@@ -165,10 +165,14 @@ def probes(selected):
     return [probe for key, probe in PROBES.items() if key in selected]
 
 
+def active_probes(selected):
+    return probes(selected) + ([JOURNEY_PROBE] if journey_nodes(selected) else [])
+
+
 def validate_selection(context, selected):
     require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
     require(context.get("selected", selected) == selected, "mixed selection")
-    if any(probe.same_revision for probe in probes(selected)):
+    if any(probe.same_revision for probe in active_probes(selected)):
         require(re.fullmatch("[a-f0-9]{40}", context["product_sha"]) and context["product_sha"] == context["tool_sha"]
                 and context.get("selected") == selected,
                 "probe requires the same revision and selection")
@@ -3045,7 +3049,7 @@ def report(folder, context, rows, selected, commands, problem=None):
     """Rebuild every row from the trusted catalog and the probe's raw observations."""
     require(selected and select(rows, selected) == selected, "invalid selection")
     validate_selection(context, selected)
-    active = probes(selected)
+    active = active_probes(selected)
     expected = (set(SETUP) | {p.command for p in active}) if active else set()
     require(set(commands) <= expected and all(type(c) is int for c in commands.values()),
             "invalid command log")
@@ -3077,12 +3081,16 @@ def report(folder, context, rows, selected, commands, problem=None):
 
     if refund_chain(selected):
         apply_refund_chain(folder, context, cases, problem)
+    journeys = [row for row in cases if row["case_id"] in JOURNEYS]
+    if journey_nodes(selected):
+        apply_journeys(folder, context, journeys, commands, problem)
     totals = {state: sum(row["result"] == state for row in cases)
               for state in ("PASS", "FAIL", "BLOCKED", "NOT_RUN")}
     # No registered probe grants a complete screen or acceptance pass.
     outcome = "FAIL" if totals["FAIL"] else "BLOCKED" if totals["BLOCKED"] else "PARTIAL"
     return dict(schema="UX5-UAT/1", binding=context, selected=selected, commands=commands, problem=problem,
-                cases=cases, totals=totals, coverage="PARTIAL", acceptance="NOT_RUN", result=outcome,
+                cases=cases, totals=totals, coverage="PARTIAL",
+                journeys={row["case_id"]: row["result"] for row in journeys}, acceptance="NOT_RUN", result=outcome,
                 exit_code={"PARTIAL": 0, "FAIL": 1, "BLOCKED": 2}[outcome])
 
 
@@ -3115,6 +3123,11 @@ def arguments(offline=False):
     selected = list(rows) if args.all else select(rows, args.case or [SCREEN])
     if not set(REFUND_CASES).isdisjoint(selected):
         selected.extend(key for key in REFUND_CHAIN[:2] if key not in selected)
+    if journey_nodes(selected):
+        design = "docs/ux-v5/text/E2E.txt"
+        expected = git("show", f"{args.tool_sha}:{design}")
+        require((ROOT / design).read_bytes() == expected and not (ROOT / design).is_symlink(), "modified journey design")
+        context["journey_design_sha256"] = digest(expected)
     context["selected"] = selected
     validate_selection(context, selected)
     return args, context, rows, selected
@@ -3133,5 +3146,44 @@ def main():
         return 2
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+
+# UX5-UAT W02. Each ordered operation is run only once even when several
+# journeys need its originals. A screen probe never supplies a journey node.
+JOURNEYS = {
+    "E2E-01": ("registration", "subscription", "matching"),
+    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery"),
+    "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund"),
+    "E2E-04": ("registration", "subscription", "matching", "research", "signature", "delivery", "service", "advisory"),
+    "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
+    "E2E-06": ("registration", "subscription", "control", "audit"),
+    "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
+               "delivery", "refund"),
+}
+NODE_ORDER = ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
+              "delivery", "service", "advisory", "control", "refund", "termination", "dispute", "audit")
+JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
+                      same_revision=True, world=True, fixture="journeys")
+
+
+def journey_nodes(selected):
+    needed = {name for key in selected for name in JOURNEYS.get(key, ())}
+    return [name for name in NODE_ORDER if name in needed]
+
+
+def journey_views(selected, ids):
+    views = {}
+    for key, actor, route, path, field in (
+        ("E2E-01", "cms-operator", "/customers/{}", "/customers/{}/360", "customer"),
+        ("E2E-02", "service-agent", "/publications/{}", "/publications?limit=50", "publication"),
+        ("E2E-03", "sales-supervisor", "/crm/opportunities/{}", "/crm/opportunities/{}", "opportunity"),
+        ("E2E-04", "service-agent", "/support/{}", "/service-cases/{}", "case"),
+        ("E2E-05", "finance-operator", "/finance/refunds/{}", "/finance/refunds/{}/impact", "full_refund"),
+        ("E2E-06", "aml-officer", "/aml/cases/{}", "/aml/cases/{}", "aml"),
+        ("E2E-07", "finance-operator", "/operations/jobs", "/operations/recovery", "refund"),
+    ):
+        if key in selected and field in ids:
+            ref = ids[field]
+            views[key] = dict(actor=actor, entry=f"/admin/?as={actor}#" + route.format(ref),
+                              path="/api/v1" + path.format(ref), ref=ref)
+    return views
+

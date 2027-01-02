@@ -1878,7 +1878,7 @@ def prepare(repo, context, commands, env):
             "--no-audit", "--no-fund", cwd=admin)
     execute("build", npm, "run", "build", cwd=admin)
     receipt.require((repo / "apps/admin/dist/index.html").is_file(), "missing admin build")
-    for probe in receipt.probes(context["selected"]):
+    for probe in receipt.active_probes(context["selected"]):
         execute("playwright", "node", receipt.HERE / probe.script, "--preflight")
 
 
@@ -1893,7 +1893,7 @@ def fixture_groups(selected):
     """Keep registry order, separating probes that must never run the common seed."""
     from itertools import groupby
 
-    for _, group in groupby(receipt.probes(selected), key=lambda probe: probe.fixture):
+    for _, group in groupby(receipt.active_probes(selected), key=lambda probe: probe.fixture):
         yield list(group)
 
 
@@ -1928,7 +1928,7 @@ def collect(folder, context, rows, selected):
     folder.mkdir(parents=True, exist_ok=False)
     commands = {}
     try:
-        if receipt.probes(selected):
+        if receipt.active_probes(selected):
             with tempfile.TemporaryDirectory(prefix="ux5-") as tmp:
                 repo = Path(tmp) / "product"
                 repo.mkdir()
@@ -1956,6 +1956,15 @@ def main():
 
 
 
+def journey_json(value):
+    """Never retain generated download, upload, checkout or redirect capabilities."""
+    if isinstance(value, list):
+        return [journey_json(v) for v in value]
+    if isinstance(value, dict):
+        return {key: journey_json(v) for key, v in value.items() if not key.endswith("_url")}
+    return value
+
+
 class JourneyWorld:
     """One workbench and one set of originals. No store setters or HTTP response fixtures."""
 
@@ -1966,7 +1975,8 @@ class JourneyWorld:
         self.nodes, self.browser, self.ids = {}, [], {}
         with earned_refund_window():
             self.app, _ = seeded_workbench(finance=True, journey=self)
-        (directory / "journey-subjects.json").write_text(json.dumps(self.ids), encoding="utf-8")
+        views = receipt.journey_views(self.binding["selected"], self.ids)
+        (directory / "journey-subjects.json").write_text(json.dumps(views), encoding="utf-8")
 
     def counters(self):
         # Count the committed records, not requests, including the provider's
@@ -1994,7 +2004,7 @@ class JourneyWorld:
                        request=receipt.decode(request.content) if request.content else None,
                        status=response.status_code, correlation=response.headers.get("x-correlation-id"),
                        etag=response.headers.get("etag"), replay=response.headers.get("idempotency-replayed"),
-                       body=response.json(), events=len(self.world.events))
+                       body=journey_json(response.json()), events=len(self.world.events))
             self.current["http"].append(row)
         return response
 
@@ -2324,7 +2334,9 @@ class JourneyWorld:
                          contract_id=self.ids["second"], publication_id=pub).body["id"]
         assigned = flow.to_adviser(s, case)
         path = "/service-cases/" + case
-        s.call(ANALYST, "POST", path + "/fulfillments", flow.explained(pub), etag=assigned.etag)
+        work = s.call(ANALYST, "POST", path + "/fulfillments", flow.explained(pub), etag=assigned.etag)
+        s.call("service-supervisor", "GET", path + "/costs")
+        flow.activity_costs(s, work.body, amount="1000")
         s.call("service-supervisor", "GET", path + "/costs")
 
     def refund(self):
