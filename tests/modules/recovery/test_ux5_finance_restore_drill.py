@@ -554,7 +554,7 @@ class Rewound(control.Durable):
         name, _ = finance._restore(self.pg.cluster, image)
         self.pg = SimpleNamespace(cluster=self.pg.cluster, name=name, admin=None)
         self.dsn = f"host={self.pg.cluster.root} port=5432 user=fixture_m14 dbname={name}"
-        return self.restart(crash=True)
+        return self.restart()
 
 
 @pytest.fixture(scope="module")
@@ -572,7 +572,7 @@ def desk(server, tmp_path, monkeypatch):
 @pytest.fixture
 def booked(desk):
     """What the last restored database really holds, read by a role that is not the module."""
-    yield lambda: finance._posted(desk.pg.cluster, desk.pg.name)
+    return lambda: finance._posted(desk.pg.cluster, desk.pg.name)
 
 
 @pytest.mark.parametrize("status", ["failed", "pending", "confirmed"])

@@ -2016,9 +2016,8 @@ def test_a_refused_command_that_changed_nothing_leaves_its_key_free(desk):
 
 def check_an_attested_key_after_the_mode(s, approval, decision):
     """``approval``: only to look up, to pay but restored, or to pay and still known to be submitted."""
-    refund, draft, pending = _pending(s)
-    if approval == "lookup":
-        pending = s.save()
+    refund, draft, _ = _pending(s)
+    pending = s.save()
     assert decide(s, refund) == "approved"
     approved = s.save()
     _dropped(s, refund, "provider-a")
@@ -2067,7 +2066,8 @@ def test_an_attested_key_goes_back_to_its_reviewer_once_lookup_only_mode_ends(de
 
 def check_an_unknown_result_after_the_mode(s):
     """No answer is not a proof, in the mode or after it. The provider's word about the key is."""
-    refund, draft, pending = _pending(s)
+    refund, draft, _ = _pending(s)
+    pending = s.save()
     assert decide(s, refund) == "approved"
     _dropped(s, refund, "provider-a")
     s.rewind(pending)
