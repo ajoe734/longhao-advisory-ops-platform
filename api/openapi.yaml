@@ -6830,10 +6830,30 @@ paths:
           type: string
           maxLength: 80
         description: 只允許該資源已定義state；不允許任意SQL語法。
+      - in: query
+        name: publication_id
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - in: query
+        name: customer_id
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - in: query
+        name: check_delivery_id
+        required: false
+        schema:
+          type: string
+          format: uuid
       x-module: M09
       x-allowed-roles:
       - service_agent
       - delivery_operator
+      - delivery_supervisor
+      - sales
       x-resource-ownership: tenant_and_scope
       x-audit-action: m09.list_deliveries
       x-idempotency-required: false
@@ -32388,6 +32408,44 @@ components:
           anyOf:
           - type: string
             maxLength: 100
+          - type: 'null'
+        link_status:
+          type: string
+          enum:
+          - readable
+          - unreadable
+          - not_entitled
+          - withdrawn
+          - corrected
+          - revoked
+          - changed
+          - unavailable
+        link_check_available: *id002
+        adoption_status:
+          type: string
+          enum:
+          - unknown
+          - adopted
+          - not_adopted
+        purpose:
+          type: string
+          enum:
+          - service
+          - marketing
+          - corrected_notice
+          - withdrawn_notice
+        report_version_id: *id001
+        publication_state:
+          anyOf:
+          - type: string
+            enum:
+            - published
+            - withdrawn
+            - corrected
+          - type: 'null'
+        correction_publication_id:
+          anyOf:
+          - *id001
           - type: 'null'
         entitlement_id: *id001
         entitlement_version:

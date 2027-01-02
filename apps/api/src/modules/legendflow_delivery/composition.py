@@ -18,6 +18,7 @@ from .ports import (
     ChannelProofPort,
     ChannelSendPort,
     EntitlementPort,
+    HistoryAuthority,
     IntegrationKeyPort,
     PublicationPort,
     PublicationRecipientPort,
@@ -100,6 +101,7 @@ class M09Host:
     publisher: "EventPublisherPort | None" = None
 
     clock: Callable[[], datetime] = utc_now
+    history_authority: HistoryAuthority | None = None
 
     def _validate_repository(self, environment: str) -> None:
         if environment not in {"production", "test"}:
@@ -121,6 +123,8 @@ class M09Host:
             require_trusted(self.channel_proof, "verify")
             require_trusted(self.channel_send, "send", "lookup")
             require_trusted(self.integration_keys, "resolve")
+            if self.history_authority is not None:
+                require_trusted(self.history_authority, "resolve")
         return LegendflowDeliveryService(
             self.repository,
             publications=self.publications,
@@ -131,7 +135,7 @@ class M09Host:
             channel_send=self.channel_send,
             integration_keys=self.integration_keys,
             hmac_key=self.hmac_key,
-            environment=environment, clock=self.clock,
+            environment=environment, clock=self.clock, history_authority=self.history_authority,
         )
 
     def router(self, context_resolver, *, environment: str = "production"):

@@ -395,7 +395,7 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
   if (!id) {
     return <><ActionError error={error} /><PublicationMonitor
       state={list} onReload={reloadList} onWithdraw={withdraw}
-      onDeliveries={identity?.roles.includes("service_agent") ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
+      onDeliveries={identity?.roles.some(role => ["service_agent", "delivery_operator", "delivery_supervisor"].includes(role)) ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
       onOpenReportVersion={(versionId) => navigate(`/report-versions/${encodeURIComponent(versionId)}/sign`)}
       onLinkCorrection={(publication) => navigate(`/publications/${publication.id}`)}
     /></>;
@@ -423,6 +423,7 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
   const params = new URLSearchParams(search);
   const publication = params.get("publication");
   const original = params.get("delivery");
+  const customer = params.get("customer_id");
   const [member, setMember] = useState("");
   const [filter, setFilter] = useState("");
   const [selectedId, setSelectedId] = useState(original);
@@ -435,7 +436,7 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
   useEffect(() => {
     let live = true;
     setUpdating(true);
-    api.listDeliveries(publication, original).then(page => {
+    api.listDeliveries(publication, original, customer).then(page => {
       if (!live) return;
       setState(original && !page.items.length
         ? { kind: "empty", message: "目前查無這筆交付，請返回原工作清單確認。" }
@@ -451,7 +452,7 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
       });
     }).finally(() => { if (live) setUpdating(false); });
     return () => { live = false; };
-  }, [api, original, publication, revision, refresh]);
+  }, [api, original, publication, customer, revision, refresh]);
 
   const page = state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
   const members = page?.items.filter(row => row.customer_id.toLowerCase().startsWith(member.trim().toLowerCase())) ?? [];
@@ -491,7 +492,7 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
       attempts={attempts} selected={selected} onReload={reload} onSelect={row => setSelectedId(row.id)}
       onClear={() => { setMember(""); setFilter(""); setSelectedId(original); }} />
     {selected && <RedriveReconciliation key={JSON.stringify([recoveryKey(selected), selected.version, selected.dead_letter?.event_id])}
-      delivery={selected} reportVersion={reportVersion} attempt={attempts.get(recoveryKey(selected))}
+      delivery={selected} reportVersion={selected.report_version_id ?? reportVersion} attempt={attempts.get(recoveryKey(selected))}
       api={api} stale={updating || state.kind !== "ready"} onReload={reload} />}
   </>;
 }

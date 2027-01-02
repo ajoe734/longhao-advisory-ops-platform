@@ -1741,7 +1741,9 @@
     "summary": "逐客戶、逐渠道投遞狀態查詢",
     "roles": [
       "service_agent",
-      "delivery_operator"
+      "delivery_operator",
+      "delivery_supervisor",
+      "sales"
     ],
     "auth": "staff",
     "status": 200,
