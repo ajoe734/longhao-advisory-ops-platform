@@ -2219,6 +2219,8 @@ class JourneyWorld:
             "next_action": "客戶自行申辦", "next_action_due_at": iso(now + timedelta(days=1)),
             "outcome": "proposal_requested"}, recommended.etag)
         self.ids["activity"] = activity.body["id"]
+        path = "/pricing/workspaces/" + self.ids["opportunity"]
+        s.call(seller, "GET", path, expect=(200, 404, 503))
 
     def checkout(self, model):
         from datetime import datetime, timezone
@@ -2537,6 +2539,40 @@ class JourneyWorld:
         s.call("service-supervisor", "GET", path + "/costs")
         flow.resolve(s, case, flow.phone_notice(s, case), persona=ANALYST)
         detail(s, case)
+
+    def complaint(self):
+        from qa.test_ux_v4_service import AGENT, SUPERVISOR, detail, handoff
+        from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
+
+        s = self.s
+        case = flow.complain(s, self.primary)["id"]
+        route = f"/service-cases/{case}/resolution"
+        handoff(s, case, detail(s, case).etag, "service_supervisor", s.asset("合成申訴證據").asset_id,
+                target=s.actor(SUPERVISOR))
+        reply = flow.send_reply(s, case, "status")
+        claimed = s.asset("合成未經通路證實的截圖").asset_id
+        etag = detail(s, case).etag
+        s.call(AGENT, "POST", route, flow.closing(claimed), etag=etag, expect=(403,))
+        s.call(SUPERVISOR, "POST", route, flow.closing(claimed), etag=etag, expect=(409,))
+        flow.resolve(s, case, flow.delivery_receipt(s, reply), persona=SUPERVISOR)
+        detail(s, case)
+
+    def withdrawal(self):
+        s = self.s
+        path = "/publications/" + self.ids["publication"]
+        original = s.call("analyst", "GET", path)
+        request = dict(reason_code="material_error", evidence_asset_id=s.asset("合成撤回證據").asset_id,
+                       notify_recipients=True, notice_template_version="notice-v1")
+        s.call("analyst", "POST", path + "/withdrawal", request, etag=original.etag, expect=(403,))
+        key = str(uuid4())
+        for _ in range(2):
+            s.call("compliance-supervisor", "POST", path + "/withdrawal", request, etag=original.etag, key=key)
+            s.call("analyst", "GET", path)
+        self.world.tick()
+        s.call("delivery-operator", "GET", "/deliveries")
+        for actor in ("member-a", "member-b"):
+            s.call(actor, "GET", f'/member/reports/{self.ids["report"]}/access', expect=(403,))
+            s.call(actor, "GET", "/member/feed")
 
     def refund(self):
         from qa.test_ux_v4_finance import refund_body

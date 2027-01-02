@@ -3150,10 +3150,10 @@ def main():
 # UX5-UAT W02. Each ordered operation is run only once even when several
 # journeys need its originals. A screen probe never supplies a journey node.
 JOURNEYS = {
-    "E2E-01": ("registration", "subscription", "matching"),
-    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery", "common_access"),
+    "E2E-01": ("registration", "subscription", "matching", "screening", "control"),
+    "E2E-02": ("registration", "subscription", "matching", "research", "signature", "delivery", "common_access", "withdrawal"),
     "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "contribution"),
-    "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature", "delivery", "service", "advisory"),
+    "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature", "delivery", "service", "advisory", "complaint"),
     "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
     "E2E-06": ("registration", "subscription", "screening", "control", "material", "departure", "audit"),
     "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
@@ -3161,9 +3161,9 @@ JOURNEYS = {
 }
 # A successful node has a closed transcript, including rejected commands and
 # independent readbacks. Refund adds two POSTs per original commission adjustment.
-EXCHANGES = dict(registration=25, opportunity=20, subscription=39, revenue=20, matching=48,
+EXCHANGES = dict(registration=25, opportunity=21, subscription=39, revenue=20, matching=48,
                  advice_request=10, research=49, signature=10, delivery=16, common_access=36,
-                 service=45, advisory=9, screening=13, control=26,
+                 service=45, advisory=9, complaint=16, withdrawal=11, screening=13, control=26,
                  refund=32, contribution=5, termination=26, dispute=6, material=13, departure=10, audit=16)
 NODE_ORDER = tuple(EXCHANGES)
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
