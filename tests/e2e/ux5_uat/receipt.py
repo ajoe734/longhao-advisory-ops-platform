@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
+from functools import cache
 import hashlib
 import json
 from pathlib import Path
@@ -3613,6 +3614,31 @@ NODE_EFFECTS = {
 }
 
 
+@cache
+def journey_registry(sha):
+    """Use the producer contracts from the pinned product, including during offline replay."""
+    return {row["event_type"]: row for row in decode(git("show", f"{sha}:events/registry.json"))}
+
+
+# Same aggregate aliases as scripts/validate_contracts.py, plus M13 fulfillment.
+EVENT_SUBJECT = {
+    "kyc_submission": "submission_id", "suitability_assessment": "assessment_id",
+    "aml_case": "case_id", "business_clearance": "clearance_id", "research_candidate": "candidate_id",
+    "maintenance_assignment": "assignment_id", "commission_run": "run_id",
+    "commission_adjustment": "adjustment_id", "service_case": "case_id", "service_response": "response_id",
+    "service_fulfillment": "fulfillment_id", "revenue_recognition": "recognition_id",
+}
+
+COMMAND_SUFFIX = {
+    "kyc.decision_recorded": "decision-recorded", "suitability.assessed": "assessed",
+    "report.version_frozen": "version-frozen", "report.signature_verified": "signature-verified",
+    "publication.corrected": "corrected", "publication.withdrawn": "withdrawn",
+    "commission.run_approved": "run-approved", "commission.adjustment_recorded": "adjustment-recorded",
+    "support.case_opened": "case-opened", "support.case_escalated": "case-escalated",
+    "support.case_resolved": "case-resolved", "support.service_fulfilled": "fulfilled",
+}
+
+
 class JourneyEvidence:
     """Recompute joins from the HTTP transcript, not a submitted pass flag."""
 
@@ -3656,6 +3682,11 @@ class JourneyEvidence:
                 and len(events) == previous["events"] == len({e["event_id"] for e in events})
                 and all(e["tenant_id"] == TENANT and e["aggregate_id"] and e["aggregate_version"] > 0
                         and e["correlation_id"] for e in events), "missing, mixed or duplicate events")
+        self.registry = journey_registry(context["product_sha"])
+        self.outbox = world["outbox"]
+        require(self.outbox.keys() == JOURNEY_RECORDS.keys()
+                and all(len(records) == previous[module + ".outbox"] for module, records in self.outbox.items()),
+                "incomplete producer outbox")
 
     def rows(self, path, method=None):
         return [r for r in self.node["http"] if r["path"] == path and (not method or r["method"] == method)]
@@ -3688,6 +3719,103 @@ class JourneyEvidence:
                 "wrong producer or event multiplicity")
         require(len(events) == len({(e["event_type"], e["aggregate_id"], e["aggregate_version"]) for e in events}),
                 "repeated business event")
+
+    def check_events(self, name):
+        events = self.world["events"]
+        cursor = self.node["before"]["events"]
+        # Producers have separate outboxes. M01 and M02 both emit for the same application.
+        def stream(e):
+            return e["producer"], e["aggregate_type"], e["aggregate_id"]
+
+        positions = Counter(stream(e) for e in events[:cursor])
+        keys = {(e["producer"], e["idempotency_key"]) for e in events[:cursor]}
+        for row in self.node["http"]:
+            end = row["events"]
+            require(type(end) is int, "invalid event position")
+            for event in events[cursor:end]:
+                kind, producer = event["event_type"], event["producer"]
+                contract = self.registry[kind]
+                subject, aggregate = event["aggregate_id"], event["aggregate_type"]
+                payload = event["payload"]
+                if aggregate == "portfolio_matching":
+                    # M03 keys its workspace by customer, omitted from the activity payload.
+                    expected = self.ids["reader" if name == "common_access" else "customer"]
+                else:
+                    expected = payload[EVENT_SUBJECT.get(aggregate, aggregate + "_id")]
+                positions[stream(event)] += 1
+                key = (producer, event["idempotency_key"])
+                require(all(event[k] == contract[k] for k in
+                            ("schema_version", "producer", "aggregate_type", "classification"))
+                        and all(str(UUID(event[k])) == event[k] for k in ("event_id", "aggregate_id", "correlation_id"))
+                        and subject == expected and event["payload_sha256"] == canonical(payload)
+                        and type(event["aggregate_version"]) is int
+                        and same(event["sequence_no"], positions[stream(event)])
+                        and isinstance(key[1], str) and key[1] and key not in keys
+                        and self.outbox[producer].get(event["event_id"]) == canonical(event),
+                        "invalid outbox event " + kind)
+                keys.add(key)
+                require(200 <= row["status"] < 300 and row["replay"] != "true"
+                        and (row["method"] == "POST" or kind == "portfolio_matching.action_recorded"),
+                        "effect on a read, rejection or replay")
+                self.event_origin(name, event, row)
+            cursor = end
+        require(cursor == self.node["after"]["events"], "events without a triggering exchange")
+
+    def event_origin(self, name, event, row):
+        """Bind emitted facts to their command, callback or upstream fact within this node."""
+        kind, producer, payload = event["event_type"], event["producer"], event["payload"]
+        subject, key, cause = event["aggregate_id"], event["idempotency_key"], event["causation_id"]
+        request, body, command = row["request"], row["body"], row["key"]
+        customer = self.ids["reader" if name == "common_access" else "customer"]
+        if "customer_id" in payload and kind != "crm.opportunity_changed":
+            require(payload["customer_id"] == customer, "wrong event customer " + kind)
+
+        if kind == "support.case_opened" and name == "annual":
+            signal, = body["decisions"]
+            require(cause == signal["signal_id"] and key == f"annual-{cause}:case-opened", "wrong annual intake")
+        elif kind in COMMAND_SUFFIX:
+            require(key == f"{command}:{COMMAND_SUFFIX[kind]}" and cause is None
+                    and (subject == request["report_version_id"] if kind == "report.signature_verified"
+                         else subject == body["id"]), "wrong command origin " + kind)
+        elif kind == "application.created":
+            require(event["correlation_id"] == row["correlation"] and subject == body["application_id"]
+                    and body["package_version_id"] == payload["package_version_id"], "wrong application origin")
+        elif producer == "M02":
+            require(key == f'm02:{event["aggregate_type"]}:{subject}:{event["sequence_no"]}', "wrong contract event key")
+        elif producer == "M04":
+            require(key == f"{command}:{kind}:{subject}" and event["correlation_id"] == row["correlation"],
+                    "wrong screening origin")
+        elif kind == "publication.created":
+            signature = self.event("report.signature_verified", report_version_id=payload["report_version_id"])
+            require(cause == signature["event_id"] and event["correlation_id"] == signature["correlation_id"]
+                    and all(payload[k] == signature["payload"][k] for k in
+                            ("signature_id", "bundle_manifest_sha256", "valid_until")), "wrong publication origin")
+        elif kind == "delivery.status_changed":
+            if payload["state"] == "queued":
+                trigger = "publication.created" if row["path"] == "/webhooks/analyst-signatures" else "publication.corrected"
+                publication = self.event(trigger, publication_id=payload["publication_id"])
+                require(cause == publication["event_id"] and event["correlation_id"] == publication["correlation_id"],
+                        "wrong delivery origin")
+            else:
+                require(cause is None and key == f'status-changed:{subject}:{event["aggregate_version"]}',
+                        "wrong delivery transition")
+        elif producer == "M11" and name == "common_access":
+            contract = self.event("contract.effective", customer_id=customer)
+            require(cause == contract["event_id"] and event["correlation_id"] == contract["correlation_id"],
+                    "wrong pool entry origin")
+        elif kind == "support.response_status_changed":
+            suffix = "response-queued" if payload["state"] == "queued" else "receipt-" + request["event_id"]
+            require(key == f"{command}:{suffix}", "wrong response origin")
+        elif producer == "M14":
+            suffix = {"finance.payment_confirmed": "payment-confirmed", "finance.refund_confirmed": "refund-confirmed",
+                      "finance.revenue_recognized": subject}[kind]
+            require(key == canonical([f"{command}:{suffix}", subject, event["sequence_no"]]),
+                    "wrong financial event key")
+
+        if kind in ("delivery.status_changed", "support.response_status_changed") and payload["receipt_id"]:
+            require(payload["receipt_id"] == body["receipt_id"] and payload["state"] == request["provider_status"]
+                    and subject == request[EVENT_SUBJECT.get(event["aggregate_type"], "delivery_id")]
+                    and event["correlation_id"] == body["correlation_id"], "wrong delivery receipt")
 
     def check_http(self, name):
         plan = HTTP_PLAN[name]
@@ -3724,6 +3852,7 @@ class JourneyEvidence:
         self.node = self.nodes[name]
         self.delta(name)
         self.check_http(name)
+        self.check_events(name)
         if name in CHALLENGES:
             self.sent, self.final = validate_challenge(name, self.node, self.ids)
         if name in ("matching", "subscription"):
@@ -4057,6 +4186,9 @@ class JourneyEvidence:
         publication = self.one("/publications/" + pub)["body"]
         signature = self.event("report.signature_verified", report_version_id=report)
         published = self.event("publication.created", report_version_id=report, publication_id=pub)
+        self.publication_origin(signature, published, callback, publication)
+        queued = self.event("delivery.status_changed", publication_id=pub, state="queued")
+        require(queued["idempotency_key"] == "dispatch:" + self.node["sends"][0], "wrong channel dispatch key")
         frozen = self.nodes["research"]["http"][-2]["body"]
         for k in ("report_content_sha256", "bundle_manifest_sha256"):
             require(frozen[k] == original["request"][k] == callback["request"][k] == signature["payload"][k]
@@ -4080,6 +4212,17 @@ class JourneyEvidence:
                 and publication["state"] == "published" and publication["recipient_count"] == 1
                 and len(self.node["sends"]) == 1, "wrong signature, publication or dispatch")
 
+    def publication_origin(self, signature, published, callback, publication):
+        signed = signature["payload"]
+        require(callback["request"]["event_id"] == callback["body"]["event_id"]
+                and all(signed[k] == callback["request"][k] for k in
+                        ("report_version_id", "report_content_sha256", "bundle_manifest_sha256", "signed_file_sha256"))
+                and signature["event_id"] == publication["created_from_signature_event_id"]
+                and published["aggregate_id"] == publication["id"]
+                and all(published["payload"][k] == publication[k] for k in
+                        ("report_version_id", "signature_id", "bundle_manifest_sha256", "audience_snapshot_id", "valid_until")),
+                "wrong signed publication snapshot")
+
     def delivery(self):
         identifier, report, pub = self.ids["delivery"], self.ids["report"], self.ids["publication"]
         path = f"/operations/recovery/{identifier}"
@@ -4091,6 +4234,8 @@ class JourneyEvidence:
         feed, = self.one("/member/feed")["body"]["items"]
         access, denied = self.rows(f"/member/reports/{report}/access")
         messages = [r["body"]["items"][0] for r in self.rows("/deliveries")]
+        for state in ("accepted", "sent", "delivered"):
+            self.event("delivery.status_changed", delivery_id=identifier, publication_id=pub, state=state)
         require([r["request"]["action"] for r in lookups] == ["query_original", "handoff", "query_original", "query_original"]
                 and [r["state"] for r in snapshots] == ["unknown", "unknown", "succeeded"]
                 and all(r["lookup_key_sha256"] == digest(key.encode()) and r["related_id"] == pub
@@ -4113,6 +4258,7 @@ class JourneyEvidence:
         case, = [r for r in queue["body"]["items"] if r["service_origin"] == "annual_review"]
         path = "/service-cases/" + case["id"]
         opened, booked, closed = [r["body"] for r in self.rows(path + "/annual-review")]
+        self.event("support.case_opened", case_id=case["id"], customer_id=self.ids["customer"])
         work = self.one(path + "/fulfillments", "POST")["body"]
         require(source["reason"] == "annual_review_received" and source["opportunity_id"] is None
                 and source["signal_id"] == opened["event_id"] and source["customer_id"] == self.ids["customer"]
@@ -4276,6 +4422,12 @@ class JourneyEvidence:
         old, = self.rows(f'/member/reports/{self.ids["report"]}/access')
         signature = self.event("report.signature_verified", report_version_id=version["id"])
         published = self.event("publication.created", publication_id=new, report_version_id=version["id"])
+        # The next node reads the new publication before requesting its withdrawal.
+        self.publication_origin(signature, published, callback, self.nodes["withdrawal"]["http"][0]["body"])
+        for message in (notice, replacement):
+            for state in ("queued", "accepted"):
+                self.event("delivery.status_changed", publication_id=message["publication_id"],
+                           delivery_id=message["id"], state=state)
         self.event("publication.corrected", publication_id=pub, replacement_publication_id=new,
                    replacement_report_version_id=version["id"])
         require(version["id"] == self.ids["corrected_report"] and callback["body"]["status"] == "accepted"
@@ -4369,7 +4521,10 @@ class JourneyEvidence:
         self.callbacks("refunds", "finance.refund_confirmed", refund_id=identifier, contract_id=contract,
                        original_payment_id=payment)
         impact, replay = [r["body"] for r in self.rows(path + "/impact")[-2:]]
-        require(same(impact, replay) and impact["refund"]["id"] == identifier
+        confirmed = self.event("finance.refund_confirmed", refund_id=identifier,
+                               allocation_snapshot_id=impact["allocation_snapshot_id"])
+        require(confirmed["aggregate_version"] == impact["refund"]["version"]
+                and same(impact, replay) and impact["refund"]["id"] == identifier
                 and impact["refund"]["original_payment_id"] == payment and impact["refund"]["contract_id"] == contract
                 and impact["refund"]["customer_id"] == self.ids["customer"] and impact["journal"]["source_id"] == identifier,
                 "wrong refund receipt or journal")

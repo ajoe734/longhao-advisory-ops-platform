@@ -2113,6 +2113,12 @@ class JourneyWorld:
             for name in receipt.journey_nodes(self.binding["selected"]):
                 self.node(name, getattr(self, name))
         self.events = json.loads(json.dumps(list(world.events), default=str))
+        # Read committed envelopes independently of SyntheticWorld.relay's delivery log.
+        self.outbox = {
+            module: world.modules[module].repository.read(lambda state: {
+                str(event.event_id): receipt.canonical(event.envelope()) for event in state.outbox.values()
+            }) for module in receipt.JOURNEY_RECORDS
+        }
         self.failures = len(world.failures)
 
     def foreign(self, actor, path):
@@ -2931,7 +2937,7 @@ class JourneyWorld:
 
     def evidence(self, binding):
         receipt.require(receipt.same(binding, self.binding), "changed journey binding")
-        world = dict(binding=binding, ids=self.ids, events=self.events, nodes=self.nodes,
+        world = dict(binding=binding, ids=self.ids, events=self.events, outbox=self.outbox, nodes=self.nodes,
                      failures=self.failures, browser=self.browser)
         world["violations"] = receipt.journey_checks(binding, world)
         return world

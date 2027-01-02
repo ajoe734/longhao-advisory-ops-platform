@@ -418,7 +418,9 @@ def extra_effect(world, name, field, event_type=None):
     if event_type:
         end = target["after"]["events"]
         event = next(r for r in world["events"][target["before"]["events"]:end] if r["event_type"] == event_type)
-        world["events"].insert(end, dict(event, event_id=str(uuid4())))
+        duplicate = dict(event, event_id=str(uuid4()))
+        world["events"].insert(end, duplicate)
+        world["outbox"][event["producer"]][duplicate["event_id"]] = receipt.canonical(duplicate)
         field = event["producer"] + ".outbox"
 
     def increment(counts):
@@ -539,14 +541,36 @@ def test_event_source_at_constant_total(sample, name, kind, field):
     else:
         event["payload"][field] = str(uuid4())
         event["payload_sha256"] = receipt.canonical(event["payload"])
-    if "outbox" in world:
-        world["outbox"][event["producer"]][event["event_id"]] = receipt.canonical(event)
+    world["outbox"][event["producer"]][event["event_id"]] = receipt.canonical(event)
     pin = write_json(path, world)
     for case in data["cases"]:
         if "journeys-world.json" in case["evidence"]:
             case["evidence"]["journeys-world.json"] = pin
     with pytest.raises(ValueError, match="journey validation differs"):
         validate(folder, ctx, rows, selected, data)
+
+
+@pytest.mark.parametrize("field", ["aggregate_id", "payload_sha256", "sequence_no"])
+def test_each_event_source(source, field):
+    for name, node in source.nodes.items():
+        for event in source.world["events"][node["before"]["events"]:node["after"]["events"]]:
+            value = {"aggregate_id": str(uuid4()), "payload_sha256": "0" * 64, "sequence_no": event["sequence_no"] + 1}
+            with patch.dict(event, {field: value[field]}), patch.dict(source.outbox[event["producer"]],
+                    {event["event_id"]: receipt.canonical(event)}):
+                with pytest.raises(ValueError, match="invalid outbox event"):
+                    source.check(name)
+
+
+def test_relay_must_match_committed_envelope(sample):
+    folder, ctx, *_ = sample
+    path = folder / "journeys-world.json"
+    world = receipt.decode(path.read_bytes())
+    event = next(e for e in world["events"] if e["event_type"] == "finance.payment_confirmed")
+    event["event_id"] = str(uuid4())
+    assert "subscription" in receipt.journey_checks(ctx, world)
+    write_json(path, world)
+    with pytest.raises(ValueError, match="journey validation differs"):
+        validate(*sample)
 
 
 @pytest.mark.parametrize("name", receipt.NODE_ORDER)
