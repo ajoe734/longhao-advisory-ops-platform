@@ -2099,6 +2099,7 @@ class JourneyWorld:
 
     def registration(self):
         h = self.h
+        h.call("entitlement-service", "GET", "/compliance/service-gates")
         h.seed_configuration()
         customer = self.ids["customer"] = h.create_customer("member-a", "合成驗收甲", "+886900000516")
         rid = self.ids["registration"] = str(uuid4())
@@ -2248,6 +2249,7 @@ class JourneyWorld:
         from qa.test_ux_v5_decision import (handed_off, SUPERVISOR, confirm, isolate, read, refuse, commit,
                                              fresh_evidence, review_path)
         from qa.test_ux_v5_research import Desk
+        from tests.modules.research.test_ux5_review_subflow_behavior import approve_both_reviews, revise
 
         client = self.s.client
         accepted, assignment = handed_off(client, self.world, self.event)
@@ -2273,10 +2275,12 @@ class JourneyWorld:
         commit(client, self.world, record, "adopt_version", SUPERVISOR, reason="核對原始資料與更正內容")
         ready = workspace(client, path)
         upload(client, path, ready, text, base=draft["id"])
-        revision = upload(client, path, ready, "合成估值 145。補入流動性風險及依據。", base=draft["id"])
+        revision = revise(client, path, ready, "合成估值 145。補入流動性風險及依據。",
+                          base=draft["id"], key=str(uuid4()))
         upload(client, path, ready, "過時修訂", base=draft["id"])
         current = revision.json()["versions"][0]
-        scoped = desk.scope(path, current, desk.approve(path, current),
+        checked = approve_both_reviews(client, path, current, key_prefix=str(uuid4()))
+        scoped = desk.scope(path, current, checked,
                             f"【{code}】{self.ids['portfolio']} 合成對客訊號", audience_policy=dict(
             policy_id=str(uuid4()), policy_version="v5-audience-1", service_codes=[MODEL_SIGNAL_SUBSCRIPTION],
             restriction_policy_version="v5-restriction-1"))
