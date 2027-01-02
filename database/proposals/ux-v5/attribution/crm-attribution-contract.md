@@ -1,5 +1,7 @@
 # UC-12 CRM 契約增量提案
 
+> 2027-01-02 起由 [contract-integration.md](contract-integration.md) 接續。M10 已移除 `attribution_preview()`，下列欄位由 HTTP 直接提供，「現行公開邊界」一節不再適用。正式契約仍待整合。
+
 UX5-ATTRIBUTION-DEV-16 交回 UX5-ATTRIBUTION，由契約負責人整合至 api/build_contracts.py、OpenAPI、事件與產生型別。以下是本機 M10 服務的輸入與輸出。只有服務層明確呼叫 `attribution_preview()` 才可使用下列增量。此物件共用儲存、時鐘來源、授權、版本檢查、稽核與收據，命令仍會寫入。沒有對應的 HTTP 參數或標頭。沿用原路徑、既有必填欄位及錯誤格式，未列出的欄位不變。未變更正式 migration。
 
 ## 現行公開邊界
