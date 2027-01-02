@@ -381,3 +381,66 @@ E   assert 403 == 200
 - M08 `5c10092e` 的 `m08` 240 過。M09 `f5d152a5` 起分組 `m09_pg` 170 過、`m09_uc` 14 過（含 UC-08 十三案）、`m09_rest` 231 過，含 H 共 432，均退出 0、無略過。`866b7187` 的 `g18` 4 過 22 未選，`v4` 2 過。`integration_final` 1 過 49 未選。FastAPI、Starlette 有棄用警告。
 - C `866b7187` 重產 726 schemas、338 paths、374 operations、84 events、374 fixtures。驗證 682 正例及 691 反例，SQL 14 檔、文件 264 案追溯，全退出 0。無額外產物。SQL 語法檢查不涵蓋本提案的實際資料行為，另見 B 與 H。
 - U `old-delivery`、`old-layout` 是修正前失敗輸出。`872f098e` 的 `build_final`、`delivery_final`、`dom_final` 皆退出 0，建置有既有分塊大於 500 kB 提示。DOM 62 過、0 敗、3 略過，無實機瀏覽器證據。
+
+### PR #798 完整檢查退回後的修復
+
+2027-01-02，基準 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`，原候選
+`43508163ec2a03d54be4fd6614fe770f1e4ad75c`。Claude 的上一輪核准及
+[快速檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53228924530/job/164837080273)
+只屬於原候選。其[完整檢查第 1 次執行](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53240812195/job/164875407837)
+有 5 項必要工作成功，`ux5-uat` 失敗。對應附件 `ux5-uat-53240812195-1`，ID `18442024041`。
+第 17 步 `Run and verify the S08.1 Chrome publication and member receipt probe` 首敗，退出 1。
+第 20 步 `Check UX5 runner and receipts offline` 也退出 1。去識別化摘錄如下。
+
+```text
+S08.1 1280 deliveries timeout
+S08.1 1440 deliveries timeout
+S08.1 1600 deliveries timeout
+FAIL {'PASS': 0, 'FAIL': 1, 'BLOCKED': 0, 'NOT_RUN': 354} receipt SHA256 9cef0e25ab550df507c5ed5bef4b6563d2e0382fe77c3c44fd43a837c743c439
+test_delivery.py:117 observations -> test_delivery.py:68 exercise
+test_runner.py:280 test_all_selected_share_member_fixture -> test_delivery.py:68 exercise
+assert body["items"] == [pub if phase == "publication" else row]
+AssertionError: At index 0 diff
+1 failed, 1269 passed, 2 warnings, 82 errors
+```
+
+`tests/e2e/ux5_uat` 下的 `delivery.mjs` 用 `visit` 等待完全相同的 URL。
+`run.py` 的 `DeliveryWorld` 從發布、交付及回執建立預期值。`receipt.py` 的 `delivery_evidence`
+核對 GET、拒絕內容、讀取次數和稽核。基準與 UX5-UAT-DEV-29 的
+`c3ad7d99394b7d7521078f4fa16e6b0df7b961b8` 各以獨立 checkout 跑下列 R 加
+`test_delivery.py::test_mounted_delivery_app`，各 3 過、退出 0。DEV-29 的旅程修改沒有改變這份
+S08.1 契約。本卡未改 runner、receipt、journeys 或其測試。
+
+|觸發與驗收|正式路徑及修復|修前實測|修後實測|未驗項|
+|---|---|---|---|---|
+|第 17 步，客服從發布詳情追蹤收件人（5、7、10）|A/src/screens/research.tsx `DeliveryWorkspace` 依 `FetchM09Api.listDeliveries` 的兩種查詢方式保留客服本機篩選。A/tests/delivery.mjs 驗首尾頁、游標與快照|原候選搭配新增分頁斷言的 U 退出 1。首尾頁均多出 `publication_id`，未命中 `/api/v1/deliveries?limit=50`|修復一的 delivery.mjs 與 T 均過，仍排除不同發布與跨租戶版本|VM 未啟動 Chrome，三寬必須在新版完整檢查驗證|
+|第 20 步，客服回執及業務切換（1–6、9、10）|D/service.py `list_deliveries` 保留一般客服回執、原 403 和參考碼。原版查核與通知仍附所需欄位。L/test_ux5_history_authority_host.py 驗業務缺值、空值、只給發布及兩種合法查核範圍|原候選 R 退出 1，1 敗 1 設定錯誤。H 新斷言在舊碼 2 敗，回執多五欄、403 detail 變成 `assigned customer required`|修復一 H 窄測 2 過，T 83 過。沒有開放業務全域導覽或放寬會員讀權|原 G8、G9 裁定及正式權威來源限制照前表|
+|從客服回執開啟 S08.2 後立即查核（5、7）|A/src/screens/research.tsx 以原發布、會員與交付重新查詢。按鈕可用前以 `useLayoutEffect` 註冊同筆回應的時間。A/tests/delivery.mjs 驗請求、狀態、檢查時間及零命令|修復一搭配新增 U 案例，已顯示「舊連結權益不足」但缺時間。連跑三次均退出 1|修復二相同案例連跑三次均退出 0。另驗更換交付後不顯示前筆延遲回覆|未連線外部通路|
+|補驗與獨審（1–10）|沿用前表 P、H、M08、M09、U、C。無新 schema 或 migration 差異|原核准候選完整檢查失敗。首次本機全套離線測試跨過第二次提交，兩例因版本改變而失敗，詳見下方|修復一 M08 240 過，M09 各組 170、14、231、18，共 433 過。修復二 U、C 與補指派 G2、G3 均過|新候選另由 Claude 獨審，核准後交原流程跑必要六項。未進行母卡三平台或外部驗收|
+
+#### 版本、命令與驗證邊界
+
+- 修復一 `222745a8676f7d56843b265ef138e547186b3852`。修復二 `d918d8e574c993d33c7d24df448bf8cef50e9295` 只追加客服首次點擊的訂閱時序和畫面測試。後續提交只更新驗收與契約說明。最後候選、快檢與審查結果以本卡同 SHA 記錄為準。
+- 舊候選、基準與 DEV-29 的比較均採 Python 3.12.3、pytest 9.2.0、Node 22.23.5，安裝相依沿用工作機版本。下列命令沿用上節環境與 `run_delivery_suite`。R 為原失敗最小組，H 為新增反例，T 為完整受影響組，F 為 CI 第 20 步。分組回歸使用暫存 XDG 目錄。
+
+```bash
+UAT=tests/e2e/ux5_uat
+OUT=$(mktemp -d)
+# R
+python3 -m pytest -q "$UAT/test_delivery.py::test_delivery_read_boundary" \
+  "$UAT/test_runner.py::test_all_selected_share_member_fixture" --tb=short --junitxml="$OUT/min.xml"
+# H
+python3 -m pytest -q "$L/test_ux5_history_authority_host.py" \
+  -k 'service_receipt or crm_assignment' --tb=short
+# T
+python3 -m pytest -q "$UAT/test_delivery.py" "$UAT/test_runner.py::test_all_selected_share_member_fixture" \
+  --tb=short --junitxml="$OUT/narrow.xml"
+# F，須在固定 HEAD 下執行
+python3 -m pytest -q "$UAT" --tb=short --junitxml="$OUT/ux5.xml" &&
+  grep -q ' skipped="0"' "$OUT/ux5.xml"
+```
+
+- H 窄測與 T 在修復一退出 0。M08、M09 分組及 T 從修復一啟動，期間第二次提交未動後端或 UAT 程式。M09 含 PostgreSQL 16.2 真實 repository、同受眾更正及撤回通知、還原後僅查原件。修復二另跑 P 補指派 2 過、G18 4 過、v4 2 過、CI 收錄 1 過。原探針 SHA-256 仍為 `38036c926cf005cf3c1fec0ced17d52d22d4a85dafd719dbee6a7ff7100ca5f9`。以上退出 0，無略過。
+- 修復二重跑 U，建置及 `delivery.mjs` 退出 0，DOM 62 過、0 敗，3 個 Windows Edge 案例略過。建置仍有既有分塊大小提示。C 隔離副本重產 726 schemas、338 paths、374 operations、84 events、374 fixtures，`git diff --exit-code HEAD` 與未追蹤檔案檢查無差異。契約 682 正例與 691 反例、SQL 14 檔及文件 264 案追溯均退出 0。
+- F 初跑在修復一啟動，修復二提交後 `test_analytics_dispatch_and_recheck[failure]` 和 `[missing]` 皆報 `UX5 setup failed: wrong tool checkout`，1350 過、2 敗、退出 1。`test_analytics.py:112` 在模組前取得工具 SHA，`receipt.py:117` 在 CLI 再驗 HEAD。固定修復二的獨立 checkout 以 `python3 -m pytest -q tests/e2e/ux5_uat/test_analytics.py --tb=short` 重跑，54 過、退出 0。同一固定副本重跑 F，JUnit 確認 1352 過、0 敗、0 錯誤、0 略過，含 S08.1 的 82 例及共用情境，退出 0。離線套件仍有兩項棄用警告。
+- 本機只用合成身分、TestClient、jsdom、可拋棄資料庫及假外部通路。第 17 步三寬 Chrome 與完整 CI 留待新候選獨審後的正式工作流程，母卡 UX5-DELIVERY 仍須依 W02、W04 在合併後以產品 SHA 接回三平台驗收。

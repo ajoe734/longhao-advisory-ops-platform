@@ -19,6 +19,18 @@ OpenAPI、操作目錄及 `config/rbac-matrix.csv` 對照 `http.py` 的 `ROUTES`
 |`link_check_available`、`link_status`|原件可否查核及查核結果。可讀、不可讀、權益不足、撤回、更正、已撤銷、資料變更及暫不可查|
 |`link_checked_at`、`entitlement_checked_at`|伺服器查核時間、拒絕派送的對應嘗試完成時間。沒有證據時不填|
 
+### 客服回執與原交付查核
+
+客服由 S08.1 發布清單追蹤交付時，沿用 `GET /deliveries?limit=50`，續頁保留游標與快照，
+畫面依發布 ID 篩選。一般客服回執不附 `purpose`、`report_version_id`、`link_check_available`、
+`publication_state`、`correction_publication_id`。切換為業務且沒有指定會員時，伺服器仍回原
+403 與參考碼，畫面清除前一身分的內容。業務的查詢入口只從本人負責的客戶開啟。
+
+客服選取回執後，按「開啟原交付與連結查核」以原發布及會員重讀，畫面只選取同一筆交付。
+交付營運的清單可直接顯示查核入口。指定範圍的客服清單、交付營運清單、主管授權清單與通知
+均可含上述五欄。通知及僅有主管授權者不可查核。伺服器允許時，按「查核原報告連結」才送出
+`check_delivery_id` 和 `publication_id`，狀態及時間取自同一筆回應，不申請會員票證。
+
 ## 宿主設定
 
 在 `apps/api/src/modules/legendflow_delivery/composition.py` 以同一受信任的 repository 和時鐘建立
