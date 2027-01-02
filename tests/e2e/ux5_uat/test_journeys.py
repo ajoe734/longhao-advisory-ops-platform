@@ -494,6 +494,61 @@ def test_one_adjustment_cannot_replace_another(source):
             source.check("refund")
 
 
+@pytest.mark.parametrize("name,kind,field", [
+    ("subscription", "finance.payment_confirmed", "aggregate_id"),
+    ("matching", "portfolio_matching.action_recorded", "aggregate_id"),
+    ("screening", "entitlement.changed", "sequence_no"),
+    ("control", "aml.case_changed", "classification"),
+    ("annual", "support.case_opened", "causation_id"),
+    ("advisory", "support.service_fulfilled", "idempotency_key"),
+    ("service", "support.response_status_changed", "payload_sha256"),
+    ("research", "report.version_frozen", "schema_version"),
+    ("signature", "report.signature_verified", "aggregate_id"),
+    ("signature", "publication.created", "causation_id"),
+    ("signature", "publication.created", "audience_snapshot_id"),
+    ("signature", "delivery.status_changed", "causation_id"),
+    ("delivery", "delivery.status_changed", "customer_id"),
+    ("delivery", "delivery.status_changed", "receipt_id"),
+    ("common_access", "ownership.pool_entered", "causation_id"),
+    ("correction", "publication.created", "signature_id"),
+    ("correction", "publication.created", "causation_id"),
+    ("correction", "delivery.status_changed", "publication_id"),
+    ("revenue", "commission.run_approved", "idempotency_key"),
+    ("refund", "commission.adjustment_recorded", "idempotency_key"),
+    ("refund", "finance.refund_confirmed", "allocation_snapshot_id"),
+    ("termination", "finance.refund_confirmed", "aggregate_version"),
+    ("non_submission", "finance.refund_confirmed", "idempotency_key"),
+])
+def test_event_source_at_constant_total(sample, name, kind, field):
+    """Rebuild the payload and all receipt hashes. Only the source join can expose this swap."""
+    folder, ctx, rows, selected, data = sample
+    path = folder / "journeys-world.json"
+    world = receipt.decode(path.read_bytes())
+    node = world["nodes"][name]
+    events = world["events"][node["before"]["events"]:node["after"]["events"]]
+    event = next(e for e in events if e["event_type"] == kind
+                 and (field != "receipt_id" or e["payload"]["receipt_id"]))
+    if field in ("sequence_no", "aggregate_version"):
+        event[field] += 1
+    elif field == "causation_id":
+        event[field] = world["events"][0]["event_id"]
+    elif field in ("payload_sha256", "classification", "schema_version"):
+        event[field] = {"payload_sha256": "0" * 64, "classification": "internal", "schema_version": "2.0.0"}[field]
+    elif field in event:
+        event[field] = str(uuid4())
+    else:
+        event["payload"][field] = str(uuid4())
+        event["payload_sha256"] = receipt.canonical(event["payload"])
+    if "outbox" in world:
+        world["outbox"][event["producer"]][event["event_id"]] = receipt.canonical(event)
+    pin = write_json(path, world)
+    for case in data["cases"]:
+        if "journeys-world.json" in case["evidence"]:
+            case["evidence"]["journeys-world.json"] = pin
+    with pytest.raises(ValueError, match="journey validation differs"):
+        validate(folder, ctx, rows, selected, data)
+
+
 @pytest.mark.parametrize("name", receipt.NODE_ORDER)
 @pytest.mark.parametrize("fault", ["status", "actor", "rejection"])
 def test_each_http_original(source, name, fault):
