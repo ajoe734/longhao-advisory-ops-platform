@@ -56,18 +56,29 @@ python3 tools/ux5-member-browser/run_member.py record "$EVIDENCE" \
 
 ### 固定產品版 `72ec973a` 基準與實測缺口狀態（DEV-15）
 
-在 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`（已含 UX5-RESEARCH `7038daa9` 與 UX5-SUBSCRIPTION `72ec973a`）核讀並實測 DEV-14 所列五項基準缺口，另於實測發現一項隱私收件授權缺口（G6）。全部缺口皆仍存在；本工具不在工具層補接產品服務，亦不放寬斷言，保留失敗供原負責人整批接回：
+在 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`（已含 UX5-RESEARCH `7038daa9` 與 UX5-SUBSCRIPTION `72ec973a`）核讀原始碼並實測 DEV-14 所列五項基準缺口，另於實測發現隱私刪除交接缺口（G6，與 G1 `member_portfolio_consumer` 未接線直接相關）。全部缺口皆仍存在；本工具不在工具層補接產品服務，亦不放寬斷言，保留失敗供原負責人整批接回。
 
-| 缺口 | 固定版 `72ec973a` 核查位置 | 影響案例／步驟／狀態 | 接回卡號 |
+| 缺口 | 固定版 `72ec973a` 核查位置與根因 | 影響案例／步驟／狀態 | 接回卡號 |
 |---|---|---|---|
-| G1 M02 會員服務與消費者未接線 | `apps/api/src/modules/contracts_entitlements/plugin.py` 建立 `MemberPortfolioService` 未注入 `executions`/`benchmarks`/`delivery_stages`，`world.bind(...)` 未登錄 `member_portfolio_service` 與 `member_portfolio_consumer` | `10-A-N01`、`10-B-N01`、`10-B-E02`、`10-B-E03`、`10-C-N01`、`10-C-E01`、`10-C-E02`、`10-C-E03`（`S10.2` 送達未讀／未提供執行資料／資料不完整） | `UX5-SUBSCRIPTION` |
-| G2 `EntitlementsScreen` 未將契約營運導向會員模式 | `apps/admin/src/screens/onboarding.tsx::EntitlementsScreen` 僅導向 `member`、`member_portfolio_advisor`、`member_portfolio_supervisor`，未含 `contract_operator` | `09-A-N01`（`contract`）、`09-C-N01`（`remaining`） | `UX5-SUBSCRIPTION` |
-| G3 決策 API 與 S10.1 缺會員快照 | `apps/api/src/modules/decision/member_portfolio.py::MemberPortfolioBinding.versions()` 未回傳 `source_snapshot_id`；`apps/admin/src/features/decision/DecisionDetails.tsx` 未顯示「會員資料快照」 | `10-A-N01`（`snapshot`、`supported`；`S10.1` 可覆核） | `UX5-DECISION` / `UX5-MEMBER` |
-| G4 來源過期／Profile 變更後仍提供補研／引用動作 | `apps/api/src/modules/decision/service.py::DecisionInbox._actions` 在過期或 `/source-status` 回報 `changed`（「來源綁定已變更」）後仍回傳 `link_research`、`supplement` | `09-B-N01`、`10-A-E02`（`changed`；`S10.1` 客戶資料已更新） | `UX5-DECISION` |
-| G5 S10.1 缺原稿與新版比較元件 | `7038daa9` 僅在 `#/reviews/:id` 新增 `ResearchWorkbench`/`Difference` 處理上傳編修，未處理 S10.1 的 `WorkspaceRevision`；`DecisionDetails.tsx` 未掛載 `RevisionCompare`，且 `apps/admin/src/screens/research.tsx::ReviewWorkspaceScreen` 仍寫死 `revisions: []` | `10-A-E01`（`revision`；`S10.1` 外部編修回傳） | `UX5-RESEARCH` |
-| G6 隱私刪除收件回傳 `403 PRIVACY_ACCESS_DENIED` | `apps/api/src/modules/recovery/privacy.py`（`apps/api/src/modules/recovery/composition.py` 的 `GovernancePorts` 預設關閉，對應原缺口表 G10）拒絕 `cms-operator` 執行 `POST /operations/privacy-requests/{id}/actions`（`{"action": "receive"}`） | `09-C-E01` | `UX5-OPS` / `UX5-MEMBER` |
+| G1 M02 會員服務與消費者未接線 | `apps/api/src/modules/contracts_entitlements/plugin.py`（L113–L133）建立 `MemberPortfolioService` 未注入 `executions`/`benchmarks`/`delivery_stages`，`world.bind(...)` 未登錄 `member_portfolio_service` 與 `member_portfolio_consumer` | `10-A-N01`（`consumer`）、`10-B-N01`、`10-B-E02`、`10-B-E03`、`10-C-N01`、`10-C-E01`、`10-C-E02`、`10-C-E03`（`S10.2` 送達未讀／未提供執行資料／資料不完整） | `UX5-SUBSCRIPTION` |
+| G2 `EntitlementsScreen` 未將契約營運導向會員模式 | `apps/admin/src/screens/onboarding.tsx::EntitlementsScreen`（L741–L747）僅導向 `member`、`member_portfolio_advisor`、`member_portfolio_supervisor`，未含 `contract_operator`，落入 `EntitlementDirectory` | `09-A-N01`（`contract`）、`09-C-N01`（`remaining`） | `UX5-SUBSCRIPTION` |
+| G3 決策 API 與 S10.1 缺會員快照 | `apps/api/src/modules/decision/member_portfolio.py::MemberPortfolioBinding.versions()` 未回傳 `source_snapshot_id`；`apps/admin/src/features/decision/DecisionDetails.tsx` 未渲染「會員資料快照」 | `10-A-N01`（`snapshot`、`supported`；`S10.1` 可覆核） | `UX5-DECISION` / `UX5-MEMBER` |
+| G4 來源過期／Profile 變更後仍開放補研／引用 | `apps/api/src/modules/decision/service.py::DecisionInbox._actions`（L914–L952）在過期或 `/source-status` 回報 `changed`（「來源綁定已變更」）後仍回傳 `link_research`、`supplement` | `09-B-N01`、`10-A-E02`（`changed`；`S10.1` 客戶資料已更新） | `UX5-DECISION` |
+| G5 S10.1 缺原稿與新版比較元件 | `7038daa9` 僅在 `#/reviews/:id` 新增編修差異元件，未處理 S10.1 的 `WorkspaceRevision`；`DecisionDetails.tsx` 未掛載 `RevisionCompare`，且 `apps/admin/src/screens/research.tsx::ReviewWorkspaceScreen`（L222）仍寫死 `revisions: []` | `10-A-E01`（`revision`；`S10.1` 外部編修回傳） | `UX5-RESEARCH` |
+| G6 會員隱私刪除請求未交到 M14，收件回 `403 PRIVACY_ACCESS_DENIED` | `apps/api/src/modules/recovery/composition.py::compose_recovery`（L282–L286）在 `test`＋`synthetic` 且未另綁定時**會自動接 `synthetic_ports`**。`72ec973a` 實測無額外 binding 下，`cms-operator` 對內建案 `_id("privacy", "delete")`（`0748ff37-8b6c-52ad-9355-858fe421f044`）執行 `receive` 回 **HTTP `200`**；唯會員刪除案回 `403`。根因為：(a) `contracts_entitlements/plugin.py` 未登錄 `MemberPortfolioEventConsumer`（直接受制於 **G1**），雖 `workers/tasks/member_portfolio/consumer.py` 已有 `on_privacy_handoff` 卻不會執行；(b) `apps/api/src/modules/recovery/synthetic.py::SyntheticGovernance._requests` 僅固定種子 4 筆案件（`correct`/`delete`/`access`/`stop_use`），無 M02→M14 動態交接註冊機制 | `09-C-E01` | `UX5-SUBSCRIPTION`（G1 consumer 接線）/ `UX5-OPS` / `UX5-MEMBER` |
 
-DEV-15 實測 run/attempt、雙瀏覽器（`linux-chrome`、`windows-edge`）各分母與通過／失敗／未跑數、逐張原圖與缺口第一個失敗斷言見本卡 PR 說明與交接證據。本卡不修改 `UX5-MEMBER`，亦不登錄 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
+#### G1–G6 正式重現步驟與第一個失敗斷言（固定版 `72ec973a`）
+
+| 缺口 | 角色 | 前置 | 正式操作／API | 預期 | 實際 | 第一個失敗斷言（`run 53237737881` 原件基準） |
+|---|---|---|---|---|---|---|
+| G1 | `member-a` / `member-portfolio-advisor` | 啟用契約、建立決策並綁定會員投組（`consumer`、`delivery_stages`、`executions` 皆未接線） | 1. `GET /api/v1/member-portfolio-workspaces/{contract}`（`10-B-N01.deliveryUnknown`、`10-B-E02.unread`）<br>2. `GET .../decisions/{decision}/execution-outcome`（`10-B-E03.unverified`、`10-C-*`） | 1. 回傳 `delivery_state`／`delivery_id`／`accepted_at`／`delivered_at`<br>2. 未授權／未驗證回 `unavailable="access_denied"`；已接假來源回 `verified_execution=true` | 1. 決策列無交付分階欄位<br>2. `10-B-E03` 回 `unavailable="no_provider"`；`10-C-*` 回 `verified_execution=null` | - `10-B-N01.deliveryUnknown`：`Expected values to be strictly equal: undefined !== 'unknown'`<br>- `10-B-E02.unread`：`assert.ok(row.delivery_state && row.delivery_id && row.accepted_at && row.delivered_at)`<br>- `10-B-E03.unverified`：`Expected values to be strictly equal: 'no_provider' !== 'access_denied'`<br>- `10-C-N01.verified`／`10-C-E01.incomplete`／`10-C-E02.service`／`10-C-E03.original`：`Expected values to be strictly equal: null !== true` |
+| G2 | `contract-operator` | 已建立會員專屬契約（`09-A-N01` 未啟用；`09-C-N01` 已撤回授權） | 開啟 `#/entitlements`（`EntitlementsScreen`） | 導向 `MemberPortfolioScreen` 並發出 `GET /api/v1/member-portfolio-workspaces` | 落入 `EntitlementDirectory`（全客戶服務權限一覽），未發出會員工作區請求 | `09-A-N01.contract` / `09-C-N01.remaining`：`page.waitForResponse: Timeout 10000ms exceeded while waiting for event "response"` |
+| G3 | `analyst` | 已啟用會員投組、接收決策事件、注入合成共通研究（`10-A-N01`） | 開啟 `#/research/candidates/decision-inbox?case={case}` 並 `GET /api/v1/decision-cases/{case}` | `member_binding.source_snapshot_id` 等於樣本快照 ID，畫面顯示「會員資料快照」 | API 未回傳 `source_snapshot_id`（`undefined`），S10.1 未顯示該欄位 | `10-A-N01.snapshot`：`Expected values to be strictly equal: undefined !== '<snapshot_id>'` |
+| G4 | `analyst` | `09-B-N01` 來源已過期；`10-A-E02` 收件後變更 Profile | `GET /api/v1/decision-cases/{case}` 與 `GET /api/v1/decision-cases/{case}/source-status`（並在畫面點「重新查詢來源現況」） | 來源已過期／已變更後，`allowed_actions` 不含 `link_research`、`supplement`，畫面無交接選項 | API 仍回傳 `['link_research', 'supplement', 'request_evidence', 'return_to_source', 'decline']`，畫面仍顯示交接控制 | - `09-B-N01`：`AssertionError: assert 'supplement' not in ['link_research', 'supplement', 'request_evidence', 'return_to_source', 'decline']`<br>- `10-A-E02.changed`：`stale decision still offers research handoff` |
+| G5 | `analyst` | `10-A-E01` 經 `supplement`、`assign_research`、開對話、請求修訂並送 HMAC 回呼，M06 工作區投影已 `completed` | 開啟 `#/research/candidates/decision-inbox?case={case}` | `.decision-detail [aria-labelledby="revision-compare-title"]` 呈現原稿、新版與重大差異 | `DecisionDetails.tsx` 未掛載 `RevisionCompare`，DOM 無該元件 | `10-A-E01.revision`：`locator.waitFor: Timeout 10000ms exceeded. Call log: - waiting for locator('.decision-detail [aria-labelledby="revision-compare-title"]') to be visible` |
+| G6 | `cms-operator`（前置 `member-a`） | 已啟用契約，`member-a` 送出 `POST /api/v1/member-portfolio-workspaces/{contract}/privacy-requests`（`{"kind":"delete", ...}`）並執行 `world.tick()`；無額外 governance binding | `POST /api/v1/operations/privacy-requests/{target}/actions`（`{"action":"receive"}`，`If-Match: "0"`） | 與內建 `_id("privacy","delete")` 同回 HTTP `200` | 內建 `_id("privacy","delete")` 回 `200`；會員刪除 handoff 回 `403 PRIVACY_ACCESS_DENIED`（且 `M02.member_portfolio_consumer` 為 `None`） | `09-C-E01`：`AssertionError: {"type":"https://example.invalid/problems/privacy_access_denied","title":"PRIVACY_ACCESS_DENIED","status":403,"code":"PRIVACY_ACCESS_DENIED",...} assert 403 in (200, 201, 202)` |
+
+DEV-15 實測 run/attempt、雙瀏覽器（`linux-chrome`、`windows-edge`）各分母與通過／失敗／未跑數、逐張原圖與上述缺口詳見本卡 PR 說明與交接證據。本卡不修改 `UX5-MEMBER`，亦不登錄 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
 
 ## 差異與收證對照
 
@@ -106,15 +117,15 @@ DEV-15 實測 run/attempt、雙瀏覽器（`linux-chrome`、`windows-edge`）各
 ## 界線與既有缺口
 
 - **工具提供的合成資料**。每案由 `scenario` 與 `Portfolio` 建立獨立世界。回執遺失時暫停該案排程查詢以量測使用者手動查原筆。S10.1 在決策建立後用實際案件、事件摘要、會員與快照限定 M05 合成讀取，沿用產品方向及適用性判斷。共通版本與 M09 閱讀憑據中的簽署時間、識別及發布識別都是測資，未建立簽章或發布件。M02 的 `qa.decision_for` 僅註冊該決策的私人讀取資料。M09 只對該版提供合成資格，仍查當前綁定。分階回執、對帳及編修只在已接線的假來源供值。各案 `signatures/publications/sent` 增量皆須為零。這些測試無法證明正式簽署、發布、投遞或外部供應商整合。
-- **固定產品版的缺口**。基準 `contracts_entitlements/plugin.py` 未登錄會員發布消費者、成交與交付分階服務，`EntitlementsScreen` 未將契約營運導到會員模式。決策 API 的 `MemberPortfolioBinding.versions()` 與管理端缺會員快照。改 Profile 後來源顯示「來源綁定已變更」，基準 `DecisionInbox._actions` 仍提供補研／引用，工具會拒收。須由產品提供有效的快照顯示及交接限制。
+- **固定產品版的缺口**。`72ec973a` 的 `contracts_entitlements/plugin.py` 未登錄會員發布消費者、成交與交付分階服務，`EntitlementsScreen` 未將 `contract_operator` 導向會員模式。決策 API 的 `MemberPortfolioBinding.versions()` 與管理端缺會員快照。改 Profile 或來源過期後，來源顯示「來源綁定已變更」，產品 `DecisionInbox._actions` 仍提供補研／引用，工具會拒收。會員隱私刪除請求因 M02 未登錄 `MemberPortfolioEventConsumer` 且 `SyntheticGovernance._requests` 僅種子 4 筆固定案件，未交到 M14（詳見上表 G1–G6）。
 - **編修回傳的接回位置**。10-A-E01 由合成分析師與研究主管透過正式 API 補研、指派、開對話及請求修訂。工具在該次 POST 內把同租戶、同案、同對話的 `review.revision_requested` 交給 [ServantDispatchPublisher](../../workers/tasks/agora_review/tasks.py) 與 `FakeServant`，其餘事件沿用原 consumer。確認一筆工作及 `running` 後，以 `FakeArtifactDiff` 登記原稿與新版摘要的差異。合成 `servant-adapter` 用 M06 測試金鑰對原始請求內容計算 HMAC，經行程內 TestClient 向 `/api/v1/webhooks/servant-revisions` 送一次綁定原修訂、對話與原稿的回呼。只驗回呼來源，不簽署報告、不連真實供應商。202 後仍須確認 `accepted` 並回讀 [M06 工作區投影](../../apps/api/src/modules/agora_review/service.py) 的 `completed`、新版與兩條重大差異。缺合成埠時記錄 `gap`，不補接產品服務。
 - **S10.1 尚缺比較畫面**。公開 `Revision` 未含差異欄位，`get_review_case_workspace` 回傳的 `WorkspaceRevision` 才有 `significant_diff` 和 `diff_summary`。基準決策詳情未掛載 [RevisionCompare](../../apps/admin/src/features/agora_review/RevisionCompare.tsx)。依 [S10.1 原稿](../../docs/ux-v5/text/S10_1.txt)，母卡仍須實測同一決策的審查案、候選、原稿與新版識別、完成狀態及數字／結論差異。單獨編譯元件通過不能補足此畫面，缺比較時 `revision` 仍失敗。若整合版使用其他元件，須依該版契約調整定位後重跑。
-- 正式簽署、發布、未讀提醒、其他獨立契約延續、資料保存核定、UC-14 服務案件及 S12.3／S13.2 下游成效與費用核決仍由母卡及相依驗收核對。資料來源、時效門檻、正式適用範圍及報酬方法待具名業務與治理核定。未核定時報酬率保持空值。此工具只覆蓋 1440×900、zh-TW Chrome，不取代其他尺寸或 Windows Edge。
+- 正式簽署、發布、未讀提醒、其他獨立契約延續、資料保存核定、UC-14 服務案件及 S12.3／S13.2 下游成效與費用核決仍由母卡及相依驗收核對。資料來源、時效門檻、正式適用範圍及報酬方法待具名業務與治理核定。未核定時報酬率保持空值。此工具覆蓋 1440×900、zh-TW 的 Linux Chrome 與 Windows Edge 雙瀏覽器矩陣，不取代其他視窗尺寸、語系或真實外部服務驗收。
 - `operational_acceptance_sha` 由母卡在實際合格後按既有規則登錄固定產品版。`ux_v5_acceptance_report` 由母卡附上分項報告、可查的原件與具名決議。工具不代填任一鍵，不變更母卡、候選或政策。
 
-## 離線回歸及交審依據
+## 離線回歸及交審依據（DEV-14 基準 `59835aaa` 歷史紀錄）
 
-在工具 checkout 使用 Python 3.12、Node 22 和專案測試依賴。VM 禁止啟動瀏覽器或服務。
+以下指令供工具 checkout 離線回歸使用（Python 3.12、Node 22 和專案測試依賴；VM 禁止啟動瀏覽器或服務）。緊接的表格與兩節 Claude 退修紀錄均為 **DEV-14（基準 `59835aaa`）當時狀態**；DEV-15 固定產品版 `72ec973a` 的最新雙瀏覽器實測結果請見檔末「收證紀錄」。
 
 ```sh
 export PYTHONPATH=.:apps/api/src:tests/modules/member_portfolio
@@ -125,11 +136,11 @@ node --test tests/modules/member_portfolio/ux5-*.test.mjs apps/admin/tests/membe
 python3 -m pytest -q --tb=short tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py tests/modules/member_portfolio/test_ux5_authorization_recovery.py tests/modules/member_portfolio/test_ux5_execution_outcome_http.py -k 'uc09_a_n01_one or uc09_a_e02_a_lost or uc09_b_e01_gap or uc09_b_e02_fresh or uc09_b_n01_gap_the_advisor or uc09_c_e02_consent or withdrawal_restricts or correction_surfaces or incomplete_period_withholds or verified_execution_is_distinct'
 ```
 
-| 驗收項 | 重現與本輪結果 | 尚待核對 |
+| 驗收項（DEV-14 當時） | 重現與 DEV-14 當時結果 | 當時尚待核對 |
 |---|---|---|
 | 合併後入口、版本 | 基準舊工具 `python3 -m pytest -q tools/ux5-member-browser/test_receipt.py -k test_journey` 退出 1，缺 M02 consumer。原工作流只接受舊任務分支，原組裝檢查亦退出 1。新 `init`、`bind` 對同一產品成功，無實測 `verify` 退出 1 | 產品與工具完整 SHA、CI run 和 attempt 由本次 PR、handoff 及實測原件分別記錄 |
 | 完整性及工作流 | 工具程式 `1f9c4e5bc5fca973160a0ec5ce19c561dd5b96d4` 的 Python 34、Node 6 通過，退出 0。完整格式測資只放 pytest 臨時目錄，錯版、混輪、缺件、空樣本、略過和產品失敗均拒收 | PR 快速檢查後交 Claude 全項獨審，核准後由既有 CI 對同候選做完整檢查 |
-| 六條流程、四畫面 | 基準隔離副本 `npm run build --prefix apps/admin` 退出 0。既有 Node 145 通過，窄範圍 pytest 11 通過、60 未選，退出 0。跨 checkout `--collect-only` 列出 20 案 | 目前未執行 hosted 瀏覽器驗收。產品、政策及外部結果保留未通過或未執行 |
+| 六條流程、四畫面 | 基準隔離副本 `npm run build --prefix apps/admin` 退出 0。既有 Node 145 通過，窄範圍 pytest 11 通過、60 未選，退出 0。跨 checkout `--collect-only` 列出 20 案 | DEV-14 當時未執行 hosted 瀏覽器驗收（DEV-15 已於固定產品版 `72ec973a` 完成雙瀏覽器收證，詳見檔末收證紀錄）；產品缺口、政策及外部驗收仍未通過。 |
 
 ### Claude 首輪退修與第二版核驗
 

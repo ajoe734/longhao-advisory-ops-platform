@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkAdoption, checkCommand, checkOutcome, privateRow } from "./member.mjs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { checkAdoption, checkCommand, checkOutcome, collectObservation, fallbackTargets, privateRow } from "./member.mjs";
 
 test("the observed command must bind the original version, a key and no inferred trade", () => {
   const headers = { "if-match": '"3"', "idempotency-key": "synthetic" };
@@ -87,6 +90,130 @@ test("cost gaps, new versions and a reversal are checked against actual result f
   checkOutcome("corrected", revision, fixture);
   for (const key of ["original_net_profit_minor", "change_minor", "net_profit_minor", "previous_version"])
     assert.throws(() => checkOutcome("corrected", { ...revision, [key]: 0 }, fixture));
+});
+
+function fakeLocator(label, { visible = true, text = "決策詳情內容", height = 400, parentText = "父層中文內容", log = [] } = {}) {
+  const el = {
+    innerText: text,
+    parentElement: { innerText: parentText },
+    getBoundingClientRect: () => ({ height }),
+    scrollIntoView: opts => { log.push({ event: "scroll", label, block: opts.block }); },
+  };
+  const node = {
+    label,
+    first: () => node,
+    waitFor: async () => {
+      log.push({ event: "wait", label, visible });
+      if (!visible) throw new Error(`not visible: ${label}`);
+    },
+    evaluate: async fn => {
+      const prevWindow = globalThis.window;
+      globalThis.window = { innerHeight: 900 };
+      try {
+        return fn(el);
+      } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+      }
+    },
+  };
+  return node;
+}
+
+test("fallbackTargets prioritizes the evaluated region for every screen and F4 step", () => {
+  const mk = (bySelector = {}) => ({
+    page: { locator: sel => bySelector[sel] ?? fakeLocator(sel) },
+    panel: fakeLocator("panel"),
+    drawer: fakeLocator("drawer"),
+    card: fakeLocator("card"),
+  });
+  const ctx = mk();
+  const labels = list => list.map(item => item.label);
+  assert.deepEqual(
+    labels(fallbackTargets({ screen: "S10.1", name: "snapshot" }, ctx)),
+    [".decision-detail .decision-facts", ".decision-detail", "main", "body"],
+  );
+  assert.deepEqual(
+    labels(fallbackTargets({ screen: "S10.1", name: "supported" }, ctx)),
+    [".decision-detail .decision-facts", ".decision-detail", "main", "body"],
+  );
+  assert.deepEqual(
+    labels(fallbackTargets({ screen: "S10.1", name: "revision" }, ctx)),
+    [".decision-detail", "main", "body"],
+  );
+  assert.deepEqual(
+    labels(fallbackTargets({ screen: "S10.1", name: "changed" }, ctx)),
+    ['.decision-detail [aria-label="來源現況與對客影響"]', ".decision-detail", "main", "body"],
+  );
+  for (const name of ["unread", "read", "deliveryUnknown", "stages"]) {
+    assert.deepEqual(
+      labels(fallbackTargets({ screen: "S10.2", name }, ctx)),
+      ["card", "panel", "main", "body"],
+    );
+  }
+  assert.deepEqual(labels(fallbackTargets({ screen: "S09.2", name: "unmapped" }, ctx)), ["drawer", "panel", "main", "body"]);
+  assert.deepEqual(labels(fallbackTargets({ screen: "S09.1", name: "contract" }, ctx)), ["panel", "main", "body"]);
+});
+
+test("collectObservation scrolls, extracts visible text and screenshots on both success and failure paths", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "ux5-member-obs-"));
+  try {
+    const fakeBytes = Buffer.from("synthetic-png-bytes");
+    // Success path
+    const okLog = [];
+    const target = fakeLocator("target", { text: "研究版本已關聯", log: okLog });
+    const okCurrent = { status: "failed" };
+    const okPage = { screenshot: async opts => { okLog.push({ event: "shot", path: opts.path }); return fakeBytes; } };
+    const okCaptured = await collectObservation(target, [], {
+      page: okPage, folder, file: "ok.png", current: okCurrent, mask: [],
+    });
+    assert.equal(okCaptured, true);
+    assert.equal(okCurrent.visible, "研究版本已關聯");
+    assert.equal(okCurrent.image, "ok.png");
+    assert.match(okCurrent.sha256, /^[0-9a-f]{64}$/);
+    assert.deepEqual(okLog.map(x => x.event), ["wait", "scroll", "shot"]);
+    assert.equal(okLog[1].block, "center");
+
+    // Failure path across F4 steps: skips hidden first candidate, uses tall-block start scroll,
+    // preserves status="failed" and original error.
+    for (const [stepName, expectedLabel] of [
+      ["supported", ".decision-detail"],
+      ["revision", ".decision-detail"],
+      ["snapshot", ".decision-detail .decision-facts"],
+      ["unread", "card"],
+      ["read", "card"],
+      ["deliveryUnknown", "card"],
+      ["stages", "card"],
+    ]) {
+      const failLog = [];
+      const fallbacks = stepName === "supported"
+        ? [
+          fakeLocator(".decision-detail .decision-facts", { visible: false, log: failLog }),
+          fakeLocator(".decision-detail", { visible: true, text: "可覆核案件詳情", height: 820, log: failLog }),
+          fakeLocator("main", { visible: true, log: failLog }),
+        ]
+        : [
+          fakeLocator(expectedLabel, { visible: true, text: `可見區塊-${stepName}`, height: 320, log: failLog }),
+          fakeLocator("main", { visible: true, log: failLog }),
+        ];
+      const failCurrent = { status: "failed", error: "original assertion failure" };
+      const failPage = { screenshot: async opts => { failLog.push({ event: "shot", path: opts.path }); return fakeBytes; } };
+      const captured = await collectObservation(null, fallbacks, {
+        page: failPage, folder, file: `${stepName}.png`, current: failCurrent, mask: [],
+      });
+      assert.equal(captured, true);
+      assert.equal(failCurrent.status, "failed");
+      assert.equal(failCurrent.error, "original assertion failure");
+      assert.equal(failCurrent.image, `${stepName}.png`);
+      assert.match(failCurrent.visible, /[一-鿿]/);
+      const scrollEvt = failLog.find(x => x.event === "scroll");
+      assert.equal(scrollEvt.label, expectedLabel);
+      assert.equal(scrollEvt.block, stepName === "supported" ? "start" : "center");
+      assert.ok(failLog.findIndex(x => x.event === "scroll") < failLog.findIndex(x => x.event === "shot"));
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 // pytest supplies in-memory TestClient responses. No server, browser or receipt writer.

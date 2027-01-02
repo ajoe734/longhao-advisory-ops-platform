@@ -221,6 +221,66 @@ export async function inspectSupported(page, s, data) {
   return page.getByText(/引用不代表已簽署本次決策/);
 }
 
+export function fallbackTargets(step, { page, panel, drawer, card }) {
+  const candidates = [];
+  if (step.screen === "S10.1") {
+    if (step.name === "snapshot" || step.name === "supported") {
+      candidates.push(page.locator(".decision-detail .decision-facts"));
+    } else if (step.name === "changed" || step.name === "unsupported") {
+      candidates.push(page.locator('.decision-detail [aria-label="來源現況與對客影響"]'));
+    }
+    candidates.push(page.locator(".decision-detail"));
+  } else if (step.screen === "S10.2") {
+    candidates.push(card, panel);
+  } else if (step.screen === "S09.2") {
+    candidates.push(drawer, panel);
+  } else {
+    candidates.push(panel);
+  }
+  candidates.push(page.locator("main"), page.locator("body"));
+  return candidates;
+}
+
+export async function collectObservation(target, fallbacks, { page, folder, file, current, mask }) {
+  let chosen = null;
+  if (target) {
+    await target.waitFor();
+    chosen = target;
+  } else {
+    for (const candidate of fallbacks) {
+      const locator = typeof candidate.first === "function" ? candidate.first() : candidate;
+      const visible = await locator.waitFor({ state: "visible", timeout: 2000 }).then(() => true, () => false);
+      if (visible) {
+        chosen = locator;
+        break;
+      }
+    }
+  }
+  if (chosen) {
+    await chosen.evaluate(el => {
+      const block = el.getBoundingClientRect().height > window.innerHeight * 0.85 ? "start" : "center";
+      el.scrollIntoView({ block });
+    }).catch(err => {
+      if (target) throw err;
+    });
+    const visible = await chosen.evaluate(el => {
+      const value = el.innerText;
+      return /[一-鿿]/u.test(value) ? value : (el.parentElement?.innerText ?? value);
+    }).catch(err => {
+      if (target) throw err;
+      return null;
+    });
+    if (typeof visible === "string" && visible.trim()) current.visible = visible;
+  }
+  const bytes = await page.screenshot({
+    path: join(folder, file),
+    mask,
+    animations: "disabled",
+  }).catch(() => null);
+  if (bytes) Object.assign(current, { image: file, sha256: hash(bytes) });
+  return Boolean(bytes);
+}
+
 async function original(response) {
   const req = response.request();
   const bytes = await response.body();
@@ -561,6 +621,11 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
   const errors = [];
   for (const step of steps) {
     const key = case_id + "." + step.name;
+    const file = key + ".png";
+    const fallbacks = fallbackTargets(step, { page, panel, drawer, card });
+    const mask = [page.locator(".identity")];
+    let target = null;
+    let passed = false;
     current = { binding, case_id, step: step.name, screen: step.screen, method: step.method,
       kind: "browser", browser: browserInfo.browser, browser_version: browserInfo.browser_version,
       viewport: [viewport.width, viewport.height], locale: "zh-TW",
@@ -569,28 +634,35 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
     try {
       const data = await open(step);
       current.initial = current.request;
-      const target = await inspect(step, data);
-      await target.waitFor();
-      await target.evaluate(el => el.scrollIntoView({ block: "center" }));
-      current.visible = await target.evaluate(el => {
-        const value = el.innerText;
-        return /[一-鿿]/u.test(value) ? value : el.parentElement.innerText;
-      });
-      assert.match(current.visible, /[一-鿿]/);
-      assert.deepEqual(unexpected, []);
-      assert.equal(current.writes, Number(step.method === "POST"));
-      current.status = "passed";
+      target = await inspect(step, data);
+      passed = true;
     } catch (err) {
       current.error = String(err.message).slice(0, 600);
       errors.push(step.name);
     } finally {
       current.route ??= new URL(page.url()).hash;
       current.role ??= await identity.inputValue({ timeout: 500 }).catch(() => null);
-      const file = key + ".png";
-      const bytes = await page.screenshot({ path: join(folder, file), mask: [page.locator(".identity")],
-        animations: "disabled" }).catch(() => null);
-      if (bytes) Object.assign(current, { image: file, sha256: hash(bytes) });
-      else { current.status = "failed"; errors.push(file); }
+      try {
+        const captured = await collectObservation(passed ? target : null, fallbacks, { page, folder, file, current, mask });
+        if (!captured) {
+          passed = false;
+          errors.push(file);
+        }
+        if (passed) {
+          assert.match(current.visible, /[一-鿿]/);
+          assert.deepEqual(unexpected, []);
+          assert.equal(current.writes, Number(step.method === "POST"));
+          current.status = "passed";
+        }
+      } catch (err) {
+        current.status = "failed";
+        current.error ??= String(err.message).slice(0, 600);
+        if (!errors.includes(step.name)) errors.push(step.name);
+        if (!current.image) {
+          const captured = await collectObservation(null, fallbacks, { page, folder, file, current, mask });
+          if (!captured) errors.push(file);
+        }
+      }
       writeFileSync(join(folder, key + ".json"), JSON.stringify(current, null, 2), { flag: "wx" });
     }
   }

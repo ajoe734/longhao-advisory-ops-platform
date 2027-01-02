@@ -1156,6 +1156,113 @@ def test_record_round_trip_passed_and_failed(originals, tmp_path):
         runner.check_integrity(folder_ok, b_ok)
 
 
+@pytest.mark.parametrize("mut_kind,value", [
+    ("delete", None),
+    ("set", None),
+    ("set", {"signatures": 0, "publications": 0}),
+    ("set", {"signatures": 0, "publications": 0, "sent": 0, "extra": 0}),
+    ("set", {"signatures": False, "publications": 0, "sent": 0}),
+    ("set", {"signatures": "0", "publications": 0, "sent": 0}),
+    ("set", {"signatures": 1, "publications": 0, "sent": 0}),
+])
+def test_reject_unmeasured_or_invalid_side_effects(originals, tmp_path, mut_kind, value):
+    tool_sha = "1" * 40
+    folder, b, _, _ = _make_receipt_for_record(
+        originals, tmp_path, name=f"bad-fx-{mut_kind}", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="55", attempt="1", fail_case="UX5-UC-10-B-N01",
+    )
+    case_file = folder / "UX5-UC-10-B-N01.json"
+    cdata = read(case_file)
+    if mut_kind == "delete":
+        cdata.pop("effects", None)
+    else:
+        cdata["effects"] = value
+    save(case_file, cdata)
+    receipt = runner.report(folder, b, "failed")
+    save(folder / "receipt.json", receipt)
+    receipt_sha = runner.digest((folder / "receipt.json").read_bytes())
+    if value != {"signatures": 1, "publications": 0, "sent": 0}:
+        assert receipt["summary"]["effects"] is None
+    with pytest.raises(ValueError, match="unexpected side effects"):
+        runner.check_integrity(folder, b)
+    with pytest.raises(ValueError):
+        verify(folder, b)
+    with pytest.raises(ValueError, match="unexpected side effects"):
+        runner.build_record(receipt, receipt_sha)
+
+
+def test_reject_product_xml_contradicting_case_json(originals, tmp_path):
+    tool_sha = "1" * 40
+    # 1. Passing 09-A-E01 JSON vs <error> in product.xml
+    folder_err, b_err, _, _ = _make_receipt_for_record(
+        originals, tmp_path, name="xml-error", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="60", attempt="1", fail_case="UX5-UC-10-B-N01",
+    )
+    xml_err = folder_err / "product.xml"
+    xml_err.write_text(xml_err.read_text().replace(
+        '<testcase name="test_product[UX5-UC-09-A-E01]" />',
+        '<testcase name="test_product[UX5-UC-09-A-E01]"><error message="injected">boom</error></testcase>',
+    ))
+    rec_err = runner.report(folder_err, b_err, "failed")
+    save(folder_err / "receipt.json", rec_err)
+    assert rec_err["cases"]["UX5-UC-09-A-E01"]["status"] == "failed"
+    with pytest.raises(ValueError, match="product.xml disagrees"):
+        runner.check_integrity(folder_err, b_err)
+    with pytest.raises(ValueError):
+        verify(folder_err, b_err)
+
+    # 2. Passing 09-A-E01 JSON vs <failure> in product.xml
+    folder_fail, b_fail, _, _ = _make_receipt_for_record(
+        originals, tmp_path, name="xml-failure", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="61", attempt="1", fail_case="UX5-UC-10-B-N01",
+    )
+    xml_fail = folder_fail / "product.xml"
+    xml_fail.write_text(xml_fail.read_text().replace(
+        '<testcase name="test_product[UX5-UC-09-A-E01]" />',
+        '<testcase name="test_product[UX5-UC-09-A-E01]"><failure>bad</failure></testcase>',
+    ))
+    save(folder_fail / "receipt.json", runner.report(folder_fail, b_fail, "failed"))
+    with pytest.raises(ValueError, match="product.xml disagrees"):
+        runner.check_integrity(folder_fail, b_fail)
+
+    # 3. Failed 10-B-N01 JSON vs passing in product.xml
+    folder_pass, b_pass, _, _ = _make_receipt_for_record(
+        originals, tmp_path, name="xml-pass-contradict", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="62", attempt="1", fail_case="UX5-UC-10-B-N01",
+    )
+    xml_pass = folder_pass / "product.xml"
+    xml_pass.write_text(xml_pass.read_text().replace(
+        '<testcase name="test_product[UX5-UC-10-B-N01]"><failure>failed</failure></testcase>',
+        '<testcase name="test_product[UX5-UC-10-B-N01]" />',
+    ))
+    save(folder_pass / "receipt.json", runner.report(folder_pass, b_pass, "failed"))
+    with pytest.raises(ValueError, match="product.xml disagrees"):
+        runner.check_integrity(folder_pass, b_pass)
+
+    # 4. All XML cases pass while receipt product_status is "failed"
+    folder_st, b_st, _, _ = _make_receipt_for_record(
+        originals, tmp_path, name="xml-status-mismatch", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="63", attempt="1",
+    )
+    save(folder_st / "receipt.json", runner.report(folder_st, b_st, "failed"))
+    with pytest.raises(ValueError, match="product_status disagrees with product.xml"):
+        runner.check_integrity(folder_st, b_st)
+
+    # 5. Unexpected child tag in product.xml
+    folder_tag, b_tag, _, _ = _make_receipt_for_record(
+        originals, tmp_path, name="xml-unknown-tag", lane="linux-chrome", tool_sha=tool_sha,
+        product_sha=runner.PINNED_PRODUCT_SHA, run="64", attempt="1",
+    )
+    xml_tag = folder_tag / "product.xml"
+    xml_tag.write_text(xml_tag.read_text().replace(
+        '<testcase name="test_product[UX5-UC-09-A-E01]" />',
+        '<testcase name="test_product[UX5-UC-09-A-E01]"><mystery /></testcase>',
+    ))
+    save(folder_tag / "receipt.json", runner.report(folder_tag, b_tag, "passed"))
+    with pytest.raises(ValueError, match="unexpected product.xml child"):
+        runner.check_integrity(folder_tag, b_tag)
+
+
 def _reseal_block(block, mutate):
     import re
     m = re.fullmatch(

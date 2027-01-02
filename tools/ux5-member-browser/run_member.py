@@ -57,6 +57,19 @@ OUTCOME = DECISION + "/execution-outcome"
 RESEARCH = "/api/v1/decision-cases/{case}"
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
+EFFECT_KEYS = ("signatures", "publications", "sent")
+XML_PROBLEM_TAGS = frozenset({"failure", "error"})
+XML_ALLOWED_TAGS = frozenset({"failure", "error", "system-out", "system-err", "properties"})
+
+
+def valid_effects(effects):
+    return (isinstance(effects, dict)
+            and set(effects) == set(EFFECT_KEYS)
+            and all(type(effects[k]) is int for k in EFFECT_KEYS))
+
+
+def check_zero_effects(effects, why="unmeasured or unexpected side effects"):
+    require(valid_effects(effects) and all(effects[k] == 0 for k in EFFECT_KEYS), why)
 
 
 @dataclass(frozen=True)
@@ -380,7 +393,8 @@ def check_case(folder, b, case):
                 and sample["linked_report"] == sample["shared_report"], "private research input")
     if case.endswith(("10-A-N01", "10-B-N01")):
         require(sample["consumer"] is True, "missing publication consumer")
-    require(row["effects"] == {"signatures": 0, "publications": 0, "sent": 0} and not row["failures"], case)
+    check_zero_effects(row.get("effects"), f"unmeasured or unexpected side effects: {case}")
+    require(not row["failures"], case)
     version = sample["version"]
     keys = set()
     for step in PLAN[case]:
@@ -401,6 +415,7 @@ def index(folder):
 
 def report(folder, b, product_status):
     rows, screens, flows, step_reasons = {}, {}, {}, {}
+    xml_outcomes = _read_xml_outcomes(folder)
     for case, steps in PLAN.items():
         file = folder / (case + ".json")
         status, reason = "not_run", "無產品實測原件"
@@ -415,7 +430,11 @@ def report(folder, b, product_status):
                     effects = case_data.get("effects")
                 reason = case_gap or "檢查失敗，詳見產品記錄與逐步原件"
                 check_case(folder, b, case)
-                status, reason = "passed", None
+                if xml_outcomes is not None and xml_outcomes.get(case) != "passed":
+                    status = "failed"
+                    reason = f"product.xml 結果為 {xml_outcomes.get(case)}，與案例檔案矛盾"
+                else:
+                    status, reason = "passed", None
             except (AttributeError, OSError, ValueError, KeyError, TypeError, struct.error, zlib.error):
                 status = "failed"
         actions = []
@@ -446,6 +465,8 @@ def report(folder, b, product_status):
         if status == "failed":
             if first_failure is None and isinstance(case_data, dict) and case_data.get("failures"):
                 first_failure = str(case_data["failures"][0])
+            elif first_failure is None and xml_outcomes is not None and xml_outcomes.get(case) != "passed":
+                first_failure = f"product.xml: {case} reported {xml_outcomes.get(case)}"
             reason = case_gap or first_failure or "檢查失敗，詳見產品記錄與逐步原件"
         rows[case] = dict(status=status, reason=reason, first_failure=first_failure, effects=effects,
                           steps=actions, original=file.name if file.exists() else None)
@@ -478,9 +499,11 @@ def report(folder, b, product_status):
     case_counts = Counter(x["status"] for x in rows.values())
     step_counts = Counter(a["status"] for x in rows.values() for a in x["steps"])
     state_counts = Counter(st["status"] for scr in screen_report.values() for st in scr["states"].values())
-    effect_rows = [x["effects"] for x in rows.values() if isinstance(x["effects"], dict)]
-    effects_total = ({k: sum(e.get(k, 0) for e in effect_rows) for k in ("signatures", "publications", "sent")}
-                     if effect_rows else None)
+    effects_total = (
+        {k: sum(x["effects"][k] for x in rows.values()) for k in EFFECT_KEYS}
+        if all(valid_effects(x["effects"]) for x in rows.values())
+        else None
+    )
     summary = dict(
         cases=dict(total=len(PLAN), passed=case_counts["passed"],
                    failed=case_counts["failed"], not_run=case_counts["not_run"]),
@@ -498,17 +521,45 @@ def report(folder, b, product_status):
                 summary=summary, flows=group(flows), screens=screen_report, cases=rows, originals=index(folder))
 
 
-def check_product_xml_structure(folder):
-    results = ET.parse(folder / "product.xml").findall(".//testcase")
-    require(Counter(x.attrib["name"] for x in results) == Counter(f"test_product[{k}]" for k in PLAN),
+def product_xml_outcomes(folder):
+    xml_path = folder / "product.xml"
+    require(xml_path.is_file() and not xml_path.is_symlink(), "missing original product.xml")
+    results = ET.parse(xml_path).findall(".//testcase")
+    require(Counter(x.attrib.get("name") for x in results) == Counter(f"test_product[{k}]" for k in PLAN),
             "duplicate or missing product case")
-    require(not any(child.tag == "skipped" for tc in results for child in tc), "skipped product case")
+    outcomes = {}
+    for tc in results:
+        children = list(tc)
+        require(not any(child.tag == "skipped" for child in children), "skipped product case")
+        require(all(child.tag in XML_ALLOWED_TAGS for child in children), "unexpected product.xml child")
+        name = tc.attrib["name"]
+        case_id = name[len("test_product["):-1]
+        outcomes[case_id] = "failed" if any(child.tag in XML_PROBLEM_TAGS for child in children) else "passed"
+    return outcomes
+
+
+def _read_xml_outcomes(folder):
+    xml_path = folder / "product.xml"
+    if not xml_path.is_file() or xml_path.is_symlink():
+        return None
+    try:
+        return product_xml_outcomes(folder)
+    except (ET.ParseError, OSError, ValueError):
+        return None
+
+
+def check_product_xml_structure(folder):
+    xml_path = folder / "product.xml"
+    require(xml_path.is_file() and not xml_path.is_symlink(), "missing original product.xml")
+    results = ET.parse(xml_path).findall(".//testcase")
+    product_xml_outcomes(folder)
     return results
 
 
 def check_product_log(folder):
-    results = check_product_xml_structure(folder)
-    require(not any(list(x) for x in results), "failed, skipped, duplicate or missing product case")
+    outcomes = product_xml_outcomes(folder)
+    require(all(st == "passed" for st in outcomes.values()),
+            "failed, skipped, duplicate or missing product case")
 
 
 def expected_files():
@@ -531,15 +582,15 @@ def check_integrity(folder, expected):
     required_base = {"binding.json", "product.xml", "product.log", "build.log", *(f"{c}.json" for c in PLAN)}
     require(required_base <= present <= allowed and all((folder / f).stat().st_size for f in present),
             "missing or foreign originals")
-    check_product_xml_structure(folder)
+    xml_outcomes = product_xml_outcomes(folder)
     for case, steps in PLAN.items():
         case_data = read(folder / (case + ".json"))
         require(case_data["binding"] == expected and case_data["case_id"] == case, case)
         require(case_data["status"] in ("passed", "failed"), case)
+        require(case_data["status"] == xml_outcomes[case], f"product.xml disagrees with {case}.json")
         sample = case_data["sample"]
         require(sample.get("contract") and sample.get("customer"), "empty sample")
-        if case_data.get("effects") is not None:
-            require(case_data["effects"] == {"signatures": 0, "publications": 0, "sent": 0}, "unexpected side effects")
+        check_zero_effects(case_data.get("effects"), f"unmeasured or unexpected side effects: {case}")
         for step in steps:
             key = case + "." + step.name
             step_json = folder / (key + ".json")
@@ -555,7 +606,14 @@ def check_integrity(folder, expected):
         for state_name, entry in recorded_states.items():
             require(entry["status"] in ("passed", "failed", "not_run"), f"invalid state status {state_name}")
             require(isinstance(entry.get("reason"), str) and entry["reason"].strip(), f"missing state reason {state_name}")
+    require(receipt["product_status"] in ("passed", "failed"), "product status")
+    require((receipt["product_status"] == "passed") == all(st == "passed" for st in xml_outcomes.values()),
+            "product_status disagrees with product.xml")
     require(receipt == report(folder, expected, receipt["product_status"]), "receipt mismatch")
+    for case in PLAN:
+        require(receipt["cases"][case]["status"] == xml_outcomes[case],
+                f"receipt disagrees with product.xml for {case}")
+    check_zero_effects(receipt["summary"].get("effects"), "unmeasured or unexpected side effects")
     return receipt
 
 
@@ -771,8 +829,9 @@ def build_record(receipt, receipt_sha256):
     require(b["product_sha"] == PINNED_PRODUCT_SHA, "record product SHA")
     require(re.fullmatch(DIGEST, receipt_sha256), "record receipt SHA-256")
     require(receipt["product_status"] in ("passed", "failed"), "record product status")
-    effects = receipt["summary"]["effects"]
-    require(effects == {"signatures": 0, "publications": 0, "sent": 0}, "unexpected side effects")
+    check_zero_effects(receipt["summary"].get("effects"), "unmeasured or unexpected side effects")
+    for cid in PLAN:
+        check_zero_effects(receipt["cases"][cid].get("effects"), f"unmeasured or unexpected side effects: {cid}")
 
     verify_exit = "0" if receipt["result"] == "passed" else "1"
     fields_table = [
