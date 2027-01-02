@@ -437,6 +437,37 @@ def test_candidate_matrix_missing_runtime(tmp_path, suite, channel):
     assert report["problem"] == ("visible Edge requires Windows" if channel == "msedge" else "Node and npm required")
     assert "run.py exit 2" in (root / "commands.log").read_text()
 
+
+@pytest.mark.parametrize("channel", ["chrome", "msedge"])
+@pytest.mark.parametrize("cases", [receipt.REFUND_CHAIN, tuple(receipt.JOURNEYS)], ids=["refund", "journeys"])
+def test_separate_capture_and_verify_without_runtime(tmp_path, channel, cases):
+    """Exercise both selections independently, even on a nonzero capture."""
+    import shutil
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    (tmp_path / "git").symlink_to(shutil.which("git"))
+    env = dict(run.environment(), PATH=str(tmp_path))
+    folder = tmp_path / "capture"
+    args = [folder, "--channel", channel, "--product-sha", head, "--tool-sha", head, "--run-id", "offline"]
+    for case in cases:
+        args.extend(["--case", case])
+
+    def invoke(script, *extra):
+        result = subprocess.run([sys.executable, receipt.HERE / script, *args, *extra],
+                                cwd=receipt.ROOT, env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 2 and result.stdout.startswith("BLOCKED"), result.stderr
+        return result.stdout
+
+    pin = invoke("run.py").split("receipt SHA256 ")[1].strip()
+    raw = (folder / "receipt.json").read_bytes()
+    assert receipt.digest(raw) == pin
+    invoke("receipt.py", "--receipt-sha256", pin)
+    report = receipt.decode(raw)
+    assert report["selected"] == list(cases) and report["totals"]["BLOCKED"] == len(cases)
+    assert report["journeys"] == {key: "BLOCKED" if key in cases else "NOT_RUN" for key in receipt.JOURNEYS}
+    assert report["acceptance"] == "NOT_RUN" and report["exit_code"] == 2
+
+
 @pytest.mark.parametrize("case", receipt.REFUND_CASES)
 def test_business_case_cli_dependencies(case, monkeypatch, tmp_path):
     head = receipt.git("rev-parse", "HEAD").decode().strip()
