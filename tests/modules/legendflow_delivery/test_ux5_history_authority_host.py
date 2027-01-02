@@ -1,35 +1,24 @@
 """History grants must survive the actual plugin, HTTP and service boundaries."""
 import csv
-from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 from pathlib import Path
 from uuid import UUID
 
 import pytest
 import yaml
-from fastapi.testclient import TestClient
 
-from conftest import (
-    MEMBER_A, NOW, OPERATOR, PUBLICATION_X, REPORT_VERSION_X, TENANT,
-    dispatch, seed_publication, set_entitlement,
-)
+from conftest import NOW, dispatch, seed_publication, set_entitlement
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import assign_owner, onboard_customer, publish_research, seed_business_configuration
 from longhao_platform.types import utc_now
-from modules.crm.domain import OwnershipProjection
-from modules.legendflow_delivery import plugin
-from modules.legendflow_delivery.composition import ScopedHistoryAuthority
 from modules.legendflow_delivery.domain import wire_time
 from modules.legendflow_delivery.http import ROUTES
-from modules.legendflow_delivery.ports import HistoryGrant
 from qa import test_ux_v4_member_portfolio as private
 from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event
 from qa.test_ux_v4_research import publish_decision
 from qa.test_ux_v4_uat import DedicatedSeeder
 from test_ux5_delivery_subflow_behavior import _auth, _send_signed_receipt, delivery_host  # noqa: F401
-from test_ux5_host_composition import _Upstream, _as, _configured, _deliver, create_app
-from test_ux5_persistent_composition import cluster, pg  # noqa: F401
 from test_ux5_remaining_delivery_flows import decision
 from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
 
@@ -115,96 +104,6 @@ def test_adoption_comes_only_from_the_recipient_and_exact_published_version(deli
     for status in ("adopted", "not_adopted"):
         version = seed.call("member-b", "POST", path, {"adoption": status}, etag=version).etag
         assert read()["adoption_status"] == status
-
-
-def test_configured_history_scope(pg):
-    upstream = _Upstream()
-    for role in ("sales", "delivery_supervisor"):
-        upstream.principals[role] = replace(upstream.principals["operator"], roles=frozenset({role}))
-    runtime = _configured(pg.dsn, upstream)
-    grant = HistoryGrant(tenant_id=TENANT, actor_id=OPERATOR, customer_id=MEMBER_A, role="sales",
-                         valid_until=NOW + timedelta(minutes=1),
-                         publications=((PUBLICATION_X, REPORT_VERSION_X, "adopted"),))
-
-    class Source:
-        is_fake = False
-        current = grant
-
-        def resolve(self, context, customer_id):
-            return self.current
-
-    source = Source()
-    runtime.m09_host = replace(runtime.m09_host, history_authority=source)
-    plugin.register(runtime)
-    with TestClient(create_app(runtime)) as client:
-        delivery_id, _ = _deliver(runtime.m09_host, client)
-        params = {"customer_id": MEMBER_A}
-
-        def read(role="sales", **query):
-            return client.get(URL, headers=_as(role), params={**params, **query})
-
-        assert read().json()["items"][0]["adoption_status"] == "adopted"
-        for source.current in (None, replace(grant, actor_id=MEMBER_A), replace(grant, tenant_id=MEMBER_A),
-                               replace(grant, valid_until=NOW), replace(grant, customer_id=OPERATOR)):
-            assert read(cursor=delivery_id).status_code == 403
-        source.current = replace(grant, role="delivery_supervisor", publications=())
-        assert read("delivery_supervisor").json()["items"] == []
-        source.current = replace(grant, role="delivery_supervisor")
-        assert read("delivery_supervisor").json()["items"][0]["id"] == delivery_id
-        assert read("delivery_supervisor", check_delivery_id=delivery_id).status_code == 403
-
-
-def test_configured_resolver_uses_live_crm_and_rejects_untrusted_sources(pg):
-    upstream = _Upstream()
-    upstream.principals["sales"] = replace(upstream.principals["operator"], roles=frozenset({"sales"}))
-    runtime = _configured(pg.dsn, upstream)
-    host = runtime.m09_host
-    current = OwnershipProjection(TENANT, MEMBER_A, OPERATOR, "active", NOW, assignment_id="assignment", effective_at=NOW)
-
-    class Sources:
-        is_fake = True
-        owner = current
-        reassigned = False
-
-        def ownership(self, tenant, customer):
-            assert (tenant, customer) == (TENANT, MEMBER_A)
-            return self.owner
-
-        def self_reports(self, context, customer):
-            if self.reassigned:
-                self.owner = replace(current, salesperson_id=MEMBER_A)
-            return {(PUBLICATION_X, REPORT_VERSION_X): "not_adopted"}
-
-        def supervisor_grant(self, context, customer):
-            return None
-
-    sources = Sources()
-    authority = ScopedHistoryAuthority(host.repository, sources, host.clock)
-    runtime.m09_host = replace(host, history_authority=authority)
-    with pytest.raises(RuntimeError, match="trusted"):
-        plugin.register(runtime)
-    assert not runtime.routers
-    sources.is_fake = False  # Synthetic upstream standing in at the trusted host boundary.
-    plugin.register(runtime)
-    with TestClient(create_app(runtime)) as client:
-        _deliver(runtime.m09_host, client)
-
-        def read():
-            return client.get(URL, params={"customer_id": MEMBER_A}, headers=_as("sales"))
-
-        assert read().json()["items"][0]["adoption_status"] == "not_adopted"
-        for sources.owner in (None, replace(current, tenant_id=MEMBER_A), replace(current, customer_id=OPERATOR),
-                              replace(current, effective_at=NOW + timedelta(seconds=1)),
-                              replace(current, in_company_pool=True), replace(current, state="superseded")):
-            assert read().status_code == 403
-        sources.owner = current
-        sources.reassigned = True
-        assert read().status_code == 403
-
-    missing = _configured(pg.dsn, upstream)
-    plugin.register(missing)
-    with TestClient(create_app(missing)) as client:
-        assert client.get(URL, params={"customer_id": MEMBER_A}, headers=_as("sales")).status_code == 403
 
 
 def test_history_contract_roles_and_query():

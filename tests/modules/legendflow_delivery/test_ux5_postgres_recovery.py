@@ -1,6 +1,6 @@
 """UX5-DELIVERY-DEV-8: cross-process recovery against real PostgreSQL.
 
-Every scenario below rebuilds the repository, service and every fake
+The cross-process scenarios below rebuild the repository, service and every fake
 provider port from scratch inside a freshly spawned OS process (verified by
 comparing ``os.getpid()``), so nothing survives except what actually
 committed to PostgreSQL. ``NOT RUN`` (hard failure) when no disposable
@@ -9,6 +9,8 @@ PostgreSQL 16+ toolchain is available.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
 import json
 import multiprocessing
 import os
@@ -20,14 +22,20 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
+from fastapi.testclient import TestClient
 
 from conftest import (
-    ENTITLEMENT_A1, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT,
+    ENTITLEMENT_A1, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, REPORT_VERSION_X, TENANT,
     WEBHOOK_KEY_ID, WEBHOOK_SECRET, send_receipt, sign_webhook,
 )
+from modules.crm.domain import OwnershipProjection
+from modules.legendflow_delivery import plugin
+from modules.legendflow_delivery.composition import ScopedHistoryAuthority
+from modules.legendflow_delivery.ports import HistoryGrant
 from modules.legendflow_delivery.domain import ActorContext, UnauthorizedError, wire_time
-from test_ux5_remaining_delivery_flows import decision
 from modules.legendflow_delivery.repository import Scope
+from test_ux5_host_composition import _Upstream, _as, _configured, _deliver, create_app
+from test_ux5_remaining_delivery_flows import decision
 from test_ux5_persistent_composition import _created, _host, cluster, pg
 
 WEBHOOK_PATH = "/api/v1/webhooks/message-receipts"
@@ -342,3 +350,96 @@ def test_pg_consumer_restore_per_channel(pg, cluster, member_a, operator, monkey
         assert ids(restored) == original
     assert restored.dispatch_worker(environment="test").run_once("restart", TENANT).accepted == 3
     assert sorted(host.channel_send.sent) == sorted(host.channel_send.looked_up) == sorted(KEYS)
+
+
+HISTORY_URL = "/api/v1/deliveries"
+
+
+def test_configured_history_scope(pg):
+    upstream = _Upstream()
+    for role in ("sales", "delivery_supervisor"):
+        upstream.principals[role] = replace(upstream.principals["operator"], roles=frozenset({role}))
+    runtime = _configured(pg.dsn, upstream)
+    grant = HistoryGrant(tenant_id=TENANT, actor_id=OPERATOR, customer_id=MEMBER_A, role="sales",
+                         valid_until=NOW + timedelta(minutes=1),
+                         publications=((PUBLICATION_X, REPORT_VERSION_X, "adopted"),))
+
+    class Source:
+        is_fake = False
+        current = grant
+
+        def resolve(self, context, customer_id):
+            return self.current
+
+    source = Source()
+    runtime.m09_host = replace(runtime.m09_host, history_authority=source)
+    plugin.register(runtime)
+    with TestClient(create_app(runtime)) as client:
+        delivery_id, _ = _deliver(runtime.m09_host, client)
+        params = {"customer_id": MEMBER_A}
+
+        def read(role="sales", **query):
+            return client.get(HISTORY_URL, headers=_as(role), params={**params, **query})
+
+        assert read().json()["items"][0]["adoption_status"] == "adopted"
+        for source.current in (None, replace(grant, actor_id=MEMBER_A), replace(grant, tenant_id=MEMBER_A),
+                               replace(grant, valid_until=NOW), replace(grant, customer_id=OPERATOR)):
+            assert read(cursor=delivery_id).status_code == 403
+        source.current = replace(grant, role="delivery_supervisor", publications=())
+        assert read("delivery_supervisor").json()["items"] == []
+        source.current = replace(grant, role="delivery_supervisor")
+        assert read("delivery_supervisor").json()["items"][0]["id"] == delivery_id
+        assert read("delivery_supervisor", check_delivery_id=delivery_id).status_code == 403
+
+
+def test_configured_resolver_uses_live_crm_and_rejects_untrusted_sources(pg):
+    upstream = _Upstream()
+    upstream.principals["sales"] = replace(upstream.principals["operator"], roles=frozenset({"sales"}))
+    runtime = _configured(pg.dsn, upstream)
+    host = runtime.m09_host
+    current = OwnershipProjection(TENANT, MEMBER_A, OPERATOR, "active", NOW, assignment_id="assignment", effective_at=NOW)
+
+    class Sources:
+        is_fake = True
+        owner = current
+        reassigned = False
+
+        def ownership(self, tenant, customer):
+            assert (tenant, customer) == (TENANT, MEMBER_A)
+            return self.owner
+
+        def self_reports(self, context, customer):
+            if self.reassigned:
+                self.owner = replace(current, salesperson_id=MEMBER_A)
+            return {(PUBLICATION_X, REPORT_VERSION_X): "not_adopted"}
+
+        def supervisor_grant(self, context, customer):
+            return None
+
+    sources = Sources()
+    authority = ScopedHistoryAuthority(host.repository, sources, host.clock)
+    runtime.m09_host = replace(host, history_authority=authority)
+    with pytest.raises(RuntimeError, match="trusted"):
+        plugin.register(runtime)
+    assert not runtime.routers
+    sources.is_fake = False  # Synthetic upstream standing in at the trusted host boundary.
+    plugin.register(runtime)
+    with TestClient(create_app(runtime)) as client:
+        _deliver(runtime.m09_host, client)
+
+        def read():
+            return client.get(HISTORY_URL, params={"customer_id": MEMBER_A}, headers=_as("sales"))
+
+        assert read().json()["items"][0]["adoption_status"] == "not_adopted"
+        for sources.owner in (None, replace(current, tenant_id=MEMBER_A), replace(current, customer_id=OPERATOR),
+                              replace(current, effective_at=NOW + timedelta(seconds=1)),
+                              replace(current, in_company_pool=True), replace(current, state="superseded")):
+            assert read().status_code == 403
+        sources.owner = current
+        sources.reassigned = True
+        assert read().status_code == 403
+
+    missing = _configured(pg.dsn, upstream)
+    plugin.register(missing)
+    with TestClient(create_app(missing)) as client:
+        assert client.get(HISTORY_URL, params={"customer_id": MEMBER_A}, headers=_as("sales")).status_code == 403
