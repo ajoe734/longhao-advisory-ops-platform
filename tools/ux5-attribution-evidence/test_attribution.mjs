@@ -241,24 +241,53 @@ if(process.env.ATTRIBUTION_CAPTURE) {
           c.key=ids[0];
           assert.ok(!has(evaluate(trace),"寫入原件"));
           c.key=key;
-          continue;
+        } else {
+          const valid=c.match;
+          c.match=null;
+          assert.ok(!has(evaluate(trace),"寫入原件"));
+          c.match=valid;
         }
-        const valid=c.match;
-        c.match=null;
-        assert.ok(!has(evaluate(trace),"寫入原件"));
-        c.match=valid;
-        if(scene==="dispute") continue;
+        if(["entries","refund","dispute"].includes(scene)) {
+          const label="第 "+(writes.indexOf(c)+1)+" 次寫入";
+          for(const suffix of ["後再次讀取帳冊摘要","分錄與付款計數","成交摘要"])
+            assert.ok(has(good,label+suffix),good.reason+" "+suffix);
+          for(const field of Object.keys(c.after.counts)) {
+            c.after.counts[field]++;
+            assert.ok(!has(evaluate(trace),label+"分錄與付款計數"),field);
+            c.after.counts[field]--;
+          }
+        }
         for(const name of ["M12","conversions"]) {
           const saved=c.after[name];
           c.after[name]="f".repeat(64);
           const bad=evaluate(trace);
-          assert.ok(!has(bad,"每次寫入前後") && bad.status!=="passed");
+          assert.notDeepEqual(bad.checks,good.checks,scene+" "+name);
+          assert.notEqual(bad.status,"passed");
           if(scene==="payment") assert.ok(!has(bad,"不可提前核准"));
           c.after[name]=saved;
         }
       }
     });
   }
+  test("本輪空白試算與非零但錯認列均不合格",()=>{
+    const item=plan.find(x=>x.id==="S12.2-action-4"),t=loadTrace("entries");
+    const preview=t.calls.find(x=>x.method==="POST"),value=JSON.parse(preview.raw);
+    const valid=()=>assess(item,t).checks.some(x=>x.label==="非零試算含原認列" && x.ok);
+    assert.ok(valid());
+    for(const lines of [[],[{recognition_id:ids[1]}]]) {
+      preview.raw=JSON.stringify({...value,lines});
+      assert.ok(!valid());
+    }
+    preview.raw=JSON.stringify({...value,control_total:{amount:"0"}});
+    assert.ok(!valid());
+  });
+  test("衝突提示缺失不得連帶誤報草稿或拒絕",()=>{
+    const item=plan.find(x=>x.id==="S12.4-state-5"),t=loadTrace("race");
+    t.shots[2].text=t.shots[2].text.replaceAll("重新整理","");
+    const verdict=assess(item,t);
+    assert.match(verdict.reason,/提示重新整理/);
+    assert.doesNotMatch(verdict.reason,/保留首次聯絡期限|舊版拒絕/);
+  });
   test("本輪缺分支與改動裁定必須被拒",()=>{
     for(const [id,missing] of [["UX5-UC-12-B-N01-2","interested"],["UX5-UC-12-B-N01-3","decline"],["S12.4-action-3","race"]]) {
       const item=plan.find(x=>x.id===id),traces={interested:loadTrace("interested")};

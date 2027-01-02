@@ -54,6 +54,7 @@ for (const [scene,expect] of Object.entries({
 })) plan.push({id:"probe-"+scene,scene,expect});
 const dependencies = {
   "UX5-UC-12-D-N01-1":["correct"],
+  "UX5-UC-12-C-N01-5":["refund"],
   "UX5-UC-12-B-N01-2":["interested"],
   "UX5-UC-12-B-N01-3":["interested","decline"],
   "S12.4-action-3":["race"],
@@ -342,34 +343,34 @@ export function assess(item,t,traces={}) {
       body(a).claimed_salesperson_id===a.actor && response(a).state==="claimed" &&
       response(reads(endpoint(f))[0]).conversion.allowed_actions.includes("decide_conversion") && textAt(shots[3],"已認領","送出裁定"));
     if(mode!=="submit") {
-    const decisions=dispute?["dispute","approve"]:["approve"];
-    check("同一主管逐版裁定與讀回",()=>posts.length===1+decisions.length && decisions.every((action,i)=>{
-      const r=posts[i+1],state=action==="approve"?"approved":"disputed";
-      const row=response(reads(endpoint(f),manager,"probe")[i]);
-      return r.via==="ui" && r.role===manager && r.actor!==a.actor && r.status===200 &&
-        r.path==="/api/v1/crm/conversions/"+response(a).id+"/decision" && r.match==='"'+(i+1)+'"' &&
-        body(r).decision===action && body(r).causality_evidence_asset_id===f.ruling.causality_evidence_asset_id &&
-        response(r).state===state && response(r).id===response(a).id && response(r).version===i+2 &&
-        response(r).finance_transaction_ref===f.payment_id && row.conversion.finance_transaction_ref===f.payment_id &&
-        row.conversion.id===response(a).id && row.conversion.state===state &&
-        calls.indexOf(r)<shots[i+4].through && shots[i+4].through<=calls.indexOf(reads(endpoint(f),manager,"probe")[i]) &&
-        response(reads(endpoint(f))[i]).conversion.allowed_actions.includes("decide_conversion") &&
-        row.conversion.version===i+2 && r.before.M12===r.after.M12 && textAt(shots[i+4],i===0 && dispute?"有爭議":"已核准");
-    }));
-    check("歸屬與促成人",()=>last(endpoint(f)).opportunity.state==="converted" &&
-      last(endpoint(f)).facilitator_id===a.actor && visible("核准歸因："+a.actor.slice(0,8)));
-    if(mode==="ownership") {
-      check("保留舊任歷史",()=>{
-      const [old,current]=reads(history(f),manager,"probe").map(response);
-      return old.items.length && old.items.every(x=>current.items.some(y=>y.id===x.id));
-      });
-      check("現任歸屬有效",()=>last(history(f),manager,"probe").items.some(x=>x.salesperson_id===a.actor && x.state==="active"));
-      for(const field of ["促成人","承辦"]) check("原案列出"+field,()=>visible(field));
-    }
-    if(key==="S12.2-action-3") check("財會收件及核准版本與交易來源",()=>posts.at(-1).before.inbox!==posts.at(-1).after.inbox &&
-      last(endpoint(f)).conversion.approved_salesperson_id===a.actor && last(endpoint(f)).conversion.version===3 &&
-      last(endpoint(f)).conversion.finance_transaction_ref===f.payment_id && visible("已核准","促成人"));
-    else if(dispute) check("可見爭議計獎凍結",()=>textAt(shots[4],"凍結") && b.after.counts.entries===0);
+      const decisions=dispute?["dispute","approve"]:["approve"];
+      check("同一主管逐版裁定與讀回",()=>posts.length===1+decisions.length && decisions.every((action,i)=>{
+        const r=posts[i+1],state=action==="approve"?"approved":"disputed";
+        const row=response(reads(endpoint(f),manager,"probe")[i]);
+        return r.via==="ui" && r.role===manager && r.actor!==a.actor && r.status===200 &&
+          r.path==="/api/v1/crm/conversions/"+response(a).id+"/decision" && r.match==='"'+(i+1)+'"' &&
+          body(r).decision===action && body(r).causality_evidence_asset_id===f.ruling.causality_evidence_asset_id &&
+          response(r).state===state && response(r).id===response(a).id && response(r).version===i+2 &&
+          response(r).finance_transaction_ref===f.payment_id && row.conversion.finance_transaction_ref===f.payment_id &&
+          row.conversion.id===response(a).id && row.conversion.state===state &&
+          calls.indexOf(r)<shots[i+4].through && shots[i+4].through<=calls.indexOf(reads(endpoint(f),manager,"probe")[i]) &&
+          response(reads(endpoint(f))[i]).conversion.allowed_actions.includes("decide_conversion") &&
+          row.conversion.version===i+2 && r.before.M12===r.after.M12 && textAt(shots[i+4],i===0 && dispute?"有爭議":"已核准");
+      }));
+      check("歸屬與促成人",()=>last(endpoint(f)).opportunity.state==="converted" &&
+        last(endpoint(f)).facilitator_id===a.actor && visible("核准歸因："+a.actor.slice(0,8)));
+      if(mode==="ownership") {
+        check("保留舊任歷史",()=>{
+        const [old,current]=reads(history(f),manager,"probe").map(response);
+        return old.items.length && old.items.every(x=>current.items.some(y=>y.id===x.id));
+        });
+        check("現任歸屬有效",()=>last(history(f),manager,"probe").items.some(x=>x.salesperson_id===a.actor && x.state==="active"));
+        for(const field of ["促成人","承辦"]) check("原案列出"+field,()=>visible(field));
+      }
+      if(key==="S12.2-action-3") check("財會收件及核准版本與交易來源",()=>posts.at(-1).before.inbox!==posts.at(-1).after.inbox &&
+        last(endpoint(f)).conversion.approved_salesperson_id===a.actor && last(endpoint(f)).conversion.version===3 &&
+        last(endpoint(f)).conversion.finance_transaction_ref===f.payment_id && visible("已核准","促成人"));
+      else if(dispute) check("可見爭議計獎凍結",()=>textAt(shots[4],"凍結") && b.after.counts.entries===0);
     }
   } else if(mode==="partial" || mode==="exclusion") {
     if(!a || !shots[2]) return pending("未展開排除或送分派");
@@ -593,9 +594,12 @@ export function assess(item,t,traces={}) {
     check("批次零成交讀回",()=>calls.indexOf(a)<shot.through && calls.indexOf(reads(source+"/cohorts",manager,"probe").at(-1))>calls.indexOf(a) && last(source+"/cohorts",manager,"probe").cohorts.some(r=>
       r.assigned===6 && !r.successes && r.rule_number===1 && response(a).decisions.every(x=>r.opportunity_ids.includes(x.opportunity_id))));
   } else if (mode==="rule" || mode==="simulation") {
-    if(mode==="simulation") check("新舊試算條件及限制",()=>response(b).simulation.baseline.length &&
-      response(b).simulation.draft.length && visible("僅供審閱","沒有分派","生效版本 v1：符合條件 "+response(b).simulation.baseline.length,
-        "這個版本：符合條件 "+response(b).simulation.draft.length) && !/證實有效|證明有效|成效提升|新規則有效/.test(shot.text));
+    if(mode==="simulation") {
+      for(const [field,title] of [["baseline","生效版本 v1"],["draft","這個版本"]])
+        check(title+"符合條件筆數",()=>visible(title+"：符合條件 "+response(b).simulation[field].find(x=>x.reason==="eligible").count));
+      check("試算標示僅供審閱",()=>visible("僅供審閱","沒有分派"));
+      check("試算未宣稱成效",()=>!/證實有效|證明有效|成效提升|新規則有效/.test(shot.text));
+    }
     check("試算草稿且不派案",()=>posts.length===2 && [a,b].every((r,i)=>r.via==="ui" && r.role===manager &&
       r.path===source+"/rules" && r.status===200 && r.match==='"1"' && body(r).number===2 &&
       body(r).action===["draft","simulate"][i] && response(r).revision===i+1 && response(r).maker_id===r.actor) &&
@@ -809,12 +813,12 @@ async function exercise(browser,python,dir,t) {
     await tab.evaluate(()=>document.fonts.ready.then(()=>true));
     const index=t.shots.length, file=scene+"-"+index+".png";
     const business=tab.locator(".screen");
+    await business.getByText("維護責任時間軸載入中…",{exact:true}).waitFor({state:"hidden"});
     const dialog=business.locator("dialog[open]");
     const scope=await dialog.count()?dialog:business;
     const loc=anchor && scope.getByText(anchor,{exact:false}).first();
     const element=loc && await loc.isVisible()?loc:tab.locator(".screen h1,.screen h2,.screen [role=alert],.screen h3").first();
     const chosen=await element.isVisible()?element:business;
-    await business.getByText("維護責任時間軸載入中…",{exact:true}).waitFor({state:"hidden"});
     const observe=()=>chosen.evaluate(el=>{
       el.scrollIntoView({block:"center",behavior:"instant"});
       const r=el.getBoundingClientRect();

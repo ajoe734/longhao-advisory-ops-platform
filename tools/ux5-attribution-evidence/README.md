@@ -102,3 +102,17 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 工具 `c3210409ac98b4f8e0dd12e0ee37582eea1ba95f` 的 [run 53267026198 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53267026198/artifacts/18454020391) 已完成收證，收據 `92baec20dac9f7d6d886b813e6231d453437bc63cc66f7ae7c3161b5af1b7b6c`。每端 132 張，Chrome 89/95、26 過、63 敗、6 未跑，Edge 89/95、8 過、81 敗、6 未跑。兩端均已設 zh-TW，Edge 仍顯示 yyyy／月／dd。保留限制，不能認列繁中完成。六列未跑含成本、實績、跨來源、全體同步下降或預演受阻後的實際回收，不能計入實跑。
 
 該版把 [M12 newIdempotencyKey](../../apps/admin/src/features/commissions/viewState.ts) 的 m12- 加 32 位十六進位字元當作 UUID 核對。以 ATTRIBUTION_CAPTURE 指向解壓的 evidence/chrome 執行 node --test test_attribution.mjs，修正前 25 過、entries 及 refund 兩敗。改為只有 M12 的正式 UI 命令使用該格式，兩端分別重跑 27 過，保留錯鍵、角色、版本、分支及副作用反例。新 workflow 另用本輪原件逐端執行同一組記憶體突變，不改原圖及收據。最終版 SHA 及 run／attempt 以 PR #799 的同版證據連結與原件 revisions.txt 為準。
+
+## 第二輪退修與重跑
+
+前兩個退修候選為 a9bc1644、0cf60ef4413b603c0d8160f73a372fcf375085d6。第二輪 [run 53268668240 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53268668240) 收據 99f2fb6089cabce55a5f7ac9e8fa112b92ad86edd3b4dca2a9d5fa89e956de05。獨審依據在主庫 .artifacts/ux5-attribution-dev-18-review-0cf60ef4/review.md，同目錄下列 jsdom 腳本從候選根目錄執行，使用正式元件與行程內合成資料。以下對應前表驗收 1–9，產品仍固定 72ec973a，合成橋接沒有 schema、migration 或外部端點變更。
+
+| 觸發與驗收 | 定位、重現與修正 | 應重核原件 |
+| --- | --- | --- |
+| R1、R5／1、4、5、8 | refund.mjs 走 finance.tsx 的 RefundCommissionLedger，201 後可見 approved。outage.mjs 在 SourceBoard 儲存規則觸發同頁更新，故障時停送、恢復後仍可分派 6 筆。entries.mjs 截分鐘 0 筆、原截止 1 筆 87.6。三個腳本重跑均退出 0。exercise 改用上述控制項與下一分鐘截止，PreviewPanel 另用同期間兩政策比較，核准拒絕獨立判定。assess 比對狀態選項、區塊及原認列。提交歸因用 dispute 的主管畫面，規則比較用 eligible 筆數與審閱限制 | refund、outage、entries、undecided、dispute、rule |
+| R2／4 | 原 22 列只有檢查名。assess 分開故障與恢復、拒絕與草稿、各篩選欄。失敗附路由、角色、錨點和實際 HTTP。test_attribution.mjs 移除恢復按鈕及衝突提示，核對原因不包含符合的子項 | report.md、race、outage |
+| R3／5、8 | Controls.prepare 為 contact 指定另一維護人，另開工作清單查原案。多重變動須明示不可歸因。必要通知與重啟、正常自動續訂未收齊，B-E01、F-E05 未跑 | contact、compare、stop、claim |
+| R4／6、7 | mut.mjs 舊版 S12.2-action-3 改成交摘要及分錄數仍通過。bridge 在寫後下一請求重新取帳冊，逐次比對摘要、收件及各類筆數。退款只增一筆調整。兩端 ATTRIBUTION_CAPTURE 測試對 dispute、entries、refund 逐筆突變 | 各端 JSON、Mutate actual browser observations |
+| R6／1、4 | funnel.mjs 重跑退出 0。主管可查資料缺口，財會另有成本與貢獻。新增主管缺口及更正後績效頁。主管未驗的財會、補齊與改善工作另接 UX5-KPI-DEV-31 | mature、correct |
+| R7、R8／3、5 | 原 Edge 日期欄 18 列與產品混算，release-4 文字早於圖片。dateLimits 逐端列出，環境限制仍阻擋 verify。capture 等時間軸載入後取圖，重讀文字、角色、路由、控制項不符即拒收 | receipt.json、release-4、兩端 PNG |
+| 同版驗收 2、7、9 | Node 離線 10 過、Python unittest 5 過。Windows 結果只認 PR #799 同 SHA 的 revisions、console、verify、report 與原圖。交審摘要另記實際 run、雜湊及未驗事項。完整 CI、Claude 逐圖核對與母卡驗收分開 | PR 與派工紀錄 |
