@@ -84,6 +84,10 @@ const noAward = c => c.before.M12===c.after.M12 && c.before.conversions===c.afte
     "pending_adjustment_drafts","conversions"].every(key=>s.counts[key]===0));
 const textAt = (shot,...words) => words.every(word=>shot.text.includes(word));
 const checksFor = {
+  "UX5-UC-12-C-N01-5":"commission","UX5-UC-12-F-E04":"race",
+  "UX5-UC-12-D-N01-1":"cohort","UX5-UC-12-E-N01-4":"simulation",
+  "UX5-UC-12-E-N01-1":"compare","UX5-UC-12-F-N01-4":"restricted",
+  "UX5-UC-12-B-N01-4":"todo","UX5-UC-12-F-E05":"unearned",
   "UX5-UC-12-A-N01-4":"takeover","UX5-UC-12-C-E03":"refund","S12.2-state-4":"refund",
   "UX5-UC-12-D-E03":"small","S12.3-state-4":"small","UX5-UC-12-B-N01-5":"outcomes",
   "UX5-UC-12-B-N01-1":"context","UX5-UC-12-B-N01-2":"miss","UX5-UC-12-C-E02":"payment","S12.2-state-1":"payment",
@@ -122,6 +126,7 @@ export function assess(item,t,traces={}) {
   const visible = (...words)=>textAt(shot,...words);
   check("同一角色、路由與可見錨點",()=>shot.role===role && (shot.path===path || scene==="assign" && shot.path===funnel || scene==="returnList" && shot.path===board) && shots.every((s,i)=>
     (s.path===path || (scene==="release" || scene==="departure") && s.path===detail(f) ||
+      scene==="mature" && i===2 && f.rows.some(row=>detail(row)===s.path) ||
       scene==="entries" && s.path==="/commissions" || scene==="assign" && s.path===funnel ||
       (scene==="early" && i<2 && s.path===detail(f.rows[i])) || (scene==="returnList" && s.path===board)) &&
     s.role===(scene==="entries" && i===0?"commission-operator":scene==="early" && i<2?f.sellers[i]:decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
@@ -161,8 +166,38 @@ export function assess(item,t,traces={}) {
   const writeCase = (row,v,status) => row.path===endpoint(f) && row.role===f.seller && row.via==="ui" &&
     row.match==='"'+v+'"' && row.status===status && body(row).action==="record_outcome" &&
     (status!==200 || version(response(row),v+1));
+  const needsWrite=["unknown","assign","allocation","capacity","contact","takeover","miss","rule","schedule",
+    "sample","payment","claim","race","simulation","todo","unearned","denied","tenant"];
+  if(needsWrite.includes(mode) && !posts.length) return pending("未送出對應請求");
   const blocked=why=>result("failed",role+" "+path+"，"+why+"。待核 "+expected);
   if(!mode) {
+    if(scene==="mature" && shots.some(s=>s.cohorts?.some(x=>x.open && x.links.length===6)) &&
+       reads(source+"/cohorts").length) {
+      const table=shot.cohorts.find(x=>x.open);
+      if(table && !table.editors && table.columns.length===6) {
+        if(key==="D-N01-5") return blocked("整批下鑽僅連到機會，無建立改善工作的表單");
+        if(key==="D-N01-4") return blocked("整批下鑽只有指派與轉換指標，無差異歸類操作");
+        if(key==="D-N01-2" || key==="S12.3-action-1") return blocked("下鑽明細只列機會編號，沒有個案結果分布欄");
+        if(key==="D-N01-3" && shots.some(s=>s.path.startsWith("/crm/opportunities/")))
+          return blocked("原案及批次沒有分列實收、認列及履約成本的明細");
+        if(key==="S12.3-state-5") return pending("尚未取得跨來源合計的正式資料");
+        if(["D-E01","D-E02","S12.3-state-3"].includes(key))
+          return pending("尚無可切換缺漏與補齊的成本或客戶實績資料");
+      }
+    }
+    if(scene==="self" && ui.some(r=>r.path.split("?")[0]===pool && r.status===200 &&
+       !response(r).items.some(x=>x.customer_id===f.customer)) && reads(history(f),manager,"probe").length)
+      return pending("自助客戶未列於 Pool，未取得服務正常及公司歸屬的可見原案");
+    if(scene==="excluded" && key==="E-N01-2" && shots[3] && textAt(shots[3],"必要條件") &&
+       textAt(shots[2],f.excluded.slice(0,8)) && !shots[2].controls.some(x=>x.name==="finding"))
+      return blocked("排除明細可檢視，沒有抽查判定輸入欄位");
+    if(scene==="award" && key==="F-N01-7")
+      return pending("已走來源核准及歷史，非公司庫再開發後續交易");
+    if(scene==="claim" && key==="F-N01-6") return pending("未建立具體再開發機會，無法填寫事前訪談");
+    if(scene==="deal" && key==="S12.2-state-5" && a?.status===201 && visible("目前狀態或角色不允許裁定") &&
+       !shot.enabled.includes("送出裁定") && !shot.decision?.includes("轉交"))
+      return blocked("業務裁定區僅提示迴避，未指明轉交對象");
+
     if(scene==="rival" && a?.status===201 && shots.at(-1).role===f.other &&
        ui.some(r=>r.role===f.other && r.path===endpoint(f) && r.status===403))
       return blocked("第二位業務 "+f.other+" 讀原案 HTTP 403，未能提出競爭認領");
@@ -213,7 +248,7 @@ export function assess(item,t,traces={}) {
     if(scene==="correct" && a?.status===200 && body(a).action==="reclassify" &&
        last(endpoint(f),role,"probe").reclassified && !shot.enabled.includes("送更正覆核"))
       return blocked("更正分類直接生效，未經獨立覆核");
-    return pending("尚未核對完整操作與回讀");
+    return pending("未取得 "+scene+" 的完整操作與回讀，原件 "+scene+".json");
   } else if (mode==="interested") {
     if(!a) return pending("未送出需求");
     check("實際回覆時間、通路及需求",()=>writeCase(a,1,200) && body(a).channel==="phone" &&
@@ -276,8 +311,17 @@ export function assess(item,t,traces={}) {
       [1,2].every(n=>last(source+"/cohorts").cohorts.some(r=>r.rule_number===n && !r.immature &&
         ["month","segment","campaign","offer"].every(k=>r[k]===x[k])))));
     if(key==="S12.3-action-2") check("顯示價格及分派差異",()=>visible("價格","分派差異"));
-  } else if(mode==="entries") {
+    if(key==="E-N01-1" && !last(source+"/cohorts").comparisons.some(x=>x.review_required))
+      return pending("已建同條件 v1／v2，未觸發全體成功率同步下降");
+  } else if(mode==="entries" || mode==="commission") {
     if(!ui.some(r=>r.path.includes("/commissions/entries"))) return pending("明細未查詢");
+    if(!a) return pending("未執行試算");
+    check("獎金試算沿用月結政策及期間且不可付款",()=>{
+      const basis=body(t.setup[0].http.find(r=>r.path==="/api/v1/commissions/runs" && r.method==="POST"));
+      return a.via==="ui" && a.role==="commission-operator" && a.path==="/api/v1/commissions/previews" &&
+        a.status===200 && ["period_start","period_end","policy_id"].every(k=>basis[k]===body(a)[k]) &&
+        response(a).live_payable===false && textAt(shots[0],"試算不可付款") && f.month.batch==="approval_pending";
+    });
     check("明細連原批次、收受人及金額",()=>ui.some(r=>r.status===200 && r.path.includes("/commissions/entries") &&
       response(r).items.some(x=>x.id===f.month.entries[0].id && x.run_id===f.month.run && visible(x.id,x.run_id,x.amount.amount))));
     check("試算、核准、發放、沖回分列",()=>visible("試算","核准","發放","沖回"));
@@ -303,6 +347,7 @@ export function assess(item,t,traces={}) {
   } else if(mode==="small") {
     if(reads(source+"/cohorts").length<2) return pending("尚未補齊可比樣本");
     const batch=i=>response(reads(source+"/cohorts")[i]).cohorts.find(x=>x.segment==="既有客戶");
+    if(key==="S12.3-state-4") check("樣本限制的拆分建議",()=>shots[1].cohorts.some(x=>x.open && x.text.includes("拆分")));
     check("兩筆不足時不排名，成熟六筆後同批重算",()=>batch(0).sample===2 && batch(0).success_rate===null &&
       batch(0).data_completeness==="insufficient_sample" && textAt(shots[1],"2／2","樣本不足","不可計算") &&
       batch(1).sample===6 && batch(1).success_rate===0 && batch(1).data_completeness==="sufficient" &&
@@ -315,6 +360,7 @@ export function assess(item,t,traces={}) {
       same(response(r),last(r.path,r.role,"probe")) && noAward(r) && textAt(shots[i],i?"客戶拒絕":"同批未接通")) &&
       f.rows.slice(2).every((row,j)=>last(endpoint(row),f.sellers[j+2],"probe").contacts.length===0));
     if(mode==="outcomes") check("整批下鑽可見結果分布",()=>visible("未接通","拒絕","未聯絡"));
+    if(mode==="early") check("顯示已觀察時間及預計成熟日",()=>shot.cohorts.some(x=>x.text.includes("預計成熟") && x.text.includes("已觀察")));
     check("未成熟批次不作最終排名",()=>last(source+"/cohorts").cohorts.some(x=>x.immature===6 && x.success_rate===null &&
       x.successes===0 && f.rows.every(y=>x.opportunity_ids.includes(y.opportunity_id))) && visible("不可計算","觀察期"));
   } else if (mode==="context") {
@@ -323,11 +369,6 @@ export function assess(item,t,traces={}) {
       !response(reads(endpoint(f))[0]).contacts.length && response(reads(endpoint(f))[0]).sources.length &&
       reads(endpoint(f))[0].actor===response(reads(endpoint(f))[0]).opportunity.owner_id &&
       calls.indexOf(reads(endpoint(f))[0])<shots[0].through && shots[0].through<=calls.indexOf(a));
-  } else if (mode==="preview") {
-    check("待派數量及原版本",()=>!posts.length && visible("待派 6","可分派 6 筆","生效規則 v1") &&
-      shot.enabled.includes("產生名單並公平分派") && last(source).active_rule===1 && last(source).preview.length===6 &&
-      last(source).preview.every(x=>x.rule_number===1 && x.reason==="eligible") && !last(source).decisions.length);
-    check("逐筆未派原因與容量調整",()=>visible("未分派原因","可用容量"));
   } else if (mode==="payment") {
     const contract=()=>reads("/api/v1/contracts/"+f.contract_id,"contract-operator","probe").map(response);
     const before=()=>response(reads(endpoint(f))[0]), after=()=>last(endpoint(f));
@@ -408,7 +449,9 @@ export function assess(item,t,traces={}) {
       version(last(endpoint(f),role,"probe"),4) && last(endpoint(f),role,"probe").contacts.length===3 &&
       last(source+"/cohorts",manager,"probe").cohorts.some(x=>x.rule_number===1 && x.assigned===6 &&
         x.opportunity_ids.includes(f.opportunity_id) && x.valid_demand===0 && x.successes===0));
-  } else if (mode==="contact" || mode==="takeover") {
+  } else if (mode==="contact" || mode==="takeover" || mode==="todo") {
+    if(mode==="todo") check("只有原案約定工作",()=>last("/api/v1/crm/worklists",role,"probe").items.filter(x=>x.opportunity_id===f.opportunity_id).length===1 &&
+      visible("客戶約定下週再談","約定時間") && body(a).next_step_due_at);
     if(mode==="takeover") check("承辦與維護人分列且未改派",()=>visible("承辦／維護人") &&
       response(reads(endpoint(f))[0]).current_maintenance_owner_id===last(endpoint(f)).current_maintenance_owner_id &&
       a.before.M11===a.after.M11);
@@ -421,7 +464,9 @@ export function assess(item,t,traces={}) {
       textAt(scene==="returnList"?shots[2]:shot,"等客戶回覆","約定時間","客戶約定下週再談") && version(last(endpoint(f)),2) &&
       last(endpoint(f)).next_step==="客戶約定下週再談" &&
       Date.parse(body(a).next_step_due_at)===Date.parse(last(endpoint(f)).next_step_due_at));
-  } else if (mode==="mature") {
+  } else if (mode==="mature" || mode==="cohort") {
+    if(mode==="cohort" && !shot.cohorts?.some(x=>x.open)) return pending("未展開原批");
+    if(mode==="cohort") check("同批分母與排除更正",()=>shot.cohorts.some(x=>x.open && x.text.includes("更正") && x.links.length===6));
     check("成熟整批下鑽",()=>!posts.length && visible("6／6","指派時間","下鑽 6 筆機會","v1") &&
       last(source+"/cohorts").cohorts.some(r=>r.rule_number===1 && r.denominator===6 && r.assigned===6 &&
         r.immature===0 && r.successes===0 && r.assigned_from && r.assigned_through &&
@@ -438,7 +483,9 @@ export function assess(item,t,traces={}) {
         response(a).decisions.every(y=>x.opportunity_ids.includes(y.opportunity_id) && visible(y.opportunity_id.slice(0,8)))));
     check("批次零成交讀回",()=>calls.indexOf(a)<shot.through && calls.indexOf(reads(source+"/cohorts",manager,"probe").at(-1))>calls.indexOf(a) && last(source+"/cohorts",manager,"probe").cohorts.some(r=>
       r.assigned===6 && !r.successes && r.rule_number===1 && response(a).decisions.every(x=>r.opportunity_ids.includes(x.opportunity_id))));
-  } else if (mode==="rule") {
+  } else if (mode==="rule" || mode==="simulation") {
+    if(mode==="simulation") check("新舊試算條件及限制",()=>response(b).simulation.baseline.length &&
+      response(b).simulation.draft.length && visible("可比","沒有分派"));
     check("試算草稿且不派案",()=>posts.length===2 && [a,b].every((r,i)=>r.via==="ui" && r.role===manager &&
       r.path===source+"/rules" && r.status===200 && r.match==='"1"' && body(r).number===2 &&
       body(r).action===["draft","simulate"][i] && response(r).revision===i+1 && response(r).maker_id===r.actor) &&
@@ -452,6 +499,12 @@ export function assess(item,t,traces={}) {
       !shots[1].enabled.includes("產生名單並公平分派") && response(reads(source)[1]).feed_state==="unavailable" &&
       visible("可分派 6 筆","待派 6") && last(source).preview.length===6 && last(source).active_rule===1);
   } else {
+    if(mode==="unearned") check("未成交前無計獎依據",()=>!last("/api/v1/commissions/entries","commission-operator","probe").items.length &&
+      textAt(shots[0],"先點不代表先得獎金") && response(a).commission_entitlement_granted===false);
+    if(mode==="race" && !item.expect) check("重新載入後目前負責人與草稿",()=>visible(a.actor.slice(0,8)) &&
+      shot.controls.some(x=>x.value && x.value===shots[2].controls.find(y=>y.value)?.value) &&
+      ui.some(r=>calls.indexOf(r)>calls.indexOf(b) && r.role==="sales-2" && r.path.split("?")[0]===pool &&
+        response(r).items.some(x=>x.customer_id===f.customer && x.claimed_by===a.actor)));
     if(mode==="claim" && !item.expect) check("認領建立具體機會及顯示負責人",()=>uuid(response(a).opportunity_id) &&
       shot.controls.some(x=>x.href==="#/crm/opportunities/"+response(a).opportunity_id) && visible(a.actor.slice(0,8)));
     const entry = ()=>response(ui.find(r=>r.path.split("?")[0]===pool && r.role==="sales")).items.find(x=>x.customer_id===f.customer);
@@ -464,7 +517,7 @@ export function assess(item,t,traces={}) {
       last(history(f),manager,"probe").items.some(r=>r.state==="active" && r.salesperson_id===a.actor) &&
       calls.indexOf(reads(history(f),manager,"probe").at(-1))>calls.indexOf(posts.at(-1)));
     if (mode==="race") check("另一視窗舊版拒絕並提示更新",()=>b.role==="sales-2" && b.via==="ui" &&
-      b.path===a.path && b.status===412 && b.match===a.match && b.key!==a.key && unchanged(b) && visible("重新整理"));
+      b.path===a.path && b.status===412 && b.match===a.match && b.key!==a.key && unchanged(b) && textAt(shots[2],"重新整理"));
     else check("重新載入不再可領",()=>!shot.enabled.includes("認領") && visible(f.customer,"claimed") &&
       ui.some(r=>calls.indexOf(r)>calls.indexOf(a) && r.path.split("?")[0]===pool && r.status===200 &&
         response(r).items.some(x=>x.customer_id===f.customer && x.id===entry().id && x.state==="claimed" &&
@@ -622,7 +675,12 @@ async function exercise(browser,python,dir,t) {
       const date=root.querySelector('input[type="datetime-local"],input[type="date"]');
       const validation=document.createElement("input");
       validation.required=true;
-      return {nativeMessage:validation.validationMessage,dateControl:date?.type??null,
+      return {
+        decision:region.querySelector('[aria-labelledby="decision-form"]')?.innerText??null,
+        cohorts:[...region.querySelectorAll('[aria-label="原型 07 業務績效與篩選品質"] section')].filter(x=>x.querySelector("details"))
+          .map(x=>({open:x.querySelector("details").open,text:x.innerText,editors:x.querySelectorAll("form,button,input").length,
+            columns:[...x.querySelectorAll("thead th")].map(y=>y.innerText),links:[...x.querySelectorAll("details a")].map(y=>y.hash)})),
+        nativeMessage:validation.validationMessage,dateControl:date?.type??null,
         controls:[...region.querySelectorAll("button,a,input,select,textarea")].filter(b=>b.getClientRects().length)
           .map(b=>({name:b.name||b.innerText.trim(),href:b.getAttribute("href"),disabled:b.disabled,value:b.value})),
         x,y,exposed:el.contains(document.elementFromPoint(x,y)),anchor:el.innerText.trim(),
@@ -679,6 +737,7 @@ async function exercise(browser,python,dir,t) {
     page=await open(scene==="schedule"?manager:role,scene==="returnList"?board:path);
     if(["assign","preview","capacity","outage","excluded"].includes(scene)) {
       const area=page.locator('[aria-label="機會來源清單"]');
+      if(scene==="preview") await area.getByLabel("規則版本").selectOption("1");
       if(scene==="outage") {
         await click(area,"預覽可分派名單");
         await capture(page,"可分派 6 筆");
@@ -822,6 +881,7 @@ async function exercise(browser,python,dir,t) {
         },1);
       }
       await probe(role,endpoint(f));
+      if(scene==="contact") await probe(role,"/api/v1/crm/worklists");
       if(scene==="returnList") {
         await page.goBack();
         await page.locator('[aria-label="機會來源清單"]').waitFor();
@@ -831,6 +891,7 @@ async function exercise(browser,python,dir,t) {
       await click(page,"建立下一版草稿");
       const form=page.locator("form.m10-source-form"), article=page.locator('article[aria-label="規則 v2"]');
       await form.locator('[name="effective_from"]').fill(taipei(2));
+      if(scene==="rule") await capture(page,"使用的資料欄位");
       await click(form,"儲存草稿");
       await see(article,"v2・草稿");
       await capture(page,"v2・草稿");
@@ -877,6 +938,15 @@ async function exercise(browser,python,dir,t) {
       await capture(page,"樣本／分母");
       await report.locator("summary").filter({hasText:scene==="small"?"下鑽 2":"下鑽"}).first().click();
       await capture(page,"下鑽");
+      if(scene==="mature") {
+        const original=report.locator("details[open] a").first();
+        await original.click();
+        await see(page,"入選依據");
+        await capture(page,"入選依據");
+        await page.goBack();
+        await see(report,"樣本／分母");
+        await report.locator("summary").first().click();
+      }
       await capture(page,"規則版本比較");
       if(scene==="small") {
         await control("grow_sample");
@@ -897,12 +967,18 @@ async function exercise(browser,python,dir,t) {
         if(tab===second) {
           await tab.getByText(/stale_version|名單版本已更新/).first().waitFor();
           await capture(tab,await tab.getByText("stale_version",{exact:false}).count()?"stale_version":"名單版本已更新");
+          await tab.reload({waitUntil:"networkidle"});
+          await capture(tab,f.customer);
         } else {
           await tab.getByRole("row").filter({hasText:f.customer}).getByText("claimed",{exact:true}).waitFor();
           await capture(tab,"claimed");
         }
       }
       await probe(manager,history(f));
+      if(scene==="claim") {
+        await probe("commission-operator","/api/v1/commissions/entries");
+        await probe("sales","/api/v1/crm/opportunities");
+      }
     } else if(["coverage","draftPool"].includes(scene)) {
       await capture(page,"政策預演");
       await page.getByLabel(/^評估時間/).fill(taipei(0));
@@ -1072,7 +1148,7 @@ export function report(receipt) {
       "| 項目 | 結果 | 原因 | HTTP 與畫面 | 原圖 |", "|---|---|---|---|---|");
     const link=file=>"["+file+"]("+channel+"/"+file+")";
     for(const r of results) lines.push("| "+[r.id,r.status,r.reason.replaceAll("|","／").replaceAll("\n"," "),
-      link(r.trace),r.pictures.map(link).join(" ")].join(" | ")+" |");
+      r.evidence.map(x=>link(x.name+".json")).join(" "),r.pictures.map(link).join(" ")].join(" | ")+" |");
   }
   return lines.join("\n")+"\n";
 }

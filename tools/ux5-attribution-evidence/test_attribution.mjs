@@ -171,3 +171,29 @@ if(process.argv[2]!=="fixture") {
     }
   });
 }
+
+if(process.argv[2]!=="fixture") {
+  test("原批重載必須保留草稿與同六筆來源事件",()=>{
+    const t=mature();
+    t.scene="outage";
+    const preview=ids.map(signal_id=>({signal_id}));
+    t.calls=["ready","unavailable","ready"].map(feed_state=>({...t.calls[0],path:"/api/v1/crm/sources/S01",
+      raw:JSON.stringify({feed_state,active_rule:1,preview:feed_state==="ready"?preview:[]})}));
+    t.shots=["可分派 6 筆 待派 6","候選數不可計算 待派 不可計算","可分派 6 筆 待派 6"].map((text,i)=>({
+      ...t.shots[0],path:"/crm/worklists",text,anchor:text,through:i+1,enabled:i===1?[]:["產生名單並公平分派"]}));
+    const item=plan.find(x=>x.id==="S12.1-state-5");
+    assert.equal(assess(item,t).status,"passed");
+    for(const mutate of [t=>t.shots[2].enabled=[],t=>t.calls[2].raw=t.calls[2].raw.replace(ids[1],ids[0]),
+      t=>t.shots[1].enabled=t.shots[0].enabled,t=>t.shots.shift()]) {
+      const changed=structuredClone(t);mutate(changed);
+      assert.notEqual(assess(item,changed).status,"passed");
+    }
+  });
+  test("可見樣本不足不誤報缺字，未展開不算執行",()=>{
+    const t=mature(),item=plan.find(x=>x.id==="S12.3-state-4");
+    t.scene="small";
+    t.shots[0].text+=" 樣本不足";
+    assert.equal(assess(item,t).status,"not_run");
+    assert.doesNotMatch(assess(item,t).reason,/缺少樣本不足/);
+  });
+}
