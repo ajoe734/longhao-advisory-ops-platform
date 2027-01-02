@@ -598,6 +598,7 @@ resource('CommunicationPreference',{'customer_id':U,'channel':enum('legendflow',
 resource('Delivery',{'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'content_sha256':SHA,'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'provider_message_ref':nullable(string(maxlen=200)),'attempt_count':{'type':'integer','minimum':0},'accepted_at':nullable(T),'sent_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T),'read_capability':enum('unsupported','supported','unknown'),'last_entitlement_decision_id':nullable(U),'last_error_code':nullable(string(maxlen=100))})
 S['Delivery']['properties'].update({
  'link_status':enum('readable','unreadable','not_entitled','withdrawn','corrected','revoked','changed','unavailable'),
+ 'link_checked_at':T,'entitlement_checked_at':T,
  'link_check_available':B,'adoption_status':enum('unknown','adopted','not_adopted'),
  'purpose':enum('service','marketing','corrected_notice','withdrawn_notice'),
  'report_version_id':U,'publication_state':nullable(enum('published','withdrawn','corrected')),

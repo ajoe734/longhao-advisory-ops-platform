@@ -7,7 +7,7 @@ from request data or switch stores after a connection error.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Callable, Protocol
 
 from longhao_platform.types import PlatformError, Principal, Request
@@ -19,16 +19,18 @@ from .ports import (
     ChannelSendPort,
     EntitlementPort,
     HistoryAuthority,
+    HistoryGrant,
     IntegrationKeyPort,
     PublicationPort,
     PublicationRecipientPort,
     ReportAccessPort,
 )
 from .postgres_repository import PostgresRepository
-from .repository import Repository
+from .repository import Repository, Scope
 from .service import LegendflowDeliveryService
 
 if TYPE_CHECKING:
+    from modules.crm.domain import OwnershipProjection
     from longhao_platform.app import Authenticator, PlatformRuntime
     from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
     from workers.tasks.legendflow_delivery.tasks import DispatchWorker, EventPublisherPort, OutboxPublisher
@@ -52,6 +54,60 @@ class CustomerBindingPort(Protocol):
     is_fake: bool
 
     def customer_for(self, principal: Principal) -> str | None: ...
+
+
+class HistorySources(Protocol):
+    """Read-only projections supplied by the host, never by request parameters."""
+
+    is_fake: bool
+
+    def ownership(self, tenant: str, customer: str) -> OwnershipProjection | None: ...
+
+    def self_reports(self, context: ActorContext, customer: str) -> dict[tuple[str, str], str] | None: ...
+
+    def supervisor_grant(self, context: ActorContext, customer: str | None) -> HistoryGrant | None: ...
+
+
+@dataclass(frozen=True)
+class ScopedHistoryAuthority:
+    repository: Repository
+    sources: HistorySources
+    clock: Callable[[], datetime] = utc_now
+
+    @property
+    def is_fake(self) -> bool:
+        return self.repository.is_fake is not False or self.sources.is_fake is not False
+
+    def resolve(self, context: ActorContext, customer_id: str | None) -> HistoryGrant | None:
+        if context.principal_type != "staff":
+            return None
+        if "delivery_supervisor" in context.roles:
+            return self.sources.supervisor_grant(context, customer_id)
+        if "sales" not in context.roles or not customer_id:
+            return None
+
+        tenant, now = context.tenant_id, self.clock()
+        owner = self.sources.ownership(tenant, customer_id)
+        if (not owner or (owner.tenant_id, owner.customer_id, owner.salesperson_id)
+                != (tenant, customer_id, context.actor_id) or not owner.assignment_id
+                or owner.state != "active" or owner.in_company_pool
+                or not owner.effective_at or owner.effective_at > now):
+            return None
+
+        versions = self.repository.read(lambda state: {
+            (row.publication_id, row.rendered_asset_id) for row in state.deliveries.values()
+            if row.tenant_id == tenant and row.customer_id == customer_id and not row.is_notice
+        }, scope=Scope(tenant, area="staff_list"))
+        reports = self.sources.self_reports(context, customer_id)
+        # Reassignment during the member lookup invalidates this page too.
+        if reports is None or self.sources.ownership(tenant, customer_id) != owner:
+            return None
+        return HistoryGrant(
+            tenant_id=tenant, actor_id=context.actor_id, role="sales", customer_id=customer_id,
+            valid_until=now + timedelta(seconds=30),
+            publications=tuple((pub, version, reports.get((pub, version), "unknown"))
+                               for pub, version in sorted(versions)),
+        )
 
 
 @dataclass(frozen=True)

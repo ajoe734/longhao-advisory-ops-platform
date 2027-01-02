@@ -32420,6 +32420,8 @@ components:
           - revoked
           - changed
           - unavailable
+        link_checked_at: *id018
+        entitlement_checked_at: *id018
         link_check_available: *id002
         adoption_status:
           type: string

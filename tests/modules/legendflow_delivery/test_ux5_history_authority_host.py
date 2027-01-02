@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from longhao_platform.synthetic_seed import assign_owner, onboard_customer, publish_research
+from longhao_platform.synthetic_seed import assign_owner, onboard_customer, publish_research, seed_business_configuration
 from modules.legendflow_delivery import plugin
 from modules.legendflow_delivery.ports import HistoryGrant
 from test_ux5_delivery_subflow_behavior import _auth, delivery_host
@@ -23,6 +23,7 @@ def test_crm_assignment_required_on_each_request(delivery_host):
     publish_research(seed)
     url = f"{URL}?customer_id={customer}"
     assert seed.client.get(url, headers=_auth("sales")).status_code == 403
+    seed_business_configuration(seed)
     assign_owner(seed, customer, "sales")
     response = seed.client.get(url, headers=_auth("sales"))
     assert response.status_code == 200, response.json()

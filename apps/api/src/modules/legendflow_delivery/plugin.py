@@ -11,8 +11,8 @@ from __future__ import annotations
 
 from copy import copy
 from datetime import datetime, timedelta
-from uuid import UUID
 from typing import Any
+from uuid import UUID
 
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest, utc_now
@@ -22,6 +22,7 @@ from modules.publication.audience import availability, resolve_signed_audience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
 from modules.research.artifacts import candidate_scope, signed_assets_intact
 
+from .composition import ScopedHistoryAuthority
 from .domain import ActorContext, DependencyUnavailableError
 from .http import create_fastapi_router
 from .ports import (
@@ -357,7 +358,7 @@ class SyntheticReportEligibility:
         return modules["M02"].repository.read(current)
 
 
-class SyntheticHistoryAuthority:
+class SyntheticHistorySources:
     """Read live projections only in the explicitly synthetic platform."""
 
     is_fake = True
@@ -367,19 +368,13 @@ class SyntheticHistoryAuthority:
         self.store = store
         self.repository = repository
 
-    def _assignment(self, context, customer):
+    def ownership(self, tenant: str, customer: str):
         crm = self.world.modules.get("M10")
-        if crm is None:
+        if crm is None or tenant != self.world.tenant_id:
             return None
-        key = (context.tenant_id, customer)
-        owner = crm.repository.read(lambda state: state.ownership.get(key))
-        if (owner and (owner.tenant_id, owner.customer_id) == key and owner.state == "active"
-                and owner.salesperson_id == context.actor_id and not owner.in_company_pool
-                and owner.effective_at and owner.effective_at <= utc_now()):
-            return owner.assignment_id
-        return None
+        return crm.repository.read(lambda state: state.ownership.get((tenant, customer)))
 
-    def _reports(self, context, customer):
+    def self_reports(self, context: ActorContext, customer: str) -> dict[tuple[str, str], str] | None:
         from modules.member_portfolio.outcomes import evaluate_execution
         from modules.member_portfolio.ports import ExecutionTarget
         from modules.member_portfolio.service import AGGREGATE, REPORTING, portfolio_ref
@@ -390,7 +385,7 @@ class SyntheticHistoryAuthority:
         inputs = self.world.service("M02", "member_portfolio_inputs")
         if reader is None or inputs is None:
             return None
-        status = {}
+        status: dict[tuple[str, str], set[str]] = {}
         for contract in SyntheticMemberEligibility(self.world).owned_contract_ids(tenant, subject):
             ref = portfolio_ref(tenant, contract)
             binding = reader.lookup_binding(tenant, ref)
@@ -402,6 +397,7 @@ class SyntheticHistoryAuthority:
                 continue
             authorization = workspace.state["authorizations"][-1]
             if (REPORTING not in authorization["scopes"]
+                    or authorization["member_id"] != str(binding.member_id)
                     or authorization["id"] != str(binding.authorization_record_id)
                     or authorization["version"] != binding.authorization_version):
                 continue
@@ -410,6 +406,7 @@ class SyntheticHistoryAuthority:
                         or row.recipient_customer_id != subject or row.authorization_id != binding.authorization_id
                         or row.agent_ref != binding.agent_ref or row.profile_version != binding.profile_version
                         or row.source_snapshot_id != binding.source_snapshot_id
+                        or row.research_kind not in {"shared", "supplemental"}
                         or not row.published_at or not binding.bound_at <= row.decision_at <= row.published_at <= utc_now()
                         or not row.publication_id or not row.report_version_id):
                     continue
@@ -419,34 +416,22 @@ class SyntheticHistoryAuthority:
                 )
                 key = str(row.publication_id), str(row.report_version_id)
                 status.setdefault(key, set()).add(outcome.adoption_status)
-            if reader.lookup_binding(tenant, ref) != binding:
+            fresh = self.store.aggregate(tenant, AGGREGATE, contract)
+            if not fresh or fresh.version != workspace.version or reader.lookup_binding(tenant, ref) != binding:
                 return None
         return {key: next(iter(values)) for key, values in status.items() if len(values) == 1}
 
-    def resolve(self, context: ActorContext, customer_id: str | None) -> HistoryGrant | None:
-        if context.principal_type != "staff" or context.tenant_id != self.world.tenant_id:
-            return None
-        expires = utc_now() + timedelta(seconds=30)
-        if "delivery_supervisor" in context.roles:
-            return HistoryGrant(tenant_id=context.tenant_id, actor_id=context.actor_id,
-                                role="delivery_supervisor", customer_id=customer_id,
-                                valid_until=expires, all_publications=True)
-        if "sales" not in context.roles or not customer_id:
-            return None
-        assignment = self._assignment(context, customer_id)
-        if not assignment:
+    def supervisor_grant(self, context: ActorContext, customer: str | None) -> HistoryGrant | None:
+        # This local policy covers only versions in this synthetic tenant.
+        if context.tenant_id != self.world.tenant_id:
             return None
         versions = self.repository.read(lambda state: {
-            (row.publication_id, row.rendered_asset_id) for row in state.deliveries.values()
-            if row.tenant_id == context.tenant_id and row.customer_id == customer_id and not row.is_notice
+            (row.publication_id, row.rendered_asset_id, "unknown") for row in state.deliveries.values()
+            if row.tenant_id == context.tenant_id and (customer is None or row.customer_id == customer)
         }, scope=Scope(context.tenant_id, area="staff_list"))
-        reports = self._reports(context, customer_id)
-        if reports is None or self._assignment(context, customer_id) != assignment:
-            return None
-        return HistoryGrant(tenant_id=context.tenant_id, actor_id=context.actor_id, role="sales",
-                            customer_id=customer_id, valid_until=expires,
-                            publications=tuple((pub, version, reports.get((pub, version), "unknown"))
-                                               for pub, version in sorted(versions)))
+        return HistoryGrant(tenant_id=context.tenant_id, actor_id=context.actor_id,
+                            role="delivery_supervisor", customer_id=customer,
+                            valid_until=utc_now() + timedelta(seconds=30), publications=tuple(sorted(versions)))
 
 
 def _refuse_synthetic_parts(runtime: Any) -> None:
@@ -505,7 +490,9 @@ def register(runtime: Any) -> None:
         integration_keys=integration_keys,
         hmac_key=_SYNTHETIC_HMAC_KEY,
         environment=runtime.config.environment,
-        history_authority=SyntheticHistoryAuthority(world, runtime.store, repository) if world else None,
+        history_authority=ScopedHistoryAuthority(
+            repository, SyntheticHistorySources(world, runtime.store, repository),
+        ) if world else None,
     )
 
     def context_resolver(request: Any) -> ActorContext:

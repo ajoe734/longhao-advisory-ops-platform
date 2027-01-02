@@ -12,25 +12,21 @@ from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing
 import os
-from uuid import uuid4
-
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
 
-from conftest import send_receipt
-from modules.legendflow_delivery.domain import ActorContext, wire_time
-from test_ux5_remaining_delivery_flows import decision
-
 from conftest import (
     ENTITLEMENT_A1, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT,
-    WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook,
+    WEBHOOK_KEY_ID, WEBHOOK_SECRET, send_receipt, sign_webhook,
 )
-from modules.legendflow_delivery.domain import UnauthorizedError
+from modules.legendflow_delivery.domain import ActorContext, UnauthorizedError, wire_time
+from test_ux5_remaining_delivery_flows import decision
 from modules.legendflow_delivery.repository import Scope
 from test_ux5_persistent_composition import _created, _host, cluster, pg
 
@@ -251,7 +247,15 @@ def test_unknown_outcome_after_restart_looks_up_the_original_record_before_resen
     assert row == {"status": "accepted", "attempt_count": 2, "provider_message_ref": provider_message_id}
 
 
-def test_notice_after_restore_has_separate_receipt(pg, cluster):
+def _backup(cluster, source):
+    name = "backup_" + uuid4().hex
+    with psycopg.connect(cluster[0], dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(source)))
+    return name
+
+
+@pytest.mark.parametrize("kind", ["withdrawn", "corrected"])
+def test_notice_after_restore_has_separate_receipt(pg, cluster, kind):
     pg.db.execute(Path("database/proposals/ux-v5/delivery/notice.sql").read_text())
     host = _host(pg.dsn)
     port = host.channel_send
@@ -259,32 +263,43 @@ def test_notice_after_restore_has_separate_receipt(pg, cluster):
     assert host.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
     source = pg.db.info.dbname
     pg.db.close()
-    uri, _ = cluster
-    with psycopg.connect(uri, dbname="template1", autocommit=True) as db:
-        db.execute(sql.SQL("CREATE DATABASE backup TEMPLATE {}").format(sql.Identifier(source)))
+    backup = _backup(cluster, source)
     assert host.dispatch_worker(environment="test").run_once("first", TENANT).accepted == 1
-    restored = _host(make_conninfo(pg.dsn, dbname="backup"), channel_send=port)
+    restored = _host(make_conninfo(pg.dsn, dbname=backup), channel_send=port)
     worker = restored.dispatch_worker(environment="test")
     assert worker.run_once("restored", TENANT).accepted == 1
     assert (port.lookup.call_count, port.send.call_count) == (1, 1)
     actor = ActorContext(TENANT, OPERATOR, frozenset({"delivery_operator"}))
     service = restored.service(environment="test")
+
     def confirm(row):
         send_receipt({"service": service, "clock": restored.clock}, {
             "delivery_id": row["id"], "provider_message_ref": row["provider_message_ref"],
             "event_id": str(uuid4()), "provider_status": "delivered", "provider_occurred_at": wire_time(NOW),
             "provider_receipt_asset_id": "71000000-0000-0000-0000-000000000001",
         }, idempotency_key=str(uuid4()), nonce=str(uuid4()))
+
     original, = service.list_deliveries(actor).data["items"]
     confirm(original)
-    event = decision("withdrawn")
+    event = decision(kind)
     event.update(sequence_no=2, aggregate_version=2, event_id=str(uuid4()))
-    assert restored.consumer(tenant_id=TENANT, environment="test").consume(event).status == "applied"
+    consumer = restored.consumer(tenant_id=TENANT, environment="test")
+    assert consumer.consume(event).status == "applied"
+    assert consumer.consume(event).status == "duplicate"
+    queued = _backup(cluster, backup)
     assert worker.run_once("notice", TENANT).accepted == 1
+    # Restore the queue from before the notice send too. Both messages must
+    # recover by provider key, with one physical send each.
+    recovered = _host(make_conninfo(pg.dsn, dbname=queued), channel_send=port)
+    assert recovered.dispatch_worker(environment="test").run_once("retry", TENANT).accepted == 1
+    assert (port.lookup.call_count, port.send.call_count) == (2, 2)
+    service = recovered.service(environment="test")
     notice, before = service.list_deliveries(actor).data["items"]
+    assert notice["purpose"] == kind + "_notice" and before["purpose"] == "service"
+    assert notice["provider_message_ref"] != before["provider_message_ref"]
     assert notice["replaces_delivery_id"] == before["id"] == original["id"]
     confirm(notice)
-    rows = restored.service(environment="test").list_deliveries(actor).data["items"]
+    rows = recovered.service(environment="test").list_deliveries(actor).data["items"]
     assert {row["state"] for row in rows} == {"delivered"}
     assert len({row["receipts"][0]["id"] for row in rows}) == 2
 
@@ -310,9 +325,7 @@ def test_pg_consumer_restore_per_channel(pg, cluster, member_a, operator, monkey
         enqueue(host)
     source = pg.db.info.dbname
     pg.db.close()
-    backup = "backup_" + uuid4().hex
-    with psycopg.connect(cluster[0], dbname="template1", autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(backup), sql.Identifier(source)))
+    backup = _backup(cluster, source)
     if restore != "blank":
         enqueue(host)
     original = ids(host)
