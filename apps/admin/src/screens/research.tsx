@@ -426,13 +426,17 @@ function deliverySession(identity: ScreenProps["identity"], fetcher: typeof fetc
   const api = deliveryClient(identity, async (input, init) => {
     if (typeof input !== "string" || !input.includes("check_delivery_id=")) return fetcher(input, init);
     const request = ++generation;
-    listeners.forEach(listener => listener());
+    const waiting = [...listeners];
+    waiting.forEach(listener => listener());
     const response = await fetcher(input, init);
     if (response.ok) {
       const page: M09Page<DatedDelivery> = await response.clone().json();
       const [row] = page.items;
-      if (request === generation && page.items.length === 1 && row?.link_status && row.link_checked_at)
-        listeners.forEach(listener => listener(row));
+      if (request === generation && page.items.length === 1 && row?.link_status && row.link_checked_at) {
+        for (const listener of waiting) {
+          if (listeners.has(listener)) listener(row);
+        }
+      }
     }
     return response;
   });

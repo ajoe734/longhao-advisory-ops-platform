@@ -27,7 +27,8 @@ test("S08.1 and S08.2 check the original version without granting a member ticke
     replaces_delivery_id: row.id, link_check_available: false, publication_state: "withdrawn", allowed_actions: [] };
   const stopped = { ...row, id: crypto.randomUUID(), state: "suppressed", last_error_code: "entitlement_revoked",
     entitlement_checked_at: "2026-12-25T03:04:05Z", allowed_actions: [] };
-  let status = "unreadable", assigned = true;
+  let status = "unreadable", assigned = true, globalOperatorRead = false;
+  let pendingCheck;
   const denied = () => Response.json({ status: 403, code: "forbidden", correlation_id: "denied" }, { status: 403 });
   const format = date => new Date(date).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", timeZoneName: "short" });
   const at = "2026-12-26T05:06:07Z";
@@ -52,10 +53,15 @@ test("S08.1 and S08.2 check the original version without granting a member ticke
       return Response.json({ items: [{ ...row, adoption_status: "unknown", allowed_actions: [],
         link_check_available: false, read_at: at }], as_of: at });
     }
+    if (!u.searchParams.has("publication_id") && !u.searchParams.has("customer_id") && !u.searchParams.has("check_delivery_id")) {
+      globalOperatorRead = true;
+      return Response.json({ items: [], as_of: at });
+    }
     assert.equal(u.searchParams.get("publication_id"), publication);
     if (u.searchParams.has("check_delivery_id")) {
       assert.equal(u.searchParams.get("check_delivery_id"), row.id);
       assert.equal(u.searchParams.get("publication_id"), row.publication_id);
+      if (pendingCheck) await pendingCheck;
       return Response.json({ items: [{ ...row, link_status: status, link_checked_at: at }] });
     }
     assert.equal(u.searchParams.get("customer_id"), customer);
@@ -84,9 +90,20 @@ test("S08.1 and S08.2 check the original version without granting a member ticke
     await until(() => document.body.textContent.includes(label));
     assert.ok(document.body.textContent.includes("原報告連結檢查時點：" + format(at)));
   }
+  // Leaving and reopening even the same row must not attach an old check
+  // time to a detail that never requested it.
+  let finish;
+  pendingCheck = new Promise(resolve => { finish = resolve; });
+  button().click();
+  await until(() => document.body.textContent.includes("查核中"));
   rows[1].querySelector("button").click();
   await until(() => document.body.textContent.includes("撤回完成"));
   assert.equal(button(), undefined);
+  assert.doesNotMatch(document.body.textContent, /原報告連結檢查時點/);
+  rows[0].querySelector("button").click();
+  await until(button);
+  finish();
+  await delay(100);
   assert.doesNotMatch(document.body.textContent, /原報告連結檢查時點/);
   rows[2].querySelector("button").click();
   await until(() => document.body.textContent.includes("權益檢查時點：" + format(stopped.entitlement_checked_at)));
@@ -94,7 +111,7 @@ test("S08.1 and S08.2 check the original version without granting a member ticke
   // The sales-only account gets a denied M01 joined summary. The delivery
   // entry has its own scoped permission, including after reassignment.
   window.location.hash = "#/deliveries";
-  await until(() => !document.body.textContent.includes("權益檢查時點"));
+  await until(() => globalOperatorRead && !document.body.textContent.includes("權益檢查時點"));
   const identity = document.querySelector(".identity select");
   identity.value = "sales";
   identity.dispatchEvent(new window.Event("change", { bubbles: true }));
