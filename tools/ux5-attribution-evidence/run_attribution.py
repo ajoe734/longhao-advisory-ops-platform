@@ -261,6 +261,9 @@ class Controls:
             customer = self.lead()
             row = next(r for r in desk.generate() if r["customer_id"] == customer)
             seller = desk.seller(row)
+            if scene == "contact":
+                self.policy(True)
+                self.assign(customer, next(x for x in self.cases.SALES if x != seller))
             if scene in ("departure", "release"):
                 self.policy(True)
                 self.assign(customer, seller)
@@ -351,10 +354,10 @@ def bridge():
             else:
                 path = message["path"]
                 require(path.startswith(("/api/v1/", "/internal/platform/", "/health")) and "://" not in path, "local HTTP")
-                before = controls.snapshot() if message["method"] == "POST" else None
+                before = controls.snapshot() if message["method"] == "POST" or message.get("readback") else None
                 response = client.request(message["method"], path, headers=message["headers"],
                                           content=message["body"], follow_redirects=False)
-                result = {"before": before, "after": controls.snapshot() if before else None, "status": response.status_code, "raw": response.content.decode("utf-8"),
+                result = {"before": before, "after": controls.snapshot() if message["method"] == "POST" else None, "status": response.status_code, "raw": response.content.decode("utf-8"),
                           "headers": {k: v for k, v in response.headers.items()
                                       if k in ("etag", "idempotency-replayed", "content-type", "x-correlation-id")}}
             print(json.dumps(result), flush=True)

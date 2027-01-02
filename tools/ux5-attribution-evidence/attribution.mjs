@@ -53,6 +53,7 @@ for (const [scene,expect] of Object.entries({
   assign:"同批六筆各派一次，零成交且未計獎", rule:"新版試算保留原規則且未分派",
 })) plan.push({id:"probe-"+scene,scene,expect});
 const dependencies = {
+  "UX5-UC-12-D-N01-1":["correct"],
   "UX5-UC-12-B-N01-2":["interested"],
   "UX5-UC-12-B-N01-3":["interested","decline"],
   "S12.4-action-3":["race"],
@@ -144,6 +145,7 @@ export function assess(item,t,traces={}) {
   const visible = (...words)=>textAt(shot,...words);
   check("同一角色、路由與可見錨點",()=>(shot.role===role || scene==="redevelop" && shot.role===manager) && (shot.path===path || scene==="assign" && shot.path===funnel || scene==="returnList" && shot.path===board) && shots.every((s,i)=>
     (s.path===path || (scene==="release" || scene==="departure") && s.path===detail(f) ||
+      scene==="correct" && s.path===funnel || scene==="contact" && s.path===board ||
       scene==="mature" && i===2 && f.rows.some(row=>detail(row)===s.path) ||
       scene==="entries" && s.path==="/commissions" || scene==="assign" && s.path===funnel ||
       (scene==="early" && i<2 && s.path===detail(f.rows[i])) || (scene==="returnList" && s.path===board)) &&
@@ -165,6 +167,25 @@ export function assess(item,t,traces={}) {
   if (["contact","miss","unknown","rule","schedule","sample","assign","capacity","outage",
        "interested","decline","correct","stop","returnList","race","claim","restricted"].includes(scene))
     check("每次寫入前後 M12 與成交摘要、筆數不變且零計獎",()=>posts.every(noAward));
+  if(["award","dispute","entries","refund","undecided"].includes(scene)) {
+    const conversion=decisionScene;
+    for(const [i,r] of posts.entries()) {
+      const prefix="第 "+(i+1)+" 次寫入";
+      check(prefix+"後再次讀取帳冊摘要",()=>same(r.after,calls[calls.indexOf(r)+1].before));
+      check(prefix+"分錄與付款計數",()=>{
+        const counts={...r.before.counts};
+        if(scene==="refund") counts.adjustments++;
+        if(conversion && !i) counts.conversions++;
+        return same(r.after.counts,counts) && (!conversion ||
+          Object.entries(counts).every(([key,n])=>n===(key==="conversions"?1:0)));
+      });
+      check(prefix+"成交摘要",()=>conversion ? r.before.conversions!==r.after.conversions : r.before.conversions===r.after.conversions);
+      if(conversion) {
+        check(prefix+"獎金帳冊未變",()=>r.before.M12===r.after.M12);
+        check(prefix+"收件摘要",()=>i ? r.before.inbox!==r.after.inbox : r.before.inbox===r.after.inbox);
+      } else check(prefix+"收件未變",()=>r.before.inbox===r.after.inbox);
+    }
+  }
   const mode = item.expect ? scene : checksFor[item.id];
   const key=item.id.replace("UX5-UC-12-","");
   const required=item.step?.action || item.action?.label || item.state?.state || item.exception?.trigger || item.expect;
@@ -188,19 +209,26 @@ export function assess(item,t,traces={}) {
     "sample","payment","claim","race","simulation","todo","unearned","denied","tenant"];
   if(needsWrite.includes(mode) && !posts.length) return pending("未送出對應請求");
   const blocked=why=>result("failed",why+"。待核 "+expected);
-  if(!mode) {
+  if(mode==="correct") {
+    if(!a || !shots.some(x=>x.path===funnel)) return pending("更正後未回績效頁");
+    check("主管更正成功",()=>a.role===manager && a.status===200 && a.via==="ui" && body(a).action==="reclassify" &&
+      last(endpoint(f),role,"probe").reclassified && visible("分類已更正"));
+    check("更正後同批六筆含一筆誤分類",()=>last(source+"/cohorts").cohorts.some(x=>x.assigned===6 && x.misclassified===1 &&
+      x.opportunity_ids.includes(f.opportunity_id)));
+    check("績效表列出更正筆數",()=>shots.some(s=>s.path===funnel && s.cohorts.some(x=>/更正|誤分類/.test(x.text) && /1/.test(x.text))));
+  } else if(!mode) {
     if(scene==="mature" && shots.some(s=>s.cohorts?.some(x=>x.open && x.links.length===6)) &&
        reads(source+"/cohorts").length) {
       const table=shot.cohorts.find(x=>x.open);
       if(table && !table.editors && table.columns.length===6) {
-        if(key==="D-N01-5") return blocked("整批下鑽僅連到機會，無建立改善工作的表單");
-        if(key==="D-N01-4") return blocked("整批下鑽只有指派與轉換指標，無差異歸類操作");
+        if(["D-N01-4","D-N01-5"].includes(key))
+          return pending("sales-supervisor /crm/funnel 已看整批下鑽及經營分析的查資料缺口，差異歸類及改善工作另接 UX5-KPI-DEV-31");
         if(key==="D-N01-2" || key==="S12.3-action-1") return blocked("下鑽明細只列機會編號，沒有個案結果分布欄");
         if(key==="D-N01-3" && shots.some(s=>s.path.startsWith("/crm/opportunities/")))
-          return blocked("原案及批次沒有分列實收、認列及履約成本的明細");
+          return blocked("主管原案及批次未分列實收、認列及履約成本。finance-operator 經營分析另接 UX5-KPI-DEV-31");
         if(key==="S12.3-state-5") return pending("尚未取得跨來源合計的正式資料");
         if(["D-E01","D-E02","S12.3-state-3"].includes(key))
-          return pending("尚無可切換缺漏與補齊的成本或客戶實績資料");
+          return pending("sales-supervisor /crm/funnel 查資料缺口僅呈現主管範圍，財會成本貢獻及實績補齊回測接 UX5-KPI-DEV-31");
       }
     }
     if(scene==="self" && ui.some(r=>r.path.split("?")[0]===pool && r.status===200 &&
@@ -528,8 +556,13 @@ export function assess(item,t,traces={}) {
   } else if (mode==="contact" || mode==="takeover" || mode==="todo") {
     if(mode==="todo") check("只有原案約定工作",()=>last("/api/v1/crm/worklists",role,"probe").items.filter(x=>x.opportunity_id===f.opportunity_id).length===1 &&
       visible("客戶約定下週再談","約定時間") && body(a).next_step_due_at);
+    if(mode==="todo") check("S12.1 原案待辦連結",()=>shots.some(s=>s.path===board &&
+      s.controls.some(x=>x.href==="#"+path)) && ui.some(r=>r.path.startsWith("/api/v1/crm/worklists?") &&
+        r.role===f.seller && r.status===200 && response(r).items.some(x=>x.opportunity_id===f.opportunity_id)));
     if(mode==="takeover") check("承辦與維護人分列且未改派",()=>visible("承辦／維護人") &&
-      response(reads(endpoint(f))[0]).current_maintenance_owner_id===last(endpoint(f)).current_maintenance_owner_id &&
+      t.people.some(p=>p.key===f.other && p.actor_id!==a.actor && uuid(p.actor_id) &&
+        [response(reads(endpoint(f))[0]),last(endpoint(f)),last(endpoint(f),role,"probe")].every(x=>x.current_maintenance_owner_id===p.actor_id) &&
+        [shots[0],shot].every(s=>textAt(s,a.actor.slice(0,8)+"／"+p.actor_id.slice(0,8)))) &&
       a.before.M11===a.after.M11);
     if(scene==="returnList") {
       if(!a) return pending("未從清單開啟原案");
@@ -542,7 +575,7 @@ export function assess(item,t,traces={}) {
       Date.parse(body(a).next_step_due_at)===Date.parse(last(endpoint(f)).next_step_due_at));
   } else if (mode==="mature" || mode==="cohort") {
     if(mode==="cohort" && !shot.cohorts?.some(x=>x.open)) return pending("未展開原批");
-    if(mode==="cohort") check("同批分母與排除更正",()=>shot.cohorts.some(x=>x.open && x.text.includes("更正") && x.links.length===6));
+    if(mode==="cohort") check("同批下鑽六筆",()=>shot.cohorts.some(x=>x.open && x.links.length===6));
     check("成熟整批下鑽",()=>!posts.length && visible("6／6","指派時間","下鑽 6 筆機會","v1") &&
       last(source+"/cohorts").cohorts.some(r=>r.rule_number===1 && r.denominator===6 && r.assigned===6 &&
         r.immature===0 && r.successes===0 && r.assigned_from && r.assigned_through &&
@@ -612,6 +645,9 @@ export function assess(item,t,traces={}) {
         response(r).items.some(x=>x.customer_id===f.customer && x.id===entry().id && x.state==="claimed" &&
           x.version===entry().version+1 && x.claimed_by===a.actor && !x.allowed_actions.includes("claim_pool_customer"))));
   }
+  if(mode==="stop") return pending("撤回與恢復同意已操作，履約必要通知依據及重啟聯絡尚未驗，接 OPPORTUNITY");
+  if(mode==="unearned") return pending("只驗未成交分支，正常自動續訂與認領後獎金基礎尚未驗，接 SUBSCRIPTION、BONUS");
+  if(key==="E-E01") check("比較頁明示多重變動不可歸因",()=>/多重變動|同時變更/.test(shots[2].text) && /不可直接歸因|無法歸因/.test(shots[2].text));
   const failed = checks.filter(x=>!x.ok);
   return result(failed.length?"failed":"passed",failed.map(x=>x.label).join("、") || "可見結果及原件一致");
 }
@@ -713,7 +749,7 @@ async function exercise(browser,python,dir,t) {
     return record.value;
   };
   async function http(via,path,method,headers,body) {
-    const request={path,method,headers,body};
+    const request={path,method,headers,body,readback:method==="GET" && t.calls.at(-1)?.method==="POST"};
     if(!path.startsWith("/api/v1/")) return api.send(request);
     const person=people.find(x=>x.authorization===headers.authorization);
     const call={via,path,method,body,role:person?.key,actor:person?.actor_id,roles:person?.roles,
@@ -992,6 +1028,9 @@ async function exercise(browser,python,dir,t) {
           await correction.locator("input").fill("重複來源事件");
           await click(correction,"檢查更正分類");
           await submit(page,page,"確認結束本次機會");
+          const performance=await open(manager,funnel);
+          await see(performance,"樣本／分母");
+          await capture(performance,"樣本／分母");
           await capture(page,"分類已更正");
           await probe(manager,source+"/cohorts");
         }
@@ -1001,6 +1040,7 @@ async function exercise(browser,python,dir,t) {
         await click(form(page),save);
         await see(page,"等客戶回覆");
         await page.reload({waitUntil:"networkidle"});
+        if(scene==="contact") await capture(await open(role,board),"開啟 "+f.opportunity_id.slice(0,8));
         await capture(page,"客戶約定下週再談");
       } else if(scene==="miss") {
         for(let i=1;i<=3;i++) {
@@ -1084,6 +1124,10 @@ async function exercise(browser,python,dir,t) {
         await page.goBack();
         await see(report,"樣本／分母");
         await report.locator("summary").first().click();
+        const analysis=await open(manager,funnel);
+        await click(analysis,"查資料缺口");
+        await see(analysis,"關閉資料缺口");
+        await capture(analysis,"關閉資料缺口");
       }
       await capture(page,"規則版本比較");
       if(scene==="small") {
@@ -1209,6 +1253,7 @@ async function exercise(browser,python,dir,t) {
           parameter_decision_evidence_asset_id:f.evidence,effective_from:f.policy.effective_from,
           reason_code:"synthetic_check"
         },f.policy.version);
+        await probe(role,"/api/v1/commissions/entries");
         return;
       }
       if(["release","departure"].includes(scene)) {
