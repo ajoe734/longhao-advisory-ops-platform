@@ -3155,14 +3155,14 @@ JOURNEYS = {
     "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "contribution"),
     "E2E-04": ("registration", "subscription", "matching", "advice_request", "research", "signature", "delivery", "service", "advisory"),
     "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "refund", "termination", "dispute"),
-    "E2E-06": ("registration", "subscription", "control", "material", "departure", "audit"),
+    "E2E-06": ("registration", "subscription", "screening", "control", "material", "departure", "audit"),
     "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "research", "signature",
                "delivery", "refund"),
 }
 # A successful node has a closed transcript, including rejected commands and
 # independent readbacks. Refund adds two POSTs per original commission adjustment.
 EXCHANGES = dict(registration=20, opportunity=20, subscription=39, revenue=20, matching=43,
-                 advice_request=10, research=49, signature=10, delivery=16, service=45, advisory=9, control=26,
+                 advice_request=10, research=49, signature=10, delivery=16, service=45, advisory=9, screening=13, control=26,
                  refund=32, contribution=5, termination=26, dispute=6, material=13, departure=10, audit=16)
 NODE_ORDER = tuple(EXCHANGES)
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
@@ -3732,6 +3732,30 @@ class JourneyEvidence:
                 and share["share"] == "1000" and share["policy_version"] == "synthetic-policy-v1",
                 "wrong fulfillment, missing rate or double allocation")
         self.delta(**{"M13.fulfillments": 1, "M13.case_resolutions": 1, "M10.opportunities": 0, "M10.conversions": 0})
+
+    def screening(self):
+        app = self.ids["application"]
+        attempts = self.rows("/aml/screenings", "POST")
+        first, failure, fresh = attempts
+        replies = self.rows("/webhooks/aml-screenings", "POST")
+        clearances = self.rows(f"/applications/{app}/business-clearance")
+        neutral = self.rows(f"/aml/check-statuses?application_id={app}")
+        require(all(r["actor"] == "aml-officer" and r["request"]["application_id"] == app
+                    and r["request"]["customer_id"] == self.ids["customer"] for r in attempts)
+                and [r["request"]["screening_id"] for r in replies] ==
+                [r["body"]["id"] for r in (failure, first, fresh)]
+                and [r["request"]["result"] for r in replies] == ["error", "clear", "clear"]
+                and all(r["actor"] == "aml-adapter" and r["body"]["status"] == "accepted" for r in replies)
+                and [r["body"]["decision"] for r in clearances] == ["pending", "pending", "approved"]
+                and clearances[0]["body"]["id"] == clearances[1]["body"]["id"]
+                and clearances[0]["body"]["version"] == clearances[1]["body"]["version"] ==
+                clearances[2]["body"]["version"] - 1
+                and clearances[2]["body"]["policy_version"] == fresh["request"]["screening_policy_version"]
+                and all(r["actor"] == "sales" and set(r["body"]) == {"items", "next_cursor", "allowed_actions"}
+                        for r in neutral)
+                and [r["body"]["items"] for r in neutral] == [[dict(application_id=app, status=state)]
+                        for state in ("approved", "pending", "pending", "approved")],
+                "screening failure or stale clearance leaked through")
 
     def control(self):
         identifier = self.ids["aml"]

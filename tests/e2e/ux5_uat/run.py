@@ -2524,6 +2524,25 @@ class JourneyWorld:
         s.call("finance-checker", "GET", f'/finance/payments/{self.ids["payment"]}/trace')
         s.call("contract-operator", "GET", f'/customers/{self.ids["customer"]}/entitlements')
 
+    def screening(self):
+        from datetime import datetime, timezone
+        from qa.test_ux_v4_aml import check_status
+        from tests.modules.aml_cft.test_ux5_subflow_behavior import screen, report
+
+        s, app = self.s, self.ids["application"]
+        path = f"/applications/{app}/business-clearance"
+        check_status(s, "sales", app)
+        first = screen(s, self.primary, policy="policy-v1")
+        failed = screen(s, self.primary, policy="policy-v2")
+        for row, result, version in ((failed, "error", "list-v18"), (first, "clear", "list-v17")):
+            report(s, row["id"], result, list_version=version, screened_at=datetime.now(timezone.utc))
+            s.call("company-acceptor", "GET", path)
+            check_status(s, "sales", app)
+        fresh = screen(s, self.primary, policy="policy-v3")
+        report(s, fresh["id"], "clear", list_version="list-v19", screened_at=datetime.now(timezone.utc))
+        s.call("company-acceptor", "GET", path)
+        check_status(s, "sales", app)
+
     def control(self):
         from qa.test_ux_v5_aml import act, cases_for, decide, read_case, refer, restricted, CONDITIONS
 
