@@ -306,7 +306,8 @@ class EarlierHelperTests(ReassignedRepairBoard):
             sha = self.git("rev-parse", "HEAD", cwd=cwd)
             self.git("merge", "-q", "--squash", sha)
             self.git("commit", "-q", "-m", "merged helper")
-            self.helper = {"id": self.helper_id, "status": "done", "candidate_sha": sha,
+            self.helper = {"id": self.helper_id, "status": "done", "owner": REPLACEMENT,
+                           "reviewer": REVIEWER, "candidate_sha": sha,
                            "merge_sha": self.git("rev-parse", "HEAD")}
         return super().commit(name, cwd)
 
@@ -321,7 +322,9 @@ class EarlierHelperTests(ReassignedRepairBoard):
             with self.subTest(label=label):
                 self.path.write_text(json.dumps({**state, "tasks": [self.before, {**self.helper, **changes}]}))
                 self.assert_refused(self.resume, "worked on the original delivery")
-        self.path.write_text(json.dumps({**state, "tasks": [self.before, self.helper]}))
+
+    def test_valid_earlier_squash_allows_reviewer_of_the_repair(self):
+        self.path.write_text(json.dumps({**self.state(), "tasks": [self.before, self.helper]}))
         result = self.resume()
         self.assertTrue(result.ok, result.error)
         self.assertEqual(self.task()["status"], "acceptance")
