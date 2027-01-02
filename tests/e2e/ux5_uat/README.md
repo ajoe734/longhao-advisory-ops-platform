@@ -61,6 +61,43 @@ test "$capture" -eq 0 && test "$verify" -eq 0
 
 同輪回查已交付的 UX5-UAT-DEV-22／25／26／27／28 及 UX5-OPS-DEV-25。另核對 UX5-ATTRIBUTION-DEV-18、UX5-KPI-DEV-31、UX5-RESEARCH-DEV-19、UX5-MEMBER-DEV-15 和 UX5-SUBSCRIPTION-DEV-10 的既有分工。沒有更動上述工具、在途候選或母卡。真供應商、正式授權及政策、候選 CI、獨立審查與最終驗收仍須另取證。母卡的 89 流程、60 畫面、三寬度、鍵盤、`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 要求不變。
 
+### DEV-29 首輪退修核驗（Claude，PR [#802](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/802)）
+
+退修版 `c3ad7d99394b7d7521078f4fa16e6b0df7b961b8`，合併基準 `a862e8e7b8a7feaef4324c571fd0a33d3119e39c`。本輪程式與測試版 `ebfc13d72871c2d7ed9ffeb7e1d2e225a8b6c32e`。中途提交只供重現。最終交審版以任務板的完整 SHA 為準。
+
+| 退修與驗收 | 正式依據與修改 | 舊版重現及本輪結果 | 限制 |
+| --- | --- | --- | --- |
+| F1，驗收 6 | `.github/workflows/ci.yml` 的 `ux5-browser-evidence`、`config/ci-check-policy.json`、`test_runner.py` | 必要的 Chrome、Edge refund 選案均含 E2E-05。即使畫面外殼全過，`dispute` 的 409 `duplicate_payment_unverified` 仍使 `apply_journeys` 列 BLOCKED、退出 2。下方分組 CLI 及現役矩陣離線檢查共 7 過 | **待 Supervisor 協調 CI**。本卡無工作流寫權，未變更必要檢查或以成功碼掩蓋阻擋 |
+| F2，驗收 1、5 | `registry.json` UI-17、`shell/runtime.ts:routeParam`、`screens/research.tsx:PublicationScreen`、`PublicationMonitor.tsx`、`journey_views`、`journeys.mjs:journeyTarget` | `05d61c67` 保留退修路由，掛載 App 在詳情頁找不到清單。測試 `abc4837c` 的裸路徑則沒發出授權 GET。兩次退出 1。`80f50846` 沿用 S08.1 的 `#/publications/synthetic-id`，從 `GET /api/v1/publications?limit=50` 選原發布 ID、展開簽署快照並讀到原報告版本。七畫面及中斷案例 3 過 | jsdom 使用正式 App 和 TestClient。缺少先決條件為 BLOCKED，已開始操作後逾時或互動失敗為 FAIL。仍待實機鍵盤、版面和截圖 |
+| F3，驗收 2、3、4 | `run.py:JourneyWorld.counters`、`observe_channel_send`、`receipt.py:NODE_EFFECTS`、`JourneyEvidence.delta` | 退修版同步後續樣本並重算摘要後，11 種多餘業務效果仍通過。核對十四模組稽核、outbox、M09 交付與傳送、M12 批次與追調、M14 發票與認列。依 producer 與事件類型核次數，同類事件不可重複同一原件版本。`bd5b05ab` 逐節點逐欄位加一 27 × 58 項、11 個重封反例、4 個等量替換及正例共 1,582 過 | 僅驗此合成案例。共跑包含 revenue 時已核准 M11 公司池政策，common_access 多出兩筆歸屬事件，單跑按無政策核對 |
+| F4，驗收 3、4 | `JourneyWorld.observe`、`HTTP_PLAN`、`JourneyEvidence.check_http` | 退修版逐列換成 418 或未知角色，分別漏收 354、408 筆。現在 578 筆逐列核對方法和角色。一般要求 2xx，60 筆預期拒絕核對狀態與問題碼，另驗 1 筆未掛載的 GET。業務身分由主管讀回兩案的 owner_id 決定。`ec72cf72` 逐列替換為 418、錯誤角色或錯誤拒絕碼，驗證器全部拒收 | 未掛載報價路由只有 FastAPI 404 的 `{"detail":"Not Found"}`，單獨核對並保留 BLOCKED。未冒用成功報價 |
+| 驗收 7 | UX5-UAT W02 接回本節及上方七鏈對照表 | 本輪只改本目錄的 runner、驗證器、畫面讀回、測試和本文件。未變更 API、事件契約、產品、遷移、母卡、外部專案或政策 | 無 DB 遷移。真供應商、持久化、Windows、母卡全量驗收與全部原相依照舊 |
+
+#### 重驗指令及範圍
+
+使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5 和專案 admin 開發依賴。在各提交的乾淨 checkout 依下方指令執行，工具檔案須與該提交相符。所列通過組別均退出 0。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+U=tests/e2e/ux5_uat
+python3 -m pytest -q "$U/test_journeys.py" -k 'shared_journeys or browser_interrupted' --tb=short
+python3 -m pytest -q "$U/test_journeys.py" -k 'shared_journeys or each_extra or resealed_extra or event_replacement or adjustment_cannot' --tb=short -x
+python3 -m pytest -q "$U/test_runner.py" -k 'candidate_matrix_missing_runtime or separate_capture_and_verify' --tb=short
+python3 -m pytest -q "$U" tests/test_verify_ci_same_base.py --tb=short
+python3 -m pytest -q qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py --tb=short
+for f in "$U"/*.mjs; do node --check "$f" || exit 1; done
+```
+
+程式版 `ebfc13d7` 的完整離線套件與同基準檢查共 **3,222 過，0 敗、0 錯誤、0 略過**，其中 `test_journeys.py` 1,709 過、`test_runner.py` 39 過、`test_receipt.py` 51 過、`test_verify_ci_same_base.py` 158 過。前輪 6 個 PG16 工作流模擬逾時未重現。Foundation 與 UX4 原件另 33 過、0 敗、0 錯誤、0 略過。兩輪均有 OpenTelemetry 與 Starlette TestClient 棄用警告各一則。19 個 mjs 語法檢查通過。
+
+同一版另依序單選 E2E-01 至 E2E-07，透過 `receipt.arguments`、`run.build_worlds`、`JourneyWorld.evidence` 及 `receipt.journey_checks` 在禁止 socket bind 下重驗。每條鏈以 TestClient 讀取 `journey_views` 指定角色與原件，經 `journey_subject` 核對。HTTP 筆數依序為 158、261、200、292、227、286、281，事件為 50、66、51、66、55、61、62。全部無事件轉送錯誤、無節點違規，命令退出 0。
+
+七鏈同跑共 27 節點、578 筆 HTTP、135 個事件。離線收據以實際掛載的 DOM 文字、模擬的瀏覽器資訊與 PNG 測格式，結果為 4 PASS、3 BLOCKED、348 NOT_RUN，退出 2。這些數字只供重驗工具行為。未執行實機瀏覽器、持久化重啟、真實供應商或完整 hosted CI，未取得新候選獨立核准及母卡驗收。
+
+F1 的兩組預定選案已用 `test_separate_capture_and_verify_without_runtime` 分開驗證。只讓 Git 出現在 PATH，分別執行 `run.py`、擷取輸出的收據摘要並獨立執行 `receipt.py`。Chrome 與 Edge 的兩組選案均為 2／2，均無 PASS。`test_candidate_matrix_missing_runtime` 仍核對目前工作流的實際選案。工作流接回時須同步改成 `receipt.REFUND_CHAIN` 四項，另以七條 `receipt.JOURNEYS` 收證。即使執行失敗仍需獨立重驗已落盤的收據，分別記錄兩個退出碼，保留命令紀錄、原摘要、`receipt.json`、`journeys.json`、`journeys-world.json` 及 `E2E-*.png`。不可將七鏈的 BLOCKED 改為 PASS。
+
+重現 F3、F4 使用退修版 `test_shared_journeys` 產生的合成 `journeys-world.json`。F3 在目標節點增加紀錄後，同步後續 before、after、恢復樣本與事件位置，重算各節點摘要再呼叫 `journey_checks`。複製事件時給予新的 event_id，舊版沒有 M12.outbox 時僅同步已存在的計數。F4 在通過摘要檢查後逐列替換 status 或 actor，分別呼叫正式 `JourneyEvidence.check` 後還原。修正版分別由 `test_resealed_extra_commit`、`test_each_extra_effect`、`test_event_replacement_at_constant_total`、`test_one_adjustment_cannot_replace_another` 與 `test_each_http_original` 回歸。
+
 ## 離線檢查
 
 在 repo 根目錄使用 Python 3.12、requirements-dev.txt、apps/api 的依賴、Node 22.23.5 及 apps/admin 的開發相依（含 Vite、React、jsdom）。CI 接線回歸使用 Linux、Bash 和 Git。下列測試無須瀏覽器或開埠。兩個 UAT 目錄有同名測試檔，分開執行。
