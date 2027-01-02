@@ -3510,3 +3510,25 @@ python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py
 ```
 
 工作樹另重跑 §11.83 的 L、型別、產生器一致性、契約（360 操作、705 schemas、84 事件）、文件及 §11.83.1 的 git apply --check，均退出 0。
+
+### 11.84 S04.2 無法承接時的對客預覽
+
+驗收 e0c1c20c4fe648e1a8307ce5263a61c0，候選 `dcbe7e7096871a06adaf7421445219f296f5d53b`，合併 `23ea2716f75d9005f353707b8cdbd6fbc7df1f28`。Actions 53187262766/1，job 164704259722，artifact 18419933012 的 evidence/capacity-{1280,1440}-none.png 及兩份 JSON shots[0] 同時出現無法承接警示與可提供服務承諾。僅兩次 GET，未誤送。
+
+沿用 §11.51 差異表。UC-04-A、B 的 S04.2 由需修改改為本機已修。dev `5f0687d5f4ccc0529e8927d68167ec2ec7a3a50d` 同步點 `a85ac268333590d26e56533fef12446ec972bcb7` 與舊候選的元件及測試相同。修復與測試 `489df7e5332ae31b0520551b90bb4888332dd610`。最終文件提交 SHA 見同一 PR head 與 handoff。
+
+|驗收項|原始碼依據與修改位置|舊版重現 → 修正版|命令與證據|未驗項|
+|---|---|---|---|---|
+|company-acceptor 在 /applications/:id 選確認承接、CAPACITY、沒有可行的承接安排|screens/onboarding.tsx 傳入 review 與 gates。AcceptanceWorkbench.tsx 原先只依 decision 呼叫 work.ts 的 customerNotice，現在 accept 須 ready 且未鎖定才顯示承諾。ProgressPanel.tsx 已決定紀錄不變。|同步點只加新測試，未選容量、none、重簽、適合度 pending 及 not_suitable 均誤顯示承諾。修正後均停用送出、無承諾、零 POST。|N 舊 3 過 5 敗退出 1，新 8 過退出 0。JSDOM 操作正式畫面，HTTP 使用合成回應。|實機見下列驗收。|
+|operational_acceptance_sha|subscription-change.test.mjs 核對 later_start 空白、過去、缺或無效同意、同意後起始與 POST、改期清除同意、confirmed 有無日期、補正、已付與未付拒絕。|保留原決策與送出契約、權限及收款規則。無 API、事件或 migration 異動。|下列本機回歸|待獨審、完整 CI、合併及營運驗收。|
+|ux_v5_acceptance_report|依 S04_2 暫無合格容量重驗。|舊版工具 subscription.mjs:201–208 未斷言 none 文案。|合併後 Windows 重跑 1280 與 1440×900 繁中，逐張核對警示、無「公司可提供您申辦的服務」、按鈕停用與零 POST。|VM 禁止啟動瀏覽器服務，待 hosted 截圖及請求紀錄。核定文案與容量來源仍待定。|
+
+```bash
+# N
+node --test --test-name-pattern='without capacity|switching capacity|company acceptor alone|a return names|signature returned|whose suitability' apps/admin/tests/subscription-change.test.mjs
+node --test apps/admin/tests/subscription-change.test.mjs tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs
+npm run typecheck --prefix apps/admin
+PYTHONPATH="$PWD/apps/api/src:$PWD" python3 -m pytest -q qa/test_ux_v5_subscriptions.py
+```
+
+Node v22.23.5。修正版依序 8 過、137 過、型別通過、21 過，均退出 0，無略過。pytest 僅一則 Starlette TestClient 棄用警告。

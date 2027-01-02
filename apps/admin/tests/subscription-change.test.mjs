@@ -249,6 +249,12 @@ const open = async (t, options = {}) => {
   return ui;
 };
 const submitButton = ui => ui.document.querySelector('[aria-label="公司承接決定"] button[type="submit"]');
+const preview = ui => ui.document.querySelector('[aria-label="對客說明預覽"] p').textContent;
+function assertBlockedAcceptance(ui) {
+  assert.ok(submitButton(ui).disabled);
+  assert.doesNotMatch(preview(ui), /公司可提供您申辦的服務/);
+  assert.equal(ui.posts.length, 0);
+}
 
 test("the company acceptor alone reads the case, keeps the draft when the drawer closes and sends one acceptance", async t => {
   let progressReads = 0;
@@ -264,6 +270,7 @@ test("the company acceptor alone reads the case, keeps the draft when the drawer
   ui.type("理由代碼", "CASE_CHECK");
   await delay(20);
   assert.ok(submitButton(ui).disabled, "capacity has to be confirmed");
+  assertBlockedAcceptance(ui);
   ui.pick("已確認合資格人員與容量");
   ui.type("約定服務起始", "2027-01-01T09:00");
   await until(() => !submitButton(ui).disabled, "complete acceptance");
@@ -301,6 +308,7 @@ test("switching capacity cannot silently submit the later start as a confirmed a
   assert.ok(submitButton(ui).disabled);
   ui.pick("已確認合資格人員與容量");
   await until(() => !submitButton(ui).disabled, "confirmed without a scheduled date");
+  assert.equal(preview(ui), "公司可提供您申辦的服務，服務自約定條件完成後開始。");
   const before = Date.now();
   submitButton(ui).click();
   await until(() => ui.posts.length === 1, "acceptance");
@@ -317,27 +325,32 @@ test("without capacity nothing can be accepted, and a later start needs the cust
   ui.type("理由代碼", "CAPACITY");
   ui.pick("沒有可行的承接安排");
   await ui.waitFor("不可先開通再補足人員");
-  assert.ok(submitButton(ui).disabled);
+  assertBlockedAcceptance(ui);
   ui.pick("目前無合格容量，客戶已同意較晚起始");
   await ui.waitFor("客戶同意新起始的證據 ID");
+  assertBlockedAcceptance(ui);
   ui.type("約定服務起始", "2020-02-01T09:00");
   ui.type("客戶同意新起始的證據 ID", uuid(61));
   await delay(20);
   assert.ok(submitButton(ui).disabled, "a past date cannot be a later start");
   await ui.waitFor("延後起始必須選擇未來時間");
+  assertBlockedAcceptance(ui);
   submitButton(ui).click();
   assert.equal(ui.posts.length, 0);
   ui.type("約定服務起始", "2099-02-01T09:00");
   await delay(20);
   assert.ok(submitButton(ui).disabled, "consent evidence is missing");
+  assertBlockedAcceptance(ui);
   ui.type("客戶同意新起始的證據 ID", "invalid");
   await delay(20);
   assert.ok(submitButton(ui).disabled, "malformed consent must not enable acceptance");
   await ui.waitFor("請核對新起始同意證據的 UUID 格式");
+  assertBlockedAcceptance(ui);
   submitButton(ui).click();
   assert.equal(ui.posts.length, 0);
   ui.type("客戶同意新起始的證據 ID", uuid(62));
   await until(() => !submitButton(ui).disabled, "consented later start");
+  assert.match(preview(ui), /公司可提供您申辦的服務，服務自 2099年2月1日 上午9:00（臺北） 起/);
   const clock = t.mock.method(ui.document.defaultView.Date, "now", () => Date.parse("2099-02-01T01:00:00Z"));
   try {
     submitButton(ui).click();
@@ -351,6 +364,7 @@ test("without capacity nothing can be accepted, and a later start needs the cust
   await until(() => !submitButton(ui).disabled, "replacement start and evidence");
   ui.type("約定服務起始", "2099-02-02T09:00");
   await until(() => submitButton(ui).disabled && !ui.field("客戶同意新起始的證據 ID").value, "date change clears consent");
+  assertBlockedAcceptance(ui);
   ui.type("客戶同意新起始的證據 ID", uuid(63));
   await until(() => !submitButton(ui).disabled, "new date consent");
   submitButton(ui).click();
@@ -367,6 +381,7 @@ test("a return names what to correct and by whom, and a refusal follows the orig
   returned.type("理由代碼", "TERMS");
   await delay(20);
   assert.ok(submitButton(returned).disabled, "an item is required");
+  assert.match(preview(returned), /請選擇補正項目/);
   returned.pick("方案或契約條款");
   await until(() => !submitButton(returned).disabled, "named correction");
   assert.match(returned.document.querySelector('[aria-label="對客說明預覽"]').textContent, /需要補正：方案或契約條款。.*現有的其他服務不受影響/);
@@ -710,7 +725,7 @@ test("a signature returned for new terms cannot carry an acceptance, but the cas
   await fill(held);
   assert.match(held.text(), /原簽署已退回，等待客戶重新簽署/);
   assert.match(held.text(), /客戶重新簽署前無法承接；仍可退回補正或不承接/);
-  assert.ok(submitButton(held).disabled);
+  assertBlockedAcceptance(held);
   held.pick("不承接");
   await until(() => !submitButton(held).disabled, "refusal stays possible");
 
@@ -733,9 +748,10 @@ for (const [state, shown] of [["not_suitable", "不適合"], ["pending", "待處
     await ui.waitFor("尚有必要審查未通過，無法承接；仍可退回補正或不承接");
     ui.pick("已確認合資格人員與容量");
     await delay(20);
-    assert.ok(submitButton(ui).disabled);
+    assertBlockedAcceptance(ui);
     ui.pick("不承接");
     await until(() => !submitButton(ui).disabled, "refusal stays possible");
+    assert.equal(preview(ui), "公司無法承接本次申辦。您現有的其他服務不受影響。");
     assert.equal(ui.posts.length, 0);
   });
 
