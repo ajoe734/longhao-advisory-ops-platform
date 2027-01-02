@@ -213,6 +213,9 @@ class Controls:
             if scene == "undecided":
                 self.commission_draft()
             result = self.deal(scene == "payment")
+            if scene == "payment":
+                claim, path = self.cases.claimed(desk, self.sale)
+                result.update(claim=claim.body, decision_path=path, ruling=desk.ruling("approve", result["seller"]))
             if scene in ("refund", "award"):
                 result["decision"] = self.approve()
                 self.assign(result["customer_id"], result["seller"])
@@ -243,7 +246,7 @@ class Controls:
                 self.assign(customer, seller)
                 self.depart(seller)
             if scene == "stop":
-                self.stop(0)
+                self.consent(customer, False)
             if scene == "tenant":
                 tenant = self.outsider()
             return dict(customer=customer, tenant=tenant if scene == "tenant" else None, opportunity_id=row["opportunity_id"], seller=seller,
@@ -284,6 +287,20 @@ def bridge():
     with cases.TestClient(cases.create_app(runtime), raise_server_exceptions=False) as client:
         desk = cases.Desk(client, cases.existing_world(runtime))
         controls = Controls(desk, runtime, cases)
+        setup = []
+        identities = {person["authorization"]: person for person in runtime.base_authenticator.personas()}
+
+        def record_setup(response):
+            request = response.request
+            if not request.url.path.startswith(("/api/v1/crm/", "/api/v1/ownership/", "/api/v1/commissions/",
+                                               "/api/v1/contracts/", "/api/v1/finance/payment-intents")):
+                return
+            person = identities.get(request.headers.get("authorization"), {})
+            setup.append(dict(role=person.get("key"), actor=person.get("actor_id"), method=request.method,
+                              path=request.url.raw_path.decode(), match=request.headers.get("if-match"),
+                              key=request.headers.get("idempotency-key"), body=request.content.decode(),
+                              status=response.status_code, raw=response.read().decode(), etag=response.headers.get("etag")))
+
         for line in sys.stdin:
             if not line.strip():
                 continue
@@ -292,8 +309,15 @@ def bridge():
                 require(message["control"] in {"prepare", "next_batch", "pay", "feed", "staffing", "consent",
                                                 "restrict", "asset"}, "fixture")
                 seen = len(desk.log)
-                value = getattr(controls, message["control"])(*message["args"])
-                result = {"value": value, "requests": desk.log[seen:]}
+                setup.clear()
+                client.event_hooks["response"].append(record_setup)
+                try:
+                    value = getattr(controls, message["control"])(*message["args"])
+                    result = {"value": value, "requests": desk.log[seen:], "http": setup}
+                except Exception as exc:
+                    result = {"error": str(exc), "requests": desk.log[seen:], "http": setup}
+                finally:
+                    client.event_hooks["response"].remove(record_setup)
             else:
                 path = message["path"]
                 require(path.startswith(("/api/v1/", "/internal/platform/", "/health")) and "://" not in path, "local HTTP")

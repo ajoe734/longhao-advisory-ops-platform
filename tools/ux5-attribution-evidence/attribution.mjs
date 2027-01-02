@@ -75,11 +75,45 @@ const unchanged = call => same(call.before,call.after);
 const noAward = c => c.before.M12===c.after.M12;
 const textAt = (shot,...words) => words.every(word=>shot.text.includes(word));
 const checksFor = {
+  "UX5-UC-12-B-N01-1":"context","UX5-UC-12-C-E02":"payment","S12.2-state-1":"payment",
+  "S12.1-state-1":"preview","S12.1-action-2":"assign",
   "UX5-UC-12-A-E02":"capacity","S12.1-state-2":"capacity",
   "UX5-UC-12-E-E02":"sample","UX5-UC-12-E-N01-5":"schedule",
   "UX5-UC-12-B-N01-3":"contact", "S12.1-action-4":"contact",
   "S12.3-state-1":"mature", "S12.4-action-3":"claim",
   "S12.4-state-5":"race", "S12.1-state-5":"outage",
+};
+// Necessary UI facts before the linked product owner can complete the transition.
+// These are concrete fields or controls, never a match against the ledger sentence.
+const prerequisite = {
+  "A-N01-1":["需求分層","可用容量"], "A-N01-2":["承接數","難度"], "A-N01-3":["已分派","分母"],
+  "A-N01-4":["未完成工作","承辦／維護人"], "A-N01-5":["轉交原因","未完事項"],
+  "A-E01":["代理","交接清單"], "A-E03":["分母更正","重複"],
+  "B-N01-2":["未接通","嘗試次數"], "B-N01-4":["待辦","約定時間"], "B-N01-5":["未接通","未聯絡","拒絕"],
+  "B-E01":["停止原因","必要通知"], "B-E02":["承諾","送審"], "B-E03":["冷卻期","上限"],
+  "C-N01-1":["正式契約","財務交易"], "C-N01-2":["選取交易","活動證據"],
+  "C-N01-3":["補證","裁定"], "C-N01-4":["促成人","前任"], "C-N01-5":["獎金試算","發放"],
+  "C-E01":["申請者","爭議","凍結"], "C-E03":["原交易","調整金額"],
+  "D-N01-1":["分母","排除更正"], "D-N01-2":["原價保留","退款","流失"],
+  "D-N01-3":["實收","已認列","履約成本"], "D-N01-4":["價格","量能","資料缺漏"], "D-N01-5":["改善工作","負責人"],
+  "D-E01":["暫估","成本"], "D-E02":["投資結果","未知"], "D-E03":["不可直接排名","觀察期"],
+  "E-N01-1":["價格","季節","容量"], "E-N01-2":["抽查","排除樣本"], "E-N01-3":["假設","改進指標"],
+  "E-N01-4":["試算結果","可比條件"], "E-E01":["多重變動","不可直接歸因"], "E-E03":["停止新派案","回復"],
+  "F-N01-1":["自助","公司維護"], "F-N01-2":["月訂","年費","涵蓋"], "F-N01-3":["寬限","復訂"],
+  "F-N01-4":["可聯絡依據","受限"], "F-N01-5":["認領","建立機會"], "F-N01-6":["需求訪談","活動證據"],
+  "F-N01-7":["前任","獎金受領人"], "F-E01":["年費","涵蓋","中斷"], "F-E02":["模擬候選","寬限"],
+  "F-E03":["受限","重新檢查"], "F-E04":["名單版本已更新","目前承辦"], "F-E05":["已接手","獎金基礎"],
+  "S12.1-action-1":["分層","負荷"], "S12.1-action-3":["申請轉交","原因"],
+  "S12.1-state-3":["舊承辦","新承辦","未完事項"], "S12.1-state-4":["原分母","修正分母"],
+  "S12.2-action-1":["選取交易","選取活動"], "S12.2-action-2":["退回補證"], "S12.2-action-3":["裁定","核准歸因"],
+  "S12.2-action-4":["獎金明細"], "S12.2-state-2":["爭議","凍結"], "S12.2-state-3":["缺件","補證"],
+  "S12.2-state-4":["原批次","調整依據"], "S12.2-state-5":["轉交對象"], "S12.2-state-6":["未核定","試算差異"],
+  "S12.3-action-1":["下鑽","未聯絡","退費"], "S12.3-action-2":["規則版本比較","可比限制"],
+  "S12.3-action-3":["提案","假設"], "S12.3-state-2":["未成熟","預計成熟日"], "S12.3-state-3":["成本","不可計算"],
+  "S12.3-state-4":["樣本不足","拆分建議"], "S12.3-state-5":["總收入","分來源"],
+  "S12.4-action-1":["模擬候選","原因說明"], "S12.4-action-2":["確認回收"], "S12.4-action-4":["查看既有機會"],
+  "S12.4-state-1":["公司維護","有效自助"], "S12.4-state-2":["僅供模擬","候選"], "S12.4-state-3":["月訂","年費"],
+  "S12.4-state-4":["受限","解除後"],
 };
 export function assess(item,t) {
   const checks = [];
@@ -113,9 +147,18 @@ export function assess(item,t) {
   if (!mode) {
     const required = item.step?.action || item.action?.label || item.state?.state || item.exception.trigger;
     const expected = item.step?.assertion || item.action?.postcondition || item.state?.recovery || item.exception.recovery_and_terminal_assertion;
-    check(required,()=>visible(required));
-    const missing = !visible(required);
-    return result(missing?"failed":"not_run", (missing?"畫面未見「":"尚無完整讀回可核實「")+required+"」；待核 "+expected);
+    const key=item.id.replace("UX5-UC-12-","");
+    const needed=prerequisite[key];
+    assert.ok(needed,"未定義操作前提 "+key);
+    // Absence of the concrete UI prerequisite blocks the rest of this operation.
+    // Never infer success from the presence of the control alone.
+    const observed=shots.some(s=>needed.every(token=>s.text.includes(token)));
+    check("操作前提 "+needed.join("、"),()=>observed);
+    if (scene==="deal") check("正式交易及活動引用不可手填",()=>!shots.some(s=>s.inputs?.some(x=>
+      ["contract_id","finance_transaction_ref","sales_activity_ids"].includes(x.name) && x.editable)));
+    const failures=checks.filter(c=>!c.ok);
+    if(failures.length) return result("failed",required+" 缺少 "+failures.map(c=>c.label).join("、")+"。待核 "+expected);
+    return result("not_run",required+" 缺少可驗證的正式後續操作或政策。待核 "+expected);
   }
   const [a,b,c,d] = posts;
   const version = (row,v) => row.opportunity.id===f.opportunity_id && row.opportunity.version===v &&
@@ -123,7 +166,32 @@ export function assess(item,t) {
   const writeCase = (row,v,status) => row.path===endpoint(f) && row.role===f.seller && row.via==="ui" &&
     row.match==='"'+v+'"' && row.status===status && body(row).action==="record_outcome" &&
     (status!==200 || version(response(row),v+1));
-  if (mode==="denied" || mode==="tenant") {
+  if (mode==="context") {
+    check("入選事實及上次互動",()=>textAt(shots[0],"入選依據","需求與服務差距","上次聯絡","尚未聯絡","待聯絡") &&
+      shots[0].anchor.includes("待聯絡") && version(response(reads(endpoint(f))[0]),1) &&
+      !response(reads(endpoint(f))[0]).contacts.length && response(reads(endpoint(f))[0]).sources.length &&
+      reads(endpoint(f))[0].actor===response(reads(endpoint(f))[0]).opportunity.owner_id &&
+      calls.indexOf(reads(endpoint(f))[0])<shots[0].through && shots[0].through<=calls.indexOf(a));
+  } else if (mode==="preview") {
+    check("待派數量及原版本",()=>!posts.length && visible("待派 6","可分派 6 筆","生效規則 v1") &&
+      shot.enabled.includes("產生名單並公平分派") && last(source).active_rule===1 && last(source).preview.length===6 &&
+      last(source).preview.every(x=>x.rule_number===1 && x.reason==="eligible") && !last(source).decisions.length);
+    check("逐筆未派原因與容量調整",()=>visible("未分派原因","可用容量"));
+  } else if (mode==="payment") {
+    const contract=()=>reads("/api/v1/contracts/"+f.contract_id,"contract-operator","probe").map(response);
+    const before=()=>response(reads(endpoint(f))[0]), after=()=>last(endpoint(f));
+    check("付款未明，契約與歸屬保留",()=>textAt(shots[0],"公司承接已確認","收款待確認") &&
+      before().conversion.id===f.claim.id && before().conversion.version===1 && before().conversion_progress.paid===false &&
+      contract().length===2 && contract()[0].state==="accepted" && contract()[0].company_accepted_at &&
+      contract()[0].company_accepted_at===contract()[1].company_accepted_at);
+    check("不可提前核准計獎",()=>posts.length===1 && a.role===manager && a.via==="probe" && a.status===409 &&
+      a.match==='"1"' && a.path==="/api/v1/crm/conversions/"+f.claim.id+"/decision" && body(a).decision==="approve" &&
+      response(a).code==="source_conversion_not_effective" && unchanged(a) &&
+      last(endpoint(f),role,"probe").conversion.state==="claimed");
+    check("查明後接續同一交易",()=>visible("收款已確認","權益已確認") &&
+      after().conversion.id===f.claim.id && after().conversion.finance_transaction_ref===f.payment_id &&
+      after().conversion_progress.paid && after().conversion_progress.active && t.setup.filter(x=>x.control==="pay").length===1);
+  } else if (mode==="denied" || mode==="tenant") {
     check("阻擋畫面及無編輯權",()=>(visible("此資源超出你的授權範圍") ||
       (mode==="tenant" && (visible("resource_not_found") || visible("此機會不存在")))) && !shot.enabled.includes(save));
     check("原角色與隔離身分",()=>role!==f.seller && (mode!=="tenant" || (uuid(f.tenant) && f.tenant!==t.tenant)));
@@ -309,6 +377,7 @@ async function exercise(browser,python,dir,t) {
   const control=async(control,...args)=>{
     const record=await api.send({control,args});
     t.setup.push({control,args,...record});
+    if(record.error) throw new Error(record.error);
     return record.value;
   };
   async function http(via,path,method,headers,body) {
@@ -536,7 +605,7 @@ async function exercise(browser,python,dir,t) {
         await click(page,f.customer);
         await settle(page);
       }
-      await capture(page,scene==="departure"?f.customer:f.opportunity_id?"提出轉換認領":"公司");
+      await capture(page,scene==="departure"?f.customer:scene==="payment"?"收款待確認":f.opportunity_id?"提出轉換認領":"公司");
       if(scene==="deal") {
         const form=page.locator('[aria-labelledby="claim-form"]');
         if(await form.locator('[name="application_id"]').isVisible()) {
@@ -554,9 +623,14 @@ async function exercise(browser,python,dir,t) {
       if(scene==="refund") await probe("commission-operator","/api/v1/commissions/refunds/"+f.adjustment.refund+"/trace");
       if(f.month) await probe("commission-operator","/api/v1/commissions/runs/"+f.month.run);
       if(scene==="payment") {
+        const contract="/api/v1/contracts/"+f.contract_id;
+        await probe("contract-operator",contract);
+        await probe(manager,"/api/v1"+f.decision_path,f.ruling,f.claim.version);
+        await probe(role,endpoint(f));
         await control("pay");
+        await probe("contract-operator",contract);
         await page.reload({waitUntil:"networkidle"});
-        await capture(page,"認領");
+        await capture(page,"收款已確認");
       }
       if(scene==="restricted") {
         await control("restrict",f.customer,false);
