@@ -144,13 +144,13 @@ export function assess(item,t,traces={}) {
     c.method==="GET" && c.status===200 && c.via===via);
   const last = (...args)=>response(reads(...args).at(-1));
   const visible = (...words)=>textAt(shot,...words);
-  check("同一角色、路由與可見錨點",()=>(shot.role===role || scene==="redevelop" && shot.role===manager) && (shot.path===path || scene==="assign" && shot.path===funnel || scene==="returnList" && shot.path===board) && shots.every((s,i)=>
+  check("同一角色、路由與可見錨點",()=>(shot.role===role || scene==="rival" && shot.role===f.other || scene==="redevelop" && shot.role===manager) && (shot.path===path || scene==="assign" && shot.path===funnel || scene==="returnList" && shot.path===board) && shots.every((s,i)=>
     (s.path===path || (scene==="release" || scene==="departure") && s.path===detail(f) ||
       scene==="correct" && s.path===funnel || scene==="contact" && s.path===board ||
       scene==="mature" && i===2 && f.rows.some(row=>detail(row)===s.path) ||
       scene==="entries" && s.path==="/commissions" || scene==="assign" && s.path===funnel ||
       (scene==="early" && i<2 && s.path===detail(f.rows[i])) || (scene==="returnList" && s.path===board)) &&
-    s.role===(scene==="redevelop" && i===4?manager:scene==="entries" && i===0?"commission-operator":scene==="early" && i<2?f.sellers[i]:decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
+    s.role===(scene==="rival" && i===3?f.other:scene==="redevelop" && i===4?manager:scene==="entries" && i===0?"commission-operator":scene==="early" && i<2?f.sellers[i]:decisionScene && i<3?f.seller:(scene==="schedule" && i<3)?manager:(scene==="race" && i<2)?"sales":role) &&
     (i===0 || s.through>=shots[i-1].through) &&
     s.locale==="zh-TW" && s.lang==="zh-Hant" && s.zone==="Asia/Taipei" && s.exposed &&
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
@@ -413,6 +413,12 @@ export function assess(item,t,traces={}) {
       Number(response(a).control_total.amount)>0 && textAt(shots[0],f.month.recognition,"control_total："+response(a).control_total.amount));
   } else if(mode==="undecided") {
     if(!c) return pending("未取得並排試算及核准回應");
+    check("月結原批次與比較政策一致",()=>{
+      const run=last("/api/v1/commissions/runs/"+f.month.run,role,"probe");
+      return run.id===f.month.run && run.entry_count>0 && run.policy_id===body(b).compare_policy_id &&
+        [a,b].every(r=>body(r).period_start===run.period_start && body(r).period_end===run.period_end &&
+          Date.parse(body(r).revenue_cutoff_at)>=Date.parse(run.revenue_cutoff_at));
+    });
     check("未核定政策拒絕核准",()=>c.role==="commission-approver" && c.via==="probe" &&
       c.path==="/api/v1/commissions/policies/"+f.policy.id+"/approval" && body(c).decision==="approve" &&
       c.match==='"'+f.policy.version+'"' && c.status===409 && response(c).code==="policy_unresolved_rules" && unchanged(c));
@@ -809,7 +815,7 @@ async function exercise(browser,python,dir,t) {
       return values;
     } finally {await cdp.detach();}
   }
-  async function capture(tab,anchor) {
+  async function capture(tab,anchor,retries=2) {
     await tab.evaluate(()=>document.fonts.ready.then(()=>true));
     const index=t.shots.length, file=scene+"-"+index+".png";
     const business=tab.locator(".screen");
@@ -852,8 +858,13 @@ async function exercise(browser,python,dir,t) {
     const through=t.calls.length;
     const png=await tab.screenshot({animations:"disabled"});
     const after=await observe();
-    for(const key of ["text","anchor","role","path","controls"])
-      assert.deepEqual(after[key],obs[key],file+" 截圖期間變動 "+key);
+    for(const key of ["text","anchor","role","path","controls"]) {
+      if(same(after[key],obs[key])) continue;
+      // Discard the in-memory image. Re-resolve the anchor on the settled page.
+      if(!retries) throw new Error(file+" 截圖期間變動 "+key);
+      await tab.waitForLoadState("networkidle");
+      return capture(tab,anchor,retries-1);
+    }
     writeFileSync(join(dir,file),png,{flag:"wx"});
     const sha256=hash(png);
     const binding=hash(JSON.stringify([t.meta,t.channel,scene,index,sha256,obs.path,obs.role,through,obs.text]));
@@ -934,6 +945,7 @@ async function exercise(browser,python,dir,t) {
         await capture(page,"規則與觀察窗口");
         await click(drawer,"關閉");
         await submit(page,area,"產生名單並公平分派");
+        await see(area,"已分派 6 筆");
         await capture(page,"已處理 7 筆");
         await probe(manager,source+"/cohorts");
       }
@@ -1228,7 +1240,7 @@ async function exercise(browser,python,dir,t) {
         const row=page.locator('[aria-label="退款與原獎金明細"] tbody tr').filter({hasText:a.entry});
         await row.locator('[name="reason"]').fill("confirmed_refund");
         await row.locator('[name="evidence"]').fill(a.evidence);
-        await capture(page,a.entry);
+        await capture(page,"建立原批次調整");
         await submit(page,row,"建立原批次調整");
         await see(row,"approved");
         await capture(page,"approved");
@@ -1244,6 +1256,7 @@ async function exercise(browser,python,dir,t) {
         for(const [label,value] of [["policy_id",f.policy.id],["期間起",run.period_start],
           ["期間迄",run.period_end],["收入截止時間",new Date(Date.parse(run.revenue_cutoff_at)+60000+8*3600000).toISOString().slice(0,16)]])
           await area.getByLabel(label).fill(value);
+        await probe(role,"/api/v1/commissions/runs/"+f.month.run);
         await capture(page,"試算 A");
         await submit(page,area,"試算 A");
         await capture(page,"試算不可付款");

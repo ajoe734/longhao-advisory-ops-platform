@@ -116,3 +116,7 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 | R6／1、4 | funnel.mjs 重跑退出 0。主管可查資料缺口，財會另有成本與貢獻。新增主管缺口及更正後績效頁。主管未驗的財會、補齊與改善工作另接 UX5-KPI-DEV-31 | mature、correct |
 | R7、R8／3、5 | 原 Edge 日期欄 18 列與產品混算，release-4 文字早於圖片。dateLimits 逐端列出，環境限制仍阻擋 verify。capture 等時間軸載入後取圖，重讀文字、角色、路由、控制項不符即拒收 | receipt.json、release-4、兩端 PNG |
 | 同版驗收 2、7、9 | Node 離線 10 過、Python unittest 5 過。Windows 結果只認 PR #799 同 SHA 的 revisions、console、verify、report 與原圖。交審摘要另記實際 run、雜湊及未驗事項。完整 CI、Claude 逐圖核對與母卡驗收分開 | PR 與派工紀錄 |
+
+### 同版原件發現的收證錯誤
+
+[51b20b4a，run 53280272936 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53280272936) 收據 18a179e64bc8e29130b373797c279a3886eada7d28a9a95326b9458eda984804。Chrome excluded-4 圖文間已分派由 0 變 6，audit 拒收，兩端突變工作通過。補等待 6 筆，截圖期間變動時丟棄記憶體圖片並重新定位，最多重取兩次，仍變動就拒收。refund-0 折行連結中心 exposed=false，改對準同列建立原批次調整按鈕。undecided-0 原先 through=0，補讀同月結原批次核對政策及期間。rival 最後一圖核對實際第二業務，保留 403 判定。此輪不交審。
