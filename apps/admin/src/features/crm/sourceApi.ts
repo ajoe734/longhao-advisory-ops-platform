@@ -45,7 +45,10 @@ export interface Rule {
   simulation: {
     at: string; sample: number; baseline_number: number | null; baseline: ReasonCount[]; draft: ReasonCount[];
     candidates: { signal_id: string; customer_id: string; reason: string }[];
+    examples?: { signal_id: string; before: string; after: string }[];
   } | null;
+  hypothesis?: string | null;
+  stop?: { reason: string; actor_id: string; at: string } | null;
   undecided_parameters: string[];
   data_fields: string[];
   sample_review: {
@@ -56,9 +59,9 @@ export interface Rule {
   first_batch_at?: string | null;
 }
 export type RuleCommand =
-  | { action: "draft" | "revise"; number: number; settings: RuleSettings; effective_from: string; data_fields: string[] }
+  | { action: "draft" | "revise"; number: number; settings: RuleSettings; effective_from: string; data_fields: string[]; hypothesis?: string }
   | { action: "submit"; number: number; note: string; sample: { signal_id: string; finding: Finding; reason: string | null }[] }
-  | { action: "return"; number: number; reason: string }
+  | { action: "return" | "stop"; number: number; reason: string }
   | { action: "simulate" | "approve"; number: number };
 
 export interface Demand { evidence_id: string; kind: string; summary: string; recorded_at: string }
@@ -90,6 +93,9 @@ export interface Candidate extends Facts {
   linked_opportunity_id: string | null;
   prior_opportunity: PriorOpportunity | null;
   owner_id: string | null;
+  current_owner_id?: string | null;
+  maintenance_owner_id?: string | null;
+  correction_state?: "pending" | "approved" | "rejected" | null;
   assigned_at: string | null;
   mature_at: string | null;
   outcome: string | null;
@@ -112,11 +118,16 @@ export interface SourceView {
   data_uses: DataUse[];
   active_rule: number | null;
   rules: Rule[];
+  workloads?: { owner_id: string; open: number; segments: Record<string, number>; proposed: number; proposed_segments: Record<string, number> }[];
+  /** Salespeople who left while still holding an open case. */
+  unavailable_owner_ids?: string[];
   preview: Candidate[];
   decisions: Candidate[];
   allowed_actions: string[];
 }
+export interface Generation { decisions: Candidate[]; pending_signal_ids?: string[] }
 export interface Kpi {
+  original_denominator?: number; refund_adjustments?: number; net_successes?: number;
   assigned: number; sample: number; denominator: number; immature: number; misclassified: number; successes: number;
   valid_demand: number; minimum_sample: number; success_rate: number | null; demand_rate: number | null;
   assigned_from: string; assigned_through: string;
@@ -125,9 +136,23 @@ interface CohortGroup { offer: string; month: string; segment: string; campaign:
 export interface SourceKpi {
   as_of: string;
   data_state: "synthetic" | "configured";
-  cohorts: (Kpi & CohortGroup & { rule_number: number; maturity_days: number; opportunity_ids: string[]; salespeople: (Kpi & { owner_id: string })[] })[];
+  cohorts: (Kpi & CohortGroup & { rule_number: number; maturity_days: number; opportunity_ids: string[]; salespeople: (Kpi & { owner_id: string })[];
+    outcomes?: { outcome: string; count: number }[];
+    unreported_outcomes?: string[];
+    cases?: { opportunity_id: string; owner_id: string; outcome: string; original_service_active: boolean | null; mature: boolean }[];
+    /** Cash, recognized revenue and refunds stay apart. null cost: finance has not settled it. */
+    realized?: {
+      currency: string; collected: string; recognized: string; refunded: string; cost: string | null; contribution: string | null;
+      cost_state: string; expected_state: string;
+    } | null;
+    matures_through?: string;
+  })[];
   screening: (CohortGroup & { rule_number: number; sample: number; excluded: number; exclusion_rate: number; reasons: ReasonCount[] })[];
   comparisons: (CohortGroup & { baseline_number: number; current_number: number; review_required: boolean })[];
+  comparison_limits?: {
+    baseline_number: number; current_number: number; month: string; changed: string[];
+    before: Record<string, string | number>; after: Record<string, string | number>;
+  }[];
 }
 
 export interface SourceCase extends Facts {
@@ -172,6 +197,19 @@ export interface SourceCase extends Facts {
   service_cases: { id: string; category: string; priority: string; open: boolean; resolved_at: string | null }[];
   date_corrections: { signal_id: string; before: string; after: string; reason: string; recorded_at: string }[];
   withdrawn_at: string | null;
+  original_owner_id?: string;
+  owner_available?: boolean | null;
+  transfers?: { from: string; to: string; reason: string; actor_id: string; at: string }[];
+  transferees?: string[];
+  open_work?: { id: string; next_action: string; due_at: string; owner_id: string | null }[];
+  correction?: {
+    classification: string; reason: string; state: "pending" | "approved" | "rejected"; requested_by: string; requested_at: string;
+    reviewed_by: string | null; reviewed_at: string | null; review_reason: string | null;
+  } | null;
+  contact_attempts?: number;
+  attempt_limit?: number | null;
+  attempt_cooldown_days?: number | null;
+  refund_adjustment?: { refund_id: string | null; conversion_id: string; at: string; state: string } | null;
   reclassified: { classification: string; reason: string; actor_id: string; recorded_at: string; service_case_id: string | null } | null;
   allowed_actions: string[];
 }
@@ -182,10 +220,12 @@ export type CaseCommand =
     need_summary: string | null; next_step_due_at: string | null;
   }
   | { action: "close_failed"; outcome: string; withdrawn_at: string | null }
-  | { action: "reclassify"; classification: string; reason: string };
+  | { action: "reclassify" | "request_correction"; classification: string; reason: string }
+  | { action: "reject_correction"; reason: string }
+  | { action: "transfer"; owner_id: string; reason: string };
 
 export async function sourceRequest<T>(fetcher: typeof fetch, path: string, signal?: AbortSignal, command?: {
-  version: number; body: RuleCommand | CaseCommand | { number: number }; key: string;
+  version: number; body: object; key: string;
 }): Promise<T> {
   const headers = new Headers({ Accept: "application/json" });
   if (command) {
@@ -232,7 +272,7 @@ export function useSourceQuery<T>(fetcher: typeof fetch, path: string) {
   };
 }
 
-type Command = { url: string; version: number; body: RuleCommand | CaseCommand | { number: number }; key: string; sent: string; label: string };
+type Command = { url: string; version: number; body: object; key: string; sent: string; label: string };
 
 /** Only an answer that names its problem is a result. Anything else leaves the original command open. */
 function settled(error: unknown): error is M10ApiError {

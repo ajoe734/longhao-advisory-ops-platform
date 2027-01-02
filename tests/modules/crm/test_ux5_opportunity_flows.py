@@ -282,7 +282,7 @@ def test_b_e02_a_solved_complaint_needs_the_customer_to_ask_again(desk):
     desk.complaint(signal.customer_id, solved=True, case_id=complaint)
     waiting = desk.case(opportunity)
     assert waiting["outreach_exclusion"] == "need_reconfirmation_required"
-    assert waiting["allowed_actions"] == ["close_failed", "record_outcome"]
+    assert waiting["allowed_actions"] == ["close_failed", "record_outcome", "request_correction"]
     desk.refused("need_reconfirmation_required", opportunity, "recommend")
     desk.now += timedelta(hours=1)
     # Reaching the customer is not enough. Only a confirmed need restores the case.

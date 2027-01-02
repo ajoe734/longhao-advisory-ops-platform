@@ -125,6 +125,9 @@ export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
   const hint = (name: string) => issues.filter((row) => row.id === id(name)).map((row) =>
     <small key={row.message} id={`${row.id}-error`} className="m10-refused">{row.message}</small>);
 
+  const correction = entry.correction;
+  const asked = correction?.state === "pending";
+
   return <section className="m10-stack" aria-label="機會詳情與聯絡結果">
     <a href="#/crm/worklists">返回業務機會中心</a>
     <h3>{entry.source} {SOURCE_NAMES[entry.source]}・規則 v{entry.rule_number}</h3>
@@ -149,7 +152,9 @@ export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
             <a key={row.id} href={`#/support/${row.id}`}>{short(row.id)} </a>)}{entry.service_cases.every((row) => !row.open) && "沒有"}</dd>
           <dt>上次聯絡</dt><dd>{entry.contacts[0] ? `${label(entry.contacts[0].outcome)}・${time(entry.contacts[0].contacted_at ?? entry.contacts[0].recorded_at)}` : "尚未聯絡"}</dd>
           <dt>可聯絡依據</dt><dd>{label(entry.consent_purpose)}・{entry.consent_evidence_id ? short(entry.consent_evidence_id) : "沒有依據"}</dd>
-          <dt>承辦／維護人</dt><dd>{short(opportunity.owner_id)}／{entry.current_maintenance_owner_id ? short(entry.current_maintenance_owner_id) : "未指派"}</dd>
+          <dt>承辦／維護人</dt><dd>{short(opportunity.owner_id)}{entry.owner_available === false && "（已離職，待轉交）"}／{entry.current_maintenance_owner_id ? short(entry.current_maintenance_owner_id) : "未指派"}</dd>
+          {entry.original_owner_id && entry.original_owner_id !== opportunity.owner_id && <><dt>原指派承辦</dt><dd>{short(entry.original_owner_id)}，績效仍計原批次</dd></>}
+          {entry.contact_attempts !== undefined && <><dt>未接通次數</dt><dd>{entry.contact_attempts} 次・上限與冷卻期{entry.attempt_limit ? ` ${entry.attempt_limit} 次／${entry.attempt_cooldown_days} 天` : "待核定（TBD）"}</dd></>}
           <dt>分派／成熟</dt><dd>{time(entry.assigned_at)}／{time(entry.mature_at)}</dd>
         </dl>
       </aside>
@@ -172,6 +177,46 @@ export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
           {entry.reclassified && <p role="status">分類更正：{label(entry.reclassified.classification)}・{entry.reclassified.reason}・更正人 {short(entry.reclassified.actor_id)}
             {entry.reclassified.service_case_id && <>・<a href={`#/support/${entry.reclassified.service_case_id}`}>服務案 {short(entry.reclassified.service_case_id)}</a></>}</p>}
         </section>
+        {(entry.open_work?.length ?? 0) > 0 && <section className="m10-panel" aria-label="未完事項">
+          <h4>未完事項</h4>
+          <ul>{entry.open_work!.map((row) => <li key={row.id}>{label(row.next_action)}・約定時間 {time(row.due_at)}・承辦 {short(row.owner_id)}</li>)}</ul></section>}
+        {entry.owner_available === false && <section className="m10-notice" role="alert"><h4>轉交中</h4>
+          <p>原承辦 {short(opportunity.owner_id)} 已離職，權限已停止。接手人接續原案與未完事項，不另建機會。</p></section>}
+        {can("transfer") && <form className="m10-panel" aria-label="申請轉交" onSubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          setClosing({ action: "transfer", owner_id: String(form.get("owner")), reason: String(form.get("reason")).trim() });
+        }}>
+          <h4>轉交承辦</h4>
+          <label>接手人 <select required name="owner" defaultValue=""><option value="" disabled>請選擇</option>
+            {(entry.transferees ?? []).map((value) => <option key={value} value={value}>業務 {short(value)}</option>)}</select></label>
+          <label>轉交原因與交接摘要 <textarea required maxLength={500} name="reason" /></label>
+          <button type="submit" disabled={command.busy || conflict}>檢查轉交</button>
+        </form>}
+        {correction && <section className={asked ? "m10-notice" : "m10-panel"} role="status" aria-label="分母更正申請">
+          <h4>分母更正申請・{label(correction.state)}</h4>
+          <p>{label(correction.classification)}・{correction.reason}・申請 {short(correction.requested_by)}・{time(correction.requested_at)}</p>
+          {correction.reviewed_by && <p>覆核 {short(correction.reviewed_by)}・{time(correction.reviewed_at!)}・{correction.review_reason}</p>}
+          {asked && <p>覆核前原分母不變。須由申請人與承辦以外的主管覆核，未成交不是排除理由。</p>}</section>}
+        {can("request_correction") && <form className="m10-panel" aria-label="申請分母更正" onSubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          void submit({ action: "request_correction", classification: String(form.get("classification")), reason: String(form.get("reason")).trim() }, "申請分母更正");
+        }}>
+          <h4>申請分母更正</h4>
+          <label>更正類別 <select required name="classification">{["confirmed_duplicate", "service_request", "source_corrected"].map((value) =>
+            <option key={value} value={value}>{label(value)}</option>)}</select></label>
+          <label>申請依據 <input required pattern=".*\S.*" maxLength={500} name="reason" /></label>
+          <button type="submit" disabled={command.busy || conflict}>送出更正申請</button>
+        </form>}
+        {can("reject_correction") && <form className="m10-panel" aria-label="駁回更正申請" onSubmit={(event) => {
+          event.preventDefault();
+          void submit({ action: "reject_correction", reason: String(new FormData(event.currentTarget).get("reason")).trim() }, "駁回更正申請");
+        }}>
+          <h4>駁回更正申請</h4>
+          <label>駁回原因 <input required pattern=".*\S.*" maxLength={500} name="reason" /></label>
+          <button type="submit" disabled={command.busy || conflict}>駁回申請</button>
+        </form>}
         {can("record_outcome") && <section className="m10-panel" aria-label="聯絡結果">
           <h4>聯絡結果</h4>
           {issues.length > 0 && <StatePanel kind="invalid" issues={[issues[0]!, ...issues.slice(1)]} />}
@@ -220,13 +265,20 @@ export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
         }}>
           <h4>更正分類</h4>
           <p>更正後原來源保留，並排除於業務有效分母。</p>
-          <label>正確分類 <select required name="classification">{["service_request", "source_corrected"].map((value) =>
+          <label>正確分類 <select required name="classification">{(asked ? [correction!.classification] : ["service_request", "source_corrected", "confirmed_duplicate"]).map((value) =>
             <option key={value} value={value}>{label(value)}</option>)}</select></label>
           <label>更正原因 <input required pattern=".*\S.*" maxLength={500} name="reason" /></label>
           <button type="submit" disabled={command.busy || conflict}>檢查更正分類</button>
         </form>}
+        {closing?.action === "transfer" && <section className="m10-notice" aria-label="確認轉交">
+          <p>由 {short(opportunity.owner_id)} 轉交 {short(closing.owner_id)}，第 {opportunity.version} 版。一併移交 {entry.open_work?.length ?? 0} 件未完事項。原指派日、分母與聯絡紀錄不變。</p>
+          <button type="button" disabled={command.busy || conflict} onClick={() => void submit(closing, "轉交承辦")}>核准轉交</button>
+          <button type="button" disabled={command.busy} onClick={() => setClosing(null)}>取消</button>
+        </section>}
+        {(entry.transfers?.length ?? 0) > 0 && <section className="m10-panel" aria-label="轉交紀錄"><h4>轉交紀錄</h4>
+          <ol>{entry.transfers!.map((row) => <li key={row.at}>{short(row.from)} 轉交 {short(row.to)}・{row.reason}・核准 {short(row.actor_id)}・{time(row.at)}</li>)}</ol></section>}
         {closing && (closing.action === "close_failed" || closing.action === "reclassify") && <section className="m10-notice" aria-label="確認結束機會">
-          <p>以「{label(closing.action === "reclassify" ? closing.classification : closing.outcome)}」結束本次機會並停止相關待辦。原契約與原服務不變。</p>
+          <p>以「{label(closing.action === "close_failed" ? closing.outcome : closing.classification)}」結束本次機會並停止相關待辦。原契約與原服務不變。</p>
           <button type="button" disabled={command.busy || conflict} onClick={() => void submit(closing, "結束本次機會")}>確認結束本次機會</button>
           <button type="button" disabled={command.busy} onClick={() => setClosing(null)}>取消</button>
         </section>}

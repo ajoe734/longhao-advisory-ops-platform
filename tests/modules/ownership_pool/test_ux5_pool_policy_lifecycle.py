@@ -526,9 +526,9 @@ def test_g23_simulation_candidates_and_contract_compatibility(
     assert http_res.status == 202
     assert http_res.body["rule_status"] == "proposed"
     assert http_res.body["dry_run"] is True
-    assert "candidates" not in http_res.body
+    assert [row["customer_id"] for row in http_res.body["candidates"]] == [c_elig, c_active, c_short, c_hold, c_unknown, c_none]
 
-    # 1) Published POST wire response stays 100% compliant with api/openapi.yaml (additionalProperties: false).
+    # 1) The POST response follows api/openapi.yaml.
     spec = yaml.safe_load((ROOT / "api" / "openapi.yaml").read_text(encoding="utf-8"))
     published_validator = Draft202012Validator(
         {"$ref": "#/components/schemas/PoolEvaluationResult", "components": spec["components"]},

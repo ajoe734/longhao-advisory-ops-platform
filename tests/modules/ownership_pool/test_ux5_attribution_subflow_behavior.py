@@ -444,7 +444,7 @@ def test_b_e01_a_customer_stop_is_lifted_only_by_the_customers_own_consent(desk)
 
     consent("member-a", False)
     stopped = desk.call(seller, "GET", path + "/source-case")
-    assert (stopped.body["outreach_exclusion"], stopped.body["allowed_actions"]) == ("outreach_suppressed", ["close_failed"])
+    assert (stopped.body["outreach_exclusion"], stopped.body["allowed_actions"]) == ("outreach_suppressed", ["close_failed", "request_correction"])
     call = {"owner_id": desk.actor(seller), "action_type": "call", "due_at": iso(desk.now), "reason_code": "promotion"}
     desk.refused(seller, path + "/source-case", {"action": "recommend"}, stopped.etag, 409, "outreach_suppressed")
     desk.refused(seller, path + "/next-actions", call, stopped.etag, 409, "outreach_suppressed")
@@ -614,7 +614,10 @@ def test_c_e03_refund_and_termination_only_add_an_adjustment(desk):
     assert desk.read("commission-operator", run) == totals
     case = desk.read(SUPERVISOR, deal["opportunity"] + "/source-case")
     assert (case["conversion"], case["facilitator_id"]) == ({**decided.body, "allowed_actions": []}, desk.actor(deal["seller"]))
-    assert desk.history(deal["customer_id"]) == history and desk.cohorts() == batch
+    # Only the cash of the batch moves. Its members, denominator and results stay as they were.
+    after = desk.cohorts()
+    assert (Decimal(batch[0].pop("realized")["refunded"]), Decimal(after[0].pop("realized")["refunded"])) == (0, 500)
+    assert desk.history(deal["customer_id"]) == history and after == batch
 
 
 # ---------------------------------------------------------------------------- UC-12-D
@@ -811,7 +814,7 @@ def test_f_e01_an_active_annual_contract_blocks_reclaim_until_every_service_ende
     owner, entries = desk.history(customer), desk.entries(customer)
     evaluations = "/ownership/pool-evaluations"
     at = datetime.now(timezone.utc)
-    desk.refused(SUPERVISOR, evaluations, desk.evaluation(customer, at, dry_run=True), None, 403, "forbidden")
+    desk.refused("sales", evaluations, desk.evaluation(customer, at, dry_run=True), None, 403, "forbidden")
     for dry_run in (True, False):
         result = desk.done("M11", "ownership-service", evaluations, desk.evaluation(customer, at, dry_run=dry_run))
         assert (result.body["evaluated_count"], result.body["eligible_count"]) == (1, 0)

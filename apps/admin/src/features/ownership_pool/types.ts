@@ -51,6 +51,10 @@ export interface PoolEntry {
   state: PoolEntryState;
   claimed_by: string | null;
   policy_version: string;
+  /** Union of every known paid service. */
+  coverage?: { active: boolean; ends_at: string | null; services: { contract_id: string; starts_at: string; ends_at: string; active: boolean }[] };
+  /** Neutral: never says which restriction or case it is. */
+  hold?: "restricted" | "unverified" | "service_active" | "not_current" | null;
 }
 
 export interface DepartureReceipt {
@@ -89,7 +93,7 @@ export interface PoolEvaluationResult {
   eligible_count: number;
   blocked_count: number;
   evidence_export_asset_id: string;
-  /** Optional proposed G23 extension; omitted by the current published POST wire contract. */
+  /** Older receipts do not list them. */
   candidates?: PoolEvaluationCandidate[];
 }
 

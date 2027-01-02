@@ -152,14 +152,18 @@ def test_evaluate_without_known_policy_is_not_found(m11, ownership_service):
         )
 
 
-def test_evaluate_requires_service_principal(m11, supervisor):
+def test_only_the_sweep_returns_customers_nobody_named(m11, supervisor, sales_a):
     seed_policy(m11["service"], supervisor, supervisor)
+    body = {"as_of": wire_time(NOW), "policy_version": "company_pool_lapse:1", "dry_run": True}
     with pytest.raises(ForbiddenError):
-        m11["service"].evaluate_company_pool(
-            supervisor,
-            {"as_of": wire_time(NOW), "policy_version": "company_pool_lapse:1", "dry_run": True},
-            idempotency_key="evaluate-wrong-principal-001",
-        )
+        m11["service"].evaluate_company_pool(sales_a, body, idempotency_key="evaluate-wrong-principal-001")
+    preview = m11["service"].evaluate_company_pool(supervisor, body, idempotency_key="evaluate-supervisor-001")
+    assert preview.data["dry_run"] is True and preview.data["candidates"] == []
+    for names in ({}, {"customer_ids": []}):
+        with pytest.raises(ValidationError) as refused:
+            m11["service"].evaluate_company_pool(supervisor, {**body, "dry_run": False, **names},
+                                                 idempotency_key="evaluate-supervisor-002")
+        assert refused.value.field_name == "customer_ids"
 
 
 def test_departed_salesperson_cannot_claim_pool_customer(m11, supervisor, hr_operator, sales_a):

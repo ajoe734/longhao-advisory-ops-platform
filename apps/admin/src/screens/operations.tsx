@@ -9,11 +9,12 @@ import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
 import "../features/people/styles.css";
 import { SourceWorkbench, SourceError } from "../features/crm/SourceWorkbench";
 import { SourcePerformance } from "../features/crm/SourcePerformance";
+import { ConversionPanel } from "../features/crm/ConversionPanel";
 import { SourceCasePanel } from "../features/crm/SourceCasePanel";
 import { useSourceQuery, type SourceCase } from "../features/crm/sourceApi";
 import { M10ApiError } from "../features/crm/api";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
-import { CompanyPoolWorkbench, FetchM11Api, M11ApiError, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
+import { CompanyPoolWorkbench, CustomerRedevelopment, FetchM11Api, M11ApiError, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
 import { getCaseWithClosure } from "../features/service_cases/CaseDetail";
@@ -87,18 +88,18 @@ function OpportunityRoute({ id, fetcher, identity }: { id: string } & Pick<Scree
   const { result, reload, replace } = useSourceQuery<SourceCase>(fetcher, path);
   if (result.state === "loading") return <p role="status">載入業務機會中…</p>;
   if (result.state === "error") {
-    if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms id={id} fetcher={fetcher} />;
+    if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms id={id} fetcher={fetcher} identity={identity} />;
     if (!result.previous) return <SourceError error={result.error} reload={reload} />;
   }
   const entry = result.state === "ready" ? result.data : result.previous!;
   return <>{result.state === "error" && <SourceError error={result.error} reload={reload} />}
     <SourceCasePanel key={id} entry={entry} fetcher={fetcher} replace={replace}
       mayOpen={(owner) => owner === identity?.actor_id || Boolean(identity?.roles.includes("sales_supervisor"))} />
-    <OpportunityForms id={id} fetcher={fetcher} source={entry} refreshSource={reload} /></>;
+    <OpportunityForms id={id} fetcher={fetcher} identity={identity} source={entry} refreshSource={reload} /></>;
 }
 
-function OpportunityForms({ id, fetcher, source, refreshSource }: {
-  id: string; fetcher: typeof fetch; source?: SourceCase; refreshSource?: () => void;
+function OpportunityForms({ id, fetcher, identity, source, refreshSource }: {
+  id: string; fetcher: typeof fetch; identity: ScreenProps["identity"]; source?: SourceCase; refreshSource?: () => void;
 }) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
@@ -119,15 +120,12 @@ function OpportunityForms({ id, fetcher, source, refreshSource }: {
     const etag = source ? etagOf(source.opportunity) : (await api.getOpportunity(id)).etag;
     await run(etag);
   });
-  return <><ActionError error={error} /><OpportunityDetail state={state} conversion={source?.conversion ?? null}
+  return <><ActionError error={error} /><OpportunityDetail state={state}
     closeLabel={source ? "本次商機已結束" : undefined} onReload={refreshSource ?? reload}
     onRecordActivity={(body) => withEtag((etag) => api.recordSalesActivity(id, etag, body, idempotencyKey("record_sales_activity")))}
-    onSetNextAction={(body) => withEtag((etag) => api.setNextAction(id, etag, body, idempotencyKey("set_next_action")))}
-    onClaimConversion={(body) => withEtag((etag) => api.claimConversion(id, etag, body, idempotencyKey("claim_conversion")))}
-    onDecideConversion={async (body) => {
-      const conversion = source?.conversion;
-      if (conversion) await submit(() => api.decideConversion(conversion.id, etagOf(conversion), body, idempotencyKey("decide_conversion")));
-    }} /></>;
+    onSetNextAction={(body) => withEtag((etag) => api.setNextAction(id, etag, body, idempotencyKey("set_next_action")))} />
+    {state.kind === "ready" && <ConversionPanel id={id} version={state.value.version} fetcher={fetcher} actorId={identity?.actor_id ?? ""}
+      roles={identity?.roles ?? []} onChanged={refreshSource ?? reload} />}</>;
 }
 
 export function FunnelScreen(props: ScreenProps) {
@@ -194,26 +192,26 @@ function CompanyPoolContent({ fetcher, identity, search }: ScreenProps) {
     return () => controller.abort();
   }, [api, customer, revision]);
   const claim = async (entry: PoolEntry, firstContactDueAt: string) => {
-    try {
-      // datetime-local supplies wall time, independent of the browser's timezone.
-      const local = firstContactDueAt.length === 16 ? firstContactDueAt + ":00" : firstContactDueAt;
-      await api.claimPoolCustomer(entry.id, etagOf(entry), {
-        salesperson_id: identity?.actor_id, first_contact_due_at: local + "+08:00", reason_code: "pool_claim",
-      }, idempotencyKey("claim_pool_customer"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
+    setError(null);
+    // datetime-local supplies wall time, independent of the browser's timezone.
+    const local = firstContactDueAt.length === 16 ? firstContactDueAt + ":00" : firstContactDueAt;
+    // The row explains a refusal next to the customer it concerns.
+    await api.claimPoolCustomer(entry.id, etagOf(entry), {
+      salesperson_id: identity?.actor_id, first_contact_due_at: local + "+08:00", reason_code: "pool_claim",
+    }, idempotencyKey("claim_pool_customer"));
+    reload();
   };
   return <><ActionError error={error} />
     {state.kind === "ready" && state.value.some(row => row.allowed_actions.includes("claim_pool_customer")) &&
       <p>首次聯絡期限請填台北時間（UTC+08:00）。</p>}
     {state.kind === "error"
       ? <StatePanel kind="failed" reference={state.problem.correlation_id} retry={reload} />
-      : <CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} />}
-    {identity?.roles.includes("sales_supervisor") && <CompanyPoolPolicy api={api} />}</>;
+      : <CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} detail={(entry) =>
+        <CustomerRedevelopment entry={entry} api={api} fetcher={fetcher} actorId={identity?.actor_id ?? ""} sales={Boolean(identity?.roles.includes("sales"))} />} />}
+    {identity?.roles.includes("sales_supervisor") && <CompanyPoolPolicy api={api} onReturned={reload} />}</>;
 }
 
-function CompanyPoolPolicy({ api }: { api: FetchM11Api }) {
+function CompanyPoolPolicy({ api, onReturned }: { api: FetchM11Api; onReturned: () => void }) {
   const [preview, setPreview] = useState<M11View<PoolEvaluationResult>>({ kind: "empty", message: "選擇政策版本與基準時間後試算。" });
   const [policy] = useViewState<M11View<CompanyPoolPolicyVersion>>(
     () => api.getCurrentCompanyPoolPolicy().then((result) => ({ kind: "ready" as const, value: result.value }))
@@ -226,7 +224,15 @@ function CompanyPoolPolicy({ api }: { api: FetchM11Api }) {
       setPreview({ kind: "ready", value: result.value });
     } catch (failure) { setPreview(m11Failed<PoolEvaluationResult>(failure)); }
   };
-  return <PolicyPreview policyState={policy} state={preview} onPreview={runPreview} />;
+  const confirmReturn = async (policyVersion: string, asOf: string, customerIds: string[]) => {
+    try {
+      const result = await api.evaluateCompanyPool({ as_of: asOf, policy_version: policyVersion, dry_run: false, customer_ids: customerIds },
+        idempotencyKey("evaluate_company_pool"));
+      setPreview({ kind: "ready", value: result.value });
+      onReturned();
+    } catch (failure) { setPreview(m11Failed<PoolEvaluationResult>(failure)); }
+  };
+  return <PolicyPreview policyState={policy} state={preview} onPreview={runPreview} onConfirm={confirmReturn} />;
 }
 
 export function OwnershipTransfersScreen({ fetcher, identity }: ScreenProps) {

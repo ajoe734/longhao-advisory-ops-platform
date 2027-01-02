@@ -19,8 +19,8 @@ function filterOf(rule: Rule, config: SourceView): RuleFilter {
   return ruleState(rule, config.active_rule, config.as_of) === "已停用" ? "retired" : "approved";
 }
 
-function DraftForm({ source, config, base, editing, busy, send, done }: {
-  source: Source; config: SourceView; base?: Rule; editing: boolean; busy: boolean; send: Send; done: () => void;
+function DraftForm({ source, config, base, editing, restore = false, busy, send, done }: {
+  source: Source; config: SourceView; base?: Rule; editing: boolean; restore?: boolean; busy: boolean; send: Send; done: () => void;
 }) {
   const latest = config.rules.at(-1);
   const required = config.rules[0]?.data_fields ?? [];
@@ -41,6 +41,7 @@ function DraftForm({ source, config, base, editing, busy, send, done }: {
     if (await send(latest, {
       action: editing ? "revise" : "draft", number: editing ? base!.number : (latest?.number ?? 0) + 1,
       settings, effective_from: effective, data_fields: form.getAll("data_fields").map(String),
+      hypothesis: String(form.get("hypothesis")).trim(),
     }, editing ? "修改規則草稿" : "建立規則草稿")) done();
   }
   const optional = (name: Parameter) => name === "observation_window_days" || name === "contact_cooldown_days";
@@ -50,6 +51,8 @@ function DraftForm({ source, config, base, editing, busy, send, done }: {
     {parametersOf(source).map((name) => <label key={name}>{label(name)}{optional(name) && "，未核定請留空"}
       <input name={name} type="number" required={!optional(name)} min={name === "minimum_signals" ? 0 : 1} max={name.endsWith("days") ? 3650 : 100000}
         defaultValue={base ? value(base.settings, name) ?? undefined : undefined} /></label>)}
+    <label>改版假設與預期改進指標 <textarea name="hypothesis" required maxLength={500}
+      defaultValue={restore ? `回復 v${base!.number} 的核定條件` : editing ? base?.hypothesis ?? "" : ""} /></label>
     <fieldset><legend>使用的資料欄位</legend>
       {config.data_uses.map((use) => <label key={use.field}><span>
         <input type="checkbox" name="data_fields" value={use.field} defaultChecked={(base?.data_fields ?? required).includes(use.field)} />
@@ -116,9 +119,12 @@ function RuleDetail({ rule, config, source, actorId, busy, send }: {
   const state = ruleState(rule, config.active_rule, config.as_of);
   const checks = SOURCE_CHECKS[source];
   const misjudged = rule.sample_review?.rows.filter((row) => row.finding === "misjudged") ?? [];
+  const active = rule.number === config.active_rule;
   const act = (body: RuleCommand, title: string) => void send(rule, body, title);
   return <article aria-label={`規則 v${rule.number}`}>
     <h4>v{rule.number}・{state}</h4>
+    {rule.stop && <section role="alert" className="m10-notice"><h5>已停止新派案</h5>
+      <p>{rule.stop.reason}・{short(rule.stop.actor_id)}・{time(rule.stop.at)}。已派名單保留原版本，逐一處置。請以前一核定版本建立回復草稿，核定後供未來批次使用。</p></section>}
     {open && <p role="status" className="m10-notice">尚未生效，名單不會派給業務。</p>}
     {denied.length > 0 && <section role="alert" className="m10-notice"><h5>資料用途不符</h5>
       <ul>{denied.map((use) => <li key={use.field}>{label(use.field)}：{use.reason}</li>)}</ul>
@@ -128,6 +134,7 @@ function RuleDetail({ rule, config, source, actorId, busy, send }: {
       <p>請規則負責人修訂草稿後重新試算。</p></section>}
     {rule.return_reason && <p role="status">退回原因：{rule.return_reason}</p>}
     <dl className="m10-source-facts">
+      <dt>改版假設</dt><dd>{rule.hypothesis ?? "未記錄"}</dd>
       <dt>目的服務</dt><dd>{label(rule.condition)}</dd>
       <dt>資料用途</dt><dd>{label(rule.consent_purpose)}・{rule.data_fields.map(label).join("、")}</dd>
       <dt>必要條件</dt><dd>{checks.filter((code) => !EXCLUSIONS.has(code)).map((code) => checkLabels[code]).join("；") || "依 M02 年度回顧義務，交服務案處理"}</dd>
@@ -143,7 +150,10 @@ function RuleDetail({ rule, config, source, actorId, busy, send }: {
       <p>僅供審閱，沒有分派，也沒有聯絡客戶。</p>
       <p>生效版本{rule.simulation.baseline_number ? ` v${rule.simulation.baseline_number}` : ""}：
         {rule.simulation.baseline.map((row) => `${label(row.reason)} ${row.count}`).join("、") || "無資料"}</p>
-      <p>這個版本：{rule.simulation.draft.map((row) => `${label(row.reason)} ${row.count}`).join("、") || "無資料"}</p></section>}
+      <p>這個版本：{rule.simulation.draft.map((row) => `${label(row.reason)} ${row.count}`).join("、") || "無資料"}</p>
+      {(rule.simulation.examples?.length ?? 0) > 0 && <details><summary>判斷改變的候選 {rule.simulation.examples!.length} 筆</summary>
+        <ul>{rule.simulation.examples!.map((row) => <li key={row.signal_id}>事件 {short(row.signal_id)}：{label(row.before)} → {label(row.after)}</li>)}</ul></details>}
+      <p>僅為同批候選的描述差異，不代表新版有效。</p></section>}
     {rule.sample_review && <section><h5>抽樣紀錄・{time(rule.sample_review.at)}</h5><p>{rule.sample_review.note}</p>
       <ul>{rule.sample_review.rows.map((row) => <li key={row.signal_id}>客戶 {short(row.customer_id)}：
         {row.finding === "valid" ? "有效需求" : label(row.finding)}{row.reason && `，${row.reason}`}</li>)}</ul></section>}
@@ -153,6 +163,12 @@ function RuleDetail({ rule, config, source, actorId, busy, send }: {
         <button type="button" disabled={busy} aria-expanded={editing} onClick={() => setEditing(!editing)}>修改草稿</button></>}
       {supervisor && <a href={`#/crm/funnel?source=${source}&rule=${rule.number}`}>查看歷史結果</a>}
     </div>
+    {supervisor && active && !rule.stop && <form aria-label="停止新派案" onSubmit={(event) => {
+      event.preventDefault();
+      act({ action: "stop", number: rule.number, reason: String(new FormData(event.currentTarget).get("reason")).trim() }, "停止新派案");
+    }}>
+      <label>重大誤派原因 <input name="reason" required pattern=".*\S.*" maxLength={500} /></label>
+      <button type="submit" disabled={busy}>停止新派案</button></form>}
     {maker && editing && <DraftForm source={source} config={config} base={rule} editing busy={busy} send={send} done={() => setEditing(false)} />}
     {maker && rule.status === "simulated" && <SampleForm key={rule.revision} rule={rule} busy={busy} send={send} />}
     {maker && rule.status === "submitted" && <p role="status">已送覆核。提出人不能核定自己的版本。</p>}
@@ -173,7 +189,9 @@ export function SourceRules({ config, source, actorId, busy, send }: {
   const latest = config.rules.at(-1);
   const [filter, setFilter] = useState<RuleFilter>("all");
   const [selected, setSelected] = useState<number | null>(null);
-  const [drafting, setDrafting] = useState(false);
+  const [drafting, setDrafting] = useState<"next" | "restore" | null>(null);
+  const stopped = config.rules.find((rule) => rule.number === config.active_rule && rule.stop);
+  const earlier = stopped && config.rules.filter((rule) => rule.status === "approved" && rule.number < stopped.number).at(-1);
   const rules = config.rules.filter((rule) => filter === "all" || filterOf(rule, config) === filter).reverse();
   const shown = rules.find((rule) => rule.number === selected) ?? rules[0];
   const canDraft = config.allowed_actions.includes("draft") && (!latest || latest.status === "approved" || latest.status === "returned");
@@ -186,10 +204,13 @@ export function SourceRules({ config, source, actorId, busy, send }: {
       <ul className="m10-rule-list" aria-label="版本清單">{rules.map((rule) => <li key={rule.number}>
         <button type="button" aria-pressed={rule.number === shown?.number} onClick={() => setSelected(rule.number)}>
           v{rule.number}　{ruleState(rule, config.active_rule, config.as_of)}</button></li>)}
-        {canDraft && <li><button type="button" aria-expanded={drafting} onClick={() => setDrafting(!drafting)}>建立下一版草稿</button></li>}</ul>
+        {canDraft && <li><button type="button" aria-expanded={drafting === "next"} onClick={() => setDrafting(drafting === "next" ? null : "next")}>建立下一版草稿</button></li>}
+        {canDraft && earlier && <li><button type="button" aria-expanded={drafting === "restore"}
+          onClick={() => setDrafting(drafting === "restore" ? null : "restore")}>以 v{earlier.number} 建立回復草稿</button></li>}</ul>
       <div>
-        {drafting && canDraft && <DraftForm source={source} config={config} base={latest} editing={false} busy={busy} send={send}
-          done={() => { setDrafting(false); setSelected(null); setFilter("all"); }} />}
+        {drafting && canDraft && <DraftForm key={drafting} source={source} config={config} base={drafting === "restore" ? earlier : latest}
+          restore={drafting === "restore"} editing={false} busy={busy} send={send}
+          done={() => { setDrafting(null); setSelected(null); setFilter("all"); }} />}
         {shown ? <RuleDetail key={shown.number} rule={shown} config={config} source={source} actorId={actorId} busy={busy} send={send} />
           : <StatePanel kind="empty" scope={`${source} ${FILTERS[filter]}規則`} updated={time(config.as_of)} clear={() => setFilter("all")} />}
       </div>

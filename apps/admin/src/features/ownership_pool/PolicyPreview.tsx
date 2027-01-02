@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { confirmImpact } from "../../shell/states";
 import type {
   CompanyPoolPolicyVersion,
   PoolEvaluationCandidate,
@@ -35,11 +36,14 @@ function taipeiTimestamp(value: string): string | null {
   return wallTime + "+08:00";
 }
 
-export function PolicyPreview({ policyState, state, onPreview }: {
+export function PolicyPreview({ policyState, state, onPreview, onConfirm }: {
   policyState: ViewState<CompanyPoolPolicyVersion>;
   state: ViewState<PoolEvaluationResult>;
   onPreview: (policyVersion: string, asOf: string) => void | Promise<void>;
+  /** Returns the named customers to the company. Only offered for an approved policy and a time already reached. */
+  onConfirm?: (policyVersion: string, asOf: string, customerIds: string[]) => Promise<void>;
 }) {
+  const [previewedAt, setPreviewedAt] = useState<string | null>(null);
   const [asOf, setAsOf] = useState("");
   const [pending, setPending] = useState<{ policyVersion: string; timestamp: string } | null>(null);
   const [unconfirmed, setUnconfirmed] = useState(false);
@@ -60,6 +64,7 @@ export function PolicyPreview({ policyState, state, onPreview }: {
     try {
       const completion = onPreview(request.policyVersion, request.timestamp);
       if (completion && typeof completion.then === "function") await completion;
+      if (inFlight.current) setPreviewedAt(request.timestamp);
     } catch {
       if (inFlight.current) setUnconfirmed(true);
     } finally {
@@ -83,7 +88,7 @@ export function PolicyPreview({ policyState, state, onPreview }: {
     </form>
     {pending ? <p role="status">政策預演中…{submitted && `送出版本 ${submitted.policyVersion}，評估時間 ${submitted.timestamp}`}</p>
       : unconfirmed ? <p role="alert">無法確認預演結果，請核對政策版本與評估時間後再試。</p>
-      : <Result state={state} policyVersion={policy?.policy_version} />}
+      : <Result state={state} policyVersion={policy?.policy_version} at={previewedAt} onConfirm={onConfirm} />}
   </section>;
 }
 
@@ -97,11 +102,15 @@ function PolicyState({ state }: { state: ViewState<CompanyPoolPolicyVersion> }) 
   return <dl>
     <dt>目前政策</dt><dd>{policy.policy_version}（{policy.approval_status === "approved" ? "已核准" : "草稿"}）</dd>
     <dt>中斷基準</dt><dd>全部付費服務結束後 {policy.lapse_days} 日</dd>
+    <dt>寬限、hold 與復訂</dt><dd>處理方式待核定（TBD），不以未聯絡天數判斷</dd>
     <dt>離職處理</dt><dd>{policy.departure_immediate ? "立即回 Pool" : "依排程評估"}</dd>
   </dl>;
 }
 
-function Result({ state, policyVersion }: { state: ViewState<PoolEvaluationResult>; policyVersion: string | undefined }) {
+function Result({ state, policyVersion, at, onConfirm }: {
+  state: ViewState<PoolEvaluationResult>; policyVersion: string | undefined; at: string | null;
+  onConfirm?: (policyVersion: string, asOf: string, customerIds: string[]) => Promise<void>;
+}) {
   if (state.kind === "loading") return <p role="status">評估中…</p>;
   if (state.kind === "denied") return <p role="alert">沒有權限執行政策預演。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
   if (state.kind === "error") {
@@ -135,8 +144,33 @@ function Result({ state, policyVersion }: { state: ViewState<PoolEvaluationResul
       <dt>符合候選</dt><dd>{result.eligible_count}</dd>
       <dt>受限（不列入促銷）</dt><dd>{result.blocked_count}</dd>
     </dl>
+    {!result.dry_run && <p role="status">已依核定政策回收 {result.eligible_count} 位客戶。原歸屬與歷史保留，不產生獎金。</p>}
     {Array.isArray(result.candidates) && result.candidates.length > 0 && <CandidateList candidates={result.candidates} />}
+    {onConfirm && at && result.dry_run && result.rule_status === "approved" && result.eligible_count > 0 && Array.isArray(result.candidates) &&
+      <ReturnForm key={result.evaluation_id} at={at} policyVersion={policyVersion} onConfirm={onConfirm}
+        customers={result.candidates.filter((row) => row.outcome === "eligible").map((row) => row.customer_id)} />}
   </>;
+}
+
+function ReturnForm({ at, policyVersion, customers, onConfirm }: {
+  at: string; policyVersion: string; customers: string[]; onConfirm: (policyVersion: string, asOf: string, customerIds: string[]) => Promise<void>;
+}) {
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  if (Date.parse(at) > Date.now()) return <p role="status">未來時點只供模擬，不能確認回收。</p>;
+  return <form aria-label="確認政策內回收" onSubmit={async (event) => {
+    event.preventDefault();
+    if (busy || !chosen.length || !confirmImpact({
+      subject: `${chosen.length} 位客戶`, version: policyVersion, amount: "不涉及金額", effective: at, consequence: "主要維護回公司；送出時重新核對服務與限制，歷史保留",
+    })) return;
+    setBusy(true);
+    try { await onConfirm(policyVersion, at, chosen); } finally { setBusy(false); }
+  }}>
+    <fieldset disabled={busy}><legend>確認政策內回收的客戶</legend>
+      {customers.map((id) => <label key={id}><input type="checkbox" checked={chosen.includes(id)}
+        onChange={(event) => setChosen(event.target.checked ? [...chosen, id] : chosen.filter((value) => value !== id))} /> {id}</label>)}</fieldset>
+    <button type="submit" disabled={busy || !chosen.length}>確認政策內回收</button>
+  </form>;
 }
 
 function CandidateList({ candidates }: { candidates: PoolEvaluationCandidate[] }) {

@@ -16,6 +16,7 @@ export interface Opportunity {
   contract_id: string | null;
   due_at: string;
   converted_at: string | null;
+  source_pool_entry_id?: string | null;
 }
 
 export interface OpportunityCreate {
@@ -46,6 +47,9 @@ export interface SalesActivity {
   evidence_asset_id: string;
   qualifies_for_attribution: boolean;
   attribution_review_reason: string | null;
+  promise_review?: "supervisor" | "compliance";
+  review_state?: "pending" | "returned" | "approved" | "consented";
+  promise_steps?: { state: string; actor_id: string; at: string; content?: string; note?: string; consent_evidence_id?: string }[];
 }
 
 export interface SalesActivityCreate {
@@ -57,6 +61,7 @@ export interface SalesActivityCreate {
   next_action: string;
   next_action_due_at: string;
   outcome: SalesActivityOutcome;
+  promise_review?: "supervisor" | "compliance";
 }
 
 export type NextActionType = "call" | "message" | "meeting" | "complete_documents" | "renewal_offer" | "upgrade_assessment" | "resolve_issue";
@@ -89,6 +94,36 @@ export interface Conversion {
   evidence_activity_ids: string[];
   decision_at: string | null;
   finance_transaction_ref: string;
+  evidence_request?: { missing: string[]; requested_by: string; requested_at: string; answered_at: string | null; answered_by: string | null };
+}
+
+export interface Transaction {
+  application_id: string;
+  contract_id: string;
+  finance_transaction_ref: string | null;
+  service_code: string;
+  amount: { amount: string; currency: string } | null;
+  paid_at: string | null;
+  effective_at: string | null;
+  established: boolean;
+  blockers: string[];
+  conversion_id: string | null;
+}
+
+export interface ConversionContext {
+  opportunity: Opportunity;
+  as_of: string;
+  transactions_state: "ready" | "unavailable";
+  transactions: Transaction[];
+  activities: SalesActivity[];
+  conversion: Conversion | null;
+  claims: { salesperson_id: string; activity_ids: string[]; claimed_at: string; reason_code: string }[];
+  maintenance_owner_id: string | null;
+  facilitator_id: string | null;
+  refunds: { refund_id: string; state: string; confirmed_at: string | null; amount: { amount: string; currency: string } }[];
+  commission: { state: "none" | "calculated" | "approved" | "paid" | "adjusted"; recipient_ids: string[] };
+  commission_policy_state: "TBD";
+  review_block: string | null;
 }
 
 export interface ConversionClaim {

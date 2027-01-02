@@ -1,15 +1,12 @@
 import { useState } from "react";
 import type {
-  Conversion,
-  ConversionClaim,
-  ConversionDecision,
   NextActionRequest,
   Opportunity,
   SalesActivityCreate,
   ViewState,
 } from "./types";
 import { isAllowed } from "./viewState";
-import { activityTypes, conversionStates, opportunityStates, opportunityTypes, serviceName } from "./sourceLabels";
+import { activityTypes, opportunityStates, opportunityTypes, serviceName } from "./sourceLabels";
 
 function formatTime(value: string | null): string {
   if (!value) return "未提供";
@@ -18,22 +15,16 @@ function formatTime(value: string | null): string {
 
 export function OpportunityDetail({
   state,
-  conversion,
   closeLabel,
   onReload,
   onRecordActivity,
   onSetNextAction,
-  onClaimConversion,
-  onDecideConversion,
 }: {
   state: ViewState<Opportunity>;
-  conversion: Conversion | null;
   closeLabel?: string;
   onReload: () => void;
   onRecordActivity: (body: SalesActivityCreate) => Promise<void>;
   onSetNextAction: (body: NextActionRequest) => Promise<void>;
-  onClaimConversion: (body: ConversionClaim) => Promise<void>;
-  onDecideConversion: (body: ConversionDecision) => Promise<void>;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -44,7 +35,6 @@ export function OpportunityDetail({
   if (state.kind === "empty") return <main><p>{state.message}</p></main>;
 
   const opportunity = state.value;
-  const isTerminal = opportunity.state === "converted" || opportunity.state === "lost";
 
   async function withBusy(key: string, action: () => Promise<void>) {
     setBusy(key);
@@ -91,6 +81,7 @@ export function OpportunityDetail({
                   next_action: String(form.get("next_action")),
                   next_action_due_at: new Date(String(form.get("next_action_due_at"))).toISOString(),
                   outcome: form.get("outcome") as SalesActivityCreate["outcome"],
+                  ...(form.get("promise_review") ? { promise_review: form.get("promise_review") as SalesActivityCreate["promise_review"] } : {}),
                 })
               );
             }}
@@ -116,6 +107,14 @@ export function OpportunityDetail({
                 <option value="follow_up">需再追蹤</option>
                 <option value="declined">客戶拒絕</option>
                 <option value="converted">已成交</option>
+              </select>
+            </label>
+            <label>
+              是否有超出核定服務的承諾
+              <select name="promise_review" defaultValue="">
+                <option value="">沒有</option>
+                <option value="supervisor">有，送業務主管審核</option>
+                <option value="compliance">有，送法遵審核（窗口待核定）</option>
               </select>
             </label>
             <button type="submit" disabled={busy === "activity"}>{busy === "activity" ? "送出中…" : "記錄活動"}</button>
@@ -163,90 +162,6 @@ export function OpportunityDetail({
           </form>
         )}
       </section>
-
-      <section aria-labelledby="claim-form" className="m10-panel">
-        <h2 id="claim-form">提出轉換認領</h2>
-        {!isAllowed(opportunity.allowed_actions, "claim_conversion") ? (
-          <p>{isTerminal ? "此機會已結案，不可再提出認領。" : "目前狀態或角色不允許提出認領。"}</p>
-        ) : (
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              const form = new FormData(event.currentTarget);
-              void withBusy("claim", () =>
-                onClaimConversion({
-                  application_id: String(form.get("application_id")),
-                  contract_id: String(form.get("contract_id")),
-                  finance_transaction_ref: String(form.get("finance_transaction_ref")),
-                  sales_activity_ids: String(form.get("sales_activity_ids")).split(",").map((v) => v.trim()).filter(Boolean),
-                  conversion_type: form.get("conversion_type") as ConversionClaim["conversion_type"],
-                  claimed_salesperson_id: String(form.get("claimed_salesperson_id")),
-                  reason_code: String(form.get("reason_code")),
-                })
-              );
-            }}
-          >
-            <label>申辦編號 <input name="application_id" required /></label>
-            <label>交易／服務線編號 <input name="contract_id" required /></label>
-            <label>財務交易參照 <input name="finance_transaction_ref" required /></label>
-            <label>引用活動編號（逗號分隔） <input name="sales_activity_ids" required /></label>
-            <label>
-              轉換類型
-              <select name="conversion_type" required defaultValue="renewal">
-                <option value="new_subscription">新申辦</option>
-                <option value="renewal">續約</option>
-                <option value="upgrade">升級</option>
-                <option value="reactivation">重新開發</option>
-              </select>
-            </label>
-            <label>認領業務編號 <input name="claimed_salesperson_id" required /></label>
-            <label>原因代碼 <input name="reason_code" required maxLength={80} /></label>
-            <button type="submit" disabled={busy === "claim"}>{busy === "claim" ? "送出中…" : "提出認領"}</button>
-          </form>
-        )}
-      </section>
-
-      {conversion && (
-        <section aria-labelledby="decision-form" className="m10-panel">
-          <h2 id="decision-form">轉換歸因裁定（主管）</h2>
-          <p>
-            狀態：<strong>{conversionStates[conversion.state]}</strong>・認領人：{conversion.claimed_salesperson_id.slice(0, 8)}…
-            {conversion.approved_salesperson_id && <>・核准歸因：{conversion.approved_salesperson_id.slice(0, 8)}…</>}
-          </p>
-          {!isAllowed(conversion.allowed_actions, "decide_conversion") ? (
-            <p>目前狀態或角色不允許裁定（可能是你本人提出的認領，需迴避）。</p>
-          ) : (
-            <form
-              onSubmit={(event) => {
-                event.preventDefault();
-                const form = new FormData(event.currentTarget);
-                const approvedSalespersonId = String(form.get("approved_salesperson_id") || "");
-                void withBusy("decide", () =>
-                  onDecideConversion({
-                    decision: form.get("decision") as ConversionDecision["decision"],
-                    reason_code: String(form.get("reason_code")),
-                    approved_salesperson_id: approvedSalespersonId || null,
-                    causality_evidence_asset_id: String(form.get("causality_evidence_asset_id")),
-                  })
-                );
-              }}
-            >
-              <label>
-                裁定
-                <select name="decision" required defaultValue="approve">
-                  <option value="approve">核准（可留空核准歸因人＝自助續約）</option>
-                  <option value="reject">駁回</option>
-                  <option value="dispute">列爭議（待進一步處理）</option>
-                </select>
-              </label>
-              <label>核准歸因人編號（留空代表客戶自助，不計業務獎金） <input name="approved_salesperson_id" /></label>
-              <label>因果證據檔案編號 <input name="causality_evidence_asset_id" required /></label>
-              <label>原因代碼 <input name="reason_code" required maxLength={80} /></label>
-              <button type="submit" disabled={busy === "decide"}>{busy === "decide" ? "送出中…" : "送出裁定"}</button>
-            </form>
-          )}
-        </section>
-      )}
     </main>
   );
 }
