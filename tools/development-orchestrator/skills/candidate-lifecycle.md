@@ -143,6 +143,21 @@ any key. Supervisor cannot decide, approve or record acceptance for this repair.
 | UX5-MATCH | On read-only `show` copies at `5f0687d5`, `acceptance_review_snapshot` succeeded but `review_allows_current_merge` rejected the change from Codex2 to Antigravity2. The original reviewer reopened #727 at 2026-12-29T17:32:24Z. Supervisor recorded the new assignment at 2026-12-30T00:14:22Z. The W05 fix and the 412/413 regression results are in [the merged verification table](../../../tests/modules/matching/ux5-match-acceptance.md#2026-12-30-w05-412-測試等待條件). The new approval covers `041d24b451` and #756 merged as `ec5beb8e53`. At `2b483bae`, `validate_merged_acceptance_resume` admitted the copy. |
 | UX5-CATALOG | The same reviewer remained assigned. The #765 copy had failed full CI, a cleared handoff and no merge. Both versions refused it. Resolve that delivery separately. |
 | Command and refusal checks | From `tools/development-orchestrator`, run `python3 -B -m unittest -v control_plane.tests.test_merged_reopen_reviewer_change`. At `61a63e9d` the two positive cases failed with exit 1. At `2b483bae` all eight tests passed with exit 0. They compare delivery fields after resume and board and log bytes on refusal. |
+| Module boundary and log decoding | At `3f9c159e`, the boundary test found an infrastructure import in the domain. At `813acbb2`, the standard library decoder rejects duplicate fields. The nine repair tests, `test_runtime_module_boundaries` and `test_development_dependencies` passed together, 36 tests with exit 0. A separate `apply_supervisor_merged_acceptance_resume` probe on the isolated board restored collection once. Repeating it left the board and log unchanged. |
+| Orchestrator regression | The full pre-merge suite at `813acbb26964a352b02f14fc86373b6ac0c6f216` ran 2,485 tests with zero failures or skips, exit 0. Use a clean checkout with the repository's actual `origin/HEAD` (`origin/main`). Run the command below from its root. |
+
+```sh
+export ORCH_STATUS_ROOT="$PWD"
+cd tools/development-orchestrator
+python3 bin/run_test_suite.py
+```
+
+Earlier discovery runs exposed three test environment differences. The worker's
+untracked dependency link triggered the workspace check even at the baseline.
+Using the tools directory as the status root broke six path checks. Cloning
+from the task branch made one default-branch check see that branch as
+`origin/HEAD`. The clean run keeps the dependency link in the worker checkout
+and uses the repository root and default branch in the test copy.
 
 After this fix merges and Supervisor loads the new release, Supervisor can
 resume UX5-MATCH through that route. Claude must verify the four artifacts of
