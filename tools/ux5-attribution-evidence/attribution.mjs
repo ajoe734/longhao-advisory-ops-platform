@@ -135,6 +135,8 @@ export function assess(item,t,traces={}) {
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
     s.through>0 && s.through<=calls.length));
   check("原生瀏覽器繁中驗證訊息",()=>shots.every(s=>/請.*(填|輸入)/.test(s.nativeMessage)));
+  check("日期欄原生格式無英文月日或 AM/PM",()=>shots.every(s=>!s.dateControl ||
+    (s.nativeDate?.length && !s.nativeDate.some(x=>/^(mm|dd|yyyy|am|pm)$/i.test(x.trim())))));
   check("畫面 HTTP 與身分",()=>ui.some(c=>c.role===role) && calls.every(c=>uuid(c.actor) &&
     (c.role===manager || c.role==="sales-supervisor-2" ? c.roles.includes("sales_supervisor") :
       !["sales","sales-2","other-tenant"].includes(c.role) || c.roles.includes("sales")) &&
@@ -574,6 +576,7 @@ function channelIndex(dir,meta,channel) {
   assert.deepEqual(browser.meta,meta);
   assert.equal(browser.executable,channel+".exe");
   assert.equal(browser.os,target.os);
+  assert.deepEqual(browser.languageFlags,["--lang=zh-TW"]);
   assert.match(browser.version,/^\d+\.\d+\.\d+\.\d+$/);
   function include(name) {
     assert.ok(!Object.hasOwn(files,name));
@@ -684,6 +687,23 @@ async function exercise(browser,python,dir,t) {
     await tab.goto(origin+"/admin/?as="+role+"#"+path,{waitUntil:"networkidle"});
     return tab;
   }
+  // Read Chromium's rendered native edit fields without modifying the page.
+  async function nativeDate(tab) {
+    const cdp=await tab.context().newCDPSession(tab);
+    try {
+      const {root}=await cdp.send("DOM.getDocument",{depth:-1,pierce:true});
+      const values=[];
+      function walk(node,inside=false) {
+        const date=node.nodeName==="INPUT" && node.attributes?.some((attr,i,arr)=>
+          attr==="type" && ["datetime-local","date"].includes(arr[i+1]));
+        if(inside && node.nodeName==="#text") values.push(node.nodeValue);
+        for(const child of node.shadowRoots??[]) walk(child,inside || date);
+        for(const child of node.children??[]) walk(child,inside);
+      }
+      walk(root);
+      return values;
+    } finally {await cdp.detach();}
+  }
   async function capture(tab,anchor) {
     await tab.evaluate(()=>document.fonts.ready.then(()=>true));
     const index=t.shots.length, file=scene+"-"+index+".png";
@@ -714,6 +734,7 @@ async function exercise(browser,python,dir,t) {
         inputs:[...region.querySelectorAll("input[name]")].filter(b=>b.getClientRects().length).map(b=>({name:b.name,type:b.type,editable:!b.disabled&&!b.readOnly})),
         enabled:[...region.querySelectorAll("button:enabled")].filter(b=>b.getClientRects().length).map(b=>b.innerText.trim())};
     });
+    if(obs.dateControl) obs.nativeDate=await nativeDate(tab);
     const through=t.calls.length;
     const sha256=hash(await tab.screenshot({path:join(dir,file),animations:"disabled"}));
     const binding=hash(JSON.stringify([t.meta,t.channel,scene,index,sha256,obs.path,obs.role,through,obs.text]));

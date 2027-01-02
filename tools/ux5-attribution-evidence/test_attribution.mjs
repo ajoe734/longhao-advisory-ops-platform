@@ -24,7 +24,7 @@ function fixture(dir) {
   const write=(file,obj)=>writeFileSync(join(dir,file),JSON.stringify(obj));
   for(const channel of target.channels) {
     mkdirSync(join(dir,channel));
-    write(channel+"/browser.json",{meta,os:"win32",executable:channel+".exe",version:"123.0.0.0"});
+    write(channel+"/browser.json",{meta,os:"win32",languageFlags:["--lang=zh-TW"],executable:channel+".exe",version:"123.0.0.0"});
     for(const scene of names) {
       const t=scene==="mature"?mature():{scene,shots:[],calls:[],error:"離線測試未啟動瀏覽器"};
       for(const [i,s] of t.shots.entries()) {
@@ -138,6 +138,11 @@ if(process.argv[2]!=="fixture") {
       assert.equal(r.status,"not_run",id);
       assert.doesNotMatch(r.reason,/缺少樣本不足|缺少規則版本比較/);
     }
+    t.shots[0].dateControl="datetime-local";
+    t.shots[0].nativeDate=["mm","/","dd","/","yyyy","AM"];
+    assert.equal(assess(row,t).status,"failed");
+    t.shots[0].nativeDate=["年","月","日","上午"];
+    assert.equal(assess(row,t).status,"passed");
     t.shots[0].nativeMessage="Please fill out this field.";
     assert.equal(assess(row,t).status,"failed");
   });
