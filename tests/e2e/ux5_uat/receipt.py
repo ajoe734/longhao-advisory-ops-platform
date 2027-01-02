@@ -3170,14 +3170,240 @@ def tenant_reads(ids):
             ("finance-operator", f'/finance/payments/{ids["payment"]}/trace'))
 
 
-# A successful node has a closed transcript, including rejected commands and
-# independent readbacks. Refund adds two POSTs per original commission adjustment.
-EXCHANGES = dict(registration=25, opportunity=21, subscription=39, revenue=20, matching=48, isolation=6,
-                 advice_request=10, research=49, signature=10, delivery=16, annual=19, common_access=36,
-                 service=45, advisory=9, complaint=16, correction=21, withdrawal=11, screening=13, control=27,
-                 refund=32, contribution=5, non_submission=11, termination=26, dispute=6,
-                 material=13, departure=24, audit=16)
-NODE_ORDER = tuple(EXCHANGES)
+# Ordered role and method for every exchange, including denied and replayed
+# commands. Successful rows default to 2xx. Each exception pins the actual
+# rejection status and problem code at its position in the operation.
+def get(actor, status=None, code=None):
+    return ("GET", actor, status, code)
+
+
+def post(actor, status=None, code=None):
+    return ("POST", actor, status, code)
+
+
+def recovery_rows(writer, reader, denied="sales"):
+    return (get(reader), post(denied, 403, "forbidden"), post(writer, 412, "stale_version"),
+            get(reader), post(writer), get(reader), post(writer), get(reader))
+
+
+def subscription_rows(member):
+    progress = (get(member),) if member == "member-a" else ()
+    return (
+        post(member), get("cms-operator"), post("cms-operator"), get("cms-operator"), post(member),
+        post("signature-adapter"), *progress, get("cms-operator"),
+        post(member), post(member), get("cms-operator"), post("cms-operator"), post(member),
+        post("kyc-reviewer"), get("cms-operator"), post("suitability-reviewer"), get("cms-operator"),
+        post("cms-operator"), post(member), post("aml-officer"), post("aml-adapter"), get("cms-operator"),
+        post("company-acceptor"), *progress, get("contract-operator"),
+        post("finance-operator"), post("finance-operator"),
+    )
+
+
+REVISION_ROWS = (
+    get("analyst"), post("analyst"), post("analyst-reviewer"), post("compliance-reviewer"), post("analyst"),
+    post("analyst-reviewer"), post("compliance-reviewer"), get("analyst"), post("analyst"),
+    get("analyst-signer"), post("analyst-signer"),
+)
+REFUND_EXECUTION = (
+    post("finance-operator"), post("finance-operator"), post("finance-checker"), get("refund-service"),
+    get("finance-operator"), get("finance-checker"), post("refund-service"), get("finance-operator"),
+    post("refund-service"),
+)
+REFUND_CALLBACKS = (
+    post("payment-adapter"), get("finance-checker"), post("payment-adapter"), get("finance-checker"),
+)
+HTTP_PLAN = {
+    "registration": (
+        get("entitlement-service"), post("contract-operator"), post("compliance-reviewer"),
+        post("contract-operator"), post("compliance-reviewer"), post("cms-operator"),
+        post("legendflow-adapter"), post("cms-operator"), post("legendflow-adapter"), get("cms-operator"),
+        post("legendflow-adapter"), get("cms-operator"), get("cms-operator"), post("cms-operator"),
+        post("cms-operator"), post("legendflow-adapter"), *recovery_rows("cms-operator", "cms-operator"),
+        get("cms-operator"),
+    ),
+    "opportunity": (
+        get("sales-supervisor"), post("sales-supervisor"), get("sales-supervisor"), get("sales-supervisor"),
+        get("declined_seller"), post("declined_seller"), get("declined_seller"), get("seller"),
+        post("seller", 409, "need_confirmation_required"), *recovery_rows("seller", "seller", "service-agent"),
+        get("seller"), post("seller"), post("seller"), get("seller", 404, None),
+    ),
+    "subscription": (
+        *subscription_rows("member-a"), post("finance-operator", 409, "invoice_payment_unresolved"),
+        get("finance-operator"), get("foreign-finance-operator", 404, "resource_not_found"), get("member-a"),
+        post("payment-adapter"), post("payment-adapter"), get("member-a"),
+        get("sales", 403, "subscription_access_denied"), get("contract-operator"), get("contract-operator"),
+        get("finance-operator"), post("finance-operator", 409, "invoice_not_payable"),
+    ),
+    "revenue": (
+        post("sales-supervisor"), post("sales-supervisor-2"), get("sales-supervisor"),
+        post("commission-operator"), post("commission-approver"), get("seller"), post("seller"),
+        post("sales-supervisor"), post("sales-supervisor"), get("sales-supervisor"), get("sales-supervisor"),
+        post("finance-operator"), post("finance-checker"), post("commission-operator"),
+        get("commission-approver"), post("commission-approver"), post("payroll-operator"),
+        get("finance-checker"), get("commission-operator"), get("finance-operator"),
+    ),
+    "matching": (
+        get("analyst"), get("analyst"), get("suitability-reviewer"), get("member-a"),
+        post("member-a", 409, "matching_selection_ineligible"), get("contract-operator"), get("member-a"),
+        post("member-a"), get("member-a"), post("member-a"), *subscription_rows("member-a"), get("member-a"),
+        post("payment-adapter"), get("member-a"), get("member-a"), post("payment-adapter"), get("member-a"),
+        get("sales", 403, "subscription_access_denied"), get("contract-operator"), get("contract-operator"),
+        get("finance-operator"), get("cms-operator"),
+    ),
+    "isolation": (
+        get("cms-operator"), get("foreign-cms-operator", 404, "resource_not_found"), get("contract-operator"),
+        get("foreign-contract-operator", 404, "resource_not_found"), get("finance-operator"),
+        get("foreign-finance-operator", 404, "resource_not_found"),
+    ),
+    "advice_request": (
+        post("service-agent"), get("service-agent"), post("service-agent"),
+        post("analyst-signer", 403, "case_fulfillment_not_authorized"), get("service-agent"),
+        post("analyst-signer", 422, "validation_failed"), get("service-agent"), post("service-agent"),
+        post("service-agent-2", 409, "draft_not_ready"), get("service-agent"),
+    ),
+    "research": (
+        post("signed-webhook"), get("analyst"), post("analyst"), post("analyst"), get("research-supervisor"),
+        post("research-supervisor"), post("signed-webhook"), get("hr-operator"), post("hr-operator"),
+        post("hr-supervisor"), get("hr-operator"), post("hr-operator"), post("hr-supervisor"),
+        get("hr-operator"), post("hr-operator"), post("hr-supervisor"), get("analyst"), get("analyst"),
+        post("analyst"), get("analyst"), post("analyst"), post("analyst-reviewer"),
+        post("signed-webhook", 409, "DECISION_HASH_CONFLICT"), get("research-supervisor"),
+        get("research-supervisor"), post("analyst", 403, "DECISION_SUPERVISOR_REQUIRED"),
+        get("research-supervisor"), post("research-supervisor"), get("analyst"),
+        post("analyst", 409, "RESEARCH_UNCHANGED"), post("analyst"),
+        post("analyst", 412, "RESEARCH_VERSION_STALE"), get("analyst-reviewer"), post("analyst-reviewer"),
+        get("compliance-reviewer"), post("compliance-reviewer"), post("analyst"), post("analyst-reviewer"),
+        post("compliance-reviewer"), get("analyst"), *recovery_rows("analyst", "analyst"),
+        get("analyst-signer"),
+    ),
+    "signature": (
+        post("analyst-signer", 503, "signature_provider_timeout"), get("analyst-signer"),
+        post("analyst-signer"), get("analyst-signer"), post("analyst-signer"), post("analyst-signer"),
+        get("analyst-signer"), post("signature-adapter"), get("analyst-signer"), get("service-agent"),
+    ),
+    "delivery": (
+        get("delivery-operator"), get("delivery-operator"), post("delivery-operator"),
+        post("delivery-operator"), get("delivery-operator"), post("delivery-operator"),
+        post("delivery-operator"), get("delivery-operator"), get("delivery-operator"), post("signed-webhook"),
+        get("delivery-operator"), post("signed-webhook"), get("analyst-signer"), get("member-a"),
+        get("member-a"), get("member-b", 403, "report_access_not_entitled"),
+    ),
+    "annual": (
+        get("contract-operator"), get("sales-supervisor"), post("sales-supervisor"), get("service-agent"),
+        get("service-agent"), post("service-agent"), get("service-agent"), get("service-agent"),
+        post("service-agent"), get("service-agent"), post("analyst-signer"), get("service-agent"),
+        post("service-agent"), get("service-agent"), post("analyst-signer"), get("service-agent"),
+        get("sales-supervisor"), post("sales-supervisor"), get("service-agent"),
+    ),
+    "common_access": (
+        post("cms-operator"), *subscription_rows("member-b"), post("payment-adapter"), get("contract-operator"),
+        get("member-b", 403, "report_access_not_entitled"), get("member-a"), get("member-a"), get("member-b"),
+        get("member-b"), get("member-b", 403, "report_access_not_entitled"), get("member-a"),
+        get("delivery-operator"),
+    ),
+    "service": (
+        post("member-a"), *recovery_rows("service-supervisor", "service-agent"), get("service-agent"),
+        post("service-agent"), get("service-agent"), post("service-agent"), get("service-agent"),
+        post("service-agent"), get("service-agent"), post("service-agent"), post("service-agent-2"),
+        get("service-agent"), post("service-agent"), get("service-agent"), post("service-messaging-adapter"),
+        get("service-agent"), get("service-agent"), post("service-agent", 409, "technical_result_pending"),
+        get("service-agent"), post("service-agent"), get("service-agent"), post("member-a"),
+        get("service-agent"), post("service-agent"), get("service-agent"), post("service-agent"),
+        post("service-agent-2"), get("service-agent"), post("service-agent"), get("service-agent"),
+        post("service-messaging-adapter"), get("service-agent"), get("service-agent"),
+        post("service-agent", 409, "technical_result_pending"), get("service-agent"), post("service-agent"),
+        get("service-agent"), get("service-supervisor"),
+    ),
+    "advisory": (
+        get("service-agent"), post("analyst-signer"), get("service-supervisor"), get("service-supervisor"),
+        get("service-agent"), post("service-agent"), get("service-agent"), post("analyst-signer"),
+        get("service-agent"),
+    ),
+    "complaint": (
+        post("member-a"), get("service-agent"), post("service-agent"), get("service-agent"),
+        post("service-agent"), post("service-agent-2"), get("service-agent"), post("service-agent"),
+        get("service-agent"), get("service-agent"),
+        post("service-agent", 403, "case_resolution_not_authorized"),
+        post("service-supervisor", 409, "customer_notice_mismatch"), post("service-messaging-adapter"),
+        get("service-agent"), post("service-supervisor"), get("service-agent"),
+    ),
+    "correction": (
+        *REVISION_ROWS, post("signature-adapter"), get("analyst-signer"), get("analyst"),
+        post("analyst", 403, "forbidden"), post("analyst-reviewer"), get("analyst"), get("delivery-operator"),
+        get("member-a"), get("member-a", 403, "report_access_not_entitled"), get("member-a"),
+    ),
+    "withdrawal": (
+        get("analyst"), post("analyst", 403, "forbidden"), post("compliance-supervisor"), get("analyst"),
+        post("compliance-supervisor"), get("analyst"), get("delivery-operator"),
+        get("member-a", 403, "report_access_not_entitled"), get("member-a"),
+        get("member-b", 403, "report_access_not_entitled"), get("member-b"),
+    ),
+    "screening": (
+        get("sales"), post("aml-officer"), post("aml-officer"), post("aml-adapter"), get("company-acceptor"),
+        get("sales"), post("aml-adapter"), get("company-acceptor"), get("sales"), post("aml-officer"),
+        post("aml-adapter"), get("company-acceptor"), get("sales"),
+    ),
+    "control": (
+        post("finance-operator"), get("aml-officer"), get("sales", 403, "forbidden"),
+        get("foreign-aml-supervisor", 404, "resource_not_found"), get("aml-supervisor"), post("aml-officer"),
+        get("aml-supervisor"), post("aml-supervisor"), get("aml-supervisor"), post("aml-officer"),
+        get("aml-supervisor"), post("aml-supervisor"), get("aml-supervisor"),
+        *recovery_rows("aml-officer", "aml-supervisor"), get("aml-supervisor"), post("aml-officer"),
+        get("aml-supervisor"), post("aml-supervisor"), get("aml-supervisor"), get("aml-supervisor"),
+    ),
+    "refund": (
+        get("finance-operator"), post("finance-operator", 409, "refund_amount_exceeds_payment"),
+        post("finance-operator", 422, "refund_contract_mismatch"), get("finance-operator"), *REFUND_EXECUTION,
+        get("finance-operator"), get("finance-operator"), post("finance-operator"), get("finance-operator"),
+        get("commission-operator", 404, "resource_not_found"), *REFUND_CALLBACKS, get("commission-operator"),
+        *((post("commission-operator"),) * 4),  # Two adjustments, each replayed once.
+        get("finance-checker"), get("contract-operator"), post("finance-operator"),
+        post("finance-operator"), post("finance-operator", 403, "forbidden"),
+        post("finance-checker", 412, "stale_version"), post("finance-checker"), get("finance-operator"),
+        get("finance-operator"),
+    ),
+    "contribution": (
+        get("sales-supervisor"), get("sales-supervisor"), get("marketing", 403, "ANALYTICS_ACCESS_DENIED"),
+        get("sales-supervisor"), get("sales-supervisor"),
+    ),
+    "non_submission": (
+        post("finance-operator"), post("finance-operator"), post("finance-checker"),
+        post("refund-service", 503, "refund_provider_timeout"), get("finance-operator"),
+        post("refund-service", 409, "provider_idempotency_key_mismatch"), get("finance-operator"),
+        post("refund-service"), get("finance-operator"), post("refund-service"), get("finance-operator"),
+    ),
+    "termination": (
+        get("contract-operator"), get("contract-operator"),
+        *recovery_rows("contract-operator", "contract-operator"), get("contract-operator"), *REFUND_EXECUTION,
+        get("contract-operator"), *REFUND_CALLBACKS, get("contract-operator"),
+    ),
+    "dispute": (
+        post("finance-operator"), post("finance-operator", 409, "duplicate_payment_unverified"),
+        post("payment-adapter"), post("payment-adapter"), get("finance-checker"), get("contract-operator"),
+    ),
+    "material": (
+        post("marketing"), post("marketing", 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED"), post("marketing"),
+        post("compliance-reviewer"), post("marketing"), post("marketing"), post("compliance-reviewer"),
+        post("marketing", 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED"), post("marketing"), post("marketing"),
+        get("marketing"), get("entitlement-service"), get("member-a", 403, "AUTHORIZATION_DENIED"),
+    ),
+    "departure": (
+        *REVISION_ROWS, get("hr-maker-checker"), post("hr-maker-checker"),
+        post("hr-maker-checker", 403, "PEOPLE_MAKER_CHECKER"), post("hr-supervisor"), get("hr-operator"),
+        get("hr-operator"), post("hr-operator"), post("hr-supervisor"), get("hr-operator"),
+        get("analyst-signer", 403, "PEOPLE_STAFF_REQUIRED"), post("signature-adapter"),
+        post("analyst-signer", 403, "PRINCIPAL_NOT_ALLOWED"), get("analyst"),
+    ),
+    "audit": (
+        post("internal-auditor"), get("internal-auditor"), post("internal-auditor"), post("audit-reviewer"),
+        post("internal-auditor"), post("internal-auditor"), post("internal-auditor"), post("internal-auditor"),
+        post("audit-finance-owner"), post("audit-reviewer"), post("audit-finance-owner"),
+        post("audit-finance-owner"), get("internal-auditor"),
+        post("audit-finance-owner", 403, "AUTHORIZATION_DENIED"), post("audit-reviewer"),
+        get("internal-auditor"),
+    ),
+}
+NODE_ORDER = tuple(HTTP_PLAN)
 JOURNEY_PROBE = Probe("journeys.mjs", "journeys", "/admin/", "journey", None,
                       same_revision=True, world=True, fixture="journeys")
 
@@ -3458,18 +3684,41 @@ class JourneyEvidence:
         require(len(events) == len({(e["event_type"], e["aggregate_id"], e["aggregate_version"]) for e in events}),
                 "repeated business event")
 
+    def check_http(self, name):
+        plan = HTTP_PLAN[name]
+        rows = self.node["http"]
+        require(len(rows) == len(plan), "missing or extra HTTP exchange")
+        roles = {}
+        if name in ("opportunity", "revenue"):
+            # qa.test_ux_v4_crm.actor_for looks up both owners as the supervisor.
+            cases = self.nodes["opportunity"]["http"]
+            sellers = {SALES_ACTOR: "sales", "e6627c56-0449-5187-9c95-457cba8f8698": "sales-2"}
+            for index, role in ((2, "seller"), (3, "declined_seller")):
+                original = cases[index]["body"]["opportunity"]
+                require(cases[index]["path"] == f'/crm/opportunities/{original["id"]}/source-case'
+                        and (original["id"] == self.ids["opportunity"]) == (role == "seller"), "wrong sales case")
+                roles[role] = sellers[original["owner_id"]]
+        for index, (row, (method, actor, status, code)) in enumerate(zip(rows, plan, strict=True)):
+            body = row["body"]
+            label = f"{name} HTTP[{index}]"
+            require(row["method"] == method and row["actor"] == roles.get(actor, actor)
+                    and body.get("tenant_id", TENANT) == TENANT, label + " wrong method, actor or tenant")
+            if status is None:
+                require(200 <= row["status"] < 300, label + " expected success")
+            elif code is None:
+                # The unmounted pricing route is a FastAPI 404 without a problem
+                # code. A mounted workspace must return 200 with its own quote.
+                require(name == "opportunity" and row["path"] == f'/pricing/workspaces/{self.ids["opportunity"]}'
+                        and (row["status"] == 200 or row["status"] == status and body == {"detail": "Not Found"}),
+                        label + " unexpected pricing response")
+            else:
+                require(row["status"] == body.get("status") == status and body.get("code") == code,
+                        label + " wrong rejection status or code")
+
     def check(self, name):
         self.node = self.nodes[name]
         self.delta(name)
-        require(len(self.node["http"]) == EXCHANGES[name] + (
-            2 * len(self.node["settlement"]["adjustments"]) if name == "refund" else 0),
-            "missing or extra HTTP exchange")
-        for row in self.node["http"]:
-            require(row["body"].get("tenant_id", TENANT) == TENANT and (row["status"] < 500
-                    or name == "signature" and row["status"] == 503 and row["path"].endswith("/signature")
-                    or name == "non_submission" and row["status"] == 503 and row["path"].endswith("/execution")
-                    and row["body"]["code"] == "refund_provider_timeout"),
-                    "foreign record or unexpected server failure")
+        self.check_http(name)
         if name in CHALLENGES:
             self.sent, self.final = validate_challenge(name, self.node, self.ids)
         if name in ("matching", "subscription"):

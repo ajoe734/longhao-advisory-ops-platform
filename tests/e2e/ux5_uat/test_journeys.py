@@ -436,3 +436,20 @@ def test_one_adjustment_cannot_replace_another(source):
     with patch.dict(second, dict(first, event_id=str(uuid4()))):
         with pytest.raises(ValueError, match="repeated business event"):
             source.check("refund")
+
+
+@pytest.mark.parametrize("name", receipt.NODE_ORDER)
+@pytest.mark.parametrize("fault", ["status", "actor", "rejection"])
+def test_each_http_original(source, name, fault):
+    for index, row in enumerate(source.nodes[name]["http"]):
+        if fault == "status":
+            change = {"status": 418}
+        elif fault == "actor":
+            change = {"actor": "sales" if row["actor"] != "sales" else "sales-2"}
+        elif row["status"] >= 400:
+            change = {"body": dict(row["body"], code="unexpected_refusal")}
+        else:
+            continue
+        with patch.dict(row, change):
+            with pytest.raises(ValueError, match=rf"{name} HTTP\[{index}\]"):
+                source.check(name)

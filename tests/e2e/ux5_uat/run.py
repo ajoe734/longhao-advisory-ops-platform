@@ -2019,7 +2019,10 @@ class JourneyWorld:
         response = self.send(request, **kwargs)
         if request.url.path.startswith("/api/v1/"):
             headers = request.headers
-            actor = self.actors.get(headers.get("authorization"), "signed-webhook")
+            actor = self.actors.get(headers.get("authorization"), "unknown")
+            if "authorization" not in headers and headers.get("x-webhook-signature") and request.url.path in (
+                    "/api/v1/decision-events", "/api/v1/webhooks/message-receipts"):
+                actor = "signed-webhook"
             if "/research-artifacts/" in request.url.path and response.is_success:
                 body = dict(sha256=receipt.digest(response.content), size=len(response.content),
                             attachment=response.headers.get("content-disposition", "").startswith("attachment"))
