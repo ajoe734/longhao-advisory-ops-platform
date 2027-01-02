@@ -70,3 +70,11 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 ### 分派回條範圍
 
 [工具 d64a5228d736736c58de0f6efc049754bbfb0d52，run 53233418803 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53233418803/artifacts/18439074813) 收據 `43c51bdd6a7668905c4bab6fd7d4b4e857dd669c3feee426baaba2dd59a4ff08`。各 94/95，16 過、78 敗、1 未跑，65 張原圖。兩端 assign.json 與 capacity.json 的 failure 均顯示範圍錯誤。assign-1、capacity-2 的頁面已有「已處理 6 筆，分派 6 筆。」與「已分派 6 筆」，但 SourceWorkbench.tsx 的 SourceBoard 將前者放在機會來源清單的前一個兄弟元素。改以整頁精確尋找回條，清單內另外驗筆數，即使 UI 失敗也在 finally 查 cohort。重跑須核對 A-E02、S12.1-action-2、S12.1-state-2、probe-assign 及分派後零成交。
+
+### PR 收證檢查與產品驗收
+
+[7b2202aa9011ac1bbdf7fd3dd63bc5f29a14e0e6 的 Windows 原件](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53234681236/artifacts/18440262436) 為 run 53234681236 / 1，產品仍為上述基準，收據 `27da0bf888e3be51f1ea94c2015d0493323f2d08d379dfe1b947e5c5a66ac82a`。兩端各 65 圖、94/95，20 過、74 敗、S12.3-state-3 未跑。分派四列均過。probe-race 仍失敗。原 PR 把產品 verify 退出 1 當工具故障，兩次交審後均由 GitHub bus 退回。
+
+`e9a6a6e5` 在上方重驗命令以 `audit` 取代 `verify` 測 PR 的工具責任。兩者共用 Python 與 Node 全量重算。audit 另外逐情境要求無工具例外、逾時或頁面錯誤，有繁中原圖及 UI 的 HTTP 回應。缺證退出 2。PR 摘要列明全部結果，有產品缺口時另發警告。手動產品驗收及母卡仍須使用 verify，只有 190 項全過才會退出 0。不得以 PR 收證成功登錄產品驗收。
+
+舊輪原件回歸 audit 退出 0、verify 退出 1，數字不變。上述離線命令 Node 6、Python 5 全過，新增反例涵蓋工具例外、逾時、缺圖、語系、缺 HTTP 和僅有 probe。新候選須另取同輪原件，舊輪僅供重現。
