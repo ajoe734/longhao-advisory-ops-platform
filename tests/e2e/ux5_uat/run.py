@@ -2381,6 +2381,7 @@ class JourneyWorld:
         post_event(client, self.event)
         desk = self.desk = Desk(client, self.world)
         path = review_path(assignment)
+        self.review_path = path
         first = workspace(client, path)
         source = first.json()["source_artifact"]
         client.get(path + "/research-artifacts/" + source["id"], headers=auth("analyst"))
@@ -2478,6 +2479,46 @@ class JourneyWorld:
         s.call("member-a", "GET", f'/member/reports/{self.ids["report"]}/access')
         s.call("member-b", "GET", f'/member/reports/{self.ids["report"]}/access', expect=(403, 404))
 
+    def annual(self):
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        from modules.crm.synthetic_sources import SYNTHETIC_ANNUAL_TERMS
+        from longhao_platform.synthetic_seed import iso
+        from qa.test_ux_v4_crm import generate
+        from qa.test_ux_v4_service import ANALYST, detail
+        from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
+        from tests.modules.service_cases.test_ux5_annual_review import Availability, completion
+
+        s = self.s
+        crm, desk = s.service("M10", "service"), s.service("M13", "service")
+        rights = s.call("contract-operator", "GET", f'/customers/{self.ids["customer"]}/entitlements').body
+        right, = [r for r in rights["items"] if r["contract_id"] == self.ids["contract"]]
+        now = datetime.fromisoformat(right["valid_until"]) - timedelta(days=20)
+        slot = now + timedelta(days=1)
+        # Configure the existing synthetic S06 obligation port for this plan.
+        # Only the actual M10 -> M13 intake can create the review case.
+        calendar = Availability()
+        with patch.dict(SYNTHETIC_ANNUAL_TERMS, {right["service_code"]: 30}), \
+                patch.object(crm, "_clock", lambda: now), patch.object(desk, "_clock", lambda: now), \
+                patch.object(desk, "review_availability", calendar):
+            generate(s, "S06")
+            queue = s.call("service-agent", "GET", "/service-cases?queue=advisory").body
+            case, = [r["id"] for r in queue["items"] if r["service_origin"] == "annual_review"
+                     and r["linked_contract_id"] == self.ids["contract"]]
+            path = "/service-cases/" + case
+            flow.qualify(s, ANALYST, until=slot + timedelta(days=2))
+            flow.to_adviser(s, case)
+            s.call("service-agent", "GET", path + "/annual-review")
+            calendar.slots.add((self.world.tenant_id, case, s.actor(ANALYST), slot))
+            s.call("service-agent", "POST", path + "/annual-review", dict(action="scheduled", appointment_at=iso(slot)),
+                   etag=detail(s, case).etag)
+            with patch.object(desk, "_clock", lambda: slot):
+                s.call(ANALYST, "POST", path + "/fulfillments", completion(slot), etag=detail(s, case).etag)
+                flow.resolve(s, case, flow.phone_notice(s, case, at=slot), persona=ANALYST)
+                s.call("service-agent", "GET", path + "/annual-review")
+            generate(s, "S06")
+            s.call("service-agent", "GET", "/service-cases?queue=advisory")
+
     def common_access(self):
         from unittest.mock import patch
         from tests.modules.legendflow_delivery.test_ux5_common_report_access import _version, SyntheticCommonAuthority
@@ -2557,9 +2598,46 @@ class JourneyWorld:
         flow.resolve(s, case, flow.delivery_receipt(s, reply), persona=SUPERVISOR)
         detail(s, case)
 
+    def revise_report(self, text):
+        from modules.compliance.gate import MODEL_SIGNAL_SUBSCRIPTION
+        from qa.test_ux_v4_research import upload, workspace
+
+        desk, path = self.desk, self.review_path
+        source = workspace(desk.client, path)
+        base = source.json()["versions"][0]
+        draft = upload(desk.client, path, source, text, base=base["id"]).json()["versions"][0]
+        scoped = desk.scope(path, draft, desk.approve(path, draft), text, audience_policy=dict(
+            policy_id=str(uuid4()), policy_version="v5-audience-1", service_codes=[MODEL_SIGNAL_SUBSCRIPTION],
+            restriction_policy_version="v5-restriction-1"))
+        desk.approve(path, scoped.json()["versions"][0])
+        frozen = desk.freeze(path)
+        desk.get("/report-versions/" + frozen["id"] + "/signing-package")
+        return frozen
+
+    def correction(self):
+        s = self.s
+        revision = self.revise_report("合成更正研究：估值調整為 135，重新核對風險。")
+        request = self.desk.sign(revision)
+        self.desk.answer(revision, request.json())
+        signed = self.desk.outcome(revision)
+        self.ids["corrected_report"] = revision["id"]
+        self.ids["replacement"], = signed["reading"]["publication_ids"]
+        path = "/publications/" + self.ids["publication"]
+        prior = s.call("analyst", "GET", path)
+        change = dict(replacement_publication_id=self.ids["replacement"],
+                      replacement_report_version_id=revision["id"], reason_code="material_correction")
+        s.call("analyst", "POST", path + "/correction-links", change, etag=prior.etag, expect=(403,))
+        s.call("analyst-reviewer", "POST", path + "/correction-links", change, etag=prior.etag)
+        self.world.tick()
+        s.call("analyst", "GET", path)
+        s.call("delivery-operator", "GET", "/deliveries")
+        s.call("member-a", "GET", "/member/feed")
+        s.call("member-a", "GET", f'/member/reports/{self.ids["report"]}/access', expect=(403,))
+        s.call("member-a", "GET", f'/member/reports/{revision["id"]}/access')
+
     def withdrawal(self):
         s = self.s
-        path = "/publications/" + self.ids["publication"]
+        path = "/publications/" + self.ids["replacement"]
         original = s.call("analyst", "GET", path)
         request = dict(reason_code="material_error", evidence_asset_id=s.asset("合成撤回證據").asset_id,
                        notify_recipients=True, notice_template_version="notice-v1")
@@ -2572,7 +2650,7 @@ class JourneyWorld:
         self.world.tick()
         s.call("delivery-operator", "GET", "/deliveries")
         for actor in ("member-a", "member-b"):
-            s.call(actor, "GET", f'/member/reports/{self.ids["report"]}/access', expect=(403,))
+            s.call(actor, "GET", f'/member/reports/{self.ids["corrected_report"]}/access', expect=(403,))
             s.call(actor, "GET", "/member/feed")
 
     def refund(self):
@@ -2711,6 +2789,8 @@ class JourneyWorld:
         from qa.test_ux_v4_people import propose, decide, staff, SIGNER
 
         s = self.s
+        frozen = self.revise_report("離職交接中的合成研究，原案等待簽驗。")
+        session = self.desk.sign(frozen).json()
         proposed = propose(s, "departure", {}, maker="hr-maker-checker")
         decide(s, proposed, reviewer="hr-maker-checker", expect=(403,))
         decide(s, proposed, outcome="return")
@@ -2719,6 +2799,9 @@ class JourneyWorld:
         decide(s, submitted)
         staff(s)
         s.call(SIGNER, "GET", "/people/staff", expect=(403,))
+        self.desk.answer(frozen, session)
+        self.desk.sign(frozen)
+        s.call("analyst", "GET", "/report-versions/" + frozen["id"])
 
     def audit(self):
         from datetime import timedelta
