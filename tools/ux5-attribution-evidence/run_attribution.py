@@ -33,7 +33,7 @@ class Controls:
     """What other systems and people do. Everything with a published route goes through that route.
 
     The rest is the synthetic upstream the product's own UC-12 tests replace: clocks, the source
-    feed, assignees, offers, the restriction flag and M02 contract events.
+    feed, assignees, the restriction flag and M02 contract events.
     """
 
     def __init__(self, desk, runtime, cases):
@@ -350,8 +350,11 @@ def verify(root, meta, expected):
             require(digest(content) == checksum, name)
             if name.endswith(".png"):
                 png(content)
-    subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta), expected], check=True, stderr=subprocess.PIPE)
-    return all(row["totals"]["passed"] == row["totals"]["total"] for row in receipt["channels"].values())
+    passed = all(row["totals"]["passed"] == row["totals"]["total"] for row in receipt["channels"].values())
+    replay = subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta), expected],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+    require(replay.returncode == (0 if passed else 1) and not replay.stderr, replay.stderr or "replay mismatch")
+    return passed
 
 
 def main():
@@ -384,4 +387,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, struct.error, zlib.error, subprocess.CalledProcessError) as exc:
+        print("收證工具或完整性錯誤", exc, file=sys.stderr)
+        sys.exit(2)

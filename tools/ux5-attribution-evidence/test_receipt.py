@@ -35,7 +35,7 @@ class Receipt(unittest.TestCase):
 
     def check_both(self, valid=False):
         result = subprocess.run(["node", str(run.DRIVER), "verify", str(self.root), json.dumps(self.meta), run.digest(self.file.read_bytes())], capture_output=True)
-        self.assertEqual(result.returncode == 0, valid)
+        self.assertEqual(result.returncode, 1 if valid else 2, result.stderr[:300])
         digest = run.digest(self.file.read_bytes())
         if valid:
             self.assertFalse(run.verify(self.root, self.meta, digest))  # valid receipt with product gaps
@@ -93,3 +93,7 @@ class Receipt(unittest.TestCase):
         for data in (image(1)[:-1], image(2)[:40], b"not PNG"):
             with self.assertRaises(ValueError):
                 run.png(data)
+
+
+if __name__ == "__main__":
+    unittest.main()

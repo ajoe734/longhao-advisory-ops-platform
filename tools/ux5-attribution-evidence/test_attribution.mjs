@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {mkdirSync, readFileSync, writeFileSync, copyFileSync} from "node:fs";
 import {join} from "node:path";
 import test from "node:test";
-import {assess,hash,names,plan,rebuild,verify} from "./attribution.mjs";
+import {assess,hash,names,plan,rebuild,verify,report} from "./attribution.mjs";
 
 const actor="00000000-0000-4000-8000-000000000001";
 const role="sales-supervisor";
@@ -37,7 +37,9 @@ function fixture(dir) {
       write(channel+"/"+scene+".json",{meta,channel,...t});
     }
   }
-  write("receipt.json",rebuild(dir,meta));
+  const receipt=rebuild(dir,meta);
+  write("receipt.json",receipt);
+  writeFileSync(join(dir,"report.md"),report(receipt));
   verify(dir,meta);
 }
 if(process.argv[2]==="fixture") fixture(process.argv[3]);

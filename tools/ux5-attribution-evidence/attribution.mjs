@@ -314,7 +314,10 @@ export function assess(item,t) {
 const target = {os:"win32",channels:["chrome","msedge"],width:1440,height:900,locale:"zh-TW",zone:"Asia/Taipei"};
 const product = "72ec973a42b4e3a4f9af4533e1ce490bb896a286";
 export function summarize(traces) {
-  const results = plan.map(item=>assess(item,traces[item.scene]));
+  const results = plan.map(item=>{
+    const t=traces[item.scene];
+    return {...assess(item,t),trace:item.scene+".json",pictures:t.shots.map(s=>s.file)};
+  });
   const count = status=>results.filter(x=>x.status===status).length;
   const totals = {total:results.length,executed:count("passed")+count("failed"),
     passed:count("passed"),failed:count("failed"),not_run:count("not_run")};
@@ -362,6 +365,7 @@ export function rebuild(root,meta) {
 export function verify(root,meta) {
   const expected = rebuild(root,meta);
   assert.ok(same(read(join(root,"receipt.json")),expected),"收據與原件重算不符");
+  assert.equal(readFileSync(join(root,"report.md"),"utf8"),report(expected));
   return expected;
 }
 
@@ -671,6 +675,20 @@ async function exercise(browser,python,dir,t) {
 }
 function articleFor(page) {return page.locator('article[aria-label="規則 v2"]');}
 
+export function report(receipt) {
+  const {product,tool,run,attempt}=receipt.meta;
+  const lines=["# UC-12 / S12", "", "產品 "+product, "工具 "+tool, "Run "+run+" / attempt "+attempt];
+  for(const [channel,{totals:t,results,toolErrors}] of Object.entries(receipt.channels)) {
+    lines.push("", "## "+channel, "", "實跑 "+t.executed+"/"+t.total+"，通過 "+t.passed+"，失敗 "+t.failed+
+      "，未跑 "+t.not_run+"，工具異常情境 "+toolErrors.length, "",
+      "| 項目 | 結果 | 原因 | HTTP 與畫面 | 原圖 |", "|---|---|---|---|---|");
+    const link=file=>"["+file+"]("+channel+"/"+file+")";
+    for(const r of results) lines.push("| "+[r.id,r.status,r.reason.replaceAll("|","／").replaceAll("\n"," "),
+      link(r.trace),r.pictures.map(link).join(" ")].join(" | ")+" |");
+  }
+  return lines.join("\n")+"\n";
+}
+
 async function collect(root,python) {
   assert.equal(process.platform,"win32");
   assert.equal(process.env.GITHUB_ACTIONS,"true");
@@ -695,10 +713,14 @@ async function collect(root,python) {
       }
     } catch(e) {
       write(join(dir,"failure.json"),{meta,error:String(e)});
+      console.error(channel,String(e));
+      for(const scene of names) if(!readdirSync(dir).includes(scene+".json"))
+        write(join(dir,scene+".json"),{meta,channel,scene,shots:[],calls:[],error:String(e)});
     } finally {await browser?.close();}
   }
   const receipt=rebuild(root,meta);
   write(join(root,"receipt.json"),receipt);
+  writeFileSync(join(root,"report.md"),report(receipt));
   for(const channel of target.channels) console.log(channel,receipt.channels[channel].totals);
 }
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
@@ -706,7 +728,13 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
   if(action==="collect") await collect(root,arg);
   else {
     assert.equal(action,"verify");
-    assert.equal(hash(readFileSync(join(root,"receipt.json"))),process.argv[5],"缺少或不符本輪主控台摘要");
-    verify(root,JSON.parse(arg));
+    try {
+      assert.equal(hash(readFileSync(join(root,"receipt.json"))),process.argv[5],"缺少或不符本輪主控台摘要");
+      const {channels}=verify(root,JSON.parse(arg));
+      if(Object.values(channels).some(x=>x.totals.total!==x.totals.passed)) process.exitCode=1;
+    } catch(e) {
+      console.error(String(e).slice(0,500));
+      process.exitCode=2;
+    }
   }
 }
