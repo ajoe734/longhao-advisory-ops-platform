@@ -3157,8 +3157,8 @@ JOURNEYS = {
     "E2E-03": ("registration", "opportunity", "subscription", "revenue", "matching", "isolation", "refund", "contribution"),
     "E2E-04": ("registration", "subscription", "matching", "isolation", "advice_request", "research", "signature",
                "delivery", "annual", "service", "advisory", "complaint"),
-    "E2E-05": ("registration", "opportunity", "subscription", "revenue", "matching", "isolation", "refund",
-               "termination", "dispute"),
+    "E2E-05": ("registration", "opportunity", "subscription", "duplicate_charge", "revenue", "matching",
+               "isolation", "refund", "termination", "dispute"),
     "E2E-06": ("registration", "subscription", "matching", "isolation", "research", "signature", "delivery",
                "screening", "control", "material", "departure", "audit"),
     "E2E-07": ("registration", "opportunity", "subscription", "revenue", "matching", "isolation", "research", "signature",
@@ -3233,6 +3233,10 @@ HTTP_PLAN = {
         post("payment-adapter"), post("payment-adapter"), get("member-a"),
         get("sales", 403, "subscription_access_denied"), get("contract-operator"), get("contract-operator"),
         get("finance-operator"), post("finance-operator", 409, "invoice_not_payable"),
+    ),
+    "duplicate_charge": (
+        post("finance-operator"), post("finance-operator", 409, "duplicate_payment_unverified"),
+        get("finance-checker"), get("contract-operator"),
     ),
     "revenue": (
         post("sales-supervisor"), post("sales-supervisor-2"), get("sales-supervisor"),
@@ -3550,6 +3554,7 @@ NODE_EFFECTS = {
     "opportunity": effects(dict(M10=18), {"M10.opportunities": 6},
                            M10={"crm.opportunity_changed": 9, "crm.source_generation_recorded": 1}),
     "subscription": effects(CHECKOUT_AUDITS, CHECKOUT_RECORDS, **CHECKOUT_EVENTS),
+    "duplicate_charge": effects(dict(M02=1, M14=3)),
     "revenue": effects(
         dict(M01=1, M10=5, M11=4, M12=11, M13=1, M14=4),
         {"M10.conversions": 1, "M12.runs": 1, "M12.entries": 3, "M12.payout_batches": 1,
@@ -4463,13 +4468,51 @@ class JourneyEvidence:
                 Decimal(self.rows("/webhooks/refunds")[0]["request"]["amount"]["amount"]) == 1200,
                 "termination changed unrelated rights or unbalanced refund")
 
-    def dispute(self):
+    def check_duplicate_request(self, *, full):
         payment = self.ids["payment"]
-        rejected, = self.rows("/finance/refunds")
+        trace_path = f"/finance/payments/{payment}/trace"
+        source, = [row["body"] for row in self.nodes["subscription"]["http"]
+                   if row["path"] == trace_path and row["body"].get("payment_state") == "paid"]
+        invoice = source["invoice"]
+        line, = invoice["lines"]
+        preview, rejected = self.node["http"][:2]
+        draft, result = preview["request"], preview["body"]
+        zero = dict(amount="0", currency="TWD")
+        amount = invoice["total_amount"] if full else dict(amount="1", currency="TWD")
+        allocation = dict(invoice_line_ref=line["invoice_line_id"], recognition_id=None,
+                          unearned_amount=line["untaxed_service_amount"] if full else amount,
+                          earned_reversal_amount=zero, tax_adjustment_amount=line["tax_amount"] if full else zero)
+        require(preview["path"] == "/finance/refunds/preview" and rejected["path"] == "/finance/refunds"
+                and preview["key"] != rejected["key"] and draft["reason_code"] == "duplicate_charge"
+                and draft["customer_id"] == result["customer_id"] == self.ids["customer"]
+                and draft["contract_id"] == result["contract_id"] == self.ids["contract"]
+                and draft["original_payment_id"] == result["original_payment_id"] == payment
+                and result["invoice_id"] == invoice["id"] and result["invoice_number"] == source["invoice_number"]
+                and draft["requested_amount"] == result["requested_amount"] == amount
+                and draft["allocations"] == result["allocations"] == [allocation]
+                and draft["calculation_policy_version"] == result["calculation_policy_version"]
+                and result["preview_sha256"] == canonical({k: v for k, v in result.items() if k != "preview_sha256"})
+                and rejected["request"] == dict(draft, preview_sha256=result["preview_sha256"]),
+                "wrong duplicate payment, allocation or preview")
+        if full:
+            rights = f'/customers/{self.ids["customer"]}/entitlements'
+            prior, = [r["body"]["items"] for r in self.nodes["subscription"]["http"] if r["path"] == rights]
+            require(source["original_payment"] == result["available_payment_amount"] == amount
+                    and source["refunded"] == zero and source["recognitions"] == []
+                    and same(self.one(trace_path)["body"], source)
+                    and len(prior) == 1 and prior[0]["state"] == "active"
+                    and prior[0]["contract_id"] == self.ids["contract"] and prior[0]["customer_id"] == self.ids["customer"]
+                    and same(self.one(rights)["body"]["items"], prior),
+                    "duplicate check changed original payment or service")
+
+    def duplicate_charge(self):
+        self.check_duplicate_request(full=True)
+
+    def dispute(self):
+        self.check_duplicate_request(full=False)
+        payment = self.ids["payment"]
         first, again = self.rows("/webhooks/payments")
-        require(rejected["request"]["reason_code"] == "duplicate_charge" and rejected["status"] == 409
-                and rejected["body"]["code"] == "duplicate_payment_unverified"
-                and first["request"] == again["request"] and first["request"]["payment_intent_id"] == payment
+        require(first["request"] == again["request"] and first["request"]["payment_intent_id"] == payment
                 and first["request"]["status"] == "disputed" and first["body"]["status"] == "accepted"
                 and again["body"]["status"] == "duplicate"
                 and self.one(f"/finance/payments/{payment}/trace")["body"]["payment_state"] == "disputed"
@@ -4682,6 +4725,8 @@ def apply_journeys(folder, context, cases, commands, problem):
                 row.update(result="FAIL" if node["http"] else "BLOCKED", reason=violations[name])
                 if node["http"]:
                     failed.append(name + " " + violations[name])
+            elif name == "duplicate_charge" and node["http"][1]["body"]["code"] == "duplicate_payment_unverified":
+                row.update(result="BLOCKED", reason="UX5-REFUND: no historical double capture through the synthetic HTTP provider")
         require(key in views or any(n["result"] != "PASS" for n in case["nodes"]), "missing browser subject")
         if world["failures"]:
             failed.append("synthetic event relay failed")
@@ -4696,10 +4741,6 @@ def apply_journeys(folder, context, cases, commands, problem):
             workspace = world["nodes"]["opportunity"]["http"][-1]
             if workspace["status"] == 404 or not workspace["body"].get("quote"):
                 blockers.append(f"UX5-PRICING: no authoritative quote at {workspace['path']} ({workspace['status']})")
-        if key == "E2E-05" and "dispute" not in violations:
-            rejected, = [r for r in world["nodes"]["dispute"]["http"] if r["path"] == "/finance/refunds"]
-            if rejected["body"]["code"] == "duplicate_payment_unverified":
-                blockers.append("UX5-REFUND: no historical double capture through the synthetic HTTP provider")
         if key == "E2E-07" and context["persistence_mode"] == "memory":
             blockers.append("UX5-OPS: memory fixture cannot prove cross-process restart or outstanding website notices")
         result = "FAIL" if failed else "BLOCKED" if blockers else "PASS"

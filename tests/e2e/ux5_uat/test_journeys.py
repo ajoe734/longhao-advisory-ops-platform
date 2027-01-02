@@ -174,7 +174,8 @@ def test_shared_journeys(sample):
     for case in report["cases"]:
         if case["case_id"] in selected:
             assert [r["name"] for r in case["nodes"]] == list(receipt.JOURNEYS[case["case_id"]])
-            assert all(r["exchanges"] and r["result"] == "PASS" for r in case["nodes"])
+            assert all(r["exchanges"] and r["result"] == ("BLOCKED" if r["name"] == "duplicate_charge" else "PASS")
+                       for r in case["nodes"])
             assert receipt.CHALLENGES.keys() & set(receipt.JOURNEYS[case["case_id"]])
     assert not receipt.refund_chain(["E2E-05"])
     assert not receipt.journey_nodes(receipt.REFUND_CHAIN)
@@ -207,6 +208,61 @@ def reseal(world):
     for key, node in world["nodes"].items():
         node.pop("digest")
         node["digest"] = receipt.canonical([world["binding"], key, node])
+
+
+def test_duplicate_requires_full_invoice_and_preserves_service(sample):
+    folder = sample[0]
+    world = receipt.decode((folder / "journeys-world.json").read_bytes())
+    nodes = world["nodes"]
+    payment = world["ids"]["payment"]
+    trace, = [r["body"] for r in nodes["subscription"]["http"]
+              if r["path"] == f"/finance/payments/{payment}/trace" and r["body"].get("payment_state") == "paid"]
+    attempts = [r for node in nodes.values() for r in node["http"]
+                if r["path"] == "/finance/refunds" and r["request"]["reason_code"] == "duplicate_charge"]
+    assert [r["request"]["requested_amount"]["amount"] for r in attempts] == [trace["original_payment"]["amount"], "1"]
+    assert all(r["status"] == 409 and r["body"]["code"] == "duplicate_payment_unverified" for r in attempts)
+    node = nodes["duplicate_charge"]
+    assert node["http"][2]["body"] == trace
+    assert [r["state"] for r in node["http"][3]["body"]["items"]] == ["active"]
+    assert all(node["before"][k] == node["after"][k] for k in node["before"] if not k.endswith(".audit_events"))
+    report = validate(*sample)
+    case, = [r for r in report["cases"] if r["case_id"] == "E2E-05"]
+    assert case["result"] == "BLOCKED" and report["exit_code"] == 2
+    assert [r["name"] for r in case["nodes"] if r["result"] == "BLOCKED"] == ["duplicate_charge"]
+    assert "UX5-REFUND" in case["reason"]
+
+
+@pytest.mark.parametrize("name", ["duplicate_charge", "dispute"])
+@pytest.mark.parametrize("fault", ["payment", "contract", "customer", "preview", "line", "amount", "tax"])
+def test_duplicate_rejects_wrong_source(sample, name, fault):
+    folder, ctx, *_ = sample
+    path = folder / "journeys-world.json"
+    world = receipt.decode(path.read_bytes())
+    preview, rejected = world["nodes"][name]["http"][:2]
+    draft = preview["request"]
+    if fault in ("payment", "contract", "customer"):
+        field = {"payment": "original_payment_id", "contract": "contract_id", "customer": "customer_id"}[fault]
+        draft[field] = world["ids"]["other_payment" if fault == "payment" else "second"]
+    elif fault == "preview":
+        rejected["request"]["preview_sha256"] = "0" * 64
+    elif fault == "line":
+        draft["allocations"][0]["invoice_line_ref"] = world["ids"]["second"]
+    elif fault == "amount":
+        draft["requested_amount"]["amount"] = "2"
+    else:
+        draft["allocations"][0]["tax_adjustment_amount"]["amount"] = "1"
+    if fault != "preview":
+        # Change the preview and the submission together, with a fresh digest.
+        result = preview["body"]
+        result.update({k: v for k, v in draft.items() if k in result})
+        result.pop("preview_sha256")
+        result["preview_sha256"] = receipt.canonical(result)
+        rejected["request"].update(draft, preview_sha256=result["preview_sha256"])
+    reseal(world)
+    assert name in receipt.journey_checks(ctx, world)
+    write_json(path, world)
+    with pytest.raises(ValueError, match="journey validation differs"):
+        validate(*sample)
 
 
 @pytest.mark.parametrize("change", [

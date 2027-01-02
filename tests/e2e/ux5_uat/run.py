@@ -2300,6 +2300,26 @@ class JourneyWorld:
         self.ids.update(contract=self.primary["contract_id"], payment=self.primary["payment_id"],
                         application=self.primary["application_id"])
 
+    def reject_duplicate(self, amount, unearned, tax):
+        from qa.test_ux_v4_finance import refund_body
+
+        body = refund_body(self.s, self.primary, amount, unearned=unearned, tax=tax)
+        body["reason_code"] = "duplicate_charge"
+        preview = self.s.call("finance-operator", "POST", "/finance/refunds/preview", body)
+        self.s.call("finance-operator", "POST", "/finance/refunds",
+                    dict(body, preview_sha256=preview.body["preview_sha256"]), expect=(409,))
+
+    def duplicate_charge(self):
+        # Before recognition or partial refunds, a full unearned request can
+        # fail specifically for lack of a second capture on this invoice.
+        path = f'/finance/payments/{self.ids["payment"]}/trace'
+        trace = next(row["body"] for row in reversed(self.nodes["subscription"]["http"]) if row["path"] == path)
+        invoice = trace["invoice"]
+        self.reject_duplicate(trace["original_payment"]["amount"], invoice["untaxed_service_amount"]["amount"],
+                              invoice["tax_amount"]["amount"])
+        self.s.call("finance-checker", "GET", path)
+        self.s.call("contract-operator", "GET", f'/customers/{self.ids["customer"]}/entitlements')
+
     def matching(self):
         from qa.test_ux_v4_decision import event_from
 
@@ -2767,14 +2787,8 @@ class JourneyWorld:
         s.call(actor, "GET", rights)
 
     def dispute(self):
-        from qa.test_ux_v4_finance import refund_body
-
         s = self.s
-        body = refund_body(s, self.primary, 1, unearned=1)
-        body["reason_code"] = "duplicate_charge"
-        preview = s.call("finance-operator", "POST", "/finance/refunds/preview", body)
-        s.call("finance-operator", "POST", "/finance/refunds", dict(body, preview_sha256=preview.body["preview_sha256"]),
-               expect=(409,))
+        self.reject_duplicate(1, 1, 0)
         callback = next(r["request"] for r in self.nodes["subscription"]["http"] if r["path"] == "/webhooks/payments")
         disputed = dict(callback, event_id=str(uuid4()), status="disputed", evidence_asset_id=s.asset("爭議").asset_id)
         for _ in range(2):
