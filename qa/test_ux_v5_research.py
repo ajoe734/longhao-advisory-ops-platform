@@ -981,6 +981,39 @@ def test_expiry_after_lookup(desk, monkeypatch, race):
     assert desk.count() == (2 if ordinary else 1, 0, 0)
 
 
+def test_uc06_c_answered_issues_return_to_the_raising_duty(desk):
+    from tests.modules.research.test_ux5_review_subflow_behavior import judge, step
+
+    client = desk.client
+    decision = decision_handoff(client)
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    draft = upload(client, path, workspace(client, path), "合成研究稿", instrument=decision["event"]["instrument"]["instrument_code"])
+    assert draft.status_code == 201, draft.text
+    returned = judge(client, path, draft.json()["versions"][0], "request_evidence", key="uc06-c-duty", issues=[
+        {"category": "source", "description": "缺少來源", "responsible_role": "research_ops"},
+        {"category": "risk", "description": "缺少風險說明", "responsible_role": "analyst"},
+    ])
+    assert returned.status_code == 201, returned.text
+    first, last = returned.json()["open_issues"]
+    partial = step(client, path, "issue-responses", {"responses": [{"issue_id": first["id"], "response": "見年報"}]})
+    assert partial.status_code == 201, partial.text
+    assert [row["state"] for row in partial.json()["open_issues"]] == ["answered", "open"]
+    assert partial.json()["stage"] == "source_insufficient"
+    assert "respond_issues" in partial.json()["allowed_actions"]
+    assert "resolve_issues" not in partial.json()["allowed_actions"]
+
+    body = {"responses": [{"issue_id": last["id"], "response": "見風險附註"}]}
+    answered = step(client, path, "issue-responses", body, snapshot=partial)
+    assert answered.status_code == 201, answered.text
+    for actor, can_resolve in (("analyst", False), ("analyst-reviewer", True), ("compliance-reviewer", False)):
+        view = matches(workspace(client, path, actor=actor).json(), "ResearchWorkbench")
+        assert [(row["state"], row["raised_as"]) for row in view["open_issues"]] == [("answered", "professional")] * 2
+        assert "respond_issues" not in view["allowed_actions"]
+        assert ("resolve_issues" in view["allowed_actions"]) is can_resolve
+        assert view["stage"] == answered.json()["stage"] == "review_required"
+    assert step(client, path, "issue-responses", body).status_code == 409
+
+
 def test_analyst_adjudicates_existing_report(desk):
     from tests.modules.research.test_ux5_review_subflow_behavior import step
 
@@ -995,6 +1028,10 @@ def test_analyst_adjudicates_existing_report(desk):
         reply = step(desk.client, path, "issue-responses", {"responses": [{"issue_id": key, "response": "補件說明"}]})
         assert reply.status_code == 201
         assert "resolve_issues" in reply.json()["allowed_actions"]
+        assert "respond_issues" not in reply.json()["allowed_actions"]
+        assert reply.json()["stage"] == "review_required"
+        assert reply.json()["open_issues"][0]["raised_as"] == "analyst"
+        assert "resolve_issues" not in workspace(desk.client, path, actor="analyst-reviewer").json()["allowed_actions"]
         assert desk.sign(version).status_code == 409
         assert step(desk.client, path, "issue-resolutions", body, snapshot=before).status_code == 412
         assert step(desk.client, path, "issue-resolutions", body, actor="analyst-reviewer").status_code == 409

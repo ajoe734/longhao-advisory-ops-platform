@@ -67,6 +67,7 @@ async function mount(t, first, answer = () => Response.json(workspace(), { heade
   return server;
 }
 const page = () => document.body.textContent;
+const brief = () => Object.fromEntries([...document.querySelectorAll(".research-brief div")].map(row => [row.firstChild.textContent, row.lastChild.textContent]));
 const button = text => [...document.querySelectorAll("button")].find(b => b.textContent === text);
 const labelled = text => [...document.querySelectorAll("label")].find(l => l.textContent.startsWith(text))?.querySelector("input, select, textarea");
 const settle = () => act(async () => { await new Promise(done => setTimeout(done)); });
@@ -86,9 +87,9 @@ async function type(target, value) {
 
 test("the page opens with object, state, owner, next step, deadline and data time", async t => {
   await mount(t, workspace());
-  const brief = Object.fromEntries([...document.querySelectorAll(".research-brief div")].map(row => [row.firstChild.textContent, row.lastChild.textContent]));
-  assert.deepEqual(Object.keys(brief), ["物件", "狀態", "負責人", "下一步", "期限", "資料時點"]);
-  assert.deepEqual([brief["物件"], brief["狀態"], brief["負責人"], brief["期限"]], ["合成研究 v1", "需第二覆核", "指定覆核人", "尚未核定"]);
+  const summary = brief();
+  assert.deepEqual(Object.keys(summary), ["物件", "狀態", "負責人", "下一步", "期限", "資料時點"]);
+  assert.deepEqual([summary["物件"], summary["狀態"], summary["負責人"], summary["期限"]], ["合成研究 v1", "需第二覆核", "指定覆核人", "尚未核定"]);
   assert.match(page(), /方向與理由增持 · 合成決策理由/);
 });
 
@@ -106,6 +107,7 @@ test("UC-06-C sends the answers only when every open issue has one", async t => 
   const answered = issue("風險說明", { state: "answered" });
   const server = await mount(t, workspace({ stage: "source_insufficient", allowed_actions: ["respond_issues"], open_issues: [issue("來源"), issue("假設"), answered], resolved_issues: [issue("舊問題", { state: "resolved" })] }));
   assert.match(page(), /退修問題（未解決 3，已解決 1）/);
+  assert.deepEqual([brief().狀態, brief().負責人, brief().下一步], ["來源不足", "承辦分析師", "逐項回覆退修問題"]);
   const fields = document.querySelectorAll(".research-issues textarea");
   assert.equal(fields.length, 2);
   await type(fields[0], "見第 2 頁");
@@ -117,7 +119,11 @@ test("UC-06-C sends the answers only when every open issue has one", async t => 
 
 test("UC-06-C a reviewer confirms each answered issue, or returns the same one again", async t => {
   const own = issue("現金流依據", { state: "answered" }), other = issue("法遵文字", { raised_as: "compliance", state: "answered" });
-  const server = await mount(t, workspace({ allowed_reviews: ["professional"], open_issues: [own, other] }));
+  const server = await mount(t, workspace({ allowed_actions: ["resolve_issues"], allowed_reviews: ["professional"], open_issues: [own, other] }));
+  assert.equal(brief().狀態, "已回覆，待原提出職務確認");
+  assert.equal(brief().負責人, "專業覆核、法遵覆核");
+  assert.match(brief().下一步, /確認.*退回/);
+  assert.ok(!button("送回覆核"));
   await type(labelled("覆核結果"), "approve");
   assert.ok(button("送出覆核").disabled);
   assert.match(page(), /問題未逐項解決前不能確認/);
@@ -170,6 +176,8 @@ test("UC-06-C-E02 not adopting names the consequence, can be cancelled, and ends
   await click(button("不採用並結束研究"));
   assert.deepEqual(server.posts[0].body, { reason: "決策已失效" });
   assert.match(page(), /不採用.*停止 1 個未簽署版本，沒有發布.*理由：決策已失效/);
+  assert.doesNotMatch(page(), /此版可編修及覆核/);
+  assert.deepEqual([brief().狀態, brief().負責人, brief().下一步], ["已結束", "無", "無待辦"]);
   assert.equal(document.querySelector('a[href*="decision-inbox"]').getAttribute("href"), "#/research/candidates/decision-inbox?case=decision");
   assert.ok(!button("送出覆核") && !button("不採用並結束研究") && !button("上傳並建立新版本"));
 });
@@ -296,8 +304,10 @@ test("S06.2 private content is refused by place, and the draft and summary stay"
 
 for (const resolve of [true, false]) test("analyst adjudicates a reply on an existing report: " + resolve, async t => {
   const own = issue("來源", { raised_as: "analyst", state: "answered", responsible_role: "research_ops" });
-  const server = await mount(t, workspace({ allowed_upload: true, stage: "source_insufficient",
+  const server = await mount(t, workspace({ allowed_upload: true, stage: "review_required",
     allowed_actions: ["resolve_issues", "return_to_source"], open_issues: [own, issue("其他", { state: "answered" })] }));
+  assert.equal(brief().負責人, "承辦分析師、專業覆核");
+  assert.match(brief().下一步, /確認.*退回/);
   const fields = document.querySelectorAll(".research-issues textarea");
   assert.equal(fields.length, 1);
   assert.ok(button("確認本題已解決").disabled);
@@ -329,6 +339,7 @@ test("UC-06-C historical preview cannot change the current case, even with stale
     allowed_actions: ["return_to_source", "not_adopt", "respond_issues"], open_issues: [issue("來源")],
   }));
   assert.match(page(), /目前檢視歷史版本/);
+  assert.doesNotMatch(page(), /此版可編修及覆核/);
   assert.ok(!button("要求補充") && !button("不採用並結束研究"));
   assert.equal(document.querySelectorAll(".research-issues textarea").length, 0);
   assert.deepEqual(server.posts, []);
@@ -343,8 +354,10 @@ test("UC-06-C historical preview cannot change the current case, even with stale
 test("UC-06-C returns the same unanswered concern before adopting a source", async t => {
   const own = issue("營收", { raised_as: "analyst", state: "answered", version_id: null, version_number: null });
   const server = await mount(t, workspace({ report: null, versions: [], selected_version_id: null,
-    stage: "source_insufficient", allowed_upload: true, allowed_actions: ["resolve_issues", "return_to_source"],
-    open_issues: [own, issue("他人", { state: "answered" })] }));
+    stage: "review_required", allowed_upload: true, allowed_actions: ["resolve_issues", "return_to_source"],
+    open_issues: [own] }));
+  assert.deepEqual([brief().狀態, brief().負責人], ["已回覆，待原提出職務確認", "承辦分析師"]);
+  assert.match(brief().下一步, /確認.*退回/);
   const choices = labelled("對應問題");
   assert.deepEqual([...choices.options].map(option => option.value), ["", "營收"]);
   await type(choices, "營收");
