@@ -225,7 +225,7 @@ export function assess(item,t) {
       unchanged(a) && textAt(shots[1],"目前沒有可承接的業務","待派 6") && last(source,manager,"probe").decisions.length===0);
     check("同六筆恢復並只派一次",()=>[a,b].every(r=>r.path===source+"/generations" && r.via==="ui" &&
       r.role===manager && r.match==='"1"' && body(r).number===1) && b.status===201 && a.key!==b.key && noAward(b) &&
-      visible("已處理 6 筆，分派 6 筆") && new Set(response(b).decisions.map(r=>r.opportunity_id)).size===6 &&
+      visible("已處理 6 筆，分派 6 筆。","已分派 6 筆") && new Set(response(b).decisions.map(r=>r.opportunity_id)).size===6 &&
       same(last(source,manager,"probe").preview.map(x=>x.signal_id),response(b).decisions.map(x=>x.signal_id)) &&
       last(source+"/cohorts",manager,"probe").cohorts[0].assigned===6);
   } else if (mode==="sample" || mode==="schedule") {
@@ -278,7 +278,7 @@ export function assess(item,t) {
   } else if (mode==="assign") {
     check("六筆唯一分派",()=>posts.length===1 && a.via==="ui" && a.path===source+"/generations" &&
       a.role===manager && a.status===201 && a.match==='"1"' && body(a).number===1 &&
-      visible("已處理 6 筆，分派 6 筆") && noAward(a) && response(a).decisions.length===6 &&
+      visible("已處理 6 筆，分派 6 筆。","已分派 6 筆") && noAward(a) && response(a).decisions.length===6 &&
       new Set(response(a).decisions.map(r=>r.opportunity_id)).size===6 &&
       response(a).decisions.every(r=>uuid(r.owner_id) && uuid(r.opportunity_id) && r.rule_number===1 && r.assigned_at));
     check("批次零成交讀回",()=>calls.indexOf(a)<shot.through && calls.indexOf(reads(source+"/cohorts",manager,"probe").at(-1))>calls.indexOf(a) && last(source+"/cohorts",manager,"probe").cohorts.some(r=>
@@ -495,10 +495,14 @@ async function exercise(browser,python,dir,t) {
       }
       if(scene==="assign" || scene==="capacity") {
         await click(area,"產生名單並公平分派");
-        await see(area,"已處理 6 筆，分派 6 筆。");
-        await see(area,"已分派 6 筆");
-        await capture(page,"已處理 6 筆，分派 6 筆。");
-        await probe(manager,source+"/cohorts");
+        // SourceBoard renders the status immediately before the list, not inside it.
+        try {
+          await page.getByText("已處理 6 筆，分派 6 筆。",{exact:true}).waitFor();
+          await see(area,"已分派 6 筆");
+          await capture(page,"已處理 6 筆，分派 6 筆。");
+        } finally {
+          await probe(manager,source+"/cohorts");
+        }
       }
     } else if(scene==="denied" || scene==="tenant") {
       await capture(page,scene==="tenant"?"此機會不存在":"此資源超出你的授權範圍");

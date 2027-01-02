@@ -66,3 +66,7 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 - assign-1、capacity-2 的「已處理」誤中排除條件。改等完整筆數回條及已分派數。deal-2 與 coverage-1 原圖仍在送出，改等申辦查核或預演結果。主管預演實收 403，交母卡核權限，不替換操作者。
 - claim-1 原圖仍在處理，實際 reload 保留同列 claimed v2。新版等待原客戶列 claimed、不可再領、同一勝方及版本遞增。race-2 實回 stale_version 而無更新引導，保留提示斷言。
 - 新工具另跑同庫 PR。不得用重算舊原件的數字交付新版。最終兩 SHA、每瀏覽器實跑、失敗及未跑數由同版 report、PR 與派工紀錄接回。
+
+### 分派回條範圍
+
+[工具 d64a5228d736736c58de0f6efc049754bbfb0d52，run 53233418803 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53233418803/artifacts/18439074813) 收據 `43c51bdd6a7668905c4bab6fd7d4b4e857dd669c3feee426baaba2dd59a4ff08`。各 94/95，16 過、78 敗、1 未跑，65 張原圖。兩端 assign.json 與 capacity.json 的 failure 均顯示範圍錯誤。assign-1、capacity-2 的頁面已有「已處理 6 筆，分派 6 筆。」與「已分派 6 筆」，但 SourceWorkbench.tsx 的 SourceBoard 將前者放在機會來源清單的前一個兄弟元素。改以整頁精確尋找回條，清單內另外驗筆數，即使 UI 失敗也在 finally 查 cohort。重跑須核對 A-E02、S12.1-action-2、S12.1-state-2、probe-assign 及分派後零成交。
