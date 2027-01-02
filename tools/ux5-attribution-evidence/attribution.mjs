@@ -77,6 +77,13 @@ function locationFor(scene,f) {
   return [scene==="schedule"?"sales-supervisor-2":manager,board];
 }
 const uuid = value => typeof value==="string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(value);
+// FetchM12Api uses viewState.newIdempotencyKey, unlike the UUID suffix
+// used by the CRM source command and the direct synthetic probes.
+function commandKey(call) {
+  if(call.via==="ui" && call.path.startsWith("/api/v1/commissions/"))
+    return /^m12-[0-9a-f]{32}$/.test(call.key);
+  return uuid(call.key?.split(":").at(-1));
+}
 const response = call => JSON.parse(call.raw);
 const body = call => JSON.parse(call.body);
 const unchanged = call => same(call.before,call.after);
@@ -136,14 +143,15 @@ export function assess(item,t,traces={}) {
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
     s.through>0 && s.through<=calls.length));
   check("原生瀏覽器繁中驗證訊息",()=>shots.every(s=>/請.*(填|輸入)/.test(s.nativeMessage)));
-  check("日期欄原生格式無英文月日或 AM/PM",()=>shots.every(s=>!s.dateControl ||
-    (s.nativeDate?.length && !s.nativeDate.some(x=>/^(mm|dd|yyyy|am|pm)$/i.test(x.trim())))));
+  const dateLimits=shots.filter(s=>s.dateControl && (!s.nativeDate?.length ||
+    s.nativeDate.some(x=>/^(mm|dd|yyyy|am|pm)$/i.test(x.trim()))));
+  check("原生日期欄繁中核對"+(dateLimits.length?"未通過 "+dateLimits.map(s=>s.file).join("、"):""),()=>!dateLimits.length);
   check("畫面 HTTP 與身分",()=>ui.some(c=>c.role===role) && calls.every(c=>uuid(c.actor) &&
     (c.role===manager || c.role==="sales-supervisor-2" ? c.roles.includes("sales_supervisor") :
       !["sales","sales-2","other-tenant"].includes(c.role) || c.roles.includes("sales")) &&
     t.people.some(p=>p.key===c.role && p.actor_id===c.actor && same(p.roles,c.roles) && c.roles.length) &&
     Number.isInteger(c.status) && typeof c.raw==="string" && c.headers));
-  check("寫入原件與副作用快照",()=>posts.every(c=>uuid(c.key?.split(":").at(-1)) &&
+  check("寫入原件與副作用快照",()=>posts.every(c=>commandKey(c) &&
     (c.match || ["/api/v1/ownership/pool-evaluations","/api/v1/commissions/adjustments","/api/v1/commissions/previews"].includes(c.path)) && body(c) &&
     ["M10","M11","M12","inbox","conversions"].every(k=>[c.before,c.after].every(x=>/^[a-f0-9]{64}$/.test(x[k])))));
   check("畫面無例外",()=>!t.errors.length && !t.failure);
@@ -172,7 +180,7 @@ export function assess(item,t,traces={}) {
   const needsWrite=["unknown","assign","allocation","capacity","contact","takeover","miss","rule","schedule",
     "sample","payment","claim","race","simulation","todo","unearned","denied","tenant"];
   if(needsWrite.includes(mode) && !posts.length) return pending("未送出對應請求");
-  const blocked=why=>result("failed",role+" "+path+"，"+why+"。待核 "+expected);
+  const blocked=why=>result("failed",shot.role+" "+shot.path+"，"+why+"。待核 "+expected);
   if(!mode) {
     if(scene==="mature" && shots.some(s=>s.cohorts?.some(x=>x.open && x.links.length===6)) &&
        reads(source+"/cohorts").length) {
@@ -295,6 +303,9 @@ export function assess(item,t,traces={}) {
     const dispute=scene==="dispute";
     check("原案業務提出來源與事前活動",()=>a.role===f.seller && a.via==="ui" && a.status===201 &&
       a.path==="/api/v1"+detail(f)+"/conversion-claims" && body(a).application_id===f.application_id &&
+      a.match==='"'+response(reads(endpoint(f),f.seller)[0]).opportunity.version+'"' &&
+      response(a).opportunity_id===f.opportunity_id && body(a).contract_id===f.contract_service_id &&
+      new Set(posts.map(x=>x.key)).size===posts.length &&
       body(a).finance_transaction_ref===f.payment_id && body(a).sales_activity_ids.includes(f.activity_id) &&
       body(a).claimed_salesperson_id===a.actor && response(a).state==="claimed" &&
       response(reads(endpoint(f))[0]).conversion.allowed_actions.includes("decide_conversion") && textAt(shots[3],"已認領","送出裁定"));
@@ -305,7 +316,11 @@ export function assess(item,t,traces={}) {
       return r.via==="ui" && r.role===manager && r.actor!==a.actor && r.status===200 &&
         r.path==="/api/v1/crm/conversions/"+response(a).id+"/decision" && r.match==='"'+(i+1)+'"' &&
         body(r).decision===action && body(r).causality_evidence_asset_id===f.ruling.causality_evidence_asset_id &&
-        response(r).state===state && row.conversion.id===response(a).id && row.conversion.state===state &&
+        response(r).state===state && response(r).id===response(a).id && response(r).version===i+2 &&
+        response(r).finance_transaction_ref===f.payment_id && row.conversion.finance_transaction_ref===f.payment_id &&
+        row.conversion.id===response(a).id && row.conversion.state===state &&
+        calls.indexOf(r)<shots[i+4].through && shots[i+4].through<=calls.indexOf(reads(endpoint(f),manager,"probe")[i]) &&
+        response(reads(endpoint(f))[i]).conversion.allowed_actions.includes("decide_conversion") &&
         row.conversion.version===i+2 && r.before.M12===r.after.M12 && textAt(shots[i+4],i===0 && dispute?"有爭議":"已核准");
     }));
     check("歸屬與促成人",()=>last(endpoint(f)).opportunity.state==="converted" &&
@@ -315,7 +330,9 @@ export function assess(item,t,traces={}) {
       return old.items.length && old.items.every(x=>current.items.some(y=>y.id===x.id)) &&
         current.items.some(x=>x.salesperson_id===a.actor && x.state==="active") && visible("促成人","承辦");
     });
-    if(key==="S12.2-action-3") check("財會接收版本與交易來源",()=>posts.at(-1).before.inbox!==posts.at(-1).after.inbox);
+    if(key==="S12.2-action-3") check("財會收件及核准版本與交易來源",()=>posts.at(-1).before.inbox!==posts.at(-1).after.inbox &&
+      last(endpoint(f)).conversion.approved_salesperson_id===a.actor && last(endpoint(f)).conversion.version===3 &&
+      last(endpoint(f)).conversion.finance_transaction_ref===f.payment_id && visible("已核准","促成人"));
     else if(dispute) check("可見爭議計獎凍結",()=>textAt(shots[4],"凍結") && b.after.counts.entries===0);
   } else if(mode==="partial" || mode==="exclusion") {
     if(!a || !shots[2]) return pending("未展開排除或送分派");
@@ -1242,6 +1259,8 @@ export function report(receipt) {
     lines.push("", "## "+channel, "", "實跑 "+t.executed+"/"+t.total+"，通過 "+t.passed+"，失敗 "+t.failed+
       "，未跑 "+t.not_run+"，工具異常情境 "+toolErrors.length, "",
       "| 項目 | 結果 | 原因 | HTTP 與畫面 | 原圖 |", "|---|---|---|---|---|");
+    const dates=results.filter(r=>r.checks.some(c=>!c.ok && c.label.startsWith("原生日期欄"))).length;
+    if(dates) lines.splice(lines.length-2,0,"原生日期欄繁中未確認，涉及 "+dates+" 列。詳見 shots.nativeDate 與原圖。","");
     const link=file=>"["+file+"]("+channel+"/"+file+")";
     for(const r of results) lines.push("| "+[r.id,r.status,r.reason.replaceAll("|","／").replaceAll("\n"," "),
       r.evidence.map(x=>link(x.name+".json")).join(" "),r.pictures.map(link).join(" ")].join(" | ")+" |");

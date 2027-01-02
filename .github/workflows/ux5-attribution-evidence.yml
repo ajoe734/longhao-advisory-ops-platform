@@ -112,6 +112,13 @@ jobs:
             --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
             --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha256 "$digest" 2>&1 | tee verify.txt
           cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Mutate actual browser observations in memory
+        if: always() && steps.collect.outcome == 'success'
+        run: |
+          set -euo pipefail
+          for channel in chrome msedge; do
+            ATTRIBUTION_CAPTURE="evidence/$channel" node --test tool/tools/ux5-attribution-evidence/test_attribution.mjs
+          done
       - name: Check both checkouts after collection
         if: always()
         run: |

@@ -202,3 +202,68 @@ if(process.argv[2]!=="fixture") {
     assert.doesNotMatch(assess(item,t).reason,/缺少樣本不足/);
   });
 }
+
+// Re-evaluate real UI writes after collection, including scenes with independent
+// product failures. A failing locale or a missing prompt must not mask mutations.
+if(process.env.ATTRIBUTION_CAPTURE) {
+  const loadTrace=name=>JSON.parse(readFileSync(join(process.env.ATTRIBUTION_CAPTURE,name+".json")));
+  for(const scene of ["unknown","race","assign","capacity","payment","miss","contact","sample","schedule",
+    "outage","rule","interested","decline","entries","refund","dispute"]) {
+    test("本輪原件 "+scene+" 的角色、版本與副作用",()=>{
+      const trace=loadTrace(scene);
+      const item={id:"mutation-"+scene,expect:scene};
+      const evaluate=t=>assess(scene==="dispute"?plan.find(x=>x.id==="S12.2-action-3"):item,t);
+      const good=evaluate(trace);
+      const has=(r,label)=>r.checks.some(x=>x.label.includes(label) && x.ok);
+      assert.ok(has(good,"寫入原件"),good.reason);
+      if(scene==="outage") {
+        assert.equal(trace.shots.length,3);
+        trace.shots.shift();
+        assert.equal(evaluate(trace).status,"not_run");
+        return;
+      }
+      const writes=trace.calls.filter(c=>c.method==="POST");
+      assert.ok(writes.length);
+      for(const c of writes) {
+        const key=c.key;
+        c.key="m12-invalid";
+        assert.ok(!has(evaluate(trace),"寫入原件"));
+        c.key=key;
+        const role=c.role;
+        c.role="missing";
+        assert.ok(!has(evaluate(trace),"畫面 HTTP"));
+        c.role=role;
+        if(["entries","refund"].includes(scene)) {
+          c.key=ids[0];
+          assert.ok(!has(evaluate(trace),"寫入原件"));
+          c.key=key;
+          continue;
+        }
+        const valid=c.match;
+        c.match=null;
+        assert.ok(!has(evaluate(trace),"寫入原件"));
+        c.match=valid;
+        if(scene==="dispute") continue;
+        for(const name of ["M12","conversions"]) {
+          const saved=c.after[name];
+          c.after[name]="f".repeat(64);
+          const bad=evaluate(trace);
+          assert.ok(!has(bad,"每次寫入前後") && bad.status!=="passed");
+          if(scene==="payment") assert.ok(!has(bad,"不可提前核准"));
+          c.after[name]=saved;
+        }
+      }
+    });
+  }
+  test("本輪缺分支與改動裁定必須被拒",()=>{
+    for(const [id,missing] of [["UX5-UC-12-B-N01-2","interested"],["UX5-UC-12-B-N01-3","decline"],["S12.4-action-3","race"]]) {
+      const item=plan.find(x=>x.id===id),traces={interested:loadTrace("interested")};
+      delete traces[missing];
+      assert.equal(assess(item,loadTrace(item.scene),traces).status,"not_run");
+    }
+    const item=plan.find(x=>x.id==="S12.2-action-3"),trace=loadTrace("dispute");
+    const decided=trace.calls.filter(c=>c.method==="POST").at(-1);
+    decided.match='"1"';
+    assert.ok(assess(item,trace).checks.some(x=>x.label.includes("逐版裁定") && !x.ok));
+  });
+}

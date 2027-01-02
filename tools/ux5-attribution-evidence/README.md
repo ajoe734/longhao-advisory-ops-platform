@@ -96,3 +96,9 @@ Claude 首輪請依 report 每張核對字形、視口、遮擋、畫面意義�
 ### 退修檢查點
 
 工具 `545a909de1acaaa68811ec5609fb869abd399fc0` 的 [run 53265464015 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53265464015/artifacts/18451829285) 收據為 `3d1a63deb31814d9f686485a22a5f2c405d53f5645891814ed775816f443ff74`，兩端各 52/95、21 過、31 敗、43 未跑。audit 退出 2，release 等待清單不存在的客戶按鈕，改用 OwnershipTransfersScreen 的客戶 ID 查詢。excluded 的「負責」誤中抽屜後方表頭，改定位開啟的 dialog 內的事件 ID。correct 依 change_source_case 授權換主管。兩端 dispute.json 的主管裁定均有 200、200。promise_review 在正式活動 API 回 422 unsupported fields。兩端瀏覽器原生驗證訊息為繁中，Chrome coverage-1 顯示年／月／日及下午。較新版本需另核原生欄位及新原件。
+
+### 原生日期欄與 M12 鍵的重現
+
+工具 `c3210409ac98b4f8e0dd12e0ee37582eea1ba95f` 的 [run 53267026198 / 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53267026198/artifacts/18454020391) 已完成收證，收據 `92baec20dac9f7d6d886b813e6231d453437bc63cc66f7ae7c3161b5af1b7b6c`。每端 132 張，Chrome 89/95、26 過、63 敗、6 未跑，Edge 89/95、8 過、81 敗、6 未跑。兩端均已設 zh-TW，Edge 仍顯示 yyyy／月／dd。保留限制，不能認列繁中完成。六列未跑含成本、實績、跨來源、全體同步下降或預演受阻後的實際回收，不能計入實跑。
+
+該版把 [M12 newIdempotencyKey](../../apps/admin/src/features/commissions/viewState.ts) 的 m12- 加 32 位十六進位字元當作 UUID 核對。以 ATTRIBUTION_CAPTURE 指向解壓的 evidence/chrome 執行 node --test test_attribution.mjs，修正前 25 過、entries 及 refund 兩敗。改為只有 M12 的正式 UI 命令使用該格式，兩端分別重跑 27 過，保留錯鍵、角色、版本、分支及副作用反例。新 workflow 另用本輪原件逐端執行同一組記憶體突變，不改原圖及收據。最終版 SHA 及 run／attempt 以 PR #799 的同版證據連結與原件 revisions.txt 為準。
