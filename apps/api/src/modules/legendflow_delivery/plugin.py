@@ -10,8 +10,9 @@ fallback between the two modes.
 from __future__ import annotations
 
 from copy import copy
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest, utc_now
@@ -21,6 +22,7 @@ from modules.publication.audience import availability, resolve_signed_audience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
 from modules.research.artifacts import candidate_scope, signed_assets_intact
 
+from .composition import ScopedHistoryAuthority
 from .domain import ActorContext, DependencyUnavailableError
 from .http import create_fastapi_router
 from .ports import (
@@ -34,10 +36,11 @@ from .ports import (
     FakePublicationPort,
     FakePublicationRecipientPort,
     FakeReportAccessPort,
+    HistoryGrant,
     PublicationSnapshot,
     ReportEligibility,
 )
-from .repository import InMemoryRepository
+from .repository import InMemoryRepository, Scope
 from .service import LegendflowDeliveryService
 
 
@@ -355,6 +358,82 @@ class SyntheticReportEligibility:
         return modules["M02"].repository.read(current)
 
 
+class SyntheticHistorySources:
+    """Read live projections only in the explicitly synthetic platform."""
+
+    is_fake = True
+
+    def __init__(self, world, store, repository):
+        self.world = world
+        self.store = store
+        self.repository = repository
+
+    def ownership(self, tenant: str, customer: str):
+        crm = self.world.modules.get("M10")
+        if crm is None or tenant != self.world.tenant_id:
+            return None
+        return crm.repository.read(lambda state: state.ownership.get((tenant, customer)))
+
+    def self_reports(self, context: ActorContext, customer: str) -> dict[tuple[str, str], str] | None:
+        from modules.member_portfolio.outcomes import evaluate_execution
+        from modules.member_portfolio.ports import ExecutionTarget
+        from modules.member_portfolio.service import AGGREGATE, REPORTING, portfolio_ref
+        from modules.member_portfolio.synthetic import SyntheticMemberEligibility
+
+        tenant, subject = UUID(context.tenant_id), UUID(customer)
+        reader = self.world.service("M02", "member_portfolio_binding")
+        inputs = self.world.service("M02", "member_portfolio_inputs")
+        if reader is None or inputs is None:
+            return None
+        status: dict[tuple[str, str], set[str]] = {}
+        for contract in SyntheticMemberEligibility(self.world).owned_contract_ids(tenant, subject):
+            ref = portfolio_ref(tenant, contract)
+            binding = reader.lookup_binding(tenant, ref)
+            if not binding or (binding.tenant_id, binding.customer_id, binding.contract_id,
+                               binding.member_portfolio_ref) != (tenant, subject, contract, ref):
+                continue
+            workspace = self.store.aggregate(tenant, AGGREGATE, contract)
+            if not workspace or not workspace.state["authorizations"]:
+                continue
+            authorization = workspace.state["authorizations"][-1]
+            if (REPORTING not in authorization["scopes"]
+                    or authorization["member_id"] != str(binding.member_id)
+                    or authorization["id"] != str(binding.authorization_record_id)
+                    or authorization["version"] != binding.authorization_version):
+                continue
+            for row in inputs.decisions(tenant, ref):
+                if (row.tenant_id != tenant or row.member_portfolio_ref != ref or row.customer_id != subject
+                        or row.recipient_customer_id != subject or row.authorization_id != binding.authorization_id
+                        or row.agent_ref != binding.agent_ref or row.profile_version != binding.profile_version
+                        or row.source_snapshot_id != binding.source_snapshot_id
+                        or row.research_kind not in {"shared", "supplemental"}
+                        or not row.published_at or not binding.bound_at <= row.decision_at <= row.published_at <= utc_now()
+                        or not row.publication_id or not row.report_version_id):
+                    continue
+                outcome = evaluate_execution(
+                    ExecutionTarget(binding, row), workspace.state["adoption_reports"],
+                    reader_id=UUID(context.actor_id), purpose="service",
+                )
+                key = str(row.publication_id), str(row.report_version_id)
+                status.setdefault(key, set()).add(outcome.adoption_status)
+            fresh = self.store.aggregate(tenant, AGGREGATE, contract)
+            if not fresh or fresh.version != workspace.version or reader.lookup_binding(tenant, ref) != binding:
+                return None
+        return {key: next(iter(values)) for key, values in status.items() if len(values) == 1}
+
+    def supervisor_grant(self, context: ActorContext, customer: str | None) -> HistoryGrant | None:
+        # This local policy covers only versions in this synthetic tenant.
+        if context.tenant_id != self.world.tenant_id:
+            return None
+        versions = self.repository.read(lambda state: {
+            (row.publication_id, row.rendered_asset_id, "unknown") for row in state.deliveries.values()
+            if row.tenant_id == context.tenant_id and (customer is None or row.customer_id == customer)
+        }, scope=Scope(context.tenant_id, area="staff_list"))
+        return HistoryGrant(tenant_id=context.tenant_id, actor_id=context.actor_id,
+                            role="delivery_supervisor", customer_id=customer,
+                            valid_until=utc_now() + timedelta(seconds=30), publications=tuple(sorted(versions)))
+
+
 def _refuse_synthetic_parts(runtime: Any) -> None:
     """Reject what the required ports' ``is_fake`` checks in ``composition`` cannot see."""
     from longhao_platform.app import SyntheticAuthenticator
@@ -411,6 +490,9 @@ def register(runtime: Any) -> None:
         integration_keys=integration_keys,
         hmac_key=_SYNTHETIC_HMAC_KEY,
         environment=runtime.config.environment,
+        history_authority=ScopedHistoryAuthority(
+            repository, SyntheticHistorySources(world, runtime.store, repository),
+        ) if world else None,
     )
 
     def context_resolver(request: Any) -> ActorContext:

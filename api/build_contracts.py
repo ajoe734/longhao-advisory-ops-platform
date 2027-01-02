@@ -155,7 +155,8 @@ op('M09','get','/member/feed','get_member_feed',None,'MemberFeedPage','LegendFlo
 op('M09','get','/member/reports/{report_version_id}/access','request_member_report_access',None,'AccessTicket','即時檢查契約權限後提供短效報告存取票證','member','customer')
 op('M09','post','/member/channel-bindings','bind_member_channel','ChannelBindingRequest','ChannelBinding','驗證官方渠道身分後設定接收渠道','member','customer',201)
 op('M09','post','/member/communication-preferences','set_communication_preference','CommunicationPreferenceRequest','CommunicationPreference','區分服務通知與行銷同意','member','customer')
-op('M09','get','/deliveries','list_deliveries',None,'DeliveryPage','逐客戶、逐渠道投遞狀態查詢','service_agent,delivery_operator')
+op('M09','get','/deliveries','list_deliveries',None,'DeliveryPage','逐客戶、逐渠道投遞狀態查詢','service_agent,delivery_operator,delivery_supervisor,sales',
+   extra_params=[{'in':'query','name':key,'required':False,'schema':{'type':'string','format':'uuid'}} for key in ('publication_id','customer_id','check_delivery_id')])
 op('M09','post','/webhooks/message-receipts','receive_message_receipt','DeliveryReceiptRequest','CallbackReceipt','驗證供應商 accepted/sent/delivered/failed，未知讀取仍未知','messaging_adapter','integration',202)
 op('M09','post','/deliveries/{delivery_id}/reconciliation','reconcile_delivery','ReconciliationRequest','Delivery','查詢模糊投遞狀態後再判斷是否安全重送','delivery_operator',status=202,cas=True)
 op('M09','post','/dead-letters/{dead_letter_id}/redrive','redrive_delivery_event','RedriveRequest','CallbackReceipt','經檢查內容期限與最新權限後重新入列','delivery_supervisor',status=202,cas=True)
@@ -596,6 +597,12 @@ add('CommunicationPreferenceRequest',{'channel':enum('legendflow','line','sms','
 resource('CommunicationPreference',{'customer_id':U,'channel':enum('legendflow','line','sms','email'),'purpose':enum('service','marketing'),'enabled':B,'consent_id':U})
 resource('Delivery',{'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'content_sha256':SHA,'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'provider_message_ref':nullable(string(maxlen=200)),'attempt_count':{'type':'integer','minimum':0},'accepted_at':nullable(T),'sent_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T),'read_capability':enum('unsupported','supported','unknown'),'last_entitlement_decision_id':nullable(U),'last_error_code':nullable(string(maxlen=100))})
 S['Delivery']['properties'].update({
+ 'link_status':enum('readable','unreadable','not_entitled','withdrawn','corrected','revoked','changed','unavailable'),
+ 'link_checked_at':T,'entitlement_checked_at':T,
+ 'link_check_available':B,'adoption_status':enum('unknown','adopted','not_adopted'),
+ 'purpose':enum('service','marketing','corrected_notice','withdrawn_notice'),
+ 'report_version_id':U,'publication_state':nullable(enum('published','withdrawn','corrected')),
+ 'correction_publication_id':nullable(U),
  'entitlement_id':U,'entitlement_version':nullable(POS),'replaces_delivery_id':nullable(U),
  'dead_letter':obj({'id':U,'version':POS,'event_id':U}),
  'receipts':{'type':'array','items':obj({'id':U,'event_id':U,'state':enum('accepted','sent','delivered','failed','read'),

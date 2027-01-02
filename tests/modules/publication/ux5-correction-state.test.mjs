@@ -33,10 +33,10 @@ const { CorrectionWorkspace, M08ApiError, failedState } = require(join(outDir, "
 
 const original = {
   id: crypto.randomUUID(), tenant_id: crypto.randomUUID(), report_version_id: crypto.randomUUID(),
-  version: 3, state: "published", recipient_count: 17, valid_until: "2027-01-01T00:00:00Z",
+  signature_id: crypto.randomUUID(), version: 3, state: "published", recipient_count: 17, valid_until: "2027-01-01T00:00:00Z",
   allowed_actions: ["link_publication_correction"],
 };
-const replacement = { ...original, id: crypto.randomUUID(), report_version_id: crypto.randomUUID(), allowed_actions: [] };
+const replacement = { ...original, signature_id: crypto.randomUUID(), id: crypto.randomUUID(), report_version_id: crypto.randomUUID(), allowed_actions: [] };
 const ready = value => ({ kind: "ready", value });
 const conflict = failedState(new M08ApiError({
   status: 412, code: "version_conflict", current_version: 5, detail: "版本衝突",
@@ -80,6 +80,14 @@ function mount(t) {
   assert.equal(submit().disabled, false);
   return { render, calls };
 }
+
+test("replacement cannot reuse the original signature", t => {
+  const { render, calls } = mount(t);
+  render(ready(original), ready({ ...replacement, signature_id: original.signature_id }));
+  assert.equal(submit().disabled, true);
+  attemptSubmit();
+  assert.equal(calls.submits.length, 0);
+});
 
 function attemptSubmit() {
   click(submit());

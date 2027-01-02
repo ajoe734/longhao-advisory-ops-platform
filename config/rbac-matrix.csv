@@ -103,7 +103,7 @@ M09,get_member_feed,GET,/member/feed,member,self,tenant + effective_role + recor
 M09,request_member_report_access,GET,/member/reports/{report_version_id}/access,member,self,tenant + effective_role + record_state + applicable maker_checker
 M09,bind_member_channel,POST,/member/channel-bindings,member,self,tenant + effective_role + record_state + applicable maker_checker
 M09,set_communication_preference,POST,/member/communication-preferences,member,self,tenant + effective_role + record_state + applicable maker_checker
-M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator|delivery_supervisor|sales,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M09,receive_message_receipt,POST,/webhooks/message-receipts,messaging_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M09,reconcile_delivery,POST,/deliveries/{delivery_id}/reconciliation,delivery_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M09,redrive_delivery_event,POST,/dead-letters/{dead_letter_id}/redrive,delivery_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker

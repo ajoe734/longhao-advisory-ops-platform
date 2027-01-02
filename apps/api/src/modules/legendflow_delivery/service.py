@@ -539,7 +539,7 @@ class LegendflowDeliveryService:
         covered = None
         if not self._has_role(context, {"service_agent", "delivery_operator"}):
             self._authorize_staff(context, {"sales", "delivery_supervisor"})
-            if self.history_authority is None:
+            if self.history_authority is None or ("delivery_supervisor" not in context.roles and not customer_id):
                 raise ForbiddenError("actor is not authorized for this operation")
             if customer_id is not None:
                 customer_id = require_uuid(customer_id, "customer_id")
@@ -611,6 +611,16 @@ class LegendflowDeliveryService:
                 key=order,
             )
             page = rows[:limit]
+            # Neither receipt updates nor a prior successful authorization date
+            # the rejection. The matching immutable attempt records that check.
+            stopped = {row.id: row.suppression_reason for row in page
+                       if row.status == "suppressed" and row.suppression_reason and adoption is None}
+            checks = {}
+            if stopped:
+                for (tenant, _), attempt in state.attempts.items():
+                    if (tenant == context.tenant_id and attempt.outcome == "rejected" and attempt.finished_at
+                            and attempt.error_code and stopped.get(attempt.message_id) == attempt.error_code):
+                        checks[attempt.message_id] = max(attempt.finished_at, checks.get(attempt.message_id, attempt.finished_at))
             items = {}
             for message in page:
                 actions = self._delivery_actions(state, message, context)
@@ -622,16 +632,21 @@ class LegendflowDeliveryService:
                     items[message.id] = item
                     continue
                 projection = state.publications.get((context.tenant_id, message.publication_id))
-                # The unfiltered advice list is also the published S08.1 receipt contract.
-                if publication_id or customer_id or check_delivery_id or grant or message.is_notice:
+                # S08.1 pins the unscoped service-agent advice receipt. Operators
+                # also check original links directly from their delivery queue.
+                if (publication_id or customer_id or check_delivery_id or grant or message.is_notice
+                        or "delivery_operator" in context.roles):
                     item.update(purpose=message.purpose, report_version_id=message.rendered_asset_id,
                                 link_check_available=not message.is_notice and grant is None,
                                 publication_state=projection.state if projection else None,
                                 correction_publication_id=projection.correction_publication_id if projection else None)
+                if message.id in checks:
+                    item["entitlement_checked_at"] = wire_time(checks[message.id])
                 item.update(entitlement_id=message.entitlement_id,
                             entitlement_version=message.checked_entitlement_version,
                             replaces_delivery_id=message.replaces_delivery_id, receipts=[])
                 if check_delivery_id and not message.is_notice:
+                    item["link_checked_at"] = wire_time(self._clock())
                     if checked != message or not projection:
                         item["link_status"] = "changed"
                     elif projection.state != "published":

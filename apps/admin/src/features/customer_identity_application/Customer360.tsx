@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { isValidElement, type ReactNode, useEffect, useState } from "react";
 import type { Customer360 as Customer360Model, SourceSlice, ViewState } from "./types";
 import { StatePanel } from "../../shell/states";
 import { navigate } from "../../shell/runtime";
@@ -76,6 +76,30 @@ function Original({ row, customer, roles }: { row: Row; customer: string; roles:
   return <button type="button" onClick={() => navigate(original.path(String(row[original.field]), row, customer))}>{original.label}</button>;
 }
 
+// Sales can read a scoped history without access to the joined KYC/finance
+// summary. Use the signed-in request and route subject already supplied by
+// Customer360Screen. A visible customer or an old owner label is not a grant.
+function SalesHistory({ customerId, fetcher }: { customerId: string; fetcher: typeof fetch }) {
+  const [allowed, setAllowed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ customer_id: customerId, limit: "1" });
+    void fetcher(`/api/v1/deliveries?${query}`, { cache: "no-store", signal: controller.signal })
+      .then(async response => {
+        if (response.status !== 200) return;
+        const page = await response.json();
+        if (!controller.signal.aborted && Array.isArray(page.items) &&
+          page.items.every((row: { customer_id: string; adoption_status?: string }) =>
+            row.customer_id === customerId && row.adoption_status)) setAllowed(true);
+      }).catch(() => { /* No link without a current server grant. */ });
+    return () => controller.abort();
+  }, [customerId, fetcher]);
+  return allowed ? <button type="button"
+    onClick={() => navigate(`/deliveries?customer_id=${encodeURIComponent(customerId)}`)}>查看交付與會員回報</button> : null;
+}
+
+type CustomerRoute = { customerId: string; fetcher: typeof fetch; identity: { actor_id: string; actor_type: string } };
+
 export function Customer360({
   state,
   onReload,
@@ -94,7 +118,14 @@ export function Customer360({
   const [selectedSource, setSelectedSource] = useState<string | null>(null);
   const [receipt, select] = useState<ActiveReceipt | null>(null);
   if (state.kind === "loading") return <StatePanel kind="loading" title="載入客戶 360" />;
-  if (state.kind === "denied") return <StatePanel kind="denied" title="無權限查看客戶資料" reference={state.correlationId ?? "契約營運"} />;
+  const route = isValidElement<CustomerRoute>(registrationPanel) ? registrationPanel.props : null;
+  const history = roles.includes("sales") && route?.identity?.actor_type === "human" && route.customerId &&
+    typeof route.fetcher === "function" && <SalesHistory key={`${route.identity.actor_id}:${route.customerId}`}
+      customerId={route.customerId} fetcher={route.fetcher} />;
+  if (state.kind === "denied") return <>
+    <StatePanel kind="denied" title="無權限查看客戶資料" reference={state.correlationId ?? "契約營運"} />
+    {history}
+  </>;
   if (state.kind === "error") return <StatePanel kind="failed" title="客戶資料載入失敗" reference={state.problem.correlation_id} retry={onReload} />;
   if (state.kind === "empty") return <StatePanel kind="empty" scope={state.message} updated="未提供" clear={onReload} />;
   if (state.kind === "processing") return <StatePanel kind="pending" request={state.receiptId} owner="契約營運"
@@ -122,6 +153,7 @@ export function Customer360({
       {website.map(item => <p key={String(item.registration_id)}>網站資料{item.registration_id ? `第 ${item.registration_version} 版` : ""}・{valueFor("profile", "state", item.state)}</p>)}
       {stale.length > 0 && <p role="status"><strong>資料過期</strong>・{stale.length} 項投資資料結論已逾覆核日，或網站最新資料尚未核對。完成前不可用於新承接，請由原流程更新，勿手填。</p>}
       {effective.length > 1 && <p role="status">多契約並行・有效契約 {effective.length} 份，請分別核對期間及權益。</p>}
+      {route?.customerId === customer.id && history}
       {isAllowed(customer.allowed_actions, "update_customer") && <button onClick={onEdit}>更正白名單資料</button>}
       <div className="m01-needs"><span>建立具體需求</span>{allowed.length ? allowed.map(need => <button key={need.path} type="button"
         onClick={() => navigate(need.path)}>{need.label}</button>) : <span>須由客服或業務角色依客戶原問題建立</span>}</div>

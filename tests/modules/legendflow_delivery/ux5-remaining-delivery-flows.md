@@ -92,8 +92,7 @@ python3 -m pytest -q -p no:cacheprovider --tb=short "$L"/{test_ux5_restore_deliv
 R=$(mktemp -d)
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' "$L/ux5-delivery-subflow-behavior.md" > "$R/test_gaps.py"
 "$PY" -m pytest -q --import-mode=importlib --tb=short -p no:cacheprovider --rootdir=. "$R/test_gaps.py"
-git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch
-# 提案 DOM 要使用套用提案的宿主建置，另按 remaining-contract.md 執行。
+# DEV-21 已整合並移除舊提案，現行命令見文末。
 (cd apps/admin && npm run build && node --test ../../tests/modules/{legendflow_delivery,publication}/*.test.mjs)
 ```
 
@@ -258,3 +257,190 @@ Claude 退回 PR #635 的 26b6b90c2cc990013dfe13abf8217c5733cf8d38。基準 orig
 - $L/test_ux5_{host_composition,persistent_composition,postgres_recovery,postgres_repository}.py -rs 174 過零略過，退出 0，568.79 秒。隔離 pgserver、正式 schema 及 repository，供應者為合成替身。
 - F1 的 be0c6632db358fc5fb524af12f893aa6d568791a 啟動舊卷四檔 qa/test_ux_v4_delivery.py qa/test_cross_module_runtime.py qa/test_synthetic_world.py tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py，共 40 過、22 個既有 product_gap 預期失敗、零非預期失敗、零略過，退出 0。此組在 F2、F3 開發期間執行，末版另重跑上述 v4 兩案。
 - 退修前 26b6b90c 的 PR 6 項 CI 均成功。新候選需另收同版 CI、Claude 獨審、合併與母卡正式驗收。未重跑實機瀏覽器，畫面沿上節分版證據。真實通路、跨機持久卷、舊件清冊與核准、歷史閱讀政策、G1 至 G9 宿主接線依上表保留。大量受眾的逐筆 SQLite 預留延遲尚未做容量評估。
+
+## UX5-DELIVERY-DEV-21 正式接線與重驗
+
+2027-01-02，接回 UX5-DELIVERY W02、W04。以上 DEV-17、DEV-18 的「提案」和 patch 命令均為當時紀錄。
+[現行契約與回退說明](../../../database/proposals/ux-v5/delivery/remaining-contract.md) 列出全部欄位、來源及正式環境缺口。
+本輪未接觸外部專案、真實收件人或 UX4 凍結版。母卡的 operational_acceptance_sha 和 ux_v5_acceptance_report 留給原卡。
+
+### 起點、復原與獨審
+
+- `origin/dev` 基準 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`。指定工作樹 `codex/ux5-delivery-dev-21` 快轉接續 `codex2/ux5-delivery-dev-21@81cf0a7b1bd7026e2e152e9e9855e17f07b5ea3d`，原 ref 保留。
+- 前次 run `codex-20270102T003157Z-5f220a69` 的 38 是租約變更計數。核對 003755Z 復原 manifest，三份稿共 51059 bytes，無 skipped 或 warnings。套回 plugin.py、test_ux5_postgres_recovery.py 及新 test_ux5_history_authority_host.py，逐檔比對，`5c10092e` 固定。相依套件連結未納入。
+- `81cf0a7b` Git 作者欄為 Claude2，與當時 repo 預設作者一致。原 run 的 item_16 提交命令、`LLM-Agent: codex2` 及復原稿對應實作者 Codex2，後續為 Codex。未見 Claude 參作證據。release 的 `_source_independent` 與 `task_is_dispatch_eligible_for_agent` 在 `f0be2bbe` 預檢均判 Codex2、Codex 不合格，Claude 合格。交審以 PR 最終 SHA 另核，候選 SHA、分支、快速檢查及獨審結果由同一張卡記錄。
+- 重查當時看板，DELIVERY-DEV-16 至 20 依序已合併 `bf405c5f`、`63967ad1`、`e57fda92`、`33f6414a`、`8bba80d0`。SUBSCRIPTION-DEV-7、9 與 MEMBER-DEV-13 已合併 `d19c46b1`、`5f0687d5`、`64e71ab3`。KPI-DEV-31 `b2e57e53` 與 RESEARCH-DEV-19 `557e7250` 在審，均不代替本卡驗證。
+
+### 逐項驗收與退修追溯
+
+依據為 DEV-20 [第十次收證](../../../tools/ux5-delivery-windows/README.md) run 52722977011/1 及本輪實測。D 指 `apps/api/src/modules/legendflow_delivery`，A 指 `apps/admin`，L 指本檔目錄。命令代號對應下節。舊版以基準或列明的相鄰提交重現。首次送審前尚無本卡 reviewer 退修。
+
+|驗收與觸發情境|正式依據與修復位置|修前 → 修後|命令、版本及結果|限制與接回處|
+|---|---|---|---|---|
+|1 G2、G3 被拒|D/plugin.py `register`、D/composition.py `M09Host.service` 注入 `ScopedHistoryAuthority.resolve`|舊版皆 403。新宿主有 M11 指派時兩案皆 200，無指派 G2 仍 403|P 原始輸出與補指派對照見下，H 正式 HTTP|舊 G2 未建立指派，不能憑會員 ID 開權|
+|2 本人負責會員、每頁重驗|D/composition.py `ownership` 先後核對 M10 `OwnershipProjection`。D/service.py `list_deliveries` 核租戶、角色、會員、時限。A/src/features/customer_identity_application/Customer360.tsx `SalesHistory`|S00.2 以現有路由及登入 fetcher 查該會員，獲准才顯示入口。跨租戶、無會員、換人、查詢中轉派、過期、未生效、入池、缺權威均拒絕。下一頁再次授權|H、U 通過。舊稿 `5c10092e` 缺池設定回 422，補正式設定後才測轉派|不擴大客戶 360 的 KYC 權限，無全域業務入口。正式來源待配置|
+|3 採納依據|D/plugin.py `SyntheticHistorySources.self_reports` 讀取綁定與本人回報，依發布和報告版本對照。L/test_ux5_history_authority_host.py|只有已讀仍 unknown。非本人回報 404，本人先後回報 adopted、not_adopted 均反映。業務無回執明細、供應商識別碼及動作|H。初稿先綁定再指派使客戶版號過期回 409，`866b7187` 按實際順序先指派再綁定|合成 M02 缺 consumer 時由 `decision_for` 注入相同發布與版本的決策輸入，回報與查詢走原 HTTP|
+|4 主管範圍|D/composition.py `supervisor_grant`、D/service.py `covered` 以及 A/src/shell/workbench.tsx|先前角色缺席。受限範圍只列指定版本，空集合回零筆，主管不能查核原連結|H、M09。舊 subflow、redrive 兩個主管 403 在服務時鐘前進 300 秒後授權已逾 30 秒，原斷言均過|合成主管列舉本租戶版本，正式範圍由宿主供給|
+|5 S08.1 權益時點、S08.2 原版查核|D/service.py `list_deliveries`、`_check_original_link`，A/src/screens/research.tsx `DeliveryWorkspace`、`deliverySession`|原本一般列表缺查核入口。現由拒絕嘗試的 finished_at 顯示權益時點。`check_delivery_id` 搭配原發布，分可讀、不可讀、權益不足、撤回、更正，查核留稽核並顯示同一回應的時間|H、U。`14443b8a` 建置配延遲回覆反例退出 1，重開同一列誤掛舊時點。`872f098e` 限原畫面存續時接收，退出 0|不以清單時間冒充檢查時間。通知無查核入口。修訂待簽屬 UX5-RESEARCH|
+|6 G8 會員拒讀|既有 `request_member_report_access` 與 G8，內部查核只給客服及交付操作角色|三種拒讀沿用 403 `report_access_not_entitled`，舊探針要求三碼仍敗。內部查核不發票、不請求會員 URL|P 原斷言 1 != 3，H、M09、U 正反例通過|G9 仍拒絕，待具名歷史閱讀與保存政策|
+|7 兩份畫面樣本|A/tests/delivery.mjs、delivery-monitor-layout.mjs，另有 A/tests/ux5-delivery-history.mjs 與 tests/modules/publication/ux5-correction-state.test.mjs|`5c10092e` 分別於 64 等不到 reason、76 null.closest 退出 1。補 actor_type、actor_id、tenant_id、content_sha256、版本和相異簽章，保留原斷言，加同簽章拒絕|U 建置及兩份 jsdom 皆過。UAT null、short、long 保留，採合法 100 字元不斷行錯誤碼，額外輸出寬度並斷言內容寬度大於容器|Windows Edge 三案 skip，VM 未量測像素、焦點與鍵盤。合併後以新產品 SHA 由 tools/ux5-delivery-windows 重收三平台|
+|8 通知儲存與還原|database/proposals/ux-v5/delivery/notice.sql、L/test_ux5_postgres_recovery.py `test_notice_after_restore_has_separate_receipt`|舊 schema 兩種事件在 consume 均失敗。加兩個部分唯一索引及目的檢查後，原件和通知各一次送出、各一次還原查原，回執及 reference 相異，重播為 duplicate|B、H 可拋棄 PG16.2，正式 PostgresRepository 與受限角色。另測空卷、重建及雙重遺失|已驗 SQL 提案，未改核心 migration。供應商為 fake，外部未連線|
+|9 相容契約|api/build_contracts.py、api/openapi.yaml、api/operation-catalog.json、config/rbac-matrix.csv，H `test_history_contract_roles_and_query`|只增 sales、delivery_supervisor、三選填 UUID 及九個選填回應欄位。D/http.py 和 ports.py 原有解析與埠可沿用|C 退出 0，重產無額外差異。`f0be2bbe` 移除已整合 patch，更新 remaining-contract.md|未更動事件、既有必要欄位、簽核或發布權限|
+|10 回歸、同版 CI 及獨審|M08、M09、H、U、C。CI 測試收錄規則 `discover_module_postgres_test_files`|收錄檢查 `866b7187` 退出 1 報 unregistered。`14443b8a` 兩個需 PG 的授權案移入已列管的 PG 檔，原斷言保留，重跑 1 過|M08 240、M09 432 含 H 均過，G18 4 過。分組結果及警告如下|尚須同候選快速檢查及 Claude 一輪完整獨審，核准後由流程執行完整 CI，無母卡驗收|
+
+### 重跑指令及結果
+
+由根目錄以 Python 3.12.3、PostgreSQL 16.2、Node 22.23.5 執行。PY、TSX 指已安裝相依的 Python 與 tsx loader。獨立程序各用暫存 XDG 目錄。原始日誌位於工作機 `/tmp/ux5d21-codex`，暫存檔可能清理，關鍵輸出保留如下。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+export XDG_STATE_HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+L=tests/modules/legendflow_delivery
+run_delivery_suite() { "$PY" -B -m pytest -q -rs --tb=short -p no:cacheprovider "$@"; }
+
+# P 原稿與修正後各自執行。基準在 git archive 72ec973a 的隔離副本。
+R=$(mktemp -d)
+awk '/^```python$/{p=1;next}/^```$/{p=0}p' "$L/ux5-delivery-subflow-behavior.md" > "$R/test_gaps.py"
+run_delivery_suite --rootdir=. --import-mode=importlib "$R/test_gaps.py"
+mkdir "$R/assigned"
+cp "$R/test_gaps.py" "$R/assigned/test_gaps.py"
+cat > "$R/assigned/conftest.py" <<'PY'
+"""Install a real CRM assignment as fixture input for DEV-15 G2 only."""
+import pytest
+from longhao_platform.synthetic_seed import assign_owner, seed_business_configuration
+
+
+@pytest.fixture(autouse=True)
+def assigned_customer(request, monkeypatch):
+    if request.node.name != "test_g2_sales_can_query_customer_deliveries_with_adoption_field":
+        return
+    onboard = request.module.onboard_customer
+
+    def onboard_assigned(seed, *args, **kwargs):
+        member = onboard(seed, *args, **kwargs)
+        seed_business_configuration(seed)
+        assign_owner(seed, member["customer_id"], "sales")
+        return member
+
+    monkeypatch.setattr(request.module, "onboard_customer", onboard_assigned)
+PY
+cmp "$R/test_gaps.py" "$R/assigned/test_gaps.py"
+run_delivery_suite --rootdir=. --import-mode=importlib "$R/assigned/test_gaps.py" -k 'test_g2 or test_g3'
+
+# B 反例只在暫存基準副本執行，保留同一測試與 schema，只略過新增 DDL。
+mkdir "$R/base"
+git archive 72ec973a | tar -x -C "$R/base"
+sed '/^    pg.db.execute(Path("database\/proposals\/ux-v5\/delivery\/notice.sql").read_text())$/d' \
+  "$L/test_ux5_postgres_recovery.py" > "$R/base/$L/test_notice_pre.py"
+(cd "$R/base" && run_delivery_suite "$L/test_notice_pre.py" -k notice_after_restore)
+
+# M08 與 M09，含 H
+run_delivery_suite tests/modules/publication
+run_delivery_suite "$L"/test_ux5_{host_composition,persistent_composition,postgres_repository}.py
+run_delivery_suite "$L"/test_ux5_delivery_subflow_behavior.py
+run_delivery_suite "$L"/test_{contract_worker_http,platform_integration,security_automation,uat,ui_contract}.py \
+  "$L"/test_ux5_{common_report_access,journal_loss,partial_recovery,redrive_preflight,remaining_delivery_flows,report_eligibility,restore_delivery}.py
+run_delivery_suite "$L"/test_ux5_{history_authority_host,postgres_recovery}.py
+run_delivery_suite tests/modules/recovery/probe_ux5_open_gaps.py -k test_g18
+run_delivery_suite qa/test_ux_v4_delivery.py
+run_delivery_suite tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
+
+# C
+"$PY" api/build_contracts.py
+git diff --exit-code HEAD -- api/ config/ events/ mocks/
+git status --short
+"$PY" scripts/validate_contracts.py
+"$PY" scripts/validate_sql.py
+"$PY" scripts/validate_docs.py
+
+# U
+(cd apps/admin && npm run build &&
+  TSX_TSCONFIG_PATH=tsconfig.app.json node --import "$TSX" tests/delivery.mjs &&
+  node --test --test-concurrency=2 tests/ux5-delivery-history.mjs tests/delivery-monitor-layout.mjs \
+    ../../tests/modules/{legendflow_delivery,publication}/*.test.mjs)
+```
+
+P 檔案與前次 `/tmp/ux5d21/test_gaps.py`、補指派副本 SHA-256 皆為 `38036c926cf005cf3c1fec0ced17d52d22d4a85dafd719dbee6a7ff7100ca5f9`。
+前次 `before` 為 5 敗、5 過、1 error（G4a 佈置），`pg` 為 8 過。其餘未完稿無結論。此次 `baseline` 失敗輸出節錄如下。
+
+```text
+../test_gaps.py:53: in test_g2_sales_can_query_customer_deliveries_with_adoption_field
+    assert resp.status_code == 200, resp.json()
+E   AssertionError: {'type': 'https://problems.example.invalid/m09/forbidden', 'title': 'Forbidden', 'status': 403, 'detail': 'actor is not authorized for this operation', ...}
+E   assert 403 == 200
+../test_gaps.py:62: in test_g3_supervisor_can_list_dead_letter_deliveries_over_http
+    assert resp.status_code == 200, resp.json()
+E   AssertionError: {'type': 'https://problems.example.invalid/m09/forbidden', 'title': 'Forbidden', 'status': 403, 'detail': 'actor is not authorized for this operation', ...}
+E   assert 403 == 200
+6 failed, 5 passed, 2 warnings in 288.73s (0:04:48)
+```
+
+- P 原樣 `72ec973a` → `f5d152a5` 的 `baseline`、`after` 均退出 1，6 敗 5 過 → 5 敗 6 過。G3 轉過。G4b、G4c、G5、G6、G7 仍過。G1 共同研究權威 403 歸 UX5-RESEARCH，G4a 暫停權益無恢復動作歸 UX5-SUBSCRIPTION。G2 未指派、G8 三碼、G9 歷史權益依上表保留失敗。
+- P 同一份補指派佈置 `assigned_before` 基準退出 1，2 敗 9 未選。`assigned_g23` 在 `b4dbbd32`、`assigned_final` 在 `f0be2bbe` 均退出 0，2 過 9 未選。實際走 M11 到 M10，未替換授權、查詢或斷言。
+- B `before_pg` 在基準以 `f5d152a5` 版測試略過 notice.sql，兩案均報 `DependencyUnavailableError: M09 persistence unavailable`，退出 1。`pg_recovery` 加 DDL 9 過，`host_final` 在 `866b7187` 8 過。移檔後 H `pg_host_final` 在 `14443b8a` 合跑 17 過（6 項宿主與 11 項 PG），退出 0，無略過。
+- M08 `5c10092e` 的 `m08` 240 過。M09 `f5d152a5` 起分組 `m09_pg` 170 過、`m09_uc` 14 過（含 UC-08 十三案）、`m09_rest` 231 過，含 H 共 432，均退出 0、無略過。`866b7187` 的 `g18` 4 過 22 未選，`v4` 2 過。`integration_final` 1 過 49 未選。FastAPI、Starlette 有棄用警告。
+- C `866b7187` 重產 726 schemas、338 paths、374 operations、84 events、374 fixtures。驗證 682 正例及 691 反例，SQL 14 檔、文件 264 案追溯，全退出 0。無額外產物。SQL 語法檢查不涵蓋本提案的實際資料行為，另見 B 與 H。
+- U `old-delivery`、`old-layout` 是修正前失敗輸出。`872f098e` 的 `build_final`、`delivery_final`、`dom_final` 皆退出 0，建置有既有分塊大於 500 kB 提示。DOM 62 過、0 敗、3 略過，無實機瀏覽器證據。
+
+### PR #798 完整檢查退回後的修復
+
+2027-01-02，基準 `72ec973a42b4e3a4f9af4533e1ce490bb896a286`，原候選
+`43508163ec2a03d54be4fd6614fe770f1e4ad75c`。Claude 的上一輪核准及
+[快速檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53228924530/job/164837080273)
+只屬於原候選。其[完整檢查第 1 次執行](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/53240812195/job/164875407837)
+有 5 項必要工作成功，`ux5-uat` 失敗。對應附件 `ux5-uat-53240812195-1`，ID `18442024041`。
+第 17 步 `Run and verify the S08.1 Chrome publication and member receipt probe` 首敗，退出 1。
+第 20 步 `Check UX5 runner and receipts offline` 也退出 1。去識別化摘錄如下。
+
+```text
+S08.1 1280 deliveries timeout
+S08.1 1440 deliveries timeout
+S08.1 1600 deliveries timeout
+FAIL {'PASS': 0, 'FAIL': 1, 'BLOCKED': 0, 'NOT_RUN': 354} receipt SHA256 9cef0e25ab550df507c5ed5bef4b6563d2e0382fe77c3c44fd43a837c743c439
+test_delivery.py:117 observations -> test_delivery.py:68 exercise
+test_runner.py:280 test_all_selected_share_member_fixture -> test_delivery.py:68 exercise
+assert body["items"] == [pub if phase == "publication" else row]
+AssertionError: At index 0 diff
+1 failed, 1269 passed, 2 warnings, 82 errors
+```
+
+`tests/e2e/ux5_uat` 下的 `delivery.mjs` 用 `visit` 等待完全相同的 URL。
+`run.py` 的 `DeliveryWorld` 從發布、交付及回執建立預期值。`receipt.py` 的 `delivery_evidence`
+核對 GET、拒絕內容、讀取次數和稽核。基準與 UX5-UAT-DEV-29 的
+`c3ad7d99394b7d7521078f4fa16e6b0df7b961b8` 各以獨立 checkout 跑下列 R 加
+`test_delivery.py::test_mounted_delivery_app`，各 3 過、退出 0。DEV-29 的旅程修改沒有改變這份
+S08.1 契約。本卡未改 runner、receipt、journeys 或其測試。
+
+|觸發與驗收|正式路徑及修復|修前實測|修後實測|未驗項|
+|---|---|---|---|---|
+|第 17 步，客服從發布詳情追蹤收件人（5、7、10）|A/src/screens/research.tsx `DeliveryWorkspace` 依 `FetchM09Api.listDeliveries` 的兩種查詢方式保留客服本機篩選。A/tests/delivery.mjs 驗首尾頁、游標與快照|原候選搭配新增分頁斷言的 U 退出 1。首尾頁均多出 `publication_id`，未命中 `/api/v1/deliveries?limit=50`|修復一的 delivery.mjs 與 T 均過，仍排除不同發布與跨租戶版本|VM 未啟動 Chrome，三寬必須在新版完整檢查驗證|
+|第 20 步，客服回執及業務切換（1–6、9、10）|D/service.py `list_deliveries` 保留一般客服回執、原 403 和參考碼。原版查核與通知仍附所需欄位。L/test_ux5_history_authority_host.py 驗業務缺值、空值、只給發布及兩種合法查核範圍|原候選 R 退出 1，1 敗 1 設定錯誤。H 新斷言在舊碼 2 敗，回執多五欄、403 detail 變成 `assigned customer required`|修復一 H 窄測 2 過，T 83 過。沒有開放業務全域導覽或放寬會員讀權|原 G8、G9 裁定及正式權威來源限制照前表|
+|從客服回執開啟 S08.2 後立即查核（5、7）|A/src/screens/research.tsx 以原發布、會員與交付重新查詢。按鈕可用前以 `useLayoutEffect` 註冊同筆回應的時間。A/tests/delivery.mjs 驗請求、狀態、檢查時間及零命令|修復一搭配新增 U 案例，已顯示「舊連結權益不足」但缺時間。連跑三次均退出 1|修復二相同案例連跑三次均退出 0。另驗更換交付後不顯示前筆延遲回覆|未連線外部通路|
+|補驗與獨審（1–10）|沿用前表 P、H、M08、M09、U、C。無新 schema 或 migration 差異|原核准候選完整檢查失敗。首次本機全套離線測試跨過第二次提交，兩例因版本改變而失敗，詳見下方|修復一 M08 240 過，M09 各組 170、14、231、18，共 433 過。修復二 U、C 與補指派 G2、G3 均過|新候選另由 Claude 獨審，核准後交原流程跑必要六項。未進行母卡三平台或外部驗收|
+
+#### 版本、命令與驗證邊界
+
+- 修復一 `222745a8676f7d56843b265ef138e547186b3852`。修復二 `d918d8e574c993d33c7d24df448bf8cef50e9295` 只追加客服首次點擊的訂閱時序和畫面測試。後續提交只更新驗收與契約說明。最後候選、快檢與審查結果以本卡同 SHA 記錄為準。
+- 舊候選、基準與 DEV-29 的比較均採 Python 3.12.3、pytest 9.2.0、Node 22.23.5，安裝相依沿用工作機版本。下列命令沿用上節環境與 `run_delivery_suite`。R 為原失敗最小組，H 為新增反例，T 為完整受影響組，F 為 CI 第 20 步。分組回歸使用暫存 XDG 目錄。
+
+```bash
+UAT=tests/e2e/ux5_uat
+OUT=$(mktemp -d)
+# R
+python3 -m pytest -q "$UAT/test_delivery.py::test_delivery_read_boundary" \
+  "$UAT/test_runner.py::test_all_selected_share_member_fixture" --tb=short --junitxml="$OUT/min.xml"
+# H
+python3 -m pytest -q "$L/test_ux5_history_authority_host.py" \
+  -k 'service_receipt or crm_assignment' --tb=short
+# T
+python3 -m pytest -q "$UAT/test_delivery.py" "$UAT/test_runner.py::test_all_selected_share_member_fixture" \
+  --tb=short --junitxml="$OUT/narrow.xml"
+# F，須在固定 HEAD 下執行
+python3 -m pytest -q "$UAT" --tb=short --junitxml="$OUT/ux5.xml" &&
+  grep -q ' skipped="0"' "$OUT/ux5.xml"
+```
+
+- H 窄測與 T 在修復一退出 0。M08、M09 分組及 T 從修復一啟動，期間第二次提交未動後端或 UAT 程式。M09 含 PostgreSQL 16.2 真實 repository、同受眾更正及撤回通知、還原後僅查原件。修復二另跑 P 補指派 2 過、G18 4 過、v4 2 過、CI 收錄 1 過。原探針 SHA-256 仍為 `38036c926cf005cf3c1fec0ced17d52d22d4a85dafd719dbee6a7ff7100ca5f9`。以上退出 0，無略過。
+- 修復二重跑 U，建置及 `delivery.mjs` 退出 0，DOM 62 過、0 敗，3 個 Windows Edge 案例略過。建置仍有既有分塊大小提示。C 隔離副本重產 726 schemas、338 paths、374 operations、84 events、374 fixtures，`git diff --exit-code HEAD` 與未追蹤檔案檢查無差異。契約 682 正例與 691 反例、SQL 14 檔及文件 264 案追溯均退出 0。
+- F 初跑在修復一啟動，修復二提交後 `test_analytics_dispatch_and_recheck[failure]` 和 `[missing]` 皆報 `UX5 setup failed: wrong tool checkout`，1350 過、2 敗、退出 1。`test_analytics.py:112` 在模組前取得工具 SHA，`receipt.py:117` 在 CLI 再驗 HEAD。固定修復二的獨立 checkout 以 `python3 -m pytest -q tests/e2e/ux5_uat/test_analytics.py --tb=short` 重跑，54 過、退出 0。同一固定副本重跑 F，JUnit 確認 1352 過、0 敗、0 錯誤、0 略過，含 S08.1 的 82 例及共用情境，退出 0。離線套件仍有兩項棄用警告。
+- 本機只用合成身分、TestClient、jsdom、可拋棄資料庫及假外部通路。第 17 步三寬 Chrome 與完整 CI 留待新候選獨審後的正式工作流程，母卡 UX5-DELIVERY 仍須依 W02、W04 在合併後以產品 SHA 接回三平台驗收。

@@ -15,7 +15,7 @@ import { FetchM07Api, ReportWorkbenchView, SignWorkspace, failedState as m07Fail
 import type { ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
 import { CorrectionWorkspace, FetchM08Api, PublicationMonitor, failedState as m08Failed } from "../features/publication";
 import type { Page as M08Page, Publication, ViewState as M08View } from "../features/publication/types";
-import { DeliveryMonitor, deliveryClient, recoveryKey, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
+import { DeliveryMonitor, deliveryClient, formatTime, sameDelivery, recoveryKey, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
 import type { Delivery, Page as M09Page, ViewState as M09View } from "../features/legendflow_delivery/types";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../shell/runtime";
 import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination } from "./common";
@@ -395,7 +395,7 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
   if (!id) {
     return <><ActionError error={error} /><PublicationMonitor
       state={list} onReload={reloadList} onWithdraw={withdraw}
-      onDeliveries={identity?.roles.includes("service_agent") ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
+      onDeliveries={identity?.roles.some(role => ["service_agent", "delivery_operator", "delivery_supervisor"].includes(role)) ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
       onOpenReportVersion={(versionId) => navigate(`/report-versions/${encodeURIComponent(versionId)}/sign`)}
       onLinkCorrection={(publication) => navigate(`/publications/${publication.id}`)}
     /></>;
@@ -415,18 +415,64 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
 }
 
 // ------------------------------------------------------------------- M09
-export function DeliveriesScreen(props: ScreenProps) {
-  return <DeliveryWorkspace key={JSON.stringify([props.identity?.key, props.identity?.actor_id, props.search])} {...props} />;
+type DatedDelivery = Delivery & { entitlement_checked_at?: string; link_checked_at?: string };
+
+// The shared client keeps command recovery alive across route changes. Its
+// checkReport result is a status only. Observe the server time on that same
+// GET, without a second audit entry or a separate command session.
+function deliverySession(identity: ScreenProps["identity"], fetcher: typeof fetch) {
+  const listeners = new Set<(row?: DatedDelivery) => void>();
+  let generation = 0;
+  const api = deliveryClient(identity, async (input, init) => {
+    if (typeof input !== "string" || !input.includes("check_delivery_id=")) return fetcher(input, init);
+    const request = ++generation;
+    const waiting = [...listeners];
+    waiting.forEach(listener => listener());
+    const response = await fetcher(input, init);
+    if (response.ok) {
+      const page: M09Page<DatedDelivery> = await response.clone().json();
+      const [row] = page.items;
+      if (request === generation && page.items.length === 1 && row?.link_status && row.link_checked_at) {
+        for (const listener of waiting) {
+          if (listeners.has(listener)) listener(row);
+        }
+      }
+    }
+    return response;
+  });
+  return { api, listeners };
 }
 
-function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
+const deliverySessions = new WeakMap<object, ReturnType<typeof deliverySession>>();
+
+export function DeliveriesScreen(props: ScreenProps) {
+  const roles = props.identity?.roles ?? [];
+  const params = new URLSearchParams(props.search);
+  const missingCustomer = roles.includes("sales") && !params.get("customer_id") &&
+    !roles.some(role => ["service_agent", "delivery_operator", "delivery_supervisor"].includes(role));
+  // A role switch within a publication must show the server's refusal reference.
+  // There is no standalone sales queue.
+  if (missingCustomer && !params.get("publication")) {
+    return <StatePanel kind="denied" title="請從本人負責的客戶開啟交付紀錄" reference="客戶 360" />;
+  }
+  return <DeliveryWorkspace key={JSON.stringify([props.identity?.key, props.identity?.actor_id, props.search])}
+    {...props} missingCustomer={missingCustomer} />;
+}
+
+function DeliveryWorkspace({ fetcher, search, identity, missingCustomer }: ScreenProps & { missingCustomer: boolean }) {
   const params = new URLSearchParams(search);
   const publication = params.get("publication");
   const original = params.get("delivery");
+  // The S08.1 publication route uses the original receipt request and local
+  // publication filter. Scoped reads opt into the server's history projection.
+  const customer = params.get("customer_id") || (identity?.roles.some(role =>
+    role === "delivery_operator" || role === "delivery_supervisor") ? null : undefined);
   const [member, setMember] = useState("");
   const [filter, setFilter] = useState("");
   const [selectedId, setSelectedId] = useState(original);
-  const api = deliveryClient(identity, fetcher);
+  const owner = identity ?? fetcher;
+  if (!deliverySessions.has(owner)) deliverySessions.set(owner, deliverySession(identity, fetcher));
+  const { api, listeners } = deliverySessions.get(owner)!;
   const { attempts, refresh } = useSyncExternalStore(api.subscribe, api.snapshot);
   const [revision, setRevision] = useState(0);
   const reload = () => setRevision(n => n + 1);
@@ -435,8 +481,9 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
   useEffect(() => {
     let live = true;
     setUpdating(true);
-    api.listDeliveries(publication, original).then(page => {
+    api.listDeliveries(publication, original, customer).then(page => {
       if (!live) return;
+      if (missingCustomer) return setState({ kind: "denied" });
       setState(original && !page.items.length
         ? { kind: "empty", message: "目前查無這筆交付，請返回原工作清單確認。" }
         : { kind: "ready", value: page });
@@ -451,7 +498,7 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
       });
     }).finally(() => { if (live) setUpdating(false); });
     return () => { live = false; };
-  }, [api, original, publication, revision, refresh]);
+  }, [api, original, publication, customer, missingCustomer, revision, refresh]);
 
   const page = state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
   const members = page?.items.filter(row => row.customer_id.toLowerCase().startsWith(member.trim().toLowerCase())) ?? [];
@@ -459,7 +506,19 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
     (filter === "stopped" && ["suppressed", "expired"].includes(row.state)));
   // A resolved row may leave the exception filter. Keep its outcome in the
   // detail until the operator changes filters or selects another member.
-  const selected = members.find(row => row.id === selectedId);
+  const selected: DatedDelivery | undefined = members.find(row => row.id === selectedId);
+  const [checked, setChecked] = useState<{ row: Delivery; at: string }>();
+  // The first click on an enabled check captures the current listeners.
+  // Subscribe before paint, including when a scoped route preselects the row.
+  useLayoutEffect(() => {
+    setChecked(undefined);
+    if (!selected || updating || state.kind !== "ready") return;
+    const observe = (row?: DatedDelivery) => setChecked(row?.link_checked_at && sameDelivery(selected, row) &&
+      selected.version === row.version && selected.report_version_id === row.report_version_id
+      ? { row: selected, at: row.link_checked_at } : undefined);
+    listeners.add(observe);
+    return () => { listeners.delete(observe); };
+  }, [selected, listeners, updating, state.kind]);
   const selectedPublication = selected?.publication_id;
   const mayReadPublication = identity?.roles.some(role => ["analyst", "service_agent", "compliance_reviewer"].includes(role));
   const [source] = useViewState<M08View<Publication>>(
@@ -490,8 +549,17 @@ function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
     <DeliveryMonitor state={state.kind === "ready" || state.kind === "stale" ? { ...state, value: { ...state.value, items: visible, total_estimate: visible.length } } : state}
       attempts={attempts} selected={selected} onReload={reload} onSelect={row => setSelectedId(row.id)}
       onClear={() => { setMember(""); setFilter(""); setSelectedId(original); }} />
+    {selected?.state === "suppressed" && selected.last_error_code?.startsWith("entitlement_") &&
+      <p>權益檢查時點：{formatTime(selected.entitlement_checked_at)}</p>}
+    {selected && !customer && identity?.roles.includes("service_agent") && selected.link_check_available === undefined &&
+      <button type="button" disabled={updating || state.kind !== "ready"}
+        onClick={() => navigate(`/deliveries?${new URLSearchParams({
+          publication: selected.publication_id, customer_id: selected.customer_id, delivery: selected.id,
+        })}`)}>開啟原交付與連結查核</button>}
+    {selected && !updating && state.kind === "ready" && checked?.row === selected &&
+      <p role="status">原報告連結檢查時點：{formatTime(checked.at)}</p>}
     {selected && <RedriveReconciliation key={JSON.stringify([recoveryKey(selected), selected.version, selected.dead_letter?.event_id])}
-      delivery={selected} reportVersion={reportVersion} attempt={attempts.get(recoveryKey(selected))}
+      delivery={selected} reportVersion={selected.report_version_id ?? reportVersion} attempt={attempts.get(recoveryKey(selected))}
       api={api} stale={updating || state.kind !== "ready"} onReload={reload} />}
   </>;
 }
