@@ -342,7 +342,17 @@ def png(data):
     require(len(raw) == stride * 900 and max(raw[::stride]) <= 4, "PNG pixels")
 
 
-def verify(root, meta, expected):
+def check_capture(trace):
+    label = trace["scene"]
+    require(not trace.get("error") and not trace.get("failure") and not trace["errors"], label + " capture error")
+    require(trace["shots"] and all(
+        (s["locale"], s["lang"], s["zone"]) == ("zh-TW", "zh-Hant", "Asia/Taipei")
+        for s in trace["shots"]), label + " missing or wrong locale screenshots")
+    require(any(c["via"] == "ui" and c.get("status") and c.get("raw")
+                for c in trace["calls"]), label + " missing UI HTTP")
+
+
+def verify(root, meta, expected, *, audit=False):
     data = (root / "receipt.json").read_bytes()
     require(digest(data) == expected, "console digest")
     receipt = json.loads(data)
@@ -362,6 +372,13 @@ def verify(root, meta, expected):
     replay = subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta), expected],
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
     require(replay.returncode == (0 if passed else 1) and not replay.stderr, replay.stderr or "replay mismatch")
+    if audit:
+        for channel, index in receipt["channels"].items():
+            require(not index["toolErrors"], channel + " tool errors")
+            for name in index["files"]:
+                if name.endswith(".json") and name != "browser.json":
+                    check_capture(json.loads((root / channel / name).read_bytes()))
+            print(channel, index["totals"])
     return passed
 
 
@@ -369,7 +386,7 @@ def main():
     if sys.argv[1:] == ["bridge"]:
         return bridge()
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["collect", "verify"])
+    parser.add_argument("operation", choices=["collect", "verify", "audit"])
     for field in ("product-sha", "tool-sha", "run", "attempt"):
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--sha256")
@@ -390,6 +407,10 @@ def main():
         if receipt.exists():
             print("Receipt SHA256", digest(receipt.read_bytes()), flush=True)
         result.check_returncode()
+    elif args.operation == "audit":
+        passed = verify(root, meta, args.sha256, audit=True)
+        if not passed:
+            print("::warning::產品驗收未通過。此 PR 僅檢查收證工具，逐項結果見 report.md")
     elif not verify(root, meta, args.sha256):
         raise SystemExit("完整收據含未通過項目，請查逐項結果")
 

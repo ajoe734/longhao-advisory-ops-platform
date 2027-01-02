@@ -19,6 +19,7 @@ permissions:
 
 jobs:
   attribution:
+    name: ${{ github.event_name == 'pull_request' && 'Attribution capture integrity' || 'Attribution product verification' }}
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     timeout-minutes: 120
@@ -97,9 +98,12 @@ jobs:
           set -euo pipefail
           digest=$(sed -n 's/^Receipt SHA256 \([a-f0-9]\{64\}\)\r\{0,1\}$/\1/p' console.txt)
           test -n "$digest"
-          python -B tool/tools/ux5-attribution-evidence/run_attribution.py verify \
+          operation=verify
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then operation=audit; fi
+          python -B tool/tools/ux5-attribution-evidence/run_attribution.py "$operation" \
             --product-sha "$PRODUCT_SHA" --tool-sha "$TOOL_SHA" \
             --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha256 "$digest" 2>&1 | tee verify.txt
+          cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Check both checkouts after collection
         if: always()
         run: |

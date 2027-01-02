@@ -43,6 +43,17 @@ class Receipt(unittest.TestCase):
             with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                 run.verify(self.root, self.meta, digest)
 
+    def test_pr_audit_requires_real_capture_even_for_valid_receipts(self):
+        with self.assertRaisesRegex(ValueError, "tool errors"):
+            run.verify(self.root, self.meta, run.digest(self.file.read_bytes()), audit=True)
+        trace = json.loads((self.root/"chrome"/"mature.json").read_bytes())
+        run.check_capture(trace)
+        for change in (dict(shots=[]), dict(calls=[]), dict(errors=["page error"]),
+                       dict(failure="timeout"), dict(calls=[dict(trace["calls"][0], via="probe")]),
+                       dict(shots=[dict(trace["shots"][0], locale="en-US")])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                run.check_capture(dict(trace, **change))
+
     def test_complete_failed_run(self):
         self.check_both(True)
         for channel in self.receipt["channels"].values():
