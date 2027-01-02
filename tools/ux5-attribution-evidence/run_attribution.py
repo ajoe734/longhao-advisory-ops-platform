@@ -415,7 +415,7 @@ def verify(root, meta, expected, *, audit=False):
             require(digest(content) == checksum, name)
             if name.endswith(".png"):
                 png(content)
-    passed = all(row["totals"]["passed"] == row["totals"]["total"] for row in receipt["channels"].values())
+    passed = all(not row["dateLimits"] and row["totals"]["passed"] == row["totals"]["total"] for row in receipt["channels"].values())
     replay = subprocess.run(["node", str(DRIVER), "verify", str(root), json.dumps(meta), expected],
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
     require(replay.returncode == (0 if passed else 1) and not replay.stderr, replay.stderr or "replay mismatch")

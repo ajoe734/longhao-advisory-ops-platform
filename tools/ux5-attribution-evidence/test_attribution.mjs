@@ -140,7 +140,7 @@ if(process.argv[2]!=="fixture") {
     }
     t.shots[0].dateControl="datetime-local";
     t.shots[0].nativeDate=["mm","/","dd","/","yyyy","AM"];
-    assert.equal(assess(row,t).status,"failed");
+    assert.equal(assess(row,t).status,"passed");
     t.shots[0].nativeDate=["年","月","日","上午"];
     assert.equal(assess(row,t).status,"passed");
     t.shots[0].nativeMessage="Please fill out this field.";
@@ -188,6 +188,10 @@ if(process.argv[2]!=="fixture") {
       ...t.shots[0],path:"/crm/worklists",text,anchor:text,through:i+1,enabled:i===1?[]:["產生名單並公平分派"]}));
     const item=plan.find(x=>x.id==="S12.1-state-5");
     assert.equal(assess(item,t).status,"passed");
+    const broken=structuredClone(t); broken.shots[2].enabled=[];
+    const why=assess(item,broken).reason;
+    assert.match(why,/sales-supervisor .*worklists.*恢復後預覽確認鍵.*HTTP 200/);
+    assert.doesNotMatch(why,/故障時停用|待派不可計算/);
     for(const mutate of [t=>t.shots[2].enabled=[],t=>t.calls[2].raw=t.calls[2].raw.replace(ids[1],ids[0]),
       t=>t.shots[1].enabled=t.shots[0].enabled,t=>t.shots.shift()]) {
       const changed=structuredClone(t);mutate(changed);

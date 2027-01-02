@@ -124,7 +124,15 @@ export function assess(item,t,traces={}) {
   }
   const {scene,fixture:f,calls,shots} = t;
   const shot = shots.at(-1);
-  const result = (status,reason) => ({id:item.id,scene,status,reason,checks});
+  const result = (status,reason) => {
+    if(status==="failed") {
+      const screens=[...new Set(shots.map(s=>s.role+" "+s.path))];
+      const writes=calls.filter(c=>c.method==="POST");
+      const http=(writes.length?writes:calls.slice(-1)).map(c=>c.role+" "+c.method+" "+c.path+" HTTP "+c.status);
+      reason=screens.join("、")+"，"+reason+"。畫面「"+shot.anchor.slice(0,85)+"」，"+http.join("、");
+    }
+    return {id:item.id,scene,status,reason,checks};
+  };
   if (t.error || !shot) return result("not_run",t.error || "未取得畫面");
   const decisionScene=["dispute","award","reject"].includes(scene);
   const [role,path] = scene==="race"?["sales-2","/ownership/pool"]:decisionScene?[manager,detail(f)]:locationFor(scene,f);
@@ -145,9 +153,6 @@ export function assess(item,t,traces={}) {
     s.anchor.trim() && s.text.includes(s.anchor) && s.x>=0 && s.x<1440 && s.y>=0 && s.y<900 &&
     s.through>0 && s.through<=calls.length));
   check("原生瀏覽器繁中驗證訊息",()=>shots.every(s=>/請.*(填|輸入)/.test(s.nativeMessage)));
-  const dateLimits=shots.filter(s=>s.dateControl && (!s.nativeDate?.length ||
-    s.nativeDate.some(x=>/^(mm|dd|yyyy|am|pm)$/i.test(x.trim()))));
-  check("原生日期欄繁中核對"+(dateLimits.length?"未通過 "+dateLimits.map(s=>s.file).join("、"):""),()=>!dateLimits.length);
   check("畫面 HTTP 與身分",()=>ui.some(c=>c.role===role) && calls.every(c=>uuid(c.actor) &&
     (c.role===manager || c.role==="sales-supervisor-2" ? c.roles.includes("sales_supervisor") :
       !["sales","sales-2","other-tenant"].includes(c.role) || c.roles.includes("sales")) &&
@@ -182,7 +187,7 @@ export function assess(item,t,traces={}) {
   const needsWrite=["unknown","assign","allocation","capacity","contact","takeover","miss","rule","schedule",
     "sample","payment","claim","race","simulation","todo","unearned","denied","tenant"];
   if(needsWrite.includes(mode) && !posts.length) return pending("未送出對應請求");
-  const blocked=why=>result("failed",shot.role+" "+shot.path+"，"+why+"。待核 "+expected);
+  const blocked=why=>result("failed",why+"。待核 "+expected);
   if(!mode) {
     if(scene==="mature" && shots.some(s=>s.cohorts?.some(x=>x.open && x.links.length===6)) &&
        reads(source+"/cohorts").length) {
@@ -325,11 +330,14 @@ export function assess(item,t,traces={}) {
     }));
     check("歸屬與促成人",()=>last(endpoint(f)).opportunity.state==="converted" &&
       last(endpoint(f)).facilitator_id===a.actor && visible("核准歸因："+a.actor.slice(0,8)));
-    if(mode==="ownership") check("舊任歷史與現任有效歸屬",()=>{
+    if(mode==="ownership") {
+      check("保留舊任歷史",()=>{
       const [old,current]=reads(history(f),manager,"probe").map(response);
-      return old.items.length && old.items.every(x=>current.items.some(y=>y.id===x.id)) &&
-        current.items.some(x=>x.salesperson_id===a.actor && x.state==="active") && visible("促成人","承辦");
-    });
+      return old.items.length && old.items.every(x=>current.items.some(y=>y.id===x.id));
+      });
+      check("現任歸屬有效",()=>last(history(f),manager,"probe").items.some(x=>x.salesperson_id===a.actor && x.state==="active"));
+      for(const field of ["促成人","承辦"]) check("原案列出"+field,()=>visible(field));
+    }
     if(key==="S12.2-action-3") check("財會收件及核准版本與交易來源",()=>posts.at(-1).before.inbox!==posts.at(-1).after.inbox &&
       last(endpoint(f)).conversion.approved_salesperson_id===a.actor && last(endpoint(f)).conversion.version===3 &&
       last(endpoint(f)).conversion.finance_transaction_ref===f.payment_id && visible("已核准","促成人"));
@@ -337,8 +345,10 @@ export function assess(item,t,traces={}) {
     }
   } else if(mode==="partial" || mode==="exclusion") {
     if(!a || !shots[2]) return pending("未展開排除或送分派");
-    check("排除客戶、原因與篩選說明",()=>response(reads(source)[0]).preview.some(x=>x.signal_id===f.excluded &&
-      x.reason!=="eligible") && textAt(shots[2],f.excluded.slice(0,8),"沒有依據") && textAt(shots[3],"必要條件","排除條件"));
+    check("排除清單列出事件",()=>response(reads(source)[0]).preview.some(x=>x.signal_id===f.excluded &&
+      x.reason!=="eligible") && textAt(shots[2],f.excluded.slice(0,8)));
+    check("抽屜顯示排除原因",()=>textAt(shots[2],"沒有依據"));
+    for(const field of ["必要條件","排除條件"]) check("規則顯示"+field,()=>textAt(shots[3],field));
     if(mode==="partial") check("六筆分派及一筆未派理由與凍結批次",()=>a.via==="ui" && a.path===source+"/generations" &&
       a.role===manager && a.match==='"1"' && body(a).number===1 && a.status===201 && noAward(a) &&
       visible("已處理 7 筆，分派 6 筆。") && response(a).decisions.some(x=>x.signal_id===f.excluded && !x.opportunity_id && x.reason!=="eligible") &&
@@ -352,7 +362,7 @@ export function assess(item,t,traces={}) {
       x.current_number===2 && visible(x.month,x.segment,x.campaign,"v1 → v2") &&
       [1,2].every(n=>last(source+"/cohorts").cohorts.some(r=>r.rule_number===n && !r.immature &&
         ["month","segment","campaign","offer"].every(k=>r[k]===x[k])))));
-    if(key==="S12.3-action-2") check("顯示價格及分派差異",()=>visible("價格","分派差異"));
+    if(key==="S12.3-action-2") for(const field of ["價格","分派差異"]) check("比較表顯示"+field,()=>visible(field));
     if(key==="E-N01-1" && !last(source+"/cohorts").comparisons.some(x=>x.review_required))
       return pending("已建同條件 v1／v2，未觸發全體成功率同步下降");
   } else if(mode==="entries" || mode==="commission") {
@@ -392,7 +402,7 @@ export function assess(item,t,traces={}) {
       shots[1].controls.some(x=>x.name==="認領" && !x.disabled) && b.status===201 && b.via==="ui" && b.role==="sales" && noAward(b) &&
       body(b).salesperson_id===b.actor && response(b).commission_entitlement_granted===false &&
       last(history(f),manager,"probe").items.some(x=>x.salesperson_id===b.actor && x.state==="active") && visible(f.customer,"claimed"));
-    check("重新確認聯絡目的與服務狀態",()=>textAt(shots[1],"聯絡目的","服務狀態"));
+    for(const field of ["聯絡目的","服務狀態"]) check("解除後顯示"+field,()=>textAt(shots[1],field));
   } else if(mode==="refund") {
     if(!a) return pending("未送調整");
     const adj=f.adjustment,trace="/api/v1/commissions/refunds/"+adj.refund+"/trace";
@@ -425,8 +435,8 @@ export function assess(item,t,traces={}) {
       response(r).opportunity.id===f.rows[i].opportunity_id && response(r).opportunity.version===2 &&
       same(response(r),last(r.path,r.role,"probe")) && noAward(r) && textAt(shots[i],i?"客戶拒絕":"同批未接通")) &&
       f.rows.slice(2).every((row,j)=>last(endpoint(row),f.sellers[j+2],"probe").contacts.length===0));
-    if(mode==="outcomes") check("整批下鑽可見結果分布",()=>visible("未接通","拒絕","未聯絡"));
-    if(mode==="early") check("顯示已觀察時間及預計成熟日",()=>shot.cohorts.some(x=>x.text.includes("預計成熟") && x.text.includes("已觀察")));
+    if(mode==="outcomes") for(const field of ["未接通","拒絕","未聯絡"]) check("下鑽列出"+field,()=>visible(field));
+    if(mode==="early") for(const field of ["預計成熟","已觀察"]) check("批次顯示"+field,()=>shot.cohorts.some(x=>x.text.includes(field)));
     check("未成熟批次不作最終排名",()=>last(source+"/cohorts").cohorts.some(x=>x.immature===6 && x.success_rate===null &&
       x.successes===0 && f.rows.every(y=>x.opportunity_ids.includes(y.opportunity_id))) && visible("不可計算","觀察期"));
   } else if (mode==="context") {
@@ -571,12 +581,18 @@ export function assess(item,t,traces={}) {
   } else {
     if(mode==="unearned") check("未成交前無計獎依據",()=>!last("/api/v1/commissions/entries","commission-operator","probe").items.length &&
       textAt(shots[0],"先點不代表先得獎金") && response(a).commission_entitlement_granted===false);
-    if(mode==="race" && !item.expect) check("重新載入後目前負責人與草稿",()=>visible(a.actor.slice(0,8)) &&
-      shot.controls.some(x=>x.value && x.value===shots[2].controls.find(y=>y.value)?.value) &&
+    if(mode==="race" && !item.expect) {
+      check("衝突畫面保留首次聯絡期限",()=>shots[2].controls.some(x=>x.value===body(b).first_contact_due_at.slice(0,16)));
+      check("重讀後畫面顯示目前負責人",()=>visible(a.actor.slice(0,8)));
+      check("重讀名單為勝方",()=>
       ui.some(r=>calls.indexOf(r)>calls.indexOf(b) && r.role==="sales-2" && r.path.split("?")[0]===pool &&
         response(r).items.some(x=>x.customer_id===f.customer && x.claimed_by===a.actor)));
-    if(mode==="claim" && !item.expect) check("認領建立具體機會及顯示負責人",()=>uuid(response(a).opportunity_id) &&
-      shot.controls.some(x=>x.href==="#/crm/opportunities/"+response(a).opportunity_id) && visible(a.actor.slice(0,8)));
+    }
+    if(mode==="claim" && !item.expect) {
+      check("認領回傳機會編號",()=>uuid(response(a).opportunity_id));
+      check("名單提供機會連結",()=>shot.controls.some(x=>x.href==="#/crm/opportunities/"+response(a).opportunity_id));
+      check("名單顯示負責人",()=>visible(a.actor.slice(0,8)));
+    }
     const entry = ()=>response(ui.find(r=>r.path.split("?")[0]===pool && r.role==="sales")).items.find(x=>x.customer_id===f.customer);
     check("原可用版本及唯一認領",()=>posts.length===(mode==="race"?2:1) && entry().state==="available" &&
       a.via==="ui" && a.role==="sales" && a.status===201 && a.match==='"'+entry().version+'"' &&
@@ -586,8 +602,11 @@ export function assess(item,t,traces={}) {
     check("歷史保留勝方",()=>last(history(f),manager,"probe").items.filter(r=>r.state==="active").length===1 &&
       last(history(f),manager,"probe").items.some(r=>r.state==="active" && r.salesperson_id===a.actor) &&
       calls.indexOf(reads(history(f),manager,"probe").at(-1))>calls.indexOf(posts.at(-1)));
-    if (mode==="race") check("另一視窗舊版拒絕並提示更新",()=>b.role==="sales-2" && b.via==="ui" &&
-      b.path===a.path && b.status===412 && b.match===a.match && b.key!==a.key && unchanged(b) && textAt(shots[2],"重新整理"));
+    if (mode==="race") {
+      check("舊版拒絕",()=>b.role==="sales-2" && b.via==="ui" &&
+      b.path===a.path && b.status===412 && b.match===a.match && b.key!==a.key && unchanged(b));
+      check("衝突後提示重新整理",()=>textAt(shots[2],"重新整理"));
+    }
     else check("重新載入不再可領",()=>!shot.enabled.includes("認領") && visible(f.customer,"claimed") &&
       ui.some(r=>calls.indexOf(r)>calls.indexOf(a) && r.path.split("?")[0]===pool && r.status===200 &&
         response(r).items.some(x=>x.customer_id===f.customer && x.id===entry().id && x.state==="claimed" &&
@@ -613,7 +632,9 @@ export function summarize(traces) {
   const totals = {total:results.length,executed:count("passed")+count("failed"),
     passed:count("passed"),failed:count("failed"),not_run:count("not_run")};
   const toolErrors=Object.values(traces).filter(x=>x.error).map(x=>({scene:x.scene,error:x.error}));
-  return {results,totals,toolErrors};
+  const dateLimits=Object.values(traces).flatMap(t=>t.shots).filter(s=>s.dateControl && (!s.nativeDate?.length ||
+    s.nativeDate.some(x=>/^(mm|dd|yyyy|am|pm)$/i.test(x.trim())))).map(s=>({file:s.file,fields:s.nativeDate??[]}));
+  return {results,totals,toolErrors,dateLimits};
 }
 function channelIndex(dir,meta,channel) {
   const browser = read(join(dir,"browser.json")), files={}, traces={};
@@ -757,7 +778,8 @@ async function exercise(browser,python,dir,t) {
     const loc=anchor && scope.getByText(anchor,{exact:false}).first();
     const element=loc && await loc.isVisible()?loc:tab.locator(".screen h1,.screen h2,.screen [role=alert],.screen h3").first();
     const chosen=await element.isVisible()?element:business;
-    const obs=await chosen.evaluate(el=>{
+    await business.getByText("維護責任時間軸載入中…",{exact:true}).waitFor({state:"hidden"});
+    const observe=()=>chosen.evaluate(el=>{
       el.scrollIntoView({block:"center",behavior:"instant"});
       const r=el.getBoundingClientRect();
       let x=r.x+r.width/2,y=r.y+r.height/2;
@@ -785,9 +807,15 @@ async function exercise(browser,python,dir,t) {
         inputs:[...region.querySelectorAll("input[name]")].filter(b=>b.getClientRects().length).map(b=>({name:b.name,type:b.type,editable:!b.disabled&&!b.readOnly})),
         enabled:[...region.querySelectorAll("button:enabled")].filter(b=>b.getClientRects().length).map(b=>b.innerText.trim())};
     });
+    const obs=await observe();
     if(obs.dateControl) obs.nativeDate=await nativeDate(tab);
     const through=t.calls.length;
-    const sha256=hash(await tab.screenshot({path:join(dir,file),animations:"disabled"}));
+    const png=await tab.screenshot({animations:"disabled"});
+    const after=await observe();
+    for(const key of ["text","anchor","role","path","controls"])
+      assert.deepEqual(after[key],obs[key],file+" 截圖期間變動 "+key);
+    writeFileSync(join(dir,file),png,{flag:"wx"});
+    const sha256=hash(png);
     const binding=hash(JSON.stringify([t.meta,t.channel,scene,index,sha256,obs.path,obs.role,through,obs.text]));
     t.shots.push({...obs,file,through,sha256,binding});
   }
@@ -1292,12 +1320,12 @@ function articleFor(page) {return page.locator('article[aria-label="規則 v2"]'
 export function report(receipt) {
   const {product,tool,run,attempt}=receipt.meta;
   const lines=["# UC-12 / S12", "", "產品 "+product, "工具 "+tool, "Run "+run+" / attempt "+attempt];
-  for(const [channel,{totals:t,results,toolErrors}] of Object.entries(receipt.channels)) {
+  for(const [channel,{totals:t,results,toolErrors,dateLimits}] of Object.entries(receipt.channels)) {
     lines.push("", "## "+channel, "", "實跑 "+t.executed+"/"+t.total+"，通過 "+t.passed+"，失敗 "+t.failed+
       "，未跑 "+t.not_run+"，工具異常情境 "+toolErrors.length, "",
       "| 項目 | 結果 | 原因 | HTTP 與畫面 | 原圖 |", "|---|---|---|---|---|");
-    const dates=results.filter(r=>r.checks.some(c=>!c.ok && c.label.startsWith("原生日期欄"))).length;
-    if(dates) lines.splice(lines.length-2,0,"原生日期欄繁中未確認，涉及 "+dates+" 列。詳見 shots.nativeDate 與原圖。","");
+    const dates=dateLimits.length;
+    if(dates) lines.splice(lines.length-2,0,"原生日期欄繁中未確認，涉及 "+dates+" 張原圖。瀏覽器環境限制另列，繁中驗收未完成。"+dateLimits.map(x=>x.file+" "+x.fields.join("")).join("、"),"");
     const link=file=>"["+file+"]("+channel+"/"+file+")";
     for(const r of results) lines.push("| "+[r.id,r.status,r.reason.replaceAll("|","／").replaceAll("\n"," "),
       r.evidence.map(x=>link(x.name+".json")).join(" "),r.pictures.map(link).join(" ")].join(" | ")+" |");
@@ -1347,7 +1375,7 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
     try {
       assert.equal(hash(readFileSync(join(root,"receipt.json"))),process.argv[5],"缺少或不符本輪主控台摘要");
       const {channels}=verify(root,JSON.parse(arg));
-      if(Object.values(channels).some(x=>x.totals.total!==x.totals.passed)) process.exitCode=1;
+      if(Object.values(channels).some(x=>x.dateLimits.length || x.totals.total!==x.totals.passed)) process.exitCode=1;
     } catch(e) {
       console.error(String(e).slice(0,500));
       process.exitCode=2;
