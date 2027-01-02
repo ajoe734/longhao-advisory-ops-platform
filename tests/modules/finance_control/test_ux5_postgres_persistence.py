@@ -46,6 +46,7 @@ from tests.diagnostics.test_ux5_finance_control_persistence import (  # noqa: F4
     APPLICATION, ADMIN, ASSET, CHECKER, COMPLIANCE, CONTRACT_ID, CUSTOMER, MAKER, NOW, OPERATOR, OTHER, OWNER, PAYER, POLICY,
     PSP, RETENTION, REVIEWER, SERVICE, TENANT, WORKER, Scenario, actor, cluster, insert, money, pg,
 )
+from tests.modules.finance_control import test_ux5_refund_restore_identity as identity
 from workers.tasks.finance_control.tasks import LocalEventBus, OutboxPublisher, TaskRunner
 
 API = "/api/v1"
@@ -220,6 +221,12 @@ class Durable(Scenario):
         return self.call("create_accounting_export", OPERATOR, {
             "period_start": "2026-01-01", "period_end": "2026-04-01", "journal_ids": journals,
             "account_mapping_version": "synthetic-accounts", "tax_mapping_version": "tax-v1", "export_format": "json_v1"}, **options)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_refund_journal(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "m14-state"))
+    monkeypatch.delenv("LONGHAO_REFUND_LOOKUP_ONLY", raising=False)
 
 
 @pytest.fixture
@@ -957,7 +964,7 @@ def test_recovered_attempt_is_query_only_across_a_crash_during_eligibility_outag
     # Finance has the approval, while the provider has already accepted the original key.
     key = "provider-recovered"
     desk.provider.register(key, "timeout")
-    assert desk.provider.submit(key, Decimal("40"), "TWD", payment["id"]).status == "unknown"
+    assert desk.provider.submit(key, Decimal("40"), "TWD", f"{payment['id']}/{refund['id']}").status == "unknown"
     body = {"approval_record_id": refund["id"], "original_payment_id": payment["id"],
             "last_provider_status": "confirmed_absent", "provider_idempotency_key": key}
     desk.service.refund_eligibility = None
@@ -1077,3 +1084,435 @@ def test_a_settled_duplicate_leaves_the_disputed_retained_payment_its_revenue_on
     assert desk.post(run)["state"] == "posted"
     desk.restart()
     assert [row.untaxed_amount for row in desk.state.revenue_recognitions.values()] == [Decimal("100")]
+
+
+def test_approved_restore_with_intact_journal_rejects_changed_key_and_recovers_original(desk):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-restore-intact")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    approved = desk.call("approve_refund", REVIEWER, refund["id"], {
+        "decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET],
+    }, expected_version=refund["version"])
+    approved_state = deepcopy(desk.state)
+    key = "provider-restore-orig"
+    desk.provider.register(key, "timeout")
+    desk.provider.register("provider-restore-new", RefundProviderResult("confirmed", "psp-dup", NOW))
+    sent = desk.call("execute_refund", PAYER, refund["id"], {
+        "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+        "provider_idempotency_key": key, "last_provider_status": "not_submitted",
+    }, expected_version=approved["version"])
+    assert sent["state"] == "reconciliation_required"
+
+    # Roll back only the business DB rows to the approved snapshot while preserving the dispatch journal.
+    with desk.pg.cluster.connect(desk.pg.name) as db:
+        db.execute("SET LOCAL session_replication_role = replica")
+        db.execute("DELETE FROM finance.refund_allocation WHERE refund_id=%s", (refund["id"],))
+        db.execute("DELETE FROM finance.refund WHERE id=%s", (refund["id"],))
+        db.execute("DELETE FROM finance.command_response")
+        db.execute("DELETE FROM core.idempotency_record")
+    desk.tenant.atomic(lambda state: state.refunds.update({(TENANT, refund["id"]): approved_state.refunds[(TENANT, refund["id"])]}))
+    desk.restart(crash=True)
+    rolled = desk.state.refunds[TENANT, refund["id"]]
+    assert (rolled.status, rolled.provider_idempotency_key) == ("approved", None)
+
+    with pytest.raises(ConflictError) as denied:
+        desk.call("execute_refund", PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "provider_idempotency_key": "provider-restore-new", "last_provider_status": "not_submitted",
+        }, expected_version=rolled.version)
+    assert denied.value.code == "provider_idempotency_key_mismatch"
+    assert desk.provider.submit_calls == [key] and "provider-restore-new" not in desk.provider.query_calls
+    assert not desk.state.journals
+
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-orig-confirmed", NOW))
+    settled = desk.call("execute_refund", PAYER, refund["id"], {
+        "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+        "provider_idempotency_key": key, "last_provider_status": "not_submitted",
+    }, expected_version=rolled.version)
+    assert settled["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == [key]
+    assert desk.pg.admin("SELECT sum(debit), sum(credit) FROM finance.journal_line") == [(Decimal("40"), Decimal("40"))]
+
+
+@pytest.mark.parametrize("provider_reply", [None, RefundProviderResult("not_submitted", None, None)])
+def test_approved_restore_without_journal_or_lookup_only_stops_changed_key(desk, tmp_path, monkeypatch, provider_reply):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-restore-lost")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    approved = desk.call("approve_refund", REVIEWER, refund["id"], {
+        "decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET],
+    }, expected_version=refund["version"])
+    orig_key, changed_key = "provider-lost-orig", "provider-lost-new"
+    desk.provider.register(orig_key, "timeout")
+    assert desk.provider.submit(orig_key, Decimal("40"), "TWD", f"{payment['id']}/{refund['id']}").status == "unknown"
+    desk.provider.register(changed_key, RefundProviderResult("confirmed", "psp-changed", NOW))
+    if provider_reply is not None:
+        desk.provider.confirm_not_submitted(changed_key)
+
+    # Simulate journal loss (fresh XDG_STATE_HOME) and lookup-only mode.
+    empty_state = tmp_path / "lost-journal"
+    empty_state.mkdir(exist_ok=True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(empty_state))
+    monkeypatch.setenv("LONGHAO_REFUND_LOOKUP_ONLY", "1")
+    desk.restart(crash=True)
+
+    with pytest.raises(ConflictError) as blocked:
+        desk.call("execute_refund", PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "provider_idempotency_key": changed_key, "last_provider_status": "confirmed_absent",
+        }, expected_version=approved["version"])
+    assert blocked.value.code == "refund_reconciliation_required"
+    assert desk.provider.submit_calls == [orig_key] and not desk.state.journals
+    kept = desk.state.refunds[TENANT, refund["id"]]
+    assert (kept.status, kept.provider_idempotency_key) == ("approved", None)
+
+    # Turning off lookup-only does not clear held=1; changed key remains blocked.
+    monkeypatch.delenv("LONGHAO_REFUND_LOOKUP_ONLY", raising=False)
+    desk.restart(crash=True)
+    with pytest.raises(ConflictError) as still_blocked:
+        desk.call("execute_refund", PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "provider_idempotency_key": changed_key, "last_provider_status": "confirmed_absent",
+        }, expected_version=kept.version)
+    assert still_blocked.value.code == "refund_reconciliation_required"
+    assert desk.provider.submit_calls == [orig_key]
+
+    # Original key can still be queried and reconciled cleanly.
+    desk.provider.register(orig_key, RefundProviderResult("confirmed", "psp-orig-ok", NOW))
+    settled = desk.call("execute_refund", PAYER, refund["id"], {
+        "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+        "provider_idempotency_key": orig_key, "last_provider_status": "not_submitted",
+    }, expected_version=kept.version)
+    assert settled["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == [orig_key] and len(desk.state.journals) == 1
+
+
+def test_concurrent_execute_refund_across_repositories_submits_and_posts_once(desk):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-concurrent")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    approved = desk.call("approve_refund", REVIEWER, refund["id"], {
+        "decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET],
+    }, expected_version=refund["version"])
+    desk.provider.register("provider-race-1", RefundProviderResult("confirmed", "psp-race-1", NOW))
+    desk.provider.register("provider-race-2", RefundProviderResult("confirmed", "psp-race-2", NOW))
+
+    def execute(prov_key, idem_key):
+        return lambda service: service.execute_refund(PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "provider_idempotency_key": prov_key, "last_provider_status": "not_submitted",
+        }, expected_version=approved["version"], idempotency_key=idem_key)
+
+    results = compete(
+        desk,
+        execute("provider-race-1", "race-cmd-1"),
+        execute("provider-race-1", "race-cmd-2"),
+        execute("provider-race-2", "race-cmd-3"),
+    )
+    successes = [r for r in results if not isinstance(r, Exception)]
+    assert len(successes) == 1 and successes[0].data["state"] == "accounting_adjusted"
+    assert len(desk.provider.submit_calls) == 1
+    assert len(desk.state.journals) == 1
+    assert desk.pg.admin("SELECT sum(debit), sum(credit) FROM finance.journal_line") == [(Decimal("40"), Decimal("40"))]
+
+    # Exact Idempotency-Key replay returns cached response without calling the provider again.
+    winning_cmd = f"race-cmd-{results.index(successes[0]) + 1}"
+    winning_key = desk.provider.submit_calls[0]
+    queries_before = len(desk.provider.query_calls)
+    replayed = desk.service.execute_refund(PAYER, refund["id"], {
+        "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+        "provider_idempotency_key": winning_key, "last_provider_status": "not_submitted",
+    }, expected_version=approved["version"], idempotency_key=winning_cmd)
+    assert replayed.idempotency_replayed is True
+    assert replayed.data == successes[0].data
+    assert len(desk.provider.query_calls) == queries_before
+    assert len(desk.provider.submit_calls) == 1
+
+
+@pytest.mark.parametrize("journal", ["unclaimed", "lost"])
+def test_a_stored_key_the_provider_never_received_is_sent_once_after_a_restart(desk, tmp_path, monkeypatch, journal):
+    """The process died after the store kept the key and before the journal claimed it."""
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-stored-key")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    approved = desk.call("approve_refund", REVIEWER, refund["id"], {
+        "decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET],
+    }, expected_version=refund["version"])
+
+    def crash(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    def execute(key, version, service=None, command=None):
+        return (service or desk.service).execute_refund(PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"],
+            "provider_idempotency_key": key, "last_provider_status": "confirmed_absent",
+        }, expected_version=version, idempotency_key=command or desk.key())
+
+    monkeypatch.setattr(desk.service.refund_journal, "claim_for_submit", crash)
+    with pytest.raises(DependencyUnavailableError):
+        execute("provider-stored", approved["version"])
+    if journal == "lost":
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "new-volume"))
+    desk.restart(crash=True)
+    row = desk.state.refunds[TENANT, refund["id"]]
+    assert (row.status, row.provider_idempotency_key) == ("submitted", "provider-stored")
+    assert desk.provider.submit_calls == []
+
+    with pytest.raises(ConflictError) as changed:
+        execute("provider-other", row.version)
+    assert changed.value.code == "provider_idempotency_key_mismatch"
+    desk.provider.confirm_not_submitted("provider-stored")
+    desk.provider.register("provider-stored", RefundProviderResult("confirmed", "psp-ok", NOW))
+    first = execute("provider-stored", row.version, command="stored-once")
+    desk.restart(crash=True)
+    again = execute("provider-stored", row.version, command="stored-once")
+    assert again.idempotency_replayed and again.data == first.data and first.data["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == ["provider-stored"]
+    assert desk.pg.admin("SELECT sum(debit), sum(credit) FROM finance.journal_line") == [(Decimal("40"), Decimal("40"))]
+
+
+# ---- one sender at a time, and a journal that catches up ------------------------------------------
+
+
+def _approved_refund(desk, ref):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", ref)
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    return desk.call("approve_refund", REVIEWER, refund["id"], {
+        "decision": "approve", "reason_code": "ok", "evidence_asset_ids": [ASSET],
+    }, expected_version=refund["version"])
+
+
+def _pay(service, refund, key, version, command):
+    return service.execute_refund(PAYER, refund["id"], {
+        "approval_record_id": refund["id"], "original_payment_id": refund["original_payment_id"],
+        "provider_idempotency_key": key, "last_provider_status": "confirmed_absent",
+    }, expected_version=version, idempotency_key=command)
+
+
+def test_a_second_process_cannot_take_a_refund_in_transit_for_one_never_sent(desk, monkeypatch):
+    """The provider has not received the first request yet, so its "not submitted" is true and still no permission."""
+    approved = _approved_refund(desk, "psp-overlap")
+    key = "provider-overlap"
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-overlap-refund", NOW))
+    second = desk.new_service(PostgresRepository(desk.dsn))
+    assert second.refund_journal is not desk.service.refund_journal
+    assert second.refund_journal.path == desk.service.refund_journal.path
+    submit, overlap = desk.provider.submit, []
+
+    def in_transit(*args):
+        monkeypatch.setattr(desk.provider, "submit", submit)
+        desk.provider.confirm_not_submitted(key)
+        row = desk.state.refunds[TENANT, approved["id"]]
+        assert row.status == "submitted"
+        with pytest.raises(ConflictError) as waiting:
+            _pay(second, approved, key, row.version, "overlap-second")
+        overlap.append((row.version, waiting.value.code))
+        return submit(*args)
+
+    monkeypatch.setattr(desk.provider, "submit", in_transit)
+    first = _pay(desk.service, approved, key, approved["version"], "overlap-first")
+    assert first.data["state"] == "accounting_adjusted" and overlap == [(approved["version"] + 1, "refund_result_pending")]
+    assert desk.provider.submit_calls == desk.provider.query_calls == [key]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+def test_a_process_that_died_while_sending_leaves_no_lock_and_its_key_can_be_sent_again(desk):
+    approved = _approved_refund(desk, "psp-died")
+    key = "provider-died"
+    script = f"""
+import os, sys
+sys.path[:0] = {[str(ROOT / "apps/api/src"), str(ROOT)]!r}
+from modules.finance_control.domain import ActorContext
+from modules.finance_control.ports import (FakeEvidenceAssets, FakeRefundEligibility, FakeRefundProvider, FakeSettlementStatements,
+                                           FakeTaxMappings)
+from modules.finance_control.postgres_repository import PostgresRepository
+from modules.finance_control.service import FinanceControlService
+provider = FakeRefundProvider()
+provider.submit = lambda *args: os._exit(9)
+service = FinanceControlService(PostgresRepository({desk.dsn!r}), provider, FakeSettlementStatements(), FakeEvidenceAssets(),
+                                FakeTaxMappings(), refund_eligibility=FakeRefundEligibility())
+service.execute_refund(ActorContext({TENANT!r}, {PAYER.actor_id!r}, frozenset(["refund_service"]), principal_type="service"), {approved["id"]!r}, {{
+    "approval_record_id": {approved["id"]!r}, "original_payment_id": {approved["original_payment_id"]!r},
+    "provider_idempotency_key": {key!r}, "last_provider_status": "not_submitted"}},
+    expected_version={approved["version"]}, idempotency_key="died-first")
+"""
+    died = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+                          env={name: value for name, value in os.environ.items() if not name.startswith("PG")})
+    assert died.returncode == 9, died.stderr
+    row = desk.restart(crash=True).state.refunds[TENANT, approved["id"]]
+    assert (row.status, row.provider_idempotency_key) == ("submitted", key)
+    desk.provider.confirm_not_submitted(key)
+    desk.provider.register(key, RefundProviderResult("confirmed", "psp-after-crash", NOW))
+    assert _pay(desk.service, approved, key, row.version, "died-second").data["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == [key] and len(desk.state.journals) == 1
+
+
+@pytest.mark.parametrize("entry", ["execute", "callback"])
+def test_a_confirmation_the_journal_missed_is_added_by_the_replay_after_a_restart(desk, monkeypatch, entry):
+    approved = _approved_refund(desk, "psp-missed")
+    key, receipt = "provider-missed", "psp-missed-refund"
+    desk.provider.register(key, RefundProviderResult("confirmed", receipt, NOW) if entry == "execute" else "timeout")
+    callback = {"event_id": str(uuid4()), "refund_id": approved["id"], "provider_refund_ref": receipt, "status": "confirmed",
+                "amount": approved["approved_amount"], "provider_occurred_at": wire_time(NOW), "evidence_asset_id": ASSET}
+    if entry == "callback":
+        _pay(desk.service, approved, key, approved["version"], "missed-sent")
+
+    def command():
+        if entry == "execute":
+            return _pay(desk.service, approved, key, approved["version"], "missed-once")
+        return desk.service.receive_refund_webhook(PSP, callback, idempotency_key="missed-once")
+
+    def unavailable(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    monkeypatch.setattr(desk.service.refund_journal, "record_known", unavailable)
+    with pytest.raises(DependencyUnavailableError) as missed:
+        command()
+    assert missed.value.code == "refund_journal_unavailable"
+    desk.restart(crash=True)
+    assert desk.state.refunds[TENANT, approved["id"]].status == "accounting_adjusted"
+    before, queries = desk.service.refund_journal.inspect(TENANT, approved["id"]), list(desk.provider.query_calls)
+    assert (before.held, before.provider_refund_ref) == (False, None)
+    assert command().idempotency_replayed
+    after = desk.service.refund_journal.inspect(TENANT, approved["id"])
+    assert (after.provider_key, after.held, after.provider_refund_ref) == (key, True, receipt)
+    assert desk.provider.submit_calls == [key] and desk.provider.query_calls == queries
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+@pytest.mark.parametrize("looked_up", [False, True])
+def test_two_processes_with_one_receipt_book_it_once(desk, monkeypatch, looked_up):
+    """Each has passed every check before either of them books."""
+    refunds = [_approved_refund(desk, f"psp-shared-{number}") for number in range(2)]
+    keys, versions = ("provider-shared-0", "provider-shared-1"), [row["version"] for row in refunds]
+    if looked_up:
+        for number, key in enumerate(keys):
+            desk.provider.register(key, "timeout")
+            versions[number] = _pay(desk.service, refunds[number], key, versions[number], f"looked-up-{number}").data["version"]
+    for key in keys:
+        desk.provider.register(key, RefundProviderResult("confirmed", "receipt-shared", NOW))
+    services = [desk.new_service(PostgresRepository(desk.dsn)) for _ in keys]
+    identity.together_at_the_last_step(monkeypatch, *services)
+    with ThreadPoolExecutor(2) as pool:
+        states = list(pool.map(lambda row: _pay(*row).data["state"], zip(
+            services, refunds, keys, versions, ("shared-0", "shared-1"), strict=True)))
+    assert sorted(states) == ["accounting_adjusted", "reconciliation_required"]
+    desk.restart(crash=True)
+    assert sorted(desk.provider.submit_calls) == list(keys)
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+def test_a_shared_receipt_is_not_booked_by_the_replay_after_a_journal_outage(desk, monkeypatch):
+    first, second = (_approved_refund(desk, f"psp-outage-{number}") for number in range(2))
+    for key in ("provider-first", "provider-second"):
+        desk.provider.register(key, RefundProviderResult("confirmed", "receipt-shared", NOW))
+    assert _pay(desk.service, first, "provider-first", first["version"], "first-once").data["state"] == "accounting_adjusted"
+    submit = desk.provider.submit
+
+    def unavailable(*args, **kwargs):
+        raise DependencyUnavailableError("refund dispatch journal unavailable", code="refund_journal_unavailable")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(desk.provider, "submit", lambda *args: (
+            broken.setattr(desk.service.refund_journal, "_transaction", unavailable), submit(*args))[1])
+        with pytest.raises(DependencyUnavailableError) as missed:
+            _pay(desk.service, second, "provider-second", second["version"], "second-once")
+    assert missed.value.code == "refund_journal_unavailable"
+    desk.restart(crash=True)
+    replay = _pay(desk.service, second, "provider-second", second["version"], "second-once")
+    assert replay.idempotency_replayed and replay.data["state"] == "reconciliation_required"
+    assert desk.service.refund_journal.inspect(TENANT, second["id"]).provider_refund_ref is None
+    assert desk.provider.submit_calls == ["provider-first", "provider-second"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+@pytest.mark.parametrize("decision", ["reject", "request_changes", "approve"])
+def test_an_attested_key_can_be_decided_on_after_a_restart_without_the_journal(desk, tmp_path, monkeypatch, decision):
+    refund, draft = identity.stored_but_never_sent(desk)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "new-volume"))
+    desk.restart(crash=True)
+    identity.sent_back_without_a_journal(desk, refund)
+    clock, eligibility = desk.service._clock, desk.service.refund_eligibility
+    desk.restart(crash=True)
+    desk.service._clock, desk.service.refund_eligibility = clock, eligibility
+    for key in ("provider-a", "provider-b"):
+        desk.provider.register(key, RefundProviderResult("confirmed", f"receipt-{key}", NOW))
+    if decision == "approve":
+        assert identity.decide(desk, refund) == "approved"
+        assert identity.pay(desk, refund, "provider-a", "confirmed_absent") == "accounting_adjusted"
+    else:
+        assert identity.decide(desk, refund, {"decision": decision, "reason_code": "no"}) == "rejected"
+        again = identity.ask(desk, draft)
+        assert (identity.decide(desk, again), identity.pay(desk, again, "provider-b")) == ("approved", "accounting_adjusted")
+    assert desk.provider.submit_calls == ["provider-a" if decision == "approve" else "provider-b"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+@pytest.mark.parametrize("decision", ["reject", "approve"])
+def test_an_approval_to_look_up_survives_a_restart_and_never_pays(desk, decision):
+    """The key never arrived, and the payer was not eligible when the lookup was approved."""
+    refund, draft = identity.stored_but_never_sent(desk)
+    with desk.pg.cluster.connect(desk.pg.name) as db:  # as a backup from before the approval has it
+        db.execute("UPDATE finance.refund SET status='approval_pending', approved_by=NULL, approved_amount=NULL,"
+                   " provider_idempotency_key=provider_idempotency_key WHERE id=%s", (refund["id"],))
+    desk.restart(crash=True)
+    identity.payer_is(desk, "denied")
+    assert identity.decide(desk, refund) == "approved"
+    desk.restart(crash=True)
+    saved = desk.state.refunds[TENANT, refund["id"]]
+    assert (saved.status, saved.approved_by, saved.approved_amount) == ("approved", REVIEWER.actor_id, None)
+    desk.provider.confirm_not_submitted("provider-a")
+    for key in ("provider-a", "provider-b"):
+        desk.provider.register(key, RefundProviderResult("confirmed", f"receipt-{key}", NOW))
+    assert identity.pay(desk, refund, "provider-b") == "provider_idempotency_key_mismatch"
+    assert identity.pay(desk, refund, "provider-a", "confirmed_absent") == "refund_reapproval_required"
+    desk.restart(crash=True)
+    assert desk.provider.submit_calls == [] and not desk.state.journals
+    if decision == "approve":
+        assert identity.decide(desk, refund) == "approved"
+        assert identity.pay(desk, refund, "provider-a", "confirmed_absent") == "accounting_adjusted"
+    else:
+        assert identity.decide(desk, refund, identity.REJECT) == "rejected"
+        again = identity.ask(desk, draft)
+        assert (identity.decide(desk, again), identity.pay(desk, again, "provider-b")) == ("approved", "accounting_adjusted")
+    assert desk.provider.submit_calls == ["provider-a" if decision == "approve" else "provider-b"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+def test_a_key_of_another_transfer_does_not_block_the_first_payout_after_a_restart(desk):
+    refund = _approved_refund(desk, "psp-mistaken-key")
+    desk.provider.register("foreign-key", RefundProviderResult("confirmed", "receipt-foreign", NOW))
+    desk.provider.submit("foreign-key", Decimal("40"), "TWD", "another system")
+    assert identity.pay(desk, refund, "foreign-key") == "refund_reconciliation_required"
+    desk.restart(crash=True)
+    assert not desk.service.refund_journal.inspect(TENANT, refund["id"]).held
+    desk.provider.register("provider-a", RefundProviderResult("confirmed", "receipt-a", NOW))
+    assert identity.pay(desk, refund, "provider-a") == "accounting_adjusted"
+    assert desk.provider.submit_calls == ["foreign-key", "provider-a"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
+
+
+def test_one_command_key_pays_one_of_two_refunds_in_two_processes(desk):
+    """Nothing is shared but the database, the journal and the provider."""
+    services = [desk.new_service(PostgresRepository(desk.dsn)) for _ in range(2)]
+    assert services[0].refund_journal is not services[1].refund_journal
+    identity.check_one_command_key_in_two_commands(desk, services)
+    desk.restart(crash=True)
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(2, 80, 80)]
+
+
+def test_an_interrupted_command_keeps_its_key_across_a_crash(desk):
+    first, second = (_approved_refund(desk, f"psp-command-{number}") for number in range(2))
+    submit = desk.provider.submit
+    for key in ("provider-a", "provider-b"):
+        desk.provider.register(key, RefundProviderResult("confirmed", f"receipt-{key}", NOW))
+
+    def cut_off(*args):
+        submit(*args)
+        raise ConnectionError("synthetic drop after the provider accepted")
+
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(desk.provider, "submit", cut_off)
+        assert identity.pay(desk, first, "provider-a", command="command-shared") == "refund_provider_unavailable"
+    for refund, key, result in ((second, "provider-b", "idempotency_conflict"), (first, "provider-a", "accounting_adjusted"),
+                                (first, "provider-a", "accounting_adjusted"), (second, "provider-b", "idempotency_conflict")):
+        desk.restart(crash=True)
+        assert identity.pay(desk, refund, key, command="command-shared") == result
+    assert desk.provider.submit_calls == ["provider-a"] and desk.provider.query_calls == ["provider-a", "provider-a"]
+    assert desk.pg.admin("SELECT count(DISTINCT journal_id), sum(debit), sum(credit) FROM finance.journal_line") == [(1, 40, 40)]
