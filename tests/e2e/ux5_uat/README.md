@@ -6,6 +6,60 @@
 
 本文的「候選 CI」指[完整檢查](../../../docs/ops/ci-quick-full-split.md)的 `ux5-uat` 等工作。PR 推送只執行 `quick-checks`，不含這些探測、收據與本目錄的測試。獨立審查核准後，才以 workflow_dispatch 對同一個 SHA 執行完整檢查。下方標有 PR 編號的驗證紀錄早於這項切換，當時的 PR 推送會直接跑完整檢查。
 
+## UX5-UAT-DEV-29 跨部門原件
+
+接回 [UX5-UAT W02](../../../project/ux-v5-workpackets/UX5-UAT.md)。選案以 [七鏈設計](../../../docs/ux-v5/text/E2E.txt) 和 [正式驗收計畫](../../../project/reviews/2026-12-15-ux5/e2e-acceptance-plan.md) 為準。產品和工具必須是同一提交。單選一條會帶入該鏈的必要節點，多選共用同一個合成租戶、客戶和依序產生的原件。工具在 `run.py` 的既有工作台上執行 API 命令，再由 `journeys.mjs` 讀取已掛載的管理頁面。單選畫面不會取得跨部門信用。
+
+僅在允許工作台及瀏覽器的隔離主機執行下例。每輪使用新目錄和 run ID。Edge 另用 Windows 可見桌面、`--channel msedge` 和新 run ID。即使收到非零狀態也重驗已寫出的收據。
+
+```bash
+suite=tests/e2e/ux5_uat
+sha=$(git rev-parse HEAD)
+out=$(mktemp -d)/journeys
+args=("$out" --product-sha "$sha" --tool-sha "$sha" --run-id "journeys-$(date +%s)" --channel chrome)
+for n in 01 02 03 04 05 06 07; do args+=(--case "E2E-$n"); done
+capture=0
+python3 "$suite/run.py" "${args[@]}" || capture=$?
+pin=$(sha256sum "$out/receipt.json" | cut -d' ' -f1)
+verify=0
+python3 "$suite/receipt.py" "${args[@]}" --receipt-sha256 "$pin" || verify=$?
+printf 'run=%s verify=%s receipt=%s\n' "$capture" "$verify" "$pin"
+test "$capture" -eq 0 && test "$verify" -eq 0
+```
+
+保留原始輸出目錄及執行時另存的 SHA256。下載後用同一版 checkout、同一組選案及原摘要重驗。不要從待驗的下載檔重新產生信任值。
+
+- `journeys-world.json` 保存各節點的前後計數、原始 HTTP JSON、業務鍵、版本、授權角色、事件、關聯識別及供應商執行紀錄。下載檔以雜湊及長度記錄，移除下載 URL，不儲存授權標頭。原始回應遺失測試會在合成端完成命令後丟棄呼叫端回應，先取權威狀態，再用原鍵重放，核對兩次讀回及無新增副作用。
+- `journeys.json` 及 `E2E-0*-{1280,1440,1600}-{navigate,reload}.png` 記錄各鏈對應畫面、身分、品牌版本、鍵盤焦點、首次載入與重載。每次 GET 必須對上同輪 ASGI 觀測及資源欄位。只涵蓋指定原件頁的讀回，完整操作及 60 畫面鍵盤矩陣仍由母卡驗收。
+- `receipt.json` 由正式 `receipt.py` 重建所有 355 列。先看 `journeys`，再看該列的 `nodes`、`reason`、`blockers` 及原件。產品行為或瀏覽器操作失敗為 FAIL，缺條件為 BLOCKED，未選為 NOT_RUN。未選的 UC 不因共用步驟取得通過。全域仍為 `coverage=PARTIAL`、`acceptance=NOT_RUN`，`--require-full` 不會給整體通過。
+
+### 同輪核驗與回交位置
+
+| 鏈 | 同一案例的核驗重點 | 限制及接回 |
+| --- | --- | --- |
+| E2E-01 | 原 event 的附件缺失、調查與重取，原問卷退回後 v2 再審。無可用組合時保留原權益，重新匹配後原鍵重送。客簽、KYC、適合度、AML、公司承接、付款、契約與兩約權益分開核對 | UX5-PROFILE、MATCH、SUBSCRIPTION 核對合成目錄與網站回執 |
+| E2E-02 | 來源去重、異雜湊隔離與授權採用，原檔下載、退修逐題結案、獨立覆核、簽驗未知查回、自動發布、交付查回。兩種權益讀同版而只有指定戶收到訊號。更正重新簽署，撤回新版後保留原交付 | UX5-RESEARCH、DELIVERY、MEMBER 接回。共同閱讀使用既有合成 `SyntheticCommonAuthority`，正式 M07 投影待外部收證 |
+| E2E-03 | 原商機和拒絕戶、實際促成與歸屬、收入、異人覆核、獎金、退款沖回。S01 於成熟前 6 筆待觀察，成熟後 1/6。每筆下鑽對回來源、版本及原轉換 | **BLOCKED**。工作台 GET `/pricing/workspaces/{opportunity_id}` 回 404。UX5-PRICING 接回報價與內部評估，CRM 的核准方案不能抵用報價原件 |
+| E2E-04 | 同一客服案件跨通路、技術交接、未解拒結、原問題重開、雙人覆核與回執。顧問案自新建議阻擋接回正式發布及成本。年度履約與申訴分別核對不生銷售、不得自行結案 | UX5-SERVICE 接回。以合成年度條款、行事曆、資格與費率測試，未核定成本保留未知 |
+| E2E-05 | 兩個契約、兩張發票與原款，終止和退款各自獨立。錯契約、超額、未證實重複款、拒付、退回重審、未知出款、回調重播、分錄平衡與獎金追調 | **BLOCKED**。第二次建款先後回 409 `invoice_payment_unresolved` 和 `invoice_not_payable`，單筆不能充作重複款。UX5-REFUND、LEDGER 接回可由正常入口提供的歷史雙收原件 |
+| E2E-06 | AML 新查詢失敗時舊 clear 不得解鎖，恢復後業務僅見中性狀態。交易轉介、補件、解除、素材退回與核版、離職撤權、遲到簽章隔離、稽核獨立複查 | UX5-AML、COMPLIANCE、PEOPLE、AUDIT 接回。抽樣母體和公司授權為合成來源 |
+| E2E-07 | 同一請求識別、403、412、重新讀取、提交後回應遺失與同鍵重送。涵蓋研究上傳、匹配、簽署、付款、權益、交付與退款的原始回應及副作用 | **BLOCKED**。記憶體宿主無法證明跨程序恢復。UX5-OPS、PROFILE 接回可持久重查的網站通知、確定未成立後的安全恢復及重啟證據 |
+
+**CI 接回**。現有 `ux5-browser-evidence` 的 refund 選案仍指定 E2E-05，故遇到上述缺條件會以 2 退出。現有流程上傳清單缺少 `journeys.json`、`journeys-world.json` 和 `E2E-*.png`，且 runner 非零時工作流會在執行獨立 CLI 前停止。請由 CI 維護者保留完整原件及失敗輪次。這張卡沒有修改工作流，沒有把失敗退出改成成功。
+
+### DEV-29 驗證紀錄
+
+本輪核讀基準 `03d20c8ddc84436aaf635a02cdd80fb3a394fdb8`。普通合併 `origin/dev` 的 `a862e8e7b8a7feaef4324c571fd0a33d3119e39c`，納入 DEV-19 原有研究收證工具。這張卡只改本目錄的 `run.py`、`receipt.py`、`journeys.mjs`、`test_journeys.py`、`test_runner.py`、`test_receipt.py` 與本文。API、事件、資料庫遷移、產品程式和對外契約都沒有變更。
+
+| 觸發條件 | 重現與修復 | 重驗 |
+| --- | --- | --- |
+| 兩個退款畫面加局部結算即可取得 E2E-05 信用 | `3aae1bdc` 用 `python3 -m pytest -q tests/e2e/ux5_uat/test_runner.py::test_refund_chain` 重現錯誤 PASS。 `88b559c1` 將局部收據限於兩個 UC ID | 同一反例 1 過。單選 E2E-05 須獨立的跨部門原件 |
+| 研究退修問題仍開啟 | `0cafe452` 重現 409 `RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED`。 `b5adcfaa` 以上傳逐題回覆與原處理角色複核結案 | 新舊檔雜湊、來源修訂、退回及簽署範圍必須同案 |
+| 核對完整七鏈時，拒付後的畫面與早期成交讀回相異 | `9d0a8e26` 重現錯誤讀回比對。 `138f5fa6` 分別檢查 KPI 原時點和拒付後的同一交易 | 拒付前成立的原轉換留存，拒付後付款及生效條件顯示變化 |
+| 缺節點、錯關聯、錯版、混輪、跳過或重複效果 | `663a95d7b085d8f23c33d794c9442e953e908a70` 執行 `python3 -m pytest -q tests/e2e/ux5_uat/test_journeys.py -x --tb=short` | 40 過。測試中禁用 socket bind。使用真實合成 HTTP，格式測試自行產生的瀏覽器外殼及 PNG 不得當作瀏覽器證據 |
+
+同輪回查已交付的 UX5-UAT-DEV-22／25／26／27／28 及 UX5-OPS-DEV-25。另核對 UX5-ATTRIBUTION-DEV-18、UX5-KPI-DEV-31、UX5-RESEARCH-DEV-19、UX5-MEMBER-DEV-15 和 UX5-SUBSCRIPTION-DEV-10 的既有分工。沒有更動上述工具、在途候選或母卡。真供應商、正式授權及政策、候選 CI、獨立審查與最終驗收仍須另取證。母卡的 89 流程、60 畫面、三寬度、鍵盤、`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 要求不變。
+
 ## 離線檢查
 
 在 repo 根目錄使用 Python 3.12、requirements-dev.txt、apps/api 的依賴、Node 22.23.5 及 apps/admin 的開發相依（含 Vite、React、jsdom）。CI 接線回歸使用 Linux、Bash 和 Git。下列測試無須瀏覽器或開埠。兩個 UAT 目錄有同名測試檔，分開執行。
@@ -26,7 +80,7 @@ U=tests/e2e/ux5_uat
 TOOL=$(git rev-parse HEAD)
 PRODUCT="$TOOL"
 python3 "$U/run.py" artifacts/ux5-gaps --product-sha "$PRODUCT" --tool-sha "$TOOL" \
-  --run-id gaps-01 --case UC-01-A --case UX5-UC-11-C-E01 --case E2E-07
+  --run-id gaps-01 --case UC-01-A --case UX5-UC-11-C-E01
 ```
 
 ## 授權環境的真瀏覽器正負例
@@ -284,7 +338,7 @@ python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
 | 身分隔離 | 同頁切換 sales，正式 GET 原退款回 403，清除舊明細。另以 TestClient 驗 sales 讀 impact 403，沿用 TwoTenantAuthenticator 讓同財會角色在其他租戶讀退款及 impact 均 404。核對伺服器解析的身分及完整錯誤本文。 |
 | 收據 | [refund_evidence](receipt.py) 對照 `refund.json`、`refund-world.json` 及三寬各四張 `refund-{initial,lookup,reload,denied}-<width>.png`。檢查同版、選案、身分、原始回應雜湊、關聯 ID、順序與時間。每寬四筆已驗證身分的 GET，允許開頁時先收到原路徑的匿名 401。三寬共九筆成功讀取稽核。M14 全庫快照只允許追加指定讀取稽核，原鍵與全部 `submit_calls` 均須 1 → 1，寫入和外站請求均須為零。 |
 
-只選 S16.2 時，UC-16-C 的 N01、E01、E02 仍為 `NOT_RUN`。另選 UC-16-C 或 E2E-05、E2E-07 時這些未接線列為 `BLOCKED`。缺瀏覽器、錯版或證據不全不給畫面信用。母卡保留完整流程、原相依及外部驗收。
+只選 S16.2 時，UC-16-C 的 N01、E01、E02 仍為 `NOT_RUN`。另選 UC-16-C 可執行 N01、E01 局部探測，E02 仍為 `BLOCKED`。另選 E2E-05、E2E-07 會進入獨立的跨部門驗證，兩個畫面或局部帳務收據都不能替代。缺瀏覽器、錯版或證據不全不給畫面信用。母卡保留完整流程、原相依及外部驗收。
 
 [候選 CI](../../../.github/workflows/ci.yml) 的 `ux5-uat` 使用 `ci-<run_id>-<run_attempt>-refund`，把同一 checkout 的 `UX5_SHA` 傳給產品與工具。runner 成功後以當輪印出的 SHA256 重驗收據，任一步失敗都保留非零退出碼。從 `ux5-uat-<run_id>-<run_attempt>` 取回 `revisions.txt`、`refund.exit`、`refund.log` 與 `refund/` 下的 `receipt.json`、`refund.json`、`refund-world.json` 和 `refund-*.png`。失敗時僅保存實際產出的檔案。
 
@@ -1137,15 +1191,15 @@ set -euo pipefail
 sha=$(git rev-parse HEAD)
 out=$(mktemp -d)/chain
 args=("$out" --product-sha "$sha" --tool-sha "$sha" --run-id "refund-$(date +%s)"
-      --channel chrome --case S16.2 --case S21.2 --case UX5-UC-16-C-N01 --case UX5-UC-16-C-E01 --case E2E-05)
+      --channel chrome --case S16.2 --case S21.2 --case UX5-UC-16-C-N01 --case UX5-UC-16-C-E01)
 python3 tests/e2e/ux5_uat/run.py "${args[@]}"
 pin=$(sha256sum "$out/receipt.json" | cut -d' ' -f1)
 python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$pin"
 ```
 
-三個業務 ID 任選一個會帶入兩個畫面，僅回填所選 ID 的局部探測。兩畫面單獨執行仍維持唯讀。先封存兩份 world，再用同一個合成 app 的 TestClient 收確認回調、重播、核帳、讀權益與追調。另製一張 1 TWD 錯額草案測退回。這些 API 步驟沒有操作 S16.3 畫面。收據保留 355 列，`partial_*` 的 PASS 僅指探測斷言，`--require-full` 仍應退出 2。
+上述兩個 UC 業務 ID 任選一個會帶入兩個畫面，僅回填所選 ID 的局部探測。兩畫面單獨執行仍維持唯讀。先封存兩份 world，再用同一個合成 app 的 TestClient 收確認回調、重播、核帳、讀權益與追調。另製一張 1 TWD 錯額草案測退回。這些 API 步驟沒有操作 S16.3 畫面。收據保留 355 列，`partial_*` 的 PASS 僅指探測斷言，`--require-full` 仍應退出 2。
 
-新增 `ux5-browser-evidence` 矩陣按候選原始 SHA 執行 Chrome 與 Edge 同輪退款。另一個 Chrome job 補 S00.2、S07.1、S15.1、S15.2、S17.3、S18.3 的獨立診斷。各隔離世界的證據只供該畫面使用。下載 `ux5-<suite>-<channel>-<run>-<attempt>` 核對 commands.log、receipt.json、兩組 JSON trace、PNG 與 settlement.json。另保留既有 ux5-uat 正負例與離線回歸。詳見[實作與證據邊界](../../../project/ux-v5-evidence/UX5-UAT-PREP/README.md)。
+原有 `ux5-browser-evidence` 矩陣仍額外指定 E2E-05，接回需求見上方 DEV-29。原矩陣按候選原始 SHA 執行 Chrome 與 Edge 同輪退款。另一個 Chrome job 補 S00.2、S07.1、S15.1、S15.2、S17.3、S18.3 的獨立診斷。各隔離世界的證據只供該畫面使用。下載 `ux5-<suite>-<channel>-<run>-<attempt>` 核對 commands.log、receipt.json、兩組 JSON trace、PNG 與 settlement.json。另保留既有 ux5-uat 正負例與離線回歸。詳見[實作與證據邊界](../../../project/ux-v5-evidence/UX5-UAT-PREP/README.md)。
 
 ## CI-MODULE-TESTS-PARALLEL-20261225 模組測試平行與舊檢查取消
 
